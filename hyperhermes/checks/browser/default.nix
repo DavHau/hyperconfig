@@ -303,6 +303,11 @@ pkgs.testers.runNixOSTest {
         assert "ALL PASSED" in out
         assert "4242424242424242" not in machine.succeed("journalctl -u hermes-camofox-alice --no-pager")
 
+    with subtest("generic card fields: unlabelled, split, shadow DOM, other languages, unknown processor, agent targets"):
+        out = machine.succeed("${vaultDriver "alice" "generic http://127.0.0.1:8765 http://localhost:8767"}")
+        print(out)
+        assert "ALL PASSED" in out, out
+
     with subtest("a whole card purchase: masked screenshots and snapshots, nested-frame clicks and captcha, real values posted"):
         machine.wait_for_unit("captcha-site.service")
         out = machine.succeed("${checkoutDriver "alice" "checkout http://127.0.0.1:8765 http://localhost:8767"}")

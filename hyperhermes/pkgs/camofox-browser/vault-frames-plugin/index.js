@@ -16,6 +16,12 @@
  *   POST /tabs/:tabId/vault-evaluate { userId, expression }
  *     -> { ok, result }: the same for the tab's main frame (the vault's
  *        top-level password and card writes).
+ *   POST /tabs/:tabId/vault-mark { userId, ref }
+ *     -> { ok, selector, frameUrl }: a snapshot ref (e12) the agent named as
+ *        a card field: its element gets a random data-hermes-vault-target
+ *        stamp, answered as a selector, with the URL of its frame (empty for
+ *        the main frame; only the main frame or a direct child, never deeper).
+ *        Value-free; hermes then checks the element like any other target.
  *
  * Every script runs isolated from the page's own JavaScript: Camoufox's
  * page.evaluate world is a Cu.Sandbox with Xray wrappers, so page code can
@@ -107,7 +113,7 @@ export async function register(app, ctx) {
   const {
     sessions, log, normalizeUserId, withUserLimit,
     findTab, withTabLock, destroyTimedOutTab, tabNotFoundResponse, handleRouteError,
-    registerCaptureGuard,
+    registerCaptureGuard, refToLocator,
   } = ctx;
   // The vault mask (./mask.js): fields a vault script filled are covered in every screenshot and
   // snapshot the server returns. Without the core's capture guard (capture-guard.patch) no vault
@@ -243,6 +249,47 @@ export async function register(app, ctx) {
       }
       log('error', 'vault evaluate failed', { reqId: req.reqId, tabId });
       res.status(500).json({ error: 'evaluate failed' });
+    }
+  });
+
+  // A snapshot ref the agent named as a card field (browser_vault fill fields): stamp its element, value-free.
+  app.post('/tabs/:tabId/vault-mark', async (req, res) => {
+    const { tabId } = req.params;
+    try {
+      const ref = String(req.body?.ref || '');
+      if (!/^e\d{1,6}$/.test(ref)) return res.status(400).json({ error: 'ref must look like e12' });
+      if (typeof refToLocator !== 'function') return res.status(501).json({ error: 'refs are not available to plugins' });
+      const t = lookup(req, res);
+      if (!t) return;
+      const result = await withUserLimit(t.userId, () => withTabLock(
+        tabId,
+        async () => {
+          const page = t.tabState.page;
+          const locator = t.tabState.refs instanceof Map ? refToLocator(page, ref, t.tabState.refs) : null;
+          if (!locator) return { missing: true };
+          const handle = await locator.elementHandle({ timeout: 3000 }).catch(() => null);
+          if (!handle) return { missing: true };
+          try {
+            const frame = await handle.ownerFrame();
+            const main = page.mainFrame();
+            if (!frame || (frame !== main && frame.parentFrame() !== main)) return { deep: true };
+            const stamp = crypto.randomUUID();
+            await handle.evaluate((e, s) => { e.setAttribute('data-hermes-vault-target', s); }, stamp);
+            return { selector: `[data-hermes-vault-target="${stamp}"]`, frameUrl: frame === main ? '' : frame.url() };
+          } finally {
+            await handle.dispose().catch(() => {});
+          }
+        },
+        timeoutMs(),
+        () => destroyTimedOutTab(t.session, tabId, 'operation_timeout', t.userId),
+      ));
+      if (result.missing) return res.status(404).json({ error: 'no element for this ref (take a new snapshot)' });
+      if (result.deep) return res.status(409).json({ error: 'the element is in a frame nested inside another frame' });
+      log('info', 'vault mark', { reqId: req.reqId, tabId });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      log('error', 'vault mark failed', { reqId: req.reqId, tabId, error: err.message });
+      handleRouteError(err, req, res);
     }
   });
 }

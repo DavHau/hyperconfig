@@ -123,7 +123,19 @@ Residual, by design:
   determined agent; its per-resolve log and hourly caps make a harvest
   slow and visible.
 - The browser runs as the agent's uid (Camofox key in its `.env`): after a
-  fill the agent can read the filled field back. A login fill needs no
+  fill the agent can read the filled field back (also a field the agent named
+  itself with `fields`: hermes-vault-card-fields-generic.patch; its values are
+  registered for redaction like detected ones, and the fill's own diff puts
+  it under the vault mask). Exact-substring redaction does not stop a
+  transformed read-back (`btoa(el.value)`), and the page's own scripts see
+  every value they are given (true of any form fill). So the boundary is
+  the consent: a named field must be a visible card-like input the vault
+  did not find itself (never a search, notes or contact box), the prompt
+  lists each named field with its page text, and expiry/CVC/name go only
+  to the card number's document. The named-field checks are heuristics
+  over a DOM the agent can edit (browser_console): they catch accidents and
+  page text, not a determined agent; only the origin/frame binding is a
+  boundary against it. A login fill needs no
   human consent, so every saved password stays readable one at a time this
   way; a card only after Dave confirmed that fill. What the browser tools
   hand the model by themselves no longer shows filled values: the vault

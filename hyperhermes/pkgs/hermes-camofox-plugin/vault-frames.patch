@@ -19,13 +19,35 @@ never core's /evaluate: the plugin runs it only in an isolated world (it
 refuses a browser launched with main-world evaluation and asserts Xrays
 in the same world first), and core's /evaluate would put the script on
 its tab:evaluate plugin event.
+POST /tabs/<id>/vault-mark resolves a snapshot ref the agent named as a
+card field (mark_ref) to a stamped selector and its frame.
+Redaction: browser_console parses a page result that is JSON, so a field the
+vault filled with an all-digit card number read back came out as an int, past
+redact_output (strings only): numbers now get the same scrub.
 Not upstream (hermes-official-plugins).
 
+diff --git a/camofox_policy.py b/camofox_policy.py
+index eb3270f..21d3fd6 100644
+--- a/camofox_policy.py
++++ b/camofox_policy.py
+@@ -67,6 +67,12 @@ def redact_output(value: Any, *, _depth: int = 0) -> Any:
+         return type(value)(redact_output(item, _depth=_depth + 1) for item in value)
+     if isinstance(value, dict):
+         return {redact_output(k, _depth=_depth + 1): redact_output(v, _depth=_depth + 1) for k, v in value.items()}
++    # A page value that parses as JSON comes back as a number: an all-digit vault-filled card number
++    # (browser_console reading the field back) is an int here. Numbers get the same scrub as text.
++    if isinstance(value, (int, float)) and not isinstance(value, bool):
++        text = str(value)
++        scrubbed = redact_text(text)
++        return value if scrubbed == text else scrubbed
+     return value
+ 
+ 
 diff --git a/camofox_vault.py b/camofox_vault.py
-index 1b917f9..3eda83a 100644
+index 1b917f9..a0fd674 100644
 --- a/camofox_vault.py
 +++ b/camofox_vault.py
-@@ -50,10 +50,42 @@ def make_page_backend():
+@@ -50,13 +50,58 @@ def make_page_backend():
                  raise RuntimeError(client.NO_SESSION_ERROR)
              if secret and not secret_transport_ok(client.get_camofox_url()):
                  raise RuntimeError("vault fills need CAMOFOX_URL on loopback or HTTPS")
@@ -69,3 +91,19 @@ index 1b917f9..3eda83a 100644
                                    json={"expression": expression, "userId": session["user_id"]}).json()
              if not isinstance(resp, dict) or "result" not in resp or resp.get("error"):
                  raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "evaluate failed")
+             return resp["result"]
+ 
++        # A snapshot ref (e12) the agent named as a card field (browser_vault fill fields): the plugin stamps its
++        # element and answers a selector plus its frame's URL; value-free, core checks the element itself.
++        def mark_ref(self, task_id: str, ref: str) -> dict[str, str]:
++            session = _tracked_session(task_id)
++            if not session or not session.get("tab_id"):
++                raise RuntimeError(client.NO_SESSION_ERROR)
++            resp = client.request("post", client.tab_path(session, "vault-mark"), allow_redirects=False,
++                                  proxies={"http": None, "https": None},
++                                  json={"ref": ref, "userId": session["user_id"]}).json()
++            if not isinstance(resp, dict) or resp.get("error") or not resp.get("selector"):
++                raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "ref not found")
++            return {"selector": str(resp["selector"]), "frame_url": str(resp.get("frameUrl") or "")}
++
+     return CamofoxPageBackend()

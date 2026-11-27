@@ -22,6 +22,13 @@
 # nothing is resolved or written; logins and codes on another origin are
 # still refused before anything is resolved.
 #
+# Generic card fields (hermes-vault-card-fields-generic.patch): an unlabelled
+# tel card number (the Trip.com shape), split 4x4 boxes, other languages,
+# class/data-* attributes, a card frame from an unknown processor (named in
+# the consent), a look-alike form in a second frame gets nothing, agent
+# targets (selectors, refs) and their refusals (not found, ambiguous, not a
+# text input, a frame not embedded directly), pieces registered for redaction.
+#
 # Vault broker client (hermes-vault-broker-client.patch): without root's
 # marker the file vault as before; with it, every call goes to the broker
 # for the store's home, a server of the caller's own uid is refused, an
@@ -46,7 +53,7 @@ pkgs.runCommand "hyperhermes-vault-payment-frames-check" { nativeBuildInputs = [
   for t in test_browser_vault_origin_guard test_bot_desktop_browser_fence test_browser_vault_page_backend; do
     mkdir -p tests/tools && cp ${hermesSrc}/tests/tools/$t.py tests/tools/ && chmod u+w tests/tools/$t.py
   done
-  for p in hermes-vault-payment-consent-needs-card hermes-vault-payment-iframe-fill hermes-vault-payment-iframe-page-backend hermes-vault-fill-isolated-world hermes-vault-payment-any-site hermes-vault-broker-client hermes-vault-payment-confirm-unanswered; do
+  for p in hermes-vault-payment-consent-needs-card hermes-vault-payment-iframe-fill hermes-vault-payment-iframe-page-backend hermes-vault-fill-isolated-world hermes-vault-payment-any-site hermes-vault-broker-client hermes-vault-payment-confirm-unanswered hermes-vault-card-fields-generic; do
     filterdiff -p1 -i 'tests/*' -x 'tests/tools/test_browser_vault.py' ${patches}/$p.patch | patch -p1 -F0
   done
   PYTHONPATH=${pytestPath} ${py} -m pytest -q -p no:cacheprovider \
@@ -57,6 +64,7 @@ pkgs.runCommand "hyperhermes-vault-payment-frames-check" { nativeBuildInputs = [
     tests/tools/test_browser_vault_origin_guard.py \
     tests/tools/test_bot_desktop_browser_fence.py \
     tests/tools/test_browser_vault_page_backend.py \
+    tests/tools/test_vault_card_fields_generic.py \
     tests/agent/test_vault_broker_client.py 2>&1 | tee $out
   [ "''${PIPESTATUS[0]}" = 0 ]
 ''

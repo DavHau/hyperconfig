@@ -197,6 +197,30 @@ page code, on the patched package).
   shows cards/addresses as usable on any site. Not upstream (policy).
   Checks: `vault-payment-frames`, `browser`, `vault-request` (cards and
   addresses are requested without a site).
+- `hermes-vault-card-fields-generic`: card fills on unlabelled and unusual
+  checkouts (a Trip.com number field was a bare `<input type=tel>`: the
+  vault refused with "Do not retry"). Card fields are scored from
+  autocomplete, name/id/class/data-* attributes, label/aria/placeholder,
+  nearby visible text in many languages and the field's shape (tel/numeric,
+  maxlength, digit-group or MM/YY placeholders, brand icons), grouped by
+  container (an unlabelled number next to an expiry and a CVC; split 4x4
+  boxes), in the page, open shadow roots and ANY https card frame embedded
+  directly in it (one document per token; unknown processors named as such
+  in the consent). When nothing qualifies the refusal lists the inputs seen
+  and unselected card payment options, and the agent may call again with
+  `fields` (CSS selectors, snapshot refs via the Camofox plugin's
+  `vault-mark`, or `{selector, frame}`), each checked before consent to be
+  one visible text input there that looks like a card field (no search,
+  notes, contact, address or coupon box, nothing transparent or tiny) and
+  is a field the vault did not find itself (a fallback, never an
+  override); the consent lists each named field with its page text.
+  Expiry, CVC and name go only to the number's document (or the page), an
+  unknown frame gets its own warning naming what it receives, and a total
+  that changed after consent stops the fill. enter_code finds code boxes
+  the same way when the strict rules find none. Writes keep the
+  isolated-world two-phase path, the mask and redaction. Not upstream. Checks: `vault-payment-frames`
+  (`test_vault_card_fields_generic.py`), `browser` (`vault.py generic`:
+  site.py's `/pay-*` pages with controlled inputs).
 - `hermes-vault-broker-client`: the vault through the host's vault broker
   (`modules/core/vault-broker.nix`, `docs/hermes-vault-broker.md` in
   hyperconfig), so the agent's own uid cannot read it (upstream: key and

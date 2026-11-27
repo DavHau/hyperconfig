@@ -1,0 +1,2047 @@
+Card fills on unlabelled and unusual checkouts; the agent can name the fields.
+
+Symptom (Trip.com flight change, 2026-11-28): browser_vault fill answered
+no_payment_fields, "... Do not retry; ask the user to enter the card
+themselves." The card number input was a bare <input type=tel> with no
+label, name or autocomplete (the agent had found it with browser_console);
+detection keyed only on autocomplete and English name/label regexes, and
+card frames only from a list of four known processors.
+
+Fix (hyperhermes, all agents):
+- Detection (agent/vault_login_classifier.py): card tokens scored from
+  autocomplete, name/id/class/data-* attributes, label/aria/placeholder,
+  visible text near the control (legend, preceding text, describedby), in
+  many languages (NFKC-folded: CJK, Thai, Cyrillic, ...); shape signals
+  (tel/numeric, maxlength 16-24, digit-group or MM/YY placeholders, card
+  brand icons in the container); phone/email/code fields excluded. Controls
+  are grouped by their container: a group with an expiry and a CVC lends its
+  one unlabelled number input the card number (the Trip.com shape), 3-5
+  adjacent short boxes before the expiry are a split number (filled piece by
+  piece). Month/year selects match "29" for 2029; a 4-character expiry field
+  gets MMYY; blur/focusout follow input/change (validators on leave).
+- Frames: any web frame embedded directly in the page (https, or loopback
+  http), not only known processors: its listed URL and in-frame origin must
+  agree, its only ancestor is the page (loopback http frames only inside a
+  loopback page), and only frames whose inspection finds card fields (or
+  that the agent named) are used. The card number picks ONE document (best
+  score; a known processor wins ties, then the page); every other token
+  (expiry, CVC, name, postcode) goes only to the page or frames of the
+  number's origin, so a widget's look-alike form in another frame gets
+  nothing. The consent names known processors' frames, and gives every
+  other receiving origin its own WARNING with the fields it would get.
+- Amount: the total shown in the consent is re-read before the write; a
+  changed total writes nothing (amount_changed).
+- Targets: `fields` on fill ({number, expiry, exp_month, exp_year, cvc,
+  name}: a CSS selector, a snapshot ref like @e12 (page backend mark_ref:
+  Camofox stamps the element, page or direct child frame only), or
+  {selector, frame: <origin>}). Each must match exactly one visible, enabled
+  text-like input (a select only for month/year) in the page, an open shadow
+  root, or a direct child frame on that origin; otherwise bad_target with the
+  reason, before consent and before any value is resolved. A target is a
+  fallback, never an override: refused (page_already_has_this_field) when
+  the page or a known processor's frame already has that field (computed as
+  if the agent had named nothing), and refused (vault_detects_this_as_<f>)
+  when it points at a field the vault finds as another one; refused when it
+  is a search, notes, message, contact, address or coupon box (type, role,
+  autocomplete, its own words or the text next to it: the card would leave
+  through that box's plumbing), a number target that takes no digits
+  (plain text, no numeric inputmode/pattern/placeholder/card maxlength), or
+  transparent, tiny or off-page. The consent lists each named field with
+  the page text next to it. Writes are unchanged: isolated world, value-free
+  phase 1, origin/ancestry re-check, native setter + events; the vault mask
+  and redaction cover the targeted fields like detected ones (they are
+  recorded by the fill's own diff); a split number's 4-digit pieces are NOT
+  added to the global scrub (printing 0000-9999 would recover the number).
+- Errors: no_payment_fields lists the inputs seen (selector, where, a hint,
+  best guess and score) and unselected payment options that mention a card,
+  and says how to call again with fields; after two more failures the agent
+  asks the user. No "Do not retry".
+- One-time codes (enter_code): when the strict name/label rules find no
+  code field, the same rich inspection is used: placeholder, class/data-*
+  and nearby text in many languages ("Enter verification code", 验证码,
+  認証コード, ...), one box only or one box per digit, or 4-8 adjacent
+  unlabelled single-character boxes; card, coupon, phone and e-mail
+  fields never count.
+- Redaction: a by-value number from browser_cdp (an all-digit card field
+  read back parses as a number) gets the same scrub as text; found by the
+  browser check's read-back step (the Camofox plugin's redact_output had the
+  same gap: pkgs/hermes-camofox-plugin/vault-frames.patch).
+Not upstream.
+
+diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
+index d8bbd600..eb665eda 100644
+--- a/agent/browser_page_backend.py
++++ b/agent/browser_page_backend.py
+@@ -54,3 +54,10 @@ class BrowserPageBackend(ProviderBase):
+         isolation rules as :meth:`evaluate`, for every script (core decides on a frame from what it reads
+         there)."""
+         raise NotImplementedError("this browser does not reach iframes")
++
++    def mark_ref(self, task_id: str, ref: str) -> dict[str, str]:
++        """hyperhermes (hermes-vault-card-fields-generic.patch), optional: resolve a snapshot ref the agent named
++        as a card field (``browser_vault fill fields``) to ``{"selector", "frame_url"}``: a selector matching
++        that one element and the URL of its frame (empty for the page; only the page or a direct child frame).
++        Value-free; core checks the element like any other fill target."""
++        raise NotImplementedError("this browser cannot resolve snapshot refs for the vault")
+diff --git a/agent/vault_login_classifier.py b/agent/vault_login_classifier.py
+index cde8a7bb..5c6c6e23 100644
+--- a/agent/vault_login_classifier.py
++++ b/agent/vault_login_classifier.py
+@@ -23,6 +23,7 @@ import re
+ import unicodedata
+ from dataclasses import dataclass
+ from typing import Any, Dict, List, Optional
++import dataclasses
+ import itertools
+ 
+ LOGIN_AUTOFILL_TOKENS = ("username", "email", "tel", "current-password")
+@@ -75,11 +76,26 @@ class LoginControl:
+     name: str
+     type: str
+     max_length: Optional[int] = None
++    # hyperhermes (hermes-vault-card-fields-generic.patch): more signals for checkout fields. ``context`` is
++    # visible text near the control (a fieldset legend, the text before it, its container's heading),
++    # ``attrs`` its class and data-* attributes, ``group`` the index of its form/fieldset/container (split
++    # fields and expiry/CVC siblings), ``brand_near`` card brand icons in that container, ``selector`` a CSS
++    # selector for it (offered back to the agent), ``target`` the field the agent pointed at it.
++    context: str = ""
++    attrs: str = ""
++    placeholder: str = ""
++    input_mode: str = ""
++    pattern: str = ""
++    group: Optional[int] = None
++    brand_near: bool = False
++    selector: str = ""
++    target: str = ""
+ 
+     @classmethod
+     def from_dict(cls, raw: dict[str, Any]) -> LoginControl:
+         form_index = raw.get("formIndex", raw.get("form_index"))
+         max_length = raw.get("maxLength", raw.get("max_length"))
++        group = raw.get("group")
+         return cls(
+             autocomplete=str(raw.get("autocomplete") or ""),
+             form_index=int(form_index) if form_index is not None else None,
+@@ -88,6 +104,15 @@ class LoginControl:
+             name=str(raw.get("name") or ""),
+             type=str(raw.get("type") or ""),
+             max_length=int(max_length) if max_length is not None else None,
++            context=str(raw.get("context") or "")[:300],
++            attrs=str(raw.get("attrs") or "")[:300],
++            placeholder=str(raw.get("placeholder") or "")[:80],
++            input_mode=str(raw.get("inputMode") or ""),
++            pattern=str(raw.get("pattern") or "")[:80],
++            group=int(group) if isinstance(group, int) else None,
++            brand_near=bool(raw.get("brandNear")),
++            selector=str(raw.get("selector") or "")[:200],
++            target=str(raw.get("target") or ""),
+         )
+ 
+ 
+@@ -151,9 +176,64 @@ def classify_otp_controls(controls: list[LoginControl]) -> list[ClassifiedLoginC
+             continue
+         if _RE_OTP.search(_normalize_text(" ".join(p for p in (c.name, c.label) if p))):
+             out.append(ClassifiedLoginControl(c, 70, "one-time-code"))
++    if not out:
++        out = _classify_otp_controls_loose(controls)
+     return out
+ 
+ 
++# hyperhermes (hermes-vault-card-fields-generic.patch): a code field nothing above names. Sites label the
++# box only with text next to it ("Enter verification code"), in the page's language, or with class/data-*
++# attributes, or render N single-digit boxes without labels. Used only when the strict rules find nothing.
++_ML_OTP = re.compile(
++    r"one[\s-]?time|\botp\b|\btotp\b|\b2fa\b|\bmfa\b|two[\s-]?(?:factor|step)|passcode|verif\w*\s*code|"
++    r"(?:sms|security|confirmation|access|login|auth\w*)\s*code|code\s*(?:sent|we\s*sent)|enter\s*(?:the\s*)?code|"
++    r"\bpin\b|best[äa]tigungscode|sicherheitscode|code\s*de\s*(?:v[ée]rification|confirmation|s[ée]curit[ée])|"
++    r"c[oó]digo\s*de\s*(?:verificaci[oó]n|verifica[cç][aã]o|seguran[cç]a|confirmaci[oó]n)|codice\s*di\s*verifica|"
++    r"verificatiecode|kod\s*weryfikacyjny|код\s*(?:подтверждения|из\s*смс)|验证码|驗證碼|校验码|動態密碼|动态码|"
++    r"認証コード|確認コード|ワンタイム|인증\s*번호|인증\s*코드|รหัส\s*otp|รหัสยืนยัน|mã\s*(?:xác\s*(?:minh|nhận)|otp)|"
++    r"kode\s*(?:verifikasi|otp)|doğrulama\s*kodu|رمز\s*التحقق"
++)
++_ML_NOT_OTP = re.compile(
++    r"card|cvc|cvv|\bcsc\b|expir|coupon|promo|voucher|gift|discount|referr|invit|postal|\bzip\b|postcode|"
++    r"phone|mobile|e[\s-]?mail|search|captcha|quantity|\bqty\b|卡号|優惠|优惠"
++)
++
++
++def _classify_otp_controls_loose(controls: list[LoginControl]) -> list[ClassifiedLoginControl]:
++    def own(c: LoginControl) -> str:
++        return _fold(" ".join((_camel(c.name), _camel(c.attrs), c.label, c.placeholder)))
++
++    usable = [c for c in controls if c.type in ("text", "tel", "number", "")]
++    named, near = [], []
++    for c in usable:
++        text = own(c)
++        if _ML_NOT_OTP.search(text):
++            continue
++        if _ML_OTP.search(text):
++            named.append(ClassifiedLoginControl(c, 65, "one-time-code"))
++        elif (_ML_OTP.search(_fold(c.context)) and not _ML_NOT_OTP.search(_fold(c.context))
++              and (c.max_length is None or 1 <= c.max_length <= 10)):
++            near.append(ClassifiedLoginControl(c, 55, "one-time-code"))
++    if named:
++        return named
++    # By nearby text only when it is unambiguous: one box, or one box per digit (a widget, by build_otp_fills).
++    if len(near) == 1 or (near and all(x.control.max_length == 1 for x in near)):
++        return near
++    # 4-8 adjacent single-character boxes in one form/group: the classic code widget, labelled or not.
++    boxes = [c for c in usable if c.max_length == 1 and not _ML_NOT_OTP.search(own(c))]
++    run: list[LoginControl] = []
++    for c in sorted(boxes, key=lambda c: c.index):
++        if run and c.index == run[-1].index + 1 and (c.group, c.form_index) == (run[-1].group, run[-1].form_index):
++            run.append(c)
++        elif 4 <= len(run) <= 8:
++            break
++        else:
++            run = [c]
++    if 4 <= len(run) <= 8:
++        return [ClassifiedLoginControl(c, 50, "one-time-code") for c in run]
++    return []
++
++
+ def classify_new_password_control(control: LoginControl) -> Optional[ClassifiedLoginControl]:
+     """A password input that takes a NEW password: autocomplete ``new-password`` (100), or labelled
+     new/confirm/create/repeat password (80). classify_login_control excludes these, so a saved login is
+@@ -223,22 +303,276 @@ def select_password_fill(
+     ]
+ 
+ 
++# hyperhermes (hermes-vault-card-fields-generic.patch): card fields by several signals, in many languages.
++# Checkouts often leave the card number unlabelled (Trip.com: a bare ``<input type=tel>`` under a div that says
++# "Card number"), so a control is scored by its autocomplete token, its name/id/class/data-* attributes, its
++# label/aria/placeholder text, the visible text near it, its shape (tel/numeric, maxlength, a digit-group
++# placeholder) and its group (expiry and CVC siblings, card brand icons). Text is matched after NFKC folding,
++# so CJK, Thai, Cyrillic and Arabic labels survive (the ASCII-only _normalize_text drops them).
++_ML_CARD_NUMBER = re.compile(
++    r"card\s*(?:number|num|no\b|#)|cardnumber|cardnum|cc[\s_-]*(?:number|num|no\b)|ccnumber|ccnum|credit\s*card|"
++    r"debit\s*card|card\s*details|\bpan\b|kartennummer|num[eé]ro\s*de\s*(?:la\s*)?carte|n[uú]mero\s*de\s*(?:la\s*)?tarjeta|"
++    r"n[uú]mero\s*do\s*cart[aã]o|numero\s*(?:della\s*)?carta|kaartnummer|numer\s*karty|номер\s*карты|номер\s*картки|"
++    r"卡号|卡號|信用卡|银行卡|銀行卡|カード番号|クレジットカード|카드\s*번호|หมายเลขบัตร|เลขบัตร|เลขที่บัตร|"
++    r"s[ốo]\s*th[ẻe]|nomor\s*kartu|kart\s*numaras|رقم\s*البطاقة|kortnummer|korttinumero|[čc][ií]slo\s*karty|"
++    r"kártyaszám|αριθμός\s*κάρτας|מספר\s*כרטיס"
++)
++_ML_EXPIRY = re.compile(
++    r"expir|\bexp\b|exp\s*date|expdate|valid\s*(?:thru|through|until|till)|\bmm\s*/?\s*(?:yy|aa|jj)\b|"
++    r"ablauf|g[uü]ltig\s*bis|date\s*d'?\s*expiration|fecha\s*de\s*(?:vencimiento|caducidad|expiraci)|vencimiento|"
++    r"validade|scadenza|vervaldatum|geldig\s*tot|data\s*wa[zż]no|срок\s*действия|термін\s*дії|有效期|到期|有効期限|"
++    r"유효\s*기간|만료|วันหมดอายุ|ngày\s*hết\s*hạn|masa\s*berlaku|son\s*kullanma|تاريخ\s*الانتهاء|utgångsdatum|"
++    r"voimassa|platnost"
++)
++_ML_EXP_MONTH = re.compile(r"(?:exp\w*|valid|ablauf|vencimiento|scadenza)\W*(?:month|monat|mois|mes|mese)|\bmonth\b|\bmonat\b|\bmois\b|\bmes\b|ccmonth|exp[\s_-]*mm\b|^mm$|月$")
++_ML_EXP_YEAR = re.compile(r"(?:exp\w*|valid|ablauf|vencimiento|scadenza)\W*(?:year|jahr|ann[ée]e|a[ñn]o|anno)|\byear\b|\bjahr\b|ann[ée]e|\ba[ñn]o\b|ccyear|exp[\s_-]*yy(?:yy)?\b|^yy(?:yy)?$|年$")
++# "MM/YY", "MM / YYYY", "月/年": one combined expiry field, never a month or a year alone.
++_RE_COMBINED_EXPIRY = re.compile(r"\bmm\s*/?\s*(?:yy|yyyy|aa|jj)\b|月\s*/\s*年|\bmmyy\b")
++_ML_CVC = re.compile(
++    r"\bcvc2?\b|\bcvv2?\b|\bcvn\b|\bcsc\b|\bcid\b|security\s*code|securitycode|card\s*code|card\s*verification|"
++    r"verification\s*(?:value|number)|pr[uü]fnummer|sicherheitscode|kartenpr[uü]f|cryptogramme|code\s*de\s*s[ée]curit[ée]|"
++    r"c[oó]digo\s*de\s*seguridad|c[oó]digo\s*de\s*seguran[cç]a|codice\s*di\s*sicurezza|beveiligingscode|kod\s*cvv|"
++    r"код\s*безопасности|安全码|安全碼|验证码|驗證碼|セキュリティ\s*コード|보안\s*코드|รหัสความปลอดภัย|"
++    r"mã\s*bảo\s*mật|kode\s*keamanan|g[uü]venlik\s*kodu|رمز\s*الأمان|säkerhetskod"
++)
++_ML_CARD_NAME = re.compile(
++    r"name\s*on\s*(?:the\s*)?card|card\s*holder|cardholder|holder\s*name|cc[\s_-]*name|ccname|karteninhaber|"
++    r"titulaire|titular|intestatario|kaarthouder|posiadacz|владелец\s*карты|держатель|持卡人|カード名義|名義人|"
++    r"카드\s*소유자|명의|ชื่อบนบัตร|ชื่อผู้ถือบัตร|chủ\s*thẻ|tên\s*trên\s*thẻ|nama\s*(?:pemegang|pada)\s*kartu|kart\s*sahibi|"
++    r"اسم\s*حامل"
++)
++# Not a card field, whatever its shape: a phone, email, postcode, one-time code, coupon or loyalty number.
++_ML_NOT_CARD = re.compile(
++    r"phone|mobile|telephone|\btel\b|手机|電話|电话|携帯|전화|โทรศัพท์|e[\s-]?mail|\bzip\b|postal|postcode|plz|"
++    r"one[\s-]?time|\botp\b|\bsms\b|verification\s*code(?!.*card)|coupon|promo|voucher|gift\s*card|loyalty|member|"
++    r"passport|\biban\b|account\s*number|routing|quantity|\bqty\b|search"
++)
++# A placeholder that shows a card number's digit groups: "0000 0000 0000 0000", "1234 5678 9012 3456", "•••• ••••".
++_RE_CARD_PLACEHOLDER = re.compile(r"^(?:[0-9x•*·●]{4}[\s-]?){3}[0-9x•*·●]{1,7}$", re.I)
++_RE_EXPIRY_PLACEHOLDER = re.compile(r"^(?:mm|月)\s*/\s*(?:yy|yyyy|aa|jj|年)$|^\d\d\s*/\s*\d\d(?:\d\d)?$", re.I)
++_RE_CVC_PLACEHOLDER = re.compile(r"^(?:\d{3,4}|[•*x]{3,4}|cvc|cvv)$", re.I)
++
++CARD_THRESHOLD = 50
++_CARD_TOKENS = ("cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-name")
++_TEXTLIKE = ("text", "tel", "number", "password", "search", "")
++
++
++def _fold(value: str) -> str:
++    """NFKC, lower case, word separators as spaces: keeps letters of every script, unlike _normalize_text."""
++    value = unicodedata.normalize("NFKC", value or "").lower()
++    value = re.sub(r"[_\-.:\[\]]+", " ", value)
++    return re.sub(r"\s+", " ", value).strip()
++
++
++def _camel(value: str) -> str:
++    """``cardNumber`` / ``ccNum`` -> ``card Number`` for attribute matching."""
++    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value or "")
++
++
++def score_card_control(control: LoginControl) -> dict[str, tuple[int, str]]:
++    """Per card token, ``(score, reasons)`` for one control (no group context; see ``classify_card_controls``)."""
++    if control.type not in _TEXTLIKE + ("select",):
++        return {}
++    ac = [t for t in control.autocomplete.lower().split() if t]
++    out: dict[str, tuple[int, str]] = {}
++
++    def add(token: str, score: int, why: str) -> None:
++        old = out.get(token, (0, ""))
++        out[token] = (old[0] + score, (old[1] + ", " if old[1] else "") + why)
++
++    for token in _CARD_TOKENS:
++        if token in ac:
++            add(token, 100, f"autocomplete={token}")
++    attr = _fold(_camel(control.name) + " " + _camel(control.attrs))
++    label = _fold(control.label)
++    near = _fold(control.context)
++    placeholder = (control.placeholder or "").strip()
++    for token, rx in (("cc-number", _ML_CARD_NUMBER), ("cc-csc", _ML_CVC), ("cc-name", _ML_CARD_NAME),
++                      ("cc-exp", _ML_EXPIRY)):
++        if rx.search(attr):
++            add(token, 80, "name/id/class")
++        if rx.search(label):
++            add(token, 75, "label")
++        elif rx.search(near):
++            add(token, 55, "nearby text")
++    combined = bool(_RE_COMBINED_EXPIRY.search(attr + " " + label + " " + placeholder.lower()))
++    for token, rx in (("cc-exp-month", _ML_EXP_MONTH), ("cc-exp-year", _ML_EXP_YEAR)):
++        if combined:
++            break
++        if (rx.search(attr) or rx.search(label) or rx.search(_fold(placeholder))) and (
++                control.type == "select" or "cc-exp" in out or (control.max_length or 99) <= 4):
++            add(token, 85, "month/year field")
++    if combined:
++        add("cc-exp", 20, "MM/YY")
++    if "cc-exp-month" in out or "cc-exp-year" in out:
++        out.pop("cc-exp", None)
++    if _RE_CARD_PLACEHOLDER.match(placeholder):
++        add("cc-number", 60, "digit-group placeholder")
++    if _RE_EXPIRY_PLACEHOLDER.match(placeholder):
++        add("cc-exp", 60, "MM/YY placeholder")
++    if _RE_CVC_PLACEHOLDER.match(placeholder) and control.type != "select" and (control.max_length or 4) <= 4:
++        add("cc-csc", 55, "CVC placeholder")
++    numeric = control.type in ("tel", "number") or control.input_mode == "numeric" or "\\d" in control.pattern \
++        or "[0-9]" in control.pattern
++    if "cc-number" in out or numeric:
++        bonus = (10 if numeric else 0) + (10 if control.max_length and 16 <= control.max_length <= 24 else 0) \
++            + (10 if control.brand_near else 0)
++        if bonus:
++            add("cc-number", bonus, "numeric shape" + (" + brand icons" if control.brand_near else ""))
++    if "cc-csc" in out and control.max_length and control.max_length > 4:
++        out["cc-csc"] = (out["cc-csc"][0] - 30, out["cc-csc"][1] + ", long for a CVC")
++    if _ML_NOT_CARD.search(attr + " " + label) and not any(t in ac for t in _CARD_TOKENS):
++        for token in list(out):
++            out[token] = (out[token][0] - 80, out[token][1] + ", says phone/email/code")
++    return out
++
++
++def classify_card_controls(controls: list[LoginControl]) -> tuple[list[ClassifiedLoginControl], list[dict[str, Any]]]:
++    """Card tokens for one document's controls, plus a report of every text-like control (for the agent when
++    nothing qualifies). A control the agent targeted (``target``) takes that token outright. Otherwise the best
++    token by score; a group (form/fieldset/container) holding an expiry and a CVC lends its one remaining
++    numeric unlabelled input the card number (the Trip.com shape), and 3-5 adjacent short inputs before the
++    expiry are a split card number (``cc-number-part``)."""
++    scored = {c.index: score_card_control(c) for c in controls}
++    out: list[ClassifiedLoginControl] = []
++    taken: set[int] = set()
++    for c in controls:
++        if c.target in _CARD_TOKENS + ("cc-number-part",):
++            out.append(ClassifiedLoginControl(c, 1000, c.target))
++            taken.add(c.index)
++    targeted = {x.token for x in out}
++    best: dict[int, tuple[str, int]] = {}
++    for c in controls:
++        if c.index in taken or not scored[c.index]:
++            continue
++        token, (score, _why) = max(scored[c.index].items(), key=lambda kv: kv[1][0])
++        best[c.index] = (token, score)
++    # group inference
++    groups: dict[Any, list[LoginControl]] = {}
++    for c in controls:
++        groups.setdefault(c.group if c.group is not None else c.form_index, []).append(c)
++    inferred: dict[int, tuple[str, int, str]] = {}
++    for key, members in groups.items():
++        if key is None:  # no container and no form: no group to infer from
++            continue
++        members = sorted(members, key=lambda c: c.index)
++        tokens = {best[c.index][0] for c in members if c.index in best and best[c.index][1] >= CARD_THRESHOLD}
++        card_group = bool(tokens & {"cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-number"}) \
++            or any(c.brand_near for c in members)
++        if not card_group or "cc-number" in tokens or "cc-number" in targeted:
++            continue
++        free = [c for c in members if c.index not in taken and c.type in ("text", "tel", "number", "")
++                and (c.index not in best or best[c.index][1] < CARD_THRESHOLD)
++                and not _ML_NOT_CARD.search(_fold(" ".join((_camel(c.name), c.label, c.placeholder, _camel(c.attrs)))))]
++        anchor = min((c.index for c in members if c.index in best and best[c.index][1] >= CARD_THRESHOLD
++                      and best[c.index][0] != "cc-name"), default=None)
++        before = [c for c in free if anchor is None or c.index < anchor]
++        parts = _split_number_run(before)
++        if parts:
++            for c in parts:
++                inferred[c.index] = ("cc-number-part", 60, "one of adjacent short inputs before the expiry")
++            continue
++        numeric = [c for c in before if c.type in ("tel", "number") or c.input_mode == "numeric"
++                   or (c.max_length and 16 <= c.max_length <= 24)]
++        pick = numeric if len(numeric) == 1 else (before if len(before) == 1 else [])
++        if len(pick) == 1 and (tokens & {"cc-exp", "cc-exp-month", "cc-exp-year"}) and "cc-csc" in tokens:
++            inferred[pick[0].index] = ("cc-number", 60, "the only number input of a group with expiry and CVC")
++    for c in controls:
++        if c.index in taken:
++            continue
++        if c.index in inferred:
++            token, score, _ = inferred[c.index]
++            out.append(ClassifiedLoginControl(c, score, token))
++        elif c.index in best and best[c.index][1] >= CARD_THRESHOLD and best[c.index][0] not in targeted:
++            out.append(ClassifiedLoginControl(c, best[c.index][1], best[c.index][0]))
++    if any(c.target for c in controls):
++        plain, _ = classify_card_controls([dataclasses.replace(c, target="") for c in controls])
++        untargeted = {x.control.index: x.token for x in plain}
++    else:
++        untargeted = {x.control.index: x.token for x in out}
++    report = []
++    for c in controls:
++        if c.type not in _TEXTLIKE + ("select",):
++            continue
++        chosen = next((x for x in out if x.control.index == c.index), None)
++        sc = scored.get(c.index) or {}
++        top = max(sc.items(), key=lambda kv: kv[1][0]) if sc else None
++        # hyperhermes: the token the page's own signals give this control, as if the agent had named nothing
++        # (the tool refuses a target for a field the vault finds itself, and a target ON a field the vault
++        # finds as something else: naming the detected number "cvc" must not free "number" for another box).
++        detected = untargeted.get(c.index)
++        report.append({
++            "detected": detected, "targeted": bool(c.target),
++            "index": c.index, "selector": c.selector, "type": c.type,
++            "hint": " ".join((c.label or c.context or c.name).split())[:60],
++            "taken_as": chosen.token if chosen else None,
++            "best_guess": (f"{top[0]} (score {top[1][0]}: {top[1][1]})" if top else "no card signal"),
++        })
++    return out, report
++
++
++def _split_number_run(free: list[LoginControl]) -> list[LoginControl]:
++    """3-5 inputs adjacent in DOM order, each maxlength 3-6, together 14-19 characters: a card number split
++    into boxes."""
++    run: list[LoginControl] = []
++    best: list[LoginControl] = []
++    for c in free:
++        ok = c.max_length is not None and 3 <= c.max_length <= 6
++        if ok and run and c.index == run[-1].index + 1:
++            run.append(c)
++        elif ok:
++            run = [c]
++        else:
++            run = []
++        if 3 <= len(run) <= 5 and 14 <= sum(x.max_length or 0 for x in run) <= 19:
++            best = list(run)
++    return best
++
++
+ def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLoginControl]:
+     """Classify one control as a payment/address fill target (autocomplete token exact match 100,
+-    label/name heuristic 70), or None. Password/email inputs are never checkout targets."""
++    label/name heuristic 70), or None. Password/email inputs are never checkout targets. hyperhermes: card
++    tokens by the multi-signal score (``score_card_control``) when it reaches ``CARD_THRESHOLD``; a whole
++    document's card controls are better classified together (``classify_card_controls``)."""
++    if control.target:
++        return ClassifiedLoginControl(control, 1000, control.target)
+     tokens = [t for t in control.autocomplete.lower().split() if t]
+     for token in PAYMENT_AUTOFILL_TOKENS + ADDRESS_AUTOFILL_TOKENS:
+         if token in tokens:
+             return ClassifiedLoginControl(control, 100, "country-name" if token == "country" else token)
+     if control.type in ("password", "email"):
+         return None
++    card = score_card_control(control)
++    if card:
++        token, (score, _why) = max(card.items(), key=lambda kv: kv[1][0])
++        if score >= CARD_THRESHOLD:
++            return ClassifiedLoginControl(control, min(score, 99), token)
+     searchable = _normalize_text(" ".join(part for part in (control.name, control.label) if part))
+     for pattern, token in _CHECKOUT_HEURISTICS:
++        if token.startswith("cc-"):
++            continue  # the card score above decides card tokens
+         if pattern.search(searchable):
+             return ClassifiedLoginControl(control, 70, token)
+     return None
+ 
+ 
++def classify_checkout_controls(controls: list[LoginControl], kind: str) -> tuple[list[ClassifiedLoginControl], list[dict[str, Any]]]:
++    """One document's controls for a ``kind`` (payment/address) fill: the card tokens by group
++    (``classify_card_controls``), every other control by ``classify_checkout_control``; plus the report."""
++    if kind != "payment":
++        return [x for x in (classify_checkout_control(c) for c in controls) if x is not None], []
++    cards, report = classify_card_controls(controls)
++    have = {x.control.index for x in cards}
++    rest = []
++    for c in controls:
++        if c.index in have:
++            continue
++        x = classify_checkout_control(c)
++        if x is not None and x.token not in _CARD_TOKENS and not x.token.startswith("cc-"):
++            rest.append(x)
++    return cards + rest, report
++
++
+ def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict[str, str],
+                           field_tokens: dict[str, str]) -> list[dict[str, Any]]:
+     """Map a payment/address secret payload onto the best control per autocomplete token.
+@@ -246,7 +580,8 @@ def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict
+     ``field_tokens`` is ``PAYMENT_FIELDS`` / ``ADDRESS_FIELDS`` (agent/vault_store.py). A combined
+     ``cc-exp`` control gets ``MM/YY`` from exp_month + exp_year and then suppresses the separate
+     month/year fills. Returns ``[{"index", "token", "value"}]``: one control per token, highest
+-    score then DOM order.
++    score then DOM order. hyperhermes: a card number split over boxes (``cc-number-part``) is spread over
++    them by each box's maxlength, unless a whole-number field exists.
+     """
+     values: dict[str, str] = {tok: secret[f] for f, tok in field_tokens.items() if secret.get(f)}
+     if "cc-exp-month" in values and "cc-exp-year" in values:
+@@ -258,6 +593,15 @@ def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict
+             fills.append({"index": candidates[0].control.index, "token": token, "value": value})
+     if any(f["token"] == "cc-exp" for f in fills):
+         fills = [f for f in fills if f["token"] not in ("cc-exp-month", "cc-exp-year")]
++    parts = sorted((c for c in classified if c.token == "cc-number-part"), key=lambda c: c.control.index)
++    if parts and "cc-number" in values and not any(f["token"] == "cc-number" for f in fills):
++        digits = "".join(ch for ch in values["cc-number"] if ch.isdigit())
++        pos = 0
++        for i, c in enumerate(parts):
++            size = len(digits) - pos if i == len(parts) - 1 else (c.control.max_length or 4)
++            if digits[pos:pos + size]:
++                fills.append({"index": c.control.index, "token": "cc-number", "value": digits[pos:pos + size]})
++            pos += size
+     return fills
+ 
+ 
+@@ -285,12 +629,19 @@ def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> li
+     return [{"index": best.control.index, "token": "one-time-code", "value": code}]
+ 
+ 
+-def build_inspection_js(nonce: str) -> str:
+-    return _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE.replace("__NONCE__", json.dumps(nonce))
++def build_inspection_js(nonce: str, targets: Optional[list[dict[str, str]]] = None) -> str:
++    """The inspection script. hyperhermes: ``targets`` (``[{"token", "selector"}]``) are fields the agent
++    pointed at (browser_vault fill ``fields``); each selector is resolved in the document and its open shadow
++    roots, must match exactly one visible, enabled text-like input (or a select for an expiry month/year), and
++    that control is reported with ``target`` set. The result is then ``{"controls", "targets", "choices"}``
++    (``choices``: unselected payment-method radios that mention a card) instead of the bare control list."""
++    js = _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE.replace("__NONCE__", json.dumps(nonce))
++    return js.replace("__TARGETS__", json.dumps(targets) if targets is not None else "null")
+ 
+ 
+ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+   const nonce = __NONCE__;
++  const targets = __TARGETS__;
+   // Shadow-piercing collect: many logins (Home Assistant, custom-element SPAs) render their
+   // form inside a shadow root, where document.querySelectorAll never sees it. Walk every
+   // element (shadow hosts can be anything, not just inputs) and recurse into open shadow roots.
+@@ -298,7 +649,9 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+   // would leave its controls ungrouped (formIndex null) and merge split OTP boxes across forms.
+   const elements = [];
+   const forms = [];
++  const roots = [];
+   (function walk(root) {
++    roots.push(root);
+     for (const e of root.querySelectorAll("*")) {
+       if (e.tagName === "INPUT" || e.tagName === "SELECT") elements.push(e);
+       else if (e.tagName === "FORM") forms.push(e);
+@@ -306,17 +659,142 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+     }
+   })(document);
+   elements.forEach((element, index) => element.setAttribute("data-hermes-vault-slot", nonce + ":" + index));
++  const clip = (t, n) => String(t || "").replace(/\\s+/g, " ").trim().slice(0, n);
++  const ownText = (n) => clip(Array.from(n.childNodes).filter((c) => c.nodeType === 3).map((c) => c.data).join(" "), 120);
++  const visible = (e) => { const s = getComputedStyle(e); return s.display !== "none" && s.visibility !== "hidden" && e.getClientRects().length > 0; };
++  const textLike = (e) => e.tagName === "INPUT" && ["text", "tel", "number", "password", "search", ""].includes(e.type);
++  const fillable = (e) => (textLike(e) || e.tagName === "SELECT") && !e.disabled && !e.readOnly && visible(e);
++  // hyperhermes: the smallest container around a control holding 2-8 fillable controls (a card block: number,
++  // expiry, CVC), else its fieldset/form. Split card fields and an unlabelled number next to its expiry and CVC
++  // are found by group.
++  const groupEls = [];
++  const groupOf = (e) => {
++    let n = e.parentElement, hops = 0, pick = null;
++    while (n && hops < 8) {
++      if (n.tagName === "FIELDSET" || n.tagName === "FORM") { pick = pick || n; break; }
++      const k = Array.from(n.querySelectorAll("input, select")).filter(fillable).length;
++      if (k >= 2 && k <= 8) { pick = n; break; }
++      if (k > 8) break;
++      n = n.parentElement; hops += 1;
++    }
++    if (!pick) return null;
++    let i = groupEls.indexOf(pick);
++    if (i < 0) { groupEls.push(pick); i = groupEls.length - 1; }
++    return i;
++  };
++  const BRAND = /visa|master\\s*card|mastercard|amex|american\\s*express|jcb|union\\s*pay|unionpay|discover|diners|maestro|\\bmir\\b|elo|hipercard|rupay/i;
++  const brandNear = (g) => {
++    if (g === null) return false;
++    for (const b of groupEls[g].querySelectorAll("img, svg, i, span, [role=img]")) {
++      const t = [b.getAttribute("alt"), b.getAttribute("src"), b.getAttribute("class"), b.getAttribute("aria-label"),
++                 b.getAttribute("title"), b.getAttribute("data-brand")].join(" ");
++      if (BRAND.test(t)) return true;
++    }
++    return false;
++  };
++  // Visible text near the control: its fieldset legend, the text before it (previous siblings, up to three
++  // ancestors), aria-describedby. Never another control's value.
++  const nearText = (e) => {
++    const parts = [];
++    const fs = e.closest && e.closest("fieldset");
++    if (fs) { const lg = fs.querySelector("legend"); if (lg) parts.push(clip(lg.textContent, 80)); }
++    let n = e, hops = 0;
++    while (n && hops < 3 && parts.join(" ").length < 160) {
++      let p = n.previousElementSibling, k = 0;
++      while (p && k < 2) {
++        if (!p.querySelector || !p.querySelector("input, select, textarea")) parts.push(clip(p.textContent, 80));
++        p = p.previousElementSibling; k += 1;
++      }
++      if (n.parentElement) parts.push(ownText(n.parentElement));
++      n = n.parentElement; hops += 1;
++    }
++    for (const id of (e.getAttribute("aria-describedby") || "").split(/\\s+/).filter(Boolean)) {
++      const r = e.getRootNode(); const d = (r.getElementById ? r.getElementById(id) : null) || document.getElementById(id);
++      if (d) parts.push(clip(d.textContent, 80));
++    }
++    return clip(parts.filter(Boolean).join(" | "), 300);
++  };
++  const dataAttrs = (e) => clip([e.getAttribute("class") || "",
++    ...Array.from(e.attributes).filter((a) => a.name.startsWith("data-") && !a.name.startsWith("data-hermes-")).map((a) => a.name + " " + a.value)
++  ].join(" "), 300);
++  const esc = (s) => (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(s) : String(s).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\\\" + c);
++  const selectorOf = (e) => {
++    const root = e.getRootNode();
++    if (e.id && root.querySelectorAll("#" + esc(e.id)).length === 1) return "#" + esc(e.id);
++    if (e.name) { const s = e.tagName.toLowerCase() + "[name=\\"" + String(e.name).replace(/["\\\\]/g, "\\\\$&") + "\\"]"; if (root.querySelectorAll(s).length === 1) return s; }
++    const path = [];
++    let n = e;
++    while (n && n.nodeType === 1 && path.length < 8) {
++      let k = 1, s = n.previousElementSibling;
++      while (s) { if (s.tagName === n.tagName) k += 1; s = s.previousElementSibling; }
++      path.unshift(n.tagName.toLowerCase() + ":nth-of-type(" + k + ")");
++      if (n.parentElement && n.parentElement.id && root.querySelectorAll("#" + esc(n.parentElement.id)).length === 1) { path.unshift("#" + esc(n.parentElement.id)); break; }
++      n = n.parentElement;
++    }
++    return path.join(" > ");
++  };
++  // Agent targets: one control each, a fillable input in this document (or its open shadow roots).
++  const NOT_CARD_AC = /(^|\\s)(email|tel|tel-[a-z-]+|street-address|address-line\\d|address-level\\d|postal-code|country|country-name|username|current-password|new-password|one-time-code|organization|organization-title|url|bday[a-z-]*|sex|language|photo|impp)(\\s|$)/;
++  const NOT_CARD_WORDS = /search|query|\\bq\\b|\\bnotes?\\b|comment|message|instruction|remark|request|coupon|promo|voucher|gift|discount|referr|e-?mail|phone|mobile|\\btel\\b|address|street|\\bcity\\b|postal|\\bzip\\b|postcode|\\bchat\\b|review|feedback|subject|question|answer|username|login|password/i;
++  const NOT_CARD_NEAR = /search|\\bnotes?\\b|comment|message|instruction|remark|special request|review|feedback|\\bchat\\b|coupon|promo|voucher|gift|discount/i;
++  const seenByPerson = (e) => {
++    const r = e.getBoundingClientRect();
++    if (r.width < 20 || r.height < 10) return false;
++    const de = document.documentElement;
++    if (r.right + scrollX <= 0 || r.bottom + scrollY <= 0 || r.left + scrollX >= Math.max(de.scrollWidth, innerWidth)
++        || r.top + scrollY >= Math.max(de.scrollHeight, innerHeight)) return false;
++    for (let n = e; n && n.nodeType === 1; n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null) {
++      const st = getComputedStyle(n);
++      if (parseFloat(st.opacity) < 0.2 || st.visibility === "hidden") return false;
++    }
++    return true;
++  };
++  const targetOf = new Map();
++  const targetReport = [];
++  for (const t of (targets || [])) {
++    let found = [];
++    try { found = roots.flatMap((r) => Array.from(r.querySelectorAll(t.selector))); } catch (_) { targetReport.push({ token: t.token, status: "bad_selector" }); continue; }
++    if (found.length === 0) { targetReport.push({ token: t.token, status: "not_found" }); continue; }
++    if (found.length > 1) { targetReport.push({ token: t.token, status: "ambiguous", matches: found.length }); continue; }
++    const e = found[0];
++    const ok = (textLike(e) && e.type !== "password") || (e.tagName === "SELECT" && (t.token === "cc-exp-month" || t.token === "cc-exp-year"));
++    if (!ok) { targetReport.push({ token: t.token, status: "not_a_text_input", tag: e.tagName.toLowerCase(), type: e.type || "" }); continue; }
++    if (e.disabled || e.readOnly || !visible(e)) { targetReport.push({ token: t.token, status: "not_fillable" }); continue; }
++    // hyperhermes: an agent-named field must look like a card field a person sees: not a search, note, address,
++    // contact or coupon box (the card would leave through that box's own plumbing: search suggestions, order
++    // notes), and not a transparent, tiny or off-page input.
++    const ownWords = [e.name, e.id, e.getAttribute("class"), e.getAttribute("aria-label"), e.getAttribute("placeholder"),
++      e.getAttribute("title"), ...(e.labels ? Array.from(e.labels, (l) => l.textContent) : [])].join(" ");
++    const ac = (e.getAttribute("autocomplete") || "").toLowerCase();
++    if (e.type === "search" || e.getAttribute("role") === "searchbox" || e.getAttribute("role") === "combobox"
++        || NOT_CARD_AC.test(ac) || NOT_CARD_WORDS.test(ownWords)) { targetReport.push({ token: t.token, status: "not_a_card_field", hint: clip(ownWords, 60) }); continue; }
++    if (NOT_CARD_NEAR.test(nearText(e))) { targetReport.push({ token: t.token, status: "not_a_card_field", hint: clip(nearText(e), 60) }); continue; }
++    // A card number box takes digits: tel/number, numeric inputmode, a digit pattern or placeholder, or a
++    // card-length maxlength (a notes or search box is plain text with none of these).
++    if (t.token === "cc-number" && !(e.type === "tel" || e.type === "number"
++        || /numeric|decimal/.test(e.getAttribute("inputmode") || "") || /\\\\d|\\[0-9/.test(e.getAttribute("pattern") || "")
++        || /[0-9x•*]{4}/i.test(e.getAttribute("placeholder") || "") || (e.maxLength >= 12 && e.maxLength <= 24))) {
++      targetReport.push({ token: t.token, status: "not_a_number_field" }); continue;
++    }
++    if (!seenByPerson(e)) { targetReport.push({ token: t.token, status: "not_visible_to_the_user" }); continue; }
++    if (Array.from(targetOf.values()).includes(e)) { targetReport.push({ token: t.token, status: "same_element_twice" }); continue; }
++    targetOf.set(t.token + "#" + targetReport.length, e);
++    targetReport.push({ token: t.token, status: "ok", index: elements.indexOf(e),
++                        hint: clip(ownWords || nearText(e), 60) });
++  }
++  const targetToken = new Map();
++  for (const r of targetReport) if (r.status === "ok") targetToken.set(r.index, r.token);
+   const out = elements.flatMap((element, index) => {
+     if (element.disabled || element.readOnly) return [];
+     if (["hidden", "submit", "button", "reset", "file", "image", "checkbox", "radio"].includes(element.type)) return [];
+-    const style = getComputedStyle(element);
+-    if (style.display === "none" || style.visibility === "hidden" || element.getClientRects().length === 0) return [];
++    if (!visible(element)) return [];
+     const labels = element.labels ? Array.from(element.labels, (l) => l.textContent || "") : [];
+     const ariaText = (element.getAttribute("aria-labelledby") || "")
+       .split(/\\s+/).filter(Boolean)
+       .map((id) => { const r = element.getRootNode(); const n = (r.getElementById ? r.getElementById(id) : null) || document.getElementById(id); return n ? (n.textContent || "") : ""; })
+       .join(" ");
+     const resolvedFormIndex = element.form ? forms.indexOf(element.form) : -1;
++    const g = groupOf(element);
+     return [{
+       autocomplete: element.autocomplete || "",
+       formIndex: resolvedFormIndex >= 0 ? resolvedFormIndex : null,
+@@ -331,9 +809,27 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+       ].join(" "),
+       name: [element.name, element.id].join(" "),
+       type: element.tagName === "SELECT" ? "select" : (element.type || ""),
++      context: targets === null ? "" : nearText(element),
++      attrs: targets === null ? "" : dataAttrs(element),
++      placeholder: element.getAttribute("placeholder") || "",
++      inputMode: element.getAttribute("inputmode") || "",
++      pattern: element.getAttribute("pattern") || "",
++      group: targets === null ? null : g,
++      brandNear: targets === null ? false : brandNear(g),
++      selector: targets === null ? "" : selectorOf(element),
++      target: targetToken.get(index) || "",
+     }];
+   });
+-  return JSON.stringify(out);
++  if (targets === null) return JSON.stringify(out);
++  const CARDWORD = /card|credit|debit|carte|tarjeta|karte|kaart|cart[aã]o|carta|карт|卡|カード|카드|บัตร|thẻ|kartu|kart/i;
++  const choices = [];
++  for (const r of roots) for (const e of r.querySelectorAll("input[type=radio], [role=radio], [role=tab]")) {
++    if (choices.length >= 6 || !visible(e)) continue;
++    const t = clip([...(e.labels ? Array.from(e.labels, (l) => l.textContent) : []), e.getAttribute("aria-label") || "", e.value || "", e.tagName === "INPUT" ? "" : e.textContent].join(" "), 60);
++    const on = e.checked || e.getAttribute("aria-checked") === "true" || e.getAttribute("aria-selected") === "true";
++    if (!on && CARDWORD.test(t)) choices.push({ selector: selectorOf(e), text: t });
++  }
++  return JSON.stringify({ controls: out, targets: targetReport, choices });
+ })()"""
+ 
+ 
+@@ -388,20 +884,32 @@ _FILL_JS_TEMPLATE = """(() => {
+     try {
+       if (el.tagName === "SELECT") {
+         const want = norm(f.value);
+-        const opt = Array.from(el.options).find((o) => [o.value, o.textContent].some((t) => norm(t) === want || norm(t) === want.replace(/^0/, "")));
++        // hyperhermes: a year select may list "29" for "2029", a month select "7" or "07".
++        const wants = [want, want.replace(/^0/, ""), want.length === 4 ? want.slice(2) : want, want.length === 1 ? "0" + want : want];
++        const opt = Array.from(el.options).find((o) => [o.value, o.textContent].some((t) => wants.includes(norm(t))));
+         if (opt) { el.value = opt.value; el.dispatchEvent(new Event("change", { bubbles: true, composed: true })); filled += 1; }
+         continue;
+       }
+       el.focus();
++      // hyperhermes: an expiry field too short for "MM/YY" (maxlength 4) takes "MMYY".
++      let value = f.value;
++      if (f.token === "cc-exp" && el.maxLength > 0 && el.maxLength < value.length) value = value.replace(/[^0-9]/g, "");
++      // The prototype's setter, not el.value: React and Vue controlled inputs track the value through their own
++      // instance setter and ignore an input event whose value they did not see change.
+       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+       // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
+-      if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
++      if (setter && setter.set) { setter.set.call(el, value); } else { el.value = value; }
+       // composed: a component listening on its shadow host must see the value change too.
+       el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
+       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
++      // Validation that runs on leaving the field (masks, Luhn checks) sees it.
++      el.dispatchEvent(new FocusEvent("blur", { composed: true }));
++      el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true }));
+       if (el.value.length > 0) filled += 1;
+     } catch (e) { /* skip */ }
+   }
+   find("[data-hermes-vault-slot]").forEach((n) => n.removeAttribute("data-hermes-vault-slot"));
++  // hyperhermes: the stamp a snapshot ref the agent named was resolved through (Camofox vault-mark).
++  find("[data-hermes-vault-target]").forEach((n) => n.removeAttribute("data-hermes-vault-target"));
+   return JSON.stringify({ filled });
+ })()"""
+diff --git a/tests/tools/test_vault_card_fields_generic.py b/tests/tools/test_vault_card_fields_generic.py
+new file mode 100644
+index 00000000..d187abb5
+--- /dev/null
++++ b/tests/tools/test_vault_card_fields_generic.py
+@@ -0,0 +1,557 @@
++"""hyperhermes (hermes-vault-card-fields-generic.patch): card fields on unlabelled and unusual checkouts.
++
++The vault found no card number on a Trip.com checkout whose number input is a bare ``<input type=tel>`` with no
++label, name or autocomplete (2026-11-28). Card fields are now found by several signals and by group, in any web
++frame embedded directly in the page; when that still fails the refusal lists what was seen and the agent can name
++the fields (``fields``), checked like detected ones. Dummy test card only.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from unittest.mock import patch
++
++import pytest
++
++from agent import redact
++from agent.vault_login_classifier import (
++    LoginControl,
++    classify_card_controls,
++    classify_checkout_controls,
++    select_checkout_fills,
++)
++from agent.vault_store import PAYMENT_FIELDS, VaultStore
++from tools import browser_vault_tool as vault
++
++_CARD = {"card_number": "4111111111111111", "cardholder_name": "Test User", "exp_month": "7", "exp_year": "2029",
++         "cvc": "123", "billing_postal_code": "94110"}
++PAGE = "https://shop.test"
++PAY = "https://pay.unknown-processor.test"
++
++
++def _c(index, **kw):
++    base = {"index": index, "type": "text", "formIndex": 0, "group": 0}
++    base.update(kw)
++    return base
++
++
++def _tokens(controls):
++    classified, _report = classify_card_controls([LoginControl.from_dict(c) for c in controls])
++    return {c.control.index: c.token for c in classified}
++
++
++# ── classifier ──────────────────────────────────────────────────────────────
++
++# The Trip.com shape: an unlabelled tel input, next to an expiry and a CVC field, card brand icons above.
++TRIP = [
++    _c(0, type="tel", brandNear=True, context="Card number | Visa Mastercard"),
++    _c(1, placeholder="MM/YY", label="Expiration date"),
++    _c(2, type="tel", maxLength=4, placeholder="CVV"),
++    _c(3, label="Cardholder name"),
++    _c(4, type="tel", name="phone", label="Mobile number", group=1),
++]
++
++
++def test_an_unlabelled_tel_input_next_to_expiry_and_cvc_is_the_card_number():
++    assert _tokens(TRIP) == {0: "cc-number", 1: "cc-exp", 2: "cc-csc", 3: "cc-name"}
++
++
++def test_a_bare_tel_input_with_no_text_at_all_is_the_number_by_group():
++    controls = [_c(0, type="tel"), _c(1, placeholder="MM / YY"), _c(2, type="tel", maxLength=3, placeholder="123")]
++    assert _tokens(controls)[0] == "cc-number"
++
++
++def test_a_phone_field_is_never_a_card_number():
++    controls = [_c(0, type="tel", name="phone", label="Phone"), _c(1, placeholder="MM/YY"), _c(2, label="CVC")]
++    assert 0 not in _tokens(controls)
++
++
++def test_a_tel_input_alone_on_a_page_is_not_a_card():
++    assert _tokens([_c(0, type="tel"), _c(1, label="Email", type="email")]) == {}
++
++
++@pytest.mark.parametrize("label, token", [
++    ("Kartennummer", "cc-number"), ("Numéro de carte", "cc-number"), ("Número de tarjeta", "cc-number"),
++    ("卡号", "cc-number"), ("カード番号", "cc-number"), ("หมายเลขบัตร", "cc-number"), ("Номер карты", "cc-number"),
++    ("Số thẻ", "cc-number"), ("Gültig bis", "cc-exp"), ("有效期", "cc-exp"), ("วันหมดอายุ", "cc-exp"),
++    ("Prüfnummer", "cc-csc"), ("安全码", "cc-csc"), ("Karteninhaber", "cc-name"), ("持卡人", "cc-name"),
++])
++def test_labels_in_other_languages(label, token):
++    assert _tokens([_c(0, label=label)]) == {0: token}
++
++
++@pytest.mark.parametrize("attrs", ["card-number-input", "ccNum", "data-field cardNumber"])
++def test_class_and_data_attributes(attrs):
++    assert _tokens([_c(0, attrs=attrs)]) == {0: "cc-number"}
++
++
++def test_a_digit_group_placeholder_is_a_card_number():
++    assert _tokens([_c(0, type="tel", placeholder="0000 0000 0000 0000")]) == {0: "cc-number"}
++
++
++def test_split_number_boxes_get_the_number_in_pieces():
++    controls = [_c(i, type="tel", maxLength=4) for i in range(4)] + [_c(4, placeholder="MM/YY"), _c(5, label="CVC")]
++    classified, _ = classify_card_controls([LoginControl.from_dict(c) for c in controls])
++    assert [c.token for c in classified if c.control.index < 4] == ["cc-number-part"] * 4
++    fills = select_checkout_fills(classified, _CARD, PAYMENT_FIELDS)
++    parts = [f["value"] for f in sorted(fills, key=lambda f: f["index"]) if f["index"] < 4]
++    assert parts == ["4111", "1111", "1111", "1111"]
++
++
++def test_month_and_year_selects():
++    controls = [_c(0, label="Card number"), _c(1, type="select", name="expMonth"), _c(2, type="select", name="expYear")]
++    assert _tokens(controls) == {0: "cc-number", 1: "cc-exp-month", 2: "cc-exp-year"}
++
++
++def test_a_combined_mm_yy_label_is_one_expiry_field():
++    assert _tokens([_c(0, label="Expiry (MM/YY)")]) == {0: "cc-exp"}
++
++
++def test_an_agent_target_takes_its_field_outright():
++    controls = [_c(0, type="tel", target="cc-number"), _c(1, label="Card number")]
++    assert _tokens(controls) == {0: "cc-number"}
++
++
++def test_the_report_names_every_input_and_why():
++    _classified, report = classify_card_controls([LoginControl.from_dict(c) for c in [_c(0, type="tel", selector="#x")]])
++    assert report[0]["selector"] == "#x" and report[0]["taken_as"] is None and "score" in report[0]["best_guess"]
++
++
++def test_address_fields_still_classify_on_a_card_form():
++    controls = [_c(0, autocomplete="cc-number"), _c(1, autocomplete="postal-code")]
++    classified, _ = classify_checkout_controls([LoginControl.from_dict(c) for c in controls], "payment")
++    assert {c.token for c in classified} == {"cc-number", "postal-code"}
++
++
++# ── the tool ────────────────────────────────────────────────────────────────
++
++@pytest.fixture()
++def store(tmp_path):
++    yield VaultStore(base_dir=tmp_path / "vault")
++    redact.clear_vault_redaction_values()
++
++
++def _targets_in(expression):
++    m = re.search(r"const targets = (.*?);\n", expression)
++    return json.loads(m.group(1)) if m else None
++
++
++class _Doc:
++    """One document (the page or a frame): controls by css selector, answering the inspection like the script."""
++
++    def __init__(self, controls, selectors=None, choices=()):
++        self.controls, self.selectors, self.choices = controls, selectors or {}, list(choices)
++
++    def inspect(self, expression):
++        targets = _targets_in(expression)
++        if targets is None:
++            return json.dumps(self.controls)
++        reports, out = [], [dict(c) for c in self.controls]
++        for t in targets:
++            hit = self.selectors.get(t["selector"])
++            if hit is None:
++                reports.append({"token": t["token"], "status": "not_found"})
++            elif isinstance(hit, str):
++                reports.append({"token": t["token"], "status": hit})
++            else:
++                reports.append({"token": t["token"], "status": "ok", "index": hit})
++                for c in out:
++                    if c["index"] == hit:
++                        c["target"] = t["token"]
++        return json.dumps({"controls": out, "targets": reports, "choices": self.choices})
++
++
++def _fill(store, page: _Doc, frames=None, *, fields=None, consent="accept", marks=None):
++    frames = frames or {}
++    meta = store.add_item(kind="payment", label="Test card", origin=PAGE, secret=_CARD)
++    writes, prompts = [], []
++
++    def fake_eval(task_id, expression):
++        if "location.href" in expression:
++            return {"success": True, "result": PAGE + "/checkout"}
++        if "hermes-vault-amount" in expression:
++            return {"success": True, "result": "[]"}
++        return {"success": True, "result": page.inspect(expression)}
++
++    def fake_frame_eval(task_id, frame_id, expression):
++        assert _CARD["card_number"] not in expression
++        return {"success": True, "result": frames[frame_id][1].inspect(expression)}
++
++    def fake_secret(task_id, expression, frame_id=None):
++        writes.append((frame_id, str(expression)))
++        return {"success": True, "result": json.dumps({"filled": str(expression).count('"index"')})}
++
++    def ask(*args, **kwargs):
++        prompts.append(args)
++        return consent
++
++    class Backend:
++        name = "fake"
++
++        def mark_ref(self, task_id, ref):
++            return (marks or {})[ref]
++
++    with patch("agent.vault_store.get_vault_store", return_value=store), \
++         patch.object(vault, "_focus_bound_origin", return_value=PAGE), \
++         patch.object(vault, "_eval_js", side_effect=fake_eval), \
++         patch.object(vault, "_payment_frames", return_value=[(fid, o) for fid, (o, _d) in frames.items()]), \
++         patch.object(vault, "_frame_eval", side_effect=fake_frame_eval), \
++         patch.object(vault, "_eval_js_secret", side_effect=fake_secret), \
++         patch.object(vault, "_page_backend", return_value=Backend() if marks is not None else None), \
++         patch("tools.approval_prompt.request_elicitation_consent", side_effect=ask):
++        raw = vault.browser_vault_fill(meta.id, task_id="t", fields=fields)
++    for secret in (_CARD["card_number"], _CARD["cvc"], "4111 1111"):
++        assert secret not in raw
++    return json.loads(raw), writes, prompts
++
++
++def test_the_trip_com_checkout_fills_after_consent(store):
++    out, writes, prompts = _fill(store, _Doc(TRIP))
++    assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-name", "cc-number"], out
++    assert len(prompts) == 1 and len(writes) == 1 and _CARD["card_number"] in writes[0][1]
++    assert '"index": 4' not in writes[0][1]  # the phone field gets nothing
++
++
++def test_no_card_field_lists_the_candidates_and_how_to_target(store):
++    page = _Doc([_c(0, type="tel", selector="#pan"), _c(1, label="Email", type="email", selector="#mail")],
++                choices=[{"selector": "#pay-card", "text": "Credit card"}])
++    out, writes, prompts = _fill(store, page)
++    assert out["error_type"] == "no_payment_fields" and prompts == [] and writes == []
++    assert "Do not retry" not in out["error"] and "fields=" in out["error"]
++    assert {c["selector"] for c in out["candidates"]} == {"#pan"}  # text-like inputs only
++    assert out["payment_options"] == [{"selector": "#pay-card", "text": "Credit card"}]
++
++
++def test_agent_targets_fill_the_fields_it_named(store):
++    page = _Doc([_c(0, type="tel", group=None, formIndex=None), _c(1, group=None, formIndex=None)],
++                selectors={"#pan": 0, "#exp": 1})
++    out, writes, prompts = _fill(store, page, fields={"number": "#pan", "expiry": "#exp"})
++    assert out["success"] is True and out["targeted"] is True and out["fields"] == ["cc-exp", "cc-number"], out
++    assert "chose these fields itself" in prompts[0][1] and "card number -> an unlabelled input" in prompts[0][1]
++    assert _CARD["card_number"] in writes[0][1] and "07/29" in writes[0][1]
++
++
++@pytest.mark.parametrize("status", ["not_found", "ambiguous", "not_a_text_input", "not_fillable", "bad_selector"])
++def test_a_bad_target_asks_nothing_and_writes_nothing(store, status):
++    page = _Doc([_c(0, type="tel")], selectors={"#x": status} if status != "not_found" else {})
++    out, writes, prompts = _fill(store, page, fields={"number": "#x"})
++    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == status
++    assert prompts == [] and writes == []
++
++
++def test_a_target_in_a_frame_that_is_not_embedded_directly_is_refused(store):
++    out, writes, prompts = _fill(store, _Doc([_c(0, type="tel")]),
++                                 fields={"number": {"selector": "#n", "frame": "https://elsewhere.test"}})
++    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "frame_not_found"
++    assert prompts == [] and writes == []
++
++
++def test_unknown_fields_and_shapes_are_refused(store):
++    for fields in ({"pin": "#x"}, {"number": ""}, "not json", {"number": {"selector": "#n", "frame": "nope"}}):
++        out, writes, prompts = _fill(store, _Doc(TRIP), fields=fields)
++        assert out["error_type"] == "bad_target" and prompts == [] and writes == [], fields
++
++
++def test_targets_only_for_cards(store):
++    meta = store.add_item(kind="address", label="Home", origin=PAGE,
++                          secret={"address_line1": "1 Main St", "city": "X", "postal_code": "1", "country": "US"})
++    with patch("agent.vault_store.get_vault_store", return_value=store), \
++         patch.object(vault, "_focus_bound_origin", return_value=PAGE), \
++         patch.object(vault, "_eval_js", return_value={"success": True, "result": PAGE}):
++        out = json.loads(vault.browser_vault_fill(meta.id, task_id="t", fields={"number": "#x"}))
++    assert out["error_type"] == "bad_target"
++
++
++def test_a_snapshot_ref_is_resolved_by_the_backend(store):
++    page = _Doc([_c(0, type="tel", group=None, formIndex=None)], selectors={'[data-hermes-vault-target="s1"]': 0})
++    out, writes, _ = _fill(store, page, fields={"number": "@e7"}, marks={"e7": {"selector": '[data-hermes-vault-target="s1"]',
++                                                                                "frame_url": ""}})
++    assert out["success"] is True and out["fields"] == ["cc-number"], out
++    assert "data-hermes-vault-target" in writes[0][1]  # the fill removes the ref's stamp
++
++
++def test_a_ref_without_backend_support_says_use_a_selector(store):
++    out, writes, prompts = _fill(store, _Doc(TRIP), fields={"number": "e7"})
++    assert out["error_type"] == "bad_target" and "CSS selector" in out["error"] and writes == []
++
++
++def test_a_card_frame_from_an_unknown_processor_fills_after_consent_naming_it(store):
++    frame = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, autocomplete="cc-csc")])
++    out, writes, prompts = _fill(store, _Doc([_c(0, label="Name on card")]), {"f": (PAY, frame)})
++    assert out["success"] is True and out["frames"] == [PAY], out
++    assert PAY in prompts[0][1] and "not a payment processor Hermes knows" in prompts[0][1]
++    assert [w[0] for w in writes] == [None, "f"] and _CARD["card_number"] in writes[1][1]
++    assert _CARD["card_number"] not in writes[0][1]
++
++
++def test_a_frame_without_card_fields_gets_nothing_and_is_not_named(store):
++    ad = _Doc([_c(0, label="Search")])
++    out, writes, prompts = _fill(store, _Doc(TRIP), {"ad": ("https://ads.test", ad)})
++    assert out["success"] is True and "frames" not in out
++    assert [w[0] for w in writes] == [None] and "ads.test" not in prompts[0][1]
++
++
++def test_a_lookalike_card_form_in_a_second_frame_gets_nothing(store):
++    real = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, autocomplete="cc-csc")])
++    lookalike = _Doc([_c(0, label="Card number"), _c(1, label="CVC")])
++    out, writes, prompts = _fill(store, _Doc([]), {"real": (PAY, real), "fake": ("https://widget.test", lookalike)})
++    assert [w[0] for w in writes] == ["real"] and "widget.test" not in prompts[0][1]
++
++
++def test_cvc_and_expiry_never_go_to_a_frame_of_another_origin_than_the_number(store):
++    number = _Doc([_c(0, autocomplete="cc-number")])
++    other = _Doc([_c(0, autocomplete="cc-csc"), _c(1, autocomplete="cc-exp")])
++    out, writes, _ = _fill(store, _Doc([]), {"n": (PAY, number), "o": ("https://other.test", other)})
++    assert [w[0] for w in writes] == ["n"] and _CARD["cvc"] not in writes[0][1].split('"cc-number"')[0]
++
++
++def test_a_split_number_adds_no_short_piece_to_the_global_scrub(store):
++    # A scrubbed 4-digit piece would be an oracle: print 0000-9999 anywhere and see which come back redacted.
++    controls = [_c(i, type="tel", maxLength=4) for i in range(4)] + [_c(4, placeholder="MM/YY"), _c(5, label="CVC")]
++    out, writes, _ = _fill(store, _Doc(controls))
++    assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"], out
++    scrubbed = redact.redact_registered_vault_values("read back: 4111 1111 1111 1111 and 07/29 and 1111")
++    assert "4111 1111" not in scrubbed and "07/29" not in scrubbed and scrubbed.endswith(" 1111")
++
++
++def test_the_inspection_script_reads_no_values():
++    from agent.vault_login_classifier import build_inspection_js
++    js = build_inspection_js("n", [{"token": "cc-number", "selector": "#x"}])
++    # No control's value is read: attribute values (a.value of data-*) and a radio's value (its option name) only.
++    assert not re.search(r"\b(?:element|el)\.value\b", js)
++    assert js.count("e.value") == 1 and "e.value || \"\"" in js
++
++
++def test_an_unknown_frame_never_outranks_the_page(store):
++    ad = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-csc"), _c(2, autocomplete="cc-exp")])
++    out, writes, prompts = _fill(store, _Doc(TRIP), {"ad": ("https://ads.test", ad)})
++    assert [w[0] for w in writes] == [None] and "ads.test" not in prompts[0][1] and "frames" not in out
++
++
++def test_candidate_hints_never_carry_a_filled_value(store):
++    redact.register_vault_redaction_value("4111 1111 1111 1111")
++    page = _Doc([_c(0, type="tel", selector="#x", context="Preview 4111 1111 1111 1111")])
++    out, _w, _p = _fill(store, page)
++    assert "4111" not in json.dumps(out["candidates"])
++
++
++def test_a_card_number_read_back_as_a_number_is_scrubbed():
++    from tools.browser_cdp_tool import _redact_cdp_output
++    redact.register_vault_redaction_value(_CARD["card_number"])
++    try:
++        out = _redact_cdp_output({"result": {"type": "number", "value": int(_CARD["card_number"])}})
++        assert _CARD["card_number"] not in json.dumps(out)
++        assert _redact_cdp_output({"value": 42}) == {"value": 42}
++    finally:
++        redact.clear_vault_redaction_values()
++
++
++def test_a_frame_target_resolves_in_one_of_several_frames_of_its_origin(store):
++    f1 = _Doc([_c(0, type="tel")], selectors={"#n": 0})
++    f2 = _Doc([_c(0, autocomplete="cc-csc")])
++    out, writes, prompts = _fill(store, _Doc([]), {"a": (PAY, f1), "b": (PAY, f2)},
++                                 fields={"number": {"selector": "#n", "frame": PAY}})
++    assert out["success"] is True and sorted(w[0] for w in writes) == ["a", "b"], out
++    assert _CARD["card_number"] in [w for f, w in writes if f == "a"][0]
++
++
++def test_a_frame_target_matching_in_two_frames_is_refused(store):
++    f1 = _Doc([_c(0, type="tel")], selectors={"#n": 0})
++    f2 = _Doc([_c(0, type="tel")], selectors={"#n": 0})
++    out, writes, prompts = _fill(store, _Doc([]), {"a": (PAY, f1), "b": (PAY, f2)},
++                                 fields={"number": {"selector": "#n", "frame": PAY}})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++
++
++# ── one-time codes (enter_code) found the same way ──────────────────────────
++
++def _otp(controls):
++    from agent.vault_login_classifier import classify_otp_controls
++
++    return [c.control.index for c in classify_otp_controls([LoginControl.from_dict(c) for c in controls])]
++
++
++def test_a_code_box_labelled_only_by_the_text_next_to_it_is_the_code_field():
++    page = [_c(0, name="q", label="Search", group=1),
++            _c(1, type="tel", maxLength=6, context="Enter verification code | We sent a code to +1 ***")]
++    assert _otp(page) == [1]
++
++
++@pytest.mark.parametrize("text", ["验证码", "認証コード", "Bestätigungscode", "รหัสยืนยัน", "Mã xác minh"])
++def test_code_fields_in_other_languages(text):
++    assert _otp([_c(0, placeholder=text)]) == [0]
++
++
++def test_unlabelled_single_digit_boxes_are_a_code_widget():
++    assert _otp([_c(i, type="tel", maxLength=1) for i in range(6)]) == list(range(6))
++
++
++def test_coupon_card_and_phone_fields_are_never_a_code():
++    page = [_c(0, label="Promo code"), _c(1, maxLength=4, placeholder="CVC", context="Card number | Enter the code"),
++            _c(2, type="tel", label="Phone"), _c(3, type="tel", maxLength=4, context="Expiry | Card details")]
++    assert _otp(page) == []
++
++
++def test_two_boxes_near_code_text_are_ambiguous():
++    page = [_c(0, maxLength=6, context="Enter the code"), _c(1, maxLength=6, context="Enter the code")]
++    assert _otp(page) == []
++
++
++def test_enter_code_finds_a_code_box_by_its_nearby_text():
++    from agent.vault_backends import unlock as unlock_mod
++
++    controls = [_c(0, type="tel", maxLength=6, context="Enter verification code")]
++    seen = {}
++
++    def fake_eval(task_id, expr):
++        if "querySelectorAll" in expr:
++            seen["inspect"] = expr
++            return {"success": True, "result": json.dumps({"controls": controls, "targets": [], "choices": []})}
++        return {"success": True, "result": "https://acme.test/2fa"}
++
++    unlock_mod.set_code_prompt_callback(lambda site, hint: "246810")
++    try:
++        with patch("agent.vault_backends.unlock.can_prompt_here", return_value=True), \
++             patch.object(vault, "_focus_bound_origin", lambda *a, **k: None), \
++             patch.object(vault, "_eval_js", side_effect=fake_eval), \
++             patch.object(vault, "_eval_js_secret", return_value={"success": True, "result": json.dumps({"filled": 1})}):
++            out = json.loads(vault.browser_vault_enter_code(task_id="t"))
++    finally:
++        unlock_mod.set_code_prompt_callback(None)
++    assert out["success"] and out["filled_fields"] == 1
++    assert "nearText" in seen["inspect"] and "246810" not in seen["inspect"]
++
++
++# ── security review: targets are a fallback, values stay with the number's document ──
++
++def test_a_target_for_a_field_the_page_already_labels_is_refused(store):
++    # A prompt-injected agent must not send a labelled checkout's number into the page's search box.
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, autocomplete="cc-csc"),
++                 _c(3, name="note", group=5, formIndex=1)], selectors={"#note": 3})
++    out, writes, prompts = _fill(store, page, fields={"number": "#note"})
++    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
++    assert writes == [] and prompts == []
++
++
++def test_a_target_for_a_field_a_known_processor_frame_already_labels_is_refused(store):
++    frame = _Doc([_c(0, autocomplete="cc-number")])
++    page = _Doc([_c(0, type="tel", group=None, formIndex=None)], selectors={"#x": 0})
++    out, writes, prompts = _fill(store, page, {"f": ("https://js.stripe.com", frame)}, fields={"number": "#x"})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++
++
++@pytest.mark.parametrize("status", ["not_a_card_field", "not_visible_to_the_user"])
++def test_a_target_that_is_no_card_field_or_hidden_is_refused(store, status):
++    page = _Doc([_c(0, type="tel")], selectors={"#x": status})
++    out, writes, prompts = _fill(store, page, fields={"number": "#x"})
++    assert out["targets"][0]["status"] == status and writes == [] and prompts == []
++
++
++def test_the_inspection_refuses_search_note_and_invisible_targets():
++    from agent.vault_login_classifier import build_inspection_js
++    js = build_inspection_js("n", [{"token": "cc-number", "selector": "#x"}])
++    assert "not_a_card_field" in js and "not_visible_to_the_user" in js and "opacity" in js
++    assert 'e.type === "search"' in js
++
++
++def test_cvc_and_name_never_go_to_another_frame_when_the_number_is_on_the_page(store):
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp")])
++    ad = _Doc([_c(0, label="CVC"), _c(1, label="Name on card")])
++    out, writes, prompts = _fill(store, page, {"ad": ("https://ads.evil.test", ad)})
++    assert [w[0] for w in writes] == [None] and "ads.evil.test" not in prompts[0][1]
++    assert out["fields"] == ["cc-exp", "cc-number"] and "frames" not in out
++
++
++def test_an_unknown_frame_is_warned_about_with_the_fields_it_gets(store):
++    frame = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-csc")])
++    out, writes, prompts = _fill(store, _Doc([]), {"f": (PAY, frame)})
++    text = prompts[0][1]
++    assert f"WARNING: a frame from {PAY}" in text and "card number" in text and "CVC" in text
++    assert "payment processor's frame from" not in text
++
++
++def test_a_changed_total_after_consent_writes_nothing(store):
++    with patch.object(vault, "_page_amount", side_effect=["€ 10.00", "€ 99.00"]):
++        out, writes, prompts = _fill(store, _Doc(TRIP))
++    assert out["error_type"] == "amount_changed" and writes == [] and len(prompts) == 1 and "€ 10.00" in prompts[0][1]
++
++
++def test_loopback_frames_take_cards_only_inside_a_loopback_page():
++    assert vault._frame_origin_ok("http://127.0.0.1:8080", "http://127.0.0.1:8000")
++    assert not vault._frame_origin_ok("http://127.0.0.1:8080", "https://shop.test")
++    assert vault._frame_origin_ok("https://pay.test", "https://shop.test")
++
++
++def test_ungrouped_controls_get_no_inferred_number():
++    controls = [_c(0, type="tel", group=None, formIndex=None), _c(1, placeholder="MM/YY", group=None, formIndex=None),
++                _c(2, label="CVC", group=None, formIndex=None)]
++    assert 0 not in _tokens(controls)
++
++
++def test_a_target_cannot_displace_a_number_the_vault_infers_by_group(store):
++    # The Trip.com shape: the number is unlabelled but inferred from its expiry/CVC group; naming another box
++    # as the number (which turns the inference off) must still be refused.
++    page = _Doc([_c(0, type="tel"), _c(1, placeholder="MM / YY"), _c(2, type="tel", maxLength=3, placeholder="123"),
++                 _c(5, name="x9", group=7, formIndex=1)], selectors={"#x9": 5})
++    out, writes, prompts = _fill(store, page, fields={"number": "#x9"})
++    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
++    assert writes == [] and prompts == []
++
++
++def test_naming_exp_month_when_the_page_has_a_combined_expiry_is_refused(store):
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, name="x9", group=7)],
++                selectors={"#x9": 2})
++    out, writes, prompts = _fill(store, page, fields={"exp_month": "#x9"})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++
++
++def test_relabelling_the_detected_number_does_not_free_it_for_another_box(store):
++    page = _Doc([_c(0, autocomplete="cc-number", selector="#pan"), _c(1, autocomplete="cc-exp"),
++                 _c(3, type="tel", name="x9", group=5, formIndex=1)], selectors={"#pan": 0, "#x9": 3})
++    out, writes, prompts = _fill(store, page, fields={"number": "#x9", "cvc": "#pan"})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++    assert {t["status"] for t in out["targets"]} == {"vault_detects_this_as_number", "page_already_has_this_field"}
++
++
++def test_relabelling_the_detected_expiry_is_refused(store):
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp", selector="#exp"), _c(2, autocomplete="cc-csc"),
++                 _c(3, name="x9", group=5, formIndex=1)], selectors={"#exp": 1, "#x9": 3})
++    out, writes, prompts = _fill(store, page, fields={"expiry": "#x9", "name": "#exp"})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++
++
++def test_a_lookalike_in_an_unknown_frame_does_not_veto_a_page_target(store):
++    page = _Doc([_c(0, type="tel", group=None, formIndex=None)], selectors={"#pan": 0})
++    ad = _Doc([_c(0, label="Card number"), _c(1, label="CVC")])
++    out, writes, prompts = _fill(store, page, {"ad": ("https://ads.evil.test", ad)}, fields={"number": "#pan"})
++    assert out["success"] is True and [w[0] for w in writes] == [None] and "ads.evil.test" not in prompts[0][1], out
++
++
++def test_the_inspection_wants_a_numeric_box_for_a_named_number_and_no_notes_nearby():
++    from agent.vault_login_classifier import build_inspection_js
++    js = build_inspection_js("n", [{"token": "cc-number", "selector": "#x"}])
++    assert "not_a_number_field" in js and "NOT_CARD_NEAR.test(nearText(e))" in js
++
++
++def test_a_target_routing_drops_is_not_listed_in_the_consent(store):
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp")])
++    widget = _Doc([_c(0, type="tel", maxLength=4)], selectors={"#c": 0})
++    out, writes, prompts = _fill(store, page, {"w": ("https://widget.test", widget)},
++                                 fields={"cvc": {"selector": "#c", "frame": "https://widget.test"}})
++    assert [w[0] for w in writes] == [None] and "widget.test" not in prompts[0][1] and "CVC ->" not in prompts[0][1]
++
++
++def test_a_target_in_one_of_several_processor_frames_is_checked_against_its_own_frame(store):
++    st = "https://js.stripe.com"
++    a = _Doc([_c(0, autocomplete="cc-number")])
++    b = _Doc([_c(0, autocomplete="cc-exp")])
++    c = _Doc([_c(0, type="tel", maxLength=4)], selectors={"#cvc": 0})
++    out, writes, prompts = _fill(store, _Doc([]), {"a": (st, a), "b": (st, b), "c": (st, c)},
++                                 fields={"cvc": {"selector": "#cvc", "frame": st}})
++    assert out["success"] is True and sorted(w[0] for w in writes) == ["a", "b", "c"], out
++    # The relabel check also looks at the right frame: naming frame a's detected number as the cvc is refused.
++    a2 = _Doc([_c(0, autocomplete="cc-number")], selectors={"#n": 0})
++    out, writes, prompts = _fill(store, _Doc([]), {"x": (st, _Doc([_c(0, type="tel")])), "a": (st, a2)},
++                                 fields={"cvc": {"selector": "#n", "frame": st}})
++    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "vault_detects_this_as_number"
+diff --git a/tests/tools/test_vault_payment_iframe.py b/tests/tools/test_vault_payment_iframe.py
+index 920e0591..921b00ff 100644
+--- a/tests/tools/test_vault_payment_iframe.py
++++ b/tests/tools/test_vault_payment_iframe.py
+@@ -161,13 +161,17 @@ class _FakeSupervisor:
+     ({"origin": STRIPE, "ancestors": [PAGE]}, "", True),  # url not yet known: the in-frame read decides
+     ({"origin": STRIPE, "ancestors": ["https://other.test"]}, "", False),  # embedded by another site
+     ({"origin": STRIPE, "ancestors": ["https://ads.test", PAGE]}, "", False),  # nested, not a direct child
+-    ({"origin": "https://evil.test", "ancestors": [PAGE]}, "", False),  # not a card-field provider
+-    ({"origin": STRIPE, "ancestors": [PAGE]}, "https://evil.test/frame", False),  # url says not a provider
++    # hyperhermes (hermes-vault-card-fields-generic.patch): any https processor embedded directly qualifies;
++    # its inspection must still find card fields, and the consent names it as unknown.
++    ({"origin": "https://evil.test", "ancestors": [PAGE]}, "", True),
++    ({"origin": STRIPE, "ancestors": [PAGE]}, "https://evil.test/frame", False),  # url and document disagree
++    ({"origin": "http://pay.test", "ancestors": [PAGE]}, "", False),  # plain http off loopback
++    ({"origin": "null", "ancestors": [PAGE]}, "about:srcdoc", False),  # no origin of its own
+ ])
+ def test_payment_frames_requires_known_provider_directly_in_bound_page(ctx, url, qualifies):
+     sup = _FakeSupervisor([{"frame_id": "f", "url": url}], {"f": ctx})
+     with patch.object(vault, "_ensure_supervisor", return_value=sup):
+-        assert vault._payment_frames("t", PAGE) == ([("f", STRIPE)] if qualifies else [])
++        assert vault._payment_frames("t", PAGE) == ([("f", ctx["origin"])] if qualifies else [])
+ 
+ 
+ def test_payment_frames_without_supervisor_is_empty():
+diff --git a/tests/tools/test_vault_payment_iframe_page_backend.py b/tests/tools/test_vault_payment_iframe_page_backend.py
+index a085e7ac..d50a3a4d 100644
+--- a/tests/tools/test_vault_payment_iframe_page_backend.py
++++ b/tests/tools/test_vault_payment_iframe_page_backend.py
+@@ -107,9 +107,8 @@ def test_card_is_filled_into_a_processor_frame_embedded_directly_in_the_merchant
+ 
+ 
+ @pytest.mark.parametrize("frame", [
+-    # an origin the merchant page (or an attacker) controls, labelled like a card frame
+-    ("https://shop.test/card-frame", "https://shop.test", [PAGE], CARD_CONTROLS),
+-    ("https://evil.test/v3/inner.html", "https://evil.test", [PAGE], CARD_CONTROLS),
++    # hyperhermes (hermes-vault-card-fields-generic.patch): a card frame from any https origin embedded
++    # directly in the page now takes the card after consent naming it (test_generic_card_fields.py); these stay out:
+     # a processor URL whose document is not the processor's (navigated away / spoofed listing)
+     (STRIPE + "/v3/inner.html", "https://evil.test", [PAGE], CARD_CONTROLS),
+     # srcdoc / about:blank / data: frames: the merchant's own or an opaque origin
+diff --git a/tools/browser_cdp_tool.py b/tools/browser_cdp_tool.py
+index 32e1c68c..271ac1bd 100644
+--- a/tools/browser_cdp_tool.py
++++ b/tools/browser_cdp_tool.py
+@@ -78,6 +78,12 @@ def _redact_cdp_output(
+         return type(value)(
+             _redact_cdp_output(item, _depth=_depth + 1) for item in value
+         )
++    if isinstance(value, (int, float)) and not isinstance(value, bool):
++        # hyperhermes (hermes-vault-card-fields-generic.patch): a by-value number can be a vault-filled card
++        # number read back (an all-digit field value that parsed as JSON): the same scrub as text.
++        text = str(value)
++        scrubbed = redact_sensitive_text(text, force=True)
++        return value if scrubbed == text else scrubbed
+     if not isinstance(value, dict):
+         return value
+     base64_flagged = value.get("base64Encoded") is True
+diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
+index 4c2de184..41132a30 100644
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -305,7 +305,11 @@ def _deep_probe(selector: str) -> str:
+ # Per kind: a JS probe that is truthy on a tab holding the form this kind fills.
+ _TAB_PROBES = {
+     "login": _deep_probe("input[type=password]"),
+-    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i], " + _PAYMENT_FRAME_SELECTOR),
++    # hyperhermes: also the shapes the generic card detection reads (ids, aria labels, digit-group placeholders).
++    "payment": _deep_probe("input[autocomplete^=cc-], [name*=card i], [placeholder*=card i], [name*=cvc i], [name*=cvv i], "
++                           "input[id*=card i], input[aria-label*=card i], input[placeholder^='0000'], input[placeholder^='1234 '], "
++                           "input[name^=cc i], input[name*=ccnum i], input[name*=cc-num i], input[name*=cc_num i], "
++                           + _PAYMENT_FRAME_SELECTOR),
+     "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
+ }
+ 
+@@ -365,10 +369,25 @@ _FRAME_CONTEXT_JS = ('(() => { "use strict"; const l = window.location, a = l.an
+                      'return JSON.stringify({origin: l.origin, ancestors}); })()')
+ 
+ 
++def _frame_origin_ok(origin: str, page_origin: str = "") -> bool:
++    """A frame origin that may take card fields: https, or http on loopback inside a loopback page (test
++    pages; a real shop embedding a local service's port gets nothing)."""
++    return origin.startswith("https://") or (origin.startswith("http://") and _is_loopback_origin(origin)
++                                             and _is_loopback_origin(page_origin))
++
++
+ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
+-    """``(frame_id, frame_origin)`` for each known card-field provider iframe embedded directly in the
+-    focused page on ``page_origin``. Ownership comes from the page's own DOM; the iframe's origin and
+-    ancestry are read from inside the iframe. Empty when there is no supervisor or no such iframe."""
++    """``(frame_id, frame_origin)`` for each web iframe embedded directly in the focused page on
++    ``page_origin``. Ownership comes from the page's own DOM; the iframe's origin and ancestry are read from
++    inside the iframe. Empty when there is no supervisor or no such iframe.
++
++    hyperhermes (hermes-vault-card-fields-generic.patch): any processor, not only a list of known ones: card
++    forms come from many hosts (a merchant's own card subdomain, regional processors). A frame qualifies when
++    its listed URL and the origin read inside it agree, that origin is https (or loopback), and its only
++    ancestor is the page. Only frames whose inspection finds card fields (or that the agent named) are used,
++    the consent prompt names every frame origin that will receive a card field (and says which are not a
++    processor the vault knows), and the write re-checks origin and ancestry in the frame. srcdoc/about:blank/
++    data: frames stay out (no origin of their own to name)."""
+     from agent.vault_store import VaultError, normalize_origin
+ 
+     page = _page_backend(task_id)
+@@ -387,18 +406,26 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
+     if not listed.get("ok"):
+         return []
+     out = []
+-    for frame in listed.get("frames") or []:
++    for frame in (listed.get("frames") or [])[:40]:
+         url = str(frame.get("url") or "")
+-        try:
+-            if url.startswith("http") and normalize_origin(url) not in PAYMENT_FRAME_ORIGINS:
++        listed_origin = None
++        if url:
++            if not url.startswith(("http://", "https://")):
++                continue
++            try:
++                listed_origin = normalize_origin(url)
++            except (VaultError, ValueError):
+                 continue
+-        except (VaultError, ValueError):
+-            continue
+         ctx = _frame_eval(task_id, frame["frame_id"], _FRAME_CONTEXT_JS)
+         parsed = _parse_json_result(ctx.get("result")) if ctx.get("success") else None
+-        if isinstance(parsed, dict) and parsed.get("origin") in PAYMENT_FRAME_ORIGINS \
+-                and parsed.get("ancestors") == [page_origin]:
+-            out.append((frame["frame_id"], str(parsed["origin"])))
++        if isinstance(parsed, str):
++            parsed = _parse_json_result(parsed)
++        if not isinstance(parsed, dict):
++            continue
++        origin = str(parsed.get("origin") or "")
++        if (_frame_origin_ok(origin, page_origin) and parsed.get("ancestors") == [page_origin]
++                and (listed_origin is None or listed_origin == origin)):
++            out.append((frame["frame_id"], origin))
+     return out
+ 
+ 
+@@ -814,10 +841,16 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+     site = origin.split("://", 1)[-1]
+ 
+     nonce = secrets.token_hex(8)
+-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
++    # hyperhermes (hermes-vault-card-fields-generic.patch): the rich inspection (nearby text, class/data-*,
++    # groups) so a code box labelled only by the text next to it is found; still value-free.
++    inspect = _eval_js(effective_task_id, build_inspection_js(nonce, []))
+     raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
+     if isinstance(raw_controls, str):
+         raw_controls = _parse_json_result(raw_controls)
++    if isinstance(raw_controls, dict):
++        raw_controls = raw_controls.get("controls")
++    if not isinstance(raw_controls, list):
++        raw_controls = []
+     otp_controls = classify_otp_controls([LoginControl.from_dict(r) for r in (raw_controls or []) if isinstance(r, dict)])
+     if not otp_controls:
+         return json.dumps({"success": False, "error_type": "no_code_field",
+@@ -861,9 +894,14 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+ 
+ 
+ @plugin_errors_as_refusal
+-def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
++def browser_vault_fill(handle: str, task_id: Optional[str] = None, fields: Any = None) -> str:
+     """Fill the current page's password field from a vault handle.
+ 
++    hyperhermes: ``fields`` (card fills only) names the card inputs when the vault does not recognise them:
++    ``{"number": "<css selector>" | "@e12" | {"selector", "frame": "<origin>"}, "expiry", "exp_month",
++    "exp_year", "cvc", "name"}``. They are checked like detected fields (a visible text input in the page or a
++    frame embedded directly in it, consent naming every receiving origin, origin re-checked at the write).
++
+     Password-only: the identifier is agent-visible metadata (see
+     browser_vault_list) and is typed by the agent via normal input tools.
+     The password is resolved server-side and injected via in-page JS over
+@@ -899,19 +937,30 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
+     page_origin = _bound_page_origin(effective_task_id, meta, meta.kind)
+     if isinstance(page_origin, dict):
+         return json.dumps(page_origin)
++    targets: list[dict[str, str]] = []
++    if fields not in (None, "", {}):
++        if meta.kind != "payment":
++            return json.dumps({"success": False, "error_type": "bad_target",
++                               "error": "fields names card fields; it applies to card fills only."})
++        parsed_targets = _parse_fill_targets(fields, effective_task_id)
++        if isinstance(parsed_targets, dict):
++            return json.dumps(parsed_targets)
++        targets = parsed_targets
+     if meta.kind in ("payment", "address"):
+         # Ask only when this page can take the item: a checkout whose card inputs sit in a processor's
+         # cross-origin frame would otherwise prompt for a fill that cannot happen. The page is inspected
+         # again after consent and only that inspection's controls are written. hyperhermes: cards and
+         # addresses fill on any site, so every fill is confirmed (once, never remembered) naming the
+         # page origin the write is then pinned to and the processor frame origin(s).
+-        inspected = _inspect_page(effective_task_id, meta.kind, page_origin)
++        inspected = _inspect_page(effective_task_id, meta.kind, page_origin, targets)
+         if isinstance(inspected, dict):
+             return json.dumps(inspected)
+-        consented_frames = sorted({t[1] for t in inspected[2]})
++        consented_frames = _receiving_frames(inspected[1], inspected[2])
+         amount = _page_amount(effective_task_id) if meta.kind == "payment" else None
+         decision = _confirm_payment_fill(meta.label, page_origin, consented_frames, kind=meta.kind,
+-                                         saved_for=saved_origins(meta), amount=amount)
++                                         saved_for=saved_origins(meta), amount=amount,
++                                         targeted=_targeted_fields(inspected[1], inspected[2]) if targets else [],
++                                         frame_fields=_receiving_frame_fields(inspected[1], inspected[2]))
+         if decision == "cancel":
+             # Nobody answered in time (approvals.timeout) or the prompt was withdrawn: not a refusal.
+             what = "payment card" if meta.kind == "payment" else "address"
+@@ -930,14 +979,23 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
+         if refusal is not None:
+             return json.dumps(refusal)
+         return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id,
+-                                consented_frames if meta.kind == "payment" else None)
++                                consented_frames if meta.kind == "payment" else None, targets,
++                                consented_amount=amount if meta.kind == "payment" else None)
+ 
+ 
+-def _inspect_page(task_id: str, kind: str, page_origin: str) -> tuple[str, list[Any], list[Any]] | dict[str, Any]:
++def _inspect_page(task_id: str, kind: str, page_origin: str,
++                  targets: Optional[list[dict[str, str]]] = None) -> tuple[str, list[Any], list[Any]] | dict[str, Any]:
+     """Inspect and classify the current page's controls for a ``kind`` fill: ``(nonce, classified,
+     frame_targets)``, whose nonces bind a write to THIS inspection's stamps, or the refusal to return. A
+-    payment fill needs a card number control, on the page or in a provider card frame embedded directly in
+-    it; billing fields alone are not a card form."""
++    payment fill needs a card number control, on the page or in a card frame embedded directly in it;
++    billing fields alone are not a card form.
++
++    hyperhermes (hermes-vault-card-fields-generic.patch): card fields are found by several signals and by
++    group (``classify_card_controls``), in the page, its open shadow roots and every web frame embedded
++    directly in it; ``targets`` are fields the agent pointed at (``[{"token", "selector", "frame"}]``,
++    ``frame`` empty for the page or a frame's origin), each of which must resolve to exactly one fillable
++    text-like control there. Without a card number the refusal lists what was found (with selectors, and why
++    each was not taken) so the agent can name the fields and call again."""
+     from agent.vault_login_classifier import (
+         build_inspection_js,
+         classify_checkout_control,
+@@ -945,35 +1003,222 @@ def _inspect_page(task_id: str, kind: str, page_origin: str) -> tuple[str, list[
+         classify_new_password_control,
+     )
+ 
++    targets = list(targets or [])
++    page_targets = [t for t in targets if not t.get("frame")]
+     nonce = secrets.token_hex(8)
+-    inspect = _eval_js(task_id, build_inspection_js(nonce))
++    inspect = _eval_js(task_id, build_inspection_js(nonce, page_targets if kind == "payment" else None))
+     if not inspect.get("success"):
+         return {"success": False, "error": f"Could not inspect page inputs: {inspect.get('error', 'eval failed')}"}
+-    raw_controls = _parse_json_result(inspect.get("result"))
+-    if isinstance(raw_controls, str):
+-        raw_controls = _parse_json_result(raw_controls)
++    raw = _parse_json_result(inspect.get("result"))
++    if isinstance(raw, str):
++        raw = _parse_json_result(raw)
++    report: dict[str, Any] = {}
++    if kind == "payment" and isinstance(raw, dict):
++        raw_controls, report = raw.get("controls"), raw
++    elif kind == "payment" and isinstance(raw, list) and page_targets:
++        return {"success": False, "error": "This browser's page inspection cannot resolve field targets."}
++    else:
++        raw_controls = raw
+     if not isinstance(raw_controls, list):
+         return {"success": False, "error": "Page input inspection returned no usable controls."}
+ 
+-    # A login also classifies new-password inputs: on a create-password step they are the only targets.
+-    classify = ((lambda c: classify_login_control(c) or classify_new_password_control(c))
+-                if kind == "login" else classify_checkout_control)
+-    classified = _classify_controls(raw_controls, classify)
+-    # Hosted card fields (Stripe Elements & co.) live in a provider iframe the top-level script can't reach.
+-    frame_targets = _inspect_payment_frames(task_id, page_origin, classify) if kind == "payment" else []
++    if kind == "login":
++        # A login also classifies new-password inputs: on a create-password step they are the only targets.
++        classified = _classify_controls(raw_controls, lambda c: classify_login_control(c) or classify_new_password_control(c))
++        candidates: list[dict[str, Any]] = []
++    elif kind == "payment":
++        classified, candidates = _classify_card_document(raw_controls)
++    else:
++        classified, candidates = _classify_controls(raw_controls, classify_checkout_control), []
++    found = [dict(c, where="page") for c in candidates]
++    target_reports = [dict(r, where="page") for r in (report.get("targets") or []) if isinstance(r, dict)]
++    choices = [c for c in (report.get("choices") or []) if isinstance(c, dict)]
++    # Hosted card fields (Stripe Elements & co., or any processor) live in an iframe the top-level script can't reach.
++    frame_targets: list[_FrameTarget] = []
++    if kind == "payment":
++        frame_targets, frame_found, frame_reports = _inspect_payment_frames(task_id, page_origin, targets)
++        found += frame_found
++        target_reports += frame_reports
++    # A frame target is sent to every frame of its origin (a processor may split its fields over several):
++    # it must resolve in exactly one; "not found" in the others is no fault.
++    found_in = {(r.get("token"), r.get("where")) for r in target_reports if r.get("status") == "ok"}
++    target_reports = [r for r in target_reports if not (r.get("status") == "not_found" and r.get("where") != "page"
++                                                         and (r.get("token"), r.get("where")) in found_in)]
++    bad = [r for r in target_reports if r.get("status") != "ok"]
++    named = {(t["token"], t.get("frame") or "") for t in targets}
++    resolved = {(r.get("token"), "" if r.get("where") == "page" else r.get("where")) for r in target_reports
++                if r.get("status") == "ok"}
++    missing = [{"field": _TOKEN_FIELD.get(tok, tok), "frame": fr, "status": "frame_not_found" if fr else "not_found"}
++               for tok, fr in sorted(named - resolved) if not any(r.get("token") == tok and r.get("where") == (fr or "page")
++                                                                    for r in target_reports)]
++    # hyperhermes: agent targets are the fallback for fields the vault cannot find, never an override: a
++    # target for a field the page (or a frame) already labels is refused, so a prompt-injected agent cannot
++    # send the number of a labelled checkout into a search or notes box on the same page.
++    # A target ON a control the vault itself finds as another field is refused too (naming the detected number
++    # "cvc" must not free "number" for another box). Look-alikes in frames of unknown origins never veto a
++    # target on the page or in a known processor's frame (they rank below both).
++    def _family(token):
++        return _TOKEN_FAMILY.get(token, token)
++
++    def _counts_against(c, r):
++        where = r.get("where")
++        return (c.get("where") == "page" or c.get("where") in PAYMENT_FRAME_ORIGINS or c.get("where") == where
++                or (where != "page" and where not in PAYMENT_FRAME_ORIGINS))
++
++    for r in target_reports:
++        if r.get("status") != "ok":
++            continue
++        family = _family(r.get("token"))
++        own = next((c for c in found if c.get("where") == r.get("where") and c.get("fid") == r.get("fid")
++                    and c.get("index") == r.get("index")), None)
++        if own is not None and own.get("detected") and _family(own.get("detected")) != family:
++            r["status"] = "vault_detects_this_as_" + _TOKEN_FIELD.get(own["detected"], own["detected"])
++            continue
++        other = next((c for c in found if c.get("detected") and _family(c.get("detected")) == family
++                      and _counts_against(c, r)), None)
++        if other is not None:
++            r["status"] = "page_already_has_this_field"
++            r["page_field"] = {k: other.get(k) for k in ("where", "selector")}
++    bad = [r for r in target_reports if r.get("status") != "ok"]
++    oks = [(r.get("token"), r.get("where")) for r in target_reports if r.get("status") == "ok"]
++    dupes = sorted({tok for tok, _ in oks if [t for t, _ in oks].count(tok) > 1})
++    if bad or missing or dupes:
++        problems = [{"field": _TOKEN_FIELD.get(r.get("token"), r.get("token")), "where": r.get("where"),
++                     **{k: v for k, v in r.items() if k in ("status", "matches", "tag", "type", "page_field")}} for r in bad]
++        problems += missing + [{"field": _TOKEN_FIELD.get(t, t), "status": "matches_in_several_frames"} for t in dupes]
++        return {"success": False, "error_type": "bad_target", "targets": problems[:12],
++                "candidates": _candidate_summary(found),
++                "error": ("Some of the fields you named could not be used. Nothing was asked or written. Each must "
++                          "be a CSS selector (or a snapshot ref) matching exactly one visible, enabled text input "
++                          "(a <select> only for exp_month/exp_year) on the page or in a frame embedded directly "
++                          "in it (give that frame's origin as frame), look like a card field (not a search, notes, contact, address "
++                          "or coupon box) a person can see, and name only fields the vault did not find itself "
++                          "(page_already_has_this_field: drop that one from fields; vault_detects_this_as_<field>: that input is "
++                          "already the vault's <field>). Fix them from `targets` and `candidates`, "
++                          "then call fill again; after two more failures ask the user to enter the card.")}
+     frame_controls = [control for *_, controls in frame_targets for control in controls]
+-    if kind == "payment" and not any(control.token == "cc-number" for control in classified + frame_controls):
+-        return {"success": False, "error_type": "no_payment_fields",
+-                "error": ("No card number field was found on the current page or in a known payment processor's "
+-                          "card frame embedded directly in it. The vault cannot fill this checkout. Do not retry; "
+-                          "ask the user to enter the card themselves.")}
++    if kind == "payment" and not any(control.token in ("cc-number", "cc-number-part")
++                                     for control in classified + frame_controls):
++        out = {"success": False, "error_type": "no_payment_fields", "candidates": _candidate_summary(found),
++               "frames": sorted({f["where"] for f in found if f["where"] != "page"}),
++               "error": ("No card number field was recognised on the current page or in a frame embedded directly "
++                         "in it. Nothing was asked or written. `candidates` lists the inputs found (selector, "
++                         "where, what they look like, why not taken). If you can tell which input takes the card "
++                         "number (and expiry, CVC, name), call browser_vault action=fill again with fields="
++                         "{\"number\": \"<selector>\", \"expiry\": ..., \"cvc\": ...} (add \"frame\": \"<origin>\" "
++                         "per field for a frame: {\"number\": {\"selector\": ..., \"frame\": ...}}). If the card form "
++                         "is not shown yet, select the card payment option first. After two more failures ask the "
++                         "user to enter the card themselves.")}
++        if choices:
++            from agent.redact import redact_registered_vault_values
++            out["payment_options"] = [{k: redact_registered_vault_values(str(o.get(k) or ""))[:120]
++                                       for k in ("selector", "text")} for o in choices[:6]]
++            out["error"] += " Unselected payment options that mention a card are listed in `payment_options`."
++        return out
+     if not classified and not frame_targets:
+         return {"success": False, "error": f"No {kind} form fields were found on the current page."}
+     return nonce, classified, frame_targets
+ 
+ 
++# The model-facing field names of a fill's ``fields`` and the autocomplete tokens they stand for.
++_FIELD_TOKENS = {"number": "cc-number", "expiry": "cc-exp", "exp_month": "cc-exp-month", "exp_year": "cc-exp-year",
++                 "cvc": "cc-csc", "name": "cc-name"}
++_TOKEN_FIELD = {v: k for k, v in _FIELD_TOKENS.items()} | {"cc-number-part": "number"}
++# A field and its other shapes (a split number, a month/year pair for one expiry).
++_TOKEN_FAMILY = {"cc-number-part": "cc-number", "cc-exp-month": "cc-exp", "cc-exp-year": "cc-exp"}
++
++
++def _classify_card_document(raw_controls: list) -> tuple[list, list[dict[str, Any]]]:
++    from agent.vault_login_classifier import LoginControl, classify_checkout_controls
++
++    controls = [LoginControl.from_dict(r) for r in raw_controls if isinstance(r, dict)]
++    return classify_checkout_controls(controls, "payment")
++
++
++def _candidate_summary(found: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """What the agent may see of the inspected inputs: never a value (the inspection reads none). The hint is
++    page text near the input; a card preview an earlier fill left on the page could be in it, so every value a
++    vault fill registered is scrubbed out first."""
++    from agent.redact import redact_registered_vault_values
++
++    out = []
++    for c in found[:25]:
++        item = {k: c[k] for k in ("where", "selector", "type", "hint", "taken_as", "best_guess") if c.get(k) is not None}
++        for k in ("hint", "selector"):
++            if isinstance(item.get(k), str):
++                item[k] = redact_registered_vault_values(item[k])[:120]
++        out.append(item)
++    return out
++
++
++def _parse_fill_targets(fields: Any, task_id: str) -> list[dict[str, str]] | dict[str, Any]:
++    """``fields`` of a card fill: ``{"number": "<css>" | "@e12" | {"selector"|"ref", "frame"}, ...}`` ->
++    ``[{"token", "selector", "frame"}]``, or the refusal. A snapshot ref is resolved by the page backend
++    (``mark_ref``: it stamps the element and answers a selector for it and the origin of its frame)."""
++    if fields in (None, "", {}):
++        return []
++    if isinstance(fields, str):
++        try:
++            fields = json.loads(fields)
++        except ValueError:
++            fields = None
++    if not isinstance(fields, dict) or len(fields) > 8:
++        return {"success": False, "error_type": "bad_target",
++                "error": "fields must be an object like {\"number\": \"#card\", \"cvc\": \"#cvv\"} (keys: "
++                         + ", ".join(_FIELD_TOKENS) + ")."}
++    out = []
++    for key, spec in fields.items():
++        token = _FIELD_TOKENS.get(str(key))
++        if token is None:
++            return {"success": False, "error_type": "bad_target",
++                    "error": f"Unknown field {key!r}; use " + ", ".join(_FIELD_TOKENS) + "."}
++        frame = ""
++        if isinstance(spec, dict):
++            frame = str(spec.get("frame") or "")
++            spec = spec.get("selector") or spec.get("ref") or ""
++        spec = str(spec or "").strip()
++        if not spec or len(spec) > 300:
++            return {"success": False, "error_type": "bad_target", "error": f"Field {key!r} needs a selector or ref."}
++        if frame:
++            from agent.vault_store import VaultError, normalize_origin
++            try:
++                frame = normalize_origin(frame)
++            except (VaultError, ValueError):
++                return {"success": False, "error_type": "bad_target",
++                        "error": f"Field {key!r}: frame must be the frame's origin (https://host)."}
++        ref = spec[1:] if spec.startswith("@") else spec
++        if ref[:1] == "e" and ref[1:].isdigit():
++            marked = _mark_ref(task_id, ref)
++            if isinstance(marked, dict) and marked.get("success") is False:
++                return marked
++            spec, frame = marked
++        out.append({"token": token, "selector": spec, "frame": frame})
++    return out
++
++
++def _mark_ref(task_id: str, ref: str) -> tuple[str, str] | dict[str, Any]:
++    page = _page_backend(task_id)
++    mark = getattr(page, "mark_ref", None) if page is not None else None
++    if mark is None:
++        return {"success": False, "error_type": "bad_target",
++                "error": f"This browser cannot resolve snapshot ref {ref!r} for the vault; pass a CSS selector instead."}
++    try:
++        res = mark(task_id, ref)
++    except Exception as exc:  # health: allow BLE001 -- reported to the agent
++        return {"success": False, "error_type": "bad_target", "error": f"Could not resolve ref {ref!r}: {str(exc)[:160]}"}
++    if not isinstance(res, dict) or not res.get("selector"):
++        return {"success": False, "error_type": "bad_target", "error": f"Ref {ref!r} names no element (take a new snapshot)."}
++    frame = ""
++    if res.get("frame_url"):
++        frame = _safe_origin(str(res["frame_url"]))
++        if frame == "?":
++            return {"success": False, "error_type": "bad_target", "error": f"Ref {ref!r} is in a frame without a web origin."}
++    return str(res["selector"]), frame
++
++
+ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
+-                     consented_frames: Optional[list[str]] = None) -> str:
++                     consented_frames: Optional[list[str]] = None,
++                     targets: Optional[list[dict[str, str]]] = None, *, consented_amount: Optional[str] = None) -> str:
+     """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
+     after the origin guard passed. A card goes only into processor frames the user consented to
+     (``consented_frames``, named in the prompt)."""
+@@ -982,14 +1227,19 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     from agent.vault_backends import UnlockRequired
+     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
+ 
+-    inspected = _inspect_page(effective_task_id, meta.kind, page_origin)
++    inspected = _inspect_page(effective_task_id, meta.kind, page_origin, targets)
+     if isinstance(inspected, dict):
+         return json.dumps(inspected)
+     nonce, classified, frame_targets = inspected
+-    if consented_frames is not None and {t[1] for t in frame_targets} - set(consented_frames):
++    if consented_frames is not None and set(_receiving_frames(classified, frame_targets)) - set(consented_frames):
+         return json.dumps({"success": False, "error_type": "frames_changed",
+                            "error": ("The checkout's payment processor frames changed after you confirmed. Nothing "
+                                      "was written. Call browser_vault action=fill again to confirm the new ones.")})
++    # hyperhermes: the total the user saw in the prompt must still be the page's (best effort: page text).
++    if meta.kind == "payment" and consented_amount is not None and _page_amount(effective_task_id) != consented_amount:
++        return json.dumps({"success": False, "error_type": "amount_changed",
++                           "error": ("The total the page shows changed after the user confirmed. Nothing was written. "
++                                     "Call browser_vault action=fill again so the user confirms the new total.")})
+ 
+     # ── Resolve secret and fill (secret never enters any logged string) ─────
+     frame_fills: list[_FrameFill] = []
+@@ -1020,6 +1270,15 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+         # expiry combined ("12/34", what a cc-exp field holds).
+         for value in _grouped_card_numbers(secret.get("card_number")) + _combined_expiries(secret):
+             register_vault_redaction_value(value)
++        # hyperhermes: the forms the fill writes (a 4-character MMYY expiry). Pieces of a split number are NOT
++        # added to the global scrub: a 4-digit piece scrubbed in every output would let the agent recover the
++        # number by printing 0000-9999 and watching which come back redacted; the browser's own mask records
++        # each written piece.
++        for f in fills + [f for *_, sel in frame_fills for f in sel]:
++            if f["token"] in ("cc-number", "cc-exp"):
++                for v in {f["value"], f["value"].replace("/", "")}:
++                    if len(v) >= 8:
++                        register_vault_redaction_value(v)
+ 
+     writes = _fill_writes(fills, frame_fills, page_origin, nonce)
+     filled, refusal = _run_fill_writes(effective_task_id, writes, secret, page_origin)
+@@ -1033,7 +1292,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+                        + (" (a code will be generated automatically)." if meta.has_otp else "."))
+     if meta.kind != "login":
+         # which controls were targeted, never the values
+-        out["fields"] = sorted([f["token"] for f in fills] + [f["token"] for *_, sel in frame_fills for f in sel])
++        out["fields"] = sorted({f["token"] for f in fills} | {f["token"] for *_, sel in frame_fills for f in sel})
++        if targets:
++            out["targeted"] = True
+         if frame_fills:
+             out["frames"] = sorted({frame_origin for _, frame_origin, _, _ in frame_fills})
+     return json.dumps(out)
+@@ -1085,40 +1346,134 @@ _FrameTarget = tuple[str, str, str, list]
+ _FrameFill = tuple[str, str, str, list[dict[str, Any]]]
+ 
+ 
+-def _inspect_payment_frames(task_id: str, page_origin: str, classify) -> list[_FrameTarget]:
+-    """Inspect each known card-field provider iframe embedded directly in the page, each with its own nonce."""
++def _inspect_payment_frames(task_id: str, page_origin: str, targets: Optional[list[dict[str, str]]] = None):
++    """Inspect each web iframe embedded directly in the page, each with its own nonce: ``(frame targets,
++    candidate report, target reports)``. Only frames holding card fields (or a field the agent named there)
++    become targets."""
+     from agent.vault_login_classifier import build_inspection_js
+ 
+-    targets = []
++    out: list[_FrameTarget] = []
++    found: list[dict[str, Any]] = []
++    reports: list[dict[str, Any]] = []
+     for frame_id, frame_origin in _payment_frames(task_id, page_origin):
++        mine = [t for t in (targets or []) if t.get("frame") == frame_origin]
+         frame_nonce = secrets.token_hex(8)
+-        res = _frame_eval(task_id, frame_id, build_inspection_js(frame_nonce))
++        res = _frame_eval(task_id, frame_id, build_inspection_js(frame_nonce, mine))
+         raw = _parse_json_result(res.get("result")) if res.get("success") else None
+         if isinstance(raw, str):
+             raw = _parse_json_result(raw)
+-        classified = _classify_controls(raw if isinstance(raw, list) else [], classify)
+-        if classified:
+-            targets.append((frame_id, frame_origin, frame_nonce, classified))
+-    return targets
++        if isinstance(raw, list):  # a backend's older inspection shape: the bare control list
++            raw = {"controls": raw}
++        if not isinstance(raw, dict):
++            continue
++        controls = raw.get("controls") if isinstance(raw.get("controls"), list) else []
++        classified, candidates = _classify_card_document(controls)
++        found += [dict(c, where=frame_origin, fid=frame_id) for c in candidates]
++        reports += [dict(r, where=frame_origin, fid=frame_id) for r in (raw.get("targets") or []) if isinstance(r, dict)]
++        if any(c.token.startswith("cc-") for c in classified):
++            out.append((frame_id, frame_origin, frame_nonce, classified))
++    return out, found, reports
++
++
++def _route_card_tokens(classified: list, frame_targets: list[_FrameTarget]) -> dict[str, Optional[str]]:
++    """hyperhermes: which document takes each token: ``{token: frame_id or None (the page)}``. One document per
++    token (an agent's target first, then a known processor's frame, the page, other frames; by score within),
++    so a look-alike card form in another frame (an ad, a widget) gets nothing. The card number picks its
++    document first; every other token (expiry, CVC, name, billing postcode) then goes only to the page or to
++    frames of the number's origin (a processor splitting its fields over several of its own frames), so a
++    frame of another origin never gets a value unless it also takes the number. A split number counts as the
++    number."""
++    docs: list[tuple[Optional[str], str, list]] = [(None, "", classified)] + [(fid, origin, c) for fid, origin, _n, c in frame_targets]
++
++    def pick(allowed) -> dict[str, tuple[tuple[int, int, int], Optional[str], str]]:
++        best: dict[str, tuple[tuple[int, int, int], Optional[str], str]] = {}
++        for order, (fid, origin, controls) in enumerate(docs):
++            if not allowed(fid, origin):
++                continue
++            # Tiers before scores: a known processor's frame (as before: hosted fields take their tokens),
++            # then the page, then frames from origins Hermes does not know, which get only tokens nobody else
++            # has (an ad's look-alike form must not outrank the page's unlabelled field). An agent's target
++            # wins its tier.
++            rank = 2 if fid is not None and origin in PAYMENT_FRAME_ORIGINS else (1 if fid is None else 0)
++            for c in controls:
++                token = "cc-number" if c.token == "cc-number-part" else c.token
++                key = (rank if c.score < 1000 else 3, c.score, -order)
++                if token not in best or key > best[token][0]:
++                    best[token] = (key, fid, origin)
++        return best
++
++    anywhere = pick(lambda fid, origin: True)
++    number = anywhere.get("cc-number")
++    if number is None:  # an address fill (page only: frames are inspected for cards alone)
++        return {token: fid for token, (_k, fid, _origin) in anywhere.items() if fid is None}
++    number_fid, number_origin = number[1], number[2]
++    best = pick(lambda fid, origin: fid is None or (number_fid is not None and origin == number_origin))
++    routes = {token: fid for token, (_k, fid, _origin) in best.items() if token != "cc-number"}
++    routes["cc-number"] = number_fid
++    return routes
+ 
+ 
+ def _select_checkout_fills_with_frames(classified: list, frame_targets: list[_FrameTarget], secret: dict,
+                                        field_tokens) -> tuple[list[dict[str, Any]], list[_FrameFill]]:
+-    """Page fills and per-iframe fills. A token a provider iframe takes is never also written into the page."""
++    """Page fills and per-iframe fills. A token a provider iframe takes is never also written into the page.
++    hyperhermes: each token goes to the one document ``_route_card_tokens`` picks for it."""
+     from agent.vault_login_classifier import select_checkout_fills
+ 
++    routes = _route_card_tokens(classified, frame_targets)
++
++    def mine(fid, controls):
++        return [c for c in controls if routes.get("cc-number" if c.token == "cc-number-part" else c.token, "-") == fid]
++
+     frame_fills = []
+     for frame_id, frame_origin, frame_nonce, frame_classified in frame_targets:
+-        selected = select_checkout_fills(frame_classified, secret, field_tokens)
++        selected = select_checkout_fills(mine(frame_id, frame_classified), secret, field_tokens)
+         if selected:
+             frame_fills.append((frame_id, frame_origin, frame_nonce, selected))
+     covered = {f["token"] for *_, selected in frame_fills for f in selected}
+     if "cc-exp" in covered:
+         covered |= {"cc-exp-month", "cc-exp-year"}
+-    fills = [f for f in select_checkout_fills(classified, secret, field_tokens) if f["token"] not in covered]
++    fills = [f for f in select_checkout_fills(mine(None, classified), secret, field_tokens) if f["token"] not in covered]
+     return fills, frame_fills
+ 
+ 
++def _targeted_fields(classified: list, frame_targets: list[_FrameTarget]) -> list[str]:
++    """hyperhermes: for the consent, each field the agent named that will be written (routing may drop one:
++    a CVC named in a frame of another origin than the number): ``card number -> 'hint' (origin)``."""
++    routes = _route_card_tokens(classified, frame_targets)
++    out = []
++    for fid, where, controls in [(None, "", classified)] + [(f, origin, c) for f, origin, _n, c in frame_targets]:
++        for c in controls:
++            token = "cc-number" if c.token == "cc-number-part" else c.token
++            if c.score >= 1000 and routes.get(token, "-") == fid:
++                hint = " ".join((c.control.label or c.control.placeholder or c.control.context
++                                 or c.control.name or "").split())[:40]
++                out.append(f"{_CONSENT_FIELD.get('cc-number' if c.token == 'cc-number-part' else c.token, c.token)}"
++                           f" -> {repr(hint) if hint else 'an unlabelled input'}" + (f" in {where}" if where else ""))
++    return sorted(set(out))
++
++
++def _receiving_frame_fields(classified: list, frame_targets: list[_FrameTarget]) -> dict[str, list[str]]:
++    """hyperhermes: ``{frame origin: [field names it will take]}`` for the consent prompt."""
++    routes = _route_card_tokens(classified, frame_targets)
++    out: dict[str, set[str]] = {}
++    for fid, origin, _n, _c in frame_targets:
++        for token, routed in routes.items():
++            if routed == fid:
++                out.setdefault(origin, set()).add(_CONSENT_FIELD.get(token, token))
++    return {origin: sorted(fields) for origin, fields in sorted(out.items())}
++
++
++_CONSENT_FIELD = {"cc-number": "card number", "cc-exp": "expiry", "cc-exp-month": "expiry", "cc-exp-year": "expiry",
++                  "cc-csc": "CVC", "cc-name": "cardholder name", "postal-code": "billing postcode"}
++
++
++def _receiving_frames(classified: list, frame_targets: list[_FrameTarget]) -> list[str]:
++    """The origins of the frames that will take a card field (named in the consent prompt)."""
++    routes = _route_card_tokens(classified, frame_targets)
++    used = {fid for fid in routes.values() if fid is not None}
++    return sorted({origin for fid, origin, _n, _c in frame_targets if fid in used})
++
++
+ def _fill_writes(fills: list, frame_fills: list[_FrameFill], page_origin: str,
+                  nonce: str) -> list[tuple[str, Optional[str], str, str]]:
+     """``(expression, frame_id, origin the write is bound to, nonce)``: the page itself first, then provider
+@@ -1197,7 +1552,8 @@ def _approval_timeout_text() -> str:
+ 
+ 
+ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[str]] = None, *, kind: str = "payment",
+-                          saved_for: Optional[list[str]] = None, amount: Optional[str] = None) -> str:
++                          saved_for: Optional[list[str]] = None, amount: Optional[str] = None,
++                          targeted: Any = False, frame_fields: Optional[dict[str, list[str]]] = None) -> str:
+     """Human confirmation before a card (or address) is written into a page: a prompt injection that reaches
+     a checkout must not be able to spend. Routes through the approval surface of the active session (gateway
+     button round-trip or CLI panel); headless sessions cannot confirm and the fill is refused. Names the payment
+@@ -1212,8 +1568,20 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+     ``approvals.timeout``, or the prompt was withdrawn), so the caller can tell the agent to ask again."""
+     from tools.approval_prompt import request_elicitation_consent
+ 
+-    frames = (" Card fields go into the payment processor's frame from " + ", ".join(frame_origins) + "."
+-              if frame_origins else "")
++    # hyperhermes (hermes-vault-card-fields-generic.patch): any frame embedded in the checkout may take a card;
++    # a known processor's frame is named as such, any other origin gets its own warning with the fields it
++    # would receive, and fields the agent chose itself are listed with what the page shows next to them.
++    frame_fields = frame_fields or {}
++    known = [o for o in (frame_origins or []) if o in PAYMENT_FRAME_ORIGINS]
++    unknown = [o for o in (frame_origins or []) if o not in PAYMENT_FRAME_ORIGINS]
++    frames = (" Card fields go into the payment processor's frame from " + ", ".join(known) + "." if known else "")
++    for o in unknown:
++        what = ", ".join(frame_fields.get(o) or ["card fields"])
++        frames += (f" WARNING: a frame from {o}, not a payment processor Hermes knows, would receive: {what}."
++                   " Approve only if this checkout really uses it.")
++    if targeted:
++        frames += (" The agent chose these fields itself (the vault did not recognise them): "
++                   + ("; ".join(targeted) if isinstance(targeted, list) else "see the page") + ".")
+     import secrets as _secrets
+ 
+     hint = ""
+@@ -1309,7 +1677,9 @@ BROWSER_VAULT_SCHEMA = {
+         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
+         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
+         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
+-        "payment_declined."
++        "payment_declined. A card fill that finds no card field (no_payment_fields) lists the inputs it saw: "
++        "if you can tell which take the card, call fill again with fields={number, expiry or exp_month/exp_year, "
++        "cvc, name} as CSS selectors or snapshot refs (per field {selector, frame: <frame origin>} for an iframe)."
+     ),
+     "parameters": {
+         "type": "object",
+@@ -1319,6 +1689,11 @@ BROWSER_VAULT_SCHEMA = {
+             "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
+             "identifier": {"type": "string", "description": "create_login only: the email or username the account is registered with."},
+             "label": {"type": "string", "description": "create_login / save_login: short site name (default: the host)."},
++            "fields": {"type": "object", "description": (
++                "fill of a card only, when the vault did not recognise the card inputs: which input takes what. "
++                "Keys number, expiry (MM/YY in one input), exp_month, exp_year, cvc, name; each a CSS selector, a "
++                "snapshot ref like @e12, or {selector, frame} with frame the origin of the iframe holding it. "
++                "Only the fields you name are taken from you; the rest are still detected.")},
+         },
+         "required": ["action"],
+     },
+@@ -1349,7 +1724,7 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
+     if action == "unlock":
+         return browser_vault_unlock(str(args.get("backend") or ""))
+     page_ops = {
+-        "fill": lambda: browser_vault_fill(handle=handle, task_id=tid),
++        "fill": lambda: browser_vault_fill(handle=handle, task_id=tid, fields=args.get("fields")),
+         "create_login": lambda: browser_vault_create_login(identifier=str(args.get("identifier") or ""), label=label, task_id=tid),
+         "save_login": lambda: browser_vault_save_login(label=label, task_id=tid),
+         "enter_code": lambda: browser_vault_enter_code(handle=handle, task_id=tid),

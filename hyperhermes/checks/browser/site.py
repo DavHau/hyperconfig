@@ -26,6 +26,19 @@ the Confirm button's centre is at (200, 220) of the viewport. Every action lands
 /actions (actions.py): controls with no ref (divs with click handlers), two identical "Select"
 entries, a status that shows 1.5 s after a click, a one-time-code box and a button to /actions-done.
 
+Generic card fields (hermes-vault-card-fields-generic.patch; vault.py `generic`), every page a checkout
+on the shop whose card inputs carry no autocomplete: /pay-trip (an unlabelled type=tel number next to an
+expiry and a CVC, brand icons above: the Trip.com shape, a React-style controlled input that keeps only
+values set through the native setter), /pay-split (four 4-digit boxes), /pay-shadow (the card form inside
+an open shadow root), /pay-de (German labels), /pay-hidden (a "Credit card" radio reveals the form),
+/pay-bare (two unlabelled inputs nothing identifies: the agent names them; a transparent input
+and a search box it may not name), /pay-unknown (embeds
+/card-plain from the processor origin: a card frame by name/label only, from a processor the vault does
+not know), plus a phone field that must stay empty. Each page's own code tracks its inputs the way a
+controlled-input framework does (an input event counts only when the value did not come through the
+element's own setter) and beacons the lengths it saw to /seen; GET /fields (JSON, on the serving
+origin) returns those reports and clears them.
+
 Files are deterministic bytes; `site.py --sha <name>` prints a file's sha256.
 """
 import hashlib
@@ -228,6 +241,67 @@ function pick(which) { document.getElementById('picked').textContent = 'picked '
 ACTIONS_DONE = b"""<!doctype html><html><head><title>done</title></head><body><h1>All done</h1></body></html>"""
 
 
+# The page's own code reports what its inputs hold (lengths only) to /seen, as a controlled-input framework
+# would see them: an input event whose value went through the native setter updates its state.
+_SEEN = """<script>
+const state = {};
+function track(el) {
+  // React-style: the instance's own value setter is overridden; a plain el.value = x would not reach state.
+  const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  let tracked = '';
+  Object.defineProperty(el, 'value', { configurable: true, get() { return desc.get.call(this); },
+                                       set(v) { tracked = String(v); desc.set.call(this, v); } });
+  // Like React's value tracker: an input event whose value equals the last one set through el.value is no change.
+  const report = () => { const i = new Image(); i.src = '/seen?d=' + encodeURIComponent(JSON.stringify(state)); };
+  el.addEventListener('input', () => { const v = desc.get.call(el); if (v !== tracked) { tracked = v; state[el.id] = v.length; report(); } });
+  el.addEventListener('blur', () => { state[el.id + ':blur'] = 1; report(); });
+}
+</script>"""
+
+_BRANDS = '<div class="brands"><img alt="Visa" src="data:,"><img alt="Mastercard" src="data:,"></div>'
+_PHONE = '<p>Contact</p><div><input id="phone" type="tel" name="phone" placeholder="Phone"></div>'
+
+GENERIC = {
+    "/pay-trip": ("<h3>Pay by card</h3>" + _BRANDS + "<div class=\"cardbox\"><div>Card number</div>"
+                  "<div><input id=\"n\" type=\"tel\"></div><div><input id=\"e\" placeholder=\"MM/YY\"></div>"
+                  "<div><input id=\"c\" type=\"tel\" maxlength=\"4\" placeholder=\"CVV\"></div>"
+                  "<div><input id=\"h\" placeholder=\"Name on card\"></div></div>" + _PHONE
+                  + "<script>['n','e','c','h'].forEach((i) => track(document.getElementById(i)));</script>"),
+    "/pay-split": ("<fieldset><legend>Card</legend>"
+                   + "".join(f'<input id="p{i}" type="tel" maxlength="4" size="4">' for i in range(4))
+                   + '<input id="e" placeholder="MM/YY"><input id="c" maxlength="3" placeholder="CVC"></fieldset>' + _PHONE
+                   + "<script>['p0','p1','p2','p3','e','c'].forEach((i) => track(document.getElementById(i)));</script>"),
+    "/pay-shadow": ("<pay-form id=\"pf\"></pay-form>" + _PHONE + "<script>"
+                    "const r = document.getElementById('pf').attachShadow({mode: 'open'});"
+                    "r.innerHTML = '<label>Card number <input id=\"n\" inputmode=\"numeric\"></label>"
+                    "<label>Expiry <input id=\"e\" placeholder=\"MM / YY\"></label><label>CVC <input id=\"c\"></label>';"
+                    "['n','e','c'].forEach((i) => track(r.getElementById(i)));</script>"),
+    "/pay-de": ("<form><label>Kartennummer <input id=\"n\"></label><label>Gültig bis <input id=\"e\"></label>"
+                "<label>Prüfnummer <input id=\"c\" maxlength=\"4\"></label><label>Karteninhaber <input id=\"h\"></label></form>"
+                + _PHONE + "<script>['n','e','c','h'].forEach((i) => track(document.getElementById(i)));</script>"),
+    "/pay-hidden": ("<label><input type=\"radio\" name=\"m\" id=\"paypal\" checked> PayPal</label>"
+                    "<label><input type=\"radio\" name=\"m\" id=\"cc\" onchange=\"document.getElementById('form').style.display=''\"> Credit card</label>"
+                    "<div id=\"form\" style=\"display:none\"><label>Card number <input id=\"n\"></label>"
+                    "<label>Expiry <input id=\"e\" placeholder=\"MM/YY\"></label><label>CVC <input id=\"c\"></label></div>"
+                    + _PHONE + "<script>['n','e','c'].forEach((i) => track(document.getElementById(i)));</script>"),
+    "/pay-bare": ("<div><input id=\"x1\" inputmode=\"numeric\"></div><div><input id=\"x2\"></div>"
+                  "<div><input id=\"x3\" inputmode=\"numeric\" style=\"opacity:0\"></div><div><input id=\"q\" placeholder=\"Search\"></div>" + _PHONE
+                  + "<script>['x1','x2'].forEach((i) => track(document.getElementById(i)));</script>"),
+}
+
+CARD_PLAIN = ("<!doctype html><html><head><meta charset=\"utf-8\"><title>card</title>" + _SEEN + "</head><body>"
+              "<label>Card number <input id=\"n\" name=\"cardnumber\"></label><label>Expiry <input id=\"e\" name=\"expiry\"></label>"
+              "<label>CVC <input id=\"c\" name=\"cvc\"></label>"
+              "<script>['n','e','c'].forEach((i) => track(document.getElementById(i)));</script></body></html>").encode()
+SEEN: list[str] = []
+
+
+def generic(path: str) -> bytes:
+    body = GENERIC[path]
+    return ("<!doctype html><html><head><meta charset=\"utf-8\"><title>checkout</title>" + _SEEN + "</head><body>"
+            "<p>Order total: USD 442.60</p>" + body + "</body></html>").encode()
+
+
 def checkout(frame_url: str) -> bytes:
     return ('<!doctype html><html><head><title>checkout</title></head><body>\n'
             '<label>Email <input id="email" type="email" autocomplete="email"></label>\n'
@@ -280,6 +354,26 @@ class H(BaseHTTPRequestHandler):
             LEAKS.append(parse_qs(urlsplit(self.path).query).get("d", [""])[0])
             self.send_response(204)
             self.end_headers()
+        elif self.path.startswith("/seen?"):
+            from urllib.parse import parse_qs, urlsplit
+            SEEN.append(parse_qs(urlsplit(self.path).query).get("d", ["{}"])[0])
+            self.send_response(204)
+            self.end_headers()
+        elif self.path in GENERIC or self.path in ("/fields", "/card-plain", "/pay-unknown"):
+            if self.path == "/fields":
+                page, ctype = json.dumps(SEEN).encode(), "application/json"
+                SEEN.clear()
+            elif self.path == "/card-plain":
+                page, ctype = CARD_PLAIN, "text/html"
+            elif self.path == "/pay-unknown":
+                page, ctype = checkout(f"http://localhost:{CARD_PORT}/card-plain"), "text/html"
+            else:
+                page, ctype = generic(self.path), "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
         elif self.path.startswith("/event?"):
             from urllib.parse import parse_qs, urlsplit
             EVENTS.append({"event": parse_qs(urlsplit(self.path).query).get("e", [""])[0]})

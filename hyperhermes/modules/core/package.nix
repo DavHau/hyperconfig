@@ -71,6 +71,10 @@ let
     # After the any-site patch: an unanswered card or address confirmation
     # tells the agent how to ask again instead of reading as a refusal.
     ./patches/hermes-vault-payment-confirm-unanswered.patch
+    # After it: card fields by many signals and by group, any web card
+    # frame embedded directly in the page, agent-named fields (`fields`),
+    # and a refusal listing what was found instead of "do not retry".
+    ./patches/hermes-vault-card-fields-generic.patch
     # Last: extends the resume patches' shutdown drain, startup resume and
     # per-turn notes, and the busy-yield and notice patches' registry code.
     ./patches/hermes-background-jobs-survive-restart.patch

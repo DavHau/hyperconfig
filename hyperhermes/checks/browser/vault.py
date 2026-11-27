@@ -13,8 +13,9 @@ registry like the agent loop, against her real camofox-browser and the login and
                  vault-frames.patch, camofox-browser's vault-frames plugin): a TEST card saved for the
                  shop's origin is filled into the card frame the checkout embeds directly from the
                  processor origin (made a known processor here; the real list holds Stripe, Adyen,
-                 Braintree, Square), never into the same frame served from an origin the shop controls,
-                 nor into the processor frame nested inside such a frame. Consent is answered yes by a
+                 Braintree, Square); the same frame served from another origin is named as an unknown
+                 processor in the consent (declined here: nothing written), and the processor frame
+                 nested inside such a frame is never reached. Consent is answered yes by a
                  stand-in (headless has no prompt) and counted: a refused checkout never asks.
 
   hostile <site> <processor>
@@ -25,6 +26,18 @@ registry like the agent loop, against her real camofox-browser and the login and
                  sees the password or the card; the page's world is not the one the vault evaluates in;
                  and when the checkout navigates the card frame to a hostile page right after the vault's
                  value-free check (the navigation race), the write is refused and that page gets nothing.
+
+  generic <site> <processor>
+                 generic card fields (hermes-vault-card-fields-generic.patch) on site.py's /pay-* pages, none
+                 with autocomplete: an unlabelled tel number next to expiry and CVC (the Trip.com shape),
+                 four 4-digit boxes, a form in an open shadow root, German labels, a card frame from a
+                 processor the vault does not know (named in the consent), a form shown only after picking
+                 "Credit card" (the refusal lists that option); the page's own controlled-input tracking sees
+                 every value, the phone field stays empty. On /pay-bare nothing is recognised: the refusal
+                 lists the inputs, and the agent's targets (CSS selectors, then a snapshot ref) fill them;
+                 targets that are not a text input or in a frame not embedded in the page are refused before
+                 consent. Reading a filled field back through browser_console or browser_snapshot yields no
+                 card value.
 
 Exits 1 on the first failed check; every check prints a PASS/FAIL line.
 """
@@ -168,10 +181,16 @@ def card(site, processor):
         shop = site.replace("127.0.0.1", "localhost")
         check(call("browser_navigate", url=site + "/checkout-evil").get("success") is True, "/checkout-evil loads")
         check(card_value("number", shop + "/card") == "", "its card frame from the shop-controlled origin is there")
-        out = call("browser_vault", action="fill", handle=meta.id)
-        check(out.get("error_type") == "no_payment_fields" and not asked,
-              "the fill refuses the card frame from an origin the shop controls, without asking")
-        check(card_value("number", shop + "/card") == "", "and writes nothing into it")
+        # hermes-vault-card-fields-generic.patch: a card frame from an origin the vault does not know (here
+        # one the shop controls) is a card form like any other, but the consent names it as unknown.
+        with patch("tools.approval_prompt.request_elicitation_consent",
+                   side_effect=lambda *a, **k: asked.append(a[1]) or "decline"):
+            out = call("browser_vault", action="fill", handle=meta.id)
+        check(out.get("error_type") == "payment_declined" and len(asked) == 1 and shop in asked[0]
+              and "not a payment processor Hermes knows" in asked[0],
+              "the card frame from an origin the vault does not know is named as unknown in the consent")
+        asked.clear()
+        check(card_value("number", shop + "/card") == "", "declined, nothing is written into it")
 
         # The processor frame is a grandchild here: core never reaches it (no frame is listed for it, and its
         # ancestors are two); refused before consent, so no card is resolved at all.
@@ -313,8 +332,149 @@ def hostile(site, processor):
                     headers=bc._auth_headers(), timeout=30)
 
 
+def generic(site, processor):
+    import time
+    from unittest.mock import patch
+
+    meta = get_vault_store().add_item("payment", "generic card", CARD, origin=site)
+    asked = []
+
+    def consent(*args, **kwargs):
+        asked.append(args)
+        return "accept"
+
+    def seen(origin, wait=10):
+        """What the page's own code saw (its last report: input id -> value length, id:blur)."""
+        deadline = time.monotonic() + wait
+        reports = []
+        while time.monotonic() < deadline:
+            reports += requests.get(origin + "/fields", timeout=10).json()
+            if reports:
+                time.sleep(0.5)
+                reports += requests.get(origin + "/fields", timeout=10).json()
+                break
+            time.sleep(0.25)
+        return json.loads(reports[-1]) if reports else {}
+
+    def fill(**extra):
+        # Every page's last beacons are in: a report read after this fill is this fill's.
+        time.sleep(1)
+        for origin in (site, processor):
+            requests.get(origin + "/fields", timeout=10)
+        n = len(asked)
+        out = call("browser_vault", action="fill", handle=meta.id, **extra)
+        return out, len(asked) - n
+
+    digits, exp = len(CARD["card_number"]), len("12/34")
+    with patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+        # The Trip.com shape: an unlabelled type=tel number, React-style controlled inputs.
+        check(call("browser_navigate", url=site + "/pay-trip").get("success") is True, "/pay-trip loads")
+        requests.get(site + "/fields", timeout=10)
+        out, prompts = fill()
+        check(out.get("success") is True and out.get("fields") == ["cc-csc", "cc-exp", "cc-name", "cc-number"]
+              and prompts == 1, "the unlabelled tel number, expiry, CVC and name are filled after one consent")
+        got = seen(site)
+        check(got.get("n") == digits and got.get("e") == exp and got.get("c") == 3 and got.get("h") == len(CARD["cardholder_name"]),
+              f"the page's controlled-input state saw every value ({got})")
+        check(got.get("n:blur") == 1, "and the fields were left (blur) for validation")
+        check("phone" not in got, "the phone field stays empty")
+        out, prompts = fill(fields={"number": "#phone"})
+        check(out.get("error_type") == "bad_target" and prompts == 0, "naming the phone box as the number is refused")
+        out, prompts = fill(fields={"cvc": "#c"})
+        check(out.get("error_type") == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
+              and prompts == 0, "naming a field the vault found itself is refused (targets are a fallback, not an override)")
+        out, prompts = fill(fields={"cvc": "#n", "number": "#phone"})
+        check(out.get("error_type") == "bad_target" and prompts == 0
+              and any(t.get("status") == "vault_detects_this_as_number" for t in out.get("targets", [])),
+              f"naming the detected number as another field is refused ({out.get('targets')})")
+        # Reading a filled field back through the agent's tools yields no card value.
+        back = call("browser_console", expression="document.getElementById('n').value")
+        check(CARD["card_number"] not in json.dumps(back), "browser_console reading the field back gets no card number")
+        snap = call("browser_snapshot")
+        check(CARD["card_number"] not in json.dumps(snap) and "4242 4242" not in json.dumps(snap),
+              "the snapshot shows no card number")
+
+        check(call("browser_navigate", url=site + "/pay-split").get("success") is True, "/pay-split loads")
+        out, prompts = fill()
+        got = seen(site)
+        check(out.get("success") is True and [got.get(f"p{i}") for i in range(4)] == [4, 4, 4, 4]
+              and got.get("c") == 3 and "phone" not in got, f"the number is split over the four boxes ({got})")
+
+        check(call("browser_navigate", url=site + "/pay-shadow").get("success") is True, "/pay-shadow loads")
+        out, prompts = fill()
+        got = seen(site)
+        check(out.get("success") is True and got.get("n") == digits and got.get("e") == exp,
+              f"the card form in a shadow root is filled ({got})")
+
+        check(call("browser_navigate", url=site + "/pay-de").get("success") is True, "/pay-de loads")
+        out, prompts = fill()
+        got = seen(site)
+        check(out.get("success") is True and got.get("n") == digits and got.get("c") == 3 and got.get("h"),
+              f"German labels are recognised ({got})")
+
+        check(call("browser_navigate", url=site + "/pay-unknown").get("success") is True, "/pay-unknown loads")
+        time.sleep(1)
+        out, prompts = fill()
+        check(out.get("success") is True and out.get("frames") == [processor] and prompts == 1
+              and processor in asked[-1][1] and "not a payment processor Hermes knows" in asked[-1][1],
+              "a card frame from an unknown processor is filled after a consent naming it as unknown")
+        got = seen(processor)
+        check(got.get("n") == digits and got.get("c") == 3, f"the frame's fields hold the card ({got})")
+
+        check(call("browser_navigate", url=site + "/pay-hidden").get("success") is True, "/pay-hidden loads")
+        out, prompts = fill()
+        check(out.get("error_type") == "no_payment_fields" and prompts == 0
+              and any(o.get("text", "").strip().lower().startswith("credit card") for o in out.get("payment_options", [])),
+              "with the card form hidden the refusal names the 'Credit card' option, asking nothing")
+        call("browser_console", expression="document.getElementById('cc').click()")
+        out, prompts = fill()
+        check(out.get("success") is True and seen(site).get("n") == digits, "after picking it the card fills")
+
+        # Nothing recognisable: the agent names the fields.
+        check(call("browser_navigate", url=site + "/pay-bare").get("success") is True, "/pay-bare loads")
+        out, prompts = fill()
+        sels = [c.get("selector") for c in out.get("candidates", [])]
+        check(out.get("error_type") == "no_payment_fields" and prompts == 0 and "#x1" in sels and "#x2" in sels
+              and "Do not retry" not in out.get("error", ""), "the refusal lists the unlabelled inputs with selectors")
+        out, prompts = fill(fields={"number": "body"})
+        check(out.get("error_type") == "bad_target" and out["targets"][0]["status"] == "not_a_text_input" and prompts == 0,
+              "a target that is not a text input is refused before consent")
+        out, prompts = fill(fields={"number": {"selector": "#x1", "frame": "https://elsewhere.example"}})
+        check(out.get("error_type") == "bad_target" and prompts == 0,
+              "a target in a frame that is not embedded in the page is refused before consent")
+        check(seen(site, wait=2) == {}, "and nothing was written")
+        # Security review: the agent may not name a box it could read back through the page's own plumbing
+        # (search, contact), an input the user cannot see, or a field the vault already found itself.
+        for sel, status in (("#q", "not_a_card_field"), ("#phone", "not_a_card_field"), ("#x3", "not_visible_to_the_user"),
+                            ("#x2", "not_a_number_field")):
+            out, prompts = fill(fields={"number": sel})
+            check(out.get("error_type") == "bad_target" and out["targets"][0]["status"] == status and prompts == 0,
+                  f"the agent naming {sel} as the number is refused before consent ({out.get('targets')})")
+        check(seen(site, wait=2) == {}, "and nothing was written")
+        out, prompts = fill(fields={"number": "#x1", "cvc": "#x2"})
+        got = seen(site)
+        check(out.get("success") is True and out.get("targeted") is True and prompts == 1
+              and "chose these fields itself" in asked[-1][1] and got.get("x1") == digits and got.get("x2") == 3,
+              f"the agent's selectors are filled after consent saying the agent picked them ({got})")
+        # A snapshot ref (Camofox: the vault-mark route).
+        check(call("browser_navigate", url=site + "/pay-bare").get("success") is True, "/pay-bare reloads")
+        snap = call("browser_snapshot").get("snapshot", "")
+        refs = [line.split("[", 1)[1].split("]", 1)[0] for line in snap.split("\n") if "textbox" in line and "[e" in line]
+        check(len(refs) >= 2, f"the snapshot has refs for the inputs ({refs})")
+        out, prompts = fill(fields={"number": "@" + refs[0]})
+        got = seen(site)
+        check(out.get("success") is True and got.get("x1") == digits, f"a snapshot ref names the number field ({got})")
+        check(CARD["card_number"] not in json.dumps(call("browser_console", expression="document.getElementById('x1').value")),
+              "reading the targeted field back gets no card number")
+
+    requests.delete(f"{bc.get_camofox_url()}/sessions/{bc.get_session(T)['user_id']}",
+                    headers=bc._auth_headers(), timeout=30)
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "card":
+    if sys.argv[1] == "generic":
+        generic(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "card":
         card(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "hostile":
         hostile(sys.argv[2], sys.argv[3])

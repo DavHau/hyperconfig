@@ -190,7 +190,7 @@ index 1a18be2..a308c64 100644
        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
      }
  
-@@ -7309,6 +7363,11 @@ const pluginCtx = {
+@@ -7309,6 +7363,13 @@ const pluginCtx = {
    destroyTimedOutTab,
    tabNotFoundResponse,
    handleRouteError,
@@ -199,6 +199,8 @@ index 1a18be2..a308c64 100644
 +  registerCaptureGuard,
 +  captureScreenshot,
 +  CaptureRefusedError,
++  // A snapshot ref -> its element (vault-frames-plugin's vault-mark: the agent names a card field).
++  refToLocator,
    safePageClose,
    createLeasedPage,
    closeLeasedPage,
