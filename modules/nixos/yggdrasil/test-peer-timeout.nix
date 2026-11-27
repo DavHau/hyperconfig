@@ -69,7 +69,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the fleet default is applied"):
         for m in (a, b):
-            m.succeed("journalctl -u yggdrasil | grep -q 'Peer timeout: 15s'")
+            # the unit is active before yggdrasil has logged its config
+            m.wait_until_succeeds("journalctl -u yggdrasil | grep -q 'Peer timeout: 15s'", timeout=30)
         a.wait_until_succeeds(f"ping -6 -c1 -W2 {B}", timeout=60)
 
     WEAK = "delay 350ms 50ms loss 5%"

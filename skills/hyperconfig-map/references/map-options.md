@@ -93,6 +93,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.webcamSnap: modules/nixos/webcam-snap/default.nix
 - hyper.wyomingLocalSpeech: modules/nixos/wyoming-local-speech/default.nix
 - hyper.wyomingLocalSpeech.btSpeaker: modules/nixos/wyoming-local-speech/bt-speaker.nix
+- hyper.yggdrasil: modules/nixos/yggdrasil/peers.nix
 - hyper.yggdrasil.noTransit: modules/nixos/yggdrasil/default.nix
 - hyper.yggdrasil.peerTimeout: modules/nixos/yggdrasil/default.nix
 - hyper.zfsArcMax: modules/nixos/zfs-arc-max.nix

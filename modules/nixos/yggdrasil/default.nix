@@ -69,8 +69,37 @@
 # nothing about it goes over the wire). Checked in
 # ./test-peer-timeout.nix (netem link).
 #
+# One peering per neighbour and underlay (./peers.nix, and
+# ./yggdrasil-multicast-one-peering.patch in src/multicast): upstream,
+# two nodes that hear each other's beacons both call and both calls
+# stay up. Patched: a node never calls a neighbour it already has an up
+# peering with on that interface (either direction); of two new
+# neighbours only the smaller key calls at once, the other after 30 s
+# of beacons without a peering (one-way beacons, a failing call, an
+# unpatched neighbour). Static peers: ./peers.nix.
+#
+# Transport (measured 2026-11-28 in VMs, two nodes, one link, this
+# package; idle = tcpdump bytes on the link per peering at rest, both
+# directions):
+#                 idle B/s  clean Mbit/s  25ms+1%loss  350ms+5%loss
+#   tcp             3.7       458-535       5.8-7.3     0.07-0.16
+#   tls             4.1       361-526       6.0-11.0    0.13-0.24
+#   quic (UDP)      8.6       312-335       5.0-6.3     0.06-0.14
+# QUIC costs twice the idle bytes (quic-go keepalive every 20 s plus
+# ACKs on top of ironwood's own), is the slowest on every link, and
+# gains nothing on loss: ironwood carries one stream per peering and
+# loses its 15 s read deadline the same way. Every underlay here
+# (zerotier, wireguard) is already an encrypted UDP tunnel, so the
+# peering's own TLS is redundant too. Hence tcp for static peers; the
+# multicast peerings stay tls:// (yggdrasil hardcodes the scheme: the
+# key is pinned in the URL; ~0.4 B/s more than tcp). The peer-timeout
+# dropout scenario (3x 6 s of total loss on the 350 ms/5 % link, 15 s
+# timeout): tcp and quic 0 disconnects, tls 1 in one run (its record
+# layer adds a round trip of its own); a 40 s cut reconnected in 6 s
+# (tcp) vs 18 s (tls, quic).
+#
 # The package is used on every machine (one build); without the options
-# it behaves exactly as upstream.
+# it behaves exactly as upstream (but for the multicast deduplication).
 {
   config,
   lib,
@@ -81,6 +110,8 @@ let
   cfg = config.hyper.yggdrasil;
 in
 {
+  imports = [ ./peers.nix ];
+
   options.hyper.yggdrasil.noTransit = lib.mkOption {
     type = lib.types.bool;
     default = false;
@@ -114,6 +145,7 @@ in
       postPatch = (old.postPatch or "") + ''
         patch -p1 --fuzz=0 --forward < ${./yggdrasil-no-transit.patch}
         patch -p1 --fuzz=0 --forward < ${./yggdrasil-peer-timeout.patch}
+        patch -p1 --fuzz=0 --forward < ${./yggdrasil-multicast-one-peering.patch}
       '';
       # The vendor dir is copied from goModules in configurePhase.
       postConfigure = (old.postConfigure or "") + ''

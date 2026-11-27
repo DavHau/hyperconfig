@@ -90,7 +90,12 @@ let
     uri:
     lib.any (m: lib.hasInfix "//${m}." uri) cfg.yggdrasil.keepMachines
     || lib.any (a: lib.hasInfix "[${a}]" uri) ztAddrs;
-  keptPeers = builtins.filter keepPeer (ygg.settings.Peers or [ ]);
+  # Clan's static peers before modules/nixos/yggdrasil/peers.nix drops the
+  # ones multicast covers (zt-eu): while saving, multicast is off, so the
+  # kept machine is dialled statically over every underlay again.
+  keptPeers = builtins.filter keepPeer (
+    config.hyper.yggdrasil.fleetStaticPeers or (ygg.settings.Peers or [ ])
+  );
 
   # The normal settings (incl. the credential key path nixpkgs rewrites
   # them to), minus every way to peer but the kept static ones.

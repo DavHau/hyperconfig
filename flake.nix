@@ -278,6 +278,11 @@
           import ./modules/nixos/yggdrasil/test-peer-timeout.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # Patched yggdrasil: one peering per neighbour and underlay.
+        yggdrasil-one-peering =
+          import ./modules/nixos/yggdrasil/test-one-peering.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # som's agents kept off Roman's site LANs.
         zt-eu-lan-guard =
           import ./modules/nixos/zt-eu-lan-guard/test.nix {

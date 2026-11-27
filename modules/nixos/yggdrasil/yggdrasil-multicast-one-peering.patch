@@ -1,0 +1,80 @@
+--- a/src/multicast/multicast.go
++++ b/src/multicast/multicast.go
+@@ -9,6 +9,7 @@
+ 	"math/rand"
+ 	"net"
+ 	"net/url"
++	"strings"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -383,6 +384,7 @@
+ 	}
+ 	bs := make([]byte, 2048)
+ 	hb := make([]byte, 0, blake2b.Size) // Reused to reduce hash allocations
++	heard := map[string]*multicastHeard{} // hyperconfig patch, see shouldCall
+ 	var backoff time.Duration
+ 	for {
+ 		if !m.running.Load() {
+@@ -453,6 +455,9 @@
+ 			if !bytes.Equal(hasher.Sum(hb[:0]), adv.Hash) {
+ 				continue
+ 			}
++			if !m.shouldCall(heard, adv.PublicKey, from.Zone) {
++				continue
++			}
+ 			v := &url.Values{}
+ 			v.Add("key", hex.EncodeToString(adv.PublicKey))
+ 			v.Add("priority", fmt.Sprintf("%d", info.priority))
+@@ -468,3 +473,51 @@
+ 		}
+ 	}
+ }
++
++// One peering per neighbour and interface (hyperconfig patch).
++//
++// Upstream, two nodes that hear each other's beacons on an interface
++// both call, and both calls stay up: every pair has two peerings per
++// interface, each with its own keepalives and its own place in the
++// router. Here a node never calls a neighbour it already has a peering
++// with on that interface (either direction), and of the two only the
++// one with the smaller key calls at once. The other one calls only once
++// it has heard the neighbour for multicastCallGrace without a peering
++// coming up: beacons that only arrive one way, a call that fails one
++// way, or a neighbour without this patch (which calls anyway) still end
++// in one peering.
++const multicastCallGrace = 30 * time.Second
++
++type multicastHeard struct {
++	first, last time.Time
++}
++
++func (m *Multicast) shouldCall(heard map[string]*multicastHeard, key ed25519.PublicKey, zone string) bool {
++	id := hex.EncodeToString(key) + "%" + zone
++	for _, p := range m.core.GetPeers() {
++		if !p.Up || !bytes.Equal(p.Key, key) {
++			continue
++		}
++		if u, err := url.Parse(p.URI); err == nil {
++			if _, z, ok := strings.Cut(u.Hostname(), "%"); ok && z == zone {
++				delete(heard, id)
++				return false
++			}
++		}
++	}
++	if bytes.Compare(m.core.PublicKey(), key) < 0 {
++		return true
++	}
++	now := time.Now()
++	h, ok := heard[id]
++	if !ok || now.Sub(h.last) > 2*multicastCallGrace {
++		// first beacon, or the first after a long silence: start over
++		if len(heard) >= 4096 {
++			clear(heard)
++		}
++		h = &multicastHeard{first: now}
++		heard[id] = h
++	}
++	h.last = now
++	return now.Sub(h.first) >= multicastCallGrace
++}
