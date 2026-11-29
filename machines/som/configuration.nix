@@ -47,6 +47,8 @@ in
     # plaintext DNS.
     ../../modules/nixos/acme-local-resolver.nix
     ../../modules/nixos/public-ipv6-token.nix
+    # Kodi web password of the living-room TV (deploy = false).
+    ../../modules/nixos/tv-kodi-web.nix
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
     ../../modules/nixos/rgb-off.nix

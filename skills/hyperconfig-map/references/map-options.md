@@ -198,6 +198,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - tang: modules/nixos/tang-server.nix
 - teamclaude-api-key: modules/nixos/provider-keys.nix
 - teamclaude-nmm: machines/som/configuration.nix
+- tv-kodi-web: modules/nixos/tv-kodi-web.nix
 - url: flake.nix
 - vault-key: machines/bam/zfs.nix
 - voice-gateway-ha: modules/nixos/voice-gateway/shared-vars.nix

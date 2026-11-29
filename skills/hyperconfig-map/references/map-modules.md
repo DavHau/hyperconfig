@@ -157,6 +157,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
 - modules/nixos/thunderbird.nix — - <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — - <- m/common.nix
+- modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
 - modules/nixos/udev.nix — udev rules for Dave's USB devices: <- m/dave.nix
 - modules/nixos/udiskie.nix — - <- m/dave.nix
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
