@@ -11,7 +11,8 @@
   Nothing reads `keyFiles` but sshd's own /etc/ssh/authorized_keys.d/root
   (which carries both, so hosts whose sshd reads only that file, like vit,
   admit them too) and, by NixOS' default, the initrd sshd: whoever is root
-  here can also unlock the disk (clan-unlock from infra-space).
+  here can also unlock the disk (clan-unlock from infra-space). The
+  extraKeyFiles (Agave's tenant) stay out of the unlocking initrd.
 */
 {
   config,
@@ -36,10 +37,14 @@ in
   options.hyper.infraSpace.fleetAccess.extraKeyFiles = lib.mkOption {
     type = lib.types.listOf lib.types.path;
     default = [ ];
-    description = "More public key files (public clan vars) authorized for root here the same way.";
+    description = "More public key files (public clan vars) authorized for root here the same way, never in the initrd.";
   };
 
   config = {
     users.users.root.openssh.authorizedKeys.keyFiles = keyFiles;
+    # Its default is root's keyFiles: infra-space's key unlocks, extras don't.
+    boot.initrd.network.ssh.authorizedKeyFiles = lib.mkDefault (
+      lib.subtractLists extraKeyFiles config.users.users.root.openssh.authorizedKeys.keyFiles
+    );
   };
 }
