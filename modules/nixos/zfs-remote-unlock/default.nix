@@ -1,7 +1,7 @@
 # Encrypted ZFS root, unlockable three ways, key held by clan.
 #
 #   Tang peers                     automatic, with hyper.tangClient.servers
-#   clan-unlock <machine>          from any clan machine (../clan-unlock)
+#   clan-unlock <machine>          from any clan machine or the devshell (../../../tools/clan-unlock)
 #   screen + keyboard              prompt on the console, same passphrase
 #
 # The passphrase is a clan var with deploy = false: it never lands on the

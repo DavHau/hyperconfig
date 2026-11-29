@@ -34,6 +34,7 @@
       devShells.default = pkgs.mkShell {
         packages = [
           clan-cli
+          self'.packages.clan-unlock
           esphome-fhs
           self'.packages.router-ais
           self'.packages.router-cm-beryl

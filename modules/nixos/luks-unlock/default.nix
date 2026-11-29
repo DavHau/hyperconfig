@@ -2,7 +2,7 @@
 #
 #   Tang peers          automatic, with hyper.tangClient.servers
 #   clan-unlock <m>     from any clan machine, over the initrd's ssh
-#                       (../clan-unlock, ../initrd-ssh.nix, ./unlock.sh)
+#                       (../../../tools/clan-unlock, ../initrd-ssh.nix, ./unlock.sh)
 #   screen + keyboard   systemd-cryptsetup's prompt, the clan passphrase
 #
 # The passphrase is a clan var with deploy = false: it never lands on the

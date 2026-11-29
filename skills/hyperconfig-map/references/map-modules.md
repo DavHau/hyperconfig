@@ -159,7 +159,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/timedated-ntp.nix — - <- m/common.nix
 - modules/nixos/udev.nix — udev rules for Dave's USB devices: <- m/dave.nix
 - modules/nixos/udiskie.nix — - <- m/dave.nix
-- modules/nixos/unlock-target.nix — Where and how ./clan-unlock reaches this machine's initrd, so `clan-unlock <machine>` needs nothing else. <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
+- modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
 - modules/nixos/vault-ids.nix — Principals of the vault NFS export, pinned to the same numeric ids on the server (bam) and every wg-vault client. <- m/hermes-agents-gpu-host.nix, m/vault-nfs-client.nix, m/vault-nfs-server.nix
@@ -184,8 +184,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bandwidth-saver/apply.sh — bandwidth-saver-apply on/off, the root half of the bandwidth-saving mode: <- m/bandwidth-saver/default.nix
 - modules/nixos/bandwidth-saver/default.nix — Bandwidth-saving mode for a laptop on a slow link: <- amy, joy, m/bandwidth-saver/test.nix
 - modules/nixos/bandwidth-saver/test.nix — ./default.nix in a VM: a laptop peered over yggdrasil with `edi` (the kept machine, reached as edi.wg-edi like the flee… <- flake.nix
-- modules/nixos/clan-unlock/clan-unlock.sh — - <- m/clan-unlock/default.nix
-- modules/nixos/clan-unlock/default.nix — clan-unlock <machine>: feed a machine waiting for its disk passphrase, over ssh into its initrd. Where it is and which… <- m/dave.nix
+- modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
 - modules/nixos/cloudflare-warp/nft-wrap.sh — Stands in for /usr/sbin/nft inside warp-svc's mount namespace. <- m/cloudflare-warp/default.nix
 - modules/nixos/cooler-lcd/default.nix — Show the NixOS snowflake on the LCD of a Thermalright AIO pump head (USB 0416:5302 "USBDISPLAY", firmware 4.07, PM=51 F… <- som
@@ -465,6 +464,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/apps.playa-isp-apply.nix — `nix run .#playa-isp-apply -- [--dry-run] [--allow-pool-change]`:
 - modules/flake-parts/apps.site-routers-apply.nix — `nix run .#site-routers-apply -- [--dry-run] [home/playa/casa/<router> ...]`:
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
+- modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
 - modules/flake-parts/fleet-jobs.nix — fleetJobs: the jobs the nixpkgs bump must build, one flake attribute (docs: the recurring-tasks redesign, DESIGN 3.1 A.…
 - modules/flake-parts/hermes-onboard.nix — -
 - modules/flake-parts/hermes-one.nix — -
@@ -571,6 +571,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/wallet/default.nix — One shared Bitcoin/Lightning wallet for the agents that opt in (services.hyperhermes.agents.<name>.wallet.enable):
 - hyperhermes/modules/wallet/phoenixd.nix — phoenixd 0.9.3 segfaults in ld.so (dl_main) before main: <- hyperhermes/modules/wallet/default.nix
 - hyperhermes/modules/wallet/skill/SKILL.md — Send and receive bitcoin over Lightning (invoices, Lightning addresses, offers, LNURL) or on-chain, check the balance an <- hyperhermes/modules/wallet/default.nix
+### tools/clan-unlock
+- tools/clan-unlock/clan-unlock.sh — - <- tools/clan-unlock/default.nix
+- tools/clan-unlock/default.nix — clan-unlock <machine>: feed a machine waiting for its disk passphrase, over ssh into its initrd. Where it is, which pas… <- modules/flake-parts/clan-unlock.nix
 ### tools/hermes-onboard
 - tools/hermes-onboard/default.nix — - <- modules/flake-parts/hermes-onboard.nix
 - tools/hermes-onboard/hermes-onboard.sh — hermes-onboard <machine> <agent> [account] <- tools/hermes-onboard/default.nix
