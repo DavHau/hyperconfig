@@ -14,6 +14,8 @@
 #   - the slot's ssh host key: the one the host keeps (and pins) at
 #     /var/lib/container-slot/ssh_host_ed25519_key (mkDefault), so it
 #     survives resets and redeploys.
+#   - the ssh client's keepalive default (../ssh-keepalive.nix): a last
+#     `Host *` with ServerAliveInterval 15 / ServerAliveCountMax 4.
 #
 # Not set, because the host provides it and a guest must not: addresses,
 # routes, DNS (resolv.conf is copied in at every start).
@@ -57,6 +59,9 @@ let
 in
 {
   _file = ./default.nix;
+
+  # ssh client keepalive default (a last `Host *`, ../ssh-keepalive.nix)
+  imports = [ ../ssh-keepalive.nix ];
 
   options.containerSlot.cacheUsers = lib.mkOption {
     type = lib.types.listOf lib.types.str;

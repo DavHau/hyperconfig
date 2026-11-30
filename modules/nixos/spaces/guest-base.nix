@@ -47,6 +47,8 @@ in
   imports = [
     ../shell-profile.nix
     ../ghostty-terminfo.nix
+    # ssh keepalive default, as on every fleet machine
+    ../../../hyperhermes/modules/ssh-keepalive.nix
   ];
 
   options.space = {

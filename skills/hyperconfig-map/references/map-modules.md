@@ -494,6 +494,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
 - hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached:
+- hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…
 - hyperhermes/modules/browser/camofox.nix — The agents' browser: per agent a camofox-browser server driving a headful Camoufox (anti-detect Firefox over Juggler, n… <- hyperhermes/modules/browser/default.nix

@@ -155,6 +155,8 @@ let
         blockedDestinations = import ../spaces/blocked-destinations.nix;
         specialArgs = { };
         guestConfig = {
+          # ssh keepalive default, as on every fleet machine
+          imports = [ ../../../hyperhermes/modules/ssh-keepalive.nix ];
           system.stateVersion = "26.05";
           networking.useHostResolvConf = false;
           networking.nameservers = [ (v4 1) ];

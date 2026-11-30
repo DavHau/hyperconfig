@@ -2,6 +2,7 @@
 # flake (a flake cannot import files outside its root). One adaptation:
 # - users.mutableUsers = false dropped: the VM's root console password was
 #   set imperatively; freezing the user DB would silently remove it.
+# One addition: the ssh keepalive default every hyperconfig machine gets.
 {
   config,
   lib,
@@ -23,6 +24,14 @@
   services.zerotierone.joinNetworks = [
     "af415e486f4514ce" # home
   ];
+
+  # hyperconfig's ssh keepalive default (hyperhermes/modules/ssh-keepalive.nix
+  # there; this flake cannot import it): a last `Host *`, first match wins.
+  programs.ssh.extraConfig = lib.mkAfter ''
+    Host *
+      ServerAliveInterval 15
+      ServerAliveCountMax 4
+  '';
 
   zramSwap.enable = true;
   zramSwap.memoryPercent = 100;

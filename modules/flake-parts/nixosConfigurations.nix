@@ -150,6 +150,17 @@ in {
               roles.default.tags.all = { };
               roles.default.extraModules = [ ../nixos/clan-vars-restart-units.nix ];
             };
+            # The ssh client's keepalive default (a last `Host *` with
+            # ServerAliveInterval 15 / CountMax 4,
+            # ../../hyperhermes/modules/ssh-keepalive.nix), on every
+            # machine of the inventory; the containers' guests import it
+            # themselves (spaces' guest-base, isolated apps, slots).
+            ssh-keepalive = {
+              module.name = "importer";
+              module.input = "clan-core";
+              roles.default.tags.all = { };
+              roles.default.extraModules = [ ../../hyperhermes/modules/ssh-keepalive.nix ];
+            };
             # Every machine but the installer keeps a mirror of the secrets
             # repo (../nixos/clan-secrets-mirror.nix); the installer only
             # boots from RAM and has no state to keep it in. Taken from

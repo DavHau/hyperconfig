@@ -94,6 +94,8 @@ let
 in
 {
   imports = [
+    # ssh client keepalive default (a last `Host *`)
+    ../ssh-keepalive.nix
     # Defaults for the secret paths of every agent, dex account and OIDC
     # client, by redeclaring the submodules (the options' own modules merge
     # with these).

@@ -72,6 +72,9 @@
         # every slot guest needs (nspawn, sshd with the host's keys), the
         # storage convention's tool defaults and scratch ~/.cache.
         slot = ./modules/slot;
+        # ssh client keepalive default (a last `Host *` in ssh_config);
+        # slot and local-container guests import it.
+        ssh-keepalive = ./modules/ssh-keepalive.nix;
         default = {
           imports = [
             self.nixosModules.core
