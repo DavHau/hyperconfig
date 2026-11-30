@@ -11,7 +11,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### modules/nixos
 - modules/nixos/acme-local-resolver.nix — lego's DNS-01 orders on a machine behind the home router (cm-beryl). <- som
-- modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/dave.nix, m/spaces/afk.nix
+- modules/nixos/afk-user-skills-test.nix — A user's own skill in ~/.agents/skills (./afk.nix header) survives what rewrites the Nix-managed skills (spaces' relink… <- flake.nix
+- modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/dave.nix, m/spaces/afk.nix
 - modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix, m/ipv4-forward.nix, m/spaces/agave-host.nix, m/spaces/default.nix
 - modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix
 - modules/nixos/alacritty.nix — - <- m/dave.nix
@@ -137,7 +138,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/sbox-age.nix — Shared age identity for sandboxes. <- m/dave.nix
 - modules/nixos/sbox-mullvad.nix — - <- m/dave.nix
 - modules/nixos/sbox-omp-worktrees.nix — omp task-isolation worktrees inside sbox live on the projects' filesystem. <- m/sbox.nix
-- modules/nixos/sbox.nix — sbox: the bubblewrap sandbox for agent harnesses (afk/omp, claude) and direnv on Dave's machines. Persisted dirs, key-f… <- bam, cm-pi, edi, joy, nas, m/dave.nix
+- modules/nixos/sbox.nix — sbox: the bubblewrap sandbox for agent harnesses (afk/omp, claude) and direnv on Dave's machines. Persisted dirs, key-f… <- bam, cm-pi, edi, joy, nas, m/afk-user-skills-test.nix, m/dave.nix
 - modules/nixos/security-fixes.nix — Fleet-wide package security overrides made by the unattended security jobs. <- m/common.nix
 - modules/nixos/shell-aliases.nix — - <- m/shell-profile.nix
 - modules/nixos/shell-profile.nix — Dave's default shell profile, for every place he gets a shell: <- m/dave.nix, m/spaces/guest-base.nix

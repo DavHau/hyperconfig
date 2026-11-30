@@ -33,6 +33,17 @@
 # file form of `--config`), which afk's wrapper leaves alone and omp merges
 # ABOVE the user's config.yml: the user (or an agent editing its own
 # config.yml) cannot switch these back on.
+#
+# Skills: a user's (or agent's) own skill goes in ~/.agents/skills/<name>/
+# SKILL.md, the cross-harness root omp scans natively in every home. Nix
+# only ever adds per-entry store symlinks there (spaces' relink unit on
+# login removes only links into the store) and in the profile's skills/
+# (below), so real directories next to them survive deploys and logins.
+# sbox binds it read-write (./sbox.nix); spaces guests keep their whole
+# home. Not `skills.customDirectories` in config.yml: omp replaces lists
+# across layers, so a user list would drop afk's distro skill dirs
+# (superpowers). omp ignores ~/.omp/agent/skills (bare omp's profile),
+# ~/.claude/skills and ~/.pi/agent/skills under afk.
 let
   common = import ./omp-common.nix { inherit pkgs inputs lib config; };
   cfg = config.hyper.afk;

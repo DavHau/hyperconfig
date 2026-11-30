@@ -12,6 +12,12 @@
     inputs.sbox.nixosModules.default
     ./sbox-omp-worktrees.nix
   ];
+  # binds are --bind-try: a missing ~/.agents/skills would be skipped and
+  # the sandbox's copy lost with the session, so every user manager makes
+  # it (joy and fresh users have no spaces relink unit doing so). Runs
+  # when the user manager starts: after the first deploy, at the next
+  # login or reboot.
+  systemd.user.tmpfiles.rules = [ "d %h/.agents/skills 0755 - - -" ];
   programs.direnv.sandbox.enable = true;
   programs.sbox = {
     enable = true;
@@ -37,6 +43,12 @@
       # afk (afk.nix) runs under OMP_PROFILE=afk; it is the only omp harness
       # on dave's machines since the pi.nix / pi-superpowers.nix wrappers went.
       "$HOME/.omp/profiles/afk/agent" = {};
+      # The user's own Agent Skills (omp/afk, pi and the spaces relink unit
+      # all use it; ./afk.nix header): without this bind a sandboxed agent
+      # sees none of them and a skill it writes there dies with the
+      # session. Read-write, as the afk profile above already is (its
+      # rules/ and extensions/ reach every later session too).
+      "$HOME/.agents/skills" = {};
       "$HOME/.local/share/zoxide" = {};
       "$HOME/.claude/.credentials.json" = {};
       "$HOME/.claude.json" = {};

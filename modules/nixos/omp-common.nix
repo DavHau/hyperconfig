@@ -190,6 +190,13 @@ in rec {
     2. Make the formatting/fix changes.
     3. `jj squash` to fold changes into the parent (the target commit).
 
+    ## Your own skills
+
+    Save a skill you create as `~/.agents/skills/<name>/SKILL.md` (not
+    `~/.claude/skills` or the profile's `skills/`, whatever another skill
+    says): that directory is yours, kept across deploys and sessions, and
+    loaded by every later session.
+
     ## Bugs in dependencies
 
     When a bug is in third-party software, first check its newer releases, issues and PRs for a report or fix of it, and prefer adopting that (version bump, upstream patch) over writing a patch yourself.

@@ -449,6 +449,13 @@
           self = inputs.hyperhermes;
           nixPackage = self.nixosConfigurations.som.config.nix.package;
         };
+        # A user's own skill in ~/.agents/skills survives relinks and
+        # switches and afk lists it, on the host and inside sbox.
+        afk-user-skills =
+          import ./modules/nixos/afk-user-skills-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit inputs;
+          };
         # infra-space's containers on two members, root on a third machine.
         infra-space =
           import ./modules/nixos/infra-space/test.nix {
