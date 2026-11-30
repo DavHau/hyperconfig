@@ -41,6 +41,8 @@
     # nix-housing needs Landlock ABI 9 (Linux >= 7.1); 6.18 LTS only has ABI 7.
     ../../modules/nixos/kernel-latest-zfs.nix
     ../../modules/nixos/oomd.nix
+    # T3 Code, the GUI control plane for agents, with omp (afk) as provider.
+    ../../modules/nixos/t3code.nix
     # The fleet-managing container (also on som). Its desktop app is
     # ../../modules/nixos/dave-desktop's (a container of its own).
     ../../modules/nixos/infra-space

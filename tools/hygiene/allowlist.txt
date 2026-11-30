@@ -36,6 +36,7 @@ dangling modules/home-manager/firefox.nix ./blank.html       # commented-out set
 dangling hyperhermes/modules/core/locked-config.nix ./.hermes/plugins  # path inside the agent's home
 dangling hyperhermes/modules/sso.nix ./A-Za-z0-9             # a regex character class
 dangling hyperhermes/pkgs/hermes-desktop/* *                 # paths inside the hermes-desktop source tree
+dangling pkgs/t3code/unwrapped.nix *                         # paths inside the T3 Code source tree (vendored llm-agents build)
 dangling machines/som/hermes-agents.nix ./hyperhermes        # the repo's hyperhermes/ dir, prose
 
 # generators: names that guard existing secrets; renaming means moving the

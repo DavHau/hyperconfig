@@ -153,6 +153,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/storagebox-sync.sh — Pull the storage box's depth archive into the vault, newest hours first. <- m/storagebox-sync.nix
 - modules/nixos/storagebox-test.nix — ./storagebox.nix against a stand-in box: <- flake.nix
 - modules/nixos/storagebox.nix — The Hetzner storage box (sub-account u632961-sub1) mounted read-only over sshfs at /mnt/storagebox — the shared depth a… <- m/storagebox-sync.nix, m/storagebox-test.nix
+- modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
 - modules/nixos/thunderbird.nix — - <- m/dave.nix
@@ -479,6 +480,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/router-cm-beryl.nix — -
 - modules/flake-parts/slot-module.nix — nixosModules.slot: the module every container slot's system imports (hyperhermes' modules/slot), exported here so slot…
 - modules/flake-parts/slot-onboard.nix — -
+- modules/flake-parts/t3code.nix — -
 - modules/flake-parts/templates.nix — -
 - modules/flake-parts/web-bench.nix — -
 - modules/flake-parts/apps.deploy-/default.nix — -

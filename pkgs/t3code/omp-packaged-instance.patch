@@ -1,0 +1,153 @@
+diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
+index 05df914323..fea65eb386 100644
+--- a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
++++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
+@@ -24,11 +24,14 @@ import * as PortScanner from "../preview/PortScanner.ts";
+ import { ServerSettingsService } from "../serverSettings.ts";
+ import {
+   DEV_REPLAY_INSTANCE_ID,
++  PACKAGED_OMP_INSTANCE_ID,
+   deriveProviderInstanceConfigMap,
+   layerSettingsWatcher,
+   providerHostLayer,
+   seedDevReplayInstance,
++  seedPackagedOmpInstance,
+ } from "./ProviderInstanceRegistryHydration.ts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as ProviderHostLive from "./ProviderHostLive.ts";
+ import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
+ 
+@@ -155,6 +158,83 @@ describe("seedDevReplayInstance", () => {
+   );
+ });
+ 
++describe("seedPackagedOmpInstance", () => {
++  const seed = (
++    command: string | undefined,
++    existing: ServerSettings["providerInstances"] = {},
++  ) =>
++    Effect.gen(function* () {
++      yield* seedPackagedOmpInstance().pipe(
++        Effect.provideService(
++          HostProcess.Environment,
++          command === undefined ? {} : { T3CODE_OMP_COMMAND: command },
++        ),
++      );
++      const settings = yield* ServerSettingsService;
++      return (yield* settings.getSettings).providerInstances[PACKAGED_OMP_INSTANCE_ID];
++    }).pipe(
++      Effect.provide(
++        Layer.mergeAll(
++          ServerConfig.layerTest(process.cwd(), { prefix: "t3-omp-seed-" }),
++          ServerSettingsService.layerTest({ providerInstances: existing }),
++        ).pipe(Layer.provideMerge(NodeServices.layer)),
++      ),
++    );
++
++  effectIt.effect("seeds nothing without T3CODE_OMP_COMMAND", () =>
++    seed(undefined).pipe(Effect.map((instance) => expect(instance).toBeUndefined())),
++  );
++
++  effectIt.effect("seeds a local ACP instance running <command> --mode acp", () =>
++    seed("/nix/store/x-afk/bin/afk").pipe(
++      Effect.map((instance) => {
++        expect(instance?.driver).toBe(ProviderDriverKind.make("acpRegistry"));
++        expect(instance?.displayName).toBe("oh-my-pi");
++        expect(instance?.config).toEqual({
++          source: "local",
++          commandPath: "/nix/store/x-afk/bin/afk",
++          commandArgs: ["--mode", "acp"],
++        });
++      }),
++    ),
++  );
++
++  effectIt.effect("never rewrites an existing omp instance", () =>
++    seed("/run/current-system/sw/bin/afk", {
++      [PACKAGED_OMP_INSTANCE_ID]: {
++        driver: ProviderDriverKind.make("acpRegistry"),
++        displayName: "My omp",
++        enabled: false,
++        config: {
++          source: "local",
++          commandPath: "/opt/omp/bin/omp",
++          commandArgs: ["--mode", "acp", "--no-lsp"],
++        },
++      },
++    }).pipe(
++      Effect.map((instance) => {
++        expect(instance?.displayName).toBe("My omp");
++        expect(instance?.enabled).toBe(false);
++        expect(instance?.config).toEqual({
++          source: "local",
++          commandPath: "/opt/omp/bin/omp",
++          commandArgs: ["--mode", "acp", "--no-lsp"],
++        });
++      }),
++    ),
++  );
++
++  effectIt.effect("leaves a user's own non-ACP instance named omp alone", () =>
++    seed("/nix/store/x-afk/bin/afk", {
++      [PACKAGED_OMP_INSTANCE_ID]: { driver: ProviderDriverKind.make("pi"), displayName: "Mine" },
++    }).pipe(
++      Effect.map((instance) =>
++        expect(instance).toEqual({ driver: ProviderDriverKind.make("pi"), displayName: "Mine" }),
++      ),
++    ),
++  );
++});
++
+ describe("layerSettingsWatcher", () => {
+   const provider = (label: string) => ({
+     [SecretProviderId.make("personal")]: {
+diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
+index 1e882e3796..39071db8e8 100644
+--- a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
++++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
+@@ -127,6 +127,35 @@ export const seedDevReplayInstance = Effect.fn(
+   });
+ });
+ 
++export const PACKAGED_OMP_INSTANCE_ID = ProviderInstanceId.make("omp");
++
++/**
++ * Packagers (Nix) can ship oh-my-pi as a ready local ACP agent: when
++ * T3CODE_OMP_COMMAND names its executable (`omp`, or a distribution of it
++ * such as `afk`), an `omp` instance running `<command> --mode acp` is added
++ * once, if absent. It is never rewritten afterwards, so the user's edits
++ * (another command, extra arguments, turning it off) stay; a removed
++ * instance comes back at the next start, so turn it off instead.
++ */
++export const seedPackagedOmpInstance = Effect.fn(
++  "ProviderInstanceRegistryHydration.seedPackagedOmpInstance",
++)(function* () {
++  const commandPath = (yield* HostProcess.Environment)["T3CODE_OMP_COMMAND"]?.trim();
++  if (!commandPath) return;
++  const serverSettings = yield* Settings.ServerSettingsService;
++  const settings = yield* serverSettings.getSettings;
++  if (settings.providerInstances[PACKAGED_OMP_INSTANCE_ID] !== undefined) return;
++  yield* serverSettings.updateProviderInstance({
++    operation: "create",
++    instanceId: PACKAGED_OMP_INSTANCE_ID,
++    instance: {
++      displayName: "oh-my-pi",
++      driver: ProviderDriverKind.make("acpRegistry"),
++      config: { source: "local", commandPath, commandArgs: ["--mode", "acp"] },
++    },
++  });
++});
++
+ // A label is display-only, so only kind and config can change what a vault returns.
+ const vaultConfigs = (settings: ServerSettings) =>
+   Object.entries(settings.secretProviders).map(([id, { kind, config }]) => [id, kind, config]);
+@@ -182,6 +211,9 @@ export const layer: Layer.Layer<
+     yield* seedDevReplayInstance().pipe(
+       Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
+     );
++    yield* seedPackagedOmpInstance().pipe(
++      Effect.catchCause((cause) => Effect.logWarning("Packaged omp agent unavailable", cause)),
++    );
+     // Subscribe before the seed read so saves during registry construction are queued.
+     const settingsChanges = yield* serverSettings.subscribeChanges;
+     const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
