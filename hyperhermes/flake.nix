@@ -58,6 +58,8 @@
         dashboards = ./modules/dashboards;
         publish = ./modules/publish;
         mail = ./modules/mail;
+        # One shared speech-to-text server for every agent's voice notes.
+        stt = ./modules/stt;
         vault-request = ./modules/vault-request;
         # Our signed builds of the Hermes phone apps, served for Obtainium.
         android-apps = ./modules/android-apps.nix;
@@ -84,6 +86,7 @@
             self.nixosModules.dashboards
             self.nixosModules.publish
             self.nixosModules.mail
+            self.nixosModules.stt
             self.nixosModules.vault-request
             self.nixosModules.android-apps
             self.nixosModules.slots
@@ -197,6 +200,9 @@
         # without the host's sign-in.
         android-apps = import ./checks/android-apps { inherit pkgs self; };
         mail = import ./checks/mail { inherit pkgs self; };
+        # The shared STT server: en/de/th voice notes through an agent's own
+        # hermes, access for agents only, no network for the server.
+        stt = import ./checks/stt { inherit pkgs self; };
         # A request link, the signed-in owner saving a test card into the
         # agent's vault, and the refusals (reuse, cross-site, another
         # agent's owner).

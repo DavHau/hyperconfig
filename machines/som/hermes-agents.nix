@@ -97,6 +97,9 @@ in
     # vault_request: an agent asks its owner for a missing card, login or
     # address through a one-time link behind its dashboard's sign-in.
     inputs.hyperhermes.nixosModules.vault-request
+    # Voice notes of every agent: one shared Whisper large-v3-turbo on
+    # som's CPU, language among en/de/th (services.hyperhermes.stt below).
+    inputs.hyperhermes.nixosModules.stt
     inputs.hyperhermes.nixosModules.clan
     # rsync uploads from other machines into agents' workspaces
     ../../modules/nixos/agent-upload
@@ -564,6 +567,13 @@ in
   # untrusted (prompt-injectable): no namespaces, setuid or io_uring for
   # them and their tools (the option's description lists what that costs).
   services.hyperhermes.hardening.enable = true;
+
+  # Speech-to-text for every agent's voice notes: one Whisper
+  # large-v3-turbo (int8, 8 threads x 2 at once) instead of each gateway's
+  # own `base`; ~0.3-0.5x real time on the 9950X under load, ~2 GB.
+  # som's Radeon 610M (2 CUs) loses to the CPU (whisper.cpp Vulkan: 20 s
+  # vs 10 s for 51 s of speech), so no GPU here.
+  services.hyperhermes.stt.enable = true;
 
   services.hyperhermes.browser = {
     enable = true;

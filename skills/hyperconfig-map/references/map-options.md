@@ -138,6 +138,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - services.hyperhermes.mail: hyperhermes/modules/clan.nix
 - services.hyperhermes.publish: hyperhermes/modules/publish/default.nix
 - services.hyperhermes.sso: hyperhermes/modules/sso.nix
+- services.hyperhermes.stt: hyperhermes/modules/stt/default.nix
 - services.noctalia: modules/nixos/noctalia/default.nix
 - services.spaces.niri.binds: modules/nixos/niri-spaces/niri.nix
 - services.spaces.niri.enable: modules/nixos/niri-spaces/niri.nix
