@@ -25,6 +25,8 @@
   # Project FPV, shared with adam (dave is one of its owning accounts, so
   # his own sign-in works).
   fpv.label = "fpv";
+  # Dave's Zulip bot (../../../machines/som/davhau-bot.nix).
+  davhau-bot.label = "davhau-bot";
   # The Voice PE's untrusted agent (../../../machines/som/hermes-agents.nix).
   voice = {
     label = "voice";
