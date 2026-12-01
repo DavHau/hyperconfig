@@ -471,7 +471,14 @@ class TestTools:
         fake.add_message(DAVE, "z" * 9000, dm=[BOT_ID])
         out = call(tools._read, dm_with=["20"])
         (msg,) = out["messages"]
-        assert msg["content"].endswith("[...truncated]") and len(msg["content"]) < 3100
+        assert msg["content"] == "z" * 9000  # never cut
+        # A page of long messages keeps whole ones and points at the rest.
+        for i in range(8):
+            fake.add_message(DAVE, f"{i}" * 9000, dm=[BOT_ID])
+        page = call(tools._read, dm_with=["20"], num_before=50)
+        assert all(len(m["content"]) == 9000 for m in page["messages"])
+        assert page["messages"][-1]["content"] == "7" * 9000
+        assert page["omitted_older"] > 0 and "older_page" in page
         assert call(tools._read, num_before=10_000)["count"] <= tools.MAX_PAGE
 
     def test_search_scoped(self, fake):

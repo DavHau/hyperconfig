@@ -24,7 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-MAX_LINE_CHARS = 2000
+# Whole messages only (a cut one loses its later points): older ones are
+# dropped instead, with a count, once the block passes MAX_CONTEXT_CHARS.
 MAX_CONTEXT_CHARS = 30000
 _WATERMARK_CAP = 2000
 _LOCK = threading.Lock()
@@ -55,8 +56,6 @@ def _when(ts: object) -> str:
 
 def _line(msg: dict, tag: str) -> str:
     text = str(msg.get("content") or "").strip()
-    if len(text) > MAX_LINE_CHARS:
-        text = text[:MAX_LINE_CHARS] + " [...]"
     text = text.replace("\n", "\n    ")
     name = msg.get("sender_full_name") or msg.get("sender_email") or "?"
     return f"[{tag}] {name} (user {msg.get('sender_id')}, msg {msg.get('id')}, {_when(msg.get('timestamp'))}): {text}"
@@ -82,8 +81,8 @@ def format_context(
     kept: list[str] = []
     size = 0
     for line in reversed(lines):
-        if size + len(line) > MAX_CONTEXT_CHARS:
-            kept.append(f"[{len(lines) - len(kept)} older message(s) omitted]")
+        if kept and size + len(line) > MAX_CONTEXT_CHARS:
+            kept.append(f"[{len(lines) - len(kept)} older message(s) omitted; read them with the zulip tools]")
             break
         kept.append(line)
         size += len(line) + 1

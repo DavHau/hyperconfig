@@ -54,6 +54,6 @@ in
     # de 31.1 -> 19.4, no glossary insertions into control sentences or
     # real takes, same latency; only regression one German control word.
     # Evaluation: /var/lib/hermes/infra/home/cache/scratch/stt-eval/ (prompt C).
-    spaces.voxtype.initialPrompt = "Dave dictates to his Claude Codes about hyperconfig, his NixOS fleet. Glossary: Grafana, Mimir, SearXNG, Nextcloud, pocket-id, OIDC, Mullvad, Tailscale, WireGuard, ZeroTier, Yggdrasil, nftables, tang, Clevis, LUKS, ZFS, nspawn, sudo, systemd, nixpkgs, flake.lock, Home Assistant, ESPHome, Wyoming, Whisper, voxtype, OpenRouter, TeamClaude, Claude, afk, omp, Ghostty, Noctalia, niri, jj, clan vars, hyperhermes, infra-space, dave-hermes. Machines: amy, vit, som, bam, edi, sgp, nas, joy, cm-pi.";
+    spaces.voxtype.initialPrompt = "Dave dictates to his Claude Codes about hyperconfig, his NixOS fleet. Glossary: Grafana, Mimir, SearXNG, Nextcloud, pocket-id, OIDC, Mullvad, Tailscale, WireGuard, ZeroTier, Yggdrasil, nftables, tang, Clevis, LUKS, ZFS, nspawn, sudo, systemd, nixpkgs, flake.lock, Home Assistant, ESPHome, Wyoming, Whisper, voxtype, OpenRouter, TeamClaude, Claude, afk, omp, Ghostty, Noctalia, niri, jj, clan vars, hyperhermes, infra-space, dave-hermes, DavHau. Machines: amy, vit, som, bam, edi, sgp, nas, joy, cm-pi.";
   };
 }
