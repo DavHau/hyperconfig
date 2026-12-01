@@ -47,5 +47,12 @@ message: `nix run .#hermes-onboard -- som <name>` (tools/hermes-onboard).
 - Host-wide `services.hyperhermes.settings` reach every agent on som.
 - `teamclaude` client keys: `hyper.teamclaudeGateway.clientKeys` in
   hermes-agents.nix -> `modules/nixos/teamclaude-gateway/`.
+- Forge API logins (`tea`) for an agent:
+  `hyper.hermesForges.<agent>.<host> = { user; tokenFile; }`
+  (`modules/nixos/hermes-agent-forges.nix`, sharing the spaces'
+  `modules/nixos/spaces/forge-cli.nix`; unit
+  `hermes-agent-forges-<agent>`, config in
+  `/run/hermes-agent-forges/<agent>/tea/`); example and Zulip front-end:
+  `machines/som/davhau-bot.nix`.
 - infra-space's own hermes is NOT here: `modules/nixos/infra-space/hermes.nix`
   (container, lockedConfig, skills via `nixSkills`).

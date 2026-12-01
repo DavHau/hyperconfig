@@ -21,7 +21,9 @@
 #   - the web tools (hyperhermes.nixosModules.browser).
 #
 # Messengers (Telegram, ...) are not declared here: each agent's owner
-# connects them on the Channels page of the agent's dashboard.
+# connects them on the Channels page of the agent's dashboard. Zulip, which
+# hermes has no channel of its own for, is declared per agent
+# (hyperhermes' nixosModules.zulip; davhau-bot: ./davhau-bot.nix).
 {
   config,
   inputs,
@@ -37,6 +39,7 @@ let
     "chris"
     "daniel"
     "dave-hermes"
+    "davhau-bot"
     "domi"
     "egg"
     "fpv"
@@ -133,6 +136,12 @@ in
     ../../modules/nixos/users/stefan-vault.nix
     # Agents with `teamclaude.enable` reach Claude through som's TeamClaude.
     inputs.hyperhermes.nixosModules.teamclaude
+    # Zulip as an agent's chat front-end and tools (davhau-bot).
+    inputs.hyperhermes.nixosModules.zulip
+    # Agents' forge API logins (`tea`), e.g. davhau-bot's on git.geninf.io.
+    ../../modules/nixos/hermes-agent-forges.nix
+    # davhau-bot's Zulip and Gitea access.
+    ./davhau-bot.nix
   ];
 
   # The infra agent delegates browsing to children (they inherit its toolsets).
@@ -374,6 +383,18 @@ in
         teamclaude.enable = true;
         # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
         openrouter = true;
+      };
+
+      # davhau-bot: Dave's bot on the geninf Zulip with Gitea access on
+      # git.geninf.io (./davhau-bot.nix). It acts on other people's chat
+      # content, so no vault, wallet, REA, GPU account on vit or LAN
+      # (./hermes-agents-data.nix). ssh with Dave's admin keys. Web search,
+      # extract and the Camofox browser stay (hyperhermes' per-agent
+      # browser.enable would drop all web tools, not only the browser).
+      davhau-bot = {
+        description = "davhau-bot - Dave's Zulip bot on zulip.geninf.io with Gitea access on git.geninf.io";
+        sshKeys = adminKeys;
+        mail.enable = false;
       };
 
       # daniel-meli: a second agent of Daniel's. In

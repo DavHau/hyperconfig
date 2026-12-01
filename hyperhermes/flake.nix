@@ -61,6 +61,8 @@
         # One shared speech-to-text server for every agent's voice notes.
         stt = ./modules/stt;
         vault-request = ./modules/vault-request;
+        # Zulip as an agent's chat front-end and tools (agents.<name>.zulip).
+        zulip = ./modules/zulip;
         # Our signed builds of the Hermes phone apps, served for Obtainium.
         android-apps = ./modules/android-apps.nix;
         # Agent slots (a NixOS container per agent) on container-slots,
@@ -91,6 +93,7 @@
             self.nixosModules.mail
             self.nixosModules.stt
             self.nixosModules.vault-request
+            self.nixosModules.zulip
             self.nixosModules.android-apps
             self.nixosModules.slots
           ];
@@ -210,6 +213,9 @@
         # agent's vault, and the refusals (reuse, cross-site, another
         # agent's owner).
         vault-request = import ./checks/vault-request { inherit pkgs self hermesPackage; };
+        # A Zulip bot agent against a fake Zulip: one reply per allowed
+        # mention or DM, strangers ignored, the allowlist across a restart.
+        zulip = import ./checks/zulip { inherit pkgs self; };
         # The vault out of the agent's reach: migration, refusals, fills.
         vault-broker = import ./checks/vault-broker { inherit pkgs self; };
         slots = import ./checks/slots { inherit pkgs self; };
@@ -229,6 +235,12 @@
         # Offline: with HERMES_GATEWAY_MANAGED_UNIT, no client or
         # `gateway run` starts a gateway beside the agent's unit.
         managed-unit = import ./checks/managed-unit { inherit pkgs hermesPackage; };
+        # Offline: the Zulip plugin's tests (upstream's, adapted) and
+        # hyperhermes' (gating, allowlist, context, tools) on a fake Zulip.
+        zulip-plugin = import ./checks/zulip-plugin {
+          inherit pkgs hermesPackage;
+          plugin = pkgs.callPackage ./pkgs/hermes-zulip-plugin { };
+        };
         # Offline: memory.background_consolidation "auto" applies the
         # background review's patch/remove with a snapshot; "stage" stages.
         memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage; };

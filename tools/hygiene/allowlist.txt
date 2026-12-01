@@ -23,6 +23,7 @@ dangling modules/nixos/infra-space/security-jobs/guard-test.nix  # paths inside 
 dangling modules/nixos/security-fixes/overlays.nix ./CVE-2026-12345.patch  # the example in its header comment
 dangling modules/nixos/infra-space/test.nix ../testbox       # VM-side path
 dangling modules/nixos/entity-storage/test.nix *             # VM-side path
+dangling hyperhermes/checks/zulip-plugin/default.nix ./zulip-platform  # link made inside the check's build dir
 dangling modules/nixos/afk.nix ../afk                        # sibling checkout ~/afk (flake input)
 dangling modules/nixos/ntop.nix ../ntop                      # sibling checkout ~/ntop (flake input)
 dangling modules/nixos/teamclaude-gateway/default.nix ../geninf/project-zero  # sibling checkout

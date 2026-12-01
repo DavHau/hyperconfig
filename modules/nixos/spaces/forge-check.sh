@@ -1,5 +1,6 @@
-# Post-deploy check of a space's forge logins (./forges.nix), run in the
-# space as its user: `space-forge-check`. For every login of tea's config:
+# Post-deploy check of tea's forge logins (./forge-cli.nix), run as their
+# user: `space-forge-check` in a space, `hermes-forge-check` as a hermes agent
+# (../hermes-agent-forges.nix). For every login of tea's config:
 # the API answers /api/v1/user with the expected bot account (so the token
 # from the credential is valid), and lists the repositories that account
 # can push to (the ones it can open and merge PRs in). Exit 1 if any login

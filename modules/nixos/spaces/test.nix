@@ -433,6 +433,9 @@ pkgs.testers.runNixOSTest {
               conf = f"/run/{name}/tea/tea/config.yml"
               out = space_root(name, f"stat -c '%a %U' {conf}").strip()
               assert out == f"600 {name}", out
+              # written as the user, in a dir systemd made: only tea/tea is theirs
+              out = space_root(name, f"stat -c '%a %U' /run/{name}/tea /run/{name}/tea/tea").split()
+              assert out == ["755", "root", "700", name], out
               out = space_root(name, f"findmnt -n -o TARGET,FSTYPE -T {conf}").split()
               assert out == ["/run", "tmpfs"], out
               # what the agent sees, without the network

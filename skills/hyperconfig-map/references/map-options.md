@@ -40,6 +40,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.execUsage: modules/nixos/exec-usage/default.nix
 - hyper.firmwareOnly: modules/nixos/firmware-only.nix
 - hyper.geninfSpace.ciToken: modules/nixos/spaces/geninf-space.nix
+- hyper.hermesForges: modules/nixos/hermes-agent-forges.nix
 - hyper.homePrinterHost: modules/nixos/home-printer-host.nix
 - hyper.infraSpace: modules/nixos/infra-space/default.nix
 - hyper.infraSpace.agentTools.browser: modules/nixos/infra-space/agent-tools.nix
@@ -124,7 +125,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - security.takedown.eligible: modules/nixos/security-takedown/default.nix
 - services.container-slots: hyperhermes/modules/container-slots-storage/default.nix, hyperhermes/modules/container-slots.nix
 - services.hyperhermes: hyperhermes/modules/core/options.nix, hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/mail/default.nix, hyperhermes/modules/rea/default.nix, hyperhermes/modules/slots/default.nix, hyperhermes/modules/teamclaude.nix, hyperhermes/modules/wallet/default.nix
-- services.hyperhermes.agents: hyperhermes/modules/browser/camofox.nix, hyperhermes/modules/browser/ocr.nix, hyperhermes/modules/browser/options.nix, hyperhermes/modules/browser/residential-proxy.nix, hyperhermes/modules/browser/searxng.nix, hyperhermes/modules/browser/web-access-skill.nix, hyperhermes/modules/browser/web-extract.nix, hyperhermes/modules/clan.nix, hyperhermes/modules/core/remotes.nix, hyperhermes/modules/core/vault-broker.nix, hyperhermes/modules/dashboards/default.nix, hyperhermes/modules/publish/default.nix, hyperhermes/modules/vault-request/default.nix, hyperhermes/modules/vault-request/owner.nix, machines/som/hermes-inference.nix
+- services.hyperhermes.agents: hyperhermes/modules/browser/camofox.nix, hyperhermes/modules/browser/ocr.nix, hyperhermes/modules/browser/options.nix, hyperhermes/modules/browser/residential-proxy.nix, hyperhermes/modules/browser/searxng.nix, hyperhermes/modules/browser/web-access-skill.nix, hyperhermes/modules/browser/web-extract.nix, hyperhermes/modules/clan.nix, hyperhermes/modules/core/remotes.nix, hyperhermes/modules/core/vault-broker.nix, hyperhermes/modules/dashboards/default.nix, hyperhermes/modules/publish/default.nix, hyperhermes/modules/vault-request/default.nix, hyperhermes/modules/vault-request/owner.nix, hyperhermes/modules/zulip/default.nix, machines/som/hermes-inference.nix
 - services.hyperhermes.androidApps: hyperhermes/modules/android-apps.nix
 - services.hyperhermes.browser: hyperhermes/modules/browser/options.nix
 - services.hyperhermes.browser.extraServers: hyperhermes/modules/browser/camofox.nix
@@ -161,6 +162,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - vaultRequest.enable: hyperhermes/modules/vault-request/default.nix
 - wallet.enable: hyperhermes/modules/wallet/default.nix
 - zfsKeylocationSync: modules/nixos/zfs-keylocation-sync/default.nix
+- zulip: hyperhermes/modules/zulip/default.nix
 
 ## Clan vars generators declared (generator -> file)
 
@@ -169,6 +171,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - clan-secrets-pull: modules/nixos/clan-secrets-mirror.nix
 - dave-hermes-nmm-root-ssh: machines/som/dave-hermes-nmm.nix
 - dave-hermes-nmm-ssh: machines/som/dave-hermes-nmm.nix
+- davhau-bot-gitea: machines/som/davhau-bot.nix
+- davhau-bot-zulip: machines/som/davhau-bot.nix
 - evomi-account: modules/nixos/residential-proxy/default.nix
 - evomi-proxy: modules/nixos/residential-proxy/default.nix
 - grafana-telegram: modules/nixos/monitoring-alerts.nix

@@ -8,7 +8,12 @@
   The token never reaches the persistent home: tea keeps tokens only inline
   in its config, so <name>-forge-cli.service writes that config (0600, the
   user) to /run/<name>/tea/tea/config.yml on the guest's tmpfs, from the
-  credentials, at every boot; `tea` on PATH is a wrapper pointing
+  credentials, at every boot. The unit runs as the user and reads the
+  user's own credential files (/run/<name>/secrets, ./guest-base.nix), so a
+  symlink planted there yields only what the user could read anyway;
+  systemd creates tea/tea (0700 the user, kept after the oneshot) under
+  root-owned parents, so root never writes into a directory the user
+  owns. `tea` on PATH is a wrapper pointing
   XDG_CONFIG_HOME there (only for tea). Logins are named after the forge's
   host and match git remotes on it (ssh_host), so in a checkout tea picks
   the right forge by itself; `--login <host>` elsewhere. A `tea login add`
@@ -17,7 +22,8 @@
 
   `space-forge-check` (./forge-check.sh): after a deploy, in the space,
   checks that each login authenticates as its bot and lists the
-  repositories it can push to.
+  repositories it can push to. These pieces are shared with som's hermes
+  agents (./forge-cli.nix).
 
   The agent's how-to is the forge-prs skill (./forge-prs-skill/SKILL.md),
   linked into afk's skills by ./afk.nix.
@@ -30,53 +36,14 @@
 }:
 let
   cfg = config.space;
+  forgeCli = import ./forge-cli.nix { inherit lib pkgs; };
   runDir = "/run/${cfg.name}/tea";
   configFile = "${runDir}/tea/config.yml";
 
-  template = pkgs.writeText "${cfg.name}-tea-logins.json" (
-    builtins.toJSON {
-      logins = map (host: {
-        name = host;
-        url = "https://${host}";
-        ssh_host = host;
-        inherit (cfg.forges.${host}) user credential;
-        default = host == cfg.defaultForge;
-        # no /version round trip before every command (as `tea login add`
-        # with its default `--no-version-check`)
-        version_check = false;
-      }) (lib.attrNames cfg.forges);
-    }
-  );
-
-  writeConfig = pkgs.writeShellApplication {
-    name = "${cfg.name}-forge-cli-config";
-    runtimeInputs = [
-      pkgs.jq
-      pkgs.coreutils
-    ];
-    text = builtins.readFile ./forge-cli-config.sh;
-  };
-
-  tea = pkgs.symlinkJoin {
-    name = "tea-${cfg.name}";
-    paths = [ pkgs.tea ];
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-    postBuild = ''
-      wrapProgram $out/bin/tea --set XDG_CONFIG_HOME ${runDir}
-    '';
-  };
-
-  check = pkgs.writeShellApplication {
-    name = "space-forge-check";
-    runtimeInputs = [
-      tea
-      pkgs.jq
-    ];
-    text = ''
-      set -- ${configFile}
-    ''
-    + builtins.readFile ./forge-check.sh;
-  };
+  template = forgeCli.template "${cfg.name}-tea-logins.json" cfg.forges cfg.defaultForge;
+  writeConfig = forgeCli.writeConfig "${cfg.name}-forge-cli-config";
+  tea = forgeCli.tea "tea-${cfg.name}" runDir;
+  check = forgeCli.check "space-forge-check" tea configFile;
 in
 {
   options.space.forges = lib.mkOption {
@@ -134,9 +101,14 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
+        User = cfg.user;
+        Group = cfg.user;
+        # tea/tea only, owned by the user; /run/<name> (root 0755) comes
+        # from <name>-secrets, /run/<name>/tea is created root-owned 0755.
+        RuntimeDirectory = "${cfg.name}/tea/tea";
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = true;
         ExecStart = pkgs.writeShellScript "${cfg.name}-forge-cli" ''
-          set -eu
-          ${pkgs.coreutils}/bin/install -d -m 0700 -o ${cfg.user} -g ${cfg.user} ${runDir} ${runDir}/tea
           exec ${lib.getExe writeConfig} ${template} /run/${cfg.name}/secrets ${configFile} ${cfg.user}
         '';
       };

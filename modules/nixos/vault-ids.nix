@@ -65,7 +65,8 @@
 # 1118 daniel-meli (no vault access, denied above), 1119 voice (the Voice
 # PE's untrusted agent, modules/nixos/voice-gateway), 1120 fpv (Project
 # FPV, dave's and adam's shared agent), 1121 janine, 1122 wolfgang
-# and 1123 anke (no vault access, denied above),
+# and 1123 anke (no vault access, denied above), 1124 davhau-bot (Dave's
+# Zulip bot, machines/som/davhau-bot.nix; no vault access, denied above),
 # 1200 agent,
 # 1201 slot-asof, 1202 slot-mm, 1203 infra (uid and gid; the infra-space
 # container's user, no host account: infra-space/default.nix; on members
@@ -121,6 +122,7 @@
     daniel-meli = 1118;
     wolfgang = 1122;
     anke = 1123;
+    davhau-bot = 1124;
   };
 
   config.users.groups.vault.gid = 1101;

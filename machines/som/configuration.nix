@@ -343,9 +343,8 @@ in
   # Container slots for other repos to deploy into (hyperhermes'
   # nixosModules.container-slots, generic). enp6s0 is a port of br0, which
   # keeps its MAC and som's DHCP/SLAAC addresses (networking.publicIPv6
-  # above). Add a slot as `slots.<name> = { id; mode; }`; ids 4..23 and 25: agent
-  # slots (slotIds below), 24: ./stefan-pq.nix, next free 26. Inbound from
-  # the internet needs an allow rule for the slot's v6 on both routers, AIS ZTE first, then Beryl:
+  # above). Add one as `slots.<name> = { id; mode; }` (agents: slotIds below; 24: ./stefan-pq.nix).
+  # Inbound from the internet needs the slot's v6 allowed on both routers, AIS ZTE first, then Beryl:
   #   router-ais ipv6-rules add --address <v6> --name <slot>
   #   router-cm-beryl -J root@som.d ipv6-rules add --address <v6> --name <slot>
   # router-ais needs the LAN (192.168.1.1, Host header must be that IP):
@@ -535,6 +534,7 @@ in
         janine = 25;
         wolfgang = 26;
         anke = 27;
+        davhau-bot = 28;
       };
       # Container names are capped at 11 chars (nspawn veth names,
       # hyperhermes container-slots); longer agent names get a short one

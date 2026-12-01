@@ -58,6 +58,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-jj.nix — jj workspace support for herdr via the community herdr-jj plugin (OliverGilan/herdr-jj, MIT): <- m/dave.nix, m/spaces/instance.nix, m/spaces/test.nix
 - modules/nixos/herdr-package.nix — herdr (from llm-agents), with its remote-connection timeouts sized for Dave's laptop on hotel Wi-Fi / phone hotspot / 4… <- m/herdr-jj.nix, m/noctalia-herdr-sound/default.nix
 - modules/nixos/herdr-pin-config.py — - <- m/herdr-jj.nix
+- modules/nixos/hermes-agent-forges.nix — Forge API access for som's hermes agents: <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-gpu-host.nix — GPU host for som's hermes agents: <- vit
 - modules/nixos/home-manager.nix — home-manager as a NixOS module on Dave's desktops (shared settings for every home-manager user; <- m/dave.nix
 - modules/nixos/home-printer-host.nix — home-printer-host: serves the home printer/scanner that is plugged into this host by USB (model-agnostic: any IPP-over-… <- machines/bam/printer.nix, m/scan-trigger/test.nix
@@ -381,12 +382,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
 - modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/spaces/agave-host.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, m/spaces/host.nix, +4
-- modules/nixos/spaces/forge-check.sh — Post-deploy check of a space's forge logins (./forges.nix), run in the space as its user: <- m/spaces/forges.nix
-- modules/nixos/spaces/forge-cli-config.sh — Writes tea's config for the space's user: <- m/spaces/forges.nix
+- modules/nixos/spaces/forge-check.sh — Post-deploy check of tea's forge logins (./forge-cli.nix), run as their user: <- m/hermes-agent-forges.nix, m/spaces/forge-cli.nix, m/spaces/forges.nix
+- modules/nixos/spaces/forge-cli-config.sh — Writes tea's config for a user: <- m/spaces/forge-cli.nix
+- modules/nixos/spaces/forge-cli.nix — tea (Gitea's CLI) logins for a bot account on Gitea/Forgejo forges, as functions shared by the spaces' forge logins (./… <- m/hermes-agent-forges.nix, m/spaces/forges.nix
 - modules/nixos/spaces/forge-host-keys.nix — The forges' ssh host keys, as `programs.ssh.knownHosts` entries: <- m/git.nix, m/infra-space/guest.nix, m/spaces/agave-host.nix, m/spaces/geninf-space.nix
-- modules/nixos/spaces/forges.nix — Pull requests from a space: <- m/spaces/geninf-space.nix, m/spaces/guest.nix
+- modules/nixos/spaces/forges.nix — Pull requests from a space: <- m/hermes-agent-forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix
 - modules/nixos/spaces/geninf-space.nix — The geninf-space: an agent's place for generational-infrastructure's work: its own clan (gi-infra: the repository on gi… <- m/spaces/default.nix, m/spaces/forges.nix, m/spaces/guest.nix
-- modules/nixos/spaces/guest-base.nix — The base of every space's guest system (infra-space's ../infra-space/guest.nix and the named spaces' ./guest.nix import… <- m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/guest.nix, m/spaces/instance.nix, m/spaces/publish-guest.nix, m/spaces/publish.nix
+- modules/nixos/spaces/guest-base.nix — The base of every space's guest system (infra-space's ../infra-space/guest.nix and the named spaces' ./guest.nix import… <- m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/forges.nix, m/spaces/guest.nix, m/spaces/instance.nix, m/spaces/publish-guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/guest.nix — What a named space's guest has beyond the core every space shares (./instance.nix: <- m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, m/spaces/guest-base.nix
 - modules/nixos/spaces/herdr-space-machines.py — - <- m/spaces/client.nix
 - modules/nixos/spaces/host.nix — The host side of one space container: <- m/dave-desktop/isolated-apps.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/default.nix, m/space-gui/default.nix, m/space-gui/test.nix, m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/guest-base.nix, +5
@@ -581,6 +583,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/wallet/default.nix — One shared Bitcoin/Lightning wallet for the agents that opt in (services.hyperhermes.agents.<name>.wallet.enable):
 - hyperhermes/modules/wallet/phoenixd.nix — phoenixd 0.9.3 segfaults in ld.so (dl_main) before main: <- hyperhermes/modules/wallet/default.nix
 - hyperhermes/modules/wallet/skill/SKILL.md — Send and receive bitcoin over Lightning (invoices, Lightning addresses, offers, LNURL) or on-chain, check the balance an <- hyperhermes/modules/wallet/default.nix
+- hyperhermes/modules/zulip/default.nix — Zulip as an agent's chat front-end and as tools (`services.hyperhermes.agents.<name>.zulip`):
+- hyperhermes/modules/zulip/skill/SKILL.md — "Use when you work on Zulip: answering an @-mention or DM, reading or searching streams, topics and DMs, posting, or cha <- hyperhermes/modules/zulip/default.nix
 ### tools/clan-unlock
 - tools/clan-unlock/clan-unlock.sh — - <- tools/clan-unlock/default.nix
 - tools/clan-unlock/default.nix — clan-unlock <machine>: feed a machine waiting for its disk passphrase, over ssh into its initrd. Where it is, which pas… <- modules/flake-parts/clan-unlock.nix

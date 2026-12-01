@@ -1,0 +1,147 @@
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -45,18 +45,30 @@
+ 
+ _ensure_hermes_importable()
+ 
++# hyperhermes: the adapter ignores senders off the allowlist; the upstream
++# tests' senders (5, 200, 300) are the seed here. Tests of the allowlist set
++# their own.
++os.environ.setdefault("ZULIP_ALLOWED_USERS", "5,200,300")
++
++
++def load_plugin_package(name: str = "zulip-platform"):
++    """Import ``zulip-platform/`` as the package ``plugin_<name>`` (hermes imports
++    a user plugin as a package too; hyperhermes' adapter imports its siblings)."""
++    pkg_name = f"plugin_{name.replace('-', '_')}"
++    if pkg_name in sys.modules:
++        return sys.modules[pkg_name]
++    spec = importlib.util.spec_from_file_location(
++        pkg_name, _PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(_PLUGIN_DIR)])
++    package = importlib.util.module_from_spec(spec)
++    sys.modules[pkg_name] = package
++    spec.loader.exec_module(package)
++    return package
++
+ 
+ def load_plugin_adapter(name: str = "zulip-platform"):
+-    """Import ``zulip-platform/adapter.py`` under ``plugin_adapter_<name>`` so it
+-    cannot collide with any other ``adapter`` module in sys.modules."""
+-    file = _PLUGIN_DIR / "adapter.py"
+-    module_name = f"plugin_adapter_{name.replace('-', '_')}"
+-    if module_name in sys.modules:
+-        return sys.modules[module_name]
+-    spec = importlib.util.spec_from_file_location(module_name, file)
+-    module = importlib.util.module_from_spec(spec)
+-    sys.modules[module_name] = module
+-    spec.loader.exec_module(module)
++    """The plugin's ``adapter`` module, its platform registered."""
++    package = load_plugin_package(name)
++    module = sys.modules[f"{package.__name__}.adapter"]
+     _register_platform(module)
+     return module
+ 
+@@ -79,7 +91,8 @@
+         if k in ("name", "label", "adapter_factory", "check_fn", "validate_config",
+                  "is_connected", "required_env", "install_hint", "allowed_users_env",
+                  "allow_all_env", "max_message_length", "emoji", "pii_safe",
+-                 "platform_hint", "cron_deliver_env_var", "source")
++                 "platform_hint", "cron_deliver_env_var", "source", "display_tier",
++                 "allow_update_command", "allowlist_suppresses_pairing")
+     }
+     if not platform_registry.is_registered(entry_fields["name"]):
+         platform_registry.register(PlatformEntry(source="plugin", **entry_fields))
+--- a/tests/test_zulip_platform.py
++++ b/tests/test_zulip_platform.py
+@@ -80,6 +80,8 @@
+         "id": kw.pop("id", 1), "type": "stream", "stream_id": 7,
+         "subject": "t", "display_recipient": "general", "content": content,
+         "sender_id": 5, "sender_full_name": "Tom",
++        # hyperhermes: the trigger is Zulip's `mentioned` flag, not the text.
++        "flags": ["mentioned"] if mention else [],
+     }
+     msg.update(kw)
+     return msg
+@@ -155,6 +157,10 @@
+         assert callable(kwargs["standalone_sender_fn"])
+         assert kwargs["max_message_length"] == MAX_MESSAGE_LENGTH
+         assert kwargs["pii_safe"] is False
++        # hyperhermes: Nix-managed install, one-final-reply tier, no pairing codes.
++        assert kwargs["allow_update_command"] is False
++        assert kwargs["display_tier"] == "minimal"
++        assert kwargs["allowlist_suppresses_pairing"] is True
+ 
+ 
+ class TestZulipEnvEnablement:
+@@ -288,6 +294,7 @@
+             "sender_id": 200,
+             "sender_full_name": "Alice",
+             "sender_email": "alice@zulip.example.com",
++            "flags": ["mentioned"],
+         }
+         await self.adapter._handle_message(message)
+         assert self.adapter.handle_message.called
+@@ -326,7 +333,7 @@
+         await self.adapter._handle_message({
+             "id": 9003, "type": "stream", "stream_id": 7, "subject": "planning",
+             "display_recipient": "engineering", "content": "@**Hermes Bot** question",
+-            "sender_id": 200, "sender_full_name": "Bob",
++            "sender_id": 200, "sender_full_name": "Bob", "flags": ["mentioned"],
+         })
+         event = self.adapter.handle_message.call_args[0][0]
+         assert event.source.chat_id == "7:planning"
+@@ -345,8 +352,8 @@
+         })
+         event = self.adapter.handle_message.call_args[0][0]
+         assert event.source.chat_id == "100,200,300"
+-        # 3-participant DM → group, not 1:1 dm
+-        assert event.source.chat_type == "group"
++        # hyperhermes: every DM is one session per conversation, chat_type dm
++        assert event.source.chat_type == "dm"
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -393,18 +400,18 @@
+         assert event.text == "hello there"
+ 
+     @pytest.mark.asyncio
+-    async def test_silent_mention_stripping(self):
++    async def test_silent_mention_does_not_trigger(self):
++        # hyperhermes: a silent mention sets no `mentioned` flag, so no trigger.
+         msg = _stream_msg("", mention=False)
+         msg["content"] = "@_**Hermes Bot** quiet ping"
+         await self.adapter._handle_message(msg)
+-        event = self.adapter.handle_message.call_args[0][0]
+-        assert "Hermes Bot" not in event.text
+-        assert event.text == "quiet ping"
++        assert not self.adapter.handle_message.called
+ 
+     @pytest.mark.asyncio
+     async def test_disambiguated_mention_stripping(self):
+         msg = _stream_msg("", mention=False)
+         msg["content"] = "@**Hermes Bot|100** disambiguated"
++        msg["flags"] = ["mentioned"]
+         await self.adapter._handle_message(msg)
+         event = self.adapter.handle_message.call_args[0][0]
+         assert event.text == "disambiguated"
+@@ -513,12 +520,18 @@
+         assert len(chunks) == 3
+ 
+     @pytest.mark.asyncio
+-    async def test_send_long_message_produces_multiple_posts(self):
++    async def test_send_long_message_is_one_post_with_full_text_attached(self):
++        # hyperhermes: one message per reply; the full text rides as an upload.
+         adapter = _make_adapter()
+         adapter._api_post = AsyncMock(return_value={"result": "success", "id": 1})
++        adapter._api_post_multipart = AsyncMock(
++            return_value={"result": "success", "uri": "/user_uploads/1/ab/reply.md"})
+         result = await adapter.send("42:t", "x" * (MAX_MESSAGE_LENGTH * 2 + 5))
+         assert result.success
+-        assert adapter._api_post.call_count == 3
++        assert adapter._api_post.call_count == 1
++        content = adapter._api_post.call_args[0][1]["content"]
++        assert len(content) <= MAX_MESSAGE_LENGTH
++        assert "(/user_uploads/1/ab/reply.md)" in content
+ 
+ 
+ class TestZulipDedup:

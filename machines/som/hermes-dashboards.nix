@@ -47,6 +47,7 @@
     wolfgang = "wolfgang";
     anke = "anke";
     voice = "dave";
+    davhau-bot = "dave";
     # Project FPV, owned by dave and adam, each with his own account.
     fpv = [
       "dave"

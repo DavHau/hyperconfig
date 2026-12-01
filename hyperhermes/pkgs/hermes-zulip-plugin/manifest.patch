@@ -1,0 +1,44 @@
+--- a/plugin.yaml
++++ b/plugin.yaml
+@@ -1,4 +1,4 @@
+-name: zulip-platform
++name: zulip
+ label: Zulip
+ kind: platform
+ version: 1.0.0
+@@ -27,7 +27,7 @@
+     password: true
+ optional_env:
+   - name: ZULIP_ALLOWED_USERS
+-    description: "Comma-separated Zulip user IDs allowed to talk to the bot"
++    description: "Comma-separated Zulip user IDs allowed to talk to the bot (seed; the bot's allowlist tool adds more)"
+     prompt: "Allowed users (comma-separated user IDs)"
+     password: false
+   - name: ZULIP_ALLOW_ALL_USERS
+@@ -58,3 +58,11 @@
+     description: "Max inbound attachments per message (default: 10)"
+     prompt: "Max attachments per message"
+     password: false
++  - name: ZULIP_HISTORY_MESSAGES
++    description: "Messages of the topic/DM before a trigger given to the agent as context (default: 40, 0 = none)"
++    prompt: "Context messages per trigger"
++    password: false
++  - name: ZULIP_SUBSCRIBE
++    description: "none (default) or public: subscribe the bot to every public stream at connect"
++    prompt: "Self-subscription (none/public)"
++    password: false
+--- a/__init__.py
++++ b/__init__.py
+@@ -1,3 +1,11 @@
+-from .adapter import register
++from .adapter import register as register_platform
++from .tools import register_tools
++
++
++def register(ctx) -> None:
++    """The Zulip platform and the Zulip tools (toolset ``zulip``)."""
++    register_platform(ctx)
++    register_tools(ctx)
++
+ 
+ __all__ = ["register"]

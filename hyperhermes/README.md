@@ -26,6 +26,7 @@ store path.
 | `wallet` | one shared phoenixd Lightning wallet for agents with `wallet.enable` |
 | `vault-request` | the `vault_request` tool and skill: an agent asks its owner for a missing card, login or address with a one-time link, `<dashboard>/vault/<id>` (30 min, single use), behind the dashboard's sign-in; the values go from the page straight into the agent's encrypted hermes vault, never through the chat; on for every agent with a dashboard unless `lockedConfig` (`agents.<name>.vaultRequest.enable = false` leaves one out) |
 | `rea` | REA reverse engineering for agents with `rea.enable`: its MCP server, the `rea` CLI with Ghidra and the other analysis tools, its skill |
+| `zulip` | Zulip as an agent's chat front-end and tools (`agents.<name>.zulip.enable`, see [Zulip](#zulip)) |
 | `teamclaude` | an agent's Anthropic traffic through a TeamClaude gateway |
 | `claude-auth` | Claude Pro/Max OAuth for the agents (vendored hermes-claude-auth) |
 | `desktop` | the hermes-desktop app (each agent's hosted dashboard, OAuth) on a workstation |
@@ -116,12 +117,49 @@ secrets; `lib.clan` has the per-agent ones):
 
 `nix flake check`: VM tests `core`, `hardening`, `local-sso`, `public`, `publish`,
 `browser`, `wallet`, `mail`, `vault-request`, `vault-broker`, `slots`, `slots-local`, `container-slots-storage`,
-`local-deployment`;
+`local-deployment`, `zulip` (a bot agent against a fake Zulip);
 evaluation-only `client-features` and `clan-eval`; offline `vision` (image
 routing, vision backend and vision tools per main model, on the patched
-package; a consumer passes its own `settings` and package to it) and
+package; a consumer passes its own `settings` and package to it),
 `vault-payment-frames` (the vault's card-frame fill and its isolation from
-page code, on the patched package).
+page code, on the patched package) and `zulip-plugin` (the Zulip plugin's
+tests and hyperhermes' on a fake Zulip).
+
+## Zulip
+
+An agent with `zulip.enable` is a Zulip bot: an allowlisted user
+@-mentions it in a stream topic or DMs it, it reads that topic's or DM's
+recent messages as context and answers with exactly one message in the
+same place; no progress, interim or busy messages. It can also read,
+search and post on Zulip with the `zulip_*` tools (from every surface of
+the agent) and has a `zulip` skill.
+
+```nix
+services.hyperhermes.agents.<name>.zulip = {
+  enable = true;
+  site = "https://zulip.example.org";
+  email = "agent-bot@zulip.example.org";
+  apiKeyFile = "/run/secrets/zulip-api-key";  # runtime path, never the store
+  allowedUsers = [ 8 ];      # Zulip user ids, permanent
+  historyMessages = 40;      # context per mention (default)
+  subscribe = "public";      # join every public stream, also new ones (default "none")
+  homeChannel = null;        # cron target; default a DM with the first allowed user
+};
+```
+
+- Users added at runtime through the bot (`zulip_allowlist`, only for a
+  user the allowed requester @-mentions in that request) persist in the
+  agent's state (`$HERMES_HOME/zulip/allowlist.json`). Everyone else is
+  ignored before any work; the gateway's authorization reads the same list.
+- Some of the one-reply settings are global in hermes and hold for the
+  agent's other platforms too (`display.busy_input_mode = queue`, busy
+  acks, memory and background notices off, no "still working" heartbeat);
+  `modules/zulip/default.nix` lists them.
+- Zulip side: a generic bot (Personal settings > Bots) and its API key.
+  Stream @-mentions reach only subscribed bots: `subscribe = "public"`
+  covers public streams, also ones created later; add the bot to private
+  streams by hand.
+- Not compatible with `lockedConfig`.
 
 ## hermes patches
 

@@ -66,6 +66,17 @@
     gpu = false;
     lan = false;
   };
+  # Dave's Zulip bot (./davhau-bot.nix): acts on other people's chat
+  # content, so no vault, wallet, REA, GPU account on vit or LAN, as
+  # wolfgang's and anke's.
+  davhau-bot = {
+    uid = 1124;
+    vault = false;
+    wallet = false;
+    rea = false;
+    gpu = false;
+    lan = false;
+  };
   thaigersprint = {
     uid = 1114;
     vault = false;
