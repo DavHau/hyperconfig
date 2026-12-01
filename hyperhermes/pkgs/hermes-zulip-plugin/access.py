@@ -12,11 +12,13 @@ through ZULIP_ALLOWED_USERS, the runtime list through the adapter's
 The adapter also keeps the raw text of each triggering message here, by
 Zulip message id: the allowlist tool changes the list only for a user the
 allowed sender @-mentioned in that very message, never for one named in
-content the agent merely read.
+content the agent merely read. And it rate-limits the fixed reply to
+strangers (stranger_reply_due; $HERMES_HOME/zulip/stranger-replies.json).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -134,6 +136,16 @@ def mentions(text: str) -> list[tuple[str, Optional[str]]]:
     return out
 
 
+# Quoted text is somebody else's: ```quote/```spoiler/any fenced block, and "> " lines.
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})[^\n]*\n.*?(?:^\1[ \t]*$|\Z)", re.MULTILINE | re.DOTALL)
+_QUOTE_LINE_RE = re.compile(r"^[ \t]*>.*$", re.MULTILINE)
+
+
+def own_words(text: str) -> str:
+    """A message without its quoted or fenced text."""
+    return _QUOTE_LINE_RE.sub("", _FENCE_RE.sub("", text or ""))
+
+
 @dataclass(frozen=True)
 class Trigger:
     message_id: str
@@ -158,3 +170,37 @@ def remember_trigger(message_id: object, sender_id: object, text: str) -> None:
 def trigger_for(message_id: object) -> Optional[Trigger]:
     with _LOCK:
         return _TRIGGERS.get(str(message_id or ""))
+
+
+# The fixed reply to a stranger who addresses the bot: at most one per
+# (sender, conversation) per window and STRANGER_GLOBAL_CAP in all per
+# window, persisted so a restart does not reset them. Conversations are
+# stored hashed (no topic names on disk).
+STRANGER_WINDOW = 3600
+STRANGER_GLOBAL_CAP = 20
+
+
+def stranger_path() -> Path:
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / "zulip" / "stranger-replies.json"
+
+
+def stranger_reply_due(sender_id: object, conversation: str, now: Optional[float] = None) -> bool:
+    """Whether a stranger's message gets the fixed reply; a True is recorded at once."""
+    from utils import atomic_json_write
+    now = time.time() if now is None else now
+    key = f"{sender_id}:{hashlib.sha256(conversation.encode('utf-8')).hexdigest()[:32]}"
+    with _LOCK:
+        path = stranger_path()
+        try:
+            sent = json.loads(path.read_text(encoding="utf-8")).get("sent")
+        except (OSError, ValueError, AttributeError):
+            sent = None
+        recent = [e for e in sent or [] if isinstance(e, list) and len(e) == 2
+                  and isinstance(e[0], (int, float)) and now - e[0] < STRANGER_WINDOW]
+        if len(recent) >= STRANGER_GLOBAL_CAP or any(e[1] == key for e in recent):
+            return False
+        recent.append([now, key])
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_json_write(path, {"sent": recent}, mode=0o600)
+    return True

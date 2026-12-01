@@ -7,6 +7,9 @@ only. One realm: users, streams (public, private, archived), the bot's
 subscriptions, messages with narrows, an event queue (register/events:
 message events, stream-create events when registered for them, expiry),
 uploads. Every API request is logged; the bot's messages are kept apart.
+As on Zulip 12, a generic bot @-mentioned in a stream it is not in still
+gets that one message (its event, and it may fetch it), but no other
+message of a private stream it is not in: a narrow on such a stream fails.
 
 Test control (no auth): POST /test/message {sender_id, content, stream?,
 topic?, dm?: [ids], mentioned?} adds a message (and its event, when the bot
@@ -58,6 +61,8 @@ class FakeZulip:
         self.streams = {s["stream_id"]: dict(s) for s in STREAMS}
         self.subs = set(subscribed)
         self.messages: list[dict] = []
+        # Ids of the messages the bot received without being subscribed (a mention).
+        self.received: set[int] = set()
         self.events: list[dict] = []
         self.requests: list[str] = []
         self.uploads: list[str] = []
@@ -105,9 +110,12 @@ class FakeZulip:
                     {"id": i, "email": self.users[i]["email"], "full_name": self.users[i]["full_name"]} for i in ids])
                 receives = BOT_ID in ids
             self.messages.append(msg)
+            ev_flags = list(flags) if flags is not None else (["mentioned"] if mentioned else [])
+            if not receives and "mentioned" in ev_flags:
+                receives = True
+                self.received.add(msg["id"])
             if receives and sender["user_id"] != BOT_ID:
                 self.next_event += 1
-                ev_flags = list(flags) if flags is not None else (["mentioned"] if mentioned else [])
                 self.events.append({"id": self.next_event, "type": "message", "message": dict(msg), "flags": ev_flags})
         return msg
 
@@ -127,6 +135,14 @@ class FakeZulip:
     def bot_messages(self):
         with self.lock:
             return [m for m in self.messages if m["sender_id"] == BOT_ID]
+
+    def _hidden_stream(self, sid):
+        """A private stream the bot is not in: its messages are not the bot's to read."""
+        st = self.streams.get(sid)
+        return st is not None and st["invite_only"] and sid not in self.subs
+
+    def _visible(self, msg):
+        return msg["type"] != "stream" or not self._hidden_stream(msg["stream_id"]) or msg["id"] in self.received
 
     def _matches(self, msg, narrow):
         for term in narrow:
@@ -200,6 +216,8 @@ class FakeZulip:
 
     async def topics(self, request):
         sid = int(request.match_info["sid"])
+        if self._hidden_stream(sid):
+            return _err("Invalid channel ID")
         last = {}
         for m in self.messages:
             if m["type"] == "stream" and m["stream_id"] == sid:
@@ -220,8 +238,13 @@ class FakeZulip:
             await asyncio.sleep(1)
         q = request.query
         narrow = json.loads(q.get("narrow", "[]"))
+        for term in narrow:
+            if term.get("operator") in ("channel", "stream"):
+                st = self.stream(term.get("operand"))
+                if st and self._hidden_stream(st["stream_id"]):
+                    return _err("Invalid narrow operator: unknown channel")
         with self.lock:
-            matching = [m for m in self.messages if self._matches(m, narrow)]
+            matching = [m for m in self.messages if self._visible(m) and self._matches(m, narrow)]
         anchor_raw = q.get("anchor", "newest")
         anchor = {"newest": 10**12, "first_unread": 10**12, "oldest": 0}.get(anchor_raw)
         anchor = int(anchor_raw) if anchor is None else anchor

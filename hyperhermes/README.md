@@ -143,6 +143,8 @@ services.hyperhermes.agents.<name>.zulip = {
   allowedUsers = [ 8 ];      # Zulip user ids, permanent
   historyMessages = 40;      # context per mention (default)
   subscribe = "public";      # join every public stream, also new ones (default "none")
+  privateStreams = "on-mention";  # default; or "all", "none"
+  strangerReply = null;      # fixed reply to strangers who address the bot (default: silent)
   homeChannel = null;        # cron target; default a DM with the first allowed user
 };
 ```
@@ -151,6 +153,16 @@ services.hyperhermes.agents.<name>.zulip = {
   user the allowed requester @-mentions in that request) persist in the
   agent's state (`$HERMES_HOME/zulip/allowlist.json`). Everyone else is
   ignored before any work; the gateway's authorization reads the same list.
+  With `strangerReply` set, a stranger who @-mentions or DMs the bot gets
+  that fixed text (no LLM call; one per sender and conversation per hour,
+  20 per hour in all, persisted; never to bots).
+- Private streams (`privateStreams`): with `on-mention` the agent reads a
+  topic of a private stream (history, tools, replies) only after an
+  allowlisted user @-mentioned it there; the unlocked topics persist in
+  `$HERMES_HOME/zulip/private-topics.json`. `all` gates nothing, `none`
+  never reads or answers private streams. This is a policy inside the
+  agent, not a hard boundary: the API key itself can read every stream
+  the bot is subscribed to.
 - Some of the one-reply settings are global in hermes and hold for the
   agent's other platforms too (`display.busy_input_mode = queue`, busy
   acks, memory and background notices off, no "still working" heartbeat);

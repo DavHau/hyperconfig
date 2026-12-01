@@ -1,6 +1,6 @@
 --- a/tests/conftest.py
 +++ b/tests/conftest.py
-@@ -45,18 +45,30 @@
+@@ -45,18 +45,33 @@
  
  _ensure_hermes_importable()
  
@@ -8,6 +8,9 @@
 +# tests' senders (5, 200, 300) are the seed here. Tests of the allowlist set
 +# their own.
 +os.environ.setdefault("ZULIP_ALLOWED_USERS", "5,200,300")
++# Upstream's tests know no stream privacy (their streams are unknown to the
++# adapter, so private to it): no gating there; test_hyperhermes.py covers it.
++os.environ.setdefault("ZULIP_PRIVATE_STREAMS", "all")
 +
 +
 +def load_plugin_package(name: str = "zulip-platform"):
@@ -41,7 +44,7 @@
      _register_platform(module)
      return module
  
-@@ -79,7 +91,8 @@
+@@ -79,7 +94,8 @@
          if k in ("name", "label", "adapter_factory", "check_fn", "validate_config",
                   "is_connected", "required_env", "install_hint", "allowed_users_env",
                   "allow_all_env", "max_message_length", "emoji", "pii_safe",

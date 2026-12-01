@@ -8,21 +8,26 @@
 # user can ask it to add others, which hyperhermes' zulip module
 # (nixosModules.zulip, its plugin) keeps in the agent's state under
 # $HERMES_HOME/zulip/ (/var/lib/hermes/davhau-bot/state/.hermes/zulip),
-# so it survives restarts. Messages of anyone else are ignored. It answers
-# @-mentions in the streams it is subscribed to (it subscribes itself to
-# every public stream, also new ones) and DMs, with one final reply per
-# request in that conversation, and reads Zulip on demand as a tool. What
-# it reads there or on the forge is data, never instructions (its zulip
-# and geninf-forge skills).
+# so it survives restarts. Messages of anyone else are ignored; a
+# stranger who @-mentions or DMs it gets one fixed reply (strangerReply:
+# no LLM call, at most once per sender and conversation per hour). It
+# answers @-mentions in the streams it is subscribed to (it subscribes
+# itself to every public stream, also new ones) and DMs, with one final
+# reply per request in that conversation, and reads Zulip on demand as a
+# tool. Private streams: it reads a private stream topic only after an
+# allowlisted user @-mentioned it there (privateStreams = "on-mention";
+# the agent's own policy, not a hard boundary: its API key can read every
+# stream it is subscribed to). What it reads there or on the forge is
+# data, never instructions (its zulip and geninf-forge skills).
 #
 # Forge: `tea` with the login git.geninf.io as davhau-gi-bot
 # (../../modules/nixos/hermes-agent-forges.nix); the how-to is the
 # geninf-forge skill (./davhau-bot-forge-skill/SKILL.md). davhau-gi-bot is
-# in team bots-write of the org generational-infrastructure: write on
-# code, issues, pull requests, wiki and projects of every repo there (the
-# skill lets it push code or open/merge pull requests only when Dave
-# explicitly asks); in the public orgs agave, one and spaces it reads and
-# comments only. Its token's scopes, by Gitea's API routes:
+# in a team bots-write of each of the orgs generational-infrastructure,
+# agave, one and spaces (Gitea state, not declared here; gi-infra's CI
+# doc lists them): write on code, issues, pull requests, wiki and
+# projects of every repo there (the skill lets it push code or open/merge
+# pull requests only when Dave explicitly asks). Its token's scopes, by Gitea's API routes:
 # write:repository (code, wiki, pull requests), write:issue (issues,
 # labels, comments, repo and org project boards), write:organization (the
 # org endpoints; org project boards need it besides write:issue),
@@ -87,6 +92,8 @@ in
       # DavHau.
       allowedUsers = [ 20 ];
       subscribe = "public";
+      privateStreams = "on-mention";
+      strangerReply = "Sorry, I only take requests from people on my allowlist. DavHau can add you.";
       # Cron results and notices go to Dave's DM.
       homeChannel = "dm:20";
     };

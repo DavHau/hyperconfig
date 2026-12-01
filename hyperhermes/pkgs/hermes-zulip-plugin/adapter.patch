@@ -1,15 +1,18 @@
 --- a/adapter.py
 +++ b/adapter.py
-@@ -15,9 +15,16 @@
+@@ -15,9 +15,19 @@
      free_response_streams       ZULIP_FREE_RESPONSE_STREAMS  Stream IDs responding without mention
      max_attachment_bytes        ZULIP_MAX_ATTACHMENT_BYTES   Inbound cap (default 20 MiB)
      max_attachments             ZULIP_MAX_ATTACHMENTS        Inbound count cap (default 10)
 +    history_messages            ZULIP_HISTORY_MESSAGES       Topic/DM messages before a trigger fed as context (default 40, 0 = none)
 +    subscribe                   ZULIP_SUBSCRIBE       "public": subscribe to every public stream, also ones created later (default "none")
++    private_streams             ZULIP_PRIVATE_STREAMS "on-mention" (default), "all" or "none": private streams policy (./privacy.py)
++    stranger_reply              ZULIP_STRANGER_REPLY  Fixed reply to a stranger who addresses the bot (default: none, silent)
 +
 +Who may trigger the bot: the ids in ZULIP_ALLOWED_USERS plus the runtime
 +allowlist in $HERMES_HOME/zulip/allowlist.json (./access.py); everyone else
-+is ignored before any work.
++is ignored before any work, apart from the optional fixed reply to an
++@-mention or DM (no agent turn; rate-limited in ./access.py).
  
  Identity: ``chat_id`` is ``"<stream_id>:<topic>"`` for streams and a
 -comma-joined sorted list of recipient user IDs for DMs.
@@ -18,7 +21,7 @@
  """
  
  from __future__ import annotations
-@@ -45,10 +52,18 @@
+@@ -45,10 +55,18 @@
      MessageType,
      SendResult,
      cache_media_bytes,
@@ -39,29 +42,38 @@
  from gateway.platforms._shared import (
      apply_yaml_bridge as _apply_yaml_bridge,
      extra_or_secret as _extra_or_secret,
-@@ -58,6 +73,9 @@
+@@ -58,6 +76,10 @@
  )
  from gateway.platforms.helpers import MessageDeduplicator
  
 +from . import access
 +from . import context as _context
++from . import privacy
 +
  logger = logging.getLogger(__name__)
  
  # Zulip's documented per-message content limit is 10,000 characters.
-@@ -79,6 +97,11 @@
+@@ -79,8 +101,19 @@
  _ATTACHMENT_CHUNK = 64 * 1024
  
  _DEFAULT_HOME_TOPIC = "notifications"
 +_DEFAULT_HISTORY_MESSAGES = 40
++_PRIVATE_REFUSAL = (
++    "refused: a topic of a private stream that no allowlisted user has asked the bot in "
++    "(ZULIP_PRIVATE_STREAMS)"
++)
 +
 +# A final reply over Zulip's limit goes out as ONE message: its head plus the
 +# whole reply uploaded as a file (never a second message).
 +_OVERFLOW_NOTE = "\n\n[... the reply was too long for one message; full text: [{name}]({uri})]"
  
  _MD_LINK_RE = re.compile(r"\[([^]]*)\]\(([^)\s]+)\)")
++# A non-silent user mention: @**Full Name** or @**Full Name|42** (not @_**...**, not @*group*).
++_DIRECT_MENTION_RE = re.compile(r"@\*\*([^*|\n]+?)(?:\|(\d+))?\*\*")
  
-@@ -188,6 +211,14 @@
+ 
+ class BadEventQueueError(Exception):
+@@ -188,6 +221,14 @@
      return _MD_LINK_RE.sub(_sub, content or "").strip()
  
  
@@ -76,7 +88,7 @@
  def _looks_like_bot(message: Dict[str, Any]) -> bool:
      """Best-effort check for "is this message from another bot?".
  
-@@ -212,9 +243,14 @@
+@@ -212,9 +253,14 @@
      Stream targets are ``"<stream_id>:<topic>"``; DM targets are one or more
      comma-separated user IDs (a bare numeric id is a single-user DM at this
      layer). The standalone cron path composes bare stream ids into
@@ -93,7 +105,7 @@
          stream_part, _, topic = chat_id.partition(":")
          try:
              stream_id = int(stream_part)
-@@ -294,6 +330,8 @@
+@@ -294,6 +340,8 @@
  
      MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
      serial_receive_loop = True  # events are dispatched in order inside the poll loop
@@ -102,7 +114,7 @@
  
      def __init__(self, config: PlatformConfig):
          super().__init__(config=config, platform=Platform("zulip"))
-@@ -342,6 +380,17 @@
+@@ -342,6 +390,26 @@
              _DEFAULT_MAX_ATTACHMENTS,
          )
  
@@ -116,11 +128,20 @@
 +        self._history_timeout: float = 10.0
 +        self._subscribe_mode: str = str(
 +            _extra_or_secret(extra, "subscribe", "ZULIP_SUBSCRIBE", "none")).strip().lower()
++        # Private streams (./privacy.py) and the fixed reply to strangers.
++        self._private_mode: str = privacy.parse_mode(
++            _extra_or_secret(extra, "private_streams", privacy.ENV, privacy.DEFAULT_MODE))
++        self._stranger_reply: str = str(
++            _extra_or_secret(extra, "stranger_reply", "ZULIP_STRANGER_REPLY", "") or "").strip()
++        # {stream id: invite_only} of the streams the bot sees (the public ones
++        # and the private ones it is in): /streams at each queue registration,
++        # then stream/subscription events. An unknown stream counts as private.
++        self._stream_private: Dict[int, bool] = {}
 +
      # ------------------------------------------------------------------
      # HTTP helpers
      # ------------------------------------------------------------------
-@@ -544,30 +593,29 @@
+@@ -544,30 +612,31 @@
          reply_to: Optional[str] = None,
          metadata: Optional[Dict[str, Any]] = None,
      ) -> SendResult:
@@ -136,7 +157,15 @@
  
          formatted = self.format_message(content)
 -        chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH)
--
++        if _build_send_payload(chat_id, "") is None:
++            return SendResult(success=False, error=f"Invalid Zulip chat_id: {chat_id}")
++        if not self._may_post(chat_id):
++            return SendResult(success=False, error=_PRIVATE_REFUSAL)
++        if len(formatted) > MAX_MESSAGE_LENGTH:
++            uri = await self._upload_bytes("reply.md", formatted.encode("utf-8"), "text/markdown")
++            note = _OVERFLOW_NOTE.format(name="reply.md", uri=uri) if uri else "\n\n[... reply truncated]"
++            formatted = formatted[: MAX_MESSAGE_LENGTH - len(note)] + note
+ 
 -        last_id: Optional[str] = None
 -        for chunk in chunks:
 -            payload = _build_send_payload(chat_id, chunk)
@@ -152,13 +181,7 @@
 -            msg_id = data.get("id")
 -            if msg_id is not None:
 -                last_id = str(msg_id)
-+        if _build_send_payload(chat_id, "") is None:
-+            return SendResult(success=False, error=f"Invalid Zulip chat_id: {chat_id}")
-+        if len(formatted) > MAX_MESSAGE_LENGTH:
-+            uri = await self._upload_bytes("reply.md", formatted.encode("utf-8"), "text/markdown")
-+            note = _OVERFLOW_NOTE.format(name="reply.md", uri=uri) if uri else "\n\n[... reply truncated]"
-+            formatted = formatted[: MAX_MESSAGE_LENGTH - len(note)] + note
- 
+-
 -        return SendResult(success=True, message_id=last_id)
 +        data = await self._api_post("messages", _build_send_payload(chat_id, formatted))
 +        if not data or data.get("result") != "success":
@@ -169,7 +192,7 @@
  
      async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
          """Return a human-readable name and type for a Zulip chat_id."""
-@@ -624,13 +672,17 @@
+@@ -624,13 +693,17 @@
              logger.warning("[%s] upload: could not read %s: %s", self.name, path, exc)
              return None
  
@@ -189,23 +212,59 @@
              return None
  
          logger.debug("[%s] upload: %s → %s", self.name, filename, uri)
-@@ -693,12 +745,55 @@
+@@ -693,12 +766,94 @@
      # Event queue + long-poll loop
      # ------------------------------------------------------------------
  
-+    async def _subscribe_public(self) -> None:
++    async def _refresh_streams(self) -> Optional[List[Dict[str, Any]]]:
++        """The streams the bot sees (public, and private ones it is in), noted in the privacy cache."""
++        data = await self._api_get("streams", {"include_public": "true", "include_subscribed": "true"})
++        if data.get("result") != "success":
++            logger.warning("[%s] could not list streams; unknown ones count as private", self.name)
++            return None
++        streams = data.get("streams") or []
++        self._stream_private = {}
++        for s in streams:
++            self._note_stream(s)
++        return streams
++
++    def _note_stream(self, stream: Dict[str, Any]) -> None:
++        if isinstance(stream, dict) and stream.get("stream_id") is not None:
++            self._stream_private[int(stream["stream_id"])] = bool(stream.get("invite_only"))
++
++    async def _stream_event(self, event: Dict[str, Any]) -> None:
++        """A `stream` or `subscription` event: keep the privacy cache current, and
++        with ZULIP_SUBSCRIBE=public join each public stream just created."""
++        op = event.get("op")
++        if event.get("type") == "subscription":
++            if op == "add":
++                for s in event.get("subscriptions") or []:
++                    self._note_stream(s)
++            return
++        if op == "create":
++            for s in event.get("streams") or []:
++                self._note_stream(s)
++            if self._subscribe_mode == "public":
++                await self._subscribe_created(event)
++        elif op == "update" and event.get("property") == "invite_only" and event.get("stream_id") is not None:
++            self._stream_private[int(event["stream_id"])] = bool(event.get("value"))
++        elif op == "delete":
++            for s in event.get("streams") or []:
++                if isinstance(s, dict) and s.get("stream_id") is not None:
++                    self._stream_private.pop(int(s["stream_id"]), None)
++
++    async def _subscribe_public(self, streams: List[Dict[str, Any]]) -> None:
 +        """Subscribe the bot to every public, non-archived stream it is not in.
 +
 +        Stream @-mentions reach only subscribers' event queues. Never a
 +        private stream; a failure is logged and the bot goes on.
 +        """
 +        subs = await self._api_get("users/me/subscriptions")
-+        streams = await self._api_get("streams", {"include_public": "true", "include_subscribed": "true"})
-+        if subs.get("result") != "success" or streams.get("result") != "success":
++        if subs.get("result") != "success":
 +            logger.warning("[%s] could not list streams for self-subscription", self.name)
 +            return
 +        have = {s.get("stream_id") for s in subs.get("subscriptions") or []}
-+        names = _public_stream_names(s for s in streams.get("streams") or [] if s.get("stream_id") not in have)
++        names = _public_stream_names(s for s in streams if s.get("stream_id") not in have)
 +        if not names:
 +            logger.info("[%s] already subscribed to every public stream", self.name)
 +            return
@@ -233,33 +292,38 @@
 -        """Register an event queue and remember its id + last_event_id."""
 +        """Register an event queue and remember its id + last_event_id.
 +
-+        With ZULIP_SUBSCRIBE=public the queue also gets `stream` events (new
-+        streams to join), and every (re-)registration is followed by the
-+        public sweep: a stream created before it, or while an expired queue
-+        missed events, is joined there; one created after, by its event.
++        The queue takes message, `stream` and `subscription` events (the
++        latter keep the stream privacy cache current, and with
++        ZULIP_SUBSCRIBE=public name new streams to join) and `realm_user`
++        events (a rename of the bot itself). Every
++        (re-)registration re-reads the streams and, with ZULIP_SUBSCRIBE=public,
++        runs the public sweep: a stream created before it, or while an
++        expired queue missed events, is joined there; one created after, by
++        its event.
 +        """
-+        subscribe_public = self._subscribe_mode == "public"
          data = await self._api_post(
              "register",
              {
 -                "event_types": json.dumps(["message"]),
-+                "event_types": json.dumps(["message", "stream"] if subscribe_public else ["message"]),
++                "event_types": json.dumps(["message", "stream", "subscription", "realm_user"]),
                  "apply_markdown": "false",
                  # Only deliver events for streams the bot is subscribed to
                  # plus DMs addressed to it — matches the default behavior but
-@@ -715,6 +810,11 @@
+@@ -715,6 +870,13 @@
              "[%s] registered event queue %s (last_event_id=%s)",
              self.name, self._queue_id, self._last_event_id,
          )
-+        if self._queue_id and subscribe_public:
++        if self._queue_id:
 +            try:
-+                await self._subscribe_public()
++                streams = await self._refresh_streams()
++                if streams is not None and self._subscribe_mode == "public":
++                    await self._subscribe_public(streams)
 +            except Exception as exc:
-+                logger.warning("[%s] self-subscription failed: %s", self.name, type(exc).__name__)
++                logger.warning("[%s] stream sweep failed: %s", self.name, type(exc).__name__)
          return bool(self._queue_id)
  
      async def _get_events(self) -> List[Dict[str, Any]]:
-@@ -809,9 +909,14 @@
+@@ -809,9 +971,16 @@
                          self._last_event_id = eid
                      if event.get("type") == "message":
                          try:
@@ -267,15 +331,17 @@
 +                            await self._handle_message(event.get("message", {}), event.get("flags"))
                          except Exception:
                              logger.exception("[%s] error dispatching message event", self.name)
-+                    elif event.get("type") == "stream" and self._subscribe_mode == "public":
++                    elif event.get("type") in ("stream", "subscription"):
 +                        try:
-+                            await self._subscribe_created(event)
++                            await self._stream_event(event)
 +                        except Exception as exc:
-+                            logger.warning("[%s] self-subscription failed: %s", self.name, type(exc).__name__)
++                            logger.warning("[%s] stream event failed: %s", self.name, type(exc).__name__)
++                    elif event.get("type") == "realm_user":
++                        self._user_event(event)
                  continue
  
              if not self._running:
-@@ -826,8 +931,12 @@
+@@ -826,8 +995,12 @@
      # Message handling
      # ------------------------------------------------------------------
  
@@ -290,7 +356,7 @@
          if not message:
              return
  
-@@ -851,11 +960,16 @@
+@@ -851,11 +1024,21 @@
  
          msg_type = message.get("type")
          message_text = message.get("content", "") or ""
@@ -304,25 +370,46 @@
 +        thread_id: Optional[str] = None
 +        narrow: List[Dict[str, Any]]
 +        where: str
++        # A direct @-mention, or any DM: what a stranger gets the fixed reply for.
++        addressed = False
++        # A private stream topic not unlocked yet (./privacy.py).
++        locked = False
++        not_subscribed = False
  
          if msg_type == "stream":
              stream_id = message.get("stream_id")
-@@ -869,19 +983,24 @@
+@@ -869,19 +1052,39 @@
              chat_type = "channel"
              chat_name = stream_name or None
              chat_topic = topic or None
+-
 +            # One session per stream topic, shared by everyone in it.
 +            thread_id = topic or None
 +            narrow = [{"operator": "channel", "operand": int(stream_id)}, {"operator": "topic", "operand": topic}]
 +            where = f"Zulip stream topic #{stream_name or stream_id} > {topic}"
- 
-+            # A direct @-mention of the bot (Zulip's `mentioned` flag), never a
-+            # wildcard (@all, @topic: their own flags) or a silent mention.
++
++            # A direct @-mention of the bot: Zulip's `mentioned` flag (never a
++            # wildcard such as @all or @topic: their own flags) AND the bot
++            # named in the text, non-silently (the flag alone is also set by a
++            # user-group mention).
              is_free_stream = str(stream_id) in self._free_response_streams
 -            has_mention = self._has_mention(message_text)
-+            mentioned = "mentioned" in flags_set
++            mentioned = addressed = "mentioned" in flags_set and self._names_me(raw_text)
  
 -            if self._require_mention and not is_free_stream and not has_mention:
++            # Private streams (./privacy.py): of a locked topic only an
++            # @-mention is looked at (it may unlock the topic below); nothing
++            # else is stored or logged. Zulip delivers a mention of a generic
++            # bot also from a private stream it is not in (not_subscribed).
++            private = self._is_private(stream_id)
++            if private and self._private_mode == "none":
++                logger.debug("[%s] ignoring a message in private stream %s", self.name, stream_id)
++                return
++            locked = private and not privacy.readable(stream_id, topic, True, self._private_mode)
++            if locked and not mentioned:
++                return
++            not_subscribed = private and int(stream_id) not in self._stream_private
++
 +            if self._require_mention and not is_free_stream and not mentioned:
                  logger.debug(
                      "[%s] skipping stream message without @mention (stream_id=%s, topic=%r)",
@@ -336,7 +423,7 @@
  
          elif msg_type in ("private", "direct"):
              recipients = message.get("display_recipient") or []
-@@ -895,14 +1014,23 @@
+@@ -895,14 +1098,34 @@
              if not user_ids:
                  return
              chat_id = ",".join(user_ids)
@@ -351,20 +438,31 @@
 +            others = [int(u) for u in user_ids if u != str(self._bot_user_id)]
 +            narrow = [{"operator": "dm", "operand": others or [int(self._bot_user_id)]}]
 +            where = "Zulip direct-message conversation"
++            addressed = True
          else:
              return
  
 +        # Allowlist before ANY work for the message: no history fetch, no
-+        # download, no agent turn for anyone else (sender id only in the log).
++        # download, no agent turn for anyone else (sender id only in the log);
++        # at most the fixed, rate-limited reply when they addressed the bot.
 +        if not access.is_allowed(sender_id):
 +            logger.info("[%s] ignoring a message from user %s: not on the allowlist", self.name, sender_id)
++            if addressed:
++                await self._reply_to_stranger(chat_id, sender_id)
 +            return
++        if locked:
++            # An allowlisted mention unlocks its topic before anything reads it.
++            try:
++                privacy.unlock(stream_id, topic)
++            except OSError as exc:
++                logger.warning("[%s] could not unlock a topic of private stream %s: %s", self.name, stream_id, exc)
++                return
 +        access.remember_trigger(msg_id, sender_id, raw_text)
 +
          sender_name = (
              message.get("sender_full_name")
              or message.get("sender_email")
-@@ -915,10 +1043,13 @@
+@@ -915,10 +1138,13 @@
              chat_type=chat_type,
              user_id=str(sender_id) if sender_id is not None else None,
              user_name=sender_name or None,
@@ -374,12 +472,12 @@
 +            message_id=msg_id,
          )
  
-+        channel_context = await self._conversation_context(msg_id, chat_id, narrow, where)
++        channel_context = await self._conversation_context(msg_id, chat_id, narrow, where, not_subscribed)
 +
          _channel_prompt = resolve_channel_prompt(self.config.extra, chat_id, None)
  
          # Only reached for messages we will respond to — nothing is
-@@ -949,10 +1080,51 @@
+@@ -949,10 +1175,96 @@
              raw_message=message,
              message_id=msg_id,
              channel_prompt=_channel_prompt,
@@ -390,12 +488,16 @@
  
 +    async def _conversation_context(
 +        self, msg_id: str, chat_id: str, narrow: List[Dict[str, Any]], where: str,
++        not_subscribed: bool = False,
 +    ) -> Optional[str]:
 +        """Messages of the topic/DM before the trigger that the session has not seen (./context.py).
 +
 +        The watermark moves to the trigger before its turn runs (by design: a
 +        failed or interrupted turn does not repeat the context next time).
++        In a private stream the bot is not in, the fetch fails (Zulip lets it
++        see the mention only): the context is then a note saying so.
 +        """
++        failed = _context.NOT_SUBSCRIBED_NOTE if not_subscribed else None
 +        if self._history_messages <= 0 or not self._session:
 +            return None
 +        after = _context.watermark(chat_id)
@@ -410,14 +512,14 @@
 +            messages = data.get("messages") if isinstance(data, dict) else None
 +            if not isinstance(messages, list):
 +                logger.warning("[%s] no conversation context for message %s: history fetch failed", self.name, msg_id)
-+                return None
++                return failed
 +            text = _context.format_context(
 +                messages, bot_id=self._bot_user_id, trigger_id=msg_id, after_id=after,
 +                is_allowed=access.is_allowed, where=where,
 +            ) or None
 +        except Exception as exc:
 +            logger.warning("[%s] no conversation context for message %s: %s", self.name, msg_id, type(exc).__name__)
-+            return None
++            return failed
 +        try:
 +            _context.set_watermark(chat_id, msg_id)
 +        except OSError as exc:
@@ -428,19 +530,110 @@
 +        """The runtime allowlist, for the gateway's authorization (gateway/authz_mixin.py)."""
 +        return access.runtime_ids()
 +
++    def _is_private(self, stream_id: Any) -> bool:
++        """Private (invite-only) or unknown: the policy of ./privacy.py applies."""
++        try:
++            return self._stream_private.get(int(stream_id), True)
++        except (TypeError, ValueError):
++            return True
++
++    def _may_post(self, chat_id: str) -> bool:
++        """The private-stream policy for a send target; DMs and the configured home channel pass."""
++        payload = _build_send_payload(chat_id, "")
++        if not payload or payload["type"] != "stream" or chat_id == _home_target():
++            return True
++        return privacy.readable(payload["to"], payload["topic"], self._is_private(payload["to"]), self._private_mode)
++
++    async def _reply_to_stranger(self, chat_id: str, sender_id: Any) -> None:
++        """ZULIP_STRANGER_REPLY into the stranger's topic or DM, as it is.
++
++        No agent turn, history fetch or download; at most one per sender and
++        conversation per hour and a global cap (./access.py). Also into a
++        locked private topic (the text is fixed and reveals nothing), never
++        with ZULIP_PRIVATE_STREAMS=none (dropped before).
++        """
++        if not self._stranger_reply or not self._session:
++            return
++        try:
++            due = access.stranger_reply_due(sender_id, chat_id.casefold())
++        except OSError as exc:
++            logger.warning("[%s] no reply to user %s: %s", self.name, sender_id, exc)
++            return
++        if not due:
++            logger.info("[%s] no reply to user %s: rate limit", self.name, sender_id)
++            return
++        payload = _build_send_payload(chat_id, self._stranger_reply)
++        if payload is None:
++            return
++        data = await self._api_post("messages", payload)
++        if data.get("result") == "success":
++            logger.info("[%s] sent the fixed reply to user %s", self.name, sender_id)
++        else:
++            logger.warning("[%s] the fixed reply to user %s failed: %s", self.name, sender_id, data.get("msg", "no answer"))
++
      # ------------------------------------------------------------------
      # Inbound attachments
      # ------------------------------------------------------------------
-@@ -1150,6 +1322,8 @@
+@@ -1083,6 +1395,28 @@
+             return False
+         return self._mention_re.search(text) is not None
+ 
++    def _user_event(self, event: Dict[str, Any]) -> None:
++        """A `realm_user` event: follow a rename of the bot itself (its mentions name it)."""
++        person = event.get("person") or {}
++        if event.get("op") != "update" or not isinstance(person, dict):
++            return
++        name = person.get("full_name")
++        if name and str(person.get("user_id")) == str(self._bot_user_id):
++            self._bot_full_name = str(name)
++            self._mention_re = _compile_mention_re(self._bot_full_name)
++            logger.info("[%s] the bot was renamed to %s", self.name, self._bot_full_name)
++
++    def _names_me(self, text: str) -> bool:
++        """Whether ``text``'s own words (quotes and fenced blocks aside) @-mention
++        the bot itself, non-silently: @**Name|id** or @**Name**."""
++        for name, uid in _DIRECT_MENTION_RE.findall(access.own_words(text)):
++            if uid:
++                if int(uid) == self._bot_user_id:
++                    return True
++            elif self._bot_full_name and name.strip().casefold() == self._bot_full_name.casefold():
++                return True
++        return False
++
+     def _strip_mention(self, text: str) -> str:
+         if not self._mention_re:
+             return text
+@@ -1150,6 +1484,10 @@
              ("home_topic", "ZULIP_HOME_TOPIC", "str"),
              ("max_attachment_bytes", "ZULIP_MAX_ATTACHMENT_BYTES", "str"),
              ("max_attachments", "ZULIP_MAX_ATTACHMENTS", "str"),
 +            ("history_messages", "ZULIP_HISTORY_MESSAGES", "str"),
 +            ("subscribe", "ZULIP_SUBSCRIBE", "lower"),
++            ("private_streams", "ZULIP_PRIVATE_STREAMS", "lower"),
++            ("stranger_reply", "ZULIP_STRANGER_REPLY", "str"),
          ),
      )
  
-@@ -1254,11 +1428,20 @@
+@@ -1185,6 +1523,18 @@
+         async with aiohttp.ClientSession(
+             auth=aiohttp.BasicAuth(email, api_key), timeout=aiohttp.ClientTimeout(total=60)
+         ) as session:
++            # The private-stream policy (./privacy.py); the configured home channel passes.
++            probe = _build_send_payload(target, "")
++            policy = privacy.parse_mode(
++                _extra_or_secret(extra, "private_streams", privacy.ENV, privacy.DEFAULT_MODE))
++            if probe and probe["type"] == "stream" and policy != "all" and target != _home_target():
++                async with session.get(
++                    f"{site}/api/v1/streams/{probe['to']}", timeout=aiohttp.ClientTimeout(total=30),
++                ) as resp:
++                    info = await resp.json() if resp.status < 300 else {}
++                private = (info.get("stream") or {}).get("invite_only", True)
++                if not privacy.readable(probe["to"], probe["topic"], bool(private), policy):
++                    return send_error(f"zulip standalone send: {_PRIVATE_REFUSAL}")
+             for media_path in media_files or []:
+                 file_path = Path(media_path).expanduser()
+                 if not file_path.exists():
+@@ -1254,11 +1604,20 @@
          allowed_users_env="ZULIP_ALLOWED_USERS", allow_all_env="ZULIP_ALLOW_ALL_USERS",
          max_message_length=MAX_MESSAGE_LENGTH, emoji="🦜",
          pii_safe=False,  # user emails / IDs appear in sessions

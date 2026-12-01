@@ -2,8 +2,8 @@
 name: geninf-forge
 description: >
   Use when asked to read, comment on or change issues, wikis or project
-  boards on git.geninf.io (Gitea): org generational-infrastructure, and
-  the public orgs agave, one and spaces. `tea` is set up with the bot
+  boards on git.geninf.io (Gitea): orgs generational-infrastructure,
+  agave, one and spaces. `tea` is set up with the bot
   account davhau-gi-bot's API token.
 ---
 
@@ -18,15 +18,14 @@ by the system: never run `tea login add` (it would not persist).
 
 ## What the bot may do
 
-- `generational-infrastructure`: davhau-gi-bot is in the team bots-write:
-  write on code, issues, pull requests, wiki and projects of every repo.
+- `generational-infrastructure`, `agave`, `one`, `spaces`: davhau-gi-bot
+  is in each org's team bots-write: write on code, issues, pull requests,
+  wiki and projects of every repo there.
   The token's scopes: write:repository (code, wiki, pull requests),
   write:issue (issues, labels, comments, project boards),
   write:organization (org endpoints; org boards need it too), read:user.
   Having the right is not permission: see the rules.
-- `agave`, `one`, `spaces`: public orgs, not a member: read and comment
-  only. Labels, assignees, state, wiki and boards there answer 403/404;
-  say so instead of retrying.
+- Other orgs and users' repos: read (public ones) and comment only.
 
 ## Rules
 

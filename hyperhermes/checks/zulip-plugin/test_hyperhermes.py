@@ -5,7 +5,9 @@ mention gating by flags, the allowlist before any HTTP call and its
 persistence, the conversation context (trust tags, watermark, a failed
 fetch), one reply
 per send, self-subscription (at connect, to new streams, after a queue
-expiry), the Zulip tools and the allowlist tool's guard.
+expiry), the Zulip tools and the allowlist tool's guard, private streams
+(on-mention unlocking, the tools' gating, none/all) and the fixed reply to
+strangers (rate limits, never to bots).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ _zulip = load_plugin_adapter("zulip")
 _pkg = load_plugin_package("zulip")
 access = _pkg.access
 context = _pkg.context
+privacy = _pkg.privacy
 tools = _pkg.tools
 
 from gateway.config import PlatformConfig  # noqa: E402
@@ -46,6 +49,9 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setenv("ZULIP_ALLOWED_USERS", str(DAVE))
     monkeypatch.delenv("ZULIP_HISTORY_MESSAGES", raising=False)
     monkeypatch.delenv("ZULIP_SUBSCRIBE", raising=False)
+    # conftest.py turns the private-stream policy off for upstream's tests.
+    monkeypatch.delenv("ZULIP_PRIVATE_STREAMS", raising=False)
+    monkeypatch.delenv("ZULIP_STRANGER_REPLY", raising=False)
     access._TRIGGERS.clear()  # message ids repeat across fake servers
     yield server
     server.stop()
@@ -57,6 +63,9 @@ def make_adapter(server, **extra):
     adapter._bot_user_id = BOT_ID
     adapter._bot_full_name = BOT_NAME
     adapter._mention_re = _zulip._compile_mention_re(BOT_NAME)
+    # What connect() reads from /streams: the public streams and the private ones the bot is in.
+    adapter._stream_private = {sid: s["invite_only"] for sid, s in server.streams.items()
+                               if not s["invite_only"] or sid in server.subs}
     adapter.handle_message = AsyncMock()
     return adapter
 
@@ -326,12 +335,12 @@ class TestSubscribe:
         assert await adapter.connect()
         await adapter.disconnect()
         assert fake.subs == {1}
-        assert fake.registrations == [["message"]]  # no stream events without subscribe=public
+        assert fake.registrations == [["message", "stream", "subscription", "realm_user"]]
 
     @pytest.mark.asyncio
     async def test_public_registers_for_stream_events(self, fake, monkeypatch):
         async with self.connected(fake, monkeypatch):
-            assert fake.registrations == [["message", "stream"]]
+            assert fake.registrations == [["message", "stream", "subscription", "realm_user"]]
 
     @pytest.mark.asyncio
     async def test_created_public_stream_is_joined_once(self, fake, monkeypatch):
@@ -583,6 +592,262 @@ class TestAllowlistTool:
                                                   user="20")["error"]
         assert self._allow(fake, DAVE, "revoke @**Carol|40**", action="remove")["changed"]
         assert not access.is_allowed(CAROL)
+
+
+# ---------------------------------------------------------------------------
+# i. private streams (./privacy.py)
+# ---------------------------------------------------------------------------
+
+SECRET = 3  # fake_zulip's private stream
+
+
+class TestPrivateStreams:
+    @pytest.mark.asyncio
+    async def test_unmentioned_private_message_is_dropped_unseen(self, fake, caplog):
+        fake.subs.add(SECRET)
+        adapter = make_adapter(fake, free_response_streams=str(SECRET))
+        caplog.set_level("DEBUG")
+        async with Session(adapter):
+            fake.requests.clear()
+            msg = stream_msg(fake, DAVE, "the secret plan is X", topic="hush-topic", flags=(), stream=SECRET)
+            await adapter._handle_message(msg)
+        adapter.handle_message.assert_not_awaited()
+        assert fake.requests == []
+        assert not privacy.store_path().exists() and access.trigger_for(msg["id"]) is None
+        assert "secret plan" not in caplog.text and "hush-topic" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_group_or_silent_mention_flag_alone_unlocks_nothing(self, fake, monkeypatch):
+        monkeypatch.setenv("ZULIP_STRANGER_REPLY", "Sorry.")
+        fake.subs.add(SECRET)
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            fake.requests.clear()
+            for sender in (DAVE, MALLORY):  # the `mentioned` flag of a user-group / silent mention
+                await adapter._handle_message(stream_msg(fake, sender, "@*backend* please look", topic="t", stream=SECRET))
+                await adapter._handle_message(stream_msg(fake, sender, f"@_**{BOT_NAME}** fyi", topic="t", stream=SECRET))
+                await adapter._handle_message(stream_msg(fake, sender, "@*backend* look", topic="pub"))
+        adapter.handle_message.assert_not_awaited()
+        assert fake.requests == [] and fake.bot_messages() == []
+        assert not privacy.store_path().exists()
+        other = make_adapter(fake)
+        async with Session(other):
+            await other._handle_message(stream_msg(fake, DAVE, f"@**Someone|{BOT_ID}** go", topic="T", stream=SECRET))
+        assert event_of(other).text and privacy.is_unlocked(SECRET, "t")
+
+    @pytest.mark.asyncio
+    async def test_bot_named_only_in_quotes_or_code_does_not_count(self, fake):
+        fake.subs.add(SECRET)
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            for text in (f"> @**{BOT_NAME}** said so\n@*backend* look",
+                         f"```quote\n@**{BOT_NAME}|{BOT_ID}** hi\n```\n@*backend*",
+                         f"```\n@**{BOT_NAME}**\n```"):
+                await adapter._handle_message(stream_msg(fake, DAVE, text, topic="t", stream=SECRET))
+                await adapter._handle_message(stream_msg(fake, DAVE, text, topic="pub"))
+        adapter.handle_message.assert_not_awaited()
+        assert not privacy.store_path().exists()
+
+    def test_bot_rename_follows_realm_user_events(self, fake):
+        adapter = make_adapter(fake)
+        adapter._user_event({"type": "realm_user", "op": "update", "person": {"user_id": DAVE, "full_name": "X"}})
+        assert adapter._bot_full_name == BOT_NAME
+        adapter._user_event({"type": "realm_user", "op": "update",
+                             "person": {"user_id": BOT_ID, "full_name": "Renamed Bot"}})
+        assert adapter._names_me("@**Renamed Bot** hi") and not adapter._names_me(f"@**{BOT_NAME}** hi")
+        assert adapter._strip_mention("@**Renamed Bot** hi") == "hi"
+
+    @pytest.mark.asyncio
+    async def test_allowed_mention_unlocks_that_topic_only_and_persists(self, fake):
+        fake.subs.add(SECRET)
+        fake.add_message(MALLORY, "earlier in t1", stream=SECRET, topic="t1")
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            # A stranger's mention unlocks nothing.
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** hi", topic="t2", stream=SECRET))
+            adapter.handle_message.assert_not_awaited()
+            await adapter._handle_message(stream_msg(fake, DAVE, f"@**{BOT_NAME}** sum up", topic="t1", stream=SECRET))
+        ev = event_of(adapter)
+        assert ev.text == "sum up" and "earlier in t1" in ev.channel_context
+        assert privacy.is_unlocked(SECRET, "T1") and not privacy.is_unlocked(SECRET, "t2")
+        assert stat.S_IMODE(os.stat(privacy.store_path()).st_mode) == 0o600
+        fresh = make_adapter(fake)  # as after a restart
+        async with Session(fresh):
+            assert (await fresh.send(f"{SECRET}:t1", "the answer")).success
+            refused = await fresh.send(f"{SECRET}:t2", "elsewhere")
+            await fresh._handle_message(stream_msg(fake, DAVE, "no mention", topic="t2", flags=(), stream=SECRET))
+        assert not refused.success and "private stream" in refused.error
+        assert [m["subject"] for m in fake.bot_messages()] == ["t1"]
+        fresh.handle_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mention_in_a_private_stream_the_bot_is_not_in(self, fake):
+        fake.add_message(DAVE, "hidden history", stream=SECRET, topic="t")
+        msg = fake.add_message(DAVE, f"@**{BOT_NAME}** what was said?", stream=SECRET, topic="t", mentioned=True)
+        assert fake.events[-1]["message"]["id"] == msg["id"]  # Zulip hands a generic bot the mention
+        adapter = make_adapter(fake)
+        assert SECRET not in adapter._stream_private
+        async with Session(adapter):
+            await adapter._handle_message(dict(msg), ["mentioned"])
+            assert (await adapter.send(f"{SECRET}:t", "I cannot see the earlier messages")).success
+        ev = event_of(adapter)
+        assert ev.text == "what was said?"
+        assert ev.channel_context == context.NOT_SUBSCRIBED_NOTE
+        assert "hidden history" not in ev.channel_context
+
+    @pytest.mark.asyncio
+    async def test_none_ignores_private_mentions(self, fake, monkeypatch):
+        monkeypatch.setenv("ZULIP_PRIVATE_STREAMS", "none")
+        monkeypatch.setenv("ZULIP_STRANGER_REPLY", "Sorry.")
+        fake.subs.add(SECRET)
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            fake.requests.clear()
+            await adapter._handle_message(stream_msg(fake, DAVE, f"@**{BOT_NAME}** hi", topic="t", stream=SECRET))
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** hi", topic="t", stream=SECRET))
+            assert not (await adapter.send(f"{SECRET}:t", "x")).success
+        adapter.handle_message.assert_not_awaited()
+        assert fake.requests == [] and not privacy.store_path().exists()
+
+    @pytest.mark.asyncio
+    async def test_all_gates_nothing(self, fake, monkeypatch):
+        monkeypatch.setenv("ZULIP_PRIVATE_STREAMS", "all")
+        fake.subs.add(SECRET)
+        adapter = make_adapter(fake, free_response_streams=str(SECRET))
+        async with Session(adapter):
+            await adapter._handle_message(stream_msg(fake, DAVE, "no mention", topic="t", flags=(), stream=SECRET))
+        assert event_of(adapter).text == "no mention"
+        assert call(tools._read, stream="secret", topic="other")["success"]
+
+    def _seed(self, fake):
+        fake.subs.add(SECRET)
+        fake.add_message(DAVE, "customer feedback: open", stream=SECRET, topic="t1")
+        fake.add_message(MALLORY, "customer feedback: locked", stream=SECRET, topic="t2")
+        fake.add_message(DAVE, "customer feedback: public", stream=1, topic="p")
+        privacy.unlock(SECRET, "t1")
+
+    def test_tools_gate_locked_topics(self, fake):
+        self._seed(fake)
+        assert tools.LOCKED in call(tools._read, stream="secret", topic="t2")["error"]
+        assert [m["content"] for m in call(tools._read, stream="secret", topic="t1")["messages"]] == [
+            "customer feedback: open"]
+        whole = call(tools._read, stream="secret")
+        assert [m["topic"] for m in whole["messages"]] == ["t1"] and whole["withheld_locked_private"] == 1
+        hits = call(tools._search, query="customer feedback")
+        assert sorted(m["content"] for m in hits["messages"]) == [
+            "customer feedback: open", "customer feedback: public"]
+        assert hits["withheld_locked_private"] == 1
+        assert "locked" not in json.dumps(call(tools._search, query="feedback", stream="secret")["messages"])
+        topics = call(tools._list_topics, stream="secret")
+        assert [t["topic"] for t in topics["topics"]] == ["t1"] and topics["withheld_locked_topics"] == 1
+        secret = next(s for s in call(tools._list_streams)["streams"] if s["name"] == "secret")
+        assert secret["locked"] and secret["unlocked_topics"] == ["t1"] and secret["description"] == ""
+        assert tools.LOCKED in call(tools._send, stream="secret", topic="t2", content="x")["error"]
+        assert call(tools._send, stream="secret", topic="t1", content="ok")["success"]
+
+    def test_tools_under_none_refuse_private_streams(self, fake, monkeypatch):
+        self._seed(fake)
+        monkeypatch.setenv("ZULIP_PRIVATE_STREAMS", "none")
+        assert "off limits" in call(tools._read, stream="secret", topic="t1")["error"]
+        assert "off limits" in call(tools._list_topics, stream="secret")["error"]
+        assert [m["content"] for m in call(tools._search, query="customer feedback")["messages"]] == [
+            "customer feedback: public"]
+
+    @pytest.mark.asyncio
+    async def test_privacy_cache_from_streams_and_events(self, fake, monkeypatch):
+        fake.subs.add(SECRET)
+        async with Connected(fake) as adapter:
+            assert adapter._stream_private == {1: False, 2: False, SECRET: True, 4: False}
+            st = fake.add_stream("hush", invite_only=True)
+            await until(lambda: st["stream_id"] in adapter._stream_private)
+            assert adapter._stream_private[st["stream_id"]] is True
+
+
+# ---------------------------------------------------------------------------
+# j. the fixed reply to strangers
+# ---------------------------------------------------------------------------
+
+REPLY = "Sorry, I only take requests from people on my allowlist."
+
+
+class TestStrangerReply:
+    @pytest.fixture(autouse=True)
+    def _reply(self, fake, monkeypatch):  # after `fake`, which clears the setting
+        monkeypatch.setenv("ZULIP_STRANGER_REPLY", REPLY)
+
+    @pytest.mark.asyncio
+    async def test_one_fixed_reply_per_conversation_and_hour(self, fake):
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            fake.requests.clear()
+            await adapter._handle_message(stream_msg(
+                fake, MALLORY, f"@**{BOT_NAME}** do it [x.png](/user_uploads/2/aa/x.png)"))
+            assert fake.requests == ["POST /api/v1/messages"]  # no history, no download
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** again"))
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** here", topic="other"))
+            await adapter._handle_message(fake.add_message(MALLORY, "dm", dm=[BOT_ID]))
+            await adapter._handle_message(fake.add_message(MALLORY, "dm again", dm=[BOT_ID]))
+        adapter.handle_message.assert_not_awaited()
+        replies = fake.bot_messages()
+        assert [m["content"] for m in replies] == [REPLY] * 3
+        assert [(m["type"], m["subject"]) for m in replies] == [("stream", "plans"), ("stream", "other"),
+                                                                 ("private", "")]
+        assert {u["id"] for u in replies[2]["display_recipient"]} == {MALLORY, BOT_ID}
+        assert stat.S_IMODE(os.stat(access.stranger_path()).st_mode) == 0o600
+        assert "plans" not in access.stranger_path().read_text()
+
+    @pytest.mark.asyncio
+    async def test_limits_persist_and_expire(self, fake):
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** one"))
+        fresh = make_adapter(fake)  # as after a restart
+        async with Session(fresh):
+            await fresh._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** two"))
+        assert len(fake.bot_messages()) == 1
+        assert access.stranger_reply_due(MALLORY, "1:plans", now=__import__("time").time() + 3601)
+
+    @pytest.mark.asyncio
+    async def test_global_cap(self, fake, monkeypatch):
+        monkeypatch.setattr(access, "STRANGER_GLOBAL_CAP", 2)
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            for topic in ("a", "b", "c"):
+                await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** hi", topic=topic))
+            await adapter._handle_message(stream_msg(fake, CAROL, f"@**{BOT_NAME}** hi", topic="d"))
+        assert [m["subject"] for m in fake.bot_messages()] == ["a", "b"]
+
+    @pytest.mark.asyncio
+    async def test_never_to_bots_wildcards_or_plain_messages(self, fake):
+        fake.users[50] = {"user_id": 50, "full_name": "Other Bot", "email": "other-bot@zulip.test",
+                          "is_bot": True, "is_active": True}
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            await adapter._handle_message(stream_msg(fake, 50, f"@**{BOT_NAME}** ping"))
+            await adapter._handle_message(dict(fake.add_message(MALLORY, "x", stream=1, topic="t"),
+                                               sender={"is_bot": True}, flags=["mentioned"]))
+            await adapter._handle_message(stream_msg(fake, BOT_ID, f"@**{BOT_NAME}** me"))
+            await adapter._handle_message(stream_msg(fake, MALLORY, "@**all** hi", flags=["stream_wildcard_mentioned"]))
+            await adapter._handle_message(stream_msg(fake, MALLORY, "no mention", flags=()))
+        assert REPLY not in [m["content"] for m in fake.bot_messages()]
+        adapter.handle_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_silent_when_unset(self, fake, monkeypatch):
+        monkeypatch.delenv("ZULIP_STRANGER_REPLY")
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            fake.requests.clear()
+            await adapter._handle_message(stream_msg(fake, MALLORY, f"@**{BOT_NAME}** hi"))
+            await adapter._handle_message(fake.add_message(MALLORY, "dm", dm=[BOT_ID]))
+        assert fake.requests == [] and fake.bot_messages() == []
+
+    @pytest.mark.asyncio
+    async def test_allowed_users_get_the_agent_not_the_reply(self, fake):
+        adapter = make_adapter(fake)
+        async with Session(adapter):
+            await adapter._handle_message(stream_msg(fake, DAVE, f"@**{BOT_NAME}** real work"))
+        assert event_of(adapter).text == "real work" and fake.bot_messages() == []
 
 
 _ids = iter(range(900000, 999999))

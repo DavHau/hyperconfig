@@ -2,12 +2,16 @@
 # interpreter (the patched package's venv): upstream's tests, adapted by
 # ./upstream-tests.patch where hyperhermes changes behaviour (the trigger is
 # the `mentioned` flag, senders must be allowlisted, a DM is chat type dm,
-# a long reply is one message; the plugin loads as a package, as hermes
-# loads it), and ./test_hyperhermes.py: mention gating, the allowlist before
-# any HTTP call and across adapter re-creation, the context's trust tags and
-# watermark, replies, public-only self-subscription (at connect, to streams
-# created later, after a queue expiry), the Zulip tools and the allowlist
-# tool's guard, against ./fake_zulip.py on loopback. pytest comes
+# a long reply is one message, no private-stream policy for their unknown
+# streams; the plugin loads as a package, as hermes loads it), and
+# ./test_hyperhermes.py: mention gating, the allowlist before any HTTP call
+# and across adapter re-creation, the context's trust tags and watermark,
+# replies, public-only self-subscription (at connect, to streams created
+# later, after a queue expiry), the Zulip tools and the allowlist tool's
+# guard, private streams (a topic unlocked by an allowlisted mention only,
+# persisted; the tools' gating; a mention from a private stream the bot is
+# not in; none/all) and the fixed reply to strangers (rate limits, never to
+# bots), against ./fake_zulip.py on loopback. pytest comes
 # from the nixpkgs set of the venv's own Python, appended after the venv's
 # site-packages so hermes' libraries win. No network, no VM.
 {

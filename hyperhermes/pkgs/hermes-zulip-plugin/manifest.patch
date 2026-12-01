@@ -15,7 +15,7 @@
      prompt: "Allowed users (comma-separated user IDs)"
      password: false
    - name: ZULIP_ALLOW_ALL_USERS
-@@ -58,3 +58,11 @@
+@@ -58,3 +58,19 @@
      description: "Max inbound attachments per message (default: 10)"
      prompt: "Max attachments per message"
      password: false
@@ -26,6 +26,14 @@
 +  - name: ZULIP_SUBSCRIBE
 +    description: "none (default) or public: subscribe the bot to every public stream at connect"
 +    prompt: "Self-subscription (none/public)"
++    password: false
++  - name: ZULIP_PRIVATE_STREAMS
++    description: "on-mention (default): a private stream topic is read only after an allowlisted user @-mentions the bot there; all; none"
++    prompt: "Private streams (on-mention/all/none)"
++    password: false
++  - name: ZULIP_STRANGER_REPLY
++    description: "Fixed reply to a non-allowlisted user who @-mentions or DMs the bot (rate-limited; unset = silent)"
++    prompt: "Reply to strangers"
 +    password: false
 --- a/__init__.py
 +++ b/__init__.py

@@ -37,15 +37,26 @@
 # $HERMES_HOME/zulip/allowlist.json; the tool acts only on a user
 # @-mentioned in the allowed user's own request). Everyone else's messages
 # are dropped before any work, and the gateway's authorization reads the
-# same list, with unknown DMs ignored (no pairing codes).
+# same list, with unknown DMs ignored (no pairing codes). With
+# strangerReply set, a stranger who @-mentions or DMs the bot gets that
+# fixed text instead of silence (no LLM call; one per sender and
+# conversation per hour, 20 per hour in all, persisted in
+# $HERMES_HOME/zulip/stranger-replies.json; never to bots).
 #
 # The Zulip side: a "generic" bot (Personal settings > Bots), its API key
 # in a runtime file, and subscriptions: a stream @-mention reaches only a
 # subscribed bot, so `subscribe = "public"` joins every public stream at
 # each start and each public stream created later (never a private one;
-# add the bot to private streams by hand).
-# The bot reads what its account can: public streams' history, the private
-# streams it is in, its own DMs.
+# add the bot to private streams by hand). Zulip also hands a generic bot
+# a mention from a private stream it is not in (that one message only);
+# it can answer there when its owner is subscribed.
+# The bot's account reads public streams' history, the private streams it
+# is in, its own DMs. Private streams follow privateStreams: by default
+# (`on-mention`) the agent reads a private stream topic, its history and
+# through the tools, only after an allowlisted user @-mentioned it there
+# (unlocked topics persist in $HERMES_HOME/zulip/private-topics.json).
+# That is a policy inside the agent, NOT a hard boundary: the API key
+# itself can read every stream the bot is subscribed to.
 {
   config,
   lib,
@@ -118,6 +129,37 @@ in
                 Never private streams.
               '';
             };
+            privateStreams = lib.mkOption {
+              type = lib.types.enum [
+                "on-mention"
+                "all"
+                "none"
+              ];
+              default = "on-mention";
+              description = ''
+                Private (invite-only) streams. `on-mention`: a topic of a private
+                stream becomes readable to the agent (its history, the Zulip
+                tools, replies) once an allowlisted user @-mentions the bot in
+                it; until then its messages are dropped unread and the tools
+                refuse it. `all`: no gating. `none`: private streams are never
+                read or answered. Unlocks are keyed by stream id and topic name:
+                messages a member moves into an unlocked topic (or a topic
+                renamed to an unlocked name) become readable. A policy inside
+                the agent, not a boundary: the
+                bot's API key reads every stream the bot is subscribed to.
+              '';
+            };
+            strangerReply = lib.mkOption {
+              type = lib.types.nullOr lib.types.singleLineStr;
+              default = null;
+              example = "Sorry, I only take requests from people on my allowlist.";
+              description = ''
+                Fixed reply, no LLM call, to a user off the allowlist who
+                @-mentions or DMs the bot, posted in the same topic or DM: at
+                most one per sender and conversation per hour and 20 per hour
+                in all; never to bots. null: such messages get no answer.
+              '';
+            };
             homeChannel = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
@@ -137,9 +179,11 @@ in
               ZULIP_ALLOWED_USERS = lib.concatMapStringsSep "," toString z.allowedUsers;
               ZULIP_HISTORY_MESSAGES = toString z.historyMessages;
               ZULIP_SUBSCRIBE = z.subscribe;
+              ZULIP_PRIVATE_STREAMS = z.privateStreams;
               ZULIP_HOME_CHANNEL =
                 if z.homeChannel != null then z.homeChannel else "dm:${toString (lib.head z.allowedUsers)}";
-            };
+            }
+            // lib.optionalAttrs (z.strangerReply != null) { ZULIP_STRANGER_REPLY = z.strangerReply; };
             skillDirs = [ "${skill}/share/skills" ];
             settings = {
               plugins.enabled = [ "zulip" ];

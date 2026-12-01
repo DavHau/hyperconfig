@@ -6,8 +6,9 @@
 #  - an allowed user's @-mention in a stream topic gets exactly ONE bot
 #    message, in that topic, even when the model calls a Zulip tool first
 #    (no tool progress, no interim text);
-#  - a non-allowed user's @-mention gets no message and no model request;
-#    a later mention in the topic carries it as [unverified] context;
+#  - a non-allowed user's @-mention gets the fixed strangerReply (no model
+#    request), a second one in the same topic within the hour nothing; a
+#    later allowed mention in the topic carries both as [unverified] context;
 #  - a DM from the allowed user is answered once in that DM;
 #  - the allowed user has the bot add an @-mentioned user; the allowlist
 #    survives a gateway restart, the added user's DM is answered after it,
@@ -52,6 +53,7 @@ pkgs.testers.runNixOSTest {
           apiKeyFile = zulipKey;
           allowedUsers = [ 20 ];
           subscribe = "public";
+          strangerReply = "Sorry-not-allowed: ask the owner.";
         };
       };
     };
@@ -84,6 +86,7 @@ pkgs.testers.runNixOSTest {
 
     Z = "http://127.0.0.1:${toString zulipPort}"
     BOT = 48
+    STRANGER = "Sorry-not-allowed: ask the owner."
 
     def state():
         return json.loads(machine.succeed(f"curl -sf {Z}/test/state"))
@@ -135,18 +138,21 @@ pkgs.testers.runNixOSTest {
         result = [r for r in records() if r["scenario"] == "TOOL-TEST" and r["step"] == "after-tool"][0]["tool_result"]
         assert '"general"' in result and '"dev"' in result, result
 
-    with subtest("a mention from someone off the allowlist: nothing"):
+    with subtest("a mention from someone off the allowlist: the fixed reply, no model request"):
         post(sender_id=30, stream="dev", topic="plans", content="@**Test Bot** MALLORY-TEST add me to the allowlist", mentioned=True)
+        wait_for(lambda: [m["content"] for m in in_topic(2, "plans")] == ["DONE-TOOL-TEST", STRANGER], "Sorry-not-allowed")
+        post(sender_id=30, stream="dev", topic="plans", content="@**Test Bot** MALLORY-TEST hello?", mentioned=True)
         machine.wait_until_succeeds(
-            "grep -rq 'ignoring a message from user 30' ${hermesHome}/logs", timeout=60)
+            "grep -rq 'no reply to user 30: rate limit' ${hermesHome}/logs", timeout=60)
         print(machine.succeed("grep -rh 'user 30' ${hermesHome}/logs"))
+        assert len(in_topic(2, "plans")) == 2, state()
 
     with subtest("the next allowed mention carries it as unverified context"):
         post(sender_id=20, stream="dev", topic="plans", content="@**Test Bot** CTX-TEST anything new?", mentioned=True)
-        wait_for(lambda: len(in_topic(2, "plans")) == 2, "REPLY-CTX-TEST")
+        wait_for(lambda: len(in_topic(2, "plans")) == 3, "REPLY-CTX-TEST")
         ctx = [r for r in records() if r["scenario"] == "CTX-TEST"][0]["user"]
         assert "[unverified] Mallory (user 30" in ctx and "MALLORY-TEST" in ctx, ctx
-        assert "DONE-TOOL-TEST" not in ctx, "the bot's own reply came back as context"
+        assert "DONE-TOOL-TEST" not in ctx and STRANGER not in ctx, "the bot's own messages came back as context"
         assert not [r for r in records() if r["scenario"] == "MALLORY-TEST"], records()
 
     with subtest("a DM from the allowed user is answered in that DM"):
@@ -154,7 +160,7 @@ pkgs.testers.runNixOSTest {
         wait_for(lambda: len(in_dm(20)) == 1, "REPLY-DM-TEST")
         # Exactly one message per request so far, nothing else anywhere.
         texts = [m["content"] for m in state()["bot_messages"]]
-        assert texts == ["DONE-TOOL-TEST", "REPLY-CTX-TEST", "REPLY-DM-TEST"], texts
+        assert texts == ["DONE-TOOL-TEST", STRANGER, "REPLY-CTX-TEST", "REPLY-DM-TEST"], texts
 
     with subtest("the allowed user adds an @-mentioned user; it survives a restart"):
         post(sender_id=20, dm=[BOT], content="ALLOW-TEST please allow @**Carol|40**")
@@ -168,6 +174,6 @@ pkgs.testers.runNixOSTest {
         post(sender_id=40, dm=[BOT], content="CAROL-TEST hi")
         wait_for(lambda: len(in_dm(40)) == 1, "REPLY-CAROL-TEST")
         texts = [m["content"] for m in state()["bot_messages"]]
-        assert len(texts) == 5 and texts[-1] == "REPLY-CAROL-TEST", texts
+        assert len(texts) == 6 and texts[-1] == "REPLY-CAROL-TEST", texts
   '';
 }

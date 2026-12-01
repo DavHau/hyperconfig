@@ -37,6 +37,13 @@ HEADER = (
     "the new message below, from the allowlisted user who addressed you.]"
 )
 FOOTER = "[End of Zulip context]"
+# The context of a trigger in a private stream the bot is not subscribed to:
+# Zulip delivers the mention itself, but no earlier message of the stream.
+NOT_SUBSCRIBED_NOTE = (
+    "[Zulip context: you cannot read the earlier messages of this private stream topic "
+    "because you are not subscribed to the stream; only the new message below reached you. "
+    "If the request needs those messages, say so in your answer.]"
+)
 
 
 def _when(ts: object) -> str:
