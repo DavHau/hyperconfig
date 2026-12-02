@@ -397,6 +397,10 @@ in
       # its blog feeds with blogwatcher-cli; the feed db sits in the
       # account home.
       dave-hermes.packages = [ (pkgs.callPackage ../../pkgs/blogwatcher-cli { }) ];
+      # phoenixd's uid as allocated on som, pinned so the agents' local-port
+      # allowlist (hyper.ztEuLanGuard.noLan below) can name the wallet's
+      # owner.
+      phoenixd.uid = 983;
     }
   ];
 
@@ -590,8 +594,8 @@ in
   # imported by ./configuration.nix): no private/ULA/link-local/multicast
   # range, no home LAN /64 or router WAN link (other slots, bam, the
   # routers), no yggdrasil (every fleet machine's open ports). What they
-  # need stays: som's own addresses (TeamClaude, the dashboards, mail, the
-  # wallet, loopback services; /vault is som's NFS mount over wg-vault,
+  # need stays: som's own addresses as limited below (TeamClaude, the
+  # dashboards, mail, the wallet, the loopback services; /vault is som's NFS mount over wg-vault,
   # opened by the kernel, not their sockets), vit over yggdrasil on ssh
   # (gpu-host skill, only with an account there), CaptchaKraken and OCR
   # (vit applies the same guard to their accounts there,
@@ -604,8 +608,17 @@ in
   #
   # Their sshd forwarding: only local TCP to som's loopback (Hermes
   # Desktop's SSH connection tunnels to the agent's `hermes serve` on
-  # 127.0.0.1; adam's and willi's apps use it), which their uid reaches
-  # directly anyway.
+  # 127.0.0.1; adam's and willi's apps use it), which meets the same
+  # local-port rules as their own connections.
+  #
+  # On som's own addresses (loopback included) they reach only their own
+  # listeners, DNS, nginx (80/443: TeamClaude, the dashboards, published
+  # ports, by name) and the loopback services hyperhermes hands each of
+  # them (`localEndpoints`: its dashboard and Camofox ports, SearXNG, the
+  # residential proxy, speech-to-text, mail's IMAP, the wallet, voice's
+  # gateway MCP) and ollama, each answered only by its owner's uid. Not:
+  # other accounts' servers (an ad hoc browser's CDP port, dev servers,
+  # postgres), the slots' mesh ssh forwards, nginx's SNI port 444.
   hyper.ztEuLanGuard.noLan =
     let
       noLan = lib.attrNames (lib.filterAttrs (_: a: !a.lan) data);
@@ -620,6 +633,20 @@ in
     {
       users = noLan;
       prefixes = [ "${config.services.container-slots.ipv6Prefix}::/64" ];
+      localPorts = [
+        { port = 80; }
+        { port = 443; }
+      ]
+      # ollama's API (agents call it directly, e.g. b3x); its pulls can't
+      # reach the LAN (noLan.relayServices).
+      ++ lib.optional config.services.ollama.enable {
+        inherit (config.services.ollama) port;
+        dynamicUser = config.services.ollama.user == null;
+        owner = config.services.ollama.user;
+      };
+      localPortsFor = lib.genAttrs (lib.filter (n: config.services.hyperhermes.agents ? ${n}) noLan) (
+        name: lib.attrValues config.services.hyperhermes.agents.${name}.localEndpoints
+      );
       allow = lib.genAttrs noLan (
         name:
         # its own slot, if it has one

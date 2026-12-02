@@ -19,8 +19,10 @@
 # as a noLan user it gets the guard's no-forwarding below anyway). An
 # agent with `lan = false` in the data file (all but dave-hermes) also gets
 # the same uid guard as on som (./zt-eu-lan-guard, `noLan`): its jobs here
-# reach the internet and vit's own addresses (its GPU work is local), no
-# LAN or yggdrasil; replies to som's ssh are established traffic.
+# reach the internet and, on vit's own addresses, only their own
+# listeners and DNS (no `localPorts` here: a local service they come to
+# need goes there, with its owner); no LAN or yggdrasil; replies to
+# som's ssh are established traffic.
 # vit's nix-daemon builds for no agent (trusted-users root, dave, wheel;
 # remote building is som's), so no build user carries their traffic.
 {

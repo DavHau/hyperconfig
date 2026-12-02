@@ -96,6 +96,7 @@ in
   # under 200 MB a month.
   services.hyperhermes.browser.residentialProxy = {
     inherit (rp) url defaultCountry;
+    owner = rp.user;
     searxngEngines = [
       "duckduckgo"
       "google cse"

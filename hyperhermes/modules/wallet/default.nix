@@ -115,6 +115,10 @@ in
               (services.hyperhermes.wallet): the `lnwallet` CLI, the
               lightning-wallet skill and the API password'';
             config = lib.mkIf config.wallet.enable {
+              localEndpoints.wallet = {
+                inherit port;
+                owner = "phoenixd";
+              };
               extraPackages = [ lnwallet ];
               skillDirs = [ "${skill}/share/skills" ];
             };

@@ -102,6 +102,13 @@ pkgs.testers.runNixOSTest {
         isNormalUser = true;
         uid = 1303;
       };
+      # A shared local service's account.
+      users.users.svc = {
+        isSystemUser = true;
+        group = "svc";
+        uid = 1304;
+      };
+      users.groups.svc = { };
       hyper.ztEuLanGuard.refusedUsers = [ "agent" ];
       hyper.ztEuLanGuard.noLan = {
         users = [
@@ -128,6 +135,26 @@ pkgs.testers.runNixOSTest {
         prefixes = [ "2001:db8:1::/64" ];
         # A unit noLan users could make fetch for them (ollama's role).
         relayServices = [ "relay" ];
+        # Local ports: nginx's 80 for everyone; 8890 only when `svc`
+        # answers; 9555 for nolanfwd alone (roman's).
+        localPorts = [
+          { port = 80; }
+          {
+            port = 8890;
+            owner = "svc";
+          }
+          # a DynamicUser service's (ollama's case on som)
+          {
+            port = 9666;
+            dynamicUser = true;
+          }
+        ];
+        localPortsFor.nolanfwd = [
+          {
+            port = 9555;
+            owner = "roman";
+          }
+        ];
         allow.nolan = [
           {
             address = "192.168.10.5";
@@ -199,7 +226,9 @@ pkgs.testers.runNixOSTest {
         rules = client.succeed("nft list table inet zt-eu-lan-guard")
         for p in ["192.168.10.0/24", "192.168.20.0/24", "fd2a:8abf:35da::/48", "fd99:a769:4eae::/48", "1300"]:
             assert p in rules, f"{p} missing:\n{rules}"
-        assert "1301" not in rules, rules
+        # roman (unlisted) is in no uid match; 1301 appears only as the
+        # owner of nolanfwd's port 9555.
+        assert "skuid 1301 jump" not in rules and "1301 }" not in rules.split("chain guarded")[0], rules
         assert "chain nolan_1302" in rules, rules
 
     with subtest("a refused user is refused at once, v4 and v6"):
@@ -274,6 +303,120 @@ pkgs.testers.runNixOSTest {
         assert rc != 0 and rc != 124, f"nolan -R: {rc} {out}"
         rc, out = client.execute(f"{ssh} nolan@127.0.0.1 id -un")
         assert rc == 0 and out.strip() == "nolan", f"nolan plain ssh: {rc} {out}"
+
+    with subtest("noLan local ports: own listeners, the allowlist by owner, nothing else"):
+        # A one-shot TCP server answering its own name, as `user`.
+        def serve(user, addr, port, unit):
+            fam = "AF_INET6" if ":" in addr else "AF_INET"
+            code = (f"import socket;s=socket.socket(socket.{fam});"
+                    "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);"
+                    f"s.bind(('{addr}',{port}));s.listen(8)\n"
+                    "while True:\n c,_=s.accept();open('/tmp/accepts-" + unit + "','a').write('x');c.recv(4096);c.sendall(b'HTTP/1.0 200 OK\\r\\n\\r\\n" + user + "\\n');c.close()")
+            client.succeed(f"systemd-run --unit={unit} -p User={user} -p PrivateTmp=no ${pkgs.python3}/bin/python3 -c \"{code}\"")
+            client.wait_until_succeeds(f"ss -ltnH | grep -q '{addr if ':' not in addr else '[' + addr + ']'}:{port} '", timeout=30)
+
+        def stop(unit):
+            client.succeed(f"systemctl stop {unit}")
+
+        def reaches(user, url, want):
+            rc, out = curl(user, url)
+            assert rc == 0 and out.strip() == want, f"{user} {url}: {rc} {out}"
+
+        def refused(user, url):
+            rc, out = curl(user, url)
+            # 7: reset (the SYN retransmit after the dropped SYN-ACK), never
+            # 28 (a hang) and never the server's answer.
+            assert rc == 7, f"{user} {url}: expected refusal, curl exited {rc}: {out}"
+
+        client.succeed("rm -f /tmp/accepts-*")
+        # Another account's ad hoc loopback server (a CDP port, a proxy):
+        # LAN-capable roman and root reach it, the noLan users don't.
+        serve("roman", "127.0.0.1", 9333, "relay4")
+        serve("roman", "::1", 9333, "relay6")
+        serve("roman", "192.168.1.1", 9334, "relaylan")
+        for url in ["http://127.0.0.1:9333/", "http://[::1]:9333/", "http://192.168.1.1:9334/"]:
+            reaches("roman", url, "roman")
+            reaches("root", url, "roman")
+            refused("nolan", url)
+            refused("nolanfwd", url)
+        # ... nor through sshd's local forwarding (PermitOpen allows it).
+        rc, out = client.execute(f"{req}timeout 20 {ssh} -W 127.0.0.1:9333 nolanfwd@127.0.0.1 2>&1")
+        assert rc != 0 and rc != 124 and "roman" not in out, f"nolanfwd -W 9333: {rc} {out}"
+
+        # Its own listener, on any port: reachable for it, not for the other.
+        serve("nolan", "127.0.0.1", 9444, "own")
+        reaches("nolan", "http://127.0.0.1:9444/", "nolan")
+        refused("nolanfwd", "http://127.0.0.1:9444/")
+        reaches("roman", "http://127.0.0.1:9444/", "nolan")
+        stop("own")
+
+        # An owned allowlist port: only while its owner answers there.
+        serve("svc", "127.0.0.1", 8890, "svc")
+        reaches("nolan", "http://127.0.0.1:8890/", "svc")
+        reaches("nolanfwd", "http://127.0.0.1:8890/", "svc")
+        stop("svc")
+        serve("roman", "127.0.0.1", 8890, "squat")
+        refused("nolan", "http://127.0.0.1:8890/")
+        stop("squat")
+
+        # A DynamicUser service's port: only a dynamic uid answers there.
+        client.succeed("systemd-run --unit=dyn -p DynamicUser=yes ${pkgs.python3}/bin/python3 -m http.server --bind 127.0.0.1 9666")
+        client.wait_until_succeeds("ss -ltnH | grep -q '127.0.0.1:9666 '", timeout=30)
+        rc, out = curl("nolan", "http://127.0.0.1:9666/")
+        assert rc == 0, f"nolan dynamic: {rc} {out}"
+        stop("dyn")
+        serve("roman", "127.0.0.1", 9666, "dynsquat")
+        refused("nolan", "http://127.0.0.1:9666/")
+        stop("dynsquat")
+
+        # A per-user port: that user only.
+        serve("roman", "127.0.0.1", 9555, "peruser")
+        reaches("nolanfwd", "http://127.0.0.1:9555/", "roman")
+        refused("nolan", "http://127.0.0.1:9555/")
+        stop("peruser")
+
+        # A refused connection never reached the server's accept():
+        # relay4 accepted exactly the two allowed curls (roman, root).
+        n = client.succeed("cat /tmp/accepts-relay4").strip()
+        assert n == "xx", f"relay4 accepted {len(n)} connections, want 2"
+        # MPTCP (protocol 262; its subflows are kernel sockets grafted to
+        # the user's socket) meets the same rules, as client and listener.
+        def mptcp(user, host, port):
+            fam = "AF_INET6" if ":" in host else "AF_INET"
+            code = (f"import socket;c=socket.socket(socket.{fam},socket.SOCK_STREAM,262);c.settimeout(5);"
+                    f"c.connect(('{host}',{port}));c.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n');print(c.recv(200))")
+            return client.execute(f"runuser -u {user} -- python3 -c \"{code}\" 2>&1")
+        rc, out = mptcp("nolan", "127.0.0.1", 80)
+        assert rc == 0 and "self" in out, f"nolan mptcp allowed: {rc} {out}"
+        for host, port in [("127.0.0.1", 9333), ("fd2a:8abf:35da::5", 80)]:
+            rc, out = mptcp("nolan", host, port)
+            assert rc != 0 and "roman" not in out and "lan" not in out, f"nolan mptcp {host}:{port}: {rc} {out}"
+        mcode = ("import socket;s=socket.socket(socket.AF_INET,socket.SOCK_STREAM,262);"
+                 "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('127.0.0.1',9335));s.listen(8)\n"
+                 "while True:\n c,_=s.accept();c.recv(4096);c.sendall(b'HTTP/1.0 200 OK\\r\\n\\r\\nroman\\n');c.close()")
+        client.succeed(f"systemd-run --unit=mptcpsrv -p User=roman ${pkgs.python3}/bin/python3 -c \"{mcode}\"")
+        client.wait_until_succeeds("ss -ltnH | grep -q '127.0.0.1:9335 '", timeout=30)
+        reaches("roman", "http://127.0.0.1:9335/", "roman")
+        refused("nolan", "http://127.0.0.1:9335/")
+        rc, out = mptcp("nolan", "127.0.0.1", 9335)
+        assert rc != 0 and "roman" not in out, f"nolan mptcp to mptcp listener: {rc} {out}"
+        stop("mptcpsrv")
+
+        # UDP to a local port other than DNS fails at sendto.
+        code = "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b'x',('127.0.0.1',9333))"
+        rc, out = client.execute(f"runuser -u nolan -- python3 -c \"{code}\" 2>&1")
+        assert rc != 0 and "Operation not permitted" in out, f"nolan udp: {rc} {out}"
+        client.succeed(f"runuser -u roman -- python3 -c \"{code}\"")
+        # A TCP Fast Open SYN (its data could reach the server before the
+        # owner check) is refused; a plain user's goes through.
+        tfo = "import socket;s=socket.socket();s.sendto(b'GET / HTTP/1.0\\r\\n\\r\\n',socket.MSG_FASTOPEN,('127.0.0.1',80));s.settimeout(5);print(s.recv(64))"
+        rc, out = client.execute(f"runuser -u nolan -- python3 -c \"{tfo}\" 2>&1")
+        assert rc != 0 and ("ConnectionRefused" in out or "ConnectionReset" in out), f"nolan tfo: {rc} {out}"
+        client.succeed(f"runuser -u roman -- python3 -c \"{tfo}\"")
+        rules = client.succeed("nft list chain inet zt-eu-lan-guard local_answer")
+        assert "8890 . 1304" in rules, rules
+        for u in ["relay4", "relay6", "relaylan"]:
+            stop(u)
 
     with subtest("noLan sshLocalForwards: local TCP to exactly those, under the uid's rules"):
         # Allowed by sshd and nftables: loopback, the allowed LAN address.

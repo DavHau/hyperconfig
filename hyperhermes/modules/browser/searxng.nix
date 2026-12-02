@@ -21,6 +21,10 @@ in
         {
           config = lib.mkIf (cfg.browser.enable && config.browser.enable) {
             environment.SEARXNG_URL = lib.mkDefault "http://127.0.0.1:${toString port}";
+            localEndpoints.searxng = {
+              inherit port;
+              owner = "searx";
+            };
             settings.web.search_backend = lib.mkDefault "searxng";
           };
         }

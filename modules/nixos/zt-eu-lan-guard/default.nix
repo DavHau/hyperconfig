@@ -14,10 +14,35 @@
 # yggdrasil overlay (200::/7: every fleet machine's open ports),
 # multicast and broadcast, the home LAN's public v6 and its
 # router's WAN link (home-networks' publicLanPrefixes) and
-# `noLan.prefixes`. Passed: this host's own addresses (its services),
-# replies on connections opened from outside (`ct state established`), the
-# user's `noLan.allow` destinations, and the internet. sshd, when enabled,
-# gives these users no forwarding of any kind (TCP, unix sockets, X11,
+# `noLan.prefixes`. Passed: replies on connections opened from outside
+# (`ct state established`), the user's `noLan.allow` destinations, the
+# internet, and on this host's own addresses (loopback included) only:
+#   - TCP to a listener of the user's own uid (its own servers),
+#   - TCP to `noLan.localPorts` (every noLan user) and
+#     `noLan.localPortsFor.<user>`, each answered by its `owner` uid if
+#     one is set (any owner otherwise: for privileged ports and daemons
+#     without a static uid),
+#   - DNS (TCP/UDP 53) and ICMP.
+#   (`noLan.allow` does not apply here: local ports go through the above.)
+# Everything else local is refused, UDP included: a local server of an
+# account with LAN (an ad hoc browser's CDP port, a proxy, a model server
+# that pulls URLs) would otherwise relay LAN access for these users.
+# Unix sockets are untouched (file permissions decide).
+#
+# How the owner is checked: netfilter sees the client's uid on its SYN
+# and the server's uid only on the SYN-ACK, and conntrack keeps no uid.
+# So the client's SYN gives the connection two ct labels (the user's bit,
+# its position in `noLan.users`, and bit 126 "a noLan user's local
+# connection"), and the server's SYN-ACK is checked against them: its
+# socket's uid must be the client's, or the port's owner. Otherwise the
+# SYN-ACK is turned into a reset to the server (freeing its half-open
+# connection) and the connection labelled 127, and the client's SYN
+# retransmit (~1 s later) is reset. A SYN carrying TCP Fast Open data
+# (which a server could read before the SYN-ACK) is refused outright.
+# A SYN-cookie SYN-ACK (a listener under a SYN flood) has no socket and
+# so no uid: owner-checked ports fail closed until the flood ends.
+#
+# sshd, when enabled, gives these users no forwarding of any kind (TCP, unix sockets, X11,
 # agent, tunnels): defence in depth, as forwarded connections leave with
 # the user's uid and meet the same rules. The one exception is
 # `noLan.sshLocalForwards.<user>`: local TCP forwarding (-L, -W, -J) to
@@ -73,6 +98,61 @@ let
       lib.optionalString (a.ports != [ ])
         " tcp dport { ${lib.concatMapStringsSep ", " toString a.ports} }"
     + " return";
+
+  # ct label bits: one per noLan user (its position in noLan.users), and
+  # two flags.
+  localFlag = "126";
+  refusedFlag = "127";
+  bitOf = name: toString (lib.lists.findFirstIndex (n: n == name) null cfg.noLan.users);
+  ownerUid = o: toString config.users.users.${o}.uid;
+  uidMatch = e: if e.dynamicUser then "61184-65519" else ownerUid e.owner;
+
+  # The SYN-ACK's admissions for a list of local ports: owned ones by
+  # port . uid, the rest by port; `prefix` narrows them (to one user).
+  portRules =
+    prefix: entries:
+    let
+      owned = lib.filter (e: e.owner != null || e.dynamicUser) entries;
+      anyOwner = lib.filter (e: e.owner == null && !e.dynamicUser) entries;
+    in
+    lib.optional (owned != [ ])
+      "${prefix}tcp sport . meta skuid { ${
+        lib.concatStringsSep ", " (lib.unique (map (e: "${toString e.port} . ${uidMatch e}") owned))
+      } } return"
+    ++ lib.optional (anyOwner != [ ])
+      "${prefix}tcp sport { ${
+        lib.concatStringsSep ", " (lib.unique (map (e: toString e.port) anyOwner))
+      } } return";
+
+  allLocalPorts = cfg.noLan.localPorts ++ lib.concatLists (lib.attrValues cfg.noLan.localPortsFor);
+
+  localPortType = lib.types.submodule {
+    options = {
+      port = lib.mkOption {
+        type = lib.types.port;
+        description = "TCP port on this host's own addresses.";
+      };
+      owner = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Account (static uid) whose listener must answer; null: any. Null
+          only for privileged ports (below 1024) or a daemon without a
+          static uid: while the daemon is down, any account could bind an
+          unprivileged port and receive these users' connections.
+        '';
+      };
+      dynamicUser = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          The listener is a systemd DynamicUser service: its uid must be in
+          systemd's dynamic range (61184-65519), which no login account
+          holds. Instead of `owner`.
+        '';
+      };
+    };
+  };
 in
 {
   options.hyper.ztEuLanGuard = {
@@ -88,9 +168,34 @@ in
         description = ''
           Users (static uid required) refused every private, CGNAT, ULA,
           link-local, multicast and yggdrasil destination, the
-          home LAN's public v6 and `prefixes`, except this host's own
-          addresses and their `allow` entries; no sshd forwarding.
+          home LAN's public v6 and `prefixes`, except their `allow`
+          entries; on this host's own addresses only their own
+          listeners, `localPorts`, `localPortsFor`, DNS and ICMP; no
+          sshd forwarding. At most 126.
         '';
+      };
+      localPorts = lib.mkOption {
+        type = lib.types.listOf localPortType;
+        default = [ ];
+        example = [
+          {
+            port = 443;
+          }
+          {
+            port = 8890;
+            owner = "searx";
+          }
+        ];
+        description = ''
+          TCP ports on this host's own addresses (loopback included) that
+          every noLan user may connect to: the shared services they use.
+          Its own listeners and DNS need no entry.
+        '';
+      };
+      localPortsFor = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.listOf localPortType);
+        default = { };
+        description = "Per noLan user: further local TCP ports, as in `localPorts`.";
       };
       prefixes = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -149,7 +254,8 @@ in
           forwarding only (-L, -W, -J); every other kind stays off. The
           forwarded connection leaves with the user's uid, so the nftables
           rules above still apply: a destination here also needs an
-          `allow` entry unless it is this host's own address.
+          `allow` entry or, on this host's own addresses, a local-port
+          rule (its own listener, `localPorts`, `localPortsFor`).
         '';
       };
     };
@@ -192,7 +298,25 @@ in
             );
           message = "hyper.ztEuLanGuard: /etc/qemu/bridge.conf allows a bridge while noLan users exist; restrict qemu-bridge-helper to root first.";
         }
-      ];
+      ]
+      ++ map (name: {
+        assertion = lib.elem name cfg.noLan.users;
+        message = "hyper.ztEuLanGuard.noLan.localPortsFor.${name}: not in noLan.users.";
+      }) (lib.attrNames cfg.noLan.localPortsFor)
+      ++ [
+        {
+          assertion = lib.length cfg.noLan.users <= 126 && lib.allUnique cfg.noLan.users;
+          message = "hyper.ztEuLanGuard.noLan.users: at most 126, no duplicates (one ct label bit each).";
+        }
+      ]
+      ++ map (e: {
+        assertion = e.owner != null || e.dynamicUser || e.port < 1024;
+        message = "hyper.ztEuLanGuard.noLan.localPorts: port ${toString e.port} is unprivileged: set its owner (or dynamicUser).";
+      }) allLocalPorts
+      ++ map (o: {
+        assertion = config.users.users ? ${o} && config.users.users.${o}.uid != null;
+        message = "hyper.ztEuLanGuard.noLan.localPorts: owner '${o}' needs a static uid.";
+      }) (lib.unique (lib.filter (o: o != null) (map (e: e.owner) allLocalPorts)));
 
     # No bridge for qemu-bridge-helper (see the assertion): above
     # microvm.nix's mkDefault `allow all`, below a host's own setting
@@ -209,6 +333,10 @@ in
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
+          ${lib.optionalString (cfg.noLan.users != [ ]) ''
+            # The answer (SYN-ACK, or a simultaneous open's SYN) to a noLan
+            # user's local TCP connection: who answers decides.
+            ct direction reply ct label ${localFlag} tcp flags & syn == syn jump local_answer''}
           ${lib.optionalString (
             uids != [ ]
           ) "meta skuid { ${lib.concatStringsSep ", " uids} } jump guarded"}
@@ -221,13 +349,42 @@ in
           ${lib.optionalString (v6 != [ ]) "ip6 daddr { ${lib.concatStringsSep ", " v6} } jump refuse"}
         }
       ''
+      + lib.optionalString (cfg.noLan.users != [ ]) ''
+        chain local_answer {
+          ${lib.concatMapStringsSep "\n  " (
+            name: "ct label ${bitOf name} meta skuid ${uidOf name} return"
+          ) cfg.noLan.users}
+          # DNS over TCP (a privileged port: only services allowed to bind
+          # one listen there)
+          tcp sport 53 return
+          ${lib.concatStringsSep "\n  " (portRules "" cfg.noLan.localPorts)}
+          ${lib.concatStringsSep "\n  " (
+            lib.concatLists (
+              lib.mapAttrsToList (
+                name: entries: portRules "ct label ${bitOf name} " entries
+              ) cfg.noLan.localPortsFor
+            )
+          )}
+          ct label set ${refusedFlag} reject with tcp reset
+        }
+      ''
       + lib.concatMapStrings (name: ''
         chain nolan_${uidOf name} {
-          fib daddr type local return
+          fib daddr type local goto local_${uidOf name}
           ct state established return
           ${lib.concatMapStringsSep "\n  " allowRule (cfg.noLan.allow.${name} or [ ])}
           ip daddr { ${lib.concatStringsSep ", " noLan4} } jump refuse
           ip6 daddr { ${lib.concatStringsSep ", " noLan6} } jump refuse
+        }
+        chain local_${uidOf name} {
+          ct label ${refusedFlag} jump refuse
+          ct state established return
+          ct state related meta l4proto { icmp, ipv6-icmp } return
+          tcp flags & (fin|syn|rst|ack) == syn tcp option fastopen exists jump refuse
+          ct state new tcp flags & (fin|syn|rst|ack) == syn ct label set ${bitOf name} ct label set ${localFlag} return
+          meta l4proto { tcp, udp } th dport 53 return
+          meta l4proto { icmp, ipv6-icmp } return
+          jump refuse
         }
       '') cfg.noLan.users
       + ''

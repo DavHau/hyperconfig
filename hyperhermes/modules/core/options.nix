@@ -286,6 +286,36 @@ in
                 default = null;
                 description = "Account description; null leaves it to another module.";
               };
+              localEndpoints = mkOption {
+                type = types.attrsOf (
+                  types.submodule {
+                    options = {
+                      port = mkOption {
+                        type = types.port;
+                        description = "TCP port on this host's own addresses (loopback).";
+                      };
+                      owner = mkOption {
+                        type = types.nullOr types.str;
+                        default = null;
+                        description = ''
+                          Account whose listener answers there (static uid);
+                          null: any (privileged ports, daemons without a
+                          static uid).
+                        '';
+                      };
+                    };
+                  }
+                );
+                default = { };
+                description = ''
+                  This host's loopback TCP services the agent is handed (by
+                  URL, config or CLI), by name: the dashboard's and each
+                  feature's. Read-only to hermes; a host that confines the
+                  agent's local connections to an allowlist (hyperconfig's
+                  zt-eu-lan-guard `noLan.localPortsFor`) takes it from
+                  here. The agent's own listeners need no entry.
+                '';
+              };
               initialModel = mkOption {
                 type = types.nullOr modelType;
                 default = null;

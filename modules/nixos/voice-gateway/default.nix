@@ -363,6 +363,11 @@ in
       }
     ];
     services.hyperhermes.agents.voice = {
+      # The gateway's MCP server on loopback (settings.mcp_servers below).
+      localEndpoints.voice-gateway-mcp = {
+        port = cfg.mcpPort;
+        owner = user;
+      };
       environment = {
         API_SERVER_HOST = "127.0.0.1";
         API_SERVER_PORT = toString (apiBackendBase + voiceUid);

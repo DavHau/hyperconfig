@@ -29,6 +29,24 @@ let
     );
 in
 {
+  # Each agent's root-held ports are local endpoints it is handed.
+  options.services.hyperhermes.agents = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule (
+        { name, ... }:
+        {
+          config.localEndpoints = lib.mapAttrs' (
+            fname: fwd:
+            lib.nameValuePair "forward-${fname}" {
+              port = fwd.portFor name;
+              owner = "root";
+            }
+          ) (lib.filterAttrs (_: fwd: fwd.enabledFor name) cfg.forwards);
+        }
+      )
+    );
+  };
+
   config = lib.mkIf (cfg.agents != { }) {
     # Runs as the owner: the bridge derives the backend port from its own
     # uid. stderr goes to the journal, or StandardInput=socket would leak

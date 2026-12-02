@@ -55,6 +55,11 @@ in
       default = "SG";
       description = "The proxy's default exit country, for the skill's text.";
     };
+    owner = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Account the proxy listens as (static uid), for the agents' localEndpoints; null: unknown.";
+    };
     searxngEngines = mkOption {
       type = types.listOf types.str;
       default = [ ];
@@ -76,6 +81,10 @@ in
         {
           config = lib.mkIf (cfg.browser.enable && config.browser.enable && rp.url != null) {
             environment.RESIDENTIAL_PROXY_URL = lib.mkDefault rp.url;
+            localEndpoints.residential-proxy = {
+              port = lib.toInt (lib.elemAt (builtins.match "http://127\\.0\\.0\\.1:([0-9]+)" rp.url) 0);
+              inherit (rp) owner;
+            };
             skillDirs = [ "${skill}/share/skills" ];
           };
         }

@@ -516,6 +516,8 @@ in
               };
             };
             config = lib.mkIf (cfg.enable && config.mail.enable) {
+              # Stalwart's IMAP (himalaya); 143 is privileged.
+              localEndpoints.mail-imap.port = imapPort;
               extraPackages = [
                 package
                 himalaya

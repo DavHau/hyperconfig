@@ -50,7 +50,10 @@
 # its slot, p0, vit's ssh/captcha/OCR, the asof API, sshd forwarding to
 # som's loopback only (Hermes Desktop's SSH mode), and the per-agent
 # allows declared next to their use (voice's HA, roman's sites, stefan's
-# login to the stefan-pq slot).
+# login to the stefan-pq slot). On som's (and vit's) own addresses only
+# their own listeners, DNS and the allowlisted local services
+# (./hermes-agents.nix, noLan.localPorts/localPortsFor): another
+# account's loopback server is no relay.
 let
   profiles = rec {
     trusted = {

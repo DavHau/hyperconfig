@@ -51,6 +51,20 @@ let
   baseUrl = "http://127.0.0.1:${toString cfg.port}/v1";
 in
 {
+  # systemd (root) holds the socket every agent's stt dials.
+  options.services.hyperhermes.agents = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule {
+        config.localEndpoints = lib.mkIf (cfg.enable && cfg.useForAgents) {
+          stt = {
+            inherit (cfg) port;
+            owner = "root";
+          };
+        };
+      }
+    );
+  };
+
   options.services.hyperhermes.stt = with lib; {
     enable = mkEnableOption "the agents' shared speech-to-text server";
     model = mkOption {

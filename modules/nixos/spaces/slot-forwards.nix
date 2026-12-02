@@ -12,10 +12,11 @@
   adds no login, only a second path to the same port 22. Who reaches it:
   the fleet's mesh addresses (som's yggdrasil filter drops every other
   mesh peer) and every local uid here, as the spaces' forwards
-  (./host.nix): also the agents that ../zt-eu-lan-guard keeps off the
-  slot's LAN address, since the hop to this host's own mesh address is
-  local. They still need a key the slot authorizes. The slot sees every
-  such login come from this host's address.
+  (./host.nix), except the agents that ../zt-eu-lan-guard confines
+  (`noLan`): their local connections reach only allowlisted ports, and
+  these are not among them. A login still needs a key the slot
+  authorizes. The slot sees every such login come from this host's
+  address.
 
   Only where container-slots is imported (som): a host without it (the
   spaces VM test's) gets nothing from this file.
