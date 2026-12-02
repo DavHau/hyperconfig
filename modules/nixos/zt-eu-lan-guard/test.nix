@@ -48,6 +48,11 @@ pkgs.testers.runNixOSTest {
         address = "2405:9800:b014::5";
         prefixLength = 64;
       }
+      # "the internet": in no refused range
+      {
+        address = "2001:db8:9::5";
+        prefixLength = 64;
+      }
     ];
     services.nginx = {
       enable = true;
@@ -83,6 +88,7 @@ pkgs.testers.runNixOSTest {
             "201::"
             "202::"
             "2405:9800:b014::"
+            "2001:db8:9::"
           ];
       users.users.agent = {
         isNormalUser = true;
@@ -207,6 +213,10 @@ pkgs.testers.runNixOSTest {
       };
       # What microvm.nix's host module sets; the guard must win over it.
       environment.etc."qemu/bridge.conf".text = lib.mkDefault "allow all\n";
+      # Build uids inside this container's 64k uid map (the module renders
+      # the range from these settings; the fleet keeps nix's defaults).
+      nix.settings.start-id = 40000;
+      nix.settings.id-count = 1000;
     };
 
   testScript = ''
@@ -483,5 +493,29 @@ pkgs.testers.runNixOSTest {
             assert p in deny, f"{p} missing: {deny}"
         assert "127.0.0.0/8" not in deny and "::1/128" not in deny, deny
         assert client.succeed("cat /etc/qemu/bridge.conf").strip() == ""
+
+    with subtest("nix build users: every guarded range refused, the internet open"):
+        # A fetcher's socket as nftables sees it: a uid of auto-allocate-uids'
+        # first block, or a classic nixbld user (group nixbld).
+        # (nft merges subsumed prefixes, e.g. the site /24 into 192.168/16,
+        # in its listing; the curls below test those.)
+        rules = client.succeed("nft list table inet nix-build-egress")
+        for p in ["2001:db8:1::/64", "2405:9800:b014::/64", "200::/7", "10.0.0.0/8", "fc00::/7"]:
+            assert p in rules, f"{p} missing:\n{rules}"
+        gid = client.succeed("getent group nixbld | cut -d: -f3").strip()
+        builders = [
+            "setpriv --reuid=40999 --regid=40999 --clear-groups",
+            f"setpriv --reuid=30001 --regid={gid} --clear-groups",
+        ]
+        for b in builders:
+            for url in ["http://192.168.10.5/", "http://[fd2a:8abf:35da::5]/", "http://[201::5]/",
+                        "http://[2405:9800:b014::5]/", "http://[2001:db8:1::2]/", "http://127.0.0.1/"]:
+                rc, out = client.execute(f"{b} curl -sS --max-time 5 '{url}' 2>&1")
+                assert rc == 7, f"{b} {url}: curl exited {rc}: {out}"
+            rc, out = client.execute(f"{b} curl -sS --max-time 5 'http://[2001:db8:9::5]/' 2>&1")
+            assert rc == 0 and out.strip() == "lan", f"{b} internet: {rc} {out}"
+        # root (the daemon's substitution) is not matched.
+        rc, out = curl("root", "http://192.168.10.5/")
+        assert rc == 0 and out.strip() == "lan", f"root: {rc} {out}"
   '';
 }

@@ -166,9 +166,32 @@ let
       };
     };
   };
+  # Everything refused to any guarded user, for consumers that must refuse
+  # at least as much (./nix-build-egress.nix).
+  refused4 = lib.unique (v4 ++ noLan4);
+  refused6 = lib.unique (v6 ++ noLan6);
+  buildEgress = config.hyper.nixBuildEgress;
+  buildRules = config.networking.nftables.tables.nix-build-egress.content or "";
 in
 {
+  imports = [ ./nix-build-egress.nix ];
+
   options.hyper.ztEuLanGuard = {
+    refusedRanges = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+      readOnly = true;
+      default = {
+        ipv4 = refused4;
+        ipv6 = refused6;
+      };
+      defaultText = lib.literalMD "the routed site LANs and every noLan range";
+      description = ''
+        Every prefix this guard refuses to some user (`ipv4`, `ipv6`):
+        the routed site LANs (refusedUsers) and the noLan ranges, `prefixes`
+        and home-networks' publicLanPrefixes included. The nix build users'
+        egress filter (./nix-build-egress.nix) refuses at least these.
+      '';
+    };
     refusedUsers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -275,7 +298,33 @@ in
   };
 
   config = lib.mkIf (cfg.refusedUsers != [ ] || cfg.noLan.users != [ ]) {
+    # Builds run as build uids, not the asking user's (any user may ask:
+    # allowed-users = *), so a fetcher would carry a guarded user's
+    # traffic past every uid rule here.
+    hyper.nixBuildEgress.enable = true;
+
     assertions =
+      [
+        {
+          assertion =
+            buildEgress.enable
+            && config.networking.nftables.enable
+            && (config.networking.nftables.tables.nix-build-egress.enable or false);
+          message = "hyper.ztEuLanGuard: guarded users need hyper.nixBuildEgress and its nftables table loaded (their builds' fetchers run as build uids).";
+        }
+      ]
+      # Each refused prefix as an element of a rendered set, not just a
+      # substring ("10.0.0.0/8" inside "110.0.0.0/8" or a comment).
+      ++ map (p: {
+        assertion = lib.any (f: lib.hasInfix f buildRules) [
+          "{ ${p}, "
+          "{ ${p} }"
+          ", ${p}, "
+          ", ${p} }"
+        ];
+        message = "hyper.ztEuLanGuard: the nix build egress filter does not refuse ${p}, which the guard refuses.";
+      }) (refused4 ++ refused6)
+      ++
       map (name: {
         assertion = config.users.users ? ${name} && config.users.users.${name}.uid != null;
         message = "hyper.ztEuLanGuard: '${name}' needs a static uid (nftables matches numbers).";

@@ -23,8 +23,10 @@
 # listeners and DNS (no `localPorts` here: a local service they come to
 # need goes there, with its owner); no LAN or yggdrasil; replies to
 # som's ssh are established traffic.
-# vit's nix-daemon builds for no agent (trusted-users root, dave, wheel;
-# remote building is som's), so no build user carries their traffic.
+# vit's nix-daemon trusts no agent (trusted-users root, dave, wheel;
+# remote building is som's), but any user may ask it for a build
+# (allowed-users = *); the guard's nix-build-egress (also here) leaves
+# those builds' fetchers the internet only.
 {
   config,
   lib,
