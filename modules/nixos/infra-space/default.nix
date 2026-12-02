@@ -74,7 +74,7 @@
       keys as credentials), and its dashboard is published by this host's
       nginx (./dashboard.nix); other members are the plain backup.
     - On som, ./agent-tools.nix (imported by machines/som/hermes-agents.nix) gives
-      the agent a mailbox, a browser and the shared wallet, served here
+      the agent a mailbox and a browser, served here
       and offered on this host's veth address to the guest only.
     - Where hyper.infraSpace.buildOnHost is set (som), every `clan
       machines update` in the guest builds here: its `clan` wrapper

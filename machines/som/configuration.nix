@@ -535,6 +535,7 @@ in
         wolfgang = 26;
         anke = 27;
         davhau-bot = 28;
+        wiwo = 29;
       };
       # Container names are capped at 11 chars (nspawn veth names,
       # hyperhermes container-slots); longer agent names get a short one

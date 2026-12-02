@@ -10,7 +10,7 @@
       claude-auth module, no desktop, local container or slot. TeamClaude is
       reached by plain environment (below), not the teamclaude module,
       whose per-agent key would be som's var.
-    - except, on som, three tools for web signups (./agent-tools.nix,
+    - except, on som, two tools for web signups (./agent-tools.nix,
       ./agent-tools-guest.nix), each served by som's own hyperhermes
       feature ON THE HOST and dialled over the veth, so none runs in here
       next to infra's fleet-root keys:
@@ -33,9 +33,7 @@
           whose goal is the browsing, never in the parent; hermes cannot
           grant a toolset to children only.
           Core's `browser` toolset (a local Chromium) stays disabled.
-        - wallet: `lnwallet` with full access to the shared phoenixd
-          wallet, as som's wallet agents have (lightning-wallet skill),
-          nothing beyond: payinvoice, sendtoaddress (splice-out), etc.
+        - no wallet (Dave's decision), unlike som's agents.
       In the guest only infra and root dial those ports.
     - lockedConfig: config.yaml, .env, .op.env and plugins/ (and the rest
       hermes reads as configuration) are root's, immutable and generated

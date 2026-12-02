@@ -462,7 +462,7 @@
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit inputs;
           };
-        # The infra agent's mailbox, browser and wallet on som's host side.
+        # The infra agent's mailbox and browser on som's host side.
         infra-space-agent-tools = import ./modules/nixos/infra-space/agent-tools-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
           inherit inputs;

@@ -52,6 +52,7 @@ let
     "stefan"
     "thaigersprint"
     "willi"
+    "wiwo"
     "wolfgang"
   ];
   data = import ./hermes-agents-data.nix;
@@ -126,7 +127,7 @@ in
     inputs.hyperhermes.nixosModules.publish
     inputs.hyperhermes.nixosModules.android-apps
     inputs.hyperhermes.nixosModules.wallet
-    # The infra-space agent's mailbox, browser and wallet, from the modules
+    # The infra-space agent's mailbox and browser, from the modules
     # above (web signups).
     ../../modules/nixos/infra-space/agent-tools.nix
     # REA reverse engineering for every agent below: its MCP server, the
@@ -162,7 +163,8 @@ in
     name: _: inputs.hyperhermes.lib.clan.teamclaudeGenerator name
   ) (lib.filterAttrs (_: a: a.teamclaude.enable) config.services.hyperhermes.agents);
 
-  # One shared phoenixd Lightning wallet; every agent below has access.
+  # One shared phoenixd Lightning wallet for the agents with wallet.enable
+  # (the data file's, unless `wallet = false`, and roman's).
   services.hyperhermes.wallet.enable = true;
 
   services.hyperhermes.agents = lib.mkMerge [
@@ -322,15 +324,18 @@ in
 
       # roman: Roman's agent for his two Home Assistant instances (MCP:
       # ./roman-home-assistant.nix). Not in ./hermes-agents-data.nix:
-      # no vault-ro, wallet, REA or account on vit, so its uid is pinned
-      # here (../../modules/nixos/vault-ids.nix, which also keeps it off
-      # bam's /vault). No keys of Roman's known yet, so no ssh login; he
-      # signs in to its dashboard.
+      # no vault-ro or account on vit, so its uid is pinned here
+      # (../../modules/nixos/vault-ids.nix, which also keeps it off bam's
+      # /vault); wallet and REA set here instead. No keys of Roman's known
+      # yet, so no ssh login; he signs in to its dashboard.
       roman = {
         uid = 1116;
         description = "roman - hermes agent, Home Assistant";
         sshKeys = [ ];
         mail.enable = false;
+        # The shared Lightning wallet and REA, as the data-file agents'.
+        wallet.enable = true;
+        rea.enable = true;
         # Claude through the TeamClaude gateway, as client `roman`.
         teamclaude.enable = true;
         # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
@@ -361,8 +366,8 @@ in
         teamclaude.enable = true;
       };
 
-      # wolfgang, anke: Wolfgang's and Anke's agents. No vault, wallet,
-      # REA, GPU account on vit or LAN (./hermes-agents-data.nix). No ssh
+      # wolfgang, anke: Wolfgang's and Anke's agents. Wallet and REA; no
+      # vault, GPU account on vit or LAN (./hermes-agents-data.nix). No ssh
       # keys: each uses the dashboard. Claude through TeamClaude (own
       # client), the shared OpenRouter key, and Claude Opus 5.5 as the
       # seed-once default model, thinking at medium (as janine's).
@@ -385,6 +390,21 @@ in
         openrouter = true;
       };
 
+      # wiwo: Wiwo's agent, read-only vault consumer with a GPU account on
+      # vit, wallet and REA, no LAN (./hermes-agents-data.nix). No ssh keys:
+      # Wiwo uses the dashboard. Claude through TeamClaude (own client), the
+      # shared OpenRouter key, and Claude Opus 5.5 as the seed-once default
+      # model, thinking at medium (opusAgents above).
+      wiwo = {
+        description = "wiwo - Wiwo's hermes agent, read-only vault consumer";
+        # None: Wiwo uses the dashboard.
+        sshKeys = [ ];
+        # Claude through the TeamClaude gateway, as client `wiwo`.
+        teamclaude.enable = true;
+        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
+        openrouter = true;
+      };
+
       # davhau-bot: Dave's bot on the geninf Zulip with Gitea access on
       # git.geninf.io (./davhau-bot.nix). It acts on other people's chat
       # content, so no vault, wallet, REA, GPU account on vit or LAN
@@ -399,8 +419,8 @@ in
 
       # daniel-meli: a second agent of Daniel's. In
       # ./hermes-agents-data.nix for its GPU account on vit, but without
-      # vault-ro (../../modules/nixos/vault-ids.nix denies it bam's /vault),
-      # wallet or REA. No TeamClaude or OpenRouter key: its owner connects
+      # vault-ro (../../modules/nixos/vault-ids.nix denies it bam's /vault);
+      # wallet and REA. No TeamClaude or OpenRouter key: its owner connects
       # a model provider himself.
       daniel-meli = {
         description = "daniel-meli - hermes agent, no vault access";

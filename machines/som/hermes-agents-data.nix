@@ -35,7 +35,12 @@
   rti.uid = 1110;
   chris.uid = 1111;
   b3x.uid = 1112;
-  joe.uid = 1113;
+  # Dave's agent without wallet or REA (Dave's decision).
+  joe = {
+    uid = 1113;
+    wallet = false;
+    rea = false;
+  };
   daniel.uid = 1117;
   # Project FPV, shared by dave and adam (both its owning accounts,
   # ./hermes-dashboards.nix).
@@ -47,23 +52,26 @@
     uid = 1121;
     lan = false;
   };
-  # Wolfgang's and Anke's agents: no vault, wallet, REA, GPU account on
-  # vit or LAN (hyper.ztEuLanGuard.noLan; on som only vit's captcha and
-  # OCR). Here only for those flags.
+  # Wolfgang's and Anke's agents: wallet and REA, but no vault, GPU
+  # account on vit or LAN (hyper.ztEuLanGuard.noLan; on som only vit's
+  # captcha and OCR). Here only for those flags.
   wolfgang = {
     uid = 1122;
     vault = false;
-    wallet = false;
-    rea = false;
     gpu = false;
     lan = false;
   };
   anke = {
     uid = 1123;
     vault = false;
-    wallet = false;
-    rea = false;
     gpu = false;
+    lan = false;
+  };
+  # Wiwo's agent: vault-ro, GPU account on vit, wallet and REA. `lan =
+  # false`: no LAN address on som or vit (hyper.ztEuLanGuard.noLan; vit's
+  # ssh still passes, as janine's).
+  wiwo = {
+    uid = 1125;
     lan = false;
   };
   # Dave's Zulip bot (./davhau-bot.nix): acts on other people's chat
@@ -88,11 +96,9 @@
     wallet = false;
     rea = false;
   };
-  # Daniel's second agent: GPU account on vit only, no vault, wallet or REA.
+  # Daniel's second agent: GPU account on vit, wallet and REA, no vault.
   daniel-meli = {
     uid = 1118;
     vault = false;
-    wallet = false;
-    rea = false;
   };
 }

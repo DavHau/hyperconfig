@@ -1,7 +1,7 @@
 /*
   The infra agent's tools for web signups (som only, ./agent-tools-guest.nix
-  in the guest): a receive-only mailbox, a confined browser and the shared
-  Lightning wallet, each the existing hyperhermes feature of som's agents,
+  in the guest): a receive-only mailbox and a confined browser, each the
+  existing hyperhermes feature of som's agents,
   served on this host and offered to the container over its veth, as the
   voice-gateway's MCP is (../voice-gateway).
 
@@ -43,15 +43,13 @@
       mesh, no loopback service, no host address; only the tunnel,
       Mullvad's in-tunnel DNS stub (127.0.0.153:53), its own backend port
       and CaptchaKraken on vit (ygg, 8096).
-    - wallet: walletPort proxied to phoenixd's API on 127.0.0.1:9740; the
-      API password (phoenixd-api's phoenix.conf, which som's wallet agents
-      read through the lightning-wallet group) as the credential
-      `phoenix.conf`. The same full access as every wallet agent's, the
-      shared float, nothing more: the cap is the float itself.
+    - no wallet: unlike som's agents, infra gets no access to the shared
+      Lightning wallet (Dave's decision): no proxy to phoenixd, no
+      credential, no lnwallet.
     - Who dials these ports: the container through the veth (the firewall
       opens them on ve-infra-space only), and on this host root alone (the
       output gate below; lo is otherwise open to every uid, and other
-      tenants' agents must not borrow infra's mailbox, browser or wallet).
+      tenants' agents must not borrow infra's mailbox or browser).
 */
 {
   config,
@@ -74,12 +72,11 @@ let
 
   mailPort = 9141;
   imapPort = 9142;
-  walletPort = 9143;
+  # 9143: was the wallet's port (removed).
   browserPort = 9144;
   ports = [
     mailPort
     imapPort
-    walletPort
   ]
   ++ lib.optional cfg.browser browserPort;
   portSet = "{ ${lib.concatMapStringsSep ", " toString ports} }";
@@ -174,10 +171,6 @@ let
       port = imapPort;
       to = "127.0.0.1:143";
     } mailUser)
-    (proxy "wallet" "the shared phoenixd API for the container" {
-      port = walletPort;
-      to = "127.0.0.1:9740";
-    } null)
   ];
 in
 {
@@ -219,10 +212,8 @@ in
       clan.core.vars.generators."mailgate-imap-${mailUser}".files.password.restartUnits = [
         containerUnit
       ];
-      clan.core.vars.generators.phoenixd-api.files."phoenix.conf".restartUnits = [ containerUnit ];
       hyper.infraSpace.credentials = {
         mail-imap = mail.remoteMailboxes.${mailUser}.passwordFile;
-        "phoenix.conf" = config.services.hyperhermes.wallet.apiConfigFile;
       };
 
       hyper.infraSpace.guestModules = [
@@ -235,16 +226,13 @@ in
               vethHost
               mailPort
               imapPort
-              walletPort
               browserPort
               ;
             mailDomain = mail.domain;
             mailgate = mail.package;
             inherit (mail.clientPackages) himalaya;
             mailSkill = mail.clientPackages.skill;
-            walletSkill = config.services.hyperhermes.wallet.clientPackages.skill;
             camofoxPlugin = pkgs.callPackage "${inputs.hyperhermes}/pkgs/hermes-camofox-plugin" { };
-            phoenixd = config.services.hyperhermes.wallet.package;
           };
         }
       ];

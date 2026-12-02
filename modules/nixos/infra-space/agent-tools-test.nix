@@ -1,6 +1,6 @@
 # ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): the
 # infra-space container with its hermes, som's mail (Stalwart, mailgate,
-# a second mailbox for the host agent alice), the shared wallet and the
+# a second mailbox for the host agent alice) and the
 # infra-browser Camofox server, Mullvad egress unregistered (no tunnel,
 # so the browser has no internet; its loopback and veth refusals are
 # what is tested). The node runs with the browser off (the default), its
@@ -9,9 +9,8 @@
 #   - mail: `mailgate status` answers as infra@<domain>, its quarantine
 #     holds infra's mail and not alice's, himalaya logs into the IMAP
 #     proxy;
-#   - wallet: `lnwallet getinfo` through the proxy, against a stand-in for
-#     phoenixd's API (phoenixd itself never opens its API offline,
-#     hyperhermes checks/wallet says why) that checks the password;
+#   - no wallet: no lnwallet among infra's tools, no phoenix.conf
+#     credential, nothing listening on the old wallet port 9143;
 #   - mail: whole-domain allowlist entries refused for infra's mailbox
 #     (its request, mailgate-admin), accepted for alice's;
 #   - browser off: hermes' own resolution (./agent-tools-toolsets.py, the
@@ -37,11 +36,11 @@ let
   keys = ./test-keys;
   pub = file: lib.trim (builtins.readFile (keys + "/${file}"));
   domain = "agents.test";
-  walletPassword = "test-wallet-password";
   vethHost = "10.235.0.1";
   ports = {
     mail = 9141;
     imap = 9142;
+    # the wallet's old port, which must stay closed
     wallet = 9143;
     browser = 9144;
   };
@@ -84,35 +83,6 @@ let
     print("OK")
   '';
 
-  # phoenixd's API as phoenix-cli sees it (hyperhermes checks/wallet).
-  fakeApi = pkgs.writers.writePython3 "fake-phoenixd-api" { } ''
-    import base64
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            auth = self.headers.get("Authorization", "")
-            pw = ""
-            if auth.startswith("Basic "):
-                pw = base64.b64decode(auth[6:]).decode().partition(":")[2]
-            if pw == "${walletPassword}":
-                body = b'{"nodeId": "fake-node"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            else:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="phoenix"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-
-    HTTPServer(("127.0.0.1", 9740), Handler).serve_forever()
-  '';
-
   secret = text: {
     inherit text;
     mode = "0400";
@@ -137,7 +107,6 @@ pkgs.testers.runNixOSTest {
         inputs.hyperhermes.nixosModules.exposure
         inputs.hyperhermes.nixosModules.mail
         inputs.hyperhermes.nixosModules.browser
-        inputs.hyperhermes.nixosModules.wallet
         # what clan provides for vit's yggdrasil address (./agent-tools.nix):
         # the repo's vars, only that one
         {
@@ -156,7 +125,6 @@ pkgs.testers.runNixOSTest {
       # just the system's closure and these
       virtualisation.additionalPaths = [
         lmtpSend
-        fakeApi
         pkgs.curl
         pkgs.bash
       ];
@@ -233,11 +201,6 @@ pkgs.testers.runNixOSTest {
           remoteMailboxes.infra.passwordFile = "/etc/test-vars/mail/imap-infra";
         };
         browser.enable = true;
-        wallet = {
-          enable = true;
-          seedFile = "/run/wallet-test/seed";
-          apiConfigFile = "/run/wallet-test/api/phoenix.conf";
-        };
       };
       security.acme.defaults.server = "https://127.0.0.1:1/directory";
 
@@ -276,13 +239,6 @@ pkgs.testers.runNixOSTest {
           ExecStart = "${pkgs.python3}/bin/python3 -m http.server ${toString probePort} --bind 127.0.0.1 --directory /etc";
         };
       };
-
-      systemd.tmpfiles.rules = [
-        "d /run/wallet-test 0755 root root - -"
-        "d /run/wallet-test/api 0755 root root - -"
-        "f /run/wallet-test/seed 0400 phoenixd phoenixd - abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
-        "f /run/wallet-test/api/phoenix.conf 0440 phoenixd lightning-wallet - http-password=${walletPassword}"
-      ];
 
       environment.etc = {
         "test-vars/infra-space-ssh/id_ed25519" = {
@@ -330,7 +286,6 @@ pkgs.testers.runNixOSTest {
       toolPorts = with ports; [
         mail
         imap
-        wallet
       ];
     in
     ''
@@ -379,7 +334,7 @@ pkgs.testers.runNixOSTest {
           "nixos-container run infra-space -- systemctl show -p NRestarts -p Result infra-agent-tools-firewall.service"
       ).split()
       assert sorted(shown) == ["NRestarts=0", "Result=success"], shown
-      for unit in ["mailgate.service", "stalwart.service", "mailgate-imap-passwords.service", "phoenixd.service"]:
+      for unit in ["mailgate.service", "stalwart.service", "mailgate-imap-passwords.service"]:
           som.wait_for_unit(unit)
       som.wait_for_open_port(143, "127.0.0.1")
 
@@ -423,12 +378,11 @@ pkgs.testers.runNixOSTest {
           # other mailboxes keep whole-domain entries
           som.succeed("mailgate-admin allow alice @elsewhere.test")
 
-      with subtest("wallet: lnwallet through the proxy"):
-          som.succeed("systemctl stop phoenixd.service")
-          som.succeed("systemd-run --unit fake-phoenixd-api ${fakeApi}")
-          som.wait_for_open_port(9740)
-          out = guest("${tool "lnwallet"} getinfo")
-          assert "fake-node" in out, out
+      with subtest("no wallet: no lnwallet, credential or wallet port"):
+          infra_tools = ${builtins.toJSON (map lib.getName guestCfg.services.hyperhermes.agents.infra.extraPackages)}
+          assert "lnwallet" not in infra_tools, infra_tools
+          som.succeed("nixos-container run infra-space -- test ! -e /run/infra-space/secrets/phoenix.conf")
+          som.fail("ss -Htln | grep -q ':${toString ports.wallet} '")
 
       with subtest("other uids reach none of the tool ports"):
           for port in [${lib.concatMapStringsSep ", " toString toolPorts}]:
@@ -436,8 +390,8 @@ pkgs.testers.runNixOSTest {
               assert rc != 0, (port, out)
               som.fail("runuser -u tenant -- ${bash} -c " + shlex.quote(dial(port)))
           # infra and root still do
-          guest(dial(${toString ports.wallet}))
-          som.succeed("${bash} -c " + shlex.quote(dial(${toString ports.wallet})))
+          guest(dial(${toString ports.mail}))
+          som.succeed("${bash} -c " + shlex.quote(dial(${toString ports.mail})))
           rc, out = guest_as_nobody("${tool "mailgate"} status")
           assert rc != 0 and "infra@" not in out, out
 

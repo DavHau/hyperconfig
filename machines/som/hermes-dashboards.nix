@@ -46,6 +46,7 @@
     janine = "janine";
     wolfgang = "wolfgang";
     anke = "anke";
+    wiwo = "wiwo";
     voice = "dave";
     davhau-bot = "dave";
     # Project FPV, owned by dave and adam, each with his own account.

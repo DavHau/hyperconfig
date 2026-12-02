@@ -25,9 +25,7 @@
       hyperhermes `hermes-agent` input) builds every child with the
       parent's toolsets (tools/delegate_tool.py), so a toolset cannot be
       given to children only.
-    - wallet: `lnwallet` (phoenix-cli) against the host's port, its
-      password the credential `phoenix.conf` (PHOENIX_DATADIR is the
-      secrets directory, so the password is never on a command line).
+    - no wallet (./agent-tools.nix).
 */
 {
   config,
@@ -63,10 +61,6 @@ let
     export HIMALAYA_CONFIG=${himalayaConfig}
     exec ${cfg.himalaya}/bin/himalaya "$@"
   '';
-  lnwallet = pkgs.writeShellScriptBin "lnwallet" ''
-    export PHOENIX_DATADIR=${secretsDir}
-    exec ${cfg.phoenixd}/bin/phoenix-cli --http-bind-ip=${cfg.vethHost} --http-bind-port=${toString cfg.walletPort} "$@"
-  '';
 
   # The package with the camofox plugin among its bundled plugins: core's
   # default package (the option's default, so no recursion through
@@ -81,25 +75,21 @@ let
     [
       cfg.mailPort
       cfg.imapPort
-      cfg.walletPort
     ]
     ++ lib.optional cfg.browser cfg.browserPort
   );
 in
 {
   options.infraSpace.agentTools = {
-    enable = lib.mkEnableOption "the infra agent's mailbox, browser and wallet on the host (./agent-tools.nix)";
+    enable = lib.mkEnableOption "the infra agent's mailbox and browser on the host (./agent-tools.nix)";
     vethHost = lib.mkOption { type = lib.types.str; };
     mailPort = lib.mkOption { type = lib.types.port; };
     imapPort = lib.mkOption { type = lib.types.port; };
-    walletPort = lib.mkOption { type = lib.types.port; };
     browserPort = lib.mkOption { type = lib.types.port; };
     mailDomain = lib.mkOption { type = lib.types.str; };
     mailgate = lib.mkOption { type = lib.types.package; };
     himalaya = lib.mkOption { type = lib.types.package; };
     mailSkill = lib.mkOption { type = lib.types.package; };
-    walletSkill = lib.mkOption { type = lib.types.package; };
-    phoenixd = lib.mkOption { type = lib.types.package; };
     camofoxPlugin = lib.mkOption { type = lib.types.package; };
     browser = lib.mkOption {
       type = lib.types.bool;
@@ -158,12 +148,10 @@ in
       {
         infraSpace.hermes.extraSkills = [
           cfg.mailSkill
-          cfg.walletSkill
         ];
         services.hyperhermes.agents.${user}.extraPackages = [
           cfg.mailgate
           himalaya
-          lnwallet
         ];
 
         # The host's agent socket, here for the mailgate CLI.
