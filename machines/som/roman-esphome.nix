@@ -49,6 +49,28 @@ let
   };
 in
 {
+  # OTA and the native API on the devices of both sites: roman's uid is a
+  # noLan user (./hermes-agents-data.nix), so the site LANs on the devices'
+  # ports only: ESPHome's native API 6053, OTA 3232 (ESP32) and 8266
+  # (ESP8266), and 443 for the cameras' HTTPS API (Reolink, addressed by
+  # DHCP lease, so the whole /24; it also reaches the routers' and nas'
+  # HTTPS logins). No port 80: the routers' web UIs and nas listen there.
+  hyper.ztEuLanGuard.noLan.allow.${agent} =
+    map
+      (address: {
+        inherit address;
+        ports = [
+          443
+          3232
+          6053
+          8266
+        ];
+      })
+      [
+        "192.168.10.0/24"
+        "192.168.20.0/24"
+      ];
+
   services.hyperhermes.agents.${agent} = {
     extraPackages = [ esphome ];
     skillDirs = [ "${skill}/share/skills" ];

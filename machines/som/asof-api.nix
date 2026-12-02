@@ -1,6 +1,6 @@
 # The data API of slot asof (asofd on port 8410) for som's hermes agents
-# that read /vault/parquet: every agent in vault-ro (./hermes-agents-data.nix
-# without `vault = false`) gets the slot's `asof` CLI (query, status,
+# that read /vault/parquet: every agent with `vault` (./hermes-agents-data.nix)
+# gets the slot's `asof` CLI (query, status,
 # docs --print, coverage; sandboxed), the data-api skill
 # (./asof-api-skill) and its own read-only API client token, through
 # ../../modules/nixos/slot-api-clients.
@@ -14,7 +14,7 @@
 { lib, ... }:
 let
   data = import ./hermes-agents-data.nix;
-  vaultReaders = lib.attrNames (lib.filterAttrs (_: a: a.vault or true) data);
+  vaultReaders = lib.attrNames (lib.filterAttrs (_: a: a.vault) data);
 in
 {
   imports = [ ../../modules/nixos/slot-api-clients ];

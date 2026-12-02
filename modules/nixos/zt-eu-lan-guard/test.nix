@@ -7,7 +7,9 @@
 # home LAN's public prefixes from home-networks), no yggdrasil address
 # but its allowed one (vit's, on som), no multicast or broadcast; only the
 # client's own addresses and its allow entries. sshd gives it no
-# forwarding, even to a destination its uid may reach.
+# forwarding, even to a destination its uid may reach. A second noLan user
+# (`nolanfwd`) with sshLocalForwards gets local TCP forwarding to exactly
+# those destinations (still under its uid's nftables rules), nothing else.
 { pkgs }:
 let
   snakeOil = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -96,9 +98,33 @@ pkgs.testers.runNixOSTest {
         isNormalUser = true;
         uid = 1302;
       };
+      users.users.nolanfwd = {
+        isNormalUser = true;
+        uid = 1303;
+      };
       hyper.ztEuLanGuard.refusedUsers = [ "agent" ];
       hyper.ztEuLanGuard.noLan = {
-        users = [ "nolan" ];
+        users = [
+          "nolan"
+          "nolanfwd"
+        ];
+        # Loopback, an allowed LAN address, and a LAN address its uid may
+        # not reach (sshd forwards, nftables refuses).
+        sshLocalForwards.nolanfwd = [
+          "127.0.0.1:*"
+          "192.168.10.5:80"
+          "[fd2a:8abf:35da::5]:80"
+        ];
+        allow.nolanfwd = [
+          {
+            address = "192.168.10.5";
+            ports = [ 80 ];
+          }
+          {
+            address = "201::5";
+            ports = [ 80 ];
+          }
+        ];
         prefixes = [ "2001:db8:1::/64" ];
         allow.nolan = [
           {
@@ -136,6 +162,10 @@ pkgs.testers.runNixOSTest {
         openssh.authorizedKeys.keys = [ snakeOil.snakeOilPublicKey ];
       };
       users.users.roman = {
+        initialPassword = "x";
+        openssh.authorizedKeys.keys = [ snakeOil.snakeOilPublicKey ];
+      };
+      users.users.nolanfwd = {
         initialPassword = "x";
         openssh.authorizedKeys.keys = [ snakeOil.snakeOilPublicKey ];
       };
@@ -237,5 +267,29 @@ pkgs.testers.runNixOSTest {
         assert rc != 0 and rc != 124, f"nolan -R: {rc} {out}"
         rc, out = client.execute(f"{ssh} nolan@127.0.0.1 id -un")
         assert rc == 0 and out.strip() == "nolan", f"nolan plain ssh: {rc} {out}"
+
+    with subtest("noLan sshLocalForwards: local TCP to exactly those, under the uid's rules"):
+        # Allowed by sshd and nftables: loopback, the allowed LAN address.
+        for dest, want in [("127.0.0.1:80", "self"), ("192.168.10.5:80", "lan")]:
+            rc, out = client.execute(f"{req}{ssh} -W {dest} nolanfwd@127.0.0.1 2>&1")
+            assert rc == 0 and want in out, f"nolanfwd -W {dest}: {rc} {out}"
+        # In nftables' allow but not in PermitOpen: sshd refuses.
+        rc, out = client.execute(f"{req}{ssh} -W [201::5]:80 nolanfwd@127.0.0.1 2>&1")
+        assert rc != 0 and "prohibited" in out, f"nolanfwd -W 201::5: {rc} {out}"
+        # In PermitOpen but not allowed for its uid: nftables refuses.
+        rc, out = client.execute(f"{req}timeout 20 {ssh} -W [fd2a:8abf:35da::5]:80 nolanfwd@127.0.0.1 2>&1")
+        assert rc != 0 and rc != 124 and "lan" not in out, f"nolanfwd -W fd2a: {rc} {out}"
+        # No remote forwarding.
+        rc, out = client.execute(f"timeout 20 {ssh} -o ExitOnForwardFailure=yes -N -R 9999:127.0.0.1:80 nolanfwd@127.0.0.1 2>&1")
+        assert rc != 0 and rc != 124, f"nolanfwd -R: {rc} {out}"
+        # Every other kind of forwarding stays off, and nolan's block is
+        # untouched by nolanfwd's.
+        cfg = client.succeed("sshd -T -C user=nolanfwd,host=x,addr=127.0.0.1").lower()
+        for line in ["allowtcpforwarding local", "allowstreamlocalforwarding no", "allowagentforwarding no",
+                     "x11forwarding no", "permittunnel no", "permitlisten none", "disableforwarding no"]:
+            assert line in cfg.splitlines(), f"nolanfwd sshd: {line} missing:\n{cfg}"
+        cfg = client.succeed("sshd -T -C user=nolan,host=x,addr=127.0.0.1").lower()
+        for line in ["disableforwarding yes", "permitopen none", "permitlisten none"]:
+            assert line in cfg.splitlines(), f"nolan sshd: {line} missing:\n{cfg}"
   '';
 }

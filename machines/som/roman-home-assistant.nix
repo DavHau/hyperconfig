@@ -51,6 +51,17 @@ in
     }
   ) instances;
 
+  # roman's uid is a noLan user (./hermes-agents-data.nix): its LAN is
+  # each instance's HA (MCP/API) and SSH add-on, plus the ESPHome devices
+  # of ./roman-esphome.nix.
+  hyper.ztEuLanGuard.noLan.allow.${agent} = lib.mapAttrsToList (_: i: {
+    address = i.urlHost;
+    ports = [
+      8123
+      22
+    ];
+  }) instances;
+
   services.hyperhermes.agents.${agent} = {
     secretEnv = lib.mapAttrs' (
       name: i: lib.nameValuePair i.env vars.${generatorOf name}.files.token.path

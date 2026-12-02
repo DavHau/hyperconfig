@@ -45,9 +45,8 @@
 # again on its hourly sweep.
 #
 # /vault/parquet's "other" r-x lets any uid read most of it. Agents kept
-# off the vault (`vault = false`, machines/som/hermes-agents-data.nix, and
-# the agents of machines/som/hermes-agents.nix that are not in that file)
-# therefore get a named-user deny on the pool root, which blocks every
+# off the vault (`vault = false`, machines/som/hermes-agents-data.nix:
+# the guest and untrusted profiles and a few exceptions) therefore get a named-user deny on the pool root, which blocks every
 # dataset below it. They are listed in `hyper.vaultIds.deniedUsers` below
 # (som asserts that every such agent is, with its uid); on bam, for each:
 #
@@ -58,7 +57,7 @@
 #
 # Pinned ids: 1002 stefan, 1004 egg, 1005 dave-hermes, 1100 momentum,
 # 1101 vault (gid), 1102 hsjobeki, 1103 vault-ro (gid), 1104 pinpox,
-# 1105 adam, 1106 j, 1107 vault-parquet-rw (gid), 1108 willi, 1109 domi, 1110 rti, 1111 chris, 1112 b3x, 1113 joe,
+# 1105 adam, 1106 j, 1107 vault-parquet-rw (gid), 1108 willi, 1109 domi, 1110 rti, 1111 chris, 1112 b3x, 1113 joe (no vault access, denied above),
 # 1114 thaigersprint (no vault access, denied above), 1115 (was bumper,
 # retired, do not reuse), 1116 roman (som's
 # Home Assistant agent, no vault access, denied above), 1117 daniel,
@@ -118,6 +117,7 @@
   };
 
   config.hyper.vaultIds.deniedUsers = {
+    joe = 1113;
     thaigersprint = 1114;
     roman = 1116;
     daniel-meli = 1118;

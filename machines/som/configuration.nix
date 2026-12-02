@@ -468,7 +468,6 @@ in
     domi.storage.enable = true;
     egg.storage.enable = true;
     j.storage.enable = true;
-    joe.storage.enable = true;
     momentum.storage.enable = true;
     pinpox.storage.enable = true;
     rti.storage.enable = true;
@@ -523,10 +522,8 @@ in
         joe = 16;
         thaigersprint = 17;
         # 18: retired (was bumper, removed); never reuse.
-        # roman: not in hermes-agents-data.nix (./hermes-agents.nix), added below.
         roman = 19;
         daniel = 20;
-        # not in hermes-agents-data.nix either, added below.
         daniel-meli = 21;
         voice = 22;
         fpv = 23;
@@ -554,6 +551,8 @@ in
         ];
       };
     in
+    # The agents with `slot` (./hermes-agents-data.nix); the others keep
+    # their id above, reserved, so turning `slot` back on finds their state.
     lib.mapAttrs (name: _: {
       slot = {
         enable = true;
@@ -562,7 +561,7 @@ in
         extraHostnames = slotHostnames.${name} or [ ];
       }
       // lib.optionalAttrs (slotNames ? ${name}) { name = slotNames.${name}; };
-    }) (import ./hermes-agents-data.nix // { roman = { }; daniel-meli = { }; });
+    }) (lib.filterAttrs (_: a: a.slot) (import ./hermes-agents-data.nix));
   services.hyperhermes.slots = {
     legacyDomain = "slots.davhau.com";
     egress = "Mullvad (its outbound address is a Mullvad one, not its own IPv6 or the public IPv4)";

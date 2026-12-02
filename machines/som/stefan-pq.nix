@@ -15,6 +15,20 @@
     };
   };
 
+  # Stefan reaches this slot from his som login (som's known_hosts has
+  # it; the slot logs som's address as the source). That login is also
+  # the agent stefan's account, a noLan user (./hermes-agents-data.nix),
+  # so its uid may reach the slot's ssh, and sshd forwards there (-J).
+  hyper.ztEuLanGuard.noLan = {
+    allow.stefan = [
+      {
+        address = "2405:9800:b901:94e3::5107:18";
+        ports = [ 22 ];
+      }
+    ];
+    sshLocalForwards.stefan = [ "[2405:9800:b901:94e3::5107:18]:22" ];
+  };
+
   users.users.slot-stefan-pq = {
     isSystemUser = true;
     uid = 1219;

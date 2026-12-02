@@ -1,12 +1,12 @@
 # GPU host for som's hermes agents: one account per agent, same uid as
 # there, reachable only with the agent's own key. Names and uids come from
-# ../../machines/som/hermes-agents-data.nix (except `gpu = false`), the
+# ../../machines/som/hermes-agents-data.nix (the agents with `gpu`), the
 # public keys from som's clan vars (hermes-agent-ssh-<agent>,
 # hyperhermes.nixosModules.clan), so the list lives in one place and this
 # host never evaluates som.
 #
-# Per account: reader on /vault/parquet (`vault-ro`, unless the agent's data
-# entry says `vault = false`), linger (detached
+# Per account: reader on /vault/parquet (`vault-ro`, with the agent's
+# `vault`), linger (detached
 # jobs survive the ssh session), bash, and a writable python venv at
 # ~/.venv over a CUDA python set (torch etc.),
 # first on PATH in login shells. The venv is --system-site-packages, so it
@@ -15,7 +15,9 @@
 # Network: the agents reach vit with plain ssh sessions only (`ssh vit.d
 # <cmd>`, rsync; the gpu-host and tv-camera skills, nothing uses -L/-R/-D),
 # so no agent account gets any sshd forwarding (TCP, unix sockets, X11,
-# agent, tunnels; stefan's, also Stefan's own login, excepted). An agent marked `lan = false` in the data file also gets
+# agent, tunnels; stefan's, also Stefan's own login, is excepted here, but
+# as a noLan user it gets the guard's no-forwarding below anyway). An
+# agent with `lan = false` in the data file (all but dave-hermes) also gets
 # the same uid guard as on som (./zt-eu-lan-guard, `noLan`): its jobs here
 # reach the internet and vit's own addresses (its GPU work is local), no
 # LAN or yggdrasil; replies to som's ssh are established traffic.
@@ -30,8 +32,8 @@
 }:
 let
   agentsHost = "som";
-  # All but those marked `gpu = false`.
-  agents = lib.filterAttrs (_: a: a.gpu or true) (import ../../machines/som/hermes-agents-data.nix);
+  # The agents with `gpu`.
+  agents = lib.filterAttrs (_: a: a.gpu) (import ../../machines/som/hermes-agents-data.nix);
   publicKeyOf =
     name:
     inputs.clan-core.clanLib.getPublicValue {
@@ -71,7 +73,7 @@ in
     ./zt-eu-lan-guard
   ];
 
-  hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !(a.lan or true)) agents);
+  hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !a.lan) agents);
 
   # Every agent-only account: no forwarding of any kind (the noLan users
   # get the same from the guard as well). stefan's is also Stefan's own
@@ -88,7 +90,7 @@ in
   users.users = lib.mapAttrs (name: a: {
     isNormalUser = true;
     inherit (a) uid;
-    extraGroups = lib.optional (a.vault or true) "vault-ro";
+    extraGroups = lib.optional a.vault "vault-ro";
     shell = pkgs.bash;
     linger = true;
     openssh.authorizedKeys.keys = [ (publicKeyOf name) ];

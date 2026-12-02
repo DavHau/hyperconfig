@@ -1,23 +1,27 @@
 # som's hermes agents on hyperhermes (services.hyperhermes, the ./hyperhermes
 # flake): one login account per agent, the gateway and dashboard natively
 # as that account, state under /var/lib/hermes/<agent>/state. Entries here
-# carry what differs per agent; the uids are in ./hermes-agents-data.nix,
-# which vit's GPU host reads too (roman's, kept out of it, in its entry).
+# carry what differs per agent; the uids and each agent's profile
+# (trusted, guest, untrusted: TeamClaude, OpenRouter, mail, wallet, REA,
+# vault, GPU account on vit, LAN, slot, publish) are in
+# ./hermes-agents-data.nix, whose table says what each profile gives and
+# which agents differ; vit's GPU host reads it too.
 # Who signs in to which agent's dashboard, and the front door:
 # ./hermes-dashboards.nix. The brain:
 # ./hermes-inference.nix.
 #
 # Site shape on top of hyperhermes, per agent:
-#   - reader on /vault/parquet (`vault-ro`, ../../modules/nixos/vault-ids.nix),
-#     unless its data entry says `vault = false`,
+#   - reader on /vault/parquet (`vault-ro`, ../../modules/nixos/vault-ids.nix)
+#     with `vault`,
 #   - its own ssh key (clan var hermes-agent-ssh-<agent>,
 #     hyperhermes.nixosModules.clan) for vit, the GPU host, where it has an
-#     account of the same uid (../../modules/nixos/hermes-agents-gpu-host.nix)
-#     and which the gpu-host skill teaches,
+#     account of the same uid with `gpu`
+#     (../../modules/nixos/hermes-agents-gpu-host.nix) and which the
+#     gpu-host skill teaches,
 #   - the web dashboard at https://<agent>.<domain>/ (hyperhermes'
-#     dashboards, behind the clan's pocket-id: hyper.oidc) and 10
-#     published loopback ports at https://<port>.<agent>.<domain>/
-#     (hyperhermes' publish),
+#     dashboards, behind the clan's pocket-id: hyper.oidc) and, with
+#     `publish`, 10 published loopback ports at
+#     https://<port>.<agent>.<domain>/ (hyperhermes' publish),
 #   - the web tools (hyperhermes.nixosModules.browser).
 #
 # Messengers (Telegram, ...) are not declared here: each agent's owner
@@ -32,34 +36,21 @@
   ...
 }:
 let
-  # Agents on Claude Opus 5.5 through TeamClaude (see the mkMerge below).
-  opusAgents = [
-    "adam"
-    "anke"
-    "chris"
-    "daniel"
-    "dave-hermes"
-    "davhau-bot"
-    "domi"
-    "egg"
-    "fpv"
-    "j"
-    "janine"
-    "momentum"
-    "pinpox"
-    "rti"
-    "roman"
-    "stefan"
-    "thaigersprint"
-    "willi"
-    "wiwo"
-    "wolfgang"
-  ];
   data = import ./hermes-agents-data.nix;
-  # Agents in vault-ro: all but those marked `vault = false`.
-  vaultReaders = lib.filterAttrs (_: a: a.vault or true) data;
-  # Agents with an account on vit: all but those marked `gpu = false`.
-  gpuUsers = lib.filterAttrs (_: a: a.gpu or true) data;
+  with' = flag: lib.filterAttrs (_: a: a.${flag}) data;
+  # Agents in vault-ro.
+  vaultReaders = with' "vault";
+  # Agents with an account on vit.
+  gpuUsers = with' "gpu";
+  # Agents seeded with Claude Opus 5.5 through TeamClaude (the mkMerge
+  # below): every TeamClaude agent but voice (spoken replies) and b3x
+  # (Codex).
+  opusAgents = lib.attrNames (
+    removeAttrs (with' "teamclaude") [
+      "voice"
+      "b3x"
+    ]
+  );
   dashboards = import ./hermes-dashboards.nix;
   # The clan sshd instance fills root's list; accounts without keys of their
   # own reuse it.
@@ -163,24 +154,27 @@ in
     name: _: inputs.hyperhermes.lib.clan.teamclaudeGenerator name
   ) (lib.filterAttrs (_: a: a.teamclaude.enable) config.services.hyperhermes.agents);
 
-  # One shared phoenixd Lightning wallet for the agents with wallet.enable
-  # (the data file's, unless `wallet = false`, and roman's).
+  # One shared phoenixd Lightning wallet for the agents with `wallet`.
   services.hyperhermes.wallet.enable = true;
 
   services.hyperhermes.agents = lib.mkMerge [
-    (lib.mapAttrs (_: a: { inherit (a) uid; }) data)
-    (lib.mapAttrs (_: _: { wallet.enable = true; }) (lib.filterAttrs (_: a: a.wallet or true) data))
-    (lib.mapAttrs (_: _: { rea.enable = true; }) (lib.filterAttrs (_: a: a.rea or true) data))
+    # The profile's flags (./hermes-agents-data.nix).
+    (lib.mapAttrs (_: a: {
+      inherit (a) uid openrouter;
+      teamclaude.enable = a.teamclaude;
+      mail.enable = a.mail;
+      wallet.enable = a.wallet;
+      rea.enable = a.rea;
+      publish.enable = a.publish;
+    }) data)
     # The gpu-host skill: the agents with an account on vit.
     (lib.mapAttrs (_: _: { skillDirs = [ "${gpuSkill}/share/skills" ]; }) gpuUsers)
-    # Claude Opus 5.5 through TeamClaude, thinking at medium, for every
-    # agent but daniel-meli (Melious), b3x (Codex), voice (spoken replies)
-    # and joe (Dave, 2026-11-20). initialModel seeds only a config without a
-    # model (it replaces p0's Qwen seed, ./hermes-inference.nix); agents
-    # that already had one were switched once by hand in their state
-    # config.yaml (`model:` = anthropic/claude-opus-5-5).
+    # Claude Opus 5.5 through TeamClaude, thinking at medium, as the
+    # seed-once default (opusAgents). initialModel seeds only a config
+    # without a model (it replaces p0's Qwen seed, ./hermes-inference.nix);
+    # agents that already had one were switched once by hand in their
+    # state config.yaml (`model:` = anthropic/claude-opus-5-5).
     (lib.genAttrs opusAgents (_: {
-      teamclaude.enable = true;
       initialModel = {
         provider = "anthropic";
         default = "claude-opus-5-5";
@@ -203,7 +197,6 @@ in
           "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIGzA1cg3xTlrzYrEY9CNBiWqu6axpaMBaJfHqZQvB4RHAAAABHNzaDo= pinpox"
           "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCTwBH0KIRE+9SC4n7hRAGAA7Lf/+PuCHFZzZDajy9lmYrcQdvD5SgP6Q5OikUxycniI0Zse5Xeitq9qkJNg6Lw= pinpox"
         ];
-        openrouter = true;
       };
 
       adam = {
@@ -211,8 +204,6 @@ in
         sshKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwDM+8310VQgkMpUu1Oz+ihDBBfCZ/akKMmUIPLgevR adambartnik@Adams-MacBook-Pro-2"
         ];
-        # Claude through the TeamClaude gateway, as client `adam`.
-        teamclaude.enable = true;
       };
 
       j = {
@@ -237,7 +228,6 @@ in
       domi = {
         description = "domi - hermes agent";
         sshKeys = adminKeys;
-        openrouter = true;
       };
 
       rti = {
@@ -280,32 +270,23 @@ in
       dave-hermes = {
         description = "dave's hermes agent";
         sshKeys = adminKeys;
-        # Claude through the TeamClaude gateway, not a login of its own.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
         # Photos of the living-room TV through vit's webcam (dave-hermes only).
         skillDirs = [ "${tvCameraSkill}/share/skills" ];
       };
 
       # joe: dave's former amy microVM agent (hermes-grmpf), its state and
-      # workspace copied over when amy's microVM was retired. Untrusted like
-      # dave-hermes, so its own account; dave signs in to its dashboard.
+      # workspace copied over when amy's microVM was retired. Its own
+      # account; dave signs in to its dashboard.
       joe = {
         description = "joe - dave's hermes agent (ex amy microVM)";
         sshKeys = adminKeys;
       };
 
-      # thaigersprint: no vault access (./hermes-agents-data.nix); logs in
-      # with the admin keys, dave signs in to its dashboard and dials it
-      # from hermes-desktop.
+      # thaigersprint: logs in with the admin keys, dave signs in to its
+      # dashboard and dials it from hermes-desktop.
       thaigersprint = {
         description = "thaigersprint - hermes agent, no vault access";
         sshKeys = adminKeys;
-        # Claude through the TeamClaude gateway, as client `thaigersprint`
-        # (not a Claude subscription login of its own: those hit the
-        # account's rate limit).
-        teamclaude.enable = true;
       };
 
       # fpv: Project FPV, shared by dave and adam. Both own it
@@ -316,127 +297,74 @@ in
       fpv = {
         description = "fpv - Project FPV, dave's and adam's shared agent";
         sshKeys = adminKeys ++ config.services.hyperhermes.agents.adam.sshKeys;
-        # Claude through the TeamClaude gateway, as client `fpv`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
 
       # roman: Roman's agent for his two Home Assistant instances (MCP:
-      # ./roman-home-assistant.nix). Not in ./hermes-agents-data.nix:
-      # no vault-ro or account on vit, so its uid is pinned here
-      # (../../modules/nixos/vault-ids.nix, which also keeps it off bam's
-      # /vault); wallet and REA set here instead. No keys of Roman's known
-      # yet, so no ssh login; he signs in to its dashboard.
+      # ./roman-home-assistant.nix). No keys of Roman's known yet, so no
+      # ssh login; he signs in to its dashboard.
       roman = {
-        uid = 1116;
         description = "roman - hermes agent, Home Assistant";
         sshKeys = [ ];
-        mail.enable = false;
-        # The shared Lightning wallet and REA, as the data-file agents'.
-        wallet.enable = true;
-        rea.enable = true;
-        # Claude through the TeamClaude gateway, as client `roman`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
 
-      # daniel: Daniel's agent, read-only vault consumer.
       daniel = {
         description = "daniel - hermes agent, read-only vault consumer";
         sshKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO5mN7psSjBGRYcbYtxEt0UHp+1OuyyqPxtKa2vI8kf3 davhau-hermes"
         ];
-        # Claude through the TeamClaude gateway, as client `daniel`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
 
-      # janine: Janine's agent, read-only vault consumer, no LAN
-      # (`lan = false` in ./hermes-agents-data.nix). Logs in with Daniel's
-      # key (the `daniel` entry's, referenced, not copied); she uses the
-      # dashboard. Claude Opus 5.5 through TeamClaude as her seed-once
-      # default model, thinking at medium.
+      # janine: logs in with Daniel's key (the `daniel` entry's,
+      # referenced, not copied); she uses the dashboard.
       janine = {
         description = "janine - hermes agent, read-only vault consumer";
         sshKeys = config.services.hyperhermes.agents.daniel.sshKeys;
-        # Claude through the TeamClaude gateway, as client `janine`.
-        teamclaude.enable = true;
       };
 
-      # wolfgang, anke: Wolfgang's and Anke's agents. Wallet and REA; no
-      # vault, GPU account on vit or LAN (./hermes-agents-data.nix). No ssh
-      # keys: each uses the dashboard. Claude through TeamClaude (own
-      # client), the shared OpenRouter key, and Claude Opus 5.5 as the
-      # seed-once default model, thinking at medium (as janine's).
+      # wolfgang, anke: no ssh keys, each uses the dashboard.
       wolfgang = {
         description = "wolfgang - Wolfgang's hermes agent, no vault access";
         # None: Wolfgang uses the dashboard.
         sshKeys = [ ];
-        # Claude through the TeamClaude gateway, as client `wolfgang`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
       anke = {
         description = "anke - Anke's hermes agent, no vault access";
         # None: Anke uses the dashboard.
         sshKeys = [ ];
-        # Claude through the TeamClaude gateway, as client `anke`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
 
-      # wiwo: Wiwo's agent, read-only vault consumer with a GPU account on
-      # vit, wallet and REA, no LAN (./hermes-agents-data.nix). No ssh keys:
-      # Wiwo uses the dashboard. Claude through TeamClaude (own client), the
-      # shared OpenRouter key, and Claude Opus 5.5 as the seed-once default
-      # model, thinking at medium (opusAgents above).
+      # wiwo: no ssh keys, Wiwo uses the dashboard.
       wiwo = {
         description = "wiwo - Wiwo's hermes agent, read-only vault consumer";
         # None: Wiwo uses the dashboard.
         sshKeys = [ ];
-        # Claude through the TeamClaude gateway, as client `wiwo`.
-        teamclaude.enable = true;
-        # The shared OpenRouter key as OPENROUTER_API_KEY (./hermes-inference.nix).
-        openrouter = true;
       };
 
       # davhau-bot: Dave's bot on the geninf Zulip with Gitea access on
-      # git.geninf.io (./davhau-bot.nix). It acts on other people's chat
-      # content, so no vault, wallet, REA, GPU account on vit or LAN
-      # (./hermes-agents-data.nix). ssh with Dave's admin keys. Web search,
+      # git.geninf.io (./davhau-bot.nix). ssh with Dave's admin keys. Web search,
       # extract and the Camofox browser stay (hyperhermes' per-agent
       # browser.enable would drop all web tools, not only the browser).
       davhau-bot = {
         description = "davhau-bot - Dave's Zulip bot on zulip.geninf.io with Gitea access on git.geninf.io";
         sshKeys = adminKeys;
-        mail.enable = false;
       };
 
-      # daniel-meli: a second agent of Daniel's. In
-      # ./hermes-agents-data.nix for its GPU account on vit, but without
-      # vault-ro (../../modules/nixos/vault-ids.nix denies it bam's /vault);
-      # wallet and REA. No TeamClaude or OpenRouter key: its owner connects
-      # a model provider himself.
+      # daniel-meli: a second agent of Daniel's; its owner connects a model
+      # provider himself.
       daniel-meli = {
         description = "daniel-meli - hermes agent, no vault access";
         sshKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO5mN7psSjBGRYcbYtxEt0UHp+1OuyyqPxtKa2vI8kf3 davhau-hermes"
         ];
-        mail.enable = false;
       };
 
       # voice: the Voice PE's untrusted agent (../../modules/nixos/voice-gateway
       # routes Home Assistant's Assist turns to its api_server). Home
       # Assistant through HA's MCP server as the non-admin HA user
-      # voice-agent; vault-ro, GPU on vit; no ssh login, wallet, REA, mail
+      # voice-agent (its one LAN destination, voice-gateway); no ssh login
       # or fleet access. p0's Qwen as its model (seeded by
       # ./hermes-inference.nix), thinking off; Claude through TeamClaude
-      # selectable.
+      # selectable (/model).
       voice = {
         description = "voice - Voice PE agent (untrusted), Home Assistant";
         # Spoken replies, so no thinking: reasoning_effort none (the gateway
@@ -446,18 +374,14 @@ in
         settings.providers.p0.extra_body.chat_template_kwargs.enable_thinking = false;
         # No ssh keys: dave reaches it only through its dashboard, in the
         # isolated "Hermes (voice)" app (../../modules/nixos/dave-desktop/isolated-apps.nix).
-        mail.enable = false;
-        # Claude through TeamClaude stays selectable (/model).
-        teamclaude.enable = true;
       };
 
-      # momentum: OpenRouter brain, and a Telegram bot in ONE group chat where
+      # momentum: a Telegram bot in ONE group chat where
       # several allow-listed people prompt it (connected on its dashboard).
       # Identity (uid 1100, vault-ro) in ../../modules/nixos/vault-ids.nix;
       # logs in with the admin keys until the consumer has one of their own.
       momentum = {
         sshKeys = adminKeys;
-        openrouter = true;
         # In the room the bot answers only when addressed (@mention, reply,
         # or a wake word of its TELEGRAM_MENTION_PATTERNS).
         environment.TELEGRAM_REQUIRE_MENTION = "true";
@@ -503,14 +427,18 @@ in
     let
       agents = config.services.hyperhermes.agents;
       denied = config.hyper.vaultIds.deniedUsers;
-      # Agents without vault-ro: `vault = false` in the data file, or not
-      # in it at all.
+      # Agents without vault-ro.
       offVault = lib.filterAttrs (name: _: !(vaultReaders ? ${name})) agents;
       undenied = lib.filter (name: denied.${name} or null != offVault.${name}.uid) (
         lib.attrNames offVault
       );
       deniedReaders = lib.filter (name: denied ? ${name}) (lib.attrNames vaultReaders);
-      slotless = lib.filter (name: !agents.${name}.slot.enable) (lib.attrNames agents);
+      # The slot follows the data file's `slot` (./configuration.nix).
+      slotMismatch = lib.filter (name: agents.${name}.slot.enable != (data.${name}.slot or false)) (
+        lib.attrNames agents
+      );
+      # Every agent is in the data file (its flags come from there).
+      notInData = lib.attrNames (removeAttrs agents (lib.attrNames data));
     in
     [
       {
@@ -527,8 +455,12 @@ in
         message = "machines/som: vault-ro agents listed in hyper.vaultIds.deniedUsers: ${toString deniedReaders}";
       }
       {
-        assertion = slotless == [ ];
-        message = "machines/som: hermes agents without a slot (services.hyperhermes.agents in ./configuration.nix): ${toString slotless}";
+        assertion = slotMismatch == [ ];
+        message = "machines/som: hermes agents whose slot.enable differs from their `slot` in ./hermes-agents-data.nix: ${toString slotMismatch}";
+      }
+      {
+        assertion = notInData == [ ];
+        message = "machines/som: hermes agents missing from ./hermes-agents-data.nix (uid and profile): ${toString notInData}";
       }
     ];
 
@@ -653,20 +585,30 @@ in
   services.hermes-microvm.enable = false;
   services.spaces-searxng.enable = false;
 
-  # Agents with `lan = false` (./hermes-agents-data.nix) reach no LAN at
-  # all (../../modules/nixos/zt-eu-lan-guard, imported by
-  # ./configuration.nix): no private/ULA/link-local/multicast range, no home
-  # LAN /64 or router WAN link (other slots, bam, the routers), no
-  # yggdrasil (every fleet machine's open ports). What they
-  # need stays: som's own addresses (TeamClaude, the dashboards, the
+  # Agents with `lan = false` (./hermes-agents-data.nix: every agent but
+  # dave-hermes) reach no LAN at all (../../modules/nixos/zt-eu-lan-guard,
+  # imported by ./configuration.nix): no private/ULA/link-local/multicast
+  # range, no home LAN /64 or router WAN link (other slots, bam, the
+  # routers), no yggdrasil (every fleet machine's open ports). What they
+  # need stays: som's own addresses (TeamClaude, the dashboards, mail, the
   # wallet, loopback services; /vault is som's NFS mount over wg-vault,
   # opened by the kernel, not their sockets), vit over yggdrasil on ssh
-  # (gpu-host skill), CaptchaKraken and OCR only (vit applies the same
-  # guard to their accounts there, ../../modules/nixos/hermes-agents-gpu-host.nix),
-  # the internet through Mullvad, their own slot, and p0's inference API.
+  # (gpu-host skill, only with an account there), CaptchaKraken and OCR
+  # (vit applies the same guard to their accounts there,
+  # ../../modules/nixos/hermes-agents-gpu-host.nix), the internet through
+  # Mullvad, their own slot, p0's inference API, the asof API
+  # (../../modules/nixos/slot-api-clients) and the allows declared next to
+  # their use (voice: ../../modules/nixos/voice-gateway; roman:
+  # ./roman-home-assistant.nix, ./roman-esphome.nix; stefan's login:
+  # ./stefan-pq.nix).
+  #
+  # Their sshd forwarding: only local TCP to som's loopback (Hermes
+  # Desktop's SSH connection tunnels to the agent's `hermes serve` on
+  # 127.0.0.1; adam's and willi's apps use it), which their uid reaches
+  # directly anyway.
   hyper.ztEuLanGuard.noLan =
     let
-      noLan = lib.attrNames (lib.filterAttrs (_: a: !(a.lan or true)) data);
+      noLan = lib.attrNames (lib.filterAttrs (_: a: !a.lan) data);
       slotOf = name: config.services.hyperhermes.agents.${name}.slot.id;
       vitYgg = inputs.clan-core.clanLib.getPublicValue {
         flake = config.clan.core.settings.directory;
@@ -678,25 +620,36 @@ in
     {
       users = noLan;
       prefixes = [ "${config.services.container-slots.ipv6Prefix}::/64" ];
-      allow = lib.genAttrs noLan (name: [
-        { address = "10.43.${toString (slotOf name)}.2"; }
-        {
-          address = "${config.services.container-slots.ipv6Prefix}::5107:${lib.toLower (lib.toHexString (slotOf name))}";
-        }
-        # inference.p0.contact (../../modules/nixos/virtualisation.nix).
-        {
-          address = "2405:9800:b901:94e3::feed:da7a";
-          ports = [ 443 ];
-        }
-        # vit.d: ssh (GPU jobs, only with an account there), captchaSolver
-        # and ocr (browser above).
-        {
-          address = vitYgg;
-          ports = lib.optional (gpuUsers ? ${name}) 22 ++ [
-            8096
-            8098
-          ];
-        }
+      allow = lib.genAttrs noLan (
+        name:
+        # its own slot, if it has one
+        lib.optionals data.${name}.slot [
+          { address = "10.43.${toString (slotOf name)}.2"; }
+          {
+            address = "${config.services.container-slots.ipv6Prefix}::5107:${lib.toLower (lib.toHexString (slotOf name))}";
+          }
+        ]
+        ++ [
+          # inference.p0.contact (../../modules/nixos/virtualisation.nix).
+          {
+            address = "2405:9800:b901:94e3::feed:da7a";
+            ports = [ 443 ];
+          }
+          # vit.d: ssh (GPU jobs, only with an account there), captchaSolver
+          # and ocr (browser above).
+          {
+            address = vitYgg;
+            ports = lib.optional (gpuUsers ? ${name}) 22 ++ [
+              8096
+              8098
+            ];
+          }
+        ]
+      );
+      sshLocalForwards = lib.genAttrs noLan (_: [
+        "127.0.0.1:*"
+        "localhost:*"
+        "[::1]:*"
       ]);
     };
 

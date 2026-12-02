@@ -353,6 +353,15 @@ in
       backendBase = apiBackendBase;
       enabledFor = u: u == "voice";
     };
+    # Home Assistant's MCP server is the voice agent's one LAN destination
+    # (its uid is a noLan user: machines/som/hermes-agents-data.nix):
+    # cm-pi.d, HA's port only.
+    hyper.ztEuLanGuard.noLan.allow.voice = [
+      {
+        address = cmPiYgg;
+        ports = [ 8123 ];
+      }
+    ];
     services.hyperhermes.agents.voice = {
       environment = {
         API_SERVER_HOST = "127.0.0.1";

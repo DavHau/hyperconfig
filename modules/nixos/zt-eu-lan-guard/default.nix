@@ -19,7 +19,9 @@
 # user's `noLan.allow` destinations, and the internet. sshd, when enabled,
 # gives these users no forwarding of any kind (TCP, unix sockets, X11,
 # agent, tunnels): defence in depth, as forwarded connections leave with
-# the user's uid and meet the same rules.
+# the user's uid and meet the same rules. The one exception is
+# `noLan.sshLocalForwards.<user>`: local TCP forwarding (-L, -W, -J) to
+# exactly those PermitOpen destinations, nothing else.
 #
 # Tested by the `zt-eu-lan-guard` flake check (./test.nix).
 { config, lib, ... }:
@@ -112,6 +114,27 @@ in
         default = { };
         description = "Per noLan user: destinations exempt from the refusal.";
       };
+      sshLocalForwards = lib.mkOption {
+        type = lib.types.attrsOf (
+          lib.types.listOf (lib.types.strMatching "[][0-9a-zA-Z.:-]+:([0-9]+|\\*)")
+        );
+        default = { };
+        example = {
+          alice = [
+            "127.0.0.1:*"
+            "[::1]:*"
+          ];
+        };
+        description = ''
+          Per noLan user: the only destinations sshd forwards to for it
+          (sshd's PermitOpen, `host:port`, port `*` for any; sshd compares
+          the host as the client names it, unresolved), local TCP
+          forwarding only (-L, -W, -J); every other kind stays off. The
+          forwarded connection leaves with the user's uid, so the nftables
+          rules above still apply: a destination here also needs an
+          `allow` entry unless it is this host's own address.
+        '';
+      };
     };
   };
 
@@ -124,7 +147,11 @@ in
       ++ map (name: {
         assertion = lib.elem name cfg.noLan.users;
         message = "hyper.ztEuLanGuard.noLan.allow.${name}: not in noLan.users.";
-      }) (lib.attrNames cfg.noLan.allow);
+      }) (lib.attrNames cfg.noLan.allow)
+      ++ map (name: {
+        assertion = lib.elem name cfg.noLan.users;
+        message = "hyper.ztEuLanGuard.noLan.sshLocalForwards.${name}: not in noLan.users.";
+      }) (lib.attrNames cfg.noLan.sshLocalForwards);
 
     networking.nftables.enable = true;
     networking.nftables.tables.zt-eu-lan-guard = {
@@ -164,16 +191,36 @@ in
     # Forwarded connections already leave with the user's uid (sshd's
     # session process runs as the user) and meet the rules above; this
     # keeps -L/-R/-D, unix-socket, X11, agent forwarding and tunnels off
-    # for these accounts anyway.
-    services.openssh.extraConfig = lib.mkIf (cfg.noLan.users != [ ]) (
-      lib.mkAfter ''
-        Match User ${lib.concatStringsSep "," cfg.noLan.users}
-          DisableForwarding yes
-          PermitTunnel no
-          PermitListen none
-          PermitOpen none
-        Match all
-      ''
-    );
+    # for these accounts anyway, but for their sshLocalForwards (local TCP
+    # to exactly those destinations). Each user's own Match block, ahead
+    # of any later one (sshd takes the first value it gets per keyword).
+    services.openssh.extraConfig =
+      let
+        forwards = name: cfg.noLan.sshLocalForwards.${name} or [ ];
+        block =
+          name:
+          if forwards name == [ ] then
+            ''
+              Match User ${name}
+                DisableForwarding yes
+                PermitTunnel no
+                PermitListen none
+                PermitOpen none
+            ''
+          else
+            ''
+              Match User ${name}
+                AllowTcpForwarding local
+                PermitOpen ${lib.concatStringsSep " " (forwards name)}
+                AllowStreamLocalForwarding no
+                AllowAgentForwarding no
+                X11Forwarding no
+                PermitTunnel no
+                PermitListen none
+            '';
+      in
+      lib.mkIf (cfg.noLan.users != [ ]) (
+        lib.mkAfter (lib.concatMapStrings block cfg.noLan.users + "Match all\n")
+      );
   };
 }
