@@ -53,12 +53,25 @@
 # /etc/qemu/bridge.conf is emptied (qemu-bridge-helper would attach a
 # user's tap to a host bridge: raw frames past the uid rules).
 #
+# Every listed user (refusedUsers and noLan.users) gets no subordinate
+# uid/gid ranges (/etc/subuid, /etc/subgid; asserted): with them the
+# setcap newuidmap lets the user map other uids into a user namespace
+# that shares the host's network (`podman run --network=host`, `unshare
+# --map-auto`), and a socket opened as such a uid carries it as skuid,
+# past every uid rule here. A user namespace without them maps only the
+# user's own uid, which netfilter still sees as that uid. Cost: no
+# rootless podman/docker for these users on the host (container slots,
+# root nspawn, are unaffected); the rootless docker user unit is skipped
+# for them, and existing user namespaces keep their maps until their
+# processes exit (restart those users' managers at deploy).
+#
 # Tested by the `zt-eu-lan-guard` flake check (./test.nix).
 { config, lib, ... }:
 let
   cfg = config.hyper.ztEuLanGuard;
   net = import ../../../home-networks { inherit lib; };
   uidOf = name: toString config.users.users.${name}.uid;
+  guardedUsers = lib.unique (cfg.refusedUsers ++ cfg.noLan.users);
   uids = map uidOf cfg.refusedUsers;
   isV6 = lib.hasInfix ":";
   v4 = lib.filter (p: !isV6 p) net.routedLanPrefixes;
@@ -266,7 +279,7 @@ in
       map (name: {
         assertion = config.users.users ? ${name} && config.users.users.${name}.uid != null;
         message = "hyper.ztEuLanGuard: '${name}' needs a static uid (nftables matches numbers).";
-      }) (cfg.refusedUsers ++ cfg.noLan.users)
+      }) guardedUsers
       ++ map (name: {
         assertion = lib.elem name cfg.noLan.users;
         message = "hyper.ztEuLanGuard.noLan.allow.${name}: not in noLan.users.";
@@ -316,7 +329,29 @@ in
       ++ map (o: {
         assertion = config.users.users ? ${o} && config.users.users.${o}.uid != null;
         message = "hyper.ztEuLanGuard.noLan.localPorts: owner '${o}' needs a static uid.";
-      }) (lib.unique (lib.filter (o: o != null) (map (e: e.owner) allLocalPorts)));
+      }) (lib.unique (lib.filter (o: o != null) (map (e: e.owner) allLocalPorts)))
+      ++ map (
+        name:
+        let
+          u = config.users.users.${name};
+        in
+        {
+          assertion = !u.autoSubUidGidRange && u.subUidRanges == [ ] && u.subGidRanges == [ ];
+          message = "hyper.ztEuLanGuard: '${name}' must have no subuid/subgid ranges (a user namespace mapping them sends packets past the uid rules).";
+        }
+      ) guardedUsers;
+
+    # No subordinate ids for guarded users (see the header); overrides
+    # nixpkgs' mkDefault for normal users, the assertion catches the rest.
+    users.users = lib.genAttrs guardedUsers (_: {
+      autoSubUidGidRange = false;
+    });
+    # Rootless docker (vit) needs those ranges: rootlesskit's newuidmap
+    # fails and the lingering user unit would end up failed for every
+    # guarded user. Conditions of one type are ANDed: none of them.
+    systemd.user.services.docker = lib.mkIf config.virtualisation.docker.rootless.enable {
+      unitConfig.ConditionUser = map (n: "!${n}") guardedUsers;
+    };
 
     # No bridge for qemu-bridge-helper (see the assertion): above
     # microvm.nix's mkDefault `allow all`, below a host's own setting

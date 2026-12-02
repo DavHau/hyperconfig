@@ -253,6 +253,37 @@ pkgs.testers.runNixOSTest {
             rc, out = curl("nolan", url)
             assert rc == 7, f"nolan {url}: curl exited {rc}: {out}"
 
+    with subtest("noLan: refused inside the user's own user namespace too"):
+        # Guarded users get no subordinate ids, unguarded normal users
+        # keep them (nixpkgs' default), so the setting is what differs.
+        for f in ["/etc/subuid", "/etc/subgid"]:
+            names = [l.split(":")[0] for l in client.succeed(f"cat {f}").split()]
+            for u in ["agent", "nolan", "nolanfwd"]:
+                assert u not in names, f"{u} in {f}: {names}"
+            assert "roman" in names, f"roman missing in {f}: {names}"
+        # Mapping subordinate ids (what podman does) needs /etc/subuid.
+        # Only meaningful where newuidmap works at all (roman, who has a
+        # range, can map); inside an nspawn test container it fails with
+        # EPERM for everyone, and only the files above prove it.
+        rc, out = client.execute("runuser -u roman -- unshare --map-auto --map-root-user true 2>&1")
+        if rc == 0:
+            rc, out = client.execute("runuser -u nolan -- unshare --map-auto --map-root-user true 2>&1")
+            assert rc != 0, f"nolan mapped subordinate ids: {out}"
+        else:
+            print(f"newuidmap unavailable here ({out.strip()}): subordinate mapping checked by config only")
+        # A namespace mapping only the user's own uid keeps its kuid, so
+        # its sockets still carry the user's uid for the rules.
+        rc, out = client.execute("runuser -u nolan -- unshare --map-root-user id -u 2>&1")
+        if rc == 0:
+            assert out.strip() == "0", out
+            for url in ["http://192.168.1.2/", "http://[fd2a:8abf:35da::5]/"]:
+                rc, out = client.execute(f"runuser -u nolan -- unshare --map-root-user curl -sS --max-time 5 '{url}' 2>&1")
+                assert rc == 7, f"nolan in a userns {url}: curl exited {rc}: {out}"
+            rc, out = client.execute("runuser -u nolan -- unshare --map-root-user curl -sS --max-time 5 http://127.0.0.1/ 2>&1")
+            assert rc == 0 and out.strip() == "self", f"nolan in a userns, own host: {rc} {out}"
+        else:
+            print(f"unprivileged user namespaces unavailable here ({out.strip()}): config checked only")
+
     with subtest("noLan: this host's own addresses and the allow entry still pass"):
         client.wait_for_unit("nginx.service")
         for url in ["http://192.168.1.1/", "http://[2001:db8:1::1]/", "http://127.0.0.1/"]:
