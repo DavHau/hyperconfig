@@ -21,7 +21,12 @@
 # agent, tunnels): defence in depth, as forwarded connections leave with
 # the user's uid and meet the same rules. The one exception is
 # `noLan.sshLocalForwards.<user>`: local TCP forwarding (-L, -W, -J) to
-# exactly those PermitOpen destinations, nothing else.
+# exactly those PermitOpen destinations, nothing else. With noLan users
+# present, two indirect ways out are closed too: `noLan.relayServices`
+# (ollama by default) get IPAddressDeny on the noLan ranges, as a user
+# can make them fetch URLs over their loopback API; and
+# /etc/qemu/bridge.conf is emptied (qemu-bridge-helper would attach a
+# user's tap to a host bridge: raw frames past the uid rules).
 #
 # Tested by the `zt-eu-lan-guard` flake check (./test.nix).
 { config, lib, ... }:
@@ -114,6 +119,18 @@ in
         default = { };
         description = "Per noLan user: destinations exempt from the refusal.";
       };
+      relayServices = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = lib.optional config.services.ollama.enable "ollama";
+        defaultText = lib.literalExpression ''lib.optional config.services.ollama.enable "ollama"'';
+        example = [ "ollama" ];
+        description = ''
+          System units a noLan user can make fetch URLs for it (ollama's
+          pull through its loopback API): IPAddressDeny on every range
+          noLan refuses (not loopback), so they keep the internet but
+          relay nothing onto the LAN or the mesh.
+        '';
+      };
       sshLocalForwards = lib.mkOption {
         type = lib.types.attrsOf (
           lib.types.listOf (lib.types.strMatching "[][0-9a-zA-Z.:-]+:([0-9]+|\\*)")
@@ -151,7 +168,40 @@ in
       ++ map (name: {
         assertion = lib.elem name cfg.noLan.users;
         message = "hyper.ztEuLanGuard.noLan.sshLocalForwards.${name}: not in noLan.users.";
-      }) (lib.attrNames cfg.noLan.sshLocalForwards);
+      }) (lib.attrNames cfg.noLan.sshLocalForwards)
+      ++ map (name: {
+        # genAttrs below would create an empty unit for a typo
+        assertion = config.systemd.services.${name}.serviceConfig ? ExecStart;
+        message = "hyper.ztEuLanGuard.noLan.relayServices: no unit ${name}.service.";
+      }) cfg.noLan.relayServices
+      ++ lib.optionals (cfg.noLan.users != [ ]) [
+        {
+          # Its API on loopback fetches any URL (`ollama pull`) as a
+          # service the guard does not cover.
+          assertion = !config.services.ollama.enable || lib.elem "ollama" cfg.noLan.relayServices;
+          message = "hyper.ztEuLanGuard: ollama runs next to noLan users; add it to noLan.relayServices.";
+        }
+        {
+          # qemu-bridge-helper (setcap, runnable by anyone; microvm.nix's
+          # host module installs it with `allow all`) would put a noLan
+          # user's tap on a host bridge: raw frames onto the LAN, past
+          # the uid rules.
+          assertion =
+            lib.all (l: l == "" || lib.hasPrefix "#" l) (
+              map lib.trim (lib.splitString "\n" (config.environment.etc."qemu/bridge.conf".text or ""))
+            );
+          message = "hyper.ztEuLanGuard: /etc/qemu/bridge.conf allows a bridge while noLan users exist; restrict qemu-bridge-helper to root first.";
+        }
+      ];
+
+    # No bridge for qemu-bridge-helper (see the assertion): above
+    # microvm.nix's mkDefault `allow all`, below a host's own setting
+    # (libvirtd's allowedBridges), which the assertion then reports.
+    environment.etc."qemu/bridge.conf".text = lib.mkIf (cfg.noLan.users != [ ]) (lib.mkOverride 900 "");
+
+    systemd.services = lib.genAttrs cfg.noLan.relayServices (_: {
+      serviceConfig.IPAddressDeny = noLan4 ++ noLan6;
+    });
 
     networking.nftables.enable = true;
     networking.nftables.tables.zt-eu-lan-guard = {

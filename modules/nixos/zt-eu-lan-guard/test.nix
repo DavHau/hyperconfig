@@ -59,7 +59,7 @@ pkgs.testers.runNixOSTest {
   };
 
   containers.client =
-    { pkgs, ... }:
+    { lib, pkgs, ... }:
     {
       imports = [ ./default.nix ];
       networking.nftables.enable = true;
@@ -126,6 +126,8 @@ pkgs.testers.runNixOSTest {
           }
         ];
         prefixes = [ "2001:db8:1::/64" ];
+        # A unit noLan users could make fetch for them (ollama's role).
+        relayServices = [ "relay" ];
         allow.nolan = [
           {
             address = "192.168.10.5";
@@ -173,6 +175,11 @@ pkgs.testers.runNixOSTest {
         pkgs.curl
         pkgs.python3
       ];
+      systemd.services.relay = {
+        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/true";
+      };
+      # What microvm.nix's host module sets; the guard must win over it.
+      environment.etc."qemu/bridge.conf".text = lib.mkDefault "allow all\n";
     };
 
   testScript = ''
@@ -291,5 +298,16 @@ pkgs.testers.runNixOSTest {
         cfg = client.succeed("sshd -T -C user=nolan,host=x,addr=127.0.0.1").lower()
         for line in ["disableforwarding yes", "permitopen none", "permitlisten none"]:
             assert line in cfg.splitlines(), f"nolan sshd: {line} missing:\n{cfg}"
+
+    with subtest("noLan: relay units denied every noLan range, not loopback; no qemu bridge"):
+        # The property only: inside this nspawn test container systemd's
+        # cgroup IP filter did not take effect (a curl unit still got
+        # through); on som the same deny list refuses the LAN with
+        # internet still open (checked with systemd-run).
+        deny = client.succeed("systemctl show relay.service -p IPAddressDeny")
+        for p in ["192.168.0.0/16", "10.0.0.0/8", "200::/7", "fc00::/7", "2001:db8:1::/64", "224.0.0.0/4"]:
+            assert p in deny, f"{p} missing: {deny}"
+        assert "127.0.0.0/8" not in deny and "::1/128" not in deny, deny
+        assert client.succeed("cat /etc/qemu/bridge.conf").strip() == ""
   '';
 }
