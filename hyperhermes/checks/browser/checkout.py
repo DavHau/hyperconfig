@@ -311,6 +311,39 @@ def checkout(shop, processor):
     png, res = vision_image()
     check(png is None and res.get("error_type") == "capture_refused", "browser_vision is refused, no image sent")
     check("lost its mask" in res.get("error", ""), "and says why")
+    # The checkout collapses the card frame (as after Pay): its filled fields stay attached and keep
+    # losing the mask's style, but nothing of them can show: the screenshot is sent, with no value.
+    page.evaluate(T, "(() => { const f = document.getElementById('card'); f.style.width = '0'; "
+                     "f.style.height = '0'; return 1; })()", secret=False)
+    png, res = vision_image()
+    check(png is not None, f"with the filled frame collapsed browser_vision works again: {res if png is None else ''}")
+    seen = ocr(png)
+    check("4242424242424242" not in digits(seen) and "4242" not in seen, "and its image has no card value")
+    page.evaluate(T, "(() => { const f = document.getElementById('card'); f.style.width = '700px'; "
+                     "f.style.height = '680px'; return 1; })()", secret=False)
+    png, res = vision_image()
+    check(png is None and res.get("error_type") == "capture_refused", "shown again, the stripped field refuses the capture again")
+
+    # The shop page (it cannot read the card frame) flashes the filled frame open and shut while
+    # screenshots run: every image is refused or shows no card value.
+    check(call_json("browser_navigate", url=shop + "/checkout-hosted").get("success") is True, "the checkout loads again")
+    processor_frame(page, processor)
+    with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
+            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+        check(call_json("browser_vault", action="fill", handle=meta.id).get("success") is True, "filled again")
+    # (the card frame's own app strips the mask too: only the paint is left)
+    fid = processor_frame(page, processor)
+    check(page.evaluate_in_frame(T, fid, "window.wrappedJSObject.stripMask()", secret=False) == 1,
+          "the card frame arms its mask-stripping observer")
+    page.evaluate(T, "(() => { const f = document.getElementById('card'); let open = false; window.flash = setInterval(() => "
+                     "{ open = !open; f.style.width = open ? '700px' : '0'; f.style.height = open ? '680px' : '0'; }, 7); return 1; })()",
+                  secret=False)
+    for i in range(4):
+        png, res = vision_image()
+        seen = ocr(png) if png is not None else ""
+        check(png is None or ("4242424242424242" not in digits(seen) and "4242" not in seen),
+              f"capture {i} with the frame flashing: refused or no card value")
+    page.evaluate(T, "(() => { clearInterval(window.flash); return 1; })()", secret=False)
 
     requests.delete(f"{bc.get_camofox_url()}/sessions/{bc.get_session(T)['user_id']}",
                     headers=bc._auth_headers(), timeout=30)

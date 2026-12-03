@@ -22,7 +22,10 @@
  * Screenshot (one at a time per page): the controls get `-webkit-text-security: disc` and a
  * transparent colour for the capture (mirrors the colour), the boxes of every covered element
  * are painted over in the image (./png.js) at the scale of a viewport probe, and the capture is
- * refused if, after it, an element lost the style, a box moved, or a vault script started.
+ * refused if, after it, an element lost the style, a box moved, or a vault script started. A filled
+ * element that could not show in the image before nor after the capture (not rendered, or clipped
+ * away by a collapsed frame: onScreen) is exempt from those two checks, never from the style; one
+ * whose style did not hold is painted over at its box instead of refusing the capture.
  * Text (snapshot, page structure): a card number (separator-tolerant, also with its digits
  * split over lines) and every written value of 8+ characters wherever it appears, shorter ones
  * (and a selected option's text) where a line ends in them, become the mask.
@@ -264,6 +267,67 @@ async function boxes(alive) {
   return out;
 }
 
+// Can the element show in the image at all? false only when that is sure:
+//   - it is not rendered (no layout box), or it is a form control (they clip their text) with an
+//     empty box; any other element with an empty box may still overflow-paint its text;
+//   - it, or an ancestor in its document, has opacity 0 or display none (checkVisibility; visibility is
+//     left out: a descendant can make itself visible again);
+//   - its box, cut by the box of every frame element above it (a frame clips its document: the card
+//     frame a checkout collapses to 0x0 after Pay), is empty; a frame element that is not rendered or
+//     fully transparent hides it too.
+// Left out on purpose, so they count as showing: the viewport (Camoufox spoofs innerWidth to the
+// page), clip-path, overflow and an iframe's ancestors in its parent document. A frame element that
+// cannot be read counts as showing.
+async function onScreen(entry) {
+  const box = await entry.handle.boundingBox();
+  if (!box) return false;
+  const [control, rendered] = await entry.handle.evaluate((e) => [['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName),
+    !e.checkVisibility || e.checkVisibility({ opacityProperty: true })]);
+  if (!rendered) return false;
+  if (box.width <= 0 || box.height <= 0) return !control;
+  let [x0, y0, x1, y1] = [box.x, box.y, box.x + box.width, box.y + box.height];
+  for (let f = entry.frame; f && f.parentFrame(); f = f.parentFrame()) {
+    let el;
+    try {
+      el = await f.frameElement();
+    } catch (err) {
+      if (gone(err)) return false;
+      return true;
+    }
+    try {
+      const fb = await el.boundingBox();
+      const shown = await el.evaluate((e) => !e.checkVisibility || e.checkVisibility({ opacityProperty: true }))
+        .catch(() => true);
+      if (!fb || !shown) return false;
+      [x0, y0, x1, y1] = [Math.max(x0, fb.x), Math.max(y0, fb.y), Math.min(x1, fb.x + fb.width), Math.min(y1, fb.y + fb.height)];
+    } finally {
+      await el.dispose().catch(() => {});
+    }
+    if (x1 - x0 <= 0 || y1 - y0 <= 0) return false;
+  }
+  return true;
+}
+
+// The entries that can show (onScreen). Every filled entry is styled for a capture; the ones that
+// cannot show are also exempt from the after-capture checks (style held, box unchanged) when they
+// could not show before the capture either and still cannot after it. (A card frame the checkout
+// collapsed after Pay keeps its filled fields attached; its app re-renders them and drops the mask's
+// style. They cannot be in the image, and refusing every capture over them left the agent blind for
+// the rest of the checkout, a 3-D Secure step included. A page that flashes such a frame open during
+// the capture still only shows the style's discs, and if it is open at either check the field is
+// checked like any other.)
+async function showing(alive) {
+  const out = [];
+  for (const entry of alive) {
+    try {
+      if (await onScreen(entry)) out.push(entry);
+    } catch (err) {
+      if (!gone(err)) throw err;
+    }
+  }
+  return out;
+}
+
 const STYLE = [['-webkit-text-security', 'disc'], ['color', 'transparent'], ['-webkit-text-fill-color', 'transparent'],
   ['text-shadow', 'none'], ['caret-color', 'transparent']];
 
@@ -349,9 +413,19 @@ function screenshot(page, options, take) {
   return serial(page, () => maskedScreenshot(page, options, take));
 }
 
+// A re-render racing the capture (the page swapped a field, or reset its style) gets one more go;
+// a page that strips the mask on every capture is refused on the second.
+const TRANSIENT = /lost its mask|moved during the capture/;
+
 async function maskedScreenshot(page, options, take) {
   const gen = generation.get(page) || 0;
-  const buf = await maskedTake(page, options, take);
+  let buf;
+  try {
+    buf = await maskedTake(page, options, take);
+  } catch (err) {
+    if (!TRANSIENT.test(String(err?.message))) throw err;
+    buf = await maskedTake(page, options, take);
+  }
   // A vault script that started meanwhile (the screenshot route holds no tab lock) may have written
   // into the image.
   if (filling.has(page) || (generation.get(page) || 0) !== gen) throw new Error('a vault fill ran during the capture; try again');
@@ -369,16 +443,25 @@ async function maskedTake(page, options, take) {
   let buf;
   let first;
   let second;
+  let checked;
   try {
     await styleOn(controls);
+    const before = new Set(await showing(alive));
     first = await boxes(alive);
     buf = await take({ ...options, type: 'png' });
     second = await boxes(alive);
-    await styleHeld(controls);
+    const after = new Set(await showing(alive));
+    // Exempt only what could not show at either look; one of those whose style did not hold (its
+    // frame may have flashed open between the looks) is painted over like a shown one.
+    checked = alive.map((e) => before.has(e) || after.has(e));
+    await styleHeld(controls.filter((_, i) => checked[i]));
+    for (let i = 0; i < alive.length; i++) {
+      if (!checked[i]) checked[i] = !(await styleHeld([alive[i]]).then(() => true, () => false));
+    }
   } finally {
     await styleOff(controls);
   }
-  if (first.some((b, i) => !same(b, second[i]))) throw new Error('a filled field moved during the capture');
+  if (first.some((b, i) => checked[i] && !same(b, second[i]))) throw new Error('a filled field moved during the capture');
   // Boxes are the layout's CSS pixels of the viewport; the image may be device pixels, a full page or
   // a clip. The scale is read off the image against the viewport (Camoufox spoofs devicePixelRatio
   // and innerWidth to the page's scripts; Playwright's boxes are the real layout's).
@@ -393,7 +476,9 @@ async function maskedTake(page, options, take) {
   // A margin covers anti-aliasing and the focus ring, and in both directions the scale's possible
   // error (the x scale serves y too).
   const pad = 2;
-  return paintRects(buf, first.filter(Boolean).map((r) => {
+  // Painted: what could show. A field clipped away by a collapsed frame keeps only the style: its box
+  // is where it would be, over the page's own content, which painting would cover for nothing.
+  return paintRects(buf, first.filter((r, i) => r && checked[i]).map((r) => {
     const slack = pad + 0.03 * (r.x + r.width + dx);
     const vslack = pad + 0.03 * (r.y + r.height + dy);
     return {
