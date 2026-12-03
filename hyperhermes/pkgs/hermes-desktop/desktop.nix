@@ -120,6 +120,8 @@ let
       ./patches/desktop-thread-reading-anchor.patch
       ./patches/desktop-gzip-json.patch
       ./patches/desktop-messages-revalidate.patch
+      # Large attachments stream to the dashboard's upload route (1 GiB).
+      ./patches/desktop-chat-upload-1g.patch
     ];
 
     buildPhase = ''

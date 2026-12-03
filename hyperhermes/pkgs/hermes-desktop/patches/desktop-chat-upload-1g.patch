@@ -1,0 +1,350 @@
+What upstream lacks (hermes-agent, apps/desktop): a remote connection (Dave's
+agents' dashboards) attaches a file by reading it whole into the renderer and
+sending one base64 data URL in a single /api/ws frame: capped at 256 MiB
+(ATTACHMENT_UPLOAD_DEFAULT_MAX_BYTES), ~2.4x the file in memory in the app
+and in the dashboard. The browser-hosted Desktop (Webapp) refuses files over
+16 MiB before uploading.
+
+This patch (Nix), with core's hermes-chat-upload-1g.patch (the dashboard
+serves /api/chat/file-upload, 1 GiB, and its TUI gateway's file.attach
+redeems the upload's staged_upload receipt):
+- A file for a remote/cross-filesystem backend streams from disk: the
+  renderer asks main (hermes:api, upload.filePath) to POST it as multipart
+  to the owning backend's /api/chat/file-upload, read in 1 MiB chunks
+  (fs.createReadStream, Content-Length set), then attaches the receipt.
+  The path passes the attachment read guard (sensitive paths, regular
+  file, 1 GiB). A backend without the route (404/405) or an OAuth
+  connection without a native bearer keeps the old base64 attach.
+- OAuth connections: the native bearer path carries multipart uploads
+  (the cookie path still refuses them).
+- The Webapp stages non-image files up to 1 GiB (images keep 16 MiB: they
+  are read back as data URLs); terminal drops likewise.
+
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index 7dcb1d5..e82cfe1 100644
+--- a/apps/desktop/electron/main.ts
++++ b/apps/desktop/electron/main.ts
+@@ -5172,6 +5172,24 @@ function multipartBody(upload) {
+   const boundary = `----hermes-${crypto.randomBytes(12).toString('hex')}`
+   const filename = String(upload.filename || 'file').replace(/["\r\n]/g, '_')
+ 
++  if (upload.filePath) {
++    // hyperhermes: a file on disk (an attachment for a remote gateway) streams from disk in the
++    // request; it is never read whole into memory or sent as base64.
++    const head = Buffer.from(
++      `--${boundary}\r\n` +
++        `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
++        `Content-Type: ${upload.contentType || 'application/octet-stream'}\r\n\r\n`
++    )
++
++    const tail = Buffer.from(`\r\n--${boundary}--\r\n`)
++
++    return {
++      body: null,
++      stream: { head, tail, filePath: upload.filePath, length: head.length + upload.size + tail.length },
++      contentType: `multipart/form-data; boundary=${boundary}`
++    }
++  }
++
+   const body = Buffer.concat([
+     Buffer.from(
+       `--${boundary}\r\n` +
+@@ -5204,11 +5222,12 @@ function fetchJson(url, token, options: any = {}) {
+         : null
+ 
+       return new Promise((resolve, reject) => {
+-        const { body, contentType } = options.upload
++        const { body, contentType, stream: fileBody } = options.upload
+           ? multipartBody(options.upload)
+           : {
+               body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
+-              contentType: 'application/json'
++              contentType: 'application/json',
++              stream: null
+             }
+ 
+         const parsed = new URL(url)
+@@ -5239,6 +5258,7 @@ function fetchJson(url, token, options: any = {}) {
+               // no cookie involved.
+               ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
+               ...(body ? { 'Content-Length': String(body.length) } : {}),
++              ...(fileBody ? { 'Content-Length': String(fileBody.length) } : {}),
+               ...(sentTag ? { 'If-None-Match': sentTag } : {})
+             })
+           },
+@@ -5322,6 +5342,16 @@ function fetchJson(url, token, options: any = {}) {
+         // not be retried past this point.
+         requestState.bodySent = true
+ 
++        if (fileBody) {
++          req.write(fileBody.head)
++          const source = fs.createReadStream(fileBody.filePath, { highWaterMark: 1024 * 1024 })
++          source.on('error', error => req.destroy(error))
++          source.on('end', () => req.end(fileBody.tail))
++          source.pipe(req, { end: false })
++
++          return
++        }
++
+         if (body) {
+           req.write(body)
+         }
+@@ -15260,10 +15290,7 @@ async function fetchJsonForBackend(
+   if (descriptor.authMode === 'oauth') {
+     // The OAuth cookie path rides electron.net with JSON headers; multipart
+     // isn't wired there. Fail loudly rather than corrupting the upload.
+-    if (opts.upload) {
+-      throw new Error('File uploads are not supported against OAuth-gated remote backends yet.')
+-    }
+-
++    // hyperhermes: the native bearer path (node http, multipart) takes it.
+     const options = {
+       method: opts.method,
+       body: opts.body,
+@@ -15273,8 +15300,14 @@ async function fetchJsonForBackend(
+ 
+     return requestWithOauthFallback(descriptor.baseUrl, {
+       ensureNativeAccessToken,
+-      requestWithBearer: (bearer: string) => fetchJson(url, null, { ...options, bearer }),
+-      requestWithCookie: () => fetchJsonViaOauthSession(url, options)
++      requestWithBearer: (bearer: string) => fetchJson(url, null, { ...options, upload: opts.upload, bearer }),
++      requestWithCookie: () => {
++        if (opts.upload) {
++          throw new Error('File uploads are not supported against OAuth-gated remote backends yet.')
++        }
++
++        return fetchJsonViaOauthSession(url, options)
++      }
+     })
+   }
+ 
+@@ -16156,7 +16189,11 @@ function formatApiRequestFailure(
+   return `[hermes:api ${method} ${path}] ${detail}`.slice(0, 6000)
+ }
+ 
+-ipcMain.handle('hermes:api', async (_event, request) => {
++ipcMain.handle('hermes:api', async (_event, rawRequest) => {
++  // hyperhermes: `upload.filePath` streams a file from disk (a large attachment for a remote
++  // gateway). The path passes the same guard as the attachment read (sensitive paths, regular
++  // file), capped at STREAMED_ATTACHMENT_MAX_BYTES; the renderer never names what main sends.
++  const request = rawRequest?.upload?.filePath ? await withStreamedUploadFile(rawRequest) : rawRequest
+   // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
+   // renderer reconnect entering ensureBackend() mid-mutation would otherwise
+   // respawn the old-name backend and recreate its HERMES_HOME (#45474).
+@@ -16291,6 +16328,26 @@ ipcMain.handle('hermes:readFileDataUrl', async (_event, filePath) => {
+   }
+ })
+ 
++// hyperhermes: chat uploads stream up to 1 GiB (the dashboards' cap).
++const STREAMED_ATTACHMENT_MAX_BYTES = 1024 * 1024 * 1024
++
++async function withStreamedUploadFile(request) {
++  const { resolvedPath, stat } = await resolveReadableFileForIpc(resolveIpcFileReadPath(request.upload.filePath), {
++    maxBytes: STREAMED_ATTACHMENT_MAX_BYTES,
++    purpose: 'Attachment upload'
++  })
++
++  return {
++    ...request,
++    upload: {
++      filename: request.upload.filename || path.basename(resolvedPath),
++      contentType: request.upload.contentType || mimeTypeForPath(resolvedPath),
++      filePath: resolvedPath,
++      size: stat.size
++    }
++  }
++}
++
+ // Remote attachment transfer is independent of the preview / Settings path.
+ // Keep a finite cap so Electron + base64 memory stays bounded while archives
+ // can exceed the default 16 MiB preview ceiling (and still fit the gateway
+diff --git a/apps/desktop/src/app/right-sidebar/terminal/terminal-drop.ts b/apps/desktop/src/app/right-sidebar/terminal/terminal-drop.ts
+index bc1f18d..7a46604 100644
+--- a/apps/desktop/src/app/right-sidebar/terminal/terminal-drop.ts
++++ b/apps/desktop/src/app/right-sidebar/terminal/terminal-drop.ts
+@@ -1,7 +1,7 @@
+ import type { Terminal } from '@xterm/xterm'
+ 
+ import { translateNow } from '@/i18n'
+-import { BROWSER_UPLOAD_MAX_BYTES } from '@/lib/browser-uploads'
++import { BROWSER_FILE_UPLOAD_MAX_BYTES as BROWSER_UPLOAD_MAX_BYTES } from '@/lib/browser-uploads'
+ import { triggerHaptic } from '@/lib/haptics'
+ import { notify, notifyError } from '@/store/notifications'
+ 
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+index 7fd3325..ed02311 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+@@ -4,6 +4,7 @@ import { stripAnsi } from '@hermes/shared/ansi'
+ import { useStore } from '@nanostores/react'
+ import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
+ 
++import type { HermesStagedUpload } from '@/global'
+ import { type ResolvedOwner, transcribeAudio } from '@/hermes'
+ import { useI18n } from '@/i18n'
+ import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
+@@ -82,6 +83,7 @@ import { captureSteeringSession } from './steering-session'
+ import { captureSubmissionDestination } from './submission-destination'
+ import { useSubmitPrompt } from './submit'
+ import { uploadServerOwnedImage } from './upload-server-image'
++import { streamFileToBackend } from './stream-file-upload'
+ import {
+   blobToDataUrl,
+   delay,
+@@ -145,7 +147,17 @@ export async function uploadComposerAttachment(
+     throw new Error(`Could not attach ${label}: staged source changed; select the file again`)
+   }
+ 
+-  const uploadBytes = !stagedUpload && (remote || attachmentPathNeedsUpload(path, backendCwd, terminalBackend))
++  let uploadBytes = !stagedUpload && (remote || attachmentPathNeedsUpload(path, backendCwd, terminalBackend))
++
++  // hyperhermes: a file for another machine's backend streams from disk to its upload route and
++  // is attached by the receipt (up to 1 GiB), instead of one base64 data URL in a WebSocket
++  // frame (256 MiB, ~2.4x the file in memory). A backend without the route keeps the old path.
++  let streamedUpload: HermesStagedUpload | undefined
++
++  if (uploadBytes && attachment.kind === 'file' && path) {
++    streamedUpload = await streamFileToBackend(destination, path, label)
++    uploadBytes = !streamedUpload
++  }
+ 
+   if (attachment.kind === 'image' && serverOwnsComposerQueue(storedSessionId ?? opts.sessionId)) {
+     // Pin HTTP to the same owner before the native byte read yields. Images
+@@ -211,8 +223,8 @@ export async function uploadComposerAttachment(
+       session_id: liveSessionId,
+       // Omit path as well as bytes for the provenance-aware branch: an older
+       // RPC implementation must reject it rather than ignore source ownership.
+-      ...(stagedUpload
+-        ? { staged_upload: stagedUpload }
++      ...((stagedUpload ?? streamedUpload)
++        ? { staged_upload: stagedUpload ?? streamedUpload }
+         : { path, ...(fileDataUrl ? { data_url: fileDataUrl } : {}) })
+     })
+ 
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/stream-file-upload.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/stream-file-upload.ts
+new file mode 100644
+index 0000000..c1da37f
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/stream-file-upload.ts
+@@ -0,0 +1,64 @@
++import { hermesApi } from '@/api/client'
++import type { HermesStagedUpload } from '@/global'
++import { $activeGatewayProfile } from '@/store/profile'
++import { $connection } from '@/store/session'
++
++import type { SubmissionDestination } from './submission-destination'
++
++/** hyperhermes: generous per-upload timeout (a 1 GiB file over a slow link). */
++const STREAMED_UPLOAD_TIMEOUT_MS = 60 * 60 * 1000
++
++interface FileUploadResponse {
++  path?: string
++  size?: number
++  staged_upload?: HermesStagedUpload
++}
++
++/**
++ * hyperhermes: stream a local file to the owning backend's /api/chat/file-upload (Electron main
++ * reads it from disk in chunks) and return the upload's receipt for file.attach. Undefined when
++ * that backend has no such route (404/405: an older or unpatched hermes), so the caller falls
++ * back to the base64 attach. Other failures (413 over the cap, auth) are the attach's error.
++ */
++export async function streamFileToBackend(
++  destination: SubmissionDestination,
++  path: string,
++  label: string
++): Promise<HermesStagedUpload | undefined> {
++  if (!window.hermesDesktop?.api) {
++    return undefined
++  }
++
++  const owner = destination.owner
++  const connectionId = typeof owner === 'object' && owner ? owner.connectionId : $connection.get()?.connectionId
++
++  const profile =
++    typeof owner === 'object' && owner ? owner.targetProfile || owner.profile : owner || $activeGatewayProfile.get()
++
++  let result: FileUploadResponse | null
++
++  try {
++    result = await hermesApi<FileUploadResponse>({
++      method: 'POST',
++      path: '/api/chat/file-upload',
++      connectionId: connectionId ?? 'local',
++      profile,
++      upload: { filename: label, filePath: path },
++      timeoutMs: STREAMED_UPLOAD_TIMEOUT_MS
++    })
++  } catch (err) {
++    const message = err instanceof Error ? err.message : String(err)
++
++    if (/^(404|405)\b/.test(message) || /not supported against OAuth/.test(message)) {
++      return undefined
++    }
++
++    if (/^413\b/.test(message)) {
++      throw new Error(`${label} is too large to upload (max 1 GiB).`)
++    }
++
++    throw new Error(`Could not upload ${label}: ${message.slice(0, 200)}`)
++  }
++
++  return result?.staged_upload?.path ? result.staged_upload : undefined
++}
+diff --git a/apps/desktop/src/global.d.ts b/apps/desktop/src/global.d.ts
+index 7580a9e..351d59e 100644
+--- a/apps/desktop/src/global.d.ts
++++ b/apps/desktop/src/global.d.ts
+@@ -1652,7 +1652,8 @@ export interface HermesApiRequest {
+   // Single-file multipart upload (FastAPI UploadFile endpoints). Mutually
+   // exclusive with `body`; bytes transfer over IPC as a structured-clone
+   // ArrayBuffer. Token-mode backends only.
+-  upload?: { filename: string; contentType?: string; bytes: ArrayBuffer }
++  // hyperhermes: or `filePath`, a local file main streams from disk (never read into memory).
++  upload?: { filename: string; contentType?: string; bytes: ArrayBuffer } | { filename?: string; contentType?: string; filePath: string }
+   timeoutMs?: number
+   // Route this REST call to a specific profile's backend. Omit for the primary
+   // (window) backend. Read-only cross-profile data is served by the primary, so
+diff --git a/apps/desktop/src/lib/browser-transport.ts b/apps/desktop/src/lib/browser-transport.ts
+index d8f7392..4909898 100644
+--- a/apps/desktop/src/lib/browser-transport.ts
++++ b/apps/desktop/src/lib/browser-transport.ts
+@@ -183,6 +183,11 @@ export async function browserApi<T>(bootstrap: BrowserBootstrap, request: Hermes
+   const headers = new Headers()
+   let body: BodyInit | undefined
+ 
++  if (request.upload && !('bytes' in request.upload)) {
++    // hyperhermes: a local file path for Electron main to stream; a browser has no such file.
++    throw new Error('405: a browser cannot stream a local file path')
++  }
++
+   if (request.upload) {
+     const form = new FormData()
+ 
+diff --git a/apps/desktop/src/lib/browser-uploads.ts b/apps/desktop/src/lib/browser-uploads.ts
+index 25ac070..53cb89f 100644
+--- a/apps/desktop/src/lib/browser-uploads.ts
++++ b/apps/desktop/src/lib/browser-uploads.ts
+@@ -9,6 +9,10 @@ const STAGED_UPLOAD_CACHE_LIMIT = 256
+  *  (hermes_constants.py), the cap on both. */
+ export const BROWSER_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
+ 
++/** hyperhermes: the largest non-image file the browser stages (WEBAPP_ATTACHMENT_MAX_BYTES, 1 GiB):
++ *  a file is attached by its staged_upload receipt (a copy on the host), never read back. */
++export const BROWSER_FILE_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024
++
+ const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
+   '.bmp': 'image/bmp',
+   '.gif': 'image/gif',
+@@ -129,9 +133,9 @@ async function stageBrowserFile(
+   // The server refuses a larger file anyway, with a 413 that doesn't name the limit: say it here.
+   // The reason leaves out the name, which a drop warning adds: a long name would push the reason
+   // past readableError's length cap and lose the limit.
+-  if (file.size > BROWSER_UPLOAD_MAX_BYTES) {
++  if (file.size > BROWSER_FILE_UPLOAD_MAX_BYTES) {
+     throw new Error(
+-      `The file is larger than ${BROWSER_UPLOAD_MAX_BYTES / (1024 * 1024)} MiB, the largest file the browser can attach.`
++      `The file is larger than ${BROWSER_FILE_UPLOAD_MAX_BYTES / (1024 * 1024)} MiB, the largest file the browser can attach.`
+     )
+   }
+ 
