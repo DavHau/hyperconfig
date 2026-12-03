@@ -325,6 +325,10 @@ in
       fpv = {
         description = "fpv - Project FPV, dave's and adam's shared agent";
         sshKeys = adminKeys ++ config.services.hyperhermes.agents.adam.sshKeys;
+        # One subagent at a time (Dave, 2026-12-03): fpv fanned out up to
+        # 18 headless Chromiums (its CI checks each start one) and pushed
+        # som into OOM twice that day.
+        settings.delegation.max_concurrent_children = 1;
       };
 
       # roman: Roman's agent for his two Home Assistant instances (MCP:

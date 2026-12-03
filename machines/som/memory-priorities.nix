@@ -127,6 +127,16 @@ in
   };
   systemd.services."container@geninf-space".serviceConfig.OOMScoreAdjust = 300;
 
+  # fpv's own work (its CI, headless Chromiums, liftoff services) runs in
+  # its user manager, not in the gateway's unit: cap it there so a
+  # fan-out is throttled and OOM-killed inside fpv, not som-wide. Peak
+  # seen 2026-12-03: 7.4-10 GB with up to 18 Chromiums at once.
+  systemd.slices."user-1120".sliceConfig = {
+    MemoryHigh = "6G";
+    MemoryMax = "8G";
+    MemorySwapMax = "2G";
+  };
+
   # The slots (memoryMax/memoryHigh/memorySwapMax of each go into
   # ./configuration.nix once their budgets are settled). asof: its
   # essentials (T1) inherit -100; its batch jobs raise themselves (+500).
