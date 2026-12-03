@@ -1,0 +1,386 @@
+hyperhermes: windows a page opens, and the page after a navigation race.
+
+- browser_tabs: this task's tabs (list: index, url, title, current,
+  opened_by_page), switch, close.
+- Every tool call looks for a window the task's current tab opened since
+  the last call (camofox-browser's popups.patch lists tabs with their
+  opener) and continues in it: the result says new_tab with its url (a
+  window still blank, e.g. a popunder, is not followed yet); an input action
+  found such a window before it ran still acts on the page the model saw
+  (its ref is from there) and reports the window; windows the browser
+  refused (too many) are reported as windows_refused. When that
+  window closes itself (a finished 3-D Secure step) the task returns to
+  the tab that opened it (back_to_tab). Before, a 3-D Secure window was
+  invisible to the agent: it only ever drove its first tab.
+- browser_console: a navigation during the expression (navigation_race)
+  answers with the new page (url and snapshot, after up to 5 s for it to
+  load), not only the error; the expression is not run again.
+- browser_navigate: the server's own reason on failure (network_error:
+  the site could not be reached) instead of requests' URL text.
+diff --git a/__init__.py b/__init__.py
+index 840b5a7..a64aae1 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -78,6 +78,9 @@ def register(ctx) -> None:
+     # hyperhermes (task-contexts.patch): a task's own browser context or the agent's shared one.
+     ctx.register_tool(name=x.BROWSER_CONTEXT["name"], toolset=TOOLSET, schema=x.BROWSER_CONTEXT,
+                       handler=x.handle_context, check_fn=t.check_camofox_configured, emoji="🗂️")
++    # hyperhermes (popups.patch): the windows a page opened.
++    ctx.register_tool(name=s.BROWSER_TABS["name"], toolset=TOOLSET, schema=s.BROWSER_TABS,
++                      handler=t.handle_tabs, check_fn=t.check_camofox_configured, emoji="🗔")
+     # Offered only with CAMOFOX_API_KEY set: the server's cookie route checks that bearer token.
+     ctx.register_tool(name=s.BROWSER_IMPORT_COOKIES["name"], toolset=TOOLSET, schema=s.BROWSER_IMPORT_COOKIES,
+                       handler=t.handle_import_cookies, check_fn=t.check_cookie_import_available, emoji="🍪")
+diff --git a/camofox_schemas.py b/camofox_schemas.py
+index fc8c66e..f9c9a44 100644
+--- a/camofox_schemas.py
++++ b/camofox_schemas.py
+@@ -142,6 +142,19 @@ BROWSER_CONSOLE = {
+     }
+ }
+ 
++BROWSER_TABS = {
++    "name": "browser_tabs",
++    "description": "This task's browser tabs, the windows its pages opened included (a 3-D Secure or bank step, a payment or login provider's window, a target=_blank link). A window the current page opens is followed automatically (the tool result says new_tab), and when that window closes itself the task returns to the page that opened it. Use this to look: 'list' (index, url, title, current, opened_by_page), 'switch' to a tab, or 'close' one. Requires browser_navigate first.",
++    "parameters": {
++        "type": "object",
++        "properties": {
++            "action": {"type": "string", "enum": ["list", "switch", "close"], "description": "Default list."},
++            "tab": {"type": "string", "description": "switch/close: the tab's index from list."}
++        },
++        "required": []
++    }
++}
++
+ BROWSER_IMPORT_COOKIES = {
+     "name": "browser_import_cookies",
+     "description": "Import cookies from a Netscape-format cookies.txt file into the current browser session. Use to authenticate to sites without interactive login. Files must live under browser.camofox.cookies_dir (default ~/.camofox/cookies/). Requires CAMOFOX_API_KEY for bearer-token authentication.",
+diff --git a/camofox_tools.py b/camofox_tools.py
+index da3e0d0..8850b94 100644
+--- a/camofox_tools.py
++++ b/camofox_tools.py
+@@ -85,15 +85,175 @@ def _tab_gone(exc: BaseException) -> bool:
+     return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (404, 410)
+ 
+ 
++# hyperhermes (popups.patch): windows a page opens (window.open, target=_blank: a 3-D Secure step, a
++# payment or login provider's window) are tabs of this task on the server (camofox-browser's
++# popups.patch lets them open and lists them with their opener). Every tool call looks for one this
++# task has not seen; the first window the current tab opened becomes the task's tab (the result says
++# so), and when that window closes itself the task returns to the tab that opened it.
++_NEW_TAB_NOTE = ("The page opened a new window ({url}); this task now works in it: refs from the old page do "
++                 "not apply here. Call browser_snapshot to see it; browser_tabs lists and switches tabs.")
++_OPENER_BACK_ERROR = ("The window this task was in ({url}) closed itself (a finished 3-D Secure or login step "
++                      "does); this task is back on the page that opened it. Refs from the window no longer "
++                      "apply: call browser_snapshot to see where the page is now.")
++
++
++def _task_tabs(session: dict[str, Any]) -> list[dict[str, Any]]:
++    """This task's live tabs on the server (its session key: popups inherit it), oldest first."""
++    tabs = client.get("/tabs", params=client.user_params(session), timeout=5).get("tabs", [])
++    return [t for t in tabs if isinstance(t, dict) and t.get("tabId") and not t.get("closed")
++            and t.get("listItemId") == session.get("session_key")]
++
++
++def _follow_new_tab(session: dict[str, Any]) -> Optional[dict[str, Any]]:
++    """Track the task's windows: switch to one the current tab opened since the last look (its
++    ``{url, title}``), or, when the current window closed itself, back to its opener (``{back: True,
++    ...}``). None when nothing changed (or the list could not be read)."""
++    try:
++        tabs = _task_tabs(session)
++    except Exception as exc:  # health: allow BLE001 -- a bonus; the call itself already happened
++        logger.debug("Camofox tab list failed: %s", exc)
++        return None
++    cur = next((t for t in tabs if t["tabId"] == session.get("tab_id")), None)
++    refused = int((cur or {}).get("popupsRefused") or 0)
++    seen_refused = session.setdefault("popups_refused", {})
++    if cur and refused > seen_refused.get(cur["tabId"], refused if session.get("known_tabs") is None else 0):
++        session["refused_note"] = ("The page tried to open more windows than allowed at once; the browser closed "
++                                   "them. If a needed window (a payment or login step) is missing, close the tabs "
++                                   "you are done with (browser_tabs close) and try the page's button again.")
++    if cur:
++        seen_refused[cur["tabId"]] = refused
++    known = session.get("known_tabs")
++    live = {t["tabId"] for t in tabs}
++    session["known_tabs"] = live | ({session["tab_id"]} if session.get("tab_id") else set())
++    if known is None:
++        return None
++    current = session.get("tab_id")
++    # (a window still blank is not followed yet: an ad popunder or one about to navigate; the next
++    # call looks again)
++    fresh = [t for t in tabs if t["tabId"] not in known and t.get("openerTabId") == current
++             and str(t.get("url") or "") not in ("", "about:blank")]
++    session["known_tabs"] -= {t["tabId"] for t in tabs if t["tabId"] not in known and t not in fresh
++                              and t.get("openerTabId") == current}
++    if fresh:
++        tab = fresh[-1]
++        session.setdefault("opener_tabs", {})[tab["tabId"]] = current
++        session["tab_id"] = tab["tabId"]
++        session.pop("last_snapshots", None)
++        return {"url": policy.redact_text(str(tab.get("url") or "")), "title": policy.redact_text(str(tab.get("title") or ""))}
++    opener = (session.get("opener_tabs") or {}).get(current)
++    if current and current not in live and opener in live:
++        session["opener_tabs"].pop(current, None)
++        session["tab_id"] = opener
++        session.pop("last_snapshots", None)
++        tab = next(t for t in tabs if t["tabId"] == opener)
++        return {"back": True, "url": policy.redact_text(str(tab.get("url") or "")),
++                "title": policy.redact_text(str(tab.get("title") or ""))}
++    return None
++
++
++def _tab_note(new: dict[str, Any]) -> str:
++    if new.get("back"):
++        return _OPENER_BACK_ERROR.format(url="the window the page had opened")
++    return _NEW_TAB_NOTE.format(url=new["url"] or "about:blank")
++
++
++def _with_note(result: Any, new: Optional[dict[str, Any]], session: Optional[dict[str, Any]] = None) -> Any:
++    refused = session.pop("refused_note", None) if session is not None else None
++    if refused and isinstance(result, str):
++        try:
++            out = json.loads(result)
++            if isinstance(out, dict):
++                out["windows_refused"] = refused
++                result = _dumps(out)
++        except (TypeError, ValueError):
++            pass
++    if not new:
++        return result
++    key = "new_tab" if not new.get("back") else "back_to_tab"
++    if isinstance(result, dict):  # browser_vision's native-image result
++        meta = result.setdefault("meta", {}) if isinstance(result.get("meta", {}), dict) else {}
++        meta[key] = {k: v for k, v in new.items() if k != "back"}
++        if isinstance(result.get("content"), list) and result["content"] and isinstance(result["content"][0], dict) \
++                and result["content"][0].get("type") == "text":
++            result["content"][0]["text"] += " " + _tab_note(new)
++        return result
++    try:
++        out = json.loads(result)
++    except (TypeError, ValueError):
++        return result
++    if isinstance(out, dict):
++        out["new_tab" if not new.get("back") else "back_to_tab"] = {k: v for k, v in new.items() if k != "back"}
++        out["note"] = _tab_note(new)
++        return _dumps(out)
++    return result
++
++
++def _back_to_opener(session: dict[str, Any], gone_tab: str) -> bool:
++    """The task's window closed: back on the tab that opened it, if that one is still there."""
++    opener = (session.get("opener_tabs") or {}).pop(gone_tab, None)
++    if not opener:
++        return False
++    try:
++        live = {t["tabId"] for t in _task_tabs(session)}
++    except Exception:  # health: allow BLE001 -- fall back to the generic resync
++        return False
++    if opener not in live:
++        return False
++    session["tab_id"] = opener
++    session.pop("last_snapshots", None)
++    return True
++
++
+ def _run_on_tab(session: dict[str, Any], body: Callable[[dict[str, Any]], str], *, read_only: bool = False) -> str:
+     """``body(session)``; when the server says the cached tab is gone, resync. A read retries on the
+     live tab; an input action does not, because its element ref came from the old page."""
++    # hyperhermes (popups.patch): a window opened or closed since the last call (a 3-D Secure step
++    # opens seconds after the click). A read looks at where the task now is; an input action (its
++    # ref came from the page the model last saw) still goes to that page, and its result reports
++    # the window; the task continues in the window after it.
++    opener = session["tab_id"]
++    moved = _follow_new_tab(session)
++    if moved and not read_only and not moved.get("back"):
++        window = session["tab_id"]
++        session["tab_id"] = opener
++        try:
++            out = body(session)
++        except requests.HTTPError as e:
++            if not _tab_gone(e):
++                raise
++            out = _fail(_TAB_GONE_ERROR)
++        finally:
++            session["tab_id"] = window
++            session.pop("last_snapshots", None)
++        return _with_note(out, moved, session)
++    if moved and not read_only:  # back on the opener after the window closed: the old refs are void
++        return _fail(_tab_note(moved) + " Nothing was done: look first, then act on this tab.")
+     tracked = session["tab_id"]
+     try:
+-        return body(session)
++        out = body(session)
++        later = _follow_new_tab(session)
++        if later and read_only:  # what the model asked about is the window now in front
++            out = body(session)
++        return _with_note(out, moved or later, session)
+     except requests.HTTPError as e:
+         if not _tab_gone(e):
+             raise
++        if _back_to_opener(session, tracked):
++            if not read_only:
++                # The action closed its own window (a Confirm button's window.close()): it worked.
++                if "page_closed" in (e.response.text or ""):
++                    return _dumps({"success": True, "window_closed": True, "back_to_tab": {"url": _tab_url(session)},
++                                   "note": _OPENER_BACK_ERROR.format(url="the window the action was in")})
++                return _fail(_OPENER_BACK_ERROR.format(url="a window the page opened"))
++            out = body(session)
++            try:
++                data = json.loads(out)
++                if isinstance(data, dict):
++                    data["note"] = _OPENER_BACK_ERROR.format(url="a window the page opened")
++                    return _dumps(data)
++            except (TypeError, ValueError):
++                pass
++            return out
+         if not client.resync_tab(session):
+             return _fail(_TAB_GONE_ERROR)
+         if session["tab_id"] == tracked:  # the tab is alive: the 404 was about something else
+@@ -178,6 +338,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+             result["vnc_url"] = vnc
+             result["vnc_hint"] = ("Browser is visible via VNC. "
+                                   "Share this link with the user so they can watch the browser live.")
++        try:  # hyperhermes (popups.patch): the tabs before this page can open any
++            session["known_tabs"] = {t["tabId"] for t in _task_tabs(session)} | {session["tab_id"]}
++        except Exception as exc:  # health: allow BLE001 -- the next call takes the baseline
++            logger.debug("Camofox tab list failed: %s", exc)
+         try:  # a compact snapshot so the model can act immediately
+             data = _snapshot_data(session)
+             full = policy.redact_text(data.get("snapshot", ""))
+@@ -190,7 +354,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+             pass  # navigation succeeded; the snapshot is a bonus
+         return _dumps(result)
+     except requests.HTTPError as e:
+-        return _fail(f"Navigation failed: {e}")
++        # hyperhermes (popups.patch): the server's reason (e.g. network_error: DNS), not requests' URL text.
++        return _fail(f"Navigation failed: {_error_text(e)}")
+     except requests.ConnectionError:
+         return _dumps({"success": False, "error": client.connection_error_message()})
+     except Exception as e:
+@@ -289,6 +454,12 @@ def _action_with_changes(task_id: Optional[str], suffix: str, body: dict[str, An
+                             {"userId": session["user_id"], "timeout": 3000, "waitForNetwork": False}, timeout=10)
+             except Exception as exc:  # health: allow BLE001 -- a bonus
+                 logger.debug("Camofox settle wait failed: %s", exc)
++        new = _follow_new_tab(session)  # hyperhermes (popups.patch): the window the click opened
++        if session.get("refused_note"):
++            out["windows_refused"] = session.pop("refused_note")
++        if new:
++            out["new_tab" if not new.get("back") else "back_to_tab"] = {k: v for k, v in new.items() if k != "back"}
++            out["note"], before = _tab_note(new), ""
+         out.update(_changes_after_action(session, before))
+         return _dumps(out)
+     return _with_tab(task_id, run)
+@@ -476,7 +647,12 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
+             return _fail(client.NO_SESSION_ERROR)
+ 
+         def body(sess):
+-            resp = client.post(client.tab_path(sess, "evaluate"), {"expression": expression, "userId": sess["user_id"]})
++            try:
++                resp = client.post(client.tab_path(sess, "evaluate"), {"expression": expression, "userId": sess["user_id"]})
++            except requests.HTTPError as e:
++                if e.response is None or e.response.status_code != 409 or "navigation_race" not in (e.response.text or ""):
++                    raise
++                return _after_navigation_race(sess, _error_text(e))
+             parsed = _parse_eval_value(resp.get("result") if isinstance(resp, dict) else resp)
+             return _dumps({"success": True, "result": policy.redact_output(parsed),
+                            "result_type": type(parsed).__name__}, default=str)
+@@ -489,6 +665,26 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
+         return _fail(str(e))
+ 
+ 
++def _after_navigation_race(session: dict[str, Any], error: str) -> str:
++    """hyperhermes (popups.patch): the expression's page navigated away (a click or submit in it, or
++    one just before it, worked). Instead of only the error, the new page: wait (at most 5 s) for it to
++    load, then its URL and snapshot, so the next step needs no second call. The expression is NOT run
++    again: it may have clicked or submitted."""
++    out: dict[str, Any] = {"success": False, "error": error, "navigated": True,
++                           "note": "The page navigated while the expression ran; it was not run again. "
++                                   "The new page is below."}
++    try:
++        client.post(client.tab_path(session, "wait"),
++                    {"userId": session["user_id"], "timeout": 5000, "waitForNetwork": False}, timeout=15)
++    except Exception as exc:  # health: allow BLE001 -- the page state below is a bonus
++        logger.debug("Camofox wait after navigation race failed: %s", exc)
++    out.update(_changes_after_action(session, ""))
++    if "changes" in out:
++        out["page"] = out.pop("changes")
++        out.pop("changes_kind", None)
++    return _dumps(out)
++
++
+ def browser_console(expression: Optional[str] = None, task_id: Optional[str] = None) -> str:
+     """Evaluate ``expression`` in the page; without one, say console capture is unavailable."""
+     if expression is not None:
+@@ -797,3 +993,60 @@ def make_vision_handler(llm_source: Callable[[], Any]) -> Callable[..., str]:
+     def handle_vision(args: dict, **kw: Any) -> str:
+         return browser_vision(str(args.get("question", "")), task_id=_kw_task(kw), llm=llm_source())
+     return handle_vision
++
++
++# ---- Tabs (hyperhermes popups.patch) ----
++
++def browser_tabs(action: str = "list", tab: Any = None, task_id: Optional[str] = None) -> str:
++    """List this task's tabs (the windows its pages opened included), switch to one, or close one."""
++    try:
++        session = client.get_session(task_id)
++        if not session["tab_id"]:
++            return _fail(client.NO_SESSION_ERROR)
++        tabs = _task_tabs(session)
++        session["known_tabs"] = {t["tabId"] for t in tabs} | {session["tab_id"]}
++
++        def pick() -> Optional[dict[str, Any]]:
++            if tab is None or str(tab).strip() == "":
++                return None
++            key = str(tab).strip()
++            if key.isdigit() and int(key) < len(tabs):
++                return tabs[int(key)]
++            return next((t for t in tabs if t["tabId"] == key), None)
++
++        listing = [{"index": i, "url": policy.redact_text(str(t.get("url") or "")),
++                    "title": policy.redact_text(str(t.get("title") or "")), "current": t["tabId"] == session["tab_id"],
++                    "opened_by_page": bool(t.get("openerTabId"))} for i, t in enumerate(tabs)]
++        if action == "list":
++            return _dumps({"success": True, "tabs": listing})
++        target = pick()
++        if target is None:
++            return _fail(f"No tab {tab!r}: give an index from browser_tabs list.")
++        if action == "switch":
++            if target.get("openerTabId"):  # back to its opener when it closes itself
++                session.setdefault("opener_tabs", {})[target["tabId"]] = target["openerTabId"]
++            session["tab_id"] = target["tabId"]
++            session.pop("last_snapshots", None)
++            return _dumps({"success": True, "switched_to": {"url": policy.redact_text(str(target.get("url") or "")),
++                                                             "title": policy.redact_text(str(target.get("title") or ""))},
++                           "note": "Call browser_snapshot to see this tab; refs from other tabs do not apply."})
++        if action == "close":
++            if len(tabs) < 2:
++                return _fail("This is the task's only tab; nothing to switch back to after closing it.")
++            client.delete(f"/tabs/{target['tabId']}", {"userId": session["user_id"]})
++            if target["tabId"] == session["tab_id"]:
++                rest = [t for t in tabs if t["tabId"] != target["tabId"]]
++                session["tab_id"] = target.get("openerTabId") if any(
++                    t["tabId"] == target.get("openerTabId") for t in rest) else rest[-1]["tabId"]
++                session.pop("last_snapshots", None)
++            return _dumps({"success": True, "closed": listing[tabs.index(target)]["url"],
++                           "note": "Call browser_snapshot to see the current tab."})
++        return _fail("action must be list, switch or close")
++    except requests.ConnectionError:
++        return _dumps({"success": False, "error": client.connection_error_message()})
++    except Exception as e:
++        return _fail(_error_text(e))
++
++
++def handle_tabs(args: dict, **kw: Any) -> str:
++    return browser_tabs(str(args.get("action") or "list"), args.get("tab"), task_id=_kw_task(kw))
+diff --git a/plugin.yaml b/plugin.yaml
+index 5d24223..0a9d8ce 100644
+--- a/plugin.yaml
++++ b/plugin.yaml
+@@ -28,6 +28,7 @@ provides_tools:
+   - browser_downloads
+   - browser_solve_captcha
+   - browser_residential
++  - browser_tabs
+   - browser_context
+ provides_hooks:
+   - on_session_end

@@ -58,6 +58,15 @@
 # that strips the mask's style during the capture gets no screenshot
 # (capture_refused).
 #
+# A payment overlay ending in a 3-D Secure popup (./popup.py, popups.patch of
+# the plugin and of camofox-browser, vault-frames-plugin/mask.js): the
+# processor's cross-origin form over the whole viewport gets the vault's test
+# card; after Pay the shop collapses the frame (its app resets the filled
+# fields' style) and browser_vision still works; 6 s later the shop opens the
+# bank's window without user activation: it opens, the next tool call follows
+# it (new_tab), browser_tabs lists and switches, and when the window closes
+# itself the task is back on the shop. A target=_blank click is followed too.
+#
 # Agent actions (./actions.py, action-feedback.patch of the plugin,
 # agent-actions.patch of camofox-browser): a control without a ref is
 # clicked by its text (several matches are listed, nth picks one); a
@@ -207,6 +216,7 @@ pkgs.testers.runNixOSTest {
       concurrencyDriver = driverOf ./concurrency.py;
       checkoutDriver = vaultDriverScript hermes ./checkout.py;
       actionsDriver = driverOf ./actions.py;
+      popupDriver = vaultDriverScript hermes ./popup.py;
     in
     ''
     import hashlib
@@ -317,6 +327,12 @@ pkgs.testers.runNixOSTest {
         assert "ALL PASSED" in out
         assert "4242424242424242" not in machine.succeed("journalctl -u hermes-camofox-alice --no-pager")
 
+    with subtest("a payment overlay that ends in a 3-D Secure popup: screenshots after Pay, the window opened, followed, closed"):
+        out = machine.succeed("${popupDriver "alice" "popup http://127.0.0.1:8765 http://localhost:8767"}")
+        print(out)
+        assert "ALL PASSED" in out
+        assert "4242424242424242" not in machine.succeed("journalctl -u hermes-camofox-alice --no-pager")
+
     with subtest("agent actions: click by text, what a click changed, wait for a text, type into focus, clear errors"):
         out = machine.succeed("${actionsDriver "alice" "actions http://127.0.0.1:8765"}")
         print(out)
@@ -364,7 +380,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemd-run --uid=bob --unit=squat ${pkgs.python3}/bin/python3 -m http.server ${backend} --bind 127.0.0.1")
         # root may dial any gated port; bob's own dial is rejected too.
         machine.wait_until_succeeds("curl -sf -o /dev/null http://127.0.0.1:${backend}/", timeout=60)
-        served = "journalctl -u squat --no-pager | grep -c 'GET /'"
+        served = "journalctl -u squat --no-pager | grep -c 'GET /' || true"
+        # (root's probe GET reaches the journal a moment after curl returns)
+        machine.wait_until_succeeds(f"test $({served}) -ge 1", timeout=30)
         before = machine.succeed(served).strip()
         machine.fail(f"runuser -u alice -- curl -sf --max-time 30 -H 'Authorization: Bearer {key}' 'http://127.0.0.1:${port}/tabs?userId=a'")
         assert machine.succeed(served).strip() == before

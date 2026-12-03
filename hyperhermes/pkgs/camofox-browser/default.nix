@@ -22,6 +22,9 @@
 # at the tab cap a task recycles its own oldest tab before another task's.
 # ./agent-actions.patch: click by visible text, wait for a text, and errors
 # that say what to fix (for hermes' ../hermes-camofox-plugin/action-feedback.patch).
+# ./popups.patch: windows a page opens are allowed (Firefox's popup blocker
+# off) and listed with their opener; a network failure says so (for hermes'
+# browser_tabs, ../hermes-camofox-plugin/popups.patch).
 {
   lib,
   buildNpmPackage,
@@ -50,6 +53,7 @@ buildNpmPackage (finalAttrs: {
     ./tab-recycle-own-group.patch
     ./capture-guard.patch
     ./agent-actions.patch
+    ./popups.patch
   ];
 
   # Crash reports go to a public relay unless opted out: off unless opted

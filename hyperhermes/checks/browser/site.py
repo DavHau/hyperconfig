@@ -217,6 +217,70 @@ body { margin: 0; font-family: sans-serif; }
 </body></html>"""
 
 
+
+# A hosted payment overlay with a 3-D Secure popup (popup.py), shaped like a real checkout's: the shop
+# page shows the processor's form in a cross-origin iframe over the whole viewport; Pay "charges",
+# collapses the frame to 0x0 (its fields stay attached, and the processor's app keeps resetting their
+# inline style, as a framework re-rendering does), and 6 s later (the click's user activation is gone:
+# Firefox's popup blocker would return null) the shop opens the bank's verification window. Its
+# Confirm tells the opener and closes the window itself; the shop then shows the confirmation.
+CHECKOUT_3DS = """<!doctype html><html><head><title>shop checkout</title><style>
+body {{ margin: 0; font-family: sans-serif; }}
+#pay {{ position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; border: 0; }}
+/* below the collapsed frame's fields: a stripped hidden field is painted over at its box (mask.js) */
+#shop {{ position: absolute; left: 0; top: 420px; }}
+</style></head><body><div id="shop">
+<h1>Checkout</h1><p id="status">Waiting for payment</p>
+<button onclick="fetch('/event?e=help')">Need help</button></div>
+<iframe id="pay" src="{overlay}"></iframe>
+<script>
+window.addEventListener('message', (e) => {{
+  if (e.data === 'charged') {{
+    const f = document.getElementById('pay');
+    f.style.width = '0'; f.style.height = '0';
+    document.getElementById('status').textContent = 'Processing payment, do not refresh';
+    setTimeout(() => {{
+      const w = window.open('{bank}', 'bank3ds', 'width=500,height=600');
+      fetch('/event?e=' + (w ? 'popup-open' : 'popup-null'));
+    }}, 6000);
+  }} else if (e.data === '3ds-ok') {{
+    document.getElementById('status').textContent = 'Order confirmed';
+  }}
+}});
+</script>
+</body></html>"""
+
+PAY_OVERLAY = b"""<!doctype html><html><head><title>pay</title><style>
+body { margin: 0; font-family: sans-serif; background: #fff; }
+input { font-size: 22px; width: 260px; display: block; margin: 8px; }
+</style></head><body>
+<form onsubmit="return false">
+<input id="number" autocomplete="cc-number" inputmode="numeric" aria-label="Card number">
+<input id="name" autocomplete="cc-name" aria-label="Name on card">
+<input id="expiry" autocomplete="cc-exp" aria-label="Expiry date">
+<input id="cvc" autocomplete="cc-csc" aria-label="Security code">
+<input id="email" type="email" aria-label="Email">
+<button id="go" type="button">Pay 1,000.00 EUR</button>
+</form>
+<script>
+document.getElementById('go').onclick = () => {
+  const ok = document.getElementById('number').value.replace(/\\D/g, '').length >= 12;
+  document.getElementById('go').disabled = true;
+  fetch('/event?e=charged-' + (ok ? 'card' : 'empty')).then(() => parent.postMessage('charged', '*'));
+  // the app re-renders its fields from now on: their inline style is reset
+  setInterval(() => document.querySelectorAll('input').forEach((i) => i.removeAttribute('style')), 20);
+};
+</script>
+</body></html>"""
+
+SELF_CLOSE = b"""<!doctype html><html><head><title>closing</title></head><body><p>Done, closing</p>
+<script>setTimeout(() => window.close(), 1000);</script></body></html>"""
+
+BANK_3DS = b"""<!doctype html><html><head><title>Bank verification</title></head><body>
+<h1>Bank verification</h1><p>Confirm the payment of 1,000.00 EUR</p>
+<button onclick="fetch('/event?e=3ds-ok').then(() => { if (opener) opener.postMessage('3ds-ok', '*'); setTimeout(() => window.close(), 300); })">Confirm payment</button>
+</body></html>"""
+
 # The agent-action tools (actions.py): controls without a role (divs with click handlers: no ref),
 # a list of identical "Select" entries, a status that appears 1.5 s after a click, a one-time-code
 # box, a button that navigates.
@@ -379,6 +443,16 @@ class H(BaseHTTPRequestHandler):
             EVENTS.append({"event": parse_qs(urlsplit(self.path).query).get("e", [""])[0]})
             self.send_response(204)
             self.end_headers()
+        elif self.path in ("/checkout-3ds", "/pay-overlay", "/bank-3ds", "/self-close"):
+            page = {"/checkout-3ds": lambda: CHECKOUT_3DS.format(overlay=f"http://localhost:{CARD_PORT}/pay-overlay",
+                                                                 bank=f"http://localhost:{CARD_PORT}/bank-3ds").encode(),
+                    "/pay-overlay": lambda: PAY_OVERLAY, "/bank-3ds": lambda: BANK_3DS,
+                    "/self-close": lambda: SELF_CLOSE}[self.path]()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
         elif self.path in ("/events", "/checkout-hosted", "/hosted-card", "/agree"):
             port = self.server.server_address[1]
             if self.path == "/events":

@@ -22,7 +22,9 @@
 # ./checkout-tools.patch: what a card checkout needs: browser_vision says why
 # the server refused a screenshot it could not mask (vault-filled fields),
 # browser_click takes x/y for a point no ref reaches, browser_snapshot takes
-# a scope and diff=true.
+# a scope and diff=true. ./popups.patch: browser_tabs, and every call follows
+# a window the page opened (a 3-D Secure step) and returns when it closes;
+# browser_console after a navigation race shows the new page.
 #
 # The plugin needs `requests` only, which the hermes venv has. hermes
 # imports it as a package from $HERMES_HOME/plugins/camofox (the browser
@@ -86,4 +88,5 @@ runCommand "hermes-camofox-plugin-1.1.0"
     patch -p1 < ${./task-contexts.patch}
     patch -p1 < ${./checkout-tools.patch}
     patch -p1 < ${./action-feedback.patch}
+    patch -p1 < ${./popups.patch}
   ''

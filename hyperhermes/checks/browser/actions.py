@@ -106,6 +106,11 @@ def actions(site):
     r = call("browser_console", expression="new Promise(r => { setTimeout(() => { location.href = '/actions-done'; }, 50); setTimeout(r, 3000); })")
     check(r.get("success") is False and "navigated" in r.get("error", "") and "Internal server error" not in r.get("error", ""),
           "a navigation during the expression is explained")
+    check(r.get("navigated") is True and r.get("url", "").endswith("/actions-done") and "All done" in r.get("page", ""),
+          "and the answer shows the page it navigated to (no second call)")
+    r = call("browser_navigate", url="http://unresolvable-host.invalid/")
+    check(r.get("success") is False and "could not be reached" in r.get("error", "")
+          and "Internal server error" not in r.get("error", ""), "a host that does not resolve says so")
     nav = call("browser_navigate", url=site + "/actions")
     check(nav.get("success") is True, "back on the actions page")
 

@@ -354,7 +354,12 @@ def generic(site, processor):
                 reports += requests.get(origin + "/fields", timeout=10).json()
                 break
             time.sleep(0.25)
-        return json.loads(reports[-1]) if reports else {}
+        # (the page reports by image beacons sent in parallel: the last to arrive is not always the
+        # most complete one; each report is the page's whole state so far, so merge them)
+        merged = {}
+        for r in reports:
+            merged.update(json.loads(r))
+        return merged
 
     def fill(**extra):
         # Every page's last beacons are in: a report read after this fill is this fill's.

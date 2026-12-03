@@ -1,0 +1,207 @@
+Windows a page opens, for hermes' browser_tabs and its new-window following
+(../hermes-camofox-plugin/popups.patch).
+
+- Firefox's popup blocker off (firefox_user_prefs dom.disable_open_during_load
+  false; CAMOFOX_ALLOW_POPUPS=0 keeps it): Camoufox ships it on, so a window a
+  page opens after its click's user activation ran out (a 3-D Secure step
+  opened once the charge call answered, a payment or login provider's
+  window) was never there, and the checkout waited for it forever. Every
+  window is a managed tab of the opener's task already (attachPopupHandler).
+- Bounded: a task's pages open at most 3 windows per 10 s (more are closed and
+  counted: GET /tabs popupsRefused), and a task's tab group keeps at most
+  CAMOFOX_MAX_POPUPS (4) windows open, closing its oldest (never the
+  opener) for a new one, so a window the page needs now (3-D Secure)
+  always opens, and a window.open loop cannot exhaust the browser.
+- A popup's tab records its opener (openerTabId) and GET /tabs lists it with
+  `closed`; a window that closes itself leaves the tab list (a client on it
+  gets 404 and goes back to the opener) instead of a dead tab answering
+  "Target closed" 500s; a request on a page that closed itself (a Confirm
+  click's window.close()) is a 410 page_closed for that tab, not a dead
+  context that destroyed the whole session with the opener's tab in it.
+  The closed window's downloads are cleared and tab:destroyed is emitted.
+  GET /tabs waits at most 500 ms for a page's title.
+- POST /tabs/:tabId/navigate: a site that cannot be reached (DNS, refused,
+  reset, timeout, proxy) is a 502 network_error saying so, not
+  "Internal server error" (POST /tabs too); with a rotating proxy pool the
+  core's proxy rotation runs instead, as before.
+Not upstream.
+diff --git a/server.js b/server.js
+index 0903544..32b30ec 100644
+--- a/server.js
++++ b/server.js
+@@ -1160,6 +1160,13 @@ function _countActiveHandles() {
+ }
+ 
+ const GEOIP_SETUP_TIMEOUT_MS = 10000;
++// hyperhermes (popups.patch): CAMOFOX_ALLOW_POPUPS=0 keeps Firefox's popup blocker.
++const POPUPS_ALLOWED = process.env.CAMOFOX_ALLOW_POPUPS !== '0';
++// hyperhermes (popups.patch): windows a task's pages keep open at once (the oldest goes for a new
++// one), and windows one page may open in a burst.
++const MAX_POPUPS_PER_GROUP = Math.max(1, parseInt(process.env.CAMOFOX_MAX_POPUPS, 10) || 4); // (unset or 0: 4)
++const POPUP_BURST = 3;
++const POPUP_BURST_MS = 10000;
+ 
+ function isCamoufoxGeoipError(err) {
+   return /Invalid locale:|GeoLite|MaxMind|geolocation|public proxy IP address|GeoIP setup timed out/i.test(err?.message || String(err || ''));
+@@ -1242,6 +1249,11 @@ async function launchBrowserInstance() {
+         locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
+         virtual_display: vdDisplay,
+         exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
++        // hyperhermes (popups.patch): a page's own windows open (a 3-D Secure step, a payment or login
++        // provider's window opened after an async call, when the click's user activation has run
++        // out). Camoufox ships Firefox's popup blocker on; a blocked window was simply never there,
++        // and the checkout hung. Every window becomes a managed tab of the opener's task.
++        firefox_user_prefs: POPUPS_ALLOWED ? { 'dom.disable_open_during_load': false } : undefined,
+       }, {
+         attempt,
+         proxyServer: launchProxy?.server || null,
+@@ -1608,6 +1620,17 @@ function handleRouteError(err, req, res, extraFields = {}) {
+     if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
+     return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
+   }
++  // hyperhermes (popups.patch): a page that closed itself (a window's own window.close(), e.g. a 3-D
++  // Secure step after its Confirm click) while its context lives is a closed tab, not a dead session:
++  // destroying the session here took every other tab of the task (the shop page waiting for the
++  // result) with it.
++  // (only a window the page opened: a tab of a dead context still destroys the session below)
++  const selfClosed = tabId && selfClosedTabs.has(tabId);
++  if (userId && isDeadContextError(err) && selfClosed && browser?.isConnected?.()) {
++    if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_closed', userId);
++    return res.status(410).json({ error: 'The page closed itself (its own window.close()): this tab is gone; the task\'s other tabs are as they were.',
++      code: 'page_closed', retryable: false, recovery: 'switch_tab', ...extraFields });
++  }
+   if (userId && isDeadContextError(err)) {
+     destroySession(userId).catch(() => {});
+   }
+@@ -1891,21 +1914,95 @@ function createTabState(page) {
+  * The handler registers the popup in the same session's '__popups__' tab group
+  * and recursively attaches itself to the new page.
+  */
++// hyperhermes (popups.patch): a site that could not be reached at all (DNS, refused, reset, timeout,
++// proxy) answers a 502 network_error saying so, instead of "Internal server error", which reads as a
++// browser fault. Only without a rotating proxy pool: with one, handleRouteError's proxy rotation runs.
++function netErrorResponse(err, res, outcome) {
++  if (proxyPool?.canRotateSessions) return false;
++  const m = /NS_ERROR_(UNKNOWN_HOST|CONNECTION_REFUSED|NET_RESET|NET_TIMEOUT|NET_INTERRUPT|PROXY_[A-Z_]+|UNKNOWN_PROXY_HOST|OFFLINE)/.exec(err?.message || '');
++  if (!m) return false;
++  const what = m[1] === 'UNKNOWN_HOST' ? 'its host name did not resolve (DNS)'
++    : m[1].startsWith('PROXY') || m[1] === 'UNKNOWN_PROXY_HOST' ? 'the proxy failed'
++    : `the connection failed (${m[1].toLowerCase()})`;
++  res.status(502).json({
++    error: `The site could not be reached: ${what}. ${outcome} Retry once in a few seconds; if it fails again the site or the network is down.`,
++    code: 'network_error',
++    retryable: true,
++  });
++  return true;
++}
++
++// Popup tabs that closed themselves (last 64): a request racing the close is not a dead session.
++const selfClosedTabs = new Set();
++
++function findTabByPage(session, page) {
++  for (const [, group] of session.tabGroups) {
++    for (const [tabId, tabState] of group) if (tabState.page === page) return { tabId, tabState };
++  }
++  return null;
++}
++
+ function attachPopupHandler(page, userId, sessionKey) {
+   page.on('popup', (popupPage) => {
+     const key = normalizeUserId(userId);
+     const currentSession = sessions.get(key);
+     if (!currentSession || currentSession._closing) return;
+ 
++    // hyperhermes (popups.patch): with the popup blocker off a page can open windows at will (on
++    // load, in a loop, from an ad frame); each is a whole page. One page may open at most
++    // POPUP_BURST windows per task within POPUP_BURST_MS (more are closed at once and counted on the opener,
++    // which GET /tabs reports as popupsRefused); and a task (its tab group) keeps at most
++    // MAX_POPUPS_PER_GROUP open: past that its oldest window, never the opener, is closed to make room,
++    // so a window the page needs now (a 3-D Secure step) always opens.
++    const groupKey = sessionKey || '__popups__';
++    const opener = findTabByPage(currentSession, page);
++    const now = Date.now();
++    const ownGroup = getTabGroup(currentSession, groupKey);
++    // (the budget is the task's, not the opener page's: a chain of windows each opening more shares it)
++    const times = (ownGroup.popupTimes || []).filter((t) => now - t < POPUP_BURST_MS);
++    ownGroup.popupTimes = times;
++    if (times.length >= POPUP_BURST || getTotalTabCount() >= MAX_TABS_GLOBAL) {
++      if (opener) opener.tabState.popupsRefused = (opener.tabState.popupsRefused || 0) + 1;
++      log('warn', 'popup refused: too many windows', { userId: key, openerTabId: opener?.tabId || null, url: safePageUrl(popupPage) });
++      safePageClose(popupPage).catch(() => {});
++      return;
++    }
++    times.push(now);
++    const open = [...ownGroup].filter(([id, t]) => t.openerTabId !== undefined && !t.page.isClosed() && id !== opener?.tabId)
++      .sort((a, b) => a[1].openedAt - b[1].openedAt);
++    for (const [oldId] of open.slice(0, Math.max(0, open.length - MAX_POPUPS_PER_GROUP + 1))) {
++      log('info', 'popup evicted for a newer window', { userId: key, tabId: oldId });
++      destroyTab(currentSession, oldId, 'popup_evicted', key);
++    }
+     const popupTabId = fly.makeTabId();
+     const popupTabState = createTabState(popupPage);
+     attachDownloadListener(popupTabState, popupTabId, log, pluginEvents, key);
+-    const popupGroup = getTabGroup(currentSession, sessionKey || '__popups__');
++    const popupGroup = ownGroup;
+     popupGroup.set(popupTabId, popupTabState);
+     currentSession.lastAccess = Date.now();
+     refreshActiveTabsGauge();
+-    log('info', 'popup registered as managed tab', { userId: key, tabId: popupTabId, url: safePageUrl(popupPage) });
++    // hyperhermes (popups.patch): who opened it, so a client can tell its task's new window (a 3-D
++    // Secure step, a payment provider's login) from its other tabs; the opener's tab lists it.
++    popupTabState.openerTabId = opener?.tabId || null;
++    popupTabState.openedAt = now;
++    log('info', 'popup registered as managed tab', { userId: key, tabId: popupTabId, openerTabId: popupTabState.openerTabId, url: safePageUrl(popupPage) });
+     pluginEvents.emit('tab:created', { userId: key, tabId: popupTabId, page: popupPage, url: safePageUrl(popupPage) });
++    // hyperhermes (popups.patch): a window that closes itself (a finished 3-D Secure step) leaves the
++    // tab list, so a client on it gets 404 and returns to its opener instead of "Target closed" 500s.
++    popupPage.once('close', () => {
++      const found = findTab(currentSession, popupTabId);
++      // (still in its group: the page closed itself; a tab the server closed has left it already)
++      if (!found || found.tabState.page !== popupPage) return;
++      selfClosedTabs.add(popupTabId);
++      while (selfClosedTabs.size > 64) selfClosedTabs.delete(selfClosedTabs.values().next().value);
++      clearTabDownloads(found.tabState).catch(() => {});
++      pluginEvents.emit('tab:destroyed', { userId: key, tabId: popupTabId, reason: 'page_closed' });
++      found.group.delete(popupTabId);
++      { const _l = tabLocks.get(popupTabId); if (_l) _l.drain(); tabLocks.delete(popupTabId); refreshTabLockQueueDepth(); }
++      dropEmptyTabGroup(currentSession, found.listItemId, found.group);
++      refreshActiveTabsGauge();
++      log('info', 'popup closed itself', { userId: key, tabId: popupTabId });
++    });
+     // Recursively handle popups from the popup
+     attachPopupHandler(popupPage, userId, sessionKey);
+   });
+@@ -3302,6 +3399,8 @@ app.post('/tabs', async (req, res) => {
+         recoverable: false,
+       });
+     }
++    // hyperhermes (popups.patch): the site could not be reached (netErrorResponse).
++    if (netErrorResponse(err, res, 'No tab was opened.')) return;
+     // Memory pressure / max sessions → bounce through LB to another machine
+     if (FLY_MACHINE_ID && err.statusCode === 503) {
+       res.set('fly-replay', `app=${CONFIG.flyAppName || 'camofox-browser'}`);
+@@ -3750,6 +3849,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
+         recoverable: false,
+       });
+     }
++    // hyperhermes (popups.patch): the site could not be reached (netErrorResponse).
++    if (netErrorResponse(err, res, 'Nothing loaded; the tab keeps its page.')) return;
+     handleRouteError(err, req, res);
+   }
+ });
+@@ -6605,8 +6706,13 @@ app.get('/tabs', async (req, res) => {
+           targetId: tabId,
+           tabId,
+           url: tabState.page.url(),
+-          title: await tabState.page.title().catch(() => ''),
+-          listItemId
++          // hyperhermes (popups.patch): a hung page's title must not stall every client's tab list.
++          title: await Promise.race([tabState.page.title().catch(() => ''), new Promise((r) => setTimeout(r, 500, ''))]),
++          listItemId,
++          // hyperhermes (popups.patch): a window the page opened (window.open, target=_blank).
++          openerTabId: tabState.openerTabId || null,
++          closed: tabState.page.isClosed(),
++          popupsRefused: tabState.popupsRefused || 0,
+         });
+       }
+     }
