@@ -136,6 +136,22 @@ in
   # journald (owned by the slot's uid, so no preference applies) or root's
   # ssh session (a deploy). The kernel's per-process choice and the slots'
   # own limits handle those.
-  services.container-slots.slots.asof.oomScoreAdjust = -100;
-  services.container-slots.slots.asof-agents.oomScoreAdjust = 500;
+  services.container-slots.slots.asof = {
+    oomScoreAdjust = -100;
+    # Budgets (2026-12-03, from 5 days of cgroup/journal peaks): essentials
+    # (asofd, trader-live, -sleeves, -runs-export) peak ~15G, batch is
+    # capped inside (asof-jobs.slice); past peak 22.7G. ~25G real worst case.
+    memoryHigh = "18G";
+    memoryMax = "22G";
+    memorySwapMax = "10G";
+  };
+  services.container-slots.slots.asof-agents = {
+    oomScoreAdjust = 500;
+    # nmm's swarm: RAM p99 20.6G since 11-22; every peak above 24G was one
+    # runaway process. nmm knows (kb/procedures/the-agents-container-has-a-
+    # 24g-memory-limit-on-som.md) and sizes its inner limits below these.
+    memoryHigh = "20G";
+    memoryMax = "24G";
+    memorySwapMax = "4G";
+  };
 }
