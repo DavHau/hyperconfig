@@ -529,10 +529,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/agent-notify.nix — Messages from another agent into an agent's chat session: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/agents.nix — The agent units and the `hermes` shim. <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/config-merge.py — - <- hyperhermes/modules/core/agents.nix
+- hyperhermes/modules/core/dashboard-pending.py — - <- hyperhermes/modules/core/agents.nix
 - hyperhermes/modules/core/default.nix — Hermes agents (NousResearch hermes-agent) running natively on the host (`services.hyperhermes.agents`): <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/drop-env-keys.py — - <- hyperhermes/modules/core/agents.nix
 - hyperhermes/modules/core/firewall.nix — Owner-only loopback gates for every agent port: <- hyperhermes/modules/core/default.nix
-- hyperhermes/modules/core/forwards.nix — The root-held ports of every agent (services.hyperhermes.forwards: <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/forwards.nix — The root-held ports of every agent (services.hyperhermes.forwards: <- hyperhermes/modules/core/default.nix, hyperhermes/modules/core/options.nix
 - hyperhermes/modules/core/hardening.nix — The systemd settings services.hyperhermes.hardening adds to every agent's gateway and dashboard units and its account's… <- hyperhermes/modules/core/options.nix
 - hyperhermes/modules/core/locked-config.nix — lockedConfig (services.hyperhermes.agents.<name>.lockedConfig): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/locked-pins.py — - <- hyperhermes/modules/core/locked-config.nix

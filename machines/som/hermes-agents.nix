@@ -572,6 +572,12 @@ in
   # (../../modules/nixos/per-user-tmp).
   services.hyperhermes.perUserTmp = config.hyper.perUserTmp.enable;
 
+  # Every agent's dashboard (web dashboard, desktop apps' chat) runs on
+  # demand: started by its first connection, exits after 30 idle minutes
+  # (../../hyperhermes/modules/core/options.nix, dashboardIdleExit). Most
+  # are unused most of the time, ~175 MB each.
+  services.hyperhermes.dashboardIdleExit = 1800;
+
   # som holds keys that are root on the whole fleet, and the agents are
   # untrusted (prompt-injectable): no namespaces, setuid or io_uring for
   # them and their tools (the option's description lists what that costs).

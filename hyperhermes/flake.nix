@@ -246,6 +246,8 @@
         memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage; };
         # Offline: the history page revalidates (ETag, 304 when unchanged).
         messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage; };
+        # Offline: an on-demand dashboard exits once idle, never mid-work.
+        dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage; };
         # Offline: `lazy: true` MCP servers register from the schema cache
         # (an absent ttlMs is no expiry hint).
         mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };

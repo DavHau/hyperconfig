@@ -160,6 +160,7 @@ let
       hermesHome = rt.env.HERMES_HOME;
       workspace = hlib.workspace user;
       locked = ucfg.lockedConfig;
+      onDemand = ucfg.dashboardIdleExit != null;
       venv = pythonVenv.mkUnit {
         suffix = "-${user}";
         inherit user stateDir;
@@ -410,7 +411,8 @@ let
             ExecStart = syncProfiles;
             UMask = "0077";
           }
-          // hardening;
+          // hardening
+          // cfg.backendBindRules user;
         };
       }
       // {
@@ -494,9 +496,18 @@ let
         # root-held port (forwards.nix) bridges to it. Whether it asks for
         # a login is the managed environment's business (a public
         # deployment turns hermes' OIDC gate on through it).
+        # On demand (options.nix, dashboardIdleExit): not started at boot
+        # but by the first connection to its root-held port
+        # (./forwards.nix), a hermes-notify message (./agent-notify.nix)
+        # or, at boot, work its last run left (hermes-dashboard-pending
+        # below); once idle it exits by itself with status 80 (the
+        # patch's IDLE_EXIT_STATUS), a success not to restart on. Every
+        # other end, a clean one included, restarts it as before: a turn
+        # its drain interrupted resumes at once, not on the next
+        # connection.
         "hermes-dashboard-${user}" = {
           description = "Hermes Agent web dashboard for ${user}";
-          wantedBy = [ "multi-user.target" ];
+          wantedBy = lib.optional (!onDemand) "multi-user.target";
           # The dashboard reads the .env the agent's preStart refreshes.
           # Wants, not Requires: an agent restart must not take the
           # dashboard down.
@@ -546,6 +557,13 @@ let
             WorkingDirectory = workspace;
             Restart = "always";
             RestartSec = 5;
+          }
+          // lib.optionalAttrs onDemand {
+            # The idle exit (above).
+            SuccessExitStatus = 80;
+            RestartPreventExitStatus = 80;
+          }
+          // {
             UMask = "0007";
             BindPaths = userTmpBinds;
             # A stop drains: SIGTERM goes to the dashboard alone, which
@@ -570,6 +588,30 @@ let
           // oomProtect
           // memoryHighOf ucfg.memoryHigh.dashboard
           // hardening;
+        };
+      }
+      // lib.optionalAttrs (onDemand && cfg.forwards.dashboard.enabledFor user) {
+        # At boot, an on-demand dashboard starts only when its last run
+        # left work the next start finishes by itself (./dashboard-pending.py:
+        # an interrupted turn, a background job, a subagent or its result).
+        # The check runs as the agent; only the start is root's.
+        "hermes-dashboard-pending-${user}" = {
+          description = "Start the dashboard of ${user} at boot if work is pending";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "hermes-agent-${user}.service" ];
+          unitConfig.RequiresMountsFor = mounts;
+          # At boot (and the switch that first adds it); a later change
+          # does not run it again.
+          restartIfChanged = false;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            User = user;
+            Group = "users";
+            ExecCondition = "${pkgs.python3}/bin/python3 ${./dashboard-pending.py} ${hermesHome}";
+            ExecStart = "+${config.systemd.package}/bin/systemctl start --no-block hermes-dashboard-${user}.service";
+          }
+          // cfg.backendBindRules user;
         };
       };
 

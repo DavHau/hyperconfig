@@ -223,7 +223,9 @@ in
               SystemCallFilter = [ "@system-service" ];
               SystemCallErrorNumber = "EPERM";
               CapabilityBoundingSet = "";
-            };
+            }
+            # (No TCP here at all; the rules every agent unit carries.)
+            // cfg.backendBindRules user;
           };
         }) enabled
       );

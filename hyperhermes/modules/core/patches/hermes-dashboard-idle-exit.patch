@@ -1,0 +1,447 @@
+hermes v0.23.0: an on-demand dashboard exits by itself once nothing uses it
+(dashboard.idle_exit_seconds, default 0 = never).
+
+hyperhermes starts hermes-dashboard-<agent> on the first connection to its
+root-held port (../forwards.nix) instead of at boot. Upstream already has an
+idle exit (hermes_cli/web_server_idle_exit.py), but arms it only for
+SSH-isolated Desktop backends (a session token handed over) and counts only
+WebSockets. Here, for a plain `hermes dashboard` / `hermes serve` (not a
+Desktop-owned one) with dashboard.idle_exit_seconds > 0:
+
+- the same ASGI wrapper counts accepted WebSockets AND every HTTP request
+  while it is in flight (count_http: a long upload, an event stream, a
+  page that only polls are clients too);
+- a watchdog (start_dashboard_idle_watchdog) observes "no client for the
+  window" and "no background work": no running background process of this
+  process (process_registry.has_any_active: its completion notice is
+  delivered by this process), nothing in the completion queue and nothing
+  in the park of notices whose session is not open (notification_park);
+- no work (the fence's idle proof below, or the above; looked at on every
+  poll, a client connected or not) for min(window, 300 s) either: what a finished turn still does in threads of its own
+  (its memory/skill review) is in no ledger;
+- twice in a row, then it exits through the existing retirement fence
+  (backend_retirement: prepare -> commit), whose idle proof covers running
+  or queued turns, subagents (async_delegation), running cron jobs and
+  prompts waiting on a human, and which closes admission before the exit,
+  so no turn, notify message or RPC starts in between. Clients and work
+  are checked again between prepare and commit (cancel on either). Any
+  unreadable ledger keeps the process up.
+
+The exit is uvicorn's normal graceful shutdown, then status 80
+(IDLE_EXIT_STATUS), so the service manager restarts on every other exit,
+a clean one included, but not on this one (systemd Restart=always,
+SuccessExitStatus=80, RestartPreventExitStatus=80). A shutdown that hangs
+after the commit (admission is closed for good then) is cut off with
+os._exit(80) after 60 s.
+
+Tests: tests/hermes_cli/test_dashboard_idle_exit_on_demand.py.
+
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 6db8eeeb..ade71107 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -995,6 +995,11 @@ DEFAULT_CONFIG = {
+         # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
+         # 10x-100x under the provider bill.
+         "show_token_analytics": False,
++        # On-demand dashboards (hyperhermes, web_server_idle_exit): exit 0 once no WebSocket client and
++        # no HTTP request has been seen for this many seconds and nothing runs (turns, subagents,
++        # cron, background processes, pending notices). 0 = never; for a dashboard a service manager
++        # starts on its first connection.
++        "idle_exit_seconds": 0,
+         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
+         # always trusted; wildcards and /0 rejected (spoofing guard).
+         "trusted_proxies": [],
+diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
+index 29582de1..7f3ed241 100644
+--- a/hermes_cli/web_server.py
++++ b/hermes_cli/web_server.py
+@@ -1028,6 +1028,14 @@ def _configure_auth_gate(
+         )
+ 
+ 
++def _dashboard_idle_exit_seconds(dash_cfg) -> float:
++    """``dashboard.idle_exit_seconds`` (hyperhermes on-demand dashboards); 0 (off) when unset or bad."""
++    try:
++        return max(0.0, float((dash_cfg or {}).get("idle_exit_seconds") or 0))
++    except (TypeError, ValueError):
++        return 0.0
++
++
+ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
+     """Build the uvicorn ``Config`` + ``Server`` for this bind (reads ``app.state.auth_required``).
+ 
+@@ -1072,6 +1080,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
+         app.state.ssh_isolated_clients = IdleClientTracker()
+         served_app = wrap_asgi_with_ws_tracking(app, app.state.ssh_isolated_clients)
+         ping_interval, ping_timeout = TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S
++    elif _dashboard_idle_exit_seconds(_dash_cfg) > 0 and not is_desktop_owned_backend():
++        # An on-demand dashboard (hyperhermes): started on its first connection, it exits once
++        # nothing has used it for dashboard.idle_exit_seconds (web_server_idle_exit).
++        from hermes_cli.web_server_idle_exit import IdleClientTracker, wrap_asgi_with_ws_tracking
++        app.state.dashboard_idle_clients = IdleClientTracker()
++        served_app = wrap_asgi_with_ws_tracking(app, app.state.dashboard_idle_clients, count_http=True)
+ 
+     _uvicorn_console_logging()  # log_config=None: uvicorn's dictConfig would close every live handler
+     config = uvicorn.Config(
+@@ -1343,6 +1357,14 @@ def _on_server_started(
+         except (TypeError, ValueError):
+             grace = DEFAULT_IDLE_GRACE_S
+         start_idle_watchdog(server, app.state.ssh_isolated_clients, grace_s=grace)
++    if getattr(app.state, "dashboard_idle_clients", None) is not None:
++        from hermes_cli.web_server_idle_exit import start_dashboard_idle_watchdog
++        try:
++            grace = _dashboard_idle_exit_seconds(load_config().get("dashboard"))
++        except Exception:
++            grace = 0.0
++        if grace > 0:
++            start_dashboard_idle_watchdog(server, app.state.dashboard_idle_clients, grace_s=grace)
+     if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
+         # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
+         # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
+@@ -1673,3 +1695,6 @@ def start_server(
+                 await server.shutdown()
+ 
+     _run_serve(_serve, config, host, port)
++    from hermes_cli.web_server_idle_exit import IDLE_EXIT_STATUS, idle_exit_committed
++    if idle_exit_committed():
++        sys.exit(IDLE_EXIT_STATUS)  # the on-demand idle exit (hyperhermes): no restart
+diff --git a/hermes_cli/web_server_idle_exit.py b/hermes_cli/web_server_idle_exit.py
+index 567ce969..014afa0e 100644
+--- a/hermes_cli/web_server_idle_exit.py
++++ b/hermes_cli/web_server_idle_exit.py
+@@ -25,6 +25,7 @@ is the slim redo on the decomposed web server.
+ from __future__ import annotations
+ 
+ import logging
++import os
+ import threading
+ import time
+ from typing import Callable, Optional
+@@ -66,11 +67,19 @@ class IdleClientTracker:
+             return 0.0 if self._live else self._now() - self._last_client_at
+ 
+ 
+-def wrap_asgi_with_ws_tracking(app, tracker: IdleClientTracker):
++def wrap_asgi_with_ws_tracking(app, tracker: IdleClientTracker, *, count_http: bool = False):
+     """Count WebSocket sessions at the ASGI boundary: open on the ``websocket.accept`` send, close
+-    when the scope ends. Handlers stay untouched, so a new WS route is tracked automatically."""
++    when the scope ends. Handlers stay untouched, so a new WS route is tracked automatically.
++    ``count_http`` (the on-demand dashboard, hyperhermes) also counts every HTTP request while it is
++    in flight, a long upload or an event stream included."""
+ 
+     async def _app(scope, receive, send):
++        if count_http and scope.get("type") == "http":
++            tracker.on_open()
++            try:
++                return await app(scope, receive, send)
++            finally:
++                tracker.on_close()
+         if scope.get("type") != "websocket":
+             return await app(scope, receive, send)
+         accepted = False
+@@ -168,3 +177,123 @@ def start_idle_watchdog(server, tracker: IdleClientTracker, *, grace_s: float =
+     thread = threading.Thread(target=_loop, daemon=True, name="ssh-isolated-idle-watchdog")
+     thread.start()
+     return thread
++
++
++# --- On-demand dashboards (hyperhermes) -------------------------------------------------------------
++# ``dashboard.idle_exit_seconds`` > 0 arms the same client count for a plain ``hermes dashboard`` /
++# ``hermes serve`` that a service manager starts on demand (on the first connection to a socket it
++# holds) and that may therefore exit once nothing uses it, with IDLE_EXIT_STATUS.
++#
++# Besides "no client for the grace window", the backend stays while anything it would lose or delay
++# is in flight: a turn, a queued prompt, a subagent, a running cron job, a human-input prompt
++# (all through the retirement fence's own idle proof, which also closes admission before the exit),
++# a background process it started (its completion notice is delivered by this process; a
++# restart-safe one would survive, but its notice would wait for the next start), and a notification
++# not yet handed to its session (the completion queue and the park of notices whose session is not
++# open). An unreadable ledger keeps the backend up.
++
++
++def background_work() -> Optional[str]:
++    """Name of the extra work an on-demand backend must not exit under, ``""`` when there is none,
++    ``None`` when it cannot be read."""
++    try:
++        from tools.process_registry import process_registry
++        from tui_gateway import notification_park
++
++        if process_registry.has_any_active():
++            return "background_process"
++        if not process_registry.completion_queue.empty():
++            return "completion_queue"
++        if notification_park.parked():
++            return "parked_notification"
++        return ""
++    except Exception:
++        _log.warning("on-demand idle-exit: background-work probe unavailable", exc_info=True)
++        return None
++
++
++# Exit status of the idle exit, so the service manager can tell it from any other end (it restarts
++# on every other exit, a clean one included, and treats this one as success: systemd
++# SuccessExitStatus= + RestartPreventExitStatus=). A shutdown that hangs after the commit (admission
++# is closed for good then) is cut off after IDLE_EXIT_CEILING_S.
++IDLE_EXIT_STATUS = 80
++IDLE_EXIT_CEILING_S = 60.0
++_idle_exit_committed = threading.Event()
++
++
++def idle_exit_committed() -> bool:
++    """True once the on-demand idle watchdog committed the exit (the server then shuts down)."""
++    return _idle_exit_committed.is_set()
++
++
++def _turns_idle() -> bool:
++    """The fence's own idle proof (turns, queued prompts, subagents, cron, human prompts); anything
++    but a proven idle counts as busy."""
++    try:
++        from hermes_cli.web_server_idle_proof import idle_proof
++
++        return idle_proof()["idle"] is True
++    except Exception:
++        return False
++
++
++def start_dashboard_idle_watchdog(server, tracker: IdleClientTracker, *, grace_s: float,
++                                  poll_s: float = 15.0, fence=None,
++                                  work_probe: Callable[[], Optional[str]] = background_work,
++                                  turns_idle: Callable[[], bool] = _turns_idle,
++                                  max_polls: Optional[int] = None,
++                                  now: Callable[[], float] = time.monotonic,
++                                  exit_ceiling_s: float = IDLE_EXIT_CEILING_S) -> threading.Thread:
++    """Daemon thread that retires an on-demand dashboard: no client (WebSocket or HTTP request) for
++    ``grace_s``, and no work (turn, subagent, cron, human prompt, background process, notice) for
++    ``min(grace_s, 300)`` (what a finished turn still does in threads of its own, e.g. its memory
++    review, is in no ledger), twice in a row; then the retirement fence (proven idle, admission
++    closed), re-checking clients and work between prepare and commit. ``max_polls`` bounds the
++    loop for tests only."""
++    if fence is None:
++        from hermes_cli.backend_retirement import retirement
++
++        fence = retirement
++    quiet_s = min(grace_s, 300.0)
++    state = {"busy_at": float("-inf")}  # no work seen yet: the client window covers the start
++
++    def _quiet() -> Optional[float]:
++        # Work is looked at on every poll, with clients or not: a turn that ends while a client
++        # is still around starts the quiet window too.
++        if work_probe() != "" or not turns_idle():
++            state["busy_at"] = now()
++            return None
++        idle = tracker.idle_for()
++        if idle < grace_s or now() - state["busy_at"] < quiet_s:
++            return None
++        return idle
++
++    def _loop() -> None:
++        seen = polls = 0
++        while not getattr(server, "should_exit", False) and (max_polls is None or polls < max_polls):
++            polls += 1
++            idle = _quiet()
++            seen = seen + 1 if idle is not None else 0
++            if seen >= 2:
++                permit = fence.prepare()
++                if permit.get("ok"):
++                    token = permit.get("token")
++                    # Admission is closed now; a client or work that arrived since the last look
++                    # still wins.
++                    if _quiet() is None:
++                        fence.cancel(token)
++                        seen = 0
++                    elif fence.commit(token).get("ok"):
++                        _idle_exit_committed.set()
++                        _log.warning("dashboard idle for %.0fs with no client and no work; exiting "
++                                     "(dashboard.idle_exit_seconds).", idle)
++                        ceiling = threading.Timer(exit_ceiling_s, os._exit, args=(IDLE_EXIT_STATUS,))
++                        ceiling.daemon = True
++                        ceiling.start()
++                        server.should_exit = True
++                        return
++            time.sleep(poll_s)
++
++    thread = threading.Thread(target=_loop, daemon=True, name="dashboard-idle-watchdog")
++    thread.start()
++    return thread
+diff --git a/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py b/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py
+new file mode 100644
+index 00000000..b1c40630
+--- /dev/null
++++ b/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py
+@@ -0,0 +1,175 @@
++"""On-demand dashboards (hyperhermes): ``dashboard.idle_exit_seconds`` arms the client count and an
++idle watchdog for a plain ``hermes dashboard`` that a service manager starts on its first connection.
++It counts HTTP requests too, and exits (through the retirement fence) only when no client, no turn,
++no subagent, no cron job, no human prompt, no background process and no pending notice is left."""
++
++from starlette.testclient import TestClient
++
++import hermes_cli.web_server as ws_mod
++from hermes_cli.web_server_idle_exit import IdleClientTracker, wrap_asgi_with_ws_tracking
++
++
++
++def test_http_requests_count_as_clients_only_for_on_demand_dashboards():
++    import threading as _t
++
++    from fastapi import FastAPI as _F
++
++    app = _F()
++    entered, release = _t.Event(), _t.Event()
++
++    @app.get("/slow")
++    def slow():
++        entered.set()
++        release.wait(5)
++        return {"ok": True}
++
++    plain_tracker = IdleClientTracker(now=lambda: 0.0)
++    release.set()
++    TestClient(wrap_asgi_with_ws_tracking(app, plain_tracker)).get("/slow")
++    assert plain_tracker.live_count() == 0 and plain_tracker.idle_for() == 0.0  # WebSockets only
++    entered.clear()
++    release.clear()
++
++    tracker = IdleClientTracker(now=lambda: 0.0)
++    client = TestClient(wrap_asgi_with_ws_tracking(app, tracker, count_http=True))
++    done = _t.Thread(target=lambda: client.get("/slow"))
++    done.start()
++    assert entered.wait(5)
++    assert tracker.live_count() == 1  # a request in flight is a client
++    release.set()
++    done.join(5)
++    assert tracker.live_count() == 0
++
++
++def test_dashboard_watchdog_waits_for_grace_background_work_and_the_fence(monkeypatch):
++    import hermes_cli.web_server_idle_exit as idle_mod
++    from hermes_cli.web_server_idle_exit import start_dashboard_idle_watchdog
++
++    class _Server:
++        should_exit = False
++
++    class _Fence:
++        def __init__(self, idle, on_prepare=None):
++            self.idle, self.prepared, self.cancelled, self.on_prepare = idle, 0, 0, on_prepare
++
++        def prepare(self):
++            self.prepared += 1
++            if self.on_prepare:
++                self.on_prepare()
++            return {"ok": True, "token": "t"} if self.idle else {"ok": False, "idle": False}
++
++        def commit(self, token):
++            return {"ok": token == "t"}
++
++        def cancel(self, token):
++            self.cancelled += 1
++            return {"ok": True}
++
++    timers = []
++
++    class _Timer:
++        def __init__(self, delay, fn, args=()):
++            timers.append((delay, fn, args))
++
++        def start(self):
++            pass
++
++    monkeypatch.setattr(idle_mod.threading, "Timer", _Timer)
++    clock = {"t": 0.0}
++    tracker = IdleClientTracker(now=lambda: clock["t"])
++
++    def run(work="", fence_idle=True, turns=True, polls=4, on_prepare=None):
++        idle_mod._idle_exit_committed.clear()
++        server, fence = _Server(), _Fence(fence_idle, on_prepare)
++        probe = work if callable(work) else (lambda: work)
++        start_dashboard_idle_watchdog(server, tracker, grace_s=10.0, poll_s=0.01, fence=fence,
++                                      work_probe=probe, turns_idle=lambda: turns,
++                                      now=lambda: clock["t"], max_polls=polls).join(timeout=5)
++        return server.should_exit, fence.prepared
++
++    assert run() == (False, 0)                       # inside the grace window
++    clock["t"] = 11.0
++    assert run(work="background_process") == (False, 0)
++    assert run(work=None) == (False, 0)              # unreadable: stay up
++    assert run(turns=False) == (False, 0)            # a turn runs
++    seen = []
++    # work seen once, then gone: the quiet window (min(grace, 300 s)) runs from there first
++    assert run(work=lambda: "" if seen.append(1) or len(seen) > 1 else "busy", polls=6) == (False, 0)
++    clock["t"] = 22.0
++    assert run(fence_idle=False) == (False, 3)       # the fence refuses
++    # a client arriving between prepare and commit wins: cancelled, no exit
++    assert run(polls=2, on_prepare=tracker.on_open) == (False, 1)
++    tracker.on_close()
++    clock["t"] = 100.0
++    tracker.on_open()
++    assert run() == (False, 0)                       # a client is connected
++    tracker.on_close()
++    clock["t"] = 111.0
++    assert run() == (True, 1)                        # two idle observations, then the fence
++    assert idle_mod.idle_exit_committed()
++    assert timers[-1][0] == idle_mod.IDLE_EXIT_CEILING_S and timers[-1][2] == (idle_mod.IDLE_EXIT_STATUS,)
++    idle_mod._idle_exit_committed.clear()
++
++
++def test_idle_exit_seconds_arms_the_plain_dashboard(monkeypatch):
++    monkeypatch.setattr(ws_mod.app.state, "auth_required", False, raising=False)
++    monkeypatch.setattr(ws_mod, "load_config", lambda: {"dashboard": {"idle_exit_seconds": 1800}})
++    monkeypatch.setattr(ws_mod, "is_desktop_owned_backend", lambda: False)
++    try:
++        config, _ = ws_mod._build_uvicorn_server("127.0.0.1", 0)
++        assert isinstance(ws_mod.app.state.dashboard_idle_clients, IdleClientTracker)
++        assert config.ws_ping_interval is None  # still loopback: no pings
++    finally:
++        ws_mod.app.state._state.pop("dashboard_idle_clients", None)
++    monkeypatch.setattr(ws_mod, "load_config", lambda: {"dashboard": {"idle_exit_seconds": "bad"}})
++    ws_mod._build_uvicorn_server("127.0.0.1", 0)
++    assert getattr(ws_mod.app.state, "dashboard_idle_clients", None) is None
++
++
++def test_background_work_probe_sees_running_processes_and_pending_notices(monkeypatch):
++    from hermes_cli.web_server_idle_exit import background_work
++    from tools.process_registry import process_registry
++
++    assert background_work() == ""
++    monkeypatch.setattr(process_registry, "has_any_active", lambda: True)
++    assert background_work() == "background_process"
++    monkeypatch.setattr(process_registry, "has_any_active", lambda: False)
++    process_registry.completion_queue.put({"type": "completion"})
++    try:
++        assert background_work() == "completion_queue"
++    finally:
++        process_registry.completion_queue.get_nowait()
++    monkeypatch.setattr(process_registry, "has_any_active", lambda: 1 / 0)
++    assert background_work() is None
++
++
++def test_work_seen_while_a_client_is_connected_starts_the_quiet_window(monkeypatch):
++    import hermes_cli.web_server_idle_exit as idle_mod
++    from hermes_cli.web_server_idle_exit import start_dashboard_idle_watchdog
++
++    class _Server:
++        should_exit = False
++
++    class _Fence:
++        def prepare(self):
++            return {"ok": True, "token": "t"}
++
++        def commit(self, token):
++            return {"ok": True}
++
++        def cancel(self, token):
++            return {"ok": True}
++
++    # grace 600 s, so the quiet window is 300 s. The tab closes at 0 while a turn runs; the turn
++    # ends at 590. The clock steps 10 s per poll, whichever probes run, up to 700: the client
++    # window is over from 600, but the turn ended less than 300 s before, so no exit.
++    clock = {"t": 0.0}
++    monkeypatch.setattr(idle_mod.time, "sleep", lambda _s: clock.__setitem__("t", clock["t"] + 10.0))
++    tracker = IdleClientTracker(now=lambda: clock["t"])
++    server = _Server()
++    start_dashboard_idle_watchdog(server, tracker, grace_s=600.0, poll_s=0.01, fence=_Fence(),
++                                  work_probe=lambda: "", turns_idle=lambda: clock["t"] >= 590.0,
++                                  now=lambda: clock["t"], max_polls=71).join(timeout=5)
++    assert server.should_exit is False
++    assert clock["t"] >= 700.0

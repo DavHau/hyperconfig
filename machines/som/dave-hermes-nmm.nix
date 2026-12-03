@@ -267,6 +267,7 @@ in
         config.users.users.${agent}.home
       ];
       TimeoutStartSec = "2min";
-    };
+    }
+    // config.services.hyperhermes.backendBindRules agent;
   };
 }

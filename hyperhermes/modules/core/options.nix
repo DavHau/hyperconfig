@@ -220,6 +220,34 @@ in
         };
       };
 
+      dashboardIdleExit = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        example = 1800;
+        description = ''
+          Seconds of no use after which every agent's dashboard
+          (hermes-dashboard-<name>: the web dashboard and the chat backend
+          of the desktop apps) exits; null keeps it running from boot, as
+          before (agents.<name>.dashboardIdleExit overrides it). With a
+          value the dashboard is on demand: it does not start at boot, the
+          first connection to its root-held port (./forwards.nix) or a
+          hermes-notify message starts it, and boot starts it only for work
+          its last run left (an interrupted turn, a subagent or background
+          job result not yet delivered). "No use" means no open WebSocket,
+          no HTTP request in flight, no running or queued turn, subagent,
+          cron job, background process, prompt waiting on a human or
+          undelivered notice (patches/hermes-dashboard-idle-exit.patch);
+          the exit goes through hermes' retirement fence, which closes
+          admission first. A cold start (5-12 s on som, measured from
+          the unit's start to the notify socket during a fleet-wide
+          restart) sits on the first request: the bridge waits up to
+          120 s, nginx's shortest proxy timeout in front of a dashboard
+          is 30 s (vault-request), so a first request waits but does not
+          fail. An idle keep-alive client does not hold it up: the
+          bridge ends once the backend closed (tcp-owner-bridge.rs).
+        '';
+      };
+
       memoryHigh = {
         gateway = mkOption {
           type = types.nullOr types.ints.positive;
@@ -302,6 +330,18 @@ in
               backendBase = mkOption {
                 type = types.port;
                 description = "The owner's backend listens on backendBase + uid.";
+              };
+              startUnitFor = mkOption {
+                type = types.functionTo (types.nullOr types.str);
+                default = _: null;
+                defaultText = literalExpression "_: null";
+                description = ''
+                  Agent name -> a unit every connection starts before the
+                  bridge dials (Upholds= and After= of the per-connection
+                  bridge: started again should it stop while a connection
+                  lasts), or null. The bridge then waits up to 120 s for
+                  the backend to listen. For a backend that runs on demand.
+                '';
               };
               enabledFor = mkOption {
                 type = types.functionTo types.bool;
@@ -496,6 +536,12 @@ in
                   services.hyperhermes.sshKeyHosts.
                 '';
               };
+              dashboardIdleExit = mkOption {
+                type = types.nullOr types.ints.positive;
+                default = cfg.dashboardIdleExit;
+                defaultText = literalExpression "config.services.hyperhermes.dashboardIdleExit";
+                description = "This agent's services.hyperhermes.dashboardIdleExit: seconds, or null for an always-on dashboard.";
+              };
               memoryHigh = {
                 gateway = mkOption {
                   type = types.nullOr types.ints.positive;
@@ -667,6 +713,9 @@ in
         label = "Dashboard";
         portFor = hlib.dashboardPortFor;
         backendBase = hlib.dashboardBackendBase;
+        # An on-demand dashboard (dashboardIdleExit) starts on a connection.
+        startUnitFor =
+          user: if cfg.agents.${user}.dashboardIdleExit != null then "hermes-dashboard-${user}.service" else null;
       };
     };
 

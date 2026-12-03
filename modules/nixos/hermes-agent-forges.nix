@@ -132,7 +132,8 @@ in
           PrivateTmp = true;
           ProtectSystem = "strict";
           ProtectHome = true;
-        };
+        }
+        // config.services.hyperhermes.backendBindRules agent;
       }
     ) cfg;
   };

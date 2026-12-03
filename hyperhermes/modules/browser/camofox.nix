@@ -204,7 +204,8 @@ let
         # Every server in one slice, capped together (browser.limits).
         # Not ProcSubset=pid: the residential plugin reads /proc/net/tcp.
         Slice = "hermes-camofox.slice";
-      };
+      }
+      // cfg.backendBindRules user;
     };
 in
 {
@@ -376,7 +377,8 @@ in
               RemainAfterExit = true;
               User = user;
               ExecStart = ensureKey user;
-            };
+            }
+            // cfg.backendBindRules user;
           };
           "hermes-camofox-extra-${user}@" = {
             description = "Camofox bridge for ${user}'s client";
@@ -387,7 +389,8 @@ in
               ExecStart = "${cfg.tcpOwnerBridge}/bin/hermes-tcp-owner-bridge ${toString hlib.camofoxBackendBase}";
               StandardInput = "socket";
               StandardError = "journal";
-            };
+            }
+            // cfg.backendBindRules user;
             unitConfig.CollectMode = "inactive-or-failed";
           };
         }) extra

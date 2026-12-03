@@ -99,6 +99,10 @@ let
     # on every surface and staged receipts on the TUI gateway's file.attach.
     # After the resume/notify patches (shares web_server.py, methods_prompt.py).
     ./patches/hermes-chat-upload-1g.patch
+    # On-demand dashboards exit once idle (dashboard.idle_exit_seconds,
+    # ./agents.nix). Order-free: web_server.py's uvicorn builder and
+    # post-bind arming, web_server_idle_exit.py, a config default.
+    ./patches/hermes-dashboard-idle-exit.patch
   ];
   patchHermesWheel = _final: prev: {
     hermes-agent = prev.hermes-agent.overrideAttrs (old: {

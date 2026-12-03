@@ -27,6 +27,14 @@
 # the unit's start timeout fits a fleet-wide restart; the units get their
 # MemoryHigh (host default, per-agent override, none) and config.yaml the
 # matching transcript-shedding budget and the malloc arena cap.
+# On demand (dashboardIdleExit, carol, a scripted model: ../resume's
+# fake-llm.py and client.py): her dashboard does not run at boot (nor
+# its boot starter, with no work pending); the first connection through
+# her forward starts it and gets its answer; with no client it exits
+# after the idle window, cleanly, and is not restarted; an open chat
+# socket, a running turn, a background job (until its notice is
+# delivered) and a subagent (until its result is) each keep it up; hermes-notify reaches her while it is down; a boot
+# with an interrupted turn left starts it and the turn continues.
 { pkgs, self }:
 let
   seededSkill = pkgs.writeTextDir "SKILL.md" "---\nname: notes\ndescription: seeded\n---\nseed v1\n";
@@ -40,6 +48,13 @@ let
   baseUrl = "http://127.0.0.1:9/teamclaude";
   portOf = user: toString (hlib.dashboardPortFor user);
   backendOf = uid: toString (hlib.dashboardBackendBase + uid);
+  # carol's on-demand dashboard: short idle window, scripted model.
+  idleExit = 20;
+  llmPort = 9999;
+  llmRecord = "/var/lib/fake-llm/record";
+  llmKey = "/run/hh-secrets/openai";
+  carolHome = "${hlib.stateDir "carol"}/.hermes";
+  python = pkgs.python3.withPackages (ps: [ ps.websockets ]);
 in
 pkgs.testers.runNixOSTest {
   name = "hyperhermes-core";
@@ -80,6 +95,18 @@ pkgs.testers.runNixOSTest {
           };
         };
       };
+      agents.carol = {
+        uid = 1003;
+        dashboardIdleExit = idleExit;
+        initialModel = {
+          provider = "custom";
+          base_url = "http://127.0.0.1:${toString llmPort}/v1";
+          default = "fake-model";
+        };
+        environment.OPENAI_BASE_URL = "http://127.0.0.1:${toString llmPort}/v1";
+        secretEnv.OPENAI_API_KEY = llmKey;
+        settings.dashboard.shutdown_drain_seconds = 5;
+      };
       agents.bob = {
         uid = 1002;
         memoryHigh.gateway = 800;
@@ -96,9 +123,21 @@ pkgs.testers.runNixOSTest {
     systemd.tmpfiles.rules = [
       "d /run/hh-secrets 0700 root root - -"
       "f ${secret} 0400 root root - first-secret"
+      "f ${llmKey} 0400 root root - fake-key"
     ];
 
-    environment.systemPackages = [ pkgs.curl ];
+    systemd.services.fake-llm = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        StateDirectory = "fake-llm";
+        ExecStart = "${pkgs.python3}/bin/python3 ${../resume/fake-llm.py} ${toString llmPort} ${llmRecord}";
+      };
+    };
+
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.sqlite
+    ];
   };
 
   testScript = ''
@@ -423,5 +462,173 @@ pkgs.testers.runNixOSTest {
         # grep -c, not -q: -q exits at the first match, and journalctl, still
         # writing, then fails the pipe with SIGPIPE (exit 141).
         machine.wait_until_succeeds("journalctl -u hermes-agent-alice.service | grep -c 'taking over from a stray gateway'", timeout=10)
+
+    # ---- carol: the on-demand dashboard (dashboardIdleExit) ----
+    carol = "hermes-dashboard-carol.service"
+    carol_port = "${portOf "carol"}"
+    carol_backend = "http://127.0.0.1:${backendOf 1003}"
+
+    def state(unit=carol):
+        return machine.succeed(f"systemctl show -p ActiveState --value {unit}").strip()
+
+    def carol_pid():
+        return machine.succeed(f"systemctl show -p MainPID --value {carol}").strip()
+
+    def client(*args):
+        quoted = " ".join(f"'{a}'" for a in args)
+        return machine.succeed(
+            f"runuser -u carol -- ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} {quoted}"
+        ).strip().splitlines()[-1]
+
+    def record(scenario):
+        out = machine.succeed("cat ${llmRecord} 2>/dev/null || true")
+        return [r["step"] for r in map(json.loads, out.splitlines()) if r["scenario"] == scenario]
+
+    def wait_step(scenario, step, timeout=120):
+        machine.wait_until_succeeds(
+            f"grep -q '\"scenario\": \"{scenario}\", \"step\": \"{step}\"' ${llmRecord}", timeout=timeout)
+
+    exits = {"n": 0}
+
+    def idle_exited():
+        # The dashboard's own idle exit (one more of its log lines; hermes logs to
+        # $HERMES_HOME/logs), cleanly: inactive, not failed.
+        exits["n"] += 1
+        machine.wait_until_succeeds(f"systemctl show -p ActiveState --value {carol} | grep -qx inactive", timeout=240)
+        assert machine.succeed(f"systemctl show -p Result --value {carol}").strip() == "success"
+        # (Its status 80 is no restart: stays_down after it, with Restart=always and
+        # RestartSec=5. systemd unloads the unreferenced inactive unit, so its
+        # ExecMainStatus/NRestarts are gone by now.)
+        n = int(machine.succeed(
+            "cat ${carolHome}/logs/agent.log | grep -c 'exiting (dashboard.idle_exit_seconds)' || true").strip())
+        assert n == exits["n"], (n, exits["n"])
+
+    def stays_up_while(what, seconds):
+        # Well past the idle window: still the same process.
+        pid = carol_pid()
+        for _ in range(seconds):
+            assert state() == "active" and carol_pid() == pid, (what, state(), carol_pid(), pid)
+            time.sleep(1)
+
+    def stays_down(seconds):
+        for _ in range(seconds):
+            assert state() == "inactive", state()
+            time.sleep(1)
+
+    import json
+    import time
+    machine.wait_for_unit("fake-llm.service")
+
+    with subtest("on demand: not started at boot, nor by its boot starter with no work pending"):
+        machine.wait_for_unit("hermes-agent-carol.service")
+        machine.wait_for_unit("hermes-dashboard-fwd-carol.socket")
+        # The starter ran (its condition said no) and started nothing.
+        machine.wait_until_succeeds(
+            "journalctl -u hermes-dashboard-pending-carol.service -o cat | grep -c 'no pending work'", timeout=120)
+        assert state() == "inactive", state()
+        unit = machine.succeed(f"systemctl cat {carol}")
+        assert "RestartPreventExitStatus=80" in unit and "SuccessExitStatus=80" in unit, unit
+        assert "idle_exit_seconds: ${toString idleExit}" in machine.succeed("cat ${carolHome}/config.yaml")
+        # alice's stays always on.
+        assert "Restart=always" in machine.succeed("systemctl cat hermes-dashboard-alice.service")
+
+    with subtest("the first connection through the forward starts it and gets the answer"):
+        code = machine.succeed(
+            f"runuser -u carol -- curl -sS -o /dev/null -w '%{{http_code}}' --max-time 150 http://127.0.0.1:{carol_port}/")
+        assert code == "200", code
+        assert state() == "active"
+        # Another uid still gets a reset and starts nothing it could use.
+        machine.fail(dial("bob", carol_port))
+
+    with subtest("with no client it exits after the idle window and stays down"):
+        idle_exited()
+        stays_down(10)
+
+    with subtest("any other exit, a clean one included, restarts it"):
+        machine.succeed(f"runuser -u carol -- curl -sf -o /dev/null --max-time 150 http://127.0.0.1:{carol_port}/")
+        pid = carol_pid()
+        machine.succeed(f"kill -TERM {pid}")  # not systemd's stop: e.g. the agent's own kill
+        machine.wait_until_succeeds(
+            f"test \"$(systemctl show -p MainPID --value {carol})\" -ne 0 && "
+            f"test \"$(systemctl show -p MainPID --value {carol})\" -ne {pid}", timeout=60)
+        idle_exited()
+
+    with subtest("the agents' units deny binds in the backend window but their own port"):
+        # Enforced by cgroup bind hooks, which a container test cannot attach:
+        # ../hardening squats a stopped backend port in a VM.
+        for unit in ("hermes-agent-bob.service", "hermes-dashboard-bob.service"):
+            props = machine.succeed(f"systemctl show -p SocketBindDeny,SocketBindAllow {unit}")
+            assert "${backendOf 1002}" in props and "${backendOf 1001}-${backendOf 1003}" in props, props
+        assert "SocketBindAllow=tcp:${backendOf 1002}" in machine.succeed("systemctl cat user-1002.slice")
+
+    with subtest("an open chat socket keeps it up; it exits once the client left"):
+        hold = machine.execute(
+            f"runuser -u carol -- ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} hold 60 "
+            ">/tmp/hold.out 2>&1 &")
+        machine.wait_until_succeeds(f"systemctl show -p ActiveState --value {carol} | grep -qx active", timeout=150)
+        stays_up_while("open chat socket", ${toString (idleExit + 25)})
+        machine.wait_until_succeeds("grep -q held /tmp/hold.out", timeout=60)
+        idle_exited()
+
+    with subtest("an idle keep-alive client neither keeps it up nor starts it again"):
+        # One request on a kept-alive connection, then the client sits on the socket.
+        keep = ("import socket,sys,time; s=socket.create_connection((\"127.0.0.1\", int(sys.argv[1]))); "
+                "s.sendall(b\"GET / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: keep-alive\\r\\n\\r\\n\"); "
+                "print(s.recv(12), flush=True); time.sleep(int(sys.argv[2]))")
+        machine.execute(f"runuser -u carol -- ${python}/bin/python3 -c '{keep}' {carol_port} ${toString (idleExit * 4 + 60)} "
+                        ">/tmp/keep.out 2>&1 &")
+        machine.wait_until_succeeds("grep -q 'HTTP/1.1 ' /tmp/keep.out", timeout=150)
+        idle_exited()
+        stays_down(15)
+        machine.succeed("pgrep -u carol -f 'create_connection'")
+        machine.succeed("pkill -u carol -f 'create_connection' || true")
+
+    with subtest("a running turn keeps it up until it completes"):
+        sid = client("start", "TURN-TEST", "sleep 70; echo ran >> /tmp/turn.count")
+        wait_step("TURN-TEST", "tool-call")
+        stays_up_while("running turn", ${toString (idleExit + 25)})
+        wait_step("TURN-TEST", "after-tool", timeout=120)
+        assert machine.succeed("cat /tmp/turn.count").strip() == "ran"
+        idle_exited()
+
+    with subtest("a background job keeps it up until it ended and was reported"):
+        # notify_on_complete: the job's session stays open for its notice. (One that asked
+        # for none dies with its session, which hermes closes 20 s after the client left,
+        # dashboard on demand or not.)
+        sid = client("start", "BG-TEST", "sleep 70; echo bg >> /tmp/bg.count")
+        wait_step("BG-TEST", "after-tool")
+        machine.wait_until_succeeds("pgrep -u carol -xf 'sleep 70'")
+        stays_up_while("background job", ${toString (idleExit + 25)})
+        wait_step("BG-NOTICE", "exited", timeout=120)
+        assert machine.succeed("cat /tmp/bg.count").strip() == "bg"
+        idle_exited()
+
+    with subtest("a subagent keeps it up until its result reached the parent"):
+        sid = client("start", "DELEG-TEST", "CHILD-TEST sleep 70")
+        wait_step("CHILD-TEST", "tool-call")
+        # the parent's turn has ended: only the subagent runs
+        wait_step("DELEG-TEST", "after-tool")
+        stays_up_while("subagent", ${toString (idleExit + 25)})
+        wait_step("CHILD-TEST", "after-tool", timeout=120)
+        wait_step("DELEGATION-RESULT", "result", timeout=120)
+        idle_exited()
+
+    with subtest("hermes-notify reaches it while it is down"):
+        assert state() == "inactive"
+        out = machine.succeed("echo 'NOTIFY-TEST true' | hermes-notify carol --from tester -")
+        assert "delivery=" in out, out
+        wait_step("NOTIFY-TEST", "tool-call", timeout=120)
+
+    with subtest("a boot with an interrupted turn starts it and the turn continues"):
+        machine.wait_until_succeeds(f"systemctl show -p ActiveState --value {carol} | grep -qx inactive", timeout=240)
+        sid = client("start", "BOOT-TEST", "sleep 300; echo ran >> /tmp/boot.count")
+        wait_step("BOOT-TEST", "tool-call")
+        machine.succeed(f"systemctl stop {carol}")
+        machine.succeed("grep -q . ${carolHome}/desktop/interrupted_turns.json")
+        # what a boot does: the starter's check, then (pending work) the start
+        machine.succeed("systemctl restart hermes-dashboard-pending-carol.service")
+        machine.wait_until_succeeds(
+            "journalctl -u hermes-dashboard-pending-carol.service -o cat | grep -c 'pending work, starting'", timeout=60)
+        wait_step("BOOT-TEST", "resume", timeout=180)
   '';
 }

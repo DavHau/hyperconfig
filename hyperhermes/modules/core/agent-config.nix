@@ -65,6 +65,10 @@ rec {
     }
     // lib.optionalAttrs (acfg.memoryHigh.gateway != null) {
       agent.agent_cache.memory_high_mb = acfg.memoryHigh.gateway * 65 / 100;
+    }
+    # The on-demand dashboard's idle exit (options.nix, dashboardIdleExit).
+    // lib.optionalAttrs (acfg.dashboardIdleExit != null) {
+      dashboard.idle_exit_seconds = acfg.dashboardIdleExit;
     };
   settingsFor =
     acfg:

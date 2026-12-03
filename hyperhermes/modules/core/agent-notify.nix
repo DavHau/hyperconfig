@@ -12,6 +12,9 @@
 #     with it. The text is framed as a message from another agent, never
 #     inside the owner's steer marker, and the system prompt says such a
 #     message carries none of the owner's authority.
+#   - the CLI starts the dashboard first (a no-op while it runs: an
+#     on-demand one, options.nix dashboardIdleExit, may be stopped) and
+#     waits up to 120 s for its socket.
 #   - the CLI checks the socket's server is the main process of
 #     hermes-dashboard-<agent> (SO_PEERCRED pid against systemd's MainPID)
 #     before it sends anything, so a stray listener of the agent's uid gets

@@ -72,6 +72,11 @@ pkgs.testers.runNixOSTest {
       pythonPackages = _: [ ];
       hardening.enable = true;
       agents.alice.uid = 1001;
+      # The squat target: on demand, so its backend port is free.
+      agents.bob = {
+        uid = 1002;
+        dashboardIdleExit = 600;
+      };
     };
 
     boot.kernel.sysctl."kernel.io_uring_disabled" = 2;
@@ -229,5 +234,35 @@ pkgs.testers.runNixOSTest {
           for unit in ("hermes-agent-alice", "hermes-dashboard-alice"):
               machine.succeed(f"systemctl is-active {unit}.service")
               assert machine.succeed(f"systemctl show -p NRestarts --value {unit}.service").strip() == "0", unit
+
+      with subtest("another agent cannot squat a stopped on-demand backend port"):
+          # bob's dashboard is on demand and down: its backend port is free.
+          bob = ${toString (self.lib.dashboardBackendBase + 1002)}
+          own = ${toString (self.lib.dashboardBackendBase + 1001)}
+          assert machine.succeed("systemctl show -p ActiveState --value hermes-dashboard-bob.service").strip() == "inactive"
+          bind = "${pkgs.python3}/bin/python3 -c 'import socket,sys; s=socket.socket(); s.bind((\"127.0.0.1\", int(sys.argv[1])))' "
+          # alice's processes: a tool of her gateway (a child in its cgroup),
+          # her user manager (`systemd-run --user`), a login session.
+          ways = {
+              "gateway tool": "echo $$ > /sys/fs/cgroup/system.slice/hermes-agent-alice.service/cgroup.procs; exec runuser -u alice -- ",
+              "user manager": "systemd-run --machine=alice@ --user --pipe --wait --quiet -- ",
+              "user slice": "systemd-run --uid=alice --slice=user-1001.slice --pipe --wait --quiet -- ",
+          }
+          for what, how in ways.items():
+              out = machine.fail(f"bash -c {shlex.quote(how + bind + str(bob))} 2>&1")
+              assert "Operation not permitted" in out, (what, out)
+              # her own port is hers: held by her dashboard, not denied
+              out = machine.fail(f"bash -c {shlex.quote(how + bind + str(own))} 2>&1")
+              assert "Address already in use" in out, (what, out)
+          # every other unit that runs as her carries the rules too (forwards.nix asserts it)
+          for unit in ("hermes-profile-env-alice", "hermes-dashboard-fwd-alice@"):
+              assert "SocketBindDeny=" in machine.succeed(f"systemctl cat {unit}.service"), unit
+          # the control: alice outside her units binds it
+          machine.succeed(f"runuser -u alice -- {bind} {bob}")
+          # bob's own dashboard still binds it
+          machine.succeed("systemctl start hermes-dashboard-bob.service")
+          machine.wait_until_succeeds(
+              f"runuser -u bob -- curl -sS -o /dev/null -w '%{{http_code}}' --max-time 10 http://127.0.0.1:{bob}/ | grep -qv '^000$'",
+              timeout=180)
     '';
 }

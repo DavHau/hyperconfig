@@ -3,7 +3,8 @@
 // OWNER runs on 127.0.0.1. systemd hands the accepted connection over as
 // fd 0/1 (Accept=yes, StandardInput=socket). This process runs as the
 // owner. argv[1] is a port base, argv[2] an optional stride (default 1);
-// the backend port is base + stride * euid.
+// the backend port is base + stride * euid. HERMES_BRIDGE_WAIT_SECS (default
+// 0) is how long to wait for a backend that is not listening yet.
 //
 // The threat: the backend port belongs to whoever binds it first. When the
 // owner's daemon is down, any other local user may bind it and receive the
@@ -20,6 +21,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::exit;
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn geteuid() -> u32;
@@ -105,11 +107,27 @@ fn main() {
     // which it never does before the client sends (and the bridge sends
     // nothing unchecked). Backing off gives a busy backend room instead of
     // adding dials to the burst. A socket of another uid is final.
+    let wait_secs: u64 = std::env::var("HERMES_BRIDGE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let wait_until = Instant::now() + Duration::from_secs(wait_secs.min(600));
     let mut delay = std::time::Duration::from_millis(20);
     let mut retries = 5;
     let target = loop {
         let target = match TcpStream::connect(backend) {
             Ok(s) => s,
+            // Nothing listens yet: a backend started on demand for this very
+            // connection (the dashboard: systemd starts its unit before the
+            // bridge, ../../modules/core/forwards.nix) binds its port some
+            // seconds later. Dial again every 100ms while
+            // HERMES_BRIDGE_WAIT_SECS lasts; nothing is read from the
+            // client meanwhile. Whoever binds the port is checked below as
+            // always.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && Instant::now() < wait_until => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             Err(e) => {
                 eprintln!("backend {} is down: {}", backend, e);
                 exit(1);
@@ -171,5 +189,15 @@ fn main() {
     });
     let _ = io::copy(&mut t_r, &mut c_w);
     let _ = c_w.shutdown(Shutdown::Write);
+    // The backend closed: the exchange is over (the backends are HTTP
+    // servers, which close only once they read no more). End now instead
+    // of waiting for the client to close its side: an idle keep-alive
+    // client would otherwise keep this instance, and with it the Upholds=
+    // of an on-demand backend (forwards.nix), alive after the backend's
+    // idle exit, and systemd would start the backend again. Shutting the
+    // client's read side wakes the other thread's read with EOF. This holds
+    // for every bridged backend (camofox, the api server, published
+    // ports): one that half-closes and still reads is not supported.
+    let _ = c_w.shutdown(Shutdown::Read);
     let _ = client_to_backend.join();
 }

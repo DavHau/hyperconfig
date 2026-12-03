@@ -721,7 +721,8 @@ in
                   }";
                   StandardInput = "socket";
                   StandardError = "journal";
-                };
+                }
+                // config.services.hyperhermes.backendBindRules name;
                 unitConfig.CollectMode = "inactive-or-failed";
               }
             ) ((portsOf name).private ++ (portsOf name).public)

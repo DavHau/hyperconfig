@@ -4,6 +4,7 @@
   client.py <base-url> stop <stored session id>    -> resume + session.interrupt (a user Stop)
   client.py <base-url> close <stored session id>   -> resume + session.close (the session's agent is closed)
   client.py <base-url> send <stored session id> <SCENARIO> <command> -> resume + prompt.submit in that session
+  client.py <base-url> hold <seconds>              -> keeps a chat socket open that long (../core)
 
 `start` creates a session, submits "<SCENARIO> <command>" and returns once
 the turn has started (message.start); the client then disconnects, as a
@@ -76,6 +77,11 @@ async def main():
             resumed = await rpc.call("session.resume", {"session_id": sys.argv[3]})
             closed = await rpc.call("session.close", {"session_id": resumed["session_id"]})
             print(json.dumps({"closed": closed.get("closed")}))
+        elif cmd == "hold":
+            # an open chat socket (a desktop app or browser tab left open) for argv[3] seconds
+            await rpc.call("session.create", {"source": "desktop"})
+            await asyncio.sleep(float(sys.argv[3]))
+            print(json.dumps({"held": sys.argv[3]}))
         elif cmd == "stop":
             resumed = await rpc.call("session.resume", {"session_id": sys.argv[3]})
             await rpc.call("session.interrupt", {"session_id": resumed["session_id"]})

@@ -415,7 +415,10 @@ chage -E 0 "$user"
 locked=1
 echo "expire ${expire:--1}" >>"$stopped_file"
 for u in "${active_triggers[@]}"; do systemctl stop -- "$u"; done
-for u in "${active_services[@]}"; do systemctl stop -- "$u"; done
+# One transaction: a unit another one upholds (hyperhermes' on-demand
+# dashboard, upheld by its open forward connections) would otherwise be
+# started again as soon as it stopped.
+[ ${#active_services[@]} = 0 ] || systemctl stop -- "${active_services[@]}"
 [ "$lingers" = 0 ] || loginctl disable-linger "$user"
 loginctl terminate-user "$user" 2>/dev/null || true
 systemctl stop "user@$uid.service"
