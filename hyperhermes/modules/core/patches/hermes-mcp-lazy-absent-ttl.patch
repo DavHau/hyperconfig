@@ -1,0 +1,85 @@
+hermes v0.23.0: `mcp_servers.<n>.lazy: true` never takes effect with the
+mcp 2.x SDK.
+
+Symptom: a server configured lazy is still spawned at every startup of
+every gateway and dashboard (and every profile in them): its schema-cache
+entry is always a miss, so hermes falls back to the eager connect.
+
+Mechanism: mcp 2.x's ListToolsResult has `ttl_ms: int = 0` (SEP-2549,
+alias ttlMs). A server that sends no ttlMs still yields 0 through
+mcp_field(), tools/mcp_tool.py _paginate_full_list records it as a cache
+hint, the write-through stores `"ttl_ms": 0`, and
+tools/mcp_schema_cache.py get_cached_entry treats any entry with a TTL of
+0 as expired.
+
+Fix: take a cache hint only when the server sent it (pydantic's
+model_fields_set); 1.x results have no such field and are unchanged. A
+server that does send ttlMs (0 included) keeps its meaning.
+The same holds for cacheScope (2.x default "private"); the schema cache
+ignores the scope anyway.
+
+diff -ruN a/tests/tools/test_mcp_schema_cache_absent_ttl.py b/tests/tools/test_mcp_schema_cache_absent_ttl.py
+--- a/tests/tools/test_mcp_schema_cache_absent_ttl.py	1970-01-01 07:00:00.000000000 +0700
++++ b/tests/tools/test_mcp_schema_cache_absent_ttl.py	2026-12-03 20:44:00.452365382 +0700
+@@ -0,0 +1,45 @@
++"""An absent SEP-2549 ttlMs must not reach the schema cache as 0 (mcp 2.x's default): the entry
++would be expired on write and every ``lazy: true`` server would connect eagerly at startup."""
++
++import asyncio
++import time
++
++import pytest
++
++import mcp.types as types
++from tools import mcp_schema_cache as sc
++from tools.mcp_tool import _paginate_full_list
++
++
++@pytest.fixture(autouse=True)
++def _isolated_cache(tmp_path, monkeypatch):
++    monkeypatch.setattr(sc, "_cache_path", lambda: tmp_path / "cache.json")
++    yield
++
++
++def _list(payload):
++    async def list_tools(params=None):
++        return types.ListToolsResult.model_validate(payload)
++    meta = {}
++    tools = asyncio.run(_paginate_full_list(list_tools, "tools", "srv", cache_meta_out=meta))
++    return tools, meta
++
++
++def test_absent_ttl_is_no_hint():
++    tools, meta = _list({"tools": [{"name": "t", "inputSchema": {"type": "object"}}]})
++    assert [t.name for t in tools] == ["t"]
++    assert "ttl_ms" not in meta, meta
++    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=meta.get("ttl_ms"))
++    assert sc.get_cached_entry("srv", "fp") is not None
++
++
++def test_sent_ttl_still_counts():
++    _tools, meta = _list({"tools": [], "ttlMs": 60000})
++    assert meta.get("ttl_ms") == 60000, meta
++
++
++def test_sent_zero_ttl_still_expires():
++    _tools, meta = _list({"tools": [], "ttlMs": 0})
++    assert meta.get("ttl_ms") == 0, meta
++    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=meta["ttl_ms"])
++    assert sc.get_cached_entry("srv", "fp") is None
+diff -ruN a/tools/mcp_tool.py b/tools/mcp_tool.py
+--- a/tools/mcp_tool.py	2026-12-03 20:43:36.016049477 +0700
++++ b/tools/mcp_tool.py	2026-12-03 20:44:00.448365330 +0700
+@@ -293,6 +293,12 @@
+         if cache_meta_out is not None and not items:
+             for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
+                 hint = mcp_field(result, snake, camel)
++                # mcp 2.x defaults an absent ttlMs to 0, which would cache the manifest as already
++                # expired and silently turn every ``lazy: true`` server eager: only a hint the server
++                # actually sent counts (1.x results have no such field and stay hint-free).
++                sent = getattr(result, "model_fields_set", None)
++                if isinstance(sent, (set, frozenset)) and snake not in sent and camel not in sent:
++                    hint = None
+                 if hint is not None:
+                     cache_meta_out[key] = hint
+         items.extend(getattr(result, items_attr, None) or [])

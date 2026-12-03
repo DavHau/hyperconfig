@@ -246,6 +246,9 @@
         memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage; };
         # Offline: the history page revalidates (ETag, 304 when unchanged).
         messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage; };
+        # Offline: `lazy: true` MCP servers register from the schema cache
+        # (an absent ttlMs is no expiry hint).
+        mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };
         # Offline: browser_vault fills a card only into a known processor's
         # card frame embedded directly in the bound checkout (CDP and the
         # Camofox page backend), after consent.

@@ -184,6 +184,19 @@ in
                 # headroom, as REA's setup computes for Codex.
                 connect_timeout = 30;
                 timeout = 450;
+                # On demand: every hermes process (gateway, dashboard) and
+                # every profile in it ran its own node (~55 MB each, 36 on
+                # one host) for an MCP few agents ever call. Lazy registers
+                # the tools from hermes' schema cache (written by the first
+                # live connect) and starts node on the first call (node start
+                # plus tools/list, ~1-2 s; parallel first calls in one cold
+                # process: all but one get "not connected" once);
+                # an idle server stops after an hour without a call (also the
+                # eager first start after a cache miss); an analysis session
+                # open in it is gone then, the next call starts a fresh one.
+                # Needs ../core/patches/hermes-mcp-lazy-absent-ttl.patch.
+                lazy = true;
+                idle_timeout_seconds = 3600;
               };
             };
           }

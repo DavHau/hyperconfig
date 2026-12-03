@@ -280,6 +280,9 @@ let
       ]
       && reaServer.env.GHIDRA_INSTALL_DIR == "${pkgs.ghidra}/lib/ghidra"
       && reaServer.env.REA_BROWSER_NO_SANDBOX == "true"
+      # started on first use, stopped when idle
+      && reaServer.lazy
+      && reaServer.idle_timeout_seconds == 3600
       && lib.all (lib.hasPrefix builtins.storeDir) (
         lib.attrValues (removeAttrs reaServer.env [ "REA_ANALYSIS_PROVIDER" "REA_BROWSER_NO_SANDBOX" ])
       );

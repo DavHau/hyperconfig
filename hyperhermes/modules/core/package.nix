@@ -91,6 +91,10 @@ let
     # chat is revalidated, not re-downloaded, on every sessions tick).
     # Order-free: touches only sessions.py's messages route.
     ./patches/hermes-dashboard-messages-etag.patch
+    # `lazy: true` MCP servers start on first use instead of at every
+    # startup (mcp 2.x reports an absent ttlMs as 0 = expired cache).
+    # Order-free: touches only mcp_tool.py's list pagination.
+    ./patches/hermes-mcp-lazy-absent-ttl.patch
   ];
   patchHermesWheel = _final: prev: {
     hermes-agent = prev.hermes-agent.overrideAttrs (old: {
