@@ -7,7 +7,8 @@
 # another agent may use it too; an hour of compressed silence and one
 # huge low-rate PCM frame are refused while decoding without the server
 # dying; a uid that is no agent gets a reset; the
-# server itself has no network.
+# server itself has no network; idle, it exits (status 0) and the socket
+# starts it again for the next request.
 { pkgs, self }:
 let
   port = 8660;
@@ -34,6 +35,8 @@ pkgs.testers.runNixOSTest {
         enable = true;
         inherit port;
         threads = 4;
+        # Long enough for the subtests' gaps, short for the idle subtest.
+        idleExit = 60;
       };
     };
     users.users.eve = {
@@ -105,6 +108,7 @@ pkgs.testers.runNixOSTest {
           machine.fail(post("eve", "en"))
 
       with subtest("the server has no network of its own"):
+          machine.succeed("runuser -u alice -- curl -sS --max-time 120 http://127.0.0.1:${toString port}/health")
           assert machine.succeed("systemctl show -p PrivateNetwork --value hermes-stt").strip() == "yes"
           pid = machine.succeed("systemctl show -p MainPID --value hermes-stt").strip()
           up = machine.succeed(f"nsenter -t {pid} -n ip -o link show up").strip().splitlines()
@@ -115,5 +119,16 @@ pkgs.testers.runNixOSTest {
       with subtest("logs carry no transcript"):
           journal = machine.succeed("journalctl -u hermes-stt --no-pager")
           assert "plumber" not in journal and "Zahnarzt" not in journal, journal
+      with subtest("idle, the server exits; the next request starts it again"):
+          before = machine.succeed("systemctl show -p InvocationID --value hermes-stt").strip()
+          machine.wait_until_fails("systemctl is-active --quiet hermes-stt.service", timeout=240)
+          assert machine.succeed("systemctl show -p Result --value hermes-stt").strip() == "success"
+          assert "exiting until the next request" in machine.succeed("journalctl -u hermes-stt --no-pager")
+          machine.succeed("systemctl is-active --quiet hermes-stt.socket")
+          r = json.loads(machine.succeed(post("bob", "de")))
+          assert r["language"] == "de", r
+          machine.succeed("systemctl is-active --quiet hermes-stt.service")
+          assert machine.succeed("systemctl show -p InvocationID --value hermes-stt").strip() != before
+          assert machine.succeed("systemctl show -p NRestarts --value hermes-stt").strip() == "0"
     '';
 }

@@ -11,6 +11,10 @@ extra encoder pass); without --languages Whisper detects freely.
 
 The listening socket comes from systemd (socket activation, fd 3); the
 service itself has no network. --listen is for tests outside systemd.
+With --idle-exit the server exits (status 0) after that many seconds
+without a request and without an open connection; systemd keeps the
+socket and starts it again on the next connection, which then waits for
+the model to load.
 Logs carry durations, languages and timings, never audio or text.
 """
 import argparse, asyncio, io, itertools, logging, os, socket, time
@@ -150,7 +154,7 @@ async def read_request(req, max_bytes):
     return data, fields
 
 
-def app_for(engine, a):
+def app_for(engine, a, activity):
     pool = ThreadPoolExecutor(a.workers)
     # Bodies being received, and transcriptions running or waiting: a slow
     # upload holds only a receiving slot, never a worker's.
@@ -194,7 +198,16 @@ def app_for(engine, a):
     async def models(_req):
         return web.json_response({"object": "list", "data": [{"id": engine.name, "object": "model"}]})
 
-    app = web.Application(client_max_size=a.max_bytes + (1 << 20))
+    @web.middleware
+    async def track(req, handler):
+        activity["busy"] += 1
+        try:
+            return await handler(req)
+        finally:
+            activity["busy"] -= 1
+            activity["last"] = time.monotonic()
+
+    app = web.Application(client_max_size=a.max_bytes + (1 << 20), middlewares=[track])
     app.add_routes([web.post("/v1/audio/transcriptions", transcriptions),
                     web.get("/health", health), web.get("/v1/models", models)])
     return app
@@ -211,12 +224,34 @@ def listening_socket(a):
 
 
 async def serve(a):
+    started = time.monotonic()
     engine = Engine(a)
-    runner = web.AppRunner(app_for(engine, a), access_log=None)
+    activity = {"busy": 0, "last": time.monotonic()}
+    # An idle keep-alive connection counts as open: cap it (aiohttp's
+    # default is an hour) so it cannot hold the idle exit off.
+    runner = web.AppRunner(app_for(engine, a, activity), access_log=None,
+                           keepalive_timeout=min(75.0, a.idle_exit) if a.idle_exit > 0 else 75.0)
     await runner.setup()
     await web.SockSite(runner, listening_socket(a)).start()
-    log.info("serving %s, languages %s", a.model_name, ",".join(engine.languages) or "free")
-    await asyncio.Event().wait()
+    log.info("serving %s, languages %s, model loaded in %.1f s", a.model_name,
+             ",".join(engine.languages) or "free", time.monotonic() - started)
+    if a.idle_exit <= 0:
+        await asyncio.Event().wait()
+    while True:
+        await asyncio.sleep(min(30.0, a.idle_exit / 4))
+        if (activity["busy"] == 0 and not runner.server.connections
+                and time.monotonic() - activity["last"] >= a.idle_exit):
+            break
+    log.info("idle for %d s, exiting until the next request", a.idle_exit)
+    # Stop accepting first (closes only this process's copy of the socket;
+    # connections still queued stay with systemd and start the next
+    # instance), then serve whatever asyncio had already accepted.
+    for site in list(runner.sites):
+        await site.stop()
+    await asyncio.sleep(0.2)
+    while activity["busy"] or runner.server.connections:
+        await asyncio.sleep(1)
+    await runner.cleanup()
 
 
 def main():
@@ -231,6 +266,8 @@ def main():
     p.add_argument("--max-seconds", type=float, default=3600)
     p.add_argument("--max-bytes", type=int, default=64 << 20)
     p.add_argument("--listen", default="")
+    p.add_argument("--idle-exit", type=float, default=0,
+                   help="exit after this many seconds without requests (0: never)")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     asyncio.run(serve(a))

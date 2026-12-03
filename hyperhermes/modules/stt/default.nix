@@ -24,6 +24,13 @@
 # exploit would see the other agents' audio in flight, nothing else (no
 # network, no state, no credentials).
 #
+# On demand: the service exits after `idleExit` seconds without a request
+# (the model, ~2 GB, then sits in no process at all) and the socket, which
+# systemd keeps, starts it again on the next connection; that request
+# waits for the model load (measured on som: ready 2.7 s after the
+# connection, a 4 s note 8.2 s instead of 5.5 s warm), far within the
+# agents' client timeout below.
+#
 # If the server is down or refuses, hermes' gateway falls back to its own
 # local model (gateway/run_inbound_transcription.py,
 # transcribe_audio_local_fallback): `base` on CPU, as before.
@@ -118,6 +125,15 @@ in
         timeout and keep a worker from everyone else.
       '';
     };
+    idleExit = mkOption {
+      type = types.ints.unsigned;
+      default = 600;
+      description = ''
+        Seconds without a request (and without an open connection) after
+        which the server exits; the socket starts it again on the next
+        request, which waits for the model load. 0: stay up.
+      '';
+    };
     useForAgents = mkOption {
       type = types.bool;
       default = true;
@@ -176,8 +192,11 @@ in
           # hermes splits uploads above 25 MB (tools/transcription_chunking.py).
           "--max-bytes"
           (toString (32 * 1024 * 1024))
+          "--idle-exit"
+          (toString cfg.idleExit)
         ];
         DynamicUser = true;
+        # An idle exit is status 0: no restart, the socket waits.
         Restart = "on-failure";
         RestartSec = 5;
         # Below the agents: transcription waits rather than slowing them.
