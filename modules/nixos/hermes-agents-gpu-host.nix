@@ -79,6 +79,12 @@ in
 
   hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !a.lan) agents);
 
+  # The agents build with this host's nix-daemon (allowed-users = *), so no
+  # unsandboxed `__noChroot` builds (./nix-gc.nix's "relaxed" lets a build
+  # user see the whole host filesystem); strict refuses them outright. Their
+  # fixed-output builds' network: ./zt-eu-lan-guard/nix-build-egress.nix.
+  nix.settings.sandbox = lib.mkForce true;
+
   # Every agent-only account: no forwarding of any kind (the noLan users
   # get the same from the guard as well). stefan's is also Stefan's own
   # login (./users/stefan-vault.nix, his keys), left as it was.
