@@ -109,6 +109,27 @@ rec {
     user: home: acfg:
     lib.concatStringsSep "\n" (lib.mapAttrsToList envLine (agentEnv user home acfg));
 
+  # `bash` for the agent's tools: raises its own oom_score_adj to
+  # oom.toolScoreAdjust (never lowers it), then execs the real bash with
+  # the same arguments ($0 is the wrapper's path, as for any script), so
+  # tools are the kernel OOM killer's choice before the gateway whose
+  # cgroup they share (options.nix). -p: the wrapper itself reads no
+  # $BASH_ENV or imported functions; the real bash does, as before. A
+  # login shell named "-bash" by its caller becomes a plain one.
+  toolBash = pkgs.writeTextFile {
+    name = "hermes-tool-bash";
+    destination = "/bin/bash";
+    executable = true;
+    text = ''
+      #!${pkgs.bash}/bin/bash -p
+      if read -r __adj < /proc/self/oom_score_adj 2>/dev/null && [ "$__adj" -lt ${toString cfg.oom.toolScoreAdjust} ]; then
+        echo ${toString cfg.oom.toolScoreAdjust} > /proc/self/oom_score_adj 2>/dev/null || :
+      fi
+      unset __adj
+      exec -a "$0" ${pkgs.bash}/bin/bash "$@"
+    '';
+  };
+
   basePackages = with pkgs; [
     git
     curl
@@ -190,6 +211,9 @@ rec {
       path = [
         "${stateDir}/.venv"
         hermesPackage
+        # Before pkgs.bash: hermes runs every tool command through the
+        # first `bash` on PATH (options.nix, oom.toolScoreAdjust).
+        toolBash
         pkgs.bash
         pkgs.coreutils
         pkgs.git

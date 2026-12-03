@@ -590,6 +590,48 @@ let
         example = "4G";
         description = "MemoryMax= of container@<slot> (the slot's processes; not its nix builds).";
       };
+      memoryHigh = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "3G";
+        description = ''
+          MemoryHigh= of container@<slot>: above it the kernel throttles the
+          slot and reclaims (swaps) its memory, before memoryMax kills.
+        '';
+      };
+      memorySwapMax = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "4G";
+        description = "MemorySwapMax= of container@<slot>.";
+      };
+      oomScoreAdjust = mkOption {
+        type = types.nullOr (types.ints.between (-1000) 1000);
+        default = null;
+        example = 300;
+        description = ''
+          OOMScoreAdjust= of container@<slot>, inherited by every process in
+          the slot: positive makes them the kernel OOM killer's earlier
+          choice. Only raising works from inside a slot (its user namespace
+          may not lower it), so a negative value here is the floor for the
+          slot's own essentials too.
+        '';
+      };
+      managedOOMPreference = mkOption {
+        type = types.nullOr (
+          types.enum [
+            "none"
+            "avoid"
+            "omit"
+          ]
+        );
+        default = null;
+        description = ''
+          ManagedOOMPreference= of container@<slot>: whether systemd-oomd,
+          killing a whole cgroup under memory pressure, should skip
+          ("avoid": only as the last candidate; "omit": never) this slot.
+        '';
+      };
       memoryLow = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -1082,6 +1124,12 @@ in
             ];
           }
           // lib.optionalAttrs (slot.memoryMax != null) { MemoryMax = slot.memoryMax; }
+          // lib.optionalAttrs (slot.memoryHigh != null) { MemoryHigh = slot.memoryHigh; }
+          // lib.optionalAttrs (slot.memorySwapMax != null) { MemorySwapMax = slot.memorySwapMax; }
+          // lib.optionalAttrs (slot.oomScoreAdjust != null) { OOMScoreAdjust = slot.oomScoreAdjust; }
+          // lib.optionalAttrs (slot.managedOOMPreference != null) {
+            ManagedOOMPreference = slot.managedOOMPreference;
+          }
           // lib.optionalAttrs (slot.memoryLow != null) { MemoryLow = slot.memoryLow; }
           // lib.optionalAttrs (slot.cpuQuota != null) { CPUQuota = slot.cpuQuota; };
           # The veth's host side is the slot's v6 gateway, not an address

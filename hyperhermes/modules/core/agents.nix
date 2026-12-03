@@ -135,6 +135,19 @@ let
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./profile-env.py);
 
+  # Gateway and dashboard: never the first victim under memory pressure,
+  # while their tools are (options.nix, oom.*; the tools raise their own
+  # oom_score_adj through agent-config.nix's toolBash). OOMPolicy=continue:
+  # the kernel killing one tool process must not stop the whole unit
+  # (systemd's default `stop` would end the gateway and every turn with it).
+  # ManagedOOMPreference=avoid: systemd-oomd kills whole cgroups and takes
+  # an avoided one last, should the host ever let oomd watch its slice.
+  oomProtect = {
+    OOMScoreAdjust = cfg.oom.gatewayScoreAdjust;
+    OOMPolicy = "continue";
+    ManagedOOMPreference = "avoid";
+  };
+
   perUser =
     user: ucfg:
     let
@@ -158,6 +171,9 @@ let
         ${pkgs.gnused}/bin/sed -i -E '/^(export[[:space:]]+)?HERMES_MANAGED(_DIR)?=/d' "$env_file"
       '';
       unitEnv = rt.env // {
+        # Background terminal jobs start through $SHELL, not PATH's bash:
+        # the same OOM-raising wrapper (options.nix, oom.toolScoreAdjust).
+        SHELL = "${ac.toolBash}/bin/bash";
         HERMES_MANAGED_DIR = "${managedDirFor user ucfg}";
         # Only this unit runs the agent's gateway; cron workers, the CLI,
         # the TUI and Desktop wait for it instead of starting their own
@@ -465,6 +481,7 @@ let
             UMask = "0007";
             BindPaths = userTmpBinds;
           }
+          // oomProtect
           // hardening;
         };
 
@@ -546,6 +563,7 @@ let
             # Above the drain (60s) plus the exit flush (5s) and teardown.
             TimeoutStopSec = 120;
           }
+          // oomProtect
           // hardening;
         };
       };

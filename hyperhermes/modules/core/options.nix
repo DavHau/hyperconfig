@@ -191,6 +191,35 @@ in
         };
       };
 
+      oom = {
+        gatewayScoreAdjust = mkOption {
+          type = types.ints.between (-1000) 1000;
+          default = -100;
+          description = ''
+            OOMScoreAdjust= of every agent's gateway and dashboard unit: the
+            kernel OOM killer takes them after anything at 0 or above that
+            is not 10 % of RAM+swap larger (the units are uncapped, so a
+            leaking gateway must still be killable). Their unit also gets
+            ManagedOOMPreference=avoid.
+          '';
+        };
+        toolScoreAdjust = mkOption {
+          type = types.ints.between (-1000) 1000;
+          default = 300;
+          description = ''
+            oom_score_adj every shell the agent's terminal tool starts
+            raises itself to (foreground and background commands and what
+            they spawn: builds, browsers, servers): the tools share the
+            gateway's cgroup and would inherit its low value, so `bash` on
+            the units' PATH and $SHELL is a wrapper that raises it before
+            running the real bash. Raising needs no privilege; a tool can't
+            go below the gateway's value. Not covered, keeping the
+            gateway's value: execute_code's python and MCP servers, which
+            hermes starts directly.
+          '';
+        };
+      };
+
       homeEnvironment = mkOption {
         type = types.attrsOf types.str;
         default = { };
