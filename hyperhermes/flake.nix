@@ -249,6 +249,9 @@
         # Offline: `lazy: true` MCP servers register from the schema cache
         # (an absent ttlMs is no expiry hint).
         mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: chat uploads up to 1 GiB (streamed), the 16 MiB data-URL
+        # read-back, staged receipts on the TUI gateway's file.attach.
+        chat-upload-1g = import ./checks/chat-upload-1g { inherit pkgs hermesPackage; };
         # Offline: browser_vault fills a card only into a known processor's
         # card frame embedded directly in the bound checkout (CDP and the
         # Camofox page backend), after consent.

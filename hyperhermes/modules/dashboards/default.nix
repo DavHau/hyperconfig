@@ -473,7 +473,15 @@ in
                     proxy_cookie_domain ~.+ $host;
                     proxy_read_timeout 1h;
                     proxy_send_timeout 1h;
-                    client_max_body_size 256m;
+                    # Chat uploads up to 1 GiB (core's hermes-chat-upload-1g
+                    # patch; hermes' own cap is 1 GiB + 64 KiB of multipart
+                    # framing). Bodies stream to hermes as they arrive (no
+                    # nginx temp file, no wait for the whole body; hermes
+                    # spools to disk itself); a slow link gets 10 min between
+                    # two reads instead of 60 s.
+                    client_max_body_size 1100m;
+                    proxy_request_buffering off;
+                    client_body_timeout 10m;
                   '';
                 };
                 # The two that start a sign-in (the header).

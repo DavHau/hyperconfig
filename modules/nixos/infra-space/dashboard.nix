@@ -79,7 +79,11 @@ let
       proxy_cookie_domain ~.+ $host;
       proxy_read_timeout 1h;
       proxy_send_timeout 1h;
-      client_max_body_size 256m;
+      # Chat uploads up to 1 GiB, streamed to hermes (as the agents'
+      # dashboards: hyperhermes/modules/dashboards).
+      client_max_body_size 1100m;
+      proxy_request_buffering off;
+      client_body_timeout 10m;
     '';
   };
   # clan-secret-prompt's page (./secret-prompt), Dave's session checked first

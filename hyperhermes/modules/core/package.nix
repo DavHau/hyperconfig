@@ -95,6 +95,10 @@ let
     # startup (mcp 2.x reports an absent ttlMs as 0 = expired cache).
     # Order-free: touches only mcp_tool.py's list pagination.
     ./patches/hermes-mcp-lazy-absent-ttl.patch
+    # Chat uploads up to 1 GiB (streamed, spooled to disk), the upload route
+    # on every surface and staged receipts on the TUI gateway's file.attach.
+    # After the resume/notify patches (shares web_server.py, methods_prompt.py).
+    ./patches/hermes-chat-upload-1g.patch
   ];
   patchHermesWheel = _final: prev: {
     hermes-agent = prev.hermes-agent.overrideAttrs (old: {

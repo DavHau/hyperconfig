@@ -1,0 +1,425 @@
+hermes v0.23.0: chat file uploads up to 1 GiB, never held in memory.
+
+Upstream: WEBAPP_ATTACHMENT_MAX_BYTES = 16 MiB caps /api/chat/file-upload
+(the browser's pick/drop staging), its request-body middleware, the
+staged_upload receipt and the read-back as a base64 data URL; the route
+only exists on the gateway's Webapp surface. Hermes Desktop on a remote
+dashboard (Dave's agents) instead reads the whole file into the renderer
+and sends it as one base64 data URL in a single /api/ws frame (256 MiB
+Electron cap, 384 MiB frame cap, ~2.4x the file in RAM on both ends).
+Dave could not attach anything large from any frontend.
+
+This patch:
+- WEBAPP_ATTACHMENT_MAX_BYTES = 1 GiB (body cap = that + 64 KiB). The
+  upload is spooled to disk by Starlette (SpooledTemporaryFile rolls
+  over at 1 MiB) and published by a 1 MiB-chunk copy into
+  $HERMES_HOME/uploads/ (pruned after 7 days, as upstream).
+- New WEBAPP_DATA_URL_MAX_BYTES = 16 MiB: the base64 read-back
+  (/api/fs/read-data-url, image sends, history image dedupe) keeps
+  upstream's cap; it builds the whole data URL in memory.
+- The staged receipt's copy into the session's attachments/ streams in
+  1 MiB chunks and counts the bytes against the cap as it goes (was a
+  whole read into memory up to the cap).
+- /api/chat/file-upload (and its early body cap) on every surface, the
+  standalone `hermes dashboard` included: Hermes Desktop's remote attach
+  can stream a file there. Same auth as every other /api route.
+- The TUI gateway's file.attach (the dashboard's /api/ws) accepts the
+  route's staged_upload receipt, as the gateway's file.attach already
+  does; only a receipt of the session's own profile home.
+- The streamed managed upload (/api/files/upload-stream: Files page,
+  backup import) takes the same 1 GiB cap (_MANAGED_UPLOAD_MAX_BYTES);
+  _MANAGED_FILE_MAX_BYTES (100 MiB) still caps the whole-file reads.
+
+Tests: tests/hermes_cli/test_chat_upload_1g.py (new); updated
+test_web_server_surface.py (upload route on every surface) and
+test_webapp_uploads.py (read-back cap is the data-URL cap).
+
+diff --git a/hermes_cli/web_routers/files.py b/hermes_cli/web_routers/files.py
+index 9f2e5e3b..a8a3e80e 100644
+--- a/hermes_cli/web_routers/files.py
++++ b/hermes_cli/web_routers/files.py
+@@ -898,12 +898,12 @@ async def stream_upload_to_path(
+     """Stream a multipart upload to ``target`` in chunks; returns bytes written.
+ 
+     Writes a sibling temp file first so a partial/aborted upload never clobbers
+-    an existing file, enforces ``_MANAGED_FILE_MAX_BYTES`` as it goes (413
++    an existing file, enforces ``_MANAGED_UPLOAD_MAX_BYTES`` as it goes (413
+     ``too_large``), then atomically renames into place. The temp file is
+     removed on EVERY non-success exit — including asyncio.CancelledError when a
+     browser aborts a large upload mid-stream.
+     """
+-    from hermes_cli.web_server import _MANAGED_FILE_MAX_BYTES, _UPLOAD_CHUNK_BYTES
++    from hermes_cli.web_server import _MANAGED_UPLOAD_MAX_BYTES, _UPLOAD_CHUNK_BYTES
+     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
+     tmp_path = Path(tmp_name)
+     total = 0
+@@ -915,7 +915,7 @@ async def stream_upload_to_path(
+                 if not chunk:
+                     break
+                 total += len(chunk)
+-                if total > _MANAGED_FILE_MAX_BYTES:
++                if total > _MANAGED_UPLOAD_MAX_BYTES:
+                     raise HTTPException(status_code=413, detail=too_large)
+                 # Only the read stays on the event loop, so an abort still reaches the cleanup below.
+                 await asyncio.to_thread(out.write, chunk)
+diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
+index 6d9333a1..29582de1 100644
+--- a/hermes_cli/web_server.py
++++ b/hermes_cli/web_server.py
+@@ -35,7 +35,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+ if str(PROJECT_ROOT) not in sys.path:
+     sys.path.insert(0, str(PROJECT_ROOT))
+ 
+-from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES
++from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES, WEBAPP_DATA_URL_MAX_BYTES
+ from hermes_cli.config import load_config
+ from hermes_cli.version_info import get_version_info
+ 
+@@ -657,7 +657,11 @@ elif _GATEWAY_HEALTH_TIMEOUT > _GATEWAY_HEALTH_TIMEOUT_MAX:
+ 
+ 
+ _MANAGED_FILE_MAX_BYTES = 100 * 1024 * 1024
+-_FS_DATA_URL_MAX_BYTES = WEBAPP_ATTACHMENT_MAX_BYTES
++# hyperhermes: a streamed multipart upload (/api/files/upload-stream, the
++# dashboard's Files page) never sits in memory, so it takes the attachment cap;
++# _MANAGED_FILE_MAX_BYTES stays the cap of the whole-file (base64) reads.
++_MANAGED_UPLOAD_MAX_BYTES = WEBAPP_ATTACHMENT_MAX_BYTES
++_FS_DATA_URL_MAX_BYTES = WEBAPP_DATA_URL_MAX_BYTES
+ # Multipart uploads stream to a temp file in fixed chunks and rename into
+ # place: constant memory, no base64 inflation, no proxy body-size 502s (NS-501).
+ _UPLOAD_CHUNK_BYTES = 1024 * 1024
+@@ -816,7 +820,11 @@ from hermes_cli.web_server_surface import route_on as _route_on
+ 
+ app.include_router(_files_routes.router)
+ # The Webapp's routes exist only on the surfaces whose policy names them (404 elsewhere).
+-app.include_router(_upload_routes.router, dependencies=[_Depends(_route_on("browser_files"))])
++# hyperhermes: the chat upload route on every surface (the standalone dashboard too): Hermes
++# Desktop's remote attach streams a file there and attaches it by its staged_upload receipt,
++# instead of sending the whole file as a base64 data URL in one WebSocket frame. Same auth as
++# every other /api route; the body cap below (web_upload_limit) applies everywhere too.
++app.include_router(_upload_routes.router)
+ app.include_router(_desktop_plugin_routes.router, dependencies=[_Depends(_route_on("desktop_plugins"))])
+ app.include_router(_git_routes.router)
+ app.include_router(_local_models_routes.router)
+diff --git a/hermes_cli/web_upload_limit.py b/hermes_cli/web_upload_limit.py
+index 0e8dcdba..967b7e97 100644
+--- a/hermes_cli/web_upload_limit.py
++++ b/hermes_cli/web_upload_limit.py
+@@ -42,7 +42,8 @@ class ChatFileUploadLimitMiddleware:
+             path = path[len(root) :]
+         body_max = _BODY_MAX_BYTES.get(path)
+         if (scope["type"] != "http" or scope["method"] != "POST" or body_max is None
+-                or not policy(getattr(scope.get("app"), "state", None)).browser_files):
++                or not (path == "/api/chat/file-upload"  # hyperhermes: served on every surface
++                        or policy(getattr(scope.get("app"), "state", None)).browser_files)):
+             await self.app(scope, receive, send)
+             return
+ 
+diff --git a/hermes_constants.py b/hermes_constants.py
+index 32dbd53c..3e88f7b7 100644
+--- a/hermes_constants.py
++++ b/hermes_constants.py
+@@ -22,11 +22,13 @@ _HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar("_HERMES_HOME_OVERR
+ INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
+ DEFAULT_INDICATOR_STYLE: str = "kaomoji"
+ 
+-# Browser-hosted attachments are staged on the Hermes host and then read back
+-# as a base64 data URL for the normal remote attachment RPC. Keep the upload
+-# and read-back boundaries identical so a successful picker/drop can always be
+-# attached afterward.
+-WEBAPP_ATTACHMENT_MAX_BYTES: int = 16 * 1024 * 1024
++# Browser-hosted attachments are staged on the Hermes host (spooled to disk,
++# never held whole in memory) and attached from there by their staged_upload
++# receipt (a streamed file copy). hyperhermes: 1 GiB, upstream 16 MiB.
++WEBAPP_ATTACHMENT_MAX_BYTES: int = 1024 * 1024 * 1024
++# A file read back whole as a base64 data URL (/api/fs/read-data-url: image
++# sends, previews) is built in memory: it keeps upstream's 16 MiB.
++WEBAPP_DATA_URL_MAX_BYTES: int = 16 * 1024 * 1024
+ 
+ 
+ def set_hermes_home_override(path: str | Path | None) -> Token:
+diff --git a/tests/hermes_cli/test_chat_upload_1g.py b/tests/hermes_cli/test_chat_upload_1g.py
+new file mode 100644
+index 00000000..9079dd64
+--- /dev/null
++++ b/tests/hermes_cli/test_chat_upload_1g.py
+@@ -0,0 +1,160 @@
++"""hyperhermes: chat uploads up to 1 GiB (hermes-chat-upload-1g.patch).
++
++- ``/api/chat/file-upload`` takes WEBAPP_ATTACHMENT_MAX_BYTES (1 GiB) on every surface, spooled to
++  disk by Starlette and published by a chunked copy: a large upload never sits in memory;
++- the base64 read-back (``/api/fs/read-data-url``) keeps its 16 MiB cap;
++- ``file.attach`` on the TUI gateway (the standalone dashboard's /api/ws, Hermes Desktop's remote
++  connection) redeems the route's ``staged_upload`` receipt: a streamed copy, capped as it goes,
++  only from the session's own profile home.
++"""
++from __future__ import annotations
++
++import sys
++import threading
++import types
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++
++from hermes_cli import web_server
++from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES, WEBAPP_DATA_URL_MAX_BYTES
++
++_SESSION_HEADER = "X-Hermes-Session-Token"
++
++
++def test_caps():
++    assert WEBAPP_ATTACHMENT_MAX_BYTES == 1024 ** 3
++    assert web_server._FS_DATA_URL_MAX_BYTES == WEBAPP_DATA_URL_MAX_BYTES == 16 * 1024 ** 2
++    assert web_server._MANAGED_UPLOAD_MAX_BYTES == WEBAPP_ATTACHMENT_MAX_BYTES
++    from hermes_cli.web_upload_limit import CHAT_FILE_BODY_MAX_BYTES
++    assert CHAT_FILE_BODY_MAX_BYTES == WEBAPP_ATTACHMENT_MAX_BYTES + 64 * 1024
++
++
++@pytest.fixture
++def dashboard(tmp_path: Path, monkeypatch):
++    """The standalone dashboard surface (no ui_surface, no gateway runner)."""
++    home = tmp_path / "hermes-home"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(web_server, "_SESSION_TOKEN", "upload-test-token")
++    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
++    monkeypatch.setattr(web_server.app.state, "bound_host", "127.0.0.1", raising=False)
++    for key in ("ui_surface", "gateway_runner"):
++        if hasattr(web_server.app.state, key):
++            monkeypatch.delattr(web_server.app.state, key)
++    with TestClient(web_server.app, base_url="http://127.0.0.1") as client:
++        client.headers[_SESSION_HEADER] = "upload-test-token"
++        yield home, client
++
++
++class _Chunks:
++    """A file-like body of *size* bytes produced in chunks, never held whole."""
++
++    def __init__(self, size: int):
++        self.left = size
++
++    def read(self, n: int = -1) -> bytes:
++        n = self.left if n is None or n < 0 else min(n, self.left)
++        n = min(n, 1024 * 1024)
++        self.left -= n
++        return b"x" * n
++
++
++def test_dashboard_accepts_an_upload_over_upstreams_16_mib(dashboard):
++    """The standalone dashboard (Hermes Desktop's remote connections) serves the route; a file
++    over upstream's cap lands whole in uploads/. (The server's memory under a 1 GiB upload is
++    measured against a real uvicorn: TestClient builds the request body in memory itself.)"""
++    home, client = dashboard
++    size = 24 * 1024 * 1024 + 7
++    response = client.post(
++        "/api/chat/file-upload", files={"file": ("big.bin", _Chunks(size), "application/octet-stream")})
++    assert response.status_code == 200, response.text
++    body = response.json()
++    assert body["size"] == size
++    assert Path(body["path"]).stat().st_size == size
++    assert Path(body["path"]).parent == home / "uploads"
++
++
++def test_the_body_cap_still_refuses_early(dashboard, monkeypatch):
++    _home, client = dashboard
++    response = client.post(
++        "/api/chat/file-upload",
++        content=b"",
++        headers={"Content-Type": "multipart/form-data; boundary=x",
++                 "Content-Length": str(WEBAPP_ATTACHMENT_MAX_BYTES + 128 * 1024)},
++    )
++    assert response.status_code == 413
++
++
++def test_data_url_read_back_keeps_16_mib(dashboard):
++    home, client = dashboard
++    response = client.post(
++        "/api/chat/file-upload",
++        files={"file": ("over.bin", _Chunks(WEBAPP_DATA_URL_MAX_BYTES + 1), "application/octet-stream")})
++    assert response.status_code == 200
++    read_back = client.get("/api/fs/read-data-url", params={"path": response.json()["path"]})
++    assert read_back.status_code == 413
++
++
++def _tui_session(workspace: Path, home: Path) -> dict:
++    """A TUI gateway session as tests/tui_gateway/test_tui_gateway_server.py builds one."""
++    return {
++        "agent": types.SimpleNamespace(), "session_key": "session-key", "history": [],
++        "history_lock": threading.Lock(), "history_version": 0, "running": False,
++        "attached_images": [], "image_counter": 0, "cols": 80, "slash_worker": None,
++        "show_reasoning": False, "tool_progress_mode": "all",
++        "cwd": str(workspace), "profile_home": str(home),
++    }
++
++
++def test_tui_file_attach_redeems_a_staged_receipt(dashboard, tmp_path, monkeypatch):
++    home, client = dashboard
++    from tui_gateway import server
++    upload = client.post("/api/chat/file-upload", files={"file": ("notes.txt", b"hello", "text/plain")})
++    receipt = upload.json().get("staged_upload")
++    assert receipt, upload.json()
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    fake_cli = types.ModuleType("cli")
++    fake_cli._detect_file_drop = lambda raw: None
++    fake_cli._split_path_input = lambda raw: (raw, "")
++    fake_cli._resolve_attachment_path = lambda raw: Path(raw) if Path(raw).exists() else None
++    monkeypatch.setitem(sys.modules, "cli", fake_cli)
++    server._sessions["sid"] = _tui_session(workspace, home)
++    try:
++        resp = server.handle_request({"id": "1", "method": "file.attach", "params": {
++            "session_id": "sid", "name": "notes.txt", "staged_upload": receipt}})
++        assert resp["result"]["attached"] is True, resp
++        stored = Path(resp["result"]["path"])
++        assert stored.parent == home / "attachments" and stored.read_bytes() == b"hello"
++
++        other = tmp_path / "other-home"
++        other.mkdir()
++        server._sessions["sid"] = _tui_session(workspace, other)
++        refused = server.handle_request({"id": "2", "method": "file.attach", "params": {
++            "session_id": "sid", "name": "notes.txt", "staged_upload": receipt}})
++        assert "error" in refused and "another profile" in refused["error"]["message"]
++    finally:
++        server._sessions.pop("sid", None)
++
++
++def test_capped_copy_streams_and_stops_at_the_cap(tmp_path, monkeypatch):
++    source = tmp_path / "src.bin"
++    source.write_bytes(b"y" * (3 * 1024 * 1024))
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    session = _tui_session(workspace, tmp_path / "home")
++    fake_cli = types.ModuleType("cli")
++    fake_cli._detect_file_drop = lambda raw: None
++    fake_cli._split_path_input = lambda raw: (raw, "")
++    fake_cli._resolve_attachment_path = lambda raw: Path(raw)
++    monkeypatch.setitem(sys.modules, "cli", fake_cli)
++    from tui_gateway import server
++    stored, uploaded = server._stage_session_file_attachment(
++        session, raw_path=str(source), data_url="", name="src.bin", max_bytes=4 * 1024 * 1024, staged=True)
++    assert uploaded and stored.stat().st_size == source.stat().st_size
++    with pytest.raises(ValueError, match="too large"):
++        server._stage_session_file_attachment(
++            session, raw_path=str(source), data_url="", name="src.bin", max_bytes=1024 * 1024, staged=True)
++    assert sorted(p.name for p in (tmp_path / "home" / "attachments").iterdir()) == ["src.bin"]
+diff --git a/tests/hermes_cli/test_web_server_surface.py b/tests/hermes_cli/test_web_server_surface.py
+index 0c2a481f..fe5e5124 100644
+--- a/tests/hermes_cli/test_web_server_surface.py
++++ b/tests/hermes_cli/test_web_server_surface.py
+@@ -73,22 +73,20 @@ def test_the_standalone_dashboard_and_serve_have_neither_web_access_nor_browser_
+     monkeypatch.setattr(web_server.app.state, "serves_spa", serves_spa, raising=False)
+     client = _owner_client()
+ 
+-    assert _browser_file_statuses(client) == (404, 404)
++    # hyperhermes: the chat upload route serves on every surface (Hermes Desktop's remote attach).
++    assert _browser_file_statuses(client) == (200, 404)
+     assert _web_access_statuses(client) == [404] * len(WEB_ACCESS)
+-    assert not (get_hermes_home() / "uploads").exists()
++    assert (get_hermes_home() / "uploads").is_dir()
+ 
+ 
+ def test_the_gateways_own_listener_serves_web_access_but_not_the_browser_file_routes(monkeypatch):
+     """With the Webapp off, native Desktop's Web Access pane works on the gateway's listener; the
+     browser's file routes, which only the Webapp calls, are not there."""
+-    from hermes_constants import get_hermes_home
+-
+     native = native_desktop_client(monkeypatch)
+ 
+     assert native.get("/api/webapp-access/status").status_code == 200
+     assert native.post("/api/webapp-access/start", json={}).status_code == 422  # reached its handler
+-    assert _browser_file_statuses(native) == (404, 404)
+-    assert not (get_hermes_home() / "uploads").exists()
++    assert _browser_file_statuses(native) == (200, 404)  # hyperhermes: upload on every surface
+ 
+ 
+ def test_the_webapp_serves_web_access_and_the_browser_file_routes(monkeypatch):
+diff --git a/tests/hermes_cli/test_webapp_uploads.py b/tests/hermes_cli/test_webapp_uploads.py
+index f9cac031..1d1082ea 100644
+--- a/tests/hermes_cli/test_webapp_uploads.py
++++ b/tests/hermes_cli/test_webapp_uploads.py
+@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
+ 
+ from hermes_cli import profiles, staged_uploads, web_server
+ from hermes_cli.web_routers import uploads
+-from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES, mark_named_profile_deleted
++from hermes_constants import WEBAPP_ATTACHMENT_MAX_BYTES, WEBAPP_DATA_URL_MAX_BYTES, mark_named_profile_deleted
+ 
+ 
+ _SESSION_HEADER = "X-Hermes-Session-Token"
+@@ -266,7 +266,9 @@ def test_browser_file_cleanup_failure_preserves_primary_staging_error(
+ def test_largest_browser_upload_is_readable_by_attachment_flow(
+     tmp_path: Path, monkeypatch
+ ):
+-    payload = b"x" * WEBAPP_ATTACHMENT_MAX_BYTES
++    # hyperhermes: the base64 read-back keeps its own 16 MiB cap (an image send); a larger staged
++    # file is attached by its staged_upload receipt, a streamed copy.
++    payload = b"x" * WEBAPP_DATA_URL_MAX_BYTES
+     with _client(tmp_path, monkeypatch) as client:
+         upload = client.post(
+             "/api/chat/file-upload",
+diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
+index c7e939d3..5addeaa7 100644
+--- a/tui_gateway/methods_prompt.py
++++ b/tui_gateway/methods_prompt.py
+@@ -1123,11 +1123,22 @@ def _(rid, params: dict) -> dict:
+         return err
+     raw, data_url, name = (
+         str(params.get(k, "") or "").strip() for k in ("path", "data_url", "name"))
+-    if not raw and not data_url:
++    staged_upload = params.get("staged_upload")
++    if not raw and not data_url and not staged_upload:
+         return _err(rid, 4015, "path or data_url required")
+     try:
+-        stored_path, uploaded = _stage_session_file_attachment(
+-            session, raw_path=raw, data_url=data_url, name=name)
++        if staged_upload:
++            # hyperhermes: a file streamed to /api/chat/file-upload (Hermes Desktop's remote attach
++            # of a large file), redeemed by its receipt as the gateway's file.attach does. This
++            # socket may already attach any path on this host, so the receipt widens nothing.
++            from hermes_cli.staged_uploads import parse_staged_upload
++            raw_home, _ = parse_staged_upload(staged_upload)
++            if Path(raw_home).resolve() != Path(session.get("profile_home") or _launch_home()).resolve():
++                return _err(rid, 4015, "staged upload belongs to another profile")
++            stored_path, uploaded = _stage_browser_file_attachment(session, staged_upload, name)
++        else:
++            stored_path, uploaded = _stage_session_file_attachment(
++                session, raw_path=raw, data_url=data_url, name=name)
+         ref_path = _attachment_ref_path(session, stored_path)
+         return _ok(rid, {
+             "attached": True, "name": stored_path.name, "path": str(stored_path),
+diff --git a/tui_gateway/prompt_attachments.py b/tui_gateway/prompt_attachments.py
+index b43006ae..df08cea2 100644
+--- a/tui_gateway/prompt_attachments.py
++++ b/tui_gateway/prompt_attachments.py
+@@ -304,8 +304,9 @@ def _stage_session_file_attachment(
+     if resolved is not None:
+         if _referenced_in_place(session, resolved, workspace, staged=staged):
+             return resolved, False
+-        # Without a cap the copy below streams the file, so its size never reaches memory.
+-        payload = None if max_bytes is None else _read_attachment_bytes(resolved, max_bytes)
++        # The copy below streams the file (capped at max_bytes as it goes), so its size never
++        # reaches memory: a browser upload may be up to 1 GiB (hyperhermes).
++        payload = None
+         filename = resolved.name
+     else:
+         if not data_url:
+@@ -344,9 +345,15 @@ def _stage_session_file_attachment(
+     try:
+         with upload:
+             if payload is None:
+-                import shutil as _shutil
+                 with resolved.open("rb") as source:
+-                    _shutil.copyfileobj(source, upload, 1024 * 1024)
++                    copied = 0
++                    while chunk := source.read(1024 * 1024):
++                        copied += len(chunk)
++                        # Bound the actual bytes, not just stat(): the source can grow meanwhile.
++                        if max_bytes is not None and copied > max_bytes:
++                            raise ValueError(_too_large(
++                                "attachment", os.fstat(source.fileno()).st_size, max_bytes))
++                        upload.write(chunk)
+             else:
+                 upload.write(payload)
+     except Exception:
