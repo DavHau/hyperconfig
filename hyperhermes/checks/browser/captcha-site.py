@@ -5,6 +5,9 @@
                  those selected hides the widget and shows "Verification Success"; anything else
                  shows "wrong: <tiles>" and clears the selection.
   /captcha-tall  the same widget, 4000 px tall: no viewport screenshot holds it.
+  /enterprise    a login page whose cross-origin frame (localhost) holds a reCAPTCHA Enterprise
+                 checkbox frame (its URL has /recaptcha/enterprise/anchor, as Google serves an
+                 Enterprise sitekey): ticking #recaptcha-anchor marks it checked and counts as solved.
   /plain         a page without a captcha.
   /v1/...        a stand-in for the captcha model (OpenAI-compatible chat completions). It answers
                  the grid question with cells [1, 5, 9] and the pixel question with the centres of
@@ -70,6 +73,26 @@ document.getElementById('v').onclick = () => {{
 </script>
 </body></html>""".encode()
 
+ENTERPRISE = b"""<!doctype html><html><head><title>login</title></head><body>
+<h1>Log in</h1><p>Phone number</p>
+<iframe id="login" src="http://localhost:PORT/enterprise-wrap" width="420" height="200" style="border:0"></iframe>
+</body></html>"""
+ENTERPRISE_WRAP = b"""<!doctype html><html><body style="margin:0">
+<iframe title="reCAPTCHA" width="304" height="78" style="border:0"
+  src="http://127.0.0.1:PORT/recaptcha/enterprise/anchor?ar=1&k=6LeTEST&co=aHR0cDovL2xvY2FsaG9zdA..&hl=en&size=normal"></iframe>
+</body></html>"""
+ANCHOR = b"""<!doctype html><html><head><style>
+body { margin: 0; font-family: sans-serif; }
+#recaptcha-anchor { display: inline-block; width: 24px; height: 24px; margin: 26px 12px; border: 2px solid #c1c1c1; cursor: pointer; }
+#recaptcha-anchor.recaptcha-checkbox-checked { background: #1a73e8; }
+</style></head><body>
+<span id="recaptcha-anchor" role="checkbox" aria-checked="false" tabindex="0"></span><label>I'm not a robot</label>
+<script>
+const a = document.getElementById('recaptcha-anchor');
+a.onclick = () => { a.classList.add('recaptcha-checkbox-checked'); a.setAttribute('aria-checked', 'true'); fetch('/solved', { method: 'POST' }); };
+</script>
+</body></html>"""
+
 PLAIN = b"<!doctype html><html><head><title>plain</title></head><body><p>No captcha here.</p></body></html>"
 
 
@@ -127,6 +150,11 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/captcha-tall":
             # The widget taller than any viewport: the driver would photograph the element itself.
             self._send(200, CAPTCHA.replace(b"height: " + str(HEIGHT).encode() + b"px", b"height: 4000px"), "text/html")
+        # (the anchor's query is decorative: it only makes the src look like Google's)
+        elif self.path in ("/enterprise", "/enterprise-wrap") or self.path.startswith("/recaptcha/enterprise/anchor?"):
+            port = str(self.server.server_address[1]).encode()
+            page = ANCHOR if self.path.startswith("/recaptcha/") else (ENTERPRISE if self.path == "/enterprise" else ENTERPRISE_WRAP)
+            self._send(200, page.replace(b"PORT", port), "text/html")
         elif self.path == "/plain":
             self._send(200, PLAIN, "text/html")
         elif self.path == "/state":

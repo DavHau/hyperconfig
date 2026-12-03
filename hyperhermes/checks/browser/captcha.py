@@ -75,6 +75,15 @@ def captcha(site):
     check(page_text(A, "picked") == "1,5,9", "the browser clicked tiles 1, 5 and 9, then Verify")
     check(page_text(A, "result") == "Verification Success", "the page accepted the answer")
 
+    # reCAPTCHA Enterprise (its frames under /recaptcha/enterprise/), a cross-origin frame down.
+    requests.get(site + "/state", timeout=10)
+    check(call(A, "browser_navigate", url=site + "/enterprise").get("success") is True, "the Enterprise login page loads")
+    out = call(A, "browser_solve_captcha")
+    check(out.get("status") == "solved" and out.get("vendor") == "recaptcha",
+          "an Enterprise reCAPTCHA checkbox in a nested frame is found and ticked")
+    check(requests.get(site + "/state", timeout=10).json().get("result") == "Verification Success",
+          "the checkbox frame shows it was ticked")
+
     check(call(A, "browser_navigate", url=site + "/plain").get("success") is True, "a page without a captcha loads")
     out = call(A, "browser_solve_captcha")
     check(out.get("success") is False and out.get("status") == "no_captcha", "the tool reports no_captcha")

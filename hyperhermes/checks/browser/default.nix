@@ -20,7 +20,9 @@
 # local 3x3 grid captcha, with a stand-in for the model that answers only a
 # request carrying an image and no tools: the browser clicks the right tiles
 # and Verify, and the tool reports solved; on a page without a captcha it
-# reports no_captcha. Another camofox userId cannot solve on her tab.
+# reports no_captcha. A reCAPTCHA Enterprise checkbox (its frame under
+# /recaptcha/enterprise/) in a cross-origin frame is found and ticked.
+# Another camofox userId cannot solve on her tab.
 #
 # Vault: hermes' browser_vault save_login and fill (through the plugin's
 # page backend, upstream since hermes v0.23.0) read the origin of alice's tab and

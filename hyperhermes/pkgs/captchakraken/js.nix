@@ -47,8 +47,26 @@ buildNpmPackage (finalAttrs: {
 
   # The driver asks the engine to POST each solve's outcome to the
   # endpoint; the patched engine refuses, so the spawn is skipped as well.
+  #
+  # reCAPTCHA Enterprise (a sitekey of Google's paid tier, common on shop
+  # logins) serves the same widget from /recaptcha/enterprise/ instead of
+  # /recaptcha/api2/; this version's table names only api2, so such a widget
+  # was "no captcha". Upstream's table gained both paths in 5.x
+  # (captchakraken.config.json); the same entries here, frames and verdict
+  # endpoints.
   postInstall = ''
     pkg=$out/lib/node_modules/captchakraken
+    substituteInPlace $pkg/dist/selectors.js \
+      --replace-fail \
+        "challenge: ['iframe[src*=\"recaptcha/api2/bframe\"]']," \
+        "challenge: ['iframe[src*=\"recaptcha/api2/bframe\"]', 'iframe[src*=\"recaptcha/enterprise/bframe\"]']," \
+      --replace-fail \
+        "checkbox: ['iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"])']," \
+        "checkbox: ['iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"])', 'iframe[src*=\"recaptcha/enterprise/anchor\"]:not([src*=\"size=invisible\"])'],"
+    substituteInPlace $pkg/dist/verdicts.js \
+      --replace-fail \
+        "{ marker: '/recaptcha/api2/reload', read: newBoard }," \
+        "{ marker: '/recaptcha/api2/reload', read: newBoard }, { marker: '/recaptcha/enterprise/userverify', read: userVerify }, { marker: '/recaptcha/enterprise/reload', read: newBoard },"
     substituteInPlace $pkg/dist/solver.js --replace-fail \
       "process.env.CAPTCHA_REPORT_OUTCOME === '0'" "true"
     ${lib.getExe python3} - $pkg/package.json <<'EOF'
