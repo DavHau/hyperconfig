@@ -101,6 +101,10 @@ let
     '') units}
     exit 0
   '';
+  fpvPaused = {
+    wantedBy = lib.mkForce [ ];
+    serviceConfig.ExecCondition = lib.mkForce "${pkgs.coreutils}/bin/false";
+  };
 in
 {
   systemd.services.memory-priorities = {
@@ -136,6 +140,13 @@ in
     MemoryMax = "8G";
     MemorySwapMax = "2G";
   };
+  # fpv is paused (Dave, 2026-12-04): its gateway, dashboard and the boot
+  # starter never run, at boot, on a deploy or through a dashboard
+  # connection (a failing ExecCondition skips the start, no restart loop).
+  # Resume: delete this and deploy.
+  systemd.services."hermes-agent-fpv" = fpvPaused;
+  systemd.services."hermes-dashboard-fpv" = fpvPaused;
+  systemd.services."hermes-dashboard-pending-fpv" = fpvPaused;
 
   # The slots (memoryMax/memoryHigh/memorySwapMax of each go into
   # ./configuration.nix once their budgets are settled). asof: its
