@@ -24,7 +24,9 @@
 # with a spaced value; alice's `remote` CLI lists her targets; one
 # config merge covers the home's and the profiles' config.yaml, drops an
 # MCP server whose store command is gone and keeps the owner's own, and
-# the unit's start timeout fits a fleet-wide restart.
+# the unit's start timeout fits a fleet-wide restart; the units get their
+# MemoryHigh (host default, per-agent override, none) and config.yaml the
+# matching transcript-shedding budget and the malloc arena cap.
 { pkgs, self }:
 let
   seededSkill = pkgs.writeTextDir "SKILL.md" "---\nname: notes\ndescription: seeded\n---\nseed v1\n";
@@ -33,6 +35,7 @@ let
   hlib = self.lib;
   secret = "/run/hh-secrets/alice-token";
   envOf = user: "${hlib.stateDir user}/.hermes/.env";
+  confOf = user: "${hlib.stateDir user}/.hermes/config.yaml";
   profilesOf = user: "${hlib.stateDir user}/.hermes/profiles";
   baseUrl = "http://127.0.0.1:9/teamclaude";
   portOf = user: toString (hlib.dashboardPortFor user);
@@ -77,7 +80,15 @@ pkgs.testers.runNixOSTest {
           };
         };
       };
-      agents.bob.uid = 1002;
+      agents.bob = {
+        uid = 1002;
+        memoryHigh.gateway = 800;
+        memoryHigh.dashboard = null;
+        settings.agent.agent_cache = {
+          memory_high_mb = 300;
+          max_size = 64;
+        };
+      };
     };
 
     # A runtime secret file outside the store, as a deployment's secret
@@ -322,6 +333,24 @@ pkgs.testers.runNixOSTest {
         out = as_alice(f"PATH={unit_path('alice')} remote box help")
         assert "says hello" in out, out
         machine.fail(f"PATH={unit_path('bob')} command -v remote")
+
+    with subtest("memoryHigh: unit caps, the shedding budget and the arena cap"):
+        def prop(unit, p):
+            return machine.succeed(f"systemctl show -p {p} --value {unit}").strip()
+        assert prop("hermes-agent-alice", "MemoryHigh") == str(768 * 1024 * 1024)
+        assert prop("hermes-dashboard-alice", "MemoryHigh") == str(500 * 1024 * 1024)
+        assert prop("hermes-agent-bob", "MemoryHigh") == str(800 * 1024 * 1024)
+        assert prop("hermes-dashboard-bob", "MemoryHigh") == "infinity"
+        for unit in ("hermes-agent-alice", "hermes-dashboard-alice", "hermes-agent-bob", "hermes-dashboard-bob"):
+            assert prop(unit, "MemoryMax") == "infinity", unit
+        # (The container test's cgroup has no memory controller delegated, so
+        # memory.high itself is not there to read.)
+        # bob's own memory_high_mb wins over the one from his MemoryHigh.
+        for conf_file, budget in (("${confOf "alice"}", 499), ("${confOf "bob"}", 300)):
+            conf = machine.succeed(f"cat {conf_file}")
+            assert "malloc_arena_max: 2" in conf, conf
+            assert f"memory_high_mb: {budget}" in conf, conf
+        assert "max_size: 64" in machine.succeed("cat ${confOf "bob"}")
 
     with subtest("dashboardDropEnv keys are dropped before the dashboard starts"):
         machine.succeed("runuser -u alice -- sh -c 'echo HH_DROP_ME=x >> ${envOf "alice"}'")

@@ -169,6 +169,34 @@ in
     }) data)
     # The gpu-host skill: the agents with an account on vit.
     (lib.mapAttrs (_: _: { skillDirs = [ "${gpuSkill}/share/skills" ]; }) gpuUsers)
+    # MemoryHigh (MiB) above hyperhermes' defaults (gateway 768, dashboard
+    # 500), for the units whose tool work (builds, evals, language servers
+    # run in the unit's cgroup) peaked above them: the journal's "memory
+    # peak" of 2026-11-23..12-03 x 1.25, rounded up to 256 MiB, at most
+    # 4096 (above that a build is slowed and swapped, never killed). fpv's
+    # dashboard has none: its builds peaked at 18 GB, a cap would stall them.
+    (lib.mapAttrs (_: mib: { memoryHigh.gateway = mib; }) {
+      wolfgang = 4096; # peak 7.8 GB
+      pinpox = 4096; # 3.3 GB
+      dave-hermes = 2304; # 1.7 GB, seven profiles
+      domi = 1792; # 1.3 GB
+      stefan = 1536; # 1.2 GB
+      davhau-bot = 1280; # 0.9 GB
+    })
+    (lib.mapAttrs (_: mib: { memoryHigh.dashboard = mib; }) {
+      fpv = null; # 18 GB
+      daniel = 4096; # 6.8 GB
+      dave-hermes = 4096; # 5.0 GB
+      adam = 3584; # 2.9 GB
+      joe = 3072; # 2.4 GB
+      willi = 2816; # 2.2 GB
+      davhau-bot = 2560; # 1.9 GB
+      janine = 1536; # 1.2 GB
+      anke = 1280; # 1.0 GB
+      daniel-meli = 1280; # 0.9 GB
+      thaigersprint = 1280; # 0.9 GB
+      roman = 1024; # 0.7 GB
+    })
     # Claude Opus 5.5 through TeamClaude, thinking at medium, as the
     # seed-once default (opusAgents). initialModel seeds only a config
     # without a model (it replaces p0's Qwen seed, ./hermes-inference.nix);

@@ -147,6 +147,9 @@ let
     OOMPolicy = "continue";
     ManagedOOMPreference = "avoid";
   };
+  # MemoryHigh (options.nix, memoryHigh), never MemoryMax: above it the
+  # kernel reclaims the unit first and slows it, it never kills.
+  memoryHighOf = mib: lib.optionalAttrs (mib != null) { MemoryHigh = "${toString mib}M"; };
 
   perUser =
     user: ucfg:
@@ -482,6 +485,7 @@ let
             BindPaths = userTmpBinds;
           }
           // oomProtect
+          // memoryHighOf ucfg.memoryHigh.gateway
           // hardening;
         };
 
@@ -564,6 +568,7 @@ let
             TimeoutStopSec = 120;
           }
           // oomProtect
+          // memoryHighOf ucfg.memoryHigh.dashboard
           // hardening;
         };
       };

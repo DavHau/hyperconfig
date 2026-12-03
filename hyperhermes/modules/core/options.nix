@@ -220,6 +220,39 @@ in
         };
       };
 
+      memoryHigh = {
+        gateway = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = 768;
+          description = ''
+            MemoryHigh= in MiB of every agent's hermes-agent-<name> unit
+            (agents.<name>.memoryHigh.gateway overrides it), null for none.
+            Above it the kernel reclaims the unit's pages first (idle heap
+            goes to swap early) and slows its allocations; nothing is
+            killed (no MemoryMax). The default sits above a gateway's start
+            (~650 MiB peak, ~250 MiB anonymous at rest). It also sets the
+            agent's agent.agent_cache.memory_high_mb to 65 % of it, the
+            budget at which the gateway sheds cached session transcripts
+            (hermes' "auto" derives the same from the cgroup but ignores
+            any budget under 512 MiB). The unit's tool commands count
+            against both: a build in the gateway's cgroup runs slower above
+            MemoryHigh, and past the budget idle sessions' transcripts are
+            dropped (reloaded from disk, prompt cache re-paid, next turn).
+            Give an agent whose tools need more its own value.
+          '';
+        };
+        dashboard = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = 500;
+          description = ''
+            MemoryHigh= in MiB of every agent's hermes-dashboard-<name> unit
+            (agents.<name>.memoryHigh.dashboard overrides it), null for none.
+            Same effect as memoryHigh.gateway; the dashboard runs the
+            desktop apps' and web chat's turns and their tools.
+          '';
+        };
+      };
+
       homeEnvironment = mkOption {
         type = types.attrsOf types.str;
         default = { };
@@ -462,6 +495,20 @@ in
                   the agent only. Used for the hosts in
                   services.hyperhermes.sshKeyHosts.
                 '';
+              };
+              memoryHigh = {
+                gateway = mkOption {
+                  type = types.nullOr types.ints.positive;
+                  default = cfg.memoryHigh.gateway;
+                  defaultText = literalExpression "config.services.hyperhermes.memoryHigh.gateway";
+                  description = "MemoryHigh= in MiB of this agent's gateway unit (services.hyperhermes.memoryHigh.gateway).";
+                };
+                dashboard = mkOption {
+                  type = types.nullOr types.ints.positive;
+                  default = cfg.memoryHigh.dashboard;
+                  defaultText = literalExpression "config.services.hyperhermes.memoryHigh.dashboard";
+                  description = "MemoryHigh= in MiB of this agent's dashboard unit (services.hyperhermes.memoryHigh.dashboard).";
+                };
               };
             };
           }
