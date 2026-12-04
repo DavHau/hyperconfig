@@ -75,6 +75,10 @@ let
     # frame embedded directly in the page, agent-named fields (`fields`),
     # and a refusal listing what was found instead of "do not retry".
     ./patches/hermes-vault-card-fields-generic.patch
+    # After it: only high-entropy vault values (card numbers, passwords and
+    # tokens of 8+) enter the substring scrub; a scrubbed CVC, expiry or
+    # postcode was an oracle that revealed the value.
+    ./patches/hermes-vault-redaction-no-oracle.patch
     # Last: extends the resume patches' shutdown drain, startup resume and
     # per-turn notes, and the busy-yield and notice patches' registry code.
     ./patches/hermes-background-jobs-survive-restart.patch
