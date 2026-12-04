@@ -8,4 +8,6 @@
 {
   # casa, first start 2026-12-04.
   router-waldkirch = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG89dCTO0EHdpeTiuYcpFw/TNqAHcmtQjwgfcI50GtM/";
+  # playa, first start 2026-12-04.
+  router-tossa = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB1i5tQHjjoVNRVl5Z/1WfSaMfiFEAFggi6s14pcTlDs";
 }
