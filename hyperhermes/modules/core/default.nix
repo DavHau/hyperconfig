@@ -49,5 +49,6 @@ in
     ./vault-broker.nix
     ./remotes.nix
     ./agent-notify.nix
+    ./paused.nix
   ];
 }

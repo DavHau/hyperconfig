@@ -101,13 +101,6 @@ let
     '') units}
     exit 0
   '';
-  fpvPaused = {
-    wantedBy = lib.mkForce [ ];
-    serviceConfig.ExecCondition = lib.mkForce "${pkgs.coreutils}/bin/false";
-    # A skipped start still counts against the start limit; without this
-    # every skipped start ends in start-limit-hit (a failed unit).
-    unitConfig.StartLimitIntervalSec = lib.mkForce 0;
-  };
 in
 {
   systemd.services.memory-priorities = {
@@ -143,22 +136,9 @@ in
     MemoryMax = "8G";
     MemorySwapMax = "2G";
   };
-  # fpv is paused (Dave, 2026-12-04): its gateway, dashboard, the boot
-  # starter and the vault migration (pulled in by both) never run, at boot,
-  # on a deploy or through a dashboard connection (a failing ExecCondition
-  # skips the start; StartLimitIntervalSec=0 keeps skips from failing). A
-  # connection to the dashboard forward (a desktop polling it) no longer
-  # upholds the dashboard: the bridge is refused at once instead of
-  # restarting a skipped unit per poll. Resume: delete this and deploy.
-  systemd.services."hermes-agent-fpv" = fpvPaused;
-  systemd.services."hermes-dashboard-fpv" = fpvPaused;
-  systemd.services."hermes-dashboard-pending-fpv" = fpvPaused;
-  systemd.services."hermes-vault-migrate-fpv" = fpvPaused;
-  systemd.services."hermes-dashboard-fwd-fpv@" = {
-    upholds = lib.mkForce [ ];
-    after = lib.mkForce [ ];
-    environment.HERMES_BRIDGE_WAIT_SECS = lib.mkForce "0";
-  };
+  # fpv is paused (Dave, 2026-12-04): hyperhermes' agents.<name>.paused
+  # (hyperhermes/modules/core/paused.nix). Resume: delete this and deploy.
+  services.hyperhermes.agents.fpv.paused = true;
 
   # The slots (memoryMax/memoryHigh/memorySwapMax of each go into
   # ./configuration.nix once their budgets are settled). asof: its

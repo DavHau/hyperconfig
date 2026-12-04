@@ -184,6 +184,9 @@
         compaction = import ./checks/compaction { inherit pkgs self; };
         # services.hyperhermes.hardening, with io_uring off host-wide.
         hardening = import ./checks/hardening { inherit pkgs self; };
+        # agents.<name>.paused: switches exit 0, the others' user units
+        # still reload, a paused agent's units and manager stay down.
+        paused = import ./checks/paused { inherit pkgs self; };
 
         local-sso = import ./checks/local-sso {
           inherit pkgs self hermesPackage;
