@@ -23,7 +23,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### cm-pi
 - header: -
 - own files: esphome/.gitignore, esphome/aircon_bed_room.yaml, esphome/aircon_common.yaml, esphome/aircon_living_room.yaml, esphome/chris.yaml, esphome/misubishi.yaml, esphome/mitsubishi_1.yaml, esphome/mitsubishi_2.yaml, esphome/mitsubishi_3.yaml, esphome/mitsubishi_4.yaml, esphome/mitsubishi_5.yaml, esphome/mitsubishi_common.yaml, hardware-configuration.nix, home-assistant.nix, odoo.nix
-- imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/riscv64.nix, m/voice-gateway/cm-pi.nix, m/owntracks/home-assistant.nix
+- imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/riscv64.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/cm-pi.nix, m/owntracks/home-assistant.nix
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-network-wg-edi yggdrasil
 
 ### edi

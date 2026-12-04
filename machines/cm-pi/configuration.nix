@@ -6,6 +6,8 @@
     ../../modules/nixos/sbox.nix
     ../../modules/nixos/riscv64.nix
     ./home-assistant.nix
+    # The living-room TV over adb for HA and the voice agent.
+    ../../modules/nixos/tv-remote/home-assistant.nix
     # hermes as HA's conversation agent (../../modules/nixos/voice-gateway).
     ../../modules/nixos/voice-gateway/cm-pi.nix
     # OwnTracks from Dave's phone, and his location for two agents.

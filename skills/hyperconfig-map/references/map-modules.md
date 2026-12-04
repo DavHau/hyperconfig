@@ -414,6 +414,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/telegram-send/test_send.py — - <- m/telegram-send/default.nix
 - modules/nixos/toolchain-cache-dirs/default.nix — Tool defaults that keep rebuildable downloads (module caches, package stores, model files) in ~/.cache, for hosts where… <- som
 - modules/nixos/toolchain-cache-dirs/storage-skill/SKILL.md — Where to put files on this machine. Your home is small and backed up, ~/scratch and ~/.cache are large and not. Read bef <- machines/som/hermes-agents.nix
+- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
+- modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/voice.nix — som's part of ./default.nix: <- machines/som/hermes-agents.nix, m/tv-remote/default.nix
+- modules/nixos/tv-remote/skill/SKILL.md — "Control the living-room TV (Fernseher): on/off, open or close apps (Netflix, YouTube, Kodi...), switch input/source (HD <- m/tv-remote/voice.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
 - modules/nixos/users/hsjobeki-vault.nix — hsjobeki on som: SSH login with read-only access to /vault/parquet mounted at /vault (vault-nfs-client.nix) via the `va… <- som

@@ -87,6 +87,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.teamclaudeGateway.clientKeys: modules/nixos/teamclaude-gateway/default.nix
 - hyper.teamclaudeGateway.upstreamAccounts: modules/nixos/teamclaude-gateway/default.nix
 - hyper.toolchainCacheDirs: modules/nixos/toolchain-cache-dirs/default.nix
+- hyper.tvRemote: modules/nixos/tv-remote/default.nix
 - hyper.unlockTarget: modules/nixos/unlock-target.nix
 - hyper.v6Fallback: modules/nixos/v6-fallback/default.nix
 - hyper.vaultIds.deniedUsers: modules/nixos/vault-ids.nix
@@ -207,6 +208,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - teamclaude-api-key: modules/nixos/provider-keys.nix
 - teamclaude-nmm: machines/som/configuration.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
+- tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - url: flake.nix
 - vault-key: machines/bam/zfs.nix
 - voice-gateway-ha: modules/nixos/voice-gateway/shared-vars.nix

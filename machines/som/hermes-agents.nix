@@ -108,6 +108,8 @@ in
     ./asof-api.nix
     # Dave's location (OwnTracks via cm-pi's HA) for infra and dave-hermes.
     ../../modules/nixos/owntracks/agents.nix
+    # The voice agent's TV skill (scripts in cm-pi's HA).
+    ../../modules/nixos/tv-remote/voice.nix
     inputs.hyperhermes.nixosModules.browser
     ../../modules/nixos/searxng-canary
     # The agents' opt-in residential proxy (Evomi, via Mullvad), and
