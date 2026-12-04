@@ -24,3 +24,12 @@ som routes directly into both home LANs:
   Home Assistant, the add-on or the network without telling Roman first,
   and never change the add-on's own options (its `authorized_keys` are
   managed by Dave's config and overwritten on the next apply).
+- Root shell on the sites' routers (roman only): `ssh router-waldkirch`
+  (casa) and `ssh router-tossa` (playa), GL.iNet routers
+  running OpenWrt, over a post-quantum-only ssh listener (port 2222; the
+  stock dropbear on 22 does not take your key). Read first, change little:
+  a wrong firewall, network or wireless change cuts the whole site off,
+  you included. Never upgrade the firmware, reset, reboot or touch
+  `/etc/dropbear-pq`, `/etc/init.d/dropbear-pq` or the stock dropbear's
+  config without telling Roman first; their keys are managed by Dave's
+  config. No sftp/scp there: copy with `ssh router-x 'cat > f' < f`.

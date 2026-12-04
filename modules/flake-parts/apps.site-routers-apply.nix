@@ -3,6 +3,13 @@
 # (../../home-networks/sites.nix, ../../home-networks/apply.py). Deploy edi
 # first: it authorizes the routers and pins their zt-eu IPv4. Run from the
 # repo root (a router without key login reads its password via clan vars).
+#
+# Also the post-quantum ssh listener of the routers with `pqSsh`
+# (../../pkgs/dropbear-pq, built static per router CPU, `uname -m` picks
+# it), whose authorized_keys are the admin keys plus roman's agent key
+# (som's clan var hermes-agent-ssh-roman; its ssh_config:
+# ../../machines/som/roman-site-routers.nix). `checks.dropbear-pq`
+# (../../pkgs/dropbear-pq/test.nix) proves the binary's kex is PQ only.
 { lib, ... }:
 let
   homeNetworks = import ../../home-networks { inherit lib; };
@@ -12,14 +19,34 @@ let
   adminKeys = lib.attrValues (import ../admin-ssh-keys.nix) ++ [
     (lib.trim (builtins.readFile ../../vars/shared/infra-space-ssh/id_ed25519.pub/value))
   ];
-  states = lib.mapAttrs (_: homeNetworks.routerState adminKeys) homeNetworks.sites;
+  # Roman's hermes agent `roman` on som: root on his routers through the PQ
+  # listener only, never the stock dropbear (Dave, 2026-12-04).
+  romanAgentKey = lib.trim (
+    builtins.readFile ../../vars/per-machine/som/hermes-agent-ssh-roman/key.pub/value
+  );
 in
 {
-  perSystem = { pkgs, inputs', ... }:
+  perSystem =
+    { pkgs, inputs', ... }:
     let
+      dropbear-pq = pkgs.callPackage ../../pkgs/dropbear-pq { };
+      # Both site routers are aarch64 (GL.iNet MT6000s).
+      dropbear-pq-aarch64 =
+        pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic.callPackage ../../pkgs/dropbear-pq
+          { };
+      pq = {
+        binaries.aarch64 = lib.getExe dropbear-pq-aarch64;
+        authorizedKeys = adminKeys ++ [ romanAgentKey ];
+      };
+      states = lib.mapAttrs (_: homeNetworks.routerState adminKeys pq) homeNetworks.sites;
       program = pkgs.writeShellApplication {
         name = "site-routers-apply";
-        runtimeInputs = [ pkgs.python3 pkgs.openssh pkgs.sshpass inputs'.clan-core.packages.clan-cli ];
+        runtimeInputs = [
+          pkgs.python3
+          pkgs.openssh
+          pkgs.sshpass
+          inputs'.clan-core.packages.clan-cli
+        ];
         text = ''
           exec python3 ${../../home-networks/apply.py} \
             --state ${pkgs.writeText "site-routers.json" (builtins.toJSON states)} "$@"
@@ -30,6 +57,10 @@ in
       apps.site-routers-apply = {
         type = "app";
         program = lib.getExe program;
+      };
+      packages = { inherit dropbear-pq dropbear-pq-aarch64; };
+      checks.dropbear-pq = pkgs.callPackage ../../pkgs/dropbear-pq/test.nix {
+        inherit dropbear-pq dropbear-pq-aarch64;
       };
     };
 }

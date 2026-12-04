@@ -81,6 +81,9 @@
         ztIpv4 = "10.194.0.10";
         # OpenWrt 23.05 (fw4); keys only (no passwordVar)
         zerotierSection = "sample_config";
+        # The post-quantum ssh listener (../pkgs/dropbear-pq) beside the
+        # stock dropbear: for roman on som (./default.nix routerState).
+        pqSsh.port = 2222;
       };
       lan.ipv4 = "192.168.10.0/24";
       lan.ipv6 = "fd2a:8abf:35da::/48";
@@ -130,6 +133,7 @@
         ztIpv4 = "10.194.0.20";
         # GL.iNet 4.9 (OpenWrt 21.02, fw3); keys only (no passwordVar)
         zerotierSection = "gl";
+        pqSsh.port = 2222;
       };
       lan.ipv4 = "192.168.20.0/24";
       lan.ipv6 = "fd99:a769:4eae::/48";

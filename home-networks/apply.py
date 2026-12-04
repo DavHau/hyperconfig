@@ -38,12 +38,14 @@ does not stop the others; the exit status is 1 if any failed.
 """
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -90,12 +92,17 @@ class Router:
         argv = ["ssh", *opts, f"root@{self.state['address']}"]
         return ["sshpass", "-e", *argv] if self.password is not None else argv
 
-    def run(self, command, check=True, timeout=120):
+    def run(self, command, check=True, timeout=120, input=None):
+        """`input`: bytes for the command's stdin (default: empty)."""
         self.log(f"{self.name}$ {command}")
         env = dict(os.environ, SSHPASS=self.password) if self.password is not None else None
         try:
             r = subprocess.run(
-                [*self._argv(), command], capture_output=True, text=True, timeout=timeout, env=env
+                [*self._argv(), command], capture_output=True, timeout=timeout, env=env,
+                input=input if input is not None else b"",
+            )
+            r = subprocess.CompletedProcess(
+                r.args, r.returncode, r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
             )
         except subprocess.TimeoutExpired:
             raise Failed(f"ssh {self.name}: timed out: {command}") from None
@@ -230,6 +237,179 @@ def ensure_keys(router, dry_run):
             f"{{ [ -z \"$(tail -c1 {path})\" ] || echo; printf %s {shlex.quote(lines)}; }} >> {path}"
         )
     return [f"authorized_keys: +{len(missing)} admin key(s)"]
+
+
+# --- the post-quantum ssh listener (sites.nix `pqSsh`) -------------------
+
+PQ_DIR = "/etc/dropbear-pq"
+PQ_BIN = f"{PQ_DIR}/dropbearmulti"
+PQ_HOSTKEY = f"{PQ_DIR}/dropbear_ed25519_host_key"
+PQ_INIT = "/etc/init.d/dropbear-pq"
+PQ_RC = "/etc/rc.d/S99dropbear-pq"
+# Read by /sbin/sysupgrade when it saves the config (keep settings): every
+# file it lists (itself included, so the next upgrade keeps it as well)
+# survives a firmware upgrade, the rc.d link too, so the listener starts
+# again on the new firmware.
+PQ_KEEP = "/lib/upgrade/keep.d/dropbear-pq"
+PQ_KEXES = ["mlkem768x25519-sha256", "sntrup761x25519-sha512@openssh.com"]
+
+
+def pq_init_script(port):
+    # The stock dropbear (/etc/init.d/dropbear, port 22) is not touched.
+    # Keys only, no forwarding, root allowed; the binary has no classical
+    # kex at all (pkgs/dropbear-pq), so nothing here can downgrade it.
+    return f"""#!/bin/sh /etc/rc.common
+# Managed by hyperconfig's site-routers-apply (home-networks/apply.py).
+START=99
+USE_PROCD=1
+D={PQ_DIR}
+
+start_service() {{
+\t[ -s $D/dropbear_ed25519_host_key ] || \\
+\t\t$D/dropbearmulti dropbearkey -t ed25519 -f $D/dropbear_ed25519_host_key >/dev/null 2>&1 || return 1
+\tprocd_open_instance
+\tprocd_set_param command $D/dropbearmulti dropbear -F -s -j -k -p {port} \\
+\t\t-r $D/dropbear_ed25519_host_key -D $D -P /var/run/dropbear-pq.pid
+\tprocd_set_param respawn
+\tprocd_close_instance
+}}
+"""
+
+
+def pq_keep_list():
+    return "".join(f"{p}\n" for p in (PQ_DIR, PQ_INIT, PQ_RC, PQ_KEEP))
+
+
+def remote_file(router, path):
+    r = router.run(f"cat {path} 2>/dev/null", check=False)
+    return r.stdout if r.returncode == 0 else None
+
+
+def put_file(router, path, data, mode):
+    """Atomically: a temp file beside it, checked, then renamed."""
+    raw = data.encode() if isinstance(data, str) else data
+    digest = hashlib.sha256(raw).hexdigest()
+    tmp = f"{path}.new"
+    router.run(
+        f"mkdir -p $(dirname {path}) && cat > {tmp} && chmod {mode} {tmp} && "
+        f"[ \"$(sha256sum {tmp} | cut -d' ' -f1)\" = {digest} ] && mv -f {tmp} {path}",
+        input=raw,
+        timeout=300,
+    )
+
+
+def pq_host_key(router):
+    r = router.run(f"{PQ_BIN} dropbearkey -y -f {PQ_HOSTKEY} 2>/dev/null", check=False)
+    for line in r.stdout.splitlines():
+        if line.startswith("ssh-ed25519 "):
+            return " ".join(line.split()[:2])
+    return None
+
+
+def pq_port_owner(router, port):
+    """Whatever listens on the port now: '' if nothing."""
+    r = router.run(f"netstat -ltnp 2>/dev/null | grep -E ':{port} ' | head -1", check=False)
+    return r.stdout.strip()
+
+
+def ensure_pq_ssh(router, dry_run):
+    pq = router.state.get("pqSsh")
+    if not pq:
+        return []
+    port = pq["port"]
+    arch = router.run("uname -m").stdout.strip()
+    binary = pq["binaries"].get(arch)
+    if binary is None:
+        raise Failed(f"{router.name}: pqSsh: no dropbear-pq build for {arch} (have {sorted(pq['binaries'])})")
+    # The listener binds every interface: the WAN must drop it.
+    for sec in uci_show(router, "firewall").values():
+        if sec.get(".type") == "zone" and sec.get("name") == ["wan"] and sec.get("input") not in (["DROP"], ["REJECT"]):
+            raise Failed(f"{router.name}: pqSsh: the wan zone's input is {sec.get('input')}, not DROP/REJECT")
+    changes, restart = [], False
+
+    data = Path(binary).read_bytes()
+    have = router.run(f"sha256sum {PQ_BIN} 2>/dev/null | cut -d' ' -f1", check=False).stdout.strip()
+    if have != hashlib.sha256(data).hexdigest():
+        changes.append(f"{PQ_BIN}: {'install' if not have else 'update'} ({arch})")
+        restart = True
+        if not dry_run:
+            router.run(f"mkdir -p {PQ_DIR} && chmod 700 {PQ_DIR}")
+            put_file(router, PQ_BIN, data, "700")
+
+    want_keys = "".join(f"{k}\n" for k in pq["authorizedKeys"])
+    if remote_file(router, f"{PQ_DIR}/authorized_keys") != want_keys:
+        # Exactly the declared keys: this file is ours alone.
+        changes.append(f"{PQ_DIR}/authorized_keys: {len(pq['authorizedKeys'])} key(s)")
+        if not dry_run:
+            put_file(router, f"{PQ_DIR}/authorized_keys", want_keys, "600")
+
+    for path, data, mode, restarts in (
+        (PQ_INIT, pq_init_script(port), "755", True),
+        (PQ_KEEP, pq_keep_list(), "644", False),
+    ):
+        if remote_file(router, path) != data:
+            changes.append(f"{path}: set")
+            restart = restart or restarts
+            if not dry_run:
+                put_file(router, path, data, mode)
+
+    if router.run(f"[ -x {PQ_INIT} ] && {PQ_INIT} enabled", check=False).returncode != 0:
+        changes.append(f"{PQ_INIT}: enable")
+        if not dry_run:
+            router.run(f"{PQ_INIT} enable")
+
+    owner = pq_port_owner(router, port)
+    running = router.run("pidof dropbearmulti >/dev/null", check=False).returncode == 0
+    if owner and "dropbearmulti" not in owner:
+        raise Failed(f"{router.name}: pqSsh: port {port} is taken: {owner}")
+    if restart or not running or not owner:
+        changes.append(f"dropbear-pq: {'restart' if running else 'start'} on port {port}")
+        if not dry_run:
+            router.run(f"{PQ_INIT} restart")
+
+    if dry_run:
+        return changes
+    deadline = time.monotonic() + 20
+    while not pq_port_owner(router, port):
+        if time.monotonic() > deadline:
+            raise Failed(f"{router.name}: dropbear-pq does not listen on {port} (logread -e dropbear)")
+        time.sleep(1)
+    key = pq_host_key(router)
+    if key is None:
+        raise Failed(f"{router.name}: dropbear-pq has no host key at {PQ_HOSTKEY}")
+    pinned = pq.get("hostKey")
+    if pinned is None:
+        print(f"{router.name}: dropbear-pq host key, pin it in home-networks/pq-host-keys.nix: {key}", file=sys.stderr)
+    elif pinned != key:
+        raise Failed(f"{router.name}: dropbear-pq host key {key} differs from the pinned {pinned}")
+    verify_pq(router, port, key)
+    return changes
+
+
+def verify_pq(router, port, key):
+    """A PQ kex must log in, a classical one must be refused (over the network)."""
+    host = router.state["address"]
+    with tempfile.NamedTemporaryFile("w", suffix=".known_hosts") as kh:
+        kh.write(f"[{host}]:{port} {key}\n")
+        kh.flush()
+        base = [
+            "ssh", "-p", str(port),
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ControlPath=none",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={kh.name}",
+        ]
+        pq = subprocess.run(
+            [*base, "-o", f"KexAlgorithms={','.join(PQ_KEXES)}", f"root@{host}", "true"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if pq.returncode != 0:
+            raise Failed(f"{router.name}: no login over PQ kex on port {port}: {pq.stderr.strip()}")
+        classic = subprocess.run(
+            [*base, "-o", "KexAlgorithms=curve25519-sha256,ecdh-sha2-nistp256,diffie-hellman-group14-sha256",
+             f"root@{host}", "true"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if classic.returncode == 0 or "no matching key exchange" not in classic.stderr:
+            raise Failed(f"{router.name}: port {port} did not refuse a classical kex: {classic.stderr.strip()}")
 
 
 def networks(router):
@@ -397,6 +577,8 @@ def apply(state, dry_run, revert_after, log):
     changes += ensure_firewall(router, device, dry_run, revert_after)
     if not dry_run:
         check_addresses(router, device)
+    # Last, so a failure here leaves the rest converged.
+    changes += ensure_pq_ssh(router, dry_run)
     return changes
 
 

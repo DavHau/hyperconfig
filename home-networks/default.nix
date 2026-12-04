@@ -96,13 +96,28 @@ in
   # Public v6 prefixes that are a site's LAN (or its router's WAN link).
   publicLanPrefixes = lib.concatMap (s: s.lan.publicIpv6 or [ ]) (lib.attrValues sites);
 
+  # The PQ listener's host keys, pinned once the listener generated them
+  # (./pq-host-keys.nix); ../machines/som/roman-site-routers.nix trusts them.
+  pqHostKeys = import ./pq-host-keys.nix;
+
   # One router's state as ./apply.py converges it (rendered to JSON).
+  # `pq`: { binaries = { <uname -m> = <static dropbear-pq>; }; authorizedKeys; }
+  # for the routers with `pqSsh` (its keys are exactly these, nothing else).
   routerState =
-    adminKeys: site:
+    adminKeys: pq: site:
     let
       r = site.router;
     in
     {
+      pqSsh =
+        if r ? pqSsh then
+          {
+            inherit (r.pqSsh) port;
+            inherit (pq) binaries authorizedKeys;
+            hostKey = (import ./pq-host-keys.nix).${r.name} or null;
+          }
+        else
+          null;
       inherit (r)
         name
         address
