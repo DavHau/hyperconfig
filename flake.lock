@@ -2024,11 +2024,11 @@
     "searxng": {
       "flake": false,
       "locked": {
-        "lastModified": 1796142517,
-        "narHash": "sha256-LzWlbEmz9sq1PMbFj0K+xjefEJokI29qtbEsZkPsrhw=",
+        "lastModified": 1796389243,
+        "narHash": "sha256-bxt8t7FR84RqyTl5+PpPn8y934FTH6arfmRJ+O+Tycg=",
         "owner": "searxng",
         "repo": "searxng",
-        "rev": "21ec6283bd8708c3a8c732a6e3d2bcc232957bba",
+        "rev": "e734a72f5e87de5ab424006fb40b745c93dc9bbe",
         "type": "github"
       },
       "original": {
