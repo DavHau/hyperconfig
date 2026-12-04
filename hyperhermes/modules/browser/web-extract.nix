@@ -78,6 +78,8 @@ in
         "hermes-agent-${user}".preStart = lib.mkAfter ''
           ln -sfn ${plugin} ${hlib.stateDir user}/.hermes/plugins/web-local-extract
         '';
+        # A running dashboard loads this plugin too (./camofox.nix).
+        "hermes-dashboard-${user}".restartTriggers = [ plugin ];
       }) browserAgents
     );
   };

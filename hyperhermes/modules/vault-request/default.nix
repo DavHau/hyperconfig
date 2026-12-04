@@ -176,6 +176,9 @@ in
               ln -sfn ${src}/plugin "$plugins/vault-request"
             done
           '';
+          # A running dashboard loads this plugin too: restart it with the
+          # gateway when the plugin changes (../browser/camofox.nix).
+          "hermes-dashboard-${user}".restartTriggers = [ src ];
           "hermes-vault-request-${user}" = {
             description = "Vault request page of ${user}";
             requires = [ "hermes-vault-request-${user}.socket" ];

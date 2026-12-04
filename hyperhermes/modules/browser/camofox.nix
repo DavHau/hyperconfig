@@ -442,6 +442,14 @@ in
             echo "# END hermes-native camofox"
           } >> "$env_file"
         '';
+        # The dashboard loads the same plugin link (the desktop and web
+        # chats' browser tools run in it), but its own unit does not name
+        # the plugin: without this a plugin-only change restarted the
+        # gateway and left a running dashboard on the old tools (seen
+        # 2026-12-04: browser_tabs missing in dave-hermes' chat after the
+        # deploy that added it). A stopped on-demand dashboard stays
+        # stopped; the next start loads the new link anyway.
+        "hermes-dashboard-${user}".restartTriggers = [ plugin ];
       }
     ))
     ];

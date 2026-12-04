@@ -238,7 +238,12 @@ in
     # home and in each named profile. Renewed before every start, after
     # core's preStart made the dir. A real directory in the link's place
     # would make `ln -sfn` link inside it: it goes (only plugin code).
+    # A running dashboard loads the plugin too: it restarts with a plugin
+    # change (../browser/camofox.nix).
     systemd.services = lib.mapAttrs' (
+      user: _:
+      lib.nameValuePair "hermes-dashboard-${user}" { restartTriggers = [ plugin ]; }
+    ) enabled // lib.mapAttrs' (
       user: _:
       lib.nameValuePair "hermes-agent-${user}" {
         preStart = lib.mkAfter ''
