@@ -26,6 +26,10 @@
 #   - the Node REST client asks for and decodes gzip, so the dashboards'
 #     compressed JSON reaches the app 3-7x smaller on a slow link
 #     (./patches/desktop-gzip-json.patch);
+#   - a profile with no local recents (an agent reached only through its
+#     API server or a chat platform) opens its platform sections instead
+#     of hiding its whole history behind collapsed headers
+#     (./patches/desktop-messaging-auto-open.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -122,6 +126,8 @@ let
       ./patches/desktop-messages-revalidate.patch
       # Large attachments stream to the dashboard's upload route (1 GiB).
       ./patches/desktop-chat-upload-1g.patch
+      # API-only agents (voice) show their conversations without a click.
+      ./patches/desktop-messaging-auto-open.patch
     ];
 
     buildPhase = ''
@@ -179,6 +185,10 @@ let
           src/components/assistant-ui/thread/reading-anchor.test.ts \
           src/components/assistant-ui/thread/stable-row-keys.test.ts \
           src/lib/find-in-page-scope.test.ts
+        # ./patches/desktop-messaging-auto-open.patch: platform sections open
+        # when the scope has no local recents, collapse sticks.
+        node ../../node_modules/vitest/vitest.mjs run --project ui \
+          src/app/chat/sidebar/messaging-auto-open.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node ../../node_modules/vitest/vitest.mjs run --project electron \

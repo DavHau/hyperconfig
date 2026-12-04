@@ -1,0 +1,324 @@
+What upstream lacks (hermes-agent, apps/desktop): the sidebar puts every
+conversation from a messaging/gateway source (telegram, ..., api_server)
+into its own per-platform section, collapsed by default, and Recents shows
+only local sources. An agent reached only through its API server (a voice
+satellite: every row is source=api_server) therefore opens on "No sessions
+yet" with one collapsed "API" header: the history looks empty although the
+server returned all of it (seen on the voice agent: 22 api_server rows in
+the sidebar's messaging slice, Recents empty).
+
+This patch (Nix): while the scope has no live local recents (the loaded
+list, not the Archived pool; a refresh in flight does not count), the
+platform sections open on their own, since they ARE the conversation list
+then. A section the user collapses there stays collapsed (remembered in
+hermes.desktop.sidebarMessagingClosed, written only by a collapse that
+overrides auto-open); next to local recents nothing changes (collapsed
+unless opened, as before).
+
+Tests: src/app/chat/sidebar/messaging-auto-open.test.tsx.
+
+diff --git a/apps/desktop/src/app/chat/sidebar/index.tsx b/apps/desktop/src/app/chat/sidebar/index.tsx
+index 1870193..a858554 100644
+--- a/apps/desktop/src/app/chat/sidebar/index.tsx
++++ b/apps/desktop/src/app/chat/sidebar/index.tsx
+@@ -43,6 +43,7 @@ import {
+   $sidebarCronOpen,
+   $sidebarFiltersActive,
+   $sidebarGrouping,
++  $sidebarMessagingClosedIds,
+   $sidebarMessagingOpenIds,
+   $sidebarOrdering,
+   $sidebarPinsOpen,
+@@ -72,6 +73,7 @@ import {
+   setSidebarWorkspaceOrderIds,
+   setSidebarWorkspaceParentOrderIds,
+   SIDEBAR_SESSIONS_PAGE_SIZE,
++  sidebarMessagingSectionOpen,
+   toggleSidebarMessagingOpen,
+   unpinSession
+ } from '@/store/layout'
+@@ -553,6 +555,7 @@ export function ChatSidebar({
+   const [messagingLoadMorePending, setMessagingLoadMorePending] = useState<Record<string, boolean>>({})
+   const [recentsLoadMorePending, setRecentsLoadMorePending] = useState(false)
+   const messagingOpenIds = useStore($sidebarMessagingOpenIds)
++  const messagingClosedIds = useStore($sidebarMessagingClosedIds)
+   // Per-platform count of rows currently revealed (starts at NON_SESSION_INITIAL_ROWS).
+   const [messagingVisible, setMessagingVisible] = useState<Record<string, number>>({})
+   const searchInputRef = useRef<HTMLInputElement>(null)
+@@ -1508,6 +1511,16 @@ export function ChatSidebar({
+   // off the filtered one, a filter that matches nothing showed skeletons on
+   // every background refresh instead of the empty state.
+   const showSessionSkeletons = sessionsLoading && scopedSessions.length === 0
++  // A profile with no local recents (an agent reached only through api_server
++  // or a chat platform) has its whole history in the platform sections: open
++  // them instead of leaving every conversation behind a collapsed header.
++  // Keyed off the live recents of this scope: not the Archived pool, and not
++  // $sessionsLoading, which pulses on every refresh while recents are empty
++  // and would collapse the sections for each request.
++  const messagingAutoOpen = useMemo(
++    () => filterSessionsByProfileScope(sessions, profileScope).length === 0,
++    [sessions, profileScope]
++  )
+ 
+   const showSessionSections = hasSessionArea({
+     cronJobs: showsAdvancedChrome ? cronJobs.length : 0,
+@@ -2026,10 +2039,15 @@ export function ChatSidebar({
+                     onArchiveSession={onArchiveSession}
+                     onDeleteSession={onDeleteSession}
+                     onResumeSession={onResumeSession}
+-                    onToggle={() => toggleSidebarMessagingOpen(group.sourceId)}
++                    onToggle={() => toggleSidebarMessagingOpen(group.sourceId, messagingAutoOpen)}
+                     onTogglePin={pinSession}
+                     onToggleUnread={toggleUnread}
+-                    open={messagingOpenIds.includes(group.sourceId)}
++                    open={sidebarMessagingSectionOpen(
++                      group.sourceId,
++                      messagingOpenIds,
++                      messagingClosedIds,
++                      messagingAutoOpen
++                    )}
+                     pinned={false}
+                     rootClassName="shrink-0 p-0"
+                     sessions={shownSessions}
+diff --git a/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx b/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx
+new file mode 100644
+index 0000000..1b4ac45
+--- /dev/null
++++ b/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx
+@@ -0,0 +1,166 @@
++// @vitest-environment jsdom
++import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
++import { MemoryRouter } from 'react-router'
++import { afterEach, beforeEach, describe, expect, it } from 'vitest'
++
++import { SidebarProvider } from '@/components/ui/sidebar'
++import { $connectionsRegistry } from '@/store/connection-registry-state'
++import {
++  $sidebarMessagingClosedIds,
++  $sidebarMessagingOpenIds,
++  $sidebarShowArchived,
++  sidebarMessagingSectionOpen,
++  toggleSidebarMessagingOpen
++} from '@/store/layout'
++import { $profiles } from '@/store/profile'
++import { $messagingSessions, $messagingTruncated, $sessions, $sessionsLoading } from '@/store/session'
++import { makeSessionInfo } from '@/test/session-info'
++
++import { ChatSidebar } from './index'
++
++const noop = () => {}
++const noopAsync = async () => {}
++
++const renderSidebar = () =>
++  render(
++    <MemoryRouter initialEntries={['/']}>
++      <SidebarProvider>
++        <ChatSidebar
++          currentView="chat"
++          onArchiveSession={noop}
++          onBranchSession={noop}
++          onDeleteSession={noop}
++          onLoadMoreSessions={noop}
++          onManageCronJob={noop}
++          onNavigate={noop}
++          onNewSessionInWorkspace={noop}
++          onNewSessionSplit={noop}
++          onResumeSession={noop}
++          onRetrySessions={noopAsync}
++          onTriggerCronJob={noopAsync}
++        />
++      </SidebarProvider>
++    </MemoryRouter>
++  )
++
++// An agent reached only through its API server (a voice satellite): every
++// conversation is source=api_server, so recents are empty and the whole history
++// lives in the "API" platform section.
++const apiThread = (id: string, last_active: number) =>
++  makeSessionInfo({ connection_id: 'local', id, last_active, profile: 'default', source: 'api_server', title: id })
++
++describe('sidebarMessagingSectionOpen', () => {
++  it('stays collapsed by default next to local recents', () => {
++    expect(sidebarMessagingSectionOpen('api_server', [], [], false)).toBe(false)
++    expect(sidebarMessagingSectionOpen('api_server', ['api_server'], [], false)).toBe(true)
++  })
++
++  it('opens without local recents unless the user collapsed it', () => {
++    expect(sidebarMessagingSectionOpen('api_server', [], [], true)).toBe(true)
++    expect(sidebarMessagingSectionOpen('api_server', [], ['api_server'], true)).toBe(false)
++  })
++
++  it('toggles against what is shown and remembers an explicit collapse', () => {
++    $sidebarMessagingOpenIds.set([])
++    $sidebarMessagingClosedIds.set([])
++
++    toggleSidebarMessagingOpen('api_server', true)
++    expect($sidebarMessagingClosedIds.get()).toEqual(['api_server'])
++    expect($sidebarMessagingOpenIds.get()).toEqual([])
++
++    toggleSidebarMessagingOpen('api_server', true)
++    expect($sidebarMessagingClosedIds.get()).toEqual([])
++    expect($sidebarMessagingOpenIds.get()).toEqual(['api_server'])
++
++    $sidebarMessagingOpenIds.set([])
++  })
++
++  it('does not remember a collapse next to local recents', () => {
++    $sidebarMessagingOpenIds.set(['api_server'])
++    $sidebarMessagingClosedIds.set([])
++
++    toggleSidebarMessagingOpen('api_server', false)
++    expect($sidebarMessagingOpenIds.get()).toEqual([])
++    expect($sidebarMessagingClosedIds.get()).toEqual([])
++  })
++})
++
++describe('ChatSidebar with only platform conversations', () => {
++  beforeEach(() => {
++    $connectionsRegistry.set({
++      version: 2,
++      primary: 'local',
++      secureTokenStorage: true,
++      connections: [{ id: 'local', label: 'This computer', kind: 'local', tokenSet: false, tokenPreview: null }]
++    } as NonNullable<typeof $connectionsRegistry.value>)
++    $profiles.set([{ name: 'default', is_default: true }] as typeof $profiles.value)
++    $sessions.set([])
++    $messagingSessions.set([apiThread('voice-one', 60), apiThread('voice-two', 30)])
++    $messagingTruncated.set(false)
++    $sidebarMessagingOpenIds.set([])
++    $sidebarMessagingClosedIds.set([])
++    $sessionsLoading.set(false)
++  })
++
++  afterEach(() => {
++    cleanup()
++    $sessionsLoading.set(false)
++    $messagingSessions.set([])
++    $sidebarMessagingOpenIds.set([])
++    $sidebarMessagingClosedIds.set([])
++    $sessions.set([])
++    $profiles.set([])
++    $connectionsRegistry.set(null)
++  })
++
++  it('shows the API conversations without a click', () => {
++    renderSidebar()
++
++    expect(screen.getByText('voice-one')).toBeTruthy()
++    expect(screen.getByText('voice-two')).toBeTruthy()
++  })
++
++  it('keeps a collapse the user chose', () => {
++    renderSidebar()
++
++    const header = screen.getAllByRole('button').find(button => button.textContent?.trim() === 'API')
++    expect(header).toBeTruthy()
++    act(() => {
++      fireEvent.click(header!)
++    })
++
++    expect(screen.queryByText('voice-one')).toBeNull()
++    expect($sidebarMessagingClosedIds.get()).toEqual(['api_server'])
++  })
++
++  it('stays open while a refresh of the empty recents is loading', () => {
++    $sessionsLoading.set(true)
++    renderSidebar()
++
++    expect(screen.getByText('voice-one')).toBeTruthy()
++  })
++
++  it('does not auto-open in Archived for a profile with local recents', () => {
++    $sessions.set([
++      makeSessionInfo({ connection_id: 'local', id: 'desk', last_active: 90, profile: 'default', title: 'desk' })
++    ])
++    $sidebarShowArchived.set(true)
++
++    try {
++      renderSidebar()
++      expect(screen.queryByText('voice-one')).toBeNull()
++    } finally {
++      $sidebarShowArchived.set(false)
++    }
++  })
++
++  it('stays collapsed next to local recents', () => {
++    $sessions.set([
++      makeSessionInfo({ connection_id: 'local', id: 'desk', last_active: 90, profile: 'default', title: 'desk' })
++    ])
++    renderSidebar()
++
++    expect(screen.getByText('desk')).toBeTruthy()
++    expect(screen.queryByText('voice-one')).toBeNull()
++  })
++})
+diff --git a/apps/desktop/src/store/layout.ts b/apps/desktop/src/store/layout.ts
+index 22e10e9..e68eb81 100644
+--- a/apps/desktop/src/store/layout.ts
++++ b/apps/desktop/src/store/layout.ts
+@@ -50,6 +50,7 @@ const SIDEBAR_PINNED_STORAGE_KEY = 'hermes.desktop.pinnedSessions'
+ const SIDEBAR_AGENTS_GROUPED_STORAGE_KEY = 'hermes.desktop.agentsGroupedByWorkspace'
+ const SIDEBAR_CRON_OPEN_STORAGE_KEY = 'hermes.desktop.sidebarCronOpen'
+ const SIDEBAR_MESSAGING_OPEN_STORAGE_KEY = 'hermes.desktop.sidebarMessagingOpen'
++const SIDEBAR_MESSAGING_CLOSED_STORAGE_KEY = 'hermes.desktop.sidebarMessagingClosed'
+ const SIDEBAR_SESSION_ORDER_STORAGE_KEY = 'hermes.desktop.sessionOrder'
+ const SIDEBAR_SESSION_ORDER_MANUAL_STORAGE_KEY = 'hermes.desktop.sessionOrder.manual'
+ const SIDEBAR_GROUPING_STORAGE_KEY = 'hermes.desktop.sidebarGrouping'
+@@ -248,6 +249,30 @@ export const $sidebarMessagingOpenIds = persistentAtom(
+   [] as string[],
+   Codecs.stringArray
+ )
++// The ids the user has *explicitly collapsed*. Only consulted while the
++// sections open on their own (a profile with no local recents, whose every
++// conversation lives in a platform section): collapsing one there must stick.
++// Global like the open ids: the user's last explicit choice per platform,
++// across profiles and connections.
++export const $sidebarMessagingClosedIds = persistentAtom(
++  SIDEBAR_MESSAGING_CLOSED_STORAGE_KEY,
++  [] as string[],
++  Codecs.stringArray
++)
++
++/** Whether a messaging platform section renders expanded. Collapsed by
++ *  default, except when `autoOpen` (the profile has no local recents): then the
++ *  platform sections ARE the conversation list, and hiding all of them behind
++ *  collapsed headers under a "No sessions yet" recents reads as an empty
++ *  history (an agent reached only through api_server/a chat platform). */
++export function sidebarMessagingSectionOpen(
++  sourceId: string,
++  openIds: readonly string[],
++  closedIds: readonly string[],
++  autoOpen: boolean
++): boolean {
++  return openIds.includes(sourceId) || (autoOpen && !closedIds.includes(sourceId))
++}
+ // The Project-grouping flag, per scope like the grouping atoms below it: one
+ // global bool here meant picking Project inside a workspace also flipped the
+ // all-profiles view into the project tree (and leaving it there wiped the
+@@ -840,12 +865,21 @@ export function setSidebarCronOpen(open: boolean) {
+   $sidebarCronOpen.set(open)
+ }
+ 
+-export function toggleSidebarMessagingOpen(sourceId: string) {
+-  const current = $sidebarMessagingOpenIds.get()
++export function toggleSidebarMessagingOpen(sourceId: string, autoOpen = false) {
++  const openIds = $sidebarMessagingOpenIds.get()
++  const closedIds = $sidebarMessagingClosedIds.get()
++  const open = sidebarMessagingSectionOpen(sourceId, openIds, closedIds, autoOpen)
+ 
+-  $sidebarMessagingOpenIds.set(
+-    current.includes(sourceId) ? current.filter(id => id !== sourceId) : [...current, sourceId]
+-  )
++  $sidebarMessagingOpenIds.set(open ? openIds.filter(id => id !== sourceId) : [...openIds, sourceId])
++
++  // Remember a collapse only where it overrides auto-open; a collapse next to
++  // local recents is the default state and must not stop another scope (with
++  // no local recents) from opening the same platform.
++  if (open && autoOpen && !closedIds.includes(sourceId)) {
++    $sidebarMessagingClosedIds.set([...closedIds, sourceId])
++  } else if (!open && closedIds.includes(sourceId)) {
++    $sidebarMessagingClosedIds.set(closedIds.filter(id => id !== sourceId))
++  }
+ }
+ 
+ export function setSidebarAgentsGrouped(grouped: boolean) {
