@@ -73,7 +73,10 @@ let
   cfg = config.hyper.monitoringAlerts;
 
   # Per-agent datasets (./entity-storage): <dataset>/home/<u> (refquota)
-  # and <nobackup>/scratch/<u> (quota on the subtree).
+  # and <nobackup>/scratch/<u> (quota; ~/.cache, containers and sbox
+  # state are binds from it, so it is the only scratch dataset per user).
+  # The regex does not match <nobackup>/scratch-retired/<u>-<name> (old
+  # children kept until entity-storage-migrate --finalize-fold).
   agentHomeRe = ".*/home/[^/]+";
   agentScratchRe = ".*/scratch/[^/]+";
 

@@ -3,25 +3,43 @@
   scratch space that is not snapshotted
   (docs/superpowers/specs/2026-11-05-som-entity-storage-design.md).
 
-    <dataset>/home/<u>                    /home/<u>              refquota homeQuota
-    <nobackup>/scratch/<u>                /home/<u>/scratch      quota scratchQuota (subtree)
-    <nobackup>/scratch/<u>/cache          /home/<u>/.cache
-    <nobackup>/scratch/<u>/containers     /home/<u>/.local/share/containers
-    <nobackup>/scratch/<u>/sbox-state     /home/<u>/.local/state/sbox
+    <dataset>/home/<u>        /home/<u>          refquota homeQuota
+    <nobackup>/scratch/<u>    /home/<u>/scratch  quota scratchQuota
 
-  Snapshots follow com.sun:auto-snapshot, inherited: the homes from
-  <dataset>, scratch from <nobackup> (off). ~/scratch is temporary: a
-  daily timer deletes its top-level entries untouched for
-  `scratchMaxAgeDays` (15), whole (./scratch-age-out.sh); scratch's child
-  datasets mount outside ~/scratch and are not touched. Only the users
+  and bind mounts from that one scratch dataset:
+
+    ~/scratch/.cache          -> ~/.cache
+    ~/scratch/.containers     -> ~/.local/share/containers
+    ~/scratch/.sbox-state     -> ~/.local/state/sbox
+
+  Two datasets per user, one rule set for everything scratch-like (no
+  snapshots, no backup, age-out, one quota). scratch stays a dataset of
+  its own per user for the quota: podman's subuid-owned files escape
+  userquota, a dataset quota catches them. Snapshots follow
+  com.sun:auto-snapshot, inherited: the homes from <dataset>, scratch
+  from <nobackup> (off). ~/scratch is temporary: a daily timer deletes
+  its top-level entries untouched for `scratchMaxAgeDays` (15), whole
+  (./scratch-age-out.sh), never the three bind sources. Only the users
   listed in `users` are managed, so they can be moved over one at a time.
+
+  Older users had a child dataset per bind (<scratch>/<u>/cache,
+  containers, sbox-state): the reconciler keeps those mounted ("not
+  folded yet") and never creates new ones; `entity-storage-migrate
+  --fold <user>` (or --fold-all) moves them into ~/scratch, retires the
+  children to <nobackup>/scratch-retired/<u>-<name> (canmount=noauto,
+  mountpoint=none)
+  and --finalize-fold destroys them.
 
   entity-storage.service reconciles at boot (before tmpfiles and any
   login, user manager or agent unit) and on every switch that changes the
-  config. It creates or mounts a dataset only over an absent or empty
-  directory, so a newly listed user with an existing home is refused
-  (logged, unit fails) until `entity-storage-migrate <user>` moved the
-  home onto its datasets.
+  config. It creates or mounts a dataset, or binds, only over an absent
+  or empty directory. Below a home, which the user can rearrange at any
+  moment, root works only through directories it opened and checked
+  level by level (no symlink followed; common.sh "Below a home"), and
+  scratch is canmount=noauto so that only the reconciler mounts it, that
+  way. So a newly listed user
+  with an existing home is refused (logged, unit fails) until
+  `entity-storage-migrate <user>` moved the home onto its datasets.
 
   A NEW user (account and entry in the same switch) gets the datasets
   before anything writes the home. On a switch NixOS runs: stop changed
@@ -141,7 +159,7 @@ in
       scratchQuota = lib.mkOption {
         type = quotaType;
         default = "200G";
-        description = "quota of a scratch dataset and its children.";
+        description = "quota of a scratch dataset (~/scratch, ~/.cache, containers, sbox state).";
       };
     };
     users = lib.mkOption {

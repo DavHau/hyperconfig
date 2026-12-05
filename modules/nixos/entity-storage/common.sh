@@ -7,16 +7,27 @@ home_parent=$(jq -r .homeParent "$config")
 homes_dir=$(jq -r .homesDir "$config")
 scratch_parent=$(jq -r .scratchParent "$config")
 
-# Scratch children: dataset name below the user's scratch dataset, path
-# below the home.
-sub_names=(cache containers sbox-state)
+# Scratch-backed paths below the home (sub_paths): bind mounts of the
+# directories bind_srcs at the top of ~/scratch, so one dataset per user
+# carries them all. sub_names: the child datasets of the user's scratch
+# dataset that held them before (old layout, until entity-storage-migrate
+# --fold).
 sub_paths=(.cache .local/share/containers .local/state/sbox)
+bind_srcs=(.cache .containers .sbox-state)
+sub_names=(cache containers sbox-state)
 # Directories zfs would otherwise create root-owned above sub_paths.
 intermediates=(.local .local/share .local/state)
 
 # Set on the home dataset while entity-storage-migrate works on it; the
 # reconciler leaves such a user alone.
 migrating_prop=hyper:entity-storage-migrating
+# Set on the scratch dataset while entity-storage-migrate --fold works on
+# it; the reconciler leaves such a user alone too.
+folding_prop=hyper:entity-storage-folding
+# Held by a running --fold of the user (flock).
+fold_lock() {
+  echo "/run/entity-storage-fold-$1.lock"
+}
 
 is_managed() {
   jq -e --arg u "$1" '.users | has($u)' "$config" >/dev/null
@@ -118,17 +129,18 @@ open_dir() {
   [ "${got%%:*}" = "$dev" ] && [ "$(dev_ino "/proc/self/fd/$fd/..")" = "$(dev_ino "/proc/self/fd/$pfd")" ]
 }
 
-# open_mount FD PATH PARENT_FD DATASET: like open_dir, for the root of a
-# mount of DATASET at NAME in PARENT_FD: the opened directory's mount is
-# DATASET at its root, and its `..` (which leaves the mount) is
-# PARENT_FD, so it is the mount's root and not a directory inside it.
+# open_mount FD PATH PARENT_FD DATASET [ROOT]: like open_dir, for the
+# root of a mount at NAME in PARENT_FD of DATASET's directory ROOT (/,
+# or a bind's source): the opened directory's mount is that, and its
+# `..` (which leaves the mount) is PARENT_FD, so it is the mount's root
+# and not a directory inside it.
 open_mount() {
-  local fd=$1 p=$2 pfd=$3 ds=$4 got
+  local fd=$1 p=$2 pfd=$3 ds=$4 root=${5:-/} got
   [ ! -L "$p" ] || return 1
   eval "exec $fd<\"\$p/.\"" 2>/dev/null || return 1
   got=$(dev_ino "/proc/self/fd/$fd") || return 1
   [ "$(stat -c %d:%i -- "$p")" = "$got" ] || return 1
-  [ "$(fd_mount "$fd")" = "zfs $ds /" ] && [ "$(dev_ino "/proc/self/fd/$fd/..")" = "$(dev_ino "/proc/self/fd/$pfd")" ]
+  [ "$(fd_mount "$fd")" = "zfs $ds $root" ] && [ "$(dev_ino "/proc/self/fd/$fd/..")" = "$(dev_ino "/proc/self/fd/$pfd")" ]
 }
 
 # open_home HOME DATASET: fd 3 = HOME, which must be the root of DATASET's
@@ -157,7 +169,11 @@ walk_dirs() {
     p=$p/$part
     t=/proc/self/fd/6/$part
     made=0
-    if [ "$create" = 1 ] && [ ! -e "$t" ] && [ ! -L "$t" ]; then
+    if [ -L "$t" ]; then
+      echo "$user: REFUSED: $p is a symlink"
+      return 1
+    fi
+    if [ "$create" = 1 ] && [ ! -e "$t" ]; then
       # Never follows a symlink at the last component; a lost race is
       # judged by the open below.
       ! mkdir -m 0700 -- "$t" 2>/dev/null || made=1

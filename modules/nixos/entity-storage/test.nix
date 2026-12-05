@@ -1,11 +1,17 @@
 # Entity storage (./default.nix) on a ZFS pool on an empty disk. carol, a
-# fresh account, gets her datasets at boot; alice's existing home (cache,
+# fresh account, gets her two datasets and the three binds from scratch
+# at boot (refused over a symlink or a non-empty directory); olga, on the
+# old layout (a child dataset per bind), is left alone until
+# `entity-storage-migrate --fold` folds her, byte for byte (subuid-owned
+# files, hardlinks, xattrs, specials), rolls back on injected failures
+# and resumes an interrupted fold; alice's existing home (cache,
 # a big directory, hardlinks, a sparse file, a socket, an xattr, a file
 # of another uid) is refused until entity-storage-migrate moves it, with
 # her agent service, socket-activated forwarder, user manager and linger
 # stopped meanwhile and restored after. Then: layout, snapshot property,
 # limits, symlinks to scratch, idempotence, reboot, finalize, a quota
 # change on switch and a newly listed user whose home is not shadowed.
+# Scratch age-out keeps the bind sources.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -108,6 +114,78 @@ pkgs.testers.runNixOSTest {
         '';
       };
 
+      # olga's datasets as the old layout left them: a child dataset of
+      # scratch per bind, with podman-like content.
+      systemd.services.seed-olga = {
+        wantedBy = [ "multi-user.target" ];
+        before = [ "entity-storage.service" ];
+        after = [
+          "local-fs.target"
+          "zfs-mount.service"
+          "zfs-import.target"
+        ];
+        unitConfig.DefaultDependencies = false;
+        unitConfig.ConditionPathExists = "!/var/lib/seeded-olga";
+        serviceConfig.Type = "oneshot";
+        path = [
+          config.boot.zfs.package
+          pkgs.coreutils
+          pkgs.attr
+        ];
+        script = ''
+          s=tpool/root/nobackup/scratch
+          h=/home/olga
+          zfs create -o canmount=off -o mountpoint=/home tpool/root/home
+          zfs create -o canmount=off -o mountpoint=none $s
+          zfs create -o refquota=32M tpool/root/home/olga
+          zfs create -o mountpoint=$h/scratch -o quota=256M $s/olga
+          install -d -m 0700 -o olga -g users $h/.local $h/.local/share $h/.local/state
+          zfs create -o mountpoint=$h/.cache $s/olga/cache
+          zfs create -o mountpoint=$h/.local/share/containers $s/olga/containers
+          zfs create -o mountpoint=$h/.local/state/sbox $s/olga/sbox-state
+          head -c 3M /dev/urandom > $h/.cache/blob
+          mkdir -p $h/.cache/pip && echo pip > $h/.cache/pip/x
+          ln $h/.cache/blob $h/.cache/pip/blob-link
+          c=$h/.local/share/containers/storage
+          mkdir -p $c/overlay/l1/diff/etc $c/overlay/l1/diff/root
+          head -c 2M /dev/urandom > $c/overlay/l1/diff/etc/shadow
+          ln $c/overlay/l1/diff/etc/shadow $c/overlay/l1/diff/etc/shadow-hl
+          echo r > $c/overlay/l1/diff/root/.profile
+          ln -s ../etc/shadow $c/overlay/l1/diff/root/link
+          mkfifo $c/overlay/l1/diff/fifo
+          truncate -s 50M $c/overlay/l1/diff/sparse
+          setfattr -n trusted.overlay.opaque -v y $c/overlay/l1/diff/etc
+          setfattr -n user.tag -v kept $c/overlay/l1/diff/root/.profile
+          echo state > $h/.local/state/sbox/s
+          echo keep > $h/scratch/keep
+          chown -R olga:users $h/scratch $h/.cache $h/.local/share/containers $h/.local/state/sbox
+          # Container files belong to subuids, not to olga.
+          chown -hR 100000:100000 $c/overlay/l1/diff
+          chown 100000:100000 $c/overlay/l1/diff/etc/shadow
+          chmod 0600 $c/overlay/l1/diff/etc/shadow
+          chown 165536:165536 $c/overlay/l1/diff/root
+          chmod 0700 $c/overlay/l1/diff/root
+          chown olga:users $h
+          chmod 0700 $h
+          touch /var/lib/seeded-olga
+        '';
+      };
+
+      users.users.olga = {
+        isNormalUser = true;
+        linger = true;
+      };
+      # Its cwd keeps the old ~/.cache dataset busy: stopped for the fold.
+      systemd.services.agent-olga = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "entity-storage.service" ];
+        serviceConfig = {
+          User = "olga";
+          WorkingDirectory = "/home/olga/.cache";
+          ExecStart = "''${pkgs.coreutils}/bin/sleep infinity";
+        };
+      };
+
       users.users.alice = {
         isNormalUser = true;
         linger = true;
@@ -146,6 +224,7 @@ pkgs.testers.runNixOSTest {
         defaults.scratchQuota = "256M";
         users.alice = { };
         users.carol.scratchQuota = "64M";
+        users.olga = { };
       };
 
       specialisation.changed.configuration = {
@@ -184,6 +263,34 @@ pkgs.testers.runNixOSTest {
     def source(path):
         return machine.succeed(f"findmnt -n -o SOURCE --mountpoint {path}").strip()
 
+    # A bind: the dataset and the directory in it that is mounted.
+    def bound(path):
+        return " ".join(machine.succeed(f"findmnt -rn -v -o SOURCE,FSROOT --mountpoint {path}").split())
+
+    binds = {".cache": ".cache", ".local/share/containers": ".containers", ".local/state/sbox": ".sbox-state"}
+
+    def assert_new_layout(user):
+        ds = f"tpool/root/nobackup/scratch/{user}"
+        assert source(f"/home/{user}/scratch") == ds
+        out = machine.succeed(f"zfs list -H -o name -r {ds}").split()
+        assert out == [ds], out
+        for path, src in binds.items():
+            assert bound(f"/home/{user}/{path}") == f"{ds} /{src}", bound(f"/home/{user}/{path}")
+            machine.succeed(f"test \"$(stat -c '%U %a' /home/{user}/scratch/{src})\" = '{user} 700'")
+
+    # Everything that must survive a fold, per old child, relative paths:
+    # type, owner, mode, size, mtime, link count; contents; xattrs.
+    def manifest(d):
+        return machine.succeed(
+            f"cd {d} && find . ! -type d -printf '%P|%y|%U:%G|%m|%s|%Ts|%n|%l\\n' | sort"
+            # The top directory's mode is the bind source's (0700).
+            " && find . -mindepth 1 -type d -printf '%P|%U:%G|%m\\n' | sort"
+            " && find . -type f -print0 | sort -z | xargs -0 -r sha256sum"
+            " && find . -mindepth 1 -print0 | sort -z | xargs -0 -r getfattr -h -d -m - 2>/dev/null || true")
+
+    def olga_manifests():
+        return {p: manifest(f"/home/olga/{p}") for p in binds}
+
     def prop(p, ds):
         return machine.succeed(f"zfs get -H -p -o value {p} {ds}").strip()
 
@@ -198,8 +305,7 @@ pkgs.testers.runNixOSTest {
         assert "alice: REFUSED: /home/alice is not empty" in log, log
         assert "carol: created tpool/root/home/carol" in log, log
         assert source("/home/carol") == "tpool/root/home/carol"
-        assert source("/home/carol/scratch") == "tpool/root/nobackup/scratch/carol"
-        assert source("/home/carol/.cache") == "tpool/root/nobackup/scratch/carol/cache"
+        assert_new_layout("carol")
         assert prop("quota", "tpool/root/nobackup/scratch/carol") == str(64 * 2**20)
         machine.succeed("test \"$(stat -c '%U %a' /home/carol/.local)\" = 'carol 700'")
         machine.fail("zfs list tpool/root/home/alice")
@@ -207,6 +313,82 @@ pkgs.testers.runNixOSTest {
         before = machine.succeed(sums)
         machine.wait_for_unit("agent-alice.service")
         machine.wait_for_unit("user@1000.service")
+
+    with subtest("boot: olga's old child datasets are kept, not recreated elsewhere"):
+        for name, path in [("cache", ".cache"), ("containers", ".local/share/containers"), ("sbox-state", ".local/state/sbox")]:
+            assert source(f"/home/olga/{path}") == f"tpool/root/nobackup/scratch/olga/{name}"
+            assert f"olga: ~/{path} not folded yet" in log, log
+        assert "olga: REFUSED" not in log, log
+        machine.fail("test -e /home/olga/scratch/.cache")
+        olga_before = olga_manifests()
+        olga_uid = machine.succeed("id -u olga").strip()
+        assert "100000:100000|600|" in olga_before[".local/share/containers"], olga_before
+        machine.wait_for_unit("agent-olga.service")
+
+    with subtest("binds: never over a symlink or a non-empty directory"):
+        machine.succeed(
+            "umount /home/carol/.local/state/sbox && rmdir /home/carol/.local/state/sbox",
+            "ln -s /etc /home/carol/.local/state/sbox",
+            "umount /home/carol/.cache && su carol -c 'echo x > /home/carol/.cache/stray'",
+        )
+        machine.fail("systemctl restart entity-storage.service")
+        log = last_run()
+        assert "carol: REFUSED: /home/carol/.local/state/sbox is a symlink" in log, log
+        assert "carol: REFUSED: /home/carol/.cache is not empty" in log, log
+        machine.fail("mountpoint -q /etc")
+        machine.fail("mountpoint -q /home/carol/.cache")
+        machine.succeed("rm /home/carol/.local/state/sbox /home/carol/.cache/stray")
+        # Another symlink, one level up, into a directory root owns.
+        machine.succeed(
+            "mv /home/carol/.local/share /home/carol/.local/share-real",
+            "mkdir -p /srv/victim && ln -s /srv/victim /home/carol/.local/share",
+            "umount /home/carol/.local/share-real/containers",
+        )
+        machine.fail("systemctl restart entity-storage.service")
+        assert "carol: REFUSED: /home/carol/.local/share is a symlink" in last_run()
+        machine.fail("test -e /srv/victim/containers")
+        machine.succeed("rm /home/carol/.local/share && mv /home/carol/.local/share-real /home/carol/.local/share")
+        machine.fail("systemctl restart entity-storage.service")  # alice is still refused
+        assert_new_layout("carol")
+        assert "carol: bound /home/carol/scratch/.containers at /home/carol/.local/share/containers" in last_run()
+
+    with subtest("a user racing symlinks into her home never gets root to chown outside it"):
+        # carol swaps directories the reconciler works on for symlinks to
+        # /etc, in tight loops, while root reconciles her again and again:
+        # ~/.local/state (moved aside, then absent <-> symlink: the
+        # creation of an intermediate) and ~/.local/share (atomically
+        # exchanged with a symlink: the chown of the containers mount
+        # point below it). Path-based code hands her /etc or
+        # /etc/containers within a few runs.
+        machine.succeed(
+            "mkdir -p /etc/containers",
+            "su carol -c 'mv /home/carol/.local/state /home/carol/.local/state.x'",
+            "systemd-run --uid=carol --unit=racer -p WorkingDirectory=/home/carol/.local ${racer}",
+        )
+        machine.wait_until_succeeds("test -L /home/carol/.local/state || test -L /home/carol/.local/share", timeout=30)
+        before_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
+        # The reconciler is not on PATH; the unit's own binary.
+        r = machine.succeed("systemctl show -P ExecStart entity-storage.service | grep -o 'path=[^ ;]*' | cut -d= -f2").strip()
+        out = machine.succeed(
+            f"for i in $(seq 150); do {r} carol 2>&1 || true;"
+            " if stat -c '%u' /etc /etc/containers | grep -qv '^0$'; then echo PWNED; break; fi; done"
+        )
+        machine.succeed("systemctl stop racer.service")
+        after_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
+        assert "PWNED" not in out and after_etc == before_etc, f"{before_etc} -> {after_etc}"
+        assert "carol: REFUSED" in out, out
+        # Undone, carol reconciles cleanly again.
+        # Binds the reconciler placed in directories carol renamed
+        # meanwhile (her own data in her own home): all of them go, the
+        # reconciler binds again below.
+        machine.succeed(
+            "findmnt -rn -o TARGET | grep '^/home/carol/\\.local/' | sort -r | xargs -r -n1 umount",
+            "cd /home/carol/.local && { [ ! -L share ] || { rm share && mv share.swap share; }; }",
+            "cd /home/carol/.local && rm -rf state && mv state.x state",
+            "cd /home/carol/.local && rm -rf state.d* share.swap",
+        )
+        machine.succeed(f"{r} carol")
+        assert_new_layout("carol")
 
     with subtest("migration refuses foreign mounts and a home over its quota"):
         machine.succeed("mkdir /home/alice/mnt && mount -t tmpfs none /home/alice/mnt")
@@ -240,12 +422,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("layout, snapshot property, ownership"):
         assert source("/home/alice") == "tpool/root/home/alice"
-        assert source("/home/alice/scratch") == "tpool/root/nobackup/scratch/alice"
-        assert source("/home/alice/.cache") == "tpool/root/nobackup/scratch/alice/cache"
-        assert source("/home/alice/.local/share/containers") == "tpool/root/nobackup/scratch/alice/containers"
-        assert source("/home/alice/.local/state/sbox") == "tpool/root/nobackup/scratch/alice/sbox-state"
+        assert_new_layout("alice")
         machine.succeed("test \"$(zfs get -H -o value,source com.sun:auto-snapshot tpool/root/home/alice)\" = \"$(printf 'true\\tinherited from tpool/root')\"")
-        machine.succeed("test \"$(zfs get -H -o value,source com.sun:auto-snapshot tpool/root/nobackup/scratch/alice/cache)\" = \"$(printf 'false\\tinherited from tpool/root/nobackup')\"")
+        machine.succeed("test \"$(zfs get -H -o value,source com.sun:auto-snapshot tpool/root/nobackup/scratch/alice)\" = \"$(printf 'false\\tinherited from tpool/root/nobackup')\"")
         assert prop("refquota", "tpool/root/home/alice") == str(32 * 2**20)
         assert prop("quota", "tpool/root/nobackup/scratch/alice") == str(256 * 2**20)
         machine.succeed("test \"$(stat -c '%U %a' /home/alice)\" = 'alice 700'")
@@ -285,22 +464,140 @@ pkgs.testers.runNixOSTest {
         log = last_run()
         assert "alice: unchanged" in log and "carol: unchanged" in log, log
         machine.fail("entity-storage-migrate alice")
+        out = machine.succeed("entity-storage-migrate --fold alice 2>&1")
+        assert "already folded" in out, out
 
     with subtest("reboot: everything mounts again, nothing changes"):
         machine.shutdown()
         machine.start()
         machine.wait_for_unit("multi-user.target")
         machine.succeed("systemctl is-active entity-storage.service")
-        assert "alice: unchanged" in last_run()
-        assert source("/home/alice/.local/share/containers") == "tpool/root/nobackup/scratch/alice/containers"
+        # Binds don't survive a reboot: the reconciler binds again.
+        log = last_run()
+        assert "alice: bound /home/alice/scratch/.cache at /home/alice/.cache" in log, log
+        assert "REFUSED" not in log and "ERROR" not in log and "alice: created" not in log, log
+        assert_new_layout("alice")
         machine.wait_for_unit("agent-alice.service")
         machine.wait_for_unit("user@1000.service")
         assert machine.succeed(sums) == before
+        # Below homes only the reconciler mounts (through fds): olga's
+        # old children too, noauto since the first run.
+        for name, path in [("cache", ".cache"), ("containers", ".local/share/containers"), ("sbox-state", ".local/state/sbox")]:
+            assert prop("canmount", f"tpool/root/nobackup/scratch/olga/{name}") == "noauto"
+            assert source(f"/home/olga/{path}") == f"tpool/root/nobackup/scratch/olga/{name}"
+        for u in ["alice", "carol", "olga"]:
+            assert prop("canmount", f"tpool/root/nobackup/scratch/{u}") == "noauto"
 
     with subtest("finalize"):
         machine.succeed("entity-storage-migrate --finalize alice")
         machine.fail("test -e /home/.premigrate-alice")
         machine.fail("entity-storage-migrate --finalize alice")
+
+    def olga_old_layout():
+        for name, path in [("cache", ".cache"), ("containers", ".local/share/containers"), ("sbox-state", ".local/state/sbox")]:
+            assert source(f"/home/olga/{path}") == f"tpool/root/nobackup/scratch/olga/{name}"
+            machine.fail(f"zfs list tpool/root/nobackup/scratch-retired/olga-{name}")
+        for src in binds.values():
+            machine.fail(f"test -e /home/olga/scratch/{src}")
+        assert prop("quota", "tpool/root/nobackup/scratch/olga") == str(256 * 2**20)
+        assert prop("hyper:entity-storage-folding", "tpool/root/nobackup/scratch/olga") == "-"
+        assert olga_manifests() == olga_before
+        machine.succeed("systemctl is-active agent-olga.service")
+        machine.wait_for_unit(f"user@{olga_uid}.service")
+        machine.succeed("chage -l olga | grep -E 'Account expires\\s*: never'")
+
+    with subtest("fold: an injected failure at each step rolls back to the old layout"):
+        for point in ["fold-copied", "fold-retired", "fold-bound"]:
+            out = machine.fail(f"ENTITY_STORAGE_MIGRATE_FAIL_AT={point} entity-storage-migrate --fold olga 2>&1")
+            print(out)
+            assert f"injected failure at {point}" in out and "Rolling back." in out, out
+            olga_old_layout()
+
+    with subtest("fold: a crash mid-copy leaves a bounded quota; reboot-like reconcile and a rerun recover"):
+        olga_ds = "tpool/root/nobackup/scratch/olga"
+        machine.fail("ENTITY_STORAGE_MIGRATE_CRASH_AT=fold-copied entity-storage-migrate --fold olga")
+        q = int(prop("quota", olga_ds))
+        assert 256 * 2**20 < q < 512 * 2**20, q
+        machine.fail("chage -l olga | grep -E 'Account expires\\s*: never'")
+        # What boot does: the children are mounted, the quota stays bounded.
+        machine.fail("systemctl restart entity-storage.service")
+        assert "olga: an interrupted entity-storage-migrate --fold" in last_run(), last_run()
+        assert source("/home/olga/.cache") == f"{olga_ds}/cache"
+        assert int(prop("quota", olga_ds)) == q
+        # A running fold holds its lock: the reconciler keeps off.
+        machine.fail("flock /run/entity-storage-fold-olga.lock systemctl restart entity-storage.service")
+        assert "olga: SKIPPED: entity-storage-migrate --fold is working on it" in last_run()
+        # A symlink planted before the rerun's stop (the agent runs again
+        # after a crash) must not steer the rollback's mounts: refused,
+        # nothing mounted through it, olga restored.
+        machine.succeed(
+            "mkdir -p /srv/victim/containers",
+            "mv /home/olga/.local/share /home/olga/.local/share.x && ln -s /srv/victim /home/olga/.local/share",
+        )
+        out = machine.fail("entity-storage-migrate --fold olga 2>&1")
+        assert "/home/olga/.local/share is a symlink" in out, out
+        machine.fail("mountpoint -q /srv/victim/containers")
+        machine.succeed("chage -l olga | grep -E 'Account expires\\s*: never'")
+        machine.succeed("rm /home/olga/.local/share && mv /home/olga/.local/share.x /home/olga/.local/share")
+        # The rerun rolls back (here: then fails on purpose): all as before.
+        out = machine.fail("ENTITY_STORAGE_MIGRATE_FAIL_AT=fold-copied entity-storage-migrate --fold olga 2>&1")
+        assert "was interrupted" in out and "Rolling back." in out, out
+        olga_old_layout()
+
+    with subtest("fold: an interrupted fold is rolled back and done again"):
+        # A crash (power loss) after every child was retired, before the
+        # binds: the reconciler then binds the verified copies, and what
+        # the agent writes from then on must survive the rerun.
+        machine.fail("ENTITY_STORAGE_MIGRATE_CRASH_AT=fold-retired entity-storage-migrate --fold olga")
+        machine.fail("systemctl restart entity-storage.service")
+        assert "olga: an interrupted entity-storage-migrate --fold" in last_run()
+        assert bound("/home/olga/.cache") == "tpool/root/nobackup/scratch/olga /.cache", bound("/home/olga/.cache")
+        machine.succeed("echo after-crash > /home/olga/.cache/after-crash && chown olga /home/olga/.cache/after-crash")
+        # Rolled back and folded again, and that run dies (power loss)
+        # after the fold but before restoring olga: still expired.
+        _, out = machine.execute("ENTITY_STORAGE_MIGRATE_CRASH_AT=fold-bound entity-storage-migrate --fold olga 2>&1")
+        print(out)
+        assert "was interrupted" in out and "interrupted run" in out and "kept" in out, out
+        machine.succeed("test \"$(cat /home/olga/.cache/after-crash)\" = after-crash")
+        machine.fail("chage -l olga | grep -E 'Account expires\\s*: never'")
+        machine.succeed("test -s /var/lib/entity-storage/stopped-olga")
+        # A rerun restores her instead of saying "already folded".
+        out = machine.succeed("entity-storage-migrate --fold olga 2>&1")
+        print(out)
+        assert "binding, then restoring" in out and "Restored" in out, out
+        machine.fail("test -e /var/lib/entity-storage/stopped-olga")
+
+    with subtest("fold: one dataset, data byte for byte, units back"):
+        assert_new_layout("olga")
+        machine.succeed("test -e /home/olga/.cache/after-crash && rm /home/olga/.cache/after-crash")
+        assert olga_manifests() == olga_before
+        machine.succeed("test \"$(stat -c %i /home/olga/.cache/blob)\" = \"$(stat -c %i /home/olga/.cache/pip/blob-link)\"")
+        d = "/home/olga/.local/share/containers/storage/overlay/l1/diff"
+        machine.succeed(f"test \"$(stat -c %i {d}/etc/shadow)\" = \"$(stat -c %i {d}/etc/shadow-hl)\"")
+        machine.succeed(f"test \"$(du -B1 {d}/sparse | cut -f1)\" -lt 1048576")
+        for name in ["cache", "containers", "sbox-state"]:
+            r = f"tpool/root/nobackup/scratch-retired/olga-{name}"
+            assert prop("canmount", r) == "noauto" and prop("mounted", r) == "no"
+            assert prop("mountpoint", r) == "none"
+        assert prop("quota", "tpool/root/nobackup/scratch/olga") == str(256 * 2**20)
+        machine.succeed("systemctl is-active agent-olga.service")
+        machine.wait_for_unit(f"user@{olga_uid}.service")
+        machine.succeed("chage -l olga | grep -E 'Account expires\\s*: never'")
+        # Writes through the bind land in the one scratch dataset.
+        machine.succeed("su olga -c 'echo new > /home/olga/.cache/new' && test -e /home/olga/scratch/.cache/new")
+        out = machine.succeed("entity-storage-migrate --fold olga 2>&1")
+        assert "already folded" in out, out
+        machine.succeed("systemctl restart entity-storage.service || true")
+        log = last_run()
+        assert "olga: unchanged" in log and "not folded yet" not in log, log
+
+    with subtest("fold: finalize destroys the retired children; fold-all is a no-op"):
+        machine.succeed("entity-storage-migrate --finalize-fold olga")
+        machine.fail("zfs list -H -o name -r tpool/root/nobackup/scratch-retired | grep olga")
+        out = machine.succeed("entity-storage-migrate --fold-all 2>&1")
+        print(out)
+        for u in ["alice", "carol", "olga"]:
+            assert f"{u}: already folded" in out, out
 
     with subtest("switch: a quota change applies, a newly listed user's home is not shadowed"):
         cursor = machine.succeed("journalctl -n0 --show-cursor | sed -n 's/^-- cursor: //p'").strip()
@@ -378,47 +675,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"test -e \"{s}/sp ace/f\" && test -e \"{s}/sp ace/m/f\"")
         assert any("KEPT (another filesystem below)" in l and "ace" in l for l in jlog.splitlines()), jlog
         machine.fail("entity-storage-scratch-age-out --dry-run --days 0 carol")
-        machine.succeed("test -e /home/carol/.cache/old")
-        assert source("/home/carol/scratch") == "tpool/root/nobackup/scratch/carol"
-
-    with subtest("a user racing symlinks into her home never gets root to chown outside it"):
-        # carol swaps directories the reconciler works on for symlinks to
-        # /etc, in tight loops, while root reconciles her again and again:
-        # ~/.local/state (moved aside, then absent <-> symlink: the
-        # creation of an intermediate) and ~/.local/share (atomically
-        # exchanged with a symlink: the chown of the containers mount
-        # point below it). Path-based code hands her /etc or
-        # /etc/containers within a few runs.
-        machine.succeed(
-            "mkdir -p /etc/containers",
-            "su carol -c 'mv /home/carol/.local/state /home/carol/.local/state.x'",
-            "systemd-run --uid=carol --unit=racer -p WorkingDirectory=/home/carol/.local ${racer}",
-        )
-        machine.wait_until_succeeds("test -L /home/carol/.local/state || test -L /home/carol/.local/share", timeout=30)
-        before_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
-        # The reconciler is not on PATH; the unit's own binary.
-        r = machine.succeed("systemctl show -P ExecStart entity-storage.service | grep -o 'path=[^ ;]*' | cut -d= -f2").strip()
-        out = machine.succeed(
-            f"for i in $(seq 150); do {r} carol 2>&1 || true;"
-            " if stat -c '%u' /etc /etc/containers | grep -qv '^0$'; then echo PWNED; break; fi; done"
-        )
-        machine.succeed("systemctl stop racer.service")
-        after_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
-        assert "PWNED" not in out and after_etc == before_etc, f"{before_etc} -> {after_etc}"
-        assert "carol: REFUSED" in out, out
-        # Undone, carol reconciles cleanly again.
-        machine.succeed(
-            "cd /home/carol/.local && { [ ! -L share ] || { rm share && mv share.swap share; }; }",
-            "cd /home/carol/.local && rm -rf state && mv state.x state",
-            "cd /home/carol/.local && rm -rf state.d* share.swap",
-        )
-        machine.succeed(f"{r} carol")
-        assert source("/home/carol/.local/share/containers") == "tpool/root/nobackup/scratch/carol/containers"
-        assert source("/home/carol/.local/state/sbox") == "tpool/root/nobackup/scratch/carol/sbox-state"
-        machine.succeed("test \"$(stat -c '%U %a' /home/carol/.local/share/containers)\" = 'carol 700'")
-
-    with subtest("boot: scratch's datasets are mounted by the reconciler only (not zfs mount -a through a path)"):
-        for ds in ["scratch/carol", "scratch/carol/cache", "scratch/alice/containers"]:
-            assert prop("canmount", f"tpool/root/nobackup/{ds}") == "noauto", ds
+        # The bind sources stay, with their (idle) contents.
+        machine.succeed("test -e /home/carol/.cache/old && test -e /home/carol/scratch/.cache/old")
+        assert ".containers" not in jlog and ".sbox-state" not in jlog and "/.cache" not in jlog, jlog
+        assert_new_layout("carol")
   '';
 }

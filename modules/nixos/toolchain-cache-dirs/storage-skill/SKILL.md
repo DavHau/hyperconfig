@@ -21,6 +21,8 @@ in them for up to four weeks after you delete it: rewriting big files in
 everything inside, or a file) that nothing touched for 15 days is deleted
 daily.** Keep anything you need long-term in your home (backed up,
 quota'd). `~/.cache` and `~/.local/share/containers` are not affected.
+They live in `~/scratch/.cache`, `.containers` and `.sbox-state` (the
+same files, mounted at the usual paths): not copies, leave them there.
 afk/omp worktrees (`~/.omp/profiles/*/wt/*`) untouched for 15 days are
 deleted daily too.
 

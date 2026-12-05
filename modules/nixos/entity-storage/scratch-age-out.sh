@@ -14,8 +14,10 @@
 # opened as the cwd (no path through the user's home after that check),
 # never crosses into another filesystem: ~/scratch must be the user's
 # scratch dataset itself, an entry on another device is skipped, and an entry with
-# anything mounted below it is skipped whole. Each deletion is logged
-# with its size and newest change time.
+# anything mounted below it is skipped whole. Never deleted: the bind
+# sources .cache, .containers and .sbox-state at the top (mounted at
+# ~/.cache and co.; their contents are the tools' to manage). Each
+# deletion is logged with its size and newest change time.
 
 days=${SCRATCH_MAX_AGE_DAYS:-15}
 age_out_parse_args "$@"
@@ -50,6 +52,10 @@ for user in "${users[@]}"; do
   kept=0 deleted=0 freed=0
   while IFS= read -r -d '' rel; do
     entry=./${rel#./}
+    # The bind sources of ~/.cache and co. (./reconcile.sh) stay.
+    for b in "${bind_srcs[@]}"; do
+      [ "$entry" != "./$b" ] || continue 2
+    done
     # Gone meanwhile (its owner deleted it): nothing to do.
     edev=$(stat -c %d "$entry" 2>/dev/null) || continue
     if [ "$edev" != "$dev" ] || has_mount_below "$dir/${entry#./}"; then

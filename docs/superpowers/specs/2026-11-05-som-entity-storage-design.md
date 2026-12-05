@@ -26,8 +26,8 @@ stays backed up.
 
 ZFS snapshots are per dataset and cannot exclude directories, but a
 dataset mounted at a directory takes that directory out of its parent's
-snapshots. So "exclude ~/.cache" is "mount a scratch dataset at
-~/.cache".
+snapshots. So "exclude ~/.cache" is "put ~/.cache on the scratch
+dataset" (today a bind of ~/scratch/.cache).
 
 Limits are `refquota` on backed-up datasets (snapshots do not count;
 deleting frees quota immediately; snapshot overhead is watched by the
@@ -46,10 +46,14 @@ Users and agents (`isNormalUser` accounts, opted in per user):
 | Dataset | Mountpoint | Snapshots | Limit |
 |---|---|---|---|
 | `zroot/root/home/<u>` | `/home/<u>` | yes | refquota 20G |
-| `zroot/root/nobackup/scratch/<u>` | `/home/<u>/scratch` | no | quota 200G (whole subtree) |
-| `zroot/root/nobackup/scratch/<u>/cache` | `/home/<u>/.cache` | no | in parent |
-| `zroot/root/nobackup/scratch/<u>/containers` | `/home/<u>/.local/share/containers` | no | in parent |
-| `zroot/root/nobackup/scratch/<u>/sbox-state` | `/home/<u>/.local/state/sbox` | no | in parent |
+| `zroot/root/nobackup/scratch/<u>` | `/home/<u>/scratch` | no | quota 200G |
+| bind of `~/scratch/.cache` | `/home/<u>/.cache` | no | in scratch |
+| bind of `~/scratch/.containers` | `/home/<u>/.local/share/containers` | no | in scratch |
+| bind of `~/scratch/.sbox-state` | `/home/<u>/.local/state/sbox` | no | in scratch |
+
+(2026-12: the three were child datasets of scratch until Dave asked for
+few datasets with one rule set; `entity-storage-migrate --fold` folds
+them, see `modules/nixos/entity-storage/default.nix`.)
 
 Container slots (host side, no guest cooperation needed; guest uid 0 is
 the slot's `uidBase` on the host):

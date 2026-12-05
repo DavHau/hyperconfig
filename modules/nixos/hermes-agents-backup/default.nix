@@ -6,9 +6,10 @@
 
   What goes in (clan.core.state folders; the job backs up their union):
   - every agent's home /home/<agent> (code, notes, results; entity
-    storage keeps it small). The datasets mounted inside it (scratch,
-    ~/.cache, containers, sbox state) stay out (--one-file-system plus
-    patterns), except
+    storage keeps it small). ~/scratch and the binds from it (~/.cache,
+    containers, sbox state) stay out: another filesystem for
+    --one-file-system, and excluded by the patterns as well (the explicit
+    excludes hold even if one is a plain directory), except
   - /home/dave-hermes/scratch/omd2/gamedata: original game data from an
     external source, not rebuildable.
   - every agent's HERMES_HOME (memories, skills, sessions, cron, config)
