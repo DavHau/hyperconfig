@@ -23,6 +23,9 @@
 #     (warning) (./self-heal/watchdog.nix)
 #   - a recurring-tasks exporter silent for 1 h (critical): the dead man's
 #     switch, evaluated here on edi, independent of the exporting host
+#   - a LAN's DNS server (the home router, probed from bam by
+#     ./monitoring-lan-dns.nix) not answering for 5 min, or its probe stale
+#     for 10 min (critical, held 15 min)
 #   - TeamClaude subscription OAuth expiring or rejected (warning); stale
 #     OAuth status is a separate gateway-level warning, not a re-login
 # ZFS is judged per pool from ./monitoring-zfs-pools.nix (pool health and the
@@ -471,6 +474,24 @@ in
                 for = "1h";
                 severity = "warning";
                 summary = "SearXNG on {{ .Labels.instance }} degraded for an hour: {{ .Labels.tripped }}";
+              })
+              # Every LAN client's name resolution goes through it, so a
+              # dead one is urgent; 5 min rides out the router's own
+              # dnsproxy restart (home-networks/dns-guard.sh, ~2-3 min).
+              (rule {
+                uid = "lan-dns-down";
+                title = "LAN DNS down";
+                # Every series present (keepFiringFor): 1 = failed, 0 = ok;
+                # a probe file older than 10 min counts as failed (Alloy
+                # keeps scraping a stale file). bam silent: fleet-host-down.
+                expr = lib.concatStringsSep " or " [
+                  "1 - lan_dns_probe_success"
+                  ''label_replace(clamp_max(floor((time() - lan_dns_probe_last_run_timestamp_seconds) / 600), 1), "server", "(probe not run for 10 min)", "", "")''
+                ];
+                for = "5m";
+                keepFiringFor = "15m";
+                severity = "critical";
+                summary = "DNS server {{ .Labels.server }} probed from {{ .Labels.instance }} does not answer: LAN clients cannot resolve names (home router: logread -e dns-guard -e dnsproxy on cm-beryl)";
               })
               (rule {
                 uid = "recurring-task-stale";

@@ -24,6 +24,12 @@ Per router, in this order:
      restores the snapshot and reloads the firewall, unless a fresh
      ssh connection made after the reload has disarmed it. Finally checks
      that the zt-eu addresses are on the device.
+  4. The post-quantum ssh listener (`pqSsh` routers, below).
+  5. `dnsGuard` routers: ./dns-guard.sh as /usr/sbin/dns-guard, run every
+     minute from root's crontab (one line added, nothing else touched),
+     kept over firmware upgrades; it makes procd respawn the encrypted DNS
+     forwarder (dnsproxy) forever (from its next start; never restarted
+     here) and restarts it when it stops answering.
 
 A revert still pending from an interrupted run fails the router before
 anything else (it would undo this run's result, and arming again would
@@ -459,6 +465,67 @@ def wait_network(router):
         time.sleep(5)
 
 
+# --- the DNS forwarder guard (sites.nix `dnsGuard`) ----------------------
+
+GUARD_BIN = "/usr/sbin/dns-guard"
+GUARD_KEEP = "/lib/upgrade/keep.d/dns-guard"
+GUARD_CRON = "* * * * * /usr/sbin/dns-guard"
+CRONTAB = "/etc/crontabs/root"
+DNSPROXY_INIT = "/etc/init.d/dnsproxy"
+
+
+def ensure_dns_guard(router, dry_run):
+    """Install dns-guard (./dns-guard.sh) + its cron line, keep both over upgrades.
+
+    Add-only: the crontab gets one line, nothing else in it is touched. The
+    init script's respawn is patched by dns-guard itself (every minute, so
+    a firmware upgrade's fresh init script is patched again); the running
+    dnsproxy takes it at its next start (not forced: see below).
+    """
+    guard = router.state.get("dnsGuard")
+    if not guard:
+        return []
+    changes = []
+    script = Path(guard["script"]).read_text()
+    if remote_file(router, GUARD_BIN) != script:
+        changes.append(f"{GUARD_BIN}: {'update' if remote_file(router, GUARD_BIN) else 'install'}")
+        if not dry_run:
+            put_file(router, GUARD_BIN, script, "755")
+    keep = f"{GUARD_BIN}\n{GUARD_KEEP}\n"
+    if remote_file(router, GUARD_KEEP) != keep:
+        changes.append(f"{GUARD_KEEP}: set")
+        if not dry_run:
+            put_file(router, GUARD_KEEP, keep, "644")
+    crontab = remote_file(router, CRONTAB) or ""
+    if GUARD_CRON not in crontab.splitlines():
+        changes.append(f"{CRONTAB}: + {GUARD_CRON!r}")
+        if not dry_run:
+            router.run(
+                f"touch {CRONTAB} && {{ [ -z \"$(tail -c1 {CRONTAB})\" ] || echo; "
+                f"echo {shlex.quote(GUARD_CRON)}; }} >> {CRONTAB} && /etc/init.d/cron restart"
+            )
+    if router.run(f"grep -q '^[[:space:]]*procd_set_param respawn[[:space:]]*$' {DNSPROXY_INIT}", check=False).returncode == 0:
+        changes.append(f"{DNSPROXY_INIT}: respawn retries forever (3600 5 0)")
+        if not dry_run:
+            out = router.run(f"{GUARD_BIN} --patch").stdout.strip()
+            if out not in ("patched", "ok"):
+                raise Failed(f"{router.name}: dns-guard --patch: {out}")
+    if dry_run:
+        return changes
+    # No forced restart: a restart blocks TCP 5453 for ~60 s (the incident's
+    # cause). The running instance takes the unlimited respawn at its next
+    # start (GL's DNS apply, boot); until then dns-guard covers it.
+    gl = router.run("uci -q get gl-dns-v2.@dns[0].mode; uci -q get gl-dns-v2.@dns[0].proto", check=False).stdout.split()
+    if gl[:1] != ["secure"] or "odoh" in gl[1:]:
+        return changes  # GL runs no dnsproxy; dns-guard idles too
+    deadline = time.monotonic() + 120
+    while router.run("netstat -lnt 2>/dev/null | grep -q ':5453 '", check=False).returncode != 0:
+        if time.monotonic() > deadline:
+            raise Failed(f"{router.name}: dnsproxy not listening on 5453 (logread -e dnsproxy -e dns-guard)")
+        time.sleep(1)
+    return changes
+
+
 def check_pending(router):
     """Fail if an interrupted run left a revert armed.
 
@@ -579,6 +646,7 @@ def apply(state, dry_run, revert_after, log):
         check_addresses(router, device)
     # Last, so a failure here leaves the rest converged.
     changes += ensure_pq_ssh(router, dry_run)
+    changes += ensure_dns_guard(router, dry_run)
     return changes
 
 

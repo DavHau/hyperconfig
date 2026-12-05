@@ -48,6 +48,10 @@
         # password from this var is only the fallback should key login
         # ever be refused.
         passwordVar = "router-cm-beryl/password";
+        # GL's encrypted DNS (dnsproxy on 127.0.0.1:5453, dnsmasq's only
+        # upstream) self-heals: unlimited respawn + a 1-minute watchdog
+        # (./dns-guard.sh; the LAN lost DNS for 4 h on 2026-12-05).
+        dnsGuard = true;
       };
       # Static DHCP leases on the Beryl, set by hand (uci dhcp host +
       # dnsmasq reload; apply.py does not converge dhcp yet), pool .100-.249:

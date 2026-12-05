@@ -17,7 +17,12 @@
     ./printer.nix
     # RAM LEDs off (dramMode defaults to off).
     ../../modules/nixos/rgb-off.nix
+    ../../modules/nixos/monitoring-lan-dns.nix
   ];
+
+  # Always on and wired to the home LAN: probes its router's DNS for the
+  # lan-dns-down alert (cm-beryl, home-networks/sites.nix).
+  hyper.monitoringLanDns.servers = [ "192.168.8.1" ];
 
   nixpkgs.hostPlatform = "x86_64-linux";
 

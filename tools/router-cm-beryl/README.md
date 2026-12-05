@@ -110,6 +110,20 @@ in `$XDG_STATE_HOME/router-cm-beryl/known_hosts`
 (`~/.local/state/router-cm-beryl/known_hosts`). Delete that file after a
 router reflash.
 
+## Encrypted DNS self-heal (not this CLI)
+
+LAN DNS: dnsmasq forwards only to GL's dnsproxy (DoH to Quad9) on
+`127.0.0.1#5453`. A restarted dnsproxy can't bind TCP 5453 for ~60 s
+after its predecessor died (seen at every GL DNS apply, boot included),
+and procd's default 5 retries gave up: LAN DNS was dead for 4 h on
+2026-12-05. `nix run .#site-routers-apply -- home` (sites.nix
+`dnsGuard`, `home-networks/dns-guard.sh`) installs `/usr/sbin/dns-guard`
+from cron every minute: unlimited respawn for dnsproxy (patched into
+the init script, re-patched after a firmware upgrade; active from
+dnsproxy's next start) and a restart after two failed probes. bam probes `192.168.8.1:53` every minute; the
+`lan-dns-down` alert pages after 5 min (`modules/nixos/monitoring-lan-dns.nix`).
+Debug: `logread -e dns-guard -e dnsproxy`.
+
 ## Limitations
 
 * Only `firewall.rule` sections and the lan6 fallback are covered; zones,

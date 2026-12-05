@@ -62,5 +62,6 @@ in
       checks.dropbear-pq = pkgs.callPackage ../../pkgs/dropbear-pq/test.nix {
         inherit dropbear-pq dropbear-pq-aarch64;
       };
+      checks.dns-guard = pkgs.callPackage ../../home-networks/dns-guard-test.nix { };
     };
 }
