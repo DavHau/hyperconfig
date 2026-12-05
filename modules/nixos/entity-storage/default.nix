@@ -97,7 +97,10 @@ let
       ENTITY_STORAGE_CONFIG = configFile;
       SCRATCH_MAX_AGE_DAYS = toString (if cfg.scratchMaxAgeDays == null then 30 else cfg.scratchMaxAgeDays);
     };
-    text = builtins.readFile ./common.sh + builtins.readFile ./scratch-age-out.sh;
+    text =
+      builtins.readFile ./common.sh
+      + builtins.readFile ./age-out-lib.sh
+      + builtins.readFile ./scratch-age-out.sh;
     # common.sh's helpers and arrays serve the other two tools.
     excludeShellChecks = [
       "SC2034"

@@ -87,6 +87,9 @@ let
       '';
 in
 {
+  # Its worktrees (~/.omp/profiles/afk/wt) age out daily.
+  imports = [ ./afk-worktree-age-out ];
+
   options.hyper.afk.defaultModel = lib.mkOption {
     type = lib.types.str;
     default = "anthropic/claude-opus-5-5:medium";

@@ -5,11 +5,10 @@
 # 2026-12-05); long-lived data belongs in the home (backed up, quota'd).
 #
 # Whole entries or nothing: an entry's age is the NEWEST change time of
-# anything in its tree, so a live project is never half-deleted (tmpfiles'
-# per-file aging would break working trees). Change time (ctime), not
-# mtime: it is never older than mtime and can't be set back, so a tree
-# unpacked today with old mtimes (tar, rsync -t, cp -p) counts as new.
-# A plain file or symlink at the top level counts by its own ctime.
+# anything in its tree (./age-out-lib.sh, shared with afk's worktree
+# age-out), so a live project is never half-deleted (tmpfiles' per-file
+# aging would break working trees). A plain file or symlink at the top
+# level counts by its own ctime.
 #
 # Never follows symlinks (find -P, rm doesn't), never crosses into
 # another filesystem: ~/scratch must be the user's scratch dataset
@@ -17,29 +16,8 @@
 # anything mounted below it is skipped whole. Each deletion is logged
 # with its size and newest change time.
 
-dry_run=0
 days=${SCRATCH_MAX_AGE_DAYS:-30}
-args=()
-while [ $# -gt 0 ]; do
-  case $1 in
-    --dry-run) dry_run=1 ;;
-    --days)
-      days=$2
-      shift
-      ;;
-    *) args+=("$1") ;;
-  esac
-  shift
-done
-case $days in
-  '' | 0 | *[!0-9]*)
-    echo "--days needs a whole number of at least 1" >&2
-    exit 2
-    ;;
-esac
-
-now=$(date +%s)
-cutoff=$((now - days * 86400))
+age_out_parse_args "$@"
 
 if [ ${#args[@]} -gt 0 ]; then
   users=("${args[@]}")
@@ -47,22 +25,7 @@ else
   mapfile -t users < <(jq -r '.users | keys[]' "$config")
 fi
 
-# Every mount target on the host, read once per run (a mount added later
-# still stops find -xdev and rm --one-file-system): an entry with one
-# below it is left alone whole. findmnt -r escapes blanks and the like
-# as \xNN; printf %b turns them back into the real path.
-mounts=()
-while IFS= read -r m; do
-  mounts+=("$(printf '%b' "$m")")
-done < <(findmnt -rn -o TARGET)
-
-has_mount_below() {
-  local p=$1 m
-  for m in "${mounts[@]}"; do
-    case $m in "$p"/*) return 0 ;; esac
-  done
-  return 1
-}
+age_out_load_mounts
 
 failed=0
 for user in "${users[@]}"; do
@@ -87,12 +50,11 @@ for user in "${users[@]}"; do
       kept=$((kept + 1))
       continue
     fi
-    # Newest ctime in the tree, the entry itself included, and its
-    # allocated size, in one walk; -xdev and -P (the default) keep find on
-    # this filesystem and off symlink targets. Files vanishing mid-walk
-    # (live builds) make find exit non-zero: not an error here.
-    read -r newest size < <(find "$entry" -xdev -ignore_readdir_race -printf '%C@ %b\n' 2>/dev/null |
-      awk '{ t = int($1); s += $2 * 512 } t > m { m = t } END { if (NR) print m, s }' || true) || true
+    if tree_fresh "$entry"; then
+      kept=$((kept + 1))
+      continue
+    fi
+    tree_age "$entry"
     if [ -z "${newest:-}" ] || [ "$newest" -ge "$cutoff" ]; then
       kept=$((kept + 1))
       continue

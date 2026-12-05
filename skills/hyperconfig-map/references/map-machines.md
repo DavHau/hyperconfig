@@ -121,6 +121,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - hermes-vision: ${inputs.hyperhermes}/checks/vision
 - hermes-managed-unit: ${inputs.hyperhermes}/checks/managed-unit
 - hermes-wheel-libs: ${inputs.hyperhermes}/checks/wheel-libs
+- afk-worktree-age-out: modules/nixos/afk-worktree-age-out/test.nix
 - afk-user-skills: modules/nixos/afk-user-skills-test.nix
 - infra-space: modules/nixos/infra-space/test.nix
 - infra-space-agent-tools: modules/nixos/infra-space/agent-tools-test.nix

@@ -327,7 +327,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"test -e {s}/old/a/b/f")
 
         machine.succeed("systemctl start scratch-age-out.service")
-        jlog = machine.succeed("journalctl -o cat -t scratch-age-out")
+        # journald may lag the unit's exit: wait for its last line.
+        jlog = machine.wait_until_succeeds(
+            "journalctl -o cat -t scratch-age-out | grep -q '^carol: deleted [0-9]* entries'"
+            " && journalctl -o cat -t scratch-age-out", timeout=30)
         print(jlog)
         assert f"carol: deleted {s}/old size=" in jlog and "newest=" in jlog, jlog
         machine.fail(f"test -e {s}/old")

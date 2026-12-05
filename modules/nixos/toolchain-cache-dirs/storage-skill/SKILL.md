@@ -21,6 +21,8 @@ in them for up to four weeks after you delete it: rewriting big files in
 everything inside, or a file) that nothing touched for 30 days is deleted
 daily.** Keep anything you need long-term in your home (backed up,
 quota'd). `~/.cache` and `~/.local/share/containers` are not affected.
+afk/omp worktrees (`~/.omp/profiles/*/wt/*`) untouched for 14 days are
+deleted daily too.
 
 If `~/scratch` does not exist, your account has not been switched over
 yet: follow the same rules, but do NOT create `~/scratch` yourself (the

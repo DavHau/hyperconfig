@@ -12,7 +12,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### modules/nixos
 - modules/nixos/acme-local-resolver.nix — lego's DNS-01 orders on a machine behind the home router (cm-beryl). <- som
 - modules/nixos/afk-user-skills-test.nix — A user's own skill in ~/.agents/skills (./afk.nix header) survives what rewrites the Nix-managed skills (spaces' relink… <- flake.nix
-- modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/dave.nix, m/spaces/afk.nix
+- modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/afk-worktree-age-out/default.nix, m/dave.nix, m/spaces/afk.nix
 - modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix, m/ipv4-forward.nix, m/spaces/agave-host.nix, m/spaces/default.nix
 - modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix
 - modules/nixos/alacritty.nix — - <- m/dave.nix
@@ -179,6 +179,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zfs-arc-max.nix — Cap the ZFS ARC. Unbounded it grows to nearly all of RAM and gives it back only under pressure, which shows up as "used… <- som
 - modules/nixos/zfs-ephemeral-tmp.nix — /tmp on a ZFS dataset instead of tmpfs: <- som, m/per-user-tmp/test.nix
 - modules/nixos/zt-eu-sites.nix — zt-eu's controller side of the bridged home LANs (../../home-networks): <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/afk-worktree-age-out/age-out.sh — afk-worktree-age-out [--dry-run] [--days N] [user...]: <- m/afk-worktree-age-out/default.nix
+- modules/nixos/afk-worktree-age-out/default.nix — Daily age-out of afk/omp worktrees: <- m/afk-worktree-age-out/test.nix, m/afk.nix
+- modules/nixos/afk-worktree-age-out/test.nix — afk worktree age-out (./default.nix): <- flake.nix
 - modules/nixos/agent-upload/default.nix — Uploads into a hermes agent's workspace from another fleet machine with plain rsync: <- amy, machines/som/hermes-agents.nix
 - modules/nixos/agent-upload/dispatch.sh — !/usr/bin/env bash The forced command of an agent-upload key on the agent's machine (./default.nix): <- m/agent-upload/default.nix
 - modules/nixos/agent-upload/targets.nix — Upload paths into som's hermes agents' workspaces (./default.nix), one entry per agent: <- m/agent-upload/default.nix
@@ -205,6 +208,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/dave-desktop/shared-app.nix — The shared "Hermes Desktop" app on Dave's desktops (./default.nix) for som's agents (machines/som/hermes-agents.nix), t… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one.nix, m/space-gui/hermes-app.nix
 - modules/nixos/disk-hygiene/cargo-build-gc.sh — Delete cargo build dirs (see ../rust-build-cache.nix) that are dead: <- m/disk-hygiene/default.nix
 - modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/rust-build-cache.nix
+- modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix
 - modules/nixos/entity-storage/common.sh — Shared by entity-storage-reconcile and entity-storage-migrate. <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/entity-storage/test.nix, m/infra-space/default.nix
 - modules/nixos/entity-storage/migrate.sh — entity-storage-migrate USER [--to-scratch RELPATH]... <- m/entity-storage/default.nix
@@ -381,7 +385,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/space-gui/helper.py — - <- m/space-gui/default.nix
 - modules/nixos/space-gui/hermes-app.nix — The hermes desktop app as a space-gui command (./default.nix): <- m/dave-desktop/isolated-apps.nix
 - modules/nixos/space-gui/test.nix — space-gui (./default.nix) on one machine: <- flake.nix, m/space-gui/default.nix
-- modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/spaces/instance.nix
+- modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/afk-worktree-age-out/default.nix, m/spaces/instance.nix
 - modules/nixos/spaces/agave-host.nix — The agave-host space: Dave's self-hosted Agave (docs/agave-self-hosted.md, H5-H8), agave's server (`services.agave`, th… <- m/agave-tunnel.nix, m/infra-space/default.nix, m/spaces/default.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix

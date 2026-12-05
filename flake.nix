@@ -462,6 +462,12 @@
           self = inputs.hyperhermes;
           nixPackage = self.nixosConfigurations.som.config.nix.package;
         };
+        # Idle afk worktrees deleted daily, git metadata pruned, fresh and
+        # owned ones kept, symlinks not followed.
+        afk-worktree-age-out =
+          import ./modules/nixos/afk-worktree-age-out/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # A user's own skill in ~/.agents/skills survives relinks and
         # switches and afk lists it, on the host and inside sbox.
         afk-user-skills =
