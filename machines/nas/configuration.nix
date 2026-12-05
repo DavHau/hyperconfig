@@ -105,11 +105,19 @@
   networking.firewall.extraCommands =
     ''iptables -t raw -A OUTPUT -p udp -m udp --dport 137 -j CT --helper netbios-ns'';
 
-  fileSystems."/pool11" =
-    { device = "pool11";
-      fsType = "zfs";
-      options = [ "zfsutil" ];
-    };
+  # pool11 is imported at boot (zfs-import-pool11.service) and mounted by
+  # zfs-mount.service (`zfs mount -a`) from its own mountpoint property
+  # (/pool11, not legacy). Never add a `fileSystems."/pool11"` entry again:
+  # a second mount of the same dataset made pool11.mount Require the import
+  # unit, so a switch that changed the import unit unmounted the whole pool,
+  # and on restart pool11.mount raced `zfs mount -a` ("dataset is busy") ->
+  # local-fs.target failed -> emergency mode on the live machine (Nov 2026).
+  # modules/nixos/zfs-mount-guard rejects such entries fleet-wide.
+  # Migrating a generation that still has pool11.mount: never live-switch
+  # (switch-to-configuration stops the removed mount unit = unmounts
+  # /pool11 and everything below it, checks.zfs-double-mount shows it);
+  # use `switch-to-configuration boot` and reboot.
+  boot.zfs.extraPools = [ "pool11" ];
 
   # Test-only: a deliberately failing mount, applied ONLY to the VM build
   # (`system.build.vm` / `nix run .#nas-vm`), never to the real host.
