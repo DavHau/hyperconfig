@@ -8,6 +8,7 @@
 # machines/som/configuration.nix). The same convention as som's agent
 # dashboards (machines/som/hermes-dashboards.nix), kept apart from them:
 # this agent runs in the container, not on som, and has no serve ports.
+# The agent's hermes-self skill (./hermes.nix) names the account too.
 {
   name = "infra-space";
   account = "dave";

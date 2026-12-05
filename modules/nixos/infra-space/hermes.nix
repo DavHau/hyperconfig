@@ -298,7 +298,17 @@ let
     decisionsSkill
     curateSkill
   ]
-  ++ secSkills;
+  ++ secSkills
+  ++ lib.optional cfg.dashboard.enable selfSkill;
+
+  # Its own dashboard address and sign-in (hyperhermes' hermes-self, as
+  # every hosted agent has it), where the dashboard is published (som).
+  selfSkill = hlib.mkSelfSkill pkgs {
+    agent = user;
+    host = config.infraSpace.member;
+    inherit (cfg.dashboard) url issuer;
+    accounts = (import ./dashboard-account.nix).account;
+  };
 
   dashboardPort = hlib.dashboardPortFor user;
   proxyUser = "infra-space-dashboard";

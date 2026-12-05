@@ -155,6 +155,10 @@
       #                     ssh into (e.g. built against CUDA there).
       lib = import ./lib/core.nix { inherit lib; } // {
         mkAgentSkill = import ./lib/agent-skill.nix;
+        # mkSelfSkill pkgs { agent; host; url; issuer; accounts; frontDoor; }:
+        # an agent's hermes-self skill, for agents published outside
+        # nixosModules.dashboards (which adds it to each of its own).
+        mkSelfSkill = import ./lib/self-skill.nix;
         sso = import ./lib/sso.nix { inherit lib; };
         # Generator names of nixosModules.clan (teamclaudeGenerator, ...).
         clan = import ./lib/clan.nix;

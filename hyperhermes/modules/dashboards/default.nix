@@ -201,6 +201,16 @@ let
   vhostOf = agent: "hermes-dashboard-${agent}";
   hostOf = agent: "${agent}.${exposure.domain}";
   urlOf = agent: exposure.urlOf (hostOf agent);
+  selfSkill =
+    agent:
+    import ../../lib/self-skill.nix pkgs {
+      inherit agent;
+      host = config.networking.hostName;
+      url = urlOf agent;
+      inherit (sso) issuer;
+      accounts = sso.accounts.${agent} or agent;
+      frontDoor = if frontDoor == null then null else exposure.urlOf frontDoor;
+    };
   # Agents per front-door account: every owning account of an agent owns it.
   agentsOf = lib.foldlAttrs (
     acc: agent: owners:
@@ -339,6 +349,9 @@ in
               HERMES_DASHBOARD_OIDC_ALLOWED_GROUPS = ssoLib.groupOf name;
             };
             secretEnv.HERMES_DASHBOARD_OIDC_CLIENT_SECRET = sso.clients.${ssoLib.clientIdOf name}.secretFile;
+            # The agent's own address and sign-in, for when its user
+            # connects an app (../../lib/self-skill.nix).
+            skillDirs = [ "${selfSkill name}/share/skills" ];
             dashboardDropEnv = [
               "HERMES_DESKTOP"
               "HERMES_DASHBOARD_SESSION_TOKEN"
