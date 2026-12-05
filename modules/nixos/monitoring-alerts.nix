@@ -5,6 +5,7 @@
 # Rules (folder "Fleet", evaluated every minute, routed by `severity`):
 #   - filesystem >= 85 % used (warning) / >= 95 % (critical), held 30 min
 #   - filesystem 60-85 % used and projected to fill within 24 h (warning)
+#   - filesystem 85-95 % used and projected to fill within 6 h (critical)
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
 #   - ZFS pool not ONLINE (critical)
@@ -131,6 +132,21 @@ let
       and on (instance, pool)
         predict_linear(zfs_pool_avail_bytes[6h], 86400) < 0))
     unless ${usage} >= 0.85'';
+
+  # Past 85 % and filling fast enough to be full within 6 h (2 h window):
+  # pages, because by the time 95 % pages a build burst has eaten the rest
+  # (som 2026-11-16: 208 GiB to 0 in 5.5 h). Over som's 35 days before it
+  # was added it would have fired on 5 days, three of them reaching 95 %.
+  # Below 95 % only: from there "Filesystem full" pages for the same event.
+  fillingFast = ''
+    (((${plainUsage}) > 0.85
+      and on (instance, device, mountpoint)
+        predict_linear(node_filesystem_avail_bytes{${fsSel}}[2h], 21600) < 0)
+    or
+    (${zfsUsage} > 0.85
+      and on (instance, pool)
+        predict_linear(zfs_pool_avail_bytes[2h], 21600) < 0))
+    unless ${usage} >= 0.95'';
 
   # absent_over_time copies the equality matchers into its result, so each
   # silent host comes back labelled with its instance (1). A reporting host
@@ -294,6 +310,16 @@ in
                 for = "1h";
                 severity = "warning";
                 summary = "${fsLabel} on {{ .Labels.instance }} (${pct} full) is projected to fill within 24h";
+              })
+              (rule {
+                uid = "fleet-fs-filling-fast";
+                title = "Filesystem filling fast";
+                expr = fillingFast;
+                # Only offending series come back (no keepFiringFor, see
+                # the header): the 30 min `for` rides out single bursts.
+                for = "30m";
+                severity = "critical";
+                summary = "${fsLabel} on {{ .Labels.instance }} is past 85 % and projected to be full within 6h";
               })
               (rule {
                 uid = "fleet-host-down";

@@ -27,6 +27,7 @@ in
     ../../modules/nixos/zfs-remote-unlock
     ../../modules/nixos/tang-server.nix
     ./disko.nix
+    ./storage.nix
     ./self-heal.nix
     ./memory-priorities.nix
     ./v6-fallback.nix
@@ -116,12 +117,6 @@ in
   # Room the kernel reclaims from last; see slots.asof.memoryLow below.
   # MemoryLow= protects only as far as every ancestor cgroup has it.
   systemd.slices.machine.sliceConfig.MemoryLow = "6G";
-
-  # /tmp on disk (zroot/root/nobackup/tmp, ./disko.nix), emptied at boot,
-  # and a private /tmp and /var/tmp per user: users with ssh access must
-  # not see each other's temp files.
-  hyper.zfsEphemeralTmp.dataset = "zroot/root/nobackup/tmp";
-  hyper.perUserTmp.enable = true;
 
   # No docker here: a rootless daemon per user for what was one user's
   # leftover Terminal-Bench images (115G, wiped 2026-11-05). Podman stays,
