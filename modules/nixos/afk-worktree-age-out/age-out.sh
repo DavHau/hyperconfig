@@ -3,7 +3,7 @@
 # ~/.omp/profiles/<p>/wt, afk's profile is `afk`) of every user with a
 # home on this machine (or the named users) once nothing inside it changed
 # for N days (default $AFK_WORKTREE_MAX_AGE_DAYS). Dave (2026-12-05): afk
-# worktrees older than 14 days may always go; nothing else removed them
+# worktrees idle for 15 days may always go; nothing else removed them
 # (hundreds of ~5G trees per user).
 #
 # What omp puts there (omp's cli/worktree-cli.ts, `omp worktree clear`):
@@ -30,7 +30,7 @@
 # the filesystem (-xdev, --one-file-system). Each deletion is logged with
 # size and newest change time.
 
-days=${AFK_WORKTREE_MAX_AGE_DAYS:-14}
+days=${AFK_WORKTREE_MAX_AGE_DAYS:-15}
 age_out_parse_args "$@"
 age_out_load_mounts
 

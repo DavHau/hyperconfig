@@ -27,6 +27,10 @@
   "/home/*/.local/share/clan/"
   # sbox session scratch (omp worktree clones; see nixos/sbox-omp-worktrees.nix)
   "/home/*/.local/share/sbox/scratch"
+  # agents' worktrees (omp task isolation, PR checkouts): scratch-like,
+  # aged out after 15 days (nixos/afk-worktree-age-out)
+  "/home/*/.omp/wt"
+  "/home/*/.omp/profiles/*/wt"
 
   # filter out nix dev-shell builds
   "/home/**/*.o"

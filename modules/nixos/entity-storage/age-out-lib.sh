@@ -12,7 +12,7 @@
 # age_out_parse_args "$@": --dry-run, --days N (default: what the caller
 # put in `days` before), the rest into args; sets cutoff.
 dry_run=0
-days=30
+days=15
 args=()
 age_out_parse_args() {
   while [ $# -gt 0 ]; do

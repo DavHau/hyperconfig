@@ -49,6 +49,8 @@ in
   proxyUser,
   index,
   stateDir,
+  # a ZFS dataset for the home (./host.nix homeDataset), or null
+  homeDataset ? null,
   guestHome,
   description,
   address,
@@ -138,6 +140,7 @@ lib.mkMerge [
       proxyUser
       proxyUid
       stateDir
+      homeDataset
       guestHome
       address
       sshPort

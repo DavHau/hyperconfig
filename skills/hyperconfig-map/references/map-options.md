@@ -84,6 +84,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.spaceGui: modules/nixos/space-gui/default.nix
 - hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/usb-ports.nix
 - hyper.spacesClient: modules/nixos/spaces/client.nix
+- hyper.spacesHomeDataset: modules/nixos/spaces/default.nix
 - hyper.tangClient: modules/nixos/tang-client.nix
 - hyper.tangServer: modules/nixos/tang-server.nix
 - hyper.teamclaudeGateway.clientKeys: modules/nixos/teamclaude-gateway/default.nix

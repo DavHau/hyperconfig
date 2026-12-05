@@ -210,7 +210,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/rust-build-cache.nix
 - modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix
 - modules/nixos/entity-storage/common.sh — Shared by entity-storage-reconcile and entity-storage-migrate. <- m/entity-storage/default.nix
-- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/entity-storage/test.nix, m/infra-space/default.nix
+- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/test.nix, m/infra-space/default.nix
 - modules/nixos/entity-storage/migrate.sh — entity-storage-migrate USER [--to-scratch RELPATH]... <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/reconcile.sh — entity-storage-reconcile [user...]: <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/scratch-age-out.sh — entity-storage-scratch-age-out [--dry-run] [--days N] [user...]: <- m/entity-storage/default.nix
@@ -399,6 +399,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/guest-base.nix — The base of every space's guest system (infra-space's ../infra-space/guest.nix and the named spaces' ./guest.nix import… <- m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/forges.nix, m/spaces/guest.nix, m/spaces/instance.nix, m/spaces/publish-guest.nix, m/spaces/publish.nix
 - modules/nixos/spaces/guest.nix — What a named space's guest has beyond the core every space shares (./instance.nix: <- m/spaces/client.nix, m/spaces/default.nix, m/spaces/geninf-space.nix, m/spaces/guest-base.nix
 - modules/nixos/spaces/herdr-space-machines.py — - <- m/spaces/client.nix
+- modules/nixos/spaces/home-migrate-test.nix — space-home-migrate (./home-migrate.sh): <- flake.nix
+- modules/nixos/spaces/home-migrate.sh — space-home-migrate NAME presync/switch/rollback/finalize <- m/spaces/default.nix, m/spaces/home-migrate-test.nix
 - modules/nixos/spaces/host.nix — The host side of one space container: <- m/dave-desktop/isolated-apps.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/default.nix, m/space-gui/default.nix, m/space-gui/test.nix, m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/guest-base.nix, +5
 - modules/nixos/spaces/immutable-helper.py — One request of a space guest's root (./host.nix, immutableHelper): <- m/spaces/host.nix
 - modules/nixos/spaces/instance.nix — One space-like container on this host, everything infra-space (../infra-space) and the named spaces (./default.nix) sha… <- m/infra-space/default.nix, m/spaces/afk.nix, m/spaces/agave-host.nix, m/spaces/default.nix, m/spaces/guest.nix

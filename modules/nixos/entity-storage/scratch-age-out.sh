@@ -16,7 +16,7 @@
 # anything mounted below it is skipped whole. Each deletion is logged
 # with its size and newest change time.
 
-days=${SCRATCH_MAX_AGE_DAYS:-30}
+days=${SCRATCH_MAX_AGE_DAYS:-15}
 age_out_parse_args "$@"
 
 if [ ${#args[@]} -gt 0 ]; then

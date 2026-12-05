@@ -66,6 +66,8 @@
 
   hyper.infraSpace.enable = true;
   # som's twin (shared keys); its web apps are published from som only.
+  # Space homes are agent workspaces: scratch (docs/storage-layout.md).
+  hyper.spacesHomeDataset = "zroot/root/nobackup/spaces";
   hyper.spaces.geninf-space = {
     enable = true;
     publish.enable = false;

@@ -100,6 +100,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - atproto-pds: modules/nixos/atproto-pds/test.nix
 - per-user-tmp: modules/nixos/per-user-tmp/test.nix
 - scan-trigger: modules/nixos/scan-trigger/test.nix
+- space-home-migrate: modules/nixos/spaces/home-migrate-test.nix
 - entity-storage: modules/nixos/entity-storage/test.nix
 - space-gui: modules/nixos/space-gui/test.nix
 - self-heal-deploy-guard: modules/nixos/self-heal/test.nix

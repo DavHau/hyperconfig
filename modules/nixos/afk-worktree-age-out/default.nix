@@ -1,9 +1,10 @@
 /*
   Daily age-out of afk/omp worktrees: every user's ~/.omp/wt and
   ~/.omp/profiles/<p>/wt entries untouched (newest ctime in the tree) for
-  `hyper.afk.worktreeMaxAgeDays` (14) are deleted whole, git worktree
+  `hyper.afk.worktreeMaxAgeDays` (15) are deleted whole, git worktree
   metadata of PR checkouts pruned (./age-out.sh has what is kept and why).
-  Dave (2026-12-05): afk worktrees older than 14 days may always go.
+  Dave (2026-12-05): worktrees and workspaces idle for 15 days always go;
+  the same number as ~/scratch (../entity-storage scratchMaxAgeDays).
 
   Imported by ../afk.nix, so it runs wherever afk is installed: the
   desktops (amy, som, vit) and inside every space guest (../spaces/afk.nix),
@@ -32,7 +33,7 @@ let
       pkgs.jq
       pkgs.util-linux
     ];
-    runtimeEnv.AFK_WORKTREE_MAX_AGE_DAYS = toString (if days == null then 14 else days);
+    runtimeEnv.AFK_WORKTREE_MAX_AGE_DAYS = toString (if days == null then 15 else days);
     text =
       builtins.readFile ../entity-storage/age-out-lib.sh + builtins.readFile ./age-out.sh;
   };
@@ -40,7 +41,7 @@ in
 {
   options.hyper.afk.worktreeMaxAgeDays = lib.mkOption {
     type = lib.types.nullOr lib.types.ints.positive;
-    default = 14;
+    default = 15;
     description = ''
       Daily, delete each afk/omp worktree (~/.omp/wt, ~/.omp/profiles/*/wt)
       of every user once nothing in its tree changed for this many days

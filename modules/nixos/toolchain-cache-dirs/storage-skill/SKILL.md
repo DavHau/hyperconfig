@@ -18,10 +18,10 @@ in them for up to four weeks after you delete it: rewriting big files in
 `~` (build trees, emulator images, run output) costs disk long after.
 
 **`~/scratch` is temporary: every entry directly in it (a directory with
-everything inside, or a file) that nothing touched for 30 days is deleted
+everything inside, or a file) that nothing touched for 15 days is deleted
 daily.** Keep anything you need long-term in your home (backed up,
 quota'd). `~/.cache` and `~/.local/share/containers` are not affected.
-afk/omp worktrees (`~/.omp/profiles/*/wt/*`) untouched for 14 days are
+afk/omp worktrees (`~/.omp/profiles/*/wt/*`) untouched for 15 days are
 deleted daily too.
 
 If `~/scratch` does not exist, your account has not been switched over

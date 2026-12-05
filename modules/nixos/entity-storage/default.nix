@@ -12,7 +12,7 @@
   Snapshots follow com.sun:auto-snapshot, inherited: the homes from
   <dataset>, scratch from <nobackup> (off). ~/scratch is temporary: a
   daily timer deletes its top-level entries untouched for
-  `scratchMaxAgeDays` (30), whole (./scratch-age-out.sh); scratch's child
+  `scratchMaxAgeDays` (15), whole (./scratch-age-out.sh); scratch's child
   datasets mount outside ~/scratch and are not touched. Only the users
   listed in `users` are managed, so they can be moved over one at a time.
 
@@ -95,7 +95,7 @@ let
     runtimeInputs = inputs;
     runtimeEnv = {
       ENTITY_STORAGE_CONFIG = configFile;
-      SCRATCH_MAX_AGE_DAYS = toString (if cfg.scratchMaxAgeDays == null then 30 else cfg.scratchMaxAgeDays);
+      SCRATCH_MAX_AGE_DAYS = toString (if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays);
     };
     text =
       builtins.readFile ./common.sh
@@ -124,7 +124,8 @@ in
     };
     scratchMaxAgeDays = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
-      default = 30;
+      # Dave: one number for everything scratch-like (2026-12-05).
+      default = 15;
       description = ''
         Daily, delete each top-level entry of a managed user's ~/scratch
         once nothing in its tree changed for this many days (whole entries

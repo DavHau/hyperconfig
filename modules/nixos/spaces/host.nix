@@ -41,7 +41,14 @@
       works again the moment this host has a route. Not for a
       `hyper.mullvadEgress.sources` veth, whose packets take the tunnel's
       table by an iif rule that the lookup does not see.
-    - The guest's home at homeDir here, read-write.
+    - The guest's home at homeDir here, read-write. With `homeDataset`
+      (a ZFS dataset name) the home is that dataset, under the host's
+      nobackup tree: no snapshots, no backup. A space home is an agent
+      workspace (clones, omp worktrees, builds), short-lived by Dave's
+      rule (docs/storage-layout.md); its own dataset because omp's
+      worktrees clone the repos with FICLONE, which never crosses
+      datasets, so the repos and their worktrees must share one.
+      `space-home-migrate <name>` moves an existing home onto it.
     - `tpm`: /dev/tpmrm0 bound in, a POSIX ACL for the guest's uid set at
       every container start.
     - `credentials` (name -> host path, the ssh host key's included) as
@@ -120,6 +127,7 @@
   localAddress6,
   stateDir,
   homeDir,
+  homeDataset ? null,
   guestHome,
   address ? null,
   sshPort ? null,
@@ -196,15 +204,60 @@ let
   # checks them. Their parents are root's 0700, so the guest cannot swap
   # one for a link. Profiles hold links only, nosuid changes nothing for
   # the guest's switches.
+  # The dataset step of homeMount; empty without homeDataset, so the
+  # script of a space without one stays as it was.
+  homeDatasetMount = lib.optionalString (homeDataset != null) ''
+      # The home on its own scratch dataset (`homeDataset`, see the
+      # header): mounted if it exists, created over an absent or empty
+      # home. A home with data and no dataset yet stays where it is (the
+      # old layout) until `space-home-migrate ${name}` moves it.
+      ds=${homeDataset}
+      if zfs list -H -o name "$ds" >/dev/null 2>&1 &&
+        [ "$(zfs get -H -o value hyper:space-home-migrating "$ds")" = switching ]; then
+        echo "spaces: ${name}: space-home-migrate is switching or rolling back $home (or was interrupted doing so); not starting" >&2
+        exit 1
+      elif zfs list -H -o name "$ds" >/dev/null 2>&1 &&
+        [ "$(zfs get -H -o value hyper:space-home-migrating "$ds")" = yes ]; then
+        # an interrupted switch: the old home moved aside, the dataset not
+        # mounted yet; never start on an empty home
+        if [ ! -d "$home" ] || [ -e ${stateDir}/home.premigrate ]; then
+          echo "spaces: ${name}: space-home-migrate switch was interrupted ($home missing or ${stateDir}/home.premigrate exists); not starting" >&2
+          exit 1
+        fi
+        echo "spaces: ${name}: space-home-migrate is copying $home to $ds; starting on the old home" >&2
+      elif zfs list -H -o name "$ds" >/dev/null 2>&1; then
+        if [ "$(zfs get -H -o value mountpoint "$ds")" != "$home" ]; then
+          echo "spaces: ${name}: $ds is not mounted at $home (mountpoint), not starting" >&2
+          exit 1
+        fi
+        if [ "$(zfs get -H -o value mounted "$ds")" != yes ]; then
+          if mountpoint -q "$home" || [ -n "$(ls -A "$home" 2>/dev/null)" ]; then
+            echo "spaces: ${name}: $home is in use or not empty, not mounting $ds over it" >&2
+            exit 1
+          fi
+          zfs mount "$ds"
+        fi
+      elif [ -d "$home" ] && [ -n "$(ls -A "$home")" ]; then
+        echo "spaces: ${name}: $home has data but no dataset $ds yet: old layout; space-home-migrate ${name} moves it" >&2
+      else
+        parent=''${ds%/*}
+        zfs list -H -o name "$parent" >/dev/null 2>&1 ||
+          zfs create -o canmount=off -o mountpoint=none "$parent"
+        zfs create -o mountpoint="$home" -o setuid=off -o devices=off "$ds"
+        chown ${toString uid}:${toString uid} "$home"
+        chmod 0700 "$home"
+      fi
+  '';
+
   homeMount = pkgs.writeShellScript "space-home-${name}" ''
     set -eu
-    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux ]}
+    PATH=${lib.makeBinPath ([ pkgs.coreutils pkgs.util-linux ] ++ lib.optional (homeDataset != null) config.boot.zfs.package)}
     home=${homeDir}
     if [ -L "$home" ] || [ -L ${stateDir} ]; then
       echo "spaces: ${name}: $home or ${stateDir} is a symlink, not starting" >&2
       exit 1
     fi
-    [ -d "$home" ] || install -d -m 0700 -o ${toString uid} -g ${toString uid} "$home"
+    ${homeDatasetMount}[ -d "$home" ] || install -d -m 0700 -o ${toString uid} -g ${toString uid} "$home"
     for d in /nix/var/nix/profiles/per-container/${name} /nix/var/nix/gcroots/per-container/${name}; do
       if [ -L "$d" ]; then
         echo "spaces: ${name}: $d is a symlink, not starting" >&2

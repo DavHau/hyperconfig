@@ -112,6 +112,11 @@ let
         description = "${name} space";
         proxyUser = "${name}-ssh";
         stateDir = "/var/lib/spaces/${name}";
+        homeDataset =
+          if config.hyper.spacesHomeDataset == null || !cfg.scratchHome then
+            null
+          else
+            "${config.hyper.spacesHomeDataset}/${name}";
         guestHome = "/home/${name}";
         inherit (cfg)
           address
@@ -170,6 +175,17 @@ in
   # The host's front of the published apps (nginx, login, TLS) is
   # ./publish.nix, imported where hyperhermes' publish runs (som).
 
+  options.hyper.spacesHomeDataset = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    example = "zroot/root/nobackup/spaces";
+    description = ''
+      Parent ZFS dataset (snapshots off, not backed up) for the spaces'
+      homes: each space's home is <this>/<name> (./host.nix homeDataset).
+      null: the home is a plain directory on whatever holds /var/lib.
+    '';
+  };
+
   options.hyper.spaces = lib.mkOption {
     default = { };
     description = "Named agent spaces on this machine (./registry.nix assigns each its machines, port, subnet and ids).";
@@ -183,6 +199,11 @@ in
               type = lib.types.bool;
               default = false;
               description = "Bind this host's TPM into the guest, for an age identity sealed to it.";
+            };
+            scratchHome = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Keep the home on its own scratch dataset under hyper.spacesHomeDataset (no snapshots, no backup): for agent workspaces. false: a service's data, kept in the snapshotted root.";
             };
             privateUsers = lib.mkOption {
               type = lib.types.bool;
@@ -273,5 +294,28 @@ in
     );
   };
 
-  config = lib.mkMerge (lib.mapAttrsToList spaceConfig registry);
+  config = lib.mkMerge (
+    lib.mapAttrsToList spaceConfig registry
+    ++ [
+      (lib.mkIf (config.hyper.spacesHomeDataset != null) {
+        # Moves an existing space home onto its dataset (./home-migrate.sh).
+        environment.systemPackages = [
+          (pkgs.writeShellApplication {
+            name = "space-home-migrate";
+            runtimeInputs = [
+              config.boot.zfs.package
+              config.systemd.package
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.gawk
+              pkgs.rsync
+              pkgs.util-linux
+            ];
+            runtimeEnv.SPACES_HOME_DATASET = config.hyper.spacesHomeDataset;
+            text = builtins.readFile ./home-migrate.sh;
+          })
+        ];
+      })
+    ]
+  );
 }

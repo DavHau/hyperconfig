@@ -322,6 +322,11 @@
           import ./modules/nixos/scan-trigger/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # A space home moving onto its scratch dataset.
+        space-home-migrate =
+          import ./modules/nixos/spaces/home-migrate-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         entity-storage =
           import ./modules/nixos/entity-storage/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
