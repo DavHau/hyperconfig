@@ -356,6 +356,13 @@
           import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # Emergency/rescue mode: a failing mount reboots after the console
+        # countdown; deliberate use (kernel command line, console login,
+        # hold) doesn't; the initrd emergency shell takes root's password.
+        self-heal-emergency =
+          import ./modules/nixos/self-heal/emergency-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         user-manager-restart =
           import ./modules/nixos/user-manager-restart/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

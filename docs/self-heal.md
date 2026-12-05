@@ -17,6 +17,7 @@ one CLI `selfheal`), enabled on every machine but the installer by
 | 3 | Boot counting | systemd-boot machines (amy joy nas som vit) fall back to the last good entry when a new generation never boots healthy. | on main, not yet deployed |
 | 4 | Runtime watchdog | A local timer notices "I am cut off" (not an upstream outage) and escalates: restart units, restart the network, reboot. | on main, not yet deployed |
 | 5 | External power-cycle | Out of scope for now. | not planned |
+| 6 | Emergency mode | A machine stuck in emergency/rescue mode reboots after a 10 min console countdown, unless someone uses it on purpose; the initrd emergency shell takes root's password. | on main, not yet deployed |
 
 ## Health
 
@@ -185,12 +186,19 @@ Where no device exists systemd logs it and carries on.
 | cm-pi | StarFive (live, max 357 s) | on |
 | vit | iTCO (already had 30 s; now from the module) | on |
 | joy | Intel 13th gen (Framework 12): iTCO expected; offline, unchecked | on |
-| nas | Intel: iTCO expected; offline, unchecked | on (harmless without a device) |
+| nas | two devices (live, 2026-12-05): `intel_oc_wdt` (watchdog0, 60 s, max 1024 s) and `iTCO_wdt` (Lynx Point TCO, watchdog1, NO_REBOOT cleared at probe) | on, **iTCO_wdt**: `machines/nas/self-heal.nix` blacklists `intel_oc_wdt` (systemd only drives `/dev/watchdog0`; iTCO is the driver edi and vit run, the overclocking watchdog was never proven to reset this board), so iTCO becomes watchdog0. Live before this: RuntimeWatchdogUSec=0 (nas ran a system older than part 2) |
 | sgp | none (Proxmox VM without i6300esb) | on, inert; would need the provider to add a virtual watchdog |
 | amy | AMD FCH (`i2c_piix4` in facter.json): SP5100 TCO | **off**: sp5100_tco has no suspend hooks, so in s2idle nobody pings it and it could reset amy mid-sleep. Enable after a suspend test on amy. |
 
 On first deploy check: `systemctl show -P RuntimeWatchdogUSec` = 30s and
-`cat /sys/class/watchdog/watchdog0/state` = active.
+`cat /sys/class/watchdog/watchdog0/state` = active (nas: and
+`/sys/class/watchdog/watchdog0/identity` = iTCO_wdt, after a reboot: the
+blacklist doesn't unload a loaded module).
+
+**It does NOT catch emergency or rescue mode.** There PID 1 runs fine and
+keeps petting the device, so the machine sits in emergency mode forever
+(nas, 2026-11-19, 15 days). It only covers a frozen kernel or PID 1.
+Emergency mode is part 6.
 
 ## Part 3: boot counting
 
@@ -586,17 +594,149 @@ down (reachable)" (warnings, digest), "Watchdog reboot blocked" (warning,
 New clan vars generator: `selfheal-peer-ssh` (shared by vit and som,
 prompt-free): run `clan vars generate vit` before their first deploy.
 
+## Part 6: emergency mode
+
+Trigger: on 2026-11-19 a live switch on nas made a mount fail;
+local-fs.target's `OnFailure=emergency.target` stopped sshd, zerotier
+and dbus, and nas (headless, no remote power) sat at the sulogin prompt
+for 15 days. Nothing else here fires: PID 1 keeps petting the hardware
+watchdog, the runtime watchdog's and the deploy guard's timers are
+stopped with everything else, and boot counting only acts at boot.
+Code: `modules/nixos/self-heal/emergency.nix`, `selfheal
+emergency-reboot`.
+
+### The countdown
+
+`selfheal-emergency-reboot.service` is wanted by `emergency.target` and
+`rescue.target` (no default dependencies: emergency conflicts with
+sysinit). It prints on every console (`/proc/consoles`), every minute,
+in the last minute every 10 s:
+
+    *** selfheal: nas is in emergency mode: rebooting to the last good system in 10 min; log in (root password) to cancel, or `touch /run/selfheal-hold`
+
+then `systemctl reboot` (forced if that can't be queued). That boots the
+default entry: after a live switch the new generation again (clan writes
+the boot entry before switching); if it fails the same way at boot, boot
+counting (part 3, systemd-boot machines) spends its tries and then boots
+the last good entry. Delay: `hyper.selfHeal.emergencyReboot.delay` (600 s).
+
+No countdown and no restart (Dave's rule: deliberate use is left alone):
+
+- **Requested on the kernel command line**: `systemd.unit=emergency.target`,
+  `systemd.unit=rescue.target`, `rd.systemd.unit=` either, `emergency`,
+  `rd.emergency`, `-b`, `rescue`, `rd.rescue`, `single`, `s`, `S`, `1`.
+  The service only prints that it stays off.
+- **A root login on the console**: sulogin starts a shell only after the
+  right root password; the service sees a process whose parent is
+  `sulogin` (polled every second) and cancels for the rest of this boot
+  (`/run/selfheal-emergency-cancelled`; emergency mode again in the same
+  boot doesn't restart it). Ctrl-D at the password prompt (which runs
+  `systemctl default`) is not a login.
+- **A hold**: `touch /run/selfheal-hold` (for this boot; works without
+  /var mounted), or `selfheal hold <minutes>` (writes the expiry into the
+  same file and holds the deploy guard and runtime watchdog too). The
+  countdown pauses while held and starts again from the full delay when
+  the hold ends (`selfheal release` or `rm /run/selfheal-hold`).
+
+Leaving emergency mode (`systemctl default` in the shell) stops the
+service. One console login disables the countdown for the rest of that
+boot, also for a later emergency entry. An admin who runs `systemctl
+rescue` or isolates `emergency.target` over ssh loses ssh at once and
+the machine restarts after the delay: run `selfheal hold <minutes>`
+first when doing that on purpose. Known gap: the initrd's own emergency
+mode (`rd.emergency`, a failing initrd unit) has no countdown (the unit
+lives in stage 2); boot counting doesn't help there either.
+
+Per machine (`hyper.selfHeal.emergencyReboot.enable`, default on
+unless `roaming`):
+
+| Machine | Emergency restart | Initrd emergency shell |
+|---|---|---|
+| bam, sgp, som, vit | on | root's password |
+| nas, edi | on | locked: /boot is FAT mounted world-readable (fmask 0022) |
+| cm-pi | on | locked (extlinux has no initrd secrets) |
+| joy | off (laptop, someone is in front of it) | root's password |
+| amy | off (laptop) | locked: /boot world-readable |
+
+### Using emergency mode on purpose
+
+At the boot menu (systemd-boot: `e` on the entry; GRUB: `e`, then the
+`linux` line) append `systemd.unit=emergency.target` (`rescue.target`
+for rescue mode, `rd.systemd.unit=emergency.target` for the initrd's
+shell) and boot. Log in with root's password:
+
+    clan vars get <machine> user-password-root/user-password
+
+(from a worktree of main). The console layout is **US**: on a German
+keyboard `y` and `z` are swapped and `-` is on the `ß` key (the
+passwords are 4-6 words joined by `-`). `systemctl default` leaves
+emergency mode.
+
+On a machine that fell into emergency mode by itself: log in at the
+console within the countdown and the restart is off for this boot; over
+ssh (if it still runs) `touch /run/selfheal-hold`.
+
+### Initrd emergency shell
+
+The stage-1 (systemd initrd) emergency shell was locked everywhere but
+som (`boot.initrd.systemd.emergencyAccess = true` from
+`zfs-remote-unlock`: no password at all). Now every machine with initrd
+secrets (`boot.loader.supportsInitrdSecrets`: systemd-boot, GRUB) takes
+root's password: the clan var's hash file
+`user-password-root/user-password-hash` (secret, `neededFor = users`,
+on the machine under `/run/user-secrets/`) is an initrd secret
+(`boot.initrd.secrets`: the boot loader install on the machine appends
+it to the initrd; never in the store or this public repo), and
+`selfheal-emergency-access` in the initrd writes it as `/etc/shadow`
+before sysinit (and before emergency/rescue.service). som's shell now
+asks for the same password (initrd ssh stays key-only). Option
+`hyper.selfHeal.initrdEmergencyAccess.{enable,hashFile}`.
+
+The initrd copy sits on the ESP. Where `/boot` is FAT without
+`fmask`/`umask=0077` (nas, edi, amy) every local user could read it,
+and with it root's hash (the var's file is root-only), so those machines
+keep the initrd shell locked (the default checks the mount options).
+Follow-up: mount their ESP with `fmask=0077,dmask=0077` (applies at the
+next mount) and the default turns the access on. Old generations'
+initrds keep their secrets on the ESP until collected. A new machine
+whose var isn't generated yet fails its boot loader install: turn the
+option off there until it is.
+
+The systemd-boot editor (on by default) still lets anyone at the console
+add `init=/bin/sh` or `rd.systemd.debug_shell`: the password guards the
+emergency shell, not physical access.
+
+### Test
+
+`checks.x86_64-linux.self-heal-emergency`
+(`modules/nixos/self-heal/emergency-test.nix`, 20 s delay, qemu
+-no-reboot so a restart ends the VM): a mount failing on the running
+system (local-fs.target restarted, as in a switch) -> emergency mode ->
+countdown on the serial console -> restart ~20 s later; with
+`/run/selfheal-hold` none for 35 s (and `selfheal hold`/`release`
+write/remove the file); the root password typed into sulogin on the
+serial console cancels it and the shell runs commands;
+`systemd.unit=emergency.target` and `single` on the kernel command line:
+no countdown, no restart; a systemd-boot VM booted with
+`rd.systemd.unit=emergency.target` rejects a wrong password and opens the
+initrd shell with the right one.
+
+
 ## Per-machine policy
 
 From the proposal, adjusted by Dave's decisions (2026-11-20).
 
 | Class | Machines | Deploy guard | HW watchdog | Boot counting | Runtime watchdog |
 |---|---|---|---|---|---|
-| Remote, unattended | nas | yes | if present | yes, gate on sshd + gateway | full, reboot allowed |
+| Remote, unattended | nas | yes | yes (iTCO_wdt) | yes, gate on sshd + gateway | full, reboot allowed |
 | Always-on desktops | vit, som | yes | yes (iTCO / SP5100) | yes, gate after the unlock: som sshd + gateway, vit sshd (Wi-Fi unproven); restarts only while the other's Tang answers (never both in the same window) | full; on-screen warning with a ~5 min countdown, cancellable once; never both in the same window (mutual tang) |
 | Wired/cloud servers | bam, edi, sgp | yes | bam, edi (sgp has none) | no (GRUB) | full: restart steps, reboot when unreachable |
 | Home Pi | cm-pi | yes | yes (StarFive) | no (extlinux) | full, reboot allowed |
 | Laptops | amy, joy | yes | joy yes; amy off (suspend) | yes, gate on sshd only (they boot offline) | metric only, no actions |
+
+Emergency/rescue mode (part 6): restart after 10 min on every machine but
+the laptops; never when requested on the kernel command line, after a
+console login, or under a hold.
 
 Binding rules (part 4 implements them): an unreachable machine reboots
 whether or not someone uses it (remote sessions never block it); an

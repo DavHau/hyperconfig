@@ -9,7 +9,9 @@
 # ./hardware-watchdog.nix (systemd drives /dev/watchdog),
 # ./boot-counting.nix (systemd-boot falls back from a generation that never
 # boots healthy), ./watchdog.nix (the runtime watchdog: repairs, reboots
-# when cut off; reuses the health checks).
+# when cut off; reuses the health checks), ./emergency.nix (reboot out of
+# emergency/rescue mode with a console countdown; root's password for the
+# initrd emergency shell).
 #
 # Health (`selfheal health [--level deploy|local|boot] [--json]`):
 #   deploy: sshd active and listening on services.openssh.ports, every mesh
@@ -158,6 +160,7 @@ in
   imports = [
     ./boot-counting.nix
     ./deploy-guard.nix
+    ./emergency.nix
     ./hardware-watchdog.nix
     ./watchdog.nix
   ];

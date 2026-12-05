@@ -1121,6 +1121,222 @@ def boot_fallback(at_boot=True):
         log(f"cannot write the fallback metric: {e}")
 
 
+# ---------------------------------------------------------------- emergency mode
+
+# Kernel command line words that ask for emergency/rescue mode on purpose
+# (systemd.special(7), kernel-command-line(7)): then no countdown at all.
+EMERGENCY_WORDS = {"emergency", "rd.emergency", "-b", "single", "s", "S", "1", "rescue", "rd.rescue"}
+EMERGENCY_UNITS = {"emergency.target", "rescue.target", "emergency", "rescue"}
+EMERGENCY_UNIT_KEYS = ("systemd.unit=", "rd.systemd.unit=")
+RUN_HOLD = "/run/selfheal-hold"
+RUN_CANCELLED = "/run/selfheal-emergency-cancelled"
+
+
+def emergency_requested(cmdline=None):
+    if cmdline is None:
+        try:
+            with open("/proc/cmdline") as f:
+                cmdline = f.read()
+        except OSError:
+            return None
+    for w in cmdline.split():
+        if w in EMERGENCY_WORDS:
+            return w
+        if w.startswith(EMERGENCY_UNIT_KEYS) and w.split("=", 1)[1] in EMERGENCY_UNITS:
+            return w
+    return None
+
+
+def run_hold():
+    """/run/selfheal-hold: empty (`touch`) = held for this boot; a number =
+    held until that epoch (`selfheal hold <minutes>` writes it)."""
+    try:
+        with open(RUN_HOLD) as f:
+            text = f.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "for this boot"
+    if not text:
+        return "for this boot"
+    try:
+        until = float(text)
+    except ValueError:
+        return "for this boot"
+    return f"until {iso(until)}" if until > now() else None
+
+
+def emergency_hold():
+    h = run_hold()
+    if h:
+        return f"{RUN_HOLD} ({h})"
+    try:
+        hd = hold()
+    except Exception:  # noqa: BLE001 -- /var may be missing in emergency mode
+        hd = None
+    return f"selfheal hold (until {iso(hd['until'])})" if hd else None
+
+
+def proc_comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_uid(pid):
+    """Real uid of a process (comm names are user-controlled, uids not)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def console_login():
+    """A shell sulogin started after the right root password. sulogin
+    forks one child per console and the child that authenticated execs
+    the shell, so the shell's parent is sulogin; were sulogin to exec the
+    shell itself, its parent is systemd-sulogin-shell. That one's own
+    children are only sulogin and `systemctl default` (Ctrl-D at the
+    prompt), which don't count. Both must run as root: an unprivileged
+    process named like sulogin can't fake a login."""
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        comm = proc_comm(d)
+        if comm is None or comm in ("sulogin", "systemctl"):
+            continue
+        pp = proc_ppid(d)
+        root = proc_uid(d) == 0 and proc_uid(pp) == 0
+        if pp and root and proc_comm(pp) in ("sulogin", "systemd-sulogin"):
+            return f"{comm} (pid {d})"
+    return None
+
+
+def emergency_active():
+    """emergency/rescue still wanted: its target or shell active or starting
+    (this unit isn't ordered after them, so they may still be starting).
+    None when systemctl can't tell (the caller retries)."""
+    unknown = False
+    for u in ("emergency.target", "rescue.target", "emergency.service", "rescue.service"):
+        r = run(["systemctl", "show", "-P", "ActiveState", u], timeout=10)
+        if r.returncode != 0:
+            unknown = True
+        elif r.stdout.strip() in ("active", "activating", "reloading"):
+            return True
+    return None if unknown else False
+
+
+def to_consoles(msg):
+    """Print on every console sulogin prompts on (/proc/consoles), not
+    only /dev/console (the preferred one)."""
+    names = []
+    try:
+        with open("/proc/consoles") as f:
+            names = [x.split()[0] for x in f if x.strip()]
+    except OSError:
+        pass
+    done = False
+    for n in names or ["console"]:
+        try:
+            fd = os.open(f"/dev/{n}", os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            os.write(fd, f"\r\n*** {msg}\r\n".encode())
+            done = True
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    if not done:
+        log(msg)
+
+
+def cmd_emergency_reboot(args):
+    """Started by emergency.target/rescue.target (./emergency.nix). Logs
+    to the journal; writes the action log only if /var/lib/selfheal is
+    there (an unmounted /var must stay an empty mountpoint)."""
+    def note(kind, **fields):
+        if os.path.isdir(state_dir()):
+            event(kind, **fields)
+        else:
+            log(f"{kind} " + " ".join(f"{k}={v}" for k, v in fields.items()))
+
+    delay = args.delay if args.delay is not None else CFG.get("emergencyDelay", 600)
+    why = emergency_requested()
+    if why:
+        to_consoles(f"selfheal: emergency/rescue mode requested on the kernel command line ({why}): no automatic reboot")
+        note("emergency-exempt", why=why)
+        return 0
+    if os.path.exists(RUN_CANCELLED):
+        to_consoles("selfheal: the automatic reboot was cancelled earlier in this boot: no automatic reboot")
+        return 0
+    deadline = time.monotonic() + delay
+    note("emergency-countdown", delay=delay)
+    last_print = None
+    held_said = None
+    while True:
+        login = console_login()
+        if login:
+            with open(RUN_CANCELLED, "w") as f:
+                f.write(f"{iso(now())} {login}\n")
+            to_consoles(f"selfheal: console login ({login}): automatic reboot cancelled for this boot")
+            note("emergency-cancelled", how="console-login", by=login)
+            return 0
+        t0 = time.monotonic()
+        active = emergency_active()
+        if active is False:
+            note("emergency-left")
+            return 0
+        if active is None:
+            # systemctl failed: this round doesn't count towards the restart
+            deadline += time.monotonic() - t0 + 1
+        hd = emergency_hold()
+        if hd:
+            if hd != held_said:
+                to_consoles(f"selfheal: held by {hd}: no automatic reboot while it lasts")
+                note("emergency-held", by=hd)
+                held_said = hd
+            time.sleep(2)
+            continue
+        if held_said:
+            # the hold ended: a fresh, full countdown
+            deadline = time.monotonic() + delay
+            held_said = None
+            last_print = None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        step = 10 if left <= 60 else 60
+        bucket = int(left // step)
+        if bucket != last_print:
+            last_print = bucket
+            mins = max(1, round(left / 60)) if left > 60 else None
+            when = f"{mins} min" if mins else f"{int(left)} s"
+            to_consoles(f"selfheal: {host()} is in emergency mode: rebooting to the last good system in {when}; "
+                        f"log in (root password) to cancel, or `touch {RUN_HOLD}`")
+        time.sleep(1)
+    to_consoles(f"selfheal: {host()} rebooting now (emergency mode for {delay} s)")
+    note("emergency-reboot", delay=delay)
+    os.sync()
+    reboot_or_force("emergency")
+    return 0
+
+
 # ---------------------------------------------------------------- user commands
 
 def cmd_health(args):
@@ -1159,6 +1375,7 @@ def cmd_hold(args):
     if minutes <= 0:
         return cmd_release(args)
     secs = min(minutes * 60, CFG["holdMax"])
+    write_atomic(RUN_HOLD, f"{now() + secs}\n")
     with Lock():
         write_json(hold_path(), {"until": now() + secs, "set": iso(now())})
         event("hold", until=iso(now() + secs))
@@ -1168,6 +1385,7 @@ def cmd_hold(args):
 
 
 def cmd_release(args):
+    remove(RUN_HOLD)
     with Lock():
         had = os.path.exists(hold_path())
         remove(hold_path())
@@ -2198,9 +2416,12 @@ def main():
     s = sub.add_parser("confirm", help="confirm the pending deploy (if healthy)")
     s.add_argument("--force", action="store_true", help="disarm without the health check")
     s.set_defaults(fn=cmd_confirm)
-    s = sub.add_parser("hold", help="suspend restore/rollback for <minutes> (0 = release)")
+    s = sub.add_parser("hold", help="suspend restore/rollback and the emergency-mode reboot for <minutes> (0 = release)")
     s.add_argument("minutes", type=int)
     s.set_defaults(fn=cmd_hold)
+    s = sub.add_parser("emergency-reboot", help="emergency/rescue mode: console countdown, then reboot (emergency.target starts it)")
+    s.add_argument("--delay", type=int, default=None, help="seconds (default: hyper.selfHeal.emergencyReboot.delay)")
+    s.set_defaults(fn=cmd_emergency_reboot)
     s = sub.add_parser("release", help="end a hold")
     s.set_defaults(fn=cmd_release)
     s = sub.add_parser("clear", help="clear the rollback flag (deploys allowed again)")

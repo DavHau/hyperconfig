@@ -23,6 +23,7 @@
       ./roman-agent-ssh.nix
       ./file-browser-roman.nix
       ./firewall.nix
+      ./self-heal.nix
     ];
 
 

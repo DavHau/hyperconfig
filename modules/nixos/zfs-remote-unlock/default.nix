@@ -75,9 +75,8 @@ in
         };
       };
 
-      # Debug hatch. Physical access already owns the unencrypted initrd; it still
-      # never yields the disk key.
-      boot.initrd.systemd.emergencyAccess = true;
+      # The initrd's emergency shell takes root's password fleet-wide
+      # (../self-heal/emergency.nix); it never yields the disk key.
 
       boot.initrd.network.enable = true;
       boot.initrd.network.ssh = {

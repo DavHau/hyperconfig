@@ -361,8 +361,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/security-takedown/eligible.nix — Units a security takedown (./takedowns.json) may stop, per machine: <- m/security-takedown/default.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
-- modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/test.nix, m/self-heal/watchdog-test.nix
+- modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/emergency-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/test.nix, m/self-heal/watchdog-test.nix
 - modules/nixos/self-heal/deploy-guard.nix — Deploy guard: every live switch must prove the machine is still reachable, or it is rolled back and the machine reboots… <- m/self-heal/default.nix
+- modules/nixos/self-heal/emergency-test.nix — VM test of ./emergency.nix (check self-heal-emergency). <- flake.nix
+- modules/nixos/self-heal/emergency.nix — Self-heal part 6: emergency/rescue mode on a running or booting machine (docs/self-heal.md). A failing mount (local-fs.… <- m/self-heal/default.nix
 - modules/nixos/self-heal/hardware-watchdog-test.nix — VM test of ./hardware-watchdog.nix (check self-heal-hardware-watchdog): <- flake.nix
 - modules/nixos/self-heal/hardware-watchdog.nix — Self-heal part 2: the hardware watchdog (docs/self-heal.md). systemd (PID 1) pings /dev/watchdog from its main loop eve… <- m/self-heal/default.nix
 - modules/nixos/self-heal/selfheal.py — - <- m/self-heal/default.nix

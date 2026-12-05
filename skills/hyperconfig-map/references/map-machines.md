@@ -49,7 +49,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### nas
 - header: Edit this configuration file to define what should be installed on your system.
-- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh.nix, smokeping.nix, sync-from-manu.nix, users.nix
+- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh.nix, self-heal.nix, smokeping.nix, sync-from-manu.nix, users.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/role-parasit.nix, m/role-sshuttle-server/default.nix, m/role-iodine/default.nix
 - input modules: srvos.nixosModules.mixins-systemd-boot
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-casa wireguard-keys-wg-edi wireguard-network-wg-casa wireguard-network-wg-edi yggdrasil zfs-tang
@@ -106,6 +106,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - self-heal-boot-counting: modules/nixos/self-heal/boot-counting-test.nix
 - self-heal-net-watchdog: modules/nixos/self-heal/watchdog-test.nix
 - self-heal-hardware-watchdog: modules/nixos/self-heal/hardware-watchdog-test.nix
+- self-heal-emergency: modules/nixos/self-heal/emergency-test.nix
 - user-manager-restart: modules/nixos/user-manager-restart/test.nix
 - zfs-keylocation-sync: modules/nixos/zfs-keylocation-sync/test.nix
 - zfs-double-mount: modules/nixos/zfs-mount-guard/test.nix
