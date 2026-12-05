@@ -36,6 +36,12 @@ in
   };
 
   config = lib.mkIf (cfg.servers != [ ]) {
+    users.users.lan-dns-probe = {
+      isSystemUser = true;
+      group = "lan-dns-probe";
+    };
+    users.groups.lan-dns-probe = { };
+
     systemd.services.lan-dns-probe = {
       description = "Probe the LAN's DNS servers for Alloy";
       path = [
@@ -44,7 +50,10 @@ in
       ];
       serviceConfig = {
         Type = "oneshot";
-        DynamicUser = true;
+        # Not DynamicUser: that puts the RuntimeDirectory under
+        # /run/private (0700), where Alloy can't read the textfile.
+        User = "lan-dns-probe";
+        Group = "lan-dns-probe";
         RuntimeDirectory = "lan-dns-probe";
         RuntimeDirectoryPreserve = true;
         RuntimeDirectoryMode = "0755";
