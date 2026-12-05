@@ -108,6 +108,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - self-heal-hardware-watchdog: modules/nixos/self-heal/hardware-watchdog-test.nix
 - user-manager-restart: modules/nixos/user-manager-restart/test.nix
 - zfs-keylocation-sync: modules/nixos/zfs-keylocation-sync/test.nix
+- zfs-double-mount: modules/nixos/zfs-mount-guard/test.nix
 - nas-enc-guard: machines/nas/automount/test.nix
 - clan-secrets-mirror: modules/nixos/clan-secrets-mirror-test.nix
 - clan-vars-restart-units: modules/nixos/clan-vars-restart-units-test.nix

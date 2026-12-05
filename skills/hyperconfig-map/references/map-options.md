@@ -102,6 +102,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.yggdrasil.peerTimeout: modules/nixos/yggdrasil/default.nix
 - hyper.zfsArcMax: modules/nixos/zfs-arc-max.nix
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
+- hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
 - infraSpace: modules/nixos/infra-space/guest.nix
 - infraSpace.agentJobs: modules/nixos/infra-space/hermes.nix
@@ -161,6 +162,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - symlinks: modules/nixos/houses-grmpf.nix
 - teamclaude: hyperhermes/modules/teamclaude.nix
 - tempfail-on-error: hyperhermes/modules/mail/default.nix
+- test: modules/nixos/zfs-mount-guard/test.nix
 - testSecret: modules/nixos/clan-vars-restart-units-test.nix
 - usbPorts: modules/nixos/spaces/usb-ports.nix
 - vaultBroker: hyperhermes/modules/core/vault-broker.nix

@@ -16,6 +16,7 @@
     ./security-takedown
     ./security-fixes.nix
     ./self-heal
+    ./zfs-mount-guard
   ];
   users.mutableUsers = false;
 

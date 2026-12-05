@@ -24,8 +24,10 @@
 #
 # Why ExecStartPre and not systemd's own mount dependencies: ZFS mounts the
 # datasets itself, so systemd has no mount unit for /pool11/enc to depend
-# on. RequiresMountsFor=/pool11/enc/x only finds /pool11 (the fstab mount
-# of the parent), which is exactly the case that went wrong.
+# on. RequiresMountsFor=/pool11/enc/x would at best find a mount of the
+# parent (nas had one in fstab until it was dropped: two mounters of one
+# dataset, see ../configuration.nix), which is exactly the case that went
+# wrong.
 # ConditionPathIsMountPoint would skip the unit silently ("condition
 # failed" is a success); a writer that cannot run should show up in
 # `systemctl --failed` instead, so the guard fails the unit. And a plain

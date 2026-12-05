@@ -364,6 +364,12 @@
           import ./modules/nixos/zfs-keylocation-sync/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # A non-legacy ZFS data pool survives a switch that re-runs its
+        # import; nas' former duplicate fileSystems entry entered emergency.
+        zfs-double-mount =
+          import ./modules/nixos/zfs-mount-guard/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # nas: clevis/tang unlock of pool11/enc and rpool/enc, and nothing
         # writes under them unless mounted (machines/nas/automount).
         nas-enc-guard =

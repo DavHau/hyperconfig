@@ -456,6 +456,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/yggdrasil/test.nix — ./default.nix (patched yggdrasil, `hyper.yggdrasil.noTransit`) in VMs: <- flake.nix
 - modules/nixos/zfs-keylocation-sync/default.nix — Keep a ZFS encryption root's `keylocation` pointing at its current key file. <- machines/bam/zfs.nix, m/zfs-keylocation-sync/test.nix
 - modules/nixos/zfs-keylocation-sync/test.nix — An encrypted pool whose keylocation names a key file that no longer exists (the key moved, as clan's vars did on bam) s… <- flake.nix
+- modules/nixos/zfs-mount-guard/default.nix — Forbid a second mounter for non-legacy ZFS datasets on pools imported in stage 2, and order zfs-mount.service after the… <- m/common.nix, m/zfs-mount-guard/test.nix
+- modules/nixos/zfs-mount-guard/test.nix — A data pool whose datasets have real (non-legacy) mountpoints, imported at boot by zfs-import-tank.service and mounted… <- flake.nix
 - modules/nixos/zfs-remote-unlock/ask-key.sh — Unlock an encrypted ZFS root in the initrd. <- m/zfs-remote-unlock/default.nix
 - modules/nixos/zfs-remote-unlock/default.nix — Encrypted ZFS root, unlockable three ways, key held by clan. <- som
 - modules/nixos/zfs-remote-unlock/vars.nix — The clan vars generators of a ZFS passphrase and its clevis JWE, shared by som (./default.nix) and nas (machines/nas/au… <- machines/nas/automount/default.nix, machines/nas/automount/tang-bind.nix, m/zfs-remote-unlock/default.nix
