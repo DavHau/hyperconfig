@@ -10,9 +10,10 @@
 # aging would break working trees). A plain file or symlink at the top
 # level counts by its own ctime.
 #
-# Never follows symlinks (find -P, rm doesn't), never crosses into
-# another filesystem: ~/scratch must be the user's scratch dataset
-# itself, an entry on another device is skipped, and an entry with
+# Never follows symlinks (find -P, rm doesn't), works from ~/scratch
+# opened as the cwd (no path through the user's home after that check),
+# never crosses into another filesystem: ~/scratch must be the user's
+# scratch dataset itself, an entry on another device is skipped, and an entry with
 # anything mounted below it is skipped whole. Each deletion is logged
 # with its size and newest change time.
 
@@ -34,19 +35,25 @@ for user in "${users[@]}"; do
     failed=1
     continue
   fi
-  dir=$(user_field "$user" home)/scratch
+  home=$(user_field "$user" home)
+  dir=$home/scratch
   ds=$scratch_parent/$user
-  if [ -L "$dir" ] || [ "$(findmnt -n -o SOURCE --mountpoint "$dir" 2>/dev/null)" != "$ds" ]; then
+  # Everything below works relative to ~/scratch opened on fd 4 and made
+  # the cwd (common.sh, "Below a home"): the home is the user's, so the
+  # path $dir may be swapped for a symlink (to /etc) at any moment.
+  if ! { exec 3<"$home/." && open_mount 4 "/proc/self/fd/3/scratch" 3 "$ds" && cd -P /proc/self/fd/4; }; then
     echo "$user: SKIPPED: $dir is not $ds"
+    exec 3<&- 4<&-
     continue
   fi
-  dev=$(stat -c %d "$dir")
+  dev=$(stat -c %d .)
   kept=0 deleted=0 freed=0
-  while IFS= read -r -d '' entry; do
+  while IFS= read -r -d '' rel; do
+    entry=./${rel#./}
     # Gone meanwhile (its owner deleted it): nothing to do.
     edev=$(stat -c %d "$entry" 2>/dev/null) || continue
-    if [ "$edev" != "$dev" ] || has_mount_below "$entry"; then
-      echo "$user: KEPT (another filesystem below): $(printf '%q' "$entry")"
+    if [ "$edev" != "$dev" ] || has_mount_below "$dir/${entry#./}"; then
+      echo "$user: KEPT (another filesystem below): $(printf '%q' "$dir/${entry#./}")"
       kept=$((kept + 1))
       continue
     fi
@@ -60,7 +67,7 @@ for user in "${users[@]}"; do
       continue
     fi
     when=$(date -d "@$newest" +%F)
-    name=$(printf '%q' "$entry")
+    name=$(printf '%q' "$dir/${entry#./}")
     if [ "$dry_run" = 1 ]; then
       echo "$user: WOULD DELETE $name size=$(numfmt --to=iec "${size:-0}") newest=$when"
     elif rm -rf --one-file-system -- "$entry"; then
@@ -72,7 +79,9 @@ for user in "${users[@]}"; do
     fi
     deleted=$((deleted + 1))
     freed=$((freed + ${size:-0}))
-  done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0)
+  done < <(find . -mindepth 1 -maxdepth 1 -print0)
+  cd /
+  exec 3<&- 4<&-
   verb=deleted
   [ "$dry_run" = 0 ] || verb="would delete"
   echo "$user: $verb $deleted entries ($(numfmt --to=iec "$freed")), kept $kept"

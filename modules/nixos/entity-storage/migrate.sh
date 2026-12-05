@@ -443,9 +443,14 @@ ensure_parents
 install -d -m 0700 "$tmp"
 created=1
 zfs create -o mountpoint="$tmp/home" -o refquota="$home_quota" -o "$migrating_prop=yes" "$hds"
-zfs create -o mountpoint="$tmp/scratch" -o quota="$scratch_quota" "$sds"
+# canmount=noauto below the home: only entity-storage-reconcile mounts
+# them, through fds (reconcile.sh header); zfs set mountpoint below
+# remounts them while the user is stopped.
+zfs create -o canmount=noauto -o mountpoint="$tmp/scratch" -o quota="$scratch_quota" "$sds"
+zfs mount "$sds"
 for i in "${!sub_names[@]}"; do
-  zfs create -o mountpoint="$tmp/${sub_names[$i]}" "$sds/${sub_names[$i]}"
+  zfs create -o canmount=noauto -o mountpoint="$tmp/${sub_names[$i]}" "$sds/${sub_names[$i]}"
+  zfs mount "$sds/${sub_names[$i]}"
 done
 
 rs=(rsync -aHAXS --numeric-ids --one-file-system)
@@ -465,7 +470,10 @@ for r in "${to_scratch[@]}"; do
   ln -s -- "${up}scratch/$r" "$tmp/home/$r"
   chown -h "$user:$group" "$tmp/home/$r"
 done
-ensure_intermediates "$tmp/home" "$user" "$group"
+# The user is stopped, so nothing races here; the fd walk anyway.
+open_home "$tmp/home" "$hds" || die "$tmp/home is not $hds"
+ensure_intermediates "$user" "$group" || die "could not create ~/.local and below in $tmp/home"
+exec 3<&-
 
 ### Swap.
 

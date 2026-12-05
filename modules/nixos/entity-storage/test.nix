@@ -9,6 +9,38 @@
 { pkgs }:
 let
   inherit (pkgs) lib;
+  # Runs as carol in ~/.local (the race subtest).
+  racer = pkgs.writers.writePython3 "racer" { } ''
+    import ctypes
+    import os
+    import threading
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    RENAME_EXCHANGE = 2
+
+
+    def state():
+        n = 0
+        while True:
+            try:
+                os.symlink("/etc", "state")
+            except FileExistsError:
+                if os.path.islink("state"):
+                    os.unlink("state")
+                else:
+                    n += 1
+                    os.rename("state", f"state.d{n}")
+
+
+    def share():
+        os.symlink("/etc", "share.swap")
+        while True:
+            libc.renameat2(-100, b"share", -100, b"share.swap", RENAME_EXCHANGE)
+
+
+    threading.Thread(target=state, daemon=True).start()
+    share()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "entity-storage";
@@ -348,5 +380,45 @@ pkgs.testers.runNixOSTest {
         machine.fail("entity-storage-scratch-age-out --dry-run --days 0 carol")
         machine.succeed("test -e /home/carol/.cache/old")
         assert source("/home/carol/scratch") == "tpool/root/nobackup/scratch/carol"
+
+    with subtest("a user racing symlinks into her home never gets root to chown outside it"):
+        # carol swaps directories the reconciler works on for symlinks to
+        # /etc, in tight loops, while root reconciles her again and again:
+        # ~/.local/state (moved aside, then absent <-> symlink: the
+        # creation of an intermediate) and ~/.local/share (atomically
+        # exchanged with a symlink: the chown of the containers mount
+        # point below it). Path-based code hands her /etc or
+        # /etc/containers within a few runs.
+        machine.succeed(
+            "mkdir -p /etc/containers",
+            "su carol -c 'mv /home/carol/.local/state /home/carol/.local/state.x'",
+            "systemd-run --uid=carol --unit=racer -p WorkingDirectory=/home/carol/.local ${racer}",
+        )
+        machine.wait_until_succeeds("test -L /home/carol/.local/state || test -L /home/carol/.local/share", timeout=30)
+        before_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
+        # The reconciler is not on PATH; the unit's own binary.
+        r = machine.succeed("systemctl show -P ExecStart entity-storage.service | grep -o 'path=[^ ;]*' | cut -d= -f2").strip()
+        out = machine.succeed(
+            f"for i in $(seq 150); do {r} carol 2>&1 || true;"
+            " if stat -c '%u' /etc /etc/containers | grep -qv '^0$'; then echo PWNED; break; fi; done"
+        )
+        machine.succeed("systemctl stop racer.service")
+        after_etc = machine.succeed("stat -c '%u %a' /etc /etc/containers")
+        assert "PWNED" not in out and after_etc == before_etc, f"{before_etc} -> {after_etc}"
+        assert "carol: REFUSED" in out, out
+        # Undone, carol reconciles cleanly again.
+        machine.succeed(
+            "cd /home/carol/.local && { [ ! -L share ] || { rm share && mv share.swap share; }; }",
+            "cd /home/carol/.local && rm -rf state && mv state.x state",
+            "cd /home/carol/.local && rm -rf state.d* share.swap",
+        )
+        machine.succeed(f"{r} carol")
+        assert source("/home/carol/.local/share/containers") == "tpool/root/nobackup/scratch/carol/containers"
+        assert source("/home/carol/.local/state/sbox") == "tpool/root/nobackup/scratch/carol/sbox-state"
+        machine.succeed("test \"$(stat -c '%U %a' /home/carol/.local/share/containers)\" = 'carol 700'")
+
+    with subtest("boot: scratch's datasets are mounted by the reconciler only (not zfs mount -a through a path)"):
+        for ds in ["scratch/carol", "scratch/carol/cache", "scratch/alice/containers"]:
+            assert prop("canmount", f"tpool/root/nobackup/{ds}") == "noauto", ds
   '';
 }
