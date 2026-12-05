@@ -295,5 +295,55 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -d /home/erin/hermes/workspace && test -e /home/erin/hermes/state")
         machine.succeed("test \"$(stat -c %d /home/erin)\" = \"$(stat -c %d /home/erin/hermes/state)\"")
         machine.succeed("test \"$(stat -c '%U %a' /home/erin)\" = 'erin 700'")
+
+    with subtest("scratch age-out: whole idle entries only, no symlinks, no other mounts"):
+        s = "/home/carol/scratch"
+        machine.succeed(
+            f"su carol -c 'mkdir -p {s}/old/a/b {s}/live/a {s}/withmnt/m {s}/mnt-top {s}/.hidden-old"
+            f" && echo x > {s}/old/a/b/f && echo x > {s}/live/a/f && echo x > {s}/oldfile"
+            f" && echo x > {s}/.hidden-old/f && echo x > {s}/withmnt/f'",
+            # Outside scratch, reached only through symlinks.
+            "mkdir -p /srv/outside && echo keep > /srv/outside/f",
+            f"ln -s /srv/outside {s}/link-out && ln -s /srv/outside/f {s}/old/a/link-f",
+            "su carol -c 'echo cached > /home/carol/.cache/old'",
+            # A mount below an entry, and an entry that is a mount itself.
+            f"mount -t tmpfs none {s}/withmnt/m && echo x > {s}/withmnt/m/f",
+            f"mount -t tmpfs none {s}/mnt-top && echo x > {s}/mnt-top/f",
+            # A mount below a path with a blank (findmnt escapes it).
+            f"su carol -c 'mkdir -p \"{s}/sp ace/m\" && echo x > \"{s}/sp ace/f\"'",
+            f"mount -t tmpfs none \"{s}/sp ace/m\" && echo x > \"{s}/sp ace/m/f\"",
+        )
+        # 40 days on: everything above is idle now; one file in live is
+        # touched again. ctime follows the clock, so it can't be faked. The
+        # timer would catch up at once (Persistent): the test starts it.
+        machine.succeed("systemctl stop scratch-age-out.timer")
+        machine.succeed("date -s \"$(date -d '+40 days')\"")
+        machine.succeed(f"su carol -c 'echo again > {s}/live/a/new'")
+
+        out = machine.succeed("entity-storage-scratch-age-out --dry-run carol 2>&1")
+        print(out)
+        assert f"WOULD DELETE {s}/old " in out and f"WOULD DELETE {s}/oldfile " in out, out
+        assert f"{s}/live " not in out, out
+        machine.succeed(f"test -e {s}/old/a/b/f")
+
+        machine.succeed("systemctl start scratch-age-out.service")
+        jlog = machine.succeed("journalctl -o cat -t scratch-age-out")
+        print(jlog)
+        assert f"carol: deleted {s}/old size=" in jlog and "newest=" in jlog, jlog
+        machine.fail(f"test -e {s}/old")
+        machine.fail(f"test -e {s}/oldfile")
+        machine.fail(f"test -e {s}/.hidden-old")
+        machine.fail(f"test -L {s}/link-out")
+        # Kept: the tree with one recent file, whole; symlink targets; other
+        # filesystems below or at an entry; scratch's child datasets.
+        machine.succeed(f"test -e {s}/live/a/f && test -e {s}/live/a/new")
+        machine.succeed("test \"$(cat /srv/outside/f)\" = keep")
+        machine.succeed(f"test -e {s}/withmnt/f && test -e {s}/withmnt/m/f && test -e {s}/mnt-top/f")
+        assert f"KEPT (another filesystem below): {s}/withmnt" in jlog, jlog
+        machine.succeed(f"test -e \"{s}/sp ace/f\" && test -e \"{s}/sp ace/m/f\"")
+        assert any("KEPT (another filesystem below)" in l and "ace" in l for l in jlog.splitlines()), jlog
+        machine.fail("entity-storage-scratch-age-out --dry-run --days 0 carol")
+        machine.succeed("test -e /home/carol/.cache/old")
+        assert source("/home/carol/scratch") == "tpool/root/nobackup/scratch/carol"
   '';
 }

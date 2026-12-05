@@ -10,8 +10,11 @@
     <nobackup>/scratch/<u>/sbox-state     /home/<u>/.local/state/sbox
 
   Snapshots follow com.sun:auto-snapshot, inherited: the homes from
-  <dataset>, scratch from <nobackup> (off). Only the users listed in
-  `users` are managed, so they can be moved over one at a time.
+  <dataset>, scratch from <nobackup> (off). ~/scratch is temporary: a
+  daily timer deletes its top-level entries untouched for
+  `scratchMaxAgeDays` (30), whole (./scratch-age-out.sh); scratch's child
+  datasets mount outside ~/scratch and are not touched. Only the users
+  listed in `users` are managed, so they can be moved over one at a time.
 
   entity-storage.service reconciles at boot (before tmpfiles and any
   login, user manager or agent unit) and on every switch that changes the
@@ -86,6 +89,21 @@ let
     runtimeEnv.ENTITY_STORAGE_CONFIG = configFile;
     text = builtins.readFile ./common.sh + builtins.readFile ./migrate.sh;
   };
+
+  scratchAgeOut = pkgs.writeShellApplication {
+    name = "entity-storage-scratch-age-out";
+    runtimeInputs = inputs;
+    runtimeEnv = {
+      ENTITY_STORAGE_CONFIG = configFile;
+      SCRATCH_MAX_AGE_DAYS = toString (if cfg.scratchMaxAgeDays == null then 30 else cfg.scratchMaxAgeDays);
+    };
+    text = builtins.readFile ./common.sh + builtins.readFile ./scratch-age-out.sh;
+    # common.sh's helpers and arrays serve the other two tools.
+    excludeShellChecks = [
+      "SC2034"
+      "SC2329"
+    ];
+  };
 in
 {
   options.hyper.entityStorage = {
@@ -100,6 +118,15 @@ in
       default = "${cfg.dataset}/nobackup";
       defaultText = lib.literalExpression ''"''${dataset}/nobackup"'';
       description = "Existing dataset with snapshots off; scratch goes under it (as <nobackupDataset>/scratch/<user>).";
+    };
+    scratchMaxAgeDays = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = 30;
+      description = ''
+        Daily, delete each top-level entry of a managed user's ~/scratch
+        once nothing in its tree changed for this many days (whole entries
+        only, ./scratch-age-out.sh). null: never.
+      '';
     };
     defaults = {
       homeQuota = lib.mkOption {
@@ -147,7 +174,36 @@ in
       }
     ) cfg.users;
 
-    environment.systemPackages = [ migrate ];
+    environment.systemPackages = [
+      migrate
+      scratchAgeOut
+    ];
+
+    # ~/scratch is temporary: entries untouched for scratchMaxAgeDays go,
+    # whole (./scratch-age-out.sh; `entity-storage-scratch-age-out
+    # --dry-run` lists them). Each deletion is in the journal under
+    # SYSLOG_IDENTIFIER=scratch-age-out.
+    systemd.services.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
+      description = "Delete ~/scratch entries untouched for ${toString cfg.scratchMaxAgeDays} days";
+      after = [ "entity-storage.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = lib.getExe scratchAgeOut;
+        SyslogIdentifier = "scratch-age-out";
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        CPUSchedulingPolicy = "idle";
+        TimeoutStartSec = "6h";
+      };
+    };
+    systemd.timers.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        RandomizedDelaySec = "1h";
+        Persistent = true;
+      };
+    };
 
     systemd.services.entity-storage = {
       description = "Per-user home and scratch datasets";

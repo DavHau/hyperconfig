@@ -17,6 +17,11 @@ count against your limit, but whatever you write to `~` stays on disk
 in them for up to four weeks after you delete it: rewriting big files in
 `~` (build trees, emulator images, run output) costs disk long after.
 
+**`~/scratch` is temporary: every entry directly in it (a directory with
+everything inside, or a file) that nothing touched for 30 days is deleted
+daily.** Keep anything you need long-term in your home (backed up,
+quota'd). `~/.cache` and `~/.local/share/containers` are not affected.
+
 If `~/scratch` does not exist, your account has not been switched over
 yet: follow the same rules, but do NOT create `~/scratch` yourself (the
 switch-over needs it absent or empty).
