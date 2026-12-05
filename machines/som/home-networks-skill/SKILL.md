@@ -33,3 +33,5 @@ som routes directly into both home LANs:
   `/etc/dropbear-pq`, `/etc/init.d/dropbear-pq` or the stock dropbear's
   config without telling Roman first; their keys are managed by Dave's
   config. No sftp/scp there: copy with `ssh router-x 'cat > f' < f`.
+- `ssh nas` (roman only): your own account `roman` on the nas (home on
+  its encrypted pool).

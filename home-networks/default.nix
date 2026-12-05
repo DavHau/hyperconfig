@@ -97,7 +97,7 @@ in
   publicLanPrefixes = lib.concatMap (s: s.lan.publicIpv6 or [ ]) (lib.attrValues sites);
 
   # The PQ listener's host keys, pinned once the listener generated them
-  # (./pq-host-keys.nix); ../machines/som/roman-site-routers.nix trusts them.
+  # (./pq-host-keys.nix); ../machines/som/roman-pq-ssh.nix trusts them.
   pqHostKeys = import ./pq-host-keys.nix;
 
   # One router's state as ./apply.py converges it (rendered to JSON).

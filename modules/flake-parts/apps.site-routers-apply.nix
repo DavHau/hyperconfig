@@ -8,7 +8,7 @@
 # (../../pkgs/dropbear-pq, built static per router CPU, `uname -m` picks
 # it), whose authorized_keys are the admin keys plus roman's agent key
 # (som's clan var hermes-agent-ssh-roman; its ssh_config:
-# ../../machines/som/roman-site-routers.nix). `checks.dropbear-pq`
+# ../../machines/som/roman-pq-ssh.nix). `checks.dropbear-pq`
 # (../../pkgs/dropbear-pq/test.nix) proves the binary's kex is PQ only.
 { lib, ... }:
 let

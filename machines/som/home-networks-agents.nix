@@ -1,7 +1,7 @@
 # The home-networks skill (./home-networks-skill) for the som agents that
 # may reach Roman's home LANs over zt-eu (../../home-networks): roman and
-# Dave's dave-hermes; roman's root ssh to the sites' routers
-# (./roman-site-routers.nix).
+# Dave's dave-hermes; roman's ssh to the sites' routers and nas
+# (./roman-pq-ssh.nix).
 {
   inputs,
   lib,
@@ -18,7 +18,7 @@ let
   };
 in
 {
-  imports = [ ./roman-site-routers.nix ];
+  imports = [ ./roman-pq-ssh.nix ];
 
   services.hyperhermes.agents = lib.genAttrs [ "roman" "dave-hermes" ] (_: {
     skillDirs = [ "${skill}/share/skills" ];
