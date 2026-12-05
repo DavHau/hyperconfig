@@ -30,6 +30,10 @@ Per router, in this order:
      kept over firmware upgrades; it makes procd respawn the encrypted DNS
      forwarder (dnsproxy) forever (from its next start; never restarted
      here) and restarts it when it stops answering.
+  6. `hwNat` routers (GL.iNet MediaTek, sites.nix): the HW NAT offload
+     (`uci mtkhnat.global.enable`) set as declared, and the PPE hook
+     (/sys/kernel/debug/hnat/hook_toggle) switched live; no reload, no
+     link drop (offloaded flows fall back to the CPU path).
 
 A revert still pending from an interrupted run fails the router before
 anything else (it would undo this run's result, and arming again would
@@ -526,6 +530,47 @@ def ensure_dns_guard(router, dry_run):
     return changes
 
 
+# --- MediaTek HW NAT offload (sites.nix `hwNat`) ----------------------------
+
+HNAT_HOOK = "/sys/kernel/debug/hnat/hook_toggle"
+
+
+def ensure_hw_nat(router, dry_run):
+    """Set GL's HW NAT offload (mtkhnat) on or off, persistently and live.
+
+    Persistent: `mtkhnat.global.enable`, which GL's own scripts read
+    (/etc/init.d/mtk-hwnat-post at boot, /etc/hotplug.d/iface/01-mtk-
+    acceleration on every wan ifup, /etc/init.d/shortcut-fe), so a reboot
+    or a wan flap keeps it. Live: the PPE hook only, written directly. No
+    `/etc/init.d/mtkhnat restart`: with enable=0 it tries `rmmod mtkhnat`,
+    which mt_wifi/mtk_warp hold, and rewrites the QDMA queues. Off, the
+    bound PPE entries age out and their flows continue on the CPU path.
+    uci is committed and synced first: a panic during the live write still
+    boots with the new value. The hook's state is not readable (a read only
+    logs "value=N, hook is enabled now!" to dmesg), so it is written again
+    on every run where uci already matches (silent, idempotent), to heal a
+    hook left behind.
+    """
+    want = router.state.get("hwNat")
+    if want is None:
+        return []
+    value = "1" if want else "0"
+    r = router.run(f"uci -q get mtkhnat.global.enable; [ -e {HNAT_HOOK} ] && echo hook", check=False)
+    lines = r.stdout.split()
+    if "hook" not in lines:
+        raise Failed(f"{router.name}: hwNat: no {HNAT_HOOK} (not a GL.iNet MediaTek router?)")
+    have = lines[0] if lines[0] != "hook" else None
+    if not dry_run and have != value:
+        router.run(
+            f"uci set mtkhnat.global.enable={value} && uci commit mtkhnat && sync && echo {value} > {HNAT_HOOK}"
+        )
+    elif not dry_run:
+        router.run(f"echo {value} > {HNAT_HOOK}")
+    if have == value:
+        return []
+    return [f"mtkhnat.global.enable: {have or '(unset)'} -> {value} (HW NAT {'on' if want else 'off'}, live)"]
+
+
 def check_pending(router):
     """Fail if an interrupted run left a revert armed.
 
@@ -647,6 +692,7 @@ def apply(state, dry_run, revert_after, log):
     # Last, so a failure here leaves the rest converged.
     changes += ensure_pq_ssh(router, dry_run)
     changes += ensure_dns_guard(router, dry_run)
+    changes += ensure_hw_nat(router, dry_run)
     return changes
 
 

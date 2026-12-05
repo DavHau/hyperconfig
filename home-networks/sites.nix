@@ -52,6 +52,14 @@
         # upstream) self-heals: unlimited respawn + a 1-minute watchdog
         # (./dns-guard.sh; the LAN lost DNS for 4 h on 2026-12-05).
         dnsGuard = true;
+        # HW NAT offload (mtkhnat/PPE/QDMA) off: on 2026-12-05 the Beryl
+        # panicked 19 times (GL 4.11.0, kernel 5.4.211), nearly every one on
+        # a slab freelist pointer overwritten with the head of an outbound
+        # WAN frame (router -> ISP gateway MACs), i.e. a DMA write into freed
+        # memory, under bulk LAN->WAN flows that were HW-offloaded. GL 4.11.3
+        # ships the same mtkhnat.ko/mtk_warp.ko. Analysis:
+        # ~/.local/share/beryl-crash/ANALYSIS.md on infra-space.
+        hwNat = false;
       };
       # Static DHCP leases on the Beryl, set by hand (uci dhcp host +
       # dnsmasq reload; apply.py does not converge dhcp yet), pool .100-.249:
