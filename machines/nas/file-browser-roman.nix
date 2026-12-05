@@ -12,9 +12,9 @@ let
     services.nginx.virtualHosts."daten.${user}.bruch-bu.de" = {
       forceSSL = true;
       enableACME = true;
-      basicAuthFile = pkgs.writeText "filebrowser-auth" ''
-        ${user}:${config.users.users.${user}.hashedPassword}
-      '';
+      # `<user>:<crypt hash>` from the user's password var (./users.nix).
+      basicAuthFile =
+        config.clan.core.vars.generators."nas-user-password-${user}".files.htpasswd.path;
       locations."/" = {
         proxyPass = "http://127.0.0.1:${toString portFor.${user}}";
         proxyWebsockets = true;
