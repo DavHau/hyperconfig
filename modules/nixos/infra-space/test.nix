@@ -342,6 +342,13 @@ let
       # nginx's warnings (a request body spooled to a temp file) in the
       # journal: the secret page must never cause one
       services.nginx.logError = lib.mkIf (me == "memberA") "stderr info";
+      # the control for that check: a location with nginx's default request
+      # buffering (16k in memory, the rest spooled before the upstream is
+      # tried; the dashboard's own `/` streams since chat uploads went to
+      # 1 GiB), upstream deliberately closed
+      services.nginx.virtualHosts.infra-space-dashboard.locations."= /_test_spool" = lib.mkIf (me == "memberA") {
+        proxyPass = "http://127.0.0.1:9";
+      };
 
       environment.etc = {
         "test-vars/infra-space-ssh/id_ed25519" = secret (keys + "/infra-space");
@@ -1575,9 +1582,9 @@ pkgs.testers.runNixOSTest {
                 install -m 0600 /dev/null /root/body
                 printf "token=%s&v0=%s&v0_confirm=%s" {tok} "$v" "$v" > /root/body'""")
               return m.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' -H {shlex.quote('Cookie: ' + cookie)} -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @/root/body {origin}{path}; rm /root/body").strip()
-          # the check sees a spool: the dashboard's own location buffers 16k
+          # the check sees a spool (control location with default buffering)
           warned = nginx_warnings()
-          post_big("/api/nope", "control" + secrets.token_hex(8), 200000, "x", "x=y")
+          post_big("/_test_spool", "control" + secrets.token_hex(8), 200000, "x", "x=y")
           m.wait_until_succeeds(f"test $(journalctl -u nginx.service --no-pager | grep -c 'buffered to a temporary file') -gt {warned}", timeout=30)
           warned = nginx_warnings()
           guest_root(m, "curl -sf -o /run/test-at http://127.0.0.1:${toString oidcPort}/mint")

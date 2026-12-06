@@ -43,7 +43,7 @@ in
         name = "site-routers-apply";
         runtimeInputs = [
           pkgs.python3
-          pkgs.openssh
+          self'.packages.fleet-ssh # ./fleet-ssh.nix
           pkgs.sshpass
           self'.packages.clan-system # ./clan-system.nix
         ];

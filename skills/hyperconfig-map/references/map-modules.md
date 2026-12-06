@@ -495,6 +495,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
 - modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
 - modules/flake-parts/fleet-jobs.nix — fleetJobs: the jobs the nixpkgs bump must build, one flake attribute (docs: the recurring-tasks redesign, DESIGN 3.1 A.…
+- modules/flake-parts/fleet-ssh.nix — packages.fleet-ssh: the `ssh` the flake apps that log in to non-clan devices put on PATH (./apps.site-routers-apply.nix…
 - modules/flake-parts/hermes-onboard.nix — -
 - modules/flake-parts/hermes-one.nix — -
 - modules/flake-parts/hygiene.nix — Repo hygiene lint (../../tools/hygiene, rules in ../../CONVENTIONS.md):

@@ -11,7 +11,12 @@ in
       program = pkgs.writeShellApplication {
         name = "home-assistant-apply";
         # git: `git apply` for patchedIntegrations (../../home-assistant/apply.py).
-        runtimeInputs = [ pkgs.python3 pkgs.openssh pkgs.git self'.packages.clan-system ];
+        runtimeInputs = [
+          pkgs.python3
+          self'.packages.fleet-ssh # ./fleet-ssh.nix
+          pkgs.git
+          self'.packages.clan-system # ./clan-system.nix
+        ];
         text = ''
           exec python3 ${../../home-assistant/apply.py} \
             --state ${pkgs.writeText "home-assistant-hosts.json" (builtins.toJSON hosts)} \
