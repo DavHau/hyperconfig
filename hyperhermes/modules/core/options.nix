@@ -619,6 +619,38 @@ in
         # stt.<provider>.language) in Nix to pin one.
         stt.language = lib.mkDefault "";
 
+        # process_manage stays a direct tool instead of hiding behind the
+        # tool-search bridge (tool_search/tool_describe/tool_call). Agents
+        # poll and wait on background jobs all the time: ~4800 of ~8600
+        # bridge calls on som in two weeks were process_manage, each one a
+        # wrapped call and a chance to pick a wrong name. An explicit list
+        # REPLACES hermes' curated default (tools/tool_search.py,
+        # hermes_cli/config_defaults.py tools.tool_search.defer), so this
+        # is that default of hermes v0.23.0 minus process_manage: recheck
+        # it on a hermes bump (a tool hermes adds to its default list
+        # stays direct here until added). Plugin and MCP tools (browser_*)
+        # defer regardless of this list.
+        tools.tool_search.defer = lib.mkDefault [
+          "computer_use"
+          "session_search"
+          "image_generate"
+          "todo_list"
+          "cronjob_manage"
+          "browser_vault"
+          "drive_preview"
+          "gui_tour"
+          "desktop_preview"
+          "annotate_preview"
+          "manage_catalog"
+          "show_tip"
+          "desktop_project"
+          "close_terminal"
+          "set_theme"
+          "read_terminal"
+          "read_window_below"
+          "focus_pane"
+        ];
+
         # A dashboard restart (every deploy that changes the agent's
         # environment) continues the chat turns it interrupted, without
         # waiting for a client to reopen them, and drains first
