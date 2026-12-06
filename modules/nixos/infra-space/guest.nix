@@ -36,7 +36,15 @@
   them up. A conflict (one var written on both sides) is never resolved
   here: the rebase is aborted, the run fails and the push unit stays
   failed, which makes the wrapper refuse until infra resolves it by hand
-  (./hermes-skill/SKILL.md, "Secrets store conflict").
+  (./hermes-skill/SKILL.md, "Secrets store conflict"). Reads that never
+  write the store (`--help`, `vars list|get|check`, `select`, `show`,
+  `machines list`) skip the lock and the sync and read the checkout as
+  it is: usually <= 5 minutes behind GitHub (the push unit's pull),
+  longer while a wrapped run holds the lock or the push unit is failed.
+  For a fresh read (a var just generated on the other instance, or one
+  whose absence makes a script write it) run `clan-secrets-sync pull`
+  first. Otherwise a `clan vars list` waited for a running `clan
+  machines update` to finish (minutes) plus ~6 s of GitHub round trips.
 
   Inbound: the firewall admits the host's veth addresses (hostAddress,
   hostAddress6), on every port, and nothing else; sshd opens no port of
@@ -186,6 +194,28 @@ let
       ''}
       export CLAN_AGE_STORE_DIR=${secretsStore}
       store=$CLAN_AGE_STORE_DIR
+      # Read-only runs (header): no lock, no pull, no push. -h/--help only
+      # prints help (or is a `clan ssh -c` remote argument, which never
+      # touches the store); the rest never writes the store.
+      ro=0
+      case "''${1:-} ''${2:-}" in
+        " " | "vars list" | "vars get" | "vars check" | "va list" | "va get" | "va check" \
+          | "machines list" | "m list" | "select "* | "se "* | "show "*)
+          ro=1
+          ;;
+      esac
+      for arg in "$@"; do
+        case "$arg" in
+          --) break ;;
+          -h | --help) ro=1 ;;
+        esac
+      done
+      if [ "$ro" = 1 ]; then
+        if ${config.systemd.package}/bin/systemctl is-failed --quiet ${pushUnit}; then
+          echo "clan: warning: ${pushUnit} failed, the secrets store may be out of sync with GitHub" >&2
+        fi
+        exec ${cfg.clanPackage}/bin/clan "$@"
+      fi
       # The sync's lock for the whole run (pull, clan, push), waited for:
       # the push unit, fired by clan's commits, skips instead of running
       # under clan (secretsPush below). No checkout: the pull below says so.
