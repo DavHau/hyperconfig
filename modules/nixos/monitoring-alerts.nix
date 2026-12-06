@@ -9,6 +9,9 @@
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
 #   - ZFS pool not ONLINE (critical)
+#   - memory thrash: all non-idle tasks stalled on memory (PSI "full")
+#     > 20 % of the time over 5 min, held 10 min (critical); the OOM
+#     killers and per-unit caps should have acted long before
 #   - ZFS dataset quota/refquota >= 80 % used (warning) / >= 95 % (critical),
 #     held 30 min
 #   - SearXNG (som, ./searxng-canary) degraded for 1 h: the canary query
@@ -431,6 +434,21 @@ in
                 for = "5m";
                 severity = "critical";
                 summary = "ZFS pool {{ .Labels.zpool }} on {{ .Labels.instance }} is {{ .Labels.state }}";
+              })
+              (rule {
+                uid = "fleet-memory-thrash";
+                title = "Host thrashing on memory";
+                # som 2026-12-06: ~60 % full stall for half an hour before
+                # the kernel OOM killer freed anything big. Normal peaks
+                # (a build swapping) stay far below 20 %.
+                # Every host's value (not only offenders), so keepFiringFor
+                # holds through a short dip.
+                expr = "rate(node_pressure_memory_stalled_seconds_total[5m]) * 100";
+                threshold = 20;
+                for = "10m";
+                keepFiringFor = "15m";
+                severity = "critical";
+                summary = "{{ .Labels.instance }}: tasks stalled on memory {{ with .Values.A }}{{ humanize .Value }}{{ end }} % of the time for 10 min (RAM and swap full?)";
               })
               (rule {
                 uid = "fleet-agent-home-quota";

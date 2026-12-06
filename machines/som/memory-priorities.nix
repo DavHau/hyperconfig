@@ -25,6 +25,9 @@
        hermes-camofox.slice; agents' user managers in user.slice), nix
        builds (+250), the asof-agents slot (swarm sessions, evals, builds:
        +500), geninf-space (+300), agent slots (agent-slots.slice).
+    Caps (`capped` below, runtime too): infra-space and nix-daemon, the two
+       uncapped units whose agents' evals/builds reach tens of GB, get
+       MemoryHigh/Max/SwapMax, so their runaway dies in its own cgroup.
 
   T0 is applied at runtime by one oneshot (no restart of the units:
   restarting the mesh daemons mid-deploy cuts the deploy's own ssh), which
@@ -75,6 +78,37 @@ let
     "systemd-logind.service" = [ ];
     "nscd.service" = [ ];
   };
+  # Caps on the big uncapped consumers, so a runaway is throttled and
+  # OOM-killed inside its own cgroup (the biggest process at the highest
+  # oom_score_adj there) instead of thrashing the host. Set at runtime
+  # like the rest (also on inactive units, so a later start picks them
+  # up): declared in serviceConfig they would restart the unit at the
+  # switch, killing every running agent session or build.
+  #   infra-space: its agents' nix evals of som (6-12G each, eight at
+  #     once) pushed it to ~60G (RAM + zram) and the host into a 30 min
+  #     thrash on 2026-12-06; single gate scripts peak at 23G, its own
+  #     services need < 5G. One big job fits; two or more at once are
+  #     throttled (MemoryHigh), a pile-up is killed (MemoryMax).
+  #   nix-daemon: builds peaked at 30.7G RAM + 19.4G swap in 5 days, the
+  #     swap mostly pushed out by the host-wide thrash; that peak fits.
+  # The caps are drop-ins in /run (kept across restarts of the unit, gone
+  # at reboot, when the oneshot sets them again). They add up to more
+  # than RAM with the slots' caps: they stop one unit from taking the
+  # host; several busy units at once are what the thrash alert is for.
+  # Applying a cap below a unit's current use OOM-kills inside it at once.
+  # Both units run with OOMPolicy=continue: a kill inside stops nothing.
+  capped = {
+    "container@infra-space.service" = [
+      "MemoryHigh=30G"
+      "MemoryMax=34G"
+      "MemorySwapMax=8G"
+    ];
+    "nix-daemon.service" = [
+      "MemoryHigh=32G"
+      "MemoryMax=36G"
+      "MemorySwapMax=16G"
+    ];
+  };
   # Units whose processes keep their own oom_score_adj (see header).
   keepAdj = [
     "sshd.service"
@@ -99,6 +133,10 @@ let
         ''}
       fi
     '') units}
+    ${lib.concatStrings (lib.mapAttrsToList (u: props: ''
+      systemctl set-property --runtime ${u} ${lib.escapeShellArgs props} \
+        || echo "memory-priorities: set-property ${u} failed" >&2
+    '') capped)}
     exit 0
   '';
 in

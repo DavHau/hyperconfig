@@ -82,6 +82,7 @@ let
     "node_systemd_(socket|timer)_.*"
     "node_filesystem_(files|files_free|device_error)"
     "node_scrape_collector_.*"
+    "node_pressure_.*"
     "node_exporter_build_info"
     "node_textfile_mtime_seconds"
     "promhttp_.*"
@@ -156,6 +157,12 @@ let
       '';
 
   patches = [
+    # PSI (/proc/pressure) for the memory-pressure alert: a host thrashing
+    # with RAM and swap full stalls minutes before its OOM killer acts.
+    {
+      from = ''set_collectors = [ "cpu", "filesystem", "meminfo", "systemd" ]'';
+      to = ''set_collectors = [ "cpu", "filesystem", "meminfo", "pressure", "systemd" ]'';
+    }
     {
       from = ''scrape_interval = "10s"'';
       to = ''scrape_interval = "${if frugal then "60s" else "15s"}"'';
