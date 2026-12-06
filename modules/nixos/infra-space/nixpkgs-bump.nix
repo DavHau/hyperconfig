@@ -76,7 +76,7 @@ let
   maxJobs = 2;
   cores = 8;
   bumpNix = pkgs.writeShellScriptBin "nixpkgs-bump-nix" ''
-    exec ${config.nix.package}/bin/nix --max-jobs ${toString maxJobs} --cores ${toString cores} "$@"
+    exec ${config.infraSpace.slotNix}/bin/nix --max-jobs ${toString maxJobs} --cores ${toString cores} "$@"
   '';
 
   evalGate = pkgs.writeShellApplication {

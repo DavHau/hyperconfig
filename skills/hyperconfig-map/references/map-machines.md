@@ -130,6 +130,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - spaces: modules/nixos/spaces/test.nix
 - searxng-canary: modules/nixos/searxng-canary/test.nix
 - nixpkgs-bump-guard: modules/nixos/infra-space/nixpkgs-bump/guard-test.nix
+- nix-slots: modules/nixos/infra-space/nix-slots-test.nix
 - nixpkgs-bump-busy: modules/nixos/infra-space/nixpkgs-bump/busy-test.nix
 - dropbear-pq: modules/flake-parts/apps.site-routers-apply.nix
 - dns-guard: modules/flake-parts/apps.site-routers-apply.nix

@@ -85,6 +85,15 @@ let
     };
   };
   secretsStore = "${home}/${checkouts.secrets.dir}";
+  # The `nix` everyone here runs (PATH, clan's, the bump's): at most
+  # nixSlots heavy runs at once (./nix-slots.nix says why). The slots live
+  # in the guest's own /run, so the limit covers this guest (the infra
+  # agent, its subagents and jobs: som's heavy evaluators).
+  nixSlots = 3;
+  slotNix = import ./nix-slots.nix {
+    inherit pkgs;
+    nix = config.nix.package;
+  };
   pushUnit = "infra-space-secrets-push.service";
   runbook = ''the infra-space skill (modules/nixos/infra-space/hermes-skill/SKILL.md), section "Secrets store conflict"'';
 
@@ -277,7 +286,7 @@ let
     runtimeInputs = [
       pkgs.coreutils
       pkgs.socat
-      config.nix.package
+      slotNix
     ];
     text = ''
       usage() {
@@ -401,9 +410,19 @@ in
     };
     clanPackage = lib.mkOption {
       type = lib.types.package;
-      default = inputs.clan-core.packages.${pkgs.stdenv.hostPlatform.system}.clan-cli;
-      defaultText = lib.literalExpression "inputs.clan-core.packages.\${system}.clan-cli";
+      # clan puts its own nix first on its PATH: make that the slotted one
+      default = inputs.clan-core.packages.${pkgs.stdenv.hostPlatform.system}.clan-cli.override {
+        nix = slotNix;
+      };
+      defaultText = lib.literalExpression "inputs.clan-core.packages.\${system}.clan-cli.override { nix = config.infraSpace.slotNix; }";
       description = "The real clan-cli the `clan` wrapper runs (a stub in ./test.nix).";
+    };
+    slotNix = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = slotNix;
+      defaultText = lib.literalMD "./nix-slots.nix over config.nix.package";
+      description = "The `nix` on PATH and in clan: heavy runs (eval, build, flake check/show) wait for one of the slots in /run/nix-slots.";
     };
     clanWrapper = lib.mkOption {
       type = lib.types.package;
@@ -476,7 +495,14 @@ in
       clanWrapper
       secretsSync
       gcroot
+      # before guest-base's plain nix (same files otherwise)
+      (lib.hiPrio slotNix)
     ];
+    # The slots: root's files, readable by all (flock needs no write).
+    systemd.tmpfiles.rules = [
+      "d ${slotNix.slotDir} 0755 root root -"
+    ]
+    ++ map (i: "f ${slotNix.slotDir}/slot-${toString i} 0444 root root -") (lib.range 1 nixSlots);
 
     # The checkouts each instance works in (cloneService above).
     systemd.services.infra-space-clone = cloneService checkouts.hyperconfig;

@@ -513,6 +513,10 @@
         nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
         };
+        # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
+        nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        };
         # The bump's no-overlap check against a scratch state.db.
         nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
