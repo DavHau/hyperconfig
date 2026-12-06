@@ -4,7 +4,11 @@
 # tree, as the agent's uid; the extraction libraries live in their own
 # interpreter, outside the sealed hermes venv. A page that the plain
 # fetch finds blocked or JavaScript-only is rendered once more in a
-# headless Camoufox, the build the camoufox library pins.
+# headless Camoufox, the build the camoufox library pins. On hosts with a
+# residential proxy (./residential-proxy.nix) a page blocked from this
+# host's IP is fetched once more through it by itself, and web_extract's
+# `country` (core patch hermes-web-extract-country.patch) asks for it;
+# ./web-extract/__init__.py has the rules and caps.
 {
   config,
   lib,

@@ -3,8 +3,9 @@
 # gateway on som (./service.nix, ./gateway.py) that holds the account's
 # proxy credentials, so no agent ever sees them.
 #
-#   - who: every hyperhermes agent on som (their uids), opt-in per request
-#     (hyperhermes' browser.residentialProxy: web_extract_residential,
+#   - who: every hyperhermes agent on som (their uids), after a block or
+#     on request (hyperhermes' browser.residentialProxy: web_extract's
+#     automatic retry of a blocked page and its `country`,
 #     browser_residential, RESIDENTIAL_PROXY_URL, the residential-proxy
 #     skill), and searx for its general engines (DuckDuckGo, Google's
 #     CSE, Mojeek: they block som's Mullvad exit; always through the

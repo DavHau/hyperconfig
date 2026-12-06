@@ -1,14 +1,23 @@
 """Fetch one URL and print its readable content as one JSON object.
 
-Usage: fetch.py URL [markdown|text] [COUNTRY]
+Usage: fetch.py URL [markdown|text] [COUNTRY [SESSION]]
 
 With COUNTRY (two letters) and RESIDENTIAL_PROXY_URL in the environment,
 every connection, the browser retry's included, goes through the host's
-residential proxy, its exit in that country (the proxy username; the
-proxy holds the provider's credentials). The plugin sets both only for
-web_extract_residential.
+residential proxy, its exit in that country (the proxy username, with
+SESSION for a sticky exit; the proxy holds the provider's credentials).
+The plugin (./__init__.py) passes both for web_extract's `country` and
+for its automatic retry of a page blocked from this host's IP. Through
+the proxy (paid traffic) the plain fetch's response is capped at
+RESIDENTIAL_MAX_BYTES, and the browser retry loads no images, media or
+fonts and stops once the run has received RESIDENTIAL_RENDER_MAX_BYTES
+(its downloads are cut and new connections refused).
+LOCAL_EXTRACT_BUDGET (seconds, default BUDGET) is the time this run may
+take: the plugin shortens it so a proxied retry still fits its timeout.
 
-Output: {"url", "title", "content"} or {"url", "error", "kind", "status"}.
+Output: {"url", "title", "content"} or
+{"url", "error", "kind", "status", "reason"}: `reason` is the error
+without its advice, for the plugin to name the next step itself.
 The fetch impersonates Chrome's TLS/HTTP2 fingerprint (curl_cffi);
 trafilatura keeps the main content of HTML, pymupdf reads PDFs. A page
 that comes back blocked or JavaScript-only is loaded once more in a
@@ -38,6 +47,12 @@ IMPERSONATE = "chrome"
 TIMEOUT = 30  # seconds per request
 MAX_REDIRECTS = 8
 MAX_BYTES = 25 * 1024 * 1024
+# Through the residential proxy every byte is paid.
+RESIDENTIAL_MAX_BYTES = 5 * 1024 * 1024
+# The browser retry through the proxy: all of the run's traffic (the plain
+# fetch's included). Larger than the page cap, as a JavaScript app's
+# scripts alone can pass 5 MB; images, media and fonts are not loaded.
+RESIDENTIAL_RENDER_MAX_BYTES = 10 * 1024 * 1024
 # Below this much extracted text a page is a shell: a challenge
 # interstitial or a JavaScript app.
 THIN_TEXT = 300
@@ -46,6 +61,9 @@ CAMOUFOX = "@camoufox@"
 
 # The residential exit of this run (main), or None for the direct one.
 RESIDENTIAL = None  # (proxy host, port, proxy username)
+# Bytes received from sites in this run (bodies of the plain fetch, all
+# of the browser's traffic), reported as "bytes" for the proxy's accounting.
+RECEIVED = 0
 
 
 def residential_from(country, session=None):
@@ -68,8 +86,15 @@ def residential_auth():
 def proxy_failure(status, reason):
     """The residential proxy's own refusal (its 402/502/4xx) as a Failure."""
     if status == 402:
-        return Failure("proxy_exhausted", "The residential proxy refused: its paid traffic is used up (or the account was suspended). Do not retry through it; go on without it and tell the user.", status)
-    return Failure("proxy_error", f"The residential proxy could not reach the site ({status} {reason}). Try another country, later, or without it.", status)
+        return Failure("proxy_exhausted", "The residential proxy refused: its paid traffic is used up (or the account was suspended)", status,
+                       "Do not retry through it; go on without it and tell the user.")
+    detail = " ".join(str(x) for x in (status or "", reason) if x)
+    return Failure("proxy_error", "The residential proxy could not reach the site" + (f" ({detail})" if detail else ""), status,
+                   "Try another country, later, or without it.")
+
+
+# Firefox's own errors when the residential proxy refuses a tunnel.
+NS_PROXY_ERROR = re.compile(r"NS_ERROR_PROXY_[A-Z_]+|NS_ERROR_UNKNOWN_PROXY_HOST")
 # Plain-fetch failures that a real browser may get past.
 RENDER_ON = ("blocked", "js_required")
 # Seconds. The whole URL stays inside BUDGET (the plugin kills the
@@ -77,7 +102,7 @@ RENDER_ON = ("blocked", "js_required")
 # is not tried with less than RENDER_MIN left. A challenge interstitial
 # gets up to CHALLENGE_WAIT to reload into the page (its Turnstile box,
 # if it draws one, is ticked).
-BUDGET = 100
+BUDGET = 100  # LOCAL_EXTRACT_BUDGET overrides it (main)
 RENDER_MAX = 75
 RENDER_MIN = 20
 CHALLENGE_WAIT = 30
@@ -115,10 +140,21 @@ JS_MARKERS = (
 
 
 class Failure(Exception):
-    def __init__(self, kind, message, status=None):
-        super().__init__(message)
+    """kind: machine-readable class; reason: what happened (no trailing
+    period); advice: the next step, appended to the message."""
+
+    def __init__(self, kind, reason, status=None, advice=""):
+        reason = reason.rstrip(".")
+        super().__init__(f"{reason}. {advice}" if advice else f"{reason}.")
         self.kind = kind
         self.status = status
+        self.reason = reason
+        self.advice = advice
+
+
+# The next step after a block, for the default texts (the plugin replaces
+# them with its own once it knows whether the proxy was tried).
+BLOCK_NEXT = "Next: browser_navigate (it clears JS challenges and can solve captchas), or another source."
 
 
 def vendor_of(headers, head):
@@ -140,6 +176,18 @@ def vendor_of(headers, head):
     return hint
 
 
+def over_render_cap():
+    """True once a run through the residential proxy received more than
+    RESIDENTIAL_RENDER_MAX_BYTES (paid traffic)."""
+    return bool(RESIDENTIAL) and RECEIVED > RESIDENTIAL_RENDER_MAX_BYTES
+
+
+def render_cap_failure():
+    return Failure("too_large", f"The page pulled over {RESIDENTIAL_RENDER_MAX_BYTES // 1048576} MB through the residential "
+                   "proxy in the headless browser (paid traffic), so the load was stopped", None,
+                   "Next: browser_navigate, or another source.")
+
+
 def challenge_in(head):
     return any(m in head for markers in CHALLENGE_MARKERS.values() for m in markers)
 
@@ -150,7 +198,7 @@ def public_addr(host, port):
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise Failure("network", f"DNS lookup failed for {host}: the host does not exist or DNS is down. Check the URL; do not guess hostnames.")
+        raise Failure("network", f"DNS lookup failed for {host}: the host does not exist or DNS is down", None, "Check the URL; do not guess hostnames.")
     for info in infos:
         addr = ipaddress.ip_address(info[4][0].split("%", 1)[0])
         if not addr.is_global:
@@ -172,15 +220,18 @@ def network_failure(url, exc):
     code = int(code) if code is not None else None
     # libcurl error codes (CURLcode).
     if code == 28 or "timed out" in text.lower():
-        return Failure("network", f"Timed out after {TIMEOUT}s fetching {host}: the site is slow or drops automated clients. Try again later or use the browser tool.")
+        return Failure("timeout", f"Timed out after {TIMEOUT}s fetching {host}: the site is slow or stalls automated clients", None,
+                       "Next: browser_navigate once, or another source; do not resend the same URL.")
     if code in (6, 5):
-        return Failure("network", f"DNS lookup failed for {host}: the host does not exist or DNS is down.")
+        return Failure("network", f"DNS lookup failed for {host}: the host does not exist or DNS is down", None,
+                       "Check the URL; do not guess hostnames.")
     if code == 7:
-        return Failure("network", f"Could not connect to {host} (refused or unreachable).")
+        return Failure("network", f"Could not connect to {host} (refused or unreachable)")
     if code in (35, 51, 53, 54, 58, 59, 60, 77, 80, 83, 90, 91):
         return Failure("network", f"TLS error talking to {host}: {text}")
     if code in (52, 55, 56, 92):
-        return Failure("network", f"{host} closed the connection mid-response; some sites do this to automated clients. Try the browser tool.")
+        return Failure("dropped", f"{host} closed the connection mid-response (some sites do this to automated clients)", None,
+                       BLOCK_NEXT)
     return Failure("network", f"Network error fetching {host}: {text}")
 
 
@@ -216,13 +267,15 @@ def fetch(url):
                     continue
                 declared = headers.get("content-length", "")
                 if declared.isdigit() and int(declared) > MAX_BYTES:
-                    raise Failure("too_large", f"Response is {int(declared) // 1048576} MB, over the {MAX_BYTES // 1048576} MB limit; download it with the terminal (curl -o) instead.", status)
+                    raise Failure("too_large", f"Response is {int(declared) // 1048576} MB, over the {MAX_BYTES // 1048576} MB limit", status, "Download it with the terminal (curl -o) instead.")
                 chunks, size = [], 0
+                global RECEIVED
                 try:
                     for chunk in response.iter_content():
                         size += len(chunk)
+                        RECEIVED += len(chunk)
                         if size > MAX_BYTES:
-                            raise Failure("too_large", f"Response exceeds the {MAX_BYTES // 1048576} MB limit; download it with the terminal (curl -o) instead.", status)
+                            raise Failure("too_large", f"Response exceeds the {MAX_BYTES // 1048576} MB limit", status, "Download it with the terminal (curl -o) instead.")
                         chunks.append(chunk)
                 except RequestException as exc:
                     raise network_failure(url, exc)
@@ -237,19 +290,25 @@ def status_failure(status, headers, head):
     if status == 429:
         retry = headers.get("retry-after")
         wait = f", Retry-After {retry}" if retry else ""
-        return Failure("rate_limited", f"Rate limited by the site (HTTP 429{wait}). Wait before hitting this host again, or use another source.", status)
+        return Failure("rate_limited", f"Rate limited by the site (HTTP 429{wait})", status,
+                       "Wait before hitting this host again, or use another source.")
     if status in (404, 410):
-        return Failure("not_found", f"Not found (HTTP {status}). The URL is probably wrong; search for the right page instead of guessing paths.", status)
+        return Failure("not_found", f"Not found (HTTP {status})", status,
+                       "The URL is probably wrong; search for the right page instead of guessing paths.")
     if status == 401:
-        return Failure("auth_required", "Login required (HTTP 401).", status)
-    if challenge_in(head) or (status in (403, 503) and vendor):
+        return Failure("auth_required", "Login required (HTTP 401)", status)
+    # A bare 503 behind a CDN (Cloudflare and CloudFront tag every response)
+    # is the origin being down, not a block: for 503 only body markers count.
+    if challenge_in(head) or (status == 403 and vendor):
         kind = "JS challenge" if any(m in head for m in JS_MARKERS) or "just a moment" in head else "block page"
-        return Failure("blocked", f"Blocked by {vendor or 'the site'}'s bot protection (HTTP {status}, {kind}). A plain fetch cannot pass it; try the browser tool, or find the same content on another site.", status)
+        return Failure("blocked", f"Blocked by {vendor or 'the site'}'s bot protection (HTTP {status}, {kind})", status, BLOCK_NEXT)
     if status == 403:
-        return Failure("blocked", "Forbidden (HTTP 403): the site refuses automated clients or this IP. Try the browser tool, or another source.", status)
+        return Failure("blocked", "Forbidden (HTTP 403): the site refuses automated clients or this IP", status, BLOCK_NEXT)
+    if status == 451:
+        return Failure("blocked", "Unavailable for legal reasons (HTTP 451): the site refuses visitors from this IP's region", status, BLOCK_NEXT)
     if status >= 500:
-        return Failure("http_error", f"The site failed (HTTP {status}). Try again later.", status)
-    return Failure("http_error", f"HTTP {status} from the site.", status)
+        return Failure("http_error", f"The site failed (HTTP {status})", status, "Try again later.")
+    return Failure("http_error", f"HTTP {status} from the site", status)
 
 
 def decode(body, headers):
@@ -279,7 +338,8 @@ def extract_pdf(body, url):
         title = (doc.metadata or {}).get("title") or ""
     text = "\n\n".join(p for p in pages if p)
     if not text:
-        raise Failure("unreadable", f"The PDF has {len(pages)} pages but no text layer (scanned images); download it with the terminal (curl -fL -o <file>.pdf {url}) and read it with read_file, which OCRs scanned PDFs; for selected pages use the ocr skill.")
+        raise Failure("unreadable", f"The PDF has {len(pages)} pages but no text layer (scanned images)", None,
+                      f"Download it with the terminal (curl -fL -o <file>.pdf {url}) and read it with read_file, which OCRs scanned PDFs; for selected pages use the ocr skill.")
     return title.strip() or urlsplit(url).path.rsplit("/", 1)[-1], text
 
 
@@ -303,7 +363,8 @@ def extract_html(body, url, fmt, status, headers):
         if challenge_in(head):
             raise status_failure(status, headers, head)
         if any(m in head for m in JS_MARKERS) or (not content and "<script" in head):
-            raise Failure("js_required", "The page builds its content with JavaScript; the HTML holds nothing to extract. Use the browser tool.", status)
+            raise Failure("js_required", "The page builds its content with JavaScript; the HTML holds nothing to extract", status,
+                          "Use browser_navigate.")
         content = content or (trafilatura.html2txt(body) or "").strip()
     if not content:
         raise Failure("empty", "The page has no extractable text.", status)
@@ -327,7 +388,8 @@ def plain(url, fmt):
     elif ctype.startswith("text/") or ctype in TEXT_TYPES or ctype.endswith("+json") or ctype.endswith("+xml"):
         title, content = "", decode(body, headers)
     else:
-        raise Failure("unsupported", f"Unsupported content type {ctype or 'unknown'}; download it with the terminal (curl -o) and process it there.", status)
+        raise Failure("unsupported", f"Unsupported content type {ctype or 'unknown'}", status,
+                      "Download it with the terminal (curl -o) and process it there.")
     return final_url, title, content
 
 
@@ -370,6 +432,11 @@ class GuardProxy:
         except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             writer.close()
             return
+        if over_render_cap():
+            # paid traffic past the cap: the browser gets nothing more
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.close()
+            return
         try:
             addr = await self.loop.run_in_executor(None, public_addr, host, port)
             if RESIDENTIAL:
@@ -393,7 +460,7 @@ class GuardProxy:
             path = urlunsplit(("", "", parts.path or "/", parts.query, ""))
             upstream.write(b"\r\n".join([f"{method} {path} {version}".encode("latin-1"), *kept,
                                          b"Connection: close", b"", b""]))
-        await asyncio.gather(pipe(reader, upstream), pipe(upstream_reader, writer))
+        await asyncio.gather(pipe(reader, upstream), pipe(upstream_reader, writer, count=True))
 
 
     async def residential_connect(self, host, port):
@@ -416,9 +483,14 @@ class GuardProxy:
 
 
 
-async def pipe(source, sink):
+async def pipe(source, sink, count=False):
+    global RECEIVED
     try:
         while data := await source.read(65536):
+            if count:
+                RECEIVED += len(data)
+                if over_render_cap():
+                    break  # paid traffic: cut the browser's downloads
             sink.write(data)
             await sink.drain()
     except OSError:
@@ -510,6 +582,11 @@ def render(url, deadline):
 
             page.on("request", request)
             page.on("response", response)
+            if RESIDENTIAL:
+                # Paid traffic: the text needs no images, media or fonts;
+                # challenge scripts and styles still load.
+                page.route("**/*", lambda route: route.abort() if route.request.resource_type in (
+                    "image", "media", "font") else route.continue_())
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=left_ms())
             except PlaywrightError:
@@ -545,11 +622,36 @@ def render(url, deadline):
 
 
 def rendered(url, fmt, deadline):
-    final_url, status, html = render(url, deadline)
+    try:
+        final_url, status, html = render(url, deadline)
+    except Exception:
+        if over_render_cap():  # the cut connections broke the load
+            raise render_cap_failure()
+        raise
+    if over_render_cap():
+        raise render_cap_failure()
     if status >= 400:
         raise status_failure(status, {}, html[:200_000].lower())
     title, content = extract_html(html.encode("utf-8"), final_url, fmt, status, {})
     return final_url, title, content
+
+
+def both_failed(first, second):
+    """One Failure for a plain fetch and a browser retry that both failed:
+    one sentence when they failed alike, the proxy's refusal when that
+    stopped the browser, else both reasons, with the first's advice."""
+    if isinstance(second, Failure):
+        if second.kind in ("proxy_exhausted", "proxy_error") or (second.kind == "too_large" and RESIDENTIAL):
+            return second
+        if second.kind == first.kind:
+            return Failure(first.kind, f"{first.reason} (plain fetch and headless browser)", first.status, first.advice)
+        browser = second.reason
+    else:
+        text = (str(second).splitlines() or [""])[0]
+        if RESIDENTIAL and NS_PROXY_ERROR.search(text):
+            return proxy_failure(None, "")
+        browser = f"{type(second).__name__}: {text[:300]}"
+    return Failure(first.kind, f"Plain fetch: {first.reason}; headless browser: {browser}", first.status, first.advice)
 
 
 def run(url, fmt):
@@ -565,25 +667,30 @@ def run(url, fmt):
             final_url, title, content = rendered(url, fmt, time.monotonic() + min(left, RENDER_MAX))
             via = "browser"
         except Failure as second:
-            raise Failure(first.kind, f"Both attempts failed. Plain fetch: {first} Browser: {second}", first.status)
+            raise both_failed(first, second)
         except Exception as exc:  # Playwright: launch, navigation, timeouts
-            reason = f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0][:300]}"
-            raise Failure(first.kind, f"Both attempts failed. Plain fetch: {first} Browser: {reason}", first.status)
+            raise both_failed(first, exc)
     if final_url != url:
         content = f"(Redirected to {final_url})\n\n{content}"
     return {"url": url, "title": title, "content": content, "via": via}
 
 
 def main():
-    global RESIDENTIAL
+    global RESIDENTIAL, MAX_BYTES, BUDGET
     url = sys.argv[1]
     fmt = sys.argv[2] if len(sys.argv) > 2 else "markdown"
     try:
+        BUDGET = max(1, min(BUDGET, int(os.environ.get("LOCAL_EXTRACT_BUDGET") or BUDGET)))
+    except ValueError:
+        pass
+    try:
         if len(sys.argv) > 3:
             RESIDENTIAL = residential_from(sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
+            MAX_BYTES = RESIDENTIAL_MAX_BYTES
         result = run(url, fmt)
     except Failure as exc:
-        result = {"url": url, "error": str(exc), "kind": exc.kind, "status": exc.status}
+        result = {"url": url, "error": str(exc), "kind": exc.kind, "status": exc.status, "reason": exc.reason}
+    result["bytes"] = RECEIVED
     json.dump(result, sys.stdout, ensure_ascii=False)
 
 
