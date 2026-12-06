@@ -32,7 +32,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +4
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +3
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
 - modules/nixos/deluge.nix — Overlay patching the Deluge GTK UI so its right-click menus work on Wayland. <- m/dave.nix
@@ -142,7 +142,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/sbox-omp-worktrees.nix — omp task-isolation worktrees inside sbox live on the projects' filesystem. <- m/sbox.nix
 - modules/nixos/sbox.nix — sbox: the bubblewrap sandbox for agent harnesses (afk/omp, claude) and direnv on Dave's machines. Persisted dirs, key-f… <- bam, cm-pi, edi, joy, nas, m/afk-user-skills-test.nix, m/dave.nix
 - modules/nixos/screen-relay.nix — Screen relay: a remote desktop in the browser, for named sessions, on the hermes front door (https://<front door>/scree… <- som
-- modules/nixos/security-fixes.nix — Fleet-wide package security overrides made by the unattended security jobs. <- m/common.nix
+- modules/nixos/security-fixes.nix — Fleet-wide package security overrides (a CVE fix before nixpkgs has it): <- m/common.nix
 - modules/nixos/shell-aliases.nix — Shell aliases: remote-builder nix, lazygit, mkcd, plus docker-compose/arion where containers are on. <- m/shell-profile.nix
 - modules/nixos/shell-profile.nix — Dave's default shell profile, for every place he gets a shell: <- m/dave.nix, m/spaces/guest-base.nix
 - modules/nixos/ssh-tpm-agent-confirm-test.nix — End-to-end regression test for the ssh-tpm-agent confirm-grant cache. <- flake.nix
@@ -231,16 +231,16 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/agent-tools.nix — The infra agent's tools for web signups (som only, ./agent-tools-guest.nix in the guest): <- machines/som/hermes-agents.nix, m/infra-space/agent-tools-guest.nix, m/infra-space/agent-tools-test.nix, m/infra-space/default.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
-- modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix, m/telegram-send/default.nix
+- modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +10
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-tunnel.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/spaces/agave-host.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/infra-space/default.nix
-- modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/infra-space/security-jobs.nix, m/spaces/client.nix, m/spaces/guest-base.nix
-- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/security-jobs.nix, m/infra-space/voice-api.nix
+- modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
+- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
-- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
-- modules/nixos/infra-space/security-jobs.nix — The infra-space security jobs run as the unprivileged guest `infra-jobs`, never as the fleet-admin `infra`. <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
@@ -258,23 +258,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/nixpkgs-bump/guard-test.nix — ./guard.sh against a scratch repository, without network: <- flake.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard.nix — nixpkgs-bump-guard (./guard.sh), for ../nixpkgs-bump.nix (the guest's PATH) and ./guard-test.nix (which passes stubs as… <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/guard-test.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard.sh — nixpkgs-bump-guard: the nightly bump's lock-integrity check, run at the bump workspace's root right before the push (..… <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/guard.nix
-- modules/nixos/infra-space/nixpkgs-bump/workspace-test.nix — ./workspace.sh against a scratch colocated repository with a local origin (no network): <- flake.nix
-- modules/nixos/infra-space/nixpkgs-bump/workspace.nix — nixpkgs-bump-workspace (./workspace.sh), the security jobs' workspace helper (../security-jobs.nix builds it under thei… <- m/infra-space/nixpkgs-bump/workspace-test.nix, m/infra-space/security-jobs.nix
-- modules/nixos/infra-space/nixpkgs-bump/workspace.sh — nixpkgs-bump-workspace: creates and removes an unattended job's jj workspace, so the run never parses jj's output to de… <- m/infra-space/nixpkgs-bump/workspace.nix
 - modules/nixos/infra-space/secret-prompt/clan-secret-prompt.py — - <- m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/secret-prompt/default.nix — clan-secret-prompt (./clan-secret-prompt.py): <- m/infra-space/dashboard.nix, m/infra-space/guest.nix
-- modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: the security jobs' read-only collectors, run as infra through sudo. RUN is validated and output goes under… <- m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/security-jobs/SKILL.md — The fleet's unattended security nights - cve-watch (daily), hygiene-report (Saturday), security-audit (Sunday). Find wha <- m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
-- modules/nixos/infra-space/security-jobs/deploy.sh — sec-job-deploy: the security jobs' deploy (policy rule 1: fix -> review -> land -> DEPLOY -> verify). Deploys exactly t… <- m/infra-space/security-jobs.nix
-- modules/nixos/infra-space/security-jobs/guard-test.nix — Offline scratch-repo tests of the security-job allowlist, movable-input ancestry and the exact-commit privileged push. <- flake.nix
-- modules/nixos/infra-space/security-jobs/guard.sh — sec-job-guard: the security jobs' last check before a push (../security-jobs/*/SKILL.md), run at the root of the job's… <- m/infra-space/security-jobs.nix, m/infra-space/security-jobs/guard-test.nix
-- modules/nixos/infra-space/security-jobs/input-ancestry.sh — sec-job-input-ancestry NODE OLD-LOCK NEW-LOCK: <- m/infra-space/security-jobs.nix, m/infra-space/security-jobs/guard-test.nix
-- modules/nixos/infra-space/security-jobs/protected-check.sh — sec-job-protected-check: the evaluation half of sec-job-guard (./guard.sh runs it after its path and line checks). Eval… <- m/infra-space/security-jobs.nix
-- modules/nixos/infra-space/security-jobs/protected.nix — sec-job-guard's evaluation check (./guard.sh): <- m/infra-space/security-jobs.nix
-- modules/nixos/infra-space/security-jobs/push.sh — sec-job-push JOB COMMIT: privileged side of a security job's landing. Runs as infra through its exact sudo rule. COMMIT… <- m/infra-space/security-jobs.nix, m/infra-space/security-jobs/guard-test.nix
-- modules/nixos/infra-space/security-jobs/cve-watch/SKILL.md — The nightly CVE watch of Dave's fleet - new/updated CVEs and advisories of the last 48 h matched against what every mach
-- modules/nixos/infra-space/security-jobs/hygiene-report/SKILL.md — The weekly hygiene run of hyperconfig - survey (unimported modules, dangling refs, naming off-scheme, duplicated mechani
-- modules/nixos/infra-space/security-jobs/security-audit/SKILL.md — The weekly security audit of Dave's fleet (not CVEs) - exposure vs intent, auth on exposed services, secrets handling, c
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
@@ -359,9 +347,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/searxng-canary/default.nix — searxng-canary: is web_search's SearXNG (../../../hyperhermes/modules/ browser/searxng.nix, 127.0.0.1:8890) still answe… <- machines/som/hermes-agents.nix
 - modules/nixos/searxng-canary/package.nix — The canary script (./canary.py) as a command, for ./default.nix (som's 10-min timer) and ./candidate.nix (the nightly b… <- m/searxng-canary/candidate.nix, m/searxng-canary/default.nix, m/searxng-canary/test.nix
 - modules/nixos/searxng-canary/test.nix — The canary's verdict on recorded SearXNG answers (no network), the flake check `searxng-canary`: <- flake.nix
-- modules/nixos/security-fixes/overlays.nix — Package overlays of the unattended security jobs (../security-fixes.nix applies them on every machine): <- m/security-fixes.nix
-- modules/nixos/security-takedown/default.nix — Security takedowns: services the unattended security jobs (or anyone) stopped because of a critical, exploitable vulner… <- m/common.nix
-- modules/nixos/security-takedown/eligible.nix — Units a security takedown (./takedowns.json) may stop, per machine: <- m/security-takedown/default.nix
+- modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine): <- m/security-fixes.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
 - modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/emergency-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/test.nix, m/self-heal/watchdog-test.nix

@@ -56,7 +56,7 @@ in
     repair = "nixpkgs-bump";
   };
 
-  # The security jobs (../infra-space/security-jobs.nix): daily CVE
+  # The security nights (../infra-space/security-jobs.nix): daily CVE
   # watch, weekly hygiene report and security audit.
   cve-watch = infraSpace // {
     unit = "cve-watch.service";

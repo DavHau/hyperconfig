@@ -1,8 +1,7 @@
 /*
   The infra-space's hermes agent, inside the container (./default.nix
   appends this to the guest's modules on every member): hyperhermes core
-  with `infra`, the fleet administrator from /home/infra/hyperconfig, and
-  the separate unprivileged `infra-jobs` agent for the untrusted-feed jobs.
+  with `infra`, the fleet administrator from /home/infra/hyperconfig.
 
   Minimal on purpose, its input (journals, process lists, git logs, HTTP
   answers) being partly tenant-controlled on som:
@@ -54,7 +53,7 @@
       disabled), so a composite like `debugging` would take terminal and
       file with it. Checkpoints off.
     - skills: the infra skill (./hermes-skill), the nightly bump's
-      (./nixpkgs-bump), the security jobs' (./security-jobs) and the repo's own map of hyperconfig
+      (./nixpkgs-bump), the security nights' (./security-jobs) and the repo's own map of hyperconfig
       (../../../skills/hyperconfig-map, for the agent and its subagents),
       and of the bundled ones only systematic-debugging
       and codebase-inspection: the rest of what the package ships is
@@ -66,8 +65,8 @@
       the agent with ./nixpkgs-bump/SKILL.md; here only, so on som only.
     - the decision registry (./decisions.nix): `decision`, the 08:00
       curation run, the 09:00 brief and the /decisions skill; som only.
-      The security jobs (./security-jobs.nix: nightly CVE watch, weekly
-      hygiene report and security audit) the same way.
+      The security nights (./security-jobs.nix: nightly CVE watch, weekly
+      hygiene report and security audit) the same way, as infra.
 
   Inference: Claude Opus 5.5 through TeamClaude (the model) with the
   shared client key (../provider-keys.nix, booked as `hyperconfig`),
@@ -97,7 +96,6 @@
 let
   cfg = config.infraSpace.hermes;
   user = "infra";
-  jobsUser = "infra-jobs";
   hlib = inputs.hyperhermes.lib;
   # System credentials the host passes in (nspawn --load-credential), read
   # by hermes-locked-infra (root) through LoadCredential.
@@ -267,15 +265,11 @@ let
     src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./decisions/curate/SKILL.md);
   };
 
-  # The security jobs' skills (./security-jobs.nix: policy and machine
-  # list spliced into each SKILL.md).
-  secSkills = lib.mapAttrsToList (
-    name: text:
-    hlib.mkAgentSkill pkgs {
-      inherit name;
-      src = pkgs.writeTextDir "SKILL.md" text;
-    }
-  ) config.infraSpace.securityJobs.skills;
+  # The security nights' one skill (./security-jobs.nix runs it).
+  secSkill = hlib.mkAgentSkill pkgs {
+    name = "security-night";
+    src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./security-jobs/SKILL.md);
+  };
 
   # Where things live in hyperconfig: SKILL.md, hand-written area
   # references and the generated map (../../flake-parts/repo-map.nix keeps
@@ -295,8 +289,8 @@ let
     mapSkill
     decisionsSkill
     curateSkill
+    secSkill
   ]
-  ++ secSkills
   ++ lib.optional cfg.dashboard.enable selfSkill;
 
   # Its own dashboard address and sign-in (hyperhermes' hermes-self, as
@@ -394,21 +388,9 @@ in
       # flag from the host's helper (immutableHelper, ./default.nix).
       systemd.services."hermes-locked-${user}".environment.HERMES_LOCKED_IMMUTABLE_HELPER =
         "/run/space-immutable/socket";
-      systemd.services."hermes-locked-${jobsUser}".environment.HERMES_LOCKED_IMMUTABLE_HELPER =
-        "/run/space-immutable/socket";
-      # No dashboard for the unattended account: no forward, no listener.
-      systemd.services."hermes-dashboard-${jobsUser}".wantedBy = lib.mkForce [ ];
-      # Its four fixed sudo-to-infra entry points are the intended privilege
-      # boundary. The gateway-wide hardening otherwise rejects every setuid
-      # executable; keep the rest, but let sudo perform those transitions.
-      systemd.services."hermes-agent-${jobsUser}".serviceConfig = {
-        NoNewPrivileges = lib.mkForce false;
-        RestrictSUIDSGID = lib.mkForce false;
-      };
 
       services.hyperhermes = {
         hardening.enable = true;
-        forwards.dashboard.enabledFor = name: name != jobsUser;
         # No MemoryHigh: the admin agents run whole-fleet evals and deploys
         # in their own units (GBs); the container is their bound.
         memoryHigh = {
@@ -480,31 +462,8 @@ in
             # 2026-11-24: no subagent limits). max_concurrent_children
             # above still bounds how many run at once. This agent's other
             # one-shot runs (decisions-curate, no delegation toolset) are
-            # not affected; the security jobs are infra-jobs' (below).
+            # not affected; the security nights use it like the bump.
             delegation.oneshot_max_children = 0;
-          };
-        };
-
-        # Untrusted-feed work is a separate account and agent. TeamClaude is
-        # inference only; no P0/OpenRouter key, fleet credential or dashboard.
-        agents.${jobsUser} = {
-          uid = 1223;
-          lockedConfig = true;
-          environment.ANTHROPIC_BASE_URL = "https://teamclaude.davhau.com";
-          secretEnv.ANTHROPIC_TOKEN = credential "teamclaude-api-key";
-          skillDirs = map (s: "${s}/share/skills") (secSkills ++ [ mapSkill ]);
-          settings = {
-            terminal.timeout = 3600;
-            platform_toolsets = lib.genAttrs platforms (_: [ "terminal" "file" "todo" "delegation" ]);
-            agent.disabled_toolsets = disabledToolsets ++ [ "skills" "camofox" ];
-            checkpoints.enabled = false;
-            delegation.max_concurrent_children = 4;
-            # The security jobs (./security-jobs.nix) are one-shot runs too:
-            # a separate triage-confirm subagent, an implementer and an
-            # independent reviewer per fix, a fresh one after a rejection
-            # (security-jobs/common.md, policy.md): hermes' default 2
-            # does not cover one rejected fix.
-            delegation.oneshot_max_children = 6;
           };
         };
       };

@@ -3,7 +3,7 @@
   oneshot in the guest that start `hermes chat -Q -s <skill>` through the
   agent's shim, with a log per run and a verdict taken from the report's
   last line. The mechanism of the nightly bump (./nixpkgs-bump.nix) and the
-  security jobs (./security-jobs.nix); its header says why a timer and not
+  security nights (./security-jobs.nix); its header says why a timer and not
   hermes' cron, and why the unit does not own the run (stopping it kills
   the client only; the turn goes on in the gateway).
 
@@ -51,10 +51,9 @@
                  composite one that includes them (hermes-cli and the
                  other bundles), so a run steered by what it reads has no
                  skill or memory tool and no MCP server. Its terminal and
-                 file tools can still write files as the job's user (the
+                 file tools can still write files as the infra user (the
                  tools run in the gateway's process, outside this unit):
-                 no skill/memory tools, not "cannot persist"; the repo's
-                 skills/ is refused by the security jobs' guard.
+                 no skill/memory tools, not "cannot persist".
                  Delegated children inherit it. The -s skill is preloaded
                  at session creation and needs no skills toolset
                  (decisions-curate runs the same way, ./decisions.nix)
@@ -66,7 +65,7 @@
   `infraSpace.agentJobs` (log dir, verdict tag, ok verdicts), from which
   the brief also reports a failed or crashed last run (./decisions.nix).
 
-  The log is <logDir>/<UTC date>T<HHMM>Z.log (fileUmask); the verdict
+  The log is <logDir>/<UTC date>T<HHMM>Z.log (umask 077); the verdict
   helper `<name>-verdict <log>` prints the last non-empty line (hermes'
   trailing `session_id:` aside) and exits 0 for an ok verdict.
 */
@@ -97,9 +96,6 @@
   # appended to the follower's continue message (./agent-job-follow.sh)
   resumeNote ? "",
   user ? "infra",
-  group ? user,
-  fileUmask ? "077",
-  decisionCommand ? "/run/current-system/sw/bin/decision",
   toolsets ? [
     "terminal"
     "file"
@@ -129,7 +125,7 @@ let
   # OnFailure=: one line for the next morning brief, with the newest log
   failedNotice = pkgs.writeShellScript "${name}-failed-notice" ''
     log=$(ls -1t ${logDir}/*.log 2>/dev/null | head -n 1)
-    ${decisionCommand} --by ${name} notice --source ${name} \
+    /run/current-system/sw/bin/decision --by ${name} notice --source ${name} \
       "${name} failed on $(${tz} date '+%F %H:%M'), see ''${log:-${logDir}} in infra-space"
   '';
 
@@ -215,7 +211,7 @@ let
 
   run = pkgs.writeShellScript name ''
     set -uo pipefail
-    umask ${fileUmask}
+    umask 077
     mkdir -p ${logDir}
     # One client at a time, also when started by hand during a run.
     exec 9>${logDir}/.lock
@@ -328,7 +324,7 @@ in
     serviceConfig = {
       Type = "oneshot";
       User = user;
-      Group = group;
+      Group = user;
       ExecStart = failedNotice;
     };
     path = [
@@ -356,7 +352,7 @@ in
     serviceConfig = {
       Type = "oneshot";
       User = user;
-      Group = group;
+      Group = user;
       WorkingDirectory = home;
       ExecStart = run;
       TimeoutStartSec = timeout;

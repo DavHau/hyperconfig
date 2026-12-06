@@ -46,30 +46,18 @@ eval gate `nixpkgs-bump-eval` (one nix process per attribute: a single
 ~/nixpkgs-bump/dry-run` first for a run that pushes nothing).
 
 
-## Security jobs: `modules/nixos/infra-space/security-jobs.nix`
-Three agent jobs on the bump's runner (`agent-job.nix`), as the
-unprivileged guest account `infra-jobs` (uid 1223, own locked hermes
-agent, no push/fleet/age keys): `cve-watch`
-(daily 02:30 +07), `hygiene-report` (Sat 03:30 +07),
-`security-audit` (Sun 03:30 +07); each waits for the
-bump (After=, the bump's lock) and they share
-`/run/agent-jobs/security.lock`. Runs (bump
-too) get `-t terminal,file,todo,delegation,no_mcp` (allowlist: no
-skill/memory tools, no MCP; terminal can still write files);
-failures: OnFailure= notice, the brief (`infraSpace.agentJobs`),
-`recurring-tasks/registry.nix` (stale task); a lost gateway turn is
-followed and resumed (`agent-job-follow.sh`). Skills
-`security-jobs/<job>/SKILL.md` (+ `policy.md`, `common.md` spliced in).
-Helpers: `sec-job-guard` (`security-jobs/guard.sh`, check
-`sec-job-guard`; both-side lock-out lines, movable inputs list, one
-takedown a night), `sec-job-deploy` (pushed rev, one build, rollback
-watchdog `/run/sec-deploy-ok`), `sec-collect`, `sec-job-push`
-(the four privileged ones only via `sudo -n -u infra`), `sec-cve-feeds`
-(NVD + GHSA, `watchlist.json`), `sec-job-nix`; hygiene = `nix run
-.#hygiene -- --report`; decisions via the proxy `sec-job-decision --by
-<job>` (`decided` / `add --needs-dave` / `notice`, see
-`infra-space/decisions.nix`). Takedowns: `modules/nixos/security-takedown/`
-(in common.nix; data in `takedowns.json`, only
-`security.takedown.eligible` units, from `eligible.nix`). Package fixes:
-`modules/nixos/security-fixes/overlays.nix` (+ `.patch` files), applied
-fleet-wide by the fixed wrapper `security-fixes.nix`.
+## Security nights: `modules/nixos/infra-space/security-jobs.nix`
+Three agent jobs on the bump's runner (`agent-job.nix`), as `infra`
+(same rights as the interactive agent), one skill
+`security-jobs/SKILL.md` (`security-night`, the prompt's `JOB=`):
+`cve-watch` (daily 02:30 +07), `hygiene-report` (Sat 03:30 +07),
+`security-audit` (Sun 03:30 +07). Each waits for the bump (After=, its
+lock); they share `/run/agent-jobs/security.lock`. They decide and act
+themselves (fix + land + deploy via `deploy-parallel.sh`, disable, or
+ignore) and file one `decision notice` per fixed/stopped/broken thing.
+Helpers on PATH: `sec-collect inventory|exposure|snapshot DIR`
+(`security-jobs/collect.sh`, fleet ssh, read-only), `sec-cve-feeds`
+(NVD + GHSA, `watchlist.json`). Notes across nights:
+`~/security-night/notes.md`. Package CVE fixes:
+`modules/nixos/security-fixes/overlays.nix` (+ `.patch` files),
+applied fleet-wide by `security-fixes.nix`.

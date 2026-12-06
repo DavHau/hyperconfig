@@ -123,12 +123,11 @@ the named owner and leave the copies to their unification.
   `busy.sh`, check `nixpkgs-bump-busy`; per-attribute eval gate
   `nixpkgs-bump-eval` in `nixpkgs-bump.nix`).
   Timer/unit/verdict runner shared by all agent jobs: `infra-space/agent-job.nix`.
-- security jobs (cve-watch daily 02:30, hygiene-report Sat 03:30,
+- security nights (cve-watch daily 02:30, hygiene-report Sat 03:30,
   security-audit Sun 03:30, Asia/Bangkok; all wait for the bump's lock):
-  `infra-space/security-jobs{.nix,/}` (Dave's policy + asking bar
-  `policy.md`, shared rules `common.md`, guard + check `sec-job-guard`,
-  decisions through the registry's `decision` CLI); takedowns as data
-  in `modules/nixos/security-takedown/takedowns.json`.
+  `infra-space/security-jobs{.nix,/}`, as infra, one skill `SKILL.md`
+  (decide and act: fix + deploy, disable, or ignore; report only that);
+  package CVE overlays `modules/nixos/security-fixes/overlays.nix`.
 - skills shipped to agents: infra-space `infra-space/hermes.nix`
   (`nixSkills`), som agents `machines/som/hermes-agents.nix` (`skillDirs`),
   afk `hyper.afk.extraSkills`, personal `modules/nixos/skills/`.

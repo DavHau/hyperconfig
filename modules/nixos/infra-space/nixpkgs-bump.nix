@@ -199,7 +199,7 @@ in
 lib.mkMerge [
   {
     # On the system PATH, which the gateway's commands (and subagents) end
-    # in. The security jobs (./security-jobs.nix) wait for this run's
+    # in. The security nights (./security-jobs.nix) wait for this run's
     # /run/agent-jobs/nixpkgs-bump.lock, so builds never overlap.
     environment.systemPackages = [
       guard

@@ -13,7 +13,6 @@
     ./fast-nix-gc.nix
     ./ghostty-terminfo.nix
     ./no-ca-derivations.nix
-    ./security-takedown
     ./security-fixes.nix
     ./self-heal
     ./zfs-mount-guard

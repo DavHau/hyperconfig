@@ -1,4 +1,4 @@
-# Package overlays of the unattended security jobs (../security-fixes.nix
+# Package overlays for security fixes (../security-fixes.nix
 # applies them on every machine): version overrides and upstream patches
 # (./<name>.patch) for a CVE, nothing else. A list of overlays:
 #

@@ -512,16 +512,6 @@
         nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
         };
-        # The security jobs' workspace helper: create and remove twice,
-        # overlap, self-cleanup on a failed create (local origin, no network).
-        nixpkgs-bump-workspace = import ./modules/nixos/infra-space/nixpkgs-bump/workspace-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
-        # The security jobs' pre-push guard and decision inbox CLI
-        # (scratch repo with a local origin, no network).
-        sec-job-guard = import ./modules/nixos/infra-space/security-jobs/guard-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
       };
     };
 }
