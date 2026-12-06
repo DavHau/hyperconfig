@@ -27,7 +27,7 @@ let
 in
 {
   perSystem =
-    { pkgs, inputs', ... }:
+    { pkgs, self', ... }:
     let
       dropbear-pq = pkgs.callPackage ../../pkgs/dropbear-pq { };
       # Both site routers are aarch64 (GL.iNet MT6000s).
@@ -45,7 +45,7 @@ in
           pkgs.python3
           pkgs.openssh
           pkgs.sshpass
-          inputs'.clan-core.packages.clan-cli
+          self'.packages.clan-system # ./clan-system.nix
         ];
         text = ''
           exec python3 ${../../home-networks/apply.py} \

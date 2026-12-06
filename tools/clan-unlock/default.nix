@@ -12,13 +12,13 @@
   jq,
   nix,
   openssh,
-  clan-cli,
+  clan-system,
 }:
 writeShellApplication {
   name = "clan-unlock";
-  # clan-cli is the fallback only: the system's clan wins (./clan-unlock.sh).
+  # the system's clan, else clan-cli (../../modules/flake-parts/clan-system.nix)
   runtimeInputs = [
-    clan-cli
+    clan-system
     git
     jq
     nix

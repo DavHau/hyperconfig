@@ -6,12 +6,12 @@ let
   hosts = import ../../home-assistant/hosts.nix { inherit lib; };
 in
 {
-  perSystem = { pkgs, inputs', ... }:
+  perSystem = { pkgs, self', ... }:
     let
       program = pkgs.writeShellApplication {
         name = "home-assistant-apply";
         # git: `git apply` for patchedIntegrations (../../home-assistant/apply.py).
-        runtimeInputs = [ pkgs.python3 pkgs.openssh pkgs.git inputs'.clan-core.packages.clan-cli ];
+        runtimeInputs = [ pkgs.python3 pkgs.openssh pkgs.git self'.packages.clan-system ];
         text = ''
           exec python3 ${../../home-assistant/apply.py} \
             --state ${pkgs.writeText "home-assistant-hosts.json" (builtins.toJSON hosts)} \

@@ -577,8 +577,9 @@ pkgs.testers.runNixOSTest {
           def tip(repo):
               return guest(m, f"git -C {repo} rev-parse main").strip()
 
+          # a write (the stub ignores the arguments): reads skip the sync
           def clan_fails():
-              rc, out = guest(m, "clan 2>&1", check=False)
+              rc, out = guest(m, "clan vars generate 2>&1", check=False)
               assert rc != 0, out
               return out
 
@@ -592,7 +593,7 @@ pkgs.testers.runNixOSTest {
 
           # clan's commit goes up with the run
           guest(m, f"cd {store} && echo local1 > var && git commit --quiet -am local1")
-          guest(m, "clan")
+          guest(m, "clan vars generate")
           assert tip(remote) == tip(store)
           # the wrapper hands the real clan its store
           assert guest(m, "cat ~/clan-store-dir").strip() == store
@@ -609,7 +610,7 @@ pkgs.testers.runNixOSTest {
           # the runbook: keep upstream's version, `--ours` in a rebase
           guest(m, f"cd {store} && ! git rebase origin/main && git checkout --ours -- var && git add var && GIT_EDITOR=true git rebase --continue")
           assert guest(m, f"cat {store}/var").strip() == "upstream"
-          guest(m, "clan")
+          guest(m, "clan vars generate")
           assert tip(remote) == tip(store)
 
           # a failed push unit blocks the wrapper until it succeeds again
@@ -621,7 +622,7 @@ pkgs.testers.runNixOSTest {
           assert "infra-space-secrets-push.service failed" in out and "journalctl -u infra-space-secrets-push.service" in out, out
           assert "If it lists conflicting files" in out and "Secrets store conflict" in out, out
           guest(m, "systemctl start infra-space-secrets-push.service")
-          guest(m, "clan")
+          guest(m, "clan vars generate")
 
           # a commit made without the wrapper goes up through the path unit
           guest_root(m, "systemctl start infra-space-secrets-push.path infra-space-secrets-push.timer")

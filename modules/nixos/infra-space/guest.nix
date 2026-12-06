@@ -416,6 +416,13 @@ in
       defaultText = lib.literalMD "the `clan` wrapper of ./guest.nix";
       description = "The `clan` on PATH: the real one between a pull and a push of the secrets store.";
     };
+    secretsSync = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = secretsSync;
+      defaultText = lib.literalMD "clan-secrets-sync of ./guest.nix";
+      description = "clan-secrets-sync: `pull` brings the secrets store level with GitHub (what a fresh read needs).";
+    };
   };
 
   config = {

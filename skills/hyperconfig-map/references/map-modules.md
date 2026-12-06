@@ -491,6 +491,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/apps.home-assistant-apply.nix — `nix run .#home-assistant-apply -- [--dry-run] [--skip-token] [playa/casa ...]`:
 - modules/flake-parts/apps.playa-isp-apply.nix — `nix run .#playa-isp-apply -- [--dry-run] [--allow-pool-change]`:
 - modules/flake-parts/apps.site-routers-apply.nix — `nix run .#site-routers-apply -- [--dry-run] [home/playa/casa/<router> ...]`:
+- modules/flake-parts/clan-system.nix — packages.clan-system: the `clan` every flake app and tool that shells out to clan runs (./apps.site-routers-apply.nix,…
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
 - modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
 - modules/flake-parts/fleet-jobs.nix — fleetJobs: the jobs the nixpkgs bump must build, one flake attribute (docs: the recurring-tasks redesign, DESIGN 3.1 A.…

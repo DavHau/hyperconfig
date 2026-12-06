@@ -94,12 +94,10 @@ case "$state" in
     ;;
 esac
 
-# The system's clan first: in infra-space it is the wrapper that points clan
-# at the age store (modules/nixos/infra-space/guest.nix); the bundled one
-# (or a devshell's) lacks CLAN_AGE_STORE_DIR there.
-clan=/run/current-system/sw/bin/clan
-[ -x "$clan" ] || clan=clan
-passphrase=$("$clan" vars get --flake "$flake" "$machine" "$var")
+# `clan` is clan-system's (first on PATH: runtimeInputs), never a
+# devshell's: in infra-space only the system's wrapper finds the age store
+# (modules/flake-parts/clan-system.nix).
+passphrase=$(clan vars get --flake "$flake" "$machine" "$var")
 if [ -z "$passphrase" ]; then
   echo "clan-unlock: no $var for $machine" >&2
   exit 1

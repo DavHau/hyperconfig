@@ -63,6 +63,7 @@ let
       export CLAN_SECRET_PROMPT_DIR=${stateDir}
       export CLAN_SECRET_PROMPT_URL=${lib.escapeShellArg cfg.url}
       export CLAN_SECRET_PROMPT_CLAN=${lib.getExe config.infraSpace.clanWrapper}
+      export CLAN_SECRET_PROMPT_SYNC=${lib.getExe config.infraSpace.secretsSync}
       export CLAN_SECRET_PROMPT_STORE=${home}/clan-secrets
       export CLAN_SECRET_PROMPT_FLAKE=${home}/hyperconfig
       exec ${python.interpreter} ${./clan-secret-prompt.py} "$@"
@@ -109,6 +110,7 @@ in
         CLAN_SECRET_PROMPT_DIR = stateDir;
         CLAN_SECRET_PROMPT_URL = cfg.url;
         CLAN_SECRET_PROMPT_CLAN = lib.getExe config.infraSpace.clanWrapper;
+        CLAN_SECRET_PROMPT_SYNC = lib.getExe config.infraSpace.secretsSync;
         CLAN_SECRET_PROMPT_STORE = "${home}/clan-secrets";
         # the host's nginx is the only client
         CLAN_SECRET_PROMPT_PEER = config.space.hostAddress;

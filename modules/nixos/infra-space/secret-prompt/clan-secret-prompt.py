@@ -63,6 +63,7 @@ from typing import NoReturn
 STATE_DIR = Path(os.environ.get("CLAN_SECRET_PROMPT_DIR", "/run/clan-secret-prompt"))
 PUBLIC_URL = os.environ.get("CLAN_SECRET_PROMPT_URL", "").rstrip("/")
 CLAN = os.environ.get("CLAN_SECRET_PROMPT_CLAN", "clan")
+SYNC = os.environ.get("CLAN_SECRET_PROMPT_SYNC", "clan-secrets-sync")
 STORE = Path(os.environ.get("CLAN_SECRET_PROMPT_STORE", str(Path.home() / "clan-secrets")))
 DEFAULT_FLAKE = os.environ.get("CLAN_SECRET_PROMPT_FLAKE", str(Path.home() / "hyperconfig"))
 # at most 15 minutes; shorter for tests
@@ -203,6 +204,22 @@ def _flake_state(flake: str) -> dict:
     return {"text": text, "nar_hash": nar_hash}
 
 
+def _pull() -> None:
+    """Bring the store level with GitHub before reading it. The wrapper's
+    reads skip the sync (../guest.nix), so without this a var generated on
+    the other instance minutes ago looks missing: generate mode would be
+    offered for an existing generator, and the page would say "not set".
+    Raises Refused when the store cannot be synced (the wrapper would
+    refuse the write then too)."""
+    try:
+        r = _run([SYNC, "pull"], timeout=CLAN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Refused("syncing the secrets store with GitHub timed out (clan-secrets-sync pull)")
+    if r.returncode != 0:
+        last = (r.stderr.strip().splitlines() or ["failed"])[-1]
+        raise Refused(f"cannot sync the secrets store with GitHub (clan-secrets-sync pull): {last}")
+
+
 def _store_dir(share: bool, machine: str, generator: str) -> Path:
     base = STORE / "clan-vars" / ("shared" if share else f"per-machine/{machine}")
     return base / generator
@@ -222,8 +239,9 @@ _REGENERATE = ("regenerating an existing generator needs Dave at a terminal: "
 
 
 def _plan(flake: str, machine: str, generator: str, file: str | None) -> dict:
-    """The request's binding: what the flake says now. Raises Refused."""
+    """The request's binding: what the flake and the store say now. Raises Refused."""
     gen = _eval_generator(flake, machine, generator)
+    _pull()
     files, prompts = gen["files"], gen["prompts"]
     if file:
         f = files.get(file)

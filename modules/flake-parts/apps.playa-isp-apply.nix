@@ -9,12 +9,12 @@ let
   ispRouter = (import ../../home-networks/sites.nix).sites.playa.ispRouter;
 in
 {
-  perSystem = { pkgs, inputs', ... }:
+  perSystem = { pkgs, self', ... }:
     let
       tool = pkgs.callPackage ../../tools/router-playa-isp { };
       program = pkgs.writeShellApplication {
         name = "playa-isp-apply";
-        runtimeInputs = [ inputs'.clan-core.packages.clan-cli ];
+        runtimeInputs = [ self'.packages.clan-system ]; # ./clan-system.nix
         text = ''
           exec ${lib.getExe tool} \
             --state ${pkgs.writeText "playa-isp.json" (builtins.toJSON ispRouter)} "$@"
