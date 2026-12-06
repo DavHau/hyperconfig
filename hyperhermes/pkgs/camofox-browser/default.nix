@@ -16,7 +16,8 @@
 # core's capture guards: ./capture-guard.patch), or the capture is refused.
 # ./residential-plugin: a userId ending in `-residential-<cc>` browses through
 # the host's residential proxy (RESIDENTIAL_PROXY_URL) on a sticky exit of
-# its own, for hermes' browser_residential. ./task-contexts-plugin removes the
+# its own, for hermes' browser_navigate `country` (and its automatic switch
+# on a block page). ./task-contexts-plugin removes the
 # saved state of the per-task contexts hermes opens (children, cron runs,
 # residential) that their task never deleted. ./tab-recycle-own-group.patch:
 # at the tab cap a task recycles its own oldest tab before another task's.

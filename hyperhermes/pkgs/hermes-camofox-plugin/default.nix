@@ -8,7 +8,18 @@
 #     camofox-browser captures (GET /tabs/<id>/downloads), saved into the
 #     working directory. NousResearch/hermes-agent#52939 asks for it.
 #   - browser_solve_captcha: drives the captcha plugin of hyperhermes'
-#     camofox-browser (../camofox-browser, POST /tabs/<id>/solve-captcha).
+#     camofox-browser (../camofox-browser, POST /tabs/<id>/solve-captcha);
+#     a challenge that drew no widget reads as this host's IP being
+#     distrusted, a solver failure as "do not retry".
+# and, also through ./register-extras.patch, every upstream browser tool
+# wrapped (camofox_extras.extend_tool): browser_navigate takes `country`
+# where the host has the residential proxy (the task's own residential
+# context, `off` back; it replaced the browser_residential tool), notices
+# block pages (a subagent's or cron run's own context switches to the proxy
+# by itself, once per host and for that host only, never after a vault
+# fill, capped per hour; others get `blocked` and `next`; off with
+# HERMES_RESIDENTIAL_AUTO=0) and retries a cold-start 500 once; "no browser
+# session" and "tab gone" errors name the URL to reopen.
 # Both were patches of hermes core (tools/browser_camofox.py) up to
 # v0.22.5. ./native-vision.patch: browser_vision attaches the screenshot
 # for a main model with native vision (was a hunk of the core patch

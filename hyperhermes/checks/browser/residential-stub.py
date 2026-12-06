@@ -9,6 +9,11 @@ So the page text says whether the browser went through the proxy and with
 which proxy username (the country, and the sticky exit session). Every page
 also names its own path and links to `<path>-next`, so a click on that link
 proves which page a ref belonged to (concurrency.py).
+
+A path starting with /blocked fetched directly is a Cloudflare-style block
+page instead (403, title "Attention Required! | Cloudflare", "Performing
+security verification"): the site refuses this host's IP and serves the real
+page only through the proxy (residential.py's automatic switch).
 """
 import base64
 import html
@@ -34,6 +39,16 @@ class H(BaseHTTPRequestHandler):
             text = "direct"
             path = urlsplit(self.path).path
         p = html.escape(path)
+        if text == "direct" and path.startswith("/blocked"):
+            body = (b"<html><head><title>Attention Required! | Cloudflare</title></head><body>"
+                    b"<h1>Performing security verification</h1><p>This website uses a security service "
+                    b"to protect against malicious bots.</p></body></html>")
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = (f"<html><body><p>{text}</p><p>page {p}</p>"
                 f"<a href=\"{p}-next\">next {p}</a></body></html>").encode()
         self.send_response(200)

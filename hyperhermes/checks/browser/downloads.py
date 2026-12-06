@@ -123,7 +123,7 @@ def owner(site, sha_helper):
 
     ids = [d["id"] for d in call(A, "browser_downloads")["downloads"]]
     # A second camofox userId on the same server: none of A's downloads.
-    check("No browser session" in call(B, "browser_downloads").get("error", ""), "B without a tab: no session")
+    check("no browser tab yet" in call(B, "browser_downloads").get("error", ""), "B without a tab: no session")
     call(B, "browser_navigate", url=site + "/")
     check(call(B, "browser_downloads")["downloads"] == [], "B lists no downloads")
     check("No download" in call(B, "browser_downloads", save=ids[0]).get("error", ""), "B cannot save A's download")

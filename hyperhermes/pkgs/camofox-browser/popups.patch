@@ -85,7 +85,7 @@ index 0903544..32b30ec 100644
 +  const m = /NS_ERROR_(UNKNOWN_HOST|CONNECTION_REFUSED|NET_RESET|NET_TIMEOUT|NET_INTERRUPT|PROXY_[A-Z_]+|UNKNOWN_PROXY_HOST|OFFLINE)/.exec(err?.message || '');
 +  if (!m) return false;
 +  const what = m[1] === 'UNKNOWN_HOST' ? 'its host name did not resolve (DNS)'
-+    : m[1].startsWith('PROXY') || m[1] === 'UNKNOWN_PROXY_HOST' ? 'the proxy failed'
++    : m[1].startsWith('PROXY') || m[1] === 'UNKNOWN_PROXY_HOST' ? `the proxy failed (${m[1].toLowerCase()})`
 +    : `the connection failed (${m[1].toLowerCase()})`;
 +  res.status(502).json({
 +    error: `The site could not be reached: ${what}. ${outcome} Retry once in a few seconds; if it fails again the site or the network is down.`,

@@ -105,7 +105,7 @@ index 6f3118c..fc8c66e 100644
          "type": "object",
          "properties": {
 diff --git a/camofox_tools.py b/camofox_tools.py
-index a7f8efb..da3e0d0 100644
+index 1f743ec..37e7e33 100644
 --- a/camofox_tools.py
 +++ b/camofox_tools.py
 @@ -112,6 +112,17 @@ def _tab_url(session: dict[str, Any]) -> str:
@@ -135,7 +135,7 @@ index a7f8efb..da3e0d0 100644
  
  
  def _tab_action(task_id: Optional[str], suffix: str, body: dict[str, Any], result: Callable[[dict], dict]) -> str:
-@@ -168,7 +179,13 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+@@ -172,7 +183,13 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
              result["vnc_hint"] = ("Browser is visible via VNC. "
                                    "Share this link with the user so they can watch the browser live.")
          try:  # a compact snapshot so the model can act immediately
@@ -150,7 +150,7 @@ index a7f8efb..da3e0d0 100644
          except Exception:
              pass  # navigation succeeded; the snapshot is a bonus
          return _dumps(result)
-@@ -207,28 +224,123 @@ def _snapshot_diff(before: str, after: str) -> str:
+@@ -211,28 +228,123 @@ def _snapshot_diff(before: str, after: str) -> str:
      return "\n".join(diff) if diff else "(unchanged)"
  
  
@@ -282,7 +282,7 @@ index a7f8efb..da3e0d0 100644
          if diff:
              if last is not None:
                  text, out["diff"] = _snapshot_diff(last, text), True
-@@ -242,7 +354,8 @@ def browser_snapshot(task_id: Optional[str] = None, scope: Optional[str] = None,
+@@ -246,7 +358,8 @@ def browser_snapshot(task_id: Optional[str] = None, scope: Optional[str] = None,
      return _with_tab(task_id, body, read_only=True)
  
  
@@ -292,7 +292,7 @@ index a7f8efb..da3e0d0 100644
      """Click ``ref``; hyperhermes: or, without a ref, the point ``(x, y)`` of the viewport in CSS pixels
      (browser_vision's ``viewport``) (camofox-browser's captcha plugin, POST /tabs/<id>/click-at), whatever frame
      is there: the fallback for a control no ref reaches."""
-@@ -252,15 +365,27 @@ def browser_click(ref: str = "", task_id: Optional[str] = None, x: Any = None, y
+@@ -256,15 +369,27 @@ def browser_click(ref: str = "", task_id: Optional[str] = None, x: Any = None, y
          except (TypeError, ValueError):
              return _fail("x and y must be numbers: CSS pixels of the viewport (browser_vision's viewport)")
          try:
@@ -326,7 +326,7 @@ index a7f8efb..da3e0d0 100644
  
  
  def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
-@@ -270,14 +395,17 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
+@@ -274,14 +399,17 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
          if not session["tab_id"]:
              return _fail(client.NO_SESSION_ERROR)
          clean_ref = ref.lstrip("@")
@@ -347,7 +347,7 @@ index a7f8efb..da3e0d0 100644
  
  
  def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
-@@ -297,6 +425,11 @@ def browser_back(task_id: Optional[str] = None) -> str:
+@@ -301,6 +429,11 @@ def browser_back(task_id: Optional[str] = None) -> str:
  
  
  def browser_press(key: str, task_id: Optional[str] = None) -> str:
@@ -359,7 +359,7 @@ index a7f8efb..da3e0d0 100644
      return _tab_action(task_id, "press", {"key": key}, lambda data: {"success": True, "pressed": key})
  
  
-@@ -351,7 +484,7 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
+@@ -355,7 +488,7 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
      except requests.HTTPError as e:
          if e.response is not None and e.response.status_code in (404, 405, 501):  # no /evaluate on this server
              return _dumps({"success": False, "error": _EVAL_UNSUPPORTED})
@@ -368,7 +368,7 @@ index a7f8efb..da3e0d0 100644
      except Exception as e:
          return _fail(str(e))
  
-@@ -617,16 +750,20 @@ def handle_navigate(args: dict, **kw: Any) -> str:
+@@ -621,16 +754,20 @@ def handle_navigate(args: dict, **kw: Any) -> str:
  
  def handle_snapshot(args: dict, **kw: Any) -> str:
      scope = args.get("scope")

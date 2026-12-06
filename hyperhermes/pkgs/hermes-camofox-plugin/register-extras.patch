@@ -1,32 +1,68 @@
+diff --git a/__init__.py b/__init__.py
+index ca2bc24..dc0b0c1 100644
 --- a/__init__.py
 +++ b/__init__.py
-@@ -64,6 +64,17 @@
+@@ -61,9 +61,23 @@ def register(ctx) -> None:
+         (s.BROWSER_VISION, t.make_vision_handler(lambda: ctx.llm), "👁️"),
+         (s.BROWSER_CONSOLE, t.handle_console, "🖥️"),
+     )
++    # hyperhermes (./camofox_extras.py extend_tool): browser_navigate takes `country` (the host's
++    # residential proxy, where it has one), notices block pages and retries a cold-start 500; every
++    # tool runs on the task's chosen egress, and its "no session"/"tab gone" errors name the URL.
++    from . import camofox_extras as x
      for schema, handler, emoji in tools:
++        schema, handler = x.extend_tool(schema, handler)
          ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
                            check_fn=t.check_camofox_configured, emoji=emoji)
 +    # hyperhermes: downloads and captcha solving (./camofox_extras.py); not routed anywhere else.
-+    from . import camofox_extras as x
 +    for schema, handler, emoji in ((x.BROWSER_DOWNLOADS, x.handle_downloads, "📥"),
 +                                   (x.BROWSER_SOLVE_CAPTCHA, x.handle_solve_captcha, "🧩")):
++        schema, handler = x.extend_tool(schema, handler)
 +        ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
 +                          check_fn=t.check_camofox_configured, emoji=emoji)
-+    # The host's residential proxy, opt-in per task; only where the host has one.
-+    if x.residential_available():
-+        ctx.register_tool(name=x.BROWSER_RESIDENTIAL["name"], toolset=TOOLSET, schema=x.BROWSER_RESIDENTIAL,
-+                          handler=x.handle_residential,
-+                          check_fn=lambda: t.check_camofox_configured() and x.residential_available(), emoji="🏠")
++    # The task's egress and last URL end with the task (./camofox_extras.py).
++    ctx.register_hook("on_session_end", x.on_session_end)
++    ctx.register_hook("on_session_finalize", x.on_session_finalize)
      # Offered only with CAMOFOX_API_KEY set: the server's cookie route checks that bearer token.
      ctx.register_tool(name=s.BROWSER_IMPORT_COOKIES["name"], toolset=TOOLSET, schema=s.BROWSER_IMPORT_COOKIES,
                        handler=t.handle_import_cookies, check_fn=t.check_cookie_import_available, emoji="🍪")
+diff --git a/camofox_client.py b/camofox_client.py
+index db2c513..36c83ca 100644
+--- a/camofox_client.py
++++ b/camofox_client.py
+@@ -344,6 +344,7 @@ def ensure_tab(task_id: Optional[str], url: str = "about:blank") -> dict[str, An
+     if not session["tab_id"]:
+         data = post("/tabs", {"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
+         session["tab_id"] = data.get("tabId")
++        session["created_http_status"] = data.get("httpStatus")  # hyperhermes (register-extras.patch)
+     return session
+ 
+ 
+diff --git a/camofox_tools.py b/camofox_tools.py
+index 93663ea..dadbe55 100644
+--- a/camofox_tools.py
++++ b/camofox_tools.py
+@@ -158,6 +158,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+         session, data = _navigate_tab(task_id, browser_url)
+         result: dict[str, Any] = {"success": True, "url": data.get("url", browser_url),
+                                   "title": _navigate_title(session, data)}
++        # hyperhermes (register-extras.patch): the main document's status, for camofox_extras' block check.
++        status = data.get("httpStatus", session.pop("created_http_status", None))
++        if isinstance(status, int):
++            result["http_status"] = status
+         if rewrite_info:
+             result["requested_url"], result["url_rewrite"] = url, rewrite_info
+             result["warning"] = ("Rewrote loopback URL for Docker-hosted Camofox: "
+diff --git a/plugin.yaml b/plugin.yaml
+index e65fb08..a5130d9 100644
 --- a/plugin.yaml
 +++ b/plugin.yaml
-@@ -25,6 +25,9 @@
+@@ -25,6 +25,8 @@ provides_tools:
    - browser_vision
    - browser_console
    - browser_import_cookies
 +  - browser_downloads
 +  - browser_solve_captcha
-+  - browser_residential
  provides_hooks:
    - on_session_end
    - on_session_finalize

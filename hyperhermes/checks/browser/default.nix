@@ -75,11 +75,16 @@
 # ref types into the focused box; script errors, a navigation during an
 # expression and a stale ref read as what happened.
 #
-# Residential proxy (modules/browser/residential-proxy.nix): with
-# browser.residentialProxy.url set, browser_residential is offered; the
-# browser goes direct by default and through the proxy (a stand-in that
-# marks the page with the proxy username) only after browser_residential,
-# with the chosen country, and direct again after `off`.
+# Residential proxy (modules/browser/residential-proxy.nix, ./residential.py):
+# with browser.residentialProxy.url set, browser_navigate takes `country`
+# (browser_residential is gone); the browser goes direct by default and
+# through the proxy (a stand-in that marks the page with the proxy username
+# and serves /blocked* directly as a Cloudflare-style block page) with the
+# chosen country, direct again after `off`. On a block page the shared
+# profile gets `blocked`/`next`; a child's own context switches by itself
+# (the ccTLD's country, else SG; once per host, for that host only; not with
+# HERMES_RESIDENTIAL_AUTO=0). ./residential-unit.py: the same logic and the
+# error/captcha texts without a browser (fast, runs first).
 #
 # Parallel subagents (./concurrency.py, task-contexts.patch of the plugin):
 # three children of one agent (delegate_task's child context, own task ids)
@@ -201,7 +206,10 @@ pkgs.testers.runNixOSTest {
       pkgs.python3
     ];
     # Not a loopback name: Firefox sends those past any proxy.
-    networking.hosts."127.0.0.1" = [ "residential-site.test" ];
+    networking.hosts."127.0.0.1" = [
+      "residential-site.example"
+      "shop.residential-site.co.th"
+    ];
   };
 
   testScript =
@@ -338,15 +346,20 @@ pkgs.testers.runNixOSTest {
         print(out)
         assert "ALL PASSED" in out
 
-    with subtest("browser_residential: direct by default, through the proxy only on request"):
+    with subtest("block detection, country map, error and captcha texts (no browser)"):
+        out = machine.succeed("runuser -u alice -- env HERMES_HOME=/home/alice/hermes-unit ${hermes.hermesVenv}/bin/python3 ${./residential-unit.py} ${plugin} 2>&1")
+        print(out)
+        assert "ALL PASSED" in out
+
+    with subtest("browser_navigate country: direct by default, the proxy on request or on a block page"):
         machine.wait_for_unit("residential-stub.service")
         assert "RESIDENTIAL_PROXY_URL=http://127.0.0.1:8768\n" in machine.succeed("cat ${hlib.stateDir "alice"}/.hermes/.env")
-        out = machine.succeed("${residentialDriver "alice" "residential http://residential-site.test:8768"}")
+        out = machine.succeed("${residentialDriver "alice" "residential http://residential-site.example:8768 http://shop.residential-site.co.th:8768"}")
         print(out)
         assert "ALL PASSED" in out
 
     with subtest("three parallel children: own contexts, own refs, own residential exits"):
-        out = machine.succeed("${concurrencyDriver "alice" "concurrency http://residential-site.test:8768"}")
+        out = machine.succeed("${concurrencyDriver "alice" "concurrency http://residential-site.example:8768"}")
         print(out)
         assert "ALL PASSED" in out
         # Each child's context opened its own residential exit at the proxy.

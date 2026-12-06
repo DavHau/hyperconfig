@@ -11,9 +11,11 @@ tool result (resized like vision_analyze's native embed); else, or on any
 failure, describe as before. Was hunk 2 of hermes-vision-every-model while
 Camofox lived in core (v0.22.5). Not upstream.
 
+diff --git a/camofox_tools.py b/camofox_tools.py
+index dadbe55..12e4238 100644
 --- a/camofox_tools.py
 +++ b/camofox_tools.py
-@@ -318,12 +318,45 @@
+@@ -322,12 +322,45 @@ def _save_screenshot(content: bytes) -> str:
      return str(path)
  
  

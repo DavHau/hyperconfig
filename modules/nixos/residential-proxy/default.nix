@@ -6,10 +6,11 @@
 #   - who: every hyperhermes agent on som (their uids), after a block or
 #     on request (hyperhermes' browser.residentialProxy: web_extract's
 #     automatic retry of a blocked page and its `country`,
-#     browser_residential, RESIDENTIAL_PROXY_URL, the residential-proxy
-#     skill), and searx for its general engines (DuckDuckGo, Google's
-#     CSE, Mojeek: they block som's Mullvad exit; always through the
-#     proxy). Nothing else uses it.
+#     browser_navigate's `country` and its switch on a subagent's block
+#     page, RESIDENTIAL_PROXY_URL; the web-access skill says when), and
+#     searx for its general engines (DuckDuckGo, Google's CSE, Mojeek:
+#     they block som's Mullvad exit; always through the proxy). Nothing
+#     else uses it.
 #   - egress: the gateway's uid is Mullvad-tunneled (hyper.mullvadEgress)
 #     and tunnelOnly (only its own listener and the tunnel's DNS on
 #     loopback), so Evomi sees a Mullvad address, never som's.

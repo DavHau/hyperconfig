@@ -9,9 +9,9 @@ stand-in residential proxy (residential-stub.py), with managed persistence on as
                            not the parent's, not a sibling's;
                          - each snapshots its own page and clicks the ref of its own link, landing on
                            its own next page (no cross-talk in tabs or refs);
-                         - each switches to the residential proxy (country us) and gets an exit
+                         - each navigates with country=us onto the residential proxy and gets an exit
                            session of its own, the same one on every page of that task;
-                         - one child switches residential off: the others stay on their exits;
+                         - one child navigates with country=off: the others stay on their exits;
                        browser_context(shared) gives a child the parent's cookie (explicit opt-in),
                        and a child ending there leaves the profile alone; a cron run gets its own
                        context; at task end every child context is deleted with its saved state.
@@ -123,17 +123,19 @@ def concurrency(site):
         call(task, "browser_click", ref="@" + m.group(1))  # type: ignore[union-attr]
         check(f"page /child{i}-next" in body(task), f"child {i}: its ref led to its own next page")
 
-        check(call(task, "browser_residential", country="us").get("residential") is True, f"child {i}: residential on")
-        check(call(task, "browser_navigate", url=f"{site}/res{i}").get("success") is True, f"child {i}: page via proxy")
+        r = call(task, "browser_navigate", url=f"{site}/res{i}", country="us")
+        check(r.get("success") is True and r.get("egress") == "residential US", f"child {i}: page via proxy (country=us)")
         m = re.search(r"via residential (us-session-[0-9a-f]{10})", body(task))
         check(m is not None, f"child {i}: came through the proxy with a sticky session")
         with lock:
             seen[i] = m.group(1)
         barrier.wait(timeout=180)
         if i == 0:
-            check(call(task, "browser_residential", country="off").get("residential") is False, "child 0: residential off")
+            r = call(task, "browser_navigate", url=f"{site}/res{i}-again", country="off")
+            check(r.get("egress") == "direct", "child 0: residential off (country=off)")
         barrier.wait(timeout=180)  # child 0 is off again
-        call(task, "browser_navigate", url=f"{site}/res{i}-again")
+        if i != 0:
+            call(task, "browser_navigate", url=f"{site}/res{i}-again")
         text = body(task)
         if i == 0:
             check("direct" in text and "via residential" not in text, "child 0: direct again after off")

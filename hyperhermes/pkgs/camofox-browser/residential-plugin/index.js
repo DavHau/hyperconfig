@@ -6,10 +6,19 @@
  * username `<cc>-session-<id>` picks the exit country and a sticky exit (the
  * provider keeps one IP per session id for ~30 minutes; the proxy holds the
  * provider's credentials; hyperhermes modules/browser/residential-proxy.nix).
- * The id is derived from the userId, which hermes' browser_residential makes
- * per task (pkgs/hermes-camofox-plugin): parallel tasks of one agent each
- * keep their own exit IP, and a page's connections all leave from the same one.
- * Every other userId is untouched: the direct egress stays the default.
+ * The id is derived from the userId, which hermes makes per task
+ * (pkgs/hermes-camofox-plugin: browser_navigate's `country`, or its automatic
+ * switch when a subagent's page is a block page): parallel tasks of one agent
+ * each keep their own exit IP, and a page's connections all leave from the
+ * same one. Every other userId is untouched: the direct egress stays the
+ * default.
+ *
+ * Traffic is not filtered here (no media abort): a Playwright route on the
+ * context would cut video, but Firefox's Juggler then turns the context's
+ * HTTP cache off (Browser.setCacheDisabled while any interceptor is set), so
+ * every page would re-fetch its images, scripts and styles through the paid
+ * proxy, which costs more than the media it saves. Images must load anyway
+ * (captcha grids). The shim sees only CONNECT tunnels, never the requests.
  *
  * Firefox caches proxy credentials per proxy host:port for the whole browser,
  * across contexts: with the proxy username in each context's proxy settings,
