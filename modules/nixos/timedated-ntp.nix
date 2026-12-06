@@ -1,3 +1,4 @@
+# Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work.
 {
   config,
   lib,

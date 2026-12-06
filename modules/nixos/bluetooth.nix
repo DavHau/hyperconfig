@@ -1,3 +1,4 @@
+# Enables Bluetooth (hardware.bluetooth).
 { ... }:
 {
   hardware.bluetooth = {

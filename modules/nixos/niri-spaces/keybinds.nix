@@ -1,3 +1,5 @@
+# Shared keybinding table (spawn, navigation, workspace binds) checked for shape.
+# A plain function of lib, imported by ./niri.nix; not a NixOS module.
 { lib }:
 let
   spawnDefaults = {

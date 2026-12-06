@@ -1,3 +1,5 @@
+# Enables hardware.enableAllHardware (plus the x86 vmd initrd module) for broad hardware support.
+# Pairs with ./firmware-only.nix to trim firmware on machines that list theirs.
 {
   lib,
   pkgs,

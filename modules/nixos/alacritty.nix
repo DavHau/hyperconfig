@@ -1,3 +1,4 @@
+# Alacritty terminal, wrapped with FiraCode Nerd Font at size 14.
 { pkgs, inputs, ... }:
 let
   alacritty = (inputs.wrappers.wrapperModules.alacritty.apply {

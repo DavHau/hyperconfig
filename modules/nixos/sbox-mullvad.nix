@@ -1,3 +1,4 @@
+# Enables sbox's Mullvad network front-end (sbox-net-mullvad) from the sbox input.
 {inputs, ...}: {
   # Optional sbox front-end: `sbox --net-setup 'sbox-net-mullvad <location>'`
   # routes a single sandbox through Mullvad WireGuard, no config file needed.

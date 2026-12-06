@@ -1,3 +1,4 @@
+# Enables hardware.graphics and installs OpenCL tools (ocl-icd, clinfo).
 {config, ib, pkgs, ...}:
 let
   rocm = pkgs.rocmPackages.meta;

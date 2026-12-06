@@ -1,3 +1,5 @@
+# Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space limits.
+# Also build users, daily store optimisation and distributed builds.
 { pkgs, lib, ... }:
 {
   nix.settings = {

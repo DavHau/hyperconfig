@@ -1,3 +1,4 @@
+# Overlay patching the Deluge GTK UI so its right-click menus work on Wayland.
 { ... }:
 {
   # Deluge 2.2.0 GTK UI calls the deprecated Gtk.Menu.popup() for the

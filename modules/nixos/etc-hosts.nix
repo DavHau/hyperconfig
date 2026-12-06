@@ -1,3 +1,4 @@
+# Static /etc/hosts entries for home-network hosts and routers.
 {
   networking.extraHosts =
     # home

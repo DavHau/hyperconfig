@@ -1,3 +1,4 @@
+# udev rule that powers the machine off when the discharging battery drops to 0-3%.
 {pkgs, ...}: {
   services.udev.extraRules =
   ''

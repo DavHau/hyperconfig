@@ -1,3 +1,4 @@
+# `omr` command: runs omp with a fixed code-quality review prompt.
 { pkgs, ... }:
 let
   reviewPrompt = ''

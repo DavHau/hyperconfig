@@ -1,3 +1,4 @@
+# udiskie automount daemon with tray icon, as a graphical-session user service.
 { pkgs, inputs, ... }:
 let
   udiskie = (inputs.wrappers.wrapperModules.udiskie.apply {

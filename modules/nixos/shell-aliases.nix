@@ -1,3 +1,4 @@
+# Shell aliases: remote-builder nix, lazygit, mkcd, plus docker-compose/arion where containers are on.
 { config, lib, ... }:
 let
   inherit (config.virtualisation) docker podman;

@@ -1,3 +1,5 @@
+# joy's agent tools: omp and claude-desktop from llm-agents, claude-desktop wrapped to find libEGL.
+# Also clones hyperconfig into /home/joy once.
 {
   pkgs,
   inputs,

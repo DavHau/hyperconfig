@@ -1,3 +1,5 @@
+# PipeWire audio (ALSA, PulseAudio and JACK shims) started with the graphical session.
+# Also enables gnome-keyring, without its gcr ssh agent.
 { lib, ... }:
 {
   services.pipewire.enable = true;

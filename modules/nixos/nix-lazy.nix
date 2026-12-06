@@ -1,3 +1,4 @@
+# `nix-lazy` command running the nix from the nix-lazy flake input.
 {
   config,
   lib,

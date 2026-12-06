@@ -1,3 +1,5 @@
+# TPM-backed ssh agent whose signatures each need a GUI confirmation (services.sshTpmAgent).
+# Package in ./ssh-tpm-agent-package.nix, dialog in ./ssh-tpm-confirm-dialog.nix.
 { config, pkgs, lib, ... }:
 let
   cfg = config.services.sshTpmAgent;

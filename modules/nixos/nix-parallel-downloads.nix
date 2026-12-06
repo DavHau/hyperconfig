@@ -1,3 +1,4 @@
+# Chunked parallel substituter downloads for the custom parallel-downloads nix.
 {lib, ...}: {
   # Chunked parallel downloads of single large files from substituters.
   # Requires the custom nix from the parallel-downloads branch (see the

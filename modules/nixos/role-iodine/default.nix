@@ -1,3 +1,5 @@
+# iodine DNS-tunnel server for ns.bruch-bu.de on 192.168.123.1/24, with IP forwarding.
+# Password from the clan vars generator in ../iodine-password.nix.
 {pkgs, config, ...}: {
   imports = [../iodine-password.nix];
   services.iodine.server = {

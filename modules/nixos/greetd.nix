@@ -1,3 +1,5 @@
+# greetd login with tuigreet launching niri, in place of cosmic-greeter and lightdm.
+# Keeps greetd running across switches; restarts a stale greetd once seat0 is idle (./greetd-idle-restart.sh).
 {
   config,
   pkgs,

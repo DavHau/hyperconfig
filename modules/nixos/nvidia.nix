@@ -1,3 +1,5 @@
+# NVIDIA driver with fine-grained power management and dynamic boost.
+# Uses CUDA ollama outside VMs; ./nvidia-patchelf-split.nix is imported alongside.
 {lib, config, pkgs, ...}:
 
 let

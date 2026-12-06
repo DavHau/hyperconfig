@@ -1,3 +1,4 @@
+# FiraCode Nerd Font, installed and made the default monospace font.
 {pkgs, ...}: {
   fonts.packages = [ pkgs.nerd-fonts.fira-code ];
 

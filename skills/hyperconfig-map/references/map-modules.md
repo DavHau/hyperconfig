@@ -15,15 +15,15 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/afk-worktree-age-out/default.nix, m/dave.nix, m/spaces/afk.nix
 - modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix, m/ipv4-forward.nix, m/spaces/agave-host.nix, m/spaces/default.nix
 - modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix
-- modules/nixos/alacritty.nix — - <- m/dave.nix
-- modules/nixos/all-hardware.nix — - <- m/common.nix
+- modules/nixos/alacritty.nix — Alacritty terminal, wrapped with FiraCode Nerd Font at size 14. <- m/dave.nix
+- modules/nixos/all-hardware.nix — Enables hardware.enableAllHardware (plus the x86 vmd initrd module) for broad hardware support. <- m/common.nix
 - modules/nixos/amd-powersave-limits.nix — Tighter SoC power limits and GPU/panel savings while power-profiles-daemon is in `power-saver`, for the Framework 13 AM… <- amy
 - modules/nixos/amd-pstate-resume-fix.nix — Workaround for amd-pstate-epp (active / EPP mode) failing to restore the upper CPU frequency cap after s2idle resume on… <- m/dave.nix
 - modules/nixos/amdgpu.nix — Links libdrm to /opt/amdgpu, where ROCm/amdgpu userspace tools look for their ids file (amy, som). <- amy, som
-- modules/nixos/audio.nix — - <- m/dave.nix
-- modules/nixos/bitwarden.nix — - <- m/dave.nix
+- modules/nixos/audio.nix — PipeWire audio (ALSA, PulseAudio and JACK shims) started with the graphical session. <- m/dave.nix
+- modules/nixos/bitwarden.nix — Bitwarden CLI (`bw`), with a curses pinentry from ./pinentry.nix. <- m/dave.nix
 - modules/nixos/bluetooth-resume-fix.nix — Workaround for Intel AX210 (USB id 8087:0032) Bluetooth controller: <- amy
-- modules/nixos/bluetooth.nix — - <- m/dave.nix
+- modules/nixos/bluetooth.nix — Enables Bluetooth (hardware.bluetooth). <- m/dave.nix
 - modules/nixos/boot.nix — Boot defaults for Dave's desktops: <- m/dave.nix
 - modules/nixos/captchakraken-server.nix — CaptchaKraken v1.2 (Qwen3.5-9B captcha merge, GGUF Q4_K_M + F16 vision projector) on llama-server, for web-bench's camo… <- vit
 - modules/nixos/chores-on-ac.nix — Run maintenance chores (store GC/optimise, backups, ZFS scrub/trim, fstrim, firmware metadata refresh) only while the l… <- amy
@@ -35,26 +35,26 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +4
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
-- modules/nixos/deluge.nix — - <- m/dave.nix
+- modules/nixos/deluge.nix — Overlay patching the Deluge GTK UI so its right-click menus work on Wayland. <- m/dave.nix
 - modules/nixos/desktop.nix — X11/libinput basics and session variables (terminal = ghostty) on Dave's desktops; <- m/dave.nix
 - modules/nixos/dyndns-porkbun.nix — Dynamic DNS through the Porkbun API: <- edi, machines/nas/porkbun.nix
 - modules/nixos/encrypted-dns.nix — System DNS only ever leaves this machine encrypted: <- m/agave-tunnel.nix, m/dave.nix
 - modules/nixos/esphome-secrets.nix — Secrets of the ESPHome devices (locations/*/esphome, machines/cm-pi/esphome), one shared generator per ESPHome director… <- amy
-- modules/nixos/etc-hosts.nix — - <- m/dave.nix
+- modules/nixos/etc-hosts.nix — Static /etc/hosts entries for home-network hosts and routers. <- m/dave.nix
 - modules/nixos/fast-nix-gc.nix — Fleet-wide store GC (imported by ./common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/firewall.nix — Desktop firewall openings: <- m/dave.nix
 - modules/nixos/firmware-only.nix — Only the linux-firmware files a machine loads, instead of the whole ~850 MiB redistributable set that hardware.enableAl… <- m/all-hardware.nix
-- modules/nixos/fish.nix — - <- m/shell-profile.nix
-- modules/nixos/fonts.nix — - <- m/dave.nix
+- modules/nixos/fish.nix — Fish as the default shell for all users. <- m/shell-profile.nix
+- modules/nixos/fonts.nix — FiraCode Nerd Font, installed and made the default monospace font. <- m/dave.nix
 - modules/nixos/fw-fanctrl.nix — Declarative Framework laptop fan curve via fw-fanctrl, gated on the active power-profiles-daemon profile. <- amy
 - modules/nixos/ghostty-terminfo.nix — Ghostty's terminfo (xterm-ghostty) on every machine and in the spaces' guests, so an ssh session from Dave's ghostty (.… <- m/common.nix, m/spaces/guest-base.nix
 - modules/nixos/ghostty.nix — Ghostty, Dave's default terminal on his desktops (TERMINAL in ./desktop.nix, niri's Mod+Return / Mod+T, nautilus, the s… <- m/dave.nix
 - modules/nixos/git-lfs.nix — Git LFS for every user of the host: <- som
 - modules/nixos/git.nix — git defaults on Dave's desktops (identity, aliases, tools). <- m/dave.nix
-- modules/nixos/gocr.nix — - <- m/dave.nix
+- modules/nixos/gocr.nix — `gocr` wrapper that OCRs a PNG read from stdin (netpbm + gocr). <- m/dave.nix
 - modules/nixos/greetd-idle-restart-test.nix — greetd-idle-restart.sh (greetd.nix) against fake inputs: <- flake.nix
 - modules/nixos/greetd-idle-restart.sh — shellcheck shell=bash Restart greetd when the running greetd is definitely an old one and seat0 is idle: <- m/greetd-idle-restart-test.nix, m/greetd.nix
-- modules/nixos/greetd.nix — - <- m/dave.nix
+- modules/nixos/greetd.nix — greetd login with tuigreet launching niri, in place of cosmic-greeter and lightdm. <- m/dave.nix
 - modules/nixos/herdr-jj.nix — jj workspace support for herdr via the community herdr-jj plugin (OliverGilan/herdr-jj, MIT): <- m/dave.nix, m/spaces/instance.nix, m/spaces/test.nix
 - modules/nixos/herdr-package.nix — herdr (from llm-agents), with its remote-connection timeouts sized for Dave's laptop on hotel Wi-Fi / phone hotspot / 4… <- m/herdr-jj.nix, m/noctalia-herdr-sound/default.nix
 - modules/nixos/herdr-pin-config.py — - <- m/herdr-jj.nix
@@ -79,7 +79,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
-- modules/nixos/low-battery-power-off.nix — - <- m/laptop.nix
+- modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/recurring-tasks/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
@@ -97,12 +97,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-terminal-cwd-package.nix — Terminal launcher for niri's Mod+T: <- m/niri-terminal-cwd-test.nix, m/niri-terminal-cwd.nix
 - modules/nixos/niri-terminal-cwd-test.nix — Behavior test for niri-terminal-cwd: <- flake.nix
 - modules/nixos/niri-terminal-cwd.nix — Mod+T terminal that follows the focused window's working directory. <- m/dave.nix
-- modules/nixos/nix-development.nix — - <- m/dave.nix
+- modules/nixos/nix-development.nix — Nix development tools: nixos-shell. <- m/dave.nix
 - modules/nixos/nix-gc-server.nix — Store settings for small-disk servers (no local development, deployed from elsewhere): <- edi
-- modules/nixos/nix-gc.nix — - <- m/dave.nix
-- modules/nixos/nix-lazy.nix — - <- m/dave.nix
-- modules/nixos/nix-parallel-downloads.nix — - <- m/dave.nix
-- modules/nixos/nix-registry.nix — - <- m/dave.nix
+- modules/nixos/nix-gc.nix — Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space limits. Also build use… <- m/dave.nix
+- modules/nixos/nix-lazy.nix — `nix-lazy` command running the nix from the nix-lazy flake input. <- m/dave.nix
+- modules/nixos/nix-parallel-downloads.nix — Chunked parallel substituter downloads for the custom parallel-downloads nix. <- m/dave.nix
+- modules/nixos/nix-registry.nix — Flake registry entry `n` pointing at this system's nixpkgs. <- m/dave.nix
 - modules/nixos/nix-sandbox-strict.nix — som's nix-daemon builds for users it does not trust: <- som, m/agave-tunnel.nix
 - modules/nixos/nix-ssh-client.nix — Unified ssh client key for the nix daemon. <- m/dave.nix
 - modules/nixos/nix.nix — The nix package on Dave's desktops: <- m/dave.nix
@@ -110,44 +110,44 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/no-ca-derivations.nix — Keeps nix's experimental `ca-derivations` feature off on every machine (imported by ./common.nix), see docs/security/ni… <- m/common.nix
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
 - modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix
-- modules/nixos/nvidia.nix — - <- vit
-- modules/nixos/ollama.nix — - <- m/dave.nix
+- modules/nixos/nvidia.nix — NVIDIA driver with fine-grained power management and dynamic boost. <- vit
+- modules/nixos/ollama.nix — Ollama LLM server using the Vulkan build. <- m/dave.nix
 - modules/nixos/omp-common.nix — Shared building blocks for the afk harness wrapper (afk.nix): <- m/afk.nix, m/omp-p0.nix
-- modules/nixos/omp-joy.nix — - <- joy
+- modules/nixos/omp-joy.nix — joy's agent tools: omp and claude-desktop from llm-agents, claude-desktop wrapped to find libEGL. Also clones hyperconf… <- joy
 - modules/nixos/omp-p0-link.sh — Per-user setup for bare omp (see omp-p0.nix). <- m/omp-p0.nix
 - modules/nixos/omp-p0.nix — The bare `omp` from spaces' agentHarnesses (desktop profile) ships no providers: <- m/dave.nix
-- modules/nixos/omr.nix — - <- m/dave.nix
+- modules/nixos/omr.nix — `omr` command: runs omp with a fixed code-quality review prompt. <- m/dave.nix
 - modules/nixos/oomd.nix — systemd-oomd on the user slices, tuned to act within seconds. <- amy
-- modules/nixos/opengl.nix — - <- m/dave.nix
+- modules/nixos/opengl.nix — Enables hardware.graphics and installs OpenCL tools (ocl-icd, clinfo). <- m/dave.nix
 - modules/nixos/packages.nix — Dave's desktop package set (./dave.nix): <- m/dave.nix
 - modules/nixos/pi-agent.nix — The `pi` agent, split out of the former pi.nix when the patched-omp wrappers were dropped in favour of afk (./afk.nix). <- m/dave.nix
 - modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix
-- modules/nixos/pinentry.nix — - <- m/bitwarden.nix
+- modules/nixos/pinentry.nix — Curses pinentry (pinentry-curses). <- m/bitwarden.nix
 - modules/nixos/powersave-panel-refresh.nix — Drop the built-in laptop panel (eDP-*) to its lowest refresh rate at the current resolution while power-profiles-daemon… <- amy
-- modules/nixos/printing.nix — - <- m/dave.nix
-- modules/nixos/proton-vpn.nix — - <- m/dave.nix
+- modules/nixos/printing.nix — CUPS printing, with debug logging. <- m/dave.nix
+- modules/nixos/proton-vpn.nix — NetworkManager OpenVPN plugin, for Proton VPN connections. <- m/dave.nix
 - modules/nixos/provider-keys.nix — Provider keys for Dave's harnesses (afk, omp, pi): <- m/dave.nix, m/infra-space/hermes.nix, m/noctalia-anthropic-usage/default.nix, m/spaces/afk.nix, m/teamclaude-gateway/default.nix
 - modules/nixos/prune-gcroots.nix — CLI to prune stale auto GC roots (nix-direnv devshells and old result links). <- m/common-tools.nix
 - modules/nixos/prune-gcroots.sh — - <- m/prune-gcroots.nix
 - modules/nixos/public-ipv6-token.nix — A stable, hand-picked IPv6 suffix on the LAN uplink, so the host has a predictable public address in whatever /64 the A… <- som
 - modules/nixos/rgb-off.nix — Control the machine's RGB LEDs. <- bam, som
-- modules/nixos/riscv64.nix — - <- cm-pi
+- modules/nixos/riscv64.nix — riscv64 override: drops all NetworkManager plugins, which don't build there. <- cm-pi
 - modules/nixos/role-parasit.nix — Wi-Fi client for the Parasit / Parasit_5G networks. <- nas
 - modules/nixos/router-ais.nix — Admin credentials of the AIS-issued ZTE F6107A router (http://192.168.1.1), the IPv6 firewall in front of the whole hom… <- amy
 - modules/nixos/router-cm-beryl.nix — Admin credentials of the GL.iNet Beryl (cm-beryl, OpenWrt) at http://192.168.8.1 — the LAN's IPv6 relay and the second… <- amy
 - modules/nixos/router-playa-isp.nix — Admin password of the ISP router at playa (http://192.168.10.1, user `admin`): <- amy
 - modules/nixos/rust-build-cache.nix — Shared Rust compile cache (sccache) and out-of-tree cargo build dirs. <- amy, som, m/disk-hygiene/default.nix
 - modules/nixos/sbox-age.nix — Shared age identity for sandboxes. <- m/dave.nix
-- modules/nixos/sbox-mullvad.nix — - <- m/dave.nix
+- modules/nixos/sbox-mullvad.nix — Enables sbox's Mullvad network front-end (sbox-net-mullvad) from the sbox input. <- m/dave.nix
 - modules/nixos/sbox-omp-worktrees.nix — omp task-isolation worktrees inside sbox live on the projects' filesystem. <- m/sbox.nix
 - modules/nixos/sbox.nix — sbox: the bubblewrap sandbox for agent harnesses (afk/omp, claude) and direnv on Dave's machines. Persisted dirs, key-f… <- bam, cm-pi, edi, joy, nas, m/afk-user-skills-test.nix, m/dave.nix
 - modules/nixos/screen-relay.nix — Screen relay: a remote desktop in the browser, for named sessions, on the hermes front door (https://<front door>/scree… <- som
 - modules/nixos/security-fixes.nix — Fleet-wide package security overrides made by the unattended security jobs. <- m/common.nix
-- modules/nixos/shell-aliases.nix — - <- m/shell-profile.nix
+- modules/nixos/shell-aliases.nix — Shell aliases: remote-builder nix, lazygit, mkcd, plus docker-compose/arion where containers are on. <- m/shell-profile.nix
 - modules/nixos/shell-profile.nix — Dave's default shell profile, for every place he gets a shell: <- m/dave.nix, m/spaces/guest-base.nix
 - modules/nixos/ssh-tpm-agent-confirm-test.nix — End-to-end regression test for the ssh-tpm-agent confirm-grant cache. <- flake.nix
 - modules/nixos/ssh-tpm-agent-package.nix — ssh-tpm-agent, patched to gate every signature behind a confirmation: <- flake.nix, m/ssh-tpm-agent-confirm-test.nix, m/ssh-tpm-agent.nix
-- modules/nixos/ssh-tpm-agent.nix — - <- m/dave.nix
+- modules/nixos/ssh-tpm-agent.nix — TPM-backed ssh agent whose signatures each need a GUI confirmation (services.sshTpmAgent). <- m/dave.nix
 - modules/nixos/ssh-tpm-confirm-dialog-test.nix — Sandboxed regression test + screenshot harness for the ssh-tpm-agent confirm dialog (see ssh-tpm-confirm-dialog.py). <- flake.nix
 - modules/nixos/ssh-tpm-confirm-dialog.nix — The ssh-tpm-agent confirmation dialog (see ssh-tpm-confirm-dialog.py). <- flake.nix, m/ssh-tpm-agent.nix, m/ssh-tpm-confirm-dialog-test.nix
 - modules/nixos/ssh-tpm-confirm-dialog.py — !/usr/bin/env python3 <- m/niri-float-rules.nix, m/ssh-tpm-confirm-dialog.nix
@@ -160,11 +160,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/thunderbird.nix — - <- m/dave.nix
-- modules/nixos/timedated-ntp.nix — - <- m/common.nix
+- modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
+- modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
 - modules/nixos/udev.nix — udev rules for Dave's USB devices: <- m/dave.nix
-- modules/nixos/udiskie.nix — - <- m/dave.nix
+- modules/nixos/udiskie.nix — udiskie automount daemon with tray icon, as a graphical-session user service. <- m/dave.nix
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
@@ -295,7 +295,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/mullvad-egress/register.sh — !/usr/bin/env bash Usage (repo root, logged-in Mullvad app on this machine):
 - modules/nixos/mullvad-egress/test.nix — ./egress.nix and ./dns.nix against a fake Mullvad relay. <- flake.nix
 - modules/nixos/niri-spaces/desktop-profile.nix — The desktop-profile wiring the spaces `spaces` module used to do around the niri + noctalia desktop, recreated locally. <- m/dave.nix
-- modules/nixos/niri-spaces/keybinds.nix — - <- m/niri-spaces/niri.nix
+- modules/nixos/niri-spaces/keybinds.nix — Shared keybinding table (spawn, navigation, workspace binds) checked for shape. <- m/niri-spaces/niri.nix
 - modules/nixos/niri-spaces/niri-render-binds.py — !/usr/bin/env python3 <- m/niri-spaces/niri.nix
 - modules/nixos/niri-spaces/niri.nix — Vendored from the `spaces` flake input (github:generational-infrastructure/spaces-os). <- m/niri-spaces/desktop-profile.nix
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
@@ -308,7 +308,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/noctalia-herdr-sound/default.nix — Noctalia bar icon muting/unmuting herdr's agent-state sounds. <- m/dave.nix
 - modules/nixos/noctalia-herdr-sound/toggle.py — - <- m/noctalia-herdr-sound/default.nix
 - modules/nixos/noctalia-remote-build/default.nix — Noctalia bar icon toggling remote-builders.service (remote nix builds). <- modules/clan/remote-building/default.nix
-- modules/nixos/nrb/default.nix — - <- m/dave.nix
+- modules/nixos/nrb/default.nix — `nrb` command, the Python script ./nrb.py. <- m/dave.nix
 - modules/nixos/nrb/nrb.py — - <- m/nrb/default.nix
 - modules/nixos/ocr-server/default.nix — Document OCR for the hermes agents on som: <- vit
 - modules/nixos/ocr-server/parse.py — - <- m/ocr-server/default.nix
@@ -342,8 +342,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/residential-proxy/service.nix — The residential proxy gateway's mechanism (./gateway.py as a unit), without clan: <- m/residential-proxy/default.nix, m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test-provider.py — - <- m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test.nix — ./service.nix with ../mullvad-egress (as ./default.nix wires it on som) against a fake Mullvad relay that also plays th… <- flake.nix
-- modules/nixos/role-iodine/default.nix — - <- nas
-- modules/nixos/role-sshuttle-server/default.nix — - <- nas
+- modules/nixos/role-iodine/default.nix — iodine DNS-tunnel server for ns.bruch-bu.de on 192.168.123.1/24, with IP forwarding. <- nas
+- modules/nixos/role-sshuttle-server/default.nix — sshuttle server side: installs python3, which sshuttle needs on the remote. <- nas
 - modules/nixos/scan-trigger/default.nix — scan-trigger: a LAN web page that pulls flatbed scans from an eSCL (AirScan) scanner, builds one searchable PDF per doc… <- m/home-printer-host.nix
 - modules/nixos/scan-trigger/fake_escl.py — - <- m/scan-trigger/test.nix
 - modules/nixos/scan-trigger/fake_usb_front.py — - <- m/scan-trigger/test.nix
@@ -373,7 +373,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/test.nix — VM test of ./deploy-guard.nix (check self-heal-deploy-guard): <- flake.nix
 - modules/nixos/self-heal/watchdog-test.nix — VM test of ./watchdog.nix (check self-heal-net-watchdog). <- flake.nix
 - modules/nixos/self-heal/watchdog.nix — Self-heal part 4: the runtime watchdog (docs/self-heal.md). Every minute `selfheal watchdog tick` (./selfheal.py, secti… <- m/self-heal/default.nix
-- modules/nixos/short-videos/default.nix — - <- m/dave.nix
+- modules/nixos/short-videos/default.nix — `short-videos` command, the ffmpeg script ./short-videos.sh. <- m/dave.nix
 - modules/nixos/short-videos/short-videos.sh — !/usr/bin/env bash List video files in DIR (default: <- m/short-videos/default.nix
 - modules/nixos/skills/external-scripts/SKILL.md — >
 - modules/nixos/skills/project-init/SKILL.md — >
@@ -434,7 +434,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/users/roman-keys.nix — Roman's ssh public keys (other than clan vars), the one registry for them. <- amy, machines/nas/roman-agent-ssh.nix
 - modules/nixos/users/stefan-keys.nix — stefan's ssh public keys, the one registry for them. <- machines/som/stefan-pq.nix, m/users/stefan.nix
 - modules/nixos/users/stefan-vault.nix — stefan on the wg-vault client machines (som, vit): <- vit, machines/som/hermes-agents.nix
-- modules/nixos/users/stefan.nix — - <- machines/nas/users.nix, m/users/stefan-vault.nix
+- modules/nixos/users/stefan.nix — User account `stefan`; ssh keys in ./stefan-keys.nix. <- machines/nas/users.nix, m/users/stefan-vault.nix
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix
 - modules/nixos/v6-fallback/test.nix — ./default.nix in a VM: `client` (v4-only, like amy on a hotel Wi-Fi) gets global IPv6 through `gw` (som's role) over yg… <- flake.nix
 - modules/nixos/voice-gateway/cm-pi.nix — cm-pi's part of ./default.nix: <- cm-pi, m/voice-gateway/default.nix

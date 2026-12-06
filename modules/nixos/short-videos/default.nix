@@ -1,3 +1,4 @@
+# `short-videos` command, the ffmpeg script ./short-videos.sh.
 { pkgs, ... }:
 let
   short-videos = pkgs.writeShellApplication {

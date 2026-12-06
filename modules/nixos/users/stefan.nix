@@ -1,3 +1,4 @@
+# User account `stefan`; ssh keys in ./stefan-keys.nix.
 {config, ...}: {
   users.users = {
     stefan = {

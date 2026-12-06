@@ -1,3 +1,4 @@
+# Bitwarden CLI (`bw`), with a curses pinentry from ./pinentry.nix.
 {pkgs, ...}: {
   imports = [
     ./pinentry.nix
