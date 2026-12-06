@@ -176,4 +176,18 @@
   # it could reset amy mid-sleep. Off until a suspend test on amy proves the
   # firmware stops it (modules/nixos/self-heal/hardware-watchdog.nix).
   hyper.selfHeal.hardwareWatchdog.enable = false;
+
+  # Roman's laptop computer-a on zt-eu (admitted in
+  # ../../modules/flake-parts/nixosConfigurations.nix): Dave drops files
+  # there as roman (`scp f roman-laptop:`); Roman's ~/fleet holds Dave's key.
+  programs.ssh.extraConfig = ''
+    Host roman-laptop
+      HostName fde6:a1d6:5b10:ba50:2499:9349:278f:6f8c
+      User roman
+      KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512
+  '';
+  programs.ssh.knownHosts.roman-laptop = {
+    hostNames = [ "roman-laptop" "fde6:a1d6:5b10:ba50:2499:9349:278f:6f8c" "10.194.0.128" ];
+    publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAThvjjAjRhmlOb7GGhsZ0FJwwITESQyLCarie12nzFT";
+  };
 }
