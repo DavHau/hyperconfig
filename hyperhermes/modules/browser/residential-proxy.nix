@@ -12,14 +12,19 @@
 #     ../core/patches/hermes-web-extract-country.patch, offered only on
 #     hosts with the proxy) fetches through the proxy on request, also in
 #     execute_code. It replaced the separate web_extract_residential tool;
-#   - browser_residential (the camofox plugin's extra tool,
-#     ../../pkgs/hermes-camofox-plugin): turns the agent's Camofox session
-#     onto the proxy (and `off` back), a separate browser context per
-#     chosen country; the server's residential plugin
-#     (../../pkgs/camofox-browser/residential-plugin);
-#   - the `residential-proxy` skill (./residential-proxy-skill): when to use
-#     it (after a block; never for logins to the owner's accounts unless
-#     asked), costs, countries, the error when the traffic is gone;
+#   - browser_navigate's `country` (the camofox plugin's navigate wrapper,
+#     ../../pkgs/hermes-camofox-plugin): puts this task's browser onto the
+#     proxy (`off` back), a separate browser context per task and country
+#     on a sticky exit (the server's residential plugin,
+#     ../../pkgs/camofox-browser/residential-plugin); a subagent or cron
+#     run in a context of its own switches by itself for a host whose
+#     page stays a block page, everyone else gets a `next` naming the
+#     call. It replaced the separate browser_residential tool;
+#   - the `web-access` skill (./web-access-skill.nix) tells the agent all
+#     of this: the proxy is its next step after a block, never the user's
+#     (no logins to the owner's accounts unless asked; no media, large
+#     files or search-result pages through it; the 402 when the traffic
+#     is gone). It absorbed the former residential-proxy skill;
 #   - in the agent's .env: RESIDENTIAL_PROXY_URL (also for the terminal,
 #     curl -x), RESIDENTIAL_PROXY_COUNTRY (defaultCountry) and
 #     HERMES_RESIDENTIAL_AUTO (autoFallback, "1"/"0"; the browser side
@@ -33,19 +38,11 @@
 {
   config,
   lib,
-  pkgs,
   ...
 }:
 let
   cfg = config.services.hyperhermes;
   rp = cfg.browser.residentialProxy;
-  skill = import ../../lib/agent-skill.nix pkgs {
-    name = "residential-proxy";
-    src = lib.fileset.toSource {
-      root = ./residential-proxy-skill;
-      fileset = ./residential-proxy-skill/SKILL.md;
-    };
-  };
 in
 {
   options.services.hyperhermes.browser.residentialProxy = with lib; {
@@ -55,15 +52,15 @@ in
       example = "http://127.0.0.1:8897";
       description = ''
         The host's residential forward proxy (HTTP, CONNECT), on loopback.
-        Null: none of the residential tools, skill or variables exist.
+        Null: no residential parameters, automatic retries or variables exist.
       '';
     };
     defaultCountry = mkOption {
       type = types.strMatching "[A-Z]{2}";
       default = "SG";
       description = ''
-        The proxy's default exit country: the skill's text, and web_extract's
-        automatic retry for URLs without a country TLD.
+        The proxy's default exit country: the tools' automatic retries for
+        URLs without a country TLD, and the skill's text.
       '';
     };
     autoFallback = mkOption {
@@ -71,10 +68,12 @@ in
       default = true;
       description = ''
         Whether the agents' tools use the proxy by themselves when a site
-        blocks this host (web_extract retries a blocked page through it once).
-        Rendered as HERMES_RESIDENTIAL_AUTO ("1"/"0", mkDefault: an agent can
-        override it in its `environment`). Off: only explicit requests
-        (web_extract's `country`, browser_residential) use the proxy.
+        blocks this host (web_extract retries a blocked page through it once;
+        a subagent's or cron run's browser switches for a host whose page
+        stays a block page). Rendered as HERMES_RESIDENTIAL_AUTO ("1"/"0",
+        mkDefault: an agent can override it in its `environment`). Off: only
+        explicit requests (web_extract's and browser_navigate's `country`)
+        use the proxy.
       '';
     };
     owner = mkOption {
@@ -109,7 +108,6 @@ in
               port = lib.toInt (lib.elemAt (builtins.match "http://127\\.0\\.0\\.1:([0-9]+)" rp.url) 0);
               inherit (rp) owner;
             };
-            skillDirs = [ "${skill}/share/skills" ];
           };
         }
       )

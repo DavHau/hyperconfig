@@ -8,6 +8,13 @@
 # real browser last. It describes tools from more than one file here, so
 # it lives beside them rather than inside either.
 #
+# It also carries the residential proxy (./residential-proxy.nix) as the
+# next step after a block: a separate residential-proxy skill, framed as
+# a paid last resort and loaded only now and then, left agents stopping
+# at "the site blocked me" until the user said to use it (35 of 49 block
+# events on som in two weeks had no proxy attempt). Its section applies
+# where browser_navigate takes a `country`.
+#
 # Host-scoped: it names tools only this module sets up, so it is its own
 # skills root (a second entry in skills.external_dirs), not part of the
 # host's other skill roots, and only the agents with the web tools

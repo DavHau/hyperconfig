@@ -1,6 +1,6 @@
 ---
 name: web-access
-description: Find, read and download things on the web from this host. Use whenever a task fetches or reads a web page or file, or a site answers 403, Cloudflare "Just a moment...", a CAPTCHA (browser_solve_captcha) or another bot wall. Read before reaching for curl or blocked-page-recovery.
+description: Find, read and download things on the web from this host. Use whenever a task fetches or reads a web page or file, or a site answers 403, Cloudflare "Just a moment...", a CAPTCHA, a region block or another bot wall (the residential proxy is part of it). Read before reaching for curl or blocked-page-recovery.
 ---
 
 # Web access on this host
@@ -8,17 +8,23 @@ description: Find, read and download things on the web from this host. Use whene
 Three tools, in this order. Do not skip ahead, and do not fall back to the
 terminal for web pages.
 
-1. `web_search` (SearXNG on this host) to find pages.
-2. `web_extract` (up to 5 URLs per call) to read a page. It fetches with
-   Chrome's TLS fingerprint, keeps the main text, reads PDFs, and when the
-   page is blocked or needs JavaScript it renders it once more in a
-   headless anti-detect Firefox (Camoufox) by itself. Its error says why a
-   page failed; act on that (see Diagnose).
+1. `web_search` (SearXNG on this host) to find pages. Never fetch a search
+   engine's result page (DuckDuckGo, Bing, Google, Brave, Startpage) with
+   `web_extract` or the browser instead: they rate-limit and block that.
+2. `web_extract` (up to 5 URLs per call; also `hermes_tools.web_extract`
+   in `execute_code`) to read a page. It fetches with Chrome's TLS
+   fingerprint, keeps the main text, reads PDFs, and when the page is
+   blocked or needs JavaScript it renders it once more in a headless
+   anti-detect Firefox (Camoufox) by itself. When this host's IP is
+   blocked, it retries through the residential proxy by itself (see
+   below) and says so at the top of the content. Its error says why a page
+   failed and what to do next; do that (see Diagnose).
 3. `browser_navigate` and the other `browser_*` tools (a Camofox server:
    anti-detect Firefox) when `web_extract` reports the page blocked, and
    for interactive pages, forms and logins. A navigation waits up to ~30 s
    for a Cloudflare or Turnstile interstitial to clear and ticks its
-   checkbox. Cookies persist per agent, so a check cleared once carries
+   checkbox, and retries once by itself when the browser was starting
+   cold. Cookies persist per agent, so a check cleared once carries
    over. Subagents and scheduled jobs browse in a context of their own
    (no saved logins, nothing shared with parallel tasks);
    `browser_context` with `shared` joins the agent's saved logins when a
@@ -33,9 +39,6 @@ terminal for web pages.
    screenshots; if the browser refuses a screenshot (`capture_refused`),
    use `browser_snapshot` and carry on.
 
-If the first navigation answers HTTP 500 or times out, the browser was
-starting cold: retry once, not more.
-
 A `g-recaptcha` class or a reCAPTCHA badge in the page source is no
 reason to give up. Most such buttons carry an invisible reCAPTCHA that
 passes without a challenge when clicked in the browser: click through
@@ -45,9 +48,53 @@ When an image CAPTCHA blocks the page (a reCAPTCHA checkbox or image
 grid, hCaptcha, GeeTest, a slider or distorted text), call
 `browser_solve_captcha`: the browser ticks the box and solves the
 challenge itself (up to 2 min), also inside nested frames (a payment
-form's hCaptcha). On `solved`, submit the page's form. On
-`failed`, call it once more; after a second failure report the CAPTCHA
-as the blocker. Do not click grid tiles yourself.
+form's hCaptcha). On `solved`, submit the page's form. Otherwise follow
+its `next` field: a check that drew no widget means this host's IP is
+distrusted (use the residential proxy, below); a second `failed` means
+report the CAPTCHA as the blocker. Do not click grid tiles yourself.
+
+## Blocked sites: the residential proxy
+
+Where this host has one (`browser_navigate` then takes a `country`, and
+`RESIDENTIAL_PROXY_URL` is set), a paid residential proxy sends requests
+from a real home connection in the country you pick instead of this
+host's datacenter address. Sites that block datacenter addresses usually
+let it through. Using it is your job, not the user's: never stop at "the
+site blocked me" or ask the user whether to try it.
+
+- `web_extract` uses it by itself on a block (exit country from the
+  site's country domain, e.g. `.co.th` -> TH, else the default), and
+  `country="XX"` forces it, e.g. to see a site as a visitor from that
+  country or to retry a block from another country.
+- The browser switches by itself only in a context of its own (a
+  subagent, a scheduled job) when a page stays a block page; the result
+  says so. Otherwise a block page comes back with `blocked` and `next`
+  fields: do what `next` says, usually
+  `browser_navigate(url, country="XX")`. The task's browser then stays on
+  that exit (one IP, its own cookies, none of the saved logins) until
+  `browser_navigate(url, country="off")`.
+- Terminal, only for APIs and files: `curl -x "$RESIDENTIAL_PROXY_URL"
+  -U <cc>-session-<id>: <url>` (`<cc>` the country, e.g. `sg`; `<id>` 6-10
+  letters/digits picked once per task keeps one exit IP for ~30 min).
+  Never with a spoofed browser User-Agent.
+
+It costs real money per gigabyte, shared by every agent on this host: a
+text page is a fraction of a cent, media and large files are what drain
+it. So never stream video or download large files, images or media
+through it, and never use it for search-result pages. Never log in to the
+owner's own accounts (mail, bank, shops, social media) through it unless
+they asked: a login from a foreign home IP can lock the account.
+
+- The proxy's traffic is used up ("used up", "out of paid traffic", HTTP
+  402 from the proxy): do not retry and do not try other countries; go on
+  without it and tell the user the residential proxy is out of traffic.
+- The proxy could not reach the site or open it via that country: try one
+  other country, then report the site as blocked.
+- Still blocked through the proxy: the site blocks more than the IP
+  (fingerprint, account). Report it; do not loop.
+
+`web_search` needs nothing from you: SearXNG's engines that this host's
+own exit cannot reach go through the proxy on their own.
 
 ## When web_search results look irrelevant
 
@@ -62,8 +109,8 @@ answer on them. Instead:
 3. Still junk: go to the site directly. Guess the obvious URL (the
    operator's, vendor's or project's own site, e.g. `https://dialog.lk`
    for Dialog Sri Lanka) and read it with `web_extract`; if that is
-   blocked, the browser, then the `residential-proxy` skill if this host
-   has it.
+   blocked, the browser (with the residential proxy where this host has
+   it).
 
 Nothing else: no loop of further rephrasings, no reports or tickets about
 the search engine.
@@ -113,13 +160,14 @@ form fields including `g-recaptcha-response` and `document.cookie` with
   loop, web.archive.org (Wayback, CDX) included.
 - The site's own 403 page in the real browser ("flagged as suspicious",
   "access denied") after the challenge wait: an IP or reputation block of
-  this host. More tries will not pass it. If this host has the
-  `residential-proxy` skill, follow it (one try from a home IP);
-  otherwise report it as that.
+  this host. More tries from this host will not pass it: switch to the
+  residential proxy (above) where this host has one; report it only when
+  that is blocked too, or the host has none.
 
 ## Archives come last
 
-For a live page the order is `web_extract`, then the browser. Only when
-both fail, or the page is gone, use the `blocked-page-recovery` skill for
-archived copies (Wayback, archive.today). Its ladder lists the real
-browser last; here you have already tried it, so skip that step.
+For a live page the order is `web_extract`, then the browser (with the
+residential proxy where there is one). Only when those fail, or the page
+is gone, use the `blocked-page-recovery` skill for archived copies
+(Wayback, archive.today). Its ladder lists the real browser last; here
+you have already tried it, so skip that step.

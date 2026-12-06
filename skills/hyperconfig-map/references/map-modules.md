@@ -531,7 +531,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/browser/web-access-skill.nix — The agents' `web-access` skill (./web-access-skill): <- hyperhermes/modules/browser/default.nix
 - hyperhermes/modules/browser/web-extract.nix — The web_extract backend of the agents: <- hyperhermes/modules/browser/default.nix
 - hyperhermes/modules/browser/ocr-skill/SKILL.md — Read text from scanned PDFs, photos and screenshots of documents (English and Thai) with the `ocr` CLI, which runs on th <- hyperhermes/modules/browser/ocr.nix
-- hyperhermes/modules/browser/residential-proxy-skill/SKILL.md — The host's paid residential proxy (home IP, pick the country). Use only when a site blocked web_extract or the browser ( <- hyperhermes/modules/browser/residential-proxy.nix
 - hyperhermes/modules/browser/web-access-skill/SKILL.md — Find, read and download things on the web from this host. Use whenever a task fetches or reads a web page or file, or a  <- hyperhermes/modules/browser/web-access-skill.nix
 - hyperhermes/modules/browser/web-extract/__init__.py — - <- hyperhermes/modules/browser/web-extract.nix
 - hyperhermes/modules/browser/web-extract/fetch.py — - <- hyperhermes/modules/browser/web-extract.nix, m/residential-proxy/test.nix
