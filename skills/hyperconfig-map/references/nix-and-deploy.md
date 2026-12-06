@@ -52,7 +52,7 @@ unprivileged guest account `infra-jobs` (uid 1223, own locked hermes
 agent, no push/fleet/age keys): `cve-watch`
 (daily 02:30 +07), `hygiene-report` (Sat 03:30 +07),
 `security-audit` (Sun 03:30 +07); each waits for the
-bump and fleet-bump (After=, the bump's lock) and they share
+bump (After=, the bump's lock) and they share
 `/run/agent-jobs/security.lock`. Runs (bump
 too) get `-t terminal,file,todo,delegation,no_mcp` (allowlist: no
 skill/memory tools, no MCP; terminal can still write files);

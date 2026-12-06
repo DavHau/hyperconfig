@@ -252,12 +252,9 @@ let
       verdictTag = tag;
       waitFor = [ bumpLock ];
       decisionCommand = "/run/wrappers/bin/sudo -n -u infra ${decisionProxy}/bin/sec-job-decision";
-      # after the nightly bump and the fleet bump (03:30, as the weekly
-      # jobs): one heavy build at a time
-      after = [
-        "nixpkgs-bump.service"
-        "fleet-bump.service"
-      ];
+      # after the nightly bump (03:30, as the weekly jobs): one heavy
+      # build at a time
+      after = [ "nixpkgs-bump.service" ];
       prompt = ''
         This is the ${job} job of hyperconfig, started by ${job}.timer on
         ${config.infraSpace.member}; nobody is watching. Follow the ${job}

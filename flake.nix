@@ -517,11 +517,6 @@
         nixpkgs-bump-workspace = import ./modules/nixos/infra-space/nixpkgs-bump/workspace-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
         };
-        # The deterministic bump (branch-only): a toy flake with a good and
-        # a bad job, local bare repos, red/green/error, lock, GC roots.
-        fleet-bump = import ./modules/nixos/infra-space/fleet-bump/test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
         # The security jobs' pre-push guard and decision inbox CLI
         # (scratch repo with a local origin, no network).
         sec-job-guard = import ./modules/nixos/infra-space/security-jobs/guard-test.nix {
