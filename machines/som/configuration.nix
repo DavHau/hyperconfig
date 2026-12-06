@@ -366,9 +366,7 @@ in
     foreignMarks.ipv4-forward = config.hyper.ipv4Forward.returnMark;
     # Default root key in the bootstrap system every slot starts with
     # (agent slots take their agent's key instead).
-    deployKeys = [
-      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM7ptVA/R16UvtWJD3VfJUWdEL2nzonoFRz2Na6lg+UU agent@amy"
-    ];
+    deployKeys = [ (import ../../modules/nixos/users/agent-keys.nix) ];
     # The borrowed public IPv4 (../../modules/nixos/ipv4-forward.nix, whose
     # return mark also routes the replies of the connections forwarded on
     # into a slot back through the tunnel).
