@@ -10,7 +10,11 @@
     "bruch-bu.de/A/nas"
   ];
 
-  services.porkbun.ipv6Entries = [
+  # No AAAA: nas has only ULA IPv6 (the casa router does NAT6), so the
+  # dyndns client would publish the router's own address, which forwards
+  # nothing inbound; IPv6 clients then hang on ssh/sshfs/wireguard until
+  # the TCP timeout. Delete the stale records until nas gets a global v6.
+  services.porkbun.absentEntries = [
     "bruch-bu.de/AAAA/wg-casa"
     "bruch-bu.de/AAAA/nas"
   ];

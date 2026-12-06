@@ -1,6 +1,8 @@
 # Dynamic DNS through the Porkbun API: a timer keeps the A/AAAA records in
 # services.porkbun.ipv{4,6}Entries pointed at this machine's address. API
 # keys: the shared `porkbun` generator (also used by ./porkbun-records).
+# services.porkbun.absentEntries are deleted on every run: dropping an entry
+# from the lists above only stops updating it, the record stays published.
 {config, lib, pkgs, ...}:
 let
   cfg = config.services.porkbun;
@@ -17,6 +19,12 @@ in
       type = lib.types.listOf lib.types.str;
       default = [];
       description = "List of AAAA records to update";
+      example = [ "example.com/AAAA/subdomain" ];
+    };
+    services.porkbun.absentEntries = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Records (domain/TYPE/subdomain) to delete on every run, e.g. ones dropped from ipv{4,6}Entries.";
       example = [ "example.com/AAAA/subdomain" ];
     };
   };
@@ -71,6 +79,18 @@ in
               \"content\": \"$ipv6\"
             }
           "
+        done
+      ''
+      + lib.optionalString (cfg.absentEntries != []) ''
+        for entry in ${toString cfg.absentEntries}; do
+          echo "Deleting entry (if present): $entry"
+          curl --silent --show-error "https://api.porkbun.com/api/json/v3/dns/deleteByNameType/''${entry}" -d "
+            {
+              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.apikey.path})\",
+              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.secretkey.path})\"
+            }
+          " || true
+          echo
         done
       '';
     };
