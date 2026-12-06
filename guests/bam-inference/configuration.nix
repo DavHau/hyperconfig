@@ -32,9 +32,14 @@
   };
   services.xserver.videoDrivers = ["nvidia"]; # loads driver; no X server runs
   nixpkgs.config.allowUnfree = true;
-  users.users.root.openssh.authorizedKeys.keys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDuhpzDHBPvn8nv8RH1MRomDOaXyP4GziQm7r3MZ1Syk grmpf"
-    "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBMAWEy2KMRae6D0kreSie2gA7s3g8x3QVNtdotxY4MDVO2dim6kc1OlGovByt06XGa/H1kMwIlc+RhfuJ/eRioGhrJ13SrDeJegC0T1iyIIZY67WMNSj5vZ0bJOmIQvm1A== grmpf@amy"
+  # Dave's keys from the fleet registry (../../modules/admin-ssh-keys.nix;
+  # this flake reads it from the hyperconfig tree it lives in). The ed25519
+  # one has always carried the comment "grmpf" here.
+  users.users.root.openssh.authorizedKeys.keys = let
+    admin = import ../../modules/admin-ssh-keys.nix;
+  in [
+    "${admin.dave} grmpf"
+    admin.dave-tpm
   ];
   nix.settings.experimental-features = ["nix-command" "flakes"];
   system.stateVersion = "26.11";

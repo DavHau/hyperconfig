@@ -10,6 +10,4 @@ generator modules/nixos/storagebox.nix storagebox
 generator modules/nixos/tang-server.nix tang
 machine-loc machines/som/configuration.nix 626
 sshkey machines/vit/agent-root-key.nix 32c38694c56c
-sshkey-admin guests/bam-inference/configuration.nix 490adc5e11c6
-sshkey-admin guests/bam-inference/configuration.nix 63eaef7c97ff
 sshkey-admin modules/nixos/user-grmpf.nix 63eaef7c97ff
