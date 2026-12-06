@@ -64,9 +64,7 @@ in
       isNormalUser = true;
       extraGroups = [];
       home = "${home}/backup";
-      openssh.authorizedKeys.keys = config.users.users.root.openssh.authorizedKeys.keys ++ [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE34Y0sKbX62j9OW3s0UBgx4TEp5cZGmpG4CN3sjddxG root@grmpf-nix"
-      ];
+      openssh.authorizedKeys.keys = config.users.users.root.openssh.authorizedKeys.keys;
     };
 
     # users
