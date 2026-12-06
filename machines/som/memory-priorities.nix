@@ -25,10 +25,15 @@
        hermes-camofox.slice; agents' user managers in user.slice), the
        asof-agents slot (swarm sessions, evals, builds: +500),
        geninf-space (+300), agent slots (agent-slots.slice).
-    T3 first to die: the heavy nix work. infra-space (+700: its agents'
-       evals of som, 6-12G each; the infra gateway in there too, it
-       restarts) and nix builds (+800: the daemon's value, inherited by
-       every builder). Killing one costs a rerun, not a session.
+    T3 first to die: the heavy nix work. infra-space's heavy nix runs
+       (+700: its agents' evals of som, 6-12G each; its `nix` raises
+       itself, modules/nixos/infra-space/nix-slots.sh) and nix builds
+       (+800: the daemon's value, inherited by every builder). Killing
+       one costs a rerun, not a session. The infra-space container
+       itself runs at -100 (T1, its gateways): it has its own user
+       namespace, so nothing inside can go below the container's value
+       (the gateways' own -100 is ignored there); at +700 the infra
+       gateway would be killed right after the evals.
     Caps (`capped` below, runtime too): infra-space and nix-daemon, the two
        uncapped units whose agents' evals/builds reach tens of GB, get
        MemoryHigh/Max/SwapMax, so their runaway dies in its own cgroup.
@@ -168,9 +173,11 @@ in
     ManagedOOMSwap = "kill";
   };
   systemd.services."container@geninf-space".serviceConfig.OOMScoreAdjust = 300;
-  # T3 (header). Declared, so a switch restarts both units: nix-daemon's
-  # running builds survive (KillMode=process), infra-space restarts.
-  systemd.services."container@infra-space".serviceConfig.OOMScoreAdjust = 700;
+  # T1 for infra-space's gateways, its heavy nix raises itself to T3;
+  # T3 for builds (header). Declared, so a switch restarts both units:
+  # nix-daemon's running builds survive (KillMode=process), infra-space
+  # restarts.
+  systemd.services."container@infra-space".serviceConfig.OOMScoreAdjust = -100;
   systemd.services.nix-daemon.serviceConfig.OOMScoreAdjust = 800;
 
   # fpv's own work (its CI, headless Chromiums, liftoff services) runs in
