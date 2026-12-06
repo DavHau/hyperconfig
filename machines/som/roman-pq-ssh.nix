@@ -29,14 +29,28 @@ let
     hostKey = net.pqHostKeys.${r.name} or null;
   }) (lib.filter (r: r ? pqSsh) net.routers);
   # nas over zt-eu, som's only route to it (nothing to the old zt "home"
-  # net); its zt-eu ULA from clan's var, stable with its node id.
-  nas = {
-    name = "nas";
-    address = readVar "shared/zerotier-ip-nas-zt-eu/ip";
-    port = 22;
-    user = agent;
-    hostKey = readVar "per-machine/nas/openssh/ssh.id_ed25519.pub";
-  };
+  # net); its zt-eu ULA from clan's var, stable with its node id. Once
+  # Roman's container slot on nas is live (../nas/roman-slot), `ssh nas`
+  # lands there instead: the slot's casa ULA (routed over zt-eu via the
+  # casa router) and its own host key.
+  romanSlot = import ../nas/roman-slot/data.nix;
+  nas =
+    if romanSlot.live then
+      {
+        name = "nas";
+        address = romanSlot.ipv6;
+        port = 22;
+        user = agent;
+        hostKey = readVar "per-machine/nas/roman-slot-ssh-host/ssh_host_ed25519_key.pub";
+      }
+    else
+      {
+        name = "nas";
+        address = readVar "shared/zerotier-ip-nas-zt-eu/ip";
+        port = 22;
+        user = agent;
+        hostKey = readVar "per-machine/nas/openssh/ssh.id_ed25519.pub";
+      };
   hosts = routers ++ [ nas ];
   # known_hosts form: the bare address on 22, [address]:port otherwise.
   knownName = h: if h.port == 22 then h.address else "[${h.address}]:${toString h.port}";

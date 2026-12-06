@@ -529,7 +529,19 @@ let
             dd if="$f" iflag=nofollow status=none >>${slotKeys name}
           done''}
 
-      install -d -m 0755 /var/lib/container-slots ${hostKeysDir} ${keyDir}
+      install -d -m 0755 /var/lib/container-slots ${hostKeysDir} ${keyDir}${lib.optionalString (slot.hostKeyFile != null) ''
+
+        # A fixed host key (a secret file of this host's, e.g. a clan var):
+        # copied over the generated one at every start, so clients can pin
+        # it before the slot ever ran.
+        if [ -L ${lib.escapeShellArg slot.hostKeyFile} ] || [ ! -s ${lib.escapeShellArg slot.hostKeyFile} ]; then
+          echo "container-slots: ${name}: hostKeyFile ${slot.hostKeyFile} is missing or a symlink, not starting" >&2
+          exit 1
+        fi
+        install -m 0600 ${lib.escapeShellArg slot.hostKeyFile} ${keyDir}/ssh_host_ed25519_key.new
+        ssh-keygen -y -f ${keyDir}/ssh_host_ed25519_key.new >${keyDir}/ssh_host_ed25519_key.pub.new
+        mv ${keyDir}/ssh_host_ed25519_key.new ${keyDir}/ssh_host_ed25519_key
+        mv ${keyDir}/ssh_host_ed25519_key.pub.new ${keyDir}/ssh_host_ed25519_key.pub''}
       if [ ! -s ${keyDir}/ssh_host_ed25519_key ] || [ ! -s ${keyDir}/ssh_host_ed25519_key.pub ]; then
         rm -f ${keyDir}/ssh_host_ed25519_key ${keyDir}/ssh_host_ed25519_key.pub
         ssh-keygen -q -t ed25519 -N "" -C ${name} -f ${keyDir}/ssh_host_ed25519_key
@@ -659,6 +671,12 @@ let
         type = types.listOf types.str;
         default = [ ];
         description = "Runtime paths of further authorized_keys files for root in this slot's bootstrap system (keys made at runtime), appended to deployKeys at every start. Each must be a regular file owned by root (not a symlink), or the slot does not start.";
+      };
+      hostKeyFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/vars/slot-ssh-host/ssh_host_ed25519_key";
+        description = "Runtime path of a fixed ed25519 host key for the slot (a secret file of this host, never a store path), used instead of the one generated here, so clients can pin it in advance. null: generated once on first start.";
       };
       autoStart = mkOption {
         type = types.bool;

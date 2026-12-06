@@ -11,14 +11,9 @@
 # internet (nas.bruch-bu.de, the casa router forwards tcp/22), only from
 # the Agave host's egress address (agave-app-01,
 # ../../modules/nixos/spaces/geninf-space.nix).
+# The key lines: ./roman-agent-ssh-keys.nix (also his container slot's,
+# ./roman-slot).
 { config, lib, ... }:
-let
-  readVar = p: lib.trim (builtins.readFile "${config.clan.core.settings.directory}/vars/${p}/value");
-  agaveEgress = "2.31.31.53";
-in
 {
-  users.users.roman.openssh.authorizedKeys.keys = [
-    ''from="${readVar "shared/zerotier-ip-som-zt-eu/ip"}",restrict,pty ${readVar "per-machine/som/hermes-agent-ssh-roman/key.pub"}''
-    ''from="${agaveEgress}",restrict,pty ${(import ../../modules/nixos/users/roman-keys.nix).agave}''
-  ];
+  users.users.roman.openssh.authorizedKeys.keys = import ./roman-agent-ssh-keys.nix { inherit config lib; };
 }

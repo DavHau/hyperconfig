@@ -21,6 +21,7 @@
       # ./sync-from-manu.nix
       ./users.nix
       ./roman-agent-ssh.nix
+      ./roman-slot
       ./file-browser-roman.nix
       ./firewall.nix
       ./self-heal.nix
