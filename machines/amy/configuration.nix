@@ -188,6 +188,6 @@
   '';
   programs.ssh.knownHosts.roman-laptop = {
     hostNames = [ "roman-laptop" "fde6:a1d6:5b10:ba50:2499:9349:278f:6f8c" "10.194.0.128" ];
-    publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAThvjjAjRhmlOb7GGhsZ0FJwwITESQyLCarie12nzFT";
+    publicKey = (import ../../modules/nixos/users/roman-keys.nix).computer-a-host;
   };
 }
