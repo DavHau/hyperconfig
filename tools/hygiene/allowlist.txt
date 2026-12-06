@@ -43,7 +43,6 @@ dangling machines/som/hermes-agents.nix ./hyperhermes        # the repo's hyperh
 
 # generators: names that guard existing secrets; renaming means moving the
 # secret (CONVENTIONS.md: never rename a var that guards a disk).
-sshkey modules/nixos/agent-user.nix                 # defines the agent@amy key (the fleet `agent` user's registry)
 
 # dangling: paths in other repos, named with their repo.
 dangling modules/nixos/teamclaude-gateway/default.nix docs/*  # project-zero's tree (../geninf/project-zero)

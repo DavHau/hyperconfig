@@ -20,7 +20,7 @@
 { config, options, lib, pkgs, ... }:
 let
   # amy: ~/.ssh/id_ed25519_github1.pub — the key sbox mounts into sandboxes.
-  pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM7ptVA/R16UvtWJD3VfJUWdEL2nzonoFRz2Na6lg+UU agent@amy";
+  pubKey = import ./users/agent-keys.nix;
   privKey = config.clan.core.vars.generators.agent-ssh.files."id_ed25519";
   pubFile = pkgs.writeText "agent-id_ed25519.pub" (pubKey + "\n");
 in

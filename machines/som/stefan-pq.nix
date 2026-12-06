@@ -5,7 +5,7 @@
   services.container-slots.slots.stefan-pq = {
     id = 24;
     mode = "isolated";
-    deployKeys = import ../../modules/nixos/users/stefan-keys.nix;
+    deployKeys = (import ../../modules/nixos/users/stefan-keys.nix).login;
     # Reads land on bam as slot-stefan-pq:vault-ro, which bam's ACLs admit
     # read-only on /vault/parquet only (../../modules/nixos/vault-ids.nix).
     shares."/vault/parquet" = {
