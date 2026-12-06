@@ -43,6 +43,8 @@ dangling machines/som/hermes-agents.nix ./hyperhermes        # the repo's hyperh
 
 # generators: names that guard existing secrets; renaming means moving the
 # secret (CONVENTIONS.md: never rename a var that guards a disk).
+generator modules/nixos/tang-server.nix tang        # tang servers' keys: every tang-bound disk (*-tang JWEs) unlocks with them
+generator modules/nixos/storagebox.nix storagebox   # Storage Box password guarding bam's offsite backups
 
 # dangling: paths in other repos, named with their repo.
 dangling modules/nixos/teamclaude-gateway/default.nix docs/*  # project-zero's tree (../geninf/project-zero)

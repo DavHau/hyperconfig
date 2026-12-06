@@ -24,12 +24,12 @@ in
       lib.types.submodule (
         { config, ... }:
         {
-          options.openrouter = lib.mkEnableOption "the shared openrouter/apikey var as the agent's OPENROUTER_API_KEY";
+          options.openrouter = lib.mkEnableOption "the shared openrouter-api-key/apikey var as the agent's OPENROUTER_API_KEY";
           config.secretEnv = {
             P0_API_KEY = vars.inference-api-key.files.token.path;
           }
           // lib.optionalAttrs config.openrouter {
-            OPENROUTER_API_KEY = vars.openrouter.files.apikey.path;
+            OPENROUTER_API_KEY = vars.openrouter-api-key.files.apikey.path;
           };
         }
       )
@@ -39,7 +39,7 @@ in
   config = {
     clan.core.vars.generators = {
       inference-api-key.files.token.restartUnits = map hermesAgent (lib.attrNames agents);
-      openrouter.files.apikey.restartUnits = map hermesAgent (
+      openrouter-api-key.files.apikey.restartUnits = map hermesAgent (
         lib.attrNames (lib.filterAttrs (_: a: a.openrouter) agents)
       );
     };

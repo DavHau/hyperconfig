@@ -139,13 +139,13 @@ in
     };
     apiKeyFile = mkOption {
       type = types.str;
-      default = config.clan.core.vars.generators.porkbun.files.apikey.path;
-      defaultText = "the shared porkbun clan var";
+      default = config.clan.core.vars.generators.porkbun-api.files.apikey.path;
+      defaultText = "the shared porkbun-api clan var";
     };
     secretKeyFile = mkOption {
       type = types.str;
-      default = config.clan.core.vars.generators.porkbun.files.secretkey.path;
-      defaultText = "the shared porkbun clan var";
+      default = config.clan.core.vars.generators.porkbun-api.files.secretkey.path;
+      defaultText = "the shared porkbun-api clan var";
     };
     package = mkOption {
       type = types.package;
@@ -168,7 +168,7 @@ in
     }) flat;
 
     # Shared var, same definition as ../dyndns-porkbun.nix.
-    clan.core.vars.generators.porkbun = {
+    clan.core.vars.generators.porkbun-api = {
       share = true;
       prompts.apikey.type = "hidden";
       prompts.apikey.persist = true;

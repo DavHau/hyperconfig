@@ -240,7 +240,7 @@ pkgs.testers.runNixOSTest {
 
       clan.core.vars.generators.inference-api-key.files.token = { };
       clan.core.vars.generators.teamclaude-api-key.files.key = { };
-      clan.core.vars.generators.openrouter.files.apikey = { };
+      clan.core.vars.generators.openrouter-api-key.files.apikey = { };
       environment.etc = {
         "test-vars/infra-space-ssh/id_ed25519" = secret (isKeys + "/infra-space");
         "test-vars/infra-space-github/id_ed25519" = fake "infra-space-github";
@@ -249,7 +249,7 @@ pkgs.testers.runNixOSTest {
         "test-vars/infra-space-hostkey/ssh_host_ed25519_key" = secret (isKeys + "/hostkey-memberA");
         "test-vars/inference-api-key/token" = fake "p0-token";
         "test-vars/teamclaude-api-key/key" = fake "teamclaude-key";
-        "test-vars/openrouter/apikey" = fake "openrouter-key";
+        "test-vars/openrouter-api-key/apikey" = fake "openrouter-key";
         "test-vars/space-geninf-space-hostkey/ssh_host_ed25519_key" = secret (
           keys + "/hostkey-geninf-space"
         );

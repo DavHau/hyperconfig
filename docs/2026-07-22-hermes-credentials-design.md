@@ -19,7 +19,7 @@ The dashboard token travels a parallel bespoke path (`dashboard.env` +
 Per-secret systemd credentials, end to end, using only native mechanisms:
 
 ```
-per-secret clan vars (openrouter/apikey, telegram/token, telegram/allowed_users)
+per-secret clan vars (openrouter-api-key/apikey, telegram/token, telegram/allowed_users)
   → host drop-in: systemd.services."microvm@hermes-<user>".serviceConfig
       .LoadCredential = [ "<NAME>:<var path>" ]
   → guest cfg: microvm.credentialFiles.<NAME> =
@@ -56,7 +56,7 @@ replaced by:
 ```nix
 users.<u>.secretEnv = {
   # env var name → host secret file path (raw value, no KEY= prefix)
-  OPENROUTER_API_KEY     = <clan vars openrouter/apikey path>;
+  OPENROUTER_API_KEY     = <clan vars openrouter-api-key/apikey path>;
   TELEGRAM_BOT_TOKEN     = <clan vars telegram/token path>;
   TELEGRAM_ALLOWED_USERS = <clan vars telegram/allowed_users path>;
 };

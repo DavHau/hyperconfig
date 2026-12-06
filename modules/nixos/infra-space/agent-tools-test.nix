@@ -163,7 +163,7 @@ pkgs.testers.runNixOSTest {
       clan.core.vars.generators = {
         inference-api-key.files.token = { };
         teamclaude-api-key.files.key = { };
-        openrouter.files.apikey = { };
+        openrouter-api-key.files.apikey = { };
       };
 
       # A host agent with its own mailbox (none of its units run).
@@ -258,7 +258,7 @@ pkgs.testers.runNixOSTest {
         "test-vars/agave-geninf-ro/id_ed25519" = secret "not a key\n";
         "test-vars/inference-api-key/token" = secret "test-p0-token\n";
         "test-vars/teamclaude-api-key/key" = secret "test-teamclaude\n";
-        "test-vars/openrouter/apikey" = secret "test-openrouter\n";
+        "test-vars/openrouter-api-key/apikey" = secret "test-openrouter\n";
         "test-vars/mail/master" = secret "test-master-secret";
         "test-vars/mail/hook" = secret "test-hook-secret";
         "test-vars/mail/lmtp" = secret "test-lmtp-secret";

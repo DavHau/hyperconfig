@@ -33,8 +33,8 @@
     acme = {
       dnsProvider = "porkbun";
       credentialFiles = {
-        PORKBUN_API_KEY_FILE = config.clan.core.vars.generators.porkbun.files.apikey.path;
-        PORKBUN_SECRET_API_KEY_FILE = config.clan.core.vars.generators.porkbun.files.secretkey.path;
+        PORKBUN_API_KEY_FILE = config.clan.core.vars.generators.porkbun-api.files.apikey.path;
+        PORKBUN_SECRET_API_KEY_FILE = config.clan.core.vars.generators.porkbun-api.files.secretkey.path;
       };
       email = "info@davhau.com";
       # Let's Encrypt only, by DNS-01 only. Without issuewild the issue

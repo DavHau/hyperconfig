@@ -83,14 +83,16 @@ in {
     };
   };
 
-  clan.core.vars.generators.nextcloud = {
-    files.admin-password.secret = true;
+  # The nextcloud admin's password, a record only: no service reads it
+  # (services.nextcloud.config.adminpassFile is gone upstream).
+  clan.core.vars.generators.nextcloud-admin = {
+    files.password.secret = true;
     runtimeInputs = [
       pkgs.xkcdpass
     ];
 
     script =''
-      xkcdpass --numwords 4 --delimiter - --count 1 | tr -d "\n" > "$out"/admin-password
+      xkcdpass --numwords 4 --delimiter - --count 1 | tr -d "\n" > "$out"/password
     '';
   };
 

@@ -39,12 +39,12 @@
 #               static client key `hyperconfig`). Generated, shared. Rotate:
 #                 clan vars generate som --generator teamclaude-api-key --regenerate
 #               and deploy som plus every machine importing this module.
-#   openrouter  the shared OpenRouter key; the var (`openrouter/apikey`,
+#   openrouter  the shared OpenRouter key; the var (`openrouter-api-key/apikey`,
 #               prompted) is declared in ./pi-chat-openrouter.nix. One key
 #               for the desktops, the containers and som's hermes agents (a
 #               decision: spend is not attributable per context; keep a
 #               credit limit on it in OpenRouter). Rotate:
-#                 clan vars generate som --generator openrouter --regenerate
+#                 clan vars generate som --generator openrouter-api-key --regenerate
 #               then deploy som, amy and vit.
 { config, lib, pkgs, options, ... }:
 let
@@ -191,7 +191,7 @@ in
           file = "key";
         };
         openrouter = {
-          generator = "openrouter";
+          generator = "openrouter-api-key";
           file = "apikey";
         };
       };

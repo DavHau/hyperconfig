@@ -205,6 +205,20 @@ in
     '';
   };
 
+  options.hyper.teamclaudeGateway.generatedClients = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    example = [ "nmm" ];
+    description = ''
+      Static clients whose key this module generates: each name gets the
+      per-machine generator `teamclaude-<name>` (file `key`, a
+      subscription-token-shaped random key) and the clientKeys entry `<name>`. For clients outside this
+      repo (a container slot's own flake) that read the key from the var's
+      path. No restartUnits: the consumer picks a rotated key up at its own
+      next restart.
+    '';
+  };
+
   options.hyper.teamclaudeGateway.upstreamAccounts = lib.mkOption {
     type = lib.types.attrsOf (
       lib.types.submodule {
@@ -239,14 +253,26 @@ in
   };
 
   config = {
-    hyper.teamclaudeGateway.clientKeys.hyperconfig = "teamclaude-api-key";
+    hyper.teamclaudeGateway.clientKeys = {
+      hyperconfig = "teamclaude-api-key";
+    }
+    // lib.genAttrs cfg.generatedClients (name: "teamclaude-${name}");
 
     hyper.teamclaudeGateway.upstreamAccounts.fallback = {
       generator = "teamclaude-fallback-gateway";
       maxUsage = null;
     };
 
-    clan.core.vars.generators = {
+    clan.core.vars.generators = lib.listToAttrs (map (name: lib.nameValuePair "teamclaude-${name}" {
+      # The `sk-ant-oat01-` prefix is load-bearing, as for every gateway key
+      # (../provider-keys.nix): omp presents as Claude Code only when its
+      # key looks like a subscription token.
+      runtimeInputs = [ pkgs.openssl ];
+      script = ''
+        printf 'sk-ant-oat01-%s' "$(openssl rand -hex 32)" > "$out/key"
+      '';
+      files.key.secret = true;
+    }) cfg.generatedClients) // {
       # The fallback gateway: its URL, and our key for it. A persisted prompt
       # IS the file, so each holds exactly the value.
       teamclaude-fallback-gateway.prompts = {
@@ -480,8 +506,8 @@ in
       dnsProvider = "porkbun";
       group = "nginx";
       credentialFiles = {
-        PORKBUN_API_KEY_FILE = config.clan.core.vars.generators.porkbun.files.apikey.path;
-        PORKBUN_SECRET_API_KEY_FILE = config.clan.core.vars.generators.porkbun.files.secretkey.path;
+        PORKBUN_API_KEY_FILE = config.clan.core.vars.generators.porkbun-api.files.apikey.path;
+        PORKBUN_SECRET_API_KEY_FILE = config.clan.core.vars.generators.porkbun-api.files.secretkey.path;
       };
     };
 

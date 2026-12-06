@@ -1,6 +1,6 @@
 # Dynamic DNS through the Porkbun API: a timer keeps the A/AAAA records in
 # services.porkbun.ipv{4,6}Entries pointed at this machine's address. API
-# keys: the shared `porkbun` generator (also used by ./porkbun-records).
+# keys: the shared `porkbun-api` generator (also used by ./porkbun-records).
 # services.porkbun.absentEntries are deleted on every run: dropping an entry
 # from the lists above only stops updating it, the record stays published.
 {config, lib, pkgs, ...}:
@@ -30,7 +30,7 @@ in
   };
 
   config = {
-    clan.core.vars.generators.porkbun = {
+    clan.core.vars.generators.porkbun-api = {
       share = true;
       prompts.apikey.type = "hidden";
       prompts.apikey.persist = true;
@@ -60,8 +60,8 @@ in
           echo "Updating entry: $entry"
           curl --silent --show-error "https://api.porkbun.com/api/json/v3/dns/editByNameType/''${entry}" -d "
             {
-              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.apikey.path})\",
-              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.secretkey.path})\",
+              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.apikey.path})\",
+              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.secretkey.path})\",
               \"content\": \"$ipv4\"
             }
           "
@@ -74,8 +74,8 @@ in
           echo "Updating entry: $entry"
           curl --silent --show-error "https://api.porkbun.com/api/json/v3/dns/editByNameType/''${entry}" -d "
             {
-              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.apikey.path})\",
-              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.secretkey.path})\",
+              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.apikey.path})\",
+              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.secretkey.path})\",
               \"content\": \"$ipv6\"
             }
           "
@@ -86,8 +86,8 @@ in
           echo "Deleting entry (if present): $entry"
           curl --silent --show-error "https://api.porkbun.com/api/json/v3/dns/deleteByNameType/''${entry}" -d "
             {
-              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.apikey.path})\",
-              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun.files.secretkey.path})\"
+              \"apikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.apikey.path})\",
+              \"secretapikey\": \"$(cat ${config.clan.core.vars.generators.porkbun-api.files.secretkey.path})\"
             }
           " || true
           echo

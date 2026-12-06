@@ -5,7 +5,6 @@
   config,
   inputs,
   lib,
-  pkgs,
   ...
 }:
 {
@@ -100,7 +99,7 @@
     slots.asof-agents = {
       id = 3;
       mode = "lan";
-      # The nmm agents' TeamClaude client key (generator below), as the
+      # The nmm agents' TeamClaude client key (var teamclaude-nmm), as the
       # guest's system credential teamclaude-key: the service running
       # their omp takes it with LoadCredential = "teamclaude-key", so the
       # key is never copied in by hand.
@@ -109,21 +108,11 @@
   };
 
   # The asof-agents slot (nmm's `agents` machine, deployed from its own
-  # flake) gets its own gateway client, so it can be revoked or rotated
-  # alone. No restartUnits: restarting the slot would end the swarm's
-  # sessions, so a rotated key reaches the slot at its next restart of
-  # container@asof-agents. The `sk-ant-oat01-` prefix is load-bearing, as
-  # for every gateway key (../../modules/nixos/provider-keys.nix): omp
-  # presents as Claude Code only when its key looks like a subscription
-  # token.
-  hyper.teamclaudeGateway.clientKeys.nmm = "teamclaude-nmm";
-  clan.core.vars.generators.teamclaude-nmm = {
-    runtimeInputs = [ pkgs.openssl ];
-    script = ''
-      printf 'sk-ant-oat01-%s' "$(openssl rand -hex 32)" > "$out/key"
-    '';
-    files.key.secret = true;
-  };
+  # flake) gets its own gateway client (generator teamclaude-nmm, declared
+  # by the gateway module), so it can be revoked or rotated alone. A
+  # rotated key reaches the slot at its next restart of
+  # container@asof-agents.
+  hyper.teamclaudeGateway.generatedClients = [ "nmm" ];
 
   # Slots move onto their datasets one at a time: opt in, deploy, then
   # `slot-storage-migrate <slot>` (hyperhermes container-slots-storage).

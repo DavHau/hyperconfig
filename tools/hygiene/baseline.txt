@@ -1,10 +1,4 @@
 # Known hygiene debt (tools/hygiene/hygiene.py --update-baseline).
 # <kind> <path> <detail>; the check fails only on entries not listed here.
 # Shrink it by fixing things; grow it only with a reason in the commit body.
-generator machines/bam/nextcloud.nix nextcloud
-generator modules/nixos/dyndns-porkbun.nix porkbun
-generator modules/nixos/pi-chat-openrouter.nix openrouter
-generator modules/nixos/porkbun-records/default.nix porkbun
-generator modules/nixos/storagebox.nix storagebox
-generator modules/nixos/tang-server.nix tang
 sshkey machines/vit/agent-root-key.nix 32c38694c56c

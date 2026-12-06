@@ -90,6 +90,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.tangClient: modules/nixos/tang-client.nix
 - hyper.tangServer: modules/nixos/tang-server.nix
 - hyper.teamclaudeGateway.clientKeys: modules/nixos/teamclaude-gateway/default.nix
+- hyper.teamclaudeGateway.generatedClients: modules/nixos/teamclaude-gateway/default.nix
 - hyper.teamclaudeGateway.upstreamAccounts: modules/nixos/teamclaude-gateway/default.nix
 - hyper.textfileMetrics: modules/nixos/textfile-metrics.nix
 - hyper.toolchainCacheDirs: modules/nixos/toolchain-cache-dirs/default.nix
@@ -198,13 +199,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - luks-tang: modules/nixos/luks-unlock/default.nix
 - maker-1: machines/edi/reverse-proxy-maker.nix
 - mullvad-egress: modules/nixos/mullvad-egress/default.nix
-- nextcloud: machines/bam/nextcloud.nix
+- nextcloud-admin: machines/bam/nextcloud.nix
 - nix-cache-${instanceName}: modules/clan/nix-cache/default.nix
 - nix-ssh-client: modules/nixos/nix-ssh-client.nix
-- openrouter: modules/nixos/pi-chat-openrouter.nix
+- openrouter-api-key: modules/nixos/pi-chat-openrouter.nix
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
-- porkbun: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
+- porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
 - remote-building-${instanceName}: modules/clan/remote-building/default.nix
 - router-ais: modules/nixos/router-ais.nix
 - router-cm-beryl: modules/nixos/router-cm-beryl.nix
@@ -213,7 +214,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - storagebox: modules/nixos/storagebox.nix
 - tang: modules/nixos/tang-server.nix
 - teamclaude-api-key: modules/nixos/provider-keys.nix
-- teamclaude-nmm: machines/som/container-slots.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - url: flake.nix

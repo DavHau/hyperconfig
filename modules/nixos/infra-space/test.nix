@@ -318,7 +318,7 @@ let
       # ../pi-chat-openrouter.nix declare on som and amy
       clan.core.vars.generators.inference-api-key.files.token = { };
       clan.core.vars.generators.teamclaude-api-key.files.key = { };
-      clan.core.vars.generators.openrouter.files.apikey = { };
+      clan.core.vars.generators.openrouter-api-key.files.apikey = { };
 
       # A later deploy of som (memberA): a change of the guest alone,
       # switched in place, and one of the host's side of the container (an
@@ -359,7 +359,7 @@ let
         "test-vars/infra-space-hostkey/ssh_host_ed25519_key" = secret (keys + "/hostkey-${me}");
         "test-vars/inference-api-key/token" = secret (pkgs.writeText "p0-token" "test-p0-token\n");
         "test-vars/teamclaude-api-key/key" = secret (pkgs.writeText "teamclaude-key" "sk-ant-oat01-test\n");
-        "test-vars/openrouter/apikey" = secret (pkgs.writeText "openrouter-key" "sk-or-test-key\n");
+        "test-vars/openrouter-api-key/apikey" = secret (pkgs.writeText "openrouter-key" "sk-or-test-key\n");
         "test-vars/oidc/secret" = secret (pkgs.writeText "oidc" "test-client-secret\n");
       };
     };

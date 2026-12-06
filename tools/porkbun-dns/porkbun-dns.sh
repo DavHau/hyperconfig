@@ -24,8 +24,8 @@
 # print porkbun's records as JSON.
 #
 # Credentials: PORKBUN_API_KEY / PORKBUN_SECRET_KEY if set, otherwise the
-# shared `porkbun` clan var (the one dyndns-porkbun.nix uses), read with
-# `clan vars get $PORKBUN_MACHINE porkbun/...` (default machine: edi; run
+# shared `porkbun-api` clan var (the one dyndns-porkbun.nix uses), read with
+# `clan vars get $PORKBUN_MACHINE porkbun-api/...` (default machine: edi; run
 # inside the hyperconfig checkout). Keys are only ever passed to curl in
 # the request body. PORKBUN_API_URL overrides the API base (for tests).
 
@@ -110,8 +110,8 @@ case $cmd in
 esac
 
 machine=${PORKBUN_MACHINE:-edi}
-apikey=${PORKBUN_API_KEY:-$(clan vars get "$machine" porkbun/apikey)}
-secretkey=${PORKBUN_SECRET_KEY:-$(clan vars get "$machine" porkbun/secretkey)}
+apikey=${PORKBUN_API_KEY:-$(clan vars get "$machine" porkbun-api/apikey)}
+secretkey=${PORKBUN_SECRET_KEY:-$(clan vars get "$machine" porkbun-api/secretkey)}
 [ -n "$apikey" ] && [ -n "$secretkey" ] || die "no porkbun credentials"
 
 if [ "$cmd" = list ]; then

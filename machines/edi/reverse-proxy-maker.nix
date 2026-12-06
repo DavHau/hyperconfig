@@ -65,8 +65,8 @@ in
     # lego reads any var's _FILE twin; the acme module passes these via systemd
     # LoadCredential (read as root, so root-owned clan secrets are fine).
     credentialFiles = {
-      "PORKBUN_API_KEY_FILE" = config.clan.core.vars.generators.porkbun.files.apikey.path;
-      "PORKBUN_SECRET_API_KEY_FILE" = config.clan.core.vars.generators.porkbun.files.secretkey.path;
+      "PORKBUN_API_KEY_FILE" = config.clan.core.vars.generators.porkbun-api.files.apikey.path;
+      "PORKBUN_SECRET_API_KEY_FILE" = config.clan.core.vars.generators.porkbun-api.files.secretkey.path;
     };
     # Reload nginx once the real cert replaces the boot-time self-signed one.
     reloadServices = [ "nginx.service" ];

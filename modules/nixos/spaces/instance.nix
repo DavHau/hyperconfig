@@ -90,7 +90,7 @@ let
   allCredentials = credentials // {
     p0-api-key = vars.inference-api-key.files.token.path;
     teamclaude-api-key = vars.teamclaude-api-key.files.key.path;
-    openrouter-api-key = vars.openrouter.files.apikey.path;
+    openrouter-api-key = vars.openrouter-api-key.files.apikey.path;
   };
 in
 lib.mkMerge [
@@ -122,7 +122,7 @@ lib.mkMerge [
     clan.core.vars.generators = {
       inference-api-key.files.token.restartUnits = [ containerUnit ];
       teamclaude-api-key.files.key.restartUnits = [ containerUnit ];
-      openrouter.files.apikey.restartUnits = [ containerUnit ];
+      openrouter-api-key.files.apikey.restartUnits = [ containerUnit ];
       ${hostKeyGenerator} = {
         files.ssh_host_ed25519_key.restartUnits = [ containerUnit ];
         files."ssh_host_ed25519_key.pub".secret = false;
