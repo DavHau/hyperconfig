@@ -107,6 +107,10 @@ let
     # ./agents.nix). Order-free: web_server.py's uvicorn builder and
     # post-bind arming, web_server_idle_exit.py, a config default.
     ./patches/hermes-dashboard-idle-exit.patch
+    # web_extract's optional `country` for backends that support it (the
+    # local-extract plugin with a residential proxy, ../browser/web-extract).
+    # Order-free: web_tools.py, web_tools_extract.py, code_execution_tool.py.
+    ./patches/hermes-web-extract-country.patch
   ];
   patchHermesWheel = _final: prev: {
     hermes-agent = prev.hermes-agent.overrideAttrs (old: {

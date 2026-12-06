@@ -1,0 +1,285 @@
+hermes v0.23.0: web_extract gets an optional `country` (ISO two letters), for
+extract backends that can fetch with an exit in a chosen country.
+
+Why: hyperhermes' local-extract backend fetches through the host's
+residential proxy (a blocked page retries through it by itself). Asking for
+a country used to need a second plugin tool, web_extract_residential: it
+was deferred behind tool_search, missing from execute_code's hermes_tools,
+and the model rarely found it. One parameter on the always-visible tool
+replaces it, in execute_code too.
+
+- tools/web_tools.py: WEB_EXTRACT_SCHEMA is unchanged; a
+  dynamic_schema_overrides adds `country` only when the active extract
+  provider's optional supports_extract_country() is true (generic provider
+  capability; no backend names). web_extract_tool(country=, task_id=)
+  refuses a malformed code and a country for a backend without the
+  capability; the handler passes args["country"] and the dispatcher's
+  task_id (so a backend can keep per-task state, e.g. a sticky exit).
+- tools/web_tools_extract.py: _extract_safe_urls/_dispatch_extract/
+  _fetch_with_rescue pass country and task_id (only those set, and only to
+  an extract() that takes them or **kwargs) to provider.extract. A country
+  fetch skips the extract cache (no read, no write: a country's view is not
+  the default one) and the keyless rescue (it would drop the country).
+- tools/code_execution_tool.py: hermes_tools.web_extract(urls,
+  char_limit=None, country=None) sends country; doc line updated.
+
+Order-free: touches only these three files, which no other patch in
+../package.nix changes.
+
+Test: hyperhermes checks.web-extract (schema with and without a
+supporting provider, country and task_id reaching the provider, cache
+bypass, the hermes_tools stub sending country).
+diff --git a/tools/code_execution_tool.py b/tools/code_execution_tool.py
+index 365645b0..371a7734 100644
+--- a/tools/code_execution_tool.py
++++ b/tools/code_execution_tool.py
+@@ -123,9 +123,9 @@ _TOOL_STUBS = {
+     "web_search": ("query: str, limit: int = 5",
+         '"""Search the web. Returns dict with data.web list of {url, title, description}."""',
+         '{"query": query, "limit": limit}'),
+-    "web_extract": ("urls: list, char_limit: int = None",
+-        '"""Extract content from URLs (no LLM summarization). Returns dict with results list of {url, title, content, error}. Pages over char_limit (default 15000) are head+tail truncated with the full text stored on disk; the content footer gives the path. content is markdown."""',
+-        '{"urls": urls, "char_limit": char_limit}'),
++    "web_extract": ("urls: list, char_limit: int = None, country: str = None",
++        '"""Extract content from URLs (no LLM summarization). Returns dict with results list of {url, title, content, error}. Pages over char_limit (default 15000) are head+tail truncated with the full text stored on disk; the content footer gives the path. content is markdown. country (ISO two letters, only where the extract backend supports it) fetches through its residential exit in that country; blocked pages already retry through it by themselves."""',
++        '{"urls": urls, "char_limit": char_limit, "country": country}'),
+     "read_file": ("path: str, offset: int = 1, limit: int = 2000",
+         '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines"."""',
+         '{"path": path, "offset": offset, "limit": limit}'),
+@@ -863,9 +863,10 @@ def _get_execution_mode() -> str:
+ _TOOL_DOC_LINES = [
+     ("web_search", "  web_search(query: str, limit: int = 5) -> dict\n"
+      "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
+-    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None) -> dict\n"
++    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None, country: str = None) -> dict\n"
+      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
+-     "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
++     "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer).\n"
++     "    country: ISO code, where web_extract offers it: fetch through the residential proxy with that exit (blocked pages already retry through it)."),
+     ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000) -> dict\n"
+      "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}"),
+     ("write_file", "  write_file(path: str, content: str) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
+diff --git a/tools/web_tools.py b/tools/web_tools.py
+index 02b9ef3f..5d3ea715 100644
+--- a/tools/web_tools.py
++++ b/tools/web_tools.py
+@@ -12,6 +12,7 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
+ import json
+ import logging
+ import os
++import re
+ from typing import List, Any, Optional
+ # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
+ _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
+@@ -389,18 +390,25 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
+     return slice_search_response(response_data, limit)
+ 
+ 
+-async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None) -> str:
++async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None,
++                           country: Optional[str] = None, task_id: Optional[str] = None) -> str:
+     """Extract clean page content (no LLM) from URLs via the configured backend.
+ 
+     Pages over ``char_limit`` (default web.extract_char_limit or 15000) are head+tail truncated with a footer
+     pointing at the stored full text; inline base64 images become ``[IMAGE: alt]``. URLs carrying secrets are
+     refused before any fetch; private-network URLs are blocked per entry. Returns JSON ``{"results": [...]}``.
++    ``country`` (ISO two letters) asks a backend whose ``supports_extract_country()`` is true to fetch with an
++    exit in that country (e.g. through a residential proxy); such fetches bypass the extract cache.
++    ``task_id`` reaches the backend so per-task state (a sticky exit) can follow the task.
+     """
++    if country is not None and not (isinstance(country, str) and re.fullmatch(r"[A-Za-z]{2}", country)):
++        return tool_error("country must be a two-letter ISO country code, e.g. TH, US, DE")
+     normalized_urls, normalized_indices, invalid_urls, blocked = _validate_extract_urls(urls)
+     if blocked is not None:
+         return blocked
+     debug_call_data = {
+-        "parameters": {"urls": normalized_urls, "format": format, "char_limit": char_limit}, "error": None,
++        "parameters": {"urls": normalized_urls, "format": format, "char_limit": char_limit, "country": country},
++        "error": None,
+         "pages_extracted": 0, "pages_truncated": 0, "original_response_size": 0, "final_response_size": 0,
+         "truncation_metrics": [], "processing_applied": [],
+     }
+@@ -425,7 +433,11 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+             provider, error_json = _resolve_extract_provider(backend)
+             if error_json is not None:
+                 return error_json
+-            results = await _extract_safe_urls(provider, safe_urls, format)
++            if country and not _provider_supports_country(provider):
++                return tool_error(f"country is not supported by the web extract backend {provider.name}; "
++                                  "call web_extract without it.")
++            results = await _extract_safe_urls(provider, safe_urls, format,
++                                               country=country.upper() if country else None, task_id=task_id)
+         # Reconstruct input order across invalid, blocked, and provider entries (providers preserve
+         # the order of the safe URL list they receive).
+         if invalid_urls or ssrf_blocked:
+@@ -452,6 +464,17 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+         return _finish_debug("web_extract_tool", debug_call_data, f"Error extracting content: {e!s}")
+ 
+ 
++def _provider_supports_country(provider) -> bool:
++    """Optional provider capability ``supports_extract_country()``: fetches with an exit in a chosen country."""
++    probe = getattr(provider, "supports_extract_country", None)
++    if not callable(probe):
++        return False
++    try:
++        return bool(probe())
++    except Exception:
++        return False
++
++
+ def _provider_is_ready(provider) -> bool:
+     """True when *provider* is keyed-available OR keyless-capable, without raising.
+ 
+@@ -562,12 +585,35 @@ registry.register(
+     check_fn=check_web_api_key, requires_env=_web_requires_env(), emoji="🔍",
+     max_result_size_chars=100_000,
+ )
++WEB_EXTRACT_COUNTRY_PROPERTY = {
++    "type": "string",
++    "pattern": "^[A-Za-z]{2}$",
++    "description": ("Fetch through this host's residential proxy with an exit in this country (ISO code, e.g. "
++                    "TH, US, DE; paid traffic). Blocked pages already retry through it by themselves; set it "
++                    "only to see a site as a visitor from that country, or to retry a block in another country."),
++}
++
++
++def _web_extract_schema_overrides():
++    """Offer ``country`` only when the active extract backend supports it (supports_extract_country)."""
++    try:
++        _ensure_web_plugins_loaded()
++        provider, error_json = _resolve_extract_provider(_get_extract_backend())
++    except Exception:
++        return None
++    if error_json is not None or provider is None or not _provider_supports_country(provider):
++        return None
++    params = dict(WEB_EXTRACT_SCHEMA["parameters"])
++    params["properties"] = {**params["properties"], "country": WEB_EXTRACT_COUNTRY_PROPERTY}
++    return {"parameters": params}
++
++
+ registry.register(
+     name="web_extract", toolset="web", schema=WEB_EXTRACT_SCHEMA,
+     handler=lambda args, **kw: web_extract_tool(
+         args.get("urls", [])[:5] if isinstance(args.get("urls"), list) else [], "markdown",
+-        char_limit=args.get("char_limit"),
++        char_limit=args.get("char_limit"), country=args.get("country") or None, task_id=kw.get("task_id"),
+     ),
+     check_fn=check_web_api_key, requires_env=_web_requires_env(), is_async=True, emoji="📄",
+-    max_result_size_chars=100_000,
++    max_result_size_chars=100_000, dynamic_schema_overrides=_web_extract_schema_overrides,
+ )
+diff --git a/tools/web_tools_extract.py b/tools/web_tools_extract.py
+index c07a75a6..127218f8 100644
+--- a/tools/web_tools_extract.py
++++ b/tools/web_tools_extract.py
+@@ -154,20 +154,33 @@ def _backend_failed_whole_batch(results: list[dict]) -> bool:
+     return bool(errors) and all(errors) and not any(is_origin_http_error(e) for e in errors)
+ 
+ 
+-async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[str]) -> tuple[list[dict], bool]:
++async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[str],
++                             **extra: Any) -> tuple[list[dict], bool]:
+     """Call ``provider.extract`` (async or sync-in-thread), with one-shot keyless rescue.
+ 
+     Rescue fires on a raised exception — including a dispatch timeout — or when the WHOLE batch
+     failed (backend outage, not per-page problems): an origin HTTP 4xx/5xx is the page's own answer,
+-    so a batch with one never triggers it. Returns ``(results, rescued)``.
++    so a batch with one never triggers it. Returns ``(results, rescued)``. ``extra`` (country,
++    task_id; only the ones set) goes to the provider; a ``country`` fetch is never rescued, since
++    the rescue backend would drop the country.
+     """
+     import inspect
+     timeout = _extract_timeout_seconds()
++    try:  # a narrow ``extract(urls, format=None)`` gets no extras it cannot take
++        params = inspect.signature(provider.extract).parameters
++        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
++            extra = {k: v for k, v in extra.items() if k in params}
++    except (TypeError, ValueError):
++        pass
++    if extra.get("country"):
++        _rescue_ok = lambda _p: False  # noqa: E731
++    else:
++        _rescue_ok = _rescue_eligible
+     try:
+         if inspect.iscoroutinefunction(provider.extract):
+-            coro = provider.extract(fetch_urls, format=format)
++            coro = provider.extract(fetch_urls, format=format, **extra)
+         else:  # sync extract() runs in a thread so network I/O never blocks the loop
+-            coro = asyncio.to_thread(provider.extract, fetch_urls, format=format)
++            coro = asyncio.to_thread(provider.extract, fetch_urls, format=format, **extra)
+         if timeout > 0:
+             results = await asyncio.wait_for(coro, timeout=timeout)
+         else:
+@@ -177,15 +190,15 @@ async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[s
+                        provider.name, timeout, len(fetch_urls))
+         failed = [_result_entry(u, f"Extract timed out after {timeout:.0f}s via {provider.name}")
+                   for u in fetch_urls]
+-        if not _rescue_eligible(provider):
++        if not _rescue_ok(provider):
+             return failed, False
+         return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, failed), True
+     except Exception as exc:
+-        if not _rescue_eligible(provider):
++        if not _rescue_ok(provider):
+             raise
+         failed = [_result_entry(u, str(exc)) for u in fetch_urls]
+         return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, failed), True
+-    if _backend_failed_whole_batch(results) and _rescue_eligible(provider):
++    if _backend_failed_whole_batch(results) and _rescue_ok(provider):
+         return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, results), True
+     return results, False
+ 
+@@ -227,14 +240,14 @@ async def _gate_final_urls(results: list[dict], requested: set[str]) -> list[dic
+     return gated
+ 
+ 
+-async def _dispatch_extract(provider, fetch_urls: list[str], format: Optional[str]) -> list[dict]:
++async def _dispatch_extract(provider, fetch_urls: list[str], format: Optional[str], **extra: Any) -> list[dict]:
+     """Fetch *fetch_urls* (with keyless rescue), re-gate redirect targets, then cache the passes.
+-    Rescued batches are never cached."""
++    Rescued batches and ``country`` fetches (a country's view is not the default one) are never cached."""
+     from tools.web_result_cache import extract_cache_put, extract_cache_record_final_url
+-    results, rescued = await _fetch_with_rescue(provider, fetch_urls, format)
++    results, rescued = await _fetch_with_rescue(provider, fetch_urls, format, **extra)
+     requested = set(fetch_urls)
+     results = await _gate_final_urls(results, requested)
+-    if rescued:
++    if rescued or extra.get("country"):
+         return results
+ 
+     # Cache each successful fetch under the REQUESTED url it reports as its own — never by list
+@@ -271,8 +284,10 @@ async def _cached_final_url_allowed(hit: dict, requested: str) -> bool:
+     return await async_is_safe_url(final_url)
+ 
+ 
+-async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[str]) -> list[dict]:
+-    """Serve cache hits, fetch the rest, and merge back in ``safe_urls`` order.
++async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[str],
++                             country: Optional[str] = None, task_id: Optional[str] = None) -> list[dict]:
++    """Serve cache hits, fetch the rest, and merge back in ``safe_urls`` order. With ``country`` every URL
++    is fetched (no cache read or write).
+ 
+     The disk cache (tools/web_result_cache.py) sits AFTER the secret-URL gate, SSRF gate, and provider
+     resolution, and is gated per-URL on the website policy — a hit skips only the vendor call, never a
+@@ -286,7 +301,8 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
+             _policy_block = _check_site(url)
+         except Exception:
+             _policy_block = None
+-        hit = extract_cache_get(url, format=format, provider=provider.name) if _policy_block is None else None
++        hit = (extract_cache_get(url, format=format, provider=provider.name)
++               if _policy_block is None and not country else None)
+         if hit is not None and not await _cached_final_url_allowed(hit, url):
+             hit = None  # a miss: the live fetch re-checks the redirect and refuses with blocked_by_policy
+         if hit is not None:
+@@ -297,8 +313,9 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
+ 
+     if not fetch_urls:
+         return [cached_results[i] for i in range(len(safe_urls))]
+-    logger.info("Web extract via %s: %d URL(s)", provider.name, len(fetch_urls))
+-    results = await _dispatch_extract(provider, fetch_urls, format)
++    logger.info("Web extract via %s: %d URL(s)%s", provider.name, len(fetch_urls), f" (country {country})" if country else "")
++    extra = {k: v for k, v in (("country", country), ("task_id", task_id)) if v}
++    results = await _dispatch_extract(provider, fetch_urls, format, **extra)
+     if not cached_results:
+         return results
+     return _merge_in_order(len(safe_urls), cached_results, fetch_positions, fetch_urls, results)
