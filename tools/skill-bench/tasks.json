@@ -26,7 +26,7 @@
         "all": [
           "machines/som/hermes-agents\\.nix",
           "machines/som/hermes-dashboards\\.nix",
-          "machines/som/configuration\\.nix",
+          "machines/som/container-slots\\.nix",
           "modules/nixos/vault-ids\\.nix",
           "modules/flake-parts/nixosConfigurations\\.nix"
         ],

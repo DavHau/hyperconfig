@@ -240,7 +240,7 @@ pkgs.testers.runNixOSTest {
         lanIPv4 = "192.168.8.0/24";
         ipv6Prefix = "2001:db8:1:2";
         deployKeys = [ ];
-        # as on som (machines/som/configuration.nix)
+        # as on som (machines/som/container-slots.nix)
         foreignMarks.ipv4-forward = config.hyper.ipv4Forward.returnMark;
         publicIPv4Interface = "wg-v4fwd";
         isolatedEgress = {

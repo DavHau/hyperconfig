@@ -26,7 +26,7 @@
 # | vault      | on      | off   | off       | /vault/parquet read-only (vault-ro), asof token  |
 # | gpu        | on      | off   | off       | an account on vit (GPU jobs, gpu-host skill)     |
 # | lan        | off     | off   | off       | LAN, ULA, link-local, multicast, yggdrasil       |
-# | slot       | on      | on    | off       | its own container slot (./configuration.nix)     |
+# | slot       | on      | on    | off       | its own container slot (./container-slots.nix)   |
 # | publish    | on      | on    | off       | published ports at <port>.<agent>.davhau.fyi     |
 #
 # Exceptions (Dave's decisions):

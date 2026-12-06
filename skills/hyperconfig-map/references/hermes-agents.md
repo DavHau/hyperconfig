@@ -8,7 +8,7 @@ Agents run natively on som via hyperhermes (`services.hyperhermes.agents.<name>`
 | `machines/som/hermes-agents-data.nix` | plain data read by som AND vit, EVERY agent: `uid` + `profile` (trusted/guest/untrusted; the profile table and exceptions are its header) or, without a profile, all 10 flags (teamclaude openrouter mail wallet rea vault gpu lan slot publish); per-agent overrides on top |
 | `machines/som/hermes-dashboards.nix` | agent -> pocket-id account, or a list of owning accounts (`accounts`), `domain` davhau.fyi, front door |
 | `machines/som/hermes-inference.nix` | models/providers (p0 Qwen, auxiliary vision/titles) |
-| `machines/som/configuration.nix` | `slotIds.<name>` (never reuse; 18 retired; also for slot-less agents), `slotNames` (>11 chars); slots for the data file's `slot` agents |
+| `machines/som/container-slots.nix` | `slotIds.<name>` (never reuse; 18 retired; also for slot-less agents), `slotNames` (>11 chars); slots for the data file's `slot` agents |
 | `modules/flake-parts/nixosConfigurations.nix` | pocket-id users (oidc instance, `roles.server.machines.edi.settings.users`), `groups = [ "hermes" ]`; clients derived via `hyperhermes.lib.sso.oidcClients` |
 | `modules/nixos/vault-ids.nix` | uid ladder (header), `hyper.vaultIds.deniedUsers` for no-vault agents |
 | `modules/nixos/hermes-agents-gpu-host.nix` | vit: one account per data-file agent, same uid |
@@ -26,7 +26,7 @@ it, open only the one entry you copy from.
 2. `hermes-agents.nix`: the entry.
 3. `hermes-dashboards.nix`: account mapping.
 4. `nixosConfigurations.nix`: pocket-id user (only for a new person).
-5. `configuration.nix`: `slotIds.<name>` (every agent, also slot-less ones).
+5. `container-slots.nix`: `slotIds.<name>` (every agent, also slot-less ones).
 6. `vault-ids.nix`: ladder comment; no-vault agent (guest, untrusted)
    into `deniedUsers` (som asserts it) + by hand on bam:
    `setfacl -m u:<uid>:--- /vault`.

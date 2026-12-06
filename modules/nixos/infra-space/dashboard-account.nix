@@ -5,7 +5,7 @@
 # https://<name>.<som's agent domain>/auth/callback; the account joins the
 # group), som publishes the dashboard at that name
 # (modules/flake-parts/nixosConfigurations.nix,
-# machines/som/configuration.nix). The same convention as som's agent
+# machines/som/infra-space.nix). The same convention as som's agent
 # dashboards (machines/som/hermes-dashboards.nix), kept apart from them:
 # this agent runs in the container, not on som, and has no serve ports.
 # The agent's hermes-self skill (./hermes.nix) names the account too.

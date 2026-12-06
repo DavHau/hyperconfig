@@ -1,6 +1,6 @@
 # Stefan's parquet container slot (not his agent's slot `stefan`): root
 # with his keys, /vault/parquet read-only. id 24, isolated, v6
-# 2405:9800:b901:94e3::5107:18 (container slots: ./configuration.nix).
+# 2405:9800:b901:94e3::5107:18 (container slots: ./container-slots.nix).
 {
   services.container-slots.slots.stefan-pq = {
     id = 24;

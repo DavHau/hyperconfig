@@ -9,7 +9,7 @@
 #              wire the same principal as dave elsewhere).
 #   `vault-parquet-rw` (gid 1107) read+write on /vault/parquet only.
 #              Members: slot-asof, slot-mm (som; the asof and mm container
-#              slots' shares, machines/som/configuration.nix).
+#              slots' shares, machines/som/container-slots.nix).
 #   `vault-ro` (gid 1103) read-only on /vault/parquet. Members: stefan,
 #              momentum, hsjobeki, dave-hermes, egg, pinpox, adam, j, willi, domi, rti, chris, b3x, joe, daniel, voice, fpv, janine, wiwo - each user's own
 #              module adds the group (users/*-vault.nix, *-hermes.nix);

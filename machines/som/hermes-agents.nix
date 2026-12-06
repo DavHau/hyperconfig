@@ -471,7 +471,7 @@ in
         lib.attrNames offVault
       );
       deniedReaders = lib.filter (name: denied ? ${name}) (lib.attrNames vaultReaders);
-      # The slot follows the data file's `slot` (./configuration.nix).
+      # The slot follows the data file's `slot` (./container-slots.nix).
       slotMismatch = lib.filter (name: agents.${name}.slot.enable != (data.${name}.slot or false)) (
         lib.attrNames agents
       );
@@ -506,7 +506,7 @@ in
   # clan's pocket-id: the inventory declares the clients sso.oidcClients
   # lists (from the same ./hermes-dashboards.nix; the serve ports' client
   # with one callback pattern per agent), and their secrets come from
-  # there. The exposure (domain, DNS, ACME) is in ./configuration.nix.
+  # there. The exposure (domain, DNS, ACME) is in ./exposure.nix.
   services.hyperhermes.sso = {
     enable = true;
     inherit (config.hyper.oidc) issuer;
@@ -610,7 +610,7 @@ in
     # contexts): at most 24 GB of som's 60.
     limits.totalMemoryMaxMB = 24576;
   };
-  # searx through the tunnel (./configuration.nix) reaches, off it, only
+  # searx through the tunnel (./egress.nix) reaches, off it, only
   # its own listener 127.0.0.1:8890 (replies to the agents) and the
   # tunnel's DNS on 127.0.0.153:53: no other loopback service, no LAN
   # (mullvad-egress's tunnelOnly: cgroup filter + nftables by uid).
@@ -631,7 +631,7 @@ in
 
   # Agents with `lan = false` (./hermes-agents-data.nix: every agent but
   # dave-hermes) reach no LAN at all (../../modules/nixos/zt-eu-lan-guard,
-  # imported by ./configuration.nix): no private/ULA/link-local/multicast
+  # imported by ./egress.nix): no private/ULA/link-local/multicast
   # range, no home LAN /64 or router WAN link (other slots, bam, the
   # routers), no yggdrasil (every fleet machine's open ports). What they
   # need stays: som's own addresses as limited below (TeamClaude, the

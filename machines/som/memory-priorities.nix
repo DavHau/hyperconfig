@@ -141,7 +141,7 @@ in
   services.hyperhermes.agents.fpv.paused = true;
 
   # The slots (memoryMax/memoryHigh/memorySwapMax of each go into
-  # ./configuration.nix once their budgets are settled). asof: its
+  # ./container-slots.nix once their budgets are settled). asof: its
   # essentials (T1) inherit -100; its batch jobs raise themselves (+500).
   # asof-agents: all T2 (+500). No oomd kill on slots (agent-slots.slice,
   # machine.slice) or user.slice: oomd descends to leaf cgroups unless

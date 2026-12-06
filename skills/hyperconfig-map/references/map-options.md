@@ -212,7 +212,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - storagebox: modules/nixos/storagebox.nix
 - tang: modules/nixos/tang-server.nix
 - teamclaude-api-key: modules/nixos/provider-keys.nix
-- teamclaude-nmm: machines/som/configuration.nix
+- teamclaude-nmm: machines/som/container-slots.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - url: flake.nix

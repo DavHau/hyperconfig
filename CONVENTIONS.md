@@ -61,7 +61,7 @@ of today's debt: new violations fail, old ones are paid down.
 |---|---|
 | uids/gids (NFS vault, agents, spaces, apps) | ladder in `modules/nixos/vault-ids.nix` header |
 | hermes agents on som (uid, owner) | `machines/som/hermes-agents-data.nix` |
-| container slots | `slotIds` in `machines/som/configuration.nix` |
+| container slots | `slotIds` in `machines/som/container-slots.nix` |
 | spaces (index, sshPort, uid, proxyUid) | `modules/nixos/spaces/registry.nix` |
 | isolated desktop apps (10.235.1 index) | `modules/nixos/dave-desktop/apps.nix` |
 | subnets and LAN sites | `home-networks/sites.nix` |

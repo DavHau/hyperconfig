@@ -105,7 +105,7 @@ the named owner and leave the copies to their unification.
   for all machines as an `importer` instance in nixosConfigurations.nix).
 - ids/uids ladder: header of `modules/nixos/vault-ids.nix`; hermes agent
   uids `machines/som/hermes-agents-data.nix`; slot ids
-  `machines/som/configuration.nix` (`slotIds`); spaces
+  `machines/som/container-slots.nix` (`slotIds`); spaces
   `modules/nixos/spaces/registry.nix` (port, uid, proxyUid, index).
 - per-user home datasets: `modules/nixos/entity-storage/default.nix`
   (`hyper.entityStorage`; entity-storage.service, wantedBy sysinit.target
