@@ -111,6 +111,11 @@ let
     # local-extract plugin with a residential proxy, ../browser/web-extract).
     # Order-free: web_tools.py, web_tools_extract.py, code_execution_tool.py.
     ./patches/hermes-web-extract-country.patch
+    # The backend's own resumes (startup, hermes-notify) use the Desktop
+    # app's deferred resume, so a long session's lineage is not refused;
+    # failed startup resumes are retried. After the resume and notify
+    # patches (session_auto_continue.py, agent_notify.py).
+    ./patches/hermes-resume-long-sessions.patch
   ];
   patchHermesWheel = _final: prev: {
     hermes-agent = prev.hermes-agent.overrideAttrs (old: {

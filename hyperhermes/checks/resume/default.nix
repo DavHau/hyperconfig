@@ -68,6 +68,8 @@ pkgs.testers.runNixOSTest {
         # Shorter than the deployed 60s, so the resume case does not wait
         # out a full drain.
         settings.dashboard.shutdown_drain_seconds = 20;
+        # The resume audit 30 s after each start instead of 15 min.
+        settings.desktop.auto_continue.audit_after_seconds = 30;
       };
       agents.${user2} = {
         uid = uid2;
@@ -78,6 +80,9 @@ pkgs.testers.runNixOSTest {
           max_concurrent_children = 20;
           independent_completions = true;
         };
+        # Low, so a session's compression lineage can cross it in the
+        # test (som: 20000 rows over weeks of compactions).
+        settings.sessions.max_resume_messages = 40;
       };
     };
 
@@ -155,7 +160,8 @@ pkgs.testers.runNixOSTest {
         wait_step("DRAIN-TEST", "tool-call")
         machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 10'")
         machine.succeed(f"systemctl restart {unit}")
-        assert machine.succeed("cat ${workspace}/drain.count").strip() == "ran"
+        drained = machine.succeed("cat ${workspace}/drain.count").strip()
+        assert drained == "ran", repr(drained)
         assert record("DRAIN-TEST") == ["tool-call", "after-tool"], record("DRAIN-TEST")
         assert sid not in marker_keys()
         print(rows(sid))
@@ -176,7 +182,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"systemctl start {unit}")
         wait_step("RESUME-TEST", "resume")
         # hermes logs to $HERMES_HOME/logs, not to the journal.
-        machine.succeed(f"grep -q 'startup resume: reopened session {sid}' ${hermesHome}/logs/agent.log")
+        machine.wait_until_succeeds(f"grep -q 'startup resume: reopened session {sid}' ${hermesHome}/logs/agent.log")
         machine.wait_until_succeeds(f"! grep -q {sid} {markers} 2>/dev/null", timeout=60)
         machine.wait_until_succeeds(
             "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
@@ -341,6 +347,53 @@ pkgs.testers.runNixOSTest {
         assert "outcome unknown" not in delivered and "TASK FAILED" not in delivered, delivered
         machine.succeed("test $(grep -c 'subagent re-dispatch: .* resumed as' ${hermesHome2}/logs/agent.log) -eq 2")
 
+    with subtest("a long profile session (lineage over max_resume_messages) resumes its subagent without a client"):
+        # som 2026-12-06: a weeks-old desktop session in a profile; its compression lineage was over the resume
+        # limit, so the startup resume's cold resume was refused (4130) and its parked subagents waited for the
+        # app (modules/core/patches/hermes-resume-long-sessions.patch).
+        unit2 = "hermes-dashboard-${user2}.service"
+        wait_dashboard(unit2, "${user2}", "${backend2}")
+        ws = "${workspace2}"
+        prof = "${hermesHome2}/profiles/work"
+        machine.succeed(f"runuser -u ${user2} -- mkdir -p {prof}")
+        machine.succeed(f"runuser -u ${user2} -- cp ${hermesHome2}/config.yaml ${hermesHome2}/.env {prof}/")
+        dbp = f"sqlite3 -readonly 'file:{prof}/state.db?mode=ro' "
+        child = (f"CHILDP-TEST test -e {ws}/CHILDP.mark || {{ touch {ws}/CHILDP.mark; sleep 300; }}; "
+                 f"echo p >> {ws}/CHILDP.count")
+        sid = client("start", "DELEGP-TEST", child, "work", user="${user2}", backend="${backend2}")
+        wait_step("CHILDP-TEST", "tool-call")
+        machine.wait_until_succeeds(f"test -e {ws}/CHILDP.mark")
+        machine.wait_until_succeeds(
+            dbp + f"\"select 1 from messages where session_id='{sid}' and content='DONE-DELEGP-TEST'\" | grep -q 1",
+            timeout=120)
+        machine.succeed(f"systemctl stop {unit2}")
+        # Weeks of compactions: an ancestor segment the session continues, together over the limit (40).
+        anc = f"anc-{sid}"
+        machine.succeed(
+            # The parked subagent's unit may still hold a write lock for a moment: wait for it.
+            f"runuser -u ${user2} -- sqlite3 -cmd '.timeout 30000' {prof}/state.db \""
+            f"insert into sessions(id, source, started_at, ended_at, end_reason) values "
+            f"('{anc}', 'desktop', strftime('%s','now')-7200, strftime('%s','now')-3600, 'compression'); "
+            f"with recursive n(i) as (select 1 union all select i+1 from n where i<60) "
+            f"insert into messages(session_id, role, content, timestamp) select '{anc}', "
+            f"case i%2 when 1 then 'user' else 'assistant' end, 'filler '||i, strftime('%s','now')-7000+i from n; "
+            f"update sessions set parent_session_id='{anc}' where id='{sid}';\"")
+        machine.succeed(f"systemctl start {unit2}")
+        wait_dashboard(unit2, "${user2}", "${backend2}")
+        # What the startup resume used to send is refused (the guard runs before any live-session reuse).
+        assert json.loads(client("coldresume", sid, "work", user="${user2}", backend="${backend2}")) == {"error": 4130}
+        machine.wait_until_succeeds(
+            f"grep -q 'startup resume: reopened session {sid} (profile work)' ${hermesHome2}/logs/agent.log", timeout=60)
+        wait_step("CHILDP-TEST", "after-tool", timeout=240)
+        machine.wait_until_succeeds(
+            dbp + f"\"select count(*) from messages where session_id='{sid}' and content='GOT-RESULT'\" | grep -qx 1",
+            timeout=180)
+        assert record("CHILDP-TEST") == ["tool-call", "resume-tool-call", "after-tool"], record("CHILDP-TEST")
+        assert machine.succeed(f"cat {ws}/CHILDP.count").split() == ["p"]
+        ledger = machine.succeed(dbp + "\"select state from async_delegations\"").split()
+        assert "unknown" not in ledger and "resumed" in ledger, ledger
+        machine.fail(f"grep 'startup resume of session {sid} failed' ${hermesHome2}/logs/agent.log")
+
     with subtest("background jobs survive a restart and report back; a PTY one is reported killed"):
         # modules/core/patches/hermes-background-jobs-survive-restart.patch
         wait_dashboard()
@@ -388,6 +441,67 @@ pkgs.testers.runNixOSTest {
         # The scopes are collected once their jobs ended.
         machine.wait_until_succeeds(
             "test -z \"$(systemctl --user -M ${user}@ list-units --plain --no-legend 'hermes-bg-*')\"", timeout=30)
+
+    with subtest("a gateway-only restart does not touch a running dashboard turn"):
+        wait_dashboard()
+        sid = client("start", "GWRESTART-TEST", "sleep 15; echo ran >> ${workspace}/gw.count")
+        wait_step("GWRESTART-TEST", "tool-call")
+        machine.succeed("systemctl restart hermes-agent-${user}.service")
+        wait_step("GWRESTART-TEST", "after-tool", timeout=90)
+        assert machine.succeed("cat ${workspace}/gw.count").split() == ["ran"]
+        assert record("GWRESTART-TEST") == ["tool-call", "after-tool"], record("GWRESTART-TEST")
+        assert "auto_continue" not in rows(sid)
+
+    with subtest("a reboot (every unit stopped, the machine started again) continues the turn without a client"):
+        wait_dashboard()
+        sid = client("start", "REBOOT-TEST", "sleep 300; echo ran >> ${workspace}/reboot.count")
+        wait_step("REBOOT-TEST", "tool-call")
+        machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 300'")
+        machine.shutdown()
+        # The nspawn driver caches the container's leader pid (a cached_property): forget the old boot's
+        # pid and its readiness, so commands run in the new boot.
+        machine.__dict__.pop("get_systemd_process", None)
+        machine._notify_ready = False
+        machine._notify_leader_pid = None
+        machine.start()
+        machine.wait_for_unit("fake-llm.service")
+        wait_dashboard()
+        wait_step("REBOOT-TEST", "resume", timeout=180)
+        machine.wait_until_succeeds(f"grep -q 'startup resume: reopened session {sid}' ${hermesHome}/logs/agent.log")
+        machine.wait_until_succeeds(
+            "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
+            f"\"select 1 from messages where session_id='{sid}' and content='RESUMED-REBOOT-TEST'\" | grep -q 1",
+            timeout=60)
+        assert record("REBOOT-TEST") == ["tool-call", "resume"], record("REBOOT-TEST")
+
+    with subtest("the resume audit: nothing above was missed, a turn nobody continues is recorded"):
+        # modules/core/patches/hermes-resume-long-sessions.patch: logs/resume-misses.jsonl feeds the monitor
+        # (hyperconfig recurring-tasks: hermes_resume_missed, alert). Every restart above resumed its work.
+        misses = "${hermesHome}/logs/resume-misses.jsonl"
+        machine.succeed(f"systemctl restart {unit}")
+        wait_dashboard()
+        machine.wait_until_succeeds("grep -q 'resume audit: 0 interrupted' ${hermesHome}/logs/agent.log", timeout=90)
+        machine.fail(f"test -s {misses} || test -s ${hermesHome2}/logs/resume-misses.jsonl")
+        # A turn interrupted too often to continue (attempt cap), its writer gone: no pass resumes it.
+        machine.succeed(f"systemctl stop {unit}")
+        machine.succeed(
+            "runuser -u ${user} -- ${pkgs.python3}/bin/python3 -c \"import json,time; json.dump("
+            "{'20990101_000000_c0ffee': {'attempts': 9, 'prompt': 'MISS-TEST x', 'started_at': time.time(), "
+            "'auto_continue': True, 'writer_pid': 999999}}, open('${hermesHome}/desktop/interrupted_turns.json', 'w'))\"")
+        machine.succeed(f"systemctl start {unit}")
+        wait_dashboard()
+        machine.wait_until_succeeds(f"grep -q '20990101_000000_c0ffee' {misses}", timeout=120)
+        line = json.loads(machine.succeed(f"cat {misses}").splitlines()[-1])
+        assert line["kind"] == "turn" and "MISS-TEST" not in json.dumps(line), line
+        machine.succeed("grep -q 'resume missed: turn of session 20990101_000000_c0ffee' ${hermesHome}/logs/agent.log")
+        assert record("MISS-TEST") == [], record("MISS-TEST")
+        # The leftover marker is seen again at every start: reported once, not at every deploy.
+        audits = int(machine.succeed("grep -c 'resume audit:' ${hermesHome}/logs/agent.log").strip())
+        machine.succeed(f"systemctl restart {unit}")
+        wait_dashboard()
+        machine.wait_until_succeeds(
+            f"test $(grep -c 'resume audit:' ${hermesHome}/logs/agent.log) -gt {audits}", timeout=120)
+        assert machine.succeed(f"grep -c 20990101_000000_c0ffee {misses}").strip() == "1"
 
     print(machine.succeed(
         "grep -i 'drain\\|startup resume\\|auto-continue\\|turn finished\\|Interrupt requested\\|re-dispatch\\|async delegation' ${hermesHome}/logs/agent.log || true"

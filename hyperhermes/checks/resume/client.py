@@ -1,7 +1,8 @@
 """Drive a hermes dashboard's JSON-RPC socket (/api/ws) as the web chat does.
 
-  client.py <base-url> start <SCENARIO> <command>  -> prints the stored session id
+  client.py <base-url> start <SCENARIO> <command> [profile] -> prints the stored session id
   client.py <base-url> stop <stored session id>    -> resume + session.interrupt (a user Stop)
+  client.py <base-url> coldresume <stored session id> [profile] -> {"error": <code or null>}
   client.py <base-url> close <stored session id>   -> resume + session.close (the session's agent is closed)
   client.py <base-url> send <stored session id> <SCENARIO> <command> -> resume + prompt.submit in that session
   client.py <base-url> hold <seconds>              -> keeps a chat socket open that long (../core)
@@ -63,7 +64,8 @@ async def main():
         cmd = sys.argv[2]
         if cmd == "start":
             scenario, command = sys.argv[3], sys.argv[4]
-            created = await rpc.call("session.create", {"source": "desktop"})
+            profile = {"profile": sys.argv[5]} if len(sys.argv) > 5 else {}
+            created = await rpc.call("session.create", {"source": "desktop", **profile})
             sid = created["session_id"]
             await rpc.call("prompt.submit", {"session_id": sid, "text": f"{scenario} {command}"})
             await rpc.wait_event("message.start")
@@ -73,6 +75,15 @@ async def main():
             await rpc.call("prompt.submit", {"session_id": resumed["session_id"], "text": f"{sys.argv[4]} {sys.argv[5]}"})
             await rpc.wait_event("message.start")
             print(sys.argv[3])
+        elif cmd == "coldresume":
+            # A plain cold resume (no defer_history): prints its result or error code, never raises.
+            params = {"session_id": sys.argv[3], **({"profile": sys.argv[4]} if len(sys.argv) > 4 else {})}
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": "cr", "method": "session.resume", "params": params}))
+            while True:
+                frame = json.loads(await asyncio.wait_for(ws.recv(), 120))
+                if frame.get("id") == "cr":
+                    print(json.dumps({"error": (frame.get("error") or {}).get("code")}))
+                    break
         elif cmd == "close":
             resumed = await rpc.call("session.resume", {"session_id": sys.argv[3]})
             closed = await rpc.call("session.close", {"session_id": resumed["session_id"]})

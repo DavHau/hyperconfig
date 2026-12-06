@@ -1,0 +1,395 @@
+hermes v0.23.0: the backend's own resumes (the startup resume of restart-
+interrupted work, and hermes-notify's reopen) use the Desktop app's deferred
+resume, so a long-running session is not refused; a startup resume that
+failed is retried; and work a restart interrupted that stays unresumed is
+recorded for the monitor (resume audit).
+
+Root cause (som, agent dave-hermes, profile rebuilding, 2026-12-06 14:34
+deploy). The startup resume (hermes-dashboard-resume-after-restart.patch)
+reopened sessions with a plain cold `session.resume`. Its guard
+(methods_session._resume_guard) counts the WHOLE compression lineage for a
+cold resume and refuses over `sessions.max_resume_messages` (20000) with
+4130 "This session is too long to reload safely". A desktop session that
+has run for weeks crosses that across its compression segments (its tip
+had 380 active rows). The Desktop app resumes with
+`defer_history`+`omit_messages`, which guards the tip segment only, so the
+app could open it and the backend could not: at every restart the
+session's parked subagents waited, unclaimed, until a client opened it
+(or an hour passed and they got the "outcome unknown" verdict), and its
+interrupted turn was not continued. The refusal was logged once and never
+retried, and nothing noticed.
+
+- _startup_resume_session and agent_notify's reopen send the Desktop app's
+  params (`defer_history`, `omit_messages`): tip-only guard; the model
+  history (tip segment, as the app's) hydrates in the background
+  (_schedule_resume_hydration), which then schedules the auto-continue and
+  the agent build itself (once: the hydration worker is the only caller on
+  this path). The startup resume waits (bounded) for the hydration and
+  counts a failed one as failed.
+- A pass returns the sessions it could not reopen (a failed resume, or
+  over the per-pass cap); they alone are tried again after 60 s, 5 min and
+  15 min, re-checked as targets; a session live by then is skipped (no
+  double resume). A guard refusal (4130 on the tip itself, 4132) is not
+  retried. Whatever is left is recorded as a miss.
+- Misses (tools/resume_misses.py): one JSON line (time, kind, session id,
+  reason; never content) in `<home>/logs/resume-misses.jsonl` per profile
+  home, rotated to `.1` over 1 MiB, each leftover recorded once (a marker by
+  its start time, a delegation by its id), for
+  (a) a startup session not reopened after every retry or refused,
+  (b) an interrupted turn whose marker is dropped as over the attempt cap or
+  older than freshness_minutes, (c) a dashboard chat's subagent whose owner
+  died and that ends "outcome unknown" (not resumable, or parked and never
+  re-dispatched within the claim grace; a CLI quitting mid-run is no
+  restart), (d) the resume audit: `desktop.auto_continue.audit_after_seconds`
+  (default 1800, after the last retry pass; 0 = off) after the start, every
+  marker whose writer is gone and whose session is not live here, and every
+  subagent parked for over 10 min. hyperconfig's recurring-tasks exporter
+  turns the file into hermes_resume_missed, which alerts.
+
+Targets v0.23.0 (2bd378ed); apply after hermes-agent-notify.patch.
+
+diff --git a/tools/async_delegation.py b/tools/async_delegation.py
+index 50650a2a..1ce090c1 100644
+--- a/tools/async_delegation.py
++++ b/tools/async_delegation.py
+@@ -922,9 +922,23 @@ def recover_abandoned_delegations() -> int:
+                    updated_at=?, event_json=?, result_json=?, delivery_state='pending'
+                    WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result), delegation_id))
+             recovered += 1
++            if origin_ui:  # a dashboard chat's subagent (a CLI user quitting mid-run is no restart)
++                _record_parked_expiry(session_key, delegation_id, row[10])
+     return recovered
+ 
+ 
++def _record_parked_expiry(session_key, delegation_id, was: str) -> None:
++    """A subagent of a dashboard chat whose owner died and that ends "outcome unknown" (not resumable, or parked
++    and never re-dispatched within the claim grace): a resume miss for the monitor (hyperhermes;
++    tui_gateway/session_auto_continue.py _record_resume_miss; ids only)."""
++    try:
++        from tools import resume_misses
++        resume_misses.record(get_hermes_home(), "subagent", str(session_key or ""),
++                            f"owner died, outcome unknown (was {was})", once=f"delegation-{delegation_id}")
++    except Exception:
++        logger.debug("could not record a resume miss", exc_info=True)
++
++
+ def restore_undelivered_completions(target_queue) -> int:
+     """Enqueue durable pending completions as fresh turns after process start.
+     Restored events are stamped ``restored=True`` in memory only: they came from a PREVIOUS
+diff --git a/tools/resume_misses.py b/tools/resume_misses.py
+new file mode 100644
+index 00000000..8b411b06
+--- /dev/null
++++ b/tools/resume_misses.py
+@@ -0,0 +1,48 @@
++"""Resume misses (hyperhermes): one JSON line in ``<home>/logs/resume-misses.jsonl`` per piece of work a
++restart interrupted that nothing resumed. A monitor outside hermes (hyperconfig recurring-tasks) counts the
++recent lines per profile and kind and alerts. Ids and fixed reasons only, never content."""
++
++from __future__ import annotations
++
++import contextlib
++import json
++import logging
++import os
++import time
++from pathlib import Path
++
++logger = logging.getLogger(__name__)
++
++FILE = "resume-misses.jsonl"
++MAX_BYTES = 1 << 20
++
++
++def record(home, kind: str, session_key: str, why: str, once: str | None = None) -> bool:
++    """Append one miss; True when written. Over MAX_BYTES the file is rotated to ``.1`` (the monitor reads
++    the tail of both). ``once``: an identity (a marker's start time, a delegation id) recorded only once, so
++    a leftover every restart sees again is not reported again. Best-effort: never raises."""
++    try:
++        path = Path(home) / "logs" / FILE
++        tag = f"{session_key}/{once}" if once is not None else None
++        if tag is not None:
++            needle = json.dumps({"once": tag})[1:-1].encode()
++            for p in (path, path.with_name(FILE + ".1")):
++                with contextlib.suppress(OSError), open(p, "rb") as fh:
++                    if needle in fh.read(MAX_BYTES + 65536):
++                        return False
++        if path.exists() and path.stat().st_size > MAX_BYTES:
++            os.replace(path, path.with_name(FILE + ".1"))
++        path.parent.mkdir(parents=True, exist_ok=True)
++        entry = {"at": time.time(), "kind": kind, "session": str(session_key), "why": why}
++        if tag is not None:
++            entry["once"] = tag
++        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
++        try:
++            os.write(fd, (json.dumps(entry) + "\n").encode())
++        finally:
++            os.close(fd)
++        logger.warning("resume missed: %s of session %s (%s) in %s", kind, session_key, why, home)
++        return True
++    except Exception:
++        logger.debug("could not record a resume miss in %s", home, exc_info=True)
++        return False
+diff --git a/tui_gateway/agent_notify.py b/tui_gateway/agent_notify.py
+index ffd6c8c5..f941e7a5 100644
+--- a/tui_gateway/agent_notify.py
++++ b/tui_gateway/agent_notify.py
+@@ -120,7 +120,10 @@ def deliver(request: dict) -> dict:
+         source = _session_source(home, key)
+         if source not in CHAT_SOURCES:
+             return {"ok": False, "error": f"session {key} is not a chat session (source {source!r})"}
+-        params = {"session_id": key, "source": source, **({"profile": profile} if profile else {})}
++        # Deferred like the Desktop app's resume: the guard counts the tip segment only (a cold resume refused
++        # a long-running session's lineage with 4130, hyperhermes).
++        params = {"session_id": key, "source": source, "defer_history": True, "omit_messages": True,
++                  **({"profile": profile} if profile else {})}
+         token = S.bind_transport(S._detached_ws_transport)  # no client attached: emits are dropped
+         try:
+             resp = S.handle_request({"jsonrpc": "2.0", "id": f"agent-notify-resume-{key}",
+diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
+index 707cbd3c..64c5a02b 100644
+--- a/tui_gateway/session_auto_continue.py
++++ b/tui_gateway/session_auto_continue.py
+@@ -55,6 +55,12 @@ def _shutdown_keeps_marker(session: dict, status: str | None = None) -> bool:
+     return bool(session.get("_shutdown_interrupted")) and status != "complete"
+ 
+ 
++def _record_resume_miss(home, kind: str, session_key: str, why: str, once: str | None = None) -> bool:
++    """tools/resume_misses.py record (hyperhermes): work a restart interrupted that this process will not resume."""
++    from tools import resume_misses
++    return resume_misses.record(home, kind, session_key, why, once)
++
++
+ def _auto_continue_note(prompt: str) -> str:
+     # Same opening as the gateway's recovery notes (transcript tooling recognizes both). The prompt is embedded: a hard
+     # crash persists nothing else of the turn.
+@@ -89,6 +95,9 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
+     age = time.time() - marker["started_at"]
+     if not enabled or age > freshness_secs or marker["attempts"] >= max_attempts:
+         clear_turn_marker(home, session_key)  # stale/disabled/crash-looping: a manual message continues
++        if enabled:  # an interrupted turn nobody continues: the resume monitor must hear of it
++            _record_resume_miss(home, "turn", session_key, "attempt cap" if marker["attempts"] >= max_attempts
++                                else "older than freshness_minutes")
+         return None
+     if session.get("_auto_continue_scheduled"):
+         return None
+@@ -303,6 +312,11 @@ def _resumed_delegations_note(session: dict) -> str:
+ # notification poller run without a client; a client that opens the session later attaches to it.
+ _STARTUP_RESUME_DELAY_S = 3.0
+ _STARTUP_RESUME_MAX_SESSIONS = 16
++# A pass that could not reopen a session (or hit the cap) runs again after these delays (hyperhermes): a
++# transient failure (a locked db, a profile mid-migration) must not leave the session's turn and its parked
++# subagents waiting for a client; a parked subagent nobody claims within an hour gets the "outcome unknown"
++# verdict. Sessions already live are skipped by every pass, so a retry never resumes twice.
++_STARTUP_RESUME_RETRY_S = (60.0, 300.0, 900.0)
+ 
+ 
+ def _startup_resume_enabled() -> bool:
+@@ -372,11 +386,15 @@ def _startup_resume_targets(home) -> list:
+ _STARTUP_RESUME_SOURCES = frozenset({"desktop", "tui"})
+ 
+ 
+-def _startup_resume_session(profile, home, key: str) -> bool:
+-    """Reopen one stored session server-side; True when it was actually reopened here."""
++_STARTUP_RESUME_HYDRATION_WAIT_S = 120.0
++
++
++def _startup_resume_session(profile, home, key: str) -> str:
++    """Reopen one stored session server-side: "reopened", "skipped" (live already, or not a dashboard chat),
++    "refused" (the resume guard: retrying cannot help) or "failed" (worth another pass)."""
+     profile_home = None if profile is None else Path(home)
+     if _find_live_session_by_key(key, profile_home) is not None:
+-        return False
++        return "skipped"
+     row = None
+     with contextlib.suppress(Exception):
+         import sqlite3
+@@ -387,8 +405,13 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+     # (the messaging gateway recovers and delivers its sessions itself).
+     if source not in _STARTUP_RESUME_SOURCES:
+         logger.debug("startup resume: session %s skipped (source %r)", key, source or None)
+-        return False
+-    params = {"session_id": key, "source": source, **({"profile": profile} if profile else {})}
++        return "skipped"
++    # The same resume the Desktop app sends (deferred, transcript not in the answer): the history hydrates in the
++    # background and the resume guard counts the tip segment only. A plain cold resume counts the whole
++    # compression lineage, so a long-running session (> sessions.max_resume_messages rows over all its
++    # segments) was refused with 4130 at every start and its work waited for a client (hyperhermes).
++    params = {"session_id": key, "source": source, "defer_history": True, "omit_messages": True,
++              **({"profile": profile} if profile else {})}
+     token = bind_transport(_detached_ws_transport)  # unattached: emits are dropped until a client attaches
+     try:
+         resp = handle_request({"jsonrpc": "2.0", "id": f"startup-resume-{key}", "method": "session.resume",
+@@ -397,45 +420,153 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+         reset_transport(token)
+     result = resp.get("result") if isinstance(resp, dict) else None
+     if not isinstance(result, dict):
+-        logger.warning("startup resume of session %s failed: %s", key, (resp or {}).get("error"))
+-        return False
+-    if (session := _sessions.get(str(result.get("session_id") or ""))) is not None:
++        error = (resp or {}).get("error") or {}
++        logger.warning("startup resume of session %s failed: %s", key, error)
++        # 4130/4132: the resume guard (a tip segment over the limit, a kanban worker): the same next time.
++        return "refused" if isinstance(error, dict) and error.get("code") in (4130, 4132) else "failed"
++    session = _sessions.get(str(result.get("session_id") or ""))
++    if session is not None:
+         session["_server_resumed"] = True
+-    logger.info("startup resume: reopened session %s (profile %s) server-side; auto_continue=%s",
+-                key, profile or "default", result.get("auto_continue"))
+-    return True
+-
+-
+-def _startup_auto_continue() -> int:
++        # The deferred resume answers before the history loads; a hydration failure drops the session again.
++        ready = session.get("resume_history_ready")
++        if ready is not None:
++            ready.wait(_STARTUP_RESUME_HYDRATION_WAIT_S)
++        if session.get("resume_history_error") or _find_live_session_by_key(key, profile_home) is None:
++            logger.warning("startup resume of session %s failed: history did not load", key)
++            return "failed"
++    logger.info("startup resume: reopened session %s (profile %s) server-side", key, profile or "default")
++    return "reopened"
++
++
++def _startup_auto_continue(only: set | None = None) -> tuple[int, set]:
++    """One pass: ``(sessions reopened, (profile, home, key) left to retry)``. ``only``: a retry pass, just
++    those keys (re-checked: a key whose work finished meanwhile is no target any more)."""
+     if not _startup_resume_enabled():
+-        return 0
+-    resumed = 0
++        return 0, set()
++    resumed, retry = 0, set()
+     for profile, home in _startup_resume_homes():
+         for key in _startup_resume_targets(home):
++            item = (profile, str(home), key)
++            if only is not None and item not in only:
++                continue
+             if resumed >= _STARTUP_RESUME_MAX_SESSIONS:
+-                logger.warning("startup resume: more than %d sessions pending; the rest wait for a client",
+-                               _STARTUP_RESUME_MAX_SESSIONS)
+-                return resumed
++                retry.add(item)  # over this pass's cap: the next pass takes it
++                continue
+             try:
+                 # Only sessions actually reopened count toward the cap; skipped ones are free.
+-                if _startup_resume_session(profile, home, key):
+-                    resumed += 1
++                outcome = _startup_resume_session(profile, home, key)
+             except Exception:
+                 logger.warning("startup resume of session %s failed", key, exc_info=True)
+-    return resumed
++                outcome = "failed"
++            if outcome == "reopened":
++                resumed += 1
++            elif outcome == "failed":
++                retry.add(item)
++            elif outcome == "refused":
++                _record_resume_miss(home, "startup", key, "resume refused by the resume guard", once="refused")
++    if resumed >= _STARTUP_RESUME_MAX_SESSIONS and retry:
++        logger.warning("startup resume: more than %d sessions pending; the rest wait for the next pass",
++                       _STARTUP_RESUME_MAX_SESSIONS)
++    return resumed, retry
++
++
++# The resume audit (hyperhermes): a while after the start, whatever a restart interrupted and this process
++# still has not taken up is recorded as a miss (_record_resume_miss), so the monitor alerts instead of the work
++# waiting silently for a client. It runs after the last startup retry pass (3 s + 60 + 300 + 900 s, each with
++# up to _STARTUP_RESUME_HYDRATION_WAIT_S of hydration), so work only the last pass reopened is no miss.
++_RESUME_AUDIT_DELAY_S = 1800.0
++_RESUME_AUDIT_PARKED_S = 600.0
++
++
++def _resume_audit() -> int:
++    if not _startup_resume_enabled():
++        return 0
++    from tui_gateway import turn_marker as tm
++    enabled, _freshness, _attempts = _auto_continue_config()
++    now, missed = time.time(), 0
++    for profile, home in _startup_resume_homes():
++        profile_home = None if profile is None else Path(home)
++        if enabled:
++            with contextlib.suppress(Exception):
++                for key, entry in tm._load(tm._marker_path(home)).items():
++                    # A live writer is a running turn (here or in a sibling backend); a session live in this
++                    # process is being continued.
++                    if (not entry.get("auto_continue", True) or marker_writer_state(entry) == "alive"
++                            or _find_live_session_by_key(key, profile_home) is not None):
++                        continue
++                    missed += _record_resume_miss(home, "turn", key, "interrupted turn not continued after the restart",
++                                                  once=f"marker-{entry.get('started_at')}")
++        db_path = Path(home) / "state.db"
++        if not db_path.exists():
++            continue
++        import sqlite3
++        with contextlib.suppress(Exception), contextlib.closing(
++                sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
++            for origin, since in conn.execute(
++                    "SELECT origin_session, min(updated_at) FROM async_delegations WHERE state='resuming' "
++                    "AND updated_at < ? GROUP BY origin_session", (now - _RESUME_AUDIT_PARKED_S,)).fetchall():
++                missed += _record_resume_miss(home, "subagent", origin or "", "parked subagent not re-dispatched",
++                                              once=f"parked-{since}")
++    logger.info("resume audit: %d interrupted item(s) not resumed", missed)
++    return missed
++
++
++def _resume_audit_delay() -> float:
++    """``desktop.auto_continue.audit_after_seconds`` (default 1800; 0 = no audit)."""
++    desktop = _load_cfg().get("desktop")
++    cfg = desktop.get("auto_continue") if isinstance(desktop, dict) else None
++    try:
++        return max(0.0, float((cfg or {}).get("audit_after_seconds", _RESUME_AUDIT_DELAY_S)))
++    except (TypeError, ValueError):
++        return _RESUME_AUDIT_DELAY_S
++
++
++def _schedule_resume_audit(delay_s: float | None = None) -> None:
++    delay_s = _resume_audit_delay() if delay_s is None else delay_s
++    if not delay_s:
++        return
++
++    def run() -> None:
++        try:
++            _resume_audit()
++        except Exception:
++            logger.warning("resume audit failed", exc_info=True)
++    timer = threading.Timer(delay_s, run)
++    timer.daemon = True
++    timer.start()
+ 
+ 
+ def _schedule_startup_auto_continue(delay_s: float | None = None) -> None:
+-    """Once per backend process, shortly after it started serving (the dashboard calls this)."""
++    """Once per backend process, shortly after it started serving (the dashboard calls this). A session a pass
++    could not reopen is tried again after each of _STARTUP_RESUME_RETRY_S (hyperhermes); after the last one it
++    is recorded as a resume miss for the monitor."""
++    retries, pending = list(_STARTUP_RESUME_RETRY_S), [None]
++
+     def run() -> None:
+         try:
+-            if count := _startup_auto_continue():
++            count, retry = _startup_auto_continue(pending[0])
++            if count:
+                 logger.info("startup resume: %d session(s) reopened server-side", count)
+         except Exception:
+             logger.warning("startup resume failed", exc_info=True)
++            retry = set(pending[0] or ())  # a pass that died keeps what it had to do
++        if retry and retries:
++            wait = retries.pop(0)
++            logger.warning("startup resume: %d session(s) not reopened (%s); next pass in %.0fs",
++                           len(retry), ", ".join(sorted(k for _, _, k in retry)), wait)
++            pending[0] = retry
++            again = threading.Timer(wait, run)
++            again.daemon = True
++            again.start()
++        elif retry:
++            logger.error("startup resume: gave up on %d session(s): %s; they wait for a client",
++                         len(retry), ", ".join(sorted(k for _, _, k in retry)))
++            for _profile, home, key in sorted(retry):
++                _record_resume_miss(home, "startup", key, "not reopened after every retry")
+     timer = threading.Timer(_STARTUP_RESUME_DELAY_S if delay_s is None else delay_s, run)
+     timer.daemon = True
+     timer.start()
++    _schedule_resume_audit()
+ 
+ 
+ def _ac_inflight_original(session: dict) -> str:
