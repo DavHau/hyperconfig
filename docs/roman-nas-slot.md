@@ -87,8 +87,9 @@ Why these choices:
    `https://daten.roman.bruch-bu.de` past the login; on nas `ssh
    roman@localhost` refused, `systemctl --failed` empty,
    `zfs list pool11/enc/slots/roman`.
-5. Rollback (~5 min): `roman-slot back` (stops the slot, copies what
-   changed back into the old home), then make the pre-cutover generation
+5. Rollback (~5 min): `roman-slot back` (stops the slot, kills and
+   refuses on any of Roman's processes on the host, copies what changed
+   back into the old home), then make the pre-cutover generation
    the boot default and reboot nas:
    `/nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration boot`
    (N = the generation before the cutover, `ls -l /nix/var/nix/profiles`).

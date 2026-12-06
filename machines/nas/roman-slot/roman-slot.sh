@@ -125,8 +125,9 @@ seed_system() {
 
 status() {
   zfs list -o name,used,refer,refquota,mountpoint "$ROOT_DATASET" 2>/dev/null || echo "no $ROOT_DATASET yet"
-  du -sh --apparent-size "$OLD_HOME" 2>/dev/null | sed 's/^/old home: /' || true
-  if [ -d "$SLOT_HOME" ]; then du -sh --apparent-size "$SLOT_HOME" | sed 's/^/slot home: /' || true; fi
+  du -sxh --apparent-size "$OLD_HOME" 2>/dev/null | sed 's/^/old home: /' || true
+  # No du below $ROOT: the slot may run and swap a path component for a
+  # link; the dataset's own numbers (refer above) cover it.
   systemctl is-active container@roman.service 2>/dev/null | sed 's/^/container@roman: /' || true
   echo "this generation: live=$LIVE"
 }
@@ -157,11 +158,22 @@ cutover() {
   log "cutover done in $((SECONDS - t0)) s; verify per docs/roman-nas-slot.md"
 }
 
+# No process of Roman's may run on the host while root writes into his
+# old home (a lingering user@1002 could swap a directory for a link
+# mid-rsync); his account has linger off and no login (./default.nix).
+no_host_procs() {
+  pkill -KILL -u 1002 || true
+  if ! timeout 10 bash -c 'while pgrep -u 1002 >/dev/null; do sleep 1; done'; then
+    die "processes of uid 1002 still run on the host: $(pgrep -u 1002 | tr '\n' ' ')"
+  fi
+}
+
 back() {
   need_root_mounted
   systemctl stop container@roman.service || true
   rm -f "$MARKER"
   slot_stopped
+  no_host_procs
   no_links "$HOME_IN_SLOT"
   [ -n "$(ls -A "$SLOT_HOME")" ] || die "$SLOT_HOME is empty; not wiping the old home with it"
   # The old home as it was, in case this copy is wrong.

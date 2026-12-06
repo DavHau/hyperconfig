@@ -64,6 +64,7 @@ let
       pkgs.util-linux
       pkgs.rsync
       pkgs.gnugrep
+      pkgs.procps
       pkgs.iproute2
       config.systemd.package
       config.nix.package
@@ -95,6 +96,10 @@ in
         '';
       };
       environment.systemPackages = [ tools ];
+      # No user manager of Roman's outlives his sessions: `roman-slot back`
+      # writes into his old home as root (it also refuses while any of his
+      # processes run).
+      users.users.roman.linger = false;
     }
 
     (lib.mkIf live {
@@ -134,6 +139,14 @@ in
       # intended; no redirects to the slot.
       boot.kernel.sysctl."net.ipv4.conf.br0.send_redirects" = 0;
       boot.kernel.sysctl."net.ipv4.conf.all.send_redirects" = 0;
+      # Bridged frames (the LAN to the slot over br0) go through iptables'
+      # FORWARD, so roman-slot-fwd below applies to them too; pinned, not
+      # left to br_netfilter's default. FORWARD's policy stays ACCEPT (the
+      # NixOS firewall filters INPUT only): roman-slot-fwd's REJECT is the
+      # rule, not a policy.
+      boot.kernelModules = [ "br_netfilter" ];
+      boot.kernel.sysctl."net.bridge.bridge-nf-call-iptables" = 1;
+      boot.kernel.sysctl."net.bridge.bridge-nf-call-ip6tables" = 1;
 
       # The slot's root is an encrypted dataset: nothing starts it, or
       # writes below its mountpoint, unless that dataset is mounted.
