@@ -430,9 +430,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/skill/SKILL.md — "Control the living-room TV (Fernseher): on/off, open or close apps (Netflix, YouTube, Kodi...), switch input/source (HD <- m/tv-remote/voice.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
+- modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- som, machines/edi/users.nix, m/agent-user.nix
 - modules/nixos/users/hsjobeki-vault.nix — hsjobeki on som: SSH login with read-only access to /vault/parquet mounted at /vault (vault-nfs-client.nix) via the `va… <- som
 - modules/nixos/users/roman-keys.nix — Roman's ssh public keys (other than clan vars), the one registry for them. <- amy, machines/nas/roman-agent-ssh.nix
-- modules/nixos/users/stefan-keys.nix — stefan's ssh public keys, the one registry for them. <- machines/som/stefan-pq.nix, m/users/stefan.nix
+- modules/nixos/users/stefan-keys.nix — stefan's ssh public keys, the one registry for them. <- machines/edi/users.nix, machines/som/stefan-pq.nix, m/users/stefan.nix
 - modules/nixos/users/stefan-vault.nix — stefan on the wg-vault client machines (som, vit): <- vit, machines/som/hermes-agents.nix
 - modules/nixos/users/stefan.nix — User account `stefan`; ssh keys in ./stefan-keys.nix. <- machines/nas/users.nix, m/users/stefan-vault.nix
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix

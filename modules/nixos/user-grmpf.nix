@@ -5,7 +5,8 @@
   users.users.grmpf = {
     isNormalUser = true;
     hashedPasswordFile = config.users.users.dave.hashedPasswordFile;
-    openssh.authorizedKeys.keys = [ "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDuhpzDHBPvn8nv8RH1MRomDOaXyP4GziQm7r3MZ1Syk grmpf@grmpf-ThinkPad-T460p" ];
+    # Dave's key (../admin-ssh-keys.nix), with its old comment.
+    openssh.authorizedKeys.keys = [ "${(import ../admin-ssh-keys.nix).dave} grmpf@grmpf-ThinkPad-T460p" ];
     extraGroups = [ "wheel" "networkmanager" "audio" "ledger" "plugdev" "dialout" ];
     # shell = pkgs.fish;
     autoSubUidGidRange = true;
