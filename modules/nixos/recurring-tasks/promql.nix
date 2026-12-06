@@ -17,6 +17,12 @@ in
     (why "result not measured (probe failing)" "${slo "result"} unless on (instance, task) recurring_task_result_age_seconds")
   ];
 
+  # Hermes work a restart interrupted and nothing resumed, in the last 24 h
+  # (./recurring_tasks.py resume_misses), per agent, profile and kind.
+  resumeMissed = "max by (instance, agent, profile, kind) (hermes_resume_missed_recent) > 0";
+  # An agent whose resume state the exporter could not read (blind: a miss would go unseen).
+  resumeBlind = "max by (instance, agent) (hermes_resume_read_ok) == 0";
+
   # The exporter itself: its timestamp stops moving when its timer dies
   # (Alloy keeps re-reading the last file) or the file is gone. Seconds
   # of silence, per host; only for a host that has reported within 30

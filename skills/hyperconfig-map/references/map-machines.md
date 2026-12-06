@@ -52,7 +52,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh-keys.nix, roman-agent-ssh.nix, roman-slot/data.nix, roman-slot/default.nix, roman-slot/guest/configuration.nix, roman-slot/guest/flake.nix, roman-slot/roman-slot.sh, self-heal.nix, smokeping.nix, sync-from-manu.nix, users.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/role-parasit.nix, m/role-sshuttle-server/default.nix, m/role-iodine/default.nix
 - input modules: srvos.nixosModules.mixins-systemd-boot
-- vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-casa wireguard-keys-wg-edi wireguard-network-wg-casa wireguard-network-wg-edi yggdrasil zfs-tang
+- vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh roman-slot-ssh-host state-version wireguard-keys-wg-casa wireguard-keys-wg-edi wireguard-network-wg-casa wireguard-network-wg-edi yggdrasil zfs-tang
 
 ### sgp
 - header: Proxmox KVM guest in Singapore (provider search domain sgp3):

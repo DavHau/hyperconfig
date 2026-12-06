@@ -27,7 +27,15 @@
       user, at most 1 MiB each), no alert on those yet.
   Metrics (/run/recurring-tasks/tasks.prom): recurring_task_last_success_seconds,
   recurring_task_result_age_seconds, recurring_task_slo_seconds{kind=run|result},
-  recurring_tasks_exporter_last_run_seconds, hermes_cron_jobs_{enabled,failing}.
+  recurring_tasks_exporter_last_run_seconds, hermes_cron_jobs_{enabled,failing},
+  hermes_resume_missed_{total,recent}{agent,profile,kind=turn|subagent|startup}
+  (hermes_resume_read_ok{agent}: 0 when an agent's state could not be read):
+  work a restart interrupted that was not resumed (hermes' own
+  logs/resume-misses.jsonl of every profile, plus an independent check of
+  stale turn markers and parked or lost subagents; recurring_tasks.py
+  resume_misses), read as the agent (guest agents through their guest,
+  guestHermesHomes). With resumeInbox, an agent with a recent miss also
+  files a decision-registry work item (once a day).
 
   Alerts (../monitoring-alerts.nix, PromQL in ./promql.nix): one generic
   "Recurring task stale" warning per task (the 09:00 brief/digest), and a
@@ -72,6 +80,17 @@ let
       probe = "${probeDir}/results.json";
       out = "${dir}/tasks.prom";
       hermes_homes = cfg.hermesHomes;
+      inherit host;
+      hermes_resume =
+        lib.mapAttrsToList (agent: home: { inherit agent home; }) cfg.hermesHomes
+        ++ lib.mapAttrsToList (agent: a: {
+          inherit agent;
+          inherit (a) home machine;
+          user = if a.user == null then agent else a.user;
+          inherit bin;
+        }) cfg.guestHermesHomes;
+      resume_inbox = cfg.resumeInbox;
+      inherit bin;
     }
   );
   probeConfig = pkgs.writeText "recurring-tasks-probe.json" (
@@ -171,6 +190,58 @@ in
       defaultText = lib.literalMD "every `services.hyperhermes.agents` entry's HERMES_HOME";
       description = "Hermes agents whose cron jobs are counted (agent -> HERMES_HOME); the name is the agent's user, whose rights the files are read with.";
     };
+    guestHermesHomes = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            machine = lib.mkOption {
+              type = lib.types.str;
+              description = "The nspawn guest the agent runs in.";
+            };
+            home = lib.mkOption {
+              type = lib.types.str;
+              description = "Its HERMES_HOME inside the guest.";
+            };
+            user = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "The guest user it runs as (default: the agent's name).";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "Hermes agents inside a guest (own user namespace) whose resume misses are counted; read in the guest as its user.";
+    };
+    resumeInbox = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            path = lib.mkOption {
+              type = lib.types.str;
+              description = "The inbox file (in the guest when machine is set). It must exist.";
+            };
+            machine = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "The nspawn guest the registry lives in; the line is appended there as user.";
+            };
+            user = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "The guest user owning the inbox.";
+            };
+          };
+        }
+      );
+      default = null;
+      example = {
+        path = "/home/infra/decisions/inbox.jsonl";
+        machine = "infra-space";
+        user = "infra";
+      };
+      description = "The decision registry's inbox: an agent with a recent resume miss files a work item there, once a day.";
+    };
     statusCommand = lib.mkOption {
       type = lib.types.functionTo lib.types.str;
       readOnly = true;
@@ -191,15 +262,21 @@ in
       unit = "recurring-tasks-metrics";
       onBoot = "2min";
       interval = "5min";
-      keep = "recurring_tasks?_.*|hermes_cron_jobs_.*";
+      keep = "recurring_tasks?_.*|hermes_cron_jobs_.*|hermes_resume_(missed_.*|read_ok)";
       # The exporter renames tasks.prom into place itself.
       service = {
         description = "Write recurring tasks' freshness for Alloy";
         path = [ config.systemd.package ];
         serviceConfig = {
           ExecStart = "${bin} export --config ${exportConfig}";
-          TimeoutStartSec = "4min";
+          # per agent up to 30 s (60 s and 90 s for a guest's): stays below the 5 min interval for a fleet's worth
+          TimeoutStartSec = "4min 30s";
           ProtectSystem = "strict";
+          # the registry's inbox: one appended line a day per agent with a miss
+          # (a host inbox only; a guest's is appended in the guest, as its owner)
+          ReadWritePaths = lib.optional (
+            cfg.resumeInbox != null && cfg.resumeInbox.machine == null
+          ) "-${dirOf cfg.resumeInbox.path}";
           ProtectHome = true;
           PrivateTmp = true;
           PrivateDevices = true;

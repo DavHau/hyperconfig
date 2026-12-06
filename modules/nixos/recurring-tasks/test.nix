@@ -48,7 +48,12 @@ pkgs.testers.runNixOSTest {
           };
         };
         hermesHomes.alice = "/var/lib/hermes/alice/state/.hermes";
+        resumeInbox.path = "/var/lib/inbox/inbox.jsonl";
       };
+      systemd.tmpfiles.rules = [
+        "d /var/lib/inbox 0700 root root -"
+        "f /var/lib/inbox/inbox.jsonl 0600 root root -"
+      ];
 
       systemd.services.fake-task = {
         serviceConfig.Type = "oneshot";
@@ -227,6 +232,32 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("stat -c %Y /run/recurring-tasks/tasks.prom") != before
         assert "recurring_tasks_exporter_last_run_seconds " in out, out
         assert 'hermes_cron_jobs_enabled{agent="alice"} 1' in out, out
+
+    with subtest("hermes resume misses: none is quiet; a forced miss fires the alert's PromQL and files one work item"):
+        home = "/var/lib/hermes/alice/state/.hermes"
+        def missed():
+            return {(r["metric"]["agent"], r["metric"]["profile"], r["metric"]["kind"]) for r in q(${builtins.toJSON promql.resumeMissed})}
+        out = export()
+        assert 'hermes_resume_missed_recent{agent="alice",profile="default",kind="turn"} 0' in out, out
+        assert 'hermes_resume_read_ok{agent="alice"} 1' in out, out
+        scraped('hermes_resume_read_ok{agent="alice"}')
+        assert q(${builtins.toJSON promql.resumeBlind}) == []
+        scraped('hermes_resume_missed_recent{agent="alice"}')
+        assert missed() == set()
+        assert machine.succeed("cat /var/lib/inbox/inbox.jsonl") == ""
+        # what hermes writes when a session stays unresumed (hermes-resume-long-sessions.patch), in a profile
+        machine.succeed(f"mkdir -p {home}/profiles/work/logs")
+        machine.succeed(f"""echo '{{"at": {time.time()}, "kind": "startup", "session": "20261031_150820_08f3de", "why": "x"}}' > {home}/profiles/work/logs/resume-misses.jsonl""")
+        machine.succeed(f"chown -R alice {home}")
+        out = export()
+        assert 'hermes_resume_missed_recent{agent="alice",profile="work",kind="startup"} 1' in out, out
+        machine.wait_until_succeeds("curl -fsS 'http://127.0.0.1:9090/api/v1/query?query=" + urllib.parse.quote('hermes_resume_missed_recent{profile="work",kind="startup"} > 0') + "' | jq -e '.data.result | length == 1'", timeout=60)
+        assert missed() == {("alice", "work", "startup")}, missed()
+        work = [json.loads(x) for x in machine.succeed("cat /var/lib/inbox/inbox.jsonl").splitlines()]
+        assert len(work) == 1 and work[0]["kind"] == "work" and "alice" in work[0]["title"], work
+        assert "work/startup: 1" in work[0]["step"], work
+        export()
+        assert len(machine.succeed("cat /var/lib/inbox/inbox.jsonl").splitlines()) == 1
 
     with subtest("dead man's switch: a reporting host and one never deployed are quiet, a silent one fires"):
         machine.succeed(f"echo 'recurring_tasks_exporter_last_run_seconds {int(time.time()) - 7200}' > /run/silent-host/metrics")

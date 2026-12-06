@@ -142,6 +142,7 @@
 */
 {
   config,
+  options,
   lib,
   pkgs,
   inputs,
@@ -379,7 +380,25 @@ in
       script = sshKeygen "infra-space-brief";
     };
     hyper.infraSpace.credentials.brief-ssh = vars.infra-space-brief.files.id_ed25519.path;
+    # The guest's own agents' resume misses are counted with the host's
+    # (../recurring-tasks: hermes_resume_missed, alert), and any agent's
+    # miss becomes a work item in this agent's decision registry.
+    # (A host without the monitoring client, e.g. a test, has no such option.)
   })
+  (lib.mkIf cfg.hermes (
+    lib.optionalAttrs (options.hyper ? recurringTasks) {
+      hyper.recurringTasks.guestHermesHomes = lib.genAttrs [ "infra" ] (a: {
+        machine = name;
+        home = "/var/lib/hermes/${a}/home";
+      });
+      # appended in the guest as the registry's owner (./decisions.nix)
+      hyper.recurringTasks.resumeInbox = {
+        path = "/home/infra/decisions/inbox.jsonl";
+        machine = name;
+        user = "infra";
+      };
+    }
+  ))
     # The container, its network, isolation, sshd forward, host key,
     # afk and herdr: the core every space shares (../spaces/instance.nix).
     (spaceInstance {

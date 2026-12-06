@@ -34,6 +34,7 @@ plus "not reported at all" (the host or its exporter is down).
 """
 
 import argparse
+import contextlib
 import json
 import os
 import pwd
@@ -183,6 +184,236 @@ def cron_counts(home):
     return (enabled, failing) if seen else None
 
 
+# ---- hermes resume misses ------------------------------------------------
+# Work a restart interrupted that was not taken up again (Dave: sessions,
+# subagents and jobs must continue by themselves after any restart). Two
+# sources per profile home, both read as the agent:
+#   - hermes' own record (hyperhermes hermes-resume-long-sessions.patch):
+#     logs/resume-misses.jsonl, one line per miss {at, kind, session, why};
+#   - an independent check that does not trust hermes to notice (a dropped
+#     patch, a dashboard that never started): a turn marker written before
+#     the dashboard's current start (or while it is down) and older than
+#     RESUME_GRACE; a subagent parked for re-dispatch for over RESUME_GRACE;
+#     a subagent whose owner died and that ended "outcome unknown".
+# Per (profile, kind) the larger of the two counts (one miss seen by both is
+# one miss). RESUME_GRACE is past hermes' last startup retry pass and its
+# resume audit (30 min after the start), so work a late pass reopened is no
+# miss.
+RESUME_WINDOW = 24 * 3600
+RESUME_GRACE = 35 * 60
+MISSES_MAX_BYTES = 1 << 20
+RESUME_KINDS = ("turn", "subagent", "startup")
+
+
+def read_small(path, limit, tail=False):
+    """A regular file's bytes (no symlink, at most `limit`), or None. tail:
+    a larger file gives its last `limit` bytes (from a line start) instead."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not (st.st_mode & 0o170000 == 0o100000) or (st.st_size > limit and not tail):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            if st.st_size > limit:
+                f.seek(st.st_size - limit)
+                data = f.read(limit)
+                return data[data.find(b"\n") + 1:]
+            return f.read(limit + 1)
+    finally:
+        os.close(fd)
+
+
+def pid_alive(pid, start_time):
+    """Is the marker's writer (pid + its start time, as hermes records it) still running? None: unknowable.
+    Runs as the agent in the host's pid namespace (or the guest's, via systemd-run)."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            fields = f.read().rsplit(b")", 1)[1].split()
+        if start_time is None:
+            return True
+        boot = None
+        with open("/proc/stat", "rb") as f:
+            for line in f:
+                if line.startswith(b"btime "):
+                    boot = int(line.split()[1])
+        started = boot + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return abs(started - float(start_time)) < 2.0
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return None
+
+
+def resume_misses(home, now, dashboard_since):
+    """{(profile, kind): [total, recent]} for one agent's homes. dashboard_since:
+    unix time the agent's dashboard (re)started, None when it is not running."""
+    import sqlite3
+    homes = [("default", home)]
+    try:
+        for p in sorted(os.listdir(os.path.join(home, "profiles")))[:200]:
+            d = os.path.join(home, "profiles", p)
+            if os.path.isdir(d) and not os.path.islink(d):
+                homes.append((p, d))
+    except OSError:
+        pass
+    own, ind = {}, {}
+
+    def add(out, profile, kind, at):
+        c = out.setdefault((profile, kind), [0, 0])
+        c[0] += 1
+        if now - at <= RESUME_WINDOW:
+            c[1] += 1
+    for profile, h in homes:
+        for k in RESUME_KINDS:
+            own.setdefault((profile, k), [0, 0])
+        for name in ("resume-misses.jsonl.1", "resume-misses.jsonl"):
+            raw = read_small(os.path.join(h, "logs", name), MISSES_MAX_BYTES, tail=True)
+            for line in (raw or b"").splitlines():
+                try:
+                    m = json.loads(line)
+                    kind, at = str(m["kind"]), float(m["at"])
+                except Exception:
+                    continue
+                if kind in RESUME_KINDS:
+                    add(own, profile, kind, at)
+        raw = read_small(os.path.join(h, "desktop", "interrupted_turns.json"), 8 * MISSES_MAX_BYTES)
+        try:
+            markers = json.loads(raw) if raw else {}
+        except Exception:
+            markers = {}
+        for entry in (markers.values() if isinstance(markers, dict) else []):
+            try:
+                started = float(entry.get("started_at") or 0)
+            except Exception:
+                continue
+            if not entry.get("auto_continue", True) or now - started < RESUME_GRACE:
+                continue
+            # a live writer is a running turn (this dashboard's or a sibling backend's), never a miss
+            if pid_alive(entry.get("writer_pid"), entry.get("writer_start_time")) is True:
+                continue
+            # written by an earlier dashboard process (or none runs) and still there well after the start
+            if dashboard_since is None or (started < dashboard_since and now - dashboard_since > RESUME_GRACE):
+                add(ind, profile, "turn", started)
+        db = os.path.join(h, "state.db")
+        if not os.path.isfile(db) or os.path.islink(db):
+            continue
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as conn:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='async_delegations'").fetchone():
+                    continue
+                for (at,) in conn.execute(
+                        "SELECT updated_at FROM async_delegations WHERE state='resuming' AND updated_at < ?",
+                        (now - RESUME_GRACE,)).fetchall():
+                    add(ind, profile, "subagent", float(at or now))
+                # a dashboard chat's subagent (a CLI quitting mid-run is no restart)
+                for (at,) in conn.execute(
+                        "SELECT completed_at FROM async_delegations WHERE state='unknown' AND completed_at > ? "
+                        "AND coalesce(origin_ui_session_id, '') != '' "
+                        "AND instr(coalesce(event_json, ''), 'owner exited') > 0", (now - RESUME_WINDOW,)).fetchall():
+                    add(ind, profile, "subagent", float(at or now))
+        except Exception as e:
+            log(f"resume {h}: {type(e).__name__}")
+    out = {key: [max(own.get(key, [0, 0])[i], ind.get(key, [0, 0])[i]) for i in (0, 1)] for key in {*own, *ind}}
+    return {f"{p}\0{k}": v for (p, k), v in out.items()}
+
+
+def read_as(user, fn, *args):
+    """fn(*args) in a forked child running as `user` (when we are root; the
+    unit tests run unprivileged and skip the drop), its JSON result or None."""
+    if os.geteuid() == 0:
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            log(f"{user}: no such user")
+            return None
+        if pw.pw_uid == 0:
+            return None
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(r)
+            if os.geteuid() == 0:
+                os.setgroups([])
+                os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid)
+                os.setresuid(pw.pw_uid, pw.pw_uid, pw.pw_uid)
+            os.write(w, json.dumps(fn(*args)).encode())
+            code = 0
+        except BaseException:
+            pass
+        finally:
+            os._exit(code)
+    os.close(w)
+    buf = b""
+    deadline = time.monotonic() + CRON_TIMEOUT
+    try:
+        while len(buf) < (1 << 20):
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([r], [], [], left)[0]:
+                log(f"{user}: timed out")
+                os.kill(pid, 9)
+                break
+            chunk = os.read(r, 65536)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        os.close(r)
+        _, status = os.waitpid(pid, 0)
+    if status != 0:
+        return None
+    try:
+        return json.loads(buf)
+    except ValueError:
+        return None
+
+
+def read_resume_as(user, home, now, dashboard_since):
+    """resume_misses as `user`: {(profile, kind): (total, recent)}, None on failure."""
+    return parse_resume(read_as(user, resume_misses, home, now, dashboard_since))
+
+
+def read_resume_in_guest(entry, now, since):
+    """resume_misses of an agent in an nspawn guest (its own user namespace: the host cannot become its
+    user), run there as that user through the guest's manager; the store is shared."""
+    out = run(["systemd-run", "-M", entry["machine"], "-q", "--wait", "--pipe", "--collect",
+               f"--uid={entry.get('user') or entry['agent']}", "-p", "RuntimeMaxSec=60", "-p", "MemoryMax=256M",
+               entry["bin"], "resume-read", "--home", entry["home"], "--now", str(now),
+               "--since", "" if since is None else str(since)], timeout=90)
+    try:
+        return parse_resume(json.loads(out or "null"))
+    except ValueError:
+        return None
+
+
+def parse_resume(data):
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for key, v in list(data.items())[:2000]:
+        profile, _, kind = str(key).partition("\0")
+        counts = isinstance(v, list) and len(v) == 2 and all(type(x) is int and 0 <= x < 10**9 for x in v)
+        if kind in RESUME_KINDS and counts and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile):
+            out[(profile, kind)] = tuple(v)
+    return out
+
+
+def dashboard_since(agent, machine):
+    """Unix time hermes-dashboard-<agent> became active, None when it is not active."""
+    p = parse_show(run(["systemctl", *machine_args(machine), "show", "--timestamp=unix",
+                        "-p", "ActiveState,ActiveEnterTimestamp", f"hermes-dashboard-{agent}.service"]))
+    ts = p.get("ActiveEnterTimestamp", "")
+    if p.get("ActiveState") != "active" or not ts.startswith("@") or not TS_RE.match(ts[1:]):
+        return None
+    return float(ts[1:])
+
+
 def read_cron_as(user, home):
     """cron_counts(home) in a forked child running as `user` (when we are
     root; the unit tests run unprivileged and skip the drop). The child
@@ -248,7 +479,7 @@ def num(v):
     return f"{v:.3f}".rstrip("0").rstrip(".")
 
 
-def render(cfg, now, last, probe, cron):
+def render(cfg, now, last, probe, cron, resume=None):
     out = []
 
     def family(name, help_, samples):
@@ -270,6 +501,15 @@ def render(cfg, now, last, probe, cron):
            [({"agent": a}, c[0]) for a, c in sorted(cron.items())])
     family("hermes_cron_jobs_failing", "Enabled hermes cron jobs whose last run did not end ok.",
            [({"agent": a}, c[1]) for a, c in sorted(cron.items())])
+    resume = resume or {}
+    family("hermes_resume_missed_total", "Interrupted hermes work (turn, subagent, startup) not resumed after a restart, on record.",
+           [({"agent": a, "profile": p, "kind": k}, v[0]) for a, m in sorted(resume.items()) if m is not None
+            for (p, k), v in sorted(m.items())])
+    family("hermes_resume_missed_recent", "The same, within the last 24 h (what the alert reads).",
+           [({"agent": a, "profile": p, "kind": k}, v[1]) for a, m in sorted(resume.items()) if m is not None
+            for (p, k), v in sorted(m.items())])
+    family("hermes_resume_read_ok", "1 when this run could read the agent's resume state, 0 when not (blind: alerts).",
+           [({"agent": a}, 0 if m is None else 1) for a, m in sorted(resume.items())])
     out.append("# HELP recurring_tasks_exporter_last_run_seconds Unix time this exporter last ran.")
     out.append("# TYPE recurring_tasks_exporter_last_run_seconds gauge")
     out.append(f"recurring_tasks_exporter_last_run_seconds {int(now)}")
@@ -289,8 +529,99 @@ def cmd_export(cfg, now=None):
             c = None
         if c is not None:
             cron[agent] = c
-    write_atomic(cfg["out"], render(cfg, now, last, probe, cron))
+    resume = {}
+    for entry in cfg.get("hermes_resume", []):
+        agent = entry["agent"]
+        try:
+            since = dashboard_since(agent, entry.get("machine"))
+            if entry.get("machine"):
+                r = read_resume_in_guest(entry, now, since)
+            else:
+                r = read_resume_as(entry.get("user") or agent, entry["home"], now, since)
+        except Exception as e:  # one agent never costs the metrics file
+            log(f"resume {agent}: {e!r}")
+            r = None
+        if r is None:
+            log(f"resume {agent}: could not read its resume state")
+        resume[agent] = r
+    write_atomic(cfg["out"], render(cfg, now, last, probe, cron, resume))
+    if cfg.get("resume_inbox"):
+        file_resume_work(cfg, resume, now)
     return 0
+
+
+def file_resume_work(cfg, resume, now):
+    """A work item for an interactive session per agent with a recent miss,
+    once per agent and day (the decision registry dedups by title): an inbox
+    line {"kind": "work", ...} (../infra-space/decisions). Ids only, never content."""
+    state_path = os.path.join(os.path.dirname(cfg["out"]), "resume-filed.json")
+    try:
+        with open(state_path) as f:
+            filed = json.load(f)
+    except Exception:
+        filed = {}
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    lines = []
+    for agent, m in sorted(resume.items()):
+        if m is None:
+            continue
+        hits = sorted(f"{p}/{k}: {v[1]}" for (p, k), v in m.items() if v[1] > 0)
+        if not hits or filed.get(agent) == day:
+            continue
+        lines.append(json.dumps({
+            "kind": "work", "source": "hermes-resume-monitor",
+            "title": f"Hermes work not resumed after a restart: {agent} ({day})",
+            "step": (f"Find why and fix it generically (hyperhermes resume patches): {'; '.join(hits)}. "
+                     f"Evidence: {cfg.get('host', 'host')} agent {agent}, "
+                     "<home>/logs/resume-misses.jsonl, desktop/interrupted_turns.json, async_delegations; "
+                     "skill hermes-restart-forensics."),
+            "why": "Dave: every session, subagent and job must continue by itself after any restart.",
+        }))
+        filed[agent] = day
+    if not lines:
+        return
+    data = ("\n".join(lines) + "\n").encode()
+    inbox = cfg["resume_inbox"]
+    if inbox.get("machine"):
+        # In the guest as the registry's owner (its own user namespace; the store path is the guest's):
+        # the guest's own rights, no host bind of a guest-owned file.
+        ok = run_input(["systemd-run", "-M", inbox["machine"], "-q", "--wait", "--pipe", "--collect",
+                        f"--uid={inbox['user']}", "-p", "RuntimeMaxSec=30", "-p", "MemoryMax=64M",
+                        cfg["bin"], "inbox-append", "--path", inbox["path"]], data, timeout=60)
+    else:
+        ok = inbox_append(inbox["path"], data)
+    if ok:
+        write_atomic(state_path, json.dumps(filed))
+
+
+def inbox_append(path, data):
+    """Append `data` to an existing regular file in one O_APPEND write (no symlink, no FIFO); True on success."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        log(f"resume inbox: {e}")
+        return False
+    try:
+        if os.fstat(fd).st_mode & 0o170000 != 0o100000:
+            log("resume inbox: not a regular file")
+            return False
+        return os.write(fd, data) == len(data)
+    except OSError as e:
+        log(f"resume inbox: {e}")
+        return False
+    finally:
+        os.close(fd)
+
+
+def run_input(cmd, data, timeout=60):
+    try:
+        p = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"{cmd[0]}: {e}")
+        return False
+    if p.returncode != 0:
+        log(f"{cmd[0]}: exit {p.returncode}")
+    return p.returncode == 0
 
 
 # ---- probe --------------------------------------------------------------
@@ -374,10 +705,21 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c in ("probe", "export"):
         sub.add_parser(c).add_argument("--config", required=True)
+    rr = sub.add_parser("resume-read", help="print one agent's resume misses as JSON (run as the agent)")
+    rr.add_argument("--home", required=True)
+    rr.add_argument("--now", type=float, required=True)
+    rr.add_argument("--since", default="")
+    ia = sub.add_parser("inbox-append", help="append stdin to a decision inbox (run as its owner)")
+    ia.add_argument("--path", required=True)
     st = sub.add_parser("status")
     st.add_argument("--registry", required=True)
     st.add_argument("--url", required=True, help="Mimir's Prometheus API base, e.g. http://127.0.0.1:3001/mimir/prometheus")
     args = ap.parse_args(argv)
+    if args.cmd == "inbox-append":
+        return 0 if inbox_append(args.path, sys.stdin.buffer.read(1 << 16)) else 1
+    if args.cmd == "resume-read":
+        json.dump(resume_misses(args.home, args.now, float(args.since) if args.since else None), sys.stdout)
+        return 0
     if args.cmd == "status":
         with open(args.registry) as f:
             registry = json.load(f)

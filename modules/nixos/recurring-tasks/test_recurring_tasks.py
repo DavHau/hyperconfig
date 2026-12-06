@@ -1,5 +1,6 @@
 """Unit tests of ./recurring_tasks.py, run by ./default.nix at build time."""
 
+import contextlib
 import io
 import json
 import os
@@ -136,6 +137,122 @@ class Export(unittest.TestCase):
         self.assertIn('hermes_cron_jobs_failing{agent="a"} 2', out)
         for agent in ("b", "c", "missing"):
             self.assertNotIn(f'agent="{agent}"', out)
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def resume_home(self):
+        import sqlite3
+        a = os.path.join(self.d, "ra")
+        os.makedirs(os.path.join(a, "logs"))
+        os.makedirs(os.path.join(a, "profiles", "work", "desktop"))
+        with open(os.path.join(a, "logs", "resume-misses.jsonl"), "w") as f:
+            f.write(json.dumps({"at": NOW - 600, "kind": "startup", "session": "s1", "why": "x"}) + "\n")
+            f.write(json.dumps({"at": NOW - 3 * 86400, "kind": "turn", "session": "s0", "why": "x"}) + "\n")
+            f.write("junk\n" + json.dumps({"at": NOW, "kind": "evil\nkind", "session": "s"}) + "\n")
+        # a marker from before the dashboard's start, and a fresh one of a running turn
+        with open(os.path.join(a, "profiles", "work", "desktop", "interrupted_turns.json"), "w") as f:
+            json.dump({"old": {"started_at": NOW - 7200, "prompt": "p", "writer_pid": 2 ** 22 + 7},
+                       "now": {"started_at": NOW - 60, "prompt": "p"},
+                       # an old turn still running (its writer alive: this very process)
+                       "live": {"started_at": NOW - 7200, "prompt": "p", "writer_pid": os.getpid()}}, f)
+        with contextlib.closing(sqlite3.connect(os.path.join(a, "profiles", "work", "state.db"))) as c, c:
+            c.execute("create table async_delegations (delegation_id text, state text, updated_at real, "
+                      "completed_at real, event_json text, origin_ui_session_id text)")
+            c.executemany("insert into async_delegations values (?,?,?,?,?,?)", [
+                ("d1", "resuming", NOW - 3600, None, None, "u"),  # parked an hour: missed
+                ("d2", "resuming", NOW - 60, None, None, "u"),  # just parked: fine
+                ("d3", "unknown", NOW - 600, NOW - 600, '{"error": "Delegation owner exited before ..."}', "u"),
+                ("d4", "unknown", NOW - 600, NOW - 600, '{"error": "something else"}', "u"),
+                # a CLI's subagent (no dashboard chat): its owner quitting is no restart
+                ("d6", "unknown", NOW - 600, NOW - 600, '{"error": "Delegation owner exited before ..."}', None),
+                ("d5", "resumed", NOW - 600, NOW - 600, None, "u")])
+        return a
+
+    def test_resume_misses(self):
+        a = self.resume_home()
+        m = rt.resume_misses(a, NOW, NOW - 3600)
+        self.assertEqual(m["default\0startup"], [1, 1])
+        self.assertEqual(m["default\0turn"], [1, 0])
+        self.assertEqual(m["work\0turn"], [1, 1])
+        self.assertEqual(m["work\0subagent"], [2, 2])
+        self.assertEqual(m["default\0subagent"], [0, 0])
+        # the dashboard restarted 5 min ago: the old marker is still in its grace
+        self.assertEqual(rt.resume_misses(a, NOW, NOW - 300)["work\0turn"], [0, 0])
+        # no dashboard running: the marker counts
+        self.assertEqual(rt.resume_misses(a, NOW, None)["work\0turn"], [1, 1])
+
+    def test_resume_one_miss_seen_twice_counts_once(self):
+        a = self.resume_home()
+        os.makedirs(os.path.join(a, "profiles", "work", "logs"))
+        with open(os.path.join(a, "profiles", "work", "logs", "resume-misses.jsonl"), "w") as f:
+            f.write(json.dumps({"at": NOW - 600, "kind": "turn", "session": "old", "why": "x"}) + "\n")
+        # hermes' own line and the independent marker check see the same turn: max, not sum
+        self.assertEqual(rt.resume_misses(a, NOW, NOW - 3600)["work\0turn"], [1, 1])
+
+    def test_resume_rotated_and_oversized_misses_still_count(self):
+        a = self.resume_home()
+        logs = os.path.join(a, "logs")
+        with open(os.path.join(logs, "resume-misses.jsonl.1"), "w") as f:
+            f.write("x" * (rt.MISSES_MAX_BYTES + 100) + "\n")
+            f.write(json.dumps({"at": NOW - 60, "kind": "subagent", "session": "s", "why": "x"}) + "\n")
+        m = rt.resume_misses(a, NOW, NOW - 3600)
+        self.assertEqual(m["default\0subagent"], [1, 1])
+        self.assertEqual(m["default\0startup"], [1, 1])
+
+    def test_pid_alive(self):
+        self.assertIs(rt.pid_alive(os.getpid(), None), True)
+        self.assertIs(rt.pid_alive(2 ** 22 + 7, None), False)
+        self.assertIsNone(rt.pid_alive("1", None))
+        self.assertIs(rt.pid_alive(os.getpid(), 12345.0), False)  # a reused pid reads dead
+
+    def test_parse_resume_bounds(self):
+        self.assertEqual(rt.parse_resume({"a\0turn": [10 ** 400, 1], "b\0turn": [1, 1], 'c"\0turn': [1, 1]}),
+                         {("b", "turn"): (1, 1)})
+
+    def test_unreadable_agent_reports_read_ok_0(self):
+        out = self.export(self.cfg(hermes_resume=[{"agent": "rc", "home": "/nonexistent/x", "machine": "nope",
+                                                   "bin": "/nonexistent/bin"}]))
+        self.assertIn('hermes_resume_read_ok{agent="rc"} 0', out)
+        self.assertNotIn('hermes_resume_missed_recent{agent="rc"', out)
+
+    def test_inbox_append_refuses_fifo_and_symlink(self):
+        fifo = os.path.join(self.d, "fifo")
+        os.mkfifo(fifo)
+        self.assertFalse(rt.inbox_append(fifo, b"x\n"))
+        os.symlink(os.path.join(self.d, "t"), os.path.join(self.d, "link"))
+        open(os.path.join(self.d, "t"), "w").close()
+        self.assertFalse(rt.inbox_append(os.path.join(self.d, "link"), b"x\n"))
+        self.assertFalse(rt.inbox_append(os.path.join(self.d, "missing"), b"x\n"))
+
+    def test_resume_metrics_and_inbox(self):
+        a = self.resume_home()
+        inbox = os.path.join(self.d, "inbox.jsonl")
+        open(inbox, "w").close()
+        cfg = self.cfg(hermes_resume=[{"agent": "ra", "home": a}], resume_inbox={"path": inbox})
+        show = {"hermes-dashboard-ra.service": f"ActiveState=active\nActiveEnterTimestamp=@{int(NOW - 3600)}\n"}
+        out = self.export(cfg, show=show)
+        self.assertIn('hermes_resume_missed_recent{agent="ra",profile="work",kind="subagent"} 2', out)
+        self.assertIn('hermes_resume_missed_recent{agent="ra",profile="default",kind="turn"} 0', out)
+        self.assertIn('hermes_resume_missed_total{agent="ra",profile="default",kind="turn"} 1', out)
+        lines = [json.loads(x) for x in self.read(inbox).splitlines()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["kind"], "work")
+        self.assertIn("ra", lines[0]["title"])
+        self.assertIn("work/subagent: 2", lines[0]["step"])
+        # once per agent and day
+        self.export(cfg, show=show)
+        self.assertEqual(len(self.read(inbox).splitlines()), 1)
+
+    def test_resume_no_inbox_when_clean(self):
+        b = os.path.join(self.d, "rb")
+        os.makedirs(b)
+        inbox = os.path.join(self.d, "inbox.jsonl")
+        open(inbox, "w").close()
+        out = self.export(self.cfg(hermes_resume=[{"agent": "rb", "home": b}], resume_inbox={"path": inbox}))
+        self.assertIn('hermes_resume_missed_recent{agent="rb",profile="default",kind="turn"} 0', out)
+        self.assertEqual(self.read(inbox), "")
 
     def test_nested_jobs_json_costs_only_that_agent(self):
         a = os.path.join(self.d, "a")

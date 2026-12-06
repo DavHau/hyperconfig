@@ -25,6 +25,10 @@
 #   - the runtime watchdog rebooted a cut-off machine (critical, 2 h); it
 #     repaired one (warning, digest); a gate holds its reboot for 30 min
 #     (warning) (./self-heal/watchdog.nix)
+#   - hermes work a restart interrupted (a turn, a subagent, a session the
+#     startup resume could not reopen) not resumed (critical; the exporter
+#     in ./recurring-tasks also files a decision-registry work item)
+#   - the resume monitor unable to read an agent's state for 20 min (warning)
 #   - a recurring-tasks exporter silent for 1 h (critical): the dead man's
 #     switch, evaluated here on edi, independent of the exporting host
 #   - a LAN's DNS server (the home router, probed from bam by
@@ -547,6 +551,28 @@ in
                 for = "15m";
                 severity = "warning";
                 summary = "Recurring task {{ .Labels.task }} ({{ .Labels.instance }}): {{ .Labels.why }}";
+              })
+              # Dave: sessions, subagents and jobs continue by themselves
+              # after any restart; one that did not is a bug to fix now
+              # (the exporter also files a decision-registry work item).
+              (rule {
+                uid = "hermes-resume-missed";
+                title = "Hermes work not resumed after a restart";
+                expr = recurring.resumeMissed;
+                # the recent count stays > 0 for 24 h; the hold bridges a run that could not read the agent
+                for = "1m";
+                keepFiringFor = "30m";
+                severity = "critical";
+                summary = "{{ .Labels.agent }} (profile {{ .Labels.profile }}): {{ with .Values.A }}{{ .Value }}{{ end }} interrupted {{ .Labels.kind }}(s) not resumed after a restart in 24 h. Forensics: skill hermes-restart-forensics; <home>/logs/resume-misses.jsonl on {{ .Labels.instance }}";
+              })
+              (rule {
+                uid = "hermes-resume-blind";
+                title = "Hermes resume monitor cannot read an agent";
+                expr = recurring.resumeBlind;
+                # one failed read (a locked db, the guest restarting) is no news
+                for = "20m";
+                severity = "warning";
+                summary = "recurring-tasks-metrics on {{ .Labels.instance }} could not read {{ .Labels.agent }}'s resume state for 20 min: a missed resume would go unseen. journalctl -u recurring-tasks-metrics";
               })
               (rule {
                 uid = "recurring-tasks-exporter-silent";

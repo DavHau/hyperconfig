@@ -147,6 +147,21 @@ class Registry(unittest.TestCase):
         d = self.show("D1")
         self.assertEqual(d["created"], "2026-11-13T17:00:00+00:00")
 
+    def test_inbox_work_line(self):
+        # a monitor's work item (recurring-tasks: hermes work not resumed): status work, never asked; a refile
+        # of the same title only counts
+        line = {"kind": "work", "title": "Hermes work not resumed after a restart: a (2026-12-06)",
+                "step": "find why", "why": "Dave: must resume", "source": "hermes-resume-monitor"}
+        self.inbox(line)
+        self.ok("list")
+        d = self.show("D1")
+        self.assertEqual((d["status"], d["follow_up"], d["source"]), ("work", "find why", "hermes-resume-monitor"))
+        self.assertIn("unvetted", d["notes"][-1]["text"])
+        self.inbox(line)
+        self.ok("list")
+        self.assertEqual(self.show("D1")["seen"], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "items", "D2.json")))
+
     def test_ingest_caps_new_entries(self):
         self.inbox(*[{"title": f"t{i}"} for i in range(decision.MAX_ITEMS_PER_INGEST + 5)])
         self.assertEqual(self.ok("list", "--status", "all", "--count").strip(), str(decision.MAX_ITEMS_PER_INGEST))
