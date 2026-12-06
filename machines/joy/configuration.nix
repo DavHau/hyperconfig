@@ -9,6 +9,8 @@
     ../../modules/nixos/sbox.nix
     ../../modules/nixos/omp-joy.nix
     ../../modules/nixos/home-printer.nix
+    # idle lock + logind idle hint (the nightly deploy's reboot gate)
+    ../../modules/nixos/dave-desktop/idle.nix
     # `bandwidth-saver on|off` (bar button on amy) for slow links.
     ../../modules/nixos/bandwidth-saver
     ./output-formats.nix

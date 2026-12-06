@@ -203,10 +203,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/cooler-lcd/render.py — - <- m/cooler-lcd/default.nix
 - modules/nixos/cooler-lcd/stream.py — - <- m/cooler-lcd/default.nix
 - modules/nixos/dave-desktop/apps.nix — THE list of Hermes apps on Dave's desktops (./default.nix): <- m/dave-desktop/hermes-one.nix, m/dave-desktop/isolated-apps.nix, m/dave-desktop/shared-app.nix
-- modules/nixos/dave-desktop/default.nix — Dave's desktop apps, the same set on every desktop that imports ../dave.nix (amy, vit, som): <- m/dave-desktop/hermes-one.nix, m/dave.nix, m/space-gui/default.nix, m/spaces/client.nix
+- modules/nixos/dave-desktop/default.nix — Dave's desktop apps, the same set on every desktop that imports ../dave.nix (amy, vit, som): <- m/dave-desktop/hermes-one.nix, m/dave-desktop/idle.nix, m/dave.nix, m/space-gui/default.nix, m/spaces/client.nix
 - modules/nixos/dave-desktop/hermes-one-app.nix — Hermes One (../../../pkgs/hermes-one) as a launcher script: <- m/dave-desktop/hermes-one.nix, m/dave-desktop/isolated-apps.nix
 - modules/nixos/dave-desktop/hermes-one-connections.py — - <- m/dave-desktop/hermes-one-app.nix
 - modules/nixos/dave-desktop/hermes-one.nix — "Hermes One" on Dave's desktops (./default.nix): <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix
+- modules/nixos/dave-desktop/idle.nix — Idle lock and idle hint for the desktops' Wayland sessions (niri on amy/som/vit via ./default.nix; <- joy, m/dave-desktop/default.nix
 - modules/nixos/dave-desktop/isolated-apps.nix — "Hermes (<label>)": for each app marked `isolated` in ./apps.nix (voice, infra-space), the hermes desktop app run in a… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix, m/dave-desktop/hermes-one.nix, m/dave-desktop/mesh-dashboards.nix, m/spaces/host.nix
 - modules/nixos/dave-desktop/mesh-dashboards.nix — Dave's hermes apps reach the dashboards over yggdrasil, not the public internet: <- m/dave-desktop/default.nix, m/dave-desktop/isolated-apps.nix, m/spaces/host.nix
 - modules/nixos/dave-desktop/shared-app.nix — The shared "Hermes Desktop" app on Dave's desktops (./default.nix) for som's agents (machines/som/hermes-agents.nix), t… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one.nix, m/space-gui/hermes-app.nix
@@ -226,11 +227,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
-- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
 - modules/nixos/infra-space/agent-tools.nix — The infra agent's tools for web signups (som only, ./agent-tools-guest.nix in the guest): <- machines/som/hermes-agents.nix, m/infra-space/agent-tools-guest.nix, m/infra-space/agent-tools-test.nix, m/infra-space/default.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/auto-deploy.nix — The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal: every machine runs main@origin by morning, healt… <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
@@ -238,9 +240,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-tunnel.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/spaces/agave-host.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/infra-space/default.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
-- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
+- modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
-- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix
@@ -248,6 +250,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
+- modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; kernel changes get a clean reboot, one mach <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix
@@ -291,7 +295,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-spaces/niri.nix — Vendored from the `spaces` flake input (github:generational-infrastructure/spaces-os). <- m/niri-spaces/desktop-profile.nix
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
 - modules/nixos/noctalia/default.nix — Noctalia v5 (native C++ shell, pkgs.noctalia) as a per-user systemd service. <- m/niri-spaces/desktop-profile.nix
-- modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/niri-spaces/desktop-profile.nix
+- modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/dave-desktop/idle.nix, m/niri-spaces/desktop-profile.nix
 - modules/nixos/noctalia-anthropic-usage/default.nix — Two mini bars in the noctalia bar, one per Claude account pooled in our TeamClaude gateway, each overlaying the weekly… <- amy, m/noctalia-anthropic-usage/test.nix
 - modules/nixos/noctalia-anthropic-usage/poller.py — !/usr/bin/env python3 <- m/noctalia-anthropic-usage/default.nix, m/noctalia-anthropic-usage/test.nix
 - modules/nixos/noctalia-anthropic-usage/test-poller.py — !/usr/bin/env python3 <- m/noctalia-anthropic-usage/test.nix

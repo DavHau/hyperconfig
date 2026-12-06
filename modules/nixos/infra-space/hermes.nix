@@ -63,6 +63,8 @@
       bundled claude-code skill is another one, disabled).
     - the nightly nixpkgs bump (./nixpkgs-bump.nix): a timer that starts
       the agent with ./nixpkgs-bump/SKILL.md; here only, so on som only.
+    - the nightly deploy (./auto-deploy.nix): a timer that starts the
+      agent with ./auto-deploy/SKILL.md after the bump; som only.
     - the decision registry (./decisions.nix): `decision`, the 08:00
       curation run, the 09:00 brief and the /decisions skill; som only.
       The security nights (./security-jobs.nix: nightly CVE watch, weekly
@@ -254,6 +256,16 @@ let
     );
   };
 
+  # The nightly deploy (./auto-deploy.nix).
+  autoDeploySkill = hlib.mkAgentSkill pkgs {
+    name = "auto-deploy";
+    src = pkgs.writeTextDir "SKILL.md" (
+      lib.replaceStrings [ "@LOCK@" ] [ "/run/agent-jobs/deploy.lock" ] (
+        builtins.readFile ./auto-deploy/SKILL.md
+      )
+    );
+  };
+
   # The decision registry (./decisions.nix): /decisions for Dave's
   # sessions, decisions-curate for the 08:00 run.
   decisionsSkill = hlib.mkAgentSkill pkgs {
@@ -286,6 +298,7 @@ let
   nixSkills = [
     skill
     bumpSkill
+    autoDeploySkill
     mapSkill
     decisionsSkill
     curateSkill
@@ -309,6 +322,7 @@ in
   imports = [
     inputs.hyperhermes.nixosModules.core
     ./nixpkgs-bump.nix
+    ./auto-deploy.nix
     ./decisions.nix
     ./security-jobs.nix
   ];

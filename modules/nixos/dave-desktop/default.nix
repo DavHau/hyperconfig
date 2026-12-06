@@ -31,6 +31,7 @@ in
     ./isolated-apps.nix
     ./hermes-one.nix
     ./mesh-dashboards.nix
+    ./idle.nix
     ../spaces/client.nix
     ../voxtype-archive.nix
   ];

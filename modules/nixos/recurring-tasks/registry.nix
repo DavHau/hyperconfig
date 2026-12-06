@@ -56,6 +56,12 @@ in
     repair = "nixpkgs-bump";
   };
 
+  # The nightly deploy (../infra-space/auto-deploy.nix).
+  auto-deploy = infraSpace // {
+    unit = "auto-deploy.service";
+    runSlo = h 26;
+  };
+
   # The security nights (../infra-space/security-jobs.nix): daily CVE
   # watch, weekly hygiene report and security audit.
   cve-watch = infraSpace // {
