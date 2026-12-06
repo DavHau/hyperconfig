@@ -28,7 +28,9 @@
   network), socket-activated on a root-held socket only nginx may open
   (root:nginx 0660), and dials only the session's socket; /run/screen-relay
   is root's, so nobody else can create either socket. No recording, no
-  traffic or verbose logging: websockify logs connection events only.
+  traffic or connection logging: websockify's per-request log is switched
+  off (it also crashes on a unix-socket client: it indexes the empty peer
+  address), so only its start/exit lines reach the journal.
 */
 {
   config,
@@ -45,6 +47,17 @@ let
   dir = "/run/screen-relay";
   wsSocket = name: "${dir}/${name}.ws.sock";
   vncSocket = name: "${dir}/${name}.vnc.sock";
+  # websockify with its request handler's log_message silenced (see above).
+  websockify = pkgs.writers.writePython3 "screen-relay-websockify" {
+    libraries = [ pkgs.python3Packages.websockify ];
+    doCheck = false;
+  } ''
+    import websockify.websockifyserver as w
+    from websockify.websocketproxy import websockify_init
+
+    w.WebSockifyRequestHandler.log_message = lambda self, *a, **k: None
+    websockify_init()
+  '';
   prefix = name: "/screen/${name}/";
   authLoc = name: "/_screen_relay_auth_${name}";
   auth = name: ''
@@ -117,7 +130,7 @@ in
         serviceConfig = {
           # --inetd: the listening socket from systemd on stdin. No
           # --record/--traffic/--verbose: nothing of the stream is logged.
-          ExecStart = "${pkgs.python3Packages.websockify}/bin/websockify --inetd --heartbeat=30 --unix-target=${vncSocket name}";
+          ExecStart = "${websockify} --inetd --heartbeat=30 --unix-target=${vncSocket name}";
           StandardInput = "socket";
           StandardOutput = "journal";
           StandardError = "journal";
