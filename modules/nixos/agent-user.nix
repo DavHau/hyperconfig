@@ -76,6 +76,9 @@ in
       type = "multiline";
       persist = true;
     };
+    # The persisted prompt is only the generator's input; id_ed25519 below
+    # is the copy the machine uses. Keep the second copy off the machines.
+    files."private-key".deploy = false;
     files."id_ed25519" = {
       secret = true;
       owner = "agent";
