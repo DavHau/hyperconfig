@@ -1,0 +1,95 @@
+# The data model and nftables renderers of the per-owner local-port gates
+# (`meta skuid`) on multi-tenant hosts: one entry type for "this TCP port
+# on this host, answered by this owner" and the rules both sides render
+# from it, so every gate grants by the same data and names. Users:
+#   - ./infra-space/default.nix: `hyper.infraSpace.toGuestPortsFor.<user>`,
+#     host accounts admitted to guest ports (client side: the connecting
+#     socket's uid; the guest's listener is in another network namespace,
+#     so `owner` stays null there),
+#   - ./zt-eu-lan-guard/default.nix: `noLan.localPorts` and
+#     `noLan.localPortsFor.<user>`, the local ports a noLan user may open,
+#     each checked against its `owner` on the server's SYN-ACK.
+# Per-user grants are `<scope>PortsFor.<user> = [ entry ]` in both.
+# A plain function (`import ./loopback-gate.nix { inherit lib; }`), no
+# options of its own.
+{ lib }:
+let
+  dynamicRange = "61184-65519";
+  ports = entries: lib.unique (map (e: toString e.port) entries);
+  set = xs: if lib.length xs == 1 then lib.head xs else "{ ${lib.concatStringsSep ", " xs} }";
+in
+rec {
+  # One local TCP port and who must listen there.
+  portType = lib.types.submodule {
+    options = {
+      port = lib.mkOption {
+        type = lib.types.port;
+        description = "TCP port on this host's own addresses (or the guest's, for a container gate).";
+      };
+      owner = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Account (static uid) whose listener must answer; null: any. Null
+          only for privileged ports (below 1024) or a daemon without a
+          static uid: while the daemon is down, any account could bind an
+          unprivileged port and receive these users' connections.
+        '';
+      };
+      dynamicUser = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          The listener is a systemd DynamicUser service: its uid must be in
+          systemd's dynamic range (61184-65519), which no login account
+          holds. Instead of `owner`.
+        '';
+      };
+    };
+  };
+
+  # nft uid (or range) an entry's listener must have; null: unchecked.
+  ownerMatch =
+    uidOf: e:
+    if e.dynamicUser then
+      dynamicRange
+    else if e.owner != null then
+      uidOf e.owner
+    else
+      null;
+
+  # Client side: `uid` may open these ports (output chain, original
+  # direction). One rule per user; [] for no entries.
+  clientRules =
+    uid: entries:
+    lib.optional (entries != [ ]) "meta skuid ${uid} tcp dport ${set (ports entries)} return";
+
+  # Server side: the SYN-ACK of an admitted connection comes from these
+  # ports, owned ones by port . uid, the rest by port; `prefix` narrows
+  # them (to one client's ct label).
+  answerRules =
+    uidOf: prefix: entries:
+    let
+      owned = lib.filter (e: ownerMatch uidOf e != null) entries;
+      anyOwner = lib.filter (e: ownerMatch uidOf e == null) entries;
+    in
+    lib.optional (owned != [ ])
+      "${prefix}tcp sport . meta skuid { ${
+        lib.concatStringsSep ", " (lib.unique (map (e: "${toString e.port} . ${ownerMatch uidOf e}") owned))
+      } } return"
+    ++ lib.optional (anyOwner != [ ]) "${prefix}tcp sport { ${lib.concatStringsSep ", " (ports anyOwner)} } return";
+
+  # Assertions every user of the model shares: unprivileged ports name
+  # their owner, owners have static uids.
+  assertions =
+    { config, where }:
+    entries:
+    map (e: {
+      assertion = e.owner != null || e.dynamicUser || e.port < 1024;
+      message = "${where}: port ${toString e.port} is unprivileged: set its owner (or dynamicUser).";
+    }) entries
+    ++ map (o: {
+      assertion = config.users.users ? ${o} && config.users.users.${o}.uid != null;
+      message = "${where}: owner '${o}' needs a static uid.";
+    }) (lib.unique (lib.filter (o: o != null) (map (e: e.owner) entries)));
+}

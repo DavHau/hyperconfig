@@ -9,7 +9,7 @@
     - in the guest: an owner gate on 8642 admitting the proxy, root and
       infra (hermes' own wake self-posts; infra can read its .env anyway),
     - from the host: only root and the voice-gateway uid
-      (hyper.infraSpace.extraToGuestRules, ./default.nix's output gate),
+      (hyper.infraSpace.toGuestPortsFor, ./default.nix's output gate),
     - and the bearer key API_SERVER_KEY (the credential voice-api-key).
   The gateway always sends X-Hermes-Session-Id: voice, so voice turns land
   in their own session, never in Dave's chats. The platform is unattended

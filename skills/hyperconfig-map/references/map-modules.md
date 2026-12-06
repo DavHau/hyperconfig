@@ -79,6 +79,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
+- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/infra-space/default.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/recurring-tasks/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix

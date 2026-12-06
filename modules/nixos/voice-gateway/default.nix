@@ -412,9 +412,7 @@ in
         };
       }
     ];
-    hyper.infraSpace.extraToGuestRules = [
-      "meta skuid ${toString uid} tcp dport ${toString voiceApiPort} return"
-    ];
+    hyper.infraSpace.toGuestPortsFor.${user} = [ { port = voiceApiPort; } ];
 
     networking.firewall.extraInputRules = ''
       iifname "ygg" ip6 saddr ${cmPiYgg} tcp dport ${toString cfg.haPort} accept

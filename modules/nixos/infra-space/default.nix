@@ -149,6 +149,7 @@
 }:
 let
   cfg = config.hyper.infraSpace;
+  gate = import ../loopback-gate.nix { inherit lib; };
   vars = config.clan.core.vars.generators;
 
   spaceInstance = import ../spaces/instance.nix { inherit config lib pkgs inputs; };
@@ -207,11 +208,16 @@ in
       description = "Extra modules of the container's system (its config.imports; specialArgs carry the flake's `inputs`).";
     };
 
-    extraToGuestRules = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      example = [ "meta skuid 1209 tcp dport 9123 return" ];
-      description = "More nftables rules of the output gate into the guest (another host uid admitted to one guest port, e.g. ../voice-gateway).";
+    toGuestPortsFor = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf gate.portType);
+      default = { };
+      example = lib.literalExpression ''{ voice-gateway = [ { port = 9123; } ]; }'';
+      description = ''
+        Host account -> guest TCP ports it may open through the output
+        gate (../loopback-gate.nix's entries; e.g. ../voice-gateway). The
+        guest's listener is in another user namespace, so `owner` and
+        `dynamicUser` stay unset: the guest gates its own ports.
+      '';
     };
 
     credentials = lib.mkOption {
@@ -301,7 +307,20 @@ in
         assertion = cfg.members ? ${cfg.member};
         message = "hyper.infraSpace: ${cfg.member} is not in hyper.infraSpace.members (./members.nix)";
       }
-    ];
+    ]
+    ++ lib.concatLists (
+      lib.mapAttrsToList (user: entries: [
+        {
+          assertion = config.users.users ? ${user} && config.users.users.${user}.uid != null;
+          message = "hyper.infraSpace.toGuestPortsFor.${user}: needs a static uid (nftables matches numbers).";
+        }
+        {
+          # the guest's listener is not this host's to check
+          assertion = lib.all (e: e.owner == null && !e.dynamicUser) entries;
+          message = "hyper.infraSpace.toGuestPortsFor.${user}: owner/dynamicUser apply to this host's own listeners only.";
+        }
+      ]) cfg.toGuestPortsFor
+    );
 
     # nspawn reads --load-credential only when the container starts: every
     # var the guest consumes restarts it when it changes (a rotation).
@@ -408,14 +427,22 @@ in
           ) (lib.splitString "\n" config.networking.extraHosts)
         );
       };
-      # som's nginx to the dashboard port (./dashboard.nix)
-      # and to clan-secret-prompt's page (./secret-prompt)
+      # the output gate's admissions (toGuestPortsFor)
       toGuestRules = lib.concatStringsSep "\n" (
-        lib.optional cfg.dashboard.enable "meta skuid ${toString config.users.users.${config.services.nginx.user}.uid} tcp dport { ${toString cfg.dashboard.port}, ${toString cfg.dashboard.secretPromptPort} } return"
-        ++ cfg.extraToGuestRules
+        lib.concatLists (
+          lib.mapAttrsToList (
+            user: entries: gate.clientRules (toString config.users.users.${user}.uid) entries
+          ) cfg.toGuestPortsFor
+        )
       );
     })
     {
+      # som's nginx to the dashboard port (./dashboard.nix)
+      # and to clan-secret-prompt's page (./secret-prompt)
+      hyper.infraSpace.toGuestPortsFor.${config.services.nginx.user} = lib.mkIf cfg.dashboard.enable [
+        { inherit (cfg.dashboard) port; }
+        { port = cfg.dashboard.secretPromptPort; }
+      ];
       containers.${name}.config.infraSpace = {
         inherit (cfg)
           member

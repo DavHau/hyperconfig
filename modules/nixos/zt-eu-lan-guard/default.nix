@@ -21,7 +21,8 @@
 #   - TCP to `noLan.localPorts` (every noLan user) and
 #     `noLan.localPortsFor.<user>`, each answered by its `owner` uid if
 #     one is set (any owner otherwise: for privileged ports and daemons
-#     without a static uid),
+#     without a static uid); entries and SYN-ACK rules are the shared
+#     per-owner gate's (../loopback-gate.nix),
 #   - DNS (TCP/UDP 53) and ICMP.
 #   (`noLan.allow` does not apply here: local ports go through the above.)
 # Everything else local is refused, UDP included: a local server of an
@@ -70,6 +71,7 @@
 let
   cfg = config.hyper.ztEuLanGuard;
   net = import ../../../home-networks { inherit lib; };
+  gate = import ../loopback-gate.nix { inherit lib; };
   uidOf = name: toString config.users.users.${name}.uid;
   guardedUsers = lib.unique (cfg.refusedUsers ++ cfg.noLan.users);
   uids = map uidOf cfg.refusedUsers;
@@ -117,55 +119,11 @@ let
   localFlag = "126";
   refusedFlag = "127";
   bitOf = name: toString (lib.lists.findFirstIndex (n: n == name) null cfg.noLan.users);
-  ownerUid = o: toString config.users.users.${o}.uid;
-  uidMatch = e: if e.dynamicUser then "61184-65519" else ownerUid e.owner;
-
-  # The SYN-ACK's admissions for a list of local ports: owned ones by
-  # port . uid, the rest by port; `prefix` narrows them (to one user).
-  portRules =
-    prefix: entries:
-    let
-      owned = lib.filter (e: e.owner != null || e.dynamicUser) entries;
-      anyOwner = lib.filter (e: e.owner == null && !e.dynamicUser) entries;
-    in
-    lib.optional (owned != [ ])
-      "${prefix}tcp sport . meta skuid { ${
-        lib.concatStringsSep ", " (lib.unique (map (e: "${toString e.port} . ${uidMatch e}") owned))
-      } } return"
-    ++ lib.optional (anyOwner != [ ])
-      "${prefix}tcp sport { ${
-        lib.concatStringsSep ", " (lib.unique (map (e: toString e.port) anyOwner))
-      } } return";
-
+  # The local ports' data model and SYN-ACK rules: ../loopback-gate.nix.
+  portRules = gate.answerRules uidOf;
   allLocalPorts = cfg.noLan.localPorts ++ lib.concatLists (lib.attrValues cfg.noLan.localPortsFor);
 
-  localPortType = lib.types.submodule {
-    options = {
-      port = lib.mkOption {
-        type = lib.types.port;
-        description = "TCP port on this host's own addresses.";
-      };
-      owner = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
-        default = null;
-        description = ''
-          Account (static uid) whose listener must answer; null: any. Null
-          only for privileged ports (below 1024) or a daemon without a
-          static uid: while the daemon is down, any account could bind an
-          unprivileged port and receive these users' connections.
-        '';
-      };
-      dynamicUser = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          The listener is a systemd DynamicUser service: its uid must be in
-          systemd's dynamic range (61184-65519), which no login account
-          holds. Instead of `owner`.
-        '';
-      };
-    };
-  };
+  localPortType = gate.portType;
   # Everything refused to any guarded user, for consumers that must refuse
   # at least as much (./nix-build-egress.nix).
   refused4 = lib.unique (v4 ++ noLan4);
@@ -371,14 +329,10 @@ in
           message = "hyper.ztEuLanGuard.noLan.users: at most 126, no duplicates (one ct label bit each).";
         }
       ]
-      ++ map (e: {
-        assertion = e.owner != null || e.dynamicUser || e.port < 1024;
-        message = "hyper.ztEuLanGuard.noLan.localPorts: port ${toString e.port} is unprivileged: set its owner (or dynamicUser).";
-      }) allLocalPorts
-      ++ map (o: {
-        assertion = config.users.users ? ${o} && config.users.users.${o}.uid != null;
-        message = "hyper.ztEuLanGuard.noLan.localPorts: owner '${o}' needs a static uid.";
-      }) (lib.unique (lib.filter (o: o != null) (map (e: e.owner) allLocalPorts)))
+      ++ gate.assertions {
+        inherit config;
+        where = "hyper.ztEuLanGuard.noLan.localPorts";
+      } allLocalPorts
       ++ map (
         name:
         let
