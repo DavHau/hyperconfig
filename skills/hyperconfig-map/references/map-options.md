@@ -7,6 +7,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ## Options declared in the repo (option -> file)
 
+- accounts: modules/nixos/screen-relay.nix
 - ashift: machines/amy/disko.nix, machines/som/disko.nix
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix
@@ -75,6 +76,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.rgbOff.colorfulArgb: modules/nixos/rgb-off.nix
 - hyper.rgbOff.dramMode: modules/nixos/rgb-off.nix
 - hyper.scanTrigger: modules/nixos/scan-trigger/default.nix
+- hyper.screenRelay.sessions: modules/nixos/screen-relay.nix
 - hyper.searxngCanary.candidate: modules/nixos/searxng-canary/candidate.nix
 - hyper.selfHeal: modules/nixos/self-heal/boot-counting.nix, modules/nixos/self-heal/default.nix, modules/nixos/self-heal/emergency.nix
 - hyper.selfHeal.deployGuard: modules/nixos/self-heal/deploy-guard.nix

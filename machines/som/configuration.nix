@@ -17,6 +17,7 @@ in
   imports = [
     # DNS for hyperhermes' exposure.dnsRecords (mapped below).
     ../../modules/nixos/porkbun-records
+    ../../modules/nixos/screen-relay.nix
     inputs.nixos-hardware.nixosModules.common-cpu-amd
     inputs.nixos-hardware.nixosModules.common-cpu-amd-pstate
     inputs.nixos-hardware.nixosModules.common-gpu-amd
@@ -311,6 +312,10 @@ in
   # ../../modules/nixos/ipv4-forward.nix; 25 is open there and nowhere
   # else. The owner page is https://mailgate.hermes.davhau.com/, next to
   # the front door.
+  # Roman's desktop for Dave at https://hermes.davhau.com/screen/roman/,
+  # live only while a stream is at /run/screen-relay/roman.vnc.sock.
+  hyper.screenRelay.sessions.roman.accounts = [ "dave" ];
+
   services.hyperhermes.mail = {
     enable = true;
     domain = "agents.davhau.com";

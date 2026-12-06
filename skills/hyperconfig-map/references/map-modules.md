@@ -141,6 +141,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/sbox-mullvad.nix — - <- m/dave.nix
 - modules/nixos/sbox-omp-worktrees.nix — omp task-isolation worktrees inside sbox live on the projects' filesystem. <- m/sbox.nix
 - modules/nixos/sbox.nix — sbox: the bubblewrap sandbox for agent harnesses (afk/omp, claude) and direnv on Dave's machines. Persisted dirs, key-f… <- bam, cm-pi, edi, joy, nas, m/afk-user-skills-test.nix, m/dave.nix
+- modules/nixos/screen-relay.nix — Screen relay: a remote desktop in the browser, for named sessions, on the hermes front door (https://<front door>/scree… <- som
 - modules/nixos/security-fixes.nix — Fleet-wide package security overrides made by the unattended security jobs. <- m/common.nix
 - modules/nixos/shell-aliases.nix — - <- m/shell-profile.nix
 - modules/nixos/shell-profile.nix — Dave's default shell profile, for every place he gets a shell: <- m/dave.nix, m/spaces/guest-base.nix
