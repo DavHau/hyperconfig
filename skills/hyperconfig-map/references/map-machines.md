@@ -98,6 +98,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - owntracks: modules/nixos/owntracks/test.nix
 - porkbun-records: modules/nixos/porkbun-records/test.nix
 - atproto-pds: modules/nixos/atproto-pds/test.nix
+- ollama-loopback-gate: modules/nixos/ollama-test.nix
 - per-user-tmp: modules/nixos/per-user-tmp/test.nix
 - scan-trigger: modules/nixos/scan-trigger/test.nix
 - space-home-migrate: modules/nixos/spaces/home-migrate-test.nix

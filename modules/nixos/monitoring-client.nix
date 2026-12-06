@@ -50,6 +50,10 @@
 # Mimir's out-of-order window is 8 d (./monitoring-teamclaude), Loki
 # accepts entries up to a week old (reject_old_samples_max_age), in order
 # per stream, which a blocked journal reader keeps.
+#
+# Multi-tenant hosts (som) set `hyper.monitoringClient.uiUsers`: an
+# nftables output gate keeps every other uid off Alloy's unauthenticated
+# HTTP server on 127.0.0.1:12345 (test: ./ollama-test.nix).
 { config, lib, pkgs, ... }:
 let
   cfg = config.hyper.monitoringClient;
@@ -201,6 +205,9 @@ let
 
   upstream = builtins.readFile config.services.alloy.configPath;
   patched = lib.foldl' patch upstream patches;
+
+  # Alloy's default --server.http.listen-addr (no extraFlags change it).
+  uiPort = 12345;
 in
 {
   options.hyper.monitoringClient.frugal = lib.mkOption {
@@ -214,7 +221,49 @@ in
     '';
   };
 
+  options.hyper.monitoringClient.uiUsers = lib.mkOption {
+    type = lib.types.nullOr (lib.types.listOf lib.types.str);
+    default = null;
+    example = [ ];
+    description = ''
+      Accounts (with pinned uids) that may open connections to Alloy's
+      HTTP server (127.0.0.1:12345: UI, /metrics, /-/reload, support
+      bundle; no auth), besides root; null leaves it open to every local
+      uid. Nothing scrapes or calls it (Alloy's own components talk
+      in-process), so a multi-tenant host sets `[ ]`.
+    '';
+  };
+
   config = {
+    networking.nftables = lib.mkIf (cfg.uiUsers != null) {
+      enable = true;
+      tables.alloy-gate = {
+        family = "inet";
+        content =
+          let
+            uids = lib.concatStringsSep ", " (
+              lib.unique (
+                [ "0" ]
+                ++ map (
+                  n:
+                  let
+                    u = config.users.users.${n}.uid;
+                  in
+                  if u == null then throw "hyper.monitoringClient.uiUsers: ${n} has no pinned uid" else toString u
+                ) cfg.uiUsers
+              )
+            );
+          in
+          ''
+            chain output {
+              type filter hook output priority filter; policy accept;
+              ip daddr 127.0.0.0/8 tcp dport ${toString uiPort} meta skuid != { ${uids} } reject with tcp reset
+              ip6 daddr ::1 tcp dport ${toString uiPort} meta skuid != { ${uids} } reject with tcp reset
+            }
+          '';
+      };
+    };
+
     environment.etc."alloy/config.alloy".source = lib.mkForce (pkgs.writeText "config.alloy" patched);
 
     environment.etc."alloy/journal-frugal.alloy" = lib.mkIf frugal {

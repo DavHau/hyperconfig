@@ -111,7 +111,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
 - modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix
 - modules/nixos/nvidia.nix — NVIDIA driver with fine-grained power management and dynamic boost. <- vit
-- modules/nixos/ollama.nix — Ollama LLM server using the Vulkan build. <- m/dave.nix
+- modules/nixos/ollama-test.nix — ./ollama.nix's loopback gate (`hyper.ollama.allowedUsers`) and som's Alloy gate (./monitoring-client.nix `uiUsers`, its… <- flake.nix
+- modules/nixos/ollama.nix — Ollama LLM server using the Vulkan build. <- m/dave.nix, m/ollama-test.nix
 - modules/nixos/omp-common.nix — Shared building blocks for the afk harness wrapper (afk.nix): <- m/afk.nix, m/omp-p0.nix
 - modules/nixos/omp-joy.nix — joy's agent tools: omp and claude-desktop from llm-agents, claude-desktop wrapped to find libEGL. Also clones hyperconf… <- joy
 - modules/nixos/omp-p0-link.sh — Per-user setup for bare omp (see omp-p0.nix). <- m/omp-p0.nix

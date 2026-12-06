@@ -720,6 +720,17 @@ in
       ]);
     };
 
+  # ollama's API has no auth: only Dave's account and the agents (b3x and
+  # others call it directly) may dial it; not hsjobeki, nixremote or system
+  # services (../../modules/nixos/ollama.nix).
+  hyper.ollama.allowedUsers = [
+    config.hyper.daveDesktop.user
+  ]
+  ++ lib.attrNames config.services.hyperhermes.agents;
+  # Alloy's HTTP server (UI, /-/reload, support bundle; no auth): root only,
+  # nothing on som calls it (../../modules/nixos/monitoring-client.nix).
+  hyper.monitoringClient.uiUsers = [ ];
+
   # Host-wide (merged into every agent's config.yaml): one shared session per
   # group chat. By default hermes keys a group session per sender, so
   # momentum's room members would talk to separate agents and a /model

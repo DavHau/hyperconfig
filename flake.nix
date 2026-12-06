@@ -312,6 +312,11 @@
           import ./modules/nixos/atproto-pds/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # som's loopback gates on ollama and Alloy (per owner uid).
+        ollama-loopback-gate = import ./modules/nixos/ollama-test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          alloyGate = self.nixosConfigurations.som.config.networking.nftables.tables.alloy-gate.content;
+        };
         per-user-tmp =
           import ./modules/nixos/per-user-tmp/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

@@ -59,6 +59,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.monitoringAlertDigest: modules/nixos/monitoring-alert-digest/default.nix
 - hyper.monitoringAlerts: modules/nixos/monitoring-alerts.nix
 - hyper.monitoringClient.frugal: modules/nixos/monitoring-client.nix
+- hyper.monitoringClient.uiUsers: modules/nixos/monitoring-client.nix
 - hyper.monitoringLanDns: modules/nixos/monitoring-lan-dns.nix
 - hyper.mullvadEgress: modules/nixos/mullvad-egress/egress.nix
 - hyper.mullvadEgress.dns.address: modules/nixos/mullvad-egress/dns.nix
@@ -66,6 +67,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.mullvadEgress.dns.upstream: modules/nixos/mullvad-egress/dns.nix
 - hyper.nixBuildEgress: modules/nixos/zt-eu-lan-guard/nix-build-egress.nix
 - hyper.oidc: modules/clan/oidc/default.nix
+- hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
 - hyper.perUserTmp.enable: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
