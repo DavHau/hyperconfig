@@ -6,6 +6,7 @@
     ../../modules/nixos/laptop.nix
     ../../modules/nixos/user-dave.nix
     ./disko.nix
+    ./agent-root-key.nix
     ../../modules/nixos/nvidia.nix
     ../../modules/nixos/vault-nfs-client.nix
     ../../modules/nixos/home-printer.nix
@@ -209,20 +210,6 @@
     "w /sys/devices/platform/asus-nb-wmi/nv_temp_target - - - - 87"
   ];
 
-  # sbox (the agent sandbox on amy) binds ~/.ssh/id_ed25519_github1 over
-  # ~/.ssh/id_ed25519 (modules/nixos/sbox.nix), so this is the sandbox's
-  # default identity. Root here, and only here: vit is the inference box the
-  # agent operates (llama-swap, model fetches, freeze post-mortems); the
-  # clan-wide `sshd` authorizedKeys stay limited to dave's own keys.
-  #
-  # NOTE: sshd here reads ONLY /etc/ssh/authorized_keys.d/%u — spaces'
-  # modules/nixos/default.nix (in the spaces input) mkForces services.openssh.authorizedKeysFiles
-  # to that single path (authorizedKeysInHomedir itself is still true, but
-  # its "%h/.ssh/authorized_keys" entry is overridden away). A key
-  # hand-appended to /root/.ssh/authorized_keys is silently ignored.
-  users.users.root.openssh.authorizedKeys.keys = [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM7ptVA/R16UvtWJD3VfJUWdEL2nzonoFRz2Na6lg+UU agent@amy"
-  ];
 
   # VM settings
   virtualisation.vmVariant = {

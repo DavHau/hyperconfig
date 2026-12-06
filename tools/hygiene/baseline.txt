@@ -14,7 +14,7 @@ sshkey machines/edi/users.nix 58db6831a050
 sshkey machines/edi/users.nix a3c4af270668
 sshkey machines/edi/users.nix f2c7cc074588
 sshkey machines/som/configuration.nix 32c38694c56c
-sshkey machines/vit/configuration.nix 32c38694c56c
+sshkey machines/vit/agent-root-key.nix 32c38694c56c
 sshkey-admin guests/bam-inference/configuration.nix 490adc5e11c6
 sshkey-admin guests/bam-inference/configuration.nix 63eaef7c97ff
 sshkey-admin machines/edi/users.nix 27edf0f2a904
