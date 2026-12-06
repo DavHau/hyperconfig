@@ -29,8 +29,7 @@
   (root:nginx 0660), and dials only the session's socket; /run/screen-relay
   is root's, so nobody else can create either socket. No recording, no
   traffic or connection logging: websockify's per-request log is switched
-  off (it also crashes on a unix-socket client: it indexes the empty peer
-  address), so only its start/exit lines reach the journal.
+  off, only its start/exit lines reach the journal.
 */
 {
   config,
@@ -47,16 +46,34 @@ let
   dir = "/run/screen-relay";
   wsSocket = name: "${dir}/${name}.ws.sock";
   vncSocket = name: "${dir}/${name}.vnc.sock";
-  # websockify with its request handler's log_message silenced (see above).
+  # websockify 0.13's --inetd mode assumes a TCP peer: on the systemd unix
+  # socket it indexes the empty peer address (log lines) and sets
+  # TCP_NODELAY on it (EOPNOTSUPP), and with python 3.14's forkserver
+  # default its handler process cannot inherit the socket. So: mark the
+  # inherited listener as a unix one, fork, and silence the request log.
   websockify = pkgs.writers.writePython3 "screen-relay-websockify" {
     libraries = [ pkgs.python3Packages.websockify ];
     doCheck = false;
   } ''
+    import multiprocessing
+
     import websockify.websockifyserver as w
     from websockify.websocketproxy import websockify_init
 
     w.WebSockifyRequestHandler.log_message = lambda self, *a, **k: None
-    websockify_init()
+    _init = w.WebSockifyServer.__init__
+
+
+    def init(self, *a, **k):
+        _init(self, *a, **k)
+        if self.listen_fd is not None:
+            self.unix_listen = "systemd-socket"
+
+
+    if __name__ == "__main__":
+        multiprocessing.set_start_method("fork")
+        w.WebSockifyServer.__init__ = init
+        websockify_init()
   '';
   prefix = name: "/screen/${name}/";
   authLoc = name: "/_screen_relay_auth_${name}";
