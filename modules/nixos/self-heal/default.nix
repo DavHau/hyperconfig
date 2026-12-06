@@ -158,6 +158,7 @@ let
 in
 {
   imports = [
+    ../textfile-metrics.nix
     ./boot-counting.nix
     ./deploy-guard.nix
     ./emergency.nix
@@ -290,33 +291,12 @@ in
       };
     };
 
-    # Read by Alloy where the monitoring client runs it (like
-    # ../monitoring-zfs-pools.nix); inert elsewhere.
-    environment.etc."alloy/selfheal.alloy" = {
-      text = ''
-        prometheus.exporter.unix "selfheal" {
-          set_collectors = [ "textfile" ]
-          textfile {
-            directory = "/run/selfheal"
-          }
-        }
-
-        prometheus.scrape "selfheal" {
-          targets = prometheus.exporter.unix.selfheal.targets
-          forward_to = [prometheus.relabel.selfheal.receiver]
-          scrape_interval = "60s"
-        }
-
-        prometheus.relabel "selfheal" {
-          forward_to = [prometheus.remote_write.mimir.receiver]
-
-          rule {
-            action = "keep"
-            source_labels = ["__name__"]
-            regex = "selfheal_.*"
-          }
-        }
-      '';
+    # Read by Alloy where the monitoring client runs it
+    # (../textfile-metrics.nix); inert elsewhere. The CLI writes the files
+    # (renamed into place), so no unit here.
+    hyper.textfileMetrics.selfheal = {
+      directory = "/run/selfheal";
+      keep = "selfheal_.*";
     };
   };
 }

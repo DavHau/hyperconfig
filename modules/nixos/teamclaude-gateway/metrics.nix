@@ -7,7 +7,7 @@
 # slots that cover only the last ~24 h. The same file carries each
 # account's last seen weekly quota (quota[].quota.unified7d, a share 0..1,
 # and unified7dReset, epoch ms). A timer (as the teamclaude user) turns both into a textfile
-# for Alloy, like ../monitoring-zfs-pools.nix: the state dir stays 0700
+# for Alloy (../textfile-metrics.nix): the state dir stays 0700
 # teamclaude, only the derived numbers leave it. Accounts are labelled by
 # their TeamClaude name (the Claude login's email, or `fallback`), never
 # by anything secret.
@@ -70,75 +70,47 @@ let
   '';
 in
 {
-  systemd.services.teamclaude-metrics = {
-    description = "Write TeamClaude usage and OAuth status for Alloy";
-    serviceConfig = {
-      Type = "oneshot";
-      User = "teamclaude";
-      Group = "teamclaude";
-      RuntimeDirectory = "teamclaude-metrics";
-      RuntimeDirectoryPreserve = true;
-      # Alloy (a DynamicUser) reads the textfiles.
-      RuntimeDirectoryMode = "0755";
-      StateDirectory = "teamclaude-metrics";
-      UMask = "0022";
-      IPAddressDeny = "any";
-      IPAddressAllow = "localhost";
-    };
-    # Renamed into place so Alloy never reads a half-written file; a missing
-    # state file (fresh gateway) just leaves the old one. The usage history
-    # goes to a file of its own, so a failure there (a schema TeamClaude
-    # changed) leaves the counters above flowing; the unit still fails.
-    script = ''
-      # Keep the last atomic snapshot if status fails. The alert queries
-      # check its embedded timestamp, not the Alloy re-scrape timestamp.
-      if ${pkgs.nodejs}/bin/node ${./oauth-status.mjs} ${configFile} > ${dir}/teamclaude-oauth.prom.tmp; then
-        mv ${dir}/teamclaude-oauth.prom.tmp ${dir}/teamclaude-oauth.prom
-      else
-        rm -f ${dir}/teamclaude-oauth.prom.tmp
-      fi
-      [ -e ${stateFile} ] || exit 0
-      { ${lib.getExe pkgs.jq} -r -f ${jqProgram} ${stateFile}
-        ${lib.getExe pkgs.jq} -r -f ${configJq} ${configFile}
-      } > ${dir}/teamclaude.prom.tmp
-      mv ${dir}/teamclaude.prom.tmp ${dir}/teamclaude.prom
-      ${pkgs.nodejs}/bin/node --no-warnings ${./usage-metrics.mjs} \
-        ${config.services.teamclaude.package}/share/teamclaude/src \
-        ${usageDb} ${usageState} > ${dir}/teamclaude-usage.prom.tmp
-      mv ${dir}/teamclaude-usage.prom.tmp ${dir}/teamclaude-usage.prom
-    '';
-  };
+  imports = [ ../textfile-metrics.nix ];
 
-  systemd.timers.teamclaude-metrics = {
-    wantedBy = [ "timers.target" ];
-    timerConfig = {
-      OnBootSec = "1min";
-      OnUnitActiveSec = "5min";
+  hyper.textfileMetrics.teamclaude = {
+    directory = dir;
+    unit = "teamclaude-metrics";
+    interval = "5min";
+    keep = "teamclaude_.*";
+    service = {
+      description = "Write TeamClaude usage and OAuth status for Alloy";
+      serviceConfig = {
+        User = "teamclaude";
+        Group = "teamclaude";
+        # Alloy (a DynamicUser) reads the textfiles.
+        RuntimeDirectoryMode = "0755";
+        StateDirectory = "teamclaude-metrics";
+        UMask = "0022";
+        IPAddressDeny = "any";
+        IPAddressAllow = "localhost";
+      };
+      # Renamed into place so Alloy never reads a half-written file; a missing
+      # state file (fresh gateway) just leaves the old one. The usage history
+      # goes to a file of its own, so a failure there (a schema TeamClaude
+      # changed) leaves the counters above flowing; the unit still fails.
+      script = ''
+        # Keep the last atomic snapshot if status fails. The alert queries
+        # check its embedded timestamp, not the Alloy re-scrape timestamp.
+        if ${pkgs.nodejs}/bin/node ${./oauth-status.mjs} ${configFile} > ${dir}/teamclaude-oauth.prom.tmp; then
+          mv ${dir}/teamclaude-oauth.prom.tmp ${dir}/teamclaude-oauth.prom
+        else
+          rm -f ${dir}/teamclaude-oauth.prom.tmp
+        fi
+        [ -e ${stateFile} ] || exit 0
+        { ${lib.getExe pkgs.jq} -r -f ${jqProgram} ${stateFile}
+          ${lib.getExe pkgs.jq} -r -f ${configJq} ${configFile}
+        } > ${dir}/teamclaude.prom.tmp
+        mv ${dir}/teamclaude.prom.tmp ${dir}/teamclaude.prom
+        ${pkgs.nodejs}/bin/node --no-warnings ${./usage-metrics.mjs} \
+          ${config.services.teamclaude.package}/share/teamclaude/src \
+          ${usageDb} ${usageState} > ${dir}/teamclaude-usage.prom.tmp
+        mv ${dir}/teamclaude-usage.prom.tmp ${dir}/teamclaude-usage.prom
+      '';
     };
   };
-
-  environment.etc."alloy/teamclaude.alloy".text = ''
-    prometheus.exporter.unix "teamclaude" {
-      set_collectors = [ "textfile" ]
-      textfile {
-        directory = "${dir}"
-      }
-    }
-
-    prometheus.scrape "teamclaude" {
-      targets = prometheus.exporter.unix.teamclaude.targets
-      forward_to = [prometheus.relabel.teamclaude.receiver]
-      scrape_interval = "60s"
-    }
-
-    prometheus.relabel "teamclaude" {
-      forward_to = [prometheus.remote_write.mimir.receiver]
-
-      rule {
-        action = "keep"
-        source_labels = ["__name__"]
-        regex = "teamclaude_.*"
-      }
-    }
-  '';
 }

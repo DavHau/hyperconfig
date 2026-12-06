@@ -3,7 +3,7 @@
   per task its host, unit, how long since its last successful run may
   be, and how old its result may get) and, on each host with tasks, an
   exporter writing that to a textfile for Alloy -> Mimir, in
-  ../monitoring-zfs-pools.nix's shape (timer -> .prom.tmp -> mv). Why:
+  ../textfile-metrics.nix (timer -> .prom.tmp -> mv). Why:
   failed or silently stuck jobs went unseen for a week (the nightly bump:
   7 failed nights; units in the infra-space guest have no exporter, and
   nothing measured whether a "successful" job's outcome moved).
@@ -153,6 +153,8 @@ let
   );
 in
 {
+  imports = [ ../textfile-metrics.nix ];
+
   options.hyper.recurringTasks = {
     tasks = lib.mkOption {
       type = lib.types.attrsOf task;
@@ -184,30 +186,28 @@ in
       message = "recurring task ${name}: unit and runSlo go together, and it needs one of them or a result";
     }) mine;
 
-    systemd.services.recurring-tasks-metrics = {
-      description = "Write recurring tasks' freshness for Alloy";
-      path = [ config.systemd.package ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${bin} export --config ${exportConfig}";
-        RuntimeDirectory = "recurring-tasks";
-        RuntimeDirectoryPreserve = true;
-        TimeoutStartSec = "4min";
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        # it parses files the agents write
-        MemoryMax = "512M";
-      };
-    };
-    systemd.timers.recurring-tasks-metrics = {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "2min";
-        OnUnitActiveSec = "5min";
+    hyper.textfileMetrics.recurring-tasks = {
+      directory = dir;
+      unit = "recurring-tasks-metrics";
+      onBoot = "2min";
+      interval = "5min";
+      keep = "recurring_tasks?_.*|hermes_cron_jobs_.*";
+      # The exporter renames tasks.prom into place itself.
+      service = {
+        description = "Write recurring tasks' freshness for Alloy";
+        path = [ config.systemd.package ];
+        serviceConfig = {
+          ExecStart = "${bin} export --config ${exportConfig}";
+          TimeoutStartSec = "4min";
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          NoNewPrivileges = true;
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+          # it parses files the agents write
+          MemoryMax = "512M";
+        };
       };
     };
 
@@ -244,30 +244,5 @@ in
         RandomizedDelaySec = "5min";
       };
     };
-
-    environment.etc."alloy/recurring-tasks.alloy".text = ''
-      prometheus.exporter.unix "recurring_tasks" {
-        set_collectors = [ "textfile" ]
-        textfile {
-          directory = "${dir}"
-        }
-      }
-
-      prometheus.scrape "recurring_tasks" {
-        targets = prometheus.exporter.unix.recurring_tasks.targets
-        forward_to = [prometheus.relabel.recurring_tasks.receiver]
-        scrape_interval = "60s"
-      }
-
-      prometheus.relabel "recurring_tasks" {
-        forward_to = [prometheus.remote_write.mimir.receiver]
-
-        rule {
-          action = "keep"
-          source_labels = ["__name__"]
-          regex = "recurring_tasks?_.*|hermes_cron_jobs_.*"
-        }
-      }
-    '';
   };
 }

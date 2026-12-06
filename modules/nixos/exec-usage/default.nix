@@ -17,8 +17,8 @@
 # From the infra space: `ssh <m>.d infra-unused`.
 #
 # Metrics: a timer writes `infra-unused --prom` (package counts and one
-# last-used series per package) to a textfile for Alloy -> Mimir, like
-# ../monitoring-zfs-pools.nix; dashboard in ../monitoring-exec-usage.nix.
+# last-used series per package) to a textfile for Alloy -> Mimir
+# (../textfile-metrics.nix); dashboard in ../monitoring-exec-usage.nix.
 #
 # Extending to services later: the same usage.json can carry other kinds
 # of "use" next to `exes` (e.g. units' last activation / socket hits).
@@ -62,6 +62,8 @@ let
     (builtins.readFile ./infra-unused.py);
 in
 {
+  imports = [ ../textfile-metrics.nix ];
+
   options.hyper.execUsage = {
     enable = lib.mkEnableOption "exec usage tracking (infra-unused)" // { default = true; };
     humanUsers = lib.mkOption {
@@ -91,50 +93,23 @@ in
       };
     };
 
-    systemd.services.exec-usage-metrics = {
-      description = "Write exec usage counts for Alloy";
-      serviceConfig = {
-        Type = "oneshot";
-        RuntimeDirectory = "exec-usage-metrics";
-        RuntimeDirectoryPreserve = true;
-        Nice = 10;
+    hyper.textfileMetrics.exec-usage = {
+      directory = metricsDir;
+      unit = "exec-usage-metrics";
+      onBoot = "5min";
+      interval = "15min";
+      scrapeInterval = "300s";
+      keep = "exec_usage_.*";
+      service = {
+        description = "Write exec usage counts for Alloy";
+        serviceConfig.Nice = 10;
       };
-      script = ''
-        ${lib.getExe infraUnused} --prom > ${metricsDir}/exec_usage.prom.tmp
-        mv ${metricsDir}/exec_usage.prom.tmp ${metricsDir}/exec_usage.prom
-      '';
-    };
-    systemd.timers.exec-usage-metrics = {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "5min";
-        OnUnitActiveSec = "15min";
-      };
-    };
-
-    environment.etc."alloy/exec-usage.alloy".text = ''
-      prometheus.exporter.unix "exec_usage" {
-        set_collectors = [ "textfile" ]
-        textfile {
-          directory = "${metricsDir}"
+      files = [
+        {
+          file = "exec_usage.prom";
+          command = "${lib.getExe infraUnused} --prom";
         }
-      }
-
-      prometheus.scrape "exec_usage" {
-        targets = prometheus.exporter.unix.exec_usage.targets
-        forward_to = [prometheus.relabel.exec_usage.receiver]
-        scrape_interval = "300s"
-      }
-
-      prometheus.relabel "exec_usage" {
-        forward_to = [prometheus.remote_write.mimir.receiver]
-
-        rule {
-          action = "keep"
-          source_labels = [ "__name__" ]
-          regex = "exec_usage_.*"
-        }
-      }
-    '';
+      ];
+    };
   };
 }

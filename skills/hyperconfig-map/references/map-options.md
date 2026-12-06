@@ -91,6 +91,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.tangServer: modules/nixos/tang-server.nix
 - hyper.teamclaudeGateway.clientKeys: modules/nixos/teamclaude-gateway/default.nix
 - hyper.teamclaudeGateway.upstreamAccounts: modules/nixos/teamclaude-gateway/default.nix
+- hyper.textfileMetrics: modules/nixos/textfile-metrics.nix
 - hyper.toolchainCacheDirs: modules/nixos/toolchain-cache-dirs/default.nix
 - hyper.tvRemote: modules/nixos/tv-remote/default.nix
 - hyper.unlockTarget: modules/nixos/unlock-target.nix

@@ -2,9 +2,8 @@
 # browser/searxng.nix, 127.0.0.1:8890) still answering with relevant
 # results? Every 10 min a oneshot sends one fixed test query (no user
 # data, rotating through ./canary.py's list) the way hermes' web_search
-# does and writes Prometheus metrics for Alloy, like
-# ../monitoring-zfs-pools.nix; the alerts live in ../monitoring-alerts.nix
-# (searxng-degraded).
+# does and writes Prometheus metrics for Alloy (../textfile-metrics.nix);
+# the alerts live in ../monitoring-alerts.nix (searxng-degraded).
 #
 # "Relevant" is cheap on purpose (./canary.py): a query passes when one of
 # its expected domains is in the top 5 result URLs, the 5 hermes keeps;
@@ -37,7 +36,10 @@ let
   canary = import ./package.nix { inherit pkgs; };
 in
 {
-  imports = [ ./candidate.nix ];
+  imports = [
+    ./candidate.nix
+    ../textfile-metrics.nix
+  ];
 
   # With searx off, Alloy's textfile block below goes too; the last .prom
   # file (RuntimeDirectoryPreserve) is removed as well, so nothing stale
@@ -47,66 +49,38 @@ in
       systemd.tmpfiles.rules = [ "R ${dir} - - - -" ];
     })
     (lib.mkIf config.services.searx.enable {
-      systemd.services.searxng-canary = {
-        description = "Search canary against the local SearXNG, for Alloy";
-        after = [ "searx.service" ];
-        serviceConfig = {
-          Type = "oneshot";
-          DynamicUser = true;
-          RuntimeDirectory = "searxng-canary";
-          RuntimeDirectoryPreserve = true;
-          RuntimeDirectoryMode = "0755";
-          # Loopback HTTP only.
-          IPAddressAllow = [ "localhost" ];
-          IPAddressDeny = "any";
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          PrivateTmp = true;
-          NoNewPrivileges = true;
-        };
-        # A failed verdict is a metric, not a failed unit (that would page
-        # twice, through fleet-unit-failed too). A crash leaves the old file,
-        # whose timestamp the staleness alert catches.
-        script = ''
-          ${lib.getExe canary} --url http://127.0.0.1:${toString config.services.searx.settings.server.port} \
-            --queries 1 --rotate 600 --min-relevant 1 --min-engines 2 --max-junk 0 \
-            --prom ${dir}/searxng.prom || true
-        '';
-      };
-
-      systemd.timers.searxng-canary = {
-        wantedBy = [ "timers.target" ];
-        timerConfig = {
-          OnBootSec = "5min";
-          OnUnitActiveSec = "10min";
-          RandomizedDelaySec = "1min";
+      hyper.textfileMetrics.searxng-canary = {
+        directory = dir;
+        unit = "searxng-canary";
+        onBoot = "5min";
+        interval = "10min";
+        timerConfig.RandomizedDelaySec = "1min";
+        keep = "searxng_canary_.*";
+        service = {
+          description = "Search canary against the local SearXNG, for Alloy";
+          after = [ "searx.service" ];
+          serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectoryMode = "0755";
+            # Loopback HTTP only.
+            IPAddressAllow = [ "localhost" ];
+            IPAddressDeny = "any";
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            NoNewPrivileges = true;
+          };
+          # A failed verdict is a metric, not a failed unit (that would page
+          # twice, through fleet-unit-failed too). A crash leaves the old file,
+          # whose timestamp the staleness alert catches. canary.py renames
+          # its file into place itself.
+          script = ''
+            ${lib.getExe canary} --url http://127.0.0.1:${toString config.services.searx.settings.server.port} \
+              --queries 1 --rotate 600 --min-relevant 1 --min-engines 2 --max-junk 0 \
+              --prom ${dir}/searxng.prom || true
+          '';
         };
       };
-
-      environment.etc."alloy/searxng-canary.alloy".text = ''
-        prometheus.exporter.unix "searxng_canary" {
-          set_collectors = [ "textfile" ]
-          textfile {
-            directory = "${dir}"
-          }
-        }
-
-        prometheus.scrape "searxng_canary" {
-          targets = prometheus.exporter.unix.searxng_canary.targets
-          forward_to = [prometheus.relabel.searxng_canary.receiver]
-          scrape_interval = "60s"
-        }
-
-        prometheus.relabel "searxng_canary" {
-          forward_to = [prometheus.remote_write.mimir.receiver]
-
-          rule {
-            action = "keep"
-            source_labels = ["__name__"]
-            regex = "searxng_canary_.*"
-          }
-        }
-      '';
     })
   ];
 }
