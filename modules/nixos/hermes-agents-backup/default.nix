@@ -26,6 +26,35 @@
   on with that agent's other files and hermes-state-dump-failed fails
   instead (failed-unit alert). 04:30: after the nightly bump (01:30) and
   the 02:30 / weekend 03:30 security jobs, before the users' day.
+
+  Restore (on som as root; bash, root's login shell is fish):
+  - Repo: BORG_REPO=borg@nas:. (nas's authorized_keys command pins
+    it to /pool11/enc/clan-backup/som behind enc-guard: the enc dataset
+    must be unlocked). `borg-job-nas` (in the system PATH)
+    is borg with the job's env: BORG_RSH uses the ssh key of clan var
+    generator `borgbackup`, file `borgbackup.ssh`, and BORG_PASSCOMMAND
+    cats file `borgbackup.repokey` of the same generator (both under
+    /run/secrets/per-machine/som/borgbackup/). The passcommand is a bare
+    `cat`: under systemd-run set PATH=/run/current-system/sw/bin.
+  - Archives are som-nas-<start, som local time>; one ending in
+    `.failed` is from an aborted run, pick another:
+      borg-job-nas list --last 5
+      borg-job-nas list ::<archive> var/lib/hermes/<agent> | head
+  - One agent without touching the live one: extract into a fresh dir
+    (paths are stored without the leading /), compare, then copy back
+    only what is wanted, as that agent:
+      T=$(mktemp -d /var/tmp/restore.XXXXXX); cd "$T"
+      borg-job-nas extract ::<archive> home/<agent> \
+        var/lib/hermes/<agent>/state/.hermes      # or .../<agent>/home
+    The databases come from var/lib/hermes-backup/<agent>/dump/ (the
+    live *.db are excluded); stop hermes-agent-<agent> before putting
+    one back.
+    Never `borgbackup-restore` / `clan backups restore` for this: they
+    cd / and extract over the live tree. Remove $T afterwards.
+  - Last test restore: 2026-12-06, som-nas-2026-12-06T04:31:47, ok
+    (list + extract of egg's config.yaml and memories/ to /var/tmp,
+    sha256 equal to live except config.yaml, changed live after the
+    run; temp dir removed).
 */
 {
   config,
