@@ -1,0 +1,201 @@
+What upstream lacks (hermes-agent, apps/desktop): a streaming answer kept a
+renderer core busy (Dave's laptop, 2026-12: fan at full speed with two app
+windows streaming). Measured with a synthetic 40 tok/s stream, headless,
+software GL: renderer ~50-70% + gpu-process ~16-20% of a core. Three causes:
+  - deltas were committed every 33 ms; each commit re-lays out and repaints
+    the growing transcript (30/s);
+  - a streaming code card ran an infinite box-shadow "glow" animation, a
+    main-thread repaint every frame for the whole stream;
+  - decorative loops (the sidebar's running arc, spinners) kept animating in
+    a window that was visible but unfocused (a tiled window beside the one
+    in use).
+
+This patch (Nix): the delta flush floor is 100 ms (10 commits/s; the
+adaptive floor only raises it), the code card keeps its static streaming
+shadow without the infinite glow, and :root[data-renderer-animations-paused]
+is also set while the main window is unfocused (resumes on focus; the
+one-shot code-card enter animation is no longer in that pause list, so a
+card that starts streaming in an unfocused window still appears). Same
+stream, whole app: ~31-34% of a core focused (renderer ~21%, gpu-process
+~8%), ~25% unfocused (gpu-process ~3%).
+
+Tests: src/lib/renderer-loop-pause.test.ts (updated: blur pauses, focus
+resumes), use-message-stream/delta-flush.test.tsx (its "past the floor" times
+follow the new floor: 200 ms, STREAM_DELTA_FLUSH_MS + 1, and a full floor
+after the last flush before the session-switch tail),
+use-message-stream/stream-flush.test.tsx.
+
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
+index 612674d..ff77481 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
+@@ -17,6 +17,7 @@
+ import { type MessageStreamHarness, renderMessageStream } from './test-harness'
+ 
+ import { useMessageStream } from './index'
++import { STREAM_DELTA_FLUSH_MS } from './utils'
+ 
+ const SID = 'session-1'
+ let stream: MessageStreamHarness
+@@ -283,8 +284,8 @@
+ 
+     expect(cachedText()).toBe('first')
+ 
+-    // 100ms later (well past the 33ms floor): the next flush is immediate.
+-    now = 1100
++    // 200ms later (well past the 100ms floor): the next flush is immediate.
++    now = 1200
+     act(() => appendAssistantDelta!(SID, 'second'))
+     await act(async () => {
+       await vi.advanceTimersByTimeAsync(0)
+@@ -309,7 +310,8 @@
+       appendAssistantDelta!(SID, 'first')
+     })
+ 
+-    now = 34
++    // Past the flush floor: the pending flush is overdue and drains on delivery.
++    now = STREAM_DELTA_FLUSH_MS + 1
+     act(() => appendAssistantDelta!(SID, ' second'))
+     expect(cachedText()).toBe('first second')
+     expect(readInFlightTurnJournal(storedId)).toBeNull()
+@@ -331,7 +333,8 @@
+     now = 410
+     act(() => appendAssistantDelta!(SID, ' quiet'))
+     cache!.activeSessionIdRef.current = 'another-session'
+-    now = 450
++    // A full floor after the last flush (at 402): delivery drains both chunks.
++    now = 402 + STREAM_DELTA_FLUSH_MS
+     act(() => appendAssistantDelta!(SID, ' tail'))
+     expect(cachedText()).toBe('first second third fourth quiet tail')
+     act(() => vi.advanceTimersByTime(400))
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
+index 5cb784c..093d68b 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
+@@ -376,11 +376,11 @@ export function useMessageStream({
+     // ADAPTIVE: the floor scales with what the last flush actually cost.
+     // With several sessions streaming at once (split tiles), one flush carries
+     // every stream's commit + markdown re-parse; when that work approaches or
+-    // exceeds the fixed 33ms budget, back-to-back flushes leave the main
++    // exceeds the fixed STREAM_DELTA_FLUSH_MS budget, back-to-back flushes leave the main
+     // thread no idle frames and every interaction (typing, resize, hover)
+     // stutters even though no render is wasted. Yielding 3x the measured cost
+     // keeps the thread ~75% idle for input at any load: cheap flushes stay at
+-    // 30fps of text growth, expensive multi-stream flushes degrade text fps
++    // 10fps of text growth, expensive multi-stream flushes degrade text fps
+     // instead of interactivity — capped so text never updates slower than 4/s.
+     // The cost has to include the deferred view-sync frame where the commit
+     // actually happens; see runFlush below.
+@@ -405,7 +405,7 @@ export function useMessageStream({
+       // (and with it the React commit + Streamdown re-parse the floor is meant
+       // to account for) to its own rAF inside updateSessionState, which runs
+       // after this timer task. Stopping the clock here pins lastFlushCostRef
+-      // near zero and collapses the adaptive floor to 33ms no matter the load.
++      // near zero and collapses the adaptive floor to the fixed floor no matter the load.
+       // Our rAF is registered after the view-sync one, so it runs in the same
+       // frame right after that commit; its timestamp marks frame start, so
+       // (now - frameStart) counts only work done inside the frame, not the
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts b/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
+index af4d616..cf40d22 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
+@@ -106,10 +106,16 @@ export function applySessionInfoStatePatch(
+ // token got its own React commit + Streamdown markdown re-parse, scaling
+ // linearly with the growing last-block length. Bumping to 33ms lets ~2 tokens
+ // batch into one commit at 60 tok/sec without introducing visible lag on the
+-// streaming text (still 30 fps of visible text growth). Big perceived
++// streaming text (then 30 fps of visible text growth; now 10, below). Big perceived
+ // smoothness win on long messages with big trailing paragraphs; see
+ // `scripts/profile-typing-lag.md` for the measurement work behind this.
+-export const STREAM_DELTA_FLUSH_MS = 33
++//
++// Raised to 100ms (10 commits/sec): every commit re-lays out and repaints the
++// growing transcript, so 30/sec kept a renderer core busy for the whole
++// stream (measured 2026-12: ~50-70% of a core at 40 tok/sec under software
++// GL, ~20% at 100ms with the glow below gone). At 10 fps the text still
++// visibly flows; the adaptive floor below only ever raises this.
++export const STREAM_DELTA_FLUSH_MS = 100
+ 
+ // Ceiling for the ADAPTIVE flush gap (see scheduleDeltaFlush). Under heavy
+ // multi-stream load the gap stretches to 3x the measured flush cost so the
+diff --git a/apps/desktop/src/lib/renderer-loop-pause.test.ts b/apps/desktop/src/lib/renderer-loop-pause.test.ts
+index 6e96a49..51d4d44 100644
+--- a/apps/desktop/src/lib/renderer-loop-pause.test.ts
++++ b/apps/desktop/src/lib/renderer-loop-pause.test.ts
+@@ -8,7 +8,7 @@ describe('installRendererAnimationPauseState', () => {
+     vi.restoreAllMocks()
+   })
+ 
+-  it('keeps visible animations running across blur and focus, and cleans up its root state', () => {
++  it('pauses decorative animations while unfocused, resumes on focus, and cleans up its root state', () => {
+     let focused = true
+     vi.spyOn(document, 'hasFocus').mockImplementation(() => focused)
+ 
+@@ -17,7 +17,7 @@ describe('installRendererAnimationPauseState', () => {
+ 
+     focused = false
+     window.dispatchEvent(new Event('blur'))
+-    expect(document.documentElement.hasAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)).toBe(false)
++    expect(document.documentElement.hasAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE)).toBe(true)
+ 
+     focused = true
+     window.dispatchEvent(new Event('focus'))
+diff --git a/apps/desktop/src/lib/renderer-loop-pause.ts b/apps/desktop/src/lib/renderer-loop-pause.ts
+index 0ff1c2e..0bbdb52 100644
+--- a/apps/desktop/src/lib/renderer-loop-pause.ts
++++ b/apps/desktop/src/lib/renderer-loop-pause.ts
+@@ -65,7 +65,10 @@ export function installRendererAnimationPauseState(): () => void {
+ 
+   const sync = () => root.toggleAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE, controller.isPaused())
+ 
+-  controller = createRendererLoopPauseController(sync)
++  // Decorative loops (running arcs, spinners' strips, shimmers) also sleep
++  // while the window is merely unfocused: a tiled window beside the one in
++  // use otherwise repaints them at 60 fps for nothing. They resume on focus.
++  controller = createRendererLoopPauseController(sync, { pauseWhenUnfocused: true })
+   sync()
+ 
+   return () => {
+diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
+index 100d2c6..141e233 100644
+--- a/apps/desktop/src/styles.css
++++ b/apps/desktop/src/styles.css
+@@ -64,8 +64,9 @@
+   }
+ }
+ 
+-/* Pause continuous animations only when the window is hidden/minimized, not
+-   merely unfocused. main.tsx owns this attribute for the primary window;
++/* Pause continuous animations when the window is hidden/minimized or
++   unfocused (a tiled window beside the one in use keeps repainting
++   otherwise). main.tsx owns this attribute for the primary window;
+    wake/pet overlays retain their purpose-built visibility behavior. */
+ :root[data-renderer-animations-paused]
+   :is(
+@@ -80,11 +81,7 @@
+     .glyph-spinner__strip,
+     .decode-cursor-blink
+   ),
+-:root[data-renderer-animations-paused] .arc-border::before,
+-:root[data-renderer-animations-paused]
+-  [data-slot='aui_assistant-message-content']
+-  .aui-md
+-  [data-slot='code-card'][data-streaming='true'] {
++:root[data-renderer-animations-paused] .arc-border::before {
+   animation-play-state: paused !important;
+ }
+ 
+@@ -2261,9 +2258,10 @@ body.guest-pointer-lock :is(webview, iframe) {
+ }
+ 
+ [data-slot='aui_assistant-message-content'] .aui-md [data-slot='code-card'][data-streaming='true'] {
+-  animation:
+-    code-card-stream-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both,
+-    code-card-stream-glow 1.8s ease-in-out 180ms infinite alternate;
++  /* No infinite glow: an animated box-shadow repaints the card on the main
++     thread every frame for the whole stream. The static shadow below keeps
++     the "streaming" look. */
++  animation: code-card-stream-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+   box-shadow:
+     0 0 0 0.0625rem color-mix(in srgb, var(--dt-ring) 10%, transparent),
+     0 0.625rem 1.75rem color-mix(in srgb, var(--dt-ring) 8%, transparent);

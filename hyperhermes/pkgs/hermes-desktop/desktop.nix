@@ -30,6 +30,9 @@
 #     API server or a chat platform) opens its platform sections instead
 #     of hiding its whole history behind collapsed headers
 #     (./patches/desktop-messaging-auto-open.patch);
+#   - a streaming answer commits 10x/s instead of 30x/s, a streaming code
+#     card has no infinite glow, and decorative loops sleep while the
+#     window is unfocused (./patches/desktop-streaming-heat.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -103,11 +106,18 @@ let
     doCheck = true;
 
     # hermesNpmLib's source drops every *.test.* file; restore the upstream
-    # test ./patches/desktop-model-row-full-name.patch updates (the
-    # checkPhase runs it).
+    # tests ./patches/desktop-model-row-full-name.patch and
+    # ./patches/desktop-streaming-heat.patch update or rely on (the
+    # checkPhase runs them).
     prePatch = ''
       install -m644 ${hermesSrc}/apps/desktop/src/app/shell/model-catalog-menu.test.tsx \
         apps/desktop/src/app/shell/model-catalog-menu.test.tsx
+      install -m644 ${hermesSrc}/apps/desktop/src/lib/renderer-loop-pause.test.ts \
+        apps/desktop/src/lib/renderer-loop-pause.test.ts
+      for t in stream-flush delta-flush; do
+        install -m644 ${hermesSrc}/apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx \
+          apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx
+      done
     '';
 
     # `hermes-desktop hermes://session/<id>` opens that chat, and a second
@@ -128,6 +138,9 @@ let
       ./patches/desktop-chat-upload-1g.patch
       # API-only agents (voice) show their conversations without a click.
       ./patches/desktop-messaging-auto-open.patch
+      # Streaming costs ~1/3 of the CPU it did: 10 commits/s, no infinite
+      # glow, decorative loops sleep while unfocused.
+      ./patches/desktop-streaming-heat.patch
     ];
 
     buildPhase = ''
@@ -189,6 +202,13 @@ let
         # when the scope has no local recents, collapse sticks.
         node ../../node_modules/vitest/vitest.mjs run --project ui \
           src/app/chat/sidebar/messaging-auto-open.test.tsx
+        # ./patches/desktop-streaming-heat.patch: unfocused windows pause
+        # decorative loops; the flush floor and its adaptive gap; deltas
+        # still flush with rAF parked.
+        node ../../node_modules/vitest/vitest.mjs run --project ui \
+          src/lib/renderer-loop-pause.test.ts \
+          src/app/session/hooks/use-message-stream/delta-flush.test.tsx \
+          src/app/session/hooks/use-message-stream/stream-flush.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node ../../node_modules/vitest/vitest.mjs run --project electron \
