@@ -51,6 +51,10 @@
   programs.fish.enable = true;
 
   services.openssh.enable = true;
+  # Keys only, fleet-wide: keyboard-interactive is PAM's password path, and
+  # on a machine that turns pam_unix on for sshd (nas, for one user's
+  # PasswordAuthentication) it would admit a password for every user.
+  services.openssh.settings.KbdInteractiveAuthentication = lib.mkDefault false;
 
   services.zerotierone.enable = lib.mkDefault true;
   services.zerotierone.joinNetworks = [
