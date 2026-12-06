@@ -8,7 +8,7 @@
     T0 never: kernel-ish and the paths in: sshd (sets -1000 itself),
        systemd-journald, systemd-networkd/-resolved, yggdrasil,
        zerotierone (wireguard is in-kernel), zfs-zed, nix-daemon (oomd
-       only: its builds stay at +250, T2), alloy (monitoring), nginx,
+       only: its builds are T3), alloy (monitoring), nginx,
        teamclaude (the agents' gateway), systemd-logind, nscd (NSS for
        sshd/PAM), tang (tangd.socket lives in pid 1).
        pocket-id runs on edi, not here.
@@ -16,15 +16,19 @@
        (hyperhermes core, services.hyperhermes.oom: -100, oomd avoid,
        OOMPolicy=continue), the asof slot's essentials (asofd, trader-live:
        the slot runs at -100 like the gateways, only its batch jobs raise themselves to
-       +500; negative values set inside a slot don't apply). infra-space
-       and the other containers stay at 0.
+       +500; negative values set inside a slot don't apply). The other
+       containers stay at 0.
     T2 expendable: what the agents spawn (terminal commands, foreground
        and background, and everything under them at +300 via hyperhermes'
        tool bash; not execute_code's python or MCP servers, which keep the
        gateway's -100; browsers in
-       hermes-camofox.slice; agents' user managers in user.slice), nix
-       builds (+250), the asof-agents slot (swarm sessions, evals, builds:
-       +500), geninf-space (+300), agent slots (agent-slots.slice).
+       hermes-camofox.slice; agents' user managers in user.slice), the
+       asof-agents slot (swarm sessions, evals, builds: +500),
+       geninf-space (+300), agent slots (agent-slots.slice).
+    T3 first to die: the heavy nix work. infra-space (+700: its agents'
+       evals of som, 6-12G each; the infra gateway in there too, it
+       restarts) and nix builds (+800: the daemon's value, inherited by
+       every builder). Killing one costs a rerun, not a session.
     Caps (`capped` below, runtime too): infra-space and nix-daemon, the two
        uncapped units whose agents' evals/builds reach tens of GB, get
        MemoryHigh/Max/SwapMax, so their runaway dies in its own cgroup.
@@ -164,6 +168,10 @@ in
     ManagedOOMSwap = "kill";
   };
   systemd.services."container@geninf-space".serviceConfig.OOMScoreAdjust = 300;
+  # T3 (header). Declared, so a switch restarts both units: nix-daemon's
+  # running builds survive (KillMode=process), infra-space restarts.
+  systemd.services."container@infra-space".serviceConfig.OOMScoreAdjust = 700;
+  systemd.services.nix-daemon.serviceConfig.OOMScoreAdjust = 800;
 
   # fpv's own work (its CI, headless Chromiums, liftoff services) runs in
   # its user manager, not in the gateway's unit: cap it there so a
