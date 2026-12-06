@@ -17,10 +17,12 @@ command runs as its child, its exit status is the portal's): only the
 Settings interface, only org.freedesktop.appearance color-scheme, read from that
 file (SPACE_GUI_COLOR_SCHEME_FILE; SPACE_GUI_COLOR_SCHEME, then dark,
 while it is missing). A change of the file is announced as
-SettingChanged, so apps that follow the portal (libadwaita, GTK 4, Qt 6)
-follow the host live; Electron reads GTK's settings.ini at launch instead
-(./helper.py writes one per run). No other portal
-interface exists there, and nothing goes back to the host.
+SettingChanged, so apps that follow the portal (libadwaita, GTK 4, Qt 6,
+Electron) follow the host live. Besides Settings only FileChooser's
+version property exists (1, no methods): Chromium asks Settings only
+when it can read it (FileChooserVersion). Apps that read no portal get
+GTK's settings.ini at launch (./helper.py writes one per run). Nothing
+goes back to the host.
 """
 
 import asyncio
@@ -126,6 +128,23 @@ class Settings(ServiceInterface):
         return 2
 
 
+class FileChooserVersion(ServiceInterface):
+    """Only FileChooser's `version` property, 1, no methods. Chromium's
+    portal detection (measured on Electron 45.4.1) counts the portal as
+    present only when it can read
+    that property, and only then asks Settings for the color scheme (and
+    follows SettingChanged); without it Electron stays light. Version 1 is
+    below the 3 Chromium needs for its portal file dialog, so file dialogs
+    keep their GTK fallback instead of calling an OpenFile that isn't here."""
+
+    def __init__(self):
+        super().__init__("org.freedesktop.portal.FileChooser")
+
+    @dbus_property(access=PropertyAccess.READ)
+    def version(self) -> "u":  # noqa: F821
+        return 1
+
+
 def read_file(path: str) -> str | None:
     try:
         word = open(path).read().strip()
@@ -142,6 +161,7 @@ async def portal(argv: list[str]) -> int:
     try:
         bus = await MessageBus(bus_type=BusType.SESSION).connect()
         bus.export(PATH, settings)
+        bus.export(PATH, FileChooserVersion())
         # owned before the app starts: clients that look for an owner
         # rather than call find it
         await bus.request_name(NAME)

@@ -453,8 +453,8 @@ pkgs.testers.runNixOSTest {
         as_alice("systemctl --user stop host-portal")
         expect(seen("fallback"), True)
 
-        # A real Electron app starts in the host's scheme (Electron reads
-        # GTK's prefer-dark setting, not the portal: no live follow).
+        # A real Electron app starts in the host's scheme (Electron asks
+        # the run's portal: Settings, once FileChooser's version answers).
         as_alice("systemctl --user start host-portal")
         for word in ["dark", "light"]:
             host_says(word)

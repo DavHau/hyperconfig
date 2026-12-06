@@ -46,13 +46,15 @@
   minimal org.freedesktop.portal.Desktop (the command runs as its child)
   that has only the Settings interface and
   only that key, serves the file's value and announces its changes, so
-  apps that follow the portal (GTK 4/libadwaita, Qt 6) start in the
-  host's scheme and follow it live. Electron (43, the hermes desktop app)
-  does not ask the portal: it takes GTK's prefer-dark setting at launch,
+  apps that follow the portal (GTK 4/libadwaita, Qt 6, Electron: the
+  hermes desktop app) start in the host's scheme and follow it live.
+  Electron (Chromium) asks Settings only once it can read the portal's
+  FileChooser `version`, so the portal has that property too (1, no
+  methods: file dialogs keep their GTK fallback). Apps that ask no
+  portal take GTK's prefer-dark setting at launch only (no live follow),
   which the run's gtk-3.0/gtk-4.0 settings.ini carries
   (gtk-application-prefer-dark-theme, first on XDG_CONFIG_DIRS; the
-  user's own ~/.config overrides it), so it starts in the host's scheme
-  and changes with the next launch. The value is also in
+  user's own ~/.config overrides it). The value is also in
   SPACE_GUI_COLOR_SCHEME. Nothing flows from the container to the host:
   the file is written by root, read-only in the guest, and only `dark` or
   `light` from the watcher counts. An app's own persisted theme (e.g.
