@@ -59,9 +59,19 @@
   hermes-desktop's native-theme.json, set from its settings) still wins.
 
   What the opening gives a container: one restricted Wayland connection
-  point. No X11, no PulseAudio/PipeWire, no host D-Bus, no /run/user, no
-  /dev/dri (apps render in software: Electron with --disable-gpu or
-  HERMES_DESKTOP_DISABLE_GPU). A client on it can draw its own windows,
+  point. No X11, no PulseAudio/PipeWire, no host D-Bus, no /run/user. No
+  /dev/dri either, unless the container sets `gpu`: then the host's first
+  render node, /dev/dri/renderD128, is bound in (device cgroup: that node
+  only) and the guest gets the host's Mesa (hardware.graphics), so apps
+  render on the GPU instead of the CPU (renderD128 is the first GPU's:
+  amdgpu on amy and som, the Intel iGPU on vit; should the app fail to
+  drive it, it falls back to software itself). Only the render node: no card*
+  (KMS) node, so no modesetting, no display or input. The render node is
+  0666 on the host already (any local process may use it), so this adds
+  the GPU driver's ioctl surface to what the guest can reach, nothing the
+  host's own unprivileged processes don't have; without `gpu` apps render
+  in software (Electron with --disable-gpu or HERMES_DESKTOP_DISABLE_GPU).
+  A client on it can draw its own windows,
   take input while focused, and read and set the clipboard (on paste or
   focus, as any app); the security context keeps it from niri's
   privileged protocols (screencopy, data control, virtual keyboard and
@@ -205,6 +215,16 @@ in
               example = [ "https://infra-space.example.org" ];
               description = "https origins whose URLs the container's apps may open in the host user's browser.";
             };
+            gpu = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Bind the host's render node /dev/dri/renderD128 (not the KMS
+                card nodes) into the container and give the guest the host's
+                Mesa, so its apps render on the GPU (see the header). The
+                node must exist: the container does not start without it.
+              '';
+            };
             openAnyHttps = lib.mkOption {
               type = lib.types.bool;
               default = false;
@@ -261,13 +281,36 @@ in
     # directories' owners (the guest user's uid) are the same inside.
     systemd.tmpfiles.rules = [ "d /run/space-gui 0755 root root -" ]
     ++ lib.mapAttrsToList (name: _: "d /run/space-gui/${name} 0755 root root -") cfg.containers;
-    containers = lib.mapAttrs (name: _: {
+    containers = lib.mapAttrs (name: c: {
       extraFlags = [
         "--bind-ro=/run/space-gui/${name}:/run/space-gui${
           lib.optionalString (config.containers.${name}.privateUsers != "no") ":idmap"
         }"
       ];
+      # The render node only (see `gpu`); the device cgroup admits nothing
+      # else of /dev/dri.
+      bindMounts."/dev/dri/renderD128" = lib.mkIf c.gpu {
+        hostPath = "/dev/dri/renderD128";
+        isReadOnly = false;
+      };
+      allowedDevices = lib.mkIf c.gpu [
+        {
+          node = "/dev/dri/renderD128";
+          modifier = "rw";
+        }
+      ];
+      config = lib.mkIf c.gpu { hardware.graphics.enable = true; };
     }) cfg.containers;
+    # At boot the GPU driver may create the node after the container's
+    # start; nspawn refuses a missing bind source.
+    systemd.services = lib.mapAttrs' (
+      name: _:
+      lib.nameValuePair "container@${name}" {
+        serviceConfig.ExecStartPre = [
+          "${pkgs.coreutils}/bin/timeout 60 ${pkgs.bash}/bin/bash -c 'until [ -c /dev/dri/renderD128 ]; do sleep 0.5; done'"
+        ];
+      }
+    ) (lib.filterAttrs (_: c: c.gpu) cfg.containers);
 
     environment.systemPackages = [
       launcher

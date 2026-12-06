@@ -126,6 +126,8 @@ pkgs.testers.runNixOSTest {
         (import ../spaces/test-daemon.nix { inherit pkgs; }).hostModule
       ];
       virtualisation.memorySize = 3072;
+      # a render node (and a card node) for `gpu`
+      boot.kernelModules = [ "vgem" ];
       # used by the test script only
       system.extraDependencies = [
         probe
@@ -172,6 +174,7 @@ pkgs.testers.runNixOSTest {
           uid = 1203;
           home = "/home/gui";
           openOrigins = [ "https://dash.example.org" ];
+          gpu = true;
         };
         apps.flower = {
           container = "gui";
@@ -215,6 +218,20 @@ pkgs.testers.runNixOSTest {
         return out
 
     machine.wait_for_unit("container@gui.service")
+
+    with subtest("gpu: the render node only, usable by the guest user"):
+        machine.succeed("test -c /dev/dri/card0 -o -c /dev/dri/card1")
+        def as_gui(cmd):
+            return machine.succeed(
+                "systemd-run -M gui --uid=gui --wait --pipe --quiet "
+                "/run/current-system/sw/bin/bash -c " + shlex.quote(cmd)
+            )
+        # bash builtins only: the guest's systemd-run PATH has no coreutils
+        # (a missing `ls` would make the negative check below pass vacuously).
+        as_gui("exec 3<>/dev/dri/renderD128")
+        print(as_gui("echo /dev/dri/*; [ -d /run/opengl-driver/lib ] && echo mesa-ok"))
+        # (no dollar signs either: systemd-run expands variables in its arguments)
+        as_gui("! compgen -G '/dev/dri/card*'")
     machine.wait_until_succeeds("systemctl -M gui is-system-running | grep -Eq 'running|degraded'")
     machine.wait_until_succeeds("ls /run/user/1000/wayland-?")
     machine.wait_until_succeeds("ls /run/user/1000/sway-ipc.*.sock")

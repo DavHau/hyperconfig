@@ -23,7 +23,8 @@
 
   The Wayland app id is set through package.json's desktopName, which
   Electron uses for it; the window title stays the app's ("Hermes").
-  Software rendering: the containers have no /dev/dri.
+  `gpu`: the container has the host's render node (space-gui's `gpu`), so
+  the app renders on the GPU; without it, in software.
 */
 {
   lib,
@@ -34,6 +35,7 @@
   appId,
   primary,
   remotes,
+  gpu ? false,
 }:
 let
   # The app directory with its own desktopName; dist and the stamp are the
@@ -54,7 +56,7 @@ pkgs.writeShellScript appId ''
   ${pkgs.python3}/bin/python3 ${../../../hyperhermes/modules/desktop/connections.py} ${spec}
   wrapper=${desktop.package}/bin/hermes-desktop
   eval "$(${pkgs.gnugrep}/bin/grep '^export ' "$wrapper")"
-  export HERMES_DESKTOP_DISABLE_GPU=1
+  export HERMES_DESKTOP_DISABLE_GPU=${if gpu then "0" else "1"}
   exec ${lib.getExe pkgs.electron} --ozone-platform=wayland \
     --enable-features=WaylandWindowDecorations ${appDir} "$@"
 ''

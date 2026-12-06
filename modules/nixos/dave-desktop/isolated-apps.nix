@@ -25,6 +25,8 @@
       container (on som its own public dashboards are reached by their
       public v4 address, as from anywhere);
     - no sshd, no credentials, no TPM: nothing logs in, no secret enters;
+    - the GPU's render node only (../space-gui `gpu`), for the apps'
+      rendering;
     - no nix: the host's nix-daemon socket is made inaccessible in the
       guest (`hostNixDaemon = false`), since that daemon builds in this
       host's network namespace and on its build machines, outside the
@@ -67,6 +69,11 @@ let
   apps = lib.filterAttrs (_: a: a ? isolated) (import ./apps.nix);
 
   user = "hermes";
+  # The apps render on the GPU (the render node only; ../space-gui's header
+  # weighs it): software rendering cost most of a CPU core per streaming
+  # window. A host without /dev/dri/renderD128 (a VM) needs it off: the
+  # containers wait for that node and fail without it.
+  gpu = true;
   guestHome = "/home/${user}";
   containerName = account: a: a.isolated.name or "hermes-${account}";
   url = account: "https://${account}.${desktop.domain}";
@@ -83,6 +90,7 @@ let
       appId = "hermes-${account}";
       primary = account;
       remotes = remotes account a;
+      inherit gpu;
     };
   # The same container's second app, Hermes One (./hermes-one.nix).
   hermesOne = config.hyper.daveDesktop.hermesOne.package;
@@ -92,7 +100,6 @@ let
       appId = "hermes-one-${account}";
       primary = account;
       remotes = remotes account a;
-      container = true;
     };
 
   spaceConfig =
@@ -121,6 +128,7 @@ let
             # Dave's call: links in his Hermes apps open in his browser
             # because he clicks them, whatever their origin (https only).
             openAnyHttps = true;
+            inherit gpu;
           };
           apps."hermes-${account}" = {
             container = name;

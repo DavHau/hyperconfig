@@ -7,7 +7,7 @@
 
     import ./hermes-one-app.nix { inherit lib pkgs; package = <hermes-one>; }
       { appId = "hermes-one"; primary = "x"; remotes.x = { label = "x"; url = "https://x.example.org"; };
-        container = false; }
+        softwareRendering = false; }
 
   State, all under the running user's home and nowhere else:
     - ~/.local/share/hermes-one: HERMES_HOME, i.e. desktop.json (the
@@ -19,7 +19,8 @@
 
   The Wayland app id comes from package.json's desktopName (Electron uses
   it), so the app directory is the package's with that one field set.
-  `container = true`: software rendering (the containers have no /dev/dri).
+  `softwareRendering = true`: no GPU (a container without space-gui's
+  `gpu`, i.e. without /dev/dri).
 */
 {
   lib,
@@ -30,7 +31,7 @@
   appId,
   primary,
   remotes,
-  container ? false,
+  softwareRendering ? false,
 }:
 let
   share = "${package}/share/hermes-one";
@@ -53,7 +54,7 @@ pkgs.writeShellScript appId ''
   # http://localhost:3002, on som any tenant's port: point it at a name
   # that never resolves (RFC 6761), so its button fails instead.
   export HERMES_API_URL=https://hermes-one-account.invalid
-  ${lib.optionalString container "export HERMES_DISABLE_GPU=1"}
+  ${lib.optionalString softwareRendering "export HERMES_DISABLE_GPU=1"}
   exec ${lib.getExe package.electron} --ozone-platform=wayland \
-    --enable-features=WaylandWindowDecorations ${lib.optionalString container "--disable-gpu "}${appDir} "$@"
+    --enable-features=WaylandWindowDecorations ${lib.optionalString softwareRendering "--disable-gpu "}${appDir} "$@"
 ''
