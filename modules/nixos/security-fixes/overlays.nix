@@ -52,4 +52,23 @@
           };
         });
   })
+
+  # openssl_4_1 4.1.1 (nginxStable/nginxMainline link it: bam, edi, som):
+  # CVE-2026-123780, CVE-2026-120665, CVE-2026-120667, CVE-2026-35190.
+  # Same version/URL/hash as upstream nixpkgs, whose openssl_4_1 block
+  # differs only in version and hash; patches and configure untouched.
+  # Drop once nixpkgs openssl_4_1 >= 4.1.1.
+  (final: prev: {
+    openssl_4_1 =
+      if prev.lib.versionAtLeast prev.openssl_4_1.version "4.1.1" then
+        prev.openssl_4_1
+      else
+        prev.openssl_4_1.overrideAttrs {
+          version = "4.1.1";
+          src = prev.fetchurl {
+            url = "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz";
+            hash = "sha256-y2oQgO3S9x/Qz3hdV99Hn+Z5mKoWYVH0B8tQ5Q24/GI=";
+          };
+        };
+  })
 ]
