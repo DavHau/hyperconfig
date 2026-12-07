@@ -30,6 +30,12 @@
   mountpoint=none)
   and --finalize-fold destroys them.
 
+  Hosts without ZFS (vit, ext4) get the same rule for plain directories:
+  `scratchDirs` (shell globs over /home and the like) are aged out daily after
+  scratchMaxAgeDays by ./scratch-dirs-age-out.sh (scratch-dirs-age-out),
+  independent of `enable`; no datasets, no quotas. Keep them out of any
+  backup (../../backup-exclude.nix).
+
   entity-storage.service reconciles at boot (before tmpfiles and any
   login, user manager or agent unit) and on every switch that changes the
   config. It creates or mounts a dataset, or binds, only over an absent
@@ -113,7 +119,9 @@ let
     runtimeInputs = inputs;
     runtimeEnv = {
       ENTITY_STORAGE_CONFIG = configFile;
-      SCRATCH_MAX_AGE_DAYS = toString (if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays);
+      SCRATCH_MAX_AGE_DAYS = toString (
+        if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays
+      );
     };
     text =
       builtins.readFile ./common.sh
@@ -125,6 +133,25 @@ let
       "SC2329"
     ];
   };
+
+  scratchDirsAgeOut = pkgs.writeShellApplication {
+    name = "scratch-dirs-age-out";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.findutils
+      pkgs.gawk
+      pkgs.jq
+      pkgs.util-linux
+    ];
+    runtimeEnv = {
+      SCRATCH_DIRS_CONFIG = pkgs.writeText "scratch-dirs.json" (builtins.toJSON cfg.scratchDirs);
+      SCRATCH_MAX_AGE_DAYS = toString (
+        if cfg.scratchMaxAgeDays == null then 15 else cfg.scratchMaxAgeDays
+      );
+    };
+    text = builtins.readFile ./age-out-lib.sh + builtins.readFile ./scratch-dirs-age-out.sh;
+  };
+  dirsAgeOut = cfg.scratchDirs != [ ] && cfg.scratchMaxAgeDays != null;
 in
 {
   options.hyper.entityStorage = {
@@ -148,6 +175,21 @@ in
         Daily, delete each top-level entry of a managed user's ~/scratch
         once nothing in its tree changed for this many days (whole entries
         only, ./scratch-age-out.sh). null: never.
+      '';
+    };
+    scratchDirs = lib.mkOption {
+      type = lib.types.listOf (lib.types.strMatching "/[^[:space:]]+");
+      default = [ ];
+      example = [
+        "/home/*/jobs"
+        "/home/*/.cache"
+      ];
+      description = ''
+        Plain scratch directories (shell globs, any filesystem): daily,
+        delete each top-level entry once nothing in its tree was changed or
+        read for scratchMaxAgeDays, as the directory's owner; entries a
+        process uses are kept (./scratch-dirs-age-out.sh). Works without
+        `enable` and without ZFS.
       '';
     };
     defaults = {
@@ -184,84 +226,112 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    assertions = lib.mapAttrsToList (
-      name: _:
-      let
-        u = config.users.users.${name} or null;
-      in
-      {
-        assertion = u != null && u.isNormalUser && u.home == "${homesDir}/${name}";
-        message = "hyper.entityStorage.users.${name}: needs a normal user ${name} with home ${homesDir}/${name}";
-      }
-    ) cfg.users;
-
-    environment.systemPackages = [
-      migrate
-      scratchAgeOut
-    ];
-
-    # ~/scratch is temporary: entries untouched for scratchMaxAgeDays go,
-    # whole (./scratch-age-out.sh; `entity-storage-scratch-age-out
-    # --dry-run` lists them). Each deletion is in the journal under
-    # SYSLOG_IDENTIFIER=scratch-age-out.
-    systemd.services.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
-      description = "Delete ~/scratch entries untouched for ${toString cfg.scratchMaxAgeDays} days";
-      after = [ "entity-storage.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = lib.getExe scratchAgeOut;
-        SyslogIdentifier = "scratch-age-out";
-        Nice = 19;
-        IOSchedulingClass = "idle";
-        CPUSchedulingPolicy = "idle";
-        TimeoutStartSec = "6h";
+  config = lib.mkMerge [
+    (lib.mkIf dirsAgeOut {
+      environment.systemPackages = [ scratchDirsAgeOut ];
+      # Each deletion is in the journal under
+      # SYSLOG_IDENTIFIER=scratch-dirs-age-out; `scratch-dirs-age-out
+      # --dry-run` lists what would go.
+      systemd.services.scratch-dirs-age-out = {
+        description = "Delete scratch entries unused for ${toString cfg.scratchMaxAgeDays} days";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.getExe scratchDirsAgeOut;
+          SyslogIdentifier = "scratch-dirs-age-out";
+          Nice = 19;
+          IOSchedulingClass = "idle";
+          CPUSchedulingPolicy = "idle";
+          TimeoutStartSec = "6h";
+        };
       };
-    };
-    systemd.timers.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnCalendar = "daily";
-        RandomizedDelaySec = "1h";
-        Persistent = true;
+      systemd.timers.scratch-dirs-age-out = {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = "daily";
+          RandomizedDelaySec = "1h";
+          Persistent = true;
+        };
       };
-    };
+    })
+    (lib.mkIf cfg.enable {
+      assertions = lib.mapAttrsToList (
+        name: _:
+        let
+          u = config.users.users.${name} or null;
+        in
+        {
+          assertion = u != null && u.isNormalUser && u.home == "${homesDir}/${name}";
+          message = "hyper.entityStorage.users.${name}: needs a normal user ${name} with home ${homesDir}/${name}";
+        }
+      ) cfg.users;
 
-    systemd.services.entity-storage = {
-      description = "Per-user home and scratch datasets";
-      # Early, so tmpfiles, logins, user managers and the users' services
-      # (hermes-agent-<user>, ...) all find the datasets mounted. Users
-      # exist by then: the activation script creates them.
-      # On a switch: restarted (when changed) with the sysinit units, ahead
-      # of tmpfiles-resetup and of every normal unit (header comment).
-      # Wanted, not required: one refused user must not fail the target.
-      wantedBy = [
-        "sysinit.target"
-        "sysinit-reactivation.target"
+      environment.systemPackages = [
+        migrate
+        scratchAgeOut
       ];
-      after = [
-        "zfs-import.target"
-        "zfs-mount.service"
-        "local-fs.target"
-      ];
-      before = [
-        "sysinit.target"
-        "sysinit-reactivation.target"
-        "systemd-tmpfiles-setup.service"
-        "systemd-tmpfiles-resetup.service"
-        "systemd-user-sessions.service"
-        "shutdown.target"
-      ];
-      conflicts = [ "shutdown.target" ];
-      unitConfig.DefaultDependencies = false;
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        # The config is in the script: a changed config restarts the unit
-        # on switch.
-        ExecStart = lib.getExe reconcile;
-        TimeoutStartSec = "5min";
+
+      # ~/scratch is temporary: entries untouched for scratchMaxAgeDays go,
+      # whole (./scratch-age-out.sh; `entity-storage-scratch-age-out
+      # --dry-run` lists them). Each deletion is in the journal under
+      # SYSLOG_IDENTIFIER=scratch-age-out.
+      systemd.services.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
+        description = "Delete ~/scratch entries untouched for ${toString cfg.scratchMaxAgeDays} days";
+        after = [ "entity-storage.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.getExe scratchAgeOut;
+          SyslogIdentifier = "scratch-age-out";
+          Nice = 19;
+          IOSchedulingClass = "idle";
+          CPUSchedulingPolicy = "idle";
+          TimeoutStartSec = "6h";
+        };
       };
-    };
-  };
+      systemd.timers.scratch-age-out = lib.mkIf (cfg.scratchMaxAgeDays != null) {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = "daily";
+          RandomizedDelaySec = "1h";
+          Persistent = true;
+        };
+      };
+
+      systemd.services.entity-storage = {
+        description = "Per-user home and scratch datasets";
+        # Early, so tmpfiles, logins, user managers and the users' services
+        # (hermes-agent-<user>, ...) all find the datasets mounted. Users
+        # exist by then: the activation script creates them.
+        # On a switch: restarted (when changed) with the sysinit units, ahead
+        # of tmpfiles-resetup and of every normal unit (header comment).
+        # Wanted, not required: one refused user must not fail the target.
+        wantedBy = [
+          "sysinit.target"
+          "sysinit-reactivation.target"
+        ];
+        after = [
+          "zfs-import.target"
+          "zfs-mount.service"
+          "local-fs.target"
+        ];
+        before = [
+          "sysinit.target"
+          "sysinit-reactivation.target"
+          "systemd-tmpfiles-setup.service"
+          "systemd-tmpfiles-resetup.service"
+          "systemd-user-sessions.service"
+          "shutdown.target"
+        ];
+        conflicts = [ "shutdown.target" ];
+        unitConfig.DefaultDependencies = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          # The config is in the script: a changed config restarts the unit
+          # on switch.
+          ExecStart = lib.getExe reconcile;
+          TimeoutStartSec = "5min";
+        };
+      };
+    })
+  ];
 }

@@ -37,6 +37,14 @@
   # Boot gate (docs/self-heal.md): restart only while som's Tang answers; no gateway until vit's NM Wi-Fi is proven login-free.
   hyper.selfHeal.bootHealth = { tangPeers = [ { address = "fe80::7a6e:1"; dev = "wlo1"; } ]; requireGateway = false; };
 
+  # Scratch (ext4, no backup): entries unused for 15 days go
+  # (docs/storage-layout.md); the agents' ~/jobs and ~/.cache:
+  # ../../modules/nixos/hermes-agents-gpu-host.nix.
+  hyper.entityStorage.scratchDirs = [
+    "/home/dave-hermes/omd2-*/root/work" "/home/dave-hermes/omd2-jobs/wt"
+    "/home/dave-hermes/omd2-jobs/target" "/home/agent/.cache" "/var/lib/voice-realtime"
+  ];
+
   # Local STT/TTS for Home Assistant on cm-pi (iGPU + CPU, never the NVIDIA card).
   hyper.wyomingLocalSpeech.enable = true;
   # No soundbar output (Dave, 2026-12-01): vit's Bluetooth link kept

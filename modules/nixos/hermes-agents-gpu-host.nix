@@ -27,6 +27,12 @@
 # remote building is som's), but any user may ask it for a build
 # (allowed-users = *); the guard's nix-build-egress (also here) leaves
 # those builds' fetchers the internet only.
+#
+# Storage: an account's ~/jobs (one dir per job, results fetched back to
+# som) and ~/.cache (models, uv, ollama) are scratch: not backed up, each
+# entry deleted once unused for 15 days (./entity-storage scratchDirs,
+# docs/storage-layout.md); the gpu-host skill
+# (../../machines/som/hermes-gpu-skill/SKILL.md) tells the agents.
 {
   config,
   lib,
@@ -75,7 +81,15 @@ in
   imports = [
     ./vault-ids.nix
     ./zt-eu-lan-guard
+    ./entity-storage
   ];
+
+  # Hugging Face's hub one model at a time, the rest of a cache per tool.
+  hyper.entityStorage.scratchDirs = lib.concatMap (name: [
+    "/home/${name}/jobs"
+    "/home/${name}/.cache"
+    "/home/${name}/.cache/huggingface/hub"
+  ]) (lib.attrNames agents);
 
   hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !a.lan) agents);
 

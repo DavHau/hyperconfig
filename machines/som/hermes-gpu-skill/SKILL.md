@@ -42,4 +42,10 @@ Short interactive checks can run in the foreground: `ssh vit.d 'cd jobs/<name> &
 
 - Your files on vit are yours only; leave other users' jobs alone.
 - Write results under `~/jobs/<name>/out`, never into `/vault`.
+- `~/jobs` and `~/.cache` on vit are scratch: not backed up, and each job
+  dir (each cache entry, each Hugging Face model; an idle
+  `~/.cache/huggingface` whole, login token included) is deleted
+  automatically once nothing in it was written or read for 15 days.
+  Fetch results back to som as soon as a job ends; nothing on vit is
+  kept for you. Keep job dirs under `~/jobs`, not elsewhere in your home.
 - Clean up finished job directories you no longer need.

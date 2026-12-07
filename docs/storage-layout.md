@@ -1,4 +1,4 @@
-# Storage layout on som and amy
+# Storage layout on som, amy and vit
 
 Dave (2026-12-05): worktrees and workspaces are scratch: never in
 snapshots or backups, deleted after 15 idle days, and few datasets with
@@ -16,6 +16,8 @@ change (newest ctime in the whole entry; whole top-level entries only;
 | --- | --- | --- |
 | `scratch-age-out` | every managed user's `~/scratch` | entity-storage (`scratchMaxAgeDays`, 15) |
 | `afk-worktree-age-out` | every user's `~/.omp/wt`, `~/.omp/profiles/*/wt` (hosts, desktops, inside every space guest) | afk-worktree-age-out (`hyper.afk.worktreeMaxAgeDays`, 15) |
+
+| `scratch-dirs-age-out` | plain directories on any filesystem (`hyper.entityStorage.scratchDirs`, globs; vit) | entity-storage (`scratchMaxAgeDays`, 15; also counts reads: newest file atime) |
 
 Not aged out by design: a space home as a whole (it also holds the
 agent's config and sessions); only its worktrees age out.
@@ -88,3 +90,21 @@ self-hosted Agave service's data, not a workspace).
 5. Start the container, resume the sessions, verify.
 6. `space-home-migrate <space> finalize` after a day.
 7. `entity-storage-migrate --fold-all`, later `--finalize-fold`.
+
+## vit (ext4, no ZFS, no backup)
+
+vit's root is LUKS + ext4 (938G), so there are no datasets or snapshots:
+scratch is a list of directories (`hyper.entityStorage.scratchDirs`,
+`scratch-dirs-age-out`, daily, 15 days without a write or a read, never
+an entry a process uses, nothing in the first hour after boot). vit is
+in no borg job (`dave-backup` clients: amy, som), so nothing there is backed up.
+
+| Scratch | Set in |
+| --- | --- |
+| every GPU agent's `~/jobs/*`, `~/.cache/*`, `~/.cache/huggingface/hub/*` | `modules/nixos/hermes-agents-gpu-host.nix` |
+| dave-hermes' `omd2-*/root/work`, `omd2-jobs/{wt,target}`; `agent`'s `~/.cache`; `/var/lib/voice-realtime` | `machines/vit/configuration.nix` |
+
+Also: omp worktrees (`afk-worktree-age-out`), store GC (fast-nix-gc,
+14 days, 2 rollback generations). Not scratch, left to their owners:
+`/var/lib/wakeword` (training inputs, venvs), `/var/lib/speech` (the
+speech service's state), the rest of the homes.

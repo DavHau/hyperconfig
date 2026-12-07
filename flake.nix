@@ -336,6 +336,11 @@
           import ./modules/nixos/entity-storage/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # scratchDirs (vit): idle entries go, used or read ones stay.
+        scratch-dirs-age-out =
+          import ./modules/nixos/entity-storage/dirs-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # Space containers' GUI apps on a Wayland session.
         space-gui =
           import ./modules/nixos/space-gui/test.nix {

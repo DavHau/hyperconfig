@@ -215,10 +215,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/rust-build-cache.nix
 - modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix
 - modules/nixos/entity-storage/common.sh — Shared by entity-storage-reconcile and entity-storage-migrate. <- m/entity-storage/default.nix
-- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/test.nix, m/infra-space/default.nix
+- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/dirs-test.nix, m/entity-storage/test.nix, m/hermes-agents-gpu-host.nix, m/infra-space/default.nix
+- modules/nixos/entity-storage/dirs-test.nix — Directory scratch age-out (./scratch-dirs-age-out.sh, scratchDirs) on a plain filesystem, no ZFS: <- flake.nix
 - modules/nixos/entity-storage/migrate.sh — entity-storage-migrate USER [--to-scratch RELPATH]... <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/reconcile.sh — entity-storage-reconcile [user...]: <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/scratch-age-out.sh — entity-storage-scratch-age-out [--dry-run] [--days N] [user...]: <- m/entity-storage/default.nix
+- modules/nixos/entity-storage/scratch-dirs-age-out.sh — scratch-dirs-age-out [--dry-run] [--days N] [dir...]: <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/test.nix — Entity storage (./default.nix) on a ZFS pool on an empty disk. <- flake.nix
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
