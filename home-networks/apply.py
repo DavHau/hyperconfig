@@ -34,6 +34,10 @@ Per router, in this order:
      (`uci mtkhnat.global.enable`) set as declared, and the PPE hook
      (/sys/kernel/debug/hnat/hook_toggle) switched live; no reload, no
      link drop (offloaded flows fall back to the CPU path).
+  7. `ipv6Forwards` routers (GL nat6 mode, fw3): /etc/firewall.ipv6-forwards,
+     an fw3 include run on every firewall reload, DNATs the listed TCP
+     ports of the router's own global v6 addresses (any prefix) to a LAN
+     host's ULA; kept over upgrades; fails unless the rules are in place.
 
 A revert still pending from an interrupted run fails the router before
 anything else (it would undo this run's result, and arming again would
@@ -571,6 +575,80 @@ def ensure_hw_nat(router, dry_run):
     return [f"mtkhnat.global.enable: {have or '(unset)'} -> {value} (HW NAT {'on' if want else 'off'}, live)"]
 
 
+# --- IPv6 port forwards through NAT6 (sites.nix `ipv6Forwards`) ----------
+
+FWD6_SCRIPT = "/etc/firewall.ipv6-forwards"
+FWD6_KEEP = "/lib/upgrade/keep.d/ipv6-forwards"
+FWD6_SECTION = "ipv6_forwards"
+
+
+def fwd6_script(forwards, wan, lan):
+    """fw3 include: DNAT of TCP ports on the router's own WAN v6 to LAN hosts.
+
+    A GL router in nat6 mode gives the LAN only ULA; the internet reaches
+    the router's WAN address alone. WAN side: any of the router's own
+    addresses (addrtype LOCAL), so a new prefix needs nothing. LAN side,
+    for LAN clients using the public name (hairpin, masqueraded so the
+    reply comes back through the router): only the router's own *global*
+    addresses, never its link-local or ULA ones (its admin pages). Only
+    the listed ports.
+    """
+    for f in forwards:
+        ipaddress.IPv6Address(f["to"])
+        if not f["ports"] or not all(isinstance(p, int) and 0 < p < 65536 for p in f["ports"]):
+            raise Failed(f"ipv6Forwards: bad ports {f['ports']!r}")
+    lines = [
+        "#!/bin/sh",
+        "# Managed by hyperconfig's site-routers-apply (home-networks/apply.py).",
+        "t=ip6tables",
+        "$t -t nat -N ipv6_fwd 2>/dev/null; $t -t nat -F ipv6_fwd",
+        "$t -t nat -N ipv6_fwd_post 2>/dev/null; $t -t nat -F ipv6_fwd_post",
+        "$t -t nat -C PREROUTING -j ipv6_fwd 2>/dev/null || $t -t nat -I PREROUTING -j ipv6_fwd",
+        "$t -t nat -C POSTROUTING -j ipv6_fwd_post 2>/dev/null || $t -t nat -I POSTROUTING -j ipv6_fwd_post",
+        f"$t -t nat -A ipv6_fwd ! -d 2000::/3 -j RETURN",
+    ]
+    for f in forwards:
+        to = f["to"]
+        for port in f["ports"]:
+            for iface in (wan, lan):
+                lines.append(
+                    f"$t -t nat -A ipv6_fwd -i {iface} -m addrtype --dst-type LOCAL -p tcp --dport {port} "
+                    f"-j DNAT --to-destination [{to}]:{port}"
+                )
+        lines.append(f"$t -t nat -A ipv6_fwd_post -o {lan} -s fc00::/7 -d {to} -m conntrack --ctstate DNAT -j MASQUERADE")
+    return "\n".join(lines) + "\n"
+
+
+def ensure_ipv6_forwards(router, dry_run):
+    forwards = router.state.get("ipv6Forwards") or []
+    if not forwards:
+        return []
+    changes = []
+    script = fwd6_script(forwards, "eth1", "br-lan")
+    if remote_file(router, FWD6_SCRIPT) != script:
+        changes.append(f"{FWD6_SCRIPT}: set")
+        if not dry_run:
+            put_file(router, FWD6_SCRIPT, script, "755")
+    keep = f"{FWD6_SCRIPT}\n{FWD6_KEEP}\n"
+    if remote_file(router, FWD6_KEEP) != keep:
+        changes.append(f"{FWD6_KEEP}: set")
+        if not dry_run:
+            put_file(router, FWD6_KEEP, keep, "644")
+    want = ("include", {"type": "script", "path": FWD6_SCRIPT, "reload": "1"})
+    cmds = section_commands("firewall", FWD6_SECTION, want, uci_show(router, "firewall").get(FWD6_SECTION))
+    if cmds:
+        changes.append(f"firewall.{FWD6_SECTION}: set")
+        if not dry_run:
+            router.run(" && ".join(cmds + ["uci commit firewall"]))
+    if not dry_run:
+        # live now, without a firewall reload; fw3 runs it on every reload
+        router.run(f"sh {FWD6_SCRIPT}")
+        n = router.run("ip6tables -t nat -S ipv6_fwd | grep -c DNAT", check=False).stdout.strip()
+        if n != str(sum(2 * len(f["ports"]) for f in forwards)):
+            raise Failed(f"{router.name}: ipv6_fwd holds {n or 0} DNAT rules after {FWD6_SCRIPT}")
+    return changes
+
+
 def check_pending(router):
     """Fail if an interrupted run left a revert armed.
 
@@ -693,6 +771,7 @@ def apply(state, dry_run, revert_after, log):
     changes += ensure_pq_ssh(router, dry_run)
     changes += ensure_dns_guard(router, dry_run)
     changes += ensure_hw_nat(router, dry_run)
+    changes += ensure_ipv6_forwards(router, dry_run)
     return changes
 
 

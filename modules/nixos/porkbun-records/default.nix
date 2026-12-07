@@ -10,7 +10,8 @@
 # last two labels, as in tools/porkbun-dns.
 #
 # porkbun-records.service (./sync.sh) runs at boot once the network is up,
-# after every deploy that changes the records, and hourly, and only writes
+# after every deploy that changes the records, and every `interval`
+# (default hourly), and only writes
 # what differs: a second run makes no write call. It touches only records
 # it declares, plus the records of a name/type it declared before
 # (/var/lib/porkbun-records/managed.json) and
@@ -132,6 +133,12 @@ in
       default = 600;
       description = "TTL of records this module creates or edits.";
     };
+    interval = mkOption {
+      type = types.str;
+      default = "hourly";
+      example = "*:0/5";
+      description = "How often the records are checked (systemd OnCalendar). An unchanged record costs one lookup, no write, so a short interval suits sources that follow a changing address.";
+    };
     apiBase = mkOption {
       type = types.str;
       default = "https://api.porkbun.com/api/json/v3";
@@ -252,8 +259,8 @@ in
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "2min";
-        OnCalendar = "hourly";
-        RandomizedDelaySec = "5min";
+        OnCalendar = cfg.interval;
+        RandomizedDelaySec = if cfg.interval == "hourly" then "5min" else "30s";
       };
     };
   };

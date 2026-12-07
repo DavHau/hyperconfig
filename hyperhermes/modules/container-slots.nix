@@ -1327,6 +1327,14 @@ in
         name: slot:
         lib.nameValuePair "container@${name}" {
           environment.SYSTEMD_NSPAWN_TMPFS_TMP = "0";
+          # The slot's root is always containerRoot (where the prep checks
+          # look and the storage dataset mounts). nixpkgs runs containers
+          # from /var/lib/containers on hosts whose stateVersion predates
+          # 22.05 (nas): there the slot booted from an empty tree. Only set
+          # there, so other hosts' units stay as they are.
+          environment.root = lib.mkIf (lib.versionOlder config.system.stateVersion "22.05") (
+            lib.mkForce "${containerRoot "%i"}"
+          );
           wantedBy = slot.startedBy;
           after = slot.startedBy ++ lib.optional (portsUnit && portSlots ? ${name}) "container-slots-ports.service";
           # fail closed: a slot with hostOnlyPorts never runs without them

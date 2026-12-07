@@ -92,9 +92,44 @@ Why these choices:
 6. After a week without problems: delete the old copy
    (`/pool11/enc/data/home/roman`, read-only plan first, Dave's go).
 
+## Reaching the slot (2026-12-07)
+
+| Path | How | Code |
+|---|---|---|
+| Name | `roman.bruch-bu.de`: A = casa's public v4, AAAA = router-waldkirch's WAN v6; porkbun-records on nas every 5 min from what nas sees as its public v4/v6, so a new Telekom prefix is in DNS within minutes | `machines/nas/slot-web.nix` |
+| v6 from the internet | casa's LAN is NAT6'd ULA behind router-waldkirch, and the FRITZ!Box 7530 in front (192.168.178.1, no credentials of ours, UPnP pinholes off) passes inbound v6 only to the router's own WAN address. The router DNATs tcp 22/80/443 of that address (matched by interface id, any prefix) to the slot's ULA `fd99:a769:4eae::5107:1`; nothing else of the LAN is reachable | `home-networks/sites.nix` `ipv6Forwards`, `nix run .#site-routers-apply -- router-waldkirch` |
+| v4 ssh | FRITZ!Box -> router -> nas:22 -> DNAT into the slot (unchanged) | `forwardPorts` |
+| v4 web | nas's nginx terminates `roman.bruch-bu.de` (own cert, DNS-01) and proxies http to the slot's :80 | `slot-web.nix` |
+| LAN | the slot's own 192.168.20.12 / ULA; the public name hairpins on the router (v6, masqueraded) | |
+
+The slot's own static v6 is the ULA (`::5107:1`); a public v6 of its own
+is not possible here while the FRITZ!Box does not delegate a routable
+prefix past router-waldkirch (GL nat6 mode). A static public address would
+need the FRITZ!Box's IPv6 settings (its admin login) or the GL in relay
+mode, both a change of casa's whole network.
+
+The slot's web server must listen on 80 (and 443 for v6 TLS) and open
+those ports in its own firewall; nas reaches it over the LAN.
+
+Review notes (accepted): his content now lives under `bruch-bu.de`, so
+code in the slot can set cookies for every `*.bruch-bu.de` service;
+password logins for `roman` were already open on public v4 :22 and now on
+v6 too (sshd's per-source penalties apply; source addresses are kept on
+both paths). On nas `nixos-container` (the CLI) still means
+`/var/lib/containers`: never `nixos-container destroy roman`.
+
+Fixed alongside: nas's stateVersion (21.11) made nixpkgs run containers
+from `/var/lib/containers/<slot>`, so the slot booted on an empty tree
+instead of its dataset after the cutover reboot; container-slots now pins
+the root on such hosts.
+
 ## For Roman
 
 - New sshfs/Dolphin path: `sftp://roman@daten.roman.bruch-bu.de/home/roman`
   (the old `/pool11/enc/data/home/roman` keeps working as a link).
 - He is root of his own NixOS: `sudo -i`, edit `/etc/nixos`,
   `nixos-rebuild switch --flake /etc/nixos#roman`.
+- His domain: `roman.bruch-bu.de`. To publish a web service: listen on
+  port 80 (and 443 with his own certificate for v6), open the port in
+  `networking.firewall.allowedTCPPorts`, rebuild. v6 visitors reach the
+  slot directly, v4 visitors through nas's nginx (https there).

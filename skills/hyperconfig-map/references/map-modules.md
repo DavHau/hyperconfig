@@ -328,7 +328,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix
-- modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
+- modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, machines/nas/slot-web.nix, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
 - modules/nixos/porkbun-records/ipv6-on-link.py — ipv6-on-link <interface> <suffix> [expected-prefix] <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
 - modules/nixos/porkbun-records/sync.sh — porkbun-records-sync [--dry-run] <config.json> <- m/porkbun-records/default.nix

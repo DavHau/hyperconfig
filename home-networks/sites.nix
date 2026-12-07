@@ -146,6 +146,21 @@
         # GL.iNet 4.9 (OpenWrt 21.02, fw3); keys only (no passwordVar)
         zerotierSection = "gl";
         pqSsh.port = 2222;
+        # The LAN is NAT6'd ULA behind this router, and the FRITZ!Box in
+        # front of it (192.168.178.1, not ours) lets inbound v6 reach only
+        # this router's own WAN address. Roman's slot on nas
+        # (../machines/nas/container-slots-data.nix) gets its web and ssh
+        # ports there; roman.bruch-bu.de's AAAA follows that address.
+        ipv6Forwards = [
+          {
+            to = (import ../machines/nas/container-slots-data.nix).ipv6;
+            ports = [
+              22
+              80
+              443
+            ];
+          }
+        ];
       };
       lan.ipv4 = "192.168.20.0/24";
       lan.ipv6 = "fd99:a769:4eae::/48";

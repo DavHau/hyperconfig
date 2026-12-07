@@ -129,6 +129,9 @@ in
       dnsGuard = if r.dnsGuard or false then { script = ./dns-guard.sh; } else null;
       # GL.iNet MediaTek HW NAT offload: true/false converged, null untouched.
       hwNat = r.hwNat or null;
+      # [{ to = <LAN ULA>; ports = [ <tcp> ]; }]: the router's own WAN v6
+      # (nat6 mode) forwarded to a LAN host (./apply.py, step 7).
+      ipv6Forwards = r.ipv6Forwards or [ ];
       # Absent: keys only (./apply.py fails when key login is refused).
       passwordVar = r.passwordVar or null;
       inherit networkId adminKeys;

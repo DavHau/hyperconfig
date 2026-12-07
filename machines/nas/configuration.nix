@@ -22,6 +22,7 @@
       ./users.nix
       ./roman-agent-ssh.nix
       ./container-slots.nix
+      ./slot-web.nix
       ./file-browser-roman.nix
       ./firewall.nix
       ./self-heal.nix

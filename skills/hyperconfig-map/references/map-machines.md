@@ -49,7 +49,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### nas
 - header: Edit this configuration file to define what should be installed on your system.
-- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, container-slots-data.nix, container-slots.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh-keys.nix, roman-agent-ssh.nix, self-heal.nix, slots/roman/configuration.nix, slots/roman/flake.nix, smokeping.nix, sync-from-manu.nix, users.nix
+- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, container-slots-data.nix, container-slots.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh-keys.nix, roman-agent-ssh.nix, self-heal.nix, slot-web.nix, slots/roman/configuration.nix, slots/roman/flake.nix, smokeping.nix, sync-from-manu.nix, users.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/role-parasit.nix, m/role-sshuttle-server/default.nix, m/role-iodine/default.nix
 - input modules: srvos.nixosModules.mixins-systemd-boot
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh roman-slot-ssh-host state-version wireguard-keys-wg-casa wireguard-keys-wg-edi wireguard-network-wg-casa wireguard-network-wg-edi yggdrasil zfs-tang
