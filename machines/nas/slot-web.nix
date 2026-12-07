@@ -54,6 +54,9 @@ in
     # a public resolver for lego's checks, not the router's
     dnsResolver = "1.1.1.1:53";
   };
+  # The zone's `*.bruch-bu.de CNAME nas` would send the challenge to nas's
+  # name; the TXT goes on _acme-challenge.roman.bruch-bu.de itself.
+  systemd.services."acme-order-renew-${name}".environment.LEGO_DISABLE_CNAME_SUPPORT = "true";
 
   services.nginx.virtualHosts.${name} = {
     addSSL = true;

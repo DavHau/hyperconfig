@@ -36,3 +36,11 @@ som routes directly into both home LANs:
 - `ssh nas` (roman only): Roman's own NixOS container on the nas (user
   `roman`, home `/home/roman` on its encrypted pool; Roman is root there
   via `sudo`, its config is `/etc/nixos`). Not the nas itself.
+- Roman's domain for that container: `roman.bruch-bu.de` (DNS follows
+  casa's changing IPv6 prefix within minutes). To publish a web service
+  there: listen on port 80 (and 443 with its own certificate for IPv6
+  visitors), open the port in `networking.firewall.allowedTCPPorts` in
+  `/etc/nixos`, rebuild. IPv6 visitors reach the container directly (ports
+  22/80/443 only); IPv4 visitors reach it through the nas, which serves
+  https for that name and passes requests on to port 80. Other ports are
+  reachable from casa's LAN only.
