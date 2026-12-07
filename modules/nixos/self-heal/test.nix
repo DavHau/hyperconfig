@@ -32,6 +32,31 @@ pkgs.testers.runNixOSTest {
       pkgs,
       ...
     }:
+    let
+      brokenModule = {
+          environment.etc."generation".text = "broken";
+          # Started by the switch into B: cuts the machine off the way the
+          # 2026-11-19 switch did, and keeps it off: both links stay down
+          # (eth0 too, so the gateway is gone and it is no upstream outage;
+          # the driver's shell runs over virtconsole, not eth0).
+          systemd.services.break-network = {
+            wantedBy = [ "multi-user.target" ];
+            path = [
+              pkgs.iproute2
+              config.systemd.package
+            ];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            script = ''
+              systemctl stop --no-block sshd.service mesh-standin.service
+              ip link set eth1 down
+              ip link set eth0 down
+            '';
+          };
+        };
+    in
     {
       imports = [ ./default.nix ];
       networking.hostName = "target";
@@ -73,30 +98,18 @@ pkgs.testers.runNixOSTest {
         };
       };
 
-      specialisation.broken.configuration = {
-        environment.etc."generation".text = "broken";
-        # Started by the switch into B: cuts the machine off the way the
-        # 2026-11-19 switch did, and keeps it off: both links stay down
-        # (eth0 too, so the gateway is gone and it is no upstream outage;
-        # the driver's shell runs over virtconsole, not eth0).
-        systemd.services.break-network = {
-          wantedBy = [ "multi-user.target" ];
-          path = [
-            pkgs.iproute2
-            config.systemd.package
-          ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-          };
-          script = ''
-            systemctl stop --no-block sshd.service mesh-standin.service
-            ip link set eth1 down
-            ip link set eth0 down
-          '';
-        };
-      };
+      specialisation.broken.configuration = brokenModule;
       specialisation.good1.configuration.environment.etc."generation".text = "good1";
+      # B on a laptop (hyper.selfHeal.unattendedReboot off): the same
+      # cut-off, rolled back by a live switch, never a reboot.
+      specialisation.brokennr.configuration = {
+        imports = [ brokenModule ];
+        environment.etc."generation".text = lib.mkForce "brokennr";
+        hyper.selfHeal.unattendedReboot = false;
+        # switching back stops it: the damage undone live, as a reverted
+        # config change would be
+        systemd.services.break-network.preStop = "ip link set eth0 up; ip link set eth1 up";
+      };
       specialisation.good2.configuration.environment.etc."generation".text = "good2";
       # Cuts only the overlays (eth1), like a firewall/route/mesh-config
       # change: sshd and the mesh daemons stay up, gateway, internet and the
@@ -136,6 +149,7 @@ pkgs.testers.runNixOSTest {
       C2 = f"{A}/specialisation/good2"
       OC = f"{A}/specialisation/overlaycut"
       R = f"{A}/specialisation/roam"
+      BN = f"{A}/specialisation/brokennr"
 
       def secs(n):
           return datetime.timedelta(seconds=n)
@@ -143,7 +157,7 @@ pkgs.testers.runNixOSTest {
       def realp(p):
           return target.succeed(f"readlink -f {p}").strip()
 
-      A, B, C1, C2, OC, R = realp(A), realp(B), realp(C1), realp(C2), realp(OC), realp(R)
+      A, B, C1, C2, OC, R, BN = realp(A), realp(B), realp(C1), realp(C2), realp(OC), realp(R), realp(BN)
       n = 0
 
       def clan_switch(gen, expect=True):
@@ -426,5 +440,48 @@ pkgs.testers.runNixOSTest {
           kinds = [e["event"] for e in events()[since:]]
           assert kinds.count("restore") == 1, kinds
           target.succeed("selfheal clear")
+
+      with subtest("unattended reboots off (laptops): roll back by a live switch, never reboot"):
+          target.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {A}")
+          target.succeed(f"{A}/bin/switch-to-configuration boot")
+          target.wait_until_succeeds("selfheal health", timeout=60)
+          b0 = boot_id()
+          since = len(events())
+          clan_switch(BN)
+          assert current() == BN
+          target.wait_until_succeeds("! systemctl is-active sshd.service", timeout=30)
+          wait_event("restore", since, 120)
+          wait_event("rolled-back", since, 300, how="switch", boot_entry=True)
+          assert boot_id() == b0
+          assert current() == A, current()
+          assert realp("/nix/var/nix/profiles/system") == A
+          fl = json.loads(target.succeed("cat /var/lib/selfheal/deploy-guard/rolled-back"))
+          assert fl["from"] == BN and fl["to"] == A and fl["how"] == "switch", fl
+          kinds = [e["event"] for e in events()[since:]]
+          assert "reboot-refused" not in kinds, kinds
+          target.fail("systemctl cat break-network.service")
+          target.wait_until_succeeds("selfheal health", timeout=90)
+          # still blocks deploys until a person looked
+          assert target.execute("selfheal status --blocked")[0] == 3
+          assert boot_id() == b0
+          target.succeed("selfheal clear")
+
+      with subtest("unattended reboots off, rollback impossible: leave it, flag it, no reboot"):
+          b0 = boot_id()
+          since = len(events())
+          clan_switch(BN)
+          target.wait_until_succeeds("! systemctl is-active sshd.service", timeout=30)
+          # the previous generation can't be switched to (stands in for a
+          # hung or broken switch back): its switch script fails
+          target.succeed(f"mount --bind /run/current-system/sw/bin/false {A}/bin/switch-to-configuration")
+          wait_event("rolled-back", since, 300, how="none", boot_entry=False)
+          target.succeed(f"umount {A}/bin/switch-to-configuration")
+          assert boot_id() == b0 and current() == BN, current()
+          fl = json.loads(target.succeed("cat /var/lib/selfheal/deploy-guard/rolled-back"))
+          assert fl["how"] == "none" and fl["to"] == A, fl
+          # the profile matches what runs (and boots by default) again
+          assert realp("/nix/var/nix/profiles/system") == BN
+          assert target.execute("selfheal status --blocked")[0] == 3
+          assert "reboot-refused" not in [e["event"] for e in events()[since:]]
     '';
 }

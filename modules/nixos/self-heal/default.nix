@@ -111,7 +111,7 @@ let
       metricsDir = "/run/selfheal";
       inherit sshUnit;
       sshPorts = config.services.openssh.ports;
-      inherit (cfg) meshUnits anchors anchorsPublic internetProbes roaming;
+      inherit (cfg) meshUnits anchors anchorsPublic internetProbes roaming unattendedReboot;
       restoreUnits = lib.unique ([ "multi-user.target" sshUnit ] ++ cfg.meshUnits ++ cfg.deployGuard.extraRestoreUnits);
       inherit (cfg.deployGuard)
         deadline
@@ -235,6 +235,22 @@ in
         or anchors as upstream (never rolls back for it) as long as sshd and
         the mesh daemons are fine; the boot gate needs sshd only; later
         parts only report for it.
+      '';
+    };
+
+    unattendedReboot = lib.mkOption {
+      type = lib.types.bool;
+      default = !cfg.roaming;
+      defaultText = lib.literalExpression "!config.hyper.selfHeal.roaming";
+      description = ''
+        May self-heal reboot this machine on its own? Off on Dave's laptops
+        (amy, joy, through `roaming`): their disks ask for a passphrase at
+        boot, so an unattended reboot leaves them dead at the prompt. Off:
+        the deploy guard rolls back by switching live to the previous
+        generation, never by rebooting; if that fails it leaves the machine
+        as it is, with the rollback flag (page, deploys blocked, `wall`).
+        No other part reboots either: boot counting only reports, the
+        emergency reboot is off, the runtime watchdog at most repairs.
       '';
     };
 

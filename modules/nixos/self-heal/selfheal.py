@@ -538,7 +538,10 @@ def kill_switches():
 # ---------------------------------------------------------------- deploy guard
 
 def block_line(fl):
-    return (f"selfheal: {host()} rolled back {short(fl.get('from'))} -> {short(fl.get('to'))} "
+    how = {"switch": "rolled back (live switch)",
+           "switching": "began a live rollback (did not finish)",
+           "none": "could NOT roll back (unattended reboots off)"}.get(fl.get("how"), "rolled back")
+    return (f"selfheal: {host()} {how} {short(fl.get('from'))} -> {short(fl.get('to'))} "
             f"at {fl.get('time', '?')} ({fl.get('reason', '?')}); inspect, then run "
             f"`selfheal clear` on {host()} (if not on PATH: {' '.join(self_cmd())} clear)")
 
@@ -615,8 +618,9 @@ def arm(new):
         event("armed", prev=short(prev), new=short(new), deadline=iso(p["deadline"]),
               baseline=",".join(base) if base is not None else "none (judge all)")
     write_metrics()
+    then = " and reboot" if CFG.get("unattendedReboot", True) else " (live switch, no reboot)"
     log(f"deploy guard armed: run `selfheal confirm` on {host()} (or it assesses itself at "
-        f"{iso(p['deadline'])}); unhealthy then = roll back to {short(prev)} and reboot")
+        f"{iso(p['deadline'])}); unhealthy then = roll back to {short(prev)}{then}")
 
 
 def confirm(p, how, h=None):
@@ -642,6 +646,11 @@ def restore(h):
 
 
 def rollback(p, h):
+    """Back to prev. With unattended reboots (servers): boot entry, then
+    reboot. Without (laptops, hyper.selfHeal.unattendedReboot off: a reboot
+    stops at the disk passphrase prompt): switch to prev live and never
+    reboot; if that is impossible, only the flag (the page) is left for a
+    person."""
     prev, new = p.get("prev"), p.get("new")
     notes = []
     boot_ok = False
@@ -649,19 +658,8 @@ def rollback(p, h):
     if killed:
         notes.append(f"killed the still running switch: {', '.join(killed)}")
         time.sleep(1)
-    if prev and os.path.exists(f"{prev}/bin/switch-to-configuration"):
-        r = run(["nix-env", "-p", "/nix/var/nix/profiles/system", "--set", prev], timeout=300)
-        if r.returncode != 0:
-            notes.append(f"nix-env --set failed: {r.stderr.strip()[-200:]}")
-        env = dict(os.environ, NIXOS_NO_CHECK="1")
-        r = run([f"{prev}/bin/switch-to-configuration", "boot"], timeout=900, env=env)
-        boot_ok = r.returncode == 0
-        if not boot_ok:
-            notes.append(f"switch-to-configuration boot failed ({r.returncode}): {r.stderr.strip()[-300:]}")
-    else:
-        notes.append(f"previous system {prev} is gone from the store")
-    if not boot_ok:
-        notes.append("rebooting into the default boot entry (the new generation) anyway")
+    reboot = CFG.get("unattendedReboot", True)
+    action = "boot" if reboot else "switch"
     fl = {
         "time": iso(now()),
         "timestamp": now(),
@@ -669,15 +667,48 @@ def rollback(p, h):
         "to": prev,
         "reason": reason_of(h),
         "failing": [f"{i['name']}: {i['detail']}" for i in failing(h)],
-        "bootEntry": boot_ok,
+        "bootEntry": False,
+        "how": "reboot" if reboot else "switching",
         "notes": notes,
     }
+    if not reboot:
+        # flag first: deploys stay blocked (and the page fires) even if the
+        # live switch below hangs or kills this process
+        write_json(path("rolled-back"), fl)
+        remove(path("pending.json"))
+        write_metrics()
+    if prev and os.path.exists(f"{prev}/bin/switch-to-configuration"):
+        r = run(["nix-env", "-p", "/nix/var/nix/profiles/system", "--set", prev], timeout=300)
+        if r.returncode != 0:
+            notes.append(f"nix-env --set failed: {r.stderr.strip()[-200:]}")
+        env = dict(os.environ, NIXOS_NO_CHECK="1")
+        r = run([f"{prev}/bin/switch-to-configuration", action], timeout=900, env=env)
+        boot_ok = r.returncode == 0
+        if not boot_ok:
+            notes.append(f"switch-to-configuration {action} failed ({r.returncode}): {r.stderr.strip()[-300:]}")
+    else:
+        notes.append(f"previous system {prev} is gone from the store")
+    if reboot and not boot_ok:
+        notes.append("rebooting into the default boot entry (the new generation) anyway")
+    if not reboot:
+        fl["how"] = "switch" if boot_ok else "none"
+    if not reboot and not boot_ok:
+        # the profile back to what runs and what boots by default
+        if new and realpath("/nix/var/nix/profiles/system") != realpath(new):
+            r = run(["nix-env", "-p", "/nix/var/nix/profiles/system", "--set", new], timeout=300)
+            if r.returncode != 0:
+                notes.append(f"resetting the profile to {new} failed: {r.stderr.strip()[-200:]}")
+        notes.append("unattended reboots are off here: left as is for a person (selfheal status)")
+    fl["bootEntry"] = boot_ok
     write_json(path("rolled-back"), fl)
     remove(path("pending.json"))
     event("rolled-back", frm=short(new), to=short(prev), reason=fl["reason"], boot_entry=boot_ok,
-          notes="; ".join(notes))
+          how=fl["how"], notes="; ".join(notes))
     write_metrics()
     os.sync()
+    if not reboot:
+        run(["wall", block_line(fl)], timeout=10)
+        return
     reboot_or_force("rollback")
 
 
@@ -871,6 +902,8 @@ def boot_reboot_blocker(counter, status):
     uncounted entry (that is what makes a loop impossible), and never on an
     entry booted again after its tries ran out (every entry bad: it would
     just be picked again). So at most `tries` reboots per entry."""
+    if not CFG.get("unattendedReboot", True):
+        return "unattended reboots are off on this machine"
     if counter is None:
         return "not a counted boot entry"
     if status not in ("indeterminate", "dirty"):
@@ -2175,7 +2208,11 @@ def local_gates(up, sw=None):
 def reboot_or_force(why):
     """`systemctl reboot`; if it can't be queued, log it and force it (S4).
     A queued job that hangs is reboot.target's JobTimeoutSec=30min /
-    reboot-force; the loop only covers a job that never started."""
+    reboot-force; the loop only covers a job that never started. Never
+    where unattended reboots are off (laptops): logged, nothing else."""
+    if not CFG.get("unattendedReboot", True):
+        event("reboot-refused", why=why, detail="unattended reboots are off on this machine")
+        return
     r = run(["systemctl", "reboot"], timeout=60)
     if r.returncode != 0:
         event("reboot-failed", why=why, rc=r.returncode, err=r.stderr.strip()[-200:])

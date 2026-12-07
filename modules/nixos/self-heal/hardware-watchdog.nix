@@ -26,10 +26,9 @@
 # timer for s2idle (iTCO_wdt_suspend_noirq) and the firmware stops it for
 # S3. Hibernation (iTCO keeps counting) is impossible fleet-wide: no swap
 # device or resumeDevice. sp5100_tco has no suspend hooks, so an AMD laptop
-# in s2idle could be reset by a counter nobody pings. amy (AMD FCH, s2idle
-# only) therefore turns it off in machines/amy/configuration.nix until a
-# suspend test on amy proves otherwise; joy (Intel, iTCO) and vit (never
-# sleeps) keep it.
+# in s2idle could be reset by a counter nobody pings. amy and joy run without
+# it anyway: unattended reboots are off on them (hyper.selfHeal.unattendedReboot,
+# their disks ask for a passphrase at boot), and vit (never sleeps) keeps it.
 {
   config,
   lib,
@@ -43,9 +42,9 @@ in
   options.hyper.selfHeal.hardwareWatchdog = {
     enable = lib.mkOption {
       type = lib.types.bool;
-      default = cfg.enable;
-      defaultText = lib.literalExpression "config.hyper.selfHeal.enable";
-      description = "Let systemd drive the hardware watchdog (RuntimeWatchdogSec), where a device exists.";
+      default = cfg.enable && cfg.unattendedReboot;
+      defaultText = lib.literalExpression "config.hyper.selfHeal.enable && config.hyper.selfHeal.unattendedReboot";
+      description = "Let systemd drive the hardware watchdog (RuntimeWatchdogSec), where a device exists. Off where unattended reboots are (laptops: a reset stops at the disk passphrase).";
     };
     runtime = lib.mkOption {
       type = lib.types.str;

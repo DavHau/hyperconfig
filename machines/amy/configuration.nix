@@ -172,11 +172,6 @@
 
   system.stateVersion = "19.03"; # Did you read the comment?
 
-  # sp5100_tco (AMD FCH) has no suspend hooks: in s2idle nobody pings it and
-  # it could reset amy mid-sleep. Off until a suspend test on amy proves the
-  # firmware stops it (modules/nixos/self-heal/hardware-watchdog.nix).
-  hyper.selfHeal.hardwareWatchdog.enable = false;
-
   # Roman's laptop computer-a on zt-eu (admitted in
   # ../../modules/flake-parts/nixosConfigurations.nix): Dave drops files
   # there as roman (`scp f roman-laptop:`); Roman's ~/fleet holds Dave's key.

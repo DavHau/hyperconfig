@@ -107,6 +107,17 @@ running while sshd and the mesh daemons were gone.
      fails it reboots anyway (into the new generation's entry): a fresh boot
      beats staying locked out. The flag says so. A reboot whose stop jobs
      hang is forced by reboot.target's own 30 min job timeout.
+   - unattended reboots off (`hyper.selfHeal.unattendedReboot`, default
+     `!roaming`: amy, joy; their disks ask for a passphrase at boot, so
+     a reboot leaves them dead at the prompt): the rollback flag is
+     written first, then `NIXOS_NO_CHECK=1 <prev>/bin/switch-to-configuration
+     switch` (live, `how=switch`), never a reboot. If prev is gone or that
+     switch fails, nothing more happens automatically (`how=none`, the
+     system profile reset to the running generation; `how=switching` = it
+     died mid-switch): the
+     flag pages and blocks deploys, `wall` tells the console, Dave looks.
+     The other reboot paths are off there too: emergency reboot, hardware
+     watchdog, boot-counting reboots; the runtime watchdog is `report`.
 3. A pending deploy survives a reboot: at boot it is re-armed if the new
    system booted, dropped if another one did.
 4. After a rollback, `/var/lib/selfheal/deploy-guard/rolled-back` blocks

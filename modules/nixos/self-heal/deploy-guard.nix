@@ -1,5 +1,6 @@
 # Deploy guard: every live switch must prove the machine is still reachable,
-# or it is rolled back and the machine reboots into the previous generation.
+# or it is rolled back: the machine reboots into the previous generation, or
+# (hyper.selfHeal.unattendedReboot off: laptops) switches to it live.
 # Why: on 2026-11-19 a switch stopped sshd and every mesh daemon on nas and
 # vit and never started them again; only a power-cycle got them back. clan
 # (no rollback, issue #3078) and nixos-rebuild offer nothing here, so the
@@ -39,7 +40,9 @@
 #      `NIXOS_NO_CHECK=1 <prev>/bin/switch-to-configuration boot`, write the
 #      rollback flag, reboot. If prev is gone or its boot step fails, it
 #      reboots anyway (into the new generation's entry): a fresh boot beats
-#      staying locked out.
+#      staying locked out. With unattendedReboot off (laptops: disk
+#      passphrase at boot) the flag comes first, then `switch` instead of
+#      `boot`, and never a reboot; if that fails, only the flag is left.
 # 3. A pending deploy survives a reboot (/var/lib/selfheal/deploy-guard/
 #    pending.json): selfheal-boot.service re-arms it with a fresh deadline if
 #    the new system booted, and drops it if another one did.

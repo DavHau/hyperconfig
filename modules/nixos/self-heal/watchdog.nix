@@ -96,8 +96,14 @@ in
         "repair"
         "full"
       ];
-      default = if cfg.roaming then "report" else "full";
-      defaultText = lib.literalExpression ''if config.hyper.selfHeal.roaming then "report" else "full"'';
+      default =
+        if cfg.roaming then
+          "report"
+        else if !cfg.unattendedReboot then
+          "repair"
+        else
+          "full";
+      defaultText = lib.literalExpression ''if roaming then "report" else if !unattendedReboot then "repair" else "full"'';
       description = ''
         report: probes and metrics only (laptops). repair: restart steps, no
         reboot. full: restart steps, then reboot when cut off (Dave: an
@@ -347,7 +353,7 @@ in
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${cfg.package}/bin/selfheal watchdog tick";
-            # the rollback path runs switch-to-configuration boot
+            # the rollback path runs switch-to-configuration boot (or switch)
             TimeoutStartSec = "30min";
           };
         };

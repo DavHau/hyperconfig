@@ -55,8 +55,8 @@ in
     emergencyReboot = {
       enable = lib.mkOption {
         type = lib.types.bool;
-        default = cfg.enable && !cfg.roaming;
-        defaultText = lib.literalExpression "config.hyper.selfHeal.enable && !config.hyper.selfHeal.roaming";
+        default = cfg.enable && cfg.unattendedReboot;
+        defaultText = lib.literalExpression "config.hyper.selfHeal.enable && config.hyper.selfHeal.unattendedReboot";
         description = ''
           Reboot a machine stuck in emergency or rescue mode after `delay`
           seconds, with a countdown on the console. Off on roaming laptops
