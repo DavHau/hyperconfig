@@ -1,9 +1,10 @@
 /*
   The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal:
   every machine runs main@origin by morning, healthy; kernel changes get
-  a clean reboot, one machine at a time, som last, laptops rebooted only
-  idle and at night; whatever breaks, the agent fixes, rolls back or
-  disables, and only tells Dave what it stopped or left broken, as brief
+  a clean reboot, one machine at a time, som last; laptops are switched
+  only, never rebooted (disk passphrase at boot; ../restart-needed shows
+  "Restart Needed" in their taskbar instead); whatever breaks, the
+  agent fixes, rolls back or disables, and only tells Dave what it stopped or left broken, as brief
   notices). Dave 2026-12-06: simple and agentic like the bump, no
   pipeline. A guest module of ./hermes.nix (som only); the unit is
   ./agent-job.nix's.

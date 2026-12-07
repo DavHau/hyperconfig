@@ -422,6 +422,11 @@
           import ./modules/nixos/noctalia-anthropic-usage/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # The taskbar's reboot-owed check (booted vs current kernel/initrd/modules).
+        restart-needed =
+          import ./modules/nixos/restart-needed/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # Recurring tasks' freshness exporter (host + nspawn guest) and
         # the alert rule's PromQL against a local Prometheus.
         recurring-tasks =

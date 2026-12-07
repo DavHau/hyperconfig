@@ -1,0 +1,34 @@
+# Restart Needed badge (../default.nix): runs `command` every interval_ms;
+# exit 0 = a reboot is owed: a red "Restart Needed" capsule; anything else:
+# the widget is hidden.
+#
+# plugin_api 23, the level ../../noctalia/plugins/voice-indicator runs at
+# (barWidget.render with a hex fill, setVisible, runAsync shell strings).
+id = "hyperconfig/restart-needed"
+name = "Restart Needed"
+version = "1.0.0"
+plugin_api = 23
+author = "hyperconfig"
+license = "MIT"
+icon = "refresh-alert"
+description = "Red 'Restart Needed' badge while the booted kernel differs from the current system's."
+
+[[widget]]
+id = "badge"
+entry = "badge.luau"
+
+  [[widget.setting]]
+  key = "command"
+  type = "string"
+  label_key = "settings.command.label"
+  description_key = "settings.command.description"
+  default = "restart-needed --check"
+
+  [[widget.setting]]
+  key = "interval_ms"
+  type = "int"
+  label_key = "settings.interval_ms.label"
+  description_key = "settings.interval_ms.description"
+  default = 60000
+  min = 1000
+  max = 3600000

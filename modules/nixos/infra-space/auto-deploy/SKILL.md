@@ -1,6 +1,6 @@
 ---
 name: auto-deploy
-description: The nightly deploy of the fleet - every machine runs main@origin by morning; kernel changes get a clean reboot, one machine at a time, som last; fix what breaks. Use it when the nightly run starts you, or when Dave asks for a fleet-wide deploy of main.
+description: The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot for kernel changes, one at a time, som last; laptops are only switched, never rebooted; fix what breaks. Use it when the nightly run starts you, or when Dave asks for a fleet-wide deploy of main.
 ---
 
 # The nightly deploy
@@ -33,7 +33,8 @@ when one gets stuck. Your last message is the report.
    past 4 h; deploy anyway (main@origin is what counts), say so.
    For each:
    `up-to-date` (booted and current are main), `reboot-pending` (runs
-   main, booted older: a reboot is still owed), or what main changes: kernel/initrd/kernel-params,
+   main, booted older: a reboot is still owed; on a laptop that is
+   Dave's, nothing to do), or what main changes: kernel/initrd/kernel-params,
    mount or zfs-import units, switch inhibitors, the dry-activate
    stop/restart lines (when the closure is already there; `apply` prints
    the full comparison before it touches anything). Also check what
@@ -41,23 +42,21 @@ when one gets stuck. Your last message is the report.
    failed units) and fix that first. Nothing to do anywhere: report
    `unchanged`.
 2. Decide per machine:
-   - **reboot** when the kernel, initrd or kernel-params change, a mount
+   - **Servers: reboot** when the kernel, initrd or kernel-params change, a mount
      or zfs-import unit changes (never live-switch mounts: nas), switch
      inhibitors change, or sshd/network/mesh daemons would stop.
      Otherwise **switch**. `apply ... switch` refuses the risky cases
      itself (exit 3, kernel changes included except on laptops): then
      reboot.
-   - **Laptops (amy, joy)**: reboot only when the laptop is idle more
-     than an hour (`plan` shows `desktop=... idle=yes`: its idle daemon
-     sets logind's IdleHint after 60 min without input; or no active
-     graphical session) AND it is night there (`hour=` 00-05). Otherwise
-     `switch` now if that's safe, else nothing; the reboot waits for a
-     later night (brief line: "amy: switched, reboot pending").
-     `apply <laptop> reboot` re-checks idle + night itself right before
-     rebooting (exit 7: not now; then switch if safe). A laptop's disk
-     asks for a passphrase at boot, so after the reboot `apply` returns
-     exit 8 at once: expected, not a fault (report line "amy: rebooted,
-     needs unlock"); the next run checks it booted main.
+   - **Laptops (amy, joy): switch only, never reboot.** Their disk asks
+     Dave for a passphrase at boot: a reboot leaves the laptop dead at
+     the prompt. Kernel/initrd/params changes switch live (report line
+     "amy: switched, restart pending"); the laptop's taskbar then shows
+     a red "Restart Needed" and Dave reboots when it suits him.
+     `apply <laptop> reboot` refuses (exit 2). A switch refused with
+     exit 3 (network/mount/inhibitor change): hold the laptop and file
+     a notice ("amy: held, needs a restart by Dave to take main"); never
+     work around it.
    - **cm-pi**: only when `plan` says `built=yes` (Saturday's bump built
      it); never start its ~6 h cross build.
    - Offline: skip, one brief line only for always-on machines (bam, edi,
@@ -72,8 +71,7 @@ when one gets stuck. Your last message is the report.
    checks it booted/runs the new toplevel, lists NEW failed units and
    runs `selfheal confirm`. Exit codes: 3 refused live switch, 4 not
    back / unreachable, 5 runs another generation (self-heal fell back),
-   6 new failed units, 7 laptop not idle/not night, 8 laptop rebooted
-   and awaiting its passphrase.
+   6 new failed units.
 4. **Check the machine yourself** beyond that: nas: pools unlocked,
    `/pool11` mounted; edi: `curl -fsS https://id.davhau.com/.well-known/openid-configuration`,
    `zerotier-cli info` online; a desktop: the session survived (switch).
@@ -100,7 +98,8 @@ when one gets stuck. Your last message is the report.
 ## Report
 
 Per machine one line: switched / rebooted (old -> new kernel) /
-up-to-date / held (why) / offline / reboot pending; every fix (commit,
+up-to-date / held (why) / offline / reboot pending (laptops: restart
+pending, Dave's); every fix (commit,
 one line); every notice you filed. The last line is exactly one of
 
     AUTO-DEPLOY: done

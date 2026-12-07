@@ -1,0 +1,12 @@
+{
+  "settings": {
+    "command": {
+      "label": "Check command",
+      "description": "Shell command; exit 0 means a restart is needed"
+    },
+    "interval_ms": {
+      "label": "Poll interval (ms)",
+      "description": "How often the check runs"
+    }
+  }
+}

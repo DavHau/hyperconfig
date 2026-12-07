@@ -9,8 +9,10 @@
     ../../modules/nixos/sbox.nix
     ../../modules/nixos/omp-joy.nix
     ../../modules/nixos/home-printer.nix
-    # idle lock + logind idle hint (the nightly deploy's reboot gate)
+    # idle lock after 10 min
     ../../modules/nixos/dave-desktop/idle.nix
+    # red "Restart Needed" in the panel when a new kernel waits for a reboot
+    ../../modules/nixos/restart-needed
     # `bandwidth-saver on|off` (bar button on amy) for slow links.
     ../../modules/nixos/bandwidth-saver
     ./output-formats.nix

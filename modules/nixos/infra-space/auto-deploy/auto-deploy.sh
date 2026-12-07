@@ -4,6 +4,8 @@
 #   auto-deploy plan [MACHINE...]       per machine: what main@origin changes
 #   auto-deploy apply MACHINE switch    live switch, health, selfheal confirm
 #   auto-deploy apply MACHINE reboot    `boot` + clean reboot, wait, verify
+#                                        (servers only: laptops are never
+#                                        rebooted, see `laptops` below)
 #   auto-deploy apply MACHINE switch|reboot --detach
 #                                        som only: everything up to the
 #                                        activation, which starts 180 s later
@@ -29,7 +31,11 @@ machines=" @machines@ "
 
 die() { echo "auto-deploy: $*" >&2; exit 2; }
 r() { local m=$1; shift; timeout "${T:-60}" ssh "${ssh_opts[@]}" "$m.d" bash -s -- "$@"; }
-laptops=" amy joy " # reboot only idle at night; disk passphrase at boot
+# Dave's laptops: switched only, never rebooted (their disk asks for a
+# passphrase at boot, so an unattended reboot leaves them at the prompt).
+# A pending kernel shows as a red "Restart Needed" in their taskbar
+# (../../restart-needed) and Dave reboots when it suits him.
+laptops=" amy joy "
 is_laptop() { case "$laptops" in *" $1 "*) ;; *) return 1 ;; esac; }
 check_machine() { case "$machines" in *" $1 "*) ;; *) die "not a fleet machine: $1 (one of:$machines)" ;; esac; }
 
@@ -62,7 +68,7 @@ loginctl list-sessions --no-legend 2>/dev/null | while read -r s _; do
   t=$(loginctl show-session "$s" -p Type --value 2>/dev/null)
   case $t in wayland|x11) ;; *) continue ;; esac
   [ "$(loginctl show-session "$s" -p Active --value)" = yes ] || continue
-  echo "desktop=$s user=$(loginctl show-session "$s" -p Name --value) idle=$(loginctl show-session "$s" -p IdleHint --value) idle_since=$(loginctl show-session "$s" -p IdleSinceHint --value) locked=$(loginctl show-session "$s" -p LockedHint --value)"
+  echo "desktop=$s user=$(loginctl show-session "$s" -p Name --value) locked=$(loginctl show-session "$s" -p LockedHint --value)"
 done'
 
 # What booting T would change, read on the target (T present there).
@@ -77,21 +83,6 @@ done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
 "$T/bin/switch-to-configuration" dry-activate 2>&1 | grep -E "^would (stop|restart|start|reload)|NOT" | cut -c1-400 | head -n 40'
-
-# A laptop may reboot now: night there (00-05) and every active graphical
-# session idle (logind IdleHint, set after 60 min without input), or none.
-gate='h=$(date +%H); case $h in 0[0-5]) ;; *) echo "not night ($h h)"; exit 7 ;; esac
-loginctl list-sessions --no-legend 2>/dev/null | { while read -r s _; do
-  case $(loginctl show-session "$s" -p Type --value 2>/dev/null) in wayland|x11) ;; *) continue ;; esac
-  [ "$(loginctl show-session "$s" -p Active --value)" = yes ] || continue
-  [ "$(loginctl show-session "$s" -p IdleHint --value)" = yes ] || { echo "session $s not idle"; exit 7; }
-done; }'
-laptop_gate() { # MACHINE: exit 7 unless it may reboot right now
-  local why
-  why=$(T=30 r "$1" <<<"$gate") && return 0
-  echo "auto-deploy: not rebooting $1: ${why:-unreachable} (exit 7: switch now if safe, reboot a later night)" >&2
-  exit 7
-}
 
 build() { # MACHINE -> toplevel path (built or substituted on som, rooted)
   local m=$1 out
@@ -161,7 +152,9 @@ case "$cmd" in
     check_machine "$m"
     case "$action" in switch | reboot) ;; *) die "usage: auto-deploy apply MACHINE switch|reboot [--detach]" ;; esac
     case "$detach" in "" ) ;; --detach) [ "$m" = som ] || die "--detach is for som only" ;; *) die "unknown flag $detach" ;; esac
-    if [ "$action" = reboot ] && is_laptop "$m"; then laptop_gate "$m"; fi
+    if [ "$action" = reboot ] && is_laptop "$m"; then
+      die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed"
+    fi
     exec 7>>"$lock"
     flock -w 3600 7 || die "the deploy lock $lock is still held after 1 h (an interactive deploy?): not deploying $m"
     worktree
@@ -184,11 +177,11 @@ case "$cmd" in
       echo "auto-deploy: a live switch of $m would stop network/ssh/mounts or is inhibited: use reboot (or hold $m)" >&2
       exit 3
     fi
-    # kernel changes mean boot + reboot; only a laptop that may not reboot
-    # tonight switches now and reboots a later night
+    # kernel changes mean boot + reboot on servers; a laptop switches live
+    # and its taskbar shows Restart Needed until Dave reboots
     if [ "$action" = switch ] && echo "$changes" | grep -qE '^CHANGE (kernel|initrd|kernel-params)'; then
       is_laptop "$m" || { echo "auto-deploy: $m's kernel/initrd/params change: use reboot" >&2; exit 3; }
-      echo "$m: kernel changes, switching live; reboot pending (a later idle night)"
+      echo "$m: kernel changes, switching live; restart pending (Dave's taskbar shows Restart Needed)"
     fi
     upload_vars "$m" || die "uploading $m's secrets failed: nothing switched on $m"
     T=60 r "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
@@ -197,16 +190,10 @@ case "$cmd" in
       T=600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
         die "switch-to-configuration boot failed on $m (profile set; nothing activated)"
       delay=5; [ "$detach" = --detach ] && delay=180
-      if is_laptop "$m"; then laptop_gate "$m"; fi # judged again right before
       T=30 r "$m" "$delay" <<<'systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot systemctl reboot' || die "scheduling the reboot failed on $m"
       if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s (this job's container goes down with it)"; exit 0; fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
-      if is_laptop "$m"; then
-        # its disk passphrase waits for Dave: nothing to wait for tonight
-        echo "$m: rebooted, awaiting disk passphrase (exit 8; the next run checks booted == main)"
-        exit 8
-      fi
       # back = a new boot id (40 min: encrypted pools wait for tang, a
       # failed boot falls back to the last good entry via self-heal)
       deadline=$(($(date +%s) + 2400))

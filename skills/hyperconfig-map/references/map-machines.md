@@ -43,7 +43,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### joy
 - header: -
 - own files: disko.nix, output-formats.nix, resize-luks.nix
-- imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/omp-joy.nix, m/home-printer.nix, m/dave-desktop/idle.nix, m/bandwidth-saver/default.nix
+- imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/omp-joy.nix, m/home-printer.nix, m/dave-desktop/idle.nix, m/restart-needed/default.nix, m/bandwidth-saver/default.nix
 - input modules: nixos-hardware.nixosModules.framework-12-13th-gen-intel
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-network-wg-edi yggdrasil
 
@@ -116,6 +116,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - clan-secrets-mirror: modules/nixos/clan-secrets-mirror-test.nix
 - clan-vars-restart-units: modules/nixos/clan-vars-restart-units-test.nix
 - noctalia-anthropic-usage: modules/nixos/noctalia-anthropic-usage/test.nix
+- restart-needed: modules/nixos/restart-needed/test.nix
 - recurring-tasks: modules/nixos/recurring-tasks/test.nix
 - bandwidth-saver: modules/nixos/bandwidth-saver/test.nix
 - storagebox: modules/nixos/storagebox-test.nix
