@@ -4,7 +4,7 @@
 # true (the cutover commit, booted, never switched live) runs the slot and
 # makes his logins land there.
 {
-  live = false;
+  live = true;
   # The slot's addresses on casa's LAN (192.168.20.0/24, ULA fd99:a769:4eae::/48).
   # v4 is static in the guest (./slots/roman/configuration.nix), outside the
   # router's DHCP pool (.100-.249) and its reservations; v6 is container
