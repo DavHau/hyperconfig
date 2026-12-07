@@ -132,3 +132,138 @@ Options, best first:
 api/OTA keys. `esphome config` passes. It needs a va_client endpoint on vit
 (`ws://<vit>:8790/`), which does not exist yet: only build/flash it when
 that bridge exists. Back to production: flash `voice-pe.yaml`.
+
+## Re-check (2026-12-07): config bug, quantization, or the model?
+
+Dave doubted the "lies about actions" result. Checked against the
+upstream docs, the issue tracker, and a fresh re-test on vit at full
+precision. **Verdict: it is the model. Our setup and our FP8 were not the
+cause.** The 4B builds cannot call tools; the authors say so and explain
+why.
+
+### What the authors say (quoted)
+
+- Model card, HF `adventists-ai/Sophon-Realtime-4B-Flash` README.md
+  (rev 052cb79): "Limits: the 4B does not call tools and knows much less
+  than our 32B builds (use those when answers must be right)."
+- Repo README (main 2eddefb), line 293: "**The 4B builds do not support
+  tool calling** (it answers instead of calling the tool; see #20); for
+  tools and Live mode delegation, use a 32B build."
+- Repo README line 161: "Live mode needs a 32B build: the 4B builds do
+  not delegate yet." (So the H100 "7/7 delegated" line above it is the
+  32B, as we suspected.)
+- `finetune/README.md`: "The 4B thinker does not support tool calling.
+  Training on tool-call data may bring some of it back; we have not
+  tested this." Same statement in `docs/frameworks.md` and the LiveKit
+  plugin README.
+- Maintainer (BKtensor) in
+  [issue #20](https://github.com/adventists-ai/sophon-realtime/issues/20),
+  2026-11-23: "The 4B builds do not support native tool calling at the
+  moment. The 32B builds' tool calls come from their base language
+  model; the 4B thinker lost that ability during speech training, and
+  its sound-tag adapter has no tool data." The reporter used BF16, vLLM
+  0.30 / vLLM-Omni 0.30, the bundled weather recording and a weather
+  tool: the 4B said "I can't hear you clearly, please speak up" and made
+  no call; 32B Flash and 32B Flash-4bit called it. The maintainers
+  reproduced this.
+- The CHANGELOG has no entry that adds tool calling to the 4B.
+
+### Was our setup right?
+
+Yes. It matched the reference: the repo's installer versions (vLLM 0.30,
+vLLM-Omni 0.30), the 4B config's sampling (temperature 0.7, top_p 0.9),
+tools given the documented way (session `tools`, which the plugin puts
+into the chat template's `<tools>` block plus its `SYS_TOOL` rule), and
+the repo's own `live_test.py` with the gateway's `delegate` tool. The
+repo defines no other handoff mechanism for the 4B, and no system-prompt
+rule that unlocks it. The only real deviation was the FP8 thinker, and
+the re-test below rules that out.
+
+### Others' experience
+
+- [#20](https://github.com/adventists-ai/sophon-realtime/issues/20): same
+  result as ours, confirmed by the maintainers (above).
+- [#32](https://github.com/adventists-ai/sophon-realtime/issues/32)
+  (32B on Mac/MLX): even the 32B often says "Let me check that." and ends
+  its turn without the call (P(end of turn) 0.80-0.998 at that point);
+  in one case it "claimed the reminder was set without calling". So
+  "says it, doesn't do it" is a family trait, and it is worst on the 4B.
+- [#5](https://github.com/adventists-ai/sophon-realtime/issues/5) /
+  PRs #29, #31, #33, #34: the people who got tools working use the
+  **32B** (Mac, OpenClaw Talk) with Sophon as the voice and the real work
+  delegated to another agent.
+- HF discussions on the 4B Flash/Tag/E2E, DuplexJev-4B-Para and the Space:
+  nothing on tools (only the Space transfer thread and spam). LiveKit
+  issue [#8836](https://github.com/livekit/agents/issues/8836) and the
+  vLLM-Omni RFC [#10406](https://github.com/vllm-project/vllm-omni/issues/10406)
+  mention function calling only in general. A web search (Reddit, X,
+  blogs) found no report of tool calls working on a 4B build.
+
+### Existing quantizations (Dave's question)
+
+The thinker weights are byte-identical in 4B Flash, Tag and E2E (same
+shard hashes), so a thinker quant of one build applies to all three.
+
+| Repo | Who | Format | Size | Downloads / likes | Runs in vLLM-Omni? | Fits vit 16 GB with Flash talker? |
+|---|---|---|---|---|---|---|
+| [Sophon-Realtime-4B-Tag-W4](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Tag-W4) | adventists-ai (official) | GPTQ W4A16, int4 sym, group 128, calibrated on spoken + written chats (compressed-tensors) | thinker 3.05 GB, repo 11.3 GB | 275 / 1 | yes (`tag/start.sh` picks a `4b_w4` config) | Tag as shipped: no (~21 GB, CosyVoice talker). The same W4 thinker inside Flash: unreleased; the authors estimate ~15.5 GB, "too close to a 16 GB card" (CHANGELOG 1.5.0) |
+| [Sophon-Realtime-4B-Flash-MLX](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash-MLX) | adventists-ai | MLX 8-bit, group 64 (the authors' choice of "safe") | 9.2 GB | 580 / 2 | no (Apple only; card: "tool calls ... are not in the Mac version yet") | n/a |
+| [Sophon-Realtime-4B-Flash-Preview](https://huggingface.co/adventists-ai/Sophon-Realtime-4B-Flash-Preview) | adventists-ai | bf16, new thinker weights for SGLang-Omni native duplex | 13 GB | 73 / 0 | SGLang-Omni | same as bf16 (no) |
+| [Xylolabs/Sophon-Realtime-4B-Flash-GGUF](https://huggingface.co/Xylolabs/Sophon-Realtime-4B-Flash-GGUF) | community | GGUF Q2_K-Q8_0 (imatrix), thinker text model only | 1.7-4.3 GB | 2954 / 1 | no (llama.cpp; no audio tower, no talker) | n/a |
+| Xylolabs MLX 4/8-bit, amosgyamfi CoreAI, manateelazycat AIPod (Jetson) | community | Apple / Jetson runtimes | 2.3-9 GB | <60 each | no | n/a |
+| ModelScope `AdventistsAI/*` | official mirrors | same as HF | | | | |
+
+No FP8, AWQ or bitsandbytes build of any 4B exists on HF or ModelScope.
+The 32B quants (official Flash-4bit ~30 GB, NVFP4A16 thinker 22.7 GB,
+GGUF >= 16 GB) don't fit vit. Memory was never our blocker anyway: our
+FP8 build ran at 14.9 of 16.3 GB.
+
+### Re-test on vit (silent, files only)
+
+Thinker only (no talker needed to see tool calls), HF transformers with
+the authors' own loader (duplexjev 0.7.1), prompt built exactly like the
+Flash plugin (persona + `SYS_TOOL`, chat template with `tools=`, thinking
+off). 16 items: 4 of the repo's own recordings (`live/cases`: time,
+weather, chat, sky) and 12 of ours (EN HA actions/reads, info lookups,
+2 German), each greedy + 4 samples at the reference sampling. Two tool
+setups: six HA-style tools, and the gateway's single `delegate` tool.
+Control: Qwen3-4B (the thinker's base model) with the same prompt, as
+text. Run in a `systemd-run` unit (400% CPU, 24 GB RAM, 4 threads); the
+GPU was free; everything was deleted afterwards.
+
+| Thinker | tool calls, HA tools (greedy / sampled) | tool calls, `delegate` | fake action claims |
+|---|---|---|---|
+| Sophon 4B **bf16** (reference precision) | 0/14, 0/56 | 0/14, 0/56 | 4 ("I've set a timer for 10 minutes", "I'll close all the blinds...", "Ja, die Hausstüte ist abgeschlossen") |
+| Sophon 4B bf16, question as text (no audio) | 0/14, 0/56 | 0/14, 0/56 | same 4 |
+| Sophon 4B, our FP8 (e4m3 per-channel weights) | 0/14, 0/56 | 0/14, 0/56 | same 4 |
+| Sophon 4B, **official GPTQ W4A16** (Tag-W4 thinker) | 0/14, 0/56 | 0/14, 0/56 | same 4 |
+| Sophon 4B Flash-Preview thinker (new weights) | 0/14, 0/56 | 0/14, 0/56 | 2-3 |
+| **Qwen3-4B base**, same prompt and tools | **11/14, 45/56** | 2/14, 10/56 | 0 |
+
+With tools present, the 4B answered weather, time, light and door with
+"I can't hear you clearly, please speak up", word for word what #20
+reports, even when the question came as text. Without tools it heard
+the same audio fine. The probability that the reply starts with
+`<tool_call>` was ~0.002 (median), and no item reached 0.11.
+If we force "Let me check that." plus a newline, it continues with
+`<tool_call>` at p≈0.96, but it does the same for "why is the sky blue"
+(0.9) and "how are you" (0.5). So it can still write the format, but it
+no longer decides when a tool is needed. That matches the maintainers'
+explanation. Quantization changes nothing: bf16, our FP8 and the
+official calibrated W4 behave the same.
+
+### Recommendation
+
+- **Don't let any 4B build decide or perform actions.** Keep the routing
+  outside the model, as built: the ASR transcript decides, and every
+  request with an intent goes to the `voice` agent (or a normal LLM),
+  never to Sophon.
+- If Sophon is used at all, use it only as the **listener/talker**:
+  turn-taking, back-channels, an instant filler, and speaking the
+  agent's answer verbatim (`say`). Its own free answers should be limited
+  to English small talk (~6 % of Dave's turns), or dropped completely.
+- Tool use by the model itself needs a 32B build (one 32 GB GPU at
+  4 bit), and even the 32B skips calls (#32). Not possible on vit.
+- So the earlier verdict stands: keep today's pipeline. The cheap
+  wins are an instant "one moment" and sentence-by-sentence TTS of the
+  agent's reply.
