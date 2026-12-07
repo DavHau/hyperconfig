@@ -140,6 +140,33 @@ let
       refusals test {
         services.hyperhermes.slots.sniBackends.space.https = lib.mkForce "[fd00::5]:443";
       } == [ ];
+    # allowTo: single addresses of the LAN /64 only (beyond it they would
+    # leave over the uplink, past the egress link)
+    allow-to-beyond-lan = refusedWith test {
+      services.container-slots.slots.alice.allowTo = lib.mkForce [
+        {
+          address = clientIPv6;
+          ports = [ 80 ];
+        }
+      ];
+    } "slots.alice.allowTo: only for mode isolated";
+    allow-to-prefix = refusedWith test {
+      services.container-slots.slots.alice.allowTo = lib.mkForce [
+        {
+          address = "${prefix}::/64";
+          ports = [ 80 ];
+        }
+      ];
+    } "slots.alice.allowTo: only for mode isolated";
+    allow-to-lan-ok =
+      refusals test {
+        services.container-slots.slots.alice.allowTo = lib.mkForce [
+          {
+            address = "${prefix}::99";
+            ports = [ 80 ];
+          }
+        ];
+      } == [ ];
     # backends without a slot have no router: refused, not ignored
     backends-without-slot = refusedWith test {
       services.hyperhermes.agents = lib.mkForce { };

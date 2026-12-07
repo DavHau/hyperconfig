@@ -834,7 +834,7 @@ let
               address = mkOption {
                 type = types.str;
                 example = "2001:db8::1";
-                description = "One IPv6 address (no prefix).";
+                description = "One IPv6 address (no prefix) in the LAN /64, written with `ipv6Prefix` as its first groups (asserted).";
               };
               ports = mkOption {
                 type = types.nonEmptyListOf types.port;
@@ -1136,9 +1136,16 @@ in
           slot.allowTo == [ ]
           || (
             slot.mode == "isolated"
-            && lib.all (a: builtins.match "[0-9a-fA-F:]+" a.address != null && lib.hasInfix ":" a.address) slot.allowTo
+            # one address (no prefix), inside the LAN /64 (written with
+            # `ipv6Prefix` as its first groups): an address beyond it would
+            # leave unmarked over the home uplink, past `isolatedEgress`
+            && lib.all (
+              a:
+              builtins.match "[0-9a-fA-F:]+" a.address != null
+              && lib.hasPrefix (lib.toLower "${cfg.ipv6Prefix}:") (lib.toLower a.address)
+            ) slot.allowTo
           );
-        message = "services.container-slots.slots.${name}.allowTo: only for mode isolated, each address one plain IPv6 address";
+        message = "services.container-slots.slots.${name}.allowTo: only for mode isolated, each address one plain IPv6 address in ${cfg.ipv6Prefix}::/64";
       }) cfg.slots
       ++ lib.mapAttrsToList (name: slot: {
         assertion = (slot.forwardPorts == [ ] && slot.hostOnlyPorts == [ ]) || (slot.mode == "lan" && slot.ipv4Address != null);
