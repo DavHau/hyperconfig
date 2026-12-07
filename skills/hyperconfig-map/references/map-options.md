@@ -188,6 +188,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - evomi-account: modules/nixos/residential-proxy/default.nix
 - evomi-proxy: modules/nixos/residential-proxy/default.nix
 - grafana-telegram: modules/nixos/monitoring-alerts.nix
+- ha-climate-token: modules/nixos/ha-climate/default.nix
 - ha-rack-plug-token: machines/som/dave-hermes-ha.nix
 - inference-api-key: modules/nixos/provider-keys.nix
 - infra-space-brief: modules/nixos/infra-space/default.nix

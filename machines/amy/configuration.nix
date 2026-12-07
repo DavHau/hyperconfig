@@ -19,6 +19,8 @@
     ../../modules/nixos/llama-swap-k2-horizon-amy.nix
     ../../modules/nixos/bluetooth-resume-fix.nix
     ../../modules/nixos/noctalia-anthropic-usage
+    # living-room aircon in the bar (HA on cm-pi; token var ha-climate-token)
+    ../../modules/nixos/ha-climate
     ../../modules/nixos/fw-fanctrl.nix
     ../../modules/nixos/amd-powersave-limits.nix
     ../../modules/nixos/powersave-panel-refresh.nix

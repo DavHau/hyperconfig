@@ -225,6 +225,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
+- modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
+- modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix

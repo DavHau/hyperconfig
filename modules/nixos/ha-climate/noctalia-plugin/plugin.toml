@@ -1,0 +1,54 @@
+# Aircon control (../default.nix, design ../DESIGN.md): a bar item showing
+# the living-room AC (mode glyph + target) and a popup to control it.
+#
+#   service.luau  the only part that talks to Home Assistant: runs
+#                 `<command> watch` (a JSON-lines stream of the entity's
+#                 state) and `<command> call <service> <json>`, keeps the
+#                 optimistic overlay (pending values, debounce, confirm
+#                 timeout, rollback) and publishes the merged "view".
+#   widget.luau   bar item; renders "view", sends requests to the service.
+#   panel.luau    popup; same.
+# Entries talk through noctalia.state: "view" (service -> UI) and
+# "req.<entry>" (UI -> service; a unique stamp per request, so an unchanged
+# value isn't handled twice; the host never replays a value to a new watch).
+#
+# plugin_api 52 (declarative-compositing: translateY/rotation/opacity on
+# nodes; also content-height panels, closures, container tooltips, argv).
+id = "hyperconfig/ha-climate"
+name = "Aircon"
+version = "1.0.0"
+plugin_api = 52
+author = "hyperconfig"
+license = "MIT"
+icon = "air-conditioning"
+description = "Living-room aircon from Home Assistant: bar item with mode and target, popup to control it."
+
+[[setting]]
+key = "command"
+type = "string"
+label_key = "settings.command.label"
+description_key = "settings.command.description"
+default = "ha-climate"
+
+[[service]]
+id = "ha"
+entry = "service.luau"
+
+[[widget]]
+id = "bar"
+entry = "widget.luau"
+
+  [widget.actions]
+  middle = "none"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 340
+height = "content"
+max_height = 560
+placement = "attached"
+position = "auto"
+open_near_click = true
+keyboard_focus = "on_demand"
+capture_keys = ["Up", "Down", "plus", "minus", "KP_Add", "KP_Subtract", "1", "2", "3", "4", "5", "p"]

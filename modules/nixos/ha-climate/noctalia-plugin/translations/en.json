@@ -1,0 +1,8 @@
+{
+  "settings": {
+    "command": {
+      "label": "Helper command",
+      "description": "Talks to Home Assistant: `<command> watch` streams the state, `<command> call <service> <json>` changes it"
+    }
+  }
+}
