@@ -207,7 +207,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
 - porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
 - remote-building-${instanceName}: modules/clan/remote-building/default.nix
-- roman-slot-ssh-host: machines/nas/roman-slot/default.nix
+- roman-slot-ssh-host: machines/nas/container-slots.nix
 - router-ais: modules/nixos/router-ais.nix
 - router-cm-beryl: modules/nixos/router-cm-beryl.nix
 - router-playa-isp: modules/nixos/router-playa-isp.nix

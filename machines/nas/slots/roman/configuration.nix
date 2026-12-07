@@ -1,5 +1,5 @@
 # Roman's container slot on nas: the system inside it. Seeded once by
-# hyperconfig (machines/nas/roman-slot); from then on it is Roman's own:
+# hyperconfig (machines/nas/container-slots.nix, initialSystem/initialConfig); from then on it is Roman's own:
 # edit /etc/nixos here and `nixos-rebuild switch --flake /etc/nixos#roman`
 # (as root: `sudo -i`). Keep sshd, the slot module and eth0's addresses and
 # routes, or you lock yourself (and your agents) out.

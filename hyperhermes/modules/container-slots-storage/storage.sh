@@ -10,9 +10,17 @@
 # (ensure_dataset runs in `||` context, where set -e is off: each step
 # checks its own status.)
 #
+# With `required` (storage.json), a slot whose root does not end up its
+# dataset fails to start instead (e.g. its encrypted parent is locked).
+#
+# root: creates or mounts the slot's root dataset only (for
+# slot-storage-import, also before this host runs slots); fails unless it
+# ends up mounted at the slot's root.
+#
 # quotas: applies the configured quotas to the datasets that exist.
 
-conf=/etc/container-slots/storage.json
+# SLOT_STORAGE_CONF: another generation's file (see ./import.sh)
+conf=${SLOT_STORAGE_CONF:-/etc/container-slots/storage.json}
 
 log() { echo "container-slot-storage: $*" >&2; }
 
@@ -93,7 +101,13 @@ prepare() {
   ensure_parent "$(jq -r .rootParent "$conf")"
   ensure_parent "$(jq -r .scratchParent "$conf")"
   local ok=1
-  ensure_dataset "$(get .rootDataset)" "$root" refquota "$(get .rootQuota)" || ok=0
+  if ! ensure_dataset "$(get .rootDataset)" "$root" refquota "$(get .rootQuota)"; then
+    if [ "$(get .required)" = true ]; then
+      log "$slot: its root must be $(get .rootDataset) (storage.required); not starting"
+      exit 1
+    fi
+    ok=0
+  fi
   install -d -m 0700 "$(dirname "$scratch")"
   ensure_dataset "$(get .scratchDataset)" "$scratch" quota "$(get .scratchQuota)" || ok=0
   if [ "$ok" = 0 ]; then
@@ -124,6 +138,24 @@ prepare() {
   mv "$run/storage.env.new" "$run/storage.env"
 }
 
+root_only() {
+  [ "$(get '| type')" = object ] || {
+    log "$slot does not use storage"
+    exit 1
+  }
+  local root
+  root=$(get .root)
+  [ ! -L "$root" ] || {
+    log "$slot: $root is a symlink"
+    exit 1
+  }
+  ensure_parent "$(jq -r .rootParent "$conf")"
+  # the slots' roots: root's only (see ../container-slots.nix)
+  install -d -m 0700 "$(dirname "$root")"
+  chmod 0700 "$(dirname "$root")"
+  ensure_dataset "$(get .rootDataset)" "$root" refquota "$(get .rootQuota)"
+}
+
 quotas() {
   local rds rq sds sq
   while IFS=$'\t' read -r rds rq sds sq; do
@@ -137,9 +169,13 @@ case "${1-}" in
     slot=${2:?usage: container-slot-storage prepare <slot>}
     prepare
     ;;
+  root)
+    slot=${2:?usage: container-slot-storage root <slot>}
+    root_only
+    ;;
   quotas) quotas ;;
   *)
-    echo "usage: container-slot-storage prepare <slot> | quotas" >&2
+    echo "usage: container-slot-storage prepare <slot> | root <slot> | quotas" >&2
     exit 1
     ;;
 esac

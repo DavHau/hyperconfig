@@ -1,5 +1,5 @@
 # Roman's agents' authorized_keys lines (see ./roman-agent-ssh.nix): on
-# his nas account, and in his container slot (./roman-slot) once that is live.
+# his nas account, and in his container slot (./container-slots.nix) once that is live.
 { config, lib }:
 let
   readVar = p: lib.trim (builtins.readFile "${config.clan.core.settings.directory}/vars/${p}/value");

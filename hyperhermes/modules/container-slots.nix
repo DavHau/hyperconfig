@@ -204,6 +204,39 @@
 # root is a ZFS dataset (backed up, refquota) and its churn (/scratch,
 # /var/tmp, /var/cache, docker/podman state, root's ~/.cache, more per
 # slot) lives on a second, unsnapshotted one (./container-slots-storage).
+# There too: `storage.required` (never start on a plain directory, e.g.
+# while an encrypted parent is locked) and `storage.imports` (move an
+# existing host directory, e.g. a user's home, into the slot:
+# `slot-storage-import`).
+#
+# Starting with another unit: `startedBy = [ "<unit>" ]` orders the slot
+# (and its storage unit) after those units and starts it with them, e.g.
+# the unit that unlocks and mounts an encrypted pool (with autoStart off).
+#
+# First system: `initialSystem` (a NixOS toplevel built from the slot's own
+# config) seeds the slot instead of the bootstrap, and `initialConfig` (a
+# directory) becomes its /etc/nixos, both only while the slot has no
+# system yet. From then on both are the slot's own.
+#
+# Ports of a lan slot with a static v4 (`ipv4Address`, set by its guest):
+#   - `forwardPorts`: TCP for this host's own addresses on the bridge,
+#     arriving there from outside the private ranges (the router's port forward,
+#     i.e. the internet) is DNATed to the slot; the private ranges (LAN,
+#     meshes) still reach this host. The slot must route its v4 replies
+#     through this host (its default gateway), so they are translated back.
+#   - `hostOnlyPorts`: ports of the slot only the named users of this host
+#     may connect to (e.g. a reverse proxy in front of a service without a
+#     login of its own): this host's other users are rejected (output), and
+#     so is every forwarded or bridged connection (br_netfilter is loaded
+#     and the bridge-nf-call sysctls pinned to 1, so bridged LAN frames pass
+#     the forward hook too).
+# Both live in nft table `inet container-slots-ports`: in
+# networking.nftables when the host uses it, else loaded by
+# container-slots-ports.service next to an iptables firewall.
+#
+# The slots' roots: /var/lib/nixos-containers is root's only (0700). With
+# idmapped ownership a slot's setuid-root file is setuid-root on this
+# host's disk, so no host user may ever reach into a root tree.
 #
 # Rescue (admin only): reseed a slot with its bootstrap system:
 #   rm /nix/var/nix/profiles/per-container/<slot>/system
@@ -302,13 +335,13 @@ let
     }).toplevel;
 
   seed =
-    name:
+    name: slot:
     pkgs.writeShellScript "container-slot-seed-${name}" ''
       mkdir -p ${nixStateStub}/{db,daemon-socket,profiles,gcroots}
       if [ ! -e ${profileDir name}/system ]; then
         mkdir -p ${profileDir name}
         ${config.nix.package}/bin/nix-env -p ${profileDir name}/system \
-          --set ${bootstrap}
+          --set ${if slot.initialSystem != null then slot.initialSystem else bootstrap}
       fi
     '';
 
@@ -329,6 +362,78 @@ let
   slotTmp = name: "/tmp/.slots/${name}";
   shareUnit = name: path: "container-slot-${name}-${shareName path}";
   containerRoot = name: "/var/lib/nixos-containers/${name}";
+
+  # forwardPorts / hostOnlyPorts (see the module header)
+  privateV4 = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8";
+  portSlots = lib.filterAttrs (_: s: s.forwardPorts != [ ] || s.hostOnlyPorts != [ ]) cfg.slots;
+  hostOnlySlots = lib.filterAttrs (_: s: s.hostOnlyPorts != [ ]) cfg.slots;
+  forwarding = lib.any (s: s.forwardPorts != [ ]) (lib.attrValues cfg.slots);
+  # next to an iptables firewall: a unit loads the table (see the header)
+  portsUnit = portSlots != { } && !config.networking.nftables.enable;
+  uidOf = u: toString config.users.users.${u}.uid;
+  portsTable = ''
+    chain prerouting {
+      type nat hook prerouting priority dstnat - 10; policy accept;
+      ${lib.concatStrings (
+        lib.mapAttrsToList (
+          _: slot:
+          lib.concatMapStrings (f: ''
+            iifname "${cfg.bridge}" fib daddr . iif type local ip saddr != { ${privateV4} } tcp dport ${toString f.port} dnat ip to ${slot.ipv4Address}:${
+              toString (if f.slotPort == null then f.port else f.slotPort)
+            }
+          '') slot.forwardPorts
+        ) portSlots
+      )}
+    }
+    chain forward {
+      type filter hook forward priority filter - 10; policy accept;
+      ${lib.concatStrings (
+        lib.mapAttrsToList (
+          _: slot:
+          lib.concatMapStrings (p: ''
+            ip daddr ${slot.ipv4Address} tcp dport ${toString p.port} reject with tcp reset
+            ip6 daddr ${ipv6Of slot} tcp dport ${toString p.port} reject with tcp reset
+          '') slot.hostOnlyPorts
+        ) hostOnlySlots
+      )}
+    }
+    chain output {
+      type filter hook output priority filter - 10; policy accept;
+      ${lib.concatStrings (
+        lib.mapAttrsToList (
+          _: slot:
+          lib.concatMapStrings (
+            p:
+            let
+              users = lib.concatMapStringsSep ", " uidOf p.users;
+            in
+            ''
+              ip daddr ${slot.ipv4Address} tcp dport ${toString p.port} meta skuid != { ${users} } reject with tcp reset
+              ip6 daddr ${ipv6Of slot} tcp dport ${toString p.port} meta skuid != { ${users} } reject with tcp reset
+            ''
+          ) slot.hostOnlyPorts
+        ) hostOnlySlots
+      )}
+    }
+  '';
+  # checked at build time, like nixpkgs' own nftables ruleset
+  portsRuleset = pkgs.writeTextFile {
+    name = "container-slots-ports.nft";
+    text = ''
+      table inet container-slots-ports
+      delete table inet container-slots-ports
+      table inet container-slots-ports {
+      ${portsTable}
+      }
+    '';
+    checkPhase = ''
+      # the delete needs a table to exist: check the definition alone
+      tail -n +3 "$target" >ruleset.conf
+      export NIX_REDIRECTS=/etc/protocols=${pkgs.buildPackages.iana-etc}/etc/protocols:/etc/services=${pkgs.buildPackages.iana-etc}/etc/services
+      LD_PRELOAD="${pkgs.buildPackages.libredirect}/lib/libredirect.so ${pkgs.buildPackages.lklWithFirewall.lib}/lib/liblkl-hijack.so" \
+        ${pkgs.buildPackages.nftables}/bin/nft --check --file ruleset.conf
+    '';
+  };
 
   # rootKeys (see the module header): run inside the slot as its root.
   # Rewrites only the marked block, atomically (temp file + rename in
@@ -511,7 +616,18 @@ let
       if [ -L "$root/etc/machine-id" ]; then
         echo "container-slots: ${name}: removing the /etc/machine-id link" >&2
         rm -f "$root/etc/machine-id"
-      fi
+      fi${lib.optionalString (slot.initialConfig != null) ''
+
+        # initialConfig: the slot's /etc/nixos while it has no system yet
+        # (seeded right after this), into a fresh directory of our own,
+        # renamed into place: never through anything the slot left there.
+        if [ ! -e ${profileDir name}/system ] && [ ! -e "$root/etc/nixos" ] && [ ! -L "$root/etc/nixos" ]; then
+          install -d -m 0755 "$root/etc"
+          tmp=$(mktemp -d "$root/etc/.nixos.XXXXXX")
+          cp -r --no-preserve=mode ${slot.initialConfig}/. "$tmp/"
+          chmod 0755 "$tmp"
+          mv -T "$tmp" "$root/etc/nixos"
+        fi''}
 
       install -d -m 0711 /run/container-slots ${slotRun name}
       install -m 0444 -o ${owner} -g ${owner} \
@@ -747,6 +863,72 @@ let
         };
         description = "System credentials for the slot: credential ID -> host runtime path of the file (never a store path), read at every start (see the module header).";
       };
+      startedBy = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "zfs-unlock.service" ];
+        description = "Units the slot (and its storage unit) starts after and with, e.g. the one that unlocks an encrypted pool; usually with autoStart off.";
+      };
+      initialSystem = mkOption {
+        type = types.nullOr types.package;
+        default = null;
+        description = "NixOS toplevel the slot is seeded with while it has no system (instead of the bootstrap); the slot's own from then on.";
+      };
+      initialConfig = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        description = "Directory copied to the slot's /etc/nixos while it has no system yet (the source of `initialSystem`); the slot's own from then on.";
+      };
+      ipv4Address = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "192.168.1.12";
+        description = "A lan slot's static v4 on the LAN, set by its own guest config (this host does not assign it); needed by forwardPorts and hostOnlyPorts.";
+      };
+      forwardPorts = mkOption {
+        type = types.listOf (
+          types.submodule {
+            options = {
+              port = mkOption {
+                type = types.port;
+                description = "TCP port of this host's own addresses.";
+              };
+              slotPort = mkOption {
+                type = types.nullOr types.port;
+                default = null;
+                description = "Port in the slot; null: the same.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        example = [ { port = 22; } ];
+        description = "TCP to this host arriving on the bridge from outside the private ranges, DNATed to the slot's `ipv4Address` (see the module header).";
+      };
+      hostOnlyPorts = mkOption {
+        type = types.listOf (
+          types.submodule {
+            options = {
+              port = mkOption {
+                type = types.port;
+                description = "TCP port of the slot.";
+              };
+              users = mkOption {
+                type = types.nonEmptyListOf types.str;
+                description = "This host's users allowed to connect (each with a fixed uid).";
+              };
+            };
+          }
+        );
+        default = [ ];
+        example = [
+          {
+            port = 8080;
+            users = [ "nginx" ];
+          }
+        ];
+        description = "Ports of the slot reachable only from these users of this host; forwarded and bridged connections are rejected (see the module header).";
+      };
     };
   };
 in
@@ -905,6 +1087,19 @@ in
         assertion = slot.publicIPv4Ports == [ ] || (slot.mode == "isolated" && cfg.publicIPv4Interface != null);
         message = "services.container-slots.slots.${name}: publicIPv4Ports need mode isolated and publicIPv4Interface";
       }) cfg.slots
+      ++ lib.mapAttrsToList (name: slot: {
+        assertion = (slot.forwardPorts == [ ] && slot.hostOnlyPorts == [ ]) || (slot.mode == "lan" && slot.ipv4Address != null);
+        message = "services.container-slots.slots.${name}: forwardPorts and hostOnlyPorts need mode lan and ipv4Address";
+      }) cfg.slots
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          name: slot:
+          map (u: {
+            assertion = config.users.users ? ${u} && config.users.users.${u}.uid != null;
+            message = "services.container-slots.slots.${name}.hostOnlyPorts: user ${u} needs a fixed uid";
+          }) (lib.concatMap (p: p.users) slot.hostOnlyPorts)
+        ) cfg.slots
+      )
       ++ lib.concatLists (
         lib.mapAttrsToList (
           name: slot:
@@ -1059,6 +1254,8 @@ in
     # here a slot's tmp is never cleaned.
     systemd.tmpfiles.rules = [
       "d /tmp/.slots 0700 root root -"
+      # the slots' roots (see the module header)
+      "d /var/lib/nixos-containers 0700 root root -"
     ]
     ++ lib.mapAttrsToList (
       name: slot: "d ${slotTmp name} 1777 ${toString (uidBase slot)} ${toString (uidBase slot)} 1d"
@@ -1130,10 +1327,15 @@ in
         name: slot:
         lib.nameValuePair "container@${name}" {
           environment.SYSTEMD_NSPAWN_TMPFS_TMP = "0";
+          wantedBy = slot.startedBy;
+          after = slot.startedBy ++ lib.optional (portsUnit && portSlots ? ${name}) "container-slots-ports.service";
+          # fail closed: a slot with hostOnlyPorts never runs without them
+          requires = lib.optional (portsUnit && hostOnlySlots ? ${name}) "container-slots-ports.service";
+          wants = lib.optional (portsUnit && portSlots ? ${name}) "container-slots-ports.service";
           serviceConfig = {
             ExecStartPre = [
               "+${slotPrep name slot}"
-              (seed name)
+              (seed name slot)
             ];
             # The start script copies the host's /etc/resolv.conf into the
             # slot; in this unit's mount namespace that is the slot's one.
@@ -1254,6 +1456,26 @@ in
           unitConfig.StartLimitIntervalSec = 0;
         }
       ) (lib.filterAttrs (_: s: s.publishBins != [ ]) cfg.slots))
+
+      # forwardPorts / hostOnlyPorts next to an iptables firewall: its own
+      # nft table, which the firewall's reloads leave alone.
+      (lib.optionalAttrs portsUnit {
+        container-slots-ports = {
+          description = "Port forwards and host-only ports of the container slots";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "firewall.service" ];
+          # a changed ruleset replaces the table in one transaction, never
+          # a stop/start gap without its rules
+          reloadIfChanged = true;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${pkgs.nftables}/bin/nft -f ${portsRuleset}";
+            ExecReload = "${pkgs.nftables}/bin/nft -f ${portsRuleset}";
+            ExecStop = "${pkgs.nftables}/bin/nft delete table inet container-slots-ports";
+          };
+        };
+      })
     ];
 
     # publishBins: re-resolve whenever the slot deploys a new system (the
@@ -1275,6 +1497,19 @@ in
     programs.fuse.userAllowOther = lib.mkIf (lib.any (s: s.shares != { }) (
       lib.attrValues cfg.slots
     )) true;
+
+    # --- forwardPorts / hostOnlyPorts --------------------------------------
+    networking.nftables.tables.container-slots-ports = lib.mkIf (portSlots != { } && config.networking.nftables.enable) {
+      family = "inet";
+      content = portsTable;
+    };
+    boot.kernelModules = lib.mkIf (hostOnlySlots != { }) [ "br_netfilter" ];
+    boot.kernel.sysctl."net.bridge.bridge-nf-call-iptables" = lib.mkIf (hostOnlySlots != { }) 1;
+    boot.kernel.sysctl."net.bridge.bridge-nf-call-ip6tables" = lib.mkIf (hostOnlySlots != { }) 1;
+    # A forwarded slot's replies leave the port they came in on, which is
+    # intended: no redirects to the slot.
+    boot.kernel.sysctl."net.ipv4.conf.${cfg.bridge}.send_redirects" = lib.mkIf forwarding 0;
+    boot.kernel.sysctl."net.ipv4.conf.all.send_redirects" = lib.mkIf forwarding 0;
 
     # --- lan slots -> this host's resolver ---------------------------------
     # nixos-fw's input chain is the one that drops; an accept in a table of

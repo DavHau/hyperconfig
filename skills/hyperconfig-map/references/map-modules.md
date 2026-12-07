@@ -540,6 +540,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/claude-auth/sitecustomize.py — hermes-claude-auth managed — NixOS loader (replaces upstream's .pth shim) <- hyperhermes/modules/claude-auth/default.nix
 - hyperhermes/modules/claude-auth/update-claude-code-version.sh — !/usr/bin/env nix-shell !nix-shell -i bash -p curl jq Pin ./claude-code-version to the latest @anthropic-ai/claude-code…
 - hyperhermes/modules/container-slots-storage/default.nix — Slot storage (part of ../container-slots.nix): <- hyperhermes/modules/container-slots.nix
+- hyperhermes/modules/container-slots-storage/import.sh — slot-storage-import <slot>           copy (repeatable) slot-storage-import <slot> --final   stop, last copy, allow star… <- hyperhermes/modules/container-slots-storage/default.nix
 - hyperhermes/modules/container-slots-storage/migrate.sh — slot-storage-migrate <slot> [--dry-run] slot-storage-migrate --finalize <slot> <- hyperhermes/modules/container-slots-storage/default.nix
 - hyperhermes/modules/container-slots-storage/storage.sh — container-slot-storage prepare <slot> / quotas <- hyperhermes/modules/container-slots-storage/default.nix
 - hyperhermes/modules/core/accounts.nix — The agents' login accounts. <- hyperhermes/modules/core/default.nix

@@ -7,7 +7,9 @@
 # and can write there as that user, the root quota stops writes in the
 # root only. --finalize drops the old tree; `slot reset --hard` empties
 # both datasets and the slot comes back with its binds. A fresh slot gets
-# its datasets at first start. The guest module (nixosModules.slot) on a
+# its datasets at first start. A slot with storage.imports starts only
+# after `slot-storage-import --final`; copies keep ids, refuse planted
+# links, and --back strips setuid. The guest module (nixosModules.slot) on a
 # plain VM: tool defaults, a cache user's ~/.cache bound from /scratch, a
 # non-empty one left alone.
 { pkgs, self }:
@@ -70,6 +72,21 @@ pkgs.testers.runNixOSTest {
           mode = "isolated";
           autoStart = false;
           storage.enable = true;
+        };
+        # a host directory moved into the slot (slot-storage-import)
+        slots.imp = {
+          id = 6;
+          mode = "isolated";
+          autoStart = false;
+          storage = {
+            enable = true;
+            imports."/home/u" = {
+              source = "/tpool-home/u";
+              sourceDataset = "tpool/home";
+              uid = 1002;
+              gid = 100;
+            };
+          };
         };
       };
 
@@ -220,6 +237,56 @@ pkgs.testers.runNixOSTest {
         assert host.succeed("zfs get -H -o value refquota tpool/slots/fresh").strip() == "20G"
         assert host.succeed("zfs get -H -o value quota tpool/nobackup/slots/fresh").strip() == "200G"
         assert guest_mount_source("fresh", "/var/cache") == "tpool/nobackup/slots/fresh[/var-cache]"
+
+    with subtest("imports: no start before --final, copies keep ids, --back strips setuid"):
+        host.succeed(
+            "zfs create -o mountpoint=/tpool-home tpool/home",
+            "mkdir -p /tpool-home/u/sub /tpool-home/other",
+            "echo hi > /tpool-home/u/sub/f",
+            "echo secret > /tpool-home/other/s",
+            "chown -R 1002:100 /tpool-home/u",
+        )
+        # required + imports: the start is skipped until the final copy
+        host.succeed("systemctl start container@imp")
+        host.fail("machinectl show imp -p Leader --value")
+        out = host.succeed("slot-storage-import imp 2>&1")
+        print(out)
+        assert host.succeed("findmnt -rn -o SOURCE --mountpoint /var/lib/nixos-containers/imp").strip() == "tpool/slots/imp"
+        assert host.succeed("stat -c '%u %g' /var/lib/nixos-containers/imp/home/u/sub/f").strip() == "1002 100"
+        # the snapshot is gone again
+        host.fail("zfs list -t snapshot -H -o name tpool/home | grep -q slot-import")
+        # a changed source reaches the slot with the next copy
+        host.succeed("echo new > /tpool-home/u/n && chown 1002:100 /tpool-home/u/n")
+        host.succeed("slot-storage-import imp --final 2>&1")
+        host.wait_until_succeeds("machinectl show imp -p Leader --value", timeout=90)
+        assert in_slot("imp", "${pkgs.coreutils}/bin/cat /home/u/n").strip() == "new"
+        assert in_slot("imp", stat + "/home/u/sub/f").split()[:2] == ["1002", "100"]
+        # a copy refuses to run into a running slot
+        host.fail("slot-storage-import imp")
+        # the slot's root plants a setuid file and a link out of the tree
+        in_slot("imp", "${pkgs.coreutils}/bin/cp ${pkgs.coreutils}/bin/true /home/u/suid")
+        in_slot("imp", "${pkgs.coreutils}/bin/chmod 4755 /home/u/suid")
+        in_slot("imp", "${pkgs.coreutils}/bin/ln -s /tpool-home/other /home/u/escape")
+        host.succeed("slot-storage-import imp --back 2>&1")
+        host.fail("machinectl show imp -p Leader --value")
+        assert host.succeed("stat -c %a /tpool-home/u/suid").strip() == "755"
+        assert host.succeed("stat -c %u /tpool-home/u/suid").strip() == "1002"
+        host.succeed("test -L /tpool-home/u/escape")
+        host.succeed("grep -q secret /tpool-home/other/s")
+        # held again: no start until the next --final
+        host.succeed("systemctl start container@imp")
+        host.fail("machinectl show imp -p Leader --value")
+        # a link where the guest path should be is refused, never followed
+        host.succeed("rm -rf /var/lib/nixos-containers/imp/home/u && ln -s /tpool-home/other /var/lib/nixos-containers/imp/home/u")
+        out = host.fail("slot-storage-import imp 2>&1")
+        assert "symlink" in out, out
+        host.succeed("grep -q secret /tpool-home/other/s")
+
+    with subtest("required: a root that is no dataset fails the start"):
+        host.succeed("zfs umount tpool/slots/imp && zfs set mountpoint=/elsewhere tpool/slots/imp")
+        host.succeed("mkdir -p /var/lib/container-slots/imports && touch /var/lib/container-slots/imports/imp.done")
+        host.fail("systemctl start container@imp")
+        host.succeed("journalctl -u container-slot-storage@imp | grep -q 'storage.required'")
 
     with subtest("guest module: tool defaults and a cache user's ~/.cache on /scratch"):
         guest.wait_for_unit("multi-user.target")

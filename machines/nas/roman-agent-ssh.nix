@@ -12,7 +12,7 @@
 # the Agave host's egress address (agave-app-01,
 # ../../modules/nixos/spaces/geninf-space.nix).
 # The key lines: ./roman-agent-ssh-keys.nix (also his container slot's,
-# ./roman-slot).
+# ./container-slots.nix).
 { config, lib, ... }:
 {
   users.users.roman.openssh.authorizedKeys.keys = import ./roman-agent-ssh-keys.nix { inherit config lib; };

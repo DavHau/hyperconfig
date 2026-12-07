@@ -3,98 +3,92 @@
 Dave (2026-12-06): Roman gets a NixOS container slot on nas for his stuff,
 where he can install freely; his ssh lands in that container instead of his
 plain Linux account. Everything migrated, switch prepared to be fast.
+Dave (2026-12-07): one unified way of handling container slots on every
+machine: nas declares it exactly like som's slots.
 
-Code: `machines/nas/roman-slot/` (one switch, `live` in `data.nix`), the
-guest's own config in `machines/nas/roman-slot/guest/` (seeded into the
-slot's `/etc/nixos`, Roman's from then on).
+Code: `machines/nas/container-slots.nix` (slot data only; the switch is
+`live` in `machines/nas/container-slots-data.nix`), the guest's own config
+in `machines/nas/slots/roman/` (seeded into the slot's `/etc/nixos` and as
+its first system, Roman's from then on). Every mechanism is a generic
+option of hyperhermes `container-slots` / `container-slots-storage`, usable
+on any machine (header of `hyperhermes/modules/container-slots.nix`).
 
 ## Design
 
-| What | Before | After (live = true) |
-|---|---|---|
-| Roman's shell | account `roman` on nas | container slot `roman` (hyperhermes container-slots, lan mode, id 1), Roman is `roman` (wheel) there |
-| Addresses | nas 192.168.20.2, zt-eu fde6:...:b48d:1817 | slot 192.168.20.12 (static), fd99:a769:4eae::5107:1 (casa ULA, routed over zt-eu by the casa router) |
-| Home | `/pool11/enc/data/home/roman` (dir in pool11/enc/data) | `/home/roman` in the slot; on nas `/var/lib/nixos-containers/roman/home/roman`, dataset `pool11/enc/slots/roman` (encrypted, refquota 2T, sanoid template enc). The old path is a symlink to it inside the slot. |
-| Public ssh (nas.bruch-bu.de:22, casa Fritzbox forwards to 192.168.20.2) | nas sshd | nas DNATs tcp/22 for 192.168.20.2 from non-private sources to the slot; the slot routes v4 via nas so replies are translated back |
-| Hermes agent on som (`ssh nas`) | roman@nas zt-eu, pinned nas key, PQ kex | roman@slot ULA, pinned slot key (`roman-slot-ssh-host` var), PQ kex; same key, `from=` som's zt-eu address |
-| Agave instance 18 | `ssh -F ~/.ssh/nas_config nas` -> nas.bruch-bu.de | unchanged command and address (DNAT); its known_hosts needs the slot key added; same key, `from="2.31.31.53"` |
-| Laptop computer-a / KDE sshfs | password login | password login in the slot (same password: the `nas-user-password-roman` hash goes in as a credential) |
-| filebrowser (daten.roman.bruch-bu.de) | on nas as uid roman, in his home | runs in the slot as roman on his home (same db file), port 8501 open to nas only; nginx, TLS and the basic auth stay on nas and proxy to it |
-| roman's nas account | login | locked: no password, no keys, nologin, `DenyUsers roman` |
+| What | Before | After (live = true) | Generic option |
+|---|---|---|---|
+| Roman's shell | account `roman` on nas | slot `roman` (lan mode, id 1), Roman is `roman` (wheel) there | `slots.roman` |
+| Addresses | nas 192.168.20.2 | slot 192.168.20.12 (static in the guest), fd99:a769:4eae::5107:1 | `ipv4Address` |
+| Home | `/pool11/enc/data/home/roman` | `/home/roman` in the slot, dataset `pool11/enc/slots/roman` (refquota 2T, sanoid `enc`, recursive on `pool11/enc/slots`); scratch `pool11/enc/slots-scratch/roman` (not snapshotted). Old path is a link inside the slot. | `storage` (`rootParent`, `scratchParent`), `storage.imports` |
+| Encrypted pool | - | the slot never starts on a plain directory (`required`, implied by imports), starts with `automount.service`; automount fails unless the root is mounted (encGuard.mounts) | `storage.required`, `startedBy` |
+| Public ssh (casa Fritzbox forwards :22 to nas) | nas sshd | DNAT of tcp/22 for nas from non-private sources on br0 to the slot; the slot routes v4 via nas | `forwardPorts` |
+| Hermes agent on som (`ssh nas`) | roman@nas zt-eu | roman@slot ULA, pinned slot key (`roman-slot-ssh-host` var), same key + `from=` | `hostKeyFile`, `managedFiles` |
+| Agave instance 18 | `ssh -F ~/.ssh/nas_config nas` | unchanged command (DNAT); known_hosts needs the slot key | |
+| Laptop / KDE sshfs | password | password in the slot (hash as credential) | `credentials` |
+| filebrowser (daten.roman.bruch-bu.de) | on nas as roman | in the slot as roman, port 8501 only for uid nginx on nas (output reject for others, forward reject incl. bridged frames: br_netfilter + pinned sysctls) | `hostOnlyPorts` |
+| roman's nas account | login | locked: no password/keys, nologin, `DenyUsers roman`, linger off | (nas glue) |
 
 Why these choices:
-- **Data stays inside the slot's root dataset**, not a share: the slot's
-  root tree is idmapped (container-slots `privateUsers`), the guest's
-  uid 1002/gid 100 is the same as on nas, so the files keep their on-disk
-  owner and `rsync --numeric-ids` needs no chown. His home was a plain
-  directory in `pool11/enc/data` (21 T, shared), so a `zfs rename` was not
-  possible: copy (pre-seed while live, final delta at cutover).
-- **Encrypted**: the dataset is below `pool11/enc`; encGuard gates
-  `container@roman` on it being mounted (the host's filebrowser is
-  masked when live), and automount
-  starts the slot (`autoStart = false`, `wantedBy automount`).
-- **Root in the slot is not root on nas**: user namespace at uid base
-  0x60010000, so its processes are unprivileged on nas. Its files are
-  stored with guest ids (idmapped), so a setuid-root file made in the slot
-  is setuid-root on disk: `/var/lib/nixos-containers` stays 0700 root and
+- **Data inside the slot's root dataset**, not a share: the root is
+  idmapped, guest uid 1002/gid 100 = nas's, so files keep their on-disk
+  owner. His home was a directory in the shared `pool11/enc/data`, so no
+  `zfs rename`: copy (pre-copy while live, final delta at cutover).
+- **Root in the slot is not root on nas**: user namespace (uid base
+  0x60010000). A setuid-root file made in the slot is setuid-root on disk:
+  `/var/lib/nixos-containers` is 0700 root (module-wide tmpfiles rule) and
   nothing on nas serves the slot's tree to a host user (the file browser
-  runs inside the slot; `roman-slot back` strips setuid, xattrs, ACLs). The slot is a LAN peer at casa (lan mode), like a second box on the
-  LAN; it gets no new public exposure beyond the tcp/22 that already went
-  to roman@nas (and its sshd is PQ-only, keys or Roman's password as
-  before).
-- **Host key** is a clan var made before the cutover, so all clients can
-  pin it ahead of time (container-slots got a generic `hostKeyFile`).
-- **The cutover switches nas's NIC into a bridge** (container-slots lan
-  mode): never live. The cutover generation is booted (`switch-to-configuration
-  boot` + reboot, ~1 min boot + automount).
+  runs inside); `--back` strips setuid, xattrs, ACLs, devices.
+- **Import safety** (`slot-storage-import`): copies from a fresh snapshot
+  of the source dataset (nothing can change it, links in it refused), only
+  with the slot stopped, refuses any symlink on the guest path (top-down),
+  kills and refuses while the owner uid has host processes (--final,
+  --back), and the slot is held (no start) until `--final`.
+- **The cutover switches nas's NIC into a bridge**: never live; the
+  cutover generation is booted.
 
 ## Status
 
 | Step | State |
 |---|---|
-| design, module behind `live = false`, tool `roman-slot`, guest config | on main |
-| `container-slots.hostKeyFile` (generic) | on main |
+| generic options (forwardPorts, hostOnlyPorts, ipv4Address, startedBy, initialSystem/Config, storage.required, storage.imports + `slot-storage-import`) | on main |
+| nas slot declared like som's, `live = false` (nas unchanged but the removed `roman-slot` tool) | on main |
 | cutover commit (`live = true`, som `ssh nas` to the slot, skill line) | bookmark `roman-nas-slot-cutover` |
-| VM test of the live config | not done (see runbook verify) |
-| pre-seed, cutover | waiting for the parent (runbook) |
+| pre-copy by the old `roman-slot preseed` (2026-12-07) into `pool11/enc/slots/roman/home/roman` | reused: same dataset, same path; the next copy is a delta |
+| cutover | waiting for the parent (runbook) |
 
 ## Runbook (parent; root on nas, root's shell is fish: use `bash -c`)
 
-0. Deploy main to nas (no effect but the `roman-slot` tool and the var;
-   proven: no new unit, mount or network change). Generate the var first and commit it
-   (`vars/per-machine/nas/roman-slot-ssh-host` does not exist yet; the
-   cutover commit's som side reads its public key):
-   `clan vars generate nas --generator roman-slot-ssh-host`, push both repos.
-1. Pre-seed (live, nothing visible to Roman; 397 G at disk speed in the
-   same pool, ~1-2 h first time; block cloning may make it faster):
-   `systemd-run --unit=roman-slot-preseed --collect roman-slot preseed`,
-   watch `journalctl -u roman-slot-preseed`. Repeat right before the
-   cutover (minutes).
+0. Var `roman-slot-ssh-host` exists (generated with the first version).
+   Deploy main to nas (removes the old tool, nothing else).
+1. Pre-copy (live, nothing visible to Roman). The tool comes with the
+   live generation, so before the cutover run it from the built cutover
+   toplevel `$T` (`nix build` of the bookmark's nas toplevel, copied to
+   nas):
+   `systemd-run --unit=slot-import-roman --collect -E SLOT_STORAGE_CONF=$T/etc/container-slots/storage.json $T/sw/bin/slot-storage-import roman`
+   (`journalctl -u slot-import-roman`). It creates/mounts the root dataset
+   and rsyncs from a snapshot (delta on top of the earlier pre-copy).
+   Once: `zfs inherit com.sun:auto-snapshot pool11/enc/slots/roman` (the
+   old tool set it, so zfstools snapshots it besides sanoid).
 2. Pin the new key on the clients ahead of time (both keys valid):
-   - Agave instance 18 (t-infra): append
-     `nas.bruch-bu.de <slot key>` to `~/.ssh/nas_known_hosts`
-     (`scripts/agave-member-run.sh 18 --instance-only t-infra`).
-   - Roman's laptop computer-a: append the slot key for the names he uses
-     (`daten.roman.bruch-bu.de`, `nas.bruch-bu.de`) to his
-     `~/.ssh/known_hosts` (`agave-member-run.sh 18 computer-a`).
-3. Cutover (downtime ~3-5 min): land the bookmark's commit on main, build
-   nas's toplevel, copy it, `switch-to-configuration boot`, then
-   `roman-slot preseed` once more (live, old generation), reboot nas,
-   wait for automount, `roman-slot cutover` (stops filebrowser, final
-   rsync, starts the slot), deploy som (its `ssh nas` alias + skill).
+   Agave instance 18: append `nas.bruch-bu.de <slot key>` to
+   `~/.ssh/nas_known_hosts` (`scripts/agave-member-run.sh 18 --instance-only t-infra`);
+   Roman's laptop computer-a: the slot key for `daten.roman.bruch-bu.de`
+   and `nas.bruch-bu.de` in `~/.ssh/known_hosts` (`agave-member-run.sh 18 computer-a`).
+3. Cutover (~3-5 min down): land the bookmark on main, copy nas's
+   toplevel, `switch-to-configuration boot`, step 1 once more, reboot nas,
+   wait for automount, then `slot-storage-import roman --final` (kills
+   Roman's host processes, last delta, starts the slot, waits for its
+   sshd); deploy som (its `ssh nas` alias + skill).
 4. Verify: from som as roman `ssh nas 'id; hostname; ls ~ | head -3'`
-   (expects roman@roman); from Agave `ssh -F ~/.ssh/nas_config nas id`;
+   (roman@roman); from Agave `ssh -F ~/.ssh/nas_config nas id`;
    `https://daten.roman.bruch-bu.de` past the login; on nas `ssh
-   roman@localhost` refused, `systemctl --failed` empty,
-   `zfs list pool11/enc/slots/roman`.
-5. Rollback (~5 min): `roman-slot back` (stops the slot, kills and
-   refuses on any of Roman's processes on the host, copies what changed
-   back into the old home), then make the pre-cutover generation
-   the boot default and reboot nas:
-   `/nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration boot`
-   (N = the generation before the cutover, `ls -l /nix/var/nix/profiles`).
-   Revert the cutover commit on main, deploy som. The cutover never
-   touches the old home, so this is lossless.
+   roman@localhost` refused, `curl -m3 http://192.168.20.12:8501` as root
+   refused, `systemctl --failed` empty, `slot-storage-import roman --status`.
+5. Rollback (~5 min, lossless: the cutover never touches the old home):
+   `slot-storage-import roman --back` (stops and holds the slot, copies
+   what changed back as Roman's plain files), then boot the pre-cutover
+   generation: `/nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration boot`
+   and reboot. Revert the cutover commit on main, deploy som.
 6. After a week without problems: delete the old copy
    (`/pool11/enc/data/home/roman`, read-only plan first, Dave's go).
 

@@ -30,10 +30,10 @@ let
   }) (lib.filter (r: r ? pqSsh) net.routers);
   # nas over zt-eu, som's only route to it (nothing to the old zt "home"
   # net); its zt-eu ULA from clan's var, stable with its node id. Once
-  # Roman's container slot on nas is live (../nas/roman-slot), `ssh nas`
+  # Roman's container slot on nas is live (../nas/container-slots.nix), `ssh nas`
   # lands there instead: the slot's casa ULA (routed over zt-eu via the
   # casa router) and its own host key.
-  romanSlot = import ../nas/roman-slot/data.nix;
+  romanSlot = import ../nas/container-slots-data.nix;
   nas =
     if romanSlot.live then
       {
