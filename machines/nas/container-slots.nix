@@ -82,7 +82,9 @@ in
               gid = 100;
             };
           };
-          # his own NixOS from the first start on (./slots/roman)
+          # his own NixOS from the first start on (./slots/roman): a seed
+          # only; his Agave (instance 18) owns the system since 2026-12-07
+          # (docs/roman-nas-slot.md), nothing here re-applies it
           initialSystem =
             (pkgs.nixos {
               imports = [

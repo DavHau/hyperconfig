@@ -9,7 +9,8 @@ machine: nas declares it exactly like som's slots.
 Code: `machines/nas/container-slots.nix` (slot data only; the switch is
 `live` in `machines/nas/container-slots-data.nix`), the guest's own config
 in `machines/nas/slots/roman/` (seeded into the slot's `/etc/nixos` and as
-its first system, Roman's from then on). Every mechanism is a generic
+its first system only; since 2026-12-07 Roman's Agave owns the system:
+"Agave owns the slot's system" below). Every mechanism is a generic
 option of hyperhermes `container-slots` / `container-slots-storage`, usable
 on any machine (header of `hyperhermes/modules/container-slots.nix`).
 
@@ -123,13 +124,62 @@ from `/var/lib/containers/<slot>`, so the slot booted on an empty tree
 instead of its dataset after the cutover reboot; container-slots now pins
 the root on such hosts.
 
+## Agave owns the slot's system (2026-12-07)
+
+Dave: the slot is a computer `roman` of Roman's hosted Agave (instance
+18, `roman.hosted.agave.technology`), deployed by Agave like his laptop.
+
+- **Config source**: Roman's fleet in the instance, `~/fleet`
+  (`machines/roman/configuration.nix`, seeded unchanged from
+  `machines/nas/slots/roman/configuration.nix`; fleet commit `c0bb6d2`).
+  A new machine kind there: marker `machines/<name>/container-slot.nix`
+  imports `modules/container-slot.nix` (nspawn guest, sshd on the host's
+  `/var/lib/container-slot/authorized_keys` and host key, no desktop /
+  NetworkManager / boot splash / disko). Same change proposed upstream
+  in the agave template (PR, see the report of that change).
+- **hyperconfig is no longer the source.** `machines/nas/slots/roman/` and
+  `initialSystem`/`initialConfig` only seed a slot that has no system
+  profile yet (`seed` and the prep step in hyperhermes
+  `container-slots.nix` check `[ ! -e .../profiles/system ]`); no nas
+  deploy rewrites the slot's system or `/etc/nixos`. Edit the system in
+  Roman's fleet, not here. The slot's `/etc/nixos` is a stale copy.
+- **Deploy**: `agave-recipes deploy --machine roman` in the instance (what
+  Agave's agent runs after Roman confirms) = `clan machines update roman`
+  over the tunnel socket: sources copied in (content-addressed), the
+  system built inside the slot by nas's nix-daemon (the slot is an
+  untrusted daemon user: substitutes and builds, imports nothing
+  unsigned), `nix-env --set` + `switch-to-configuration` in the slot. No
+  signing key needed. Tested 2026-12-07: generation 2 (first deploy over
+  a temporary root login via nas's public :22, removed after), then a
+  second deploy over the tunnel alone (identical system, no new
+  generation).
+- **Tunnel**: `agave-tunnel.service` in the slot, key = clan var
+  `agave-tunnel/id_ed25519` of machine `roman` in the fleet (generated
+  by `clan vars generate roman` in the instance, deployed to
+  `/run/secrets` by clan); authorized with `agave-priv authorize roman`.
+  It dials `roman.hosted.agave.technology:443` (TLS, ALPN agave-tunnel)
+  from the slot; nas needs nothing for it.
+- **What nas still owns** (unchanged, hyperconfig): network, limits,
+  storage and snapshots (`pool11/enc/slots/roman`, `@pre-agave` taken
+  before the first Agave deploy), Roman's agent keys
+  (`managedFiles`), his password hash (`credentials`), the root keys of
+  nas's admins and the host key (both read-only files in the slot), the
+  port forward and nginx for `daten.` / `roman.bruch-bu.de`.
+- **Rollback** of a bad Agave deploy: from nas,
+  `systemd-run -M roman --pipe --wait /nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration switch`
+  after `nix-env -p /nix/var/nix/profiles/system --rollback` inside the
+  slot; worst case `zfs rollback` of the slot's dataset (stops the slot,
+  loses his newer files: last resort, Dave's go).
+
 ## For Roman
 
 - New sshfs/Dolphin path: `sftp://roman@daten.roman.bruch-bu.de/home/roman`
   (the old `/pool11/enc/data/home/roman` keeps working as a link).
-- He is root of his own NixOS: `sudo -i`, edit `/etc/nixos`,
-  `nixos-rebuild switch --flake /etc/nixos#roman`.
+- The slot's system is now managed by his Agave (computer `roman`): he
+  asks Agave for changes. A `nixos-rebuild` inside the slot still works
+  but the next Agave update replaces it.
 - His domain: `roman.bruch-bu.de`. To publish a web service: listen on
   port 80 (and 443 with his own certificate for v6), open the port in
-  `networking.firewall.allowedTCPPorts`, rebuild. v6 visitors reach the
+  `networking.firewall.allowedTCPPorts` (in the fleet's
+  `machines/roman/configuration.nix`), deploy. v6 visitors reach the
   slot directly, v4 visitors through nas's nginx (https there).
