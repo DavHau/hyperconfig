@@ -3,6 +3,15 @@
 # the slot's own CLI on the agents' PATH (sandboxed), a skill, and, with
 # `api.enable`, one bearer token per agent.
 #
+# Other container slots as clients (`api.slots`, isolated ones): per slot a
+# generator <name>-api-<slot> like an agent's, its hash in the same file
+# (line `<slot> <sha256>`), the token as the client slot's system
+# credential <name>-api-token (container-slots `credentials`: root-only at
+# /run/credentials/@system/<name>-api-token in the guest; a new token
+# restarts container@<slot>), the URL as its managed file
+# /var/lib/container-slot/managed/<name>-api-url, and container-slots
+# `allowTo` for exactly the API's address and port.
+#
 # The CLI: the slot publishes its binary to the host (container-slots
 # `publishBins`, /run/container-slot-bins/<slot>/<bin>). It is the slot's
 # code, so the agents run it through a wrapper that
@@ -188,6 +197,11 @@ let
             the file's entries a read-only scope (see the module header).
           '';
         };
+        slots = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Isolated container slots that get their own read-only token, the URL and a way to the API (see the module header).";
+        };
         clientsFile = lib.mkOption {
           type = lib.types.str;
           default = "api-clients";
@@ -236,7 +250,7 @@ let
     };
   };
 
-  enabled = lib.filterAttrs (_: i: i.agents != [ ]) cfg;
+  enabled = lib.filterAttrs (_: i: i.agents != [ ] || i.api.slots != [ ]) cfg;
   withApi = lib.filterAttrs (_: i: i.api.enable) enabled;
   noLanUsers = config.hyper.ztEuLanGuard.noLan.users;
 in
@@ -255,6 +269,10 @@ in
           assertion = config.services.hyperhermes.agents ? ${a};
           message = "hyper.slotApiClients.${name}.agents: ${a} is not a hermes agent";
         }) i.agents
+        ++ map (c: {
+          assertion = slots.slots ? ${c} && slots.slots.${c}.mode == "isolated" && !(lib.elem c i.agents) && i.api.enable;
+          message = "hyper.slotApiClients.${name}.api.slots: ${c} is no isolated container slot, is also an agent, or api.enable is off";
+        }) i.api.slots
         ++ [
           {
             assertion = slots.slots ? ${i.slot};
@@ -277,22 +295,38 @@ in
                 f = vars.${genOf name a}.files.sha256;
               in
               lib.optionalString f.exists "${a} ${lib.trim f.value}\n"
-            ) (lib.sort lib.lessThan i.agents));
+            ) (lib.sort lib.lessThan (i.agents ++ i.api.slots)));
           };
         };
       }) enabled
+      ++ lib.mapAttrsToList (
+        name: i:
+        lib.genAttrs i.api.slots (c: {
+          allowTo = [
+            {
+              address = addressOf i;
+              ports = [ i.port ];
+            }
+          ];
+          credentials."${name}-api-token" = vars.${genOf name c}.files.token.path;
+          managedFiles."${name}-api-url" = "${urlOf i}\n";
+        })
+      ) withApi
     );
 
     clan.core.vars.generators = lib.mkMerge (
       lib.mapAttrsToList (
         name: i:
-        lib.genAttrs (map (genOf name) i.agents) (
+        lib.genAttrs (map (genOf name) (i.agents ++ i.api.slots)) (
           gen:
           let
-            agent = lib.removePrefix "${name}-api-" gen;
+            client = lib.removePrefix "${name}-api-" gen;
           in
           {
-            files.token.restartUnits = [ "hermes-agent-${agent}.service" ];
+            # A slot reads its credential at start only.
+            files.token.restartUnits = [
+              (if lib.elem client i.api.slots then "container@${client}.service" else "hermes-agent-${client}.service")
+            ];
             files.sha256.secret = false;
             runtimeInputs = [
               pkgs.openssl

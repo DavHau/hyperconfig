@@ -184,6 +184,11 @@
 #             forward-chain kill switch drops the slot's own connections on
 #             any other interface, so a dead tunnel means no egress, not the
 #             home uplink. It needs a loose reverse-path filter (asserted).
+#             `allowTo = [ { address; ports; } ]` opens exactly those v6
+#             addresses and TCP ports (e.g. one API of a lan slot), from
+#             the slot's own v6, out through the bridge, unmarked (never
+#             through `isolatedEgress`) and unmasqueraded: the server sees
+#             the slot's address. Nothing else of the LAN opens.
 #             While a slot is stopped, unreachable routes for 10.43.0.0/16
 #             and its /128 keep its addresses from falling back to the LAN
 #             (where any peer could claim the v6 by NDP). The veth's host
@@ -273,6 +278,20 @@ let
   forwarded = lib.filterAttrs (_: s: s.publicIPv4Ports != [ ]) isolated;
   ports = slot: lib.concatMapStringsSep ", " toString slot.publicIPv4Ports;
   isolatedV6s = lib.concatMapStringsSep ", " ipv6Of (lib.attrValues isolated);
+  # allowTo (see the module header): one rule per isolated slot and
+  # address, ending in `verdict`.
+  allowToRules =
+    verdict:
+    lib.concatStrings (
+      lib.mapAttrsToList (
+        name: slot:
+        lib.concatMapStrings (a: ''
+          iifname "${vethOf name}" ip6 saddr ${ipv6Of slot} ip6 daddr ${a.address} tcp dport { ${
+            lib.concatMapStringsSep ", " toString a.ports
+          } } ${verdict}
+        '') slot.allowTo
+      ) isolated
+    );
 
   egress = cfg.isolatedEgress;
   # Where an isolated slot's own connections may leave: the egress
@@ -808,6 +827,31 @@ let
         ];
         description = "TCP ports of the public IPv4 (on `publicIPv4Interface`) DNATed to the same port of this isolated slot.";
       };
+      allowTo = mkOption {
+        type = types.listOf (
+          types.submodule {
+            options = {
+              address = mkOption {
+                type = types.str;
+                example = "2001:db8::1";
+                description = "One IPv6 address (no prefix).";
+              };
+              ports = mkOption {
+                type = types.nonEmptyListOf types.port;
+                description = "TCP ports of that address.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        example = [
+          {
+            address = "2001:db8::5107:1";
+            ports = [ 8410 ];
+          }
+        ];
+        description = "Exceptions for an isolated slot: TCP to exactly these v6 addresses and ports, even on the LAN or another slot, routed the host's way instead of `isolatedEgress` (see the module header).";
+      };
       shares = mkOption {
         type = types.attrsOf (types.submodule shareOptions);
         default = { };
@@ -1086,6 +1130,15 @@ in
       ++ lib.mapAttrsToList (name: slot: {
         assertion = slot.publicIPv4Ports == [ ] || (slot.mode == "isolated" && cfg.publicIPv4Interface != null);
         message = "services.container-slots.slots.${name}: publicIPv4Ports need mode isolated and publicIPv4Interface";
+      }) cfg.slots
+      ++ lib.mapAttrsToList (name: slot: {
+        assertion =
+          slot.allowTo == [ ]
+          || (
+            slot.mode == "isolated"
+            && lib.all (a: builtins.match "[0-9a-fA-F:]+" a.address != null && lib.hasInfix ":" a.address) slot.allowTo
+          );
+        message = "services.container-slots.slots.${name}.allowTo: only for mode isolated, each address one plain IPv6 address";
       }) cfg.slots
       ++ lib.mapAttrsToList (name: slot: {
         assertion = (slot.forwardPorts == [ ] && slot.hostOnlyPorts == [ ]) || (slot.mode == "lan" && slot.ipv4Address != null);
@@ -1552,6 +1605,7 @@ in
           # so they take the main table back out the way they came.
           chain mark-egress {
             type filter hook prerouting priority mangle; policy accept;
+            ${allowToRules "return"}
             iifname { ${isolatedIfs} } ct direction original meta mark set meta mark or ${toString egressMark}
           }
           # The egress link's MTU (a tunnel) is below the veth's 1500.
@@ -1573,6 +1627,8 @@ in
               iifname "${vethOf name}" ip6 saddr != ${ipv6Of slot} drop
             '') isolated
           )}
+          # allowTo: exactly these LAN addresses and ports, on the bridge
+          ${allowToRules "oifname \"${cfg.bridge}\" accept"}
           ${lib.optionalString (egress != null) ''
             # kill switch: the slot's own connections leave through the
             # egress link or not at all, established ones too (a route

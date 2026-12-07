@@ -1,6 +1,10 @@
 # Stefan's parquet container slot (not his agent's slot `stefan`): root
 # with his keys, /vault/parquet read-only. id 24, isolated, v6
 # 2405:9800:b901:94e3::5107:18 (container slots: ./container-slots.nix).
+# The asof API (./asof-api.nix, api.slots): read-only token at
+# /run/credentials/@system/asof-api-token, URL in
+# /var/lib/container-slot/managed/asof-api-url; only that address and
+# port open out of the isolation.
 {
   services.container-slots.slots.stefan-pq = {
     id = 24;

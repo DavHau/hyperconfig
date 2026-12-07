@@ -25,6 +25,9 @@ in
     agents = vaultReaders;
     envPrefix = "ASOF";
     api.enable = true;
+    # Stefan's own parquet slot (./stefan-pq.nix): its own token, separately
+    # revocable, and a way to exactly this API out of its isolation.
+    api.slots = [ "stefan-pq" ];
     cli = {
       bin = "asof";
       subcommands = [

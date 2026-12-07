@@ -14,7 +14,8 @@
 # the internet only through the egress link (kill switch), never the host,
 # each other or the blocked destinations (their resolver, the relay's
 # in-tunnel address in dns.nameservers, is in their resolv.conf and reached
-# on port 53 only), while inbound v6 and forwarded v4 answer the way they
+# on port 53 only; alice's `allowTo` opens exactly one LAN address and
+# port, the LAN way, with her own source address), while inbound v6 and forwarded v4 answer the way they
 # came; a slot cannot steer the host's start script
 # through symlinks in its root; stopped slots' addresses are unreachable;
 # the desired state survives a reboot; a reset brings back a slot whose
@@ -64,6 +65,8 @@ let
   clientIPv6 = "2001:db8:ffff::10";
   routerWanIPv4 = "198.51.100.1";
   routerWanIPv6 = "2001:db8:fffe::1";
+  # a peer on the LAN /64 (container-slots allowTo)
+  lanPeerIPv6 = "${prefix}::99";
   # the egress link (a VPN tunnel): the server's end, the relay's end
   tunnelIPv4 = "10.64.0.2";
   tunnelIPv6 = "fd00:64::2";
@@ -233,6 +236,10 @@ checked (pkgs.testers.runNixOSTest {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP6-LISTEN:8081,ipv6only=1,fork,reuseaddr EXEC:'${responder} client'";
     };
+    systemd.services.peer8082 = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.socat}/bin/socat TCP6-LISTEN:8082,ipv6only=1,fork,reuseaddr EXEC:'${responder} lanpeer'";
+    };
     # the in-tunnel resolver's port (the slots' dns.nameservers): a responder
     # is enough to tell what reaches it, and from where
     systemd.services.peer53 = {
@@ -323,6 +330,16 @@ checked (pkgs.testers.runNixOSTest {
         isolatedEgress = {
           interface = "eth2";
           table = egressTable;
+        };
+        # one LAN address and port for alice, nothing for bob (only while
+        # alice's slot exists: evalCases drops the agents)
+        slots = lib.mkIf (config.services.hyperhermes.agents ? alice) {
+          alice.allowTo = [
+            {
+              address = lanPeerIPv6;
+              ports = [ 8082 ];
+            }
+          ];
         };
         isolatedBlockedDestinations = [
           routerWanIPv4
@@ -707,6 +724,22 @@ checked (pkgs.testers.runNixOSTest {
         server.succeed("ip -6 route add default via ${relayIPv6} dev eth2 table ${toString egressTable}")
         server.succeed(curl + "-f http://${clientIPv4}:8081/")
         server.succeed("systemctl stop a-any a-any6")
+
+    with subtest("allowTo: alice reaches exactly the LAN peer's 8082, from her own v6, never through the tunnel"):
+        # added here only: as a static address the client would pick it as
+        # its source towards the slots, which the earlier subtests check
+        client.succeed("ip -6 addr add ${lanPeerIPv6}/128 dev eth1 nodad")
+        curl = in_slot("alice") + "${pkgs.curl}/bin/curl -s -m 5 -g "
+        out = server.succeed(curl + "'http://[${lanPeerIPv6}]:8082/'")
+        assert "lanpeer" in out and peer(out) == alice6, out
+        server.fail(curl + "'http://[${lanPeerIPv6}]:8081/'")
+        server.fail(in_slot("bob") + "${pkgs.curl}/bin/curl -s -m 5 -g 'http://[${lanPeerIPv6}]:8082/'")
+        # the egress table empty (tunnel down): still there, the LAN way
+        server.succeed("ip -6 route flush table ${toString egressTable}")
+        out = server.succeed(curl + "'http://[${lanPeerIPv6}]:8082/'")
+        assert peer(out) == alice6, out
+        server.succeed("ip -6 route add default via ${relayIPv6} dev eth2 table ${toString egressTable}")
+        client.succeed("ip -6 addr del ${lanPeerIPv6}/128 dev eth1")
 
     with subtest("blocked destinations (the routers' WAN side) stay out of reach"):
         nc = in_slot("alice") + "${pkgs.netcat-openbsd}/bin/nc -z -w 5 "
