@@ -102,6 +102,13 @@ let
 
   participating = lib.filterAttrs (_: s: s.storage.enable) cfg.slots;
   active = scfg.enable && participating != { };
+  # The containers module's config dir: /etc/containers on hosts whose
+  # stateVersion predates 22.05 (nas), /etc/nixos-containers otherwise
+  # (nixpkgs' nixos-containers.nix, configurationDirectory).
+  containersEtc =
+    "/etc/"
+    + lib.optionalString (lib.versionAtLeast config.system.stateVersion "22.05") "nixos-"
+    + "containers";
 
   # guest path -> { uid; gid; mode; }; an entry in scratchPaths replaces a
   # default one
@@ -150,6 +157,7 @@ let
   conf = pkgs.writeText "container-slots-storage.json" (
     builtins.toJSON {
       inherit (scfg) rootParent scratchParent;
+      inherit containersEtc;
       slots = lib.mapAttrs slotJson participating;
     }
   );
@@ -380,7 +388,7 @@ in
           # The containers module's own file, then the one prepare writes
           # (later files win: EXTRA_NSPAWN_FLAGS with the scratch binds).
           serviceConfig.EnvironmentFile = lib.mkForce [
-            "-/etc/nixos-containers/%i.conf"
+            "-${containersEtc}/%i.conf"
             "-/run/container-slots/%i/storage.env"
           ];
         }

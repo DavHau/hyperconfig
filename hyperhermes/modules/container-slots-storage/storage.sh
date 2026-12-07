@@ -133,7 +133,7 @@ prepare() {
 
   local base
   # shellcheck source=/dev/null
-  base=$(. "/etc/nixos-containers/$slot.conf" && printf '%s' "${EXTRA_NSPAWN_FLAGS-}")
+  base=$(. "$(jq -r '.containersEtc // "/etc/nixos-containers"' "$conf")/$slot.conf" && printf '%s' "${EXTRA_NSPAWN_FLAGS-}")
   printf 'EXTRA_NSPAWN_FLAGS="%s%s"\n' "$base" "$flags" >"$run/storage.env.new"
   mv "$run/storage.env.new" "$run/storage.env"
 }
