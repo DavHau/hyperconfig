@@ -5,7 +5,8 @@
 # ambiguous prefix or a failing lookup fails the unit without a write (also
 # the sync a deploy dropping a name starts, porkbun-records-on-change), and
 # dropping a name (the `nobob` specialisation) deletes exactly its records
-# while an unmanaged record in the zone stays.
+# while an unmanaged record in the zone stays. A CNAME made by hand under a
+# declared name is taken over without a write.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -27,8 +28,18 @@ let
         type = "AAAA";
         content = "2001:db8::99";
       }
+      {
+        name = "daten.alice.slots.test";
+        type = "CNAME";
+        content = "nas.slots.test";
+      }
     ]
   );
+
+  # below a name with records of its own: a zone wildcard no longer covers it
+  cname = {
+    "daten.alice.slots.test".CNAME = "nas.slots.test";
+  };
 
   slot = id: {
     A = "38.89.142.76";
@@ -65,13 +76,13 @@ pkgs.testers.runNixOSTest {
         apiBase = "${api}/api/json/v3";
         apiKeyFile = "${pkgs.writeText "apikey" "test-key"}";
         secretKeyFile = "${pkgs.writeText "secretkey" "test-secret"}";
-        records = {
+        records = cname // {
           "alice.slots.test" = slot 4;
           "bob.slots.test" = slot 5;
         };
       };
       specialisation.nobob.configuration = {
-        hyper.porkbunRecords.records = lib.mkForce { "alice.slots.test" = slot 4; };
+        hyper.porkbunRecords.records = lib.mkForce (cname // { "alice.slots.test" = slot 4; });
       };
       # the test runs the unit itself
       systemd.timers.porkbun-records.timerConfig.OnBootSec = lib.mkForce "1d";
@@ -112,7 +123,9 @@ pkgs.testers.runNixOSTest {
             "create bob.slots.test AAAA 2001:db8:1:2::5107:5",
         ], writes()
         assert managed() == [("alice.slots.test", "A"), ("alice.slots.test", "AAAA"),
-                             ("bob.slots.test", "A"), ("bob.slots.test", "AAAA")], managed()
+                             ("bob.slots.test", "A"), ("bob.slots.test", "AAAA"),
+                             ("daten.alice.slots.test", "CNAME")], managed()
+        assert zone()[("daten.alice.slots.test", "CNAME")] == "nas.slots.test"
         som.fail("journalctl -u porkbun-records --no-pager | grep -q WARNING")
         # a dynamic user, its state behind /var/lib/private
         som.succeed("test -L /var/lib/porkbun-records")
@@ -172,7 +185,8 @@ pkgs.testers.runNixOSTest {
         del before[("bob.slots.test", "A")], before[("bob.slots.test", "AAAA")]
         assert after == before, (before, after)
         assert after[("other.slots.test", "A")] == "192.0.2.99"
-        assert managed() == [("alice.slots.test", "A"), ("alice.slots.test", "AAAA")], managed()
+        assert managed() == [("alice.slots.test", "A"), ("alice.slots.test", "AAAA"),
+                             ("daten.alice.slots.test", "CNAME")], managed()
         som.succeed("systemctl start porkbun-records")
         assert len(writes()) == 8, writes()
   '';

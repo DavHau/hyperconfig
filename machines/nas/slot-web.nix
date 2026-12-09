@@ -42,6 +42,12 @@ in
       A.command = [ "${publicAddress "4"}" ];
       AAAA.command = [ "${publicAddress "6"}" ];
     };
+    # The zone's `*.bruch-bu.de CNAME nas` stops covering every name below
+    # roman.bruch-bu.de once that name has records (RFC 4592: the wildcard
+    # only stands in below the closest existing name), so the names under
+    # it that used the wildcard need records of their own: his file browser
+    # on nas (./file-browser-roman.nix, ./container-slots.nix).
+    records."daten.${name}".CNAME = "nas.bruch-bu.de";
   };
 
   security.acme.certs.${name} = {

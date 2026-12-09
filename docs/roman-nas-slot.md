@@ -99,6 +99,7 @@ Why these choices:
 |---|---|---|
 | Name | `roman.bruch-bu.de`: A = casa's public v4, AAAA = router-waldkirch's WAN v6; porkbun-records on nas every 5 min from what nas sees as its public v4/v6, so a new Telekom prefix is in DNS within minutes | `machines/nas/slot-web.nix` |
 | v6 from the internet | casa's LAN is NAT6'd ULA behind router-waldkirch, and the FRITZ!Box 7530 in front (192.168.178.1, no credentials of ours, UPnP pinholes off) passes inbound v6 only to the router's own WAN address. The router DNATs tcp 22/80/443 of that address (matched by interface id, any prefix) to the slot's ULA `fd99:a769:4eae::5107:1`; nothing else of the LAN is reachable | `home-networks/sites.nix` `ipv6Forwards`, `nix run .#site-routers-apply -- router-waldkirch` |
+| `daten.roman.bruch-bu.de` | CNAME nas.bruch-bu.de, declared next to `roman.bruch-bu.de`. Lesson (outage 2026-12-07..09): a record for a name kills the zone wildcard for every name below it (RFC 4592), so `daten.roman` was NXDOMAIN once `roman` had records; any name under a newly created name needs a record of its own | `slot-web.nix` |
 | v4 ssh | FRITZ!Box -> router -> nas:22 -> DNAT into the slot (unchanged) | `forwardPorts` |
 | v4 web | nas's nginx terminates `roman.bruch-bu.de` (own cert, DNS-01) and proxies http to the slot's :80 | `slot-web.nix` |
 | LAN | the slot's own 192.168.20.12 / ULA; the public name hairpins on the router (v6, masqueraded) | |
@@ -165,6 +166,14 @@ Dave: the slot is a computer `roman` of Roman's hosted Agave (instance
   (`managedFiles`), his password hash (`credentials`), the root keys of
   nas's admins and the host key (both read-only files in the slot), the
   port forward and nginx for `daten.` / `roman.bruch-bu.de`.
+- **DNS in the slot**: nas hands in a resolv.conf at every start
+  (container-slots `dns`); the guest must keep
+  `networking.useHostResolvConf = true` so stage 2 feeds it to
+  resolvconf. clan's recommended defaults set it false: from Agave's
+  first deploy (2026-12-07 10:31 UTC, effective at the slot's restart
+  21:53 UTC) to 2026-12-09 the slot had no nameserver and its tunnel was
+  down. Fixed in the fleet's `modules/container-slot.nix` (and agave PR
+  #1583).
 - **Rollback** of a bad Agave deploy: from nas,
   `systemd-run -M roman --pipe --wait /nix/var/nix/profiles/system-<N>-link/bin/switch-to-configuration switch`
   after `nix-env -p /nix/var/nix/profiles/system --rollback` inside the
