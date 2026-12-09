@@ -18,6 +18,13 @@
 # Both records are kept by porkbun-records every 5 minutes, from what nas
 # sees as its public v4 and v6 (the router's NAT6 address): a new prefix
 # is in DNS within minutes.
+#
+# Every <x>.roman.bruch-bu.de is the same machine: `*.roman` CNAMEs to the
+# name (A and AAAA follow it), the cert also covers the wildcard, and the
+# wildcard vhost proxies to the slot with the Host header kept, so the
+# slot's web server can serve several names. daten.roman (his file browser
+# on nas) keeps its own record and vhost: an existing name beats the DNS
+# wildcard, and nginx picks an exact server_name before a wildcard one.
 { config, lib, pkgs, ... }:
 let
   d = import ./container-slots-data.nix;
@@ -48,9 +55,11 @@ in
     # it that used the wildcard need records of their own: his file browser
     # on nas (./file-browser-roman.nix, ./container-slots.nix).
     records."daten.${name}".CNAME = "nas.bruch-bu.de";
+    records."*.${name}".CNAME = name;
   };
 
   security.acme.certs.${name} = {
+    extraDomainNames = [ "*.${name}" ];
     dnsProvider = "porkbun";
     credentialFiles = {
       PORKBUN_API_KEY_FILE = config.clan.core.vars.generators.porkbun-api.files.apikey.path;
@@ -60,11 +69,13 @@ in
     # a public resolver for lego's checks, not the router's
     dnsResolver = "1.1.1.1:53";
   };
-  # The zone's `*.bruch-bu.de CNAME nas` would send the challenge to nas's
-  # name; the TXT goes on _acme-challenge.roman.bruch-bu.de itself.
+  # The zone's `*.bruch-bu.de CNAME nas` (and `*.roman` itself) would send
+  # the challenge elsewhere; both TXTs (name and wildcard) go on
+  # _acme-challenge.roman.bruch-bu.de itself.
   systemd.services."acme-order-renew-${name}".environment.LEGO_DISABLE_CNAME_SUPPORT = "true";
 
-  services.nginx.virtualHosts.${name} = {
+  # recommendedProxySettings passes Host on as the client sent it
+  services.nginx.virtualHosts = lib.genAttrs [ name "*.${name}" ] (_: {
     addSSL = true;
     useACMEHost = name;
     locations."/" = {
@@ -76,5 +87,5 @@ in
         proxy_ignore_headers X-Accel-Redirect;
       '';
     };
-  };
+  });
 }
