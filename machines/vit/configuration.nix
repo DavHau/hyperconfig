@@ -8,6 +8,7 @@
     ./disko.nix
     ./agent-root-key.nix
     ./fan-curve.nix
+    ./cpu-power-limit.nix
     ../../modules/nixos/nvidia.nix
     ../../modules/nixos/vault-nfs-client.nix
     ../../modules/nixos/home-printer.nix
