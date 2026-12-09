@@ -262,7 +262,7 @@ let
                         fi
                         dir=$CLAN_AGE_STORE_DIR/clan-vars/per-machine/$machine/$gen/$file
                         mkdir -p "$dir"
-                        export PATH=${pkgs.age}/bin:${pkgs.age-plugin-tpm}/bin:$PATH
+                        export PATH=${pkgs.age}/bin:${pkgs.callPackage ../../../pkgs/age-plugin-tpm { }}/bin:$PATH
                         age -r "$(age-plugin-tpm -y "$HOME/.config/age/identities")" -o "$dir/$file.age"
                         cd "$CLAN_AGE_STORE_DIR"
                         git add "$dir" && git commit --quiet -m "vars: update $gen/$file for machine $machine"
@@ -551,7 +551,7 @@ pkgs.testers.runNixOSTest {
 
       with subtest("infra's age identity on the host's TPM, out of tenant's reach"):
           identities = "/var/lib/infra-space/home/.config/age/identities"
-          host_age = "PATH=${pkgs.age}/bin:${pkgs.age-plugin-tpm}/bin:$PATH"
+          host_age = "PATH=${pkgs.age}/bin:${pkgs.callPackage ../../../pkgs/age-plugin-tpm { }}/bin:$PATH"
           for m in members.values():
               guest(m, "mkdir -p ~/.config/age && age-plugin-tpm --generate -o ~/.config/age/identities")
               recipient = guest(m, "age-plugin-tpm -y ~/.config/age/identities").strip()

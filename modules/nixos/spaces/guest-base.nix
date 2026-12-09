@@ -180,7 +180,7 @@ in
     ]
     ++ lib.optionals cfg.tpm [
       pkgs.age
-      pkgs.age-plugin-tpm
+      (pkgs.callPackage ../../../pkgs/age-plugin-tpm { })
     ];
     nix.settings.experimental-features = [
       "nix-command"

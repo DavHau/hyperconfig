@@ -53,7 +53,7 @@ let
     pkgs.git
     pkgs.openssh
     pkgs.age
-    pkgs.age-plugin-tpm
+    (pkgs.callPackage ../../../../pkgs/age-plugin-tpm { })
     pkgs.coreutils
   ];
   tool = pkgs.writeShellApplication {
