@@ -7,6 +7,7 @@
     ../../modules/nixos/user-dave.nix
     ./disko.nix
     ./agent-root-key.nix
+    ./fan-curve.nix
     ../../modules/nixos/nvidia.nix
     ../../modules/nixos/vault-nfs-client.nix
     ../../modules/nixos/home-printer.nix
