@@ -590,6 +590,31 @@ in
                 severity = "warning";
                 summary = "recurring-tasks-metrics on {{ .Labels.instance }} could not read {{ .Labels.agent }}'s resume state for 20 min: a missed resume would go unseen. journalctl -u recurring-tasks-metrics";
               })
+              # The same for Dave's afk sessions in the spaces' herdr panes
+              # (./herdr-omp-resume): a session herdr still shows that runs
+              # no process (nor omp-resume's Enter prompt) 10 min after
+              # herdr's server came back, or herdr's server did not come
+              # back (herdr-resume failed). Not: sessions whose file or
+              # directory is gone (afk_resume_unrecoverable, no alert), a
+              # server Dave stopped (herdr-resume ended cleanly), guests
+              # that are not running (not checked).
+              (rule {
+                uid = "afk-resume-missed";
+                title = "afk session not resumed after a restart";
+                expr = recurring.afkResumeMissed;
+                # a session Dave closes by hand while herdr keeps its pane is gone at the next save
+                for = "15m";
+                severity = "warning";
+                summary = "{{ .Labels.user }} in {{ .Labels.machine }} on {{ .Labels.instance }}: {{ with .Values.A }}{{ .Value }}{{ end }} afk session(s) in herdr panes not running again after a restart. omp-resume check / ~/.local/state/omp-resume/log.jsonl as the user; herdr-resume.service (user)";
+              })
+              (rule {
+                uid = "afk-resume-blind";
+                title = "afk resume check cannot read a space";
+                expr = recurring.afkResumeBlind;
+                for = "30m";
+                severity = "warning";
+                summary = "recurring-tasks-metrics on {{ .Labels.instance }} could not run omp-resume check for {{ .Labels.user }} in {{ .Labels.machine }} for 30 min. journalctl -u recurring-tasks-metrics";
+              })
               (rule {
                 uid = "recurring-tasks-exporter-silent";
                 title = "Recurring-task exporter silent";

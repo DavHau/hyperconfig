@@ -129,7 +129,8 @@ pkgs.testers.runNixOSTest {
         # an idmappable store for the guests' own user namespaces
         daemonTest.hostModule
       ];
-      virtualisation.memorySize = 4096;
+      # four afk sessions in geninf-space on top
+      virtualisation.memorySize = 6144;
       virtualisation.cores = 2;
       virtualisation.tpm.enable = true;
       # an xHCI controller at a fixed address for ./usb-ports.nix: a stick
@@ -191,6 +192,29 @@ pkgs.testers.runNixOSTest {
           # agave-setup would retry forever and fail every switch. The
           # space's machinery is what this test covers.
           agave-host.guestModules = [ { services.agave.repository = lib.mkForce null; } ];
+          # afk against a scripted model (../herdr-omp-resume/fake_anthropic.py)
+          # on the guest's loopback, for the sessions that must survive its restart
+          geninf-space.guestModules = [
+            (
+              { pkgs, ... }:
+              {
+                systemd.services.fake-llm = {
+                  wantedBy = [ "multi-user.target" ];
+                  environment.FAKE_LOG = "/var/lib/fake-llm/log";
+                  environment.FAKE_READ = "/var/lib/fake-llm/readme.txt";
+                  serviceConfig = {
+                    StateDirectory = "fake-llm";
+                    ExecStart = "${pkgs.python3}/bin/python3 ${../herdr-omp-resume/fake_anthropic.py} 18556";
+                  };
+                };
+                environment.sessionVariables = {
+                  ANTHROPIC_BASE_URL = "http://127.0.0.1:18556";
+                  ANTHROPIC_API_KEY = "test";
+                  OMP_TEAMCLAUDE = "0";
+                };
+              }
+            )
+          ];
         }
       ];
 
@@ -836,7 +860,79 @@ pkgs.testers.runNixOSTest {
               out = peer.succeed(f"timeout 30 ssh -o BatchMode=yes -p {s['port']} {name}@${hostV6} tmux ls")
               assert out.startswith("main:"), (name, out)
 
+      with subtest("afk in geninf-space's herdr: sessions busy with a write, busy with a read, stopped by Esc, idle"):
+          g = "geninf-space"
+          H = "/home/geninf-space"
+          import datetime
+          def until(fn, secs):
+              retry(fn, timeout=datetime.timedelta(seconds=secs))
+          def herdr_json(*args):
+              return json.loads(in_space(g, "herdr " + " ".join(shlex.quote(a) for a in args)))["result"]
+          def panes():
+              return herdr_json("pane", "list")["panes"]
+          def fake_log():
+              return [json.loads(l) for l in space_root(g, "cat /var/lib/fake-llm/log").splitlines() if l.strip()]
+          host.wait_until_succeeds(f"nixos-container run {g} -- systemctl is-active fake-llm.service", timeout=60)
+          import time
+          names = ("busy", "readsub", "esc", "idle")
+          in_space(g, "mkdir -p " + " ".join(f"~/{n}" for n in names))
+          pane = {n: herdr_json("workspace", "create", "--cwd", f"{H}/{n}", "--label", n)["root_pane"]["pane_id"] for n in names}
+          # esc: the root runs a long eval and Dave stops it with Esc (its turn ends, aborted)
+          in_space(g, f"herdr pane run {pane['esc']} 'afk \"LONGTOOL:esclong\"'")
+          host.wait_until_succeeds(f"nixos-container run {g} -- test -e {H}/esclong.started", timeout=240)
+          def esc_saved(_):
+              ps = {p["pane_id"]: p for p in panes()}
+              return bool((ps.get(pane["esc"]) or {}).get("agent_session"))
+          until(esc_saved, 120)
+          esc_session = [p for p in panes() if p["pane_id"] == pane["esc"]][0]["agent_session"]["value"]
+          # one Esc can be lost on a slow VM (omp still settling its input when it arrives): send it
+          # again every 5 s until the turn is aborted
+          esc_sent = [0.0]
+          def esc_aborted(_):
+              if host.execute(f"nixos-container run {g} -- grep -q '\"stopReason\":\"aborted\"' {esc_session}")[0] == 0:
+                  return True
+              if time.time() - esc_sent[0] >= 5:
+                  in_space(g, f"herdr pane send-keys {pane['esc']} esc")
+                  esc_sent[0] = time.time()
+              return False
+          until(esc_aborted, 90)
+          # busy: a subagent runs a long eval (changes things: must never run again on its own)
+          in_space(g, f"herdr pane run {pane['busy']} 'afk \"SUBTASK go\"'")
+          # readsub: a subagent's read failed and its next model call hangs (only a read to replay)
+          in_space(g, f"herdr pane run {pane['readsub']} 'afk \"READPARENT go\"'")
+          in_space(g, f"herdr pane run {pane['idle']} 'afk \"say hi\"'")
+          host.wait_until_succeeds(f"nixos-container run {g} -- test -e {H}/longtool.started", timeout=240)
+          until(lambda _: any(e.get("hang") for e in fake_log()), 120)
+          # herdr knows all four sessions (the agent-state extension) and saved them
+          def all_saved(_):
+              ps = {p["pane_id"]: p for p in panes()}
+              ok = all((ps.get(i) or {}).get("agent_session") for i in pane.values())
+              saved = in_space(g, "grep -o agent_session ~/.config/herdr/session.json | wc -l").strip()
+              return ok and saved == "4"
+          until(all_saved, 120)
+          sessions = {n: p["agent_session"]["value"] for p in panes() for n, i in pane.items() if p["pane_id"] == i}
+          print(sessions)
+          # the idle one finished its turn before the restart
+          host.wait_until_succeeds(f"nixos-container run {g} -- grep -q idle-ok {sessions['idle']}", timeout=60)
+          # what the restored read finds
+          space_root(g, "sh -c 'echo READ-ME-CONTENT > /var/lib/fake-llm/readme.txt; chmod 644 /var/lib/fake-llm/readme.txt'")
+          space_root(g, f"rm {H}/longtool.started {H}/esclong.started")
+          space_root(g, "truncate -s 0 /var/lib/fake-llm/log")
+
+      with subtest("panes that die before their herdr server leave its saved session whole"):
+          # A stop signals the panes' shells and omp and the server at once, in any order; this
+          # forces the order that lost every pane (../herdr-session-hold.patch): every pane's
+          # session gets its SIGHUP first, the server its SIGTERM only with the restart below.
+          srv = in_space(g, "pgrep -o -u geninf-space -f '^[^ ]*herdr server'").strip()
+          in_space(g, f"for c in $(pgrep -P {srv}); do pkill -HUP -s $c || true; done")
+          until(lambda _: not set(pane.values()) & {p["pane_id"] for p in panes()}, 30)
+          # herdr handled every death and still runs, yet saved none of them
+          assert in_space(g, "pgrep -o -u geninf-space -f '^[^ ]*herdr server'").strip() == srv
+          saved = in_space(g, "grep -o agent_session ~/.config/herdr/session.json | wc -l").strip()
+          assert saved == "4", saved
+
       with subtest("one of the host's side restarts it into the new guest, also with clients knocking"):
+          # (right after the deaths above: within herdr's 30 s hold, as when they come with the stop)
           # Dave's herdr and ssh reconnect at once when the restart drops
           # them: a connection in the switch's window must not start the
           # container from the old unit (the old guest, the old credentials)
@@ -857,6 +953,80 @@ pkgs.testers.runNixOSTest {
           host.succeed("tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value container@geninf-space.service)/cmdline | grep -qx --  --setenv=SPACE_TEST=1")
           peer.succeed("touch /tmp/knock-stop")
           peer.succeed("timeout 30 ssh -o BatchMode=yes -p ${toString spaces.geninf-space.port} geninf-space@${hostV6} id -un")
+
+      def afk_state():
+          # what to read when this subtest fails
+          print(space_root(g, "sh -c " + shlex.quote(
+              "set +e; "
+              "echo '== saved panes'; grep -o '\"agent_session\":{[^}]*}' $H/.config/herdr/session.json; "
+              "echo '== omp-resume log'; cat $H/.local/state/omp-resume/log.jsonl; "
+              "echo '== herdr-server.log'; tail -n 40 $H/.config/herdr/herdr-server.log; "
+              "echo '== herdr-resume'; journalctl _SYSTEMD_USER_UNIT=herdr-resume.service -n 30 --no-pager; "
+              "echo '== processes'; ps -u geninf-space -o pid,args | cut -c1-200; "
+              "echo '== fake-llm'; tail -c 4000 /var/lib/fake-llm/log; true").replace("$H", H)))
+          for i in pane.values():
+              print(in_space(g, f"herdr pane read {i} | tail -c 2500", check=False))
+
+      def self_check_after_restart():
+          # herdr's server came up with the guest (herdr-resume, the user lingers), restored its panes and
+          # ran omp-resume in each, one every startup_per_agent_delay_ms: no attach needed
+          host.wait_until_succeeds(f"nixos-container run {g} -- systemctl --user -M {g}@ is-active herdr-resume.service", timeout=180)
+          assert "startup_per_agent_delay_ms = 4000" in in_space(g, "cat ~/.config/herdr/config.toml")
+          until(lambda _: len(in_space(g, "cat ~/.local/state/omp-resume/log.jsonl 2>/dev/null || true").splitlines()) >= 4, 180)
+          resumed = [json.loads(l) for l in in_space(g, "cat ~/.local/state/omp-resume/log.jsonl").splitlines()]
+          print(resumed)
+          got = {e["session"]: (e["mode"], e.get("action")) for e in resumed}
+          assert got == {sessions["busy"]: ("busy", "resume"), sessions["readsub"]: ("busy", "restore"),
+                         sessions["esc"]: ("idle", "prompt"), sessions["idle"]: ("idle", "prompt")}, got
+          # readsub: `--restore` revived the subagent and replayed its (read-only) read, which now finds the file
+          until(lambda _: any(e.get("reply") == "SUB-RESTORED" for e in fake_log()), 180)
+          # busy: resumed with the notice, which lists the subagent as not revived with its command ...
+          def notice_for(marker):
+              return [e["text"] for e in fake_log() if "[restart]" in e["text"] and marker in e["text"]]
+          until(lambda _: notice_for("LongSub"), 180)
+          n = notice_for("LongSub")[0]
+          assert "not revived: re-run it if still needed" in n and "longtool.started" in n and "WITHOUT continuing" in n, n
+          # ... and the readsub one says the restore went on
+          until(lambda _: notice_for("ReadSub"), 120)
+          assert "may have continued" in notice_for("ReadSub")[0]
+          # the idle and the Esc'd sessions start nothing: their panes wait for Enter
+          for n in ("idle", "esc"):
+              until(lambda _: "press Enter to resume" in in_space(g, f"herdr pane read {pane[n]}"), 60)
+          # nothing that changes things ran again: neither the subagent's eval nor the Esc'd root's (the
+          # restores and notices above came first; a replay would have started by now: watch 15 s more)
+          for _ in range(15):
+              space_root(g, f"sh -c '! test -e {H}/longtool.started && ! test -e {H}/esclong.started'")
+              time.sleep(1)
+          # all four count as live (the prompts by their command line): the miss check finds none
+          def none_missed(_):
+              out = json.loads(in_space(g, "omp-resume check --grace 0"))
+              print(out)
+              return out["sessions"] == 4 and out["missed"] == 0 and out["unrecoverable"] == 0
+          until(none_missed, 120)
+          ps = {p["pane_id"]: p for p in panes()}
+          assert all(ps[pane[n]]["cwd"] == f"{H}/{n}" for n in names), ps
+          # Enter at the idle prompt resumes it (`--resume`, through afk)
+          in_space(g, f"herdr pane send-keys {pane['idle']} Enter")
+          host.wait_until_succeeds(f"nixos-container run {g} -- pgrep -u {g} -f -- '--resume={sessions['idle']}'", timeout=60)
+          # a plain container restart, signals in whatever order systemd sends them: all four come back again
+          host.succeed(f"systemctl restart container@{g}.service")
+          host.wait_until_succeeds(f"nixos-container run {g} -- systemctl --user -M {g}@ is-active herdr-resume.service", timeout=180)
+          until(none_missed, 180)
+          # a session whose directory is gone cannot come back: unrecoverable, not missed
+          space_root(g, f"rm -r {H}/esc")
+          out = json.loads(in_space(g, "omp-resume check --grace 0"))
+          assert out["unrecoverable"] == 1 and out["missed"] == 0, out
+          # a server stopped on purpose (herdr-resume ended cleanly) is not a miss either
+          space_root(g, f"systemctl --user -M {g}@ stop herdr-resume.service")
+          out = json.loads(in_space(g, "omp-resume check --grace 0"))
+          assert out["server"] is False and out["missed"] == 0, out
+
+      with subtest("after the restart the afk sessions are back: nothing that changes things re-runs on its own"):
+          try:
+              self_check_after_restart()
+          except Exception:
+              afk_state()
+              raise
 
       with subtest("rollback: privateUsers off, owners unchanged, no idmap, the home still nosuid"):
           switch("no-userns")

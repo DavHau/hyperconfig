@@ -55,8 +55,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/greetd-idle-restart-test.nix — greetd-idle-restart.sh (greetd.nix) against fake inputs: <- flake.nix
 - modules/nixos/greetd-idle-restart.sh — shellcheck shell=bash Restart greetd when the running greetd is definitely an old one and seat0 is idle: <- m/greetd-idle-restart-test.nix, m/greetd.nix
 - modules/nixos/greetd.nix — greetd login with tuigreet launching niri, in place of cosmic-greeter and lightdm. <- m/dave.nix
-- modules/nixos/herdr-jj.nix — jj workspace support for herdr via the community herdr-jj plugin (OliverGilan/herdr-jj, MIT): <- m/dave.nix, m/spaces/instance.nix, m/spaces/test.nix
-- modules/nixos/herdr-package.nix — herdr (from llm-agents), with its remote-connection timeouts sized for Dave's laptop on hotel Wi-Fi / phone hotspot / 4… <- m/herdr-jj.nix, m/noctalia-herdr-sound/default.nix
+- modules/nixos/herdr-jj.nix — jj workspace support for herdr via the community herdr-jj plugin (OliverGilan/herdr-jj, MIT): <- m/dave.nix, m/herdr-omp-resume/default.nix, m/spaces/instance.nix, m/spaces/test.nix
+- modules/nixos/herdr-package.nix — herdr (from llm-agents), with its remote-connection timeouts sized for Dave's laptop on hotel Wi-Fi / phone hotspot / 4… <- m/herdr-jj.nix, m/herdr-omp-resume/default.nix, m/noctalia-herdr-sound/default.nix
 - modules/nixos/herdr-pin-config.py — - <- m/herdr-jj.nix
 - modules/nixos/hermes-agent-forges.nix — Forge API access for som's hermes agents: <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-gpu-host.nix — GPU host for som's hermes agents: <- vit
@@ -81,7 +81,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/infra-space/default.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
@@ -227,6 +227,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
+- modules/nixos/herdr-omp-resume/default.nix — afk/omp sessions come back after a restart, through herdr. <- m/herdr-jj.nix, m/herdr-omp-resume/package.nix, m/recurring-tasks/default.nix, m/spaces/instance.nix
+- modules/nixos/herdr-omp-resume/fake_anthropic.py — - <- m/spaces/test.nix
+- modules/nixos/herdr-omp-resume/omp_resume.py — - <- m/herdr-omp-resume/default.nix, m/herdr-omp-resume/package.nix
+- modules/nixos/herdr-omp-resume/package.nix — omp-resume (./omp_resume.py) with its notice hook beside it, and herdr-resume (the boot start of herdr's server, ./defa… <- m/herdr-omp-resume/default.nix, m/spaces/instance.nix
+- modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
@@ -335,7 +340,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
 - modules/nixos/porkbun-records/sync.sh — porkbun-records-sync [--dry-run] <config.json> <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/test.nix — ./default.nix against ./stub.py (porkbun's API on 127.0.0.1:8053): <- flake.nix
-- modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/decisions.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
+- modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/infra-space/decisions.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
 - modules/nixos/recurring-tasks/promql.nix — The recurring-task SLO checks as PromQL, shared by the Grafana rules (../monitoring-alerts.nix) and the VM test (./test… <- m/monitoring-alerts.nix, m/recurring-tasks/default.nix, m/recurring-tasks/test.nix
 - modules/nixos/recurring-tasks/recurring_tasks.py — - <- m/recurring-tasks/default.nix
 - modules/nixos/recurring-tasks/registry.nix — The fleet's recurring tasks, as data: <- m/infra-space/agent-job.nix, m/monitoring-alerts.nix, m/recurring-tasks/default.nix
@@ -392,7 +397,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/afk-worktree-age-out/default.nix, m/spaces/instance.nix
 - modules/nixos/spaces/agave-host.nix — The agave-host space: Dave's self-hosted Agave (docs/agave-self-hosted.md, H5-H8), agave's server (`services.agave`, th… <- m/agave-tunnel.nix, m/infra-space/default.nix, m/spaces/default.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/spaces/default.nix
-- modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
+- modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/herdr-omp-resume/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
 - modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/spaces/agave-host.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, m/spaces/host.nix, +4
 - modules/nixos/spaces/forge-check.sh — Post-deploy check of tea's forge logins (./forge-cli.nix), run as their user: <- m/hermes-agent-forges.nix, m/spaces/forge-cli.nix, m/spaces/forges.nix
 - modules/nixos/spaces/forge-cli-config.sh — Writes tea's config for a user: <- m/spaces/forge-cli.nix
@@ -415,7 +420,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/slot-forwards.nix — The mesh way into the container slots of ./slots.nix on this machine: <- m/spaces/default.nix
 - modules/nixos/spaces/slots.nix — Container slots (hyperhermes' container-slots, deployed from other repos) that Dave reaches from his desktops like a sp… <- machines/som/dave-hermes-nmm.nix, m/spaces/client.nix, m/spaces/public.nix, m/spaces/slot-forwards.nix
 - modules/nixos/spaces/test-daemon.nix — Shared by the `spaces`, `infra-space` and `infra-space-agent-tools` VM tests (./test.nix, ../infra-space/test.nix, ../i… <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/space-gui/test.nix, m/spaces/test.nix
-- modules/nixos/spaces/test.nix — The named spaces (./default.nix) on one host beside infra-space, and Dave's side of them (./client.nix) on the same hos… <- flake.nix
+- modules/nixos/spaces/test.nix — The named spaces (./default.nix) on one host beside infra-space, and Dave's side of them (./client.nix) on the same hos… <- flake.nix, m/herdr-omp-resume/default.nix
 - modules/nixos/spaces/usb-ports.nix — USB ports of this host handed to a space container (hyper.spaces.<name>.usbPorts): <- m/spaces/default.nix
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix
 - modules/nixos/spaces/forge-prs-skill/SKILL.md — > <- m/spaces/forges.nix

@@ -153,7 +153,7 @@ let
   gate = import ../loopback-gate.nix { inherit lib; };
   vars = config.clan.core.vars.generators;
 
-  spaceInstance = import ../spaces/instance.nix { inherit config lib pkgs inputs; };
+  spaceInstance = import ../spaces/instance.nix { inherit config options lib pkgs inputs; };
 
   name = "infra-space";
   containerUnit = "container@${name}.service";

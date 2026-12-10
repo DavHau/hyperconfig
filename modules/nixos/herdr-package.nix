@@ -32,11 +32,37 @@
 # One package for every herdr here (Dave's desktops and the guests' herdr
 # servers, ./herdr-jj.nix, ./noctalia-herdr-sound), so it is built once.
 #
-# Client-side constants only: protocol and capabilities are unchanged, so a
-# patched client talks to an unpatched server (an older guest) and back.
+# - The pane restore of an omp session (src/agent_resume.rs) runs
+#   `omp-resume <session.jsonl>` (./herdr-omp-resume) instead of bare
+#   `omp --resume=<session>`: the bare binary drops afk (its profile,
+#   distro config, rules) and cannot go on with interrupted work; omp-resume
+#   picks the harness from the session's path and resumes idle, restores the
+#   interrupted turn, or continues with a restart notice.
+#
+# - ./herdr-session-hold.patch (server side): a restart must not shrink the
+#   saved session. Stopping a space (systemd stopping the user manager and
+#   its scopes) SIGHUPs the panes' shells and omp at the same moment as the
+#   herdr server gets its SIGTERM; herdr handled each pane exit first and
+#   re-saved session.json after each one (5 -> 4 -> ... -> 1 workspaces:
+#   its own pane-exit checkpoint, src/app/session.rs
+#   checkpoint_session_before_pane_exit, only holds while nothing else
+#   marks the session dirty, and the dying agent's release always does),
+#   so the restart restored one empty workspace and no afk session. With
+#   the patch the first pane or agent death saves the state as it was,
+#   then no save runs for 30 s and a shutdown within them keeps the file;
+#   a server that lives on saves the real state once the 30 s are over.
+#   Which process systemd signals first no longer matters.
+#
+# The timeouts are client-side constants only: protocol and capabilities
+# are unchanged, so a patched client talks to an unpatched server (an
+# older guest) and back.
 { pkgs, inputs }:
 inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.herdr.overrideAttrs (old: {
+  patches = (old.patches or [ ]) ++ [ ./herdr-session-hold.patch ];
   postPatch = (old.postPatch or "") + ''
+    substituteInPlace src/agent_resume.rs \
+      --replace-fail 'vec!["omp".into(), format!("--resume={}", session_ref.value)]' \
+                     'vec!["omp-resume".into(), session_ref.value.clone()]'
     substituteInPlace src/remote/attach.rs \
       --replace-fail 'const NONINTERACTIVE_SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);' \
                      'const NONINTERACTIVE_SSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(90);' \

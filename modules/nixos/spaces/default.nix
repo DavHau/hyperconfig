@@ -54,6 +54,7 @@
 */
 {
   config,
+  options,
   lib,
   pkgs,
   inputs,
@@ -62,7 +63,7 @@
 let
   vars = config.clan.core.vars.generators;
   registry = import ./registry.nix;
-  spaceInstance = import ./instance.nix { inherit config lib pkgs inputs; };
+  spaceInstance = import ./instance.nix { inherit config options lib pkgs inputs; };
   machine = config.clan.core.settings.machine.name;
   meshAddress = vars.yggdrasil.files.address.value;
   publicSpaces = import ./public.nix {

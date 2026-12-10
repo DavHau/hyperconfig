@@ -22,7 +22,9 @@
     - the guest's base (./guest-base.nix: user, credentials at
       /run/<name>/secrets, sshd, inbound rule), afk (./afk.nix) and herdr's
       server (../herdr-jj.nix, for Dave's herdr machines, ./client.nix),
-      the kind's own guest module (`guest`) and `guestModules` on top;
+      started at boot with the afk sessions it restores resumed
+      (../herdr-omp-resume), the kind's own guest module (`guest`) and
+      `guestModules` on top;
     - `siblings`: the same space's copies on other machines ({ machine,
       address, sshPort, hostKey, user }), reached from the guest as ssh
       alias <name>-<machine> with `siblingIdentity` (a credential), their
@@ -32,6 +34,7 @@
 */
 {
   config,
+  options,
   lib,
   pkgs,
   inputs,
@@ -133,6 +136,19 @@ lib.mkMerge [
       };
     };
   }
+  # the user's afk sessions in herdr panes, checked after restarts
+  # (../herdr-omp-resume; a host without the monitoring client, e.g. a test,
+  # has no such option)
+  (lib.optionalAttrs (options.hyper ? recurringTasks) {
+    hyper.recurringTasks.guestOmpUsers = [
+      {
+        machine = name;
+        inherit user;
+        home = guestHome;
+        package = pkgs.callPackage ../herdr-omp-resume/package.nix { };
+      }
+    ];
+  })
   (spaceHost {
     inherit
       name
@@ -173,6 +189,12 @@ lib.mkMerge [
         ./guest-base.nix
         ../herdr-jj.nix
         (import ./afk.nix secretsDir)
+        {
+          # the user's herdr server starts with the guest, so the afk
+          # sessions it restores go on before Dave attaches; this also turns
+          # herdr's agent resume on here (../herdr-omp-resume, `resumeAgents`)
+          hyper.ompResume.bootUsers = [ user ];
+        }
         {
           # before a guest's own `Host *` (./geninf-space.nix)
           programs.ssh.extraConfig = lib.mkBefore (

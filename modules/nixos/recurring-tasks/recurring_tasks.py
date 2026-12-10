@@ -404,6 +404,61 @@ def parse_resume(data):
     return out
 
 
+# ---- afk/omp resume misses -------------------------------------------------
+# afk sessions in a guest's herdr panes that a restart stopped and that did not
+# come back (../herdr-omp-resume: `omp-resume check`, run in the guest as its
+# user; the store is shared). Per guest user: (sessions herdr holds, missed,
+# unrecoverable), None when the check could not run. Guests machinectl does not
+# report running are skipped (stopped on purpose, or mid-restart: nothing to
+# check, and not blind). All guests at once, each bounded to OMP_TIMEOUT.
+
+OMP_TIMEOUT = 30
+
+
+def guest_running(machine):
+    out = run(["machinectl", "show", machine, "-p", "State", "--value"], timeout=10)
+    return (out or "").strip() == "running"
+
+
+def read_omp_in_guest(entry):
+    out = run(["systemd-run", "-M", entry["machine"], "-q", "--wait", "--pipe", "--collect",
+               f"--uid={entry['user']}", "-p", f"RuntimeMaxSec={OMP_TIMEOUT - 5}", "-p", "MemoryMax=256M",
+               "--setenv=HOME=" + entry["home"], entry["omp_resume"], "check"], timeout=OMP_TIMEOUT)
+    try:
+        d = json.loads(out or "null")
+        counts = (d["sessions"], d["missed"], d.get("unrecoverable", 0))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not all(type(x) is int and 0 <= x < 10**6 for x in counts):
+        return None
+    return counts
+
+
+def read_omp_all(entries):
+    """{(machine, user): counts or None} for the running guests, checked in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(entry):
+        key = (entry["machine"], entry["user"])
+        try:
+            if not guest_running(entry["machine"]):
+                return key, "skip"
+            return key, read_omp_in_guest(entry)
+        except Exception as e:  # one guest never costs the metrics file
+            log(f"omp {key}: {e!r}")
+            return key, None
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for key, r in pool.map(one, entries):
+            if r == "skip":
+                continue
+            if r is None:
+                log(f"omp {key}: could not check its afk sessions")
+            out[key] = r
+    return out
+
+
 def dashboard_since(agent, machine):
     """Unix time hermes-dashboard-<agent> became active, None when it is not active."""
     p = parse_show(run(["systemctl", *machine_args(machine), "show", "--timestamp=unix",
@@ -479,7 +534,7 @@ def num(v):
     return f"{v:.3f}".rstrip("0").rstrip(".")
 
 
-def render(cfg, now, last, probe, cron, resume=None):
+def render(cfg, now, last, probe, cron, resume=None, omp=None):
     out = []
 
     def family(name, help_, samples):
@@ -510,6 +565,15 @@ def render(cfg, now, last, probe, cron, resume=None):
             for (p, k), v in sorted(m.items())])
     family("hermes_resume_read_ok", "1 when this run could read the agent's resume state, 0 when not (blind: alerts).",
            [({"agent": a}, 0 if m is None else 1) for a, m in sorted(resume.items())])
+    omp = omp or {}
+    family("afk_resume_sessions", "afk/omp sessions a guest user's herdr holds in its panes.",
+           [({"machine": k[0], "user": k[1]}, v[0]) for k, v in sorted(omp.items()) if v is not None])
+    family("afk_resume_missed", "Of those, sessions no process runs (nor omp-resume's Enter prompt) once herdr is up 10 min (a restart stopped them, none resumed).",
+           [({"machine": k[0], "user": k[1]}, v[1]) for k, v in sorted(omp.items()) if v is not None])
+    family("afk_resume_unrecoverable", "Of those, sessions whose file or pane directory is gone: nothing can bring them back (not a miss).",
+           [({"machine": k[0], "user": k[1]}, v[2]) for k, v in sorted(omp.items()) if v is not None])
+    family("afk_resume_read_ok", "1 when this run could check the guest user's afk sessions, 0 when not.",
+           [({"machine": k[0], "user": k[1]}, 0 if v is None else 1) for k, v in sorted(omp.items())])
     out.append("# HELP recurring_tasks_exporter_last_run_seconds Unix time this exporter last ran.")
     out.append("# TYPE recurring_tasks_exporter_last_run_seconds gauge")
     out.append(f"recurring_tasks_exporter_last_run_seconds {int(now)}")
@@ -544,7 +608,8 @@ def cmd_export(cfg, now=None):
         if r is None:
             log(f"resume {agent}: could not read its resume state")
         resume[agent] = r
-    write_atomic(cfg["out"], render(cfg, now, last, probe, cron, resume))
+    omp = read_omp_all(cfg.get("omp_resume", []))
+    write_atomic(cfg["out"], render(cfg, now, last, probe, cron, resume, omp))
     if cfg.get("resume_inbox"):
         file_resume_work(cfg, resume, now)
     return 0

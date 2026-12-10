@@ -1,0 +1,255 @@
+--- a/src/app/api.rs
++++ b/src/app/api.rs
+@@ -267,14 +267,16 @@
+             }
+         }
+ 
++        // Any exit, signalled or not (a shell can exit 0 on SIGHUP), and an
++        // agent's own exit inside a living pane: both shrink what is saved.
+         let checkpointed_pane_exit = matches!(
+             &ev,
+-            AppEvent::PaneDied {
+-                pane_id,
+-                exit_reason,
+-            } if exit_reason.requires_session_checkpoint() && self.find_pane(*pane_id).is_some() && !self.overlay_panes.contains_key(pane_id)
++            AppEvent::PaneDied { pane_id, .. }
++                if self.find_pane(*pane_id).is_some() && !self.overlay_panes.contains_key(pane_id)
+         );
+-        if checkpointed_pane_exit {
++        if checkpointed_pane_exit
++            || matches!(&ev, AppEvent::StateChanged { process_exited: true, .. })
++        {
+             self.checkpoint_session_before_pane_exit();
+         }
+ 
+--- a/src/app/mod.rs
++++ b/src/app/mod.rs
+@@ -42,6 +42,8 @@
+ const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+ const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
+ const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
++/// How long a pane or agent death holds every session save (app/session.rs).
++const PROCESS_EXIT_SAVE_HOLD: Duration = Duration::from_secs(30);
+ 
+ use ratatui::layout::Rect;
+ use tokio::sync::{mpsc, Notify};
+@@ -146,6 +148,7 @@
+     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
+     pane_exit_checkpoint_pending: bool,
++    process_exit_save_hold_until: Option<Instant>,
+     pub(crate) detached_process_children: Vec<std::process::Child>,
+     tab_bar_status_generation: u64,
+     tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
+@@ -659,6 +662,7 @@
+             session_save_thread: None,
+             session_writer,
+             pane_exit_checkpoint_pending: false,
++            process_exit_save_hold_until: None,
+             detached_process_children: Vec::new(),
+             tab_bar_status_generation: 0,
+             tab_bar_datetimes: Vec::new(),
+@@ -3299,6 +3303,56 @@
+         let _ = std::fs::remove_dir_all(config_home);
+     }
+ 
++    #[tokio::test]
++    async fn panes_dying_before_the_server_leave_the_saved_session_whole() {
++        // A restart: every pane's shell exits (SIGHUP, or a clean exit on it)
++        // and its agent is released before the server sees its SIGTERM.
++        let _guard = crate::config::test_config_env_lock()
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let config_home = unique_temp_path("panes-die-before-server");
++        std::env::set_var("XDG_CONFIG_HOME", &config_home);
++        std::env::remove_var(crate::session::SESSION_ENV_VAR);
++
++        let mut app = test_app();
++        app.policy.persist_session = true;
++        app.state.workspaces = (0..3)
++            .map(|i| Workspace::test_new(&format!("ws{i}")))
++            .collect();
++        app.state.active = Some(0);
++        app.state.ensure_test_terminals();
++        let panes: Vec<_> = app
++            .state
++            .workspaces
++            .iter()
++            .map(|ws| ws.tabs[0].root_pane)
++            .collect();
++        app.state.mark_session_dirty();
++        for (i, pane_id) in panes.into_iter().enumerate() {
++            app.handle_internal_event(AppEvent::PaneDied {
++                pane_id,
++                exit_reason: if i == 0 {
++                    crate::platform::ChildExitReason::Interrupted
++                } else {
++                    crate::platform::ChildExitReason::Exited
++                },
++            });
++            // whatever marks the session dirty in between (a release)
++            app.state.mark_session_dirty();
++            app.sync_session_save_schedule();
++            app.start_background_session_save();
++            assert!(app.session_save_thread.is_none());
++        }
++        assert!(app.state.workspaces.is_empty());
++        app.save_session_on_shutdown();
++
++        let snapshot = crate::persist::load().expect("session before the deaths");
++        assert_eq!(snapshot.workspaces.len(), 3);
++
++        std::env::remove_var("XDG_CONFIG_HOME");
++        let _ = std::fs::remove_dir_all(config_home);
++    }
++
+     #[test]
+     fn normal_autosave_replaces_a_signaled_exit_checkpoint() {
+         let _guard = crate::config::test_config_env_lock().lock().unwrap();
+@@ -3320,6 +3374,13 @@
+         });
+         assert!(crate::persist::load().is_some());
+ 
++        // held: neither the autosave nor the shutdown writes the exit
++        app.start_background_session_save();
++        assert!(app.session_save_thread.is_none());
++        assert!(crate::persist::load().is_some());
++
++        // once the hold is over, the autosave does
++        app.process_exit_save_hold_until = Some(Instant::now() - Duration::from_secs(1));
+         app.start_background_session_save();
+         if let Some(thread) = app.session_save_thread.take() {
+             thread.join().unwrap();
+@@ -3362,6 +3423,18 @@
+                     exit_reason: crate::platform::ChildExitReason::Interrupted,
+                 });
+             }
++            // within the hold the state from before the first death stays saved
++            app.save_session_on_shutdown();
++            let snapshot = crate::persist::load().expect("held session should stay");
++            assert_eq!(snapshot.workspaces[0].custom_name.as_deref(), Some("old"));
++            // after it, the newer state wins
++            app.process_exit_save_hold_until = Some(Instant::now() - Duration::from_secs(1));
++            if another_interrupted_exit {
++                app.state.workspaces = vec![Workspace::test_new("newer")];
++                app.state.active = Some(0);
++                app.state.ensure_test_terminals();
++            }
++            app.state.mark_session_dirty();
+             app.save_session_on_shutdown();
+ 
+             let snapshot = crate::persist::load().expect("newer session should be saved");
+--- a/src/app/session.rs
++++ b/src/app/session.rs
+@@ -1,6 +1,6 @@
+ use std::time::{Duration, Instant};
+ 
+-use super::{App, SESSION_SAVE_DEBOUNCE};
++use super::{App, PROCESS_EXIT_SAVE_HOLD, SESSION_SAVE_DEBOUNCE};
+ 
+ enum SessionSaveJob {
+     Clear,
+@@ -14,8 +14,42 @@
+     pub(super) fn schedule_session_save(&mut self) {
+         if self.policy.persist_session {
+             self.pane_exit_checkpoint_pending = false;
+-            self.session_save_deadline = Some(Instant::now() + SESSION_SAVE_DEBOUNCE);
++            let deadline = Instant::now() + SESSION_SAVE_DEBOUNCE;
++            self.session_save_deadline = Some(match self.process_exit_save_hold() {
++                Some(until) => deadline.max(until),
++                None => deadline,
++            });
++        }
++    }
++
++    fn process_exit_save_hold(&self) -> Option<Instant> {
++        self.process_exit_save_hold_until
++            .filter(|until| Instant::now() < *until)
++    }
++
++    /// A pane's process or its agent died. On a restart (systemd stopping
++    /// the unit or session scope the server and its panes share) the panes
++    /// die at the same moment as the server gets its SIGTERM, in any order;
++    /// every exit handled first used to save the session again, one pane
++    /// fewer each time (the dying agent's release marks it dirty, so the
++    /// old checkpoint did not hold), and the restart restored almost
++    /// nothing. Now the first death saves the state as it was before it,
++    /// then every save waits until PROCESS_EXIT_SAVE_HOLD has passed since
++    /// that first death, and a shutdown inside that window keeps the saved
++    /// file. A server that lives on saves the real, smaller state once the
++    /// hold ends.
++    pub(crate) fn hold_session_saves_for_process_exit(&mut self) {
++        // One window per burst of deaths, not extended by later ones: a pane
++        // that keeps dying cannot hold saves off for good.
++        if !self.policy.persist_session || self.process_exit_save_hold().is_some() {
++            return;
+         }
++        self.save_session_now();
++        self.state.session_dirty = false;
++        let until = Instant::now() + PROCESS_EXIT_SAVE_HOLD;
++        self.process_exit_save_hold_until = Some(until);
++        tracing::debug!("session saves held after a process exit");
++        self.session_save_deadline = Some(until);
+     }
+ 
+     pub(crate) fn sync_session_save_schedule(&mut self) {
+@@ -65,6 +99,11 @@
+             return;
+         }
+ 
++        if let Some(until) = self.process_exit_save_hold() {
++            self.session_save_deadline = Some(until);
++            return;
++        }
++
+         self.reap_finished_session_save();
+         if self.session_save_thread.is_some() {
+             self.session_save_deadline = Some(Instant::now() + Duration::from_millis(250));
+@@ -103,14 +142,7 @@
+     }
+ 
+     pub(crate) fn checkpoint_session_before_pane_exit(&mut self) {
+-        if !self.policy.persist_session
+-            || (self.pane_exit_checkpoint_pending && !self.state.session_dirty)
+-        {
+-            return;
+-        }
+-        self.save_session_now();
+-        self.pane_exit_checkpoint_pending = true;
+-        self.state.session_dirty = false;
++        self.hold_session_saves_for_process_exit();
+     }
+ 
+     pub(crate) fn finish_checkpointed_pane_exit(&mut self) {
+@@ -121,6 +153,18 @@
+     }
+ 
+     pub(crate) fn save_session_on_shutdown(&mut self) {
++        if self.process_exit_save_hold().is_some() {
++            if let Some(thread) = self.session_save_thread.take() {
++                let _ = thread.join();
++            }
++            self.session_save_deadline = None;
++            tracing::info!(
++                event = "persist.save",
++                outcome = "held",
++                "processes died just before the shutdown; the saved session stays"
++            );
++            return;
++        }
+         if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+             self.session_save_deadline = None;
+             return;
+--- a/src/server/headless/notifications.rs
++++ b/src/server/headless/notifications.rs
+@@ -664,6 +664,10 @@
+                         .pending_worktree_remove_runtime_exits
+                         .contains_key(&pane_id_val)
+                 {
++                    // before the release below changes what a save would write
++                    if terminal_id.is_some() && !self.app.overlay_panes.contains_key(&pane_id_val) {
++                        self.app.checkpoint_session_before_pane_exit();
++                    }
+                     if let Some(update) = self
+                         .app
+                         .state

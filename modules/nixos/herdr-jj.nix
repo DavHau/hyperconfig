@@ -1,4 +1,9 @@
-{ pkgs, inputs, ... }:
+{
+  config,
+  pkgs,
+  inputs,
+  ...
+}:
 # jj workspace support for herdr via the community herdr-jj plugin
 # (OliverGilan/herdr-jj, MIT): create/open/remove/inspect jj workspaces as
 # herdr spaces, jj change + status tokens for the spaces sidebar. Upstream
@@ -71,16 +76,49 @@ let
     ]
   '';
 
-  # Agent resume after a server restart is off: it re-launches agent panes
-  # as bare `<agent> --resume=…`, which drops wrappers like afk (distro
-  # config, rules, sbox). Pinned on every launch; the rest of config.toml
-  # stays user-owned.
-  pinConfig = pkgs.writers.writePython3Bin "herdr-pin-config" {
+  # Agent resume after a server restart: on only on the spaces' guests,
+  # where restored omp panes run `omp-resume` (./herdr-package.nix,
+  # ./herdr-omp-resume, `hyper.ompResume.resumeAgents`); off on the
+  # desktops, where herdr would resume other agents as bare binaries
+  # outside their wrappers (sbox). Pinned on every launch; the rest of
+  # config.toml stays user-owned.
+  pinConfigBin = pkgs.writers.writePython3Bin "herdr-pin-config" {
     libraries = [ pkgs.python3Packages.tomlkit ];
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./herdr-pin-config.py);
+  # Its test at build: the keys are set with comments kept, and a second run
+  # (every launch) leaves the file alone (same inode: not rewritten).
+  pinConfig = pkgs.runCommand "herdr-pin-config-tested" { } ''
+    p=$TMPDIR/config.toml
+    printf '# mine\n[session]\n# keep me\nresume_agents_on_restore = false\n' > $p
+    run() { HERDR_CONFIG_PATH=$p ${pinConfigBin}/bin/herdr-pin-config "$@"; }
+    run --resume-agents true --startup-delay-ms 4000
+    grep -qx '# mine' $p
+    grep -qx '# keep me' $p
+    grep -qx 'resume_agents_on_restore = true' $p
+    grep -qx 'startup_per_agent_delay_ms = 4000' $p
+    cp $p $TMPDIR/before; ino=$(stat -c %i $p)
+    run --resume-agents true --startup-delay-ms 4000
+    cmp $p $TMPDIR/before
+    [ "$(stat -c %i $p)" = "$ino" ]
+    # 1 is not true, 4000 written as a string is not 4000: rewritten
+    printf '[session]\nresume_agents_on_restore = 1\nstartup_per_agent_delay_ms = "4000"\n' > $p
+    run --resume-agents true --startup-delay-ms 4000
+    grep -qx 'resume_agents_on_restore = true' $p
+    grep -qx 'startup_per_agent_delay_ms = 4000' $p
+    ln -s ${pinConfigBin} $out
+  '';
+  resume = config.hyper.ompResume;
+  pinArgs =
+    if resume.resumeAgents then
+      "--resume-agents true --startup-delay-ms ${toString resume.startupDelayMs}"
+    else
+      "--resume-agents false";
 in
 {
+  # omp-resume, which herdr's restored omp panes run
+  imports = [ ./herdr-omp-resume ];
+
   environment.systemPackages = [
     (inputs.wrappers.lib.wrapPackage {
       inherit pkgs;
@@ -91,7 +129,7 @@ in
           cp ${seedConfig} "$HOME/.config/herdr/config.toml"
           chmod u+w "$HOME/.config/herdr/config.toml"
         fi
-        ${pinConfig}/bin/herdr-pin-config
+        ${pinConfig}/bin/herdr-pin-config ${pinArgs}
         # Idempotent: link replaces any previous registry entry for the same
         # plugin id, so a store-path change after a rebuild re-registers.
         ${herdr}/bin/herdr plugin link ${herdr-jj-plugin} >/dev/null || true

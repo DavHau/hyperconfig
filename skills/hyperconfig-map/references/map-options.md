@@ -68,6 +68,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.nixBuildEgress: modules/nixos/zt-eu-lan-guard/nix-build-egress.nix
 - hyper.oidc: modules/clan/oidc/default.nix
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
+- hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
 - hyper.perUserTmp.enable: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix

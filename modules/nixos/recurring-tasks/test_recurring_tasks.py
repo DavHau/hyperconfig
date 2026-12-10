@@ -297,6 +297,33 @@ class Export(unittest.TestCase):
             json.dump({"at": NOW, "results": {"bump": True}}, f)
         self.assertEqual(rt.read_probe(os.path.join(self.d, "probe.json"), NOW), {})
 
+    def test_afk_resume_guests(self):
+        entries = [{"machine": m, "user": m, "home": "/home/" + m, "omp_resume": "/x"} for m in ("up", "down", "bad")]
+        checked = []
+
+        def fake_run(cmd, timeout=60):
+            if cmd[0] == "machinectl":
+                return "running\n" if cmd[2] != "down" else "\n"
+            checked.append((cmd[2], timeout))
+            return {"up": '{"sessions": 3, "missed": 1, "unrecoverable": 1}', "bad": "not json"}[cmd[2]]
+        cfg = self.cfg(omp_resume=entries)
+        base = self.fake_run()
+
+        def both(cmd, timeout=60):
+            if cmd[0] in ("machinectl", "systemd-run"):
+                return fake_run(cmd, timeout)
+            return base(cmd, timeout)
+        with mock.patch.object(rt, "run", both):
+            rt.cmd_export(cfg, now=NOW)
+        with open(cfg["out"]) as f:
+            out = f.read()
+        self.assertEqual(sorted(checked), [("bad", rt.OMP_TIMEOUT), ("up", rt.OMP_TIMEOUT)])
+        self.assertIn('afk_resume_missed{machine="up",user="up"} 1', out)
+        self.assertIn('afk_resume_unrecoverable{machine="up",user="up"} 1', out)
+        self.assertIn('afk_resume_read_ok{machine="bad",user="bad"} 0', out)
+        # a guest that is not running is neither checked nor blind
+        self.assertNotIn('machine="down"', out)
+
 
 class Probe(unittest.TestCase):
     def test_probe(self):

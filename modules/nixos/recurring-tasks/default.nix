@@ -36,6 +36,12 @@
   resume_misses), read as the agent (guest agents through their guest,
   guestHermesHomes). With resumeInbox, an agent with a recent miss also
   files a decision-registry work item (once a day).
+  afk_resume_{sessions,missed,unrecoverable}{machine,user}
+  (afk_resume_read_ok): afk sessions in a guest user's herdr panes, those
+  not running again 10 min after herdr's server started, and those whose
+  file or directory is gone (`omp-resume check` of ../herdr-omp-resume, run
+  in the guest as the user, all guests in parallel, 30 s each; a guest that
+  is not running is skipped; guestOmpUsers).
 
   Alerts (../monitoring-alerts.nix, PromQL in ./promql.nix): one generic
   "Recurring task stale" warning per task (the 09:00 brief/digest), and a
@@ -90,6 +96,10 @@ let
           inherit bin;
         }) cfg.guestHermesHomes;
       resume_inbox = cfg.resumeInbox;
+      omp_resume = map (u: {
+        inherit (u) machine user home;
+        omp_resume = "${u.package}/bin/omp-resume";
+      }) cfg.guestOmpUsers;
       inherit bin;
     }
   );
@@ -213,6 +223,32 @@ in
       default = { };
       description = "Hermes agents inside a guest (own user namespace) whose resume misses are counted; read in the guest as its user.";
     };
+    guestOmpUsers = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            machine = lib.mkOption {
+              type = lib.types.str;
+              description = "The nspawn guest.";
+            };
+            user = lib.mkOption {
+              type = lib.types.str;
+              description = "The guest user whose herdr holds afk sessions.";
+            };
+            home = lib.mkOption {
+              type = lib.types.str;
+              description = "Its home in the guest.";
+            };
+            package = lib.mkOption {
+              type = lib.types.package;
+              description = "omp-resume (../herdr-omp-resume) as the guest has it; its store path runs in the guest.";
+            };
+          };
+        }
+      );
+      default = [ ];
+      description = "Guest users whose afk sessions in herdr panes must come back after a restart (../herdr-omp-resume): afk_resume_missed, checked in the guest as the user.";
+    };
     resumeInbox = lib.mkOption {
       type = lib.types.nullOr (
         lib.types.submodule {
@@ -251,7 +287,7 @@ in
     };
   };
 
-  config = lib.mkIf (mine != { } || cfg.hermesHomes != { }) {
+  config = lib.mkIf (mine != { } || cfg.hermesHomes != { } || cfg.guestOmpUsers != [ ]) {
     assertions = lib.mapAttrsToList (name: t: {
       assertion = (t.unit != null) == (t.runSlo != null) && (t.unit != null || t.result != null);
       message = "recurring task ${name}: unit and runSlo go together, and it needs one of them or a result";
@@ -262,14 +298,15 @@ in
       unit = "recurring-tasks-metrics";
       onBoot = "2min";
       interval = "5min";
-      keep = "recurring_tasks?_.*|hermes_cron_jobs_.*|hermes_resume_(missed_.*|read_ok)";
+      keep = "recurring_tasks?_.*|hermes_cron_jobs_.*|hermes_resume_(missed_.*|read_ok)|afk_resume_(sessions|missed|unrecoverable|read_ok)";
       # The exporter renames tasks.prom into place itself.
       service = {
         description = "Write recurring tasks' freshness for Alloy";
         path = [ config.systemd.package ];
         serviceConfig = {
           ExecStart = "${bin} export --config ${exportConfig}";
-          # per agent up to 30 s (60 s and 90 s for a guest's): stays below the 5 min interval for a fleet's worth
+          # per agent up to 30 s (60 s and 90 s for a guest's; the afk checks
+          # run in parallel, 30 s at most): stays below the 5 min interval
           TimeoutStartSec = "4min 30s";
           ProtectSystem = "strict";
           # the registry's inbox: one appended line a day per agent with a miss

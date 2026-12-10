@@ -22,6 +22,10 @@ in
   resumeMissed = "max by (instance, agent, profile, kind) (hermes_resume_missed_recent) > 0";
   # An agent whose resume state the exporter could not read (blind: a miss would go unseen).
   resumeBlind = "max by (instance, agent) (hermes_resume_read_ok) == 0";
+  # afk sessions a guest user's herdr holds that no process runs 10 min after
+  # its server started (../herdr-omp-resume: a restart stopped them, none resumed)
+  afkResumeMissed = "max by (instance, machine, user) (afk_resume_missed) > 0";
+  afkResumeBlind = "max by (instance, machine, user) (afk_resume_read_ok) == 0";
 
   # The exporter itself: its timestamp stops moving when its timer dies
   # (Alloy keeps re-reading the last file) or the file is gone. Seconds
