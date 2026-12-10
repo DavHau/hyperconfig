@@ -122,7 +122,20 @@ can_auto_unlock() {
     --apply 'ps: builtins.concatStringsSep " " (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
     { echo "no: evaluating $1's Tang peers failed"; return 1; }
   # shellcheck disable=SC2086 # one word per peer
-  T=60 r "$1" $peers <"$unlock_script"
+  T=60 r "$1" $peers <"$unlock_script" || return 1
+  # Tang servers (machine names: vit <-> som) must stay up while MACHINE
+  # boots: none may have a reboot scheduled (som's --detach reboot runs
+  # 180 s after its deploy lock is released). Unreachable: fail closed.
+  local servers s
+  servers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config" \
+    --apply 'c: toString (c.hyper.tangClient.servers or [ ])' 2>/dev/null) ||
+    { echo "no: evaluating $1's Tang servers failed"; return 1; }
+  for s in $servers $1; do
+    if ! T=30 r "$s" <<<'for u in auto-deploy-reboot.timer auto-deploy-reboot.service; do systemctl is-active --quiet "$u" && exit 1; done; exit 0' 2>/dev/null; then
+      echo "no: $s has a reboot scheduled or is unreachable (Tang pair: never both down)"
+      return 1
+    fi
+  done
 }
 
 build() { # MACHINE -> toplevel path (built or substituted on som, rooted)

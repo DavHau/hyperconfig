@@ -22,6 +22,10 @@ current=${RESTART_NEEDED_CURRENT:-/run/current-system}
 if [ "$mode" = --why ] && [ $# -ge 3 ]; then
   booted=$2
   current=$3
+  # the deploy tools' form: a missing system is an error, never "not owed"
+  for s in "$booted" "$current"; do
+    [ -e "$s" ] || { echo "restart-needed: $s does not exist" >&2; exit 2; }
+  done
 fi
 
 parts() {

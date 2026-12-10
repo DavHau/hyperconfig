@@ -47,6 +47,11 @@ pkgs.runCommand "restart-needed-test"
     export RESTART_NEEDED_BOOTED=$PWD/missing RESTART_NEEDED_CURRENT=$PWD/c
     [ -z "$(rn)" ]
     if rn --check; then echo "missing booted reported as owed"; exit 1; fi
+    # explicit BOOTED TARGET (the deploy tools): a missing one is an error
+    rc=0; rn --why $PWD/missing $PWD/c >/dev/null 2>&1 || rc=$?
+    [ $rc = 2 ] || { echo "explicit missing booted: rc $rc, not 2"; exit 1; }
+    rc=0; rn --why $PWD/a $PWD/missing >/dev/null 2>&1 || rc=$?
+    [ $rc = 2 ] || { echo "explicit missing target: rc $rc, not 2"; exit 1; }
     if rn --bogus 2>/dev/null; then exit 1; fi
     touch $out
   ''

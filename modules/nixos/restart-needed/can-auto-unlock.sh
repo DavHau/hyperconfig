@@ -14,6 +14,14 @@ src=$(findmnt -no SOURCE /) || { echo "no: cannot read the root mount"; exit 1; 
 fs=$(findmnt -no FSTYPE /)
 if [ "$fs" = zfs ]; then
   er=$(zfs get -H -o value encryptionroot "$src" 2>/dev/null) || { echo "no: cannot read $src's encryption"; exit 1; }
+  if [ "$er" = - ]; then
+    # native encryption off: the pool's vdevs may still sit on dm-crypt
+    vdevs=$(zpool status -P "${src%%/*}" 2>/dev/null | grep -o '/dev/[^ ]*') || { echo "no: cannot read the vdevs of ${src%%/*}"; exit 1; }
+    for d in $vdevs; do
+      t=$(lsblk -nso TYPE "$d" 2>/dev/null) || { echo "no: cannot read the device stack of $d"; exit 1; }
+      if printf '%s\n' "$t" | grep -qx crypt; then src="$src (vdev $d)"; er=dm-crypt; fi
+    done
+  fi
   if [ "$er" = - ]; then echo "yes: root $src not encrypted"; exit 0; fi
   what="ZFS root $src (encryption root $er)"
 else
@@ -23,6 +31,11 @@ else
 fi
 [ $# -gt 0 ] || { echo "no: $what and no Tang peer to unlock it (passphrase at boot)"; exit 1; }
 for p in "$@"; do
+  # our own address is no peer: it would "answer" with this machine's Tang
+  if ip -6 -o addr show dev "${p#*%}" 2>/dev/null | grep -qF " ${p%%%*}/"; then
+    echo "no: Tang peer $p is this machine's own address"
+    exit 1
+  fi
   # shellcheck disable=SC2016 # $1 expands in the inner bash
   if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/7654"' _ "$p" 2>/dev/null; then
     echo "yes: $what, Tang peer $p answers"
