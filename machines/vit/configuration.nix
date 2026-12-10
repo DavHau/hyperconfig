@@ -180,6 +180,8 @@
     enable = true;
     users = [ "dave-hermes" ];
     device = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:7:1.0-video-index0";
+    # Dave: the greeter's screen turns off after 10 idle minutes.
+    idleBlankMinutes = 10;
   };
 
   # Turn off the "Slash" LED array on the back of the lid. asusd (enabled by
