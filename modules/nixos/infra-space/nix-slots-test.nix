@@ -5,12 +5,15 @@
 # don't hide it; a heavy nix that leaves a background child behind frees
 # its slot at once (the child never holds the lock); nix's exit code
 # passes through; a SIGTERM to the wrapper ends nix and frees the slot;
-# heavy runs raise their oom_score_adj to 700.
+# heavy runs raise their oom_score_adj to 700; nix-store (a link to the
+# multi-call nix) runs the real nix under its own name.
 { pkgs }:
 let
   # Records how many stub runs are live at its start, holds 1 s for
   # heavy-looking calls.
-  stub = pkgs.writeShellScriptBin "nix" ''
+  stub = (pkgs.writeShellScriptBin "nix" ''
+    # nix's multi-call links (nix-store -> nix): which name ran it
+    [ "''${0##*/}" = nix ] || { echo "argv0 ''${0##*/}"; exit 0; }
     touch "$RUN/$$"
     ls "$RUN" | wc -l >> "$LOG"
     echo "$*" >> "$CALLS"
@@ -24,7 +27,9 @@ let
       *rc7*) rm "$RUN/$$"; exit 7 ;;
     esac
     rm "$RUN/$$"
-  '';
+  '').overrideAttrs (old: {
+    buildCommand = old.buildCommand + "ln -s nix $out/bin/nix-store\n";
+  });
   nixSlots = import ./nix-slots.nix {
     inherit pkgs;
     nix = stub;
@@ -41,6 +46,8 @@ pkgs.runCommand "nix-slots-test"
   ''
     set -euo pipefail
     mkdir -p /build/slots /build/run /build/pids /build/adj
+    # nix-store runs the real nix as nix-store, not through the wrapper
+    [ "$(nix-store -r x)" = "argv0 nix-store" ] || { echo "FAILED: nix-store ran as $(nix-store -r x)"; exit 1; }
     export RUN=/build/run LOG=/build/live CALLS=/build/calls PIDS=/build/pids ADJ=/build/adj
     # no slot files yet: runs anyway
     nix eval x 2>/build/noslot.err
@@ -94,8 +101,10 @@ pkgs.runCommand "nix-slots-test"
     echo "ok: exit codes pass through"
 
     # heavy runs are first in line for the OOM killer, light ones untouched
-    [ "$(cat "/build/adj/eval after-spawn")" = 700 ] || { echo "FAILED: eval oom_score_adj $(cat "/build/adj/eval after-spawn")"; exit 1; }
-    [ "$(cat "/build/adj/copy rc7")" != 700 ] || { echo "FAILED: copy raised to 700"; exit 1; }
+    # (at least 700: the wrapper never lowers a higher one, e.g. a builder's)
+    base=$(cat /proc/self/oom_score_adj)
+    [ "$(cat "/build/adj/eval after-spawn")" -ge 700 ] || { echo "FAILED: eval oom_score_adj $(cat "/build/adj/eval after-spawn")"; exit 1; }
+    [ "$base" -ge 700 ] || [ "$(cat "/build/adj/copy rc7")" = "$base" ] || { echo "FAILED: copy raised to $(cat "/build/adj/copy rc7")"; exit 1; }
     echo "ok: heavy runs at oom_score_adj 700"
 
     # SIGTERM to the wrapper (bash, waiting): nix ends, the slot is free

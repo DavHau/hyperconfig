@@ -25,13 +25,23 @@ let
   };
 in
 # nix's other binaries (nix-store, nix-build, ...) and its share/ beside
-# the wrapper; the wrapper's bin/nix wins.
+# the wrapper; the wrapper's bin/nix wins. Those binaries are relative
+# links to `nix` (a multi-call binary keyed on its argv[0]), which the join
+# copies as they are: they would land on the wrapper, which runs the real
+# nix as `nix` (`nix-store -r` -> "unrecognised flag"). So they point at
+# the real nix again.
 pkgs.symlinkJoin {
   name = "nix-slots-${nix.version or "nix"}";
   paths = [
     script
     nix
   ];
+  postBuild = ''
+    for f in $out/bin/*; do
+      [ "$(basename "$f")" != nix ] && [ "$(readlink "$f")" = nix ] && ln -sfn ${nix}/bin/nix "$f"
+    done
+    true
+  '';
   passthru = {
     inherit script slotDir;
     version = nix.version or "";
