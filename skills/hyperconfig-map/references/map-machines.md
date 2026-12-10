@@ -118,6 +118,7 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 - clan-vars-restart-units: modules/nixos/clan-vars-restart-units-test.nix
 - noctalia-anthropic-usage: modules/nixos/noctalia-anthropic-usage/test.nix
 - restart-needed: modules/nixos/restart-needed/test.nix
+- auto-deploy-unlock: modules/nixos/infra-space/auto-deploy/test.nix
 - recurring-tasks: modules/nixos/recurring-tasks/test.nix
 - bandwidth-saver: modules/nixos/bandwidth-saver/test.nix
 - storagebox: modules/nixos/storagebox-test.nix

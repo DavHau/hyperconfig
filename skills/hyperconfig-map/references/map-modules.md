@@ -258,7 +258,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix
+- modules/nixos/infra-space/auto-deploy/test.nix — auto-deploy.sh's reboot guard (can_auto_unlock) with ssh and nix stubbed: <- flake.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix
@@ -345,7 +346,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/residential-proxy/service.nix — The residential proxy gateway's mechanism (./gateway.py as a unit), without clan: <- m/residential-proxy/default.nix, m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test-provider.py — - <- m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test.nix — ./service.nix with ../mullvad-egress (as ./default.nix wires it on som) against a fake Mullvad relay that also plays th… <- flake.nix
-- modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix
+- modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix, m/restart-needed/default.nix
 - modules/nixos/restart-needed/default.nix — A big red "Restart Needed" in the desktop's taskbar while a reboot is owed (the booted kernel, initrd, kernel modules o… <- m/common.nix, m/infra-space/auto-deploy.nix
 - modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The fleet's one rule, used by the taskbar badge, the textfile metric behind the "serv… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix, m/restart-needed/test.nix
 - modules/nixos/restart-needed/test.nix — restart-needed.sh against fake booted/current systems: <- flake.nix, m/restart-needed/default.nix

@@ -114,28 +114,44 @@ boot_changes() {
   esac
 }
 # Will MACHINE's root unlock on its own after a reboot (Tang peers from
-# main's config: vit <-> som)? Prints the verdict; exit 1 = no.
+# main's config: vit <-> som)? Prints ONE verdict line; exit 1 = no.
 unlock_script=@canAutoUnlock@
+# Exit 3 + the unit name when a reboot is pending on this machine.
+pending_q='for u in auto-deploy-reboot.timer auto-deploy-reboot.service; do systemctl is-active --quiet "$u" && { echo "$u"; exit 3; }; done; exit 0'
 can_auto_unlock() {
-  local peers
+  local peers v
   peers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config.hyper.selfHeal.bootHealth.tangPeers" \
     --apply 'ps: builtins.concatStringsSep " " (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
     { echo "no: evaluating $1's Tang peers failed"; return 1; }
   # shellcheck disable=SC2086 # one word per peer
-  T=60 r "$1" $peers <"$unlock_script" || return 1
+  v=$(T=60 r "$1" $peers <"$unlock_script") || { echo "${v:-no: the unlock check on $1 failed}"; return 1; }
   # Tang servers (machine names: vit <-> som) must stay up while MACHINE
   # boots: none may have a reboot scheduled (som's --detach reboot runs
-  # 180 s after its deploy lock is released). Unreachable: fail closed.
-  local servers s
+  # 180 s after its deploy lock is released). MACHINE's own pending
+  # reboot is not checked: it is the one going down anyway, and apply
+  # replaces it with its own (`systemctl stop` before scheduling).
+  # Unreachable: retried for ~1 min (a mesh path re-converging after a
+  # switch or reboot), then fail closed.
+  local servers s out rc i
   servers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config" \
     --apply 'c: toString (c.hyper.tangClient.servers or [ ])' 2>/dev/null) ||
     { echo "no: evaluating $1's Tang servers failed"; return 1; }
-  for s in $servers $1; do
-    if ! T=30 r "$s" <<<'for u in auto-deploy-reboot.timer auto-deploy-reboot.service; do systemctl is-active --quiet "$u" && exit 1; done; exit 0' 2>/dev/null; then
-      echo "no: $s has a reboot scheduled or is unreachable (Tang pair: never both down)"
-      return 1
-    fi
+  for s in $servers; do
+    [ "$s" != "$1" ] || continue
+    for i in 1 2 3 4 5 6; do
+      out=$(T=30 r "$s" <<<"$pending_q" 2>&1)
+      rc=$?
+      [ "$rc" = 0 ] || [ "$rc" = 3 ] && break
+      echo "auto-deploy: Tang server $s unreachable (attempt $i/6, rc=$rc): $(echo "$out" | tail -n 1)" >&2
+      [ "$i" = 6 ] || sleep 1
+    done
+    case $rc in
+      0) ;;
+      3) echo "no: Tang server $s has a reboot pending ($out), and the pair is never down together (own unlock: ${v#yes: })"; return 1 ;;
+      *) echo "no: Tang server $s unreachable over ssh (6 tries, rc=$rc: $(echo "$out" | tail -n 1)), so a pending reboot there cannot be ruled out (own unlock: ${v#yes: })"; return 1 ;;
+    esac
   done
+  echo "$v"
 }
 
 build() { # MACHINE -> toplevel path (built or substituted on som, rooted)
@@ -273,7 +289,8 @@ case "$cmd" in
       T=600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
         die "switch-to-configuration boot failed on $m (profile set; nothing activated)"
       delay=5; [ "$detach" = --detach ] && delay=180
-      T=30 r "$m" "$delay" <<<'systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot systemctl reboot' || die "scheduling the reboot failed on $m"
+      # an earlier run's still-pending timer on $m is replaced, not doubled
+      T=30 r "$m" "$delay" <<<'systemctl stop auto-deploy-reboot.timer 2>/dev/null; systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null; systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot systemctl reboot' || die "scheduling the reboot failed on $m"
       if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s (this job's container goes down with it)"; exit 0; fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"

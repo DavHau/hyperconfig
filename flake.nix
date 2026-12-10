@@ -442,6 +442,11 @@
           import ./modules/nixos/restart-needed/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
+        auto-deploy-unlock =
+          import ./modules/nixos/infra-space/auto-deploy/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
         # Recurring tasks' freshness exporter (host + nspawn guest) and
         # the alert rule's PromQL against a local Prometheus.
         recurring-tasks =
