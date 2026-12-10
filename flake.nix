@@ -130,6 +130,11 @@
     # mesa's libLLVM fails to load (`GLIBC_2.44' not found), ggml-vulkan
     # finds no GPU and whisper falls back to CPU (~90 s per utterance).
     spaces.inputs.voxtype.inputs.nixpkgs.follows = "nixpkgs";
+    # Its bare omp/pi (agentHarnesses) from our llm-agents (afk's pin), not
+    # spaces' older one: omp 18.3.2 ran on bun 1.4.2, whose bundled brotli
+    # has CVE-2026-111497 (decoder overflow, fixed in bun 1.4.4; now omp
+    # 18.20.3 on bun 1.4.4).
+    spaces.inputs.llm-agents.follows = "llm-agents";
 
     # The hermes agents (NousResearch hermes-agent) as a library flake of
     # their own (./hyperhermes); som supplies the site data and secrets.
@@ -178,6 +183,11 @@
     agave.url = "git+ssh://gitea@git.geninf.io/generational-infrastructure/agave?ref=davhau/self-hosted";
     agave.inputs.agave-marketplace.follows = "";
     agave.inputs.agave-vm-host.follows = "";
+    # Agave's agent omp from our llm-agents (afk's pin, its own nixpkgs as
+    # agave wants): agave's pin had omp 18.12.2 on bun 1.4.2, whose bundled
+    # brotli has CVE-2026-111497 (decoder overflow, fixed in bun 1.4.4; now
+    # omp 18.20.3 on bun 1.4.4).
+    agave.inputs.llm-agents.follows = "llm-agents";
 
 
   };
