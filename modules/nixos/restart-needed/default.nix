@@ -1,7 +1,8 @@
 /*
   A big red "Restart Needed" in the desktop's taskbar while a reboot is
-  owed (the booted kernel, initrd or kernel modules differ from the
-  current system's: a switch to a new kernel), nothing otherwise. Dave's
+  owed (the booted kernel, initrd, kernel modules or kernel-params differ
+  from the current system's: a switch to a new kernel or driver), nothing
+  otherwise. Dave's
   laptops are never rebooted by a job (their disk asks for a passphrase
   at boot; ../infra-space/auto-deploy.nix only switches them), so this is
   how he learns that a restart is due.
@@ -22,6 +23,18 @@
   badge follows switches within 60 s.
   Both call the stable /run/current-system/sw/bin path, so a deploy that
   changes the script never leaves a bar pointing at an old store path.
+
+  The same check is the fleet's one "reboot needed" rule (kernel, initrd,
+  kernel modules incl. out-of-tree ones like NVIDIA, kernel-params):
+  ../infra-space/auto-deploy and the skill's deploy-parallel.sh run
+  ./restart-needed.sh on a target against the toplevel they deploy and
+  reboot servers (`boot` + clean reboot, only if ./can-auto-unlock.sh says
+  the root unlocks on its own) instead of switching live. Every machine
+  imports this module (../common.nix); on machines that may reboot
+  unattended (servers: hyper.selfHeal.unattendedReboot) a textfile metric
+  `restart_needed` (../textfile-metrics.nix) backs the
+  fleet-reboot-pending alert (../monitoring-alerts.nix): a server left on
+  an old kernel/module set for 2 h. Laptops only get the badge.
 */
 {
   config,
@@ -60,25 +73,42 @@ let
     }
   '';
 in
-lib.mkMerge [
-  { environment.systemPackages = [ tool ]; }
-  (lib.mkIf plasma {
-    environment.systemPackages = [
-      pkgs.plasma-applet-commandoutput
-      plasmaUpdate
-    ];
-  })
-  (lib.optionalAttrs (options ? services.noctalia) {
-    services.noctalia = lib.mkIf config.services.noctalia.enable {
-      plugins.restart-needed = ./noctalia-plugin;
-      settings = {
-        # first in the right-hand group, before ../noctalia/layout.nix's mkBefore
-        bar.default.end = lib.mkOrder 400 [ "restart-needed" ];
-        widget.restart-needed = {
-          type = "hyperconfig/restart-needed:badge";
-          command = "${bin} --check";
+{
+  imports = [ ../textfile-metrics.nix ];
+  config = lib.mkMerge [
+    { environment.systemPackages = [ tool ]; }
+    (lib.mkIf (config.hyper.selfHeal.unattendedReboot or true) {
+      hyper.textfileMetrics.restart-needed = {
+        unit = "restart-needed-metrics";
+        interval = "5min";
+        keep = "restart_needed";
+        service.description = "Write restart_needed (booted vs current kernel/initrd/modules/params) for Alloy";
+        files = [
+          {
+            file = "restart-needed.prom";
+            command = "${lib.getExe tool} --prom";
+          }
+        ];
+      };
+    })
+    (lib.mkIf plasma {
+      environment.systemPackages = [
+        pkgs.plasma-applet-commandoutput
+        plasmaUpdate
+      ];
+    })
+    (lib.optionalAttrs (options ? services.noctalia) {
+      services.noctalia = lib.mkIf config.services.noctalia.enable {
+        plugins.restart-needed = ./noctalia-plugin;
+        settings = {
+          # first in the right-hand group, before ../noctalia/layout.nix's mkBefore
+          bar.default.end = lib.mkOrder 400 [ "restart-needed" ];
+          widget.restart-needed = {
+            type = "hyperconfig/restart-needed:badge";
+            command = "${bin} --check";
+          };
         };
       };
-    };
-  })
-]
+    })
+  ];
+}

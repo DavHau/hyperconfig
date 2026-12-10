@@ -1,6 +1,6 @@
 ---
 name: auto-deploy
-description: The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot for kernel changes, one at a time, som last; laptops are only switched, never rebooted; fix what breaks. Use it when the nightly run starts you, or when Dave asks for a fleet-wide deploy of main.
+description: The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, initrd, kernel modules (NVIDIA) or params change, one at a time, som last; laptops are only switched, never rebooted; fix what breaks. Use it when the nightly run starts you, or when Dave asks for a fleet-wide deploy of main.
 ---
 
 # The nightly deploy
@@ -32,26 +32,35 @@ when one gets stuck. Your last message is the report.
    may say `BUSY=<lock>`: the bump or a security job is still going
    past 4 h; deploy anyway (main@origin is what counts), say so.
    For each:
-   `up-to-date` (booted and current are main), `reboot-pending` (runs
-   main, booted older: a reboot is still owed; on a laptop that is
-   Dave's, nothing to do), or what main changes: kernel/initrd/kernel-params,
-   mount or zfs-import units, switch inhibitors, the dry-activate
+   `up-to-date` (runs main and its booted kernel, initrd, modules and
+   params are main's), `reboot-pending` (runs main, but booted on other
+   boot parts: a server gets `apply <m> reboot` tonight; on a laptop
+   that is Dave's, nothing to do), or what main changes: `CHANGE
+   kernel|initrd|kernel-modules|kernel-params` + `REBOOT-NEEDED` (the
+   fleet's one rule, `restart-needed`: a new NVIDIA driver changes
+   kernel-modules only), mount or zfs-import units, switch inhibitors, the dry-activate
    stop/restart lines (when the closure is already there; `apply` prints
    the full comparison before it touches anything). Also check what
    last night's run left (som's result especially: `current=` vs main,
    failed units) and fix that first. Nothing to do anywhere: report
    `unchanged`.
 2. Decide per machine:
-   - **Servers: reboot** when the kernel, initrd or kernel-params change, a mount
+   - **Servers: reboot** when `REBOOT-NEEDED` (kernel, initrd,
+     kernel-modules or kernel-params; never a live switch then: a new
+     module set under the old kernel broke vit's NVIDIA for a day), a mount
      or zfs-import unit changes (never live-switch mounts: nas), switch
      inhibitors change, or sshd/network/mesh daemons would stop.
      Otherwise **switch**. `apply ... switch` refuses the risky cases
-     itself (exit 3, kernel changes included except on laptops): then
-     reboot.
+     itself (exit 3, boot-part changes included except on laptops):
+     then reboot. `apply ... reboot` refuses a server whose root would
+     wait for a passphrase (exit 7, `REBOOT-NEEDED-MANUAL`: encrypted
+     root and no Tang peer answering; vit and som unlock each other, so
+     never both down at once): file a notice
+     ("<m>: REBOOT-NEEDED-MANUAL, <why>") and go on.
    - **Laptops (amy, joy): switch only, never reboot.** Their disk asks
      Dave for a passphrase at boot: a reboot leaves the laptop dead at
-     the prompt. Kernel/initrd/params changes switch live (report line
-     "amy: switched, restart pending"); the laptop's taskbar then shows
+     the prompt. Boot-part changes switch live (report line
+     "amy: switched, restart-pending (laptop)"); the laptop's taskbar then shows
      a red "Restart Needed" and Dave reboots when it suits him.
      `apply <laptop> reboot` refuses (exit 2). A switch refused with
      exit 3 (network/mount/inhibitor change): hold the laptop and file
@@ -71,7 +80,7 @@ when one gets stuck. Your last message is the report.
    checks it booted/runs the new toplevel, lists NEW failed units and
    runs `selfheal confirm`. Exit codes: 3 refused live switch, 4 not
    back / unreachable, 5 runs another generation (self-heal fell back),
-   6 new failed units.
+   6 new failed units, 7 would not unlock on its own (nothing changed).
 4. **Check the machine yourself** beyond that: nas: pools unlocked,
    `/pool11` mounted; edi: `curl -fsS https://id.davhau.com/.well-known/openid-configuration`,
    `zerotier-cli info` online; a desktop: the session survived (switch).

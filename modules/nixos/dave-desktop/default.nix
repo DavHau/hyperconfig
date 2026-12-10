@@ -32,8 +32,6 @@ in
     ./hermes-one.nix
     ./mesh-dashboards.nix
     ./idle.nix
-    # red "Restart Needed" in the bar when a new kernel waits for a reboot
-    ../restart-needed
     ../spaces/client.nix
     ../voxtype-archive.nix
   ];

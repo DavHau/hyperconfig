@@ -32,7 +32,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +3
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +4
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
 - modules/nixos/deluge.nix — Overlay patching the Deluge GTK UI so its right-click menus work on Wayland. <- m/dave.nix
@@ -81,7 +81,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/infra-space/default.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/recurring-tasks/default.nix, m/telegram-send/default.nix
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
@@ -162,7 +162,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/recurring-tasks/default.nix, m/searxng-canary/default.nix, m/self-heal/default.nix, m/teamclaude-gateway/metrics.nix
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/searxng-canary/default.nix, m/self-heal/default.nix, m/teamclaude-gateway/metrics.nix
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -257,7 +257,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
-- modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot for kernel chang <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix
@@ -345,8 +345,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/residential-proxy/service.nix — The residential proxy gateway's mechanism (./gateway.py as a unit), without clan: <- m/residential-proxy/default.nix, m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test-provider.py — - <- m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test.nix — ./service.nix with ../mullvad-egress (as ./default.nix wires it on som) against a fake Mullvad relay that also plays th… <- flake.nix
-- modules/nixos/restart-needed/default.nix — A big red "Restart Needed" in the desktop's taskbar while a reboot is owed (the booted kernel, initrd or kernel modules… <- joy, m/dave-desktop/default.nix, m/infra-space/auto-deploy.nix
-- modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The standard NixOS test: the booted system's kernel, initrd or kernel modules differ… <- m/restart-needed/default.nix, m/restart-needed/test.nix
+- modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix
+- modules/nixos/restart-needed/default.nix — A big red "Restart Needed" in the desktop's taskbar while a reboot is owed (the booted kernel, initrd, kernel modules o… <- m/common.nix, m/infra-space/auto-deploy.nix
+- modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The fleet's one rule, used by the taskbar badge, the textfile metric behind the "serv… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix, m/restart-needed/test.nix
 - modules/nixos/restart-needed/test.nix — restart-needed.sh against fake booted/current systems: <- flake.nix, m/restart-needed/default.nix
 - modules/nixos/role-iodine/default.nix — iodine DNS-tunnel server for ns.bruch-bu.de on 192.168.123.1/24, with IP forwarding. <- nas
 - modules/nixos/role-sshuttle-server/default.nix — sshuttle server side: installs python3, which sshuttle needs on the remote. <- nas

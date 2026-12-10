@@ -16,6 +16,8 @@
     ./security-fixes.nix
     ./self-heal
     ./zfs-mount-guard
+    # the one "reboot needed" rule: badge, deploy tools, alert metric
+    ./restart-needed
   ];
   users.mutableUsers = false;
 

@@ -21,7 +21,7 @@
 #
 # Users: ./monitoring-zfs-pools.nix (the reference shape), ./recurring-tasks,
 # ./monitoring-lan-dns.nix, ./searxng-canary, ./teamclaude-gateway/metrics.nix,
-# ./exec-usage, ./self-heal (written by its CLI, no unit). Each imports this file. Alert
+# ./exec-usage, ./restart-needed, ./self-heal (written by its CLI, no unit). Each imports this file. Alert
 # rules: ./monitoring-alerts.nix; series dropped on laptops:
 # ./monitoring-client.nix.
 { config, lib, ... }:

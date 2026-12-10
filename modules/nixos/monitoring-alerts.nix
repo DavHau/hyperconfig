@@ -12,6 +12,8 @@
 #   - memory thrash: all non-idle tasks stalled on memory (PSI "full")
 #     > 20 % of the time over 5 min, held 10 min (critical); the OOM
 #     killers and per-unit caps should have acted long before
+#   - a server booted on another kernel/initrd/module set/params than its
+#     current system for 2 h (critical; ./restart-needed, laptops excluded)
 #   - ZFS dataset quota/refquota >= 80 % used (warning) / >= 95 % (critical),
 #     held 30 min
 #   - SearXNG (som, ./searxng-canary) degraded for 1 h: the canary query
@@ -453,6 +455,20 @@ in
                 keepFiringFor = "15m";
                 severity = "critical";
                 summary = "{{ .Labels.instance }}: tasks stalled on memory {{ with .Values.A }}{{ humanize .Value }}{{ end }} % of the time for 10 min (RAM and swap full?)";
+              })
+              (rule {
+                uid = "fleet-reboot-pending";
+                title = "Server left on an old kernel/module set";
+                # ./restart-needed's one rule (kernel, initrd, kernel
+                # modules e.g. NVIDIA, params: booted != current), exported
+                # on servers only (laptops: their taskbar badge). vit ran
+                # a new NVIDIA userspace on the old module for 25 h
+                # (2026-12-09): the deploy tools now reboot; this catches
+                # any path that switched live anyway.
+                expr = "restart_needed";
+                for = "2h";
+                severity = "critical";
+                summary = "{{ .Labels.instance }} booted a kernel/initrd/module set or kernel params other than its current system's for 2 h: reboot it (deploy tools: auto-deploy apply <m> reboot)";
               })
               (rule {
                 uid = "fleet-agent-home-quota";

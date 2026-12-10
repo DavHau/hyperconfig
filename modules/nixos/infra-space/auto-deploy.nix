@@ -1,7 +1,9 @@
 /*
   The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal:
-  every machine runs main@origin by morning, healthy; kernel changes get
-  a clean reboot, one machine at a time, som last; laptops are switched
+  every machine runs main@origin by morning, healthy; a change of the
+  boot parts (kernel, initrd, kernel modules such as NVIDIA's, params:
+  ../restart-needed's one rule) gets `boot` + a clean reboot on servers
+  that unlock on their own, one machine at a time, som last; laptops are switched
   only, never rebooted (disk passphrase at boot; ../restart-needed shows
   "Restart Needed" in their taskbar instead); whatever breaks, the
   agent fixes, rolls back or disables, and only tells Dave what it stopped or left broken, as brief
@@ -66,12 +68,15 @@ let
     ];
     text =
       builtins.replaceStrings
-        [ "@lock@" "@nix@" "@machines@" "@steps@" ]
+        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" ]
         [
           lock
           "${config.nix.package}/bin/nix"
           (lib.concatStringsSep " " machines)
           "${logDir}/steps"
+          # the fleet's one reboot rule and the unlock check, run on targets
+          "${../restart-needed/restart-needed.sh}"
+          "${../restart-needed/can-auto-unlock.sh}"
         ]
         (builtins.readFile ./auto-deploy/auto-deploy.sh);
   };

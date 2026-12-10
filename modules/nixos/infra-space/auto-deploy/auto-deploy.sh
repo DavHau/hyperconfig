@@ -5,12 +5,21 @@
 #   auto-deploy apply MACHINE switch    live switch, health, selfheal confirm
 #   auto-deploy apply MACHINE reboot    `boot` + clean reboot, wait, verify
 #                                        (servers only: laptops are never
-#                                        rebooted, see `laptops` below)
+#                                        rebooted, see `laptops` below;
+#                                        refused with exit 7 when the root
+#                                        would not unlock on its own)
+# `switch` of a server whose boot parts change (boot_changes: kernel,
+# initrd, kernel-modules, kernel-params) is refused with exit 3: reboot.
 #   auto-deploy apply MACHINE switch|reboot --detach
 #                                        som only: everything up to the
 #                                        activation, which starts 180 s later
 #                                        on som (it restarts this container)
 #   auto-deploy lock CMD...             CMD under the fleet deploy lock
+#
+# deploy-parallel.sh (the fleet-change-delegation skill) reboots servers
+# through `apply MACHINE reboot` too, with AUTO_DEPLOY_REV (the main it
+# deploys; must be on origin/main) and AUTO_DEPLOY_LOCK_FD (its open
+# descriptor of the held deploy lock).
 #
 # Every apply deploys the toplevel of origin/main at the time of the call
 # (a throwaway worktree, like deploy-parallel.sh), built on som with the
@@ -51,6 +60,11 @@ trap cleanup EXIT
 worktree() { # origin/main in a throwaway worktree: sets wt and rev
   git -C "$repo" fetch -q origin || die "git fetch failed"
   rev=$(git -C "$repo" rev-parse origin/main) || die "no origin/main"
+  if [ -n "${AUTO_DEPLOY_REV:-}" ]; then
+    # deploy-parallel.sh pins the main it decided on; only main's history
+    git -C "$repo" merge-base --is-ancestor "$AUTO_DEPLOY_REV" "$rev" 2>/dev/null || die "AUTO_DEPLOY_REV $AUTO_DEPLOY_REV is not on origin/main"
+    rev=$(git -C "$repo" rev-parse "$AUTO_DEPLOY_REV^{commit}") || die "bad AUTO_DEPLOY_REV"
+  fi
   wt=$(mktemp -d "${TMPDIR:-/tmp}/auto-deploy.XXXXXX")
   git -C "$repo" worktree add -q --detach "$wt" "$rev" || die "worktree failed"
   mkdir -p "$steps"
@@ -71,18 +85,45 @@ loginctl list-sessions --no-legend 2>/dev/null | while read -r s _; do
   echo "desktop=$s user=$(loginctl show-session "$s" -p Name --value) locked=$(loginctl show-session "$s" -p LockedHint --value)"
 done'
 
-# What booting T would change, read on the target (T present there).
+# What booting T would change, read on the target (T present there). The
+# boot parts (kernel, initrd, kernel-modules, kernel-params) are judged by
+# boot_changes below, the fleet's one rule.
 compare='T=$1; B=$(readlink -f /run/booted-system); C=$(readlink -f /run/current-system)
-same() { [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]; }
-same "$B/kernel" "$T/kernel" || echo "CHANGE kernel $(basename "$(dirname "$(readlink -f "$B/kernel")")") -> $(basename "$(dirname "$(readlink -f "$T/kernel")")")"
-same "$B/initrd" "$T/initrd" || echo "CHANGE initrd"
-cmp -s "$B/kernel-params" "$T/kernel-params" || echo "CHANGE kernel-params"
+echo "kernel-version: booted $(basename "$(dirname "$(readlink -f "$B/kernel")")") -> new $(basename "$(dirname "$(readlink -f "$T/kernel")")")"
 for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) $(cd "$C/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null); do
   cmp -s "$C/etc/systemd/system/$f" "$T/etc/systemd/system/$f" 2>/dev/null || echo "CHANGE mount-unit $f"
 done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
 "$T/bin/switch-to-configuration" dry-activate 2>&1 | grep -E "^would (stop|restart|start|reload)|NOT" | cut -c1-400 | head -n 40'
+
+# The fleet's one "reboot needed" rule (../../restart-needed/restart-needed.sh,
+# the taskbar badge's and the alert's): MACHINE TOPLEVEL -> one
+# "CHANGE <part>" line per differing boot part of the booted system vs
+# TOPLEVEL (present on MACHINE), then "REBOOT-NEEDED". Nothing when no
+# reboot is owed; exit 2 when the check itself fails (judge it owed).
+rn_script=@restartNeeded@
+boot_changes() {
+  local why rc
+  why=$(T=60 r "$1" --why /run/booted-system "$2" <"$rn_script")
+  rc=$?
+  case $rc in
+    0) while read -r p; do echo "CHANGE $p"; done <<<"$why"; echo "REBOOT-NEEDED" ;;
+    1) ;;
+    *) echo "CHANGE unknown (restart-needed check failed on $1, rc=$rc)"; echo "REBOOT-NEEDED"; return 2 ;;
+  esac
+}
+# Will MACHINE's root unlock on its own after a reboot (Tang peers from
+# main's config: vit <-> som)? Prints the verdict; exit 1 = no.
+unlock_script=@canAutoUnlock@
+can_auto_unlock() {
+  local peers
+  peers=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$1.config.hyper.selfHeal.bootHealth.tangPeers" \
+    --apply 'ps: builtins.concatStringsSep " " (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
+    { echo "no: evaluating $1's Tang peers failed"; return 1; }
+  # shellcheck disable=SC2086 # one word per peer
+  T=60 r "$1" $peers <"$unlock_script"
+}
 
 build() { # MACHINE -> toplevel path (built or substituted on som, rooted)
   local m=$1 out
@@ -133,15 +174,22 @@ case "$cmd" in
       cb=$(T=30 r "$m" <<<'echo "$(readlink -f /run/current-system) $(readlink -f /run/booted-system)"')
       if [ "$cb" = "$out $out" ]; then echo "up-to-date"; continue; fi
       if [ "${cb%% *}" = "$out" ]; then
-        echo "reboot-pending (runs main, booted an older generation)"
-        T=300 r "$m" "$out" <<<"$compare"
+        # runs main, booted an older generation: owed only if its boot parts differ
+        bc=$(boot_changes "$m" "$out")
+        if [ -n "$bc" ]; then
+          if is_laptop "$m"; then echo "reboot-pending (laptop: Dave's, its taskbar shows Restart Needed)"; else echo "reboot-pending (server: apply $m reboot)"; fi
+          echo "$bc"
+        else
+          echo "up-to-date (booted an older generation with the same kernel, initrd, modules and params)"
+        fi
         continue
       fi
       # present on the target already (an earlier copy): the full comparison
       if T=30 r "$m" "$out" <<<'test -e "$1/nixos-version"' 2>/dev/null; then
+        boot_changes "$m" "$out"
         T=300 r "$m" "$out" <<<"$compare"
       else
-        echo "(closure not on $m yet: kernel/mount/dry-activate comparison happens in apply)"
+        echo "(closure not on $m yet: the boot-parts/mount/dry-activate comparison happens in apply; kernel-modules (NVIDIA) and initrd changes only show there)"
         # main's kernel version vs the booted one (uname -r = modDirVersion)
         echo "new-kernel=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.boot.kernelPackages.kernel.modDirVersion" 2>/dev/null)"
       fi
@@ -155,8 +203,17 @@ case "$cmd" in
     if [ "$action" = reboot ] && is_laptop "$m"; then
       die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed"
     fi
-    exec 7>>"$lock"
-    flock -w 3600 7 || die "the deploy lock $lock is still held after 1 h (an interactive deploy?): not deploying $m"
+    if [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ]; then
+      # deploy-parallel.sh holds the lock and passes its descriptor: flock
+      # on that same open file succeeds at once (on any other it would
+      # wait for the caller, i.e. forever)
+      case $AUTO_DEPLOY_LOCK_FD in *[!0-9]*) die "AUTO_DEPLOY_LOCK_FD must be a number" ;; esac
+      [ "$(readlink -f "/proc/self/fd/$AUTO_DEPLOY_LOCK_FD")" = "$(readlink -f "$lock")" ] || die "AUTO_DEPLOY_LOCK_FD is not $lock"
+      flock -w 3600 "$AUTO_DEPLOY_LOCK_FD" || die "the deploy lock $lock is still held after 1 h: not deploying $m"
+    else
+      exec 7>>"$lock"
+      flock -w 3600 7 || die "the deploy lock $lock is still held after 1 h (an interactive deploy?): not deploying $m"
+    fi
     worktree
     before=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
     echo "$before" | grep -E '^(current|kernel|state|failed)='
@@ -171,17 +228,30 @@ case "$cmd" in
       --to "ssh-ng://root@$m.d?compress=true" "$out" >"$steps/copy-$m.log" 2>&1; then :; else
       tail -n 20 "$steps/copy-$m.log" >&2; die "copying the closure to $m failed: nothing changed on $m"
     fi
-    changes=$(T=300 r "$m" "$out" <<<"$compare")
+    changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
     echo "$changes"
     if [ "$action" = switch ] && echo "$changes" | grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)'; then
       echo "auto-deploy: a live switch of $m would stop network/ssh/mounts or is inhibited: use reboot (or hold $m)" >&2
       exit 3
     fi
-    # kernel changes mean boot + reboot on servers; a laptop switches live
-    # and its taskbar shows Restart Needed until Dave reboots
-    if [ "$action" = switch ] && echo "$changes" | grep -qE '^CHANGE (kernel|initrd|kernel-params)'; then
-      is_laptop "$m" || { echo "auto-deploy: $m's kernel/initrd/params change: use reboot" >&2; exit 3; }
-      echo "$m: kernel changes, switching live; restart pending (Dave's taskbar shows Restart Needed)"
+    # boot-part changes (kernel, initrd, kernel-modules e.g. NVIDIA,
+    # kernel-params) mean boot + reboot on servers, never a live switch: a
+    # new module set under the old kernel breaks drivers (vit, NVIDIA
+    # 2026-12). A laptop switches live and its taskbar shows Restart Needed.
+    if [ "$action" = switch ] && echo "$changes" | grep -qx 'REBOOT-NEEDED'; then
+      is_laptop "$m" || { echo "auto-deploy: $m needs a reboot ($(echo "$changes" | sed -n 's/^CHANGE //p' | tr '\n' ' ')): use reboot" >&2; exit 3; }
+      echo "$m: restart-pending (laptop): switching live; Dave's taskbar shows Restart Needed"
+    fi
+    if [ "$action" = reboot ]; then
+      # self-heal's flag for "may reboot unattended" (off on laptops) wins too
+      ur=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.unattendedReboot" --apply 'b: if b then "1" else "0"' 2>/dev/null)
+      [ "$ur" = 1 ] || die "$m has hyper.selfHeal.unattendedReboot off (or it did not evaluate): never rebooted by a job"
+      # never reboot a server that would wait for a passphrase
+      unlock=$(can_auto_unlock "$m") || {
+        echo "auto-deploy: REBOOT-NEEDED-MANUAL $m: $unlock; nothing changed on $m" >&2
+        exit 7
+      }
+      echo "$m: unlock after reboot: $unlock"
     fi
     upload_vars "$m" || die "uploading $m's secrets failed: nothing switched on $m"
     T=60 r "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
