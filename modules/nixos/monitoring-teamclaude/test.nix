@@ -3,7 +3,7 @@
 # TeamClaude's own usage store, and the ledger behind the usage pages
 # (./ledger.py), plus OAuth exporter, guarded recovery and Grafana queries.
 # checks.x86_64-linux.monitoring-teamclaude in flake.nix.
-{ pkgs, package, oauthRules }:
+{ pkgs, package, teamclaudeRules }:
 pkgs.runCommand "monitoring-teamclaude-test" {
   nativeBuildInputs = [
     pkgs.nodejs
@@ -21,7 +21,9 @@ pkgs.runCommand "monitoring-teamclaude-test" {
   cp ${../teamclaude-gateway/oauth-relogin.mjs} oauth-relogin.mjs
   cp ${../teamclaude-gateway/oauth-test.mjs} oauth-test.mjs
   node --no-warnings oauth-test.mjs ${package}/share/teamclaude/src "$PWD/scratch"
-  python3 ${./test_oauth_rules.py} ${pkgs.writeText "teamclaude-oauth-rules.json" (builtins.toJSON oauthRules)} queries.json
+  python3 ${./test_oauth_rules.py} ${pkgs.writeText "teamclaude-rules.json" (builtins.toJSON teamclaudeRules)} queries.json
   promtool test rules queries.json
+  python3 ${./test_upstream_rule.py} ${pkgs.writeText "teamclaude-rules.json" (builtins.toJSON teamclaudeRules)} upstream.json
+  promtool test rules upstream.json
   touch $out
 ''

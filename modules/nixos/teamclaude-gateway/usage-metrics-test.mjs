@@ -82,4 +82,22 @@ assert.match(text, /^teamclaude_client_tokens_total\{client="alice",account="a@x
 assert.match(text, /^teamclaude_client_unpriced_tokens_total\{client="bob",account="a@x"\} 1000000$/m);
 // Label values are escaped.
 assert.match(render({ [JSON.stringify(['a"b\\c', 'x'])]: { usd: 1e6, unpriced: 0, input: 0, cache_read: 0, cache_write: 0, output: 0 } }), /client="a\\"b\\\\c"/);
+
+// Recent statuses: only rows inside the window count, per status.
+{
+  const { recentStatus, renderRecent, RECENT_MS } = await import(pathToFileURL(script).href);
+  const p = join(tmp, 'recent.usage.db');
+  let t = 500 * H;
+  const st = openUsageStore({ path: p, now: () => t });
+  recordRequest(st, { caller: 'old', account: 'a@x', model: 'claude-opus-5-5', status: 502 });
+  t += RECENT_MS + 1000;
+  for (const status of [200, 502, 502]) recordRequest(st, { caller: 'z', account: 'a@x', model: 'claude-opus-5-5', status });
+  closeUsageStore(st);
+  const db = new DatabaseSync(p, { readOnly: true });
+  const out = renderRecent(recentStatus(db, t + 1000), t + 1000);
+  db.close();
+  assert.match(out, /^teamclaude_requests_recent\{status="502"\} 2$/m);
+  assert.match(out, /^teamclaude_requests_recent\{status="200"\} 1$/m);
+  assert.match(out, new RegExp(`^teamclaude_requests_recent_collected_timestamp_seconds ${Math.floor((t + 1000) / 1000)}$`, 'm'));
+}
 console.log('usage-metrics: ok');

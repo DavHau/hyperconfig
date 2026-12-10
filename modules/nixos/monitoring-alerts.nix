@@ -583,6 +583,28 @@ in
                 summary = "{{ .Labels.instance }} has not reported its recurring tasks for over an hour: nothing watches them";
               })
               (rule {
+                uid = "teamclaude-upstream-failing";
+                title = "TeamClaude cannot reach upstream";
+                # 502 = the gateway answered its clients without an upstream
+                # response (connect timeouts, resets). A quarter of all
+                # requests over 10 min, and at least 20: a single bad stream
+                # or a quiet night does not page; the 2026-12-10 hour of
+                # ETIMEDOUT (35-90 % 502s, 30-65 per 10 min) does. Fresh
+                # exporter values only (5 min timer, see metrics.nix).
+                expr = ''
+                  (
+                    sum by (instance) (teamclaude_requests_recent{instance="${teamclaudeHost}",status="502"}) >= 20
+                    and on (instance)
+                    sum by (instance) (teamclaude_requests_recent{instance="${teamclaudeHost}",status="502"})
+                      / sum by (instance) (teamclaude_requests_recent${teamclaudeSelector}) >= 0.25
+                  )
+                  and on (instance) (time() - teamclaude_requests_recent_collected_timestamp_seconds${teamclaudeSelector} < 900)
+                '';
+                for = "10m";
+                severity = "critical";
+                summary = "TeamClaude on {{ .Labels.instance }} is answering {{ $values.A.Value }} requests per 10 min with 502 (upstream unreachable): agents' turns fail. journalctl -u teamclaude | grep 'Upstream error'; compare with curl to api.anthropic.com as the teamclaude user";
+              })
+              (rule {
                 uid = "teamclaude-oauth-relogin";
                 title = "TeamClaude OAuth needs attention";
                 # One warning per account even when both signals are present.

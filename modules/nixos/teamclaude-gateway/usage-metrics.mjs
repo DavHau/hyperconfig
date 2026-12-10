@@ -16,6 +16,10 @@
 // different order (open hours vs folded totals) would differ in the last
 // bit and make the counter dip, which a reader takes for a reset.
 //
+// It also exports the last 10 minutes' requests by HTTP status
+// (teamclaude_requests_recent), for the "TeamClaude cannot reach upstream"
+// alert (../monitoring-alerts.nix).
+//
 // argv: <teamclaude src dir> <usage db> <state file>
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -119,9 +123,34 @@ export function render(counters) {
   return lines.join('\n') + '\n';
 }
 
+// Requests per HTTP status the gateway answered in the last RECENT_MS, from
+// the raw history (indexed on ts), so an alert sees the gateway failing its
+// clients (502 = it could not reach upstream) without any log scraping.
+// A gauge over a window, not a counter: raw rows are pruned after 90 days.
+// The collection time is exported as a value, so a stale file is detectable.
+export const RECENT_MS = 600_000;
+
+export function recentStatus(db, nowMs) {
+  return db.prepare('SELECT status, count(*) AS n FROM usage WHERE ts > ? GROUP BY status').all(nowMs - RECENT_MS);
+}
+
+export function renderRecent(rows, nowMs) {
+  return [
+    '# HELP teamclaude_requests_recent Requests the gateway answered in the last window, by HTTP status',
+    '# TYPE teamclaude_requests_recent gauge',
+    ...rows.map(r => `teamclaude_requests_recent{status="${esc(r.status ?? 'none')}"} ${r.n}`),
+    '# TYPE teamclaude_requests_recent_window_seconds gauge',
+    `teamclaude_requests_recent_window_seconds ${RECENT_MS / 1000}`,
+    '# TYPE teamclaude_requests_recent_collected_timestamp_seconds gauge',
+    `teamclaude_requests_recent_collected_timestamp_seconds ${Math.floor(nowMs / 1000)}`,
+  ].join('\n') + '\n';
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!existsSync(dbPath)) process.exit(0);
   const db = new DatabaseSync(dbPath, { readOnly: true });
+  const nowMs = Date.now();
+  const recent = recentStatus(db, nowMs);
   const state = load(statePath);
   const rows = db.prepare(`SELECT c.label AS caller, m.label AS model, a.label AS account, h.hour,
       h.input, h.cache_read, h.cache_write, h.output
@@ -131,8 +160,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     JOIN dim a ON a.id = h.account_id
     WHERE h.hour >= ?`).all(state.closedBefore);
   db.close();
-  const { state: next, counters } = accumulate(state, rows, Date.now());
-  process.stdout.write(render(counters));
+  const { state: next, counters } = accumulate(state, rows, nowMs);
+  process.stdout.write(render(counters) + renderRecent(recent, nowMs));
   writeFileSync(statePath + '.tmp', JSON.stringify(next), { mode: 0o600 });
   renameSync(statePath + '.tmp', statePath);
 }

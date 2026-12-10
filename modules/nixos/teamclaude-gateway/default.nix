@@ -357,6 +357,18 @@ in
       configSource = null;
       host = "127.0.0.1";
       openFirewall = false;
+      # Node's happy-eyeballs dialer gives each address only 250 ms before
+      # trying the next, and the timer runs on the event loop: on som, with
+      # the IPv6 default route gone (RA lost) the A record comes first and
+      # the AAAA is unreachable, so any event-loop lag past ~250 ms during a
+      # connect (this gateway logs multi-second stalls) aborts the working
+      # v4 attempt and fails the request with "connect ETIMEDOUT <v4>;
+      # connect ENETUNREACH <v6>". That made most requests 502 from
+      # 2026-12-10 09:17 until v6 returned at 10:07 (before the restart),
+      # while curl as the same user worked.
+      # 2.5 s rides out the stalls; a dead first address still falls over
+      # to the next in 2.5 s (reproduced on som, node 24, both directions).
+      environment.NODE_OPTIONS = "--network-family-autoselection-attempt-timeout=2500";
       serviceConfig = {
         LoadCredential = "config.json:${configFile}";
         AmbientCapabilities = "";
