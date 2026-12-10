@@ -105,6 +105,6 @@ in no borg job (`dave-backup` clients: amy, som), so nothing there is backed up.
 | dave-hermes' `omd2-*/root/work`, `omd2-jobs/{wt,target}`; `agent`'s `~/.cache`; `/var/lib/voice-realtime` | `machines/vit/configuration.nix` |
 
 Also: omp worktrees (`afk-worktree-age-out`), store GC (fast-nix-gc,
-14 days, 2 rollback generations). Not scratch, left to their owners:
+7 days, 2 rollback generations). Not scratch, left to their owners:
 `/var/lib/wakeword` (training inputs, venvs), `/var/lib/speech` (the
 speech service's state), the rest of the homes.
