@@ -153,6 +153,11 @@ class Scan(unittest.TestCase):
         r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {}, runner=lambda *a, **k: (255, ""))
         self.assertEqual(r["failures"], [])
         self.assertEqual(len(r["errors"]), 2)
+        # a command that could not run says why (not "exit None")
+        r = jd.scan(cfg, NOW, list_failed=lambda: "", show=lambda u: {},
+                    runner=lambda *a, **k: (None, "[Errno 2] No such file or directory: 'bash'"))
+        self.assertEqual(len(r["errors"]), 2)
+        self.assertTrue(all("No such file" in e for e in r["errors"]), r["errors"])
 
 
 F = [{"key": "unit:a:1"}, {"key": "cron:b:2"}]

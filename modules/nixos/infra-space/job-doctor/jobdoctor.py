@@ -302,7 +302,8 @@ def scan(cfg, now=None, list_failed=None, show=None, runner=None):
         now = now if fixed_now else time.time()
         try:
             if rc != 0:
-                raise ValueError(f"exit {rc}")
+                # rc None: it could not run at all (out: the OSError)
+                raise ValueError(f"exit {rc}" if rc is not None else f"not run: {out}")
             failures += stale_tasks(json.loads(out), {u["name"] for u in units}, now)
         except ValueError as e:
             errors.append(f"recurring tasks: {e}"[:ERR_MAX])
@@ -312,7 +313,8 @@ def scan(cfg, now=None, list_failed=None, show=None, runner=None):
             rc, out = runner(cmd, timeout=120, stdin=f.read())
         try:
             if rc != 0:
-                raise ValueError(f"exit {rc}")
+                # rc None: it could not run at all (out: the OSError)
+                raise ValueError(f"exit {rc}" if rc is not None else f"not run: {out}")
             failures += cron_failures(json.loads(out), now)
         except ValueError as e:
             errors.append(f"hermes cron: {e}"[:ERR_MAX])

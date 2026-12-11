@@ -59,12 +59,31 @@ let
   scanBin = pkgs.writers.writePython3Bin "job-doctor-scan" { flakeIgnore = [ "E501" ]; } (
     builtins.readFile scanPy
   );
-  scan = pkgs.runCommand "job-doctor-scan-tested" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    cp ${scanPy} jobdoctor.py
-    cp ${./job-doctor/test_jobdoctor.py} test_jobdoctor.py
-    python3 -m unittest -v test_jobdoctor
-    ln -s ${scanBin} $out
-  '';
+  # The scan runs `bash -c` and `ssh` from every unit that calls it
+  # (job-doctor-trigger and job-doctor.service's prompt hook, whose PATH
+  # has neither): it carries its own PATH, so no caller can blind it.
+  scan =
+    pkgs.runCommand "job-doctor-scan-tested"
+      {
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.makeWrapper
+        ];
+      }
+      ''
+        cp ${scanPy} jobdoctor.py
+        cp ${./job-doctor/test_jobdoctor.py} test_jobdoctor.py
+        python3 -m unittest -v test_jobdoctor
+        makeWrapper ${scanBin}/bin/job-doctor-scan $out/bin/job-doctor-scan \
+          --prefix PATH : ${
+            lib.makeBinPath [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.openssh
+              config.systemd.package
+            ]
+          }
+      '';
 
   scanConfig = pkgs.writeText "job-doctor-scan.json" (
     builtins.toJSON {
