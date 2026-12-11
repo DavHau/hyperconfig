@@ -25,7 +25,10 @@ let
   # main's flake.lock as GitHub serves it now (the repo is public), not a
   # local checkout that may lag.
   mainLock = "curl -fsS --max-time 60 https://raw.githubusercontent.com/DavHau/hyperconfig/main/flake.lock";
-  lockAge = input: "${mainLock} | jq -er '.nodes.\"${input}\".locked.lastModified'";
+  # The node the flake's own input points at (root's inputs), not the
+  # node named after it: a dependency's nixpkgs may hold that name
+  # (afk's nixos-unstable tarball did, main's own was nixpkgs_5).
+  lockAge = input: "${mainLock} | jq -er '.nodes[.nodes[.root].inputs.\"${input}\"].locked.lastModified'";
   infraSpace = {
     host = "som";
     container = "infra-space";
