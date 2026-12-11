@@ -136,6 +136,7 @@ in {
               roles.controller.settings.allowedIds = [
                 "2f4e835d67" # stefan's laptop (external)
                 "49278f6f8c" # Roman's laptop computer-a (his own fleet, joins in its config)
+                "9c08b4011b" # Roman's device, requested 2026-12-10, approved by Dave 2026-12-11
               ] ++ map (r: r.ztNodeId) homeNetworks.routers;
             };
             importer.roles.default.extraModules = [
