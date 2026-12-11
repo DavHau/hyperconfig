@@ -66,6 +66,28 @@ unknown() {
   [ "$n" != 0 ]
 }
 
+# The newest message row of the run's sessions (0: none). The gateway's own
+# restart continue is an internal turn with no admission row, so busy()
+# cannot see it; its message rows can.
+last_msg() { q "select coalesce(max(id), 0) from messages where session_id in ($lineage)"; }
+
+# A turn busy() cannot see runs while message rows keep landing: wait
+# until there was none for 90 s and nothing is queued or running.
+wait_quiet() {
+  local last cur quiet=0
+  last=$(last_msg) || return 1
+  while [ "$quiet" -lt 90 ]; do
+    sleep 1
+    cur=$(last_msg) || return 1
+    if [ "$cur" = "$last" ] && ! busy; then
+      quiet=$((quiet + 1))
+    else
+      quiet=0
+      last=$cur
+    fi
+  done
+}
+
 # The newest reply that is the run's report, if any.
 report() {
   local ids id text
@@ -117,6 +139,15 @@ did not finish, and follow the @skill@ skill to the report. End with
 the skill's @verdictTag@ line.@resumeNote@
 EOF
 
+# The gateway instance the run's last turn went to (agent-job.nix); empty:
+# unknown, so a restart is assumed.
+gateway_invocation=${FOLLOW_GATEWAY_INVOCATION:-}
+gateway_restarted() {
+  local cur
+  cur=$(systemctl show -p InvocationID --value "$unit" 2>/dev/null) || return 0
+  [ -z "$gateway_invocation" ] || [ "$cur" != "$gateway_invocation" ]
+}
+
 resumes=0
 while :; do
   wait_idle || { say "cannot read state.db; giving up"; break; }
@@ -131,10 +162,33 @@ while :; do
   fi
   resumes=$((resumes + 1))
   wait_gateway || { say "$unit is not running; giving up"; break; }
+  # A restarted gateway continues a turn its restart cut short by itself
+  # (agent.restart_auto_continue): give it 120 s to start that turn
+  # before sending ours, so the session is not continued twice (only
+  # after a restart: otherwise nobody else continues it). Its
+  # continue writes no admission row: new message rows show it. It counts
+  # as one of the resumes (a session that keeps getting continued, by the
+  # gateway or by automation notices, still ends after max_resumes).
+  base=$(last_msg) || base=
+  picked_up=
+  grace=120
+  gateway_restarted || grace=0  # no restart: nobody else continues it
+  for ((i = 0; i < grace; i++)); do
+    if busy; then picked_up=1; break; fi
+    cur=$(last_msg) || cur=$base
+    if [ -n "$base" ] && [ "$cur" != "$base" ]; then picked_up=1; break; fi
+    sleep 1
+  done
+  if [ -n "$picked_up" ]; then
+    say "the gateway continues the turn itself ($resumes/$max_resumes)"
+    wait_quiet || { say "cannot read state.db; giving up"; break; }
+    continue
+  fi
   if unknown; then
     say "acknowledging the lost turn (hermes sessions discard)"
     "$hermes" sessions discard "$sid" --yes >>"$log" 2>&1 || say "discard failed"
   fi
+  gateway_invocation=$(systemctl show -p InvocationID --value "$unit" 2>/dev/null || true)
   say "no report yet: resuming session $sid ($resumes/$max_resumes)"
   "$hermes" chat -Q --resume "$sid" --query-file "$continue_msg" >>"$log" 2>&1 ||
     say "resumed client exited $?"

@@ -154,6 +154,19 @@ plus the upstream suites next to the changed code, compared with bare v1.0.2.
    0.23 had: background jobs survive, resumed subagents survive any number of
    restarts while they progress, an interrupted chat turn continues once, a
    one-shot client exits 75 on a gateway drop and agent jobs retry/follow.
+   This covers the dashboards too: with `dashboard.sessions: legacy` a
+   Desktop/Web chat's background job runs in the dashboard process, which
+   v1 never made restart-safe (only the supervised gateway); the
+   durability patch makes such a dashboard a restart-safe host (own
+   scope and `processes-dashboard.json`, re-adopted at its next start, the
+   chat reopened for the completion notice).
+   Restart-safe background jobs (gateway and dashboard alike) run in a
+   scope WITHOUT a MemoryMax, as on 0.23: upstream v1 caps every worker
+   scope at min(the service's cgroup limit, RAM/2, 4 GiB), which would
+   OOM-kill the large builds and test runs these jobs exist for; the
+   agent user's own slice (`user@<uid>.service`) still bounds them. Setting
+   `TERMINAL_LOCAL_MEMORY_MAX_MB` in an agent's environment gives them
+   exactly that cap. Other (non restart-safe) workers keep upstream's cap.
    Switch both together, or long background jobs die at the switch and at
    every later restart. The gateway's TimeoutStopSec grows to 180 s (90 s
    drain): a som deploy waits longer for busy agents.
@@ -198,84 +211,170 @@ plus the upstream suites next to the changed code, compared with bare v1.0.2.
 
 ## Switch plan
 
-### Order
+Exact runbook, run from the infra agent (infra-space on som). Every step is
+gated: a step that does not show the expected result stops the switch.
+Bookmarks: `hermes-v1` (the port) with `durability-v1` on top, both rebased
+onto main bde68798 (2026-12-12 11:55).
 
-Hold the nightly `auto-deploy` (04:30 +07 daily, with catch-up: it deploys
-main@origin to EVERY machine incl. som, so once step 1 lands it would switch
-som hours before the snapshot, without Dave's go) and the weekly
-`inputs-bump` (it must not move hermes-agent in parallel; Thursdays ~03:43
-+07) until the switch is done. Both timers run inside the infra-space
-container on som. From infra-space, BEFORE step 1:
-`systemctl stop auto-deploy.timer inputs-bump.timer`; check both are
-inactive (`systemctl is-active auto-deploy.timer inputs-bump.timer`) after
-every som deploy (a som switch re-arms them) and stop them again;
-`systemctl start auto-deploy.timer inputs-bump.timer` only after step 4.
-Alternatively take the som snapshot before landing. The nightly nixpkgs bump does not touch the hermes-agent input. All som agents share one package and one deploy,
-so "batches" on som are not possible from config without a per-agent package
-pin; the order below is by machine.
+What runs where (measured 2026-12-12):
 
-1. Land `hermes-v1` + `durability-v1` on main (one deploy for both: one
-   restart of everyone's agents, not two).
-2. Laptops first (amy, then joy when online and on an unmetered link): the
-   desktop apps only; they talk to som's dashboards, which still run 0.23
-   until step 4 (1.0 app -> 0.23 dashboard chat was probed OK; check on amy
-   right after the switch; if it misbehaves, step 4 follows at once).
-3. vit, nas, other machines: nothing hermes-specific changes there beyond
-   the shared modules (vit: hermes-microvm off; nas: container slots).
-4. som last, in its own run (it restarts every agent, the spaces' hermes,
-   the voice container and infra-space; infra-space restarts the parent's own
-   session). Right before: the ZFS snapshot below.
+| machine | hermes state that migrates | on ZFS |
+|---|---|---|
+| som | every agent `/var/lib/hermes/<agent>` (25), containers `/var/lib/nixos-containers/*` (infra-space, hermes-voice, slots' agents), `/var/lib/hermes-desktop-spaces`, homes, slots | yes (`zroot`) |
+| amy | desktop app (`/home/grmpf/.config/Hermes`, `/home/grmpf/.hermes` "This device" gateway); containers infra-space, hermes-infra, hermes-voice, geninf-space under `/var/lib/containers` | yes (`zroot`) |
+| vit | desktop app of user `v` (`/home/v/.config/Hermes`, `~/.hermes`), `/var/lib/hermes` (41 MB) | no (ext4 on LUKS): copy aside |
+| nas | container `roman` (container slot); no hermes of its own | yes (`rpool`, not the state's dataset) |
+| joy | desktop app (offline at prep time) | check first |
 
-### ZFS snapshots (right before the som switch, and before each laptop)
+### 0. Hold the timers (before anything lands)
 
-Measured 2026-12-12: som `zroot` 1.81T, 395G free (78 %), `zroot/root`
-307G available; amy `zroot` 1.16T free. `zfs-auto-snap` (frequent/hourly)
-already snapshots `zroot/root` on som; the named snapshot is the one the
-rollback uses and that no rotation deletes.
+The nightly `auto-deploy` (04:30 +07, `Persistent=true`: it catches up a
+missed run) deploys main@origin to EVERY machine incl. som: once step 1
+lands it would switch som before the snapshot. `inputs-bump` (Thu ~03:44 +07)
+could move hermes-agent in parallel. Both timers exist only in som's
+infra-space (amy's infra-space has them inactive). Run inside infra-space
+on som (the infra agent's own container; as root via ssh from anywhere):
 
-All agent state on som sits on `zroot/root` itself (`/var/lib/hermes/<agent>`,
-the containers under `/var/lib/nixos-containers/*` incl. infra-space and
-hermes-voice, `/var/lib/hermes-desktop-spaces`), plus the users' homes
-(`zroot/root/home/*`), the container slots (`zroot/root/slots/*`) and the
-geninf space's home (`zroot/root/nobackup/spaces/geninf-space`):
+    ssh som.d nixos-container run infra-space -- systemctl stop auto-deploy.timer inputs-bump.timer
+    ssh som.d nixos-container run infra-space -- systemctl is-active auto-deploy.timer inputs-bump.timer   # inactive inactive
 
-    D=$(date +%Y%m%d-%H%M)
+Also make sure no agent job is running that may deploy or merge (they
+all wait for the deploy lock, but a nixpkgs bump landing between step 1
+and step 5 would ride along in the som deploy):
+
+    ssh som.d nixos-container run infra-space -- systemctl list-units --no-legend --state=active 'nixpkgs-bump.service' 'inputs-bump.service' 'auto-deploy.service' 'cve-watch.service' 'security-audit.service' 'job-doctor.service'   # empty
+
+The nixpkgs bump runs 01:37 +07 (up to 16 h): start the switch outside it,
+or also stop `nixpkgs-bump.timer` for the day.
+
+### 1. Land on main (one merge, one deploy for both)
+
+From a fresh workspace on main (never the main checkout):
+
+    cd /home/infra/hyperconfig && jj git fetch
+    jj log -r 'main@origin..durability-v1' --no-graph -T 'commit_id.short() ++ " " ++ description.first_line() ++ "\n"'   # exactly 2: hermes-v1, durability-v1
+    # main moved since 2026-12-12? rebase first, re-run repo-map + hygiene + the
+    # checks of anything that touched hyperhermes/, infra-space/, spaces/:
+    jj rebase -b durability-v1 -d main@origin
+    jj bookmark set main -r durability-v1 && jj git push -b main
+
+Check: `git -C /home/infra/hyperconfig log --oneline -3 origin/main` shows
+the two commits on top.
+
+### 2. ZFS snapshots of the laptops, then deploy them (amy, then joy)
+
+    D=$(date +%Y%m%d-%H%M); echo $D    # keep it: every rollback command needs it
+    ssh amy.d zfs snapshot -r zroot/root@pre-hermes-v1-$D
+    ssh amy.d zfs list -H -t snapshot -o name | grep -c pre-hermes-v1-$D   # 10 (2026-12-12): zroot/root + 9 children (nix, nobackup/*)
+
+(`-r` is right on amy: its pool is 35 % used; the root holds the app, the
+`.hermes` gateway and the containers' state.) joy (only when online and
+on an unmetered link; skip otherwise, it catches up at its next deploy):
+
+    ssh -o ConnectTimeout=10 joy.d bash -c "'findmnt -no FSTYPE /; zfs list -H -o name 2>/dev/null | head -3'"
+    # zfs: ssh joy.d zfs snapshot -r <root dataset>@pre-hermes-v1-$D
+    # else: ssh joy.d bash -c "'tar -C /home -czf /root/pre-hermes-v1-$D.tgz --ignore-failed-read joy/.config/Hermes joy/.hermes'"
+
+vit (ext4, no snapshots; 45 MB of hermes state):
+
+    ssh vit.d bash -c "'tar -czf /root/pre-hermes-v1-$D.tgz --ignore-failed-read /var/lib/hermes /home/v/.config/Hermes /home/v/.hermes && ls -la /root/pre-hermes-v1-$D.tgz'"
+
+Deploy (the fleet's script; it builds main, one log per machine). First a
+dry run of every machine: main also carries a nixpkgs bump, so a server
+whose kernel changed gets a reboot instead of a live switch (som too:
+scheduled on som, 180 s after its status line); know that before step 4:
+
+    S=/var/lib/hermes/infra/home/skills/infra-space/fleet-change-delegation/scripts/deploy-parallel.sh
+    DEPLOY_DRY_RUN=1 bash $S $TMPDIR/deploy-hv1-dry amy joy vit nas som   # background + notify
+    cat $TMPDIR/deploy-hv1-dry/status   # "<m> decide: ..." (live switch / reboot / restart-pending)
+
+    bash $S $TMPDIR/deploy-hv1-laptops amy joy      # background + notify
+    cat $TMPDIR/deploy-hv1-laptops/status           # amy exit=0 (joy exit=0 or offline)
+
+Verify on amy (Dave's entry points): the Hermes desktop app opens, shows
+the redesigned 1.0 layout, lists som's agents and sends one message to an
+agent on som (still 0.23 until step 4: 1.0 app -> 0.23 dashboard was probed
+OK, issue 5); `ssh amy.d systemctl --failed` has no new hermes unit. If
+the app misbehaves against 0.23, go straight to step 4.
+
+### 3. vit, nas (and the rest of main's machines)
+
+    bash $S $TMPDIR/deploy-hv1-servers vit nas bam edi sgp    # background + notify
+    cat $TMPDIR/deploy-hv1-servers/status   # every line exit=0 / REBOOTED; REBOOT-FAILED stops here
+
+nas: no hermes of its own; the `roman` container slot gets the new
+package at its next start. vit: hermes-infra/hermes-voice containers and
+the desktop app; `ssh vit.d systemctl --failed`.
+
+### 4. som (last, alone): snapshot, then deploy
+
+Pool check (2026-12-12 11:20: `zroot` 1.81T, 260G free, 85 %; `zroot/root` 173G
+available). Abort if `zroot/root` has under 100G available.
+
+    ssh som.d zfs list -H -o avail zroot/root
+
+Snapshot by name, not `-r zroot/root` (that would pin `zroot/root/nix` and
+the `nobackup/*` scratch, 413G of churn, on an 85 % pool):
+
     ssh som.d bash -c "'zfs snapshot zroot/root@pre-hermes-v1-$D zroot/root/nobackup/spaces/geninf-space@pre-hermes-v1-$D && zfs snapshot -r zroot/root/home@pre-hermes-v1-$D && zfs snapshot -r zroot/root/slots@pre-hermes-v1-$D'"
+    ssh som.d zfs list -H -t snapshot -o name | grep -c pre-hermes-v1-$D   # 2 + homes + slots (2026-12-12: 2 + 28 + 8 = 38: home and slots parents included)
 
-Not `-r zroot/root`: that also snapshots `zroot/root/nix` and the
-`nobackup/*` scratch datasets (disko keeps them out of auto-snapshots on
-purpose); on a pool 78 % full a week of nightly bumps plus GC would pin tens
-of GB, and the rollback needs no store snapshot (the old closure stays in
-the system profile). Space cost otherwise: only what changes afterwards.
-Destroy them once the switch has held for a week (`zfs list -t snapshot -o
-name | grep pre-hermes-v1-$D | xargs -n1 zfs destroy`). Check right after
-taking them: `ssh som.d zfs list -t snapshot -o name | grep
-pre-hermes-v1-$D` (root, geninf-space, every home and slot) and `zpool
-list zroot` (free space unchanged).
+Datasets covered: `zroot/root` (every `/var/lib/hermes/<agent>`, the
+containers under `/var/lib/nixos-containers/*` incl. infra-space and
+hermes-voice, `/var/lib/hermes-desktop-spaces`), `zroot/root/home` + its 27
+user homes, `zroot/root/slots` + its 7 slots,
+`zroot/root/nobackup/spaces/geninf-space`. Not: `zroot/root/nix`,
+`zroot/root/nobackup/{scratch,slots,bigfiles,temp,tmp}` (scratch only).
 
-amy (desktop app state under /home/grmpf, on zroot/root):
+Then deploy som alone (it restarts every agent, the spaces' hermes, the
+voice container and infra-space itself, so the deploying session dies
+with it; the script writes som's status first):
 
-    ssh amy.d zfs snapshot -r zroot/root@pre-hermes-v1-$(date +%Y%m%d-%H%M)
+    bash $S $TMPDIR/deploy-hv1-som som     # background + notify; read status after the restart
 
-joy: same command when it is online (`ssh joy.d zfs list` first: if joy is
-not ZFS, copy `~/.config/Hermes` and `~/.hermes` of its user aside instead).
+Verify after som is back (the infra agent's new session):
+
+    ssh som.d bash -c "'systemctl --failed --no-legend; systemctl list-units --no-legend \"hermes-agent-*.service\" | grep -vc running'"   # no new failures; 0 not running
+    ssh som.d bash -s <<'EOF'
+    for f in /var/lib/hermes/*/state/.hermes/state.db; do
+      python3 -c 'import sqlite3,sys; print(sys.argv[1], sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True).execute("select max(version) from schema_version").fetchone()[0])' "$f"
+    done
+    EOF
+    # 35 for every agent that started (32 = not migrated yet)
+
+Then, through the entry points owners use: one Telegram/Zulip message to an
+agent, one dashboard chat in the desktop app on amy (1.0 -> 1.0), one
+spoken request through the Voice PE (voice-gateway -> hermes-voice), and
+one `hermes chat -Q` agent-job run inside infra-space (e.g. start
+`job-doctor.service` by hand; it must finish `Result=success`).
+
+### 5. Release the timers
+
+A som switch re-arms timers: re-check, then start them only now.
+
+    ssh som.d nixos-container run infra-space -- systemctl start auto-deploy.timer inputs-bump.timer
+    ssh som.d nixos-container run infra-space -- systemctl is-active auto-deploy.timer inputs-bump.timer   # active active
+
+Keep the snapshots a week, then (same `$D`):
+
+    ssh som.d bash -c "'zfs list -H -t snapshot -o name | grep @pre-hermes-v1-$D | xargs -rn1 zfs destroy'"
+    ssh amy.d bash -c "'zfs list -H -t snapshot -o name | grep @pre-hermes-v1-$D | xargs -rn1 zfs destroy'"
+    ssh vit.d rm -f /root/pre-hermes-v1-$D.tgz
 
 ### Rollback
 
 The state.db migration (schema 32 -> 35) is one-way in practice: a 0.23
 hermes reading a 35 db refuses session deletes ("state.db was upgraded by a
 newer Hermes ... Downgrading is unsupported"). So a rollback is code AND
-state:
+state, in this order: never start 0.23 on migrated databases, and stop
+every writer before restoring.
 
-Order matters: never start 0.23 on the migrated (schema 35) databases, and
-stop everything that can write into the agents' homes before restoring.
-
-1. Stop every writer on som (agent and dashboard units, the dashboards'
-   forward sockets and pending units, which would start a dashboard again,
-   and each agent's background job scopes in its user manager); restore the
-   state from the snapshot file-level (never `zfs rollback zroot/root`: that
-   rolls back the whole OS root, every other service's data and the nix db
-   with it):
+1. Hold the timers again (step 0). On som stop every writer (agent and
+   dashboard units, the dashboards' forward sockets and pending units, which
+   would start a dashboard again, each agent's background job scopes) and
+   restore file-level from the snapshot. Never `zfs rollback zroot/root`:
+   that rolls back the whole OS root, every other service's data and the
+   nix db with it.
 
        ssh som.d bash -s <<'EOF'
        S=pre-hermes-v1-<D>
@@ -286,23 +385,29 @@ stop everything that can write into the agents' homes before restoring.
          systemctl --user -M "$u@" stop 'hermes-worker-*.scope' 'hermes-bg-*.scope' 2>/dev/null || true
          rsync -aHAX --delete /.zfs/snapshot/$S${a%/}/ ${a%/}/
        done
+       for c in hermes-voice; do   # + any space/slot container whose hermes state must go back
+         nixos-container stop $c
+         rsync -aHAX --delete /.zfs/snapshot/$S/var/lib/nixos-containers/$c/ /var/lib/nixos-containers/$c/
+       done
        EOF
 
-   Containers (infra-space, hermes-voice, other spaces): stop the container,
-   rsync `/var/lib/nixos-containers/<c>/var/lib/hermes` (and the guest
-   homes' `.hermes`) from `/.zfs/snapshot/$S/...`; leave it stopped until
-   step 2. Homes and slots have their own datasets: `zfs rollback
-   zroot/root/home/<user>@$S` only if that user's home holds hermes state
-   that must go back (it also drops their other changes since the snapshot:
-   ask the owner).
-2. Then revert the merge on main (`jj revert` / `git revert` of the
-   hermes-v1 and durability-v1 commits) and deploy som: it starts 0.23 on
-   the restored schema-32 databases (and the stopped containers). Laptops:
-   deploy the revert too, and restore `~/.hermes` of the app user from its
-   snapshot first (the "This device" gateway migrated its own state.db).
-3. Anything that happened between switch and rollback (new chats, cron runs)
-   is lost from the restored homes; export it first if it matters
-   (`hermes sessions export`).
+   infra-space itself: restore its `/var/lib/hermes` the same way from a
+   session outside it (`ssh som.d` from amy), container stopped. Homes and
+   slots have their own datasets: `zfs rollback
+   zroot/root/home/<user>@$S` only if that home holds hermes state that
+   must go back (it also drops the owner's other changes since: ask them).
+2. Revert on main (`jj revert -r <durability-v1 commit> -r <hermes-v1
+   commit>` from a workspace on main, push), then deploy som with
+   `deploy-parallel.sh ... som`: it starts 0.23 on the restored schema-32
+   databases; start the stopped containers. Laptops: restore first
+   (amy: stop the app, `rsync -aHAX --delete
+   /.zfs/snapshot/pre-hermes-v1-<D>/home/grmpf/.hermes/ /home/grmpf/.hermes/`
+   and the same for `.config/Hermes`; vit: untar
+   `/root/pre-hermes-v1-<D>.tgz` with the app stopped), then deploy the
+   revert to them.
+3. Anything between switch and rollback (new chats, cron runs) is lost from
+   the restored homes; export it first if it matters (`hermes sessions
+   export`). Release the timers (step 5).
 
 ### Expected downtime
 
@@ -337,10 +442,17 @@ hermes-voice container (a spoken request in that window fails once).
 | som / amy / joy toplevels | see Test evidence |
 | hyperhermes + fleet checks | see Test evidence |
 | smoke gateway on som | done (bare + patched) |
-| independent review | joint review (hermes-v1 + durability-v1): request-changes; majors fixed (dashboard background jobs on durability-v1; auto-deploy hold, rollback order, snapshot scope here), minors listed under "Known minor issues" |
+| independent review | joint review (hermes-v1 + durability-v1): request-changes; majors fixed (dashboard background jobs on durability-v1; auto-deploy hold, rollback order, snapshot scope here), minors listed under "Known minor issues"; delta review of the dashboard-host fix: request-changes (1 major, 1 medium, 3 minor), all fixed; its re-review: approve, its minors fixed (reconcile race, wait released at hand-over, gateway signal test, dashboard host requires a user systemd), two latent nits listed below |
 | switch | waits for Dave's go |
 
 ## Known minor issues (joint review, not blocking)
+
+- (delta re-review, latent) A host that set the restart-safe shutdown flag
+  but then kept running would leave jobs ending afterwards unreported until
+  its next restart; every current SIGTERM/SIGINT path exits.
+- (delta re-review) A restart-safe job's completion queued in memory just
+  before the stop, whose chat is not open, dies with the process (its
+  result stays in `logs/process-results`); pre-existing upstream gap.
 
 - agent-job follower still infers "continue picked up / done" from message
   rows: a continue silent in one long tool call for > 90 s can get a second
@@ -387,6 +499,49 @@ recorded the exit status of `date`, not of the build; corrected).
 | smoke gateway on som (bare + patched 1.0.2) | state.db 32->35 (davhau-bot copy 129 MB in 2.1 s, counts unchanged), chat, cron, dashboard WS, 38 cron jobs of 8 agents load, dashboard subagent auto-resume |
 | desktop app probes (headless, real app, throwaway dashboards) | chat OK: 1.0->1.0, 1.0 app->0.23 dashboard, 0.23 app->1.0 dashboard (issue 5) |
 
-Results of the durability-v1 re-runs (infra-space, restart-durability,
-resume with the dashboard background-job subtest) are in that branch's copy
-of this table.
+durability-v1 re-runs (`logs/rerun5/`, on the durability-v1 tree after the
+joint review's dashboard background-job fix; summary lines carry each log's
+last line):
+
+| check | result |
+|---|---|
+| restart-durability-tests (patch unit tests incl. the dashboard host) | `rerun5/restart-durability-tests.log` exit=0 (06:18) |
+| resume (incl. the re-added dashboard background-job subtest) | `rerun5/resume.log` exit=0 (06:49; the job ran in `hermes-worker-*.scope` under the user manager, outlived the dashboard restart, was re-adopted and its one completion notice reached the reopened chat) |
+| infra-space (incl. cve-watch, follower fix) | `rerun5/infra-space.log` exit=0 (07:00; the first run failed on the guest-switch subtest: v1 `hermes sessions list` hides `-Q` sessions without `--all`, test fixed; cve-watch passed) |
+| restart-durability (container, cases a-d) | `rerun5/restart-durability.log` exit=0 (06:42) |
+
+durability-v1 re-runs after the delta review of the dashboard host
+(`logs/rerun6/` on patch b4a0a5fd; `logs/rerun7/` on the final patch after the re-review's minors; fixes: re-adopted jobs that already ended reopen their chat,
+hand-over of jobs ending during a shutdown, no MemoryMax for restart-safe jobs,
+per-home checkpoints; +6 unit tests, dashboard-pending stale-guard test):
+
+| check | result |
+|---|---|
+| restart-durability-tests (incl. test_restart_safe_dashboard_handover.py, dashboard-pending guard) | `rerun6/restart-durability-tests.log` exit=0 (08:51) |
+| restart-durability (container, cases a-d) | `rerun6/restart-durability.log` exit=0 (08:57) |
+| resume (incl. the dashboard background-job subtest) | `rerun6/resume.log` exit=0 (09:07) |
+| restart-durability-tests, final patch | `rerun7/restart-durability-tests.log` exit=0 (09:55, "27 passed, 1 warning in 19.16s") |
+| restart-durability, final patch | `rerun7/restart-durability.log` exit=0 (10:03, "test script finished in 204.19s") |
+| resume, final patch (incl. the dashboard background-job subtest) | `rerun7/resume.log` exit=0 (10:19, "test script finished in 457.39s"; re-run after a host restart killed the first attempt) |
+
+After the rebase onto main (2026-12-12; `logs/rebase/` on 70eb9050 =
+main f3fddca7 + both commits, `logs/rebase2/` on main 21ffa851 + both
+commits). A log whose only line before `exit=0` is the dirty-tree warning
+built nothing: that output was already in the store, i.e. main changed none
+of its inputs and the earlier pass stands.
+
+| check | result (log, last line) |
+|---|---|
+| patches vs pinned source (x6p1jpwx) | 38 wheel patches `-F0` apply; 10 desktop patches applied in order with `-F0`: 0 fuzz, 0 offsets |
+| hermes-agent, hermes-desktop | `rebase/` and `rebase2/` exit=0 |
+| hygiene, repo-map | exit=0 ("hygiene: ok (1 known violations in the baseline)", "repo-map: up to date") |
+| amy, joy, vit, nas, som toplevels | `rebase/` exit=0 each (som via vm-gate, alone) |
+| restart-durability-tests, resume, restart-durability | `rebase/` exit=0 (unchanged derivations, rerun7 pass stands) |
+| spaces (main changed it: afk/omp durability) | `rebase/spaces.log` exit=0 ("test script finished in 397.05s") |
+| core | `rebase/core.log` exit=0 ("test script finished in 834.18s") |
+| hermes-wheel-libs | `rebase/` exit=0 |
+| infra-space | `rebase/infra-space.log` exit=1: memberB's backdoor shell went away 92 s in, during boot, before any subtest (BrokenPipe in `wait_for_unit`; no OOM on som); a VM flake. Re-run: see `rebase2/infra-space.log` |
+| on main 21ffa851 (`rebase2/`): hygiene, repo-map, hermes-agent, hermes-desktop | exit=0 each |
+| infra-space, re-run on 21ffa851 | `rebase2/infra-space.log` exit=0 (11:49) |
+| amy, joy, vit, nas, som toplevels on 21ffa851 | `rebase2/` exit=0 each (11:49-11:52) |
+| rebased onto main bde68798 (voice-sophon/default.nix only, som): hygiene, repo-map, som toplevel (`rebase3/`) | exit=0 each (11:52-11:54) |

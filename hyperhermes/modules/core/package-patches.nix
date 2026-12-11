@@ -89,5 +89,13 @@
     # failed startup resumes are retried. After the resume and notify
     # patches (session_auto_continue.py, agent_notify.py).
     ./patches/hermes-resume-long-sessions.patch
+    # Last: nothing a gateway restart stops is lost. Background jobs
+    # outlive a graceful stop (re-adopted with output, exit status and
+    # completion notice), a subagent's auto-resume budget is refunded
+    # while it makes progress and the resumed child is told what the
+    # restart did, a chat turn a restart cut short continues once
+    # (agent.restart_auto_continue), and a one-shot client whose turn the
+    # gateway dropped exits 75.
+    ./patches/hermes-restart-durability-v1.patch
   ];
 }

@@ -1,0 +1,2479 @@
+hermes v1.0.2: nothing a graceful or crash restart of the gateway stops is
+lost. Background jobs survive it, an automatically resumed subagent
+survives any number of restarts while it makes progress (knowing what the
+restart did to its background processes and its own subagents), a chat
+turn a restart cut short continues by itself once, and a one-shot client
+whose turn the gateway dropped exits 75 instead of 1.
+
+1. Background jobs (terminal.background_restart_safe, default false).
+   v1.0.2 runs a supervised gateway's background jobs in their own
+   hermes-worker-<id>.scope and re-adopts them from processes.json, but
+   only after a crash: every graceful stop (each deploy, a unit restart)
+   killed them all (gateway/run_shutdown.py _stop_kill_tool_subprocesses
+   -> kill_all(source="gateway_shutdown"), persist_on_release included,
+   then each agent's close), and a re-adopted pipe job had lost its output
+   and exit status. With the option on, a supervised gateway on Linux
+   gives each non-PTY local job a log-backed output
+   (logs/process-output/<id>.log plus the exit file its shell writes: the
+   managed-worker contract, process_registry_output_log.prepare_output_log),
+   marks it restart_safe (checkpointed), and from the start of its stop
+   (begin_host_shutdown in _stop_begin_teardown) its kill sweeps and agent
+   closes leave such jobs running. The next gateway re-adopts them through
+   the upstream recover_from_checkpoint, tails the same log and sends the
+   normal completion notice. A job that a container or host restart killed
+   is reported lost. A re-adopted job of a session also survives that
+   session's later close; a finished subagent's own jobs still go with
+   it. Explicit stops (process_manage kill, /stop) kill as before; PTY
+   jobs cannot outlive their terminal.
+   A legacy dashboard (dashboard.sessions: legacy) runs its chats' jobs
+   itself and is no supervised gateway, so v1 gave them nothing of this
+   and every dashboard restart killed them. When it runs its own chats
+   under systemd it becomes a restart-safe host too
+   (process_registry_restart.enable_dashboard_host): the same scope, log
+   and spare-on-exit (its SIGTERM path, session_reaper), its own
+   checkpoint processes-dashboard.json (the gateway rewrites
+   processes.json at its boot), re-adoption at its start before the
+   startup resume, which reopens the sessions a re-adopted job reports to
+   (every re-adopted notify job's session, also when the job had already
+   ended while no dashboard ran: its log reader finishes it within a
+   moment, and the notice needs that session; owner_session_keys).
+   Hand-over: from the stop signal on (the gateway's signal handler and
+   first stop phase, the dashboard's SIGTERM wrapper ahead of its drain),
+   a restart-safe job that ends is NOT finished by the exiting process
+   (its notice would be queued in memory that is about to die and its
+   checkpoint entry dropped): its reader stops, the entry and the exit
+   file stay, and the next host reports it once
+   (process_registry_restart.hand_over_at_shutdown).
+   A restart-safe job's scope gets no MemoryMax (0.23 behaviour: upstream
+   caps every worker at min(cgroup, RAM/2, 4 GiB), which kills a large
+   build); TERMINAL_LOCAL_MEMORY_MAX_MB still sets one. Each profile
+   home's checkpoint lists only the restart-safe jobs whose log is in
+   that home, and a dashboard host adopts only log-backed entries, so a
+   multi-profile host never adopts another profile's job without its log.
+
+2. Subagents (delegation.auto_resume, upstream opt-in).
+   - Upstream spends one of MAX_AUTO_ATTEMPTS (2) and runs the auto_resume
+     deadline from the child's FIRST stop for every restart, so a long
+     child that keeps working across deploys was given up after its
+     second restart. A run that a graceful gateway stop interrupted after
+     >= 2 API calls now gets its attempts and deadline back (auto_refunds,
+     capped at 20); a run that makes no progress still runs out
+     (resumable._refund_progress).
+   - The resumed child is told what the restart did to its background
+     processes (kept running and re-adopted / finished meanwhile / killed:
+     check before re-running), recorded at its stop (restart_processes),
+     and which of its own subagents (nested children, never auto-resumed
+     upstream) wait to be continued with action='continue' instead of
+     ending BLOCKED on the delegate_task call that has no result
+     (resumable.restart_note, appended to the continue message in
+     continuation._start).
+
+3. Chat turns (agent.restart_auto_continue, default false).
+   Upstream settles a person's turn a SIGTERM interrupts (restart_drain_
+   timeout 0) as interrupted, "will not be run again, send it again"; one
+   a SIGKILL or crash cut short stays `unknown` and pauses that session's
+   queue until /discard. Its startup auto-resume never ran for canonical
+   sessions: holds_admission matched ANY admission row, settled ones too.
+   With the option on (gateway/restart_auto_continue.py):
+   - holds_admission counts only open rows (queued, started, unknown);
+   - at boot a person's `unknown` turn whose session the dead process had
+     marked active is resolved interrupted (the /discard resolution, with
+     a transcript notice), its marker cleared, its session marked
+     resume_pending, so its queue runs again;
+   - the startup auto-resume continues each interrupted turn ONCE
+     (.restart_auto_continued.json, cleared when a turn of the session
+     completes): a continue a restart cuts short again waits for the
+     person's next message, which still carries the recovery note;
+   - the continue is upstream's empty internal turn with upstream's
+     recovery note (a tool call with no recorded result has an unknown
+     effect: inspect state before retrying, never blindly re-run it);
+   - the interrupt notice says the turn continues instead of "send it
+     again". Unattended rows keep upstream's handling.
+
+4. One-shot clients (always on). `hermes chat -Q`/`-z` exit 75
+   (EX_TEMPFAIL) instead of 1/130 when the gateway dropped the turn: its
+   connection went away (failure_reason gateway_connection) or the
+   owner's restart/shutdown interrupted it (the owner-stop notice on
+   message.complete -> failure_reason gateway_restart). Wrappers retry
+   or follow the session instead of booking a failed run.
+
+Tests: tests/tools/test_background_restart_safe.py,
+tests/tools/test_restart_safe_dashboard_handover.py (job ending during the
+old host's shutdown reported once by the next; lost after a reboot; two
+profiles; no MemoryMax; PTY job killed),
+tests/tools/test_subagent_restart_durability.py (both fail on plain
+v1.0.2), tests/gateway/test_restart_auto_continue.py (real SQLite
+admission store and startup resume pass), tests/hermes_cli/
+test_gateway_drop_exit_code.py; the package build drops tests/
+(filterdiff). Verified live on a throwaway gateway (fake LLM, fake
+ntfy platform): SIGTERM and SIGKILL mid-turn -> the turn continues once
+after the restart and a follow-up message is answered (upstream: no
+continue; after SIGKILL the follow-up waits for /discard); `hermes chat
+-Q` exits 75 on a mid-turn SIGTERM.
+
+Generated on top of hermes-v1's ported patch stack (applied last).
+diff --git a/agent/client_lifecycle.py b/agent/client_lifecycle.py
+index 8c2e7ffc73..ebabb2905b 100644
+--- a/agent/client_lifecycle.py
++++ b/agent/client_lifecycle.py
+@@ -193,6 +193,11 @@ class ClientLifecycleMixin:
+                     # user can still stop it on purpose via process_manage kill.
+                     if process.get("persist_on_release"):
+                         continue
++                    # hyperhermes: a restart-safe job outlives the gateway's exit, and one re-adopted after a
++                    # restart outlives the reopened session's close (terminal_backends/process_registry_restart.py).
++                    from terminal_backends.process_registry_restart import survives
++                    if survives(process_registry, process, "agent_close"):
++                        continue
+                     process_registry.kill_process(
+                         process["session_id"], source="agent_close", consume_output=True,
+                     )
+diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
+index 77e55fa5b9..b44bd26466 100644
+--- a/agent/subagents/continuation.py
++++ b/agent/subagents/continuation.py
+@@ -184,6 +184,13 @@ def _start(
+         if err:
+             return None, err
+         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
++        if record is not None:
++            # hyperhermes: tell the resumed child what the restart did to its background processes and which of
++            # its own subagents wait to be continued (agent/subagents/resumable.py restart_note).
++            from agent.subagents.resumable import _db_path_for, restart_note
++            with contextlib.suppress(Exception):
++                if note := restart_note(record, _db_path_for(parent_agent)):
++                    task_list = [{"goal": message + note}]
+         live_home = _parent_live_home(parent_agent)
+         live_id, writers, paths = create_live_transcripts(
+             task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index 04db93d680..9b116b50f2 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -298,7 +298,9 @@ def record_start(run: Any) -> None:
+     auto = {"auto_attempts": int(earlier.get("auto_attempts") or 0), "auto_off": earlier.get("auto_off")
+             or ("the parent continued it itself" if origin == "continue" else None),
+             # The automatic-resume deadline counts from the FIRST stop, across every resumed run.
+-            "auto_first_stopped_at": earlier.get("auto_first_stopped_at")}
++            "auto_first_stopped_at": earlier.get("auto_first_stopped_at"),
++            # hyperhermes: how often a restart gave this child its attempt back (capped, _MAX_REFUNDS).
++            "auto_refunds": int(earlier.get("auto_refunds") or 0)}
+     durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
+                                "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
+                                "auto": auto}
+@@ -315,6 +317,10 @@ def record_start(run: Any) -> None:
+             owners.discard("")
+             record = {**prev, **spec, **_owner_identity(), "subagent_id": sid,
+                       "delegation_id": getattr(child, "_delegation_id", None), "owners": sorted(owners),
++                      # hyperhermes: the subagent that dispatched this one (None: a top-level child), so a
++                      # resumed orchestrator is told about its OWN workers only (restart_note).
++                      "parent_subagent_id": getattr(child, "_parent_subagent_id", None)
++                      or prev.get("parent_subagent_id"),
+                       # The async unit whose ledger row reports this run (``<call>-k`` with independent completions).
+                       "unit_id": getattr(child, "_delegation_unit_id", None),
+                       "start_cwd": start_cwd, "cwd": durable["cwd"], "worktree": prev.get("worktree")
+@@ -441,6 +447,8 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+     state, mode, next_at = classify(entry, stop_cause_live(run))
+     if state == "resumable":
+         entry["resume_mode"] = mode
++        # hyperhermes: a restart that stops a run which made progress costs it no automatic attempt.
++        _refund_progress(run, durable, entry)
+         if getattr(run.child, "_delegation_unit_id", None) and not durable["auto"]["auto_off"]:
+             from agent.subagents.auto_resume import promise
+             from agent.subagents.auto_resume import gave_up, gave_up_line
+@@ -454,6 +462,106 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+                 durable["gave_up"] = reason
+ 
+ 
++# ── restarts (hyperhermes) ─────────────────────────────────────────────────
++# Upstream counts every automatic attempt against one budget for the child's whole life (MAX_AUTO_ATTEMPTS, and
++# delegation.auto_resume_deadline_minutes from its FIRST stop): a long child that keeps working across deploys was
++# given up after its second restart or six hours, however much it had done in between. A gateway restart is not the
++# child's failure: a run that a graceful gateway shutdown stopped after it made progress gets its attempt back and its
++# deadline restarted from this stop. A child that never gets anywhere (killed again before its first tool round
++# finished) still spends attempts, and the refunds are capped, so a resume that crashes the gateway cannot loop.
++_REFUND_MIN_API_CALLS = 2
++_MAX_REFUNDS = 20
++
++
++def _refund_progress(run: Any, durable: dict[str, Any], entry: dict[str, Any]) -> None:
++    if stop_cause_live(run) != GATEWAY_SHUTDOWN:
++        return
++    _note_processes(run, durable)
++    auto = durable.get("auto")
++    if not isinstance(auto, dict) or not (int(auto.get("auto_attempts") or 0) or auto.get("auto_first_stopped_at")):
++        return
++    try:
++        calls = int((run.child.get_activity_summary() or {}).get("api_call_count") or 0)
++    except Exception:
++        calls = 0
++    refunds = int(auto.get("auto_refunds") or 0)
++    if calls < _REFUND_MIN_API_CALLS or refunds >= _MAX_REFUNDS:
++        return
++    auto.update(auto_attempts=0, auto_first_stopped_at=None, auto_refunds=refunds + 1)
++    durable["refunded"] = True
++
++
++def _note_processes(run: Any, durable: dict[str, Any]) -> None:
++    """The child's background processes at its stop: the ones the restart leaves running (restart-safe, re-adopted by
++    the next gateway) and the ones the shutdown killed (its kill sweep runs before the children stop). Kept on the
++    record; the continue names them to the resumed child."""
++    try:
++        from terminal_backends.process_registry import process_registry
++        from agent.subagents.redaction import redact_child_text
++        with process_registry._lock:
++            owned = [s for s in (*process_registry._running.values(), *process_registry._finished.values())
++                     if s.owner_task_id == run.child_task_id and (
++                         not s.exited or s.termination_source in ("gateway_shutdown", "agent_close"))]
++        durable["processes"] = [
++            {"session_id": s.id, "command": redact_child_text(s.command, force=True)[:300], "cwd": s.cwd or "",
++             "survives": bool(getattr(s, "restart_safe", False)) and not s.exited} for s in owned[:20]]
++    except Exception:
++        logger.debug("could not note the stopped child's background processes", exc_info=True)
++
++
++def restart_note(record: dict[str, Any], db: Any = None) -> str:
++    """What a resumed child is told about the run a restart stopped: its background processes (which kept running
++    and are tracked again, which died), and the subagents it had itself started that are waiting to be continued."""
++    lines = []
++    procs = record.get("restart_processes") if isinstance(record.get("restart_processes"), list) else []
++    if procs:
++        try:
++            from terminal_backends.process_registry import process_registry
++        except Exception:
++            process_registry = None
++        for p in procs:
++            if not isinstance(p, dict):
++                continue
++            live = process_registry.get(str(p.get("session_id") or "")) if process_registry is not None else None
++            if live is not None and live.exited and live.completion_reason in ("lost", "killed"):
++                live = None  # the shutdown killed it, or its scope died too (a container restart, a reboot)
++            if live is not None and not live.exited:
++                lines.append(f"- {p.get('session_id')} kept running through the restart and is yours again "
++                             f"(process_manage poll/wait/kill work as before): {p.get('command')!r}")
++            elif live is not None:
++                lines.append(f"- {p.get('session_id')} finished while you were stopped (exit {live.exit_code}); "
++                             f"read its result with process_manage log: {p.get('command')!r}")
++            else:
++                lines.append(f"- {p.get('session_id')} was KILLED by the restart (cwd {p.get('cwd') or '?'}); check "
++                             f"what it already did before starting it again: {p.get('command')!r}")
++    kids = _stopped_children(record, db)
++    if kids:
++        lines.append("Subagents you had dispatched were stopped with you and keep their own conversations. Do not "
++                     "re-dispatch them and do not report them as blocked: continue each one with "
++                     "delegate_task(action='continue', subagent_id=..., message='You were stopped by a restart; "
++                     "continue where you left off.'), then wait for their results as before: "
++                     + ", ".join(f"{k['subagent_id']} ({str(k.get('goal') or '')[:80]!r})" for k in kids))
++    if not lines:
++        return ""
++    return "\n\n[System note on the restart:\n" + "\n".join(lines) + "]"
++
++
++def _stopped_children(record: dict[str, Any], db: Any) -> list[dict[str, Any]]:
++    """This child's own subagents (an orchestrator's workers) left resumable by the same stop: nested children are
++    never resumed automatically (their parent joined them inside its turn), so their parent continues them.
++    Only DIRECT children (``parent_subagent_id``, recorded since this patch, which also brings these records):
++    ``owners`` holds every ancestor session, so matching on it would also list the workers' own workers, which
++    their middle worker continues itself (a double continue)."""
++    me = record.get("subagent_id")
++    if not me:
++        return []
++    def read(ledger):
++        rows = ledger.list_auto_resume_candidates()
++        return [{"subagent_id": r.subagent_id, "goal": (r.document or {}).get("goal")} for r in rows
++                if r.subagent_id != me and (r.document or {}).get("parent_subagent_id") == me]
++    return list(_write(db, read) or []) if db is not None else []
++
++
+ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+     """The child's run ended and its resources are closed: its outcome, resume mode, last cwd and pins."""
+     durable = getattr(run.child, "_delegate_durable", None)
+@@ -475,6 +583,16 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+             record["auto_promised"] = bool(durable.get("promised"))
+             if durable.get("gave_up"):
+                 record["auto_gave_up"] = record["auto_note"] = durable["gave_up"]
++            # hyperhermes: what the restart did to its background processes, and its own budget after a refund.
++            # Replaced at every stop (dropped when this stop recorded none), so a later continue never repeats
++            # an older restart's note.
++            if durable.get("processes") is not None:
++                record["restart_processes"] = durable["processes"]
++            else:
++                record.pop("restart_processes", None)
++            if durable.get("refunded"):
++                record.update({k: durable["auto"][k] for k in ("auto_attempts", "auto_first_stopped_at",
++                                                               "auto_refunds")})
+             if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored):
+                 return True
+         return None
+diff --git a/gateway/restart_auto_continue.py b/gateway/restart_auto_continue.py
+new file mode 100644
+index 0000000000..4c284e84de
+--- /dev/null
++++ b/gateway/restart_auto_continue.py
+@@ -0,0 +1,175 @@
++"""hyperhermes: a chat turn a gateway restart cut short continues by itself, once.
++
++Upstream v1 settles a person's turn that a SIGTERM interrupts as ``interrupted`` ("will not be run
++again, send it again"), and one a SIGKILL or crash cut short stays ``unknown`` and pauses the
++session's FIFO until /discard. The startup auto-resume (``_schedule_resume_pending_sessions``)
++existed, but it skipped every session with ANY admission row, terminal ones included, so every
++canonical session.
++
++With ``agent.restart_auto_continue: true``:
++
++* ``holds_admission`` counts only open rows (queued, started, unknown): a session whose turns are
++  all settled is no longer held, so the startup auto-resume continues an interrupted turn.
++* A person's ``unknown`` turn the dead process left marked active (it was running, not merely
++  queued) is resolved ``interrupted`` at boot through the same fenced resolution /discard uses,
++  and its session is marked ``resume_pending`` (``restart_interrupted``), so it continues too and
++  the messages queued behind it run instead of waiting for a human.
++* Each interrupted turn is auto-continued ONCE: an auto-continue that a restart interrupts again
++  is not continued a second time (a restart loop, a turn that restarts its own gateway); the
++  session keeps ``resume_pending``, so the person's next message continues it with the note.
++* The continue turn carries upstream's recovery note: tool calls with no recorded result have an
++  unknown effect; inspect state before retrying, never blindly re-run a non-read-only call.
++
++Off (the upstream default), every path behaves exactly as upstream.
++"""
++from __future__ import annotations
++
++import logging
++import threading
++from pathlib import Path
++
++logger = logging.getLogger("gateway.run")
++
++OPEN_ADMISSION_STATUSES = frozenset({"queued", "started", "unknown"})
++RUNNING_ADMISSION_STATUSES = frozenset({"started", "unknown"})
++# Sessions whose continue waits for the turns queued before it (a completion notice, a message
++# that arrived during the restart): their FIFO runs first, the continue right after.
++_DEFERRED: set[str] = set()
++_COUNTS_FILE = ".restart_auto_continued.json"
++_LOCK = threading.Lock()
++
++CONTINUE_RESTART_NOTICE = ("Gateway restarting: this turn was interrupted. Hermes continues it once it is back; "
++                           "if it does not, send your message again.")
++CONTINUE_SHUTDOWN_NOTICE = ("Gateway shutting down: this turn was interrupted. Hermes continues it once it is "
++                            "back; if it does not, send your message again.")
++LOST_TURN_NOTICE = ("This turn was cut short by a gateway restart. Hermes continues it now; steps whose result "
++                    "is not recorded above are checked before anything is retried.")
++
++
++def enabled(config: dict | None = None) -> bool:
++    """``agent.restart_auto_continue`` of the gateway's effective config (False on any error)."""
++    try:
++        if config is None:
++            from gateway.run import _load_gateway_config
++            config = _load_gateway_config()
++        agent = config.get("agent") if isinstance(config, dict) else None
++        return bool(isinstance(agent, dict) and agent.get("restart_auto_continue") is True)
++    except Exception:
++        return False
++
++
++def _counts_path() -> Path:
++    from gateway.run import _hermes_home
++    return Path(_hermes_home) / _COUNTS_FILE
++
++
++def claim_auto_continue(session_key: str) -> bool:
++    """True (and recorded) when *session_key*'s interrupted turn has not been auto-continued yet."""
++    from utils import atomic_json_write, read_json_or_empty
++    path = _counts_path()
++    with _LOCK:
++        counts = read_json_or_empty(path)
++        if int(counts.get(session_key) or 0) >= 1:
++            return False
++        counts[session_key] = int(counts.get(session_key) or 0) + 1
++        try:
++            atomic_json_write(path, counts, indent=None)
++        except Exception:
++            logger.warning("Could not record the auto-continue of %s; not auto-continuing it", session_key,
++                           exc_info=True)
++            return False
++    return True
++
++
++def defer(session_key: str) -> None:
++    _DEFERRED.add(session_key)
++
++
++def deferred(session_key: str) -> bool:
++    return session_key in _DEFERRED
++
++
++def undefer(session_key: str) -> None:
++    _DEFERRED.discard(session_key)
++
++
++async def continue_after_queue(runner, session_key: str, *, timeout: float = 3600.0) -> None:
++    """A queued turn of a session whose interrupted turn waits for its continue just completed:
++    once the session's slot is free, run the startup continue pass again (it re-defers while more
++    turns are queued). The completed turn does not clear ``resume_pending`` for such a session."""
++    import asyncio
++    import time
++    deadline = time.monotonic() + timeout
++    while runner._is_session_running(session_key):
++        if time.monotonic() > deadline:
++            logger.warning("Continue of %s still waits for its session after %.0fs; it runs with the next "
++                           "message instead", session_key, timeout)
++            undefer(session_key)
++            return
++        await asyncio.sleep(0.5)
++    undefer(session_key)
++    # Only this session, and not as a boot: the restart-loop breaker counts boots that found
++    # interrupted sessions; a deferred continue re-entering the boot pass would record one more
++    # "boot" per completed queued turn and could trip it (for every session, and the next boot).
++    runner._schedule_resume_pending_sessions(only_session=session_key)
++
++
++def clear_auto_continue(session_key: str) -> None:
++    """A turn of *session_key* completed: its next interruption may be auto-continued again."""
++    from utils import atomic_json_write, read_json_or_empty
++    path = _counts_path()
++    with _LOCK:
++        if not path.exists():
++            return
++        counts = read_json_or_empty(path)
++        if session_key not in counts:
++            return
++        del counts[session_key]
++        try:
++            if counts:
++                atomic_json_write(path, counts, indent=None)
++            else:
++                path.unlink(missing_ok=True)
++        except Exception:
++            logger.debug("Could not clear the auto-continue record of %s", session_key, exc_info=True)
++
++
++def resolve_lost_turns(runner, authority, persistence, unknown_owners, entries) -> int:
++    """Boot: settle each person's ``unknown`` turn whose session the dead process had marked active,
++    and mark that session ``resume_pending`` so the startup auto-resume continues it. Returns the
++    count. Unattended rows were settled by upstream already; an unknown row with no active marker
++    (a Desktop or CLI turn) keeps upstream's pause."""
++    from gateway.session_authorities import admission_owner
++    from gateway.session_ingress_media import release_admission_media
++    from gateway.session_unattended_unknown import is_unattended
++    from gateway.session_authority import admission_row
++    from persistence.core.errors import AuthorityRefusal
++    store = runner.session_store
++    resolved = 0
++    for entry in entries:
++        owner = admission_owner(authority, entry.session_id)
++        if owner not in unknown_owners or entry.suspended or entry.origin is None:
++            continue
++        rows = [admission_row(r) for r in persistence.admissions.list(session_id=owner)]
++        lost = [r for r in rows if r["status"] == "unknown" and not is_unattended(r)]
++        if not lost:
++            continue
++        done = 0
++        for row in lost:
++            try:
++                persistence.admissions.resolve_unknown(epoch=authority.epoch, admission_id=row["admission_id"],
++                                                       generation=row["generation"], notice=LOST_TURN_NOTICE)
++            except AuthorityRefusal as exc:
++                logger.warning("Lost turn %s of %s left unknown: %s", row["admission_id"], entry.session_key,
++                               exc.reason)
++                continue
++            release_admission_media(persistence, row["admission_id"])
++            done += 1
++        if done and store.mark_resume_pending(entry.session_key, "restart_interrupted"):
++            # Nothing is owed: the turn is settled and continues. Without this the crash-left reply
++            # pass would deliver the boundary notice as the turn's "reply" and drop resume_pending.
++            store.clear_turn_active(entry.session_key, entry.active_turn_token)
++            resolved += 1
++            logger.info("Lost turn of %s settled interrupted at boot; it is auto-continued once",
++                        entry.session_key)
++    return resolved
+diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+index f9a2d8c6aa..01f9b4110d 100644
+--- a/gateway/run_bootstrap.py
++++ b/gateway/run_bootstrap.py
+@@ -277,6 +277,14 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
+             # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
+             # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
+             runner._stop_requested_by_signal = True
++        # hyperhermes: restart-safe background jobs are handed over from the signal on, not from the first stop phase
++        # (terminal_backends/process_registry_restart.py begin_host_shutdown).
++        def _restart_safe_flag() -> None:
++            from terminal_backends.process_registry import process_registry
++            from terminal_backends.process_registry_restart import begin_host_shutdown
++            begin_host_shutdown(process_registry, from_signal=True)
++
++        _best_effort(_restart_safe_flag, "restart-safe job shutdown flag failed: %s")
+         asyncio.create_task(runner.stop())
+     return shutdown_signal_handler
+ 
+diff --git a/gateway/run_restored_delivery.py b/gateway/run_restored_delivery.py
+index fb3b9b47e9..40bb43f92e 100644
+--- a/gateway/run_restored_delivery.py
++++ b/gateway/run_restored_delivery.py
+@@ -7,8 +7,13 @@ from gateway.config import Platform
+ logger = logging.getLogger("gateway.run")
+ 
+ 
+-def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:
+-    """Snapshot pending entries unless enumeration fails or the boot loop breaker trips."""
++def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None,
++                              only_session: Optional[str] = None) -> Optional[list]:
++    """Snapshot pending entries unless enumeration fails or the boot loop breaker trips.
++
++    hyperhermes: ``only_session`` (a deferred restart continue, gateway/restart_auto_continue.py)
++    looks at that one entry and is not a boot: it neither records nor checks the breaker (the boot's
++    own pass already did, and deferred the session only when the breaker let it through)."""
+     relay = runner._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
+     fronts = getattr(relay, "fronts_platform", None)
+     try:
+@@ -20,6 +25,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
+                 and not entry.suspended
+                 and entry.origin is not None
+                 and entry.resume_reason in runner._AUTO_RESUME_REASONS
++                and (only_session is None or entry.session_key == only_session)
+                 and (platform is None or entry.origin.platform == platform
+                      or (callable(fronts) and fronts(entry.origin.platform)))
+             ]
+@@ -27,7 +33,7 @@ def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None)
+         logger.warning("Failed to enumerate resume-pending sessions: %s", exc, exc_info=True)
+         return None
+     # Only boots with interrupted sessions count; a tripped boot still serves inbound.
+-    if candidates:
++    if candidates and only_session is None:
+         try:
+             from gateway import restart_loop_guard as guard
+             max_restarts, window, max_gap = runner._restart_loop_guard_config()
+diff --git a/gateway/run_runtime.py b/gateway/run_runtime.py
+index 7e715b55bc..8d16881204 100644
+--- a/gateway/run_runtime.py
++++ b/gateway/run_runtime.py
+@@ -236,6 +236,11 @@ def release_unknown_turn_markers(runner):
+             unknown = persistence.admissions.pending_targets(statuses=frozenset({'unknown'}))
+             if not unknown:
+                 continue
++            from gateway import restart_auto_continue as _rac
++            if _rac.enabled():  # hyperhermes: settle and continue a person's running turn
++                marked = [e for e in store.list_sessions() if e.active_turn_token]
++                if _rac.resolve_lost_turns(runner, authority, persistence, unknown, marked):
++                    unknown = persistence.admissions.pending_targets(statuses=frozenset({'unknown'}))
+             for entry in store.list_sessions():
+                 if entry.active_turn_token and admission_owner(authority, entry.session_id) in unknown:
+                     store.clear_turn_active(entry.session_key, entry.active_turn_token)
+diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
+index 0529d12c3e..7611f5b074 100644
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -1727,6 +1727,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
+         ctx.started_at = time.monotonic()
+         self._running = False
++        # hyperhermes: restart-safe background jobs outlive this exit (terminal_backends/process_registry_restart.py).
++        try:
++            from terminal_backends.process_registry import process_registry
++            from terminal_backends.process_registry_restart import begin_host_shutdown
++            begin_host_shutdown(process_registry)
++        except Exception:
++            logger.debug("restart-safe job shutdown flag failed", exc_info=True)
+         self._clear_plugin_message_injector()
+         self._draining = True
+         from gateway.run_runtime import drain_gateway_runtime
+@@ -1795,10 +1802,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+             _cron_at_start, self._active_cron_job_count(), _api_at_start, self._active_api_run_count(),
+             _deferred_at_start, ctx.deferred_count(), _deleg_at_start, _active_async_delegation_count(),
+         )
+-        if ctx.timed_out:
+-            return
+-        # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
+-        # during the drain window don't carry a stale flag.
++        # hyperhermes: also on a timed-out drain. Sessions whose turn ended during the drain (done,
++        # or stopped by their person) are no longer running and must not carry the pre-drain flag:
++        # with agent.restart_auto_continue the next boot would continue a turn the person stopped.
++        # Sessions still running are marked again by _stop_interrupt_remaining_work.
+         for _sk in _pre_drain_keys:
+             if _sk not in self._running_agents:
+                 try:
+diff --git a/gateway/run_startup.py b/gateway/run_startup.py
+index 0edbd4d65e..4947ee859a 100644
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -604,9 +604,11 @@ class GatewayStartupMixin:
+                 row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
+             raise
+ 
+-    def _resume_pending_candidates(self, platform=None) -> Optional[list]:
++    def _resume_pending_candidates(self, platform=None, only_session=None) -> Optional[list]:
+         from gateway.run_restored_delivery import resume_pending_candidates
+-        return resume_pending_candidates(self, platform)
++        if only_session is None:
++            return resume_pending_candidates(self, platform)
++        return resume_pending_candidates(self, platform, only_session=only_session)
+ 
+     def _resume_owner_authorized(self, session_key: str, source) -> bool:
+         """Validate the session owner against the CURRENT allowlist: a session created before the
+@@ -623,7 +625,7 @@ class GatewayStartupMixin:
+             logger.warning("Skipping auto-resume for %s: authorization check failed: %s", session_key, exc)
+         return False
+ 
+-    def _schedule_resume_pending_sessions(self, platform=None) -> int:
++    def _schedule_resume_pending_sessions(self, platform=None, only_session=None) -> int:
+         """Auto-continue fresh restart-interrupted sessions: synthesize an empty-text turn (the
+         ``_is_resume_pending`` injection path owns the wording). Sessions whose adapter is offline stay
+         ``resume_pending`` for the reconnect watcher, which re-calls this scoped to that ``platform``;
+@@ -632,15 +634,28 @@ class GatewayStartupMixin:
+             _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window, _is_fresh_gateway_interruption,
+         )
+         window = _auto_continue_freshness_window()
+-        candidates = self._resume_pending_candidates(platform)
++        # hyperhermes: only_session = a deferred continue of one session (not a boot).
++        candidates = (self._resume_pending_candidates(platform) if only_session is None
++                      else self._resume_pending_candidates(platform, only_session=only_session))
+         if candidates is None:
+             return 0
++        from gateway import restart_auto_continue as _rac
++        _auto_continue = _rac.enabled()
++        _held_statuses = _rac.OPEN_ADMISSION_STATUSES if _auto_continue else None
+         scheduled = 0
+         for entry in candidates:
+             # Canonical admissions own restart decisions, including unknown pauses.
+             # Legacy synthetic resume must not race their restored FIFO.
+             from gateway.session_authorities import all_authorities, holds_admission
+-            if any(holds_admission(authority, entry.session_id) for authority in all_authorities(self)):
++            if any(holds_admission(authority, entry.session_id, _held_statuses)
++                   for authority in all_authorities(self)):
++                # hyperhermes: held only by turns queued behind the interrupted one: those run
++                # first, then the continue (gateway/restart_auto_continue.py continue_after_queue).
++                if _auto_continue and not any(
++                        holds_admission(authority, entry.session_id, _rac.RUNNING_ADMISSION_STATUSES)
++                        for authority in all_authorities(self)):
++                    _rac.defer(entry.session_key)
++                    logger.info("Continue of %s waits for the turns queued before it", entry.session_key)
+                 continue
+             # Epoch math: the marker was stamped naive-local by the previous process, possibly
+             # on the other side of a DST change; wall-clock subtraction is off by the shift.
+@@ -660,6 +675,12 @@ class GatewayStartupMixin:
+                 continue
+             if not self._resume_owner_authorized(entry.session_key, source):
+                 continue
++            # hyperhermes: one automatic continue per interrupted turn; a continue a restart cut short
++            # again waits for the person's next message (which still gets the recovery note).
++            if _auto_continue and not _rac.claim_auto_continue(entry.session_key):
++                logger.info("Not auto-continuing %s again: its last auto-continue was interrupted too",
++                            entry.session_key)
++                continue
+             # Claim the slot *before* spawning so an inbound message arriving before the task's first
+             # await queues instead of building a duplicate AIAgent.
+             _resume_state = self._session_state(entry.session_key)
+diff --git a/gateway/run_turn_persistence.py b/gateway/run_turn_persistence.py
+index 3b08567ec0..2a7065bb33 100644
+--- a/gateway/run_turn_persistence.py
++++ b/gateway/run_turn_persistence.py
+@@ -168,8 +168,14 @@ class GatewayTurnPersistenceMixin:
+ 
+         # Successful turn: clear the consecutive-restart stuck-loop counter and resume_pending (set
+         # by drain-timeout shutdown) so later messages don't get the restart-interruption note.
+-        if session_key and _should_clear_resume_pending_after_turn(agent_result):
++        from gateway import restart_auto_continue as _rac
++        if session_key and _rac.deferred(session_key) and _should_clear_resume_pending_after_turn(agent_result):
++            # hyperhermes: a queued turn ran before the interrupted turn's continue: keep the
++            # session's resume_pending and continue once its slot is free.
++            self._retain_background_task(asyncio.create_task(_rac.continue_after_queue(self, session_key)))
++        elif session_key and _should_clear_resume_pending_after_turn(agent_result):
+             await self._clear_restart_failure_count(session_key)
++            await asyncio.to_thread(_rac.clear_auto_continue, session_key)
+             try:
+                 await self.async_session_store.clear_resume_pending(session_key)
+             except Exception as _e:
+diff --git a/gateway/session_authorities.py b/gateway/session_authorities.py
+index f6d1dfbf97..11e6b131d1 100644
+--- a/gateway/session_authorities.py
++++ b/gateway/session_authorities.py
+@@ -268,14 +268,16 @@ def admission_owner(authority, session_id):
+     return authority_persistence(authority).bindings.lineage_owner(sid)
+ 
+ 
+-def holds_admission(authority, session_id) -> bool:
++def holds_admission(authority, session_id, statuses=None) -> bool:
+     """Whether *authority*'s store holds a canonical admission for *session_id*. A parked profile's
+     retained (retiring) store that cannot answer counts as holding one: startup auto-resume fails
+-    closed for that entry instead of stopping the boot or resuming a turn that FIFO may own."""
++    closed for that entry instead of stopping the boot or resuming a turn that FIFO may own.
++    ``statuses`` (hyperhermes, ``agent.restart_auto_continue``) counts only rows in those statuses:
++    a session whose admissions are all settled is not held by its FIFO."""
+     from gateway.session_persistence import authority_persistence
+     try:
+         return authority_persistence(authority).admissions.has_pending(
+-            session_ids=(session_id, admission_owner(authority, session_id)))
++            session_ids=(session_id, admission_owner(authority, session_id)), statuses=statuses)
+     except Exception as exc:
+         if not getattr(authority, 'retiring', False):
+             raise
+diff --git a/gateway/session_settlement_recovery.py b/gateway/session_settlement_recovery.py
+index a1f29ca7df..a74caca7f8 100644
+--- a/gateway/session_settlement_recovery.py
++++ b/gateway/session_settlement_recovery.py
+@@ -146,6 +146,11 @@ def owner_stop_notice(captured, outcome, row=None):
+         if is_unattended(row):
+             from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
+             return AUTOMATION_INTERRUPTED_NOTICE
++    if notice is not None:
++        from gateway import restart_auto_continue as _rac
++        if _rac.enabled():  # hyperhermes: the next start continues it (once)
++            return (_rac.CONTINUE_RESTART_NOTICE if notice is RESTART_INTERRUPT_NOTICE
++                    else _rac.CONTINUE_SHUTDOWN_NOTICE)
+     return notice
+ 
+ 
+diff --git a/gateway/systemd_scope.py b/gateway/systemd_scope.py
+index a770600004..da828b0947 100644
+--- a/gateway/systemd_scope.py
++++ b/gateway/systemd_scope.py
+@@ -99,14 +99,16 @@ def _worker_memory_max_bytes() -> int:
+     return min(override_bound, safe_bound) if override_bound else safe_bound
+ 
+ 
+-def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
++def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: "bool | int" = True) -> list[str]:
+     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
+     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
+     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
+     ``--expand-environment=no`` keeps the command byte-identical (#132385).
+-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
++    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands); an int is the cap in
++    bytes (hyperhermes: a restart-safe job's own ``TERMINAL_LOCAL_MEMORY_MAX_MB``, process_registry_restart.py)."""
+     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
+-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
++    cap = _worker_memory_max_bytes() if memory_max is True else memory_max
++    limit = ["--property", f"MemoryMax={int(cap)}"] if cap else []
+     return [
+         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
+         "--property", "MemoryAccounting=yes", *limit,
+@@ -252,7 +254,7 @@ def _is_supervised_gateway_process() -> bool:
+ 
+ 
+ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
+-                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
++                              prefix: str = "hermes-worker", memory_max: "bool | int" = True) -> list[str]:
+     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
+     memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
+ 
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 0de9637cb8..a226172b41 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -110,6 +110,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         # pass with work still running, a WARNING names every unit and the wait continues. Only a
+         # forced restart (`pause-for-update` with force) or SIGTERM stops live work.
+         "restart_after_turn_timeout": 1800,
++        # hyperhermes: a person's chat turn a gateway restart interrupted (SIGTERM past the drain)
++        # or lost (SIGKILL, crash) continues by itself once the gateway is back, ONCE per
++        # interruption, with the recovery note (tool calls without a recorded result have an unknown
++        # effect: inspect state before retrying). Off = upstream: "send your message again", and a
++        # lost turn pauses its session until /discard (gateway/restart_auto_continue.py).
++        "restart_auto_continue": False,
+         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
+         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
+         # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
+diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
+index 2a85572d20..0475baaf18 100644
+--- a/hermes_cli/gateway_agent.py
++++ b/hermes_cli/gateway_agent.py
+@@ -1386,6 +1386,9 @@ class GatewayAgent:
+         if status in {"interrupted", "cancelled"} or (complete or {}).get("outcome") == "cancelled":
+             out["interrupted"] = True
+             out["completed"] = False
++            from hermes_cli.restart_drop import interrupted_by_gateway_stop
++            if interrupted_by_gateway_stop(complete):  # hyperhermes: exit 75, not 130
++                out["failure_reason"] = "gateway_restart"
+         elif status in {"error", "failed"} and not stored:
+             out.update(failed=True, completed=False)
+         suffix = stored.get("messages") if isinstance(stored.get("messages"), list) else None
+diff --git a/hermes_cli/oneshot.py b/hermes_cli/oneshot.py
+index df9eb651c2..6a17383402 100644
+--- a/hermes_cli/oneshot.py
++++ b/hermes_cli/oneshot.py
+@@ -101,6 +101,9 @@ def _oneshot_exit_code(response: Optional[str], result: dict) -> int:
+     failed turn usually leaves an explanation on stdout, and exiting 0 for it made scripts treat
+     a half-done job (or a provider error summary) as success (#111770).
+     """
++    from hermes_cli.turn_exit import GATEWAY_DROP_REASONS, GATEWAY_RESTART_EXIT_CODE
++    if result.get("failure_reason") in GATEWAY_DROP_REASONS:  # hyperhermes: retry, not a failure
++        return GATEWAY_RESTART_EXIT_CODE
+     if result.get("interrupted"):
+         return _INTERRUPTED_EXIT_CODE
+     if result.get("failed") or result.get("partial") or result.get("completed") is False:
+diff --git a/hermes_cli/restart_drop.py b/hermes_cli/restart_drop.py
+new file mode 100644
+index 0000000000..83926bac10
+--- /dev/null
++++ b/hermes_cli/restart_drop.py
+@@ -0,0 +1,21 @@
++"""hyperhermes: did the gateway's own restart or shutdown end this turn (not the user, not the model)?
++
++The owner publishes the turn's ``message.complete`` with a ``warning`` naming the cause when its
++stop interrupted the turn (``gateway.session_settlement_recovery.owner_stop_notice``). A client
++that sees one exits ``GATEWAY_RESTART_EXIT_CODE`` (75) so unattended wrappers retry or follow
++the session instead of recording a failed run.
++"""
++from __future__ import annotations
++
++
++def interrupted_by_gateway_stop(complete) -> bool:
++    warning = (complete or {}).get("warning") if isinstance(complete, dict) else None
++    if not isinstance(warning, str) or not warning:
++        return False
++    try:
++        from gateway import restart_auto_continue as rac
++        from gateway.session_settlement_recovery import RESTART_INTERRUPT_NOTICE, SHUTDOWN_INTERRUPT_NOTICE
++    except Exception:
++        return warning.startswith(("Gateway restarting:", "Gateway shutting down:"))
++    return warning in {RESTART_INTERRUPT_NOTICE, SHUTDOWN_INTERRUPT_NOTICE,
++                       rac.CONTINUE_RESTART_NOTICE, rac.CONTINUE_SHUTDOWN_NOTICE}
+diff --git a/hermes_cli/turn_exit.py b/hermes_cli/turn_exit.py
+index 6c145d0195..52e399f692 100644
+--- a/hermes_cli/turn_exit.py
++++ b/hermes_cli/turn_exit.py
+@@ -13,6 +13,13 @@ TERMINAL_PROVIDER_REASONS = frozenset({
+ })
+ 
+ 
++# hyperhermes: the gateway dropped the turn (its connection went away, or a restart or shutdown
++# interrupted it). Nothing the model did failed: an unattended wrapper retries or follows the
++# session (EX_TEMPFAIL), instead of reading exit 1 as a failed job.
++GATEWAY_RESTART_EXIT_CODE = 75
++GATEWAY_DROP_REASONS = frozenset({"gateway_connection", "gateway_restart"})
++
++
+ def turn_exit_code(
+     result, *, kanban_worker: bool, credentials_rate_limited: bool = False,
+     credentials_terminal: bool = False,
+@@ -27,6 +34,8 @@ def turn_exit_code(
+             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+         return 1
++    if result.get("failure_reason") in GATEWAY_DROP_REASONS:
++        return GATEWAY_RESTART_EXIT_CODE
+     if result.get("interrupted"):
+         return 130
+     if not (result.get("failed") or result.get("partial") or result.get("completed") is False):
+diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
+index dd9a85b321..0fa0c5c950 100644
+--- a/hermes_cli/web_server.py
++++ b/hermes_cli/web_server.py
+@@ -1186,9 +1186,34 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
+     )
+     server = uvicorn.Server(config)
+     _install_shutdown_drain(server, _dash_cfg)
++    _install_restart_safe_shutdown_flag(server)
+     return config, server
+ 
+ 
++def _install_restart_safe_shutdown_flag(server) -> None:
++    """hyperhermes (terminal.background_restart_safe, dashboard host): the stop starts at the signal. From then on a
++    restart-safe job that ends is left to the next start instead of queuing its notice in this exiting process
++    (through the drain above and the teardown; terminal_backends/process_registry_restart.py). Outermost wrapper, so
++    the flag is set before the drain decides anything."""
++    import signal as _signal
++    inner = getattr(server, "handle_exit", None)
++    if inner is None:
++        return
++
++    def handle_exit(sig, frame):
++        if sig in (_signal.SIGTERM, _signal.SIGINT):
++            try:
++                from terminal_backends import process_registry_restart as rs
++                if rs.is_dashboard_host():
++                    from terminal_backends.process_registry import process_registry
++                    rs.begin_host_shutdown(process_registry, from_signal=True)
++            except Exception:
++                _log.debug("restart-safe shutdown flag failed", exc_info=True)
++        return inner(sig, frame)
++
++    server.handle_exit = handle_exit
++
++
+ def _turns_still_working() -> bool:
+     """A running in-process turn is mid tool call (a running turn without one is between steps or in a
+     model call, which the resumed turn repeats at no loss)."""
+@@ -1475,6 +1500,20 @@ def _on_server_started(
+ 
+     _best_effort("subagent auto-resume scheduler", _subagent_auto_resume)
+ 
++    # hyperhermes (terminal.background_restart_safe): the same process runs its chats' background jobs; they outlive
++    # its restart in a scope of their own and are re-adopted here, before the startup resume reopens their sessions
++    # (terminal_backends/process_registry_restart.py enable_dashboard_host).
++    def _restart_safe_jobs() -> None:
++        state = app.state
++        if any(getattr(state, k, None) is not None for k in ("session_relay", "session_authority", "gateway_runner")):
++            return
++        from terminal_backends import process_registry_restart as rs
++        if rs.enable_dashboard_host():
++            from terminal_backends.process_registry import process_registry
++            rs.recover_dashboard_jobs(process_registry)
++
++    _best_effort("restart-safe background jobs", _restart_safe_jobs)
++
+     _best_effort("startup auto-continue", _startup_resume)
+ 
+     # Messages from another agent into a chat session (hyperhermes, tui_gateway/agent_notify.py):
+diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
+index c5941d39d5..6d9acc4e7c 100644
+--- a/terminal_backends/process_registry.py
++++ b/terminal_backends/process_registry.py
+@@ -52,7 +52,9 @@ def _checkpoint_path() -> Path:
+     """Active profile's crash-recovery checkpoint file, resolved per call: the multiplexed gateway
+     serves every profile from one process, so an import-time path would pin every profile's
+     process checkpoint to the launch home."""
+-    return get_hermes_home() / "processes.json"
++    from terminal_backends.process_registry_restart import DASHBOARD_CHECKPOINT, is_dashboard_host
++    # hyperhermes: a dashboard host keeps its own file (process_registry_restart.enable_dashboard_host).
++    return get_hermes_home() / (DASHBOARD_CHECKPOINT if is_dashboard_host() else "processes.json")
+ 
+ MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
+ # Tail of the output a completion notification carries. Right for a build log; a spawner whose
+@@ -157,6 +159,7 @@ class ProcessSession:
+     persist_on_release: bool = False           # opt out of agent-lifecycle cleanup (release()/turn-abandon kill
+                                                 # sweeps), per terminal(background=true, persist_on_release=true) (#41225)
+     output_log: str = ""                        # file the process writes to (worker spawns; no pipe to lose)
++    restart_safe: bool = False                  # outlives a gateway restart, re-adopted after it (hyperhermes)
+     pty_fallback: str = ""                      # why a pty=true local spawn runs in pipe mode instead
+     # Watcher/notification routing (persisted for crash recovery)
+     watcher_platform: str = ""
+@@ -200,6 +203,9 @@ class ProcessSession:
+     _reader_selectable: bool = field(default=False, repr=False)
+     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
+     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
++    # hyperhermes: its process ended while this host shut down and is left to the next host (not finished here;
++    # process_registry_restart.hand_over_at_shutdown).
++    _handed_over: bool = field(default=False, repr=False)
+ 
+     def __post_init__(self):
+         # A session built without an explicit owner is owned by its own task, so ownership checks compare
+@@ -249,7 +255,7 @@ _CHECKPOINT_FIELDS = (
+     "started_at", "task_id", "owner_task_id", "session_key",
+     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
+     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
+-    "heartbeat_seconds", "persist_on_release", "output_log")
++    "heartbeat_seconds", "persist_on_release", "output_log", "restart_safe")
+ _CHECKPOINT_DEFAULTS = {
+     f.name: ([] if f.name == "watch_patterns" else f.default)
+     for f in ProcessSession.__dataclass_fields__.values()
+@@ -710,10 +716,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         gateway and its messaging control plane)."""
+         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+         # This applies to both pipe mode and the PTY path above. See #70716.
+-        in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
++        # hyperhermes: a restart-safe job of a dashboard host runs in a scope too (outside the dashboard's cgroup).
++        in_supervised_gateway = _IS_LINUX and (_is_supervised_gateway_process() or bool(getattr(session, "restart_safe", False)))
+         if in_supervised_gateway and _systemd_run_user_scope_available():
+             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
+-            return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
++            # hyperhermes: a restart-safe job keeps 0.23's memory policy (no worker cap unless one is configured).
++            from terminal_backends.process_registry_restart import scope_memory_max
++            return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix, memory_max=scope_memory_max(session))
+         if in_supervised_gateway:
+             # Under a supervisor but no private cgroup: a worker OOM can still take
+             # the whole gateway down.
+@@ -787,6 +796,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         pty_scope_attempted = False
+         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
+         log = worker_output_log(session.id)
++        if log is None:
++            # hyperhermes: a supervised gateway's job that must outlive its restart writes to a log too
++            # (terminal.background_restart_safe, process_registry_restart.py).
++            from terminal_backends.process_registry_restart import restart_safe_log
++            log = restart_safe_log(session.id, use_pty)
++            session.restart_safe = log is not None
+         if use_pty and log is None:
+             try:
+                 return self._spawn_local_pty(session, safe_command, env_vars)
+@@ -1511,6 +1526,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         """
+         if session is None or session.exited:
+             return
++        # hyperhermes: a restart-safe job ending while this host shuts down is the next host's to record
++        # (process_registry_restart.hand_over_at_shutdown); only its log reader decides that.
++        if session._handed_over or (session.restart_safe and getattr(self, "_host_shutting_down", False)):
++            return
+         proc = getattr(session, "process", None)
+         if proc is None:
+             return
+@@ -1535,8 +1554,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+             session._reader_finish_requested.set()
+             # Flipping ``exited`` before that drain lands would hand poll()/wait() a truncated
+             # snapshot (and wait() marks it consumed), so give the reader a moment to publish.
+-            if session._completion_event.wait(_READER_FINAL_DRAIN_WAIT_SECONDS):
+-                return
++            if session._completion_event.wait(_READER_FINAL_DRAIN_WAIT_SECONDS) or session._handed_over:
++                return  # hyperhermes: a reader that handed the job over at shutdown leaves its exit unrecorded
+             with session._lock:
+                 session.mark_exited(rc)
+             logger.info(
+@@ -1656,7 +1675,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+                 return _not_found(session_id)
+             self._reconcile_local_exit(session)  # orphaned-pipe reader guard
+             result = None
+-            if session.exited and not self._reader_finalizing(session):
++            if session._handed_over:
++                # hyperhermes: the job ended while this host shuts down; the next one reports it
++                # (process_registry_restart.hand_over_at_shutdown). Release the waiting tool call now.
++                result = {"status": "handed_over", "command": session.command, "output": output_tail(session, 1000),
++                          "process_running": False,
++                          "note": ("The process finished while the agent host restarts; its exit status and result "
++                                   "are delivered as a completion notice after the restart.")}
++            elif session.exited and not self._reader_finalizing(session):
+                 self._completion_consumed.add(session.id)
+                 result = self._exit_snapshot(session, "exited")
+             elif _is_interrupted():
+@@ -1991,6 +2017,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+                 entry["notify_on_complete"] = True
+             if s.persist_on_release:
+                 entry["persist_on_release"] = True
++            if s.restart_safe:
++                entry["restart_safe"] = True
+             if s.exited:
+                 entry["exit_code"] = s.exit_code
+                 entry["exited_at"] = s.exited_at
+@@ -2100,6 +2128,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         reaches them, so the user can always stop a persisted process on purpose."""
+         from terminal_backends.hosted_scope import sandbox_visible
+         lifecycle = source in self._LIFECYCLE_KILL_SOURCES
++        from terminal_backends.process_registry_restart import survives as _survives_restart
+         # A sweep reaches only the current activity's own processes; a hosted agent's run in its
+         # sandbox and end with it (its kill would go through that agent's scope anyway).
+         with self._lock:
+@@ -2108,6 +2137,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)
+                 and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
+                 and not (lifecycle and s.persist_on_release)
++                # hyperhermes: a restart-safe job outlives the gateway's exit (process_registry_restart.py)
++                and not _survives_restart(self, s, source)
+             ]
+         results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]
+         return sum(
+diff --git a/terminal_backends/process_registry_checkpoint.py b/terminal_backends/process_registry_checkpoint.py
+index bf388f4004..82518ce214 100644
+--- a/terminal_backends/process_registry_checkpoint.py
++++ b/terminal_backends/process_registry_checkpoint.py
+@@ -32,13 +32,23 @@ class ProcessCheckpointMixin:
+         # Every interpreter on the home writes this file; ``hermes update --force`` sweeps only what
+         # the gateway it killed owns (update_cmd_force_stop): a managed worker's jobs are its owner's.
+         owner_pid = os.getppid() if is_worker_process() else os.getpid()  # windows-footgun: ok — getppid exists on Windows
++        # hyperhermes (process_registry_restart.py): a restart-safe job belongs to the home its log is in. Written into
++        # another profile's file, that profile's recovery would adopt it first, without its log (no output, no exit
++        # status); a dashboard host's file holds nothing else (its other jobs die with it).
++        from terminal_backends.process_registry_output_log import adoptable_log
++        from terminal_backends.process_registry_restart import is_dashboard_host
++        dashboard_host = is_dashboard_host()
+         try:
+             with self._lock:
+                 entries = []
+                 for s in self._running.values():
+                     # A hosted agent's process is not this host's to persist: its record (command,
+                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
+-                    if s.exited or s.sandbox_key:
++                    # hyperhermes: a job handed over at shutdown stays listed for the next host even if a racing
++                    # observer marked it exited (process_registry_restart.hand_over_at_shutdown).
++                    if (s.exited and not getattr(s, "_handed_over", False)) or s.sandbox_key:
++                        continue
++                    if (dashboard_host or getattr(s, "restart_safe", False)) and not adoptable_log(s.output_log):
+                         continue
+                     # Backfill the start time so recovery can detect PID recycling
+                     # even for sessions spawned before this field existed.
+@@ -91,6 +101,7 @@ class ProcessCheckpointMixin:
+             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS,
+         )
+         from terminal_backends.process_registry_output_log import adoptable_log
++        from terminal_backends.process_registry_restart import is_dashboard_host
+ 
+         # This host adopts what a crashed predecessor left running, so the jobs it starts must
+         # survive its own crash for the next one: they stay out of the owner-death supervisor.
+@@ -130,6 +141,11 @@ class ProcessCheckpointMixin:
+             log = adoptable_log(entry.get("output_log"))
+             if log:
+                 fate = "running"
++            elif is_dashboard_host() or entry.get("restart_safe"):
++                # hyperhermes: a restart-safe job (and anything on a dashboard host) is adopted only with its log, from
++                # the home the log is in: another profile's entry in an older file would be adopted without it
++                # (process_registry_restart.py).
++                continue
+             if fate == "reused":
+                 logger.info(
+                     "Not recovering session %s: pid %d is alive but its "
+@@ -162,6 +178,11 @@ class ProcessCheckpointMixin:
+                     self._running[session.id] = session
+             recovered += 1
+             logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
++            # hyperhermes: a restart-safe job that wants its completion notice gets a watcher even if
++            # its checkpoint predates the watcher (written at spawn, before the gateway armed it).
++            if session.watcher_interval <= 0 and getattr(session, "restart_safe", False) \
++                    and session.notify_on_complete and session.session_key:
++                session.watcher_interval = 5
+             # Re-enqueue watcher so gateway can resume notifications
+             if session.watcher_interval > 0:
+                 self.pending_watchers.append({
+diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
+index 39574b0213..9b6ce233c3 100644
+--- a/terminal_backends/process_registry_output_log.py
++++ b/terminal_backends/process_registry_output_log.py
+@@ -34,6 +34,12 @@ def worker_output_log(session_id: str) -> Optional[Path]:
+     from agent.runtime_session_store import is_worker_process
+     if not is_worker_process():
+         return None
++    return prepare_output_log(session_id)
++
++
++def prepare_output_log(session_id: str) -> Path:
++    """``session_id``'s log path in this profile's output directory (created), after retiring old finished logs.
++    Shared by worker spawns and restart-safe gateway jobs (hyperhermes, process_registry_restart.py)."""
+     directory = output_dir()
+     make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
+     from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS
+@@ -122,6 +128,14 @@ class ProcessOutputLogMixin:
+                     time.sleep(_TAIL_SECONDS)
+         except OSError as exc:
+             logger.warning("Process output log %s unreadable: %s", session.output_log, exc)
++        # hyperhermes: a restart-safe job that ends while this host shuts down is left to the next one (its exit is
++        # recorded beside the log; process_registry_restart.hand_over_at_shutdown).
++        from terminal_backends.process_registry_restart import hand_over_at_shutdown
++        if hand_over_at_shutdown(self, session):
++            if proc is not None:
++                with suppress(Exception):
++                    proc.poll()  # reap; the exit status the next host reports is the recorded one
++            return
+         if proc is not None:
+             self._finish_reader(session, decoder, ingest, "Log", proc.wait, lambda: proc.returncode)
+             return
+diff --git a/terminal_backends/process_registry_ownership.py b/terminal_backends/process_registry_ownership.py
+index 5524140c3b..1ec9446e8c 100644
+--- a/terminal_backends/process_registry_ownership.py
++++ b/terminal_backends/process_registry_ownership.py
+@@ -21,7 +21,7 @@ class ProcessOwnershipMixin:
+     _jobs_outlive_host = False
+     _owned_pgid_lock = threading.Lock()
+ 
+-    def _owns_job(self, persist_on_release: bool) -> bool:
++    def _owns_job(self, persist_on_release: bool, session: Any = None) -> bool:
+         """Not owned, on purpose: ``persist_on_release`` jobs, which must outlive the agent (#41225);
+         every job of a gateway, which re-adopts its jobs from the checkpoint after a crash (flagged by
+         recover_from_checkpoint, which every gateway boot runs, checkpoint or not; a supervised gateway
+@@ -34,12 +34,16 @@ class ProcessOwnershipMixin:
+         from agent.runtime_session_store import is_worker_process
+         from terminal_backends.process_registry import _IS_WINDOWS  # health: allow PLC0415 -- terminal_backends.process_registry imports this module at its top
+ 
++        # hyperhermes: a dashboard host re-adopts its restart-safe jobs (log-backed, own scope); the rest (PTY jobs)
++        # stay owned as upstream, killed with it rather than left unlisted (process_registry_restart.py).
++        from terminal_backends.process_registry_restart import is_dashboard_host
++        restart_safe_here = is_dashboard_host() and bool(getattr(session, "restart_safe", False))
+         return not (_IS_WINDOWS or persist_on_release or self._jobs_outlive_host
+-                    or is_worker_process() or _is_supervised_gateway_process())
++                    or is_worker_process() or _is_supervised_gateway_process() or restart_safe_here)
+ 
+     def _spawn_job(self, session: Any, argv: list[str], persist_on_release: bool, **popen_kwargs) -> subprocess.Popen:
+         """Start a pipe job in its own session, owned unless ``_owns_job`` says it must outlive us."""
+-        if self._owns_job(persist_on_release):
++        if self._owns_job(persist_on_release, session):
+             proc = spawn_owned(argv, purpose="terminal-background", **popen_kwargs)
+             session._owned_pgid = proc.pid
+             return proc
+@@ -49,7 +53,7 @@ class ProcessOwnershipMixin:
+     def _own_pty_job(self, session: Any, pty_proc: Any) -> None:
+         """The PTY child leads its own session and group (pty.fork). Its hangup reaches only jobs that
+         keep the default SIGHUP action; `nohup`/trap-HUP servers outlived a killed owner."""
+-        if self._owns_job(session.persist_on_release):
++        if self._owns_job(session.persist_on_release, session):
+             own_process_groups([pty_proc.pid])
+             session._owned_pgid = pty_proc.pid
+ 
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+new file mode 100644
+index 0000000000..4bb4e83802
+--- /dev/null
++++ b/terminal_backends/process_registry_restart.py
+@@ -0,0 +1,230 @@
++"""Background jobs that outlive a gateway restart (hyperhermes, ``terminal.background_restart_safe``).
++
++Upstream a supervised gateway already runs every background job in a transient ``hermes-worker-<id>.scope`` (its own
++cgroup, outside the gateway's), keeps it out of the owner-death supervisor, checkpoints it in ``processes.json`` and
++re-adopts it at the next boot (``recover_from_checkpoint``). Only a crash got that far: a graceful stop (every deploy,
++``systemctl restart``) killed every job on the way out (``_stop_kill_tool_subprocesses`` -> ``kill_all(source=
++"gateway_shutdown")``, then each agent's and each subagent's close), and a re-adopted job without an output log had
++no pipe left, so its output and exit status were lost.
++
++With the option on, a supervised gateway on Linux runs each non-PTY local background job with a log-backed output
++(``logs/process-output/<id>.log`` plus the exit status its shell records beside it, the contract managed workers
++already use), marks it ``restart_safe``, and leaves it running when it shuts down. The next gateway re-adopts it
++through the upstream checkpoint recovery, tails the same log and delivers its completion notice as usual. A job
++that died meanwhile (a container restart or reboot stops every user scope) is reported ``lost``. A PTY job cannot
++outlive its terminal and is still stopped. An explicit stop (``process_manage kill``, ``/stop``) still kills it.
++"""
++
++from __future__ import annotations
++
++import logging
++from pathlib import Path
++from typing import Any, Optional
++
++logger = logging.getLogger(__name__)
++
++# The kill sources of a gateway's own exit: a restart-safe job is spared by these while the gateway shuts down.
++SHUTDOWN_SOURCES = frozenset({"gateway_shutdown", "agent_close", "kill_all"})
++
++
++def enabled_in_config() -> bool:
++    try:
++        from hermes_cli.config import cfg_get, load_config
++        from utils import is_truthy_value
++        return is_truthy_value(cfg_get(load_config(), "terminal", "background_restart_safe"), default=False)
++    except Exception:
++        return False
++
++
++# A legacy dashboard (dashboard.sessions: legacy) runs its chats' turns, and their background jobs, in its own
++# process; it is no supervised gateway (gateway.pid is the gateway's), so upstream gives its jobs no scope, no
++# checkpoint recovery, and every dashboard restart killed them. ``enable_dashboard_host`` (hermes_cli/web_server.py,
++# when this process runs its own chats under systemd) makes it a restart-safe host too, with its own checkpoint
++# file: the gateway on the same home rewrites ``processes.json`` from its own table at every boot.
++DASHBOARD_CHECKPOINT = "processes-dashboard.json"
++_dashboard_host = False
++
++
++def enable_dashboard_host() -> bool:
++    """Called once by a dashboard that runs its own chats. True when restart-safe jobs are on in this process."""
++    global _dashboard_host
++    import os
++    from gateway.systemd_scope import _IS_LINUX, _systemd_run_user_scope_available
++    # Without a user systemd its jobs would share the dashboard's cgroup and die with it: then it stays upstream's
++    # plain dashboard (its jobs owned, killed with it, never checkpointed).
++    if not (_IS_LINUX and os.environ.get("INVOCATION_ID") and enabled_in_config()
++            and _systemd_run_user_scope_available()):
++        return False
++    _dashboard_host = True
++    return True
++
++
++def is_dashboard_host() -> bool:
++    return _dashboard_host
++
++
++def is_restart_safe_host() -> bool:
++    """This process re-adopts its jobs after a restart: the supervised gateway, or a dashboard host."""
++    if _dashboard_host:
++        return True
++    from gateway.systemd_scope import _IS_LINUX, _is_supervised_gateway_process
++    return bool(_IS_LINUX and _is_supervised_gateway_process())
++
++
++def spawn_is_restart_safe(use_pty: bool) -> bool:
++    """Whether a new local background job runs restart-safe: the option is on, this is a restart-safe host (its
++    jobs run in their own systemd scope and are re-adopted at its next start) and the job has no PTY."""
++    if use_pty:
++        return False
++    from gateway.systemd_scope import _systemd_run_user_scope_available
++    return bool(enabled_in_config() and is_restart_safe_host() and _systemd_run_user_scope_available())
++
++
++# Per home: the session keys of the notify_on_complete jobs this dashboard re-adopted at its start, whatever became
++# of the job since. One that had ended while no dashboard ran (its exit recorded beside the log, or ``lost`` after a
++# reboot) is finished by its log reader within a moment, before the startup resume looks: its notice is queued and
++# only its reopened session can take it (otherwise it sits in the queue and keeps an on-demand dashboard up).
++_adopted_keys: dict[str, list[str]] = {}
++
++
++def _home_key(home: Any) -> str:
++    try:
++        return str(Path(home).resolve())
++    except OSError:
++        return str(home)
++
++
++def recover_dashboard_jobs(registry: Any) -> int:
++    """A dashboard host's start: re-adopt (or report) the jobs its predecessor left, in every profile home it serves
++    (each home's own ``processes-dashboard.json``). Before the startup resume, which reopens their sessions."""
++    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
++    homes = [get_hermes_home()]
++    try:
++        from hermes_cli.profiles import _get_profiles_root
++        root = Path(_get_profiles_root())
++        if root.resolve() != Path(homes[0]).resolve() and root.is_dir():
++            homes += [d for d in sorted(root.iterdir()) if (d / DASHBOARD_CHECKPOINT).exists()]
++    except Exception:
++        logger.debug("profile homes for dashboard job recovery", exc_info=True)
++    recovered = 0
++    # recover_from_checkpoint marks this registry a gateway's (every job unowned, to outlive a crash); a dashboard host
++    # re-adopts only its restart-safe jobs, so its other jobs stay owned as upstream (ProcessOwnershipMixin._owns_job).
++    outlive = getattr(registry, "_jobs_outlive_host", False)
++    for home in homes:
++        token = set_hermes_home_override(str(home))
++        try:
++            with registry._lock:
++                before = {*registry._running, *registry._finished}
++            recovered += registry.recover_from_checkpoint()
++            with registry._lock:
++                adopted = [s for sid, s in (*registry._running.items(), *registry._finished.items())
++                           if sid not in before]
++            keys = [str(s.session_key) for s in adopted
++                    if getattr(s, "restart_safe", False) and s.notify_on_complete and s.session_key]
++            if keys:
++                _adopted_keys.setdefault(_home_key(home), []).extend(keys)
++        except Exception:
++            logger.warning("dashboard background job recovery failed for %s", home, exc_info=True)
++        finally:
++            reset_hermes_home_override(token)
++    registry._jobs_outlive_host = outlive
++    if recovered:
++        logger.info("restart-safe background jobs: %d re-adopted", recovered)
++    return recovered
++
++
++def owner_session_keys() -> list[str]:
++    """Session keys (current home) of the jobs re-adopted at this start that want their completion notice, running
++    or already finished: the dashboard's startup resume reopens these sessions, or the notice has no session to
++    reach. Plus any re-adopted job of the home still running (a later recovery pass)."""
++    from hermes_constants import get_hermes_home
++    from terminal_backends.process_registry import process_registry
++    from terminal_backends.process_registry_output_log import adoptable_log
++    with process_registry._lock:
++        running = list(process_registry._running.values())
++    live = [str(s.session_key) for s in running
++            if getattr(s, "restart_safe", False) and s.detached and s.notify_on_complete and s.session_key
++            and adoptable_log(s.output_log)]
++    return list(dict.fromkeys([*_adopted_keys.get(_home_key(get_hermes_home()), []), *live]))
++
++
++def scope_memory_max(session: Any) -> "bool | int":
++    """The ``MemoryMax`` of a job's worker scope. Upstream caps every worker at min(the gateway's cgroup limit, half
++    the RAM, 4 GiB). A restart-safe job is the long build or test run a deploy must not cut short; hermes 0.23 ran
++    it uncapped (the scope sits under the agent user's user@<uid>.service, whose limits still apply), and 4 GiB
++    OOM-kills a big nix build. So: no cap, unless ``TERMINAL_LOCAL_MEMORY_MAX_MB`` sets one (exactly that)."""
++    if not getattr(session, "restart_safe", False):
++        return True
++    import os
++    raw = os.getenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "").strip()
++    try:
++        mb = int(raw or 0)
++    except ValueError:
++        mb = 0
++    if raw and mb < 64:
++        logger.warning("TERMINAL_LOCAL_MEMORY_MAX_MB=%r ignored for a restart-safe job (needs an integer >= 64)", raw)
++        return False
++    return mb * 1024 * 1024 if mb else False
++
++
++def restart_safe_log(session_id: str, use_pty: bool) -> Optional[Path]:
++    """The output log of a restart-safe job, or None when the job is not restart-safe."""
++    if not spawn_is_restart_safe(use_pty):
++        return None
++    from terminal_backends.process_registry_output_log import prepare_output_log
++    return prepare_output_log(session_id)
++
++
++def begin_host_shutdown(registry: Any, *, from_signal: bool = False) -> None:
++    """The host is exiting: from now on its kill sweeps leave restart-safe jobs running, and one that ends is left
++    to the next host (``hand_over_at_shutdown``). Set as soon as the stop starts (the gateway's first stop phase, the
++    dashboard's SIGTERM), before any drain: a notice queued in this process's memory would die with it.
++    ``from_signal``: called in a signal handler, where the interrupted main thread may hold the registry lock, so
++    the checkpoint is written by a thread (the flag itself is one attribute store)."""
++    already = getattr(registry, "_host_shutting_down", False)
++    registry._host_shutting_down = True
++    if already:
++        return
++
++    def write() -> None:
++        # The checkpoint was last written at spawn: the completion watcher armed after it (watcher_interval,
++        # routing) is only in memory. Write it now, so the next host re-arms the job's completion notice.
++        try:
++            registry._write_checkpoint()
++        except Exception:
++            logger.debug("checkpoint rewrite at shutdown failed", exc_info=True)
++
++    if from_signal:
++        import threading
++        threading.Thread(target=write, name="hermes-restart-safe-checkpoint", daemon=True).start()
++    else:
++        write()
++
++
++def hand_over_at_shutdown(registry: Any, session: Any) -> bool:
++    """A restart-safe job's log reader saw its process end. While the host shuts down it is not finished here: its
++    completion notice would be queued in the memory of a process about to exit, and finishing removes its checkpoint
++    entry. It stays running in this registry (so the checkpoint keeps it) and the next host re-adopts it, reads the
++    exit recorded beside the log and delivers the notice once. True when the reader must stop without finishing."""
++    if not (getattr(session, "restart_safe", False) and session.output_log):
++        return False
++    with registry._lock:
++        if not getattr(registry, "_host_shutting_down", False) or session.id not in registry._running:
++            return False
++        session._handed_over = True
++    logger.info("restart-safe job %s ended during shutdown; left to the next start", session.id)
++    return True
++
++
++def survives(registry: Any, process: Any, source: str) -> bool:
++    """Whether a kill sweep from *source* must leave this job running: a restart-safe job while the gateway shuts
++    down (the next one re-adopts it), and one this process re-adopted, for an agent-lifecycle sweep at any time (the
++    reopened session's close must not kill the job that just survived the restart). ``process`` is a session or a
++    ``list_sessions`` entry."""
++    get = process.get if isinstance(process, dict) else (lambda k, d=None: getattr(process, k, d))
++    if not get("restart_safe", False) or source not in SHUTDOWN_SOURCES:
++        return False
++    if getattr(registry, "_host_shutting_down", False):
++        return True
++    # A finished subagent's own jobs still go with it (upstream contract); only a session's re-adopted job stays.
++    return bool(get("detached", False)) and not str(get("owner_task_id", "") or "").startswith("sa-")
+diff --git a/tests/gateway/test_restart_auto_continue.py b/tests/gateway/test_restart_auto_continue.py
+new file mode 100644
+index 0000000000..765be4ff43
+--- /dev/null
++++ b/tests/gateway/test_restart_auto_continue.py
+@@ -0,0 +1,243 @@
++"""hyperhermes restart_auto_continue: a person's chat turn a gateway restart cut short continues once.
++
++Real SQLite admission store and the real startup resume pass (``_schedule_resume_pending_sessions``);
++only the platform adapter is a test double. Upstream behaviour with the option off is pinned too.
++"""
++import asyncio
++from contextlib import closing
++from datetime import datetime
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from gateway.config import Platform
++from gateway.session import SessionEntry
++from gateway.session_authority import SessionAuthority
++from persistence_assembly import open_persistence, profile_scope
++from tests.gateway.fixtures.storage_handles import storage_handle
++from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
++
++
++@pytest.fixture
++def auto_continue(monkeypatch, tmp_path):
++    import gateway.run as run
++    from gateway import restart_auto_continue as rac
++    state = {"on": True}
++    monkeypatch.setattr(rac, "enabled", lambda config=None: state["on"])
++    monkeypatch.setattr(run, "_hermes_home", tmp_path)
++    return state
++
++
++def _entry(**extra):
++    return SessionEntry(session_key="agent:main:telegram:dm:c", session_id="sid", created_at=datetime.now(),
++                        updated_at=datetime.now(), origin=make_restart_source(chat_id="c"),
++                        platform=Platform.TELEGRAM, chat_type="dm", **extra)
++
++
++def _authority(tmp_path, runner, *, crash):
++    """A store holding one person's turn on 'sid' from a previous process: settled (terminal) when
++    ``crash`` is False, else recovered ``unknown`` by the restarted epoch."""
++    from tests.gateway.test_unknown_resolution_physical_worker import _local_reset
++    db = open_persistence(profile_scope(home=tmp_path))
++    epoch = db.runtime.begin_epoch(instance_id="crashed")
++    logical = _local_reset(db, epoch, "logical", "sid")
++    db.admissions.admit(epoch=epoch, principal_id="messaging:person", session_id=logical,
++                        request_id="turn", payload={"text": "do the thing"})
++    claim = db.admissions.claim(epoch=epoch, session_id=logical)
++    epoch = db.runtime.begin_epoch(instance_id="restarted")
++    db.admissions.recover(epoch=epoch)  # the crashed turn is now 'unknown'
++    if not crash:
++        row = db.admissions.list(session_id=logical)[0]
++        db.admissions.resolve_unknown(epoch=epoch, admission_id=row.admission_id, generation=row.generation)
++    authority = SessionAuthority(runner, profile_id="profile", instance_id="restarted", epoch=epoch,
++                                 persistence=storage_handle(tmp_path))
++    return db, authority, logical, claim
++
++
++@pytest.mark.asyncio
++async def test_settled_turn_no_longer_blocks_the_startup_continue(tmp_path, auto_continue):
++    runner, adapter = make_restart_runner()
++    db, authority, _logical, _claim = _authority(tmp_path, runner, crash=False)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        entry = _entry(resume_pending=True, resume_reason="restart_timeout", last_resume_marked_at=datetime.now())
++        runner.session_store._entries = {entry.session_key: entry}
++        adapter.handle_message = AsyncMock()
++        auto_continue["on"] = False  # upstream: any admission row (even a settled one) blocks it
++        assert runner._schedule_resume_pending_sessions() == 0
++        auto_continue["on"] = True
++        assert runner._schedule_resume_pending_sessions() == 1
++        await asyncio.sleep(0)
++        adapter.handle_message.assert_called_once()
++        event = adapter.handle_message.call_args.args[0]
++        assert event.internal and event.text == ""  # the recovery note path, never a replay of the text
++
++
++@pytest.mark.asyncio
++async def test_an_interrupted_turn_is_continued_only_once(tmp_path, auto_continue):
++    from gateway.restart_auto_continue import clear_auto_continue
++    runner, adapter = make_restart_runner()
++    runner._restart_loop_guard_config = lambda: (0, 60, 300)  # upstream's boot-loop breaker: off here
++    db, authority, _logical, _claim = _authority(tmp_path, runner, crash=False)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        entry = _entry(resume_pending=True, resume_reason="restart_timeout", last_resume_marked_at=datetime.now())
++        runner.session_store._entries = {entry.session_key: entry}
++        adapter.handle_message = AsyncMock()
++        assert runner._schedule_resume_pending_sessions() == 1
++        await asyncio.sleep(0)
++        runner._release_running_agent_state(entry.session_key)
++        # The continue was cut short by the next restart: no second automatic run.
++        assert runner._schedule_resume_pending_sessions() == 0
++        # A turn of the session completed: the next interruption is continued again.
++        clear_auto_continue(entry.session_key)
++        assert runner._schedule_resume_pending_sessions() == 1
++
++
++def test_lost_running_turn_settles_and_is_marked_for_continue(tmp_path, auto_continue):
++    from gateway.run_runtime import release_unknown_turn_markers
++    entry = _entry(active_turn_token="tok")
++    cleared, marked = [], []
++    store = SimpleNamespace(
++        list_sessions=lambda: [entry], clear_turn_active=lambda key, token: cleared.append((key, token)),
++        mark_resume_pending=lambda key, reason: marked.append((key, reason)) or True)
++    runner = SimpleNamespace(session_store=store, config=SimpleNamespace(multiplex_profiles=False))
++    db, authority, logical, _claim = _authority(tmp_path, runner, crash=True)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        release_unknown_turn_markers(runner)
++        rows = db.admissions.list(session_id=logical, pending_only=False)
++    assert [(r.status, r.outcome) for r in rows] == [("terminal", "interrupted")]
++    assert marked == [(entry.session_key, "restart_interrupted")]
++    assert cleared == [(entry.session_key, "tok")]  # nothing owed: the crash-left reply pass must skip it
++
++
++def test_lost_turn_keeps_upstream_pause_when_off(tmp_path, auto_continue):
++    from gateway.run_runtime import release_unknown_turn_markers
++    auto_continue["on"] = False
++    entry = _entry(active_turn_token="tok")
++    cleared, marked = [], []
++    store = SimpleNamespace(
++        list_sessions=lambda: [entry], clear_turn_active=lambda key, token: cleared.append((key, token)),
++        mark_resume_pending=lambda key, reason: marked.append((key, reason)) or True)
++    runner = SimpleNamespace(session_store=store, config=SimpleNamespace(multiplex_profiles=False))
++    db, authority, logical, _claim = _authority(tmp_path, runner, crash=True)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        release_unknown_turn_markers(runner)
++        rows = db.admissions.list(session_id=logical, pending_only=False)
++    assert [r.status for r in rows] == ["unknown"]
++    assert marked == [] and cleared == [(entry.session_key, "tok")]
++
++
++def test_restart_notice_promises_the_continue_only_when_on(auto_continue):
++    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
++    from gateway.session_settlement_recovery import RESTART_INTERRUPT_NOTICE, owner_stop_notice
++    captured = {"result": {"interrupt_message": _INTERRUPT_REASON_GATEWAY_RESTART}}
++    row = {"principal_id": "messaging:person", "payload": {}}
++    assert "continues it" in owner_stop_notice(captured, "interrupted", row)
++    auto_continue["on"] = False
++    assert owner_stop_notice(captured, "interrupted", row) == RESTART_INTERRUPT_NOTICE
++
++
++@pytest.mark.asyncio
++async def test_continue_waits_for_turns_queued_before_it(tmp_path, auto_continue):
++    """A completion notice (or a message) queued during the restart runs first; the continue is
++    deferred, not dropped, and runs once the session is free."""
++    from gateway import restart_auto_continue as rac
++    runner, adapter = make_restart_runner()
++    runner._restart_loop_guard_config = lambda: (0, 60, 300)
++    db, authority, logical, _claim = _authority(tmp_path, runner, crash=False)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        epoch = authority.epoch
++        db.admissions.admit(epoch=epoch, principal_id="automation:agent:main:telegram:dm:c", session_id=logical,
++                            request_id="notice", payload={"text": "process finished"})
++        entry = _entry(resume_pending=True, resume_reason="restart_timeout", last_resume_marked_at=datetime.now())
++        runner.session_store._entries = {entry.session_key: entry}
++        adapter.handle_message = AsyncMock()
++        assert runner._schedule_resume_pending_sessions() == 0
++        assert rac.deferred(entry.session_key)
++        # The queued turn runs and completes.
++        claim = db.admissions.claim(epoch=epoch, session_id=logical)
++        db.admissions.settle(epoch=epoch, admission_id=claim.admission_id, generation=claim.generation,
++                             outcome="completed", result={})
++        assert all(r.status == "terminal" for r in db.admissions.list(session_id=logical, pending_only=False))
++        await rac.continue_after_queue(runner, entry.session_key, timeout=5)
++        assert not rac.deferred(entry.session_key)
++        await asyncio.sleep(0)
++        adapter.handle_message.assert_called_once()
++
++
++@pytest.mark.asyncio
++async def test_deferred_continue_is_not_a_boot_for_the_restart_loop_breaker(tmp_path, auto_continue, monkeypatch):
++    """review2 #2: the deferred continue runs only its own session and records no boot, however
++    many queued turns complete (the breaker trips at 3 boots by default)."""
++    from gateway import restart_auto_continue as rac
++    from gateway import restart_loop_guard as guard
++    monkeypatch.setattr(guard, "_state_path", lambda: tmp_path / "restart_loop.json")
++    runner, adapter = make_restart_runner()
++    runner._restart_loop_guard_config = lambda: (3, 60, 300)
++    db, authority, logical, _claim = _authority(tmp_path, runner, crash=False)
++    with closing(db), closing(authority.persistence):
++        runner.session_authorities = [authority]
++        epoch = authority.epoch
++        entry = _entry(resume_pending=True, resume_reason="restart_timeout", last_resume_marked_at=datetime.now())
++        other = SessionEntry(session_key="agent:main:telegram:dm:other", session_id="sid-other",
++                             created_at=datetime.now(), updated_at=datetime.now(),
++                             origin=make_restart_source(chat_id="other"), platform=Platform.TELEGRAM,
++                             chat_type="dm", resume_pending=True, resume_reason="restart_timeout",
++                             last_resume_marked_at=datetime.now())
++        runner.session_store._entries = {entry.session_key: entry, other.session_key: other}
++        adapter.handle_message = AsyncMock()
++        for n in range(3):
++            db.admissions.admit(epoch=epoch, principal_id="automation:agent:main:telegram:dm:c", session_id=logical,
++                                request_id=f"notice-{n}", payload={"text": "process finished"})
++        # the boot: one record; 'other' continues, the session with queued turns is deferred
++        assert runner._schedule_resume_pending_sessions() == 1
++        assert rac.deferred(entry.session_key)
++        assert len(guard._load_boots()) == 1
++        await asyncio.sleep(0)
++        for n in range(3):  # each queued turn completes and re-runs the deferred continue
++            claim = db.admissions.claim(epoch=epoch, session_id=logical)
++            db.admissions.settle(epoch=epoch, admission_id=claim.admission_id, generation=claim.generation,
++                                 outcome="completed", result={})
++            rac.defer(entry.session_key)
++            await rac.continue_after_queue(runner, entry.session_key, timeout=5)
++        await asyncio.sleep(0)
++        assert len(guard._load_boots()) == 1  # still only the real boot
++        keys = [c.args[0].source.chat_id for c in adapter.handle_message.call_args_list]
++        assert sorted(keys) == ["c", "other"]  # 'other' was not continued a second time
++
++
++@pytest.mark.asyncio
++async def test_turn_stopped_during_a_timed_out_drain_loses_its_pre_drain_mark(auto_continue):
++    """review2 #6: a person /stops their turn while the drain waits for other work and the drain
++    then times out: the stopped session's pre-drain resume_pending is cleared (it must not be
++    auto-continued at the next boot); the session still running keeps it."""
++    from unittest.mock import MagicMock, patch
++    runner, adapter = make_restart_runner()
++    adapter.disconnect = AsyncMock()
++    runner._restart_drain_timeout = 0.3
++    stopped, busy = "agent:main:telegram:dm:stopped", "agent:main:telegram:dm:busy"
++    runner._running_agents = {stopped: MagicMock(), busy: MagicMock()}
++    store = MagicMock()
++    store.mark_resume_pending = MagicMock(return_value=True)
++    cleared = []
++    store.clear_resume_pending = MagicMock(side_effect=lambda key: cleared.append(key) or True)
++    runner.session_store = store
++
++    async def person_stops():
++        # after the pre-drain mark, during the drain
++        while not any(c.args[0] == stopped for c in store.mark_resume_pending.call_args_list):
++            await asyncio.sleep(0.01)
++        runner._running_agents.pop(stopped, None)  # the /stop ended that turn mid-drain
++
++    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
++        task = asyncio.create_task(person_stops())
++        await runner.stop()
++        await task
++    assert stopped in cleared
++    assert busy not in cleared
++    assert {c.args[0] for c in store.mark_resume_pending.call_args_list} >= {stopped, busy}
+diff --git a/tests/hermes_cli/test_gateway_drop_exit_code.py b/tests/hermes_cli/test_gateway_drop_exit_code.py
+new file mode 100644
+index 0000000000..4a1d8ce7c4
+--- /dev/null
++++ b/tests/hermes_cli/test_gateway_drop_exit_code.py
+@@ -0,0 +1,33 @@
++"""hyperhermes: a one-shot client whose turn the gateway dropped (lost connection, or a restart or
++shutdown interrupted it) exits 75 (EX_TEMPFAIL), so unattended wrappers retry or follow the
++session instead of booking a failed run. A user's Ctrl-C stays 130, a model failure 1/2."""
++from hermes_cli.oneshot import _oneshot_exit_code
++from hermes_cli.restart_drop import interrupted_by_gateway_stop
++from hermes_cli.turn_exit import GATEWAY_RESTART_EXIT_CODE, turn_exit_code
++
++
++def test_gateway_drop_exits_tempfail():
++    lost = {"failed": True, "completed": False, "failure_reason": "gateway_connection"}
++    stopped = {"interrupted": True, "completed": False, "failure_reason": "gateway_restart"}
++    for result in (lost, stopped):
++        assert turn_exit_code(result, kanban_worker=False) == GATEWAY_RESTART_EXIT_CODE == 75
++        assert _oneshot_exit_code("", result) == 75
++
++
++def test_other_outcomes_keep_their_codes():
++    assert turn_exit_code({"interrupted": True}, kanban_worker=False) == 130
++    assert turn_exit_code({"failed": True}, kanban_worker=False) == 1
++    assert turn_exit_code({"completed": True}, kanban_worker=False) == 0
++    assert _oneshot_exit_code("x", {"failed": True}) == 2
++    assert _oneshot_exit_code("", {"interrupted": True}) == 130
++
++
++def test_only_the_owner_stop_notices_count_as_a_gateway_stop():
++    from gateway import restart_auto_continue as rac
++    from gateway.session_settlement_recovery import RESTART_INTERRUPT_NOTICE, SHUTDOWN_INTERRUPT_NOTICE
++    for notice in (RESTART_INTERRUPT_NOTICE, SHUTDOWN_INTERRUPT_NOTICE, rac.CONTINUE_RESTART_NOTICE,
++                   rac.CONTINUE_SHUTDOWN_NOTICE):
++        assert interrupted_by_gateway_stop({"outcome": "interrupted", "warning": notice})
++    assert not interrupted_by_gateway_stop({"outcome": "cancelled"})
++    assert not interrupted_by_gateway_stop({"outcome": "interrupted", "warning": "Stopped by you"})
++    assert not interrupted_by_gateway_stop(None)
+diff --git a/tests/tools/test_background_restart_safe.py b/tests/tools/test_background_restart_safe.py
+new file mode 100644
+index 0000000000..784a36fe72
+--- /dev/null
++++ b/tests/tools/test_background_restart_safe.py
+@@ -0,0 +1,168 @@
++"""hyperhermes: a supervised gateway's background jobs outlive its graceful restart (terminal.background_restart_safe).
++
++Upstream a graceful stop killed every background job (``kill_all(source="gateway_shutdown")`` and each agent's
++close); only a crash left them for ``recover_from_checkpoint``, and a re-adopted pipe job had lost its output. Real
++processes, real checkpoint and output log; only "this is the supervised gateway with a user systemd" is faked (the
++job then runs without the scope wrapper, which is systemd's business, not this test's).
++"""
++import json
++import time
++
++import pytest
++
++
++def _registry(monkeypatch, tmp_path, *, enabled=True):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    (tmp_path / "config.yaml").write_text(json.dumps({"terminal": {"background_restart_safe": enabled}}))
++    from terminal_backends import process_registry as pr
++    from terminal_backends import process_registry_restart as rs
++    import gateway.systemd_scope as scope
++    monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: True)
++    monkeypatch.setattr(scope, "_systemd_run_user_scope_available", lambda: True)
++    # The scope wrapper itself is systemd's job; run the shell directly.
++    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: enabled)
++    return pr
++
++
++def _wait(pred, timeout=20.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        if pred():
++            return True
++        time.sleep(0.1)
++    return False
++
++
++@pytest.mark.platforms("linux")
++def test_job_outlives_graceful_shutdown_and_reports_to_the_next_gateway(tmp_path, monkeypatch):
++    pr = _registry(monkeypatch, tmp_path)
++    marker = tmp_path / "go"
++    old = pr.ProcessRegistry()
++    s = old.spawn_local(f"echo started; while [ ! -e {marker} ]; do sleep 0.2; done; echo finished; exit 3",
++                        cwd=str(tmp_path), task_id="sess", owner_task_id="sess", session_key="key")
++    old._write_checkpoint()  # at spawn: before the gateway armed the completion watcher
++    s.notify_on_complete = True
++    s.watcher_interval = 5  # armed after the spawn checkpoint (tools/terminal_tool_background.py)
++    assert s.restart_safe and s.output_log.endswith(f"{s.id}.log")
++    assert _wait(lambda: "started" in s.output_buffer)
++    # The gateway shuts down: its kill sweep and the agent's close leave the job running.
++    from terminal_backends.process_registry_restart import begin_host_shutdown, survives
++    begin_host_shutdown(old)
++    assert old.kill_all(source="gateway_shutdown") == 0
++    assert survives(old, old.list_sessions()[0], "agent_close")
++    assert not s.exited
++    # An explicit stop is not a shutdown sweep: it would still kill (checked on a copy of the rule only).
++    assert not survives(old, s, "process.kill")
++    # The next gateway re-adopts it from the checkpoint and tails the same log.
++    new = pr.ProcessRegistry()
++    assert new.recover_from_checkpoint() == 1
++    # The shutdown rewrote the checkpoint, so the next gateway re-arms the completion notice.
++    assert [w["session_id"] for w in new.pending_watchers] == [s.id]
++    assert new.pending_watchers[0]["notify_on_complete"] is True
++    adopted = new.get(s.id)
++    assert adopted is not None and adopted.detached and adopted.restart_safe
++    marker.write_text("")
++    assert _wait(lambda: adopted.exited, timeout=30)
++    assert adopted.exit_code == 3 and "finished" in adopted.output_buffer
++    # A later close of the reopened session does not kill a re-adopted job (it already finished here).
++    assert survives(new, {"restart_safe": True, "detached": True, "owner_task_id": "sess"}, "agent_close")
++    # ... but a finished subagent's own re-adopted job still goes with it (upstream contract).
++    assert not survives(new, {"restart_safe": True, "detached": True, "owner_task_id": "sa-0-x"}, "agent_close")
++
++
++@pytest.mark.platforms("linux")
++def test_option_off_or_pty_keeps_upstream_behaviour(tmp_path, monkeypatch):
++    pr = _registry(monkeypatch, tmp_path, enabled=False)
++    reg = pr.ProcessRegistry()
++    s = reg.spawn_local("sleep 30", cwd=str(tmp_path), task_id="sess", owner_task_id="sess")
++    assert not s.restart_safe and not s.output_log
++    from terminal_backends.process_registry_restart import begin_host_shutdown, spawn_is_restart_safe
++    begin_host_shutdown(reg)
++    assert reg.kill_all(source="gateway_shutdown") == 1 and s.exited
++    from terminal_backends import process_registry_restart as rs
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    assert spawn_is_restart_safe(use_pty=True) is False
++    assert spawn_is_restart_safe(use_pty=False) is True
++
++
++@pytest.mark.platforms("linux")
++def test_job_killed_with_its_scope_is_reported_lost(tmp_path, monkeypatch):
++    """A container restart or reboot kills the job with the gateway: the next gateway reports it, it is not adopted
++    as running."""
++    pr = _registry(monkeypatch, tmp_path)
++    old = pr.ProcessRegistry()
++    s = old.spawn_local("sleep 60", cwd=str(tmp_path), task_id="sess", owner_task_id="sess")
++    old._write_checkpoint()
++    left = (tmp_path / "processes.json").read_text()  # what the dead gateway left behind
++    import os
++    import signal
++    os.killpg(os.getpgid(s.pid), signal.SIGKILL)  # no EXIT trap runs: nothing recorded beside the log
++    assert _wait(lambda: s.exited)
++    (tmp_path / "processes.json").write_text(left)
++    new = pr.ProcessRegistry()
++    new.recover_from_checkpoint()
++    adopted = new.get(s.id)
++    assert adopted is not None
++    assert _wait(lambda: adopted.exited)
++    assert adopted.completion_reason == "lost" and adopted.exit_code == -1
++
++
++@pytest.mark.platforms("linux")
++def test_a_dashboard_host_keeps_its_jobs_in_its_own_checkpoint_across_its_restart(tmp_path, monkeypatch):
++    """review-joint #1: a legacy dashboard runs its chats' background jobs itself and is no supervised gateway
++    (gateway.pid is the gateway's): its jobs were never restart-safe and every dashboard restart killed them. As a
++    dashboard host it spawns them restart-safe (own scope, own checkpoint file, not owned by the owner-death
++    supervisor), its exit spares them, and the next dashboard re-adopts them; the gateway's processes.json is not
++    touched."""
++    pr = _registry(monkeypatch, tmp_path)
++    import gateway.systemd_scope as scope
++    from terminal_backends import process_registry_restart as rs
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: False)  # a dashboard, not the gateway
++    monkeypatch.setenv("INVOCATION_ID", "x")
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++    # Not a host yet: upstream behaviour.
++    old = pr.ProcessRegistry()
++    plain = old.spawn_local("sleep 30", cwd=str(tmp_path), task_id="sess", owner_task_id="sess", session_key="key")
++    assert not plain.restart_safe
++    old.kill_process(plain.id)
++    # The real path rule (the fixture pins processes.json): the host's own file in this home.
++    monkeypatch.setattr(pr, "_checkpoint_path",
++                        lambda: tmp_path / (rs.DASHBOARD_CHECKPOINT if rs.is_dashboard_host() else "processes.json"))
++    assert rs.enable_dashboard_host() and rs.is_restart_safe_host()
++    try:
++        from types import SimpleNamespace
++        assert not old._owns_job(False, SimpleNamespace(restart_safe=True))  # outside the owner-death supervisor
++        assert old._owns_job(False, SimpleNamespace(restart_safe=False))  # a PTY job stays owned (dies with it)
++        marker = tmp_path / "go"
++        s = old.spawn_local(f"while [ ! -e {marker} ]; do sleep 0.2; done; echo finished",
++                            cwd=str(tmp_path), task_id="sess", owner_task_id="sess", session_key="key")
++        s.notify_on_complete = True
++        old._write_checkpoint()
++        assert s.restart_safe
++        assert json.loads((tmp_path / rs.DASHBOARD_CHECKPOINT).read_text())[0]["session_id"] == s.id
++        assert not (tmp_path / "processes.json").exists() or s.id not in (tmp_path / "processes.json").read_text()
++        rs.begin_host_shutdown(old)
++        assert old.kill_all(source="agent_close") == 0 and not s.exited
++        new = pr.ProcessRegistry()
++        assert rs.recover_dashboard_jobs(new) == 1
++        adopted = new.get(s.id)
++        assert adopted is not None and adopted.restart_safe and adopted.detached
++        monkeypatch.setattr(pr, "process_registry", new)
++        assert rs.owner_session_keys() == ["key"]
++        marker.write_text("")
++        assert _wait(lambda: adopted.exited, timeout=30) and "finished" in adopted.output_buffer
++    finally:
++        monkeypatch.setattr(rs, "_dashboard_host", False)
++
++
++def test_a_dashboard_outside_systemd_or_with_the_option_off_is_no_host(tmp_path, monkeypatch):
++    from terminal_backends import process_registry_restart as rs
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++    monkeypatch.delenv("INVOCATION_ID", raising=False)
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    assert not rs.enable_dashboard_host()
++    monkeypatch.setenv("INVOCATION_ID", "x")
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: False)
++    assert not rs.enable_dashboard_host() and not rs.is_dashboard_host()
+diff --git a/tests/tools/test_restart_safe_dashboard_handover.py b/tests/tools/test_restart_safe_dashboard_handover.py
+new file mode 100644
+index 0000000000..cdcc7e93f2
+--- /dev/null
++++ b/tests/tools/test_restart_safe_dashboard_handover.py
+@@ -0,0 +1,345 @@
++"""hyperhermes (hermes-restart-durability-v1.patch, dashboard host): the delta review's findings.
++
++1. A re-adopted job that already ended (its exit recorded while no dashboard ran, or ``lost`` after a reboot) is
++   finished by its log reader before the startup resume looks: its session must still be reopened, the notice
++   delivered once and the queue drained (an on-demand dashboard idles out only with an empty queue).
++2. A restart-safe job ending while the old host shuts down (SIGTERM drain, teardown) is not finished in that dying
++   process (its notice would be lost with it): the entry and the recorded exit stay for the next host, exactly once.
++3. A restart-safe job's scope has no MemoryMax unless TERMINAL_LOCAL_MEMORY_MAX_MB sets one (0.23 behaviour).
++4. Several profiles: each home's checkpoint holds its own jobs; another profile's entry is never adopted without its
++   log.
++5. A PTY job is not restart-safe: the shutdown kills it and the resumed subagent is told so.
++
++Real processes, real checkpoint files and output logs; only "a user systemd is there" is faked (the job then runs
++without the scope wrapper).
++"""
++import json
++import os
++import signal
++import threading
++import time
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++
++def _wait(pred, timeout=20.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        if pred():
++            return True
++        time.sleep(0.1)
++    return False
++
++
++@pytest.fixture()
++def host(tmp_path, monkeypatch):
++    """A dashboard host on ``tmp_path/home`` (profiles under ``home/profiles``), restart-safe jobs on."""
++    home = tmp_path / "home"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setenv("INVOCATION_ID", "x")
++    from terminal_backends import process_registry as pr
++    from terminal_backends import process_registry_restart as rs
++    import gateway.systemd_scope as scope
++    from hermes_constants import get_hermes_home
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: False)  # a dashboard, not the gateway
++    monkeypatch.setattr(scope, "_systemd_run_user_scope_available", lambda: True)
++    monkeypatch.setattr(scope, "_IS_LINUX", True)
++    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
++    monkeypatch.setattr(pr, "_systemd_run_user_scope_available", lambda: False)  # no scope wrapper in the test
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    # The real path rule, per home (the default fixture of other tests pins one file).
++    monkeypatch.setattr(pr, "_checkpoint_path",
++                        lambda: get_hermes_home() / (rs.DASHBOARD_CHECKPOINT if rs.is_dashboard_host() else "processes.json"))
++    import hermes_cli.profiles as profiles
++    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: home / "profiles")
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++    monkeypatch.setattr(rs, "_adopted_keys", {}, raising=False)
++    assert rs.enable_dashboard_host()
++    yield SimpleNamespace(home=home, pr=pr, rs=rs)
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++
++
++def _spawn(reg, cmd, cwd, key="key"):
++    s = reg.spawn_local(cmd, cwd=str(cwd), task_id=key, owner_task_id=key, session_key=key)
++    s.notify_on_complete = True
++    reg._write_checkpoint()  # tools/terminal_tool_background.py persists the notify fields at once
++    assert s.restart_safe
++    return s
++
++
++def _deliver(reg, monkeypatch, key="key"):
++    """The reopened session's notification poller pass over everything queued; returns the turns it started."""
++    from tui_gateway import server
++    turns = []
++    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
++    monkeypatch.setattr(server, "_run_prompt_submit", lambda rid, sid, session, text, **kw: turns.append(text) or True)
++    session = {"session_key": key, "history_lock": threading.RLock(), "running": False, "history": [],
++               "_server_resumed": True}
++    events = []
++    while not reg.completion_queue.empty():
++        events.append(reg.completion_queue.get_nowait())
++    from agent.completion_notices.rendering import format_process_notification
++    server._notif_handle_ready("sid-reopened", session, events, set(), reg, format_process_notification, None)
++    return turns
++
++
++def _startup_targets(home):
++    from tui_gateway import server
++    from unittest.mock import patch
++    with patch.object(server, "_auto_continue_config", lambda: (False, 3600.0, 2)):
++        return server._startup_resume_targets(home)
++
++
++@pytest.mark.platforms("linux")
++def test_job_ending_during_the_old_dashboards_shutdown_reports_once_through_the_next_one(host, tmp_path, monkeypatch):
++    """Findings 2 + 1 (exit file): the job ends after SIGTERM set the shutdown flag. The dying dashboard neither queues
++    its notice nor drops its checkpoint entry; the next one re-adopts it, finds it already ended, reopens its session
++    (although nothing of it is running any more) and the notice reaches the chat once; the queue is empty after."""
++    pr, rs = host.pr, host.rs
++    marker = tmp_path / "go"
++    old = pr.ProcessRegistry()
++    s = _spawn(old, f"while [ ! -e {marker} ]; do sleep 0.2; done; echo finished; exit 4", tmp_path)
++    assert _wait(lambda: s.pid)
++    # SIGTERM reaches the dashboard: the flag is set by the signal wrapper, before any drain.
++    seen = []
++    fake = SimpleNamespace(handle_exit=lambda sig, frame: seen.append(sig))
++    monkeypatch.setattr(pr, "process_registry", old)
++    from hermes_cli.web_server import _install_restart_safe_shutdown_flag
++    _install_restart_safe_shutdown_flag(fake)
++    fake.handle_exit(signal.SIGTERM, None)
++    assert seen == [signal.SIGTERM] and old._host_shutting_down
++    # The job ends during the drain / teardown.
++    marker.write_text("")
++    exit_file = Path(s.output_log).with_suffix(".exit")
++    assert _wait(lambda: exit_file.exists() and not s._reader_thread.is_alive(), timeout=30)
++    assert s._handed_over and not s.exited
++    old._reconcile_local_exit(s)  # a poll()/wait() during the teardown does not finish it either
++    assert not s.exited and old.completion_queue.empty() and s.id in old._running
++    assert old.kill_all(source="agent_close") == 0  # the session closes of the teardown
++    checkpoint = json.loads((host.home / rs.DASHBOARD_CHECKPOINT).read_text())
++    assert [e["session_id"] for e in checkpoint] == [s.id] and checkpoint[0]["notify_on_complete"]
++    assert not (host.home / "logs" / "process-results").exists() or not any(
++        s.id in p.name for p in (host.home / "logs" / "process-results").iterdir())
++
++    # The next dashboard.
++    new = pr.ProcessRegistry()
++    monkeypatch.setattr(pr, "process_registry", new)
++    assert rs.recover_dashboard_jobs(new) == 1
++    adopted = new.get(s.id)
++    assert adopted._completion_event.wait(30)  # finished and its notice published
++    assert adopted.exit_code == 4 and "finished" in adopted.output_buffer
++    assert s.id not in new._running  # finished before the startup resume looks ...
++    assert rs.owner_session_keys() == ["key"]  # ... and its session is still reopened
++    assert "key" in _startup_targets(host.home)
++    assert new.completion_queue.qsize() == 1, (adopted.notify_on_complete, adopted.completion_reason, list(new.completion_queue.queue))
++    turns = _deliver(new, monkeypatch)
++    assert len(turns) == 1 and f"Background process {s.id}" in turns[0] and "exit code 4" in turns[0], turns
++    assert new.completion_queue.empty()
++    from hermes_cli.web_server_idle_exit import background_work
++    assert background_work() == ""  # nothing keeps an on-demand dashboard up
++    assert json.loads((host.home / rs.DASHBOARD_CHECKPOINT).read_text()) == []
++    # Exactly once: a third start finds nothing.
++    third = pr.ProcessRegistry()
++    assert rs.recover_dashboard_jobs(third) == 0 and third.completion_queue.empty()
++
++
++@pytest.mark.platforms("linux")
++def test_job_dead_after_a_reboot_is_reported_lost_to_its_reopened_chat(host, tmp_path, monkeypatch):
++    """Finding 1 (lost): a reboot kills the job with the dashboard, no exit recorded. The next dashboard reports it
++    lost, to the session it reopens for it."""
++    pr, rs = host.pr, host.rs
++    old = pr.ProcessRegistry()
++    s = _spawn(old, "sleep 60", tmp_path)
++    left = (host.home / rs.DASHBOARD_CHECKPOINT).read_text()  # what the rebooted host left behind
++    old._host_shutting_down = True  # the host died with it: nothing of the old process reports
++    os.killpg(os.getpgid(s.pid), signal.SIGKILL)  # no EXIT trap: nothing recorded beside the log
++    assert _wait(lambda: not s._reader_thread.is_alive())
++    (host.home / rs.DASHBOARD_CHECKPOINT).write_text(left)
++    new = pr.ProcessRegistry()
++    monkeypatch.setattr(pr, "process_registry", new)
++    assert rs.recover_dashboard_jobs(new) == 1
++    adopted = new.get(s.id)
++    assert adopted._completion_event.wait(20)
++    assert adopted.completion_reason == "lost" and adopted.exit_code == -1
++    assert rs.owner_session_keys() == ["key"] and "key" in _startup_targets(host.home)
++    turns = _deliver(new, monkeypatch)
++    assert len(turns) == 1 and s.id in turns[0] and "lost" in turns[0], turns
++    assert new.completion_queue.empty()
++
++
++@pytest.mark.platforms("linux")
++def test_each_profile_keeps_its_own_jobs_and_a_foreign_entry_is_not_adopted(host, tmp_path, monkeypatch):
++    """Finding 4: one dashboard serves the launch home and profile b. Each home's checkpoint lists only the jobs whose
++    log is in that home; an entry of b found in the launch home's file (an older patch wrote every job everywhere) is
++    skipped there and adopted, with its log, from b's own file."""
++    pr, rs = host.pr, host.rs
++    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
++    b = host.home / "profiles" / "b"
++    b.mkdir(parents=True)
++    old = pr.ProcessRegistry()
++    marker = tmp_path / "go"
++    job_a = _spawn(old, f"while [ ! -e {marker} ]; do sleep 0.2; done", tmp_path, key="ka")
++    token = set_hermes_home_override(str(b))
++    try:
++        job_b = _spawn(old, f"while [ ! -e {marker} ]; do sleep 0.2; done", tmp_path, key="kb")
++    finally:
++        reset_hermes_home_override(token)
++    assert Path(job_b.output_log).parent == b / "logs" / "process-output"
++    old._write_checkpoint()  # in the launch home's scope
++    ids = lambda p: [e["session_id"] for e in json.loads(p.read_text())]
++    assert ids(host.home / rs.DASHBOARD_CHECKPOINT) == [job_a.id]
++    assert ids(b / rs.DASHBOARD_CHECKPOINT) == [job_b.id]
++    # The launch home's file as an earlier writer left it: b's job in it too.
++    entries = json.loads((host.home / rs.DASHBOARD_CHECKPOINT).read_text())
++    entries += json.loads((b / rs.DASHBOARD_CHECKPOINT).read_text())
++    (host.home / rs.DASHBOARD_CHECKPOINT).write_text(json.dumps(entries))
++    old._host_shutting_down = True
++    new = pr.ProcessRegistry()
++    monkeypatch.setattr(pr, "process_registry", new)
++    assert rs.recover_dashboard_jobs(new) == 2
++    got_b = new.get(job_b.id)
++    assert got_b.output_log == job_b.output_log  # adopted from b's file, with its log
++    token = set_hermes_home_override(str(b))
++    try:
++        assert rs.owner_session_keys() == ["kb"]
++    finally:
++        reset_hermes_home_override(token)
++    assert rs.owner_session_keys() == ["ka"]
++    # The supervised gateway's processes.json path too: a restart-safe entry whose log is not in this home is
++    # left to its own home's recovery.
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++    gw = pr.ProcessRegistry()
++    (host.home / "processes.json").write_text(json.dumps([e for e in entries if e["session_id"] == job_b.id]))
++    monkeypatch.setattr(pr, "_checkpoint_path", lambda: host.home / "processes.json")
++    assert gw.recover_from_checkpoint() == 0 and gw.get(job_b.id) is None
++    marker.write_text("")
++    assert _wait(lambda: new.get(job_a.id).exited and got_b.exited, timeout=30)
++    assert got_b.exit_code == 0
++
++
++def test_restart_safe_scopes_have_no_memory_cap_unless_configured(monkeypatch):
++    """Finding 3: 0.23 ran restart-safe jobs uncapped; upstream's worker cap is at most 4 GiB."""
++    from terminal_backends.process_registry_restart import scope_memory_max
++    from gateway.systemd_scope import _systemd_scope_argv
++    monkeypatch.delenv("TERMINAL_LOCAL_MEMORY_MAX_MB", raising=False)
++    safe, plain = SimpleNamespace(restart_safe=True), SimpleNamespace(restart_safe=False)
++    assert scope_memory_max(safe) is False and scope_memory_max(plain) is True
++    argv = _systemd_scope_argv("systemd-run", "hermes-worker-x", "sh", memory_max=scope_memory_max(safe))
++    assert not any(a.startswith("MemoryMax=") for a in argv) and "MemoryAccounting=yes" in argv
++    assert any(a.startswith("MemoryMax=") for a in _systemd_scope_argv("systemd-run", "u", "sh", memory_max=True))
++    monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "512")
++    assert scope_memory_max(safe) == 512 * 1024 * 1024
++    argv = _systemd_scope_argv("systemd-run", "u", "sh", memory_max=scope_memory_max(safe))
++    assert f"MemoryMax={512 * 1024 * 1024}" in argv
++
++
++@pytest.mark.platforms("linux")
++def test_a_pty_job_is_killed_by_the_shutdown_and_reported_killed(tmp_path, monkeypatch):
++    """Finding 5: a PTY job cannot outlive its terminal. The shutdown sweep kills it (restart-safe jobs beside it
++    survive) and the resumed subagent's restart note says it was killed."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from terminal_backends import process_registry as pr
++    from terminal_backends import process_registry_restart as rs
++    import gateway.systemd_scope as scope
++    monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: True)
++    monkeypatch.setattr(scope, "_systemd_run_user_scope_available", lambda: True)
++    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    reg = pr.ProcessRegistry()
++    owner = "sa-0-pty"
++    tty = reg.spawn_local("sleep 60", cwd=str(tmp_path), task_id=owner, owner_task_id=owner, use_pty=True)
++    safe = reg.spawn_local("sleep 60", cwd=str(tmp_path), task_id=owner, owner_task_id=owner)
++    assert not tty.restart_safe and safe.restart_safe
++    rs.begin_host_shutdown(reg)
++    try:
++        assert reg.kill_all(source="gateway_shutdown") == 1
++        assert tty.exited and tty.completion_reason == "killed" and tty.termination_source == "gateway_shutdown"
++        assert not safe.exited
++        from agent.subagents.resumable import _note_processes, restart_note
++        monkeypatch.setattr(pr, "process_registry", reg)
++        durable = {}
++        _note_processes(SimpleNamespace(child_task_id=owner), durable)
++        by_id = {p["session_id"]: p for p in durable["processes"]}
++        assert by_id[tty.id]["survives"] is False and by_id[safe.id]["survives"] is True
++        note = restart_note({"restart_processes": durable["processes"]})
++        assert f"{tty.id} was KILLED by the restart" in note
++        assert f"{safe.id} kept running through the restart" in note
++    finally:
++        reg._host_shutting_down = False
++        reg.kill_process(safe.id)
++
++
++@pytest.mark.platforms("linux")
++def test_gateway_signal_hands_a_job_ending_afterwards_to_the_next_gateway(tmp_path, monkeypatch):
++    """Finding 2, gateway half: the SIGTERM handler (gateway/run_bootstrap.py) sets the flag before stop() runs; a
++    job ending after it keeps its processes.json entry and exit file; a waiting tool call is released at once (not
++    held for the drain); a racing reconcile does not record the exit; the next gateway reports it once."""
++    import asyncio
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    (tmp_path / "config.yaml").write_text("{}")
++    from terminal_backends import process_registry as pr
++    from terminal_backends import process_registry_restart as rs
++    import gateway.systemd_scope as scope
++    monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: True)
++    monkeypatch.setattr(scope, "_systemd_run_user_scope_available", lambda: True)
++    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    monkeypatch.setattr(rs, "_dashboard_host", False)
++    old = pr.ProcessRegistry()
++    monkeypatch.setattr(pr, "process_registry", old)
++    marker = tmp_path / "go"
++    s = old.spawn_local(f"while [ ! -e {marker} ]; do sleep 0.2; done; exit 5", cwd=str(tmp_path), task_id="k",
++                        owner_task_id="k", session_key="k")
++    s.notify_on_complete = True
++    old._write_checkpoint()
++    import gateway.run as run_mod
++    order = []
++
++    async def stop():
++        order.append(("stop", old._host_shutting_down))
++    monkeypatch.setattr(run_mod.asyncio, "create_task", lambda coro: asyncio.run(coro))
++    runner = SimpleNamespace(_signal_initiated_shutdown=False, stop=stop)
++    handler = run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])
++    handler(signal.SIGTERM)
++    assert order == [("stop", True)]  # flag set before stop() runs
++    # A tool call waits on the job; it ends during the drain.
++    waited = {}
++    waiter = threading.Thread(target=lambda: waited.update(old.wait(s.id, timeout=60)))
++    waiter.start()
++    marker.write_text("")
++    waiter.join(15)
++    assert not waiter.is_alive() and waited["status"] == "handed_over" and waited["process_running"] is False
++    assert s._handed_over and old.completion_queue.empty()
++    # A reconcile that raced the reader (it saw the exit, then marked it): the entry still stays listed.
++    with s._lock:
++        s.mark_exited(5)
++    old._write_checkpoint()
++    entries = json.loads((tmp_path / "processes.json").read_text())
++    assert [e["session_id"] for e in entries] == [s.id]
++    assert Path(s.output_log).with_suffix(".exit").read_text().strip() == "5"
++    new = pr.ProcessRegistry()
++    assert new.recover_from_checkpoint() == 1
++    adopted = new.get(s.id)
++    assert adopted._completion_event.wait(20) and adopted.exit_code == 5
++    assert new.completion_queue.qsize() == 1 and new.completion_queue.get_nowait()["exit_code"] == 5
++    third = pr.ProcessRegistry()
++    assert third.recover_from_checkpoint() == 0
++
++
++@pytest.mark.platforms("linux")
++def test_reconcile_racing_the_hand_over_records_no_exit(host, tmp_path, monkeypatch):
++    """Review 3 #1: a reconcile that saw the exit just before the flag waits for the reader; the reader hands over
++    instead of finishing; the reconcile must not record the exit either."""
++    pr, rs = host.pr, host.rs
++    reg = pr.ProcessRegistry()
++    reg._host_shutting_down = True  # before the spawn: the job surely ends after the flag
++    s = _spawn(reg, "exit 0", tmp_path)
++    assert _wait(lambda: s._handed_over or s.exited)
++    s._reader_finish_requested.clear()
++    reg._reconcile_local_exit(s)
++    assert s._handed_over and not s.exited and s.id in reg._running and reg.completion_queue.empty()
+diff --git a/tests/tools/test_subagent_restart_durability.py b/tests/tools/test_subagent_restart_durability.py
+new file mode 100644
+index 0000000000..8698ad31e9
+--- /dev/null
++++ b/tests/tools/test_subagent_restart_durability.py
+@@ -0,0 +1,182 @@
++"""hyperhermes: an automatically resumed subagent survives any number of restarts while it makes progress, and is told
++what the restart did to its background processes and which of its own subagents wait to be continued.
++
++Upstream counted every gateway restart against the child's lifetime budget (``MAX_AUTO_ATTEMPTS`` automatic attempts,
++the deadline from its FIRST stop), so a long child was given up after its second deploy; and the resume message said
++nothing about the child's background processes or its own stopped workers (an orchestrator ended "BLOCKED" on the
++delegate_task call that had no result). Only the model is scripted; child build, registry, store, async dispatch,
++durable records and the scheduler's tick are real (as tests/tools/test_delegate_auto_resume.py).
++"""
++
++import json
++import threading
++import time
++from unittest.mock import patch
++
++from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent, _ScriptedModel
++from tests.tools.test_delegate_resumable import _db_rows
++
++
++class _StoppedByRestarts(_ScriptedModel):
++    """Every run works (several API calls) until the gateway's shutdown stops it, except the run numbered ``finish``,
++    which completes. The test drives the shutdown with upstream's own ``interrupt_all(resumable=True)``."""
++
++    def __init__(self, finish, calls=5):
++        super().__init__()
++        self.finish, self.calls, self.running = finish, calls, threading.Event()
++        self.release = threading.Event()
++
++    def __call__(self, **kw):
++        child = super().__call__(**kw)
++        child.get_activity_summary.return_value = {"api_call_count": self.calls, "current_tool": None,
++                                                   "last_activity_ts": 0}
++        ok = child.run_conversation.side_effect
++
++        def run_conversation(user_message, conversation_history=None, **rest):
++            result = ok(user_message, conversation_history=conversation_history, **rest)
++            if len(self.turns) >= self.finish:
++                return result
++            self.running.set()
++            self.release.wait(20)
++            self.release.clear()
++            return {"final_response": "Operation interrupted.", "interrupted": True, "completed": False}
++        child.run_conversation.side_effect = run_conversation
++        return child
++
++
++def _restart(model, parent):
++    """The gateway shuts down while the child runs: upstream's shutdown call, then the run unwinds. The next gateway
++    is another process: the record's owner is made foreign so AUTO_ON_BOOT is due."""
++    from agent.subagents.background import interrupt_all
++    assert model.running.wait(20)
++    model.running.clear()
++    interrupt_all(reason="gateway shutdown (test)", resumable=True)
++    model.release.set()
++
++
++def _foreign_owner(parent):
++    import sqlite3
++
++    from persistence_assembly import profile_scope, store_location
++    conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test edits a temp-home store
++    try:
++        conn.execute("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.owner_pid', 1, "
++                     "'$.owner_started_at', 1), owner_pid=1, owner_started_at=1")
++        conn.commit()
++    finally:
++        conn.close()
++
++
++def test_a_child_that_makes_progress_survives_more_restarts_than_the_attempt_cap(tmp_path):
++    from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    restarts = MAX_AUTO_ATTEMPTS + 2
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=restarts + 1), _parent(), []
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid = out["subagent_ids"][0]
++        unit = out["delegation_id"]
++        for _ in range(restarts):
++            _restart(model, parent)
++            _settled(unit)
++            _foreign_owner(parent)
++            before = len(dispatched)
++            assert tick(_scheduler(parent, dispatched), capacity=3) == [sid], _db_rows(parent)[sid][2].get("auto_note")
++            assert len(dispatched) == before + 1
++            unit = dispatched[-1]
++        last = _settled(unit)
++    assert last["results"][0]["status"] == "completed", last
++    assert {t["session_id"] for t in model.turns} == {model.turns[0]["session_id"]}  # its own conversation each time
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "completed" and record["auto_refunds"] >= MAX_AUTO_ATTEMPTS
++
++
++def test_a_child_that_makes_no_progress_still_runs_out_of_attempts(tmp_path):
++    from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=99, calls=1), _parent(), []
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "crashy"}], background=True, parent_agent=parent))
++        sid, unit = out["subagent_ids"][0], out["delegation_id"]
++        for _ in range(MAX_AUTO_ATTEMPTS + 1):
++            _restart(model, parent)
++            _settled(unit)
++            _foreign_owner(parent)
++            if not tick(_scheduler(parent, dispatched), capacity=3):
++                break
++            unit = dispatched[-1]
++    assert len(dispatched) == MAX_AUTO_ATTEMPTS
++    assert _db_rows(parent)[sid][2]["auto_attempts"] == MAX_AUTO_ATTEMPTS
++
++
++def test_restart_note_names_killed_and_surviving_processes_and_stopped_workers(tmp_path, monkeypatch):
++    from agent.subagents.resumable import restart_note
++    from terminal_backends.process_registry import ProcessSession, process_registry
++
++    alive = ProcessSession(id="proc_alive", command="nix build .#x", task_id="t", started_at=time.time())
++    with process_registry._lock:
++        process_registry._running["proc_alive"] = alive
++    try:
++        record = {"subagent_id": "sa-0-aaaa", "session_id": "child-sess",
++                  "restart_processes": [{"session_id": "proc_alive", "command": "nix build .#x", "cwd": "/w"},
++                                        {"session_id": "proc_gone", "command": "pytest -x", "cwd": "/w"}]}
++
++        class _Row:
++            def __init__(self, sid, owners, goal, parent):
++                self.subagent_id = sid
++                self.document = {"owners": owners, "goal": goal, "parent_subagent_id": parent}
++
++        class _Ledger:
++            def list_auto_resume_candidates(self):
++                return (_Row("sa-1-bbbb", ["child-sess"], "port module A", "sa-0-aaaa"),
++                        _Row("sa-2-cccc", ["child-sess"], "x", "sa-1-bbbb"))
++
++        import agent.subagents.resumable as rs
++        monkeypatch.setattr(rs, "_write", lambda db, fn: fn(_Ledger()))
++        note = restart_note(record, db=tmp_path / "state.db")
++    finally:
++        with process_registry._lock:
++            process_registry._running.pop("proc_alive", None)
++    assert "proc_alive kept running through the restart" in note
++    assert "proc_gone was KILLED by the restart" in note and "pytest -x" in note
++    assert "sa-1-bbbb" in note and "port module A" in note and "sa-2-cccc" not in note
++    assert "action='continue'" in note and "do not report them as blocked" in note
++
++
++def test_restart_note_lists_only_the_childs_own_workers_not_their_workers(tmp_path):
++    """review2 #5, real records in a real store: an orchestrator (sa-top) with a worker (sa-mid) that has its own
++    worker (sa-leaf). All three stopped by the same restart. sa-top is told about sa-mid only; sa-mid (resumed by
++    sa-top) is told about sa-leaf. Every ancestor session is in each record's ``owners``, so the old owner match
++    listed sa-leaf for sa-top as well (a double continue)."""
++    import time as _t
++
++    from agent.subagents.resumable import _upsert, _write, restart_note
++    from persistence_assembly import profile_scope
++    db = tmp_path / "state.db"
++    scope = profile_scope(home=tmp_path)
++
++    def put(sid, session, parent_sid, owners):
++        rec = {"subagent_id": sid, "session_id": session, "goal": f"goal of {sid}", "owners": owners,
++               "parent_subagent_id": parent_sid, "outcome": "interrupted"}
++        assert _write(scope, lambda ledger: _upsert(ledger, sid, rec, state="resumable", pinned=False,
++                                                    expires_at=_t.time() + 3600, stop_cause="gateway_shutdown",
++                                                    expected=None))
++        return rec
++
++    top = put("sa-0-top", "s-top", None, ["s-parent"])
++    mid = put("sa-1-mid", "s-mid", "sa-0-top", ["s-parent", "s-top"])
++    put("sa-2-leaf", "s-leaf", "sa-1-mid", ["s-parent", "s-top", "s-mid"])
++    note_top, note_mid = restart_note(top, db=db), restart_note(mid, db=db)
++    assert "sa-1-mid" in note_top and "sa-2-leaf" not in note_top
++    assert "sa-2-leaf (" in note_mid and "sa-1-mid (" not in note_mid and "sa-0-top" not in note_mid
+diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
+index b837c2e718..11b8cb00cb 100644
+--- a/tools/terminal_tool_background.py
++++ b/tools/terminal_tool_background.py
+@@ -225,6 +225,13 @@ def spawn_background_process(
+                 proc_session.completion_output_chars = int(completion_output_chars)
+             if proc_session.watcher_platform:
+                 _register_completion_watcher(process_registry, proc_session, session_key)
++            # hyperhermes: persist the notify/watcher fields now, so a restart-safe job adopted after a SIGKILL
++            # (no shutdown rewrite of the checkpoint) still delivers its completion notice.
++            if getattr(proc_session, "restart_safe", False):
++                try:
++                    process_registry._write_checkpoint()
++                except Exception:
++                    logger.debug("checkpoint rewrite after notify setup failed", exc_info=True)
+             from agent.delegation_context import is_delegated_child_context
+             if is_delegated_child_context():
+                 result_data["notify_on_complete"] = False
+diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
+index eb0aad663c..70694cd665 100644
+--- a/tui_gateway/session_auto_continue.py
++++ b/tui_gateway/session_auto_continue.py
+@@ -220,6 +220,16 @@ def _startup_resume_targets(home) -> list:
+                 "AND state NOT IN ('running','finalizing') AND event_json IS NOT NULL AND completed_at > ?",
+                 (now - max(freshness_secs, 3600.0),)).fetchall()
+             targets += [r[0] for r in rows if r[0]]
++    # hyperhermes: sessions whose re-adopted background job will report to them (a dashboard host's jobs that
++    # outlived the restart): their completion notice reaches them only while they are open.
++    with contextlib.suppress(Exception):
++        from terminal_backends.process_registry_restart import is_dashboard_host, owner_session_keys
++        if is_dashboard_host():
++            token = set_hermes_home_override(str(home))
++            try:
++                targets += owner_session_keys()
++            finally:
++                reset_hermes_home_override(token)
+     return list(dict.fromkeys(targets))
+ 
+ 
+diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
+index 6d454ed6ec..b23a4be970 100644
+--- a/tui_gateway/session_reaper.py
++++ b/tui_gateway/session_reaper.py
+@@ -134,6 +134,13 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
+     with contextlib.suppress(Exception):
+         from tui_gateway import subagent_auto_resume
+         subagent_auto_resume.stop_for_shutdown()
++    # hyperhermes: a dashboard host's restart-safe background jobs outlive this exit; the closes below spare them
++    # (terminal_backends/process_registry_restart.py).
++    with contextlib.suppress(Exception):
++        from terminal_backends import process_registry_restart as rs
++        if rs.is_dashboard_host():
++            from terminal_backends.process_registry import process_registry
++            rs.begin_host_shutdown(process_registry)
+     with _sessions_lock:
+         running = [(sid, s) for sid, s in _sessions.items() if s.get("running")]
+     threads = []

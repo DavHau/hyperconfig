@@ -180,6 +180,9 @@
         # A dashboard restart drains, keeps the interrupted chat turn and
         # continues it without a client; a user Stop is not continued.
         resume = import ./checks/resume { inherit pkgs self; };
+        # Container: the gateway unit restarted (and SIGKILLed) mid-work;
+        # subagent, chat turn and background job continue.
+        restart-durability = import ./checks/restart-durability { inherit pkgs self; };
         # Root's hermes-notify: a message from another agent into a chat
         # session, steered or as a new turn, never as the owner's.
         agent-notify = import ./checks/agent-notify { inherit pkgs self; };
@@ -259,6 +262,9 @@
         messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: restart durability (restart-safe background jobs, subagent
+        # auto-resume refund + note, chat-turn auto-continue, one-shot exit 75).
+        restart-durability-tests = import ./checks/restart-durability-tests { inherit pkgs hermesPackage hermes-agent; };
         # Offline: `lazy: true` MCP servers register from the schema cache
         # (an absent ttlMs is no expiry hint).
         mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };

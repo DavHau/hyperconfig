@@ -37,8 +37,11 @@ def pending(home: Path) -> str | None:
         float(entry.get("started_at") or 0) > since for entry in json.loads(markers.read_text() or "{}").values()
     ):
         return f"{markers}: interrupted turns"
+    # The dashboard's own background-job checkpoint (hermes-restart-durability-v1.patch, dashboard host). Its next
+    # start rewrites it; one left unchanged longer than MAX_AGE_S (a 0.23 leftover, a dashboard no longer a host)
+    # does not start the dashboard at every boot.
     jobs = home / "processes-dashboard.json"
-    if jobs.exists() and json.loads(jobs.read_text() or "[]"):
+    if jobs.exists() and jobs.stat().st_mtime > since and json.loads(jobs.read_text() or "[]"):
         return f"{jobs}: background jobs"
     db = home / "state.db"
     if db.exists():

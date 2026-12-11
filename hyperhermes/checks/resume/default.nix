@@ -21,9 +21,9 @@
 #    the parent dispatching the same goal again while the continued child
 #    runs starts no second child
 #    (modules/core/patches/hermes-subagents-resume-every-turn.patch).
-#  - background jobs surviving a restart: dropped here with
-#    hermes-background-jobs-survive-restart.patch; durability-v1
-#    (hermes-restart-durability-v1.patch) re-adds that subtest.
+#  - a dashboard chat's background job outlives a dashboard restart, is
+#    re-adopted and reports back to its chat without a client
+#    (hermes-restart-durability-v1.patch, dashboard host).
 { pkgs, self }:
 let
   hlib = self.lib;
@@ -415,8 +415,35 @@ pkgs.testers.runNixOSTest {
             before["subagent_id"], before["session"], "auto"), (before, after)
         machine.fail(f"grep 'startup resume of session {sid} failed' ${hermesHome2}/logs/agent.log")
 
-    # "background jobs survive a restart and report back; a PTY one is reported killed": removed with
-    # hermes-background-jobs-survive-restart.patch; durability-v1 (hermes-restart-durability-v1.patch) re-adds it.
+    with subtest("a dashboard chat's background job survives a dashboard restart and reports back"):
+        # modules/core/patches/hermes-restart-durability-v1.patch (dashboard host): the dashboard runs this
+        # chat's job (dashboard.sessions: legacy), in a scope of its own, checkpointed in processes-dashboard.json.
+        wait_dashboard()
+        ws = "${workspace}"
+        db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
+        sid = client("start", "BG-TEST", f"sleep 60; echo bg >> {ws}/bg.count")
+        wait_step("BG-TEST", "after-tool")
+        bg = machine.wait_until_succeeds("pgrep -u ${user} -xf 'sleep 60'").split()[0]
+        cgroup = machine.succeed(f"cat /proc/{bg}/cgroup")
+        print(cgroup)
+        assert "/user@${toString uid}.service/" in cgroup and "hermes-worker-" in cgroup, cgroup
+        machine.succeed("grep -q 'sleep 60' ${hermesHome}/processes-dashboard.json")
+        machine.succeed(f"systemctl restart {unit}")
+        # The job outlives the dashboard; nobody reopens the chat: the next dashboard re-adopts the job, reopens the
+        # session itself and the agent gets the completion notice.
+        machine.succeed(f"kill -0 {bg}")
+        wait_dashboard()
+        machine.wait_until_succeeds(
+            "grep -q 'restart-safe background jobs: 1 re-adopted' ${hermesHome}/logs/agent.log", timeout=60)
+        wait_step("BG-NOTICE", "exited", timeout=150)
+        assert machine.succeed(f"cat {ws}/bg.count").split() == ["bg"]
+        assert record("BG-TEST") == ["tool-call", "after-tool"], record("BG-TEST")
+        # The completion notice reached the reopened chat as a turn of its own (one, not one per process start).
+        notices = machine.succeed(
+            db + f"\"select count(*) from messages where session_id='{sid}' and role='user' "
+            "and content like '%[IMPORTANT: Background process%'\"").strip()
+        assert notices == "1", notices
+
 
     with subtest("a gateway-only restart does not touch a running dashboard turn"):
         wait_dashboard()

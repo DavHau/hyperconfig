@@ -483,6 +483,13 @@ let
             # GATEWAY_SERVICE_RESTART_EXIT_CODE); `always` relaunches it.
             Restart = "always";
             RestartSec = 5;
+            # A stop lets running chat turns finish for up to
+            # agent.restart_drain_timeout (90 s, ./options.nix); hermes'
+            # own shutdown watchdog ends the process at drain + 60 s
+            # (gateway/shutdown_watchdog.py), so systemd's SIGKILL comes
+            # only after that. A turn still running at the drain's end
+            # continues after the restart (restart_auto_continue).
+            TimeoutStopSec = 180;
             UMask = "0007";
             BindPaths = userTmpBinds;
           }

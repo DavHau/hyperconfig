@@ -269,9 +269,26 @@ let
     # The agent's shim (core's agents.nix): HERMES_HOME and the gateway's
     # environment, as in Dave's sessions. --in is the job's own directory:
     # the session's cwd, by which the quiet-run archive below finds it.
-    /run/current-system/sw/bin/hermes chat -Q -s ${skill} -t ${lib.concatStringsSep "," runToolsets} \
-      --max-turns ${toString maxTurns} --in ${logDir} --query-file "$query" 2>&1 | tee "$log"
-    rc=''${PIPESTATUS[0]}
+    # Exit 75 (EX_TEMPFAIL, hyperhermes' hermes-restart-durability-v1
+    # patch): the gateway dropped the turn (restart, lost connection), no
+    # model failure. With a session_id in the log the follower below
+    # takes over; without one the gateway never admitted the prompt, so
+    # the run is started again once the gateway is back (nothing ran).
+    # The gateway instance the prompt went to: the follower waits for the
+    # gateway's own restart continue only when it restarted since.
+    gateway_invocation=$(systemctl show -p InvocationID --value hermes-agent-${user}.service 2>/dev/null || true)
+    for attempt in 1 2 3; do
+      /run/current-system/sw/bin/hermes chat -Q -s ${skill} -t ${lib.concatStringsSep "," runToolsets} \
+        --max-turns ${toString maxTurns} --in ${logDir} --query-file "$query" 2>&1 | tee -a "$log"
+      rc=''${PIPESTATUS[0]}
+      [ "$rc" = 75 ] && ! grep -q '^session_id: ' "$log" && [ "$attempt" -lt 3 ] || break
+      echo "${name}: the gateway dropped the prompt before taking it (exit 75); retrying ($attempt/3)" | tee -a "$log" >&2
+      for _ in $(seq 600); do
+        systemctl is-active -q hermes-agent-${user}.service && break
+        sleep 1
+      done
+      sleep 1
+    done
     last=$(${lib.getExe verdict} "$log")
     ok=$?
     # No report at all: the client lost the turn (see `follow` above), or
@@ -282,7 +299,7 @@ let
       sid=$(grep -o '^session_id: [A-Za-z0-9_-]*$' "$log" | tail -n 1 | cut -d' ' -f2 || true)
       case "$last" in ${lib.escapeShellArg "${verdictTag}: "}*) sid= ;; esac
       if [ -n "$sid" ]; then
-        ${lib.getExe follow} "$sid" "$log"
+        FOLLOW_GATEWAY_INVOCATION=$gateway_invocation ${lib.getExe follow} "$sid" "$log"
         last=$(${lib.getExe verdict} "$log")
         ok=$?
         rc=resumed

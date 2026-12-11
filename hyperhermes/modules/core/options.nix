@@ -672,6 +672,21 @@ in
           freshness_minutes = lib.mkDefault 1440;
         };
         dashboard.shutdown_drain_seconds = lib.mkDefault 60;
+        # The gateway's side of the same (gateway-run chats: messaging,
+        # the API server, `hermes chat`). A stop (each deploy that
+        # restarts the unit) lets running turns finish for up to
+        # restart_drain_timeout seconds (upstream 0: interrupt at once);
+        # ./agents.nix keeps the unit's TimeoutStopSec above it. A turn
+        # still running then, or one a crash cut short, continues once by
+        # itself after the restart with the recovery note (check state
+        # before retrying a step whose result is not recorded)
+        # (patches/hermes-restart-durability-v1.patch,
+        # restart_auto_continue; upstream: "send your message again", and
+        # after a crash the session waits for /discard).
+        agent = {
+          restart_drain_timeout = lib.mkDefault 90;
+          restart_auto_continue = lib.mkDefault true;
+        };
         # hermes 1.0 relays dashboard/`hermes serve` chats into the profile's
         # gateway unless dashboard.sessions is `legacy` (upstream #163897;
         # hermes_cli/web_server_session_relay.py). Our dashboards keep running
@@ -684,22 +699,28 @@ in
         # Background subagents (delegate_task) a restart, crash or usage limit
         # stops continue in their OWN conversation and worktree: hermes 1.0's
         # delegation.auto_resume (agent/subagents/auto_resume.py, upstream
-        # #154163 #154353 #164016), bounded by auto_resume_deadline_minutes
-        # (360) and two attempts per child. Upstream's default is off (it
-        # spends tokens unattended); Dave wants it on everywhere. Upstream
-        # runs the scheduler in the gateway only; the chats of our legacy
-        # dashboards (dashboard.sessions above) get their own
-        # (patches/hermes-subagents-resume-after-restart.patch).
-        delegation.auto_resume = lib.mkDefault true;
-        # Background processes (terminal background=true) of a dashboard
-        # chat ran in the dashboard's cgroup and died with it on every
-        # restart, unreported. With background_restart_safe each non-PTY
-        # one runs in a user scope of its own (hermes-bg-<id>.scope, under
-        # the agent's lingering user manager), writes to a log, and the
-        # next start re-adopts it; whatever a restart did kill is reported
-        # as a completion notice and a note on the session's next turn
-        # (on hermes 1.0: patches/hermes-restart-durability-v1.patch, bookmark
-        # durability-v1; without it the key is ignored).
+        # #154163 #154353 #164016). Upstream's default is off (it spends
+        # tokens unattended); Dave wants it on everywhere. Upstream runs the
+        # scheduler in the gateway only; the chats of our legacy dashboards
+        # (dashboard.sessions above) get their own
+        # (patches/hermes-subagents-resume-after-restart.patch). Upstream
+        # gives a child up after two automatic attempts or 6 h from its
+        # first stop, so a long child died at its third deploy;
+        # patches/hermes-restart-durability-v1.patch gives a run that made
+        # progress its attempt back (up to 20 refunds) and restarts the
+        # deadline from that progress, and tells the resumed child what the
+        # restart did to its background processes and its own subagents.
+        delegation = {
+          auto_resume = lib.mkDefault true;
+          auto_resume_deadline_minutes = lib.mkDefault 1440;
+        };
+        # Background processes (terminal background=true) outlive a
+        # graceful gateway or dashboard stop: each non-PTY one runs in its
+        # own hermes-worker-<id>.scope (upstream, under the agent's
+        # lingering user manager), writes to a log, and the next start
+        # re-adopts it and delivers its output and exit status; one a
+        # restart did kill is reported. Upstream v1 killed them all at
+        # every stop (patches/hermes-restart-durability-v1.patch).
         terminal.background_restart_safe = lib.mkDefault true;
 
         # The OpenRouter model picker (desktop app, dashboard, TUI, /model)
