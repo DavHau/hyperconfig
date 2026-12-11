@@ -1,4 +1,3 @@
 # Known hygiene debt (tools/hygiene/hygiene.py --update-baseline).
 # <kind> <path> <detail>; the check fails only on entries not listed here.
 # Shrink it by fixing things; grow it only with a reason in the commit body.
-sshkey machines/vit/agent-root-key.nix 32c38694c56c

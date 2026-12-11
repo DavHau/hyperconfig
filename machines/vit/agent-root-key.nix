@@ -14,7 +14,8 @@
   # its "%h/.ssh/authorized_keys" entry is overridden away). A key
   # hand-appended to /root/.ssh/authorized_keys is silently ignored.
   #
-  # The key's private half is the shared agent-ssh var, installed for the
+  # The key itself comes from its registry, modules/nixos/users/agent-keys.nix.
+  # Its private half is the shared agent-ssh var, installed for the
   # agent account on every machine: from= keeps it to amy's mesh
   # addresses (yggdrasil, both zerotier networks), so only amy's
   # sandboxes get root here (D60; a non-root account is the later step).
@@ -28,6 +29,6 @@
       ];
     in
     [
-      ''from="${lib.concatStringsSep "," amyAddresses}" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM7ptVA/R16UvtWJD3VfJUWdEL2nzonoFRz2Na6lg+UU agent@amy''
+      ''from="${lib.concatStringsSep "," amyAddresses}" ${import ../../modules/nixos/users/agent-keys.nix}''
     ];
 }

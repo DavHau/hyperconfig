@@ -467,7 +467,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/skill/SKILL.md — "Control the living-room TV (Fernseher): on/off, open or close apps (Netflix, YouTube, Kodi...), switch input/source (HD <- m/tv-remote/voice.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
-- modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, m/agent-user.nix
+- modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, machines/vit/agent-root-key.nix, m/agent-user.nix
 - modules/nixos/users/hsjobeki-vault.nix — hsjobeki on som: SSH login with read-only access to /vault/parquet mounted at /vault (vault-nfs-client.nix) via the `va… <- som
 - modules/nixos/users/roman-keys.nix — Roman's ssh public keys (other than clan vars), the one registry for them. <- amy, machines/nas/roman-agent-ssh-keys.nix, machines/som/roman-pq-ssh.nix, modules/flake-parts/apps.site-routers-apply.nix
 - modules/nixos/users/stefan-keys.nix — stefan's ssh public keys, the one registry for them. <- machines/edi/users.nix, machines/som/stefan-pq.nix, m/users/stefan.nix
