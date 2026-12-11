@@ -175,11 +175,16 @@ def lost_jobs(entries):
     running, at_exit, after_exit, restored = {}, {}, False, False
     for e in entries:
         if e["kind"] == "exit":
-            at_exit, running, after_exit, restored = dict(running), {}, False, False
+            # stops with no new work between them (a revived process stopped again before it wrote
+            # anything) keep what the earlier one lost (omp's lostAsyncJobs, ../afk-omp-patches)
+            at_exit = dict(running) if after_exit else {**at_exit, **running}
+            running, after_exit, restored = {}, False, False
             continue
         if e["kind"] == "message":
             if new_work(e):
                 # new work: a later process (the abort tail a signal stop writes after its exit record is not)
+                if not after_exit:
+                    at_exit = {}
                 after_exit = True
             if e["role"] == "assistant" and e.get("stop") == "aborted" and e.get("error") == INTERRUPTED_TURN_ERROR:
                 # a `--restore` process: the earlier one's jobs died with it
@@ -200,8 +205,10 @@ def lost_jobs(entries):
         if not running:
             continue
         for j in details.get("jobs") or []:
-            if isinstance(j, dict) and j.get("jobId") in running:
-                running.pop(j["jobId"])
+            # async-result rows carry jobId, wait/cancel snapshots id
+            jid = j.get("jobId", j.get("id")) if isinstance(j, dict) else None
+            if jid in running and j.get("status") != "running":
+                running.pop(jid)
         if e["kind"] == "custom" or (e["kind"] == "message" and e["role"] == "toolResult"):
             text = text_of(e)
             for jid in [j for j in running if j in text]:
@@ -210,6 +217,28 @@ def lost_jobs(entries):
                         running.pop(jid, None)
                         break
     return [(i, t, lbl) for i, (t, lbl) in (running if after_exit else at_exit).items()]
+
+
+def waiting_on_lost_jobs(entries):
+    """The turn ended waiting for jobs its process lost (omp's waitingOnLostAsyncJobs): some are lost,
+    the last message is a reply that ended normally, and no `yield` succeeded after the first of them
+    started (a yielded run is finished)."""
+    lost = {i for i, _, _ in lost_jobs(entries)}
+    if not lost:
+        return False
+    started, last = False, None
+    for e in entries:
+        if e["kind"] != "message":
+            continue
+        last = e
+        if e["role"] != "toolResult":
+            continue
+        a = (e.get("details") if isinstance(e.get("details"), dict) else {}).get("async")
+        if isinstance(a, dict) and a.get("jobId") in lost:
+            started = True
+        elif started and e.get("tool") == "yield" and not e.get("is_error"):
+            return False
+    return last is not None and last["role"] == "assistant" and last.get("stop") == "stop"
 
 
 def label_of(e):
@@ -409,7 +438,7 @@ def interrupted_subagents(session_dir, since):
             continue
         # afk's omp also revives one whose turn ended waiting for its own background jobs, which died
         # with its process (omp's lostAsyncJobs, ../afk-omp-patches): told so, it goes on
-        revivable = (restorable(entries) or bool(lost_jobs(entries))) and not isolated(p)
+        revivable = (restorable(entries) or waiting_on_lost_jobs(entries)) and not isolated(p)
         if not revivable:
             if not recent:
                 continue

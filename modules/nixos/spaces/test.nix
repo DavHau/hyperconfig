@@ -1020,7 +1020,7 @@ pkgs.testers.runNixOSTest {
           until(lambda _: any(e.get("reply") == "PARENT-GOT-SUB" for e in fake_log()), 180)
           host.wait_until_succeeds(f"nixos-container run {g} -- grep -q PARENT-GOT-SUB {sessions['busy']}", timeout=60)
           until(lambda _: notice_for("READPARENT"), 120)
-          assert "ReadSub" in notice_for("READPARENT")[0] and "may have continued" in notice_for("READPARENT")[0]
+          assert "ReadSub" in notice_for("READPARENT")[0] and "revived: it continues its own transcript" in notice_for("READPARENT")[0]
           until(lambda _: notice_for("ROOTHANG"), 120)
           assert any(r in notice_for("ROOTHANG")[0] for r in ("model turn was in flight", "killed mid-turn")), notice_for("ROOTHANG")
           # ... and the answers land in their sessions

@@ -571,6 +571,30 @@ class Case(unittest.TestCase):
         n = o.notice(s, self.path, o.plan(s, ["afk"], safe=True), safe_restore=True)
         self.assertIn("revived: its subagent continues, wait for it", n)
 
+    def test_subagent_whose_job_a_wait_settled_is_not_revived(self):
+        # the wait's snapshot rows carry `id`, not `jobId`: settled, the run finished
+        waited = result("wait", "done", id_="c3", op="wait", jobs=[{"id": "bg_1", "status": "completed"}])
+        s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                                call("wait", id_="c3"), waited, text("assistant", "done", stopReason="stop"),
+                                exit_()])
+        self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
+
+    def test_subagent_that_yielded_or_failed_after_its_job_is_not_revived(self):
+        for tail in ([call("yield", id_="c3"), result("yield", "ok", id_="c3"),
+                      text("assistant", "reported", stopReason="stop")],
+                     [text("assistant", "boom", stopReason="error")]):
+            s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"), *tail, exit_()])
+            self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
+            import shutil
+            shutil.rmtree(self.path[:-len(".jsonl")])
+
+    def test_two_stops_in_a_row_keep_the_lost_job(self):
+        entries = [text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                   text("assistant", "waiting", stopReason="stop"), exit_(), exit_()]
+        p = os.path.join(self.dir, "r.jsonl")
+        self.write(entries, p)
+        self.assertEqual([j[0] for j in o.lost_jobs(o.read_entries(p))], ["bg_1"])
+
     def test_isolated_subagent_is_not_revived(self):
         init = {"type": "session_init", "task": "t", "tools": [], "isolated": True}
         s = self.subagent_case([init, text("user", "task"), call("bash", command="make")])
