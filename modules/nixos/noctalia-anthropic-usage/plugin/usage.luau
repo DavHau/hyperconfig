@@ -8,23 +8,33 @@
 --   weekly / fable in 0..100 or null; *ResetsAt epoch ms or null;
 --   fetchedAt epoch ms of the last successful fetch or null.
 --
--- One thin gauge per account, stacked across the bar. Each gauge overlays two
--- fills on one track: weekly all-model usage (primary) and weekly Fable usage
--- (tertiary). The wider fill sits underneath so both stay visible. A fill at
--- >= 80% turns error; stale data (failed fetch) dims both. Hidden while there
--- are no accounts. The tooltip lists each account's percentages, reset times
--- and, for stale accounts, when it was last fetched.
+-- One fixed-size summary of the whole pool, whatever the account count (one
+-- gauge per account stopped fitting the bar at six accounts):
+--   * a pool bar: the capacity left, the mean over accounts with known usage
+--     of 100 - used, where used = max(weekly, fable). Tertiary (green in
+--     Tokyo Night) from 40 % left, amber from 15 %, error (red) below.
+--   * a pill "hot/N": accounts at >= 80 % used out of all N. Muted when none
+--     is hot, red-tinted when some are, solid red once any account is at
+--     100 % (blocked): filled vs tinted, not only a hue.
+--   * a small dot when any account's data is stale (failed fetch); the pool
+--     bar dims when all are.
+-- Hidden while there are no accounts. Per-account numbers, reset times and
+-- staleness live in the tooltip.
 
--- Gauge geometry in logical px (the host scales by the widget scale). Sized
--- for the default bar (thickness 34, capsule 0.76): the stack of gauges stays
--- within CROSS_BUDGET across the bar.
-local GAUGE_LENGTH = 42
-local MAX_THICKNESS = 6
-local MIN_THICKNESS = 3
-local GAP = 3
-local CROSS_BUDGET = 20
+-- Geometry in logical px (the host scales by the widget scale).
+local BAR_LENGTH = 22
+local BAR_THICKNESS = 6
+local PILL_HEIGHT = 14
+local PILL_FONT = 10
+local DOT = 4
+local GAP = 4
 
 local WARN_PERCENT = 80
+local BLOCKED_PERCENT = 100
+local LOW_LEFT = 40 -- pool bar amber below this much capacity left
+local CRITICAL_LEFT = 15 -- pool bar red below this
+-- The plugin palette has no amber role: Tokyo Night's yellow.
+local AMBER = "#e0af68"
 local STALE_ALPHA = 0.4
 local CHECK_INTERVAL_MS = 5000
 local TIME_FORMAT = "{:%a %H:%M}"
@@ -54,25 +64,66 @@ local function usageText(p: any, resetsAt: any): string
   return pct(p) .. ", resets " .. noctalia.formatTime(TIME_FORMAT, resetsAt // 1000)
 end
 
-local function fraction(p: any): number
-  if type(p) ~= "number" then
-    return 0
+-- An account's binding usage: the higher of weekly and Fable, nil if neither is known.
+local function used(a): number?
+  local w = if type(a.weekly) == "number" then a.weekly else nil
+  local f = if type(a.fable) == "number" then a.fable else nil
+  if w == nil then
+    return f
   end
-  return math.clamp(p / 100, 0, 1)
+  if f == nil then
+    return w
+  end
+  return math.max(w, f)
 end
 
-local function fillColor(p: any, base: string, stale: boolean): string
-  local role = if type(p) == "number" and p >= WARN_PERCENT then "error" else base
-  if stale then
-    return role .. "/" .. tostring(STALE_ALPHA)
+-- The pool at a glance: capacity left (0..100, nil while no account's usage
+-- is known), accounts at >= WARN_PERCENT, any blocked, any / all stale.
+local function summary()
+  local leftSum, known, hot, blocked, anyStale, allStale = 0, 0, 0, false, false, true
+  for _, a in ipairs(accounts) do
+    local u = used(a)
+    if u ~= nil then
+      known += 1
+      leftSum += 100 - math.clamp(u, 0, 100)
+      if u >= WARN_PERCENT then
+        hot += 1
+      end
+      if u >= BLOCKED_PERCENT then
+        blocked = true
+      end
+    end
+    if a.stale == true then
+      anyStale = true
+    else
+      allStale = false
+    end
   end
-  return role
+  return {
+    left = if known > 0 then leftSum / known else nil,
+    hot = hot,
+    blocked = blocked,
+    anyStale = anyStale,
+    allStale = allStale,
+  }
+end
+
+local function poolColor(left: number): string
+  if left < CRITICAL_LEFT then
+    return "error"
+  elseif left < LOW_LEFT then
+    return AMBER
+  end
+  return "tertiary"
 end
 
 -- Sized for noctalia's tooltip table (280 px across key + value): keys are
 -- the email's local part, values stay within ~21 monospace characters.
-local function tooltipRows()
-  local rows = {}
+local function tooltipRows(s)
+  local rows = {
+    { key = "Pool left", value = if s.left ~= nil then pct(s.left) else "?" },
+    { key = "Near limit", value = string.format("%d of %d", s.hot, #accounts) },
+  }
   for _, a in ipairs(accounts) do
     local status = ""
     if a.stale then
@@ -91,89 +142,91 @@ local function tooltipRows()
   return rows
 end
 
--- One gauge: track, wider fill on it, narrower fill inside the wider one.
--- Fills grow from the start of the track (left on a horizontal bar, bottom on
--- a vertical one).
-local function gauge(a, index: number, thickness: number, vertical: boolean)
-  local stale = a.stale == true
-  local weekly = fraction(a.weekly)
-  local fable = fraction(a.fable)
-  local weeklyColor = fillColor(a.weekly, "primary", stale)
-  local fableColor = fillColor(a.fable, "tertiary", stale)
-
-  local wide, wideColor, narrow, narrowColor
-  if weekly > fable then
-    wide, wideColor, narrow, narrowColor = weekly, weeklyColor, fable, fableColor
-  else
-    wide, wideColor, narrow, narrowColor = fable, fableColor, weekly, weeklyColor
+-- The pool bar: a track with the capacity left filled from its start (left on
+-- a horizontal bar, bottom on a vertical one). Any capacity left shows at
+-- least a round dot; none (or unknown) leaves the track empty.
+local function poolBar(s, vertical: boolean)
+  local left = s.left or 0
+  local len = 0
+  if left > 0 then
+    len = math.max(BAR_THICKNESS, math.floor(math.clamp(left / 100, 0, 1) * BAR_LENGTH + 0.5))
   end
-  local wideLen = math.max(1, math.floor(wide * GAUGE_LENGTH + 0.5))
-  local narrowLen = math.floor(narrow * GAUGE_LENGTH + 0.5)
-  local radius = thickness / 2
-
   local container = if vertical then ui.column else ui.row
-  local justify = if vertical then "end" else "start"
-  local function size(len: number)
+  local function size(l: number)
     if vertical then
-      return thickness, len
+      return BAR_THICKNESS, l
     end
-    return len, thickness
+    return l, BAR_THICKNESS
   end
-
-  local trackW, trackH = size(GAUGE_LENGTH)
-  local wideW, wideH = size(wideLen)
-  local narrowW, narrowH = size(math.max(1, narrowLen))
-
+  local trackW, trackH = size(BAR_LENGTH)
+  local fillW, fillH = size(math.max(1, len))
   return container({
-    key = "gauge-" .. tostring(index),
+    key = "pool",
     width = trackW,
     height = trackH,
-    radius = radius,
-    fill = "surface_variant",
-    justify = justify,
+    radius = BAR_THICKNESS / 2,
+    fill = "outline_variant",
+    justify = if vertical then "end" else "start",
+    opacity = if s.allStale then STALE_ALPHA else 1,
   }, {
-    container({
-      key = "wide",
-      width = wideW,
-      height = wideH,
-      radius = radius,
-      fill = wideColor,
-      justify = justify,
-      visible = wide > 0,
-    }, {
-      ui.box({
-        key = "narrow",
-        width = narrowW,
-        height = narrowH,
-        radius = radius,
-        fill = narrowColor,
-        visible = narrowLen > 0,
-      }),
+    ui.box({
+      key = "fill",
+      width = fillW,
+      height = fillH,
+      radius = BAR_THICKNESS / 2,
+      fill = poolColor(left),
+      visible = len > 0,
     }),
   })
 end
 
+-- "hot/N"; only "hot" on a vertical bar, where width is scarce.
+local function pill(s, vertical: boolean)
+  local fill, color
+  if s.blocked then
+    fill, color = "error", "on_error"
+  elseif s.hot > 0 then
+    fill, color = "error/0.22", "error"
+  else
+    fill, color = "on_surface_variant/0.22", "on_surface_variant"
+  end
+  local text = if vertical then tostring(s.hot) else string.format("%d/%d", s.hot, #accounts)
+  return ui.row({
+    key = "pill",
+    height = PILL_HEIGHT,
+    paddingH = 4,
+    radius = PILL_HEIGHT / 2,
+    fill = fill,
+    align = "center",
+    justify = "center",
+  }, {
+    ui.label({ key = "count", text = text, fontSize = PILL_FONT, fontWeight = "bold", color = color }),
+  })
+end
+
 local function render()
-  local count = #accounts
-  if count == 0 then
+  if #accounts == 0 then
     barWidget.clearTooltip()
     barWidget.setVisible(false)
     return
   end
 
-  local thickness = math.floor((CROSS_BUDGET - GAP * (count - 1)) / count)
-  thickness = math.clamp(thickness, MIN_THICKNESS, MAX_THICKNESS)
-
+  local s = summary()
   local vertical = barWidget.isVertical()
-  local gauges = {}
-  for i, a in ipairs(accounts) do
-    table.insert(gauges, gauge(a, i, thickness, vertical))
-  end
-
-  -- Gauges stack across the bar: a column on a horizontal bar, a row on a side bar.
-  local stack = if vertical then ui.row else ui.column
-  barWidget.render(stack({ gap = GAP, align = "center", justify = "center" }, gauges))
-  barWidget.setTooltip(tooltipRows())
+  local stack = if vertical then ui.column else ui.row
+  barWidget.render(stack({ gap = GAP, align = "center", justify = "center" }, {
+    poolBar(s, vertical),
+    pill(s, vertical),
+    ui.box({
+      key = "stale",
+      width = DOT,
+      height = DOT,
+      radius = DOT / 2,
+      fill = "on_surface_variant",
+      visible = s.anyStale,
+    }),
+  }))
+  barWidget.setTooltip(tooltipRows(s))
   barWidget.setVisible(true)
 end
 
