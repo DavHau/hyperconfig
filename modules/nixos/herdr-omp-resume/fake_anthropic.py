@@ -17,6 +17,12 @@ Script, by the last message:
   - a user message with ROOTHANG: no answer, ever, until $FAKE_RELEASE
     exists (the root's model call in flight when the container restarts);
     then (a restore re-running the call) text ROOT-RESTORED;
+  - contains "[restart]" in LongSub's conversation (its LONGTOOL task, not
+    the parent's SUBTASK; the notice afk's patched `omp --restore` gives a session
+    whose cut-off call it did not run again): a `yield` with SUB-CONTINUED
+    (the revived subagent finishes its own transcript);
+  - contains SUB-CONTINUED (the parent receives the revived subagent's
+    result as its job's delivery): text PARENT-GOT-SUB;
   - contains "[restart]" (omp-resume's notice): text NOTICE-SEEN;
   - anything else: text idle-ok.
 Every request's last message, its earlier prompts ("first") and the answer
@@ -63,6 +69,11 @@ def script(msgs):
     last = msgs[-1] if msgs else {}
     text = text_of(last)
     prompts = [text_of(m) for m in msgs if m.get("role") == "user" and not is_tool_result(m)]
+    if ("[restart]" in text and any("LONGTOOL in a subagent" in p for p in prompts)
+            and not any("SUBTASK" in p for p in prompts)):
+        return ("yield", {"data": {"result": "SUB-CONTINUED"}}), None, False
+    if "SUB-CONTINUED" in text:
+        return None, "PARENT-GOT-SUB", False
     if "[restart]" in text:
         return None, "NOTICE-SEEN", False
     if "title-request" in text or "routing hint" in text:

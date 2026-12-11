@@ -508,11 +508,40 @@ class Case(unittest.TestCase):
         finally:
             o.NOTICE_HOOK = old
 
-    def test_busy_with_a_write_resumes_with_the_notice(self):
+    def test_busy_with_a_write_restores_under_afk(self):
+        # afk's patched omp replays no call that changes things: --restore, the subagents come back
         calls, n, hook = self.busy_run([text("user", "deploy"), call("bash", command="./deploy.sh")])
-        self.assertEqual(calls, [["afk", f"--hook={hook}", f"--resume={self.path}"]])
+        self.assertEqual(calls, [["afk", f"--hook={hook}", "--restore", self.path]])
         self.assertIn("./deploy.sh", n)
+        self.assertIn("was NOT run again", n)
         self.assertIn("continue the work", n)
+
+    def test_busy_with_a_write_resumes_with_the_notice_under_bare_omp(self):
+        p = os.path.join(self.dir, ".omp/agent/sessions/-w/s.jsonl")
+        os.makedirs(os.path.dirname(p))
+        self.path = p
+        calls, n, hook = self.busy_run([text("user", "deploy"), call("bash", command="./deploy.sh")])
+        self.assertEqual(calls, [["omp", f"--hook={hook}", f"--resume={self.path}"]])
+        self.assertIn("WITHOUT re-running anything", n)
+
+    def test_afk_subagent_mid_bash_is_revived_with_its_job(self):
+        s = self.subagent_case([text("user", "task"), call("bash", command="rm -rf /data/old"),
+                                exit_(pending=[("bash", {"command": "rm -rf /data/old"}, "c1")]),
+                                result("bash", "aborted", is_error=True), msg(**INTERRUPTED)])
+        self.assertEqual(o.plan(s, ["afk"]), "restore")
+        n = o.notice(s, self.path, "restore", safe_restore=True)
+        self.assertIn("revived: it continues its own transcript", n)
+        self.assertIn("job `LongSub`", n)
+        self.assertIn("revived: its subagent continues, wait for it", n)
+        self.assertNotIn("not revived", n)
+
+    def test_isolated_subagent_is_not_revived(self):
+        init = {"type": "session_init", "task": "t", "tools": [], "isolated": True}
+        s = self.subagent_case([init, text("user", "task"), call("bash", command="make")])
+        self.assertEqual([(x[0], x[2]) for x in s["subagents"]], [("LongSub", False)])
+        n = o.notice(s, self.path, "restore", safe_restore=True)
+        self.assertIn("not revived: re-run it if still needed", n)
+        self.assertIn("lost: not running any more", n)
 
     def test_busy_read_only_restores_with_the_notice(self):
         calls, n, hook = self.busy_run([text("user", "look"), call("read", path="/etc/hosts")])

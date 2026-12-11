@@ -862,7 +862,7 @@ pkgs.testers.runNixOSTest {
               out = peer.succeed(f"timeout 30 ssh -o BatchMode=yes -p {s['port']} {name}@${hostV6} tmux ls")
               assert out.startswith("main:"), (name, out)
 
-      with subtest("afk in geninf-space's herdr: sessions busy with a write, busy with a read, busy in a model call, stopped by Esc, idle"):
+      with subtest("afk in geninf-space's herdr: sessions busy with a write in a subagent, busy with a read, busy in a model call, stopped by Esc, idle"):
           g = "geninf-space"
           H = "/home/geninf-space"
           import datetime
@@ -988,7 +988,8 @@ pkgs.testers.runNixOSTest {
           resumed = [json.loads(l) for l in in_space(g, "cat ~/.local/state/omp-resume/log.jsonl").splitlines()]
           print(resumed)
           got = {e["session"]: (e["mode"], e.get("action")) for e in resumed}
-          assert got == {sessions["busy"]: ("busy", "resume"), sessions["readsub"]: ("busy", "restore"),
+          # afk's omp replays no cut-off call that changes things (../afk-omp-patches): busy ones all restore
+          assert got == {sessions["busy"]: ("busy", "restore"), sessions["readsub"]: ("busy", "restore"),
                          sessions["roothang"]: ("busy", "restore"),
                          sessions["esc"]: ("idle", "resume"), sessions["idle"]: ("idle", "resume")}, got
           # readsub: `--restore` revived the subagent and replayed its (read-only) read, which now finds the file
@@ -997,18 +998,31 @@ pkgs.testers.runNixOSTest {
           # (a new turn); the notice lists what was running
           def notice_for(first):
               return [e["text"] for e in fake_log() if "[restart]" in e["text"] and first in e.get("first", "")
-                      and e.get("reply") == "NOTICE-SEEN"]
+                      and e.get("reply") in ("NOTICE-SEEN", "PARENT-GOT-SUB")]
           until(lambda _: notice_for("SUBTASK"), 180)
           n = notice_for("SUBTASK")[0]
-          assert ("LongSub" in n and "not revived: re-run it if still needed" in n and "longtool.started" in n
-                  and "WITHOUT re-running anything" in n and "continue the work" in n), n
+          assert ("LongSub" in n and "revived: it continues its own transcript" in n and "not revived" not in n
+                  and "continue the work" in n), n
+          # busy: the subagent cut off mid-eval was revived on its own transcript: its model got the cut-off
+          # eval answered as NOT run again plus the [restart] notice (no replay), and went on (a `yield`) ...
+          def sub_notice():
+              return [e for e in fake_log() if e.get("tool") == "yield" and "[restart]" in e["text"]]
+          until(lambda _: sub_notice(), 180)
+          sn = sub_notice()[0]["text"]
+          assert "NOT run again" in sn and "eval" in sn, sn
+          # ... in its own transcript (the one it had before the restart: its first prompt is still there) ...
+          sub_dir = sessions["busy"][:-len(".jsonl")]
+          host.wait_until_succeeds(f"nixos-container run {g} -- grep -lq SUB-CONTINUED {sub_dir}/LongSub.jsonl", timeout=60)
+          space_root(g, f"grep -q 'LONGTOOL in a subagent' {sub_dir}/LongSub.jsonl")
+          # ... and the parent received its result as the original job's
+          until(lambda _: any(e.get("reply") == "PARENT-GOT-SUB" and "SUBTASK" in e.get("first", "") for e in fake_log()), 180)
           until(lambda _: notice_for("READPARENT"), 120)
           assert "ReadSub" in notice_for("READPARENT")[0] and "may have continued" in notice_for("READPARENT")[0]
           until(lambda _: notice_for("ROOTHANG"), 120)
           assert any(r in notice_for("ROOTHANG")[0] for r in ("model turn was in flight", "killed mid-turn")), notice_for("ROOTHANG")
           # ... and the answers land in their sessions
           for n in ("busy", "readsub", "roothang"):
-              host.wait_until_succeeds(f"nixos-container run {g} -- grep -q NOTICE-SEEN {sessions[n]}", timeout=60)
+              host.wait_until_succeeds(f"nixos-container run {g} -- grep -qE 'NOTICE-SEEN|PARENT-GOT-SUB' {sessions[n]}", timeout=60)
           # the idle and the Esc'd sessions came back by themselves too, nothing typed anywhere: omp runs in
           # their panes, loaded and idle (`--resume`, no notice hook), and starts no turn
           for n in ("idle", "esc"):

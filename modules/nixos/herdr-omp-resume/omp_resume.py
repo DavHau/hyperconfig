@@ -33,6 +33,14 @@ bare `omp`), reads the session file and:
       - else `--resume`: nothing re-runs blindly, no subagent is revived;
         the notice lists them as not revived with their pending commands, and
         the model decides after checking.
+    afk's omp is patched (../afk-omp-patches/omp-restore-no-blind-replay.patch):
+    its `--restore` never replays a cut-off batch with a call that changes
+    things; that session (root or subagent) gets a `[restart]` message
+    listing the calls NOT run again instead, and checks before going on. So
+    afk sessions always start busy with `--restore` (`plan`): every
+    interrupted subagent omp can revive (not isolated, `revivable_sub`)
+    continues its own transcript and its result reaches the parent as the
+    original job's; only isolated ones are listed as not revived.
     Background jobs: omp wakes an idle session when any job its process owns
     delivers (#hasPendingAsyncWake), so a session with a job of the stopped
     process still pending was working, whichever turn started it. Jobs of an
@@ -358,6 +366,26 @@ def sub_transcripts(session_dir):
     return out
 
 
+def isolated(path):
+    """The subagent ran isolated (its last `session_init` says so): omp's restoreSubagents does not
+    revive it."""
+    iso = False
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if b'"session_init"' not in raw:
+                    continue
+                try:
+                    e = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("type") == "session_init":
+                    iso = e.get("isolated") is True
+    except OSError:
+        pass
+    return iso
+
+
 def interrupted_subagents(session_dir, since):
     """The subagents that matter for a restart: [(name, path, restorable by `--restore`, its
     interrupted tool calls, written since `since`)].
@@ -376,7 +404,7 @@ def interrupted_subagents(session_dir, since):
             continue
         if not any(e["kind"] == "message" for e in entries):
             continue
-        revivable = restorable(entries)
+        revivable = restorable(entries) and not isolated(p)
         if not revivable:
             if not recent:
                 continue
@@ -472,17 +500,28 @@ def assess(path):
             "pending": interrupted, "replay": replay_calls(entries)}
 
 
-def plan(state):
-    """'restore' when every tool call the restart interrupted (the root's, what `--restore` would replay
+def plan(state, cmd=("omp",)):
+    """afk (its omp never replays a call that changes things, see the module docs): always 'restore'.
+    Else 'restore' when every tool call the restart interrupted (the root's, what `--restore` would replay
     for it, every interrupted subagent's, revivable or not: our mirror of omp's rules must not be what
     stands between Dave and a replayed `rm`) and every tool call of a subagent `--restore` would revive
     (of any age: `interrupted_subagents`) is read-only, else 'resume'."""
+    if list(cmd[:1]) == ["afk"]:
+        return "restore"
     calls = state["pending"] + state["replay"] + [c for sub in state["subagents"] for c in sub[3]]
     return "restore" if all(read_only(c) for c in calls) else "resume"
 
 
-def notice(state, path, action):
-    if action == "restore":
+def notice(state, path, action, safe_restore=False):
+    """safe_restore: afk's patched omp ran the `--restore` (it replayed only reading calls)."""
+    revived = {x[0] for x in state["subagents"] if x[2]} if action == "restore" else set()
+    if safe_restore:
+        head = ("and has just been resumed with `--restore`: omp continued the interrupted turn, re-running "
+                "only reading tool calls (any call that changes things was NOT run again: a `[restart]` "
+                "message above lists those), and revived the interrupted subagents it could: each one "
+                "continues its own transcript, told the same, and its result arrives as the result of its "
+                "original background job (same id): wait for it, do not start it again.")
+    elif action == "restore":
         head = ("and has just been resumed with `--restore`: omp may have continued the interrupted turn "
                 "(re-running only read-only tool calls) and revived the interrupted subagents it could.")
     else:
@@ -496,19 +535,24 @@ def notice(state, path, action):
         lines.append(f"- interrupted tool call: {describe_call(c)}")
     for i, t, lbl in state["jobs"][:MAX_LIST]:
         lbl = re.sub(r"\s+", " ", lbl).strip()[:160]
-        lines.append(f"- background {t} job `{i}`" + (f": {lbl}" if lbl else "") + " (lost: not running any more)")
+        fate = "revived: its subagent continues, wait for it" if i in revived else "lost: not running any more"
+        lines.append(f"- background {t} job `{i}`" + (f": {lbl}" if lbl else "") + f" ({fate})")
     if len(state["jobs"]) > MAX_LIST:
         lines.append(f"- ... and {len(state['jobs']) - MAX_LIST} more background jobs")
     for i, p, revived, calls, recent in state["subagents"][:MAX_LIST]:
         earlier = "" if recent else "left unfinished by an earlier stop, not this one; "
-        if action == "restore" and revived:
+        if action == "restore" and revived and safe_restore:
+            how = earlier + "revived: it continues its own transcript; its result comes as its job's"
+        elif action == "restore" and revived:
             how = earlier + "the restore revives it: check it runs"
         else:
             how = earlier + "not revived: re-run it if still needed"
             if calls:
                 how += "; it was running " + ", ".join(describe_call(c) for c in calls[:4])
         lines.append(f"- subagent `{i}` ({how}), transcript: {p}")
-    lines.append("Background bash/eval jobs and subagents never survive a restart; an interrupted command may "
+    lines.append(("Background bash/eval jobs never survive a restart; subagents survive only as listed above. "
+                  if safe_restore else "Background bash/eval jobs and subagents never survive a restart. ") +
+                 "An interrupted command may "
                  "have finished, half-finished or not run. First check the current state (files, VCS status, "
                  "processes, PRs/deploys, what the interrupted work had already done). Then continue the work "
                  "where it left off on your own: re-run a command, job or subagent that is still needed once "
@@ -558,7 +602,7 @@ def resume(path):
     except Exception as e:  # an unreadable file still resumes, idle
         state = {"mode": "idle", "reasons": [f"unreadable: {e!r}"], "jobs": [], "subagents": [], "pending": [],
                  "replay": []}
-    action = "resume" if state["mode"] == "idle" else plan(state)
+    action = "resume" if state["mode"] == "idle" else plan(state, cmd)
     log({"session": path, "mode": state["mode"], "action": action, "reasons": state["reasons"],
          "jobs": [j[0] for j in state["jobs"]], "subagents": [s[0] for s in state["subagents"]],
          "pending": [c["name"] for c in state["pending"]], "replay": [c["name"] for c in state["replay"]]})
@@ -570,7 +614,7 @@ def resume(path):
         argv = cmd + [f"--resume={path}"]
     if state["mode"] == "busy" and os.path.isfile(NOTICE_HOOK):
         # the hook sends the notice as a prompt: a model turn starts and the session goes on working
-        os.environ["OMP_RESUME_NOTICE"] = notice(state, path, action)
+        os.environ["OMP_RESUME_NOTICE"] = notice(state, path, action, safe_restore=cmd == ["afk"])
         argv[len(cmd):len(cmd)] = [f"--hook={NOTICE_HOOK}"]
     os.execvp(argv[0], argv)
 
