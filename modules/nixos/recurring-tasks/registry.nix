@@ -59,6 +59,21 @@ in
     repair = "nixpkgs-bump";
   };
 
+  # The weekly bump of every other input and followed pin
+  # (../infra-space/inputs-bump.nix), and what it is for: main's inputs
+  # current. home-manager moves upstream every few days, so its age is
+  # how long ago a run last landed (or how long it has been held back).
+  inputs-bump = infraSpace // {
+    unit = "inputs-bump.service";
+    runSlo = d 7 + h 14;
+    result = {
+      command = lockAge "home-manager";
+      slo = d 21;
+      what = "main's home-manager (the inputs bump's)";
+    };
+    repair = "inputs-bump";
+  };
+
   # The nightly deploy (../infra-space/auto-deploy.nix).
   auto-deploy = infraSpace // {
     unit = "auto-deploy.service";

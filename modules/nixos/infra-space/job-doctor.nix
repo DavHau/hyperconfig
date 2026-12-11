@@ -39,7 +39,7 @@
   re-run, one `decision notice --source job-doctor --about <job>` line
   per job; the brief then drops the raw failure line of that job
   (./decisions/decision.py brief), so Dave reads each failure once.
-  It waits for the bump's, the security nights' and the reviews' locks
+  It waits for the bumps', the security nights' and the reviews' locks
   like the other jobs; their own OnFailure= notice stays (the job
   itself may be what is broken).
 */
@@ -130,6 +130,7 @@ let
       "/run/agent-jobs/nixpkgs-bump.lock"
       "/run/agent-jobs/security.lock"
       "/run/agent-jobs/review.lock"
+      "/run/agent-jobs/inputs-bump.lock"
     ];
     # a short wait: a long bump night is the sweep's, not a reason to
     # hold the trigger's run for hours

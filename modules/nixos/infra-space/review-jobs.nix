@@ -72,6 +72,8 @@ let
       waitFor = [
         bumpLock
         securityLock
+        # the weekly inputs bump (./inputs-bump.nix)
+        "/run/agent-jobs/inputs-bump.lock"
       ];
       after = [
         "nixpkgs-bump.service"

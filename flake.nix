@@ -166,10 +166,11 @@
     # Dave's self-hosted Agave (docs/agave-self-hosted.md): the server in
     # the agave-host space on som (modules/nixos/spaces/agave-host.nix) and
     # the tunnel on every machine (modules/nixos/agave-tunnel.nix). Pinned to
-    # the integration branch (agave main + the open self-hosting PRs); Dave
-    # moves it: `nix flake update agave`, reviewing the diff of agave's
-    # module.nix and template/modules each time (its fleet module runs as
-    # root on every machine). A private repository over ssh, so every
+    # the integration branch (agave main + the open self-hosting PRs); the
+    # weekly inputs bump moves it
+    # (modules/nixos/infra-space/inputs-bump), reviewing the diff of
+    # agave's module.nix and template/modules each time (its fleet module
+    # runs as root on every machine). A private repository over ssh, so every
     # evaluator of a machine needs a key with read access: Dave's own on
     # his machines (git.geninf.io pinned in modules/nixos/git.nix), the
     # shared read-only key agave-geninf-ro in infra-space (deploys, both
@@ -556,6 +557,13 @@
         # The bump's no-overlap check against a scratch state.db.
         nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        };
+        # The weekly inputs bump's pin helper: its unit tests (stubbed
+        # network) and its registry against this tree (every fetcher
+        # registered, every regex matching once).
+        inputs-bump-pins = import ./modules/nixos/infra-space/inputs-bump/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          src = ./.;
         };
       };
     };

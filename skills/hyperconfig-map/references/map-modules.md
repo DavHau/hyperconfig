@@ -236,7 +236,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
-- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
@@ -250,12 +250,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/infra-space/default.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
 - modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
+- modules/nixos/infra-space/inputs-bump.nix — The weekly bump of every other flake input and followable pin of hyperconfig, run by the infra-space agent (./inputs-bu… <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/job-doctor.nix — job-doctor: notices automatically that a scheduled job failed and has the infra agent fix it, without Dave (2026-12-11:… <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
 - modules/nixos/infra-space/nix-slots-test.nix — ./nix-slots.nix with a stub nix and 3 slots, no VM: <- flake.nix
 - modules/nixos/infra-space/nix-slots.nix — The `nix` on infra-space's PATH: <- m/infra-space/guest.nix, m/infra-space/nix-slots-test.nix
 - modules/nixos/infra-space/nix-slots.sh — nix with a som-wide limit on heavy runs (../nix-slots.nix): <- m/infra-space/nix-slots.nix
-- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
@@ -272,12 +273,16 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix
 - modules/nixos/infra-space/decisions/curate/SKILL.md — The daily 08:00 curation of the decision registry - challenge every open item (does it really need Dave?), hand work ite <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/hermes-skill/SKILL.md — Manage Dave's NixOS fleet from infra-space - change hyperconfig, push it, deploy machines with clan, reach the other inf <- m/infra-space/agent-tools.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/inputs-bump/SKILL.md — The weekly bump of hyperconfig's other flake inputs (all but nixpkgs and searxng) and its followable pins outside flake. <- m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix
+- modules/nixos/infra-space/inputs-bump/pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
+- modules/nixos/infra-space/inputs-bump/test.nix — ./pins.py's unit tests (./test_pins.py, no network) and its `audit` of the real tree: <- flake.nix
+- modules/nixos/infra-space/inputs-bump/test_pins.py — - <- m/infra-space/inputs-bump.nix, m/infra-space/inputs-bump/test.nix
 - modules/nixos/infra-space/job-doctor/SKILL.md — Repairs the fleet's failed scheduled jobs unattended - infra-space agent jobs, recurring tasks, Dave's own hermes cron j <- m/infra-space/hermes.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/job-doctor/jobdoctor.py — - <- m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/job-doctor/test_jobdoctor.py — - <- m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/nixpkgs-bump/SKILL.md — The nightly nixpkgs-unstable bump of hyperconfig - move nixpkgs and searxng, make every machine build and every check ev <- m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/nixpkgs-bump/busy-test.nix — ./busy.sh against a scratch state.db with hermes' two tables (only the columns it reads): <- flake.nix
-- modules/nixos/infra-space/nixpkgs-bump/busy.nix — nixpkgs-bump-busy (./busy.sh), for ../nixpkgs-bump.nix (the unit's no-overlap check) and ./busy-test.nix. <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/busy-test.nix
+- modules/nixos/infra-space/nixpkgs-bump/busy.nix — nixpkgs-bump-busy (./busy.sh), for ../nixpkgs-bump.nix (the unit's no-overlap check) and ./busy-test.nix. <- m/infra-space/inputs-bump.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/busy-test.nix
 - modules/nixos/infra-space/nixpkgs-bump/busy.sh — nixpkgs-bump-busy: is an earlier nightly bump still going? The unit is only a client; the run is a turn in the gateway… <- m/infra-space/nixpkgs-bump/busy.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard-test.nix — ./guard.sh against a scratch repository, without network: <- flake.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard.nix — nixpkgs-bump-guard (./guard.sh), for ../nixpkgs-bump.nix (the guest's PATH) and ./guard-test.nix (which passes stubs as… <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/guard-test.nix

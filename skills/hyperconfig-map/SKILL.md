@@ -123,6 +123,15 @@ the named owner and leave the copies to their unification.
   `busy.sh`, check `nixpkgs-bump-busy`; per-attribute eval gate
   `nixpkgs-bump-eval` in `nixpkgs-bump.nix`).
   Timer/unit/verdict runner shared by all agent jobs: `infra-space/agent-job.nix`.
+- weekly inputs bump (Thu 03:30 Asia/Bangkok; every flake input but
+  nixpkgs/searxng + the followed pins outside flake.lock):
+  `infra-space/inputs-bump{.nix,/}` (skill `SKILL.md`; helper
+  `inputs-bump-pins` = `pins.py`, pin registry `pins.json` (followed /
+  frozen with reason; `audit` = check `inputs-bump-pins` fails on an
+  unregistered fetcher), lock check `inputs-bump-pins guard`; held-back
+  inputs in `~/inputs-bump/notes.md`; lock
+  `/run/agent-jobs/inputs-bump.lock`, the other heavy jobs and job-doctor
+  wait for it; auto-deploy does not, a run's merge rolls out Friday 04:30).
 - security nights (cve-watch daily 02:30, hygiene-report Sat 03:30,
   security-audit Sun 03:30, Asia/Bangkok; all wait for the bump's lock):
   `infra-space/security-jobs{.nix,/}`, as infra, one skill `SKILL.md`

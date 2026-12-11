@@ -53,7 +53,8 @@
       disabled), so a composite like `debugging` would take terminal and
       file with it. Checkpoints off.
     - skills: the infra skill (./hermes-skill), the nightly bump's
-      (./nixpkgs-bump), the security nights' (./security-jobs), the weekly
+      (./nixpkgs-bump), the weekly inputs bump's (./inputs-bump), the
+      security nights' (./security-jobs), the weekly
       reviews' (./review-jobs), job-doctor's (./job-doctor) and the repo's own map of hyperconfig
       (../../../skills/hyperconfig-map, for the agent and its subagents),
       and of the bundled ones only systematic-debugging
@@ -64,6 +65,8 @@
       bundled claude-code skill is another one, disabled).
     - the nightly nixpkgs bump (./nixpkgs-bump.nix): a timer that starts
       the agent with ./nixpkgs-bump/SKILL.md; here only, so on som only.
+    - the weekly inputs bump (./inputs-bump.nix): every other flake input
+      and followed pin, Thursday 03:30, the same way; som only.
     - the nightly deploy (./auto-deploy.nix): a timer that starts the
       agent with ./auto-deploy/SKILL.md after the bump; som only.
     - the decision registry (./decisions.nix): `decision`, the 08:00
@@ -281,6 +284,12 @@ let
     src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./decisions/curate/SKILL.md);
   };
 
+  # The weekly inputs bump's (./inputs-bump.nix runs it).
+  inputsBumpSkill = hlib.mkAgentSkill pkgs {
+    name = "inputs-bump";
+    src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./inputs-bump/SKILL.md);
+  };
+
   # The security nights' one skill (./security-jobs.nix runs it).
   secSkill = hlib.mkAgentSkill pkgs {
     name = "security-night";
@@ -314,6 +323,7 @@ let
   nixSkills = [
     skill
     bumpSkill
+    inputsBumpSkill
     autoDeploySkill
     mapSkill
     decisionsSkill
@@ -340,6 +350,7 @@ in
   imports = [
     inputs.hyperhermes.nixosModules.core
     ./nixpkgs-bump.nix
+    ./inputs-bump.nix
     ./auto-deploy.nix
     ./decisions.nix
     ./security-jobs.nix

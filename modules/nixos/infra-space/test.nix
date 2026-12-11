@@ -1072,6 +1072,44 @@ pkgs.testers.runNixOSTest {
               script = re.search(r"ExecStart=(\S+)", guest_root(memberA, f"systemctl cat {job}.service"))
               assert script is not None
               assert "-s weekly-review " in guest_root(memberA, f"cat {script.group(1)}")
+          # the weekly inputs bump (./inputs-bump.nix): Thursday 03:30 +07,
+          # after the nightly bump and the CVE watch, waiting for their
+          # locks; the other heavy jobs and job-doctor wait for its lock,
+          # auto-deploy does not (its header says why)
+          memberB.fail("nixos-container run infra-space -- systemctl cat inputs-bump.timer")
+          guest_root(memberA, "systemctl is-active inputs-bump.timer")
+          timer = guest_root(memberA, "systemctl show -p TimersCalendar --value inputs-bump.timer")
+          assert "Thu *-*-* 03:30:00 Asia/Bangkok" in timer, timer
+          norm = guest_root(memberA, "systemd-analyze calendar 'Thu *-*-* 03:30:00 Asia/Bangkok'")
+          assert "Wed" in norm and "20:30:00 UTC" in norm, norm
+          deps = guest_root(memberA, "systemctl show -p Wants -p Requires -p After -p OnFailure inputs-bump.service")
+          assert "Wants=hermes-agent-infra.service" in deps, deps
+          assert "Requires=hermes-agent-infra.service" not in deps, deps
+          after = deps.split("After=")[1].split("\n")[0]
+          assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, deps
+          assert re.search(r"^OnFailure=.*\binputs-bump-failed-notice\.service", deps, re.M), deps
+          assert "job-doctor-trigger.service" in deps, deps
+          unit = guest_root(memberA, "systemctl cat inputs-bump.service")
+          assert "X-RestartIfChanged=false" in unit, unit
+          assert guest_root(memberA, "systemctl show -p User --value inputs-bump.service").strip() == "infra"
+          def exec_script(unit):
+              m = re.search(r"ExecStart=(\S+)", unit)
+              assert m is not None, unit
+              return guest_root(memberA, "cat " + m.group(1))
+          script = exec_script(unit)
+          assert "-s inputs-bump " in script, script
+          for lock in ["nixpkgs-bump.lock", "security.lock", "review.lock"]:
+              assert f"/run/agent-jobs/{lock}" in script, lock
+          assert "8>/run/agent-jobs/inputs-bump.lock" in script, script
+          guest_root(memberA, "test -f /run/agent-jobs/inputs-bump.lock")
+          for job in ["job-doctor", "nixpkgs-bump", "cve-watch", "process-review"]:
+              assert "/run/agent-jobs/inputs-bump.lock" in exec_script(guest_root(memberA, f"systemctl cat {job}.service")), job
+          assert "/run/agent-jobs/inputs-bump.lock" not in exec_script(guest_root(memberA, "systemctl cat auto-deploy.service"))
+          # its helper is on PATH and was unit-tested at build; the guard
+          # refuses outside a jj workspace
+          assert guest(memberA, "command -v inputs-bump-pins").strip() == "/run/current-system/sw/bin/inputs-bump-pins"
+          code, out = guest(memberA, "cd /tmp && inputs-bump-pins guard 2>&1", check=False)
+          assert code != 0 and "FAIL" in out, (code, out)
           # job-doctor (./job-doctor.nix): daily 07:00 +07, and every
           # agent job's failure starts its debounced trigger, never its own
           deps = guest_root(memberA, "systemctl show -p OnFailure nixpkgs-bump.service cve-watch.service")

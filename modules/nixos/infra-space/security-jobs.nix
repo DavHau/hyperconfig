@@ -92,7 +92,11 @@ let
         "acted"
       ];
       quietVerdicts = [ "quiet" ];
-      waitFor = [ bumpLock ];
+      waitFor = [
+        bumpLock
+        # the weekly inputs bump (./inputs-bump.nix)
+        "/run/agent-jobs/inputs-bump.lock"
+      ];
       after = [ "nixpkgs-bump.service" ];
       prompt = ''
         This is the ${job} run of hyperconfig's security nights, started

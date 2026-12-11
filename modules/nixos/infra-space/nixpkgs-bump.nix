@@ -163,6 +163,8 @@ let
     calendar = "*-*-* 01:30:00 Asia/Bangkok";
     inherit prompt;
     busyCheck = "exec ${lib.getExe busy}";
+    # the weekly inputs bump (./inputs-bump.nix) overrunning into the night
+    waitFor = [ "/run/agent-jobs/inputs-bump.lock" ];
     promptHook = ''
       cm_pi=0
       if [ "$(TZDIR=${pkgs.tzdata}/share/zoneinfo TZ=Asia/Bangkok date +%u)" = 6 ]; then

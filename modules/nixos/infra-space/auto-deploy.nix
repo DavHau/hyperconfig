@@ -101,6 +101,11 @@ let
     waitFor = [
       "/run/agent-jobs/nixpkgs-bump.lock"
       "/run/agent-jobs/security.lock"
+      # not the weekly inputs bump's (./inputs-bump.nix): it runs for
+      # hours from 03:30, and waiting would push som's deploy into Dave's
+      # morning. Its unit survives a switch (restartIfChanged off) and
+      # resumes a turn a gateway restart cut off (./agent-job.nix); what
+      # it merges rolls out the next night.
     ];
     after = [
       "nixpkgs-bump.service"
