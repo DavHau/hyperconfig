@@ -77,7 +77,7 @@ let
           controllerHosts = lib.mapAttrsToList (
             name: _value:
             let
-              prefix = clanLib.vars.getPublicValue {
+              prefix = clanLib.getPublicValue {
                 flake = config.clan.core.settings.directory;
                 machine = name;
                 generator = "wireguard-network-${instanceName}";
@@ -93,7 +93,7 @@ let
           peerHosts = lib.mapAttrsToList (
             peerName: peerValue:
             let
-              peerSuffix = clanLib.vars.getPublicValue {
+              peerSuffix = clanLib.getPublicValue {
                 flake = config.clan.core.settings.directory;
                 machine = peerName;
                 generator = "wireguard-network-${instanceName}";
@@ -105,7 +105,7 @@ let
                   (builtins.head (builtins.attrNames roles.controller.machines))
                 else
                   peerValue.settings.controller;
-              controllerPrefix = clanLib.vars.getPublicValue {
+              controllerPrefix = clanLib.getPublicValue {
                 flake = config.clan.core.settings.directory;
                 machine = designatedController;
                 generator = "wireguard-network-${instanceName}";
@@ -251,7 +251,7 @@ in
                 lib.mapAttrsToList (
                   ctrlName: _:
                   let
-                    controllerPrefix = clanLib.vars.getPublicValue {
+                    controllerPrefix = clanLib.getPublicValue {
                       flake = config.clan.core.settings.directory;
                       machine = ctrlName;
                       generator = "wireguard-network-${instanceName}";
@@ -267,7 +267,7 @@ in
 
               # Connect to all controllers
               peers = lib.mapAttrsToList (name: value: {
-                publicKey = clanLib.vars.getPublicValue {
+                publicKey = clanLib.getPublicValue {
                   flake = config.clan.core.settings.directory;
                   machine = name;
                   generator = "wireguard-keys-${instanceName}";
@@ -277,7 +277,7 @@ in
                 # Allow each controller's /56 subnet
                 allowedIPs = [
                   "${
-                    clanLib.vars.getPublicValue {
+                    clanLib.getPublicValue {
                       flake = config.clan.core.settings.directory;
                       machine = name;
                       generator = "wireguard-network-${instanceName}";
@@ -559,7 +559,7 @@ in
               peers =
                 # Peers configuration
                 (lib.mapAttrsToList (name: _value: {
-                  publicKey = clanLib.vars.getPublicValue {
+                  publicKey = clanLib.getPublicValue {
                     flake = config.clan.core.settings.directory;
                     machine = name;
                     generator = "wireguard-keys-${instanceName}";
@@ -591,7 +591,7 @@ in
                       ) settings.externalPeers.${peer}.ipv4.address;
                     in
                     {
-                      publicKey = clanLib.vars.getPublicValue {
+                      publicKey = clanLib.getPublicValue {
                       flake = config.clan.core.settings.directory;
                       generator = "wireguard-network-${instanceName}-external-peer-${peer}";
                       shared = true;
@@ -606,7 +606,7 @@ in
                 ++
                   # Other controllers configuration
                   (lib.mapAttrsToList (name: value: {
-                    publicKey = clanLib.vars.getPublicValue {
+                    publicKey = clanLib.getPublicValue {
                       flake = config.clan.core.settings.directory;
                       machine = name;
                       generator = "wireguard-keys-${instanceName}";
