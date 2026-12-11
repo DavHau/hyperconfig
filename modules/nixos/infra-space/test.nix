@@ -1047,6 +1047,33 @@ pkgs.testers.runNixOSTest {
               assert cal in timer, (job, timer)
               norm = guest_root(memberA, f"systemd-analyze calendar '{cal}'")
               assert utc.split()[0] in norm and utc.split()[-2] in norm, (job, norm)
+          # the weekly reviews (./review-jobs.nix): same runner, Mon-Wed
+          # 03:30 +07, after the bump and the CVE watch
+          for job, cal, utc in [("process-review", "Mon *-*-* 03:30:00 Asia/Bangkok", "Sun *-*-* 20:30:00 UTC"),
+                                ("tool-health", "Tue *-*-* 03:30:00 Asia/Bangkok", "Mon *-*-* 20:30:00 UTC"),
+                                ("build-perf", "Wed *-*-* 03:30:00 Asia/Bangkok", "Tue *-*-* 20:30:00 UTC")]:
+              memberB.fail(f"nixos-container run infra-space -- systemctl cat {job}.timer")
+              guest_root(memberA, f"systemctl is-active {job}.timer")
+              deps = guest_root(memberA, f"systemctl show -p Wants -p Requires -p After -p OnFailure {job}.service")
+              assert "Wants=hermes-agent-infra.service" in deps, deps
+              after = deps.split("After=")[1].split("\n")[0]
+              assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, deps
+              assert f"OnFailure={job}-failed-notice.service" in deps, deps
+              assert "X-RestartIfChanged=false" in guest_root(memberA, f"systemctl cat {job}.service")
+              assert guest_root(memberA, f"systemctl show -p User --value {job}.service").strip() == "infra"
+              timer = guest_root(memberA, f"systemctl show -p TimersCalendar --value {job}.timer")
+              assert cal in timer, (job, timer)
+              norm = guest_root(memberA, f"systemd-analyze calendar '{cal}'")
+              assert utc.split()[0] in norm and utc.split()[-2] in norm, (job, norm)
+              script = re.search(r"ExecStart=(\S+)", guest_root(memberA, f"systemctl cat {job}.service"))
+              assert script is not None
+              assert "-s weekly-review " in guest_root(memberA, f"cat {script.group(1)}")
+          # agent-stats reads a state.db (infra's own, read-only)
+          out = guest(memberA, "agent-stats --days 1 ${lockedHome}/state.db")
+          assert "tool calls" in out, out
+          # an unreadable database fails it
+          status, _ = guest(memberA, "agent-stats --days 1 /nonexistent/state.db", check=False)
+          assert status != 0
           for tool in ["sec-collect", "sec-cve-feeds", "vulnix"]:
               guest(memberA, f"command -v {tool}")
           # a job waits for the bump's lock: it starts only once it is free

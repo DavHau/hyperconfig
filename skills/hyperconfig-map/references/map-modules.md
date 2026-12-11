@@ -236,7 +236,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
-- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
@@ -256,7 +256,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/nix-slots.sh — nix with a som-wide limit on heavy runs (../nix-slots.nix): <- m/infra-space/nix-slots.nix
 - modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
-- modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
+- modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
 - modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
@@ -277,6 +278,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/nixpkgs-bump/guard-test.nix — ./guard.sh against a scratch repository, without network: <- flake.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard.nix — nixpkgs-bump-guard (./guard.sh), for ../nixpkgs-bump.nix (the guest's PATH) and ./guard-test.nix (which passes stubs as… <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/guard-test.nix
 - modules/nixos/infra-space/nixpkgs-bump/guard.sh — nixpkgs-bump-guard: the nightly bump's lock-integrity check, run at the bump workspace's root right before the push (..… <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/guard.nix
+- modules/nixos/infra-space/review-jobs/SKILL.md — The fleet's unattended weekly reviews - process-review (Monday), tool-health (Tuesday), build-perf (Wednesday). Measure  <- m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
+- modules/nixos/infra-space/review-jobs/agent_stats.py — agent-stats: aggregate numbers from hermes state.db files, read-only. <- m/infra-space/review-jobs.nix
 - modules/nixos/infra-space/secret-prompt/clan-secret-prompt.py — - <- m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/secret-prompt/default.nix — clan-secret-prompt (./clan-secret-prompt.py): <- m/infra-space/dashboard.nix, m/infra-space/guest.nix
 - modules/nixos/infra-space/security-jobs/SKILL.md — The fleet's unattended security nights - cve-watch (daily), hygiene-report (Saturday), security-audit (Sunday). Find wha <- m/infra-space/hermes.nix, m/infra-space/security-jobs.nix

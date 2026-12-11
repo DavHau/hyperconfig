@@ -77,6 +77,21 @@ in
     runSlo = d 7 + h 14;
   };
 
+  # The weekly reviews (../infra-space/review-jobs.nix): process review,
+  # tool health, build performance.
+  process-review = infraSpace // {
+    unit = "process-review.service";
+    runSlo = d 7 + h 14;
+  };
+  tool-health = infraSpace // {
+    unit = "tool-health.service";
+    runSlo = d 7 + h 14;
+  };
+  build-perf = infraSpace // {
+    unit = "build-perf.service";
+    runSlo = d 7 + h 14;
+  };
+
   # Moved to upstream master's tip by every nightly bump.
   searxng-pin = infraSpace // {
     result = {

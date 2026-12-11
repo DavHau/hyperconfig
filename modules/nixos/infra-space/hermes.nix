@@ -53,7 +53,8 @@
       disabled), so a composite like `debugging` would take terminal and
       file with it. Checkpoints off.
     - skills: the infra skill (./hermes-skill), the nightly bump's
-      (./nixpkgs-bump), the security nights' (./security-jobs) and the repo's own map of hyperconfig
+      (./nixpkgs-bump), the security nights' (./security-jobs), the weekly
+      reviews' (./review-jobs) and the repo's own map of hyperconfig
       (../../../skills/hyperconfig-map, for the agent and its subagents),
       and of the bundled ones only systematic-debugging
       and codebase-inspection: the rest of what the package ships is
@@ -68,7 +69,9 @@
     - the decision registry (./decisions.nix): `decision`, the 08:00
       curation run, the 09:00 brief and the /decisions skill; som only.
       The security nights (./security-jobs.nix: nightly CVE watch, weekly
-      hygiene report and security audit) the same way, as infra.
+      hygiene report and security audit) the same way, as infra, and the
+      weekly reviews (./review-jobs.nix: process review, tool health,
+      build performance).
 
   Inference: Claude Opus 5.5 through TeamClaude (the model) with the
   shared client key (../provider-keys.nix, booked as `hyperconfig`),
@@ -283,6 +286,12 @@ let
     src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./security-jobs/SKILL.md);
   };
 
+  # The weekly reviews' one skill (./review-jobs.nix runs it).
+  reviewSkill = hlib.mkAgentSkill pkgs {
+    name = "weekly-review";
+    src = pkgs.writeTextDir "SKILL.md" (builtins.readFile ./review-jobs/SKILL.md);
+  };
+
   # Where things live in hyperconfig: SKILL.md, hand-written area
   # references and the generated map (../../flake-parts/repo-map.nix keeps
   # it fresh). Only the skill's directory goes into the store.
@@ -303,6 +312,7 @@ let
     decisionsSkill
     curateSkill
     secSkill
+    reviewSkill
   ]
   ++ lib.optional cfg.dashboard.enable selfSkill;
 
@@ -325,6 +335,7 @@ in
     ./auto-deploy.nix
     ./decisions.nix
     ./security-jobs.nix
+    ./review-jobs.nix
   ];
 
   # For ./test.nix, which checks hermes' own view against them.

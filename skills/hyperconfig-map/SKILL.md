@@ -53,7 +53,7 @@ line already states a fact, confirm it with at most one grep and move on.
 | `modules/nixos/dave.nix` | Dave's desktops/workstations: amy, som, vit (huge import list) |
 | `modules/clan/<svc>/` | our own clan services (nix-cache incl. ncro, oidc/pocket-id, wireguard, remote-building, cctl) |
 | `hyperhermes/` | own flake (input `hyperhermes`): hermes agent modules, `lib/` (mkAgentSkill, sso), `checks/` |
-| `modules/nixos/infra-space/` | the fleet-admin container on som+amy and its hermes (skills, nightly bump, security jobs) |
+| `modules/nixos/infra-space/` | the fleet-admin container on som+amy and its hermes (skills, nightly bump, security jobs, weekly reviews) |
 | `modules/nixos/spaces/` | named agent spaces (geninf-space) |
 | `machines/som/hermes-*.nix` | som's hermes agents |
 | `vars/per-machine/<m>/<gen>/`, `vars/shared/<gen>/` | clan vars, public values only (secrets: external age store) |
@@ -128,6 +128,12 @@ the named owner and leave the copies to their unification.
   `infra-space/security-jobs{.nix,/}`, as infra, one skill `SKILL.md`
   (decide and act: fix + deploy, disable, or ignore; report only that);
   package CVE overlays `modules/nixos/security-fixes/overlays.nix`.
+- weekly reviews (process-review Mon, tool-health Tue, build-perf Wed,
+  03:30 Asia/Bangkok, after the bump and cve-watch; share
+  `/run/agent-jobs/review.lock`): `infra-space/review-jobs{.nix,/}`, as
+  infra, one skill `SKILL.md` (`weekly-review`: measure, fix + deploy or
+  ignore, notes in `~/<job>/notes.md`); helper `agent-stats`
+  (state.db numbers, `--sample` reads calls in context).
 - skills shipped to agents: infra-space `infra-space/hermes.nix`
   (`nixSkills`), som agents `machines/som/hermes-agents.nix` (`skillDirs`),
   afk `hyper.afk.extraSkills`, personal `modules/nixos/skills/`.

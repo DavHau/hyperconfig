@@ -61,3 +61,17 @@ Helpers on PATH: `sec-collect inventory|exposure|snapshot DIR`
 `~/security-night/notes.md`. Package CVE fixes:
 `modules/nixos/security-fixes/overlays.nix` (+ `.patch` files),
 applied fleet-wide by `security-fixes.nix`.
+
+## Weekly reviews: `modules/nixos/infra-space/review-jobs.nix`
+Three agent jobs on the same runner (`agent-job.nix`), as `infra`, one
+skill `review-jobs/SKILL.md` (`weekly-review`, the prompt's `JOB=`):
+`process-review` (Mon 03:30 +07: the infra agent's own pipeline),
+`tool-health` (Tue: every som agent's tools and harness efficiency;
+other people's agents in aggregate only), `build-perf` (Wed: evals,
+builds, checks; one eval at a time through `nixpkgs-bump-nix`). After
+the bump and cve-watch (After=, their locks); they share
+`/run/agent-jobs/review.lock`; deploys through `deploy-parallel.sh`
+(the fleet deploy lock). They fix and deploy themselves, file one
+`decision notice` per change, keep `~/<job>/notes.md`. Helper
+`agent-stats` (`review-jobs/agent_stats.py`): read-only state.db
+numbers; on som `ssh som.d python3 - --som < $(command -v agent-stats)`.
