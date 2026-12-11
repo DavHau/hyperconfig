@@ -1,15 +1,24 @@
 # Grafana of the clan-core monitoring server, published at stats.davhau.com
 # behind the clan's pocket-id (modules/clan/oidc, client `grafana`).
 # pocket-id only lets the client's allowedGroups sign in; Grafana checks the
-# `groups` claim again (allowed_groups) and makes every such user a server
-# admin. The password login form is disabled; the local admin from the
-# grafana-admin vars generator stays as an API-only fallback.
+# `groups` claim again (allowed_groups) and maps it to a role:
+#   `stats`  server admin (Dave): everything.
+#   `usage`  org role None: no dashboards, folders, datasources, queries or
+#            Explore (probed on Grafana 13.3: 403 / empty lists). Such an
+#            account exists only so that its Grafana session opens the
+#            TeamClaude usage pages (./monitoring-teamclaude), whose nginx
+#            gate accepts any Grafana session. Pages for `stats` only
+#            (./owntracks/edi.nix) gate on server admin instead.
+# Anyone else is refused (role_attribute_strict). The password login form
+# is disabled; the local admin from the grafana-admin vars generator stays
+# as an API-only fallback.
 { config, lib, ... }:
 let
   domain = "stats.davhau.com";
   issuer = config.hyper.oidc.issuer;
   client = config.hyper.oidc.clients.grafana;
-  group = lib.head client.allowedGroups;
+  adminGroup = "stats";
+  usageGroup = "usage";
   grafanaPort = config.services.grafana.settings.server.http_port;
 in
 {
@@ -40,12 +49,20 @@ in
       groups_attribute_path = "groups";
       # Not a bare 'GrafanaAdmin': the INI loader unquotes a fully quoted
       # value into a field lookup. Non-members yield false -> strict denies.
-      role_attribute_path = "contains(groups[*], '${group}') && 'GrafanaAdmin'";
-      allowed_groups = group;
+      # `None` also takes server admin away (allow_assign_grafana_admin).
+      role_attribute_path = "contains(groups[*], '${adminGroup}') && 'GrafanaAdmin' || contains(groups[*], '${usageGroup}') && 'None'";
+      allowed_groups = "${adminGroup} ${usageGroup}";
       role_attribute_strict = true;
       allow_assign_grafana_admin = true;
     };
   };
+
+  assertions = [
+    {
+      assertion = lib.sort lib.lessThan client.allowedGroups == lib.sort lib.lessThan [ adminGroup usageGroup ];
+      message = "monitoring-grafana-sso: the grafana client's allowedGroups must be exactly ${adminGroup} and ${usageGroup}, the groups role_attribute_path maps (and every Grafana session also opens /usage/).";
+    }
+  ];
 
   systemd.services.grafana.serviceConfig.LoadCredential = [
     "oidc-client-secret:${client.secretFile}"

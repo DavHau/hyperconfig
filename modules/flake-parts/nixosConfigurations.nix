@@ -306,7 +306,9 @@ in {
                   j = { displayName = "J"; groups = [ "hermes" ]; };
                   willi = { displayName = "Willi"; groups = [ "hermes" ]; };
                   domi = { displayName = "Domi"; groups = [ "hermes" ]; };
-                  rti = { displayName = "Rti"; groups = [ "hermes" ]; };
+                  # `usage`: the TeamClaude usage pages at stats.davhau.com/usage/,
+                  # nothing else of Grafana (modules/nixos/monitoring-grafana-sso.nix).
+                  rti = { displayName = "Rti"; groups = [ "hermes" "usage" ]; };
                   chris = { displayName = "Chris"; groups = [ "hermes" ]; };
                   b3x = { displayName = "B3x"; groups = [ "hermes" ]; };
                   egg = { displayName = "Egg"; groups = [ "hermes" ]; };
@@ -374,12 +376,13 @@ in {
                   ];
                 };
               };
-              # Grafana at stats.davhau.com (modules/nixos/monitoring-grafana-sso.nix).
+              # Grafana at stats.davhau.com (modules/nixos/monitoring-grafana-sso.nix):
+              # `stats` = server admin, `usage` = the usage pages only.
               roles.client.machines.edi.settings.clients.grafana = {
                 name = "Grafana";
                 callbackURLs = [ "https://stats.davhau.com/login/generic_oauth" ];
                 pkce = true;
-                allowedGroups = [ "stats" ];
+                allowedGroups = [ "stats" "usage" ];
               };
               # vit's TTS voice picker at voices.davhau.com, Dave only
               # (modules/nixos/wyoming-local-speech/voices-sso.nix).

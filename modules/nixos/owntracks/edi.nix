@@ -18,9 +18,9 @@
 #       fails open (glob include, `wants`): a broken id file must not take
 #       down every vhost on edi for a defence-in-depth rule.
 #   https://stats.davhau.com/owntracks/  the setup page and the .otrc file
-#       (./phone-config.py), only for a Grafana session (pocket-id, group
-#       `stats`: Dave), as the TeamClaude usage pages
-#       (../monitoring-teamclaude). No caching, no framing.
+#       (./phone-config.py), only for a Grafana session of a server admin
+#       (pocket-id group `stats`: Dave; a `usage` member's session is
+#       refused, ../monitoring-grafana-sso.nix). No caching, no framing.
 {
   config,
   pkgs,
@@ -131,10 +131,12 @@ in
   ];
 
   services.nginx.virtualHosts."stats.davhau.com".locations = {
-    # Signed in = Grafana knows the session cookie; any other credential
-    # is dropped (../monitoring-teamclaude does the same for its pages).
+    # A Grafana session of a server admin: /api/users/search answers 200
+    # only with users:read, which only server admins hold (org admins and
+    # `usage` members, org role None, get 403). Any other credential is
+    # dropped, as in ../monitoring-teamclaude, whose pages take any session.
     "= /_owntracks_auth" = {
-      proxyPass = "http://127.0.0.1:${toString grafanaPort}/api/user";
+      proxyPass = "http://127.0.0.1:${toString grafanaPort}/api/users/search?perpage=1";
       extraConfig = ''
         internal;
         proxy_pass_request_body off;

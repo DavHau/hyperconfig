@@ -49,7 +49,7 @@
   yggdrasil address. No HA token is handed out.
 
   Dave's phone setup: https://stats.davhau.com/owntracks/ (Grafana's
-  pocket-id sign-in, group `stats`: Dave only; ./edi.nix) shows one
+  pocket-id sign-in, group `stats`, server admins: Dave only; ./edi.nix) shows one
   button, an owntracks:///config?inline=... link carrying the whole
   configuration (./phone-config.py: URL, user, password, key, device and
   tracker id, battery-saving monitoring), and the .otrc file as fallback.

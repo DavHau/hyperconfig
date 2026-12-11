@@ -10,9 +10,11 @@
 # utilization as Anthropic reports it, split among the clients by what they
 # spent on that account (its header says how, and how exact it is). It
 # writes data.json; the pages are static and read it. They are behind
-# Grafana's own sign-in (pocket-id, group `stats`: Dave): nginx asks
-# Grafana's /api/user with the visitor's session cookie (auth_request) and
-# sends anyone without one to Grafana's login, which returns here.
+# Grafana's own sign-in (pocket-id, group `stats` or `usage`, the latter
+# with no Grafana access beyond its session: ../monitoring-grafana-sso.nix):
+# nginx asks Grafana's /api/user with the visitor's session cookie
+# (auth_request) and sends anyone without one to Grafana's login, which
+# returns here. Every usage page viewer sees every client's numbers.
 # The pages are the privacy boundary, not the data: the per-client numbers
 # behind them are Mimir series like every other metric (readable by whoever
 # can query Mimir: edi's loopback, the fleet's metrics push credential).
@@ -283,7 +285,7 @@ in
   services.nginx.virtualHosts.${config.services.grafana.settings.server.domain}.locations = {
     # Signed in = Grafana knows the session cookie. Any other credential
     # (an API token, basic auth of the local admin) is dropped, so only a
-    # browser session of a `stats` member opens the pages.
+    # browser session of a `stats` or `usage` member opens the pages.
     "= /_teamclaude_usage_auth" = {
       proxyPass = "http://127.0.0.1:${toString grafanaPort}/api/user";
       extraConfig = ''
