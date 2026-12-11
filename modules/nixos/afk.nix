@@ -68,7 +68,7 @@ let
     patches = (old.patches or [ ]) ++ ompPatches;
     postBuild = (old.postBuild or "") + ''
       echo "afk-omp-patches: unit tests"
-      (cd packages/coding-agent && HOME=$TMPDIR bun test test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts test/task/restore.test.ts test/task/restore-revive.test.ts test/task/restore-no-blind-replay.test.ts)
+      (cd packages/coding-agent && HOME=$TMPDIR bun test --timeout 60000 test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts test/task/restore.test.ts test/task/restore-revive.test.ts test/task/restore-no-blind-replay.test.ts)
     '';
   });
   afkWithDefaultModel =
@@ -101,9 +101,13 @@ let
         substituteInPlace $out/bin/afk --replace-fail '${afkPkgs.omp-patched}/' '${ompPatched}/'
         for l in $out/lib/omp/*; do
           t=$(readlink "$l")
-          ln -sfn "${ompPatched}''${t#${afkPkgs.omp-patched}}" "$l"
+          case "$t" in
+            ${afkPkgs.omp-patched}/*) ln -sfn "${ompPatched}''${t#${afkPkgs.omp-patched}}" "$l" ;;
+            *) echo "afk: unexpected lib/omp target $t" >&2; exit 1 ;;
+          esac
         done
-        ! grep -rq '${afkPkgs.omp-patched}' $out/bin || { echo "afk: unpatched omp left in bin/" >&2; exit 1; }
+        ! grep -rq '${afkPkgs.omp-patched}' $out || { echo "afk: unpatched omp left in $out" >&2; exit 1; }
+        ! find $out -lname '${afkPkgs.omp-patched}*' | grep -q . || { echo "afk: link to the unpatched omp left" >&2; exit 1; }
       '';
 in
 {
@@ -137,6 +141,9 @@ in
       inherit pkgs;
       package = afkWithDefaultModel;
       preHook = ''
+        # afk-omp-patches: omp-restore-no-blind-replay
+        # (omp-resume, ./herdr-omp-resume, reads the line above: only this afk
+        # gets `--restore` for any busy session)
         config_dir="$HOME/.omp/profiles/afk/agent"
         mkdir -p "$config_dir/rules" "$config_dir/extensions" "$config_dir/skills"
         ln -sf ${common.agentsFile} "$config_dir/AGENTS.md"

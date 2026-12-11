@@ -1,6 +1,6 @@
 diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
 --- a/packages/coding-agent/src/session/agent-session.ts	2026-12-11 22:17:04.607479838 +0700
-+++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-11 23:13:34.324483911 +0700
++++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-12 01:21:29.038063637 +0700
 @@ -239,7 +239,7 @@
  } from "@oh-my-pi/pi-tui/thinking";
  import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
@@ -10,7 +10,16 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  import { type AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
  import { recoverAskHtml } from "../tools/ask";
  import {
-@@ -512,13 +512,53 @@
+@@ -391,6 +391,8 @@
+ 	createInterruptedTurnAbortMessage,
+ 	hasRestorableTurn,
+ 	INTERRUPTED_TURN_ERROR,
++	type LostAsyncJob,
++	lostAsyncJobs,
+ 	SESSION_EXIT_CUSTOM_TYPE,
+ 	type SessionExitData,
+ 	summarizeToolArguments,
+@@ -512,13 +514,75 @@
  import type { ShakeMode, ShakeResult } from "./shake-types";
  import { ToolChoiceQueue } from "./tool-choice-queue";
  import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -47,6 +56,28 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
 +	].join("\n");
 +}
 +
++/**
++ * What `omp --restore` tells a revived session whose turn ended waiting for
++ * background jobs that died with its process ({@link lostAsyncJobs}).
++ */
++export function restartLostJobsNotice(jobs: readonly LostAsyncJob[]): string {
++	const lines = jobs.slice(0, 12).map(job => `- ${job.type} job ${job.jobId}${job.label ? `: ${job.label}` : ""}`);
++	if (jobs.length > 12) lines.push(`- ... and ${jobs.length - 12} more`);
++	return [
++		"[restart] This agent's process was stopped by a restart while these background jobs ran; they died with it, no result will come, and they were NOT run again:",
++		...lines,
++		"They may have finished, half-finished or not run at all. First check the current state (files, VCS status, processes, what the job had already done), then continue your task from where it left off: re-run a job only once you verified it is still needed, and never one that changes things without checking first.",
++	].join("\n");
++}
++
++/** Every string in a tool call's arguments, nested ones included, as the tool reads them (not JSON-escaped). */
++function argumentStrings(value: unknown, out: string[] = []): string[] {
++	if (typeof value === "string") out.push(value);
++	else if (Array.isArray(value)) for (const item of value) argumentStrings(item, out);
++	else if (value && typeof value === "object") for (const item of Object.values(value)) argumentStrings(item, out);
++	return out;
++}
++
 +/** Tools whose cut-off call `omp --restore` may run again (only reads; lsp only at read tier). */
 +const RESTORE_REPLAY_TOOLS: ReadonlySet<string> = new Set([
 +	"read",
@@ -65,16 +96,36 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  const SESSION_STOP_CONTINUATION_CAP = 8;
  /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
  const DEFERRED_TITLE_MIN_WORDS = 40;
-@@ -13493,7 +13533,7 @@
+@@ -13493,9 +13557,26 @@
  	 * @returns whether a continuation was scheduled; false while a turn runs, without
  	 * a model, or with nothing left unfinished.
  	 */
 -	async restoreInterruptedTurn(): Promise<boolean> {
-+	async restoreInterruptedTurn(options?: { revivedSubagents?: readonly string[] }): Promise<boolean> {
++	async restoreInterruptedTurn(options?: {
++		revivedSubagents?: readonly string[];
++		/** A turn that ended waiting for background jobs that died with its process goes on, told so (afk patch). */
++		lostJobs?: boolean;
++	}): Promise<boolean> {
  		const branch = this.sessionManager.getBranch();
- 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
+-		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
++		if (this.isStreaming) return false;
++		if (!hasRestorableTurn(branch)) {
++			const lost = options?.lostJobs ? lostAsyncJobs(branch) : [];
++			if (lost.length === 0 || !this.model) return false;
++			this.#advisors.autoResumeSuppressed = false;
++			this.agent.steer({
++				role: "user",
++				content: [{ type: "text", text: restartLostJobsNotice(lost) }],
++				attribution: "agent",
++				timestamp: Date.now(),
++			});
++			this.#scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
++			return true;
++		}
  		const model = this.model;
-@@ -13508,7 +13548,40 @@
+ 		if (!model) return false;
+ 		const abort = createInterruptedTurnAbortMessage(
+@@ -13508,7 +13589,40 @@
  			this.sessionManager.appendMessage(abort);
  			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
  		}
@@ -107,7 +158,7 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
 +		if (!RESTORE_REPLAY_TOOLS.has(call.name)) return false;
 +		const tool = this.agent.state.tools.find(t => t.name === call.name) ?? this.getToolByName(call.name);
 +		if (!tool) return false;
-+		if (JSON.stringify(call.arguments ?? {}).includes("://")) return false;
++		if (argumentStrings(call.arguments).some(value => value.includes("://"))) return false;
 +		try {
 +			return resolveToolTier(tool, call.arguments) === "read";
 +		} catch {
@@ -116,6 +167,113 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  	}
  
  	// =========================================================================
+diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/coding-agent/src/session/exit-diagnostics.ts
+--- a/packages/coding-agent/src/session/exit-diagnostics.ts	2026-12-12 01:19:32.010918761 +0700
++++ b/packages/coding-agent/src/session/exit-diagnostics.ts	2026-12-12 01:22:43.879442907 +0700
+@@ -172,6 +172,103 @@
+ 	return { tail, previousAssistant, recordedAt: exit.recordedAt };
+ }
+ 
++/** A `[restart]` message (`omp --restore`'s or omp-resume's notice). */
++function restartNoticeText(content: unknown): boolean {
++	const text =
++		typeof content === "string"
++			? content
++			: Array.isArray(content)
++				? content.map(part => (isObject(part) && typeof part.text === "string" ? part.text : "")).join("")
++				: "";
++	return text.trimStart().startsWith("[restart]");
++}
++
++/** A background job (async bash/eval, subagent task) the branch's last process started and never settled. */
++export interface LostAsyncJob {
++	jobId: string;
++	/** `eval`, `bash`, `task`, ... */
++	type: string;
++	/** What the job ran: the starting call's title, command or path, when it had one. */
++	label?: string;
++}
++
++/**
++ * The background jobs the branch's last process left running (afk patch
++ * omp-restore-no-blind-replay): started (a tool result whose `details.async` is
++ * `running`) and never settled (no later `async-result` delivery or tool result
++ * naming the job with a final status) before that process ended. A process ends
++ * at a recorded exit (a normal one with nothing pending loses nothing); without a
++ * later record the branch's writer is assumed gone, as `omp --restore` assumes. The
++ * jobs died with their process and nothing reports them: a session that ended its
++ * turn waiting for them would wait forever.
++ */
++export function lostAsyncJobs(entries: readonly SessionEntry[]): LostAsyncJob[] {
++	const calls = new Map<string, Record<string, unknown>>();
++	let running = new Map<string, LostAsyncJob>();
++	let atExit = new Map<string, LostAsyncJob>();
++	let afterExit = true;
++	for (const entry of entries) {
++		const exit = readSessionExit(entry);
++		if (exit) {
++			atExit = exit.kind === "normal" && !exit.pendingToolCalls?.length ? new Map() : running;
++			running = new Map();
++			afterExit = false;
++			continue;
++		}
++		let details: unknown;
++		if (entry.type === "message") {
++			const message = entry.message;
++			if (
++				message.role === "user" ||
++				(message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error")
++			) {
++				// new work: a later process (the abort tail a signal stop writes after its exit record is not)
++				afterExit = true;
++			}
++			if (message.role === "user" && restartNoticeText(message.content)) {
++				// a restore already told this session what an earlier process lost
++				running = new Map();
++			}
++			if (message.role === "assistant") {
++				for (const block of message.content) {
++					if (isToolCallContent(block) && typeof block.id === "string" && isObject(block.arguments)) {
++						calls.set(block.id, block.arguments);
++					}
++				}
++				continue;
++			}
++			if (message.role !== "toolResult") continue;
++			details = (message as { details?: unknown }).details;
++			const async = isObject(details) ? details.async : undefined;
++			if (isObject(async) && typeof async.jobId === "string") {
++				if (async.state === "running") {
++					const args = calls.get(message.toolCallId);
++					const label = [args?.title, args?.command, args?.path, args?.description].find(
++						(value): value is string => typeof value === "string" && value.length > 0,
++					);
++					running.set(async.jobId, {
++						jobId: async.jobId,
++						type: typeof async.type === "string" ? async.type : message.toolName,
++						...(label ? { label: label.replace(/\s+/g, " ").slice(0, 160) } : {}),
++					});
++				} else {
++					running.delete(async.jobId);
++				}
++			}
++		} else if (entry.type === "custom_message") {
++			details = entry.details;
++		} else {
++			continue;
++		}
++		const jobs = isObject(details) ? details.jobs : undefined;
++		if (!Array.isArray(jobs)) continue;
++		for (const job of jobs) {
++			if (isObject(job) && typeof job.jobId === "string" && job.status !== "running") running.delete(job.jobId);
++		}
++	}
++	return [...(afterExit ? running : atExit).values()];
++}
++
+ /** Whether `message` is the record exit recovery closed an unfinished turn with. */
+ export function isInterruptedTurnAbort(message: AgentMessage): boolean {
+ 	return (
 diff -ruN a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
 --- a/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:17:04.614479968 +0700
 +++ b/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:59:04.538778304 +0700
@@ -175,10 +333,41 @@ diff -ruN a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding
  			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
  		}
  
+diff -ruN a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+--- a/packages/coding-agent/src/task/executor.ts	2026-12-12 01:19:32.020918943 +0700
++++ b/packages/coding-agent/src/task/executor.ts	2026-12-12 01:20:47.466299927 +0700
+@@ -2715,7 +2715,7 @@
+ 			let promptAttempts = 0;
+ 			for (;;) {
+ 				try {
+-					if (restore) await awaitAbortable(session.restoreInterruptedTurn());
++					if (restore) await awaitAbortable(session.restoreInterruptedTurn({ lostJobs: true }));
+ 					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+ 					return;
+ 				} catch (error) {
 diff -ruN a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
 --- a/packages/coding-agent/src/task/restore.ts	2026-12-11 22:17:04.620480080 +0700
-+++ b/packages/coding-agent/src/task/restore.ts	2026-12-11 23:04:18.568856737 +0700
-@@ -50,7 +50,7 @@
++++ b/packages/coding-agent/src/task/restore.ts	2026-12-12 01:20:47.461299835 +0700
+@@ -4,7 +4,8 @@
+  * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
+  *
+  * Every persisted subagent transcript under the session ({@link collectSubSessions})
+- * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
++ * that its process left mid-turn ({@link hasRestorableTurn}) or waiting for background
++ * jobs that died with it ({@link lostAsyncJobs}, afk patch), was not killed (no
+  * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
+  * more monitored turn as a background job of its parent: the lifecycle reviver
+  * rebuilds it from its transcript, {@link runSubagentFollowUpTurn} goes on with the
+@@ -19,7 +20,7 @@
+ import { ensurePersistedRoster } from "../registry/persisted-agents";
+ import { AgentRegistry } from "../registry/agent-registry";
+ import type { AgentSession } from "../session/agent-session";
+-import { hasRestorableTurn } from "../session/exit-diagnostics";
++import { hasRestorableTurn, lostAsyncJobs } from "../session/exit-diagnostics";
+ import { extractSessionInit } from "../session/session-manager";
+ import { collectSubSessions } from "../session/sub-sessions";
+ import type { EventBus } from "../utils/event-bus";
+@@ -50,7 +51,7 @@
   */
  export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
  	const subagents = await restoreSubagents(session, options);
@@ -187,9 +376,20 @@ diff -ruN a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/sr
  	return { turn, subagents };
  }
  
+@@ -74,7 +75,9 @@
+ 	const restored: string[] = [];
+ 	for (const key of keys) {
+ 		const sub = subSessions[key]!;
+-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
++		// afk patch: also one whose turn ended waiting for its own background jobs, which died with its
++		// process (lostAsyncJobs): told they are lost, it goes on instead of waiting forever.
++		if (sub.aborted || !(hasRestorableTurn(sub.entries) || lostAsyncJobs(sub.entries).length > 0)) continue;
+ 		const id = sub.agentId;
+ 		const ref = registry.get(id);
+ 		const init = extractSessionInit(sub.entries);
 diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/coding-agent/test/agent-session-restore.test.ts
 --- a/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 22:35:45.005995708 +0700
-+++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 23:13:42.118652647 +0700
++++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-12 00:54:12.237550663 +0700
 @@ -43,12 +43,13 @@
  
  const probeSchema = type({ value: "string" });
@@ -216,7 +416,7 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  					stopReason: "toolUse",
  				}),
  			],
-@@ -161,6 +162,93 @@
+@@ -161,6 +162,151 @@
  		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
  	});
  
@@ -284,6 +484,64 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
 +		expect(mock.calls.length).toBe(1);
 +	});
 +
++	it("a partly finished cut-off batch runs nothing again: the finished call keeps its result (afk patch)", async () => {
++		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
++		const executed: string[] = [];
++		const { session, mock } = reopen(
++			model,
++			[
++				{ role: "user", content: "both", timestamp: Date.now() },
++				assistant(model, {
++					content: [
++						{ type: "toolCall", id: "call_a", name: "grep", arguments: { value: "a" } },
++						{ type: "toolCall", id: "call_b", name: "grep", arguments: { value: "b" } },
++					],
++					stopReason: "toolUse",
++				}),
++				{
++					role: "toolResult",
++					toolCallId: "call_a",
++					toolName: "grep",
++					content: [{ type: "text", text: "a done" }],
++					isError: false,
++					timestamp: Date.now(),
++				},
++			],
++			[probeTool(executed, "exec")],
++			[{ content: ["ok"], stopReason: "stop" }],
++		);
++		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
++		await session.waitForIdle();
++		expect(executed).toEqual([]);
++		expect(mock.calls.length).toBe(1);
++		const sent = JSON.stringify(mock.calls[0]);
++		expect(sent).toContain("a done");
++		expect(sent).toContain("its outcome is unknown");
++	});
++
++	it("never replays a read whose nested argument names a URL (afk patch)", async () => {
++		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
++		const executed: string[] = [];
++		const { session, mock } = reopen(
++			model,
++			[
++				{ role: "user", content: "look", timestamp: Date.now() },
++				assistant(model, {
++					content: [{ type: "toolCall", id: "call_u", name: "grep", arguments: { value: "x", paths: ["ssh:\/\/host/a"] } as never }],
++					stopReason: "toolUse",
++				}),
++			],
++			[probeTool(executed)],
++			[{ content: ["ok"], stopReason: "stop" }],
++		);
++		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
++		await session.waitForIdle();
++		expect(executed).toEqual([]);
++		expect(JSON.stringify(mock.calls[0])).toContain("NOT run again");
++	});
++
 +	it("does not replay a read-tier tool that writes state (todo) either (afk patch)", async () => {
 +		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 +		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
@@ -310,7 +568,7 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {
  		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
  		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-@@ -194,7 +282,7 @@
+@@ -194,7 +340,7 @@
  				assistant(model, { content: [{ type: "text", text: "evaluated" }] }),
  				{ role: "user", content: "run the probe", timestamp: Date.now() },
  				assistant(model, {
@@ -319,7 +577,7 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  					stopReason: "toolUse",
  				}),
  			]),
-@@ -274,9 +362,10 @@
+@@ -274,9 +420,10 @@
  		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
  		let started = Promise.withResolvers<void>();
  		const hang: AgentTool<typeof probeSchema> = {
@@ -331,7 +589,7 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  			parameters: probeSchema,
  			async execute(_toolCallId, _params, signal) {
  				started.resolve();
-@@ -293,7 +382,7 @@
+@@ -293,7 +440,7 @@
  			model,
  			sessionManager,
  			[hang as AgentTool],
@@ -340,7 +598,7 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  		).session;
  		const running = first.prompt("run the probe").catch(() => {});
  		await started.promise;
-@@ -326,13 +415,13 @@
+@@ -326,13 +473,13 @@
  		const interrupted: Message[] = [
  			{ role: "user", content: "run the probe", timestamp: Date.now() },
  			assistant(model, {
@@ -358,13 +616,14 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  				timestamp: Date.now(),
 diff -ruN a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts
 --- a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	1970-01-01 07:00:00.000000000 +0700
-+++ b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	2026-12-12 00:36:17.814108392 +0700
-@@ -0,0 +1,175 @@
++++ b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	2026-12-12 01:22:23.451065904 +0700
+@@ -0,0 +1,282 @@
 +/**
 + * `omp --restore` for a subagent a restart cut off mid call that changes things
 + * (afk patch omp-restore-no-blind-replay): revived from its own transcript, the
 + * call is NOT run again, the model is told so (`[restart]`) and goes on, and the
-+ * parent receives its answer as the subagent's job.
++ * parent receives its answer as the subagent's job. Same for one whose turn ended
++ * waiting for a background job that died with its process.
 + */
 +import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 +import * as fs from "node:fs/promises";
@@ -534,4 +793,110 @@ diff -ruN a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts b/pa
 +	expect(notices).toHaveLength(1);
 +	expect(notices[0]).toContain("NOT run again");
 +	expect(notices[0]).toContain("bash");
-+}, 20_000);
++}, 60_000);
++
++it("a subagent that ended its turn waiting for a background eval the restart killed goes on, told the job is lost", async () => {
++	const cwd = path.join(root, "home", "work");
++	await fs.mkdir(cwd, { recursive: true });
++	const main = SessionManager.create(cwd, path.join(root, "sessions"));
++	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
++	const mainFile = main.getSessionFile();
++	if (!mainFile) throw new Error("Expected a persisted session file");
++	await main.close();
++	const usage = {
++		input: 0,
++		output: 0,
++		cacheRead: 0,
++		cacheWrite: 0,
++		totalTokens: 0,
++		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++	};
++	const child = await SessionManager.open(path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`), undefined, undefined, {
++		initialCwd: cwd,
++		parentSession: mainFile,
++		suppressBreadcrumb: true,
++	});
++	child.appendSessionInit({ systemPrompt: ["test"], task: "build", tools: ["eval"], agent: "task", resolvedModel: "mock/mock-model" });
++	child.appendMessage({ role: "user", content: "build", timestamp: Date.now() });
++	child.appendMessage({
++		role: "assistant",
++		content: [{ type: "toolCall", id: "call_e", name: "eval", arguments: { language: "js", title: "long build", code: "x" } }],
++		api: "mock",
++		provider: "mock",
++		model: "mock-model",
++		usage,
++		stopReason: "toolUse",
++		timestamp: Date.now(),
++	});
++	child.appendMessage({
++		role: "toolResult",
++		toolCallId: "call_e",
++		toolName: "eval",
++		content: [{ type: "text", text: "Backgrounded as job bg_1" }],
++		details: { async: { state: "running", jobId: "bg_1", type: "eval" } },
++		isError: false,
++		timestamp: Date.now(),
++	} as never);
++	child.appendMessage({
++		role: "assistant",
++		content: [{ type: "text", text: "waiting for the build" }],
++		api: "mock",
++		provider: "mock",
++		model: "mock-model",
++		usage,
++		stopReason: "stop",
++		timestamp: Date.now(),
++	});
++	child.appendCustomEntry("session_exit", { reason: "sigterm", kind: "signal", recordedAt: new Date().toISOString() });
++	await child.close();
++
++	const authStorage = createInMemoryAuthStorage();
++	authStorage.keys.setRuntime("mock", "test-key");
++	const modelRegistry = new ModelRegistry(authStorage);
++	const notices: string[] = [];
++	const mock = createMockModel({
++		id: "mock-model",
++		handler: context => {
++			const tail = JSON.stringify(context.messages.slice(-2));
++			if (!tail.includes("[restart]")) return { content: ["no notice"] };
++			notices.push(tail);
++			return { content: ["checked the build, went on"] };
++		},
++	});
++	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
++	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
++	const settings = Settings.isolated({
++		"task.agentIdleTtlMs": 0,
++		"compaction.enabled": false,
++		"retry.enabled": false,
++		"todo.enabled": false,
++		"todo.reminders": false,
++		"advisor.enabled": false,
++		modelRoles: { default: "mock/mock-model" },
++	});
++	const session = {
++		sessionManager: { getSessionFile: () => mainFile, getCwd: () => cwd, getArtifactManager: () => undefined },
++		asyncJobManager: manager,
++		settings,
++		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
++		preparedExtensions: undefined,
++		restoreInterruptedTurn: async () => false,
++	} as unknown as AgentSession;
++	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
++		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
++		() => 0,
++	);
++	const delivered = Promise.withResolvers<string>();
++	manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => delivered.resolve(text));
++	try {
++		const outcome = await restoreSession(session);
++		expect(outcome.subagents).toEqual([AGENT_ID]);
++		expect(await delivered.promise).toContain("checked the build, went on");
++	} finally {
++		authStorage.close();
++	}
++	expect(notices).toHaveLength(1);
++	expect(notices[0]).toContain("bg_1");
++	expect(notices[0]).toContain("long build");
++	expect(notices[0]).toContain("no result will come");
++}, 60_000);

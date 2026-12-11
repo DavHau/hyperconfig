@@ -465,18 +465,19 @@ class Case(unittest.TestCase):
 
     # ---- what runs (resume, m7)
 
-    def run_resume(self, entries, stdin=""):
+    def run_resume(self, entries, stdin="", patched_afk=True):
         import io
         self.write(entries)
         calls = []
-        old = (o.os.execvp, o.sys.stdin, os.environ.get("XDG_STATE_HOME"))
+        old = (o.os.execvp, o.sys.stdin, os.environ.get("XDG_STATE_HOME"), o.afk_no_blind_replay)
         o.os.execvp = lambda f, argv: calls.append(argv)
         o.sys.stdin = io.StringIO(stdin)
+        o.afk_no_blind_replay = lambda: patched_afk
         os.environ["XDG_STATE_HOME"] = self.dir
         try:
             rc = o.resume(self.path)
         finally:
-            o.os.execvp, o.sys.stdin = old[0], old[1]
+            o.os.execvp, o.sys.stdin, o.afk_no_blind_replay = old[0], old[1], old[3]
             if old[2] is None:
                 del os.environ["XDG_STATE_HOME"]
             else:
@@ -497,13 +498,13 @@ class Case(unittest.TestCase):
         self.assertEqual(calls, [["afk", f"--resume={self.path}"]])
         self.assertNotIn("OMP_RESUME_NOTICE", os.environ)
 
-    def busy_run(self, entries):
+    def busy_run(self, entries, patched_afk=True):
         hook = os.path.join(self.dir, "hook.ts")
         open(hook, "w").close()
         old = o.NOTICE_HOOK
         o.NOTICE_HOOK = hook
         try:
-            rc, calls = self.run_resume(entries)
+            rc, calls = self.run_resume(entries, patched_afk=patched_afk)
             return calls, os.environ.pop("OMP_RESUME_NOTICE", None), hook
         finally:
             o.NOTICE_HOOK = old
@@ -515,6 +516,31 @@ class Case(unittest.TestCase):
         self.assertIn("./deploy.sh", n)
         self.assertIn("was NOT run again", n)
         self.assertIn("continue the work", n)
+
+    def test_busy_with_a_write_under_an_afk_without_the_patch_resumes(self):
+        # an afk on PATH that is not afk.nix's build (no marker): the read-only rule, nothing replays
+        calls, n, hook = self.busy_run([text("user", "deploy"), call("bash", command="./deploy.sh")],
+                                       patched_afk=False)
+        self.assertEqual(calls, [["afk", f"--hook={hook}", f"--resume={self.path}"]])
+        self.assertIn("WITHOUT re-running anything", n)
+
+    def test_afk_marker_is_read_from_the_afk_on_path(self):
+        bindir = os.path.join(self.dir, "bin")
+        os.makedirs(bindir)
+        afk = os.path.join(bindir, "afk")
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = bindir
+        try:
+            self.assertFalse(o.afk_no_blind_replay())  # no afk at all
+            with open(afk, "wb") as f:
+                f.write(b"#!/bin/sh\nexec omp \"$@\"\n")
+            os.chmod(afk, 0o755)
+            self.assertFalse(o.afk_no_blind_replay())
+            with open(afk, "wb") as f:
+                f.write(b"#!/bin/sh\n# " + o.AFK_MARKER + b"\nexec omp \"$@\"\n")
+            self.assertTrue(o.afk_no_blind_replay())
+        finally:
+            os.environ["PATH"] = old_path
 
     def test_busy_with_a_write_resumes_with_the_notice_under_bare_omp(self):
         p = os.path.join(self.dir, ".omp/agent/sessions/-w/s.jsonl")
@@ -528,12 +554,22 @@ class Case(unittest.TestCase):
         s = self.subagent_case([text("user", "task"), call("bash", command="rm -rf /data/old"),
                                 exit_(pending=[("bash", {"command": "rm -rf /data/old"}, "c1")]),
                                 result("bash", "aborted", is_error=True), msg(**INTERRUPTED)])
-        self.assertEqual(o.plan(s, ["afk"]), "restore")
+        self.assertEqual(o.plan(s, ["afk"], safe=True), "restore")
+        self.assertEqual(o.plan(s, ["afk"]), "resume")  # an afk without the patch
         n = o.notice(s, self.path, "restore", safe_restore=True)
         self.assertIn("revived: it continues its own transcript", n)
         self.assertIn("job `LongSub`", n)
         self.assertIn("revived: its subagent continues, wait for it", n)
         self.assertNotIn("not revived", n)
+
+    def test_afk_subagent_waiting_for_its_backgrounded_eval_is_revived(self):
+        # its eval auto-backgrounded (bg_1), its turn ended waiting; the restart killed the job: afk's omp
+        # revives it (told the job is lost), so its result still reaches the parent
+        s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                                text("assistant", "waiting", stopReason="stop"), exit_()])
+        self.assertEqual([(x[0], x[2]) for x in s["subagents"]], [("LongSub", True)])
+        n = o.notice(s, self.path, o.plan(s, ["afk"], safe=True), safe_restore=True)
+        self.assertIn("revived: its subagent continues, wait for it", n)
 
     def test_isolated_subagent_is_not_revived(self):
         init = {"type": "session_init", "task": "t", "tools": [], "isolated": True}

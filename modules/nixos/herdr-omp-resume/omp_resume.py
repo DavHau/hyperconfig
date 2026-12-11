@@ -37,7 +37,9 @@ bare `omp`), reads the session file and:
     its `--restore` never replays a cut-off batch with a call that changes
     things; that session (root or subagent) gets a `[restart]` message
     listing the calls NOT run again instead, and checks before going on. So
-    afk sessions always start busy with `--restore` (`plan`): every
+    afk sessions always start busy with `--restore` (`plan`), provided the
+    `afk` this execs is that build (its wrapper carries AFK_MARKER, set in
+    ../afk.nix; any other afk gets the read-only rule above): every
     interrupted subagent omp can revive (not isolated, `revivable_sub`)
     continues its own transcript and its result reaches the parent as the
     original job's; only isolated ones are listed as not revived.
@@ -66,6 +68,7 @@ Every decision is appended to ~/.local/state/omp-resume/log.jsonl.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -404,7 +407,9 @@ def interrupted_subagents(session_dir, since):
             continue
         if not any(e["kind"] == "message" for e in entries):
             continue
-        revivable = restorable(entries) and not isolated(p)
+        # afk's omp also revives one whose turn ended waiting for its own background jobs, which died
+        # with its process (omp's lostAsyncJobs, ../afk-omp-patches): told so, it goes on
+        revivable = (restorable(entries) or bool(lost_jobs(entries))) and not isolated(p)
         if not revivable:
             if not recent:
                 continue
@@ -500,13 +505,30 @@ def assess(path):
             "pending": interrupted, "replay": replay_calls(entries)}
 
 
-def plan(state, cmd=("omp",)):
-    """afk (its omp never replays a call that changes things, see the module docs): always 'restore'.
+AFK_MARKER = b"afk-omp-patches: omp-restore-no-blind-replay"
+
+
+def afk_no_blind_replay():
+    """Whether the `afk` on PATH (the one `resume` execs) is ../afk.nix's build, whose omp never replays a
+    cut-off call that changes things: its wrapper script carries AFK_MARKER."""
+    p = shutil.which("afk")
+    if not p:
+        return False
+    try:
+        with open(os.path.realpath(p), "rb") as f:
+            return AFK_MARKER in f.read(1 << 20)
+    except OSError:
+        return False
+
+
+def plan(state, cmd=("omp",), safe=False):
+    """safe (afk.nix's afk: its omp never replays a call that changes things, see the module docs): always
+    'restore'.
     Else 'restore' when every tool call the restart interrupted (the root's, what `--restore` would replay
     for it, every interrupted subagent's, revivable or not: our mirror of omp's rules must not be what
     stands between Dave and a replayed `rm`) and every tool call of a subagent `--restore` would revive
     (of any age: `interrupted_subagents`) is read-only, else 'resume'."""
-    if list(cmd[:1]) == ["afk"]:
+    if safe:
         return "restore"
     calls = state["pending"] + state["replay"] + [c for sub in state["subagents"] for c in sub[3]]
     return "restore" if all(read_only(c) for c in calls) else "resume"
@@ -520,7 +542,8 @@ def notice(state, path, action, safe_restore=False):
                 "only reading tool calls (any call that changes things was NOT run again: a `[restart]` "
                 "message above lists those), and revived the interrupted subagents it could: each one "
                 "continues its own transcript, told the same, and its result arrives as the result of its "
-                "original background job (same id): wait for it, do not start it again.")
+                "original background job (same id): wait for it, do not start it again (if no such job "
+                "exists, it could not be revived: read its transcript and re-run what is still needed).")
     elif action == "restore":
         head = ("and has just been resumed with `--restore`: omp may have continued the interrupted turn "
                 "(re-running only read-only tool calls) and revived the interrupted subagents it could.")
@@ -602,7 +625,8 @@ def resume(path):
     except Exception as e:  # an unreadable file still resumes, idle
         state = {"mode": "idle", "reasons": [f"unreadable: {e!r}"], "jobs": [], "subagents": [], "pending": [],
                  "replay": []}
-    action = "resume" if state["mode"] == "idle" else plan(state, cmd)
+    safe = cmd == ["afk"] and state["mode"] != "idle" and afk_no_blind_replay()
+    action = "resume" if state["mode"] == "idle" else plan(state, cmd, safe)
     log({"session": path, "mode": state["mode"], "action": action, "reasons": state["reasons"],
          "jobs": [j[0] for j in state["jobs"]], "subagents": [s[0] for s in state["subagents"]],
          "pending": [c["name"] for c in state["pending"]], "replay": [c["name"] for c in state["replay"]]})
@@ -614,7 +638,7 @@ def resume(path):
         argv = cmd + [f"--resume={path}"]
     if state["mode"] == "busy" and os.path.isfile(NOTICE_HOOK):
         # the hook sends the notice as a prompt: a model turn starts and the session goes on working
-        os.environ["OMP_RESUME_NOTICE"] = notice(state, path, action, safe_restore=cmd == ["afk"])
+        os.environ["OMP_RESUME_NOTICE"] = notice(state, path, action, safe_restore=safe)
         argv[len(cmd):len(cmd)] = [f"--hook={NOTICE_HOOK}"]
     os.execvp(argv[0], argv)
 
