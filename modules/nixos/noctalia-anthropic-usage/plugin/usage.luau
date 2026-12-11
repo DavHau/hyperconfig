@@ -8,33 +8,39 @@
 --   weekly / fable in 0..100 or null; *ResetsAt epoch ms or null;
 --   fetchedAt epoch ms of the last successful fetch or null.
 --
--- One fixed-size summary of the whole pool, whatever the account count (one
--- gauge per account stopped fitting the bar at six accounts):
---   * a pool bar: the capacity left, the mean over accounts with known usage
---     of 100 - used, where used = max(weekly, fable). Tertiary (green in
---     Tokyo Night) from 40 % left, amber from 15 %, error (red) below.
---   * a pill "hot/N": accounts at >= 80 % used out of all N. Muted when none
---     is hot, red-tinted when some are, solid red once any account is at
---     100 % (blocked): filled vs tinted, not only a hue.
---   * a small dot when any account's data is stale (failed fetch); the pool
---     bar dims when all are.
--- Hidden while there are no accounts. Per-account numbers, reset times and
--- staleness live in the tooltip.
+-- One mini-bar per account, side by side (concept 1 of the design round):
+--   * a 16 px tall track (outline) per account, its width shared out of a
+--     50 px budget: 8 px up to 5 accounts, 6.5 at 6 (6 on a scale-1
+--     output), 3 at 10, at least 2;
+--     past 90 px of capsule the gap drops from 2 to 1 (fits 25 accounts).
+--   * weekly usage fills from the bottom: tertiary (green) below 80 %,
+--     error (red) from 80 %; a blocked account (100 %) gets a 1 px
+--     on_surface cap on top.
+--   * Fable usage is a 1 px secondary (purple) tick at its level, kept
+--     below the cap on a blocked bar.
+--   * unknown usage (neither known): a dimmed track with a 2 px stub;
+--     stale data (failed fetch): the whole bar at 40 % opacity.
+-- On a vertical (side) bar the same bars lie horizontally, filling from the
+-- left, stacked top to bottom. Sizes snap to whole physical pixels of the
+-- bar's output (scale 2 on amy: 0.5 px steps; assumes an integer output
+-- scale and no widget/bar `scale` setting, as on Dave's machines). Hidden while there are no
+-- accounts. Numbers, reset times and staleness live in the tooltip, led
+-- by the pool's capacity left and the count of accounts near their limit.
 
 -- Geometry in logical px (the host scales by the widget scale).
-local BAR_LENGTH = 22
-local BAR_THICKNESS = 6
-local PILL_HEIGHT = 14
-local PILL_FONT = 10
-local DOT = 4
-local GAP = 4
+local TRACK = 16 -- bar length along its fill axis
+local BUDGET = 50 -- width shared by the bars (capsule 64 minus 2 x 7 padding)
+local GAP = 2
+local GAP_TIGHT = 1 -- once the capsule would pass MAX_CAPSULE
+local MAX_CAPSULE = 90
+local CAPSULE_PAD = 14 -- what the capsule adds around the bars (2 x 7)
+local MIN_CAPSULE = 28
+local MIN_BAR, MAX_BAR = 2, 8
+local STUB = 2 -- unknown usage stub
 
 local WARN_PERCENT = 80
 local BLOCKED_PERCENT = 100
-local LOW_LEFT = 40 -- pool bar amber below this much capacity left
-local CRITICAL_LEFT = 15 -- pool bar red below this
--- The plugin palette has no amber role: Tokyo Night's yellow.
-local AMBER = "#e0af68"
+local UNKNOWN_TRACK = "outline/0.55"
 local STALE_ALPHA = 0.4
 local CHECK_INTERVAL_MS = 5000
 local TIME_FORMAT = "{:%a %H:%M}"
@@ -64,10 +70,15 @@ local function usageText(p: any, resetsAt: any): string
   return pct(p) .. ", resets " .. noctalia.formatTime(TIME_FORMAT, resetsAt // 1000)
 end
 
+-- A usable percentage: a number (not NaN), else nil.
+local function num(v: any): number?
+  return if type(v) == "number" and v == v then v else nil
+end
+
 -- An account's binding usage: the higher of weekly and Fable, nil if neither is known.
 local function used(a): number?
-  local w = if type(a.weekly) == "number" then a.weekly else nil
-  local f = if type(a.fable) == "number" then a.fable else nil
+  local w = num(a.weekly)
+  local f = num(a.fable)
   if w == nil then
     return f
   end
@@ -77,10 +88,10 @@ local function used(a): number?
   return math.max(w, f)
 end
 
--- The pool at a glance: capacity left (0..100, nil while no account's usage
--- is known), accounts at >= WARN_PERCENT, any blocked, any / all stale.
+-- The pool at a glance for the tooltip: capacity left (0..100, nil while no
+-- account's usage is known) and the accounts at >= WARN_PERCENT.
 local function summary()
-  local leftSum, known, hot, blocked, anyStale, allStale = 0, 0, 0, false, false, true
+  local leftSum, known, hot = 0, 0, 0
   for _, a in ipairs(accounts) do
     local u = used(a)
     if u ~= nil then
@@ -89,32 +100,9 @@ local function summary()
       if u >= WARN_PERCENT then
         hot += 1
       end
-      if u >= BLOCKED_PERCENT then
-        blocked = true
-      end
-    end
-    if a.stale == true then
-      anyStale = true
-    else
-      allStale = false
     end
   end
-  return {
-    left = if known > 0 then leftSum / known else nil,
-    hot = hot,
-    blocked = blocked,
-    anyStale = anyStale,
-    allStale = allStale,
-  }
-end
-
-local function poolColor(left: number): string
-  if left < CRITICAL_LEFT then
-    return "error"
-  elseif left < LOW_LEFT then
-    return AMBER
-  end
-  return "tertiary"
+  return { left = if known > 0 then leftSum / known else nil, hot = hot }
 end
 
 -- Sized for noctalia's tooltip table (280 px across key + value): keys are
@@ -142,66 +130,138 @@ local function tooltipRows(s)
   return rows
 end
 
--- The pool bar: a track with the capacity left filled from its start (left on
--- a horizontal bar, bottom on a vertical one). Any capacity left shows at
--- least a round dot; none (or unknown) leaves the track empty.
-local function poolBar(s, vertical: boolean)
-  local left = s.left or 0
-  local len = 0
-  if left > 0 then
-    len = math.max(BAR_THICKNESS, math.floor(math.clamp(left / 100, 0, 1) * BAR_LENGTH + 0.5))
-  end
-  local container = if vertical then ui.column else ui.row
-  local function size(l: number)
-    if vertical then
-      return BAR_THICKNESS, l
+-- Physical pixels per logical px on this bar's output (1 if unknown).
+local function outputScale(): number
+  local name = barWidget.outputName()
+  for _, o in ipairs(noctalia.outputs()) do
+    if o.name == name and type(o.scale) == "number" and o.scale >= 1 then
+      return o.scale
     end
-    return l, BAR_THICKNESS
   end
-  local trackW, trackH = size(BAR_LENGTH)
-  local fillW, fillH = size(math.max(1, len))
-  return container({
-    key = "pool",
-    width = trackW,
-    height = trackH,
-    radius = BAR_THICKNESS / 2,
-    fill = "outline_variant",
-    justify = if vertical then "end" else "start",
-    opacity = if s.allStale then STALE_ALPHA else 1,
-  }, {
-    ui.box({
-      key = "fill",
-      width = fillW,
-      height = fillH,
-      radius = BAR_THICKNESS / 2,
-      fill = poolColor(left),
-      visible = len > 0,
-    }),
-  })
+  return 1
 end
 
--- "hot/N"; only "hot" on a vertical bar, where width is scarce.
-local function pill(s, vertical: boolean)
-  local fill, color
-  if s.blocked then
-    fill, color = "error", "on_error"
-  elseif s.hot > 0 then
-    fill, color = "error/0.22", "error"
-  else
-    fill, color = "on_surface_variant/0.22", "on_surface_variant"
+-- Bar width, gap and the capsule width they make for n accounts, sizes
+-- floored to whole physical px (1 / scale logical px).
+local function layout(n: number, scale: number)
+  local function snap(v: number): number
+    return math.floor(v * scale) / scale
   end
-  local text = if vertical then tostring(s.hot) else string.format("%d/%d", s.hot, #accounts)
-  return ui.row({
-    key = "pill",
-    height = PILL_HEIGHT,
-    paddingH = 4,
-    radius = PILL_HEIGHT / 2,
-    fill = fill,
-    align = "center",
-    justify = "center",
-  }, {
-    ui.label({ key = "count", text = text, fontSize = PILL_FONT, fontWeight = "bold", color = color }),
-  })
+  local function fit(gap: number)
+    local w = math.clamp(snap((BUDGET - (n - 1) * gap) / n), MIN_BAR, MAX_BAR)
+    return w, math.max(MIN_CAPSULE, CAPSULE_PAD + n * w + (n - 1) * gap)
+  end
+  local gap = GAP
+  local w, capsule = fit(gap)
+  if capsule > MAX_CAPSULE then
+    gap = GAP_TIGHT
+    w, capsule = fit(gap)
+  end
+  return { width = w, gap = gap, capsule = capsule, snap = snap }
+end
+
+-- The bar's painted segments along its fill axis, from its base (bottom, or
+-- left on a vertical bar) to TRACK: { from, to, fill } with fill nil where
+-- the track shows. Later layers paint over earlier ones.
+local function segments(a, snap): { { from: number, to: number, fill: string? } }
+  local weekly = if num(a.weekly) then math.clamp(a.weekly, 0, 100) else nil
+  local fable = if num(a.fable) then math.clamp(a.fable, 0, 100) else nil
+  local blocked = weekly ~= nil and weekly >= BLOCKED_PERCENT
+  local layers = {}
+  if weekly == nil and fable == nil then
+    table.insert(layers, { from = 0, to = STUB, fill = "on_surface_variant" })
+  else
+    if weekly ~= nil then
+      local h = math.clamp(snap(TRACK * weekly / 100), 1, TRACK)
+      table.insert(layers, { from = 0, to = h, fill = if weekly >= WARN_PERCENT then "error" else "tertiary" })
+    end
+    if fable ~= nil then
+      -- Inside the track, and under the blocked cap rather than hidden by it.
+      local t = math.min(snap(TRACK * fable / 100), TRACK - (if blocked then 2 else 1))
+      table.insert(layers, { from = t, to = t + 1, fill = "secondary" })
+    end
+    if blocked then
+      table.insert(layers, { from = TRACK - 1, to = TRACK, fill = "on_surface" })
+    end
+  end
+  local edges, seen = { 0, TRACK }, { [0] = true, [TRACK] = true }
+  for _, l in ipairs(layers) do
+    for _, e in ipairs({ l.from, l.to }) do
+      if not seen[e] then
+        seen[e] = true
+        table.insert(edges, e)
+      end
+    end
+  end
+  table.sort(edges)
+  local out = {}
+  for i = 1, #edges - 1 do
+    local from, to = edges[i], edges[i + 1]
+    local mid, fill = (from + to) / 2, nil
+    for _, l in ipairs(layers) do
+      if l.from <= mid and mid < l.to then
+        fill = l.fill
+      end
+    end
+    local last = out[#out]
+    if last ~= nil and last.fill == fill then
+      last.to = to
+    else
+      table.insert(out, { from = from, to = to, fill = fill })
+    end
+  end
+  return out
+end
+
+-- Flex layout rounds each child's position to a whole logical px; this
+-- paint-only shift puts it back on the sub-px it was computed at.
+local function nudge(pos: number): number
+  return pos - math.floor(pos + 0.5)
+end
+
+-- One account's bar: a clipped track holding its segments end to end (top to
+-- bottom upright, left to right lying down), shifted by `offset` px along
+-- the stacking axis to undo the rounding of its own position.
+local function bar(a, i: number, l, vertical: boolean, offset: number)
+  local segs = segments(a, l.snap)
+  local children = {}
+  local order = {}
+  if vertical then
+    order = segs
+  else
+    for k = #segs, 1, -1 do
+      table.insert(order, segs[k])
+    end
+  end
+  for k, s in ipairs(order) do
+    local len = s.to - s.from
+    local pos = if vertical then s.from else TRACK - s.to
+    -- The track's clip is square: a filled end segment repeats its rounding.
+    local atEnd = s.fill ~= nil and (s.from == 0 or s.to == TRACK)
+    local props = { key = "seg" .. k, fill = s.fill, radius = if atEnd then 1 else nil }
+    if vertical then
+      props.width, props.height, props.translateX = len, l.width, nudge(pos)
+    else
+      props.width, props.height, props.translateY = l.width, len, nudge(pos)
+    end
+    table.insert(children, ui.box(props))
+  end
+  local unknown = num(a.weekly) == nil and num(a.fable) == nil
+  local props = {
+    key = "bar" .. i,
+    width = if vertical then TRACK else l.width,
+    height = if vertical then l.width else TRACK,
+    radius = 1,
+    fill = if unknown then UNKNOWN_TRACK else "outline",
+    clip = true,
+    opacity = if a.stale == true then STALE_ALPHA else 1,
+  }
+  if vertical then
+    props.translateY = offset
+  else
+    props.translateX = offset
+  end
+  return (if vertical then ui.row else ui.column)(props, children)
 end
 
 local function render()
@@ -211,22 +271,25 @@ local function render()
     return
   end
 
-  local s = summary()
   local vertical = barWidget.isVertical()
+  local l = layout(#accounts, outputScale())
+  local bars = {}
+  for i, a in ipairs(accounts) do
+    table.insert(bars, bar(a, i, l, vertical, nudge((i - 1) * (l.width + l.gap))))
+  end
+  -- Whole px across the stacking axis (the host centres us in the capsule);
+  -- the bars start at 0, a sub-px remainder stays at the end.
+  local extent = math.ceil(l.capsule - CAPSULE_PAD)
   local stack = if vertical then ui.column else ui.row
-  barWidget.render(stack({ gap = GAP, align = "center", justify = "center" }, {
-    poolBar(s, vertical),
-    pill(s, vertical),
-    ui.box({
-      key = "stale",
-      width = DOT,
-      height = DOT,
-      radius = DOT / 2,
-      fill = "on_surface_variant",
-      visible = s.anyStale,
-    }),
-  }))
-  barWidget.setTooltip(tooltipRows(s))
+  barWidget.render(stack({
+    key = "bars",
+    width = if vertical then TRACK else extent,
+    height = if vertical then extent else TRACK,
+    gap = l.gap,
+    align = "center",
+    justify = "center",
+  }, bars))
+  barWidget.setTooltip(tooltipRows(summary()))
   barWidget.setVisible(true)
 end
 

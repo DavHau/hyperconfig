@@ -5,10 +5,10 @@
 #   through, previous values kept stale on any failure (HTTP error, wrong
 #   key, missing key file, bad response). Local HTTP stub, no network.
 #   test-widget.luau: the bar widget (plugin/usage.luau) under the plain luau
-#   CLI with the noctalia host stubbed: one fixed-size summary at 1 to 14
-#   accounts (pool bar colour/length, hot/N pill and its 80 % threshold on
-#   max(weekly, Fable), blocked solid pill, stale dot), tooltip rows,
-#   vertical bar, hidden without accounts.
+#   CLI with the noctalia host stubbed: one mini-bar per account (widths and
+#   the gap fallback at 2 to 26 accounts, physical-pixel snapping, the 80 %
+#   colour threshold, Fable tick, blocked cap, unknown stub, stale
+#   opacity), tooltip rows, vertical bar, hidden without accounts.
 { pkgs }:
 pkgs.runCommand "noctalia-anthropic-usage-test"
   {

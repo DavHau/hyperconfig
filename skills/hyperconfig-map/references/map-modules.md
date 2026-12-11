@@ -317,7 +317,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
 - modules/nixos/noctalia/default.nix — Noctalia v5 (native C++ shell, pkgs.noctalia) as a per-user systemd service. <- m/niri-spaces/desktop-profile.nix, m/restart-needed/default.nix
 - modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/dave-desktop/idle.nix, m/niri-spaces/desktop-profile.nix
-- modules/nixos/noctalia-anthropic-usage/default.nix — A fixed-size usage summary in the noctalia bar for the Claude accounts pooled in our TeamClaude gateway: <- amy, m/noctalia-anthropic-usage/test.nix
+- modules/nixos/noctalia-anthropic-usage/default.nix — Usage mini-bars in the noctalia bar, one per Claude account pooled in our TeamClaude gateway: <- amy, m/noctalia-anthropic-usage/test.nix
 - modules/nixos/noctalia-anthropic-usage/poller.py — !/usr/bin/env python3 <- m/noctalia-anthropic-usage/default.nix, m/noctalia-anthropic-usage/test.nix
 - modules/nixos/noctalia-anthropic-usage/test-poller.py — !/usr/bin/env python3 <- m/noctalia-anthropic-usage/test.nix
 - modules/nixos/noctalia-anthropic-usage/test.nix — Behavior tests for noctalia-anthropic-usage (see default.nix): <- flake.nix

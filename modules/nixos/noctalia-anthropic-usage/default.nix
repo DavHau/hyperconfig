@@ -1,6 +1,5 @@
-# A fixed-size usage summary in the noctalia bar for the Claude accounts
-# pooled in our TeamClaude gateway: a bar of the pooled weekly capacity left,
-# a "hot/N" pill of the accounts near their limit and a stale dot.
+# Usage mini-bars in the noctalia bar, one per Claude account pooled in our
+# TeamClaude gateway: weekly usage as a fill, Fable usage as a tick.
 #
 # Two parts:
 #   1. anthropic-usage-poll — a user timer (5 min) running poller.py:
@@ -15,8 +14,8 @@
 #      Upstream gateways pooled as accounts of last resort (`fallback`,
 #      hyper.teamclaudeGateway.upstreamAccounts) are left out.
 #   2. a `hyperconfig/anthropic-usage` noctalia plugin (plugin/, Luau)
-#      rendering that summary (the same width at any account count;
-#      per-account numbers in its tooltip), placed in the bar's end section
+#      rendering those bars (narrower as accounts are added, ~64 px up to
+#      a dozen; numbers in its tooltip), placed in the bar's end section
 #      just before the toggle buttons.
 #
 # Behavior tests: test-poller.py and test-widget.luau, wired as the
