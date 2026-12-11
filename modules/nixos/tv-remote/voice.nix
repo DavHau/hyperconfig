@@ -15,5 +15,7 @@ let
   };
 in
 {
+  # hyper.tvRemote.apps: the voice gateway's fast path opens these by name.
+  imports = [ ./default.nix ];
   services.hyperhermes.agents.voice.skillDirs = [ "${skill}/share/skills" ];
 }

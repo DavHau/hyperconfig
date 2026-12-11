@@ -445,7 +445,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/telegram-send/test_send.py — - <- m/telegram-send/default.nix
 - modules/nixos/toolchain-cache-dirs/default.nix — Tool defaults that keep rebuildable downloads (module caches, package stores, model files) in ~/.cache, for hosts where… <- som
 - modules/nixos/toolchain-cache-dirs/storage-skill/SKILL.md — Where to put files on this machine. Your home is small and backed up, ~/scratch and ~/.cache are large and not. Read bef <- machines/som/hermes-agents.nix
-- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/voice.nix, m/voice-gateway/default.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
 - modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
@@ -462,15 +462,21 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix
 - modules/nixos/v6-fallback/test.nix — ./default.nix in a VM: `client` (v4-only, like amy on a hotel Wi-Fi) gets global IPv6 through `gw` (som's role) over yg… <- flake.nix
 - modules/nixos/voice-gateway/cm-pi.nix — cm-pi's part of ./default.nix: <- cm-pi, m/voice-gateway/default.nix
-- modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix
+- modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix, m/voice-sophon/default.nix
 - modules/nixos/voice-gateway/edi.nix — edi's part of ./default.nix: <- edi, m/voice-gateway/default.nix
+- modules/nixos/voice-gateway/fastpath.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/gateway.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/shared-vars.nix — Clan vars shared between som (./default.nix, the router) and its peers: <- m/voice-gateway/cm-pi.nix, m/voice-gateway/default.nix, m/voice-gateway/edi.nix
+- modules/nixos/voice-gateway/test_fastpath.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/test_gateway.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/hermes_conversation/__init__.py — -
 - modules/nixos/voice-gateway/hermes_conversation/config_flow.py — -
 - modules/nixos/voice-gateway/hermes_conversation/const.py — -
 - modules/nixos/voice-gateway/hermes_conversation/conversation.py — -
+- modules/nixos/voice-sophon/bench_client.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/bridge.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/default.nix — voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for the voice setup, with ONE tool, ask_hermes, a… <- som, m/voice-gateway/default.nix
+- modules/nixos/voice-sophon/test_bridge.py — - <- m/voice-sophon/default.nix
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix

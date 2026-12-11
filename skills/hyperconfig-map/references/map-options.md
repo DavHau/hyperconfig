@@ -102,6 +102,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.v6Fallback: modules/nixos/v6-fallback/default.nix
 - hyper.vaultIds.deniedUsers: modules/nixos/vault-ids.nix
 - hyper.voiceGateway: modules/nixos/voice-gateway/default.nix
+- hyper.voiceSophon: modules/nixos/voice-sophon/default.nix
 - hyper.voxtypeArchive: modules/nixos/voxtype-archive.nix
 - hyper.webcamSnap: modules/nixos/webcam-snap/default.nix
 - hyper.wyomingLocalSpeech: modules/nixos/wyoming-local-speech/default.nix

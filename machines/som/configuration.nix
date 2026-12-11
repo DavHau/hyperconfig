@@ -39,6 +39,7 @@
     ./hermes-agents.nix
     # Voice PE -> hermes (the voice agent, trusted mode -> infra agent).
     ../../modules/nixos/voice-gateway
+    ../../modules/nixos/voice-sophon
     # roman's MCP into Roman's two Home Assistant instances.
     ./roman-home-assistant.nix
     # roman's ESPHome builds and OTA uploads for those instances' devices.
@@ -150,6 +151,14 @@
     enable = true;
     satelliteDevices = [ "67f6de17d7a7b7a5afcde9177c493418" ];
     satelliteEntity = "assist_satellite.home_assistant_voice_09fcea_assist_satellite";
+  };
+  # Sophon-Realtime v2 (inference) in front of it, ask_hermes -> the
+  # gateway's untrusted path (../../modules/nixos/voice-sophon,
+  # ../../docs/voice-sophon-v2.md). Test page / bench clients only until
+  # a Voice PE is switched over.
+  hyper.voiceSophon = {
+    enable = true;
+    sophonForward.enable = true;
   };
 
   # Users move over one at a time: list one, deploy, then

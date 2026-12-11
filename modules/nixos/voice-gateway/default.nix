@@ -94,9 +94,12 @@ let
   gateway = pkgs.runCommand "voice-gateway" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.pytest ps.pyjwt ps.cryptography ])) ]; } ''
     mkdir -p $out/bin $out/lib
     cp ${./gateway.py} $out/lib/gateway.py
+    cp ${./fastpath.py} $out/lib/fastpath.py
     cp ${./test_gateway.py} test_gateway.py
+    cp ${./test_fastpath.py} test_fastpath.py
     cp ${./gateway.py} gateway.py
-    python -m pytest -q -p no:cacheprovider test_gateway.py
+    cp ${./fastpath.py} fastpath.py
+    python -m pytest -q -p no:cacheprovider test_gateway.py test_fastpath.py
     cat > $out/bin/voice-gateway <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/gateway.py "\$@"
@@ -169,6 +172,18 @@ let
       maxAuthAge = 60;
     };
     haSecretFile = cred "ha-secret";
+    # ./fastpath.py: common commands and the weather without the agent, as
+    # the voice agent's HA user (its token, the same MCP tools).
+    fastPath = {
+      haUrl = "http://cm-pi.d:8123";
+      tokenFile = cred "ha-mcp-token";
+      inherit (cfg.fastPath) entities acName acArea tvName;
+      apps = lib.concatLists (lib.attrValues config.hyper.tvRemote.apps);
+    };
+    # /v1/ask for ../voice-sophon: its own runtime directory, socket 0660
+    # group voice-ask (the bridge's user is the only other member).
+    inherit (cfg) askSocket;
+    askSocketGroup = "voice-ask";
     mcpTokens = {
       voice = cred "mcp-voice";
       infra = cred "mcp-infra";
@@ -192,7 +207,11 @@ let
   };
 in
 {
-  imports = [ ./shared-vars.nix ];
+  imports = [
+    ./shared-vars.nix
+    # hyper.tvRemote.apps: the TV apps the fast path opens by name.
+    ../tv-remote/default.nix
+  ];
 
   options.hyper.voiceGateway = {
     enable = lib.mkEnableOption "the Voice PE -> hermes router";
@@ -236,6 +255,37 @@ in
         model = "claude-sonnet-5-5";
       };
       description = "Model the voice agent answers with, per request (null: the agent's own model, p0's Qwen).";
+    };
+    askSocket = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/voice-gateway-ask/ask.sock";
+      readOnly = true;
+      description = "POST /v1/ask (the untrusted path) for ../voice-sophon; 0660 group voice-ask.";
+    };
+    fastPath = {
+      entities = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {
+          ac = "climate.aircon_living_room_aircon_living_room";
+          indoorTemperature = "sensor.apollo_air_1_89f118_sen55_temperature";
+          indoorHumidity = "sensor.apollo_air_1_89f118_sen55_humidity";
+          tv = "switch.tv";
+        };
+        description = "HA entities the fast path reads (the aircon, the indoor climate, the TV's power).";
+      };
+      acName = lib.mkOption {
+        type = lib.types.str;
+        default = "Aircon";
+      };
+      acArea = lib.mkOption {
+        type = lib.types.str;
+        default = "Living Room";
+        description = "Area that disambiguates acName (the bedroom has an Aircon too).";
+      };
+      tvName = lib.mkOption {
+        type = lib.types.str;
+        default = "TV";
+      };
     };
     haPort = lib.mkOption {
       type = lib.types.port;
@@ -289,7 +339,10 @@ in
           persist = true;
           description = "HA long-lived token of the non-admin HA user voice-agent (cm-pi), for the voice agent's MCP";
         };
-        files.token.restartUnits = [ "hermes-agent-voice.service" ];
+        files.token.restartUnits = [
+          "hermes-agent-voice.service"
+          "voice-gateway.service"
+        ];
       };
       voice-gateway-ha.files.secret.restartUnits = [ "voice-gateway.service" ];
       voice-ntfy.files.publisher-token.restartUnits = [ "voice-gateway.service" ];
@@ -301,6 +354,7 @@ in
       group = user;
     };
     users.groups.${user}.gid = uid;
+    users.groups.voice-ask = { };
 
     systemd.services.voice-gateway = {
       description = "Voice PE -> hermes router (trusted mode, unlock)";
@@ -313,6 +367,12 @@ in
         Group = user;
         StateDirectory = "voice-gateway";
         StateDirectoryMode = "0700";
+        # ask.sock (/v1/ask for ../voice-sophon): the socket is 0660 group
+        # voice-ask (the gateway chowns it, hence the membership), the
+        # directory only traversable.
+        RuntimeDirectory = "voice-gateway-ask";
+        RuntimeDirectoryMode = "0711";
+        SupplementaryGroups = [ "voice-ask" ];
         UMask = "0077";
         Restart = "always";
         RestartSec = 5;
@@ -324,6 +384,7 @@ in
           "mcp-infra:${vars.voice-mcp-infra.files.key.path}"
           "ntfy-token:${vars.voice-ntfy.files.publisher-token.path}"
           "ha-token:${vars.voice-ha-announce-token.files.token.path}"
+          "ha-mcp-token:${vars.voice-ha-mcp-token.files.token.path}"
           "ha-secret:${vars.voice-gateway-ha.files.secret.path}"
           "oidc-secret:${config.hyper.oidc.clients.voice.secretFile}"
         ];
@@ -389,6 +450,21 @@ in
         home-assistant = {
           url = "http://cm-pi.d:8123/api/mcp";
           headers.Authorization = "Bearer \${HA_TOKEN}";
+          # Not for the voice agent: announcements on every speaker, the
+          # satellite's own media player (the TV has its scripts), timers.
+          # Fewer tools = a shorter prompt and fewer wrong picks.
+          tools.exclude = [
+            "assist_satellite__HassBroadcast"
+            "intent__HassCancelAllTimers"
+            "media_player__HassMediaUnpause"
+            "media_player__HassMediaPause"
+            "media_player__HassMediaNext"
+            "media_player__HassMediaPrevious"
+            "media_player__HassSetVolume"
+            "media_player__HassSetVolumeRelative"
+            "media_player__HassMediaPlayerMute"
+            "media_player__HassMediaPlayerUnmute"
+          ];
         };
       };
     };

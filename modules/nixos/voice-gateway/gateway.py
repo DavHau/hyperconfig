@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextvars
 import hashlib
 import hmac
 import html
@@ -38,7 +39,12 @@ from typing import Any, Awaitable, Callable, Optional
 
 from aiohttp import BasicAuth, ClientSession, ClientTimeout, web
 
+import fastpath
+
 log = logging.getLogger("voice-gateway")
+# The agent session family of the current turn (None: the agent's own):
+# the Sophon bridge's turns get their own, apart from the satellite's.
+SESSION_KEY: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("session_key", default=None)
 _rng = secrets.SystemRandom()
 
 SPOKEN_PREFIX = """\
@@ -66,6 +72,12 @@ When Dave says in any wording that he wants to leave or end trusted mode or
 admin mode (e.g. "I'm done with admin stuff", "lock it again"), call the tool
 voice_trusted_mode_off and confirm in a few words. There is no tool to turn
 trusted mode on: if he asks for that, tell him to say "unlock".
+Speed matters: answer with as few tool calls as possible. Weather: the
+tool weather (cached, instant), never a web search. Web questions:
+web_search once and answer from its snippets; web_extract only when the
+snippets cannot answer. Home Assistant: call the action directly with the
+device name; read GetLiveContext only when you need a state. Change only
+what was asked: setting a temperature never switches a device on or off.
 """
 
 # Reply language per turn, from the transcript itself (speech-stt picked
@@ -271,6 +283,8 @@ class Gateway:
     # exchange ("the token is expired") doesn't stick for days.
     sessions: dict = field(default_factory=dict)
     convos: dict = field(default_factory=dict)
+    # Fast path (./fastpath.py): None = off (tests, or no fastPath config).
+    fast: Optional[fastpath.FastPath] = None
 
     def __post_init__(self) -> None:
         c = self.cfg
@@ -458,11 +472,61 @@ class Gateway:
                     self.relock("phrase")
                     return "Trusted mode off.", False
                 return "The admin agent is not reachable right now.", False
+        reply = await self.fast_reply(text)
+        if reply is not None:
+            return reply, False
         try:
             return await self._ask("voice", text)
         except AgentUnreachable as e:
             log.warning("voice agent unreachable: %s", e)
             return "Sorry, I can't reach the assistant right now.", False
+
+    async def fast_reply(self, text: str) -> Optional[str]:
+        """The untrusted path's common commands without the agent (./fastpath.py),
+        or None: the agent answers."""
+        if self.fast is None:
+            return None
+        lang = fastpath.lang_of(text, reply_language)
+        it = fastpath.match(text, lang, tuple(self.cfg.get("fastPath", {}).get("apps", [])))
+        if it is None:
+            return None
+        t0 = time.monotonic()
+        reply = await self.fast.run(it)
+        log.info("fast path %s (%s) %.0f ms: %s", it.kind, lang, (time.monotonic() - t0) * 1000,
+                 "answered" if reply is not None else "to the agent")
+        return reply
+
+    async def ask_untrusted(self, text: str) -> str:
+        """One turn on the untrusted path for a speech front other than HA's
+        (the Sophon bridge): fast path, else the voice agent. Never trusted
+        mode, never the unlock or voice-code phrases (those stay with the
+        satellite's route)."""
+        reply = await self.fast_reply(text)
+        if reply is not None:
+            return reply
+        token = SESSION_KEY.set("voice-sophon")
+        try:
+            return (await self._ask("voice", text))[0]
+        except AgentUnreachable as e:
+            log.warning("voice agent unreachable: %s", e)
+            return "Sorry, I can't reach the assistant right now."
+        finally:
+            SESSION_KEY.reset(token)
+
+    async def weather_tool(self, place: Any, day: Any, language: Any) -> str:
+        w = self.fast.weather if self.fast else None
+        if w is None:
+            return "error: no weather source"
+        lang = language if language in ("en", "de", "th") else "en"
+        try:
+            d = min(2, max(0, int(day or 0)))
+        except (TypeError, ValueError):
+            d = 0
+        try:
+            text = await w.answer(d, str(place).strip() or None if place else None, lang)
+        except Exception as e:
+            return f"error: weather service failed ({type(e).__name__})"
+        return text or f"error: unknown place {place!r}"
 
     def _is_start_phrase(self, norm: str) -> bool:
         return any(p and p in norm and len(norm) <= len(p) + 12 for p in self.start_phrases)
@@ -588,13 +652,14 @@ class Gateway:
         return "Trusted mode was already off."
 
     def session_id(self, agent: str) -> str:
-        base = self.cfg["agents"][agent].get("session", agent)
+        key = SESSION_KEY.get() or agent
+        base = self.cfg["agents"][agent].get("session", agent) if key == agent else key
         idle = float(self.cfg.get("sessionIdleMinutes", 10)) * 60
         now = self.clock()
-        sid, last = self.sessions.get(agent, (None, 0.0))
+        sid, last = self.sessions.get(key, (None, 0.0))
         if sid is None or now - last > idle:
             sid = f"{base}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}"
-        self.sessions[agent] = (sid, now)
+        self.sessions[key] = (sid, now)
         return sid
 
     def user_content(self, text: str) -> str:
@@ -836,12 +901,47 @@ def ha_app(gw: Gateway, secret: Callable[[], str]) -> web.Application:
     return app
 
 
+def ask_app(gw: Gateway) -> web.Application:
+    """POST /v1/ask {text} -> {reply}: the untrusted path (fast path, else
+    the voice agent) for the Sophon bridge. Served on a unix socket only
+    this service's user can open (./default.nix)."""
+    app = web.Application(client_max_size=64 * 1024)
+
+    async def ask(req):
+        try:
+            body = await req.json()
+        except ValueError:
+            body = None
+        text = str(body.get("text") or "")[:2000].strip() if isinstance(body, dict) else ""
+        if not text:
+            return web.json_response({"error": "empty"}, status=400)
+        t0 = time.monotonic()
+        reply = strip_markdown(await gw.ask_untrusted(text))
+        lang = {"th": "Thai", "de": "German"}.get(fastpath.lang_of(text, reply_language), "English")
+        return web.json_response({"reply": reply, "language": lang, "seconds": round(time.monotonic() - t0, 3)})
+
+    app.router.add_post("/v1/ask", ask)
+    return app
+
+
 TOOL = {
     "name": "voice_trusted_mode_off",
     "description": "End the voice satellite's trusted (admin) mode right now. Call it whenever Dave says, "
                    "in any wording, that he wants to leave or end trusted/admin mode. Idempotent. "
                    "It can only lock; nothing can unlock trusted mode by tool.",
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+
+WEATHER_TOOL = {
+    "name": "weather",
+    "description": "Current weather and the forecast for today, tomorrow or the day after, at home "
+                   "(Dave's house, cached, instant) or in a named place. Answer weather questions "
+                   "with this, never with a web search.",
+    "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+        "place": {"type": "string", "description": "City or place; omit for home"},
+        "day": {"type": "integer", "minimum": 0, "maximum": 2, "description": "0 today (default), 1 tomorrow, 2 the day after"},
+        "language": {"type": "string", "enum": ["en", "de", "th"], "description": "Language of the answer"}}},
 }
 
 
@@ -854,7 +954,13 @@ def mcp_app(gw: Gateway, tokens: Callable[[], dict[str, str]]) -> web.Applicatio
                 return agent
         return None
 
-    def rpc(agent: str, msg: dict) -> Optional[dict]:
+    def weather_on() -> bool:
+        return gw.fast is not None and gw.fast.weather is not None
+
+    def tools() -> list:
+        return [TOOL, WEATHER_TOOL] if weather_on() else [TOOL]
+
+    async def rpc(agent: str, msg: dict) -> Optional[dict]:
         mid, method = msg.get("id"), msg.get("method", "")
         if mid is None:  # notification
             return None
@@ -865,12 +971,18 @@ def mcp_app(gw: Gateway, tokens: Callable[[], dict[str, str]]) -> web.Applicatio
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": [TOOL]}
+            result = {"tools": tools()}
         elif method == "tools/call":
-            name = (msg.get("params") or {}).get("name")
-            if name != TOOL["name"]:
+            p = msg.get("params") or {}
+            name = p.get("name")
+            if name == TOOL["name"]:
+                result = {"content": [{"type": "text", "text": gw.tool_lock(agent)}], "isError": False}
+            elif name == WEATHER_TOOL["name"] and weather_on():
+                a = p.get("arguments") or {}
+                text = await gw.weather_tool(a.get("place"), a.get("day"), a.get("language"))
+                result = {"content": [{"type": "text", "text": text}], "isError": text.startswith("error")}
+            else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}}
-            result = {"content": [{"type": "text", "text": gw.tool_lock(agent)}], "isError": False}
         else:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}
         return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -881,7 +993,7 @@ def mcp_app(gw: Gateway, tokens: Callable[[], dict[str, str]]) -> web.Applicatio
             return web.json_response({"error": "unauthorized"}, status=401)
         body = await req.json()
         msgs = body if isinstance(body, list) else [body]
-        out = [r for r in (rpc(agent, m) for m in msgs if isinstance(m, dict)) if r is not None]
+        out = [r for r in [await rpc(agent, m) for m in msgs if isinstance(m, dict)] if r is not None]
         if not out:
             return web.Response(status=202)
         return web.json_response(out if isinstance(body, list) else out[0])
@@ -921,6 +1033,61 @@ async def discover(cfg: dict) -> None:
     o.setdefault("jwksUri", d["jwks_uri"])
 
 
+async def make_fastpath(fc: dict) -> fastpath.FastPath:
+    """HA's MCP server and REST states as the non-admin HA user voice-agent
+    (the voice agent's own token), one kept-alive HTTP session; the
+    weather cache at HA's home coordinates."""
+    session = ClientSession(timeout=ClientTimeout(total=fc.get("timeout", 8), connect=3))
+    base = fc["haUrl"].rstrip("/")
+
+    def hdr() -> dict:
+        return {"Authorization": f"Bearer {read_secret(fc['tokenFile'])}"}
+
+    async def mcp(tool: str, args: dict) -> tuple[bool, str]:
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+        async with session.post(base + "/api/mcp", json=body,
+                                headers={**hdr(), "Accept": "application/json, text/event-stream"}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HA MCP HTTP {r.status}")
+            raw = await r.text()
+        if raw.startswith(("event:", "data:")):
+            raw = [ln[5:] for ln in raw.splitlines() if ln.startswith("data:")][-1]
+        d = json.loads(raw)
+        if "error" in d:
+            return True, str(d["error"].get("message"))
+        res = d["result"]
+        return bool(res.get("isError")), "".join(c.get("text", "") for c in res.get("content", []))
+
+    async def state(entity: str) -> dict:
+        async with session.get(f"{base}/api/states/{entity}", headers=hdr()) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HA state {entity}: HTTP {r.status}")
+            return await r.json()
+
+    async def get_json(url: str, timeout: float) -> Any:
+        async with session.get(url, timeout=ClientTimeout(total=timeout)) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            return await r.json(content_type=None)
+
+    async def ha_home() -> Optional[tuple[float, float]]:
+        try:
+            async with session.get(base + "/api/config", headers=hdr()) as r:
+                c = await r.json()
+            return (float(c["latitude"]), float(c["longitude"]))
+        except Exception as e:  # retried on every refresh
+            log.warning("HA home coordinates unavailable (%s)", e)
+            return None
+
+    home = fc.get("home")
+    w = fastpath.Weather(get_json, tuple(home) if home else None, refresh=fc.get("weatherRefresh", 600))
+    w.home_lookup = ha_home
+    fp = fastpath.FastPath(fc, mcp, state, w)
+    fp.session = session
+    fp.task = asyncio.ensure_future(w.loop())  # referenced: not garbage-collected
+    return fp
+
+
 async def main(cfg_path: str) -> None:
     cfg = json.loads(Path(cfg_path).read_text())
     for attempt in range(30):
@@ -931,6 +1098,8 @@ async def main(cfg_path: str) -> None:
             log.warning("OIDC discovery failed (%s), retrying", e)
             await asyncio.sleep(10)
     gw = Gateway(cfg)
+    if cfg.get("fastPath"):
+        gw.fast = await make_fastpath(cfg["fastPath"])
     runners = []
     apps = {
         "ha": ha_app(gw, lambda: read_secret(cfg["haSecretFile"])),
@@ -943,6 +1112,19 @@ async def main(cfg_path: str) -> None:
         for host, port in cfg["listen"][name]:
             await web.SockSite(runner, freebind_socket(host, port)).start()
             log.info("%s listening on %s:%s", name, host, port)
+        runners.append(runner)
+    if cfg.get("askSocket"):
+        runner = web.AppRunner(ask_app(gw), access_log=None)
+        await runner.setup()
+        site = web.UnixSite(runner, cfg["askSocket"])
+        await site.start()
+        # The bridge's group may connect (askSocketGroup), nobody else.
+        group = cfg.get("askSocketGroup")
+        if group:
+            import grp
+            os.chown(cfg["askSocket"], -1, grp.getgrnam(group).gr_gid)
+        os.chmod(cfg["askSocket"], 0o660 if group else 0o600)
+        log.info("ask listening on %s", cfg["askSocket"])
         runners.append(runner)
     while True:
         await asyncio.sleep(5)

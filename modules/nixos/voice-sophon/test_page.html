@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>voice-sophon test</title>
+<style>body{font:15px system-ui;max-width:46em;margin:2em auto}#log{white-space:pre-wrap;font:13px monospace;background:#f4f4f4;padding:1em;height:24em;overflow:auto}</style>
+<h1>Sophon + Hermes (ask_hermes)</h1>
+<p>Token: <input id="tok" type="password" size="40"> <button id="go">Start</button> <button id="stop" disabled>Stop</button></p>
+<p>Speak in English, German or Thai. Everything beyond small talk goes through ask_hermes to the voice agent (untrusted: no unlock here).</p>
+<div id="log"></div>
+<script>
+const RATE = 24000; let ws, ctx, src, proc, playAt = 0;
+const log = (s) => { const l = document.getElementById('log'); l.textContent += s + '\n'; l.scrollTop = 1e9; };
+function b64(buf) { let s = ''; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
+function play(d) {
+  const b = Uint8Array.from(atob(d), c => c.charCodeAt(0)); const x = new Int16Array(b.buffer);
+  const a = ctx.createBuffer(1, x.length, RATE); const ch = a.getChannelData(0); for (let i = 0; i < x.length; i++) ch[i] = x[i] / 32768;
+  const n = ctx.createBufferSource(); n.buffer = a; n.connect(ctx.destination);
+  playAt = Math.max(playAt, ctx.currentTime); n.start(playAt); playAt += a.duration;
+}
+document.getElementById('go').onclick = async () => {
+  ctx = new AudioContext({ sampleRate: RATE });
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, sampleRate: RATE } });
+  const proto = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/v1/realtime';
+  ws = new WebSocket(proto, ['bearer.' + document.getElementById('tok').value]);
+  ws.onopen = () => {
+    log('connected');
+    ws.send(JSON.stringify({ type: 'session.update', session: { audio: { input: { format: { type: 'audio/pcm', rate: RATE } }, output: { format: { type: 'audio/pcm', rate: RATE } } } } }));
+    src = ctx.createMediaStreamSource(stream); proc = ctx.createScriptProcessor(2048, 1, 1);
+    proc.onaudioprocess = (e) => { if (ws.readyState !== 1) return; const f = e.inputBuffer.getChannelData(0); const o = new Int16Array(f.length);
+      for (let i = 0; i < f.length; i++) o[i] = Math.max(-1, Math.min(1, f[i])) * 32767; ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: b64(o.buffer) })); };
+    src.connect(proc); proc.connect(ctx.destination);
+  };
+  ws.onmessage = (m) => { const e = JSON.parse(m.data);
+    if (e.type === 'response.output_audio.delta') play(e.delta);
+    else if (e.type === 'input_audio_buffer.speech_started') { playAt = 0; }
+    else if (e.type === 'response.output_audio_transcript.done') log('Sophon: ' + e.transcript);
+    else if (e.type === 'response.function_call_arguments.done') log('-> ' + e.name + ' ' + e.arguments);
+    else if (e.type === 'bridge.ask_hermes.result') log('<- ' + e.output);
+    else if (e.type === 'error') log('error: ' + JSON.stringify(e.error)); };
+  ws.onclose = () => log('closed');
+  document.getElementById('go').disabled = true; document.getElementById('stop').disabled = false;
+};
+document.getElementById('stop').onclick = () => { ws && ws.close(); proc && proc.disconnect(); src && src.disconnect();
+  document.getElementById('go').disabled = false; document.getElementById('stop').disabled = true; };
+</script>

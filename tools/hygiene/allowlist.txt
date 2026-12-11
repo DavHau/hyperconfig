@@ -9,6 +9,7 @@ sshkey machines/som/hermes-agents.nix               # tenants' own keys (pinpox,
 sshkey modules/nixos/users/*                        # per-person user modules are the registry for those people
 sshkey modules/github-host-keys.nix                 # host key registry (GitHub)
 sshkey modules/nixos/spaces/forge-host-keys.nix     # host key registry (forges)
+sshkey modules/inference-host-keys.nix              # host key registry (the geninf inference guest)
 sshkey home-assistant/host-keys.nix                 # host key registry (Roman's HA Pis' SSH add-on)
 sshkey home-networks/pq-host-keys.nix              # host key registry (site routers' PQ ssh listener)
 sshkey modules/nixos/spaces/geninf-space.nix        # geninf's CA and its own deploy keys (another clan)

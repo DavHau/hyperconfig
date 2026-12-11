@@ -406,6 +406,28 @@ in
         # reason (p0 enables it for every other agent: ./hermes-inference.nix).
         settings.agent.reasoning_effort = "none";
         settings.providers.p0.extra_body.chat_template_kwargs.enable_thinking = false;
+        # Speed (../../docs/voice-sophon-v2.md): the api_server turn gets
+        # only what a spoken household request needs: web (SearXNG),
+        # memory, skills (the tv-remote guide), HA's MCP and the gateway's
+        # (lock, weather). Everything
+        # else (browser, terminal, files, code, delegation, cron, ...)
+        # made every call ~32k prompt tokens and let Qwen wander
+        # (terminal/execute_code for an aircon command). No tool_search
+        # either: with this few tools it only added round trips.
+        settings.platform_toolsets.api_server = [
+          "web"
+          "memory"
+          "skills"
+          "home-assistant"
+          "voice-gateway"
+        ];
+        settings.agent.disabled_toolsets = [
+          "browser-use"
+          "browser-cdp"
+          "camofox"
+          "vault-request"
+        ];
+        settings.tools.tool_search.enabled = "off";
         # No ssh keys: dave reaches it only through its dashboard, in the
         # isolated "Hermes (voice)" app (../../modules/nixos/dave-desktop/isolated-apps.nix).
       };

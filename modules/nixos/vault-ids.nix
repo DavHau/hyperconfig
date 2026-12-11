@@ -97,7 +97,8 @@
 # gid; som's Mullvad-tunneled gateway to Evomi, residential-proxy/; not a
 # vault principal). 1223 retired
 # (was infra-jobs, the infra-space guest's security-job account, removed
-# 2026-12). gid 1100 stays unallocated.
+# 2026-12). 1224 voice-sophon (uid and gid; som's Sophon bridge,
+# voice-sophon/; not a vault principal). gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,
 # privateUsers), container uid n being host uid 0x50000000 +

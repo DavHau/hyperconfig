@@ -1,0 +1,189 @@
+# Voice v2: fast Hermes voice agent + Sophon-Realtime v2 front
+
+Status (2026-12-11): **built, benchmarked, not cut over.** The production
+path is unchanged (Voice PE -> HA pipeline "Local (vit)" -> STT on vit ->
+`voice-gateway` on som -> hermes `voice` agent -> TTS on vit), but faster:
+the gateway answers the common commands itself (fast path) and the agent
+runs with a slim tool set. Sophon-Realtime v2 on the inference box is wired
+to the same untrusted path through a bridge on som; it is reachable from
+the test page and bench clients only. The Voice PE firmware switch is the
+remaining step (below).
+
+Earlier evaluation of the 4B on vit: `voice-realtime-sophon.md`.
+
+## Architecture
+
+```
+Voice PE -> HA (STT vit) -> POST /v1/converse ------------------+
+                                                                v
+browser / CLI / (later Voice PE) --ws+token--> voice-sophon   voice-gateway (som)
+   bridge (som, unix socket) --ssh -L (unix socket)--> Sophon   |  trusted? -> infra agent (unchanged)
+   Live gateway (inference :30013, no auth)                     |  fastpath.py: regex EN/DE/TH -> HA MCP
+   one tool ask_hermes(task) --unix socket /v1/ask-----------> |     (voice-agent HA user) | weather cache
+                                                                |  else -> hermes `voice` agent api_server
+                                                                       (Qwen4 on p0, thinking off)
+```
+
+- **Fast path** (`modules/nixos/voice-gateway/fastpath.py`): aircon set /
+  warmer / cooler / on / off, TV on / off / volume / louder / quieter /
+  mute / pause / app / HDMI input, lights by name, reads (indoor
+  temperature, aircon setting, TV on?), weather (home from cache, other
+  places live). English, German, Thai (incl. Thai number words). Calls go
+  through HA's MCP server with the **voice agent's own non-admin token**:
+  same rights, same exposed entities. Anything it does not match, any
+  comparison or combined command, an unknown name or a transport error
+  goes to the agent as before. Setting a temperature never switches the
+  aircon on (HA keeps the mode; the reply says when it is off).
+- **Weather**: Open-Meteo (no key), home = HA's coordinates, refreshed
+  every 10 min in the gateway; also an MCP tool `weather` on the gateway's
+  MCP server, so the agent answers weather without a web search.
+- **Agent slimming** (`machines/som/hermes-agents.nix`, agent `voice`):
+  api_server toolsets = web (SearXNG), memory, home-assistant,
+  voice-gateway; camofox / vault-request / tool_search off; HA's broadcast,
+  timer and satellite media-player tools excluded. Prompt per model call
+  ~32k -> ~10.6k tokens. Thinking: `reasoning_effort: none` +
+  `enable_thinking: false`; verified 0 reasoning tokens in all 274 bench
+  messages. The spoken prefix now tells it: weather tool, one web_search
+  from snippets, act directly, change only what was asked.
+- **Web search**: already the fleet's SearXNG (hyperhermes browser module,
+  `SEARXNG_URL=127.0.0.1:8890`). SearXNG through Mullvad takes 1.5-4 s per
+  query. Do NOT pass a short `timeout_limit`: engines that time out get
+  suspended for every agent on som (tried 1.0 s: all three suspended).
+- **Sophon bridge** (`modules/nixos/voice-sophon/`): speaks OpenAI Realtime
+  to Sophon's Live gateway, forces its own instructions and the single
+  tool `ask_hermes(task)`, answers the calls itself (a client can't set
+  instructions/tools or inject tool results), returns the gateway's reply
+  prefixed with the turn's language. Client events are allowlisted
+  (audio, commit/clear, response.create/cancel without overrides,
+  session.update reduced to audio/turn/voice). Its own user
+  `voice-sophon` (uid 1224, no network: `PrivateNetwork`), unix sockets
+  only: the forward (`/run/voice-sophon-forward/sophon.sock`, root:
+  voice-sophon), the bridge (`/run/voice-sophon/bridge.sock`, 0700), the
+  gateway's ask socket (`/run/voice-gateway-ask/ask.sock`, 0660 group
+  voice-ask): no port anyone could squat. Token in
+  `/var/lib/voice-sophon/token` (Bearer or WebSocket subprotocol
+  `bearer.<token>`). The bridge path is untrusted only: no unlock, no
+  trusted mode; those stay with HA. Bridge turns have their own agent
+  session family (`voice-sophon-*`).
+- Sophon itself: gi-infra `machines/inference/sophon-v2.md` (Live gateway
+  :30013, PCM16 24 kHz in/out, firewall drops 30010-30013; reached via
+  `voice-sophon-forward`, an ssh -L as root with root's key, host key
+  pinned, forwarding only).
+
+## Numbers
+
+Test set: 39 TTS'd requests (`/root/vv2/wav` on vit, 24 kHz): EN 17 (Kokoro
+af_heart), DE 11 (Supertonic M3), TH 11 (Wayu Kokoro-Thai), classes small
+talk / facts / HA / weather / multi-step; all transcribed back correctly by
+the fleet's Whisper. Agent and gateway benches call som directly (no
+router, nothing announced). Actuations only on the living-room aircon
+(set point, while off; restored to 27), the Apollo AIR-1 RGB light (on/off)
+and the TV (not paired for adb yet: every TV script answers "needs a
+one-time approval" after a ~3 s adb timeout).
+
+### Brain: request -> reply text (seconds)
+
+| command class | before (agent, full tools) | after: fast path | after: agent (slim), when not matched |
+|---|---|---|---|
+| aircon set temp EN/DE | 0.9-4.1 (2-5 tool calls; once switched the AC on) | **0.11** (HA state change at 0.5: IR/ESP) | - |
+| aircon set temp TH | 7.1-12.3 (terminal/execute_code, Chinese leak, switched AC on) | **0.11** | - |
+| lights on/off | 0.6-1.7 | **0.07** (state change 0.14) | 0.6 |
+| HA read (temp, AC setting, TV on?) EN/DE/TH | 1.1-5.4 | **0.01-0.03** | 0.7-2.6 |
+| TV volume / app | 4.0-4.8 | 2.9 (adb timeout: TV unpaired) | - |
+| weather home EN/DE/TH | 8.5-8.6 (web_search + web_extract) | **0.001-0.004** | (MCP weather tool) |
+| weather other city | - | 0.4-1.7 (Open-Meteo live) | - |
+| web facts | 4.2 | - | median 1.1, max 7.1 (SearXNG) |
+| small talk | - | - | 0.27-0.58 |
+| multi-step ("warmer outside than inside?") | - | - | 0.4-4.6 |
+| prompt tokens per model call | ~32k | 0 | ~10.6k |
+
+Matching: 43/43 test phrasings (EN/DE/TH incl. STT slips like "air can")
+and 13/13 must-not-match cases in `test_fastpath.py`.
+
+### Sophon-Realtime v2 end to end (bridge on som, Sophon on inference)
+
+Seconds after the end of the user's speech; 38 single turns + 3
+code-switching sessions (run2, Qwen4 otherwise idle).
+
+| | EN | DE | TH |
+|---|---|---|---|
+| small talk: first audio = answer | 1.09 | 0.70 | 1.59 |
+| facts: lead-in / answer audio | 0.99 / 5.4 | 0.51 / 7.1 | 1.50 / 8.8 |
+| HA: lead-in / answer audio | 0.87 / 4.6 | 0.42 / 2.1 | 1.16 / 5.5 |
+| weather: lead-in / answer audio | 1.09 / 2.7 | 0.41 / 3.3 | 1.74 / 4.0 |
+
+Per turn: Sophon issues ask_hermes 1.34 s (median) after end of speech,
+after a "Let me check." lead-in; Hermes answers in 0.00 (weather), 0.11
+(HA), 0.36 (multi), 3.2 (facts, web); Sophon speaks the result 1.15 s
+after receiving it. So an HA command is ~2.6 s from end of speech to the
+answer audio; the HA action itself happens at ~1.5 s.
+
+- ask_hermes call rate on non-small-talk: **30/31** (the miss: de-ha2,
+  lead-in spoken then the response ended without a call; nothing claimed).
+  Small talk: 0/7 calls (correct).
+- Fake actions: **0** (no turn claimed an action without a tool result).
+- Mishearing: Thai "ยี่สิบหก" (26) was passed as **20** in both runs: the
+  aircon set point went to 20 (while off; restored). Thai numbers are not
+  reliable through Sophon's ears.
+- Language: German and Thai turns answered in the turn's language once the
+  bridge tags the result with it (before the tag, Thai results came back
+  in English). The lead-in "Let me check." is always English (Sophon's
+  TOOL_FILL has en/zh only).
+- Code-switching sessions EN -> TH -> DE, DE -> EN -> TH, TH -> DE -> EN:
+  Sophon followed every switch for its own speech, without a pinned
+  language. In cs2 Sophon passed the Thai HA question to ask_hermes in
+  English, so the result was tagged English, yet Sophon still answered in
+  Thai. The gateway tags the language of the task text, so a task that
+  Sophon rewrites into another language is the remaining risk.
+- Speech output quality (Whisper re-transcription of Sophon's audio): EN
+  clean; DE good with some number errors ("2,922" for 2962, "9.20 Grad");
+  TH intelligible but numbers often garbled ("สูญ 13 องศา" for 23). For
+  Thai, numbers are the weak spot in both directions.
+
+## Running it
+
+- Units on som: `voice-gateway` (fast path, ask socket), `voice-sophon`
+  (bridge), `voice-sophon-forward` (ssh -L to the inference guest).
+- Test page: `ssh -L 8654:/run/voice-sophon/bridge.sock som.d`, open
+  `http://127.0.0.1:8654/`, paste the token
+  (`ssh som.d cat /var/lib/voice-sophon/token`).
+- Bench (on som as root, through the same kind of forward):
+  `voice-sophon-bench ws://127.0.0.1:8654/v1/realtime <tokenfile> <outdir>
+  sessions.json` (sessions: `[{id, turns: [{id, wav}]}]`).
+
+## Switching a Voice PE to Sophon (not done)
+
+1. Expose the bridge to the device: a listener on the home LAN side (or
+   cm-pi as relay) with TLS, and the token as a clan var then; keep
+   Sophon's own ports closed. Give the forward a key of its own,
+   restricted on the guest (`restrict,port-forwarding,
+   permitopen="127.0.0.1:30013"`), instead of root's.
+2. Firmware: the prepared `locations/home/esphome/voice-pe-realtime.yaml`
+   (va_client thin client) speaks the GPT-Live protocol to one endpoint;
+   point it at the bridge (OpenAI Realtime, 24 kHz PCM) or add a small
+   protocol shim in the bridge. Flash ONE device, daytime, with Dave.
+3. What is lost on that device: HA timers, announcements, the trusted
+   unlock by voice (the bridge path is untrusted only).
+4. Back: `esphome run locations/home/esphome/voice-pe.yaml`.
+
+## Review
+
+Independent read-only review (fresh hermes, Opus): "request changes", 19
+findings, all addressed before landing except two kept on purpose (the
+bridge token as a runtime file instead of a clan var, root's key for the
+forward: both until a device connects, see above). Fixed: the matcher no
+longer fires on substrings ("place", "backlight", "Klimawandel"), Thai
+negations/questions or number words inside words; "turn up/down" is no
+on/off; weather declines days it can't answer (weekdays, weekend, noon);
+unix sockets and an own user for the bridge; client-event allowlist;
+pinned host key; home weather falls back to the agent; `skills` kept in
+the agent's toolsets (the tv-remote guide).
+
+## Open points
+
+- Thai numbers through Sophon (misheard and mis-spoken).
+- TV: adb pairing (`systemctl start tv-remote-pair` on cm-pi with Dave at
+  the TV); until then every TV script waits ~3 s for adb.
+- SearXNG latency (1.5-4 s via Mullvad) bounds web answers.
+- The lead-in is English; a localized TOOL_FILL would need Sophon's
+  gateway env (gi-infra).
