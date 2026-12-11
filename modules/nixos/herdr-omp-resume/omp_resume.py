@@ -177,7 +177,11 @@ def lost_jobs(entries):
         if e["kind"] == "exit":
             # stops with no new work between them (a revived process stopped again before it wrote
             # anything) keep what the earlier one lost (omp's lostAsyncJobs, ../afk-omp-patches)
-            at_exit = dict(running) if after_exit else {**at_exit, **running}
+            if after_exit:
+                d = e["data"]
+                at_exit = {} if d.get("kind") == "normal" and not d.get("pendingToolCalls") else dict(running)
+            else:
+                at_exit = {**at_exit, **running}
             running, after_exit, restored = {}, False, False
             continue
         if e["kind"] == "message":
@@ -201,11 +205,17 @@ def lost_jobs(entries):
             a = details.get("async")
             if isinstance(a, dict) and a.get("state") == "running" and isinstance(a.get("jobId"), str):
                 running[a["jobId"]] = (a.get("type") or e.get("tool") or "job", label_of(e))
+                # a task call that started several background subagents names only the first in `async`
+                for sp in details.get("progress") or []:
+                    if (isinstance(sp, dict) and isinstance(sp.get("id"), str) and sp["id"] != a["jobId"]
+                            and sp.get("status") in ("pending", "running")):
+                        running[sp["id"]] = ("task", re.sub(r"\s+", " ", str(sp.get("task") or ""))[:160])
                 continue
         if not running:
             continue
-        for j in details.get("jobs") or []:
-            # async-result rows carry jobId, wait/cancel snapshots id
+        # async-result rows carry jobId, wait snapshots id; a proc:// kill puts them under proc
+        proc = details.get("proc") if isinstance(details.get("proc"), dict) else {}
+        for j in [*(details.get("jobs") or []), *(proc.get("jobs") or []), *(proc.get("cancelled") or [])]:
             jid = j.get("jobId", j.get("id")) if isinstance(j, dict) else None
             if jid in running and j.get("status") != "running":
                 running.pop(jid)
@@ -220,24 +230,12 @@ def lost_jobs(entries):
 
 
 def waiting_on_lost_jobs(entries):
-    """The turn ended waiting for jobs its process lost (omp's waitingOnLostAsyncJobs): some are lost,
-    the last message is a reply that ended normally, and no `yield` succeeded after the first of them
-    started (a yielded run is finished)."""
-    lost = {i for i, _, _ in lost_jobs(entries)}
-    if not lost:
+    """The turn ended waiting for jobs its process lost (omp's waitingOnLostAsyncJobs): some are lost
+    and the last message is a reply that ended normally (a `yield` made while a job ran is parked, not
+    final, so it does not count)."""
+    if not lost_jobs(entries):
         return False
-    started, last = False, None
-    for e in entries:
-        if e["kind"] != "message":
-            continue
-        last = e
-        if e["role"] != "toolResult":
-            continue
-        a = (e.get("details") if isinstance(e.get("details"), dict) else {}).get("async")
-        if isinstance(a, dict) and a.get("jobId") in lost:
-            started = True
-        elif started and e.get("tool") == "yield" and not e.get("is_error"):
-            return False
+    last = next((e for e in reversed(entries) if e["kind"] == "message"), None)
     return last is not None and last["role"] == "assistant" and last.get("stop") == "stop"
 
 

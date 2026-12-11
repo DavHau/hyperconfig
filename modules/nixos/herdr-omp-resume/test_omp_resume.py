@@ -2,6 +2,7 @@
 entries omp 18.20 writes (checked against real transcripts and the VM test)."""
 import json
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -579,14 +580,39 @@ class Case(unittest.TestCase):
                                 exit_()])
         self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
 
-    def test_subagent_that_yielded_or_failed_after_its_job_is_not_revived(self):
-        for tail in ([call("yield", id_="c3"), result("yield", "ok", id_="c3"),
-                      text("assistant", "reported", stopReason="stop")],
-                     [text("assistant", "boom", stopReason="error")]):
-            s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"), *tail, exit_()])
-            self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
-            import shutil
-            shutil.rmtree(self.path[:-len(".jsonl")])
+    def test_subagent_that_failed_after_its_job_is_not_revived(self):
+        s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                                text("assistant", "boom", stopReason="error"), exit_()])
+        self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
+
+    def test_subagent_whose_yield_is_parked_behind_its_job_is_revived(self):
+        s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                                call("yield", id_="c3"), result("yield", "ok", id_="c3"),
+                                text("assistant", "standing by", stopReason="stop"), exit_()])
+        self.assertEqual([x[0] for x in s["subagents"] if x[2]], ["LongSub"])
+
+    def test_proc_kill_settles_the_job(self):
+        killed = result("write", "cancelled", id_="c4",
+                        proc={"op": "cancel", "jobs": [], "cancelled": [{"id": "bg_1", "status": "cancelled"}]})
+        s = self.subagent_case([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                                call("write", id_="c4"), killed, text("assistant", "ok", stopReason="stop"), exit_()])
+        self.assertEqual([x[0] for x in s["subagents"] if x[2]], [])
+
+    def test_every_subagent_of_a_task_call_counts(self):
+        spawned = result("task", "Spawned", id_="c5", **{
+            "async": {"state": "running", "jobId": "B1", "type": "task"},
+            "progress": [{"id": "B1", "status": "running", "task": "one"},
+                         {"id": "B2", "status": "running", "task": "two"}]})
+        p = os.path.join(self.dir, "r.jsonl")
+        self.write([text("user", "fan out"), call("task", id_="c5"), spawned, delivery("B1"),
+                    text("assistant", "waiting", stopReason="stop"), exit_()], p)
+        self.assertEqual([j[0] for j in o.lost_jobs(o.read_entries(p))], ["B2"])
+
+    def test_normal_exit_loses_nothing(self):
+        p = os.path.join(self.dir, "r.jsonl")
+        self.write([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
+                    text("assistant", "waiting", stopReason="stop"), exit_(kind="normal")], p)
+        self.assertEqual(o.lost_jobs(o.read_entries(p)), [])
 
     def test_two_stops_in_a_row_keep_the_lost_job(self):
         entries = [text("user", "task"), call("eval", code="sleep"), bg("bg_1"),
