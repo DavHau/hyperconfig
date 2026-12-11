@@ -2,14 +2,16 @@
 
 hermes-dashboard-pending-<agent> (./agents.nix) runs this as the agent at boot and starts the
 dashboard only on 0. The next start finishes that work by itself
-(patches/hermes-dashboard-resume-after-restart.patch, hermes-background-jobs-survive-restart.patch,
-hermes-subagents-resume-*.patch); a dashboard nobody connects to would otherwise leave it waiting
+(patches/hermes-dashboard-resume-after-restart.patch, hermes-restart-durability-v1.patch,
+hermes-subagents-resume-after-restart.patch: the dashboard's own delegation.auto_resume scheduler);
+a dashboard nobody connects to would otherwise leave it waiting
 until a client comes. For the home and every profile under it:
 
   - desktop/interrupted_turns.json has an entry (a turn a restart or a crash interrupted);
   - processes-dashboard.json lists a job (a background job to re-adopt or report);
-  - state.db has a delegation still running or resuming (the process died with it), or a finished
-    one whose result was never delivered.
+  - state.db has a delegation still running (the process died with it), a finished one whose
+    result was never delivered, or a stopped subagent whose resume the dashboard promised
+    (resumable_subagents, hermes 1.0: auto_promised, not given up, scheduler dashboard).
 
 Entries older than two days are not counted (hermes resumes none that old: freshness_minutes,
 ./options.nix), so a stale entry cannot start the dashboard at every boot. Any error reading counts
@@ -41,12 +43,22 @@ def pending(home: Path) -> str | None:
     db = home / "state.db"
     if db.exists():
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='async_delegations'").fetchone() and conn.execute(
-                "SELECT 1 FROM async_delegations WHERE (state IN ('running','finalizing','resuming','resume_claimed') "
+            def table(name: str) -> bool:
+                return conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
+
+            if table("async_delegations") and conn.execute(
+                "SELECT 1 FROM async_delegations WHERE (state IN ('running','finalizing') "
                 "AND updated_at > ?) OR (delivery_state='pending' AND event_json IS NOT NULL AND completed_at > ?) LIMIT 1",
                 (since, since),
             ).fetchone():
                 return f"{db}: subagents"
+            if table("resumable_subagents") and conn.execute(
+                "SELECT 1 FROM resumable_subagents WHERE state IN ('resumable','expired') "
+                "AND json_extract(record_json, '$.auto_promised') AND json_extract(record_json, '$.auto_gave_up') IS NULL "
+                "AND json_extract(record_json, '$.scheduler') = 'dashboard' AND updated_at > ? LIMIT 1",
+                (since,),
+            ).fetchone():
+                return f"{db}: subagents to resume"
     return None
 
 

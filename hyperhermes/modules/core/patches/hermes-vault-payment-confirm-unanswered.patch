@@ -15,11 +15,13 @@ handle once the user is back asks anew. A refusal stays payment_declined with
 the gateway's prompt holds the turn that long, and a fill ask is one tap).
 Not upstream.
 
+v1.0.2 port: rebased: _confirm_payment_fill returns the decision, cancel answers payment_unanswered; timeout text from v1.0.2's approval.context.format_approval_window. Upstream 35bb5ddb19 does this for unlock/code prompts only, not the card/address consent.
+
 diff --git a/tests/tools/test_browser_vault_payment_consent.py b/tests/tools/test_browser_vault_payment_consent.py
-index 8fc4b0d..aee0064 100644
+index 2b2a069ddf..e4423bd17b 100644
 --- a/tests/tools/test_browser_vault_payment_consent.py
 +++ b/tests/tools/test_browser_vault_payment_consent.py
-@@ -127,11 +127,25 @@ def test_a_card_declined_on_an_unseen_site_writes_nothing(card):
+@@ -132,11 +132,25 @@ def test_a_card_declined_on_an_unseen_site_writes_nothing(card):
      assert page.events == ["inspect", "amount", "prompt"]
  
  
@@ -47,21 +49,44 @@ index 8fc4b0d..aee0064 100644
  
  
  def test_consent_is_asked_for_every_fill_never_remembered(card):
+diff --git a/tests/tools/test_browser_vault_trusted_typing.py b/tests/tools/test_browser_vault_trusted_typing.py
+index 3451ec8254..ba4e03c2ba 100644
+--- a/tests/tools/test_browser_vault_trusted_typing.py
++++ b/tests/tools/test_browser_vault_trusted_typing.py
+@@ -441,7 +441,7 @@ def test_card_values_are_never_sent_as_keystrokes(tmp_path):
+          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
+          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
+          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
+-         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
++         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value="accept"), \
+          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
+         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+     assert out["success"] is True and out["filled_fields"] == 2, out
+@@ -464,7 +464,7 @@ def test_address_values_are_never_sent_as_keystrokes(tmp_path):
+          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
+          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
+          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
+-         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
++         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value="accept"), \
+          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
+         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+     assert out["success"] is True and out["filled_fields"] == 2, out
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index c82a8bd..4c2de18 100644
+index ad58166c56..961142c8f7 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -910,8 +910,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
+@@ -1253,9 +1253,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+         if isinstance(inspected, dict):
              return json.dumps(inspected)
-         consented_frames = sorted({t[1] for t in inspected[2]})
-         amount = _page_amount(effective_task_id) if meta.kind == "payment" else None
--        if not _confirm_payment_fill(meta.label, page_origin, consented_frames, kind=meta.kind,
+         consented_frames = sorted({t[1] for t in inspected[3]})
+-        if not _confirm_payment_fill(meta.label, page.origin, consented_frames, kind=meta.kind,
 -                                     saved_for=saved_origins(meta), amount=amount):
-+        decision = _confirm_payment_fill(meta.label, page_origin, consented_frames, kind=meta.kind,
+-            what = "payment card" if meta.kind == "payment" else "address"
++        decision = _confirm_payment_fill(meta.label, page.origin, consented_frames, kind=meta.kind,
 +                                         saved_for=saved_origins(meta), amount=amount)
++        what = "payment card" if meta.kind == "payment" else "address"
 +        if decision == "cancel":
 +            # Nobody answered in time (approvals.timeout) or the prompt was withdrawn: not a refusal.
-+            what = "payment card" if meta.kind == "payment" else "address"
 +            return json.dumps({"success": False, "error_type": "payment_unanswered",
 +                               "error": (f"Nobody answered the confirmation to fill this {what} in time "
 +                                         f"({_approval_timeout_text()}). Nothing was written; the page is unchanged. "
@@ -69,19 +94,18 @@ index c82a8bd..4c2de18 100644
 +                                         "call browser_vault action=fill with the same handle again: it asks anew.")})
 +        if decision != "accept":
              return json.dumps({"success": False, "error_type": "payment_declined",
-                                "error": (f"The user did not confirm filling this {'payment card' if meta.kind == 'payment' else 'address'}. "
+                                "error": (f"The user did not confirm filling this {what}. "
                                           "Nothing was written. Do not retry; ask them instead.")})
-@@ -1178,8 +1187,17 @@ def _run_fill_writes(task_id: str, writes: list[tuple[str, Optional[str], str, s
-     return filled, None
+@@ -1948,8 +1956,16 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+             "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
  
  
 +def _approval_timeout_text() -> str:
 +    try:
-+        from tools.approval_context import _get_approval_timeout
-+        seconds = int(_get_approval_timeout())
++        from approval.context import _get_approval_timeout, format_approval_window
++        return "it waits " + str(format_approval_window(int(_get_approval_timeout())))
 +    except Exception:  # health: allow BLE001 -- a hint only
 +        return "the confirmation timed out"
-+    return f"it waits {seconds // 60} min" if seconds >= 120 else f"it waits {seconds} s"
 +
 +
  def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[str]] = None, *, kind: str = "payment",
@@ -90,7 +114,7 @@ index c82a8bd..4c2de18 100644
      """Human confirmation before a card (or address) is written into a page: a prompt injection that reaches
      a checkout must not be able to spend. Routes through the approval surface of the active session (gateway
      button round-trip or CLI panel); headless sessions cannot confirm and the fill is refused. Names the payment
-@@ -1188,7 +1206,10 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+@@ -1958,7 +1974,10 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
      hyperhermes: a card or address fills on any site, so this prompt is the only gate: it names the exact page
      origin the write is pinned to, the origin the item was saved for when that differs (a hint only), and the
      amount the page shows (best effort, page-controlled, never trusted). One call, one fill: no remember_key,
@@ -99,10 +123,10 @@ index c82a8bd..4c2de18 100644
 +
 +    hyperhermes: returns the decision, ``"accept"``, ``"decline"`` or ``"cancel"`` (nobody answered before
 +    ``approvals.timeout``, or the prompt was withdrawn), so the caller can tell the agent to ask again."""
-     from tools.approval_prompt import request_elicitation_consent
+     from approval.prompt import request_elicitation_consent
  
      frames = (" Card fields go into the payment processor's frame from " + ", ".join(frame_origins) + "."
-@@ -1210,12 +1231,12 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+@@ -1978,12 +1997,12 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
              f"Give {site} your address? ({_one_line(label)}){tag}",
              f"The agent wants to enter your saved address into a form on {origin}." + hint
              + " Approve only if you want to give this site your address.",

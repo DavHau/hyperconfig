@@ -5,7 +5,7 @@ error rate (WER for en/de, CER for th) is under a loose bound, and prints the nu
 import json, os, re, sys, unicodedata
 
 D = sys.argv[1]
-from tools.transcription_tools import transcribe_audio  # noqa: E402
+from speech.transcription.transcriber import transcribe_audio  # noqa: E402  (hermes v1; was tools.transcription_tools)
 
 # Loose bounds: large-v3-turbo scored 0.06 / 0.13 / 0.02 on these; Whisper base 0.06 / 0.13 / 0.20.
 BOUND = {"en": 0.25, "de": 0.3, "th": 0.15}

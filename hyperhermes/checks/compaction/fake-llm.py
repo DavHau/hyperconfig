@@ -3,7 +3,7 @@
 OpenAI-compatible one (POST .../chat/completions). Both answer every request
 with one fixed text (FAKE-SUMMARY ...), streamed (SSE) or not, and append the
 request's path, model, whether it carried a credential and the first 60 chars
-of its first message to a JSON-lines record. A model named in the file
+of its system prompt (else its first message) to a JSON-lines record. A model named in the file
 $FAKE_FAIL_MODELS_FILE (one "<model> <status>" line each, read per request)
 gets that HTTP error instead: 429 rate limit (an exhausted subscription),
 529 overloaded, 500, 401.
@@ -27,9 +27,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
-        first = body.get("messages", [{}])[0].get("content", "")
-        if isinstance(first, list):
-            first = " ".join(b.get("text", "") for b in first if isinstance(b, dict))
+        def text(content):
+            if isinstance(content, list):
+                return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+            return str(content or "")
+
+        # hermes v1 sends the summarizer's instructions in the system slot (Anthropic: the
+        # top-level "system"; OpenAI: a first "system" message) and the turns as the user message
+        # (agent/context_compressor.py _build_summary_prompt): record the system text when there is one.
+        messages = body.get("messages") or [{}]
+        system = text(body.get("system"))
+        if not system and messages[0].get("role") == "system":
+            system = text(messages[0].get("content"))
+        first = system or text(messages[0].get("content"))
         with open(RECORD, "a") as f:
             f.write(json.dumps({
                 "path": self.path,

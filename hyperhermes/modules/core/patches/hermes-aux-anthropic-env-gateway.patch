@@ -32,11 +32,13 @@ Upstream status: not reported upstream.
 Test: hyperhermes checks.compaction (Opus 429, 529 and 401 fall back to the
 main model through the gateway; without this patch 529 and 401 abort).
 
+v1.0.2 port: rebased (not upstream): ANTHROPIC_BASE_URL exception added to v1.0.2's _is_aux_anthropic_target guard (loopback-proxy aware); regression tests added to tests/agent/test_anthropic_env_base_url_call_sites.py (TestAuxExplicitEnvGateway, fails without the fix).
+
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 691f99be..1c65f5a7 100644
+index e7cde72b06..6e28b37583 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -3032,9 +3032,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2999,9 +2999,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
      # primary path applies. A foreign host is REFUSED outright rather than silently demoted to
      # the canonical host: continuing would send the explicit credential to a target the caller
      # did not ask for (#121359).
@@ -46,9 +48,126 @@ index 691f99be..1c65f5a7 100644
 +    # fallback) must reach it too.
      override_url = (explicit_base_url or "").strip().rstrip("/")
      if override_url:
--        if not _is_anthropic_compatible_host(override_url):
+-        if not _is_aux_anthropic_target(override_url):
 +        env_url = anthropic_env_base_url()
-+        if not (_is_anthropic_compatible_host(override_url) or (env_url and override_url == env_url)):
++        if not (_is_aux_anthropic_target(override_url) or (env_url and override_url == env_url)):
              logger.warning(
                  "Auxiliary client: refusing anthropic explicit base_url %r — not an "
-                 "Anthropic-compatible host; no client built and no request sent.",
+                 "Anthropic-compatible host; no client built and no request sent.", override_url,
+diff --git a/agent/context_compressor.py b/agent/context_compressor.py
+index 6f385edff8..0611ad99e9 100644
+--- a/agent/context_compressor.py
++++ b/agent/context_compressor.py
+@@ -2052,6 +2052,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
+ }
+ 
+ 
++def _configured_compression_model() -> str:
++    """The model ``auxiliary.compression`` names, "" when unset or unreadable."""
++    try:
++        from agent.auxiliary_task_config import _get_auxiliary_task_config
++        model = str((_get_auxiliary_task_config("compression") or {}).get("model") or "").strip()
++    except Exception:
++        return ""
++    return "" if model in ("", "auto", "default") else model
++
++
+ class ContextCompressor(
+     SummaryDispatchMixin, SummaryInputSamplingMixin, PreLlmSkipMixin, CompressionTelemetryMixin, MicroCompactionMixin,
+     ProactivePruneMixin, CompactionWindowMixin, DurableStateMixin, ContextEngine,
+@@ -3486,7 +3496,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+                 response = call_llm(**call_kwargs)
+         finally:
+             route_known = bool(_aux_route.get("provider") and _aux_route.get("model"))
+-            _aux_model = _aux_route.get("model") or self.summary_model or self.model or ""
++            # No route recorded = the configured route could not even build a client (its credential
++            # is cooling down for that model after a 429): name the configured model, so the failure
++            # path still falls back to the main model instead of mistaking the main model for the
++            # failed one (hyperhermes: hermes-aux-anthropic-env-gateway.patch).
++            _aux_model = (_aux_route.get("model") or self.summary_model
++                          or (None if route_known else _configured_compression_model())
++                          or self.model or "")
+             # Remember the resolved model for the failure path: an ``auto`` route picks one per call
+             # without setting ``summary_model``, so only this names it in the user warning (#116472).
+             self._last_aux_resolved_model = _aux_model or None
+diff --git a/tests/agent/test_anthropic_env_base_url_call_sites.py b/tests/agent/test_anthropic_env_base_url_call_sites.py
+index 8823d3968c..9189df2715 100644
+--- a/tests/agent/test_anthropic_env_base_url_call_sites.py
++++ b/tests/agent/test_anthropic_env_base_url_call_sites.py
+@@ -132,3 +132,37 @@ class TestOAuthUsage:
+         monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+         _snapshot, calls = self._fetch(monkeypatch)
+         assert calls == ["https://api.anthropic.com/api/oauth/usage"]
++
++
++class TestAuxExplicitEnvGateway:
++    """hermes-aux-anthropic-env-gateway.patch: an explicit base_url equal to ANTHROPIC_BASE_URL (the
++    main runtime's gateway, handed over by the auto route / compression's main-model fallback) is
++    accepted; any other foreign host is still refused (#121359)."""
++
++    @staticmethod
++    def _try(tmp_path, monkeypatch, explicit_base_url):
++        from agent.auxiliary_client import _try_anthropic
++        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++        (tmp_path / "config.yaml").write_text(yaml.safe_dump({"model": {"provider": "anthropic"}}))
++        with (
++            patch("agent.auxiliary_client._select_pool_entry", return_value=(False, None)),
++            patch("agent.auxiliary_client.resolve_anthropic_token", create=True, return_value=TOKEN),
++            patch("agent.anthropic_credentials.resolve_anthropic_token", return_value=TOKEN),
++            patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()) as build,
++        ):
++            client, _model = _try_anthropic(explicit_base_url=explicit_base_url)
++        return client, (build.call_args.args[1] if build.called else None)
++
++    def test_env_gateway_accepted(self, gateway_env, tmp_path, monkeypatch):
++        client, url = self._try(tmp_path, monkeypatch, GATEWAY + "/")
++        assert client is not None and url == GATEWAY
++
++    def test_other_foreign_host_refused(self, gateway_env, tmp_path, monkeypatch):
++        client, url = self._try(tmp_path, monkeypatch, "https://evil.example.org")
++        assert client is None and url is None
++
++    def test_gateway_refused_without_env(self, tmp_path, monkeypatch):
++        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
++        monkeypatch.setenv("ANTHROPIC_TOKEN", TOKEN)
++        client, _url = self._try(tmp_path, monkeypatch, GATEWAY)
++        assert client is None
+diff --git a/tests/agent/test_compression_auto_summary_fallback.py b/tests/agent/test_compression_auto_summary_fallback.py
+index 7d3643ddc6..6a1479326a 100644
+--- a/tests/agent/test_compression_auto_summary_fallback.py
++++ b/tests/agent/test_compression_auto_summary_fallback.py
+@@ -55,3 +55,34 @@ def test_fallback_records_the_explicit_failed_model():
+     assert c.summary_model == ""  # empty = use the main model
+     assert c._summary_model_fallen_back is True
+     assert c._last_aux_model_failure_model == "bad/route"
++
++
++def test_configured_route_without_client_falls_back_to_main():
++    """hyperhermes (hermes-aux-anthropic-env-gateway.patch): the configured auxiliary.compression
++    model's credential is cooling down for that model (a 429 a moment ago), so call_llm builds no
++    client and records no route. The failure must still count as the configured model's, so the
++    main model gets its one retry (before: the main model was taken as the failed one, no retry)."""
++    calls = {"n": 0}
++
++    def _route(**kwargs):
++        calls["n"] += 1
++        if calls["n"] == 1:
++            raise RuntimeError("Provider 'anthropic' is set in config.yaml but no API key was found.")
++        kwargs["route_info"].update(provider="anthropic", model="main-model")
++        ok = MagicMock()
++        ok.choices = [MagicMock()]
++        ok.choices[0].message.content = "summary via main model"
++        return ok
++
++    with patch("agent.context_compressor.get_model_context_length", return_value=100000):
++        c = ContextCompressor(model="main-model", provider="anthropic", quiet_mode=True)
++    with (
++        patch("agent.context_compressor._configured_compression_model", return_value="claude-opus-5-5"),
++        patch("agent.context_compressor.call_llm", side_effect=_route) as mock_call,
++    ):
++        result = c._generate_summary(_msgs())
++
++    assert mock_call.call_count == 2
++    assert mock_call.call_args_list[1].kwargs.get("model") == "main-model"
++    assert result is not None and "summary via main model" in result
++    assert c._last_aux_model_failure_model == "claude-opus-5-5"

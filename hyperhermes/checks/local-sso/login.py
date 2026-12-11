@@ -174,7 +174,10 @@ if check_gzip:
         again = s.get(url, headers={"Accept-Encoding": "gzip", "If-None-Match": sent}, stream=True)
         raw = again.raw.read()
         assert again.status_code == 304 and raw == b"", (sent, again.status_code, dict(again.headers), raw[:100])
-        assert again.headers.get("ETag") == tag, dict(again.headers)
+        # hermes v1: the tag is strong (the session lists' helper); nginx's gzip
+        # weakens it on the 200 only, the bodiless 304 keeps it strong. Clients
+        # compare weakly (RFC 9110), so the same tag either way.
+        assert again.headers.get("ETag", "").removeprefix("W/") == tag.removeprefix("W/"), dict(again.headers)
     other = s.get(url, headers={"Accept-Encoding": "gzip", "If-None-Match": 'W/"stale"'})
     assert other.status_code == 200 and other.json() == page.json(), other.status_code
     print("etag: history page 304 through gzip, weak and strong spelling")

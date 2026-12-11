@@ -58,11 +58,13 @@ built package.
 
 Upstream status: not reported; hyperhermes-only option.
 
+v1.0.2 port: rebased (not upstream): delegate hunks moved to agent/subagents/{config,spawn}.py, fallback rewrite placed before v1.0.2's resolve_route_entry_client (shared with 'hermes fallback check --live'), /model hunk onto the new _build_switch_result; _native_fast_route readers accept only a tuple. Offline check hyperhermes/checks/openrouter-native needs 'tools.delegate_tool_config' -> 'agent.subagents.config' and the ~anthropic/claude-sonnet-latest expectation -> claude-sonnet-5-5 (v1.0.2 curated list).
+
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 241f094..a2d6d76 100644
+index 36e949741a..a67d048697 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -2153,6 +2153,30 @@ def init_agent(
+@@ -2063,6 +2063,30 @@ def init_agent(
          fallback_model = {}
      _install_safe_stdio()
  
@@ -94,10 +96,10 @@ index 241f094..a2d6d76 100644
      for _name in _PASSTHROUGH_PARAMS:
          setattr(agent, _name, _params[_name])
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index d628c12..933ca68 100644
+index 954f178d22..51120e19d4 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
-@@ -2391,6 +2391,17 @@ def switch_model(
+@@ -1907,6 +1907,17 @@ def switch_model(
      compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
      the change persists across turns. A failed swap/rebuild rolls back to the pre-switch
      snapshot and re-raises (callers catch)."""
@@ -115,7 +117,7 @@ index d628c12..933ca68 100644
      old_model = agent.model
      old_provider = agent.provider
      # ── Reload credential pool for the new provider (issue #52727) ── Without this,
-@@ -2442,6 +2453,8 @@ def switch_model(
+@@ -1958,6 +1969,8 @@ def switch_model(
      # short-circuiting the freshly selected healthy provider.
      from agent.chat_completion_helpers import _reset_stale_streak
      _reset_stale_streak(agent)
@@ -123,12 +125,12 @@ index d628c12..933ca68 100644
 +    set_native_fast_route(agent, new_model, _native_overrides)
      agent._primary_runtime = _build_primary_runtime_snapshot(agent, api_mode)
      _finish_switch(agent, new_provider, old_norm, new_norm)
-     logger.info(
+     agent._reconcile_credits_after_switch()  # Nous credits lines leave with the Nous route
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index a4c282b..1414646 100644
+index c9cea3e8e7..1a2332525a 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -2297,6 +2297,11 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2233,6 +2233,11 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None,
                      explicit_base_url: Optional[str] = None) -> tuple[Optional[OpenAI], Optional[str]]:
      free_only, cfg_model = _aux_openrouter_settings()
      or_model = model or cfg_model
@@ -140,7 +142,7 @@ index a4c282b..1414646 100644
      if free_only and not _is_free_model(or_model):
          logger.warning(
              "Auxiliary client: auxiliary.free_only is enabled but the OpenRouter fallback model %r is "
-@@ -5329,6 +5334,15 @@ def resolve_provider_client(
+@@ -5173,6 +5178,15 @@ def resolve_provider_client(
      # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
      original_provider = (provider or "").strip().lower()
      provider = _normalize_aux_provider(provider)
@@ -157,7 +159,7 @@ index a4c282b..1414646 100644
      # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
      # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.
 diff --git a/agent/fast_mode.py b/agent/fast_mode.py
-index 3afb258..15c9fe0 100644
+index 3afb258b22..15c9fe0739 100644
 --- a/agent/fast_mode.py
 +++ b/agent/fast_mode.py
 @@ -88,6 +88,9 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
@@ -171,25 +173,82 @@ index 3afb258..15c9fe0 100644
      negotiate_request_tier(agent, overrides)
      apply_daybreak(agent, overrides)
 diff --git a/agent/route_binding.py b/agent/route_binding.py
-index b554d84..28f8898 100644
+index 64b1512a3d..40186d4e55 100644
 --- a/agent/route_binding.py
 +++ b/agent/route_binding.py
-@@ -25,6 +25,10 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
-         _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
-     )
+@@ -37,6 +37,12 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
+     from agent.chat_completion_helpers import _fallback_api_mode_hint
      from hermes_cli.fallback_config import resolve_entry_api_key
+     from hermes_cli.runtime_provider import PoolChoice
 +    from hermes_cli.openrouter_native import rewrite_fallback_entries
-+    _native_entry = rewrite_fallback_entries(entry)  # model_catalog.openrouter_exclude_native
++    # model_catalog.openrouter_exclude_native (also for `hermes fallback check --live`; idempotent
++    # after bind_route_entry's own rewrite).
++    _native_entry = rewrite_fallback_entries(entry)
 +    if _native_entry is not entry:
 +        entry, provider, model = _native_entry, _native_entry["provider"], _native_entry["model"]
      # Pass the entry's base_url/api_key so custom endpoints (Ollama Cloud) resolve instead
      # of falling through to OpenRouter defaults.
      base_url_hint = (entry.get("base_url") or "").strip() or None
+@@ -71,6 +77,10 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
+         _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
+         _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
+     )
++    from hermes_cli.openrouter_native import rewrite_fallback_entries
++    _native_entry = rewrite_fallback_entries(entry)  # model_catalog.openrouter_exclude_native
++    if _native_entry is not entry:
++        entry, provider, model = _native_entry, _native_entry["provider"], _native_entry["model"]
+     # raw_codex=True: the main agent needs direct responses.stream() access for Codex providers.
+     route = resolve_route_entry_client(entry, provider, model)
+     client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
+diff --git a/agent/subagents/config.py b/agent/subagents/config.py
+index d052e3d552..d0a2f69b16 100644
+--- a/agent/subagents/config.py
++++ b/agent/subagents/config.py
+@@ -679,4 +679,26 @@ def _resolve_child_runtime(
+     child_max_tokens = getattr(parent_agent, "max_tokens", None)
+     if isinstance(child_max_tokens, int):
+         kwargs["max_tokens"] = child_max_tokens
++    return _native_child_runtime(kwargs)
++
++
++def _native_child_runtime(kwargs: dict[str, Any]) -> dict[str, Any]:
++    """``model_catalog.openrouter_exclude_native``: a child bound for OpenRouter with a model its
++    vendor serves natively here (inherited OpenRouter parent + model override, a delegation route,
++    an OpenRouter ``delegation.provider``) runs on the native provider with the same model."""
++    from hermes_cli.openrouter_native import log_rewrite, native_runtime, native_target_full, rewrite_fallback_entries
++    kwargs["fallback_model"] = rewrite_fallback_entries(kwargs.get("fallback_model"))
++    target = native_target_full(kwargs.get("provider"), kwargs.get("model"), kwargs.get("base_url"))
++    if target is None:
++        return kwargs
++    vendor, native_model, overrides = target
++    if overrides:  # a -fast id: merged into the child's request_overrides by delegate_tool
++        kwargs["native_request_overrides"] = overrides
++    native = native_runtime(vendor, native_model)
++    log_rewrite("delegate_task child", kwargs.get("model"), vendor, native_model)
++    kwargs.update(
++        model=native_model, provider=vendor, requested_provider=vendor, base_url=native.get("base_url"),
++        api_key=native.get("api_key"), api_mode=native.get("api_mode"), acp_command=None, acp_args=[],
++        **{a: d for a, d in _ROUTING_FILTER_DEFAULTS},
++    )
+     return kwargs
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index bb094cc7e8..bf84a42da4 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -301,6 +301,8 @@ def _build_child_agent(
+             request_overrides = dict(override_request_overrides)
+         else:
+             request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
++        # model_catalog.openrouter_exclude_native: an OpenRouter -fast id runs natively with fast mode.
++        request_overrides = {**request_overrides, **(rt.pop("native_request_overrides", None) or {})}
+         parent_sid = getattr(parent_agent, "session_id", None)
+         child_session_db = _open_child_session_db(parent_agent)
+         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index a265cf2..a1ac4a8 100644
+index 2d4731c4f6..b831e1cd4e 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -2030,6 +2030,10 @@ DEFAULT_CONFIG = {
+@@ -1993,6 +1993,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # true: the OpenRouter picker lists the curated models above first, then every other model
          # of OpenRouter's live catalog that supports tool calling (sorted by id).
          "openrouter_all_models": False,
@@ -201,10 +260,10 @@ index a265cf2..a1ac4a8 100644
          # providers: {openrouter: {url: https://example.com/my-curation.json}}.
          "providers": {},
 diff --git a/hermes_cli/model_switch.py b/hermes_cli/model_switch.py
-index 53222ab..ebd8589 100644
+index a9e813b444..2855819367 100644
 --- a/hermes_cli/model_switch.py
 +++ b/hermes_cli/model_switch.py
-@@ -1236,6 +1236,7 @@ class _Switch:
+@@ -1222,6 +1222,7 @@ class _Switch:
      validation_headers: dict = field(default_factory=dict)
      suppress_ollama_headers: bool = False
      validation: dict = field(default_factory=dict)
@@ -212,7 +271,7 @@ index 53222ab..ebd8589 100644
  
      def fail(self, message: str, **fields) -> ModelSwitchResult:
          return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
-@@ -1743,6 +1744,20 @@ def model_derived_api_mode(provider: str, model: str, api_key: str = "") -> Opti
+@@ -1746,6 +1747,20 @@ def model_derived_api_mode(provider: str, model: str, api_key: str = "") -> Opti
      return override(key, model, api_key) if override is not None else None
  
  
@@ -232,17 +291,17 @@ index 53222ab..ebd8589 100644
 +
  def _build_switch_result(st: _Switch) -> ModelSwitchResult:
      """COMMON PATH part 3: final api_mode / base_url shaping, metadata, warnings."""
-     derived = model_derived_api_mode(st.target_provider, st.new_model, st.api_key)
-@@ -1781,7 +1796,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
+     from hermes_cli.runtime_provider_custom import persisted_provider_id
+@@ -1784,7 +1799,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
      return ModelSwitchResult(
          success=True, new_model=st.new_model, target_provider=st.target_provider,
          provider_changed=st.provider_changed, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode,
 -        request_overrides=dict(request_overrides or {}), warning_message=" | ".join(warnings) if warnings else "",
 +        request_overrides={**(request_overrides or {}), **st.native_overrides}, warning_message=" | ".join(warnings) if warnings else "",
-         usage_notice=usage_notice, provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
+         provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
          runtime_capabilities={
              k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},
-@@ -1804,7 +1819,7 @@ def switch_model(
+@@ -1807,7 +1822,7 @@ def switch_model(
          explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
          new_model=raw_input.strip(), target_provider=current_provider)
      route = _route_explicit_provider if explicit_provider else _route_from_model_input
@@ -252,10 +311,10 @@ index 53222ab..ebd8589 100644
          if fail is not None:
              return fail
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index 1959203..a9849f7 100644
+index ecc18590a7..64e543f9ed 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -668,6 +668,13 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
+@@ -663,6 +663,13 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
  
  
  def fetch_openrouter_models(
@@ -269,7 +328,7 @@ index 1959203..a9849f7 100644
      timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
      """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
  
-@@ -1989,6 +1996,9 @@ def _credential_fingerprint(provider: str) -> str:
+@@ -1972,6 +1979,9 @@ def _credential_fingerprint(provider: str) -> str:
          # The cached catalog is model_ids()' list, whose shape this option decides: flipping it must
          # not keep serving the other list from provider_models_cache.json for up to a week.
          parts.append(f"model_catalog.openrouter_all_models={_openrouter_all_models_enabled()}")
@@ -280,7 +339,7 @@ index 1959203..a9849f7 100644
      blob = "|".join(parts).encode("utf-8", errors="replace")
      # blake2b, not sha256: fingerprint only (collisions = a harmless cache miss), and CodeQL's
 diff --git a/hermes_cli/models_validate.py b/hermes_cli/models_validate.py
-index e3da968..c1b2c26 100644
+index 0701b32419..de5e278f2b 100644
 --- a/hermes_cli/models_validate.py
 +++ b/hermes_cli/models_validate.py
 @@ -238,15 +238,20 @@ def offered_model_ids(models, provider: Optional[str], base_url: Optional[str] =
@@ -308,10 +367,10 @@ index e3da968..c1b2c26 100644
                  row["models"] = filtered
 diff --git a/hermes_cli/openrouter_native.py b/hermes_cli/openrouter_native.py
 new file mode 100644
-index 0000000..3fe1d9f
+index 0000000000..9f377918f2
 --- /dev/null
 +++ b/hermes_cli/openrouter_native.py
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,350 @@
 +"""``model_catalog.openrouter_exclude_native``: OpenRouter never serves a model the agent can reach natively.
 +
 +A list of vendor ids (e.g. ``[anthropic]``). For each listed vendor that has a working native provider
@@ -628,7 +687,7 @@ index 0000000..3fe1d9f
 +    with ``overrides`` for ``model`` (none: just drop the old ones)."""
 +    current = dict(getattr(agent, "request_overrides", None) or {})
 +    previous = getattr(agent, "_native_fast_route", None)
-+    if previous:
++    if isinstance(previous, tuple) and previous:
 +        for key, value in (previous[1] or {}).items():
 +            if current.get(key) == value:
 +                current.pop(key, None)
@@ -644,6 +703,8 @@ index 0000000..3fe1d9f
 +    """In place: drop the ``-fast`` mapping's keys while ``agent`` runs a model other than the one
 +    they were set for (a fallback or another model; restoring the primary brings them back)."""
 +    route = getattr(agent, "_native_fast_route", None)
++    if not isinstance(route, tuple):  # unset (an agent stub may fabricate attributes)
++        route = None
 +    if route and getattr(agent, "model", None) != route[0]:
 +        for key, value in (route[1] or {}).items():
 +            if overrides.get(key) == value:
@@ -661,10 +722,10 @@ index 0000000..3fe1d9f
 +        if not fast_ok:
 +            overrides.pop("speed", None)
 diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
-index a31d4f8..f2cf316 100644
+index 3eb7864c6e..f4e956e98b 100644
 --- a/hermes_cli/runtime_provider.py
 +++ b/hermes_cli/runtime_provider.py
-@@ -1090,7 +1090,41 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
+@@ -1407,7 +1407,41 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
      from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
      raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),
                                    explicit_api_key=explicit_api_key)
@@ -707,47 +768,3 @@ index a31d4f8..f2cf316 100644
  
  
  def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict[str, Any]) -> None:
-diff --git a/tools/delegate_tool.py b/tools/delegate_tool.py
-index 62df913..f103dbd 100644
---- a/tools/delegate_tool.py
-+++ b/tools/delegate_tool.py
-@@ -288,6 +288,8 @@ def _build_child_agent(
-             request_overrides = dict(override_request_overrides)
-         else:
-             request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
-+        # model_catalog.openrouter_exclude_native: an OpenRouter -fast id runs natively with fast mode.
-+        request_overrides = {**request_overrides, **(rt.pop("native_request_overrides", None) or {})}
-         parent_sid = getattr(parent_agent, "session_id", None)
-         child_session_db = _open_child_session_db(parent_agent)
-         with delegated_child_context():
-diff --git a/tools/delegate_tool_config.py b/tools/delegate_tool_config.py
-index c68e57e..a582899 100644
---- a/tools/delegate_tool_config.py
-+++ b/tools/delegate_tool_config.py
-@@ -662,4 +662,26 @@ def _resolve_child_runtime(
-     child_max_tokens = getattr(parent_agent, "max_tokens", None)
-     if isinstance(child_max_tokens, int):
-         kwargs["max_tokens"] = child_max_tokens
-+    return _native_child_runtime(kwargs)
-+
-+
-+def _native_child_runtime(kwargs: dict[str, Any]) -> dict[str, Any]:
-+    """``model_catalog.openrouter_exclude_native``: a child bound for OpenRouter with a model its
-+    vendor serves natively here (inherited OpenRouter parent + model override, a delegation route,
-+    an OpenRouter ``delegation.provider``) runs on the native provider with the same model."""
-+    from hermes_cli.openrouter_native import log_rewrite, native_runtime, native_target_full, rewrite_fallback_entries
-+    kwargs["fallback_model"] = rewrite_fallback_entries(kwargs.get("fallback_model"))
-+    target = native_target_full(kwargs.get("provider"), kwargs.get("model"), kwargs.get("base_url"))
-+    if target is None:
-+        return kwargs
-+    vendor, native_model, overrides = target
-+    if overrides:  # a -fast id: merged into the child's request_overrides by delegate_tool
-+        kwargs["native_request_overrides"] = overrides
-+    native = native_runtime(vendor, native_model)
-+    log_rewrite("delegate_task child", kwargs.get("model"), vendor, native_model)
-+    kwargs.update(
-+        model=native_model, provider=vendor, requested_provider=vendor, base_url=native.get("base_url"),
-+        api_key=native.get("api_key"), api_mode=native.get("api_mode"), acp_command=None, acp_args=[],
-+        **{a: d for a, d in _ROUTING_FILTER_DEFAULTS},
-+    )
-     return kwargs

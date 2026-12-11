@@ -113,9 +113,13 @@ def vault(site):
     meta = get_vault_store().add_item("login", "test", {"identifier_type": "username", "identifier": "alice",
                                                         "password": PASSWORD}, origin=site)
     out = call("browser_vault", action="fill", handle=meta.id)
-    check(out.get("success") is True and out.get("filled_fields") == 1 and out.get("origin") == site,
-          "browser_vault fill fills one field on the bound origin")
+    # hermes v1 fills the saved identifier too (tools/browser_vault_tool.py: identifier_filled):
+    # the username and the password field of /login.
+    check(out.get("success") is True and out.get("filled_fields") == 2 and out.get("identifier_filled") is True
+          and out.get("origin") == site,
+          "browser_vault fill fills the username and the password on the bound origin")
     check(password_length() == len(PASSWORD), "the password field holds the saved password")
+    check(field("document.getElementById('user').value") == "alice", "the username field holds the saved identifier")
 
     other = site.replace("127.0.0.1", "localhost")
     check(call("browser_navigate", url=other + "/login").get("success") is True, "the same page on another origin loads")
@@ -177,13 +181,13 @@ def card(site, processor):
         return "accept"
 
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+            patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         shop = site.replace("127.0.0.1", "localhost")
         check(call("browser_navigate", url=site + "/checkout-evil").get("success") is True, "/checkout-evil loads")
         check(card_value("number", shop + "/card") == "", "its card frame from the shop-controlled origin is there")
         # hermes-vault-card-fields-generic.patch: a card frame from an origin the vault does not know (here
         # one the shop controls) is a card form like any other, but the consent names it as unknown.
-        with patch("tools.approval_prompt.request_elicitation_consent",
+        with patch("approval.prompt.request_elicitation_consent",
                    side_effect=lambda *a, **k: asked.append(a[1]) or "decline"):
             out = call("browser_vault", action="fill", handle=meta.id)
         check(out.get("error_type") == "payment_declined" and len(asked) == 1 and shop in asked[0]
@@ -215,7 +219,7 @@ def card(site, processor):
         other = site.replace("127.0.0.1", "localhost")
         check(call("browser_navigate", url=other + "/checkout").get("success") is True,
               "the same checkout on a site the card was not saved for loads")
-        with patch("tools.approval_prompt.request_elicitation_consent", side_effect=lambda *a, **k: asked.append(a[0]) or "decline"):
+        with patch("approval.prompt.request_elicitation_consent", side_effect=lambda *a, **k: asked.append(a[0]) or "decline"):
             out = call("browser_vault", action="fill", handle=meta.id)
         check(out.get("error_type") == "payment_declined" and len(asked) == 2 and other in asked[1],
               "on another site the fill asks, naming that site, and stops when declined")
@@ -266,7 +270,8 @@ def hostile(site, processor):
     meta = get_vault_store().add_item("login", "hostile", {"identifier_type": "username", "identifier": "alice",
                                                            "password": PASSWORD}, origin=site)
     out = call("browser_vault", action="fill", handle=meta.id)
-    check(out.get("success") is True and out.get("filled_fields") == 1, "the password is filled on the hostile login page")
+    check(out.get("success") is True and out.get("filled_fields") == 2,
+          "the username and password are filled on the hostile login page (v1: identifier too)")
     check(password_length() == len(PASSWORD), "the password field holds it")
     hits = leaks(site)
     check(clean(hits), f"no hook on the login page saw the password ({len(hits)} hook hits)")
@@ -279,7 +284,7 @@ def hostile(site, processor):
         return "accept"
 
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+            patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         # A hostile processor frame: the card fill runs, no hook sees it.
         check(call("browser_navigate", url=site + "/checkout-hostile").get("success") is True, "/checkout-hostile loads")
         page, fid = frame_of(processor + "/card-hostile")
@@ -371,7 +376,7 @@ def generic(site, processor):
         return out, len(asked) - n
 
     digits, exp = len(CARD["card_number"]), len("12/34")
-    with patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+    with patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         # The Trip.com shape: an unlabelled type=tel number, React-style controlled inputs.
         check(call("browser_navigate", url=site + "/pay-trip").get("success") is True, "/pay-trip loads")
         requests.get(site + "/fields", timeout=10)

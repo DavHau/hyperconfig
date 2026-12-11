@@ -90,7 +90,7 @@ def parent():
 
 
 def child_runtime(model, creds=None):
-    from tools.delegate_tool_config import _resolve_child_runtime
+    from agent.subagents.config import _resolve_child_runtime
     creds = creds or {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "api_key": OR_KEY,
                       "api_mode": None}
     return _resolve_child_runtime(
@@ -113,7 +113,7 @@ def make_agent(**kw):
 
 from hermes_cli.runtime_provider import resolve_runtime_provider  # noqa: E402
 from hermes_cli.models_validate import drop_unofferable_model_ids  # noqa: E402
-from tools.delegate_tool_config import _resolve_delegation_credentials  # noqa: E402
+from agent.subagents.config import _resolve_delegation_credentials  # noqa: E402
 
 # ── with an Anthropic credential ──
 setup()
@@ -242,7 +242,7 @@ for mid, want in [
     ("anthropic/claude-opus-5-fast", ("claude-opus-5", {"speed": "fast"})),
     ("anthropic/claude-opus-4.8-fast", ("claude-opus-4-8", {"speed": "fast"})),
     ("~anthropic/claude-opus-latest", ("claude-opus-5-5", {})),
-    ("~anthropic/claude-sonnet-latest", ("claude-sonnet-5", {})),
+    ("~anthropic/claude-sonnet-latest", ("claude-sonnet-5-5", {})),
     ("anthropic/claude-sonnet-4", ("claude-sonnet-4-20250514", {})),
     ("anthropic/claude-haiku-4.5", ("claude-haiku-4-5-20251001", {})),
     ("anthropic/claude-3-7-sonnet", ("claude-3-7-sonnet", {})),  # not listed: base mapping, logged

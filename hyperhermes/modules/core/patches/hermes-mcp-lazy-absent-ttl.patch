@@ -18,9 +18,13 @@ server that does send ttlMs (0 included) keeps its meaning.
 The same holds for cacheScope (2.x default "private"); the schema cache
 ignores the scope anyway.
 
-diff -ruN a/tests/tools/test_mcp_schema_cache_absent_ttl.py b/tests/tools/test_mcp_schema_cache_absent_ttl.py
---- a/tests/tools/test_mcp_schema_cache_absent_ttl.py	1970-01-01 07:00:00.000000000 +0700
-+++ b/tests/tools/test_mcp_schema_cache_absent_ttl.py	2026-12-03 20:44:00.452365382 +0700
+v1.0.2 port: rebased onto tools/mcp/connection.py (_paginate_full_list moved); still needed (absent ttlMs -> 0 on mcp 2.x).
+
+diff --git a/tests/tools/test_mcp_schema_cache_absent_ttl.py b/tests/tools/test_mcp_schema_cache_absent_ttl.py
+new file mode 100644
+index 0000000000..2781fef4d7
+--- /dev/null
++++ b/tests/tools/test_mcp_schema_cache_absent_ttl.py
 @@ -0,0 +1,45 @@
 +"""An absent SEP-2549 ttlMs must not reach the schema cache as 0 (mcp 2.x's default): the entry
 +would be expired on write and every ``lazy: true`` server would connect eagerly at startup."""
@@ -31,8 +35,8 @@ diff -ruN a/tests/tools/test_mcp_schema_cache_absent_ttl.py b/tests/tools/test_m
 +import pytest
 +
 +import mcp.types as types
-+from tools import mcp_schema_cache as sc
-+from tools.mcp_tool import _paginate_full_list
++from tools.mcp import schema as sc
++from tools.mcp.connection import _paginate_full_list
 +
 +
 +@pytest.fixture(autouse=True)
@@ -67,16 +71,17 @@ diff -ruN a/tests/tools/test_mcp_schema_cache_absent_ttl.py b/tests/tools/test_m
 +    assert meta.get("ttl_ms") == 0, meta
 +    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=meta["ttl_ms"])
 +    assert sc.get_cached_entry("srv", "fp") is None
-diff -ruN a/tools/mcp_tool.py b/tools/mcp_tool.py
---- a/tools/mcp_tool.py	2026-12-03 20:43:36.016049477 +0700
-+++ b/tools/mcp_tool.py	2026-12-03 20:44:00.448365330 +0700
-@@ -293,6 +293,12 @@
+diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
+index 8b54538f93..ebff867dbf 100644
+--- a/tools/mcp/connection.py
++++ b/tools/mcp/connection.py
+@@ -1570,6 +1570,12 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
          if cache_meta_out is not None and not items:
              for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
                  hint = mcp_field(result, snake, camel)
-+                # mcp 2.x defaults an absent ttlMs to 0, which would cache the manifest as already
-+                # expired and silently turn every ``lazy: true`` server eager: only a hint the server
-+                # actually sent counts (1.x results have no such field and stay hint-free).
++                # hyperhermes: mcp 2.x defaults an absent ttlMs to 0, which would cache the manifest as
++                # already expired and silently turn every ``lazy: true`` server eager: only a hint the
++                # server actually sent counts (1.x results have no such field and stay hint-free).
 +                sent = getattr(result, "model_fields_set", None)
 +                if isinstance(sent, (set, frozenset)) and snake not in sent and camel not in sent:
 +                    hint = None

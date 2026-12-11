@@ -53,76 +53,123 @@ the CDP calls of evaluate_isolated; existing fakes answer the new calls.
 Upstream: to report on NousResearch/hermes-agent#136981 (frames) and as
 its own issue for the top-level template. Drop when upstream isolates.
 
+v1.0.2 port: partly upstream (v1.0.2 already makes the top-level fill/verify/focus templates strict with null-prototype verdicts and no call before the origin guard; never-awaited results): rewritten: CDPSupervisor.evaluate_isolated in browser/supervisor.py (session-pinned, returns the document count for insert_text); every secret-path script (fill, read-back, focus, clear, origin check, frame reads) runs isolated, value scripts two-phase (_secret_script phase-1 check of origin/ancestry/per-nonce stamps), bare strings refused; frames_changed, consent names frames, expiry + card layouts redaction. Upstream test fakes answer the isolated path via tests/tools/vault_isolated_fake.py.
+
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index 253b8c26..d8bbd600 100644
+index 2346e16d52..19ba43db4c 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -34,7 +34,10 @@ class BrowserPageBackend(ProviderBase):
- 
+@@ -35,6 +35,9 @@ class BrowserPageBackend(ProviderBase):
          Never open a tab. With ``secret=True`` the expression embeds a credential: send it only over a
          transport that keeps it out of argv and off the network in clear text (loopback or HTTPS), never
--        follow a redirect with it, and never log it. Exception text on that path is discarded by core."""
-+        follow a redirect with it, and never log it. Exception text on that path is discarded by core.
+         follow a redirect with it, and never log it. Exception text on that path is discarded by core.
 +        Run it isolated from the page's own JavaScript (an isolated/utility world or sandbox, never the
 +        page's main world): page code that replaced a built-in the script calls could otherwise read it.
-+        Core sends a value-free check through this same method (``secret=True``) before the values."""
++        Core sends a value-free check through this same method (``secret=True``) before the values.
  
-     def child_frames(self, task_id: str) -> list[dict[str, str]]:
-         """The iframes embedded DIRECTLY in the task's current page: ``[{"frame_id", "url"}]``.
-@@ -47,6 +50,7 @@ class BrowserPageBackend(ProviderBase):
+         Return the expression's own value: do not resolve it as a promise or thenable. Every vault script
+         answers synchronously with a null-prototype object, so a transport that awaits still gets the
+@@ -52,6 +55,7 @@ class BrowserPageBackend(ProviderBase):
  
      def evaluate_in_frame(self, task_id: str, frame_id: str, expression: str, *, secret: bool) -> Any:
          """Evaluate ``expression`` inside one frame listed by :meth:`child_frames`; raise on failure,
 -        including when the frame is gone or no longer a direct child of the page. Same transport rules
--        as :meth:`evaluate` for ``secret=True``."""
+-        as :meth:`evaluate` for ``secret=True`` (and the same rule on returning the value unresolved)."""
 +        including when the frame is gone or no longer a direct child of the page. Same transport and
 +        isolation rules as :meth:`evaluate`, for every script (core decides on a frame from what it reads
-+        there)."""
++        there), and the same rule on returning the value unresolved."""
          raise NotImplementedError("this browser does not reach iframes")
-diff --git a/agent/vault_login_classifier.py b/agent/vault_login_classifier.py
-index adff9f6c..cde8a7bb 100644
---- a/agent/vault_login_classifier.py
-+++ b/agent/vault_login_classifier.py
-@@ -343,7 +343,8 @@ def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str
+diff --git a/browser/supervisor.py b/browser/supervisor.py
+index 6e7e9e7702..fd6ca6c962 100644
+--- a/browser/supervisor.py
++++ b/browser/supervisor.py
+@@ -15,6 +15,7 @@ import asyncio
+ import contextlib
+ import json
+ import logging
++import secrets
+ import threading
+ import time
+ from dataclasses import dataclass
+@@ -298,6 +299,68 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+             value = result_obj.get("description") or result_obj.get("unserializableValue")
+         return {"ok": True, "result": value, "result_type": result_type, "document": document}
  
-     ``expected_origin`` is asserted against ``window.location.origin`` synchronously inside the SAME
-     evaluated script, immediately before any write. If the page navigated between inspection and fill
--    (TOCTOU), the script writes nothing and returns ``{"refused": "origin_changed", "found": <actual>}``:
-+    (TOCTOU), the script writes nothing and returns ``{"refused": "origin_changed", "found": <actual>}`` (an
-+    object, not JSON text):
-     proof scope equals mutation scope (#88706). Targets resolve by the ``<nonce>:<index>`` stamp of
-     THIS inspection; a ``current-password`` or ``new-password`` fill additionally requires ``type=password``; ``<select>``
-     controls (country, state, expiry month) match an option by value or visible text. No marker is
-@@ -356,10 +357,17 @@ def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str
-             .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce)))
++    def evaluate_isolated(self, expression: str, *, frame_id: Optional[str] = None, session_id: Optional[str] = None,
++                          timeout: float = 10.0) -> dict[str, Any]:
++        """Evaluate ``expression`` in a new CDP isolated world of the page's top frame (or of the
++        out-of-process iframe ``frame_id``): same DOM, but none of the page's JavaScript. Page code can
++        neither replace the built-ins the script calls nor observe it (``fn.caller``, hooked prototypes,
++        a faked ``location``), so a secret-bearing script never runs where the page can reach it. The world
++        gets a random name per call: Chromium hands back an existing world (and runs scripts another CDP
++        client registered with addScriptToEvaluateOnNewDocument) for a name it has seen. No user gesture:
++        a document the frame navigated to must not get user activation from a refused write.
++
++        ``session_id`` pins the call to a validated page session, as ``evaluate_runtime`` does; the
++        returned ``document`` is the page session's top-level document count (see ``insert_text``).
++
++        The world belongs to the document the frame holds when it is created; if the frame navigates
++        before the evaluation, the context is gone and the evaluation fails (nothing runs), and if it
++        navigated just before, the script runs isolated in the new document and its own origin check
++        refuses. Never falls back to the page's main world. Returns ``{"ok": True, "result", "document"}``
++        (by value) or ``{"ok": False, "error"}``; the error never quotes the expression."""
++        loop = self._loop
++        if loop is None or not loop.is_running():
++            return _fail("supervisor loop is not running")
++        with self._state_lock:
++            active, current = self._active, self._page_session_id
++            target = current
++            if frame_id:
++                frame = self._frames.get(frame_id)
++                target = frame.cdp_session_id if frame and frame.is_oopif else None
++        if not active:
++            return _fail("supervisor is not active")
++        if not current:
++            return _fail("supervisor has no attached page session")
++        if session_id is not None and session_id != current:
++            return _fail(_SESSION_CHANGED, code="session_changed")
++        if not target:
++            return _fail("iframe session is no longer attached")
++        page_session = current
++
++        async def _run() -> dict[str, Any]:
++            document = self._document_of(page_session)
++            tree = (await self._cdp("Page.getFrameTree", session_id=target, timeout=timeout))["result"]
++            root = tree["frameTree"]["frame"]["id"]
++            if frame_id and root != frame_id:
++                return _fail("iframe session holds another frame")
++            world = await self._cdp("Page.createIsolatedWorld",
++                                    {"frameId": root, "worldName": "hermes-vault-" + secrets.token_hex(8),
++                                     "grantUniveralAccess": False},
++                                    session_id=target, timeout=timeout)
++            context_id = world["result"]["executionContextId"]
++            response = await self._cdp("Runtime.evaluate",
++                                       {"expression": expression, "contextId": context_id, "returnByValue": True,
++                                        "awaitPromise": False, "silent": True},
++                                       session_id=target, timeout=timeout)
++            payload = response.get("result", {})
++            if payload.get("exceptionDetails"):
++                return _fail("the isolated vault script threw")  # its text could quote the expression
++            return {"ok": True, "result": payload.get("result", {}).get("value"), "document": document}
++
++        try:
++            return _schedule(_run(), loop, timeout=timeout + 2)
++        except Exception as exc:  # health: allow BLE001 -- CDP error (context gone), timeout, odd reply; never quoted
++            return _fail(f"isolated evaluation failed ({type(exc).__name__})")
++
+     def page_child_oopifs(self, *, session_id: Optional[str] = None, timeout: float = 10.0) -> dict[str, Any]:
+         """Out-of-process iframes embedded DIRECTLY in the focused page's top document.
  
- 
-+# Strict mode, and the origin check is the first thing the script does, with no call before it: a page that
-+# replaced a built-in (JSON.stringify, Array.from, a DOM getter) gets no handle on this function through
-+# ``hook.caller`` (null for a strict caller), whose source holds the values. ``window.location.origin``
-+# is unforgeable, and the refusal is a plain object (serialized by the browser, no page function runs).
-+# The vault also evaluates this script in an isolated world (browser_vault_tool._eval_js_secret).
- _FILL_JS_TEMPLATE = """(() => {
-+  "use strict";
-   const expectedOrigin = __EXPECTED_ORIGIN__;
--  if (window.location.origin !== expectedOrigin) {
--    return JSON.stringify({ refused: "origin_changed", found: window.location.origin });
-+  const foundOrigin = window.location.origin;
-+  if (foundOrigin !== expectedOrigin) {
-+    return { refused: "origin_changed", found: foundOrigin };
-   }
-   const fills = __FILLS__;
-   const nonce = __NONCE__;
-diff --git a/tests/tools/test_bot_desktop_browser_fence.py b/tests/tools/test_bot_desktop_browser_fence.py
-index e96efdd1..21a32404 100644
---- a/tests/tools/test_bot_desktop_browser_fence.py
-+++ b/tests/tools/test_bot_desktop_browser_fence.py
-@@ -147,9 +147,15 @@ def test_secret_write_re_admits_after_a_takeover_during_the_code_prompt(monkeypa
+diff --git a/tests/bots/desktop/test_bot_desktop_browser_fence.py b/tests/bots/desktop/test_bot_desktop_browser_fence.py
+index 9438edea2a..097837c527 100644
+--- a/tests/bots/desktop/test_bot_desktop_browser_fence.py
++++ b/tests/bots/desktop/test_bot_desktop_browser_fence.py
+@@ -148,9 +148,15 @@ def test_secret_write_re_admits_after_a_takeover_during_the_code_prompt(monkeypa
              evaluated.append(expr)
              return {"ok": True, "result": "{}"}
  
-+        def evaluate_isolated(self, expr):  # secret writes run in an isolated world, after a value-free check
-+            if "data-hermes-vault-slot" in expr:
++        def evaluate_isolated(self, expr, **kw):  # secret writes run in an isolated world, after a value-free check
++            if "let stamps = 0" in expr:
 +                return {"ok": True, "result": json.dumps({"origin": "https://x.test", "ancestors": [], "stamps": 1})}
 +            return self.evaluate_runtime(expr)
 +
@@ -135,59 +182,236 @@ index e96efdd1..21a32404 100644
 +    res = vault._eval_js_secret("default", fill)
      assert res["success"] is False and res["error_type"] == "human_has_control"
      assert evaluated == ["fill()"], "the credential must not reach the page under a human lease"
+diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
+index 191a29cf8b..dba1f95db4 100644
+--- a/tests/tools/test_browser_vault.py
++++ b/tests/tools/test_browser_vault.py
+@@ -34,6 +34,7 @@ from agent.vault_login_classifier import (
+     classify_login_control,
+     select_password_fill,
+ )
++from tests.tools.vault_isolated_fake import isolated_like_runtime
+ from agent.vault_store import (
+     VaultError,
+     VaultStore,
+@@ -497,6 +498,8 @@ class TestBrowserVaultTools:
+             return {"success": True, "result": json.dumps({"filled": 1})}
+ 
+         class _Sup:
++            evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+             def current_page_session(self):
+                 return "S1"
+ 
+@@ -617,6 +620,8 @@ class TestBrowserVaultTools:
+             self.sid = "S1"
+             self.typed: list[tuple[str, str]] = []
+ 
++        evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+         def current_page_session(self):
+             return self.sid
+ 
+@@ -711,6 +716,8 @@ class TestBrowserVaultTools:
+         class _Sup:  # the JS write path: no trusted typing
+             sid = "S1"
+ 
++            evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+             def current_page_session(self):
+                 return self.sid
+ 
+@@ -745,6 +752,8 @@ class TestBrowserVaultTools:
+         def __init__(self, controls, sid="S1"):
+             self.sid, self.controls, self.sent = sid, controls, []
+ 
++        evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+         def current_page_session(self):
+             return self.sid
+ 
+@@ -1022,6 +1031,8 @@ class TestBrowserVaultTools:
+                      "label": "", "name": "pw", "type": "password"}]
+ 
+         class _Sup:  # no insert_text: the JS write path
++            evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+             def current_page_session(self):
+                 return "S1"
+ 
+@@ -1336,6 +1347,8 @@ class TestBrowserVaultTools:
+             return {"success": True, "result": json.dumps({"filled": expression.count('"index"')})}
+ 
+         class _Sup:
++            evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+             def current_page_session(self):
+                 return "S1"
+ 
+@@ -1391,6 +1404,8 @@ class TestBrowserVaultTools:
+             return {"success": True, "result": json.dumps({"filled": 1})}
+ 
+         class _Sup:
++            evaluate_isolated = isolated_like_runtime  # secret-path scripts, isolated world
++
+             def current_page_session(self):
+                 return "S1"
+ 
+@@ -1899,8 +1914,10 @@ class TestTwoFactor:
+         finally:
+             unlock_mod.set_code_prompt_callback(None)
+         assert out["success"] is False
++        # The value-free phase 1 already finds the session moved, so the code is not even sent; nothing
++        # ever goes to the new session.
+         writes = [sid for expr, sid in sup.sent if "246810" in expr]
+-        assert writes == ["S1"]
++        assert all(sid == "S1" for sid in writes)
+ 
+     def test_a_reconnecting_supervisor_refuses_the_code(self, store):
+         """enter_code with no page session to pin refuses before the inspection and before anyone is
+diff --git a/tests/tools/test_browser_vault_channel_pin.py b/tests/tools/test_browser_vault_channel_pin.py
+index 6b524eb955..49ffc5a44e 100644
+--- a/tests/tools/test_browser_vault_channel_pin.py
++++ b/tests/tools/test_browser_vault_channel_pin.py
+@@ -17,6 +17,7 @@ from unittest.mock import patch
+ import pytest
+ 
+ from agent.vault_store import VaultStore
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ 
+ PASSWORD = "s3cret-pw"
+ CODE = "246810"
+@@ -30,6 +31,8 @@ _CONTROLS = {
+ 
+ 
+ def _answer(expression: str, controls: list[dict]) -> str:
++    if is_phase1(expression):  # phase 1 of a secret write: still on the page, stamps present
++        return json.dumps(phase1_answer("https://example.com/login"))
+     if "location.href" in expression:
+         return "https://example.com/login"
+     if "unstamped" in expression:
+@@ -89,6 +92,8 @@ class _Channels:
+     def focus_page(self, origin, accept=None):
+         return {"ok": True, "url": origin + "/login", "session_id": self.sid}
+ 
++    evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
++
+     def evaluate_runtime(self, expression, *, session_id=None, **kwargs):
+         self.on_cdp.append((expression, session_id))
+         if session_id is not None and session_id != self.sid:
 diff --git a/tests/tools/test_browser_vault_origin_guard.py b/tests/tools/test_browser_vault_origin_guard.py
-index 77bbca76..355ee79a 100644
+index b786310a79..1a495bacda 100644
 --- a/tests/tools/test_browser_vault_origin_guard.py
 +++ b/tests/tools/test_browser_vault_origin_guard.py
-@@ -53,6 +53,12 @@ class _FakePage:
-     def focus_page(self, origin: str, accept=None) -> dict:
-         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
+@@ -18,6 +18,7 @@ import pytest
  
-+    def evaluate_isolated(self, expression: str, frame_id=None) -> dict:
-+        if '"stamps"' in expression or "stamps" in expression and "data-hermes-vault-slot" in expression:
-+            # phase 1 of a secret write (no values): still on this origin, the inspection's stamps present
-+            return {"ok": True, "result": json.dumps({"origin": normalize_origin(self.href), "ancestors": [], "stamps": 1})}
-+        return self.evaluate_runtime(expression)
+ from agent.vault_backends.local import LocalLoginBackend
+ from agent.vault_store import VaultStore, normalize_origin, totp_now
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ 
+ _PASSWORD = "dummy-password-7"
+ _OTP_SEED = "JBSWY3DPEHPK3PXP"  # base32 test seed, not a real account
+@@ -56,6 +57,8 @@ class _FakePage:
+     def current_page_session(self) -> str:
+         return "S1"
+ 
++    evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
 +
-     def evaluate_runtime(self, expression: str) -> dict:
+     def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
          if expression.strip() == "window.location.href":
              return {"ok": True, "result": self.href}
 diff --git a/tests/tools/test_browser_vault_page_backend.py b/tests/tools/test_browser_vault_page_backend.py
-index 2c5254e9..00848bb9 100644
+index f087297b28..66a1c6cb5f 100644
 --- a/tests/tools/test_browser_vault_page_backend.py
 +++ b/tests/tools/test_browser_vault_page_backend.py
-@@ -32,6 +32,8 @@ class FakePage(BrowserPageBackend):
+@@ -11,6 +11,7 @@ import pytest
+ 
+ from agent.browser_page_backend import BrowserPageBackend
+ from agent.vault_store import VaultStore
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ 
+ SECRET = "s3cret-pw"
+ CONTROLS = [
+@@ -32,6 +33,8 @@ class FakePage(BrowserPageBackend):
+         self.calls.append((expression, secret))
+         if secret and self.fail_secret:
              raise RuntimeError(f"page.evaluate failed: {expression}")
++        if is_phase1(expression):  # phase 1 of a secret write (no values)
++            return json.dumps(phase1_answer(self.url))
          if "location.href" in expression:
              return self.url
-+        if "data-hermes-vault-slot" in expression and "stamps" in expression:  # phase 1 of a write (no values)
-+            return json.dumps({"origin": "/".join(self.url.split("/", 3)[:3]), "ancestors": [], "stamps": 1})
-         if SECRET in expression:
-             return json.dumps({"filled": 1})
-         return json.dumps(CONTROLS)
+         if "reverted" in expression:  # read-back pass: the page kept every value it was given
 diff --git a/tests/tools/test_browser_vault_payment_consent.py b/tests/tools/test_browser_vault_payment_consent.py
-index 02e11ccd..31422acb 100644
+index 3874a622ab..669eb25dcd 100644
 --- a/tests/tools/test_browser_vault_payment_consent.py
 +++ b/tests/tools/test_browser_vault_payment_consent.py
-@@ -39,6 +39,12 @@ class _FakePage:
-     def focus_page(self, origin: str, accept=None) -> dict:
-         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
+@@ -13,6 +13,7 @@ from unittest.mock import patch
+ import pytest
  
-+    def evaluate_isolated(self, expression: str, frame_id=None) -> dict:
-+        if '"stamps"' in expression or "stamps" in expression and "data-hermes-vault-slot" in expression:
-+            # phase 1 of a secret write (no values): still on this origin, the inspection's stamps present
-+            return {"ok": True, "result": json.dumps({"origin": normalize_origin(self.href), "ancestors": [], "stamps": 1})}
-+        return self.evaluate_runtime(expression)
+ from agent.vault_store import VaultStore, normalize_origin
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ 
+ _CARD = {"card_number": "4111111111111111", "cardholder_name": "Test User", "exp_month": "07",
+          "exp_year": "2029", "cvc": "123", "billing_postal_code": "94107"}
+@@ -42,6 +43,8 @@ class _FakePage:
+     def current_page_session(self) -> str:
+         return "S1"
+ 
++    evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
 +
-     def evaluate_runtime(self, expression: str) -> dict:
+     def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
          if expression.strip() == "window.location.href":
              return {"ok": True, "result": self.href}
+diff --git a/tests/tools/test_browser_vault_preview.py b/tests/tools/test_browser_vault_preview.py
+index 8e6c14fbe8..e0af3d891f 100644
+--- a/tests/tools/test_browser_vault_preview.py
++++ b/tests/tools/test_browser_vault_preview.py
+@@ -11,6 +11,7 @@ import pytest
+ 
+ from agent.redact import clear_vault_redaction_values
+ from agent.vault_store import get_vault_store
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+ from tools import browser_vault_tool
+ from tools.registry import registry
+@@ -36,7 +37,9 @@ class PreviewWindow:
+         if request["operation"] == "close":
+             return json.dumps({"success": True})
+         expression = request["expression"]
+-        if "location.href" in expression:
++        if is_phase1(expression):  # phase 1 of a secret write (no values)
++            result = json.dumps(phase1_answer(self.origin + "/login"))
++        elif "location.href" in expression:
+             result = self.origin + "/login"
+         elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expression:
+             result = json.dumps(CONTROLS)
+diff --git a/tests/tools/test_browser_vault_trusted_typing.py b/tests/tools/test_browser_vault_trusted_typing.py
+index 8d93f2c942..b8eeffe41a 100644
+--- a/tests/tools/test_browser_vault_trusted_typing.py
++++ b/tests/tools/test_browser_vault_trusted_typing.py
+@@ -18,6 +18,7 @@ from unittest.mock import patch
+ import pytest
+ 
+ from agent.vault_store import VaultStore
++from tests.tools.vault_isolated_fake import isolated_like_runtime, is_phase1, phase1_answer
+ from tests.bot_desktop_lease import reset_lease
+ from bots.desktop import lease, runtime
+ 
+@@ -44,6 +45,8 @@ class _Supervisor:
+     def focus_page(self, origin, accept=None):
+         return {"ok": True, "url": origin + "/login", "session_id": self.sid}
+ 
++    evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
++
+     def evaluate_runtime(self, expression, *, session_id=None, **kwargs):
+         if session_id is not None and session_id != self.sid:
+             return {"ok": False, "error": "the page session changed since it was validated", "code": "session_changed"}
 diff --git a/tests/tools/test_vault_fill_hostile_page.py b/tests/tools/test_vault_fill_hostile_page.py
 new file mode 100644
-index 00000000..71056867
+index 0000000000..20be1ef31e
 --- /dev/null
 +++ b/tests/tools/test_vault_fill_hostile_page.py
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,457 @@
 +"""A page that hooks JavaScript built-ins must never see a vault secret (hyperhermes, for #136981).
 +
 +The vault's fill scripts carry the values. Run in the page's own JavaScript world and in sloppy mode,
@@ -218,8 +442,8 @@ index 00000000..71056867
 +from agent.vault_login_classifier import build_fill_js
 +from agent.vault_store import VaultStore
 +from tools import browser_vault_tool as vault
-+from tools.browser_supervisor import CDPSupervisor
-+from tools.browser_supervisor_frames import FrameInfo
++from browser.supervisor import CDPSupervisor
++from browser.supervisor_frames import FrameInfo
 +
 +PAGE = "https://shop.test"
 +STRIPE = "https://js.stripe.com"
@@ -394,10 +618,13 @@ index 00000000..71056867
 +        self.calls: list[tuple[str, str | None, str]] = []
 +        self.checked: set = set()
 +
-+    def focus_page(self, origin, accept=None):
-+        return {"ok": origin == PAGE, "url": PAGE + "/checkout"}
++    def focus_page(self, origin, accept=None, **kw):
++        return {"ok": origin == PAGE, "url": PAGE + "/checkout", "session_id": "S1"}
 +
-+    def page_child_oopifs(self):
++    def current_page_session(self):
++        return "S1"
++
++    def page_child_oopifs(self, session_id=None):
 +        return {"ok": True, "frames": [{"frame_id": "f", "url": STRIPE + "/v3/inner"}]}
 +
 +    def evaluate_runtime(self, expression, frame_id=None, **kw):
@@ -406,6 +633,8 @@ index 00000000..71056867
 +        self.calls.append(("main", frame_id, expression))
 +        if "location.href" in expression:
 +            return {"ok": True, "result": PAGE + "/checkout"}
++        if "unstamped" in expression or "iframe, frame, object, embed" in expression:  # cleanup, frame probe
++            return {"ok": True, "result": {"unstamped": True}}
 +        # the page's own inspection (value-free): a password field, no card fields
 +        return {"ok": True, "result": json.dumps([{"autocomplete": "current-password", "index": 0, "type": "password"}])}
 +
@@ -416,11 +645,20 @@ index 00000000..71056867
 +            here = (EVIL, [PAGE] if frame_id else [])
 +        if expression == vault._FRAME_CONTEXT_JS:
 +            return {"ok": True, "result": json.dumps({"origin": here[0], "ancestors": here[1]})}
-+        if "stamps" in expression and "data-hermes-vault-slot" in expression:  # phase 1
++        if "let stamps = 0" in expression:  # phase 1
 +            if self.navigate_after_check == (frame_id or "page"):
 +                self.checked.add(frame_id)
 +            return {"ok": True, "result": json.dumps({"origin": here[0], "ancestors": here[1], "stamps": 1})}
-+        if "data-hermes-vault-slot" in expression and "expectedOrigin" not in expression:  # inspection
++        if "unstamped" in expression:  # stamp cleanup
++            return {"ok": True, "result": {"unstamped": True}}
++        if "let landed = 0" in expression:  # read-back after a write that went through
++            run = _run_hostile(expression, *here)
++            self.leaks = getattr(self, "leaks", []) + _leaked(run)
++            if run["result"] is None or "landed" not in (run["result"] or {}):
++                return {"ok": True, "result": run["result"]}
++            n = expression.count('"index"')
++            return {"ok": True, "result": {"landed": n, "reverted": 0, "missing": []}}
++        if "data-hermes-vault-slot" in expression and "let filled = 0" not in expression:  # inspection
 +            return {"ok": True, "result": json.dumps(CARD_CONTROLS if frame_id else
 +                                                     [{"autocomplete": "current-password", "index": 0, "type": "password"}])}
 +        run = _run_hostile(expression, *here)
@@ -445,7 +683,7 @@ index 00000000..71056867
 +         patch.object(vault, "_page_backend", return_value=None), \
 +         patch.object(vault, "_ensure_supervisor", return_value=sup), \
 +         patch.object(vault, "_bot_desktop_browser_session", return_value=False), \
-+         patch("tools.approval_prompt.request_elicitation_consent",
++         patch("approval.prompt.request_elicitation_consent",
 +               side_effect=lambda *a, **k: prompts.append(a) or "accept"):
 +        return json.loads(vault.browser_vault_fill(meta.id, task_id="t")), prompts
 +
@@ -489,7 +727,7 @@ index 00000000..71056867
 +    sup = _HostileSupervisor()
 +    real = sup.evaluate_isolated
 +    sup.evaluate_isolated = lambda e, frame_id=None, **kw: (
-+        {"ok": False, "error": "iframe session is no longer attached"} if "stamps" in e else real(e, frame_id=frame_id))
++        {"ok": False, "error": "iframe session is no longer attached"} if "let stamps = 0" in e else real(e, frame_id=frame_id))
 +    out, _ = _fill(store, sup)
 +    assert out["success"] is False and out["error_type"] == "eval_failed" and "check" in out["error"]
 +    assert not any(_CARD["card_number"] in e for _k, _f, e in sup.calls)
@@ -534,7 +772,7 @@ index 00000000..71056867
 +
 +
 +def _scheduled():
-+    return patch("tools.browser_supervisor._schedule", side_effect=lambda coro, loop, **kw: asyncio.run(coro))
++    return patch("browser.supervisor._schedule", side_effect=lambda coro, loop, **kw: asyncio.run(coro))
 +
 +
 +@pytest.mark.parametrize("frame_id, session, root", [(None, "page-session", "main"), ("f", "frame-session", "f")])
@@ -550,7 +788,7 @@ index 00000000..71056867
 +        return {"result": {"result": {"type": "string", "value": "ok"}}}
 +
 +    with _scheduled():
-+        assert _supervisor(cdp).evaluate_isolated("1", frame_id=frame_id) == {"ok": True, "result": "ok"}
++        assert _supervisor(cdp).evaluate_isolated("1", frame_id=frame_id) == {"ok": True, "result": "ok", "document": 0}
 +    assert [m for m, *_ in seen] == ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.evaluate"]
 +    assert all(s == session for *_, s in seen)
 +    assert seen[1][1]["frameId"] == root and seen[1][1]["grantUniveralAccess"] is False
@@ -632,258 +870,236 @@ index 00000000..71056867
 +    text = redact.redact_registered_vault_values("expiry 07/29 and 07 / 29")
 +    assert "07/29" not in text and "07 / 29" not in text
 diff --git a/tests/tools/test_vault_payment_iframe.py b/tests/tools/test_vault_payment_iframe.py
-index 6b5b94dd..7cfa4cdd 100644
+index 1facf2cd27..83eddcbdfc 100644
 --- a/tests/tools/test_vault_payment_iframe.py
 +++ b/tests/tools/test_vault_payment_iframe.py
-@@ -150,6 +150,9 @@ class _FakeSupervisor:
+@@ -184,6 +184,9 @@ class _FakeSupervisor:
          return {"ok": True, "frames": self.frames}
  
-     def evaluate_runtime(self, expression, frame_id=None):
+     def evaluate_runtime(self, expression, *, session_id=None, frame_id=None, **kwargs):
 +        raise AssertionError("frame reads run in an isolated world")
 +
-+    def evaluate_isolated(self, expression, frame_id=None):
++    def evaluate_isolated(self, expression, *, session_id=None, frame_id=None, **kwargs):
          return {"ok": True, "result": json.dumps(self.contexts[frame_id])}
  
  
-@@ -304,8 +307,10 @@ def test_plugin_page_lists_frames_through_the_backend_never_cdp():
+@@ -345,8 +348,10 @@ def test_plugin_page_lists_frames_through_the_backend_never_cdp():
          backend.child_frames.return_value = [{"frame_id": "f", "url": STRIPE + "/v3/elements-inner-card.html"}]
          backend.evaluate_in_frame.return_value = json.dumps({"origin": STRIPE, "ancestors": [PAGE]})
          assert vault._payment_frames("t", PAGE) == [("f", STRIPE)]
 -        backend.evaluate_in_frame.return_value = json.dumps({"filled": 1})
 -        out = vault._eval_js_secret("t", "secret-script", frame_id="f")
-+        # phase 1 (value-free check), then the write
-+        backend.evaluate_in_frame.side_effect = [json.dumps({"origin": STRIPE, "ancestors": [PAGE], "stamps": 1}),
-+                                                 json.dumps({"filled": 1})]
++        # Phase 1 (value-free) goes through the same backend method first, then the write.
++        backend.evaluate_in_frame.side_effect = [
++            json.dumps({"origin": STRIPE, "ancestors": [PAGE], "stamps": 1}), json.dumps({"filled": 1})]
 +        out = vault._eval_js_secret("t", vault._secret_script("secret-script", STRIPE, "n", PAGE), frame_id="f")
      assert out == {"success": True, "result": json.dumps({"filled": 1})}
      supervisor.assert_not_called()
      backend.evaluate.assert_not_called()
 diff --git a/tests/tools/test_vault_payment_iframe_page_backend.py b/tests/tools/test_vault_payment_iframe_page_backend.py
-index 3ce10601..a085e7ac 100644
+index 052cf52053..cc65eb46e1 100644
 --- a/tests/tools/test_vault_payment_iframe_page_backend.py
 +++ b/tests/tools/test_vault_payment_iframe_page_backend.py
-@@ -61,6 +61,8 @@ class FakeCamofox:
+@@ -46,6 +46,8 @@ class FakeCamofox:
+     def evaluate(self, task_id, expression, *, secret):
+         if "location.href" in expression:
+             return self.page_origin + "/checkout"
++        if "let stamps = 0" in expression:  # phase 1 of the write: no values
++            return json.dumps({"origin": self.page_origin, "ancestors": [], "stamps": 1})
+         if secret and "let landed = 0" in expression:  # the read-back: the page kept every value
+             return json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})
+         if "unstamped" in expression:
+@@ -65,6 +67,8 @@ class FakeCamofox:
          url, origin, ancestors, controls = self.frames[frame_id]
          if expression == vault._FRAME_CONTEXT_JS:
              return json.dumps({"origin": origin, "ancestors": ancestors})
-+        if "stamps" in expression and "data-hermes-vault-slot" in expression:  # phase 1 of the write: no values
++        if "let stamps = 0" in expression:  # phase 1 of the write: no values
 +            return json.dumps({"origin": origin, "ancestors": ancestors, "stamps": 1})
-         if secret:
-             self.writes.append((frame_id, expression))
-             self.secret_flags.append(secret)
-diff --git a/tools/browser_supervisor.py b/tools/browser_supervisor.py
-index 5f434d3e..c3da64d6 100644
---- a/tools/browser_supervisor.py
-+++ b/tools/browser_supervisor.py
-@@ -15,6 +15,7 @@ import asyncio
- import contextlib
- import json
- import logging
-+import secrets
- import threading
- import time
- from dataclasses import dataclass
-@@ -322,6 +323,58 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
-         except Exception as exc:
-             return _err(exc)
- 
-+    def evaluate_isolated(self, expression: str, *, frame_id: Optional[str] = None,
-+                          timeout: float = 10.0) -> dict[str, Any]:
-+        """Evaluate ``expression`` in a new CDP isolated world of the page's top frame (or of the
-+        out-of-process iframe ``frame_id``): same DOM, but none of the page's JavaScript. Page code can
-+        neither replace the built-ins the script calls nor observe it (``fn.caller``, hooked prototypes,
-+        a faked ``location``), so a secret-bearing script never runs where the page can reach it. The world
-+        gets a random name per call: Chromium hands back an existing world (and runs scripts another CDP
-+        client registered with addScriptToEvaluateOnNewDocument) for a name it has seen. No user gesture:
-+        a document the frame navigated to must not get user activation from a refused write.
+         if secret and "let landed = 0" in expression:  # the read-back: the frame kept every value
+             return json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})
+         if "unstamped" in expression:
+diff --git a/tests/tools/vault_isolated_fake.py b/tests/tools/vault_isolated_fake.py
+new file mode 100644
+index 0000000000..953a5de26b
+--- /dev/null
++++ b/tests/tools/vault_isolated_fake.py
+@@ -0,0 +1,38 @@
++"""Test helper (hyperhermes, hermes-vault-fill-isolated-world.patch): the isolated-world side of a fake supervisor.
 +
-+        The world belongs to the document the frame holds when it is created; if the frame navigates
-+        before the evaluation, the context is gone and the evaluation fails (nothing runs), and if it
-+        navigated just before, the script runs isolated in the new document and its own origin check
-+        refuses. Never falls back to the page's main world. Returns ``{"ok": True, "result"}`` (by value)
-+        or ``{"ok": False, "error"}``; the error never quotes the expression."""
-+        loop = self._loop
-+        if loop is None or not loop.is_running():
-+            return _fail("supervisor loop is not running")
-+        with self._state_lock:
-+            active, session_id = self._active, self._page_session_id
-+            if frame_id:
-+                frame = self._frames.get(frame_id)
-+                session_id = frame.cdp_session_id if frame and frame.is_oopif else None
-+        if not active:
-+            return _fail("supervisor is not active")
-+        if not session_id:
-+            return _fail("iframe session is no longer attached" if frame_id else "supervisor has no attached page session")
++Secret-path vault scripts run through ``CDPSupervisor.evaluate_isolated`` (a fresh isolated world, never the
++page's own), after a value-free phase-1 check. A fake supervisor that answers scripts in ``evaluate_runtime``
++gets the same answers on the isolated path by setting ``evaluate_isolated = isolated_like_runtime``: phase 1 is
++answered from the fake's own ``location.href`` (and its session pin), every other script is handed to the
++fake's ``evaluate_runtime`` (looked up at call time, so a test that replaces it on the instance still sees every
++script) without ``awaitPromise``, as the real isolated evaluation sends it.
++"""
 +
-+        async def _run() -> dict[str, Any]:
-+            tree = (await self._cdp("Page.getFrameTree", session_id=session_id, timeout=timeout))["result"]
-+            root = tree["frameTree"]["frame"]["id"]
-+            if frame_id and root != frame_id:
-+                return _fail("iframe session holds another frame")
-+            world = await self._cdp("Page.createIsolatedWorld",
-+                                    {"frameId": root, "worldName": "hermes-vault-" + secrets.token_hex(8),
-+                                     "grantUniveralAccess": False},
-+                                    session_id=session_id, timeout=timeout)
-+            context_id = world["result"]["executionContextId"]
-+            response = await self._cdp("Runtime.evaluate",
-+                                       {"expression": expression, "contextId": context_id, "returnByValue": True,
-+                                        "awaitPromise": False, "silent": True},
-+                                       session_id=session_id, timeout=timeout)
-+            payload = response.get("result", {})
-+            if payload.get("exceptionDetails"):
-+                return _fail("the isolated vault script threw")  # its text could quote the expression
-+            return {"ok": True, "result": payload.get("result", {}).get("value")}
++from __future__ import annotations
 +
-+        try:
-+            return _schedule(_run(), loop, timeout=timeout + 2)
-+        except (RuntimeError, TimeoutError, KeyError, TypeError) as exc:  # CDP error (e.g. context gone), timeout, odd reply
-+            return _fail(f"isolated evaluation failed ({type(exc).__name__})")
++from typing import Any, Optional
 +
-     def page_child_oopifs(self, *, timeout: float = 10.0) -> dict[str, Any]:
-         """Out-of-process iframes embedded DIRECTLY in the focused page's top document.
- 
++PHASE1_MARK = "let stamps = 0"
++
++
++def is_phase1(expression: str) -> bool:
++    return PHASE1_MARK in expression
++
++
++def phase1_answer(href: str, ancestors: Optional[list] = None) -> dict[str, Any]:
++    """What phase 1 reads in a document at ``href`` that still holds the inspection's stamps."""
++    from agent.vault_store import normalize_origin
++
++    return {"origin": normalize_origin(href), "ancestors": list(ancestors or []), "stamps": 1}
++
++
++def isolated_like_runtime(self, expression: str, *, session_id=None, frame_id=None, **kwargs) -> dict[str, Any]:
++    pin = {"session_id": session_id} if session_id is not None else {}
++    if is_phase1(expression):
++        res = self.evaluate_runtime("window.location.href", **pin)
++        if not res.get("ok"):
++            return res
++        href = str(res.get("result") or "").strip('"')
++        return {"ok": True, "result": phase1_answer(href), "document": res.get("document")}
++    kwargs.pop("await_promise", None)
++    return self.evaluate_runtime(expression, await_promise=False, **pin, **kwargs)
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 9bd7a2af..b55c4254 100644
+index 826458d322..9d9b36af97 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -37,7 +37,7 @@ import json
- import secrets
- import logging
+@@ -42,7 +42,7 @@ import time
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass
+-from typing import Any, Dict, Generator, Optional
++from typing import Any, Dict, Generator, NamedTuple, Optional
  import string
--from typing import Any, Dict, Optional
-+from typing import Any, Dict, NamedTuple, Optional
  
- from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
- 
-@@ -73,11 +73,17 @@ def _page_backend(task_id: str):
-     return backend_for_task(task_id)
+ from agent.vault_store import normalize_origin
+@@ -134,11 +134,17 @@ def _page_backend(task_id: str):
+     return active_page() or backend_for_task(task_id)
  
  
 +def _strict_secret_wrapper(expression: str) -> str:
 +    """Page errors stay in-page with fixed text; strict, so no function the script calls can reach it through
 +    ``.caller`` (the script holds the secret)."""
 +    return ('(() => { "use strict"; try { return (' + expression + "); } catch (_) { return "
-+            + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
++            + _PAGE_FILL_FAILED_JS + "; } })()")
 +
 +
  def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> dict[str, Any]:
      """Evaluate on a plugin page backend. On the secret path every failure gets fixed text."""
      if secret:
 -        expression = ("(() => { try { return (" + expression + "); } catch (_) { return "
--                      + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
+-                      + _PAGE_FILL_FAILED_JS + "; } })()")
 +        expression = _strict_secret_wrapper(expression)
      try:
          result = backend.evaluate(task_id, expression, secret=secret)
      except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
-@@ -94,8 +100,7 @@ def _page_frame_eval(backend: Any, task_id: str, frame_id: str, expression: str,
+@@ -155,8 +161,7 @@ def _page_frame_eval(backend: Any, task_id: str, frame_id: str, expression: str,
      """Evaluate inside one iframe of a plugin page backend's page (``child_frames``); same secret contract as
      :func:`_page_eval`: page errors stay in-page and any failure on the secret path gets fixed text."""
      if secret:
 -        expression = ("(() => { try { return (" + expression + "); } catch (_) { return "
--                      + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
+-                      + _PAGE_FILL_FAILED_JS + "; } })()")
 +        expression = _strict_secret_wrapper(expression)
      try:
          result = backend.evaluate_in_frame(task_id, frame_id, expression, secret=secret)
      except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
-@@ -152,6 +157,16 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
-     """Evaluate a SECRET-BEARING JS expression. Supervisor CDP-WS only.
-     ``frame_id`` targets one out-of-process iframe's session instead of the page.
- 
+@@ -304,7 +309,23 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
+     nothing is written. A plugin browser holding the task's page (no CDP endpoint) carries the
+     expression over its own transport instead; see ``agent.browser_page_backend``.
+     Inside a pinned block the script goes only to the checked channel (``_eval_channel``).
++
 +    Never in the page's own JavaScript world: over CDP the script runs in a new isolated world of the
 +    target frame (``CDPSupervisor.evaluate_isolated``), so page code can neither hook the built-ins it calls
 +    nor read it through ``fn.caller``; a plugin page backend must evaluate isolated as well (Camofox's
 +    page.evaluate runs in a sandbox; its vault routes assert that, see ``BrowserPageBackend``).
 +
-+    A fill script built by :func:`_secret_script` is written in two phases: a value-free script first
-+    asserts, in the same world, that the document is still on the bound origin (a card frame: still a
-+    direct child of the bound page) and still holds the inspection's stamps; the values are sent only when
-+    it passes, answered otherwise with ``{"refused": ...}`` as the write itself would.
-+
-     Fails closed: there is deliberately NO subprocess path, because that would
-     place the expression — and therefore the credential bytes — in argv,
-     visible to any process listing. When no supervisor session is available
-@@ -159,6 +174,10 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
-     nothing is written. A plugin browser holding the task's page (no CDP endpoint) carries the
-     expression over its own transport instead; see ``agent.browser_page_backend``.
++    A script that carries values (built by :func:`_secret_script`) is sent in two phases: a value-free
++    script first asserts, in the same world, that the document is still on the bound origin (a card frame:
++    still a direct child of the bound page) and still holds the inspection's stamps; the values are sent
++    only when it passes, answered otherwise with ``{"refused": ...}`` as the write itself would. A
++    value-free script (:func:`_value_free`: a focus check, a clear, an origin check) skips phase 1 but still
++    runs isolated. A bare string is refused: every caller must say which it is.
      """
 +    check = getattr(expression, "check", None)
 +    if check is None:
-+        # Every vault write carries its phase-1 check (_secret_script); a bare string is a caller bug.
++        # Every secret-path script carries its phase-1 check (or says it holds no values); a bare string is a bug.
 +        return {"success": False, "error_type": "eval_failed", "error": "vault write without its origin check refused"}
-     page = _page_backend(task_id)
-     supervisor = None
-     if page is None:
-@@ -190,10 +209,25 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
-             return {"success": False, "error_type": "human_has_control", "error": str(exc)}
+     page, session, refusal = _eval_channel(task_id)
+     if refusal is not None:
+         return refusal
+@@ -331,13 +352,37 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
+         return taken
  
      if page is not None:
 +        # Phase 1 (value-free) on the secret path of the backend, which runs it isolated like the write
 +        # (BrowserPageBackend; Camofox: the vault-frames plugin's routes).
-+        refused = _precheck_failure(
-+            (lambda js: page.evaluate_in_frame(task_id, frame_id, js, secret=True)) if frame_id
-+            else (lambda js: page.evaluate(task_id, js, secret=True)), check)
-+        if refused is not None:
-+            return {"success": True, "result": json.dumps(refused)}
++        if check is not _NO_VALUES:
++            refused = _precheck_failure(
++                (lambda js: page.evaluate_in_frame(task_id, frame_id, js, secret=True)) if frame_id
++                else (lambda js: page.evaluate(task_id, js, secret=True)), check)
++            if refused is not None:
++                return {"success": True, "result": refused}
          if frame_id:
-             return _page_frame_eval(page, task_id, frame_id, expression, secret=True)
-         return _page_eval(page, task_id, expression, secret=True)
--    sup = supervisor.evaluate_runtime(expression, frame_id=frame_id) if frame_id else supervisor.evaluate_runtime(expression)
+-            return _page_frame_eval(page, task_id, frame_id, expression, secret=True)
+-        return _page_eval(page, task_id, expression, secret=True)
++            return _page_frame_eval(page, task_id, frame_id, str(expression), secret=True)
++        return _page_eval(page, task_id, str(expression), secret=True)
+     assert supervisor is not None
 +
-+    # Phase 1 (value-free) in an isolated world of the same frame.
-+    def _isolated_value(js: str) -> Any:
-+        res = supervisor.evaluate_isolated(js, frame_id=frame_id) if frame_id else supervisor.evaluate_isolated(js)
-+        return res.get("result") if res.get("ok") else None
-+    refused = _precheck_failure(_isolated_value, check)
-+    if refused is not None:
-+        return {"success": True, "result": json.dumps(refused)}
-+    sup = supervisor.evaluate_isolated(expression, frame_id=frame_id) if frame_id else supervisor.evaluate_isolated(expression)
-     if sup.get("ok"):
-         return {"success": True, "result": sup.get("result")}
-     return {
-@@ -236,6 +270,8 @@ def _current_page_origin(task_id: str) -> Optional[str]:
- # top-level fill. Stripe is verified live; Braintree and Adyen use the same direct-child embedding.
- # hyperhermes adds Adyen's regional live hosts and Square's Web Payments SDK card frame (production and
- # sandbox), which #140788 names; each is a processor-owned origin serving only the processor's own frames.
-+# Square: its Web Payments SDK docs name these hosts as the SDK's only script and frame-src origins
++    def _isolated(js: str) -> dict[str, Any]:
++        kwargs: dict[str, Any] = {}
++        if session is not None:
++            kwargs["session_id"] = session
++        if frame_id:
++            kwargs["frame_id"] = frame_id
++        return supervisor.evaluate_isolated(js, **kwargs)
++
+     try:
+-        sup = (supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, frame_id=frame_id)
+-               if frame_id else supervisor.evaluate_runtime(expression, session_id=session, await_promise=False))
++        # Phase 1 (value-free) in an isolated world of the same frame.
++        if check is not _NO_VALUES:
++            def _isolated_value(js: str) -> Any:
++                res = _isolated(js)
++                return res.get("result") if res.get("ok") else None
++            refused = _precheck_failure(_isolated_value, check)
++            if refused is not None:
++                return {"success": True, "result": refused}
++        sup = _isolated(str(expression))
+     except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
+         logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
+         return {"success": False, "error_type": "eval_failed",
+@@ -408,6 +453,8 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
+             + json.dumps(selector) + ", " + shown + ")")
+ 
+ 
++# Square: its Web Payments SDK docs name its hosts as the SDK's only script and frame-src origins
 +# (https://developer.squareup.com/docs/web-payments/content-security-policy); merchants host nothing there.
- PAYMENT_FRAME_ORIGINS = frozenset({
-     "https://js.stripe.com",
-     "https://assets.braintreegateway.com",
-@@ -293,11 +329,15 @@ def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
+ # Hosted card-field providers. A payment item saved for a merchant origin may also be written into one of
+ # these providers' iframes, but only when that iframe is embedded DIRECTLY in the merchant page (its sole
+ # ancestor origin is the item's bound origin), re-checked inside the iframe in the same script as the write.
+@@ -455,11 +502,16 @@ def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
      supervisor = _ensure_supervisor(task_id)  # None when no supervisor can attach
      if supervisor is None:
          return {"success": False, "error": "supervisor required"}
--    res = supervisor.evaluate_runtime(expression, frame_id=frame_id)
+-    res = supervisor.evaluate_runtime(expression, session_id=session, await_promise=False, frame_id=frame_id)
 +    # Isolated world: the frame's page code could otherwise fake what decides whether it gets a card
-+    # (Array.from over ancestorOrigins, the inspection's DOM reads).
-+    res = supervisor.evaluate_isolated(expression, frame_id=frame_id)
++    # (the ancestry read, the inspection's DOM reads).
++    kwargs: dict[str, Any] = {"frame_id": frame_id}
++    if session is not None:
++        kwargs["session_id"] = session
++    res = supervisor.evaluate_isolated(expression, **kwargs)
      return {"success": bool(res.get("ok")), "result": res.get("result"), "error": res.get("error")}
  
  
--_FRAME_CONTEXT_JS = "JSON.stringify({origin: location.origin, ancestors: Array.from(location.ancestorOrigins || [])})"
-+_FRAME_CONTEXT_JS = ('(() => { "use strict"; const l = window.location, a = l.ancestorOrigins, ancestors = []; '
-+                     'for (let i = 0; a && i < a.length; i++) ancestors.push(a[i]); '
-+                     'return JSON.stringify({origin: l.origin, ancestors}); })()')
- 
- 
- def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
-@@ -339,13 +379,78 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
- 
- def _guard_frame_ancestry(expression: str, page_origin: str) -> str:
-     """Wrap a fill script so it writes nothing unless the iframe is still a direct child of ``page_origin``
--    (checked inside the iframe, synchronously before the write)."""
--    return ("(() => { const a = Array.from(location.ancestorOrigins || []); "
--            f"if (a.length !== 1 || a[0] !== {json.dumps(page_origin)}) "
--            "return JSON.stringify({refused: 'origin_changed', found: a.join(' < ')}); "
-+    (checked inside the iframe, synchronously before the write).
-+
-+    Strict, and no function is called before the check (property reads of ``location`` only; the refusal
-+    is a plain object): even if this ran in the frame's own world, no page-replaced built-in could reach
-+    the script's source (and with it the card) through ``.caller``. It runs in an isolated world anyway."""
-+    return ('(() => { "use strict"; const a = window.location.ancestorOrigins; '
-+            f"if (!a || a.length !== 1 || a[0] !== {json.dumps(page_origin)}) {{ "
-+            "let found = ''; for (let i = 0; a && i < a.length; i++) found += (i ? ' < ' : '') + a[i]; "
-+            "return {refused: 'origin_changed', found}; } "
+-# Read inside a frame: its own origin and its ancestry. Strict; no call before the reads.
++# Read inside a frame (in an isolated world): its own origin and its ancestry. Strict; no call before the reads.
+ _FRAME_CONTEXT_JS = ('(() => { "use strict"; const l = window.location, a = l.ancestorOrigins, ancestors = []; '
+                      'for (let i = 0; a && i < a.length; i++) ancestors.push(a[i]); '
+                      'return JSON.stringify({origin: l.origin, ancestors}); })()')
+@@ -523,6 +575,89 @@ def _guard_frame_ancestry(expression: str, page_origin: str) -> str:
              "return " + expression + "; })()")
  
  
@@ -895,16 +1111,15 @@ index 9bd7a2af..b55c4254 100644
 +  "use strict";
 +  const l = window.location, a = l.ancestorOrigins, ancestors = [];
 +  for (let i = 0; a && i < a.length; i++) ancestors.push(a[i]);
-+  const prefix = __NONCE__ + ":";
++  const slot = "data-hermes-vault-slot-" + __NONCE__;
 +  let stamps = 0;
 +  (function walk(root) {
 +    for (const e of root.querySelectorAll("*")) {
-+      const v = e.getAttribute("data-hermes-vault-slot");
-+      if (v && v.startsWith(prefix)) stamps += 1;
++      if (e.hasAttribute(slot)) stamps += 1;
 +      if (e.shadowRoot) walk(e.shadowRoot);
 +    }
 +  })(document);
-+  return JSON.stringify({ origin: l.origin, ancestors, stamps });
++  return { __proto__: null, origin: l.origin, ancestors, stamps };
 +})()"""
 +
 +
@@ -916,8 +1131,12 @@ index 9bd7a2af..b55c4254 100644
 +    nonce: str
 +
 +
++# The "check" of a script that carries no value (focus, clear, origin check): isolated, no phase 1.
++_NO_VALUES = _WriteCheck("", None, "")
++
++
 +class _SecretScript(str):
-+    """A secret-bearing fill script with the phase-1 check :func:`_eval_js_secret` runs before sending it."""
++    """A secret-path script with the phase-1 check :func:`_eval_js_secret` runs before sending it."""
 +    check: _WriteCheck
 +
 +
@@ -927,9 +1146,16 @@ index 9bd7a2af..b55c4254 100644
 +    return script
 +
 +
++def _value_free(expression: str) -> _SecretScript:
++    script = _SecretScript(expression)
++    script.check = _NO_VALUES
++    return script
++
++
 +def _precheck_failure(evaluate, check: _WriteCheck) -> Optional[dict[str, Any]]:
 +    """Phase 1 (no values, through ``evaluate``: the transport and world of the write): None when the write
-+    may go ahead, else ``{"refused": "origin_changed", "found"}`` or ``{"refused": "fields_changed"}``."""
++    may go ahead, else ``{"refused": "origin_changed", "found"}``, ``{"refused": "fields_changed"}`` or
++    ``{"refused": "check_failed"}``."""
 +    try:
 +        res = evaluate(_PRECHECK_JS_TEMPLATE.replace("__NONCE__", json.dumps(check.nonce)))
 +    except Exception:  # health: allow BLE001 -- a failed check refuses the write
@@ -947,10 +1173,23 @@ index 9bd7a2af..b55c4254 100644
 +    return None
 +
 +
- def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[str, Any]:
-     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
-     BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
-@@ -557,7 +662,8 @@ def browser_vault_create_login(identifier: str, label: str = "", task_id: Option
++def _write_refusal(parsed: Any, filled: int = 0) -> Optional[dict[str, Any]]:
++    """The refusal for a phase-1 verdict other than origin_changed (which each caller words itself)."""
++    if not isinstance(parsed, dict) or parsed.get("refused") in (None, "origin_changed"):
++        return None
++    tail = "Nothing was written." if not filled else "Fields written before this point stay filled."
++    if parsed["refused"] == "check_failed":
++        return {"success": False, "error_type": "eval_failed", "filled_fields": filled,
++                "error": "Could not check the page before the fill. " + tail}
++    return {"success": False, "error_type": "fields_changed", "filled_fields": filled,
++            "error": ("The form changed before the fill could run (the inspected fields are gone). " + tail
++                      + " Call browser_vault action=fill again.")}
++
++
+ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
+     """Point the supervisor's page session at the open tab on one of ``origins`` that holds a ``kind``
+     form (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is
+@@ -842,7 +977,8 @@ def _create_login_on_page(identifier: str, label: str, origin: str, effective_ta
      register_vault_redaction_value(secret["password"])
      fills = [{"index": c.control.index, "token": "new-password", "value": secret["password"]} for c in targets]
      try:
@@ -960,7 +1199,18 @@ index 9bd7a2af..b55c4254 100644
      except Exception as exc:
          result = {"success": False, "error": str(exc)}
      if not result.get("success"):
-@@ -643,7 +749,8 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+@@ -861,6 +997,10 @@ def _create_login_on_page(identifier: str, label: str, origin: str, effective_ta
+         if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
+             return json.dumps({"success": False, "error_type": "origin_changed",
+                                "error": "The page navigated before the password could be entered. Nothing was written or saved."})
++        refused = _write_refusal(parsed)
++        if refused is not None:  # phase 1 refused: the password never reached the page
++            refused["error"] += " Nothing was saved."
++            return json.dumps(refused)
+         return json.dumps({"success": False, "error": "The password fields could not be filled. Nothing was saved."})
+     return json.dumps({"success": True, "handle": meta.id, "origin": origin, "identifier": identifier,
+                        "identifier_type": id_type, "filled_fields": filled,
+@@ -939,7 +1079,8 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
      def write(code: str, source: str) -> str:
          register_vault_redaction_value(code)
          fills = build_otp_fills(otp_controls, code)
@@ -969,8 +1219,8 @@ index 9bd7a2af..b55c4254 100644
 +            build_fill_js(fills, expected_origin=origin, nonce=nonce), origin, nonce))
          del code
          if not result.get("success"):
-             return json.dumps({"success": False, "error": str(result.get("error") or "fill failed")[:200]})
-@@ -652,6 +759,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+             failed = {"success": False, "error": str(result.get("error") or "fill failed")[:200]}
+@@ -951,6 +1092,9 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
              parsed = _parse_json_result(parsed)
          if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
              return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
@@ -980,65 +1230,129 @@ index 9bd7a2af..b55c4254 100644
          filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
          return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
                             "next": "Submit the form (many sites auto-submit when the last digit lands)."})
-@@ -718,7 +828,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
-         inspected = _inspect_page(effective_task_id, meta.kind, page_origin)
+@@ -1031,7 +1175,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+                 inspected = _inspect_page(effective_task_id, meta.kind, pre_nonce, page.origin)
          if isinstance(inspected, dict):
              return json.dumps(inspected)
--        if not _confirm_payment_fill(meta.label, page_origin):
-+        consented_frames = sorted({t[1] for t in inspected[2]})
-+        if not _confirm_payment_fill(meta.label, page_origin, consented_frames):
+-        if not _confirm_payment_fill(meta.label, page.origin):
++        consented_frames = sorted({t[1] for t in inspected[3]})
++        if not _confirm_payment_fill(meta.label, page.origin, consented_frames):
              return json.dumps({"success": False, "error_type": "payment_declined",
                                 "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
  
-@@ -726,7 +837,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
-         refusal = snapshot_refusal(backend, handle, meta, page_origin)
-         if refusal is not None:
+@@ -1041,7 +1186,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
              return json.dumps(refusal)
--        return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id)
-+        return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id,
-+                                consented_frames if meta.kind == "payment" else None)
+         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
+         with _stamps_removed(effective_task_id, nonce):
+-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier)
++            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
++                                    consented_frames=consented_frames if meta.kind == "payment" else None)
  
  
- def _inspect_page(task_id: str, kind: str, page_origin: str) -> tuple[str, list[Any], list[Any]] | dict[str, Any]:
-@@ -768,9 +880,11 @@ def _inspect_page(task_id: str, kind: str, page_origin: str) -> tuple[str, list[
-     return nonce, classified, frame_targets
+ def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
+@@ -1185,7 +1331,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
  
+     # The page that holds the stamps must still be the bound origin: the supervisor's tab can
+     # have navigated between the inspection and the first keystroke.
+-    origin = _script(build_origin_check_js(page_origin))
++    origin = _script(_value_free(build_origin_check_js(page_origin)))
+     if not isinstance(origin, dict) or origin.get("refused") == "origin_changed":
+         found = origin.get("found") if isinstance(origin, dict) else None
+         return _abort("origin_changed",
+@@ -1195,7 +1341,8 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
+     filled = 0
+     # The password and non-text controls (select, checkbox, radio) go by the JS write.
+     if js_fills:
+-        js_result = _script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce))
++        js_result = _script(_secret_script(build_fill_js(js_fills, expected_origin=page_origin, nonce=nonce),
++                                           page_origin, nonce))
+         if not isinstance(js_result, dict):
+             return _abort("fill_unverified", "The page could not be written to; nothing was filled.")
+         if js_result.get("refused") == "origin_changed":
+@@ -1203,6 +1350,9 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
+                           f"Refused: the page navigated away from the bound origin ({page_origin}) "
+                           f"before the fill could run (now on {js_result.get('found') or 'unknown'}). "
+                           "Nothing was written.")
++        refused = _write_refusal(js_result)
++        if refused is not None:
++            return _abort(refused["error_type"], refused["error"])
+         filled += int(js_result.get("filled", 0) or 0)
  
--def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str) -> str:
-+def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-+                     consented_frames: Optional[list[str]] = None) -> str:
-     """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
--    after the origin guard passed."""
-+    after the origin guard passed. A card goes only into processor frames the user consented to
-+    (``consented_frames``, named in the prompt)."""
-     from agent.redact import register_vault_redaction_value
-     from agent.vault_login_classifier import select_password_fill
-     from agent.vault_backends import UnlockRequired
-@@ -780,6 +894,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     if isinstance(inspected, dict):
-         return json.dumps(inspected)
-     nonce, classified, frame_targets = inspected
-+    if consented_frames is not None and {t[1] for t in frame_targets} - set(consented_frames):
-+        return json.dumps({"success": False, "error_type": "frames_changed",
-+                           "error": ("The checkout's payment processor frames changed after you confirmed. Nothing "
-+                                     "was written. Call browser_vault action=fill again to confirm the new ones.")})
+     def _type_field(f: dict[str, Any]) -> Optional[dict[str, Any]]:
+@@ -1211,7 +1361,8 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
+         Returns ``None`` when the field holds exactly the value we typed, or a finished refusal.
+         """
+         def _verify() -> Any:
+-            return _script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False))
++            return _script(_secret_script(build_fill_verify_js([f], nonce=nonce, expected_origin=page_origin, unstamp=False),
++                                          page_origin, nonce))
  
-     # ── Resolve secret and fill (secret never enters any logged string) ─────
-     frame_fills: list[_FrameFill] = []
-@@ -806,8 +924,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
-         register_vault_redaction_value(value)
-     if meta.kind == "payment":
--        # Card fields (a provider frame especially) show the number grouped: "4242 4242 4242 4242".
--        for value in _grouped_card_numbers(secret.get("card_number")):
-+        # Card fields (a provider frame especially) show the number grouped ("4242 4242 4242 4242") and the
-+        # expiry combined ("12/34", what a cc-exp field holds).
-+        for value in _grouped_card_numbers(secret.get("card_number")) + _combined_expiries(secret):
-             register_vault_redaction_value(value)
+         def _holds(checked: Any) -> bool:
+             return (isinstance(checked, dict)
+@@ -1222,7 +1373,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
+             return _assert_focus(refocus=refocus) or _insert(text, last["document"])
  
-     writes = _fill_writes(fills, frame_fills, page_origin, nonce)
-@@ -828,18 +947,35 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     return json.dumps(out)
+         def _assert_focus(*, refocus: bool = True) -> Optional[dict[str, Any]]:
+-            focus = _script(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus))
++            focus = _script(_value_free(build_focus_js([f], nonce, expected_origin=page_origin, refocus=refocus)))
+             if isinstance(focus, dict) and focus.get("focused") == f["index"]:
+                 return None
+             if isinstance(focus, dict) and focus.get("refused") == "frame_on_page":
+@@ -1256,7 +1407,7 @@ def _trusted_typing_fill(supervisor: Any, task_id: str, type_fills: list[dict[st
+         # the way a person does, then read it back again.
+         # Focus is asserted before EVERY key: a page can move it after the first one, and the rest
+         # of the value would land in whatever took it. Only the first key may (re)focus the field.
+-        _script(build_clear_js([f], nonce, expected_origin=page_origin))
++        _script(_value_free(build_clear_js([f], nonce, expected_origin=page_origin)))
+         for position, char in enumerate(str(f["value"])):
+             aborted = _focused_insert(char, refocus=position == 0)
+             if aborted:
+@@ -1327,7 +1478,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
+     from agent.vault_login_classifier import build_fill_js
+     from agent.vault_store import scrub_secret_from_text
+ 
+-    fill_result = _eval_js_secret(task_id, build_fill_js(fills, expected_origin=page_origin, nonce=nonce))
++    fill_result = _eval_js_secret(task_id, _secret_script(build_fill_js(fills, expected_origin=page_origin, nonce=nonce),
++                                                          page_origin, nonce))
+     if not fill_result.get("success"):
+         out = {"success": False, "error": scrub_secret_from_text(str(fill_result.get("error") or "fill failed"), secret)}
+         if fill_result.get("error_type"):
+@@ -1341,6 +1493,9 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
+                 "error": ("Refused: the page navigated away from the bound origin "
+                           f"({page_origin}) before the fill could run "
+                           f"(now on {parsed.get('found') or 'unknown'}). Nothing was written.")}
++    refused = _write_refusal(parsed)
++    if refused is not None:
++        return refused
+     wrote = int(parsed.get("filled", 0) or 0) if isinstance(parsed, dict) else 0
+     if not wrote:
+         return {"success": False, "error_type": "fill_not_written", "filled_fields": 0,
+@@ -1368,10 +1523,11 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+ 
+     def _verify_script() -> dict[str, Any]:
+         if frame is None:
+-            return _eval_js_secret(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin,
+-                                                                 unstamp=False))
++            return _eval_js_secret(task_id, _secret_script(
++                build_fill_verify_js(fills, nonce=nonce, expected_origin=page_origin, unstamp=False), page_origin, nonce))
+         script = build_fill_verify_js(fills, nonce=nonce, expected_origin=frame[1], unstamp=False)
+-        return _eval_js_secret(task_id, _guard_frame_ancestry(script, page_origin), frame_id=frame[0])
++        return _eval_js_secret(task_id, _secret_script(_guard_frame_ancestry(script, page_origin), frame[1], nonce,
++                                                       page_origin), frame_id=frame[0])
+ 
+     expected = len(fills)
+     started = time.monotonic()
+@@ -1392,7 +1548,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+             return {"success": False, "error_type": "origin_changed", "filled_fields": 0,
+                     "error": (f"The page left the bound origin ({where}) before the fill could be read "
+                               f"back (now on {verified.get('found') or 'unknown'}); treating it as failed.")}
+-        if not isinstance(verified, dict):
++        if not isinstance(verified, dict) or verified.get("refused") == "check_failed":
+             return {"success": False, "error_type": "fill_unverified", "filled_fields": 0,
+                     "error": "The page could not be read back; treating the fill as failed rather than claiming it landed."}
+         landed = int(verified.get("landed", 0) or 0)
+@@ -1466,18 +1622,35 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
+     return raw_controls, classified, type_by_index, frame_targets
  
  
 +# Card number layouts other than plain groups of four, by length: Amex 4-6-5, Diners 4-6-4, 19-digit
@@ -1077,68 +1391,66 @@ index 9bd7a2af..b55c4254 100644
  def _classify_controls(raw_controls: list, classify) -> list:
      from agent.vault_login_classifier import LoginControl
  
-@@ -892,16 +1028,17 @@ def _select_checkout_fills_with_frames(classified: list, frame_targets: list[_Fr
+@@ -1543,7 +1716,8 @@ def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret:
+     frame_id, frame_origin, frame_nonce, selected = frame_fill
+     expression = _guard_frame_ancestry(build_fill_js(selected, expected_origin=frame_origin, nonce=frame_nonce),
+                                        page_origin)
+-    result = _eval_js_secret(task_id, expression, frame_id=frame_id)
++    result = _eval_js_secret(task_id, _secret_script(expression, frame_origin, frame_nonce, page_origin),
++                             frame_id=frame_id)
+     if not result.get("success"):
+         out = {"success": False, "filled_fields": filled,
+                "error": scrub_secret_from_text(str(result.get("error") or "fill failed"), secret)}
+@@ -1558,6 +1732,9 @@ def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret:
+                 "error": (f"Refused: the page moved away from the {frame_origin} card frame embedded directly in "
+                           f"{page_origin} before the fill could run (now on {parsed.get('found') or 'unknown'}). "
+                           + ("Nothing was written." if not filled else "Fields written before this point stay filled."))}
++    refused = _write_refusal(parsed, filled)
++    if refused is not None:
++        return refused
+     if not (int(parsed.get("filled", 0) or 0) if isinstance(parsed, dict) else 0):
+         return {"success": False, "error_type": "fill_not_written", "filled_fields": filled,
+                 "error": f"No field of the {frame_origin} card frame accepted the write."}
+@@ -1565,10 +1742,12 @@ def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret:
  
  
- def _fill_writes(fills: list, frame_fills: list[_FrameFill], page_origin: str,
--                 nonce: str) -> list[tuple[str, Optional[str], str]]:
--    """``(expression, frame_id, origin the write is bound to)``: the page itself first, then provider iframes."""
-+                 nonce: str) -> list[tuple[str, Optional[str], str, str]]:
-+    """``(expression, frame_id, origin the write is bound to, nonce)``: the page itself first, then provider
-+    iframes."""
-     from agent.vault_login_classifier import build_fill_js
+ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
+-                     nonce: str, with_identifier: bool = False) -> str:
++                     nonce: str, with_identifier: bool = False, *,
++                     consented_frames: Optional[list[str]] = None) -> str:
+     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
+     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
+-    login's (non-secret) identifier."""
++    login's (non-secret) identifier. A card goes only into processor frames the user consented to
++    (``consented_frames``, named in the prompt)."""
+     from agent.redact import register_vault_redaction_value
+     from agent.vault_login_classifier import select_password_fill
+     from agent.vault_backends import UnlockRequired
+@@ -1578,6 +1757,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     if isinstance(inspected, dict):
+         return json.dumps(inspected)
+     raw_controls, classified, type_by_index, frame_targets = inspected
++    if consented_frames is not None and {t[1] for t in frame_targets} - set(consented_frames):
++        return json.dumps({"success": False, "error_type": "frames_changed",
++                           "error": ("The checkout's payment processor frames changed after you confirmed. Nothing "
++                                     "was written. Call browser_vault action=fill again to confirm the new ones.")})
  
--    writes: list[tuple[str, Optional[str], str]] = []
-+    writes: list[tuple[str, Optional[str], str, str]] = []
-     if fills:
--        writes.append((build_fill_js(fills, expected_origin=page_origin, nonce=nonce), None, page_origin))
-+        writes.append((build_fill_js(fills, expected_origin=page_origin, nonce=nonce), None, page_origin, nonce))
-     for frame_id, frame_origin, frame_nonce, selected in frame_fills:
-         expression = build_fill_js(selected, expected_origin=frame_origin, nonce=frame_nonce)
--        writes.append((_guard_frame_ancestry(expression, page_origin), frame_id, frame_origin))
-+        writes.append((_guard_frame_ancestry(expression, page_origin), frame_id, frame_origin, frame_nonce))
-     return writes
+     # ── Resolve secret and fill (secret never enters any logged string) ─────
+     identifier_fill: list[dict[str, Any]] = []
+@@ -1609,8 +1792,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
+         register_vault_redaction_value(value)
+     if meta.kind == "payment":
+-        # Card fields (a provider frame especially) show the number grouped: "4242 4242 4242 4242".
+-        for value in _grouped_card_numbers(secret.get("card_number")):
++        # Card fields (a provider frame especially) show the number grouped ("4242 4242 4242 4242") and the
++        # expiry combined ("12/34", what a cc-exp field holds).
++        for value in _grouped_card_numbers(secret.get("card_number")) + _combined_expiries(secret):
+             register_vault_redaction_value(value)
  
- 
-@@ -920,16 +1057,18 @@ def _origin_changed_refusal(found: Any, frame_bound: Optional[str], page_origin:
-     }
- 
- 
--def _run_fill_writes(task_id: str, writes: list[tuple[str, Optional[str], str]], secret: dict,
-+def _run_fill_writes(task_id: str, writes: list[tuple[str, Optional[str], str, str]], secret: dict,
-                      page_origin: str) -> tuple[int, Optional[dict]]:
--    """Run each write in order. Returns ``(filled, None)``, or ``(filled so far, refusal)`` at the first failure."""
-+    """Run each write in order, each after its value-free phase-1 check. Returns ``(filled, None)``, or
-+    ``(filled so far, refusal)`` at the first failure."""
-     from agent.vault_store import scrub_secret_from_text
- 
-     filled = 0
--    for expression, frame_id, bound in writes:
-+    for expression, frame_id, bound, write_nonce in writes:
-+        script = _secret_script(expression, bound, write_nonce, page_origin if frame_id else None)
-         try:
--            fill_result = (_eval_js_secret(task_id, expression, frame_id=frame_id) if frame_id
--                           else _eval_js_secret(task_id, expression))
-+            fill_result = (_eval_js_secret(task_id, script, frame_id=frame_id) if frame_id
-+                           else _eval_js_secret(task_id, script))
-         except Exception as exc:  # health: allow BLE001 -- the expression holds the secret, so no traceback is logged; the text is scrubbed into a refusal
-             return filled, {"success": False, "error": scrub_secret_from_text(str(exc), secret), "filled_fields": filled}
-         if not fill_result.get("success"):
-@@ -943,20 +1082,32 @@ def _run_fill_writes(task_id: str, writes: list[tuple[str, Optional[str], str]],
-             parsed = _parse_json_result(parsed)
-         if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
-             return filled, _origin_changed_refusal(parsed.get("found"), bound if frame_id else None, page_origin, filled)
-+        if isinstance(parsed, dict) and parsed.get("refused") == "check_failed":
-+            return filled, {"success": False, "error_type": "eval_failed", "filled_fields": filled,
-+                            "error": ("Could not check the page before the fill. "
-+                                      + ("Nothing was written." if not filled else "Fields written before this point stay filled."))}
-+        if isinstance(parsed, dict) and parsed.get("refused"):
-+            return filled, {"success": False, "error_type": "fields_changed", "filled_fields": filled,
-+                            "error": ("The form changed before the fill could run (the inspected fields are gone). "
-+                                      + ("Nothing was written." if not filled else "Fields written before this point stay filled.")
-+                                      + " Call browser_vault action=fill again.")}
-         filled += int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
-     return filled, None
+     # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
+@@ -1684,16 +1868,19 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+             "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
  
  
 -def _confirm_payment_fill(label: str, origin: str) -> bool:
@@ -1148,7 +1460,7 @@ index 9bd7a2af..b55c4254 100644
 -    round-trip or CLI panel); headless sessions cannot confirm and the fill is refused."""
 +    round-trip or CLI panel); headless sessions cannot confirm and the fill is refused. Names the payment
 +    processor frame origin(s) that will receive card fields, when any."""
-     from tools.approval_prompt import request_elicitation_consent
+     from approval.prompt import request_elicitation_consent
  
 +    frames = (" Card fields go into the payment processor's frame from " + ", ".join(frame_origins) + "."
 +              if frame_origins else "")

@@ -20,26 +20,9 @@ requeued (children never drain). Handed-off processes are re-owned by
 the parent and still notify it; the parent's own processes are
 unchanged; the opt-in flag still surfaces child processes.
 
-diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
-index 24e9b63a..a28c2f1d 100644
---- a/tui_gateway/session_notifications.py
-+++ b/tui_gateway/session_notifications.py
-@@ -643,6 +643,12 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
-         return True
-     if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
-         return True
-+    # A subagent's own process carries its parent's session_key, so the parent's poller owns it: apply the same
-+    # child-process policy as every other drain (delegation.surface_child_process_notifications, default off).
-+    # Dropped, not requeued — children never drain. Handed-off processes are re-owned by the parent and pass.
-+    from tools.process_registry_notifications import should_surface_notification
-+    if not should_surface_notification(evt):
-+        return True
-     text = fmt(evt)
-     if not text:
-         return True
 diff --git a/tests/tui_gateway/test_subagent_process_notice_stays_out_of_parent.py b/tests/tui_gateway/test_subagent_process_notice_stays_out_of_parent.py
 new file mode 100644
-index 00000000..3e38a067
+index 0000000000..315a8b376b
 --- /dev/null
 +++ b/tests/tui_gateway/test_subagent_process_notice_stays_out_of_parent.py
 @@ -0,0 +1,57 @@
@@ -71,8 +54,8 @@ index 00000000..3e38a067
 +@pytest.fixture
 +def surface(monkeypatch):
 +    submits: list = []
-+    monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda evt, consumer: "claimed")
-+    monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda *a, **k: None)
++    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda evt, consumer: "claimed")
++    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda *a, **k: None)
 +    monkeypatch.setattr(server, "_run_prompt_submit", lambda rid, sid, session, text, **kw: submits.append(text))
 +    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
 +    monkeypatch.setattr(server, "_notification_event_belongs_elsewhere", lambda sid, session, evt: False)
@@ -82,7 +65,7 @@ index 00000000..3e38a067
 +
 +
 +def _run(events, monkeypatch, surface_child):
-+    from tools.process_registry import ProcessRegistry
++    from terminal_backends.process_registry import ProcessRegistry
 +    monkeypatch.setattr(ProcessRegistry, "_surface_child_process_notifications", staticmethod(lambda: surface_child))
 +    session = {"history_lock": threading.RLock(), "running": False, "history": [], "agent": None}
 +    registry = SimpleNamespace(completion_queue=queue.Queue(), is_completion_consumed=lambda session_id: False)
@@ -100,3 +83,20 @@ index 00000000..3e38a067
 +
 +def test_opt_in_flag_still_surfaces_child_processes(surface, monkeypatch):
 +    assert _run([CHILD, PARENT], monkeypatch, surface_child=True) == ["proc_child", "proc_parent"]
+diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
+index d5bbb61cd4..ed3ee7ac0d 100644
+--- a/tui_gateway/session_notifications.py
++++ b/tui_gateway/session_notifications.py
+@@ -711,6 +711,12 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
+         return True
+     if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
+         return True
++    # A subagent's own process carries its parent's session_key, so the parent's poller owns it: apply the same
++    # child-process policy as every other drain (delegation.surface_child_process_notifications, default off).
++    # Dropped, not requeued — children never drain. Handed-off processes are re-owned by the parent and pass.
++    from agent.completion_notices.rendering import should_surface_notification
++    if not should_surface_notification(evt):
++        return True
+     text = fmt(evt)
+     if not text:
+         return True

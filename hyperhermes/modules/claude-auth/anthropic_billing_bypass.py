@@ -1767,9 +1767,11 @@ def _rl_interrupted(agent: Any) -> bool:
     if getattr(agent, "_interrupt_requested", False):
         return True
     try:
-        from tools.interrupt import is_interrupted as _is_int  # type: ignore
+        # hermes v1: tools.interrupt moved into tools.context (the old name is only a
+        # compat alias), and is_interrupted() takes no thread id any more.
+        from tools.context import is_interrupted as _is_int, is_thread_interrupted  # type: ignore
         tid = getattr(agent, "_execution_thread_id", None)
-        return bool(_is_int(tid)) if tid is not None else bool(_is_int())
+        return bool(is_thread_interrupted(tid)) if tid is not None else bool(_is_int())
     except Exception:
         return False
 

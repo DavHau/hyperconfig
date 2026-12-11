@@ -326,8 +326,9 @@ pkgs.testers.runNixOSTest (
               "\"from hermes_state import SessionDB; from pathlib import Path; import os; "
               "db = SessionDB(Path(os.environ['HERMES_HOME']) / 'state.db'); "
               "db.create_session(session_id='etag-chat', source='desktop'); "
-              "db.append_messages_batch('etag-chat', [{'role': 'user', 'content': 'hello ' * 200}, "
-              "{'role': 'assistant', 'content': 'hi'}]); db.close()\""
+              # hermes v1's SessionDB stand-in (hermes_state.py) keeps append_message only.
+              "db.append_message('etag-chat', 'user', 'hello ' * 200); "
+              "db.append_message('etag-chat', 'assistant', 'hi'); db.close()\""
           )
 
       with subtest("the app's sign-in asks the issuer again; bob gets no code"):

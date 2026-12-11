@@ -17,11 +17,13 @@ unless opened, as before).
 
 Tests: src/app/chat/sidebar/messaging-auto-open.test.tsx.
 
+v1.0.2 port: rebased (applies unchanged to v1.0.2's classic sidebar (app/chat/sidebar/index.tsx); the redesigned sidebar (portal-sidebar.tsx / use-agent-sidebar.ts) lists messaging rows inside each agent's own chat list with no collapsed per-platform sections, so it needs nothing)
+
 diff --git a/apps/desktop/src/app/chat/sidebar/index.tsx b/apps/desktop/src/app/chat/sidebar/index.tsx
-index 1870193..a858554 100644
+index 1c9a30158d..b2d38352a1 100644
 --- a/apps/desktop/src/app/chat/sidebar/index.tsx
 +++ b/apps/desktop/src/app/chat/sidebar/index.tsx
-@@ -43,6 +43,7 @@ import {
+@@ -44,6 +44,7 @@ import {
    $sidebarCronOpen,
    $sidebarFiltersActive,
    $sidebarGrouping,
@@ -29,7 +31,7 @@ index 1870193..a858554 100644
    $sidebarMessagingOpenIds,
    $sidebarOrdering,
    $sidebarPinsOpen,
-@@ -72,6 +73,7 @@ import {
+@@ -73,6 +74,7 @@ import {
    setSidebarWorkspaceOrderIds,
    setSidebarWorkspaceParentOrderIds,
    SIDEBAR_SESSIONS_PAGE_SIZE,
@@ -37,7 +39,7 @@ index 1870193..a858554 100644
    toggleSidebarMessagingOpen,
    unpinSession
  } from '@/store/layout'
-@@ -553,6 +555,7 @@ export function ChatSidebar({
+@@ -470,6 +472,7 @@ export function ChatSidebar({
    const [messagingLoadMorePending, setMessagingLoadMorePending] = useState<Record<string, boolean>>({})
    const [recentsLoadMorePending, setRecentsLoadMorePending] = useState(false)
    const messagingOpenIds = useStore($sidebarMessagingOpenIds)
@@ -45,7 +47,7 @@ index 1870193..a858554 100644
    // Per-platform count of rows currently revealed (starts at NON_SESSION_INITIAL_ROWS).
    const [messagingVisible, setMessagingVisible] = useState<Record<string, number>>({})
    const searchInputRef = useRef<HTMLInputElement>(null)
-@@ -1508,6 +1511,16 @@ export function ChatSidebar({
+@@ -1421,6 +1424,16 @@ export function ChatSidebar({
    // off the filtered one, a filter that matches nothing showed skeletons on
    // every background refresh instead of the empty state.
    const showSessionSkeletons = sessionsLoading && scopedSessions.length === 0
@@ -62,7 +64,7 @@ index 1870193..a858554 100644
  
    const showSessionSections = hasSessionArea({
      cronJobs: showsAdvancedChrome ? cronJobs.length : 0,
-@@ -2026,10 +2039,15 @@ export function ChatSidebar({
+@@ -1932,10 +1945,15 @@ export function ChatSidebar({
                      onArchiveSession={onArchiveSession}
                      onDeleteSession={onDeleteSession}
                      onResumeSession={onResumeSession}
@@ -82,7 +84,7 @@ index 1870193..a858554 100644
                      sessions={shownSessions}
 diff --git a/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx b/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx
 new file mode 100644
-index 0000000..1b4ac45
+index 0000000000..1b4ac4549d
 --- /dev/null
 +++ b/apps/desktop/src/app/chat/sidebar/messaging-auto-open.test.tsx
 @@ -0,0 +1,166 @@
@@ -253,10 +255,10 @@ index 0000000..1b4ac45
 +  })
 +})
 diff --git a/apps/desktop/src/store/layout.ts b/apps/desktop/src/store/layout.ts
-index 22e10e9..e68eb81 100644
+index 3fa3c202ea..abf6450f27 100644
 --- a/apps/desktop/src/store/layout.ts
 +++ b/apps/desktop/src/store/layout.ts
-@@ -50,6 +50,7 @@ const SIDEBAR_PINNED_STORAGE_KEY = 'hermes.desktop.pinnedSessions'
+@@ -50,6 +50,7 @@ export const SIDEBAR_FILTERED_PAGE_SIZE = 300
  const SIDEBAR_AGENTS_GROUPED_STORAGE_KEY = 'hermes.desktop.agentsGroupedByWorkspace'
  const SIDEBAR_CRON_OPEN_STORAGE_KEY = 'hermes.desktop.sidebarCronOpen'
  const SIDEBAR_MESSAGING_OPEN_STORAGE_KEY = 'hermes.desktop.sidebarMessagingOpen'
@@ -264,7 +266,7 @@ index 22e10e9..e68eb81 100644
  const SIDEBAR_SESSION_ORDER_STORAGE_KEY = 'hermes.desktop.sessionOrder'
  const SIDEBAR_SESSION_ORDER_MANUAL_STORAGE_KEY = 'hermes.desktop.sessionOrder.manual'
  const SIDEBAR_GROUPING_STORAGE_KEY = 'hermes.desktop.sidebarGrouping'
-@@ -248,6 +249,30 @@ export const $sidebarMessagingOpenIds = persistentAtom(
+@@ -242,6 +243,30 @@ export const $sidebarMessagingOpenIds = persistentAtom(
    [] as string[],
    Codecs.stringArray
  )
@@ -295,7 +297,7 @@ index 22e10e9..e68eb81 100644
  // The Project-grouping flag, per scope like the grouping atoms below it: one
  // global bool here meant picking Project inside a workspace also flipped the
  // all-profiles view into the project tree (and leaving it there wiped the
-@@ -840,12 +865,21 @@ export function setSidebarCronOpen(open: boolean) {
+@@ -838,12 +863,21 @@ export function setSidebarCronOpen(open: boolean) {
    $sidebarCronOpen.set(open)
  }
  

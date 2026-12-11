@@ -17,12 +17,14 @@ Upstream: NousResearch/hermes-agent#126889 (open), commit d64330bcc9 as is,
 on top of hermes-vault-generate-password.patch (the login classify of that
 patch kept in the extracted _inspect_page). Drop when merged.
 
+v1.0.2 port: rewritten: the pre-consent card inspection runs pinned to the checked channel under its own nonce, its stamps removed before the prompt; _inspect_page extracted from v1.0.2's _fill_bound_page (keeps type_by_index for the identifier fill). Upstream #126889 closed unmerged.
+
 diff --git a/tests/tools/test_browser_vault_payment_consent.py b/tests/tools/test_browser_vault_payment_consent.py
 new file mode 100644
-index 0000000000..ea8633aa8d
+index 0000000000..0431224723
 --- /dev/null
 +++ b/tests/tools/test_browser_vault_payment_consent.py
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,127 @@
 +"""A card fill asks for consent only when the bound page can take the card.
 +
 +The page is inspected before the prompt (no card number control: refused without asking) and again after
@@ -61,15 +63,23 @@ index 0000000000..ea8633aa8d
 +        self.nonces: list[str] = []
 +        self.writes: list[str] = []
 +
-+    def focus_page(self, origin: str, accept=None) -> dict:
-+        return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
++    def focus_page(self, origin, accept=None) -> dict:
++        return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href, "session_id": "S1"}
 +
-+    def evaluate_runtime(self, expression: str) -> dict:
++    def current_page_session(self) -> str:
++        return "S1"
++
++    def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
 +        if expression.strip() == "window.location.href":
 +            return {"ok": True, "result": self.href}
-+        if "expectedOrigin" in expression:  # the fill script (build_fill_js)
++        if "let filled = 0" in expression:  # the fill script (build_fill_js)
 +            self.writes.append(expression)
 +            return {"ok": True, "result": json.dumps({"filled": 1})}
++        if "let landed = 0" in expression:  # the read-back (build_fill_verify_js): the page kept the value
++            landed = expression.count('"index"')
++            return {"ok": True, "result": json.dumps({"landed": landed, "reverted": 0, "missing": []})}
++        if "unstamped" in expression:  # stamp cleanup (build_unstamp_js)
++            return {"ok": True, "result": {"unstamped": True}}
 +        self.events.append("inspect")
 +        self.nonces.append(expression.split("const nonce = ", 1)[1].split(";", 1)[0])
 +        return {"ok": True, "result": json.dumps(self.controls)}
@@ -100,7 +110,7 @@ index 0000000000..ea8633aa8d
 +        return decision
 +
 +    with patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page), \
-+         patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
++         patch("approval.prompt.request_elicitation_consent", side_effect=consent):
 +        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
 +
 +
@@ -129,7 +139,7 @@ index 0000000000..ea8633aa8d
 +def test_an_approved_card_is_written_to_the_post_consent_inspection_only(card):
 +    page = _FakePage("https://shop.example/checkout", _CARD_CONTROLS)
 +    out = _fill(card, page)
-+    assert out["success"] is True and out["filled_fields"] == 1
++    assert out["success"] is True and out["filled_fields"] == 2  # card number + name, read back
 +    assert page.events == ["inspect", "prompt", "inspect"]
 +    first, second = page.nonces
 +    assert first != second
@@ -143,45 +153,54 @@ index 0000000000..ea8633aa8d
 +    assert out["error_type"] == "no_payment_fields"
 +    assert page.events == ["inspect", "prompt", "inspect"] and page.writes == []
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 2a73e36a34..a0c7894ad0 100644
+index 55f6da4ef1..a3775f4c84 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -605,9 +605,16 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
-     page_origin = _bound_page_origin(effective_task_id, meta, meta.kind)
-     if isinstance(page_origin, dict):
-         return json.dumps(page_origin)
--    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page_origin):
+@@ -886,9 +886,22 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+     page = _bound_page_origin(effective_task_id, meta, meta.kind)
+     if isinstance(page, dict):
+         return json.dumps(page)
+-    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page.origin):
 -        return json.dumps({"success": False, "error_type": "payment_declined",
 -                           "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
 +    if meta.kind == "payment":
 +        # Ask only when this page can take the card: a checkout whose card inputs sit in a processor's
-+        # cross-origin frame would otherwise prompt for a fill that cannot happen. The page is inspected
-+        # again after consent and only that inspection's controls are written.
-+        inspected = _inspect_page(effective_task_id, meta.kind)
++        # cross-origin frame would otherwise prompt for a fill that cannot happen. This inspection runs on
++        # the checked channel and its stamps are removed at once; the page is inspected again after
++        # consent and only that inspection's controls are written.
++        with _pinned_page_session(effective_task_id, page) as unpinned:
++            if unpinned is not None:
++                return json.dumps(unpinned)
++            pre_nonce = secrets.token_hex(8)
++            with _stamps_removed(effective_task_id, pre_nonce):
++                inspected = _inspect_page(effective_task_id, meta.kind, pre_nonce)
 +        if isinstance(inspected, dict):
 +            return json.dumps(inspected)
-+        if not _confirm_payment_fill(meta.label, page_origin):
++        if not _confirm_payment_fill(meta.label, page.origin):
 +            return json.dumps({"success": False, "error_type": "payment_declined",
 +                               "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
  
-     with backend.fill_context():
-         refusal = snapshot_refusal(backend, handle, meta, page_origin)
-@@ -616,40 +623,32 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
-         return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id)
+     with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
+@@ -1257,42 +1270,31 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+     return {"success": True, "landed": landed}
  
  
--def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str) -> str:
--    """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
--    after the origin guard passed."""
+-def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
+-                     nonce: str, with_identifier: bool = False) -> str:
+-    """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
+-    the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
+-    login's (non-secret) identifier."""
 -    from agent.redact import register_vault_redaction_value
-+def _inspect_page(task_id: str, kind: str) -> tuple[str, list[Any]] | dict[str, Any]:
-+    """Inspect and classify the current page's controls for a ``kind`` fill: ``(nonce, classified)``, whose
-+    nonce binds a write to THIS inspection's stamps, or the refusal to return. A payment fill needs a card
++def _inspect_page(task_id: str, kind: str, nonce: str) -> tuple[list[dict[str, Any]], list[Any], dict[int, str]] | dict[str, Any]:
++    """Inspect (stamping under ``nonce``) and classify the current page's controls for a ``kind`` fill:
++    ``(raw_controls, classified, type_by_index)``, or the refusal to return. A payment fill needs a card
 +    number control; billing fields alone are not a card form."""
      from agent.vault_login_classifier import (
          ClassifiedLoginControl,
          LoginControl,
 -        build_fill_js,
+-        build_fill_verify_js,
          build_inspection_js,
          classify_checkout_control,
          classify_login_control,
@@ -193,9 +212,7 @@ index 2a73e36a34..a0c7894ad0 100644
 -    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
  
 -    # ── Inspect + classify page controls ────────────────────────────────────
--    nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
 -    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
-+    nonce = secrets.token_hex(8)
 +    inspect = _eval_js(task_id, build_inspection_js(nonce))
      if not inspect.get("success"):
 -        return json.dumps(
@@ -214,10 +231,10 @@ index 2a73e36a34..a0c7894ad0 100644
 -                if meta.kind == "login" else classify_checkout_control)
 +                if kind == "login" else classify_checkout_control)
      classified: list[ClassifiedLoginControl] = []
-     for raw in raw_controls:
-         if not isinstance(raw, dict):
-@@ -657,8 +656,28 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-         result = classify(LoginControl.from_dict(raw))
+     # Every inspected control's type, classified or not: the identifier fallback picks an
+     # unclassified text box, and it is typed like any other text field.
+@@ -1305,8 +1307,30 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+         result = classify(control)
          if result is not None:
              classified.append(result)
 +    if kind == "payment" and not any(control.token == "cc-number" for control in classified):
@@ -228,21 +245,23 @@ index 2a73e36a34..a0c7894ad0 100644
      if not classified:
 -        return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
 +        return {"success": False, "error": f"No {kind} form fields were found on the current page."}
-+    return nonce, classified
++    return raw_controls, classified, type_by_index
 +
 +
-+def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str) -> str:
-+    """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
-+    after the origin guard passed."""
++def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
++                     nonce: str, with_identifier: bool = False) -> str:
++    """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
++    the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
++    login's (non-secret) identifier."""
 +    from agent.redact import register_vault_redaction_value
-+    from agent.vault_login_classifier import build_fill_js, select_checkout_fills, select_password_fill
++    from agent.vault_login_classifier import select_checkout_fills, select_password_fill
 +    from agent.vault_backends import UnlockRequired
-+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
++    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
 +
-+    inspected = _inspect_page(effective_task_id, meta.kind)
++    inspected = _inspect_page(effective_task_id, meta.kind, nonce)
 +    if isinstance(inspected, dict):
 +        return json.dumps(inspected)
-+    nonce, classified = inspected
++    raw_controls, classified, type_by_index = inspected
  
      # ── Resolve secret and fill (secret never enters any logged string) ─────
-     try:
+     identifier_fill: list[dict[str, Any]] = []

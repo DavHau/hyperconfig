@@ -36,11 +36,13 @@ os._exit(80) after 60 s.
 
 Tests: tests/hermes_cli/test_dashboard_idle_exit_on_demand.py.
 
+v1.0.2 port: rebased: _build_uvicorn_server gained external_supervisor (dependency watchdog, wraps after ours); background_work imports terminal_backends.process_registry (tools.process_registry is now an ImportError shim).
+
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 6db8eeeb..ade71107 100644
+index b831e1cd4e..0de9637cb8 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -995,6 +995,11 @@ DEFAULT_CONFIG = {
+@@ -992,6 +992,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
          # 10x-100x under the provider bill.
          "show_token_analytics": False,
@@ -53,11 +55,11 @@ index 6db8eeeb..ade71107 100644
          # always trusted; wildcards and /0 rejected (spoofing guard).
          "trusted_proxies": [],
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 29582de1..7f3ed241 100644
+index de392f7377..dd9a85b321 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1028,6 +1028,14 @@ def _configure_auth_gate(
-         )
+@@ -1095,6 +1095,14 @@ def _configure_auth_gate(
+             _log.warning("%s", multi_account_warning(multi_account))
  
  
 +def _dashboard_idle_exit_seconds(dash_cfg) -> float:
@@ -68,10 +70,10 @@ index 29582de1..7f3ed241 100644
 +        return 0.0
 +
 +
- def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
+ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, external_supervisor: bool = False):
      """Build the uvicorn ``Config`` + ``Server`` for this bind (reads ``app.state.auth_required``).
  
-@@ -1072,6 +1080,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
+@@ -1138,6 +1146,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
          app.state.ssh_isolated_clients = IdleClientTracker()
          served_app = wrap_asgi_with_ws_tracking(app, app.state.ssh_isolated_clients)
          ping_interval, ping_timeout = TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S
@@ -81,10 +83,10 @@ index 29582de1..7f3ed241 100644
 +        from hermes_cli.web_server_idle_exit import IdleClientTracker, wrap_asgi_with_ws_tracking
 +        app.state.dashboard_idle_clients = IdleClientTracker()
 +        served_app = wrap_asgi_with_ws_tracking(app, app.state.dashboard_idle_clients, count_http=True)
- 
-     _uvicorn_console_logging()  # log_config=None: uvicorn's dictConfig would close every live handler
-     config = uvicorn.Config(
-@@ -1343,6 +1357,14 @@ def _on_server_started(
+     if external_supervisor:
+         # The dependency-generation watchdog never retires the dashboard under an open connection.
+         from hermes_cli.web_server_idle_exit import IdleClientTracker, wrap_asgi_with_ws_tracking
+@@ -1389,6 +1403,14 @@ def _on_server_started(
          except (TypeError, ValueError):
              grace = DEFAULT_IDLE_GRACE_S
          start_idle_watchdog(server, app.state.ssh_isolated_clients, grace_s=grace)
@@ -99,15 +101,15 @@ index 29582de1..7f3ed241 100644
      if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
          # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
          # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
-@@ -1673,3 +1695,6 @@ def start_server(
+@@ -1739,3 +1761,6 @@ def _start_server_runtime(
                  await server.shutdown()
  
-     _run_serve(_serve, config, host, port)
+     _run_serve(_serve, config, host, port, headless=headless)
 +    from hermes_cli.web_server_idle_exit import IDLE_EXIT_STATUS, idle_exit_committed
 +    if idle_exit_committed():
 +        sys.exit(IDLE_EXIT_STATUS)  # the on-demand idle exit (hyperhermes): no restart
 diff --git a/hermes_cli/web_server_idle_exit.py b/hermes_cli/web_server_idle_exit.py
-index 567ce969..014afa0e 100644
+index d42d7deec9..461db5d7b3 100644
 --- a/hermes_cli/web_server_idle_exit.py
 +++ b/hermes_cli/web_server_idle_exit.py
 @@ -25,6 +25,7 @@ is the slim redo on the decomposed web server.
@@ -140,7 +142,7 @@ index 567ce969..014afa0e 100644
          if scope.get("type") != "websocket":
              return await app(scope, receive, send)
          accepted = False
-@@ -168,3 +177,123 @@ def start_idle_watchdog(server, tracker: IdleClientTracker, *, grace_s: float =
+@@ -168,3 +177,130 @@ def start_idle_watchdog(server, tracker: IdleClientTracker, *, grace_s: float =
      thread = threading.Thread(target=_loop, daemon=True, name="ssh-isolated-idle-watchdog")
      thread.start()
      return thread
@@ -155,16 +157,19 @@ index 567ce969..014afa0e 100644
 +# is in flight: a turn, a queued prompt, a subagent, a running cron job, a human-input prompt
 +# (all through the retirement fence's own idle proof, which also closes admission before the exit),
 +# a background process it started (its completion notice is delivered by this process; a
-+# restart-safe one would survive, but its notice would wait for the next start), and a notification
++# restart-safe one would survive, but its notice would wait for the next start), a notification
 +# not yet handed to its session (the completion queue and the park of notices whose session is not
-+# open). An unreadable ledger keeps the backend up.
++# open), and a subagent whose automatic resume this dashboard promised and has not started yet
++# (tui_gateway/subagent_auto_resume.py: a rate-limited child waits for its next attempt; after an
++# idle exit nothing would start the dashboard before the record's deadline). An unreadable ledger
++# keeps the backend up.
 +
 +
 +def background_work() -> Optional[str]:
 +    """Name of the extra work an on-demand backend must not exit under, ``""`` when there is none,
 +    ``None`` when it cannot be read."""
 +    try:
-+        from tools.process_registry import process_registry
++        from terminal_backends.process_registry import process_registry
 +        from tui_gateway import notification_park
 +
 +        if process_registry.has_any_active():
@@ -173,6 +178,10 @@ index 567ce969..014afa0e 100644
 +            return "completion_queue"
 +        if notification_park.parked():
 +            return "parked_notification"
++        from tui_gateway import subagent_auto_resume
++        if subagent_auto_resume.pending_resumes():
++            # A promised automatic resume of a subagent (scheduler: dashboard): only this process continues it.
++            return "subagent_resume"
 +        return ""
 +    except Exception:
 +        _log.warning("on-demand idle-exit: background-work probe unavailable", exc_info=True)
@@ -266,10 +275,10 @@ index 567ce969..014afa0e 100644
 +    return thread
 diff --git a/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py b/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py
 new file mode 100644
-index 00000000..b1c40630
+index 0000000000..b687afa294
 --- /dev/null
 +++ b/tests/hermes_cli/test_dashboard_idle_exit_on_demand.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,222 @@
 +"""On-demand dashboards (hyperhermes): ``dashboard.idle_exit_seconds`` arms the client count and an
 +idle watchdog for a plain ``hermes dashboard`` that a service manager starts on its first connection.
 +It counts HTTP requests too, and exits (through the retirement fence) only when no client, no turn,
@@ -401,7 +410,7 @@ index 00000000..b1c40630
 +
 +def test_background_work_probe_sees_running_processes_and_pending_notices(monkeypatch):
 +    from hermes_cli.web_server_idle_exit import background_work
-+    from tools.process_registry import process_registry
++    from terminal_backends.process_registry import process_registry
 +
 +    assert background_work() == ""
 +    monkeypatch.setattr(process_registry, "has_any_active", lambda: True)
@@ -445,3 +454,89 @@ index 00000000..b1c40630
 +                                  now=lambda: clock["t"], max_polls=71).join(timeout=5)
 +    assert server.should_exit is False
 +    assert clock["t"] >= 700.0
++
++
++def test_a_promised_subagent_resume_keeps_the_dashboard(monkeypatch):
++    """A child whose automatic resume this dashboard promised (scheduler: dashboard, e.g. rate-limited and waiting
++    for its next attempt) is work: only this process continues it, so the dashboard must not idle-exit under it."""
++    from hermes_cli.web_server_idle_exit import background_work
++    from tui_gateway import subagent_auto_resume as sar
++
++    assert background_work() == ""
++    monkeypatch.setattr(sar, "pending_resumes", lambda: ["sa-0-abc"])
++    assert background_work() == "subagent_resume"
++    monkeypatch.setattr(sar, "pending_resumes", lambda: 1 / 0)
++    assert background_work() is None
++
++
++def test_pending_resumes_reads_only_this_schedulers_owed_records(monkeypatch, tmp_path):
++    from types import SimpleNamespace
++    from contextlib import contextmanager
++
++    import persistence_assembly
++    from agent.subagents import auto_resume
++    from agent.subagents.resumable import AUTO_AT
++    from tui_gateway import subagent_auto_resume as sar
++
++    assert sar.pending_resumes() == []  # not a scheduler: nothing promised here
++
++    def row(sid, state="resumable", expires_at=None, **doc):
++        return SimpleNamespace(subagent_id=sid, state=SimpleNamespace(value=state), expires_at=expires_at,
++                               document={"resume_mode": AUTO_AT, **doc})
++
++    rows = (row("mine", scheduler="dashboard"),
++            row("gateways", scheduler="gateway"),
++            row("manual", scheduler="dashboard", resume_mode="manual"),
++            row("expired-unowed", state="expired", scheduler="dashboard"),
++            row("expired-owed", state="expired", scheduler="dashboard", auto_promised=True),
++            row("gave-up", state="expired", scheduler="dashboard", auto_promised=True, auto_gave_up=True))
++
++    @contextmanager
++    def reader(home, **_kw):
++        yield SimpleNamespace(coordination=SimpleNamespace(list_auto_resume_candidates=lambda: rows))
++
++    monkeypatch.setattr(sar, "_started", SimpleNamespace(is_set=lambda: True))
++    monkeypatch.setattr(sar, "_homes", lambda: [(None, tmp_path)])
++    monkeypatch.setattr(auto_resume, "_LOCAL_SCHEDULER", "dashboard")
++    monkeypatch.setattr(persistence_assembly, "store_exists", lambda scope: True)
++    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", reader)
++    assert sar.pending_resumes() == ["mine", "expired-owed"]
+diff --git a/tui_gateway/subagent_auto_resume.py b/tui_gateway/subagent_auto_resume.py
+index df66b4553d..f10bc9a01d 100644
+--- a/tui_gateway/subagent_auto_resume.py
++++ b/tui_gateway/subagent_auto_resume.py
+@@ -149,6 +149,34 @@ def tick_once() -> list[str]:
+     return resumed
+ 
+ 
++def pending_resumes() -> list[str]:
++    """Subagent ids this dashboard still owes an automatic resume (``scheduler: dashboard`` records the tick would
++    act on, in any profile home it serves), read-only. An on-demand dashboard must not idle-exit while one waits
++    (``hermes_cli/web_server_idle_exit.background_work``): only this process continues them, and after an idle exit
++    nothing would start it again before the record's deadline. Raises when a store cannot be read (the caller keeps
++    the process up)."""
++    if not _started.is_set():
++        return []
++    from agent.subagents.auto_resume import scheduler_kind
++    from agent.subagents.resumable import AUTO_AT, AUTO_ON_BOOT
++    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
++    kind = scheduler_kind()
++    now = time.time()
++    pending: list[str] = []
++    for _profile, home in _homes():
++        if not store_exists(profile_scope(home=Path(home))):
++            continue
++        with open_persistence_reader(Path(home)) as store:
++            for row in store.coordination.list_auto_resume_candidates():
++                doc = row.document or {}
++                if doc.get("scheduler") != kind or doc.get("resume_mode") not in (AUTO_AT, AUTO_ON_BOOT):
++                    continue
++                expired = row.state.value == "expired" or (row.expires_at is not None and row.expires_at <= now)
++                if not expired or (doc.get("auto_promised") and not doc.get("auto_gave_up")):
++                    pending.append(str(row.subagent_id))
++    return pending
++
++
+ def _loop(first_delay: float) -> None:
+     if _stop.wait(first_delay):
+         return

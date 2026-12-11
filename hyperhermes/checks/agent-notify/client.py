@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -16,6 +17,15 @@ BASE = sys.argv[1].rstrip("/")
 
 
 def token() -> str:
+    """The dashboard's session token. hermes v1 no longer puts it in the page (html_token=False on the
+    "dashboard" surface): the check provisions it as HERMES_DASHBOARD_SESSION_TOKEN (../dashboard-token.nix,
+    "file:<path>" or the literal), and the client is given the same variable. The page scrape stays as the
+    fallback for a v0.23 dashboard."""
+    env = os.environ.get("HERMES_DASHBOARD_SESSION_TOKEN", "")
+    if env.startswith("file:"):
+        return open(env[len("file:"):], encoding="utf-8").read().strip()
+    if env:
+        return env
     html = urllib.request.urlopen(BASE + "/", timeout=30).read().decode()
     return re.search(r'__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"', html).group(1)
 

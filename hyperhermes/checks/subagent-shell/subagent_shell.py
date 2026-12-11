@@ -1,25 +1,34 @@
-"""Offline check of ../../modules/core/patches/hermes-subagent-own-shell.patch, through hermes'
-own terminal tool on the local backend (no LLM, no network).
+"""Offline check of the per-subagent shell (upstream since hermes v1, #84536; it replaced our
+hermes-subagent-own-shell.patch), through hermes' own terminal tool on the local backend (no LLM,
+no network). Each child is seeded as delegate_task's ChildRun.seed_workspace() does at spawn
+(its cwd record and an alias to the parent's environment: one sandbox).
 
   - the parent session exports a variable; three delegate_task children (delegated_child_context,
-    own task ids, run at once) each see it (their shell starts from the parent's snapshot);
+    own task ids, run at once) each see it (their shell starts from the parent's);
   - each child exports its own value and then reads it back after its siblings ran commands in
-    between: every child reads its own value (before the patch the last writer of the one shared
-    snapshot won);
+    between: every child reads its own value (with one shared snapshot the last writer won);
   - a child's `unset` and `export` never reach the parent or a sibling;
   - the parent's own exports keep working after the children ran;
-  - a background job a child starts survives the release of the child's shell;
-  - release_child_env drops the children's environments, the parent's stays.
+  - the sandbox stays shared: the parent sees a file a child wrote;
+  - a background job a child starts runs to its end after the child's task ended
+    (clear_task_env_overrides, what the child's teardown does).
 Exits 1 on the first failed check.
 """
 import json
 import os
 import sys
 import threading
+import time
 
 from agent.delegation_context import delegated_child_context
-from tools import terminal_tool as tt
-from tools.terminal_tool import terminal_tool
+from terminal_backends.process_registry import process_registry
+from tools.terminal_tool import (
+    clear_task_env_overrides,
+    get_session_cwd,
+    record_session_cwd,
+    register_container_alias,
+    terminal_tool,
+)
 
 
 def check(cond, what):
@@ -33,12 +42,20 @@ def run(task, cmd):
     return (out.get("output") or "").strip()
 
 
+def seed(parent, child):
+    """What ChildRun.seed_workspace() does for a delegate_task child at spawn."""
+    record_session_cwd(child, get_session_cwd(parent))
+    register_container_alias(child, parent)
+
+
 P = "parent-task"
 run(P, "export SHARED_MARK=from-parent")
 check(run(P, "echo $SHARED_MARK") == "from-parent", "the parent's export persists in its shell")
 
 errors = []
 barrier = threading.Barrier(3)
+for i in range(3):
+    seed(P, f"sa-{i}-shell")
 
 
 def child(i):
@@ -70,12 +87,15 @@ check(run(P, "echo ${CHILD_MARK:-none}/${SHARED_MARK:-unset}") == "none/from-par
 run(P, "export AFTER=1")
 check(run(P, "echo $AFTER") == "1", "the parent's shell still persists exports")
 
+with delegated_child_context("child-0"):
+    run("sa-0-shell", "printf written-by-child > child-file.txt")
+check(run(P, "cat child-file.txt") == "written-by-child", "one sandbox: the parent sees the child's file")
+
+seed(P, "sa-bg-shell")
 with delegated_child_context("child-bg"):
     bg = json.loads(terminal_tool(command="sleep 3; echo bg-done", task_id="sa-bg-shell", background=True))
 check(bool(bg.get("session_id")), f"a child starts a background job {bg}")
-tt.release_child_env("sa-bg-shell")
-from tools.process_registry import process_registry  # noqa: E402
-import time  # noqa: E402
+clear_task_env_overrides("sa-bg-shell")
 deadline = time.monotonic() + 30
 while time.monotonic() < deadline:
     s = process_registry.get(bg["session_id"])
@@ -84,13 +104,6 @@ while time.monotonic() < deadline:
     time.sleep(0.2)
 s = process_registry.get(bg["session_id"])
 check(s is not None and s.exited and "bg-done" in (s.output_buffer or ""),
-      "the child's background job ran to its end after the child's shell was released")
-
-child_keys = [k for k in tt._active_environments if tt._CHILD_ENV_MARK in k]
-check(len(child_keys) == 3, f"three child environments {child_keys}")
-for i in range(3):
-    tt.release_child_env(f"sa-{i}-shell")
-check(not [k for k in tt._active_environments if tt._CHILD_ENV_MARK in k], "children's environments released")
-check(any(tt._CHILD_ENV_MARK not in k for k in tt._active_environments), "the parent's environment stays")
+      "the child's background job ran to its end after the child's task ended")
 print("ALL PASSED", flush=True)
 os._exit(0)

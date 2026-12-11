@@ -17,7 +17,7 @@
 # what is still in its recent conversation window.
 import sys
 
-from tools import write_approval as wa
+from approval import write_approval as wa  # hermes v1 (was tools.write_approval)
 from tools.memory_tool import background_consolidation_mode, replay_background_pending
 
 

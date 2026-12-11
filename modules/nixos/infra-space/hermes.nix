@@ -44,7 +44,7 @@
       hardening.nix). clan, nix (through the host's daemon), git, jj and
       ssh still work.
     - toolsets: terminal, file, todo, skills on every platform hermes
-      knows (v0.23.0 hermes_cli/platforms.py, plus acp; the dashboard's
+      knows (v1.0.2 hermes_cli/platforms.py, plus acp; the dashboard's
       chat runs `hermes --tui`, which resolves as `cli`), and
       agent.disabled_toolsets as the hard cap on every other toolset
       (hermes_cli/tools_config.py _get_platform_tools applies it last, on
@@ -121,8 +121,13 @@ let
     "delegation"
   ]
   ++ cfg.extraToolsets;
-  # Every platform key of hermes v0.23.0's registry, and acp (its adapter
-  # resolves `acp`, which has no registry entry).
+  # Every platform key of hermes v1.0.2's registry (hermes_cli/platforms.py),
+  # acp (its adapter resolves `acp`, which has no registry entry), and the
+  # six v0.23.0 platforms that left core for plugins in v1.0 (dingtalk,
+  # feishu, wecom(_callback), weixin, qqbot, yuanbao; upstream #150210
+  # #159649 #159641 #159639): not installed here (core sets
+  # security.allow_lazy_installs = false), kept so a plugin that ever
+  # brings one back still gets only these toolsets.
   platforms = [
     "cli"
     "telegram"
@@ -147,9 +152,11 @@ let
     "cron"
     "acp"
   ];
-  # Every v0.23.0 toolset that shares no tool with the four above (toolsets.py
+  # Every toolset that shares no tool with the four above (toolsets.py
   # TOOLSETS; `safe` and `hermes-webhook` are composites of such), and the
-  # bundled a2a plugin's.
+  # bundled a2a plugin's. Re-derived for v1.0.2: the same set (yuanbao,
+  # feishu_doc and feishu_drive left core with their platforms; kept as a
+  # cap should their plugins come back).
   disabledToolsets = [
     "web"
     "search"
@@ -497,6 +504,23 @@ in
             # toolset by default wherever the plugin is installed.
             agent.disabled_toolsets = lib.subtractLists cfg.extraToolsets (disabledToolsets ++ [ "camofox" ]);
             checkpoints.enabled = false;
+            # hermes 1.0 refuses merges, releases, GitHub API writes and
+            # pushes to main/master in turns nobody watches (cron, -q runs a
+            # Hermes turn launched, webhook/api_server, Kanban/process/
+            # delegation wakes; approval/gate.py _unattended_deny, upstream
+            # #163453 #163681 #163680). This agent's unattended jobs
+            # (./agent-job.nix: nixpkgs-bump, inputs-bump, auto-deploy,
+            # security nights, weekly reviews, job-doctor) land on main by
+            # design, with two independent reviews as the safety net, so
+            # every unattended context is trusted here, deliberately and
+            # for this agent only. core's approvals.mode = off already
+            # bypasses the guard (the bypass returns before it); these keep
+            # the jobs working should that default ever change.
+            approvals = {
+              cron_mode = "approve";
+              single_query_mode = "approve";
+              unattended_mode = "approve";
+            };
             # Background subagents of all sessions share this cap (default 10,
             # which the infra session's fan-outs hit); as on som's agents.
             delegation.max_concurrent_children = 20;

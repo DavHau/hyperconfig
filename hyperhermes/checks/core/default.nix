@@ -65,6 +65,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       self.nixosModules.core
       ../container-pam.nix
+      (import ../dashboard-token.nix [ "carol" ])
     ];
 
     services.hyperhermes = {
@@ -477,7 +478,7 @@ pkgs.testers.runNixOSTest {
     def client(*args):
         quoted = " ".join(f"'{a}'" for a in args)
         return machine.succeed(
-            f"runuser -u carol -- ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} {quoted}"
+            f"runuser -u carol -- env HERMES_DASHBOARD_SESSION_TOKEN=file:/run/hh-dash-token/carol ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} {quoted}"
         ).strip().splitlines()[-1]
 
     def record(scenario):
@@ -563,7 +564,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("an open chat socket keeps it up; it exits once the client left"):
         hold = machine.execute(
-            f"runuser -u carol -- ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} hold 60 "
+            f"runuser -u carol -- env HERMES_DASHBOARD_SESSION_TOKEN=file:/run/hh-dash-token/carol ${python}/bin/python3 ${../resume/client.py} http://127.0.0.1:{carol_port} hold 60 "
             ">/tmp/hold.out 2>&1 &")
         machine.wait_until_succeeds(f"systemctl show -p ActiveState --value {carol} | grep -qx active", timeout=150)
         stays_up_while("open chat socket", ${toString (idleExit + 25)})

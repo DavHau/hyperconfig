@@ -608,6 +608,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/locked-config.nix — lockedConfig (services.hyperhermes.agents.<name>.lockedConfig): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/locked-pins.py — - <- hyperhermes/modules/core/locked-config.nix
 - hyperhermes/modules/core/options.nix — The agent registry `services.hyperhermes.agents` and the host-wide collection points every agent's config.yaml, .env an… <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/package-patches.nix — The hermes wheel patches, in the order they apply (fuzz 0). <- hyperhermes/modules/core/package.nix
 - hyperhermes/modules/core/package.nix — The hermes package the agents run: <- hyperhermes/modules/core/options.nix
 - hyperhermes/modules/core/paused.nix — A paused agent (services.hyperhermes.agents.<name>.paused): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/profile-env.py — - <- hyperhermes/modules/core/agents.nix, hyperhermes/modules/core/options.nix

@@ -46,11 +46,116 @@ match, so the key stays; this patch also closes the call's metrics row.
 Generated against v0.23.0 with every earlier patch of
 modules/core/package.nix applied.
 
+v1.0.2 port: rewritten: full pool rejects in agent/subagents/batch.py; _RESUME_META bypass dropped, detached_only (auto_resume) keeps upstream's transient 'capacity' refusal; inline note renamed not_accepted
+
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index 663b8e747e..881306d528 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -878,7 +878,7 @@ def _dispatch_admitted(
+             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
+         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
+         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
+-            return {"status": "rejected", "error": capacity_error}
++            return {"status": "rejected", "error": capacity_error, "reason": "at_capacity"}
+         _records[delegation_id] = record
+         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
+     _persist_dispatch(record)
+diff --git a/agent/subagents/batch.py b/agent/subagents/batch.py
+index 90badc6080..7b27dbf3c6 100644
+--- a/agent/subagents/batch.py
++++ b/agent/subagents/batch.py
+@@ -278,13 +278,32 @@ _SYNC_FALLBACK_NOTES = {
+         "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a /bg background task, a cron "
+         "job, a Kanban worker, or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
+     ),
+-    "at_capacity": (
+-        "The background delegation pool was at capacity (delegation.max_concurrent_children), so the subagent(s) ran "
+-        "SYNCHRONOUSLY and the result is included above. Raise "
+-        "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
++    "not_accepted": (
++        "The background scheduler did not accept this call, so the subagent(s) ran SYNCHRONOUSLY and the result is "
++        "included above."
+     ),
+ }
+ 
++def _reject_at_capacity(batch: _Batch, max_async: int) -> str:
++    """Background pool full: refuse the call without running anything. Running it inline instead blocked the
++    parent's whole turn (new user messages, steers and finished background results) until the child finished."""
++    from tools.registry import tool_error
++    error = (f"background delegation pool full ({max_async}/{max_async} running); nothing was started. Wait for a "
++             "running delegation to finish (its result re-enters the chat) and dispatch again, or tell the user.")
++    for _, _, child in batch.children:
++        _release_unstarted_child(batch, child)
++    # No child ran: settle its transcripts and manifest as rejected and close the call's metrics row.
++    entries = [{**_fabricated_entry(i, "rejected", error, c), "exit_reason": "at_capacity"} for i, _, c in batch.children]
++    for entry in entries:
++        writer = batch.live_writers[entry["task_index"]] if entry["task_index"] < len(batch.live_writers) else None
++        if writer is not None:
++            with _quiet("Live transcript finalize failed", exc_info=True):
++                writer.finalize(entry)
++    from agent.subagents.live_log import update_manifest_statuses
++    update_manifest_statuses(batch.live_deleg_id, entries, home=batch.live_home)
++    finish_delegation_unit(batch.task_list, entries, background=True)
++    return tool_error(error, status="rejected")
++
+ def _run_sync_with_note(batch: _Batch, reason: str) -> str:
+     """Inline fallback: run the batch now and explain why it was not detached."""
+     result = _execute_and_aggregate(batch)
+@@ -314,7 +333,7 @@ def _resolve_async_wake_sid(
+         # Finite sessions cannot route a detached subagent result back to the agent after their turn/process
+         # ends. This includes stateless HTTP requests (#10760) and one-shot Kanban workers (#63169). Fall
+         # back to SYNCHRONOUS execution so the result returns in this same turn instead of handing out a
+-        # handle with no durable consumer. Mirrors the pool-at-capacity inline fallback below.
++        # handle with no durable consumer. Mirrors the not-accepted inline fallback below.
+         from gateway.session_context import async_delivery_supported
+         if async_delivery_supported():
+             return ""
+@@ -479,7 +498,7 @@ def _dispatch_background(batch: _Batch) -> str:
+     """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
+     of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
+     running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
+-    async pool is at capacity."""
++    scheduler fails; a call the full async pool refuses is rejected with nothing started."""
+     wake_sid = _resolve_async_wake_sid(
+         batch.origin_wake_sid, batch.origin_session_history_delivery,
+         oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
+@@ -519,11 +538,12 @@ def _dispatch_background(batch: _Batch) -> str:
+         if not dispatched and batch.detached_only:
+             return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
+         if not dispatched:
+-            logger.info(
+-                "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
+-                dispatch.get("error", "rejected"),
+-            )
+-            return _run_sync_with_note(batch, "at_capacity")
++            if dispatch.get("reason") == "at_capacity":
++                logger.info("delegate_task: async pool at capacity (%s); rejecting the call.", dispatch.get("error"))
++                return _reject_at_capacity(batch, routing["max_async_children"])
++            logger.info("delegate_task: background dispatch not accepted (%s); running the whole batch synchronously "
++                        "instead.", dispatch.get("error", "rejected"))
++            return _run_sync_with_note(batch, "not_accepted")
+         # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
+         # the unit inline so no task is silently dropped.
+         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
+diff --git a/agent/subagents/config.py b/agent/subagents/config.py
+index 181dd0bfc8..d052e3d552 100644
+--- a/agent/subagents/config.py
++++ b/agent/subagents/config.py
+@@ -168,7 +168,7 @@ def _get_worktree_isolation() -> bool:
+ def _get_max_async_children() -> int:
+     """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
+     dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
+-    runs synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
++    returns the rejection to the model (nothing runs inline). A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
+     if _load_config().get("max_async_children") is not None:
+         _warn_once(
+             "_LEGACY_MAX_ASYNC_WARNED", "delegation.max_async_children is deprecated and ignored; "
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index b2369174..a265cf2e 100644
+index 7526b1c4e1..2d4731c4f6 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1355,7 +1355,7 @@ DEFAULT_CONFIG = {
+@@ -1321,7 +1321,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
          "child_timeout_seconds": 0,
          # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
          "reasoning_effort": "",
@@ -60,7 +165,7 @@ index b2369174..a265cf2e 100644
          "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
          # Background fan-outs return as ONE message when the whole call finishes. true = each task
 diff --git a/tests/tools/test_delegate_capacity_interrupt.py b/tests/tools/test_delegate_capacity_interrupt.py
-index 8f847bc5..6f95880c 100644
+index 1cedc375fe..ee6b51a2e4 100644
 --- a/tests/tools/test_delegate_capacity_interrupt.py
 +++ b/tests/tools/test_delegate_capacity_interrupt.py
 @@ -123,7 +123,9 @@ def registry_state(tmp_path, monkeypatch):
@@ -74,7 +179,7 @@ index 8f847bc5..6f95880c 100644
  @pytest.mark.parametrize("stop_timing", ["running", "during_admission"])
  @pytest.mark.parametrize("stop_kind", ["soft", "hard"])
  def test_rejected_background_child_stops_with_parent(
-@@ -303,3 +305,68 @@ def test_accepted_background_child_keeps_registry_cancellation_ownership(registr
+@@ -303,3 +305,92 @@ def test_accepted_background_child_keeps_registry_cancellation_ownership(registr
              child.hard_interrupt("test teardown")
          child.allow_finish.set()
          assert child.closed.wait(5)
@@ -95,7 +200,7 @@ index 8f847bc5..6f95880c 100644
 +def test_full_pool_rejects_without_running_inline(registry_state, tmp_path):
 +    """Cap 1: the first background call is accepted, the second is rejected at once with nothing started (no inline
 +    run blocking the parent's turn, no leaked child or transcript dir), and the slot frees when the first finishes."""
-+    from tools.delegation_live_log import create_live_transcripts, live_transcript_root
++    from agent.subagents.live_log import create_live_transcripts, live_transcript_root
 +    parent, first, second = _Parent(), _FinishingChild(), _FinishingChild()
 +    second.session_id += "-second"
 +    try:
@@ -143,98 +248,27 @@ index 8f847bc5..6f95880c 100644
 +    finally:
 +        for c in (first, second):
 +            c.allow_finish.set()
-diff --git a/tools/async_delegation.py b/tools/async_delegation.py
-index 7e320ab8..45003ee7 100644
---- a/tools/async_delegation.py
-+++ b/tools/async_delegation.py
-@@ -1284,7 +1284,7 @@ def _dispatch_admitted(
-             return {"status": "rejected", "error": "This session was closed (exit or /new): no new background work."}
-         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
-         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
--            return {"status": "rejected", "error": capacity_error}
-+            return {"status": "rejected", "error": capacity_error, "reason": "at_capacity"}
-         _records[delegation_id] = record
-         live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
-     _persist_dispatch(record)
-diff --git a/tools/delegate_tool_config.py b/tools/delegate_tool_config.py
-index 02245fea..c68e57ea 100644
---- a/tools/delegate_tool_config.py
-+++ b/tools/delegate_tool_config.py
-@@ -174,7 +174,7 @@ def _get_worktree_isolation() -> bool:
- def _get_max_async_children() -> int:
-     """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
-     dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
--    runs synchronously. A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
-+    returns the rejection to the model (nothing runs inline). A leftover ``delegation.max_async_children`` key is ignored with a one-time warning."""
-     from tools.delegate_tool import _get_max_concurrent_children
-     if _cfg().get("max_async_children") is not None:
-         _warn_once(
-diff --git a/tools/delegate_tool_dispatch.py b/tools/delegate_tool_dispatch.py
-index e4c0e989..f50d2d80 100644
---- a/tools/delegate_tool_dispatch.py
-+++ b/tools/delegate_tool_dispatch.py
-@@ -257,13 +257,36 @@ _SYNC_FALLBACK_NOTES = {
-         "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a /bg background task, a cron "
-         "job, a Kanban worker, or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
-     ),
-+    # Kept under its old key: a restart re-dispatch matches "at_capacity" in its error and waits for a slot.
-     "at_capacity": (
--        "The background delegation pool was at capacity (delegation.max_concurrent_children), so the subagent(s) ran "
--        "SYNCHRONOUSLY and the result is included above. Raise "
--        "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
-+        "The background scheduler did not accept this call, so the subagent(s) ran SYNCHRONOUSLY and the result is "
-+        "included above."
-     ),
- }
- 
-+def _reject_at_capacity(batch: _Batch, max_async: int) -> str:
-+    """Background pool full: refuse the call without running anything. Running it inline instead blocked the
-+    parent's whole turn (new user messages, steers and finished background results) until the child finished."""
-+    from tools.async_delegation import _RESUME_META
-+    if _RESUME_META.get():  # the restart re-dispatch matches "at_capacity" and waits for a slot
-+        return _run_sync_with_note(batch, "at_capacity")
-+    from tools.registry import tool_error
-+    error = (f"background delegation pool full ({max_async}/{max_async} running); nothing was started. Wait for a "
-+             "running delegation to finish (its result re-enters the chat) and dispatch again, or tell the user.")
-+    for _, _, child in batch.children:
-+        _release_unstarted_child(batch, child)
-+    # No child ran: settle its transcripts and manifest as rejected and close the call's metrics row.
-+    entries = [{**_fabricated_entry(i, "rejected", error, c), "exit_reason": "at_capacity"} for i, _, c in batch.children]
-+    for entry in entries:
-+        writer = batch.live_writers[entry["task_index"]] if entry["task_index"] < len(batch.live_writers) else None
-+        if writer is not None:
-+            with _quiet("Live transcript finalize failed", exc_info=True):
-+                writer.finalize(entry)
-+    from tools.delegation_live_log import update_manifest_statuses
-+    update_manifest_statuses(batch.live_deleg_id, entries, home=batch.live_home)
-+    finish_delegation_unit(batch.task_list, entries, background=True)
-+    return tool_error(error, status="rejected")
 +
- def _run_sync_with_note(batch: _Batch, reason: str) -> str:
-     """Inline fallback: run the batch now and explain why it was not detached."""
-     from tools.async_delegation import _RESUME_META
-@@ -498,7 +521,7 @@ def _dispatch_background(batch: _Batch) -> str:
-     """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
-     of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
-     running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
--    async pool is at capacity."""
-+    scheduler fails; a call the full async pool refuses is rejected with nothing started."""
-     from tools.delegate_tool import _get_max_async_children
-     wake_sid = _resolve_async_wake_sid(
-         batch.origin_wake_sid, batch.origin_session_history_delivery,
-@@ -535,10 +558,11 @@ def _dispatch_background(batch: _Batch) -> str:
-             continue
-         _restore_parent_cancellation(unit)
-         if not dispatched:
--            logger.info(
--                "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
--                dispatch.get("error", "rejected"),
--            )
-+            if dispatch.get("reason") == "at_capacity":
-+                logger.info("delegate_task: async pool at capacity (%s); rejecting the call.", dispatch.get("error"))
-+                return _reject_at_capacity(batch, routing["max_async_children"])
-+            logger.info("delegate_task: background dispatch not accepted (%s); running the whole batch synchronously "
-+                        "instead.", dispatch.get("error", "rejected"))
-             return _run_sync_with_note(batch, "at_capacity")
-         # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
-         # the unit inline so no task is silently dropped.
++
++def test_full_pool_detached_only_continue_refusal_stays_transient(registry_state):
++    """An auto-resume continue (detached_only) refused by the full pool keeps upstream's "Not continued" refusal,
++    which auto_resume classifies as transient ("capacity"), and runs nothing inline."""
++    from dataclasses import replace
++    from agent.subagents.auto_resume import _TRANSIENT_REFUSALS
++    parent, first, second = _Parent(), _FinishingChild(), _FinishingChild()
++    second.session_id += "-second"
++    try:
++        accepted = json.loads(_dispatch_background(_batch(parent, first)))
++        assert accepted["status"] == "dispatched"
++        assert first.started.wait(5)
++        refused = json.loads(_dispatch_background(replace(_batch(parent, second), detached_only=True)))
++        assert refused["error"].startswith("Not continued: the background pool is at capacity")
++        assert any(word in refused["error"] for word in _TRANSIENT_REFUSALS)
++        assert not second.started.is_set()
++        assert second.close_count == 1
++        assert async_delegation.active_count() == 1
++        first.allow_finish.set()
++        assert registry_state.get(timeout=5)["delegation_id"] == accepted["delegation_id"]
++    finally:
++        for c in (first, second):
++            c.allow_finish.set()

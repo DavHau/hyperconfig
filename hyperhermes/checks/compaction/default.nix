@@ -162,6 +162,9 @@ pkgs.testers.runNixOSTest {
             n = len(records())
             r = compact("alice", "${homeOf "alice"}", "anthropic", "claude-sonnet-5-5")
             machine.succeed("rm ${failModels}")
+            # hermes 1.0 benches the failed model in her credential pool (a persisted per-model
+            # cooldown): the next status would never reach Opus. Clear it, as `hermes auth reset` does.
+            machine.succeed("cd / && runuser -u alice -- hermes auth reset anthropic")
             assert r["llm_summary"] and r["error"] is None, r
             calls = summary_calls(n)
             assert calls[0]["model"] == "claude-opus-5-5" and calls[-1]["model"] == "claude-sonnet-5-5", calls

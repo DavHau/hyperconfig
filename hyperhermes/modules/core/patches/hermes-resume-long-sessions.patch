@@ -48,37 +48,104 @@ retried, and nothing noticed.
 
 Targets v0.23.0 (2bd378ed); apply after hermes-agent-notify.patch.
 
-diff --git a/tools/async_delegation.py b/tools/async_delegation.py
-index 50650a2a..1ce090c1 100644
---- a/tools/async_delegation.py
-+++ b/tools/async_delegation.py
-@@ -922,9 +922,23 @@ def recover_abandoned_delegations() -> int:
-                    updated_at=?, event_json=?, result_json=?, delivery_state='pending'
-                    WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result), delegation_id))
-             recovered += 1
-+            if origin_ui:  # a dashboard chat's subagent (a CLI user quitting mid-run is no restart)
-+                _record_parked_expiry(session_key, delegation_id, row[10])
-     return recovered
- 
- 
-+def _record_parked_expiry(session_key, delegation_id, was: str) -> None:
-+    """A subagent of a dashboard chat whose owner died and that ends "outcome unknown" (not resumable, or parked
-+    and never re-dispatched within the claim grace): a resume miss for the monitor (hyperhermes;
-+    tui_gateway/session_auto_continue.py _record_resume_miss; ids only)."""
-+    try:
-+        from tools import resume_misses
-+        resume_misses.record(get_hermes_home(), "subagent", str(session_key or ""),
-+                            f"owner died, outcome unknown (was {was})", once=f"delegation-{delegation_id}")
-+    except Exception:
-+        logger.debug("could not record a resume miss", exc_info=True)
+v1.0.2 port: rebased (startup resume and agent-notify reopen deferred, tip-only guard; retry passes 60/300/900 s; resume misses + audit), rewritten for subagents: the 'owner died, outcome unknown' hook in our dropped async_delegation recovery and the audit of parked 'resuming' units are replaced by an audit of upstream's resumable_subagents records the dashboard scheduler owns (scheduler=dashboard) that still wait 10 min after their stop or whose automatic resume gave up. The subagent auto-resume reopen uses the new outcome strings.
+
+diff --git a/tests/tui_gateway/test_resume_long_sessions.py b/tests/tui_gateway/test_resume_long_sessions.py
+new file mode 100644
+index 0000000000..1799ace96c
+--- /dev/null
++++ b/tests/tui_gateway/test_resume_long_sessions.py
+@@ -0,0 +1,87 @@
++"""hyperhermes (hermes-resume-long-sessions.patch, v1.0.2 port): the backend's own resumes are deferred (tip-only
++guard), a failed startup resume is retried, and interrupted work left unresumed is recorded for the monitor."""
++import json
++import sqlite3
++import time
++from unittest.mock import patch
 +
 +
- def restore_undelivered_completions(target_queue) -> int:
-     """Enqueue durable pending completions as fresh turns after process start.
-     Restored events are stamped ``restored=True`` in memory only: they came from a PREVIOUS
++def _misses(home):
++    path = home / "logs" / "resume-misses.jsonl"
++    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++
++
++def test_resume_misses_record_once_and_never_raise(tmp_path):
++    from tools import resume_misses
++    assert resume_misses.record(tmp_path, "turn", "s1", "attempt cap", once="m-1")
++    assert not resume_misses.record(tmp_path, "turn", "s1", "attempt cap", once="m-1")
++    assert resume_misses.record(tmp_path, "turn", "s1", "attempt cap")
++    assert [m["session"] for m in _misses(tmp_path)] == ["s1", "s1"]
++    assert resume_misses.record(tmp_path / "f" / "\0bad", "x", "y", "z") is False
++
++
++def _db(home, source="desktop"):
++    conn = sqlite3.connect(home / "state.db")
++    conn.execute("CREATE TABLE sessions (id TEXT, source TEXT)")
++    conn.execute("INSERT INTO sessions VALUES ('s-long', ?)", (source,))
++    conn.commit()
++    conn.close()
++
++
++def test_startup_resume_is_deferred_and_a_guard_refusal_is_not_retried(tmp_path):
++    from tui_gateway import server as S
++    _db(tmp_path)
++    sent = []
++
++    def handle(req):
++        sent.append(req["params"])
++        return {"error": {"code": 4130, "message": "too long"}}
++    with patch.object(S, "handle_request", handle), patch.object(S, "_find_live_session_by_key", lambda *a: None):
++        assert S._startup_resume_session(None, tmp_path, "s-long") == "refused"
++    assert sent[0]["defer_history"] is True and sent[0]["omit_messages"] is True
++
++    with patch.object(S, "handle_request", lambda req: {"error": {"code": 5000, "message": "db locked"}}), \
++            patch.object(S, "_find_live_session_by_key", lambda *a: None):
++        assert S._startup_resume_session(None, tmp_path, "s-long") == "failed"
++
++
++def test_a_failed_pass_returns_the_session_for_a_retry_and_a_refusal_is_a_miss(tmp_path):
++    from tui_gateway import server as S
++    outcomes = {"a": "failed", "b": "refused", "c": "reopened"}
++    with patch.object(S, "_startup_resume_enabled", lambda: True), \
++            patch.object(S, "_startup_resume_homes", lambda: [(None, tmp_path)]), \
++            patch.object(S, "_startup_resume_targets", lambda home: ["a", "b", "c"]), \
++            patch.object(S, "_startup_resume_session", lambda p, h, k: outcomes[k]):
++        count, retry = S._startup_auto_continue()
++        assert (count, retry) == (1, {(None, str(tmp_path), "a")})
++        count, retry = S._startup_auto_continue(only=retry)  # a retry pass looks at its keys only
++        assert (count, retry) == (0, {(None, str(tmp_path), "a")})
++    assert [(m["kind"], m["session"]) for m in _misses(tmp_path)] == [("startup", "b")]
++
++
++def test_the_audit_records_a_dashboard_subagent_still_waiting_to_resume(tmp_path):
++    from tui_gateway import server as S
++    conn = sqlite3.connect(tmp_path / "state.db")
++    conn.execute("CREATE TABLE resumable_subagents (subagent_id TEXT, state TEXT, record_json TEXT, updated_at REAL)")
++    old, now = time.time() - 3600, time.time()
++    rows = [
++        ("sa-wait", "resumable", {"scheduler": "dashboard", "auto_promised": True, "owners": ["chat-1"],
++                                  "stopped_at": old}, old),
++        ("sa-fresh", "resumable", {"scheduler": "dashboard", "auto_promised": True, "owners": ["chat-1"],
++                                   "stopped_at": now}, now),
++        ("sa-gw", "resumable", {"auto_promised": True, "owners": ["chat-2"], "stopped_at": old}, old),
++        ("sa-gave-up", "resumable", {"scheduler": "dashboard", "auto_promised": True, "owners": ["chat-3"],
++                                     "stopped_at": old, "auto_gave_up": "gave up after 2"}, now),
++    ]
++    for sid, state, doc, at in rows:
++        conn.execute("INSERT INTO resumable_subagents VALUES (?,?,?,?)", (sid, state, json.dumps(doc), at))
++    conn.commit()
++    conn.close()
++    with patch.object(S, "_startup_resume_enabled", lambda: True), \
++            patch.object(S, "_auto_continue_config", lambda: (False, 0, 0)), \
++            patch.object(S, "_startup_resume_homes", lambda: [(None, tmp_path)]):
++        assert S._resume_audit() == 2
++        assert S._resume_audit() == 0  # each leftover once
++    got = sorted((m["session"], m["why"]) for m in _misses(tmp_path))
++    assert got == [("chat-1", "subagent sa-wait waiting to resume, not continued"),
++                   ("chat-3", "subagent sa-gave-up: automatic resume gave up")]
 diff --git a/tools/resume_misses.py b/tools/resume_misses.py
 new file mode 100644
-index 00000000..8b411b06
+index 0000000000..8b411b0637
 --- /dev/null
 +++ b/tools/resume_misses.py
 @@ -0,0 +1,48 @@
@@ -131,7 +198,7 @@ index 00000000..8b411b06
 +        logger.debug("could not record a resume miss in %s", home, exc_info=True)
 +        return False
 diff --git a/tui_gateway/agent_notify.py b/tui_gateway/agent_notify.py
-index ffd6c8c5..f941e7a5 100644
+index e8b4bb7e68..59c027fa00 100644
 --- a/tui_gateway/agent_notify.py
 +++ b/tui_gateway/agent_notify.py
 @@ -120,7 +120,10 @@ def deliver(request: dict) -> dict:
@@ -147,7 +214,7 @@ index ffd6c8c5..f941e7a5 100644
          try:
              resp = S.handle_request({"jsonrpc": "2.0", "id": f"agent-notify-resume-{key}",
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 707cbd3c..64c5a02b 100644
+index 599894fd6d..eb0aad663c 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -55,6 +55,12 @@ def _shutdown_keeps_marker(session: dict, status: str | None = None) -> bool:
@@ -173,7 +240,7 @@ index 707cbd3c..64c5a02b 100644
          return None
      if session.get("_auto_continue_scheduled"):
          return None
-@@ -303,6 +312,11 @@ def _resumed_delegations_note(session: dict) -> str:
+@@ -156,6 +165,11 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
  # notification poller run without a client; a client that opens the session later attaches to it.
  _STARTUP_RESUME_DELAY_S = 3.0
  _STARTUP_RESUME_MAX_SESSIONS = 16
@@ -185,7 +252,7 @@ index 707cbd3c..64c5a02b 100644
  
  
  def _startup_resume_enabled() -> bool:
-@@ -372,11 +386,15 @@ def _startup_resume_targets(home) -> list:
+@@ -216,11 +230,15 @@ def _startup_resume_targets(home) -> list:
  _STARTUP_RESUME_SOURCES = frozenset({"desktop", "tui"})
  
  
@@ -204,7 +271,7 @@ index 707cbd3c..64c5a02b 100644
      row = None
      with contextlib.suppress(Exception):
          import sqlite3
-@@ -387,8 +405,13 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+@@ -231,8 +249,13 @@ def _startup_resume_session(profile, home, key: str) -> bool:
      # (the messaging gateway recovers and delivers its sessions itself).
      if source not in _STARTUP_RESUME_SOURCES:
          logger.debug("startup resume: session %s skipped (source %r)", key, source or None)
@@ -220,7 +287,7 @@ index 707cbd3c..64c5a02b 100644
      token = bind_transport(_detached_ws_transport)  # unattached: emits are dropped until a client attaches
      try:
          resp = handle_request({"jsonrpc": "2.0", "id": f"startup-resume-{key}", "method": "session.resume",
-@@ -397,45 +420,153 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+@@ -241,45 +264,164 @@ def _startup_resume_session(profile, home, key: str) -> bool:
          reset_transport(token)
      result = resp.get("result") if isinstance(resp, dict) else None
      if not isinstance(result, dict):
@@ -297,6 +364,7 @@ index 707cbd3c..64c5a02b 100644
 +# up to _STARTUP_RESUME_HYDRATION_WAIT_S of hydration), so work only the last pass reopened is no miss.
 +_RESUME_AUDIT_DELAY_S = 1800.0
 +_RESUME_AUDIT_PARKED_S = 600.0
++_RESUME_AUDIT_WINDOW_S = 6 * 3600.0  # a give-up older than this was reported by an earlier start
 +
 +
 +def _resume_audit() -> int:
@@ -323,11 +391,21 @@ index 707cbd3c..64c5a02b 100644
 +        import sqlite3
 +        with contextlib.suppress(Exception), contextlib.closing(
 +                sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
-+            for origin, since in conn.execute(
-+                    "SELECT origin_session, min(updated_at) FROM async_delegations WHERE state='resuming' "
-+                    "AND updated_at < ? GROUP BY origin_session", (now - _RESUME_AUDIT_PARKED_S,)).fetchall():
-+                missed += _record_resume_miss(home, "subagent", origin or "", "parked subagent not re-dispatched",
-+                                              once=f"parked-{since}")
++            # Subagents upstream's delegation.auto_resume promised to continue (a dashboard chat's, run by this
++            # process's scheduler, tui_gateway/subagent_auto_resume.py) that still wait, or that it gave up on.
++            for sid, owners, stopped, gave_up in conn.execute(
++                    "SELECT subagent_id, json_extract(record_json, '$.owners'), "
++                    "json_extract(record_json, '$.stopped_at'), json_extract(record_json, '$.auto_gave_up') "
++                    "FROM resumable_subagents WHERE json_extract(record_json, '$.scheduler') = 'dashboard' AND ("
++                    "(state = 'resumable' AND json_extract(record_json, '$.auto_promised') "
++                    "AND json_extract(record_json, '$.auto_gave_up') IS NULL "
++                    "AND json_extract(record_json, '$.stopped_at') < ?) "
++                    "OR (json_extract(record_json, '$.auto_gave_up') IS NOT NULL AND updated_at > ?))",
++                    (now - _RESUME_AUDIT_PARKED_S, now - _RESUME_AUDIT_WINDOW_S)).fetchall():
++                session = (json.loads(owners or "[]") or [""])[0]
++                why = f"subagent {sid}: automatic resume gave up" if gave_up else (
++                    f"subagent {sid} waiting to resume, not continued")
++                missed += _record_resume_miss(home, "subagent", session, why, once=f"subagent-{sid}-{stopped}")
 +    logger.info("resume audit: %d interrupted item(s) not resumed", missed)
 +    return missed
 +
@@ -393,3 +471,16 @@ index 707cbd3c..64c5a02b 100644
  
  
  def _ac_inflight_original(session: dict) -> str:
+diff --git a/tui_gateway/subagent_auto_resume.py b/tui_gateway/subagent_auto_resume.py
+index f10bc9a01d..6fed8fd985 100644
+--- a/tui_gateway/subagent_auto_resume.py
++++ b/tui_gateway/subagent_auto_resume.py
+@@ -63,7 +63,7 @@ def _live_parent(profile: Optional[str], home: Path, unit: dict[str, Any]) -> tu
+             if (live := S._find_live_session_by_key(key, profile_home)) is not None:
+                 return live
+     for key in keys:
+-        if S._startup_resume_session(profile, home, key):
++        if S._startup_resume_session(profile, home, key) == "reopened":
+             with S._session_resume_lock:
+                 if (live := S._find_live_session_by_key(key, profile_home)) is not None:
+                     return live

@@ -29,11 +29,13 @@ Order-free: touches only these three files, which no other patch in
 Test: hyperhermes checks.web-extract (schema with and without a
 supporting provider, country and task_id reaching the provider, cache
 bypass, the hermes_tools stub sending country).
+v1.0.2 port: rebased: v1.0 added website-policy blocks before the extract cache (kept: a policy block still short-circuits); country only bypasses the cache; execute_code stub passes country only when set (upstream's RPC test pins the arg set).
+
 diff --git a/tools/code_execution_tool.py b/tools/code_execution_tool.py
-index 365645b0..371a7734 100644
+index 4e7ed43dc4..d955f6466a 100644
 --- a/tools/code_execution_tool.py
 +++ b/tools/code_execution_tool.py
-@@ -123,9 +123,9 @@ _TOOL_STUBS = {
+@@ -128,9 +128,9 @@ _TOOL_STUBS = {
      "web_search": ("query: str, limit: int = 5",
          '"""Search the web. Returns dict with data.web list of {url, title, description}."""',
          '{"query": query, "limit": limit}'),
@@ -42,25 +44,25 @@ index 365645b0..371a7734 100644
 -        '{"urls": urls, "char_limit": char_limit}'),
 +    "web_extract": ("urls: list, char_limit: int = None, country: str = None",
 +        '"""Extract content from URLs (no LLM summarization). Returns dict with results list of {url, title, content, error}. Pages over char_limit (default 15000) are head+tail truncated with the full text stored on disk; the content footer gives the path. content is markdown. country (ISO two letters, only where the extract backend supports it) fetches through its residential exit in that country; blocked pages already retry through it by themselves."""',
-+        '{"urls": urls, "char_limit": char_limit, "country": country}'),
++        '{"urls": urls, "char_limit": char_limit, **({"country": country} if country else {})}'),
      "read_file": ("path: str, offset: int = 1, limit: int = 2000",
          '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines"."""',
          '{"path": path, "offset": offset, "limit": limit}'),
-@@ -863,9 +863,10 @@ def _get_execution_mode() -> str:
+@@ -851,9 +851,10 @@ def _get_execution_mode() -> str:
  _TOOL_DOC_LINES = [
-     ("web_search", "  web_search(query: str, limit: int = 5) -> dict\n"
+     ("web_search", "  web_search(query: str, limit: int = 5)\n"
       "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),
--    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None) -> dict\n"
-+    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None, country: str = None) -> dict\n"
+-    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None)\n"
++    ("web_extract", "  web_extract(urls: list[str], char_limit: int = None, country: str = None)\n"
       "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
 -     "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
 +     "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer).\n"
 +     "    country: ISO code, where web_extract offers it: fetch through the residential proxy with that exit (blocked pages already retry through it)."),
-     ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000) -> dict\n"
-      "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}"),
-     ("write_file", "  write_file(path: str, content: str) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
+     ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000)\n"
+      "    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}"),
+     ("write_file", "  write_file(path: str, content: str)\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused."),
 diff --git a/tools/web_tools.py b/tools/web_tools.py
-index 02b9ef3f..5d3ea715 100644
+index 1226895be4..353bd5ca51 100644
 --- a/tools/web_tools.py
 +++ b/tools/web_tools.py
 @@ -12,6 +12,7 @@ Debug: ``WEB_TOOLS_DEBUG=true`` writes ``logs/web_tools_debug_<UUID>.json``.
@@ -68,10 +70,10 @@ index 02b9ef3f..5d3ea715 100644
  import logging
  import os
 +import re
- from typing import List, Any, Optional
+ from typing import Any, List, Optional, overload
  # Per-vendor client cache slots; plugins read/write these via tools.web_tools (tests reset them to None).
  _firecrawl_client = _firecrawl_client_config = _parallel_client = _async_parallel_client = _exa_client = None
-@@ -389,18 +390,25 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
+@@ -402,18 +403,25 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
      return slice_search_response(response_data, limit)
  
  
@@ -99,7 +101,7 @@ index 02b9ef3f..5d3ea715 100644
          "pages_extracted": 0, "pages_truncated": 0, "original_response_size": 0, "final_response_size": 0,
          "truncation_metrics": [], "processing_applied": [],
      }
-@@ -425,7 +433,11 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+@@ -438,7 +446,11 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
              provider, error_json = _resolve_extract_provider(backend)
              if error_json is not None:
                  return error_json
@@ -112,7 +114,7 @@ index 02b9ef3f..5d3ea715 100644
          # Reconstruct input order across invalid, blocked, and provider entries (providers preserve
          # the order of the safe URL list they receive).
          if invalid_urls or ssrf_blocked:
-@@ -452,6 +464,17 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
+@@ -465,6 +477,17 @@ async def web_extract_tool(urls: list[Any], format: str | None = None, char_limi
          return _finish_debug("web_extract_tool", debug_call_data, f"Error extracting content: {e!s}")
  
  
@@ -130,7 +132,7 @@ index 02b9ef3f..5d3ea715 100644
  def _provider_is_ready(provider) -> bool:
      """True when *provider* is keyed-available OR keyless-capable, without raising.
  
-@@ -562,12 +585,35 @@ registry.register(
+@@ -575,12 +598,35 @@ registry.register(
      check_fn=check_web_api_key, requires_env=_web_requires_env(), emoji="🔍",
      max_result_size_chars=100_000,
  )
@@ -169,10 +171,10 @@ index 02b9ef3f..5d3ea715 100644
 +    max_result_size_chars=100_000, dynamic_schema_overrides=_web_extract_schema_overrides,
  )
 diff --git a/tools/web_tools_extract.py b/tools/web_tools_extract.py
-index c07a75a6..127218f8 100644
+index 3d60f145ec..6a9ac42719 100644
 --- a/tools/web_tools_extract.py
 +++ b/tools/web_tools_extract.py
-@@ -154,20 +154,33 @@ def _backend_failed_whole_batch(results: list[dict]) -> bool:
+@@ -152,20 +152,33 @@ def _backend_failed_whole_batch(results: list[dict]) -> bool:
      return bool(errors) and all(errors) and not any(is_origin_http_error(e) for e in errors)
  
  
@@ -210,7 +212,7 @@ index c07a75a6..127218f8 100644
          if timeout > 0:
              results = await asyncio.wait_for(coro, timeout=timeout)
          else:
-@@ -177,15 +190,15 @@ async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[s
+@@ -175,15 +188,15 @@ async def _fetch_with_rescue(provider, fetch_urls: list[str], format: Optional[s
                         provider.name, timeout, len(fetch_urls))
          failed = [_result_entry(u, f"Extract timed out after {timeout:.0f}s via {provider.name}")
                    for u in fetch_urls]
@@ -229,7 +231,7 @@ index c07a75a6..127218f8 100644
          return await asyncio.to_thread(_rescue_extract, provider.name, fetch_urls, results), True
      return results, False
  
-@@ -227,14 +240,14 @@ async def _gate_final_urls(results: list[dict], requested: set[str]) -> list[dic
+@@ -225,14 +238,14 @@ async def _gate_final_urls(results: list[dict], requested: set[str]) -> list[dic
      return gated
  
  
@@ -248,7 +250,7 @@ index c07a75a6..127218f8 100644
          return results
  
      # Cache each successful fetch under the REQUESTED url it reports as its own — never by list
-@@ -271,8 +284,10 @@ async def _cached_final_url_allowed(hit: dict, requested: str) -> bool:
+@@ -269,8 +282,10 @@ async def _cached_final_url_allowed(hit: dict, requested: str) -> bool:
      return await async_is_safe_url(final_url)
  
  
@@ -261,17 +263,17 @@ index c07a75a6..127218f8 100644
  
      The disk cache (tools/web_result_cache.py) sits AFTER the secret-URL gate, SSRF gate, and provider
      resolution, and is gated per-URL on the website policy — a hit skips only the vendor call, never a
-@@ -286,7 +301,8 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
-             _policy_block = _check_site(url)
-         except Exception:
-             _policy_block = None
--        hit = extract_cache_get(url, format=format, provider=provider.name) if _policy_block is None else None
+@@ -290,7 +305,8 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
+             entry["blocked_by_policy"] = {k: _policy_block[k] for k in ("host", "rule", "source")}
+             cached_results[position] = entry
+             continue
+-        hit = extract_cache_get(url, format=format, provider=provider.name)
 +        hit = (extract_cache_get(url, format=format, provider=provider.name)
-+               if _policy_block is None and not country else None)
++               if not country else None)
          if hit is not None and not await _cached_final_url_allowed(hit, url):
              hit = None  # a miss: the live fetch re-checks the redirect and refuses with blocked_by_policy
          if hit is not None:
-@@ -297,8 +313,9 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
+@@ -301,8 +317,9 @@ async def _extract_safe_urls(provider, safe_urls: list[str], format: Optional[st
  
      if not fetch_urls:
          return [cached_results[i] for i in range(len(safe_urls))]

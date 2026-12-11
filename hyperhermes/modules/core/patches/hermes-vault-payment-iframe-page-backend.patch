@@ -27,14 +27,16 @@ Fix:
 
 Not upstream yet (to propose on #136981 / #140788).
 
+v1.0.2 port: rebased: plugin-backend frame listing/eval goes through v1.0.2's pinned channel (_eval_channel), frame read-back and stamp cleanup on the backend too; secret wrapper uses the null-prototype failure literal.
+
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index bf1579413a..253b8c2611 100644
+index 80ff86a614..2346e16d52 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -35,3 +35,18 @@ class BrowserPageBackend(ProviderBase):
-         Never open a tab. With ``secret=True`` the expression embeds a credential: send it only over a
-         transport that keeps it out of argv and off the network in clear text (loopback or HTTPS), never
-         follow a redirect with it, and never log it. Exception text on that path is discarded by core."""
+@@ -40,3 +40,18 @@ class BrowserPageBackend(ProviderBase):
+         answers synchronously with a null-prototype object, so a transport that awaits still gets the
+         script's verdict, but a non-null-prototype value it awaited would be resolved through the page's
+         ``Object.prototype.then``, i.e. answered by the page."""
 +
 +    def child_frames(self, task_id: str) -> list[dict[str, str]]:
 +        """The iframes embedded DIRECTLY in the task's current page: ``[{"frame_id", "url"}]``.
@@ -48,13 +50,22 @@ index bf1579413a..253b8c2611 100644
 +    def evaluate_in_frame(self, task_id: str, frame_id: str, expression: str, *, secret: bool) -> Any:
 +        """Evaluate ``expression`` inside one frame listed by :meth:`child_frames`; raise on failure,
 +        including when the frame is gone or no longer a direct child of the page. Same transport rules
-+        as :meth:`evaluate` for ``secret=True``."""
++        as :meth:`evaluate` for ``secret=True`` (and the same rule on returning the value unresolved)."""
 +        raise NotImplementedError("this browser does not reach iframes")
 diff --git a/tests/tools/test_vault_payment_iframe.py b/tests/tools/test_vault_payment_iframe.py
-index d2cce16890..6b5b94ddc0 100644
+index 691d89d70c..1facf2cd27 100644
 --- a/tests/tools/test_vault_payment_iframe.py
 +++ b/tests/tools/test_vault_payment_iframe.py
-@@ -294,12 +294,21 @@ def test_payment_frame_fill_obeys_backend_context_and_snapshot(store, page_origi
+@@ -57,7 +57,7 @@ class _PinnedSupervisor:
+ # Tests that bring their own supervisor/page-backend stand-ins.
+ _OWN_SUPERVISOR = {"test_payment_frames_without_supervisor_is_empty",
+                    "test_payment_frames_requires_known_provider_directly_in_bound_page",
+-                   "test_plugin_page_does_not_use_cdp_frames_or_redirect_frame_writes"}
++                   "test_plugin_page_lists_frames_through_the_backend_never_cdp"}
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -335,12 +335,21 @@ def test_payment_frame_fill_obeys_backend_context_and_snapshot(store, page_origi
          assert events == (["pre-inspect", "enter", "exit"] if page_origin == PAGE else [])
  
  
@@ -82,10 +93,10 @@ index d2cce16890..6b5b94ddc0 100644
 +    assert backend.evaluate_in_frame.call_args.kwargs == {"secret": True}
 diff --git a/tests/tools/test_vault_payment_iframe_page_backend.py b/tests/tools/test_vault_payment_iframe_page_backend.py
 new file mode 100644
-index 0000000000..3ce10601f9
+index 0000000000..052cf52053
 --- /dev/null
 +++ b/tests/tools/test_vault_payment_iframe_page_backend.py
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,178 @@
 +"""hyperhermes: hosted card-field frames on a plugin page backend (Camofox has no CDP).
 +
 +The frame list comes from the backend's ``child_frames`` (direct children of the page only); which frame may
@@ -134,6 +145,10 @@ index 0000000000..3ce10601f9
 +    def evaluate(self, task_id, expression, *, secret):
 +        if "location.href" in expression:
 +            return self.page_origin + "/checkout"
++        if secret and "let landed = 0" in expression:  # the read-back: the page kept every value
++            return json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})
++        if "unstamped" in expression:
++            return json.dumps({"unstamped": True})
 +        if secret:
 +            self.writes.append((None, expression))
 +            self.secret_flags.append(secret)
@@ -149,6 +164,10 @@ index 0000000000..3ce10601f9
 +        url, origin, ancestors, controls = self.frames[frame_id]
 +        if expression == vault._FRAME_CONTEXT_JS:
 +            return json.dumps({"origin": origin, "ancestors": ancestors})
++        if secret and "let landed = 0" in expression:  # the read-back: the frame kept every value
++            return json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})
++        if "unstamped" in expression:
++            return json.dumps({"unstamped": True})
 +        if secret:
 +            self.writes.append((frame_id, expression))
 +            self.secret_flags.append(secret)
@@ -174,7 +193,7 @@ index 0000000000..3ce10601f9
 +         patch.object(vault, "_page_backend", return_value=page), \
 +         patch.object(vault, "_ensure_supervisor", side_effect=AssertionError("no CDP on a plugin page")), \
 +         patch.object(vault, "_bot_desktop_browser_session", return_value=False), \
-+         patch("tools.approval_prompt.request_elicitation_consent", side_effect=ask):
++         patch("approval.prompt.request_elicitation_consent", side_effect=ask):
 +        raw = vault.browser_vault_fill(meta.id, task_id="t")
 +    return raw, json.loads(raw), prompts
 +
@@ -257,10 +276,10 @@ index 0000000000..3ce10601f9
 +        "3782 8224 6310 005", "3782-8224-6310-005", "3782 822463 10005", "3782-822463-10005"]
 +    assert vault._grouped_card_numbers("123") == []
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index ff2fc86358..9bd7a2af4e 100644
+index 28684653d7..826458d322 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -90,6 +90,24 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) ->
+@@ -151,6 +151,24 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) ->
      return {"success": True, "result": result}
  
  
@@ -269,7 +288,7 @@ index ff2fc86358..9bd7a2af4e 100644
 +    :func:`_page_eval`: page errors stay in-page and any failure on the secret path gets fixed text."""
 +    if secret:
 +        expression = ("(() => { try { return (" + expression + "); } catch (_) { return "
-+                      + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
++                      + _PAGE_FILL_FAILED_JS + "; } })()")
 +    try:
 +        result = backend.evaluate_in_frame(task_id, frame_id, expression, secret=secret)
 +    except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
@@ -282,10 +301,10 @@ index ff2fc86358..9bd7a2af4e 100644
 +    return {"success": True, "result": result}
 +
 +
- def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
-     """Evaluate NON-SECRET JS on the current page (inspection, origin reads): on the plugin browser
-     holding the task's page, else over the task's CDP supervisor. Without either the call reports it."""
-@@ -173,8 +191,7 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
+ @dataclass(frozen=True)
+ class _CheckedPage:
+     """A page origin and the channel it was checked on: the plugin page backend (``page``), or the
+@@ -314,8 +332,7 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
  
      if page is not None:
          if frame_id:
@@ -293,9 +312,9 @@ index ff2fc86358..9bd7a2af4e 100644
 -                    "error": "The plugin browser does not support vault iframe fills"}
 +            return _page_frame_eval(page, task_id, frame_id, expression, secret=True)
          return _page_eval(page, task_id, expression, secret=True)
-     sup = supervisor.evaluate_runtime(expression, frame_id=frame_id) if frame_id else supervisor.evaluate_runtime(expression)
-     if sup.get("ok"):
-@@ -217,11 +234,19 @@ def _current_page_origin(task_id: str) -> Optional[str]:
+     assert supervisor is not None
+     try:
+@@ -396,11 +413,19 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
  # ancestor origin is the item's bound origin), re-checked inside the iframe in the same script as the write.
  # Card numbers/CVCs on most checkouts live in such iframes (PCI scope reduction), out of reach of the
  # top-level fill. Stripe is verified live; Braintree and Adyen use the same direct-child embedding.
@@ -315,30 +334,29 @@ index ff2fc86358..9bd7a2af4e 100644
  })
  
  _PAYMENT_FRAME_SELECTOR = ", ".join(f'iframe[src^="{o}/"]' for o in sorted(PAYMENT_FRAME_ORIGINS))
-@@ -260,7 +285,11 @@ def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
- 
- 
- def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
--    """Evaluate NON-SECRET JS inside one out-of-process iframe (supervisor only)."""
-+    """Evaluate NON-SECRET JS inside one iframe: a plugin page backend's frame, else an out-of-process
-+    iframe over the supervisor."""
-+    page = _page_backend(task_id)
-+    if page is not None:
+@@ -426,7 +451,7 @@ def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
+     if refusal is not None:
+         return refusal
+     if page is not None:
+-        return {"success": False, "error": "The plugin browser does not support vault iframe reads"}
 +        return _page_frame_eval(page, task_id, frame_id, expression, secret=False)
      supervisor = _ensure_supervisor(task_id)  # None when no supervisor can attach
      if supervisor is None:
          return {"success": False, "error": "supervisor required"}
-@@ -277,12 +306,19 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
-     ancestry are read from inside the iframe. Empty when there is no supervisor or no such iframe."""
-     from agent.vault_store import VaultError, normalize_origin
+@@ -447,15 +472,23 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
+     from agent.vault_store import VaultError
  
--    if _page_backend(task_id) is not None:
+     page, session, refusal = _eval_channel(task_id)
+-    if refusal is not None or page is not None:
 -        return []
 -    supervisor = _ensure_supervisor(task_id)  # None when no supervisor can attach
 -    if supervisor is None:
 -        return []
--    listed = supervisor.page_child_oopifs()
-+    page = _page_backend(task_id)
+-    list_frames = getattr(supervisor, "page_child_oopifs", None)
+-    if list_frames is None:  # a supervisor that cannot list frames: the page alone
++    if refusal is not None:
+         return []
+-    listed = list_frames(session_id=session) if session else list_frames()
 +    if page is not None:
 +        # A plugin browser (Camofox: no CDP) lists the page's direct child frames itself.
 +        try:
@@ -350,23 +368,15 @@ index ff2fc86358..9bd7a2af4e 100644
 +        supervisor = _ensure_supervisor(task_id)  # None when no supervisor can attach
 +        if supervisor is None:
 +            return []
-+        listed = supervisor.page_child_oopifs()
-     if not listed.get("ok"):
++        list_frames = getattr(supervisor, "page_child_oopifs", None)
++        if list_frames is None:  # a supervisor that cannot list frames: the page alone
++            return []
++        listed = list_frames(session_id=session) if session else list_frames()
+     if not isinstance(listed, dict) or not listed.get("ok"):
          return []
      out = []
-@@ -769,6 +805,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     # Address values are not secrets but the card fields are: register every payment value.
-     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
-         register_vault_redaction_value(value)
-+    if meta.kind == "payment":
-+        # Card fields (a provider frame especially) show the number grouped: "4242 4242 4242 4242".
-+        for value in _grouped_card_numbers(secret.get("card_number")):
-+            register_vault_redaction_value(value)
- 
-     writes = _fill_writes(fills, frame_fills, page_origin, nonce)
-     filled, refusal = _run_fill_writes(effective_task_id, writes, secret, page_origin)
-@@ -788,6 +828,18 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     return json.dumps(out)
+@@ -1433,6 +1466,18 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
+     return raw_controls, classified, type_by_index, frame_targets
  
  
 +def _grouped_card_numbers(number: Any) -> list[str]:
@@ -384,3 +394,14 @@ index ff2fc86358..9bd7a2af4e 100644
  def _classify_controls(raw_controls: list, classify) -> list:
      from agent.vault_login_classifier import LoginControl
  
+@@ -1563,6 +1608,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     # Address values are not secrets but the card fields are: register every payment value.
+     for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
+         register_vault_redaction_value(value)
++    if meta.kind == "payment":
++        # Card fields (a provider frame especially) show the number grouped: "4242 4242 4242 4242".
++        for value in _grouped_card_numbers(secret.get("card_number")):
++            register_vault_redaction_value(value)
+ 
+     # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
+     # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a

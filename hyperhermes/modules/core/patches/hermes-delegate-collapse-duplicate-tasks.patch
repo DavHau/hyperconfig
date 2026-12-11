@@ -74,10 +74,106 @@ expects one child and the note (its case-variant case is unchanged).
 Generated against v0.23.0 with every earlier patch of
 modules/core/package.nix applied.
 
-diff --git a/tests/tools/test_delegate_batch_validation.py b/tests/tools/test_delegate_batch_validation.py
-index d3d57e61..39302bb6 100644
---- a/tests/tools/test_delegate_batch_validation.py
-+++ b/tests/tools/test_delegate_batch_validation.py
+v1.0.2 port: rebased: delegate_task collapse/note/index mapping moved into agent/subagents/spawn.py (before refuse_waiting_duplicates, so waiting-goal copies collapse to one refused entry); tests moved to tests/agent/subagents/. The _RESUME_META skip and its test are dropped: restart resume is now upstream delegation.auto_resume via delegate_task(action='continue'), which never reaches the tasks normalization.
+
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 94c7ed534a..bb094cc7e8 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
+ tool calls or reasoning.
+ """
+ 
++import json
+ import logging
+ import time
+ import weakref
+@@ -49,7 +50,8 @@ from agent.subagents.registry import (
+     steer_subagent,
+ )
+ from tools.delegate_tool_tasks import (
+-    _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
++    _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _collapse_duplicate_tasks, _map_task_indexes,
++    _normalize_task_images, _normalize_task_list,
+ )
+ from agent.subagents.tuning import pin_child_service_tier
+ from agent.subagents.toolsets import (
+@@ -663,6 +665,15 @@ def delegate_task(
+             max_iterations, default_max_iter,
+         )
+     max_children = _get_max_concurrent_children()
++    # Models sometimes repeat one entry (20 identical goals -> 20 children on one device) or leave an empty stray
++    # entry that would fail the whole batch: collapse them before validation (and before refuse_waiting_duplicates,
++    # which then sees one copy) and tell the model in the result. A restart resume (delegation.auto_resume) goes
++    # through action='continue', never through here.
++    tasks, dedup_note, dedup_origin = _collapse_duplicate_tasks(tasks)
++
++    def _fail(message: str, mapped: bool = False) -> str:  # error in the model's indexes + what the collapse dropped
++        return _with_dedup_note(tool_error(message if mapped else _map_task_indexes(message, dedup_origin)), dedup_note)
++
+     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+     if not err:
+         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
+@@ -675,21 +686,24 @@ def delegate_task(
+         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
+         routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
+     if err:
+-        return tool_error(err)
++        return _fail(err)
+     from agent.subagents.auto_resume import refuse_waiting_duplicates
+     routes = refuse_waiting_duplicates(task_list, routes, parent_agent)
+     # Fail closed per task: a task its backend cannot route is refused alone (its entry carries the error); the call
+     # is a tool error only when no task can run.
+     runnable = [r for r in routes if not r.error]
+     if not runnable:
+-        return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
+-    refused = [r.refused_entry(i) for i, r in enumerate(routes) if r.error]
++        return _fail(" ".join(dict.fromkeys(_map_task_indexes(r.error, dedup_origin) for r in routes)), mapped=True)
++    # A refused entry's error names its task in the model's array; task_index stays this run's index (transcripts,
++    # result order and the async/resume bookkeeping all index the collapsed list).
++    refused = [{**r.refused_entry(i), "error": _map_task_indexes(r.error, dedup_origin)}
++               for i, r in enumerate(routes) if r.error]
+     # Batch-level model/provider labels (transcript headers, completion block): blank when tasks took different
+     # routes, so each child reports what it actually runs on.
+     creds = runnable[0].creds if all(r.creds == runnable[0].creds for r in runnable) else dict.fromkeys(runnable[0].creds)
+     err = _oneshot_spawn_budget(parent_agent, len(runnable))
+     if err:
+-        return tool_error(err)
++        return _fail(err)
+ 
+     overall_start = time.monotonic()
+     # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message
+@@ -721,10 +735,24 @@ def delegate_task(
+         live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
+     )
+     if err:
+-        return tool_error(err)
++        return _fail(err)
+     batch = _Batch(
+         task_list, children, parent_agent, creds, context, top_role, max_children,
+         live_deleg_id, live_writers, live_paths, *origin, overall_start,
+         live_home=_live_home, refused=refused,
+     )
+-    return _run_batch(batch, background)
++    return _with_dedup_note(_run_batch(batch, background), dedup_note)
++
++
++def _with_dedup_note(result: str, note: Optional[str]) -> str:
++    """*result* (tool result JSON) with *note* prepended to its ``note`` (unchanged when there is none)."""
++    if not note:
++        return result
++    try:
++        payload = json.loads(result)
++    except (TypeError, ValueError):
++        return result
++    if not isinstance(payload, dict):
++        return result
++    payload["note"] = f"{note} {payload['note']}" if payload.get("note") else note
++    return json.dumps(payload, ensure_ascii=False)
+diff --git a/tests/agent/subagents/test_delegate_batch_validation.py b/tests/agent/subagents/test_delegate_batch_validation.py
+index 7fe143c6aa..5be42b1b76 100644
+--- a/tests/agent/subagents/test_delegate_batch_validation.py
++++ b/tests/agent/subagents/test_delegate_batch_validation.py
 @@ -51,22 +51,22 @@ GOOD_B = "Write regression tests for the session expiry watcher"
  
  
@@ -97,7 +193,7 @@ index d3d57e61..39302bb6 100644
  
 -    def test_exact_duplicate_goals_accepted(self):
 +    def test_exact_duplicate_goals_collapse_to_one(self):
-         with patch("tools.delegate_tool._run_single_child") as mock_run:
+         with patch("agent.subagents.spawn._run_single_child") as mock_run:
 -            mock_run.side_effect = [self._completed(0), self._completed(1)]
 +            mock_run.side_effect = [self._completed(0)]
              result = _call([{"goal": GOOD_A}, {"goal": GOOD_A}])
@@ -107,13 +203,13 @@ index d3d57e61..39302bb6 100644
 +        self.assertIn("dropped Task 1 (same task as Task 0)", result["note"])
  
      def test_case_whitespace_variant_duplicates_accepted(self):
-         with patch("tools.delegate_tool._run_single_child") as mock_run:
-diff --git a/tests/tools/test_delegate_task_dedup.py b/tests/tools/test_delegate_task_dedup.py
+         with patch("agent.subagents.spawn._run_single_child") as mock_run:
+diff --git a/tests/agent/subagents/test_delegate_task_dedup.py b/tests/agent/subagents/test_delegate_task_dedup.py
 new file mode 100644
-index 00000000..9539c80a
+index 0000000000..2c0ccc6220
 --- /dev/null
-+++ b/tests/tools/test_delegate_task_dedup.py
-@@ -0,0 +1,196 @@
++++ b/tests/agent/subagents/test_delegate_task_dedup.py
+@@ -0,0 +1,200 @@
 +"""delegate_task collapses repeated task entries (same normalized goal and every other field but group/context) and
 +drops entirely empty strays before anything spawns, and tells the model in the result's ``note`` (hyperhermes patch)."""
 +
@@ -141,9 +237,9 @@ index 00000000..9539c80a
 +def _spawn(tasks, run_result=None):
 +    """``(tool result, task_list the batch was built with)``; nothing runs."""
 +    batches = []
-+    with patch("tools.delegate_tool._run_batch",
++    with patch("agent.subagents.spawn._run_batch",
 +               side_effect=lambda batch, background: batches.append(batch) or json.dumps(run_result or {"status": "built"})):
-+        from tools.delegate_tool import delegate_task
++        from agent.subagents.spawn import delegate_task
 +        result = json.loads(delegate_task(tasks=tasks, parent_agent=_parent()))
 +    return result, (batches[0].task_list if batches else None)
 +
@@ -244,7 +340,7 @@ index 00000000..9539c80a
 +
 +
 +def _routes(errors):
-+    from tools.delegate_tool_routes import TaskRoute
++    from agent.subagents.routes import TaskRoute
 +    return [TaskRoute({}, {}, backend="b", error=e) for e in errors]
 +
 +
@@ -253,7 +349,7 @@ index 00000000..9539c80a
 +    taken for a label once the errors are joined."""
 +    tasks = [{"goal": GOAL}, {"goal": GOAL}, {"goal": OTHER}, {"goal": OTHER + " twice"}]
 +    errors = ["Task 0: backend b failed: boom Task 2", "Task 1: backend b failed: a. Task 0 b", "Task 2: no"]
-+    with patch("tools.delegate_tool._routes_for", return_value=(_routes(errors), None)):
++    with patch("agent.subagents.spawn._routes_for", return_value=(_routes(errors), None)):
 +        result, task_list = _spawn(tasks)
 +    assert task_list is None
 +    assert result["error"] == ("Task 0: backend b failed: boom Task 2 Task 2: backend b failed: a. Task 0 b "
@@ -262,15 +358,15 @@ index 00000000..9539c80a
 +
 +
 +def test_partially_refused_entry_names_the_original_task():
-+    from tools.delegate_tool_routes import TaskRoute
++    from agent.subagents.routes import TaskRoute
 +    tasks = [{"goal": GOAL}, {"goal": GOAL}, {"goal": OTHER}]
 +    ok = TaskRoute({}, {}, backend="b")
 +    routes = [ok, *_routes(["Task 1: backend b failed: boom Task 0"])]
-+    with patch("tools.delegate_tool._routes_for", return_value=(routes, None)), \
-+         patch("tools.delegate_tool._build_children", return_value=([], None), create=True):
++    with patch("agent.subagents.spawn._routes_for", return_value=(routes, None)), \
++         patch("agent.subagents.spawn._build_children", return_value=([], None), create=True):
 +        batches = []
-+        with patch("tools.delegate_tool._run_batch", side_effect=lambda b, bg: batches.append(b) or json.dumps({})):
-+            from tools.delegate_tool import delegate_task
++        with patch("agent.subagents.spawn._run_batch", side_effect=lambda b, bg: batches.append(b) or json.dumps({})):
++            from agent.subagents.spawn import delegate_task
 +            delegate_task(tasks=tasks, parent_agent=_parent())
 +    [entry] = batches[0].refused
 +    # task_index indexes this run's (collapsed) task list like every result entry; the error names the model's task
@@ -296,119 +392,26 @@ index 00000000..9539c80a
 +    assert task_list is None and "missing a 'goal'" in result["error"] and "note" not in result
 +
 +
-+def test_a_restart_re_dispatch_is_not_collapsed():
-+    from tools.async_delegation import _RESUME_META
-+    tasks = [{"goal": GOAL}, {"goal": GOAL}, {"goal": OTHER}]
-+    token = _RESUME_META.set({"indexes": [0, 2, 5], "carried": []})
-+    try:
-+        result, task_list = _spawn(tasks)
-+    finally:
-+        _RESUME_META.reset(token)
-+    assert task_list == tasks and "note" not in result
-+
-+
 +def test_json_string_tasks_are_collapsed_too():
 +    kept, note, origin = _collapse_duplicate_tasks(json.dumps([{"goal": GOAL}, {"goal": GOAL}]))
 +    assert kept == [{"goal": GOAL}] and origin == [0] and note.startswith("dropped Task 1 (same task as Task 0)")
-diff --git a/tools/delegate_tool.py b/tools/delegate_tool.py
-index 6ef24139..62df9138 100644
---- a/tools/delegate_tool.py
-+++ b/tools/delegate_tool.py
-@@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
- tool calls or reasoning.
- """
- 
-+import json
- import logging
- import time
- import weakref
-@@ -48,7 +49,8 @@ from tools.delegate_tool_registry import (
-     steer_subagent,
- )
- from tools.delegate_tool_tasks import (
--    _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
-+    _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _collapse_duplicate_tasks, _map_task_indexes,
-+    _normalize_task_images, _normalize_task_list,
- )
- from tools.delegate_tool_tuning import pin_child_service_tier
- from tools.delegate_tool_toolsets import (
-@@ -600,6 +602,17 @@ def delegate_task(
-             max_iterations, default_max_iter,
-         )
-     max_children = _get_max_concurrent_children()
-+    # Models sometimes repeat one entry (20 identical goals -> 20 children on one device) or leave an empty stray
-+    # entry that would fail the whole batch: collapse them before validation and tell the model in the result. Not
-+    # on a restart re-dispatch: its tasks are the original call's, aligned with the resume indexes (_resume_remap).
-+    from tools.async_delegation import _RESUME_META
-+    dedup_note, dedup_origin = None, None
-+    if not _RESUME_META.get():
-+        tasks, dedup_note, dedup_origin = _collapse_duplicate_tasks(tasks)
-+
-+    def _fail(message: str, mapped: bool = False) -> str:  # error in the model's indexes + what the collapse dropped
-+        return _with_dedup_note(tool_error(message if mapped else _map_task_indexes(message, dedup_origin)), dedup_note)
-+
-     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
-     if not err:
-         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
-@@ -612,19 +625,22 @@ def delegate_task(
-         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
-         routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
-     if err:
--        return tool_error(err)
-+        return _fail(err)
-     # Fail closed per task: a task its backend cannot route is refused alone (its entry carries the error); the call
-     # is a tool error only when no task can run.
-     runnable = [r for r in routes if not r.error]
-     if not runnable:
--        return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
--    refused = [r.refused_entry(i) for i, r in enumerate(routes) if r.error]
-+        return _fail(" ".join(dict.fromkeys(_map_task_indexes(r.error, dedup_origin) for r in routes)), mapped=True)
-+    # A refused entry's error names its task in the model's array; task_index stays this run's index (transcripts,
-+    # result order and the async/resume bookkeeping all index the collapsed list).
-+    refused = [{**r.refused_entry(i), "error": _map_task_indexes(r.error, dedup_origin)}
-+               for i, r in enumerate(routes) if r.error]
-     # Batch-level model/provider labels (transcript headers, completion block): blank when tasks took different
-     # routes, so each child reports what it actually runs on.
-     creds = runnable[0].creds if all(r.creds == runnable[0].creds for r in runnable) else dict.fromkeys(runnable[0].creds)
-     err = _oneshot_spawn_budget(parent_agent, len(runnable))
-     if err:
--        return tool_error(err)
-+        return _fail(err)
- 
-     overall_start = time.monotonic()
-     # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message
-@@ -656,13 +672,27 @@ def delegate_task(
-         live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
-     )
-     if err:
--        return tool_error(err)
-+        return _fail(err)
-     batch = _Batch(
-         task_list, children, parent_agent, creds, context, top_role, max_children,
-         live_deleg_id, live_writers, live_paths, *origin, overall_start,
-         live_home=_live_home, refused=refused,
-     )
--    return _run_batch(batch, background)
-+    return _with_dedup_note(_run_batch(batch, background), dedup_note)
 +
 +
-+def _with_dedup_note(result: str, note: Optional[str]) -> str:
-+    """*result* (tool result JSON) with *note* prepended to its ``note`` (unchanged when there is none)."""
-+    if not note:
-+        return result
-+    try:
-+        payload = json.loads(result)
-+    except (TypeError, ValueError):
-+        return result
-+    if not isinstance(payload, dict):
-+        return result
-+    payload["note"] = f"{note} {payload['note']}" if payload.get("note") else note
-+    return json.dumps(payload, ensure_ascii=False)
- 
- 
- # ── OpenAI function-calling schema ──────────────────────────────────────────
++def test_collapse_runs_before_the_waiting_on_resume_refusal():
++    """Copies of a goal a child already waits on (auto_resume) collapse first: one refused entry, not one per copy."""
++    waiting = [{"goal": GOAL, "subagent_id": "sa-1", "note": "waiting to resume"}]
++    batches = []
++    with patch("agent.subagents.auto_resume.waiting_entries", return_value=waiting), \
++         patch("agent.subagents.spawn._build_children", return_value=([], None)), \
++         patch("agent.subagents.spawn._run_batch", side_effect=lambda b, bg: batches.append(b) or json.dumps({})):
++        from agent.subagents.spawn import delegate_task
++        result = json.loads(delegate_task(tasks=[{"goal": GOAL}, {"goal": GOAL}, {"goal": OTHER}], parent_agent=_parent()))
++    [entry] = batches[0].refused
++    assert entry["task_index"] == 0 and "sa-1" in entry["error"]
++    assert batches[0].task_list == [{"goal": GOAL}, {"goal": OTHER}]
++    assert result["note"].startswith("dropped Task 1 (same task as Task 0); 2 of 3 kept")
 diff --git a/tools/delegate_tool_tasks.py b/tools/delegate_tool_tasks.py
-index 56a90f48..28872438 100644
+index f57ef569dc..a1dc687f26 100644
 --- a/tools/delegate_tool_tasks.py
 +++ b/tools/delegate_tool_tasks.py
 @@ -33,6 +33,125 @@ def _recover_tasks_from_json_string(tasks: Any) -> tuple[Optional[list[dict[str,

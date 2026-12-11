@@ -19,92 +19,49 @@ Python callers (no Request) get the dict as before.
 
 Tests: tests/hermes_cli/test_session_messages_etag.py.
 
+v1.0.2 port: rewritten: upstream #165247 added ETag/304 to the session LIST routes only (_conditional_list_response); the messages page now reuses that helper (strong tag over the exact body, W/ echo matches). Test ported to the storage interface.
+
 diff --git a/hermes_cli/web_routers/sessions.py b/hermes_cli/web_routers/sessions.py
-index df2fe80..bc0b347 100644
+index fec7d4a022..9821c0d842 100644
 --- a/hermes_cli/web_routers/sessions.py
 +++ b/hermes_cli/web_routers/sessions.py
-@@ -7,6 +7,7 @@ helpers are reached via the late-binding seam so monkeypatching keeps working.
- """
- 
- import asyncio
-+import hashlib
- import json
- import re
- import sqlite3
-@@ -16,7 +17,7 @@ from typing import Callable, List, Optional
- 
- from fastapi import APIRouter, HTTPException, Query, Request
- from fastapi.encoders import jsonable_encoder
--from fastapi.responses import StreamingResponse
-+from fastapi.responses import JSONResponse, Response, StreamingResponse
- 
- from hermes_cli.session_listing import subagent_listing_scope
- from hermes_cli.web_deps import late
-@@ -744,7 +745,8 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
- async def get_session_messages(
-     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
+@@ -978,7 +978,7 @@ async def get_session_messages(
      offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
--    include_compacted: bool = Query(False), inline_images: bool = Query(True)):
-+    include_compacted: bool = Query(False), inline_images: bool = Query(True),
-+    request: Request = None):
+     include_compacted: bool = Query(False), inline_images: bool = Query(True),
+     tool_preview_chars: _ToolPreviewChars = None,
+-    before_cursor: Optional[str] = None):
++    before_cursor: Optional[str] = None, request: Request = None):
      if order not in (None, "oldest", "latest"):
          raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
- 
-@@ -775,7 +777,7 @@ async def get_session_messages(
-     projected_messages = await asyncio.to_thread(
-         _project_for_display, messages, home=_history_profile_home(profile),
-         inline_images=inline_images)
+     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
+@@ -1026,7 +1026,7 @@ async def get_session_messages(
+     if latest_page:
+         pagination["has_more"] = has_more
+         pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
 -    return {
-+    page = {
++    payload = {
          "session_id": sid,
          # The same stamp list rows carry, so the Desktop keys a page under the
          # owner it already routes the session by.
-@@ -785,6 +787,39 @@ async def get_session_messages(
-             "limit": _limit, "offset": offset,
-             "order": order or ("latest" if limit is None else "oldest"),
-             "returned": len(projected_messages)}}
-+    if request is None:  # called as a function, not over HTTP
-+        return page
-+    return _revalidated_json(page, request)
-+
-+
-+def _revalidated_json(payload: dict, request: Request) -> Response:
-+    """*payload* as JSON with a validator; 304 without a body when the client holds it.
-+
-+    Clients re-read an open chat's history page whenever any session of the
-+    profile changes, mostly getting the same bytes again (~380 KB for a long
-+    chat). The ETag is a hash of the body itself, so it changes with every
-+    change the page shows (appends, edits, rewinds, compaction, a rewritten
-+    notice) and with nothing else; no stored marker can miss a write. Weak
-+    (W/): a compressing proxy re-encodes the bytes and would weaken a strong
-+    tag anyway (nginx's gzip does), and weak comparison is what
-+    If-None-Match uses. ``no-cache``: every read revalidates here.
-+    """
-+    response = JSONResponse(jsonable_encoder(payload))
-+    etag = 'W/"' + hashlib.sha256(response.body).hexdigest()[:32] + '"'
-+    validators = {"ETag": etag, "Cache-Control": "private, no-cache"}
-+    if _etag_matches(request.headers.get("if-none-match", ""), etag):
-+        return Response(status_code=304, headers=validators)
-+    response.headers.update(validators)
-+    return response
-+
-+
-+def _etag_matches(if_none_match: str, etag: str) -> bool:
-+    """RFC 9110 weak comparison of an If-None-Match list against *etag*."""
-+    def opaque(tag: str) -> str:
-+        tag = tag.strip()
-+        return tag[2:] if tag.startswith("W/") else tag
-+    tags = [opaque(tag) for tag in if_none_match.split(",") if tag.strip()]
-+    return "*" in tags or opaque(etag) in tags
+@@ -1034,6 +1034,12 @@ async def get_session_messages(
+         "messages": projected_messages,
+         "pagination": pagination,
+     }
++    # hyperhermes: the page revalidates like the session lists (ETag over the exact body, 304 on
++    # If-None-Match). Clients re-read an open chat's tail on every sessions.changed tick; an
++    # unchanged page now costs no transfer. Direct Python callers (no Request) get the dict.
++    if request is None:
++        return payload
++    return _conditional_list_response(request, payload)
  
  
- def _timeline_session_id(db, session_id: str, owner: str) -> str:
+ def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
 diff --git a/tests/hermes_cli/test_session_messages_etag.py b/tests/hermes_cli/test_session_messages_etag.py
 new file mode 100644
-index 0000000..483ff1c
+index 0000000000..04ef615390
 --- /dev/null
 +++ b/tests/hermes_cli/test_session_messages_etag.py
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,147 @@
 +"""``GET /api/sessions/{id}/messages`` revalidates: an ETag of the page, 304 when unchanged.
 +
 +Clients re-read an open chat's history page on every sessions.changed tick of
@@ -123,38 +80,51 @@ index 0000000..483ff1c
 +URL = "/api/sessions/chat/messages?limit=120&order=latest&include_compacted=true"
 +
 +
++class _Db:
++    """The v0.23 SessionDB calls these tests used, over v1.0's storage interface."""
++
++    def __init__(self, store):
++        self.store = store
++
++    def append_message(self, sid, **msg):
++        from persistence.conversation.messages import NewMessage
++        self.store.messages.append(sid, NewMessage.from_live(msg))
++
++    def set_user_message_content(self, sid, mid, content):
++        assert self.store.messages.set_user_message_content(sid, mid, content)
++
++    def replace_messages(self, sid, messages):
++        from persistence.conversation.messages import NewMessage, ReplaceMode
++        mode = next(iter(ReplaceMode))
++        self.store.messages.replace_transcript(sid, [NewMessage.from_live(m) for m in messages], mode)
++
++
 +@pytest.fixture
-+def env(tmp_path, monkeypatch):
-+    from hermes_state import SessionDB
++def env(_isolate_hermes_home):
++    from hermes_constants import get_hermes_home
++    from persistence_assembly import open_persistence, profile_scope
++    from tests.fixtures.storage_seed import seed_messages, seed_session
 +
-+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-+    home = tmp_path / ".hermes"
-+    home.mkdir(parents=True)
-+    monkeypatch.setenv("HERMES_HOME", str(home))
-+    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", home / "state.db")
++    home = get_hermes_home()
++    with open_persistence(profile_scope(home=home)) as store:
++        seed_session(store, "chat", "desktop")
++        seed_session(store, "other", "desktop")
++        seed_messages(store, "chat", {"role": "user", "content": "hello"},
++                      {"role": "assistant", "content": "hi there"})
 +
-+    db = SessionDB(home / "state.db")
-+    db.create_session(session_id="chat", source="desktop")
-+    db.create_session(session_id="other", source="desktop")
-+    db.append_messages_batch("chat", [
-+        {"role": "user", "content": "hello"},
-+        {"role": "assistant", "content": "hi there"},
-+    ])
++        from hermes_cli.web_routers.sessions import manage_router
 +
-+    from hermes_cli.web_routers.sessions import manage_router
-+
-+    app = FastAPI()
-+    app.include_router(manage_router)
-+    with TestClient(app) as client:
-+        yield client, db
-+    db.close()
++        app = FastAPI()
++        app.include_router(manage_router)
++        with TestClient(app) as client:
++            yield client, _Db(store)
 +
 +
 +def _tag(client, url=URL):
 +    response = client.get(url)
 +    assert response.status_code == 200
 +    tag = response.headers["etag"]
-+    assert tag.startswith('W/"') and tag.endswith('"')
++    assert tag.startswith('"') and tag.endswith('"')
 +    assert "no-cache" in response.headers["cache-control"]
 +    return tag, response.json()
 +
@@ -174,11 +144,11 @@ index 0000000..483ff1c
 +
 +
 +def test_strong_spelling_and_lists_match_weakly(env):
-+    # nginx's gzip weakens a strong tag, a client may echo either form.
++    # nginx's gzip weakens a strong tag (W/), a client may echo either form.
 +    client, _db = env
 +    tag, _ = _tag(client)
-+    strong = tag[2:]
-+    assert _revalidate(client, strong).status_code == 304
++    weak = "W/" + tag
++    assert _revalidate(client, weak).status_code == 304
 +    assert _revalidate(client, f'W/"nope", {tag}').status_code == 304
 +    assert _revalidate(client, "*").status_code == 304
 +    assert _revalidate(client, 'W/"nope"').status_code == 200

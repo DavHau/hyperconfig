@@ -19,8 +19,10 @@ hermes_cli/vault.py: `hermes vault key` says where the key is.
 The fill path, consent and redaction are unchanged; the broker hands
 values only to the agent's gateway or dashboard process.
 
+v1.0.2 port: rewritten: broker branches on v1.0.2's add_item/list/has/remove/get_meta/resolve_secret; snapshot() (v1.0.2 fill_context) goes through the broker lazily (_BrokerSnapshot: meta+secret fetched once per item per fill); update_item (new in v1.0.2) refused under a broker (the broker has no edit op). Tests: 7 passed unstubbed (2 of them check broker_socket_path, which pytest.sh stubs).
+
 diff --git a/agent/vault_store.py b/agent/vault_store.py
-index dc981d48..d5a51ee0 100644
+index 8de3e4a74e..cddad34dbd 100644
 --- a/agent/vault_store.py
 +++ b/agent/vault_store.py
 @@ -15,6 +15,12 @@ Design notes:
@@ -36,16 +38,16 @@ index dc981d48..d5a51ee0 100644
  """
  
  from __future__ import annotations
-@@ -23,6 +29,8 @@ import json
- import logging
+@@ -24,6 +30,8 @@ import logging
  import os
+ import ipaddress
  import re
 +import socket
 +import struct
  import threading
  import uuid
  from contextlib import contextmanager, suppress
-@@ -205,13 +213,100 @@ class VaultItemMeta:
+@@ -245,13 +253,117 @@ class VaultItemMeta:
          return out
  
  
@@ -132,6 +134,23 @@ index dc981d48..d5a51ee0 100644
 +    )
 +
 +
++class _BrokerSnapshot(dict):
++    """``VaultStore.snapshot`` through a vault broker: ``{id: (meta, secret)}`` filled on first access of
++    an id and then frozen for the holder (a fill)."""
++
++    def __init__(self, store: "VaultStore"):
++        super().__init__()
++        self._store = store
++
++    def get(self, item_id, default=None):  # type: ignore[override]
++        if not dict.__contains__(self, item_id):
++            meta = self._store.get_meta(item_id)
++            if meta is None:
++                return default
++            self[item_id] = (meta, self._store.resolve_secret(item_id))
++        return dict.get(self, item_id, default)
++
++
  class VaultStore:
 -    """Encrypted, profile-scoped vault under ``<HERMES_HOME>/vault/``."""
 +    """Encrypted, profile-scoped vault under ``<HERMES_HOME>/vault/``.
@@ -148,7 +167,7 @@ index dc981d48..d5a51ee0 100644
          self._vault_path = self._base / "vault.json.enc"
          self._key_path = self._base / "vault.key"
          # Keychain mode (vault.key_storage: keychain) keeps only this non-secret pointer beside the
-@@ -346,6 +441,8 @@ class VaultStore:
+@@ -386,6 +498,8 @@ class VaultStore:
          the clone must not be published sharing the source's entry."""
          from agent import vault_keychain as kc
  
@@ -157,7 +176,7 @@ index dc981d48..d5a51ee0 100644
          ref = kc.read_ref(self._keyref_path)
          if ref is None or self._key_path.exists():
              return None  # key file layout (a vault.key always wins on read): nothing is shared
-@@ -412,6 +509,9 @@ class VaultStore:
+@@ -452,6 +566,9 @@ class VaultStore:
          """Where this vault's key lives (never the key itself), for ``hermes vault key``."""
          from agent import vault_keychain as kc
  
@@ -167,7 +186,7 @@ index dc981d48..d5a51ee0 100644
          ref = kc.read_ref(self._keyref_path)
          if self._key_path.exists():
              where = {"storage": "file", "path": str(self._key_path)}
-@@ -426,6 +526,9 @@ class VaultStore:
+@@ -466,6 +583,9 @@ class VaultStore:
          and re-running it finishes the job."""
          if target not in ("file", "keychain"):
              raise VaultError("key storage must be 'file' or 'keychain'")
@@ -177,17 +196,27 @@ index dc981d48..d5a51ee0 100644
          with self._locked():
              self._ensure_dir()
              return self._migrate_to_keychain() if target == "keychain" else self._migrate_to_file()
-@@ -560,6 +663,9 @@ class VaultStore:
+@@ -600,6 +720,9 @@ class VaultStore:
          ``password`` stays in the encrypted secret payload. ``payment`` and
          ``address`` payloads remain fully secret.
          """
 +        if self._broker:
 +            return _meta_from_dict(self._call("add_item", kind=kind, label=label, secret=dict(secret),
 +                                              origin=origin))
-         if kind not in VAULT_KINDS:
-             raise VaultError(f"unknown vault kind {kind!r} (expected one of {VAULT_KINDS})")
-         label = (label or "").strip()
-@@ -614,17 +720,23 @@ class VaultStore:
+         fields = self._validated(kind, label, secret, origin)
+         item_id = f"vault_{uuid.uuid4().hex[:12]}"
+         record = {
+@@ -634,6 +757,9 @@ class VaultStore:
+         """
+         if secret is not None and not isinstance(secret, dict):
+             raise VaultError("secret must be an object")
++        if self._broker:
++            raise VaultError("this vault is held by the host's vault broker, which does not edit items; "
++                             "remove the item and add it again")
+         with self._locked():
+             items = self._read_all()
+             index = next((i for i, rec in enumerate(items) if rec.get("id") == item_id), None)
+@@ -666,17 +792,23 @@ class VaultStore:
  
      def list_items(self) -> list[VaultItemMeta]:
          """Metadata-only listing. Secret payloads are never included."""
@@ -211,7 +240,7 @@ index dc981d48..d5a51ee0 100644
          with self._locked():
              items = self._read_all()
              remaining = [rec for rec in items if rec.get("id") != item_id]
-@@ -634,6 +746,9 @@ class VaultStore:
+@@ -686,6 +818,9 @@ class VaultStore:
              return True
  
      def get_meta(self, item_id: str) -> Optional[VaultItemMeta]:
@@ -221,7 +250,23 @@ index dc981d48..d5a51ee0 100644
          with self._locked():
              for rec in self._read_all():
                  if rec.get("id") == item_id:
-@@ -645,13 +760,23 @@ class VaultStore:
+@@ -694,7 +829,14 @@ class VaultStore:
+ 
+     def snapshot(self) -> dict[str, tuple[VaultItemMeta, dict[str, Any]]]:
+         """Every item's metadata and secret payload from ONE locked read, by id (server-side only, like
+-        ``resolve_secret``): a fill checks the origin and resolves the secret from the same edit."""
++        ``resolve_secret``): a fill checks the origin and resolves the secret from the same edit.
++
++        With a vault broker (which has no snapshot request) the mapping fetches an item on first access,
++        its metadata and then its secret, and keeps that pair for the rest of the fill; the broker applies
++        each edit atomically, so only an edit landing between those two requests could pair them across
++        an edit."""
++        if self._broker:
++            return _BrokerSnapshot(self)
+         with self._locked():
+             return {str(rec.get("id")): (self._meta(rec), dict(rec.get("secret") or {}))
+                     for rec in self._read_all()}
+@@ -704,7 +846,13 @@ class VaultStore:
  
          Callers must never place the returned values into tool results,
          logs, exceptions, or any string that reaches the session DB.
@@ -235,8 +280,9 @@ index dc981d48..d5a51ee0 100644
          with self._locked():
              for rec in self._read_all():
                  if rec.get("id") == item_id:
-                     return dict(rec.get("secret") or {})
-         raise VaultError(f"no vault item with id {item_id!r}")
+@@ -760,6 +908,10 @@ class VaultStore:
+             "secret": dict(secret),
+         }
  
 +    def _call(self, op: str, **args: Any) -> Any:
 +        """A broker request for the home this store's directory belongs to (``<home>/vault``)."""
@@ -246,7 +292,7 @@ index dc981d48..d5a51ee0 100644
      def _meta(rec: dict[str, Any]) -> VaultItemMeta:
          identifier = rec.get("identifier")
 diff --git a/hermes_cli/vault.py b/hermes_cli/vault.py
-index a42a14f4..100cde6f 100644
+index a42a14f4ee..100cde6f46 100644
 --- a/hermes_cli/vault.py
 +++ b/hermes_cli/vault.py
 @@ -214,6 +214,9 @@ def _cmd_key(args) -> None:
@@ -261,10 +307,10 @@ index a42a14f4..100cde6f 100644
      elif where["storage"] == "keychain":
 diff --git a/tests/agent/test_vault_broker_client.py b/tests/agent/test_vault_broker_client.py
 new file mode 100644
-index 00000000..bf4ca4bc
+index 0000000000..6de920f1f4
 --- /dev/null
 +++ b/tests/agent/test_vault_broker_client.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,157 @@
 +"""hyperhermes hermes-vault-broker-client.patch: VaultStore through the host's vault broker."""
 +import json
 +import os
@@ -388,3 +434,37 @@ index 00000000..bf4ca4bc
 +    monkeypatch.setattr(pwd, "getpwuid", lambda uid: (_ for _ in ()).throw(KeyError(uid)))
 +    with pytest.raises(vs.VaultError, match="cannot tell"):
 +        vs.broker_socket_path()
++
++
++def test_fill_snapshot_and_edits_through_the_broker(broker, tmp_path, monkeypatch):
++    """v1.0.2 port: a fill's frozen snapshot (``fill_context``) reads through the broker (it has no snapshot
++    request), and an in-place edit, which the broker does not offer, is refused instead of touching files."""
++    from unittest.mock import patch
++
++    from agent.vault_backends.local import LocalLoginBackend
++
++    calls = []
++
++    def _fake(op, a):
++        calls.append(op)
++        if op == "get_meta":
++            return {"id": a["item_id"], "kind": "login", "label": "x", "origin": "https://a.example",
++                    "created_at": "t"} if a["item_id"] == "vault_1" else None
++        if op == "resolve_secret":
++            return {"password": "pw"}
++        return True
++
++    monkeypatch.setattr(vs, "_broker_call", lambda path, op, **a: _fake(op, a))
++    store = vs.VaultStore(tmp_path / "home" / "vault")
++    backend = LocalLoginBackend()
++    with patch("agent.vault_store.get_vault_store", return_value=store):
++        with backend.fill_context():
++            assert calls == []  # nothing fetched up front
++            assert backend.get_meta("vault_1").origin == "https://a.example"
++            assert backend.resolve_password("vault_1") == "pw"
++            assert backend.get_meta("vault_2") is None
++            backend.resolve_password("vault_1")
++        assert calls == ["get_meta", "resolve_secret", "get_meta"]  # vault_1 fetched once for the fill
++    with pytest.raises(vs.VaultError):
++        store.update_item("vault_1", label="y")
++    assert not (tmp_path / "home" / "vault").exists()

@@ -22,9 +22,15 @@ connection id (the id keeps the session in the entry's own cookie jar),
 then dial once more. A cancelled or failed login rethrows the original
 error, as before.
 
+v1.0.2 port: rebased (v1.0.2 still proves the pick with the silent-login GET /api/profiles via proveRestSignIn, no interactive login; retry wraps the new dial+proveRestSignIn stages, failedStage kept; test gets the jsdom directive v1.0.2's vitest config needs for .test.ts)
+
+diff --git a/apps/desktop/src/store/connections-oauth-first-login.test.ts b/apps/desktop/src/store/connections-oauth-first-login.test.ts
+new file mode 100644
+index 0000000000..498c89b148
 --- /dev/null
 +++ b/apps/desktop/src/store/connections-oauth-first-login.test.ts
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,175 @@
++// @vitest-environment jsdom
 +import { atom } from 'nanostores'
 +import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 +
@@ -199,17 +205,19 @@ error, as before.
 +    expect(oauthLoginConnectionConfig).not.toHaveBeenCalled()
 +  })
 +})
+diff --git a/apps/desktop/src/store/connections.ts b/apps/desktop/src/store/connections.ts
+index 7a3bf8dec4..b2d33deb79 100644
 --- a/apps/desktop/src/store/connections.ts
 +++ b/apps/desktop/src/store/connections.ts
-@@ -11,6 +11,7 @@
-   SOURCE_SWITCH_DIAL_TIMEOUT_MS,
-   withTimeout
- } from '@/lib/with-timeout'
+@@ -1,6 +1,7 @@
+ import { atom, computed } from 'nanostores'
+ 
+ import { getConnectionServedProfiles, getProfiles } from '@/api/profiles'
 +import { isRemoteReauthError } from '@/components/boot-failure-reauth'
- import { $connectionsRegistry } from '@/store/connection-registry-state'
- import { $defaultProfileRoute, refreshDefaultProfile } from '@/store/default-profile'
- import { $fleetRoster, refreshFleetRoster } from '@/store/fleet-roster'
-@@ -790,31 +791,75 @@
+ import type { DesktopConnectionsRegistry } from '@/global'
+ import { browserDraftOwnerFromHash } from '@/lib/browser-session-url'
+ import { traceIdentityChange } from '@/lib/identity-trace'
+@@ -835,17 +836,61 @@ export async function selectConnection(connectionId: string, options: SelectConn
  
    try {
      const timeoutMessage = `Timed out connecting to "${targetConnection.label}".`
@@ -217,13 +225,8 @@ error, as before.
 -    // the one in front loses nothing — not even the draft. Every registered
 -    // gateway is normally connected already, so this resolves at once.
 -    await withTimeout(openGatewayAgent(connectionId, targetProfile), SOURCE_SWITCH_DIAL_TIMEOUT_MS, timeoutMessage)
-+    const oauthRemote =
-+      targetConnection.authMode === 'oauth' &&
-+      (targetConnection.kind === 'remote' || targetConnection.kind === 'cloud')
- 
--    if (revision !== switchRevision) {
--      return
 +    const dialTarget = async () => {
++      failedStage = 'failed_dial'
 +      // Open the target WITHOUT activating it, so a dead gateway fails here and
 +      // the one in front loses nothing — not even the draft. Every registered
 +      // gateway is normally connected already, so this resolves at once.
@@ -232,31 +235,15 @@ error, as before.
 +      if (revision !== switchRevision) {
 +        return
 +      }
-+
-+      // A kept socket can outlive cookie/native OAuth REST auth. Prove the
-+      // cheapest protected read before the draft is replaced; the exact failure
-+      // reaches the caller (network failures are not sign-in errors).
-+      if (oauthRemote) {
-+        await withTimeout(
-+          getProfiles({ connectionId, profile: targetProfile }),
-+          SOURCE_SWITCH_DIAL_TIMEOUT_MS,
-+          timeoutMessage
-+        )
-+      }
+ 
+-    if (revision !== switchRevision) {
+-      return
++      failedStage = 'failed_sign_in'
++      await proveRestSignIn(targetConnection, targetProfile, timeoutMessage)
      }
  
--    // A kept socket can outlive cookie/native OAuth REST auth. Prove the
--    // cheapest protected read before the draft is replaced; the exact failure
--    // reaches the caller (network failures are not sign-in errors).
--    if (
--      targetConnection.authMode === 'oauth' &&
--      (targetConnection.kind === 'remote' || targetConnection.kind === 'cloud')
--    ) {
--      await withTimeout(
--        getProfiles({ connectionId, profile: targetProfile }),
--        SOURCE_SWITCH_DIAL_TIMEOUT_MS,
--        timeoutMessage
--      )
+-    failedStage = 'failed_sign_in'
+-    await proveRestSignIn(targetConnection, targetProfile, timeoutMessage)
 +    try {
 +      await dialTarget()
 +    } catch (error) {
@@ -270,7 +257,7 @@ error, as before.
 +      // Remote entries only: cloud entries have their own recovery
 +      // (selectSavedCloudWithReauth), which would stack a second sign-in UI.
 +      if (
-+        !oauthRemote ||
++        targetConnection.authMode !== 'oauth' ||
 +        targetConnection.kind !== 'remote' ||
 +        restoreOnBoot ||
 +        revision !== switchRevision ||
@@ -290,16 +277,13 @@ error, as before.
 +      if (!login?.connected) {
 +        throw error
 +      }
- 
-       if (revision !== switchRevision) {
-         return
-       }
++
++      if (revision !== switchRevision) {
++        return
++      }
 +
 +      await dialTarget()
 +    }
-+
-+    if (revision !== switchRevision) {
-+      return
-     }
  
-     try {
+     if (revision !== switchRevision) {
+       return

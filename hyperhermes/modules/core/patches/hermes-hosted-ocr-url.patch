@@ -1,6 +1,8 @@
+diff --git a/tools/read_extract.py b/tools/read_extract.py
+index db78d6fcf7..105898cb2d 100644
 --- a/tools/read_extract.py
 +++ b/tools/read_extract.py
-@@ -147,16 +147,24 @@
+@@ -155,16 +155,24 @@ def _hosted_ocr_config() -> tuple:
      is a direct ``FIRECRAWL_API_KEY`` (anydoc defaults api_url); the Nous gateway's Parse proxy
      live-probed broken, so it is NOT used. ``file_tools.hosted_ocr: false`` disables even with a
      key. The key is a profile credential: read through the secret scope so a multiplexed
@@ -28,4 +30,4 @@
 +    return enabled, api_key, api_url
  
  
- def hosted_ocr_available() -> bool:
+ def _needs_ocr_warning(path: str, pages, hosted_error: str = "") -> str:

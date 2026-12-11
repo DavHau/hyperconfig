@@ -25,11 +25,13 @@ follow the new floor: 200 ms, STREAM_DELTA_FLUSH_MS + 1, and a full floor
 after the last flush before the session-switch tail),
 use-message-stream/stream-flush.test.tsx.
 
+v1.0.2 port: rebased (v1.0.2 raised the floor 33 -> 40 ms itself; this keeps upstream's note and raises it to 100 ms; the delta-flush test's 'past the floor' time stays STREAM_DELTA_FLUSH_MS + 1. The redesigned shell's loops (portal-shell.css, portal-composer.css voice orb, review-note.css) already key off data-renderer-animations-paused, so they now also sleep while the window is unfocused)
+
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
-index 612674d..ff77481 100644
+index 63a441b5c5..eb3d1d448e 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,7 @@ import { useSessionStateCache } from '../use-session-state-cache'
  import { type MessageStreamHarness, renderMessageStream } from './test-harness'
  
  import { useMessageStream } from './index'
@@ -37,7 +39,7 @@ index 612674d..ff77481 100644
  
  const SID = 'session-1'
  let stream: MessageStreamHarness
-@@ -283,8 +284,8 @@
+@@ -283,8 +284,8 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
  
      expect(cachedText()).toBe('first')
  
@@ -48,17 +50,17 @@ index 612674d..ff77481 100644
      act(() => appendAssistantDelta!(SID, 'second'))
      await act(async () => {
        await vi.advanceTimersByTimeAsync(0)
-@@ -309,7 +310,8 @@
+@@ -309,7 +310,8 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
        appendAssistantDelta!(SID, 'first')
      })
  
--    now = 34
+-    now = 41
 +    // Past the flush floor: the pending flush is overdue and drains on delivery.
 +    now = STREAM_DELTA_FLUSH_MS + 1
      act(() => appendAssistantDelta!(SID, ' second'))
      expect(cachedText()).toBe('first second')
      expect(readInFlightTurnJournal(storedId)).toBeNull()
-@@ -331,7 +333,8 @@
+@@ -331,7 +333,8 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
      now = 410
      act(() => appendAssistantDelta!(SID, ' quiet'))
      cache!.activeSessionIdRef.current = 'another-session'
@@ -69,60 +71,47 @@ index 612674d..ff77481 100644
      expect(cachedText()).toBe('first second third fourth quiet tail')
      act(() => vi.advanceTimersByTime(400))
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
-index 5cb784c..093d68b 100644
+index 344b83e5aa..11abcb651e 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
-@@ -376,11 +376,11 @@ export function useMessageStream({
+@@ -414,11 +414,11 @@ export function useMessageStream({
      // ADAPTIVE: the floor scales with what the last flush actually cost.
      // With several sessions streaming at once (split tiles), one flush carries
      // every stream's commit + markdown re-parse; when that work approaches or
--    // exceeds the fixed 33ms budget, back-to-back flushes leave the main
-+    // exceeds the fixed STREAM_DELTA_FLUSH_MS budget, back-to-back flushes leave the main
+-    // exceeds the 40ms base floor, back-to-back flushes leave the main
++    // exceeds the STREAM_DELTA_FLUSH_MS base floor, back-to-back flushes leave the main
      // thread no idle frames and every interaction (typing, resize, hover)
      // stutters even though no render is wasted. Yielding 3x the measured cost
      // keeps the thread ~75% idle for input at any load: cheap flushes stay at
--    // 30fps of text growth, expensive multi-stream flushes degrade text fps
+-    // 25fps of text growth, expensive multi-stream flushes degrade text fps
 +    // 10fps of text growth, expensive multi-stream flushes degrade text fps
      // instead of interactivity — capped so text never updates slower than 4/s.
      // The cost has to include the deferred view-sync frame where the commit
      // actually happens; see runFlush below.
-@@ -405,7 +405,7 @@ export function useMessageStream({
-       // (and with it the React commit + Streamdown re-parse the floor is meant
-       // to account for) to its own rAF inside updateSessionState, which runs
-       // after this timer task. Stopping the clock here pins lastFlushCostRef
--      // near zero and collapses the adaptive floor to 33ms no matter the load.
-+      // near zero and collapses the adaptive floor to the fixed floor no matter the load.
-       // Our rAF is registered after the view-sync one, so it runs in the same
-       // frame right after that commit; its timestamp marks frame start, so
-       // (now - frameStart) counts only work done inside the frame, not the
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts b/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
-index af4d616..cf40d22 100644
+index 3d48fd4945..e36bcb0860 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/utils.ts
-@@ -106,10 +106,16 @@ export function applySessionInfoStatePatch(
- // token got its own React commit + Streamdown markdown re-parse, scaling
- // linearly with the growing last-block length. Bumping to 33ms lets ~2 tokens
- // batch into one commit at 60 tok/sec without introducing visible lag on the
--// streaming text (still 30 fps of visible text growth). Big perceived
-+// streaming text (then 30 fps of visible text growth; now 10, below). Big perceived
- // smoothness win on long messages with big trailing paragraphs; see
- // `scripts/profile-typing-lag.md` for the measurement work behind this.
--export const STREAM_DELTA_FLUSH_MS = 33
+@@ -212,7 +212,13 @@ export function applySessionInfoStatePatch(
+ // adaptive floor's worst case (4/s) and is visually indistinguishable from
+ // 30 fps at word-level token rates. See `scripts/profile-typing-lag.md` for the
+ // measurement work behind the original bump.
+-export const STREAM_DELTA_FLUSH_MS = 40
 +//
-+// Raised to 100ms (10 commits/sec): every commit re-lays out and repaints the
-+// growing transcript, so 30/sec kept a renderer core busy for the whole
-+// stream (measured 2026-12: ~50-70% of a core at 40 tok/sec under software
-+// GL, ~20% at 100ms with the glow below gone). At 10 fps the text still
-+// visibly flows; the adaptive floor below only ever raises this.
++// hyperhermes: raised to 100ms (10 commits/sec): every commit re-lays out and
++// repaints the growing transcript, so 25-30/sec kept a renderer core busy for
++// the whole stream (measured 2026-12: ~50-70% of a core at 40 tok/sec under
++// software GL, ~20% at 100ms with the code card's glow gone). At 10 fps the
++// text still visibly flows; the adaptive floor only ever raises this.
 +export const STREAM_DELTA_FLUSH_MS = 100
  
  // Ceiling for the ADAPTIVE flush gap (see scheduleDeltaFlush). Under heavy
  // multi-stream load the gap stretches to 3x the measured flush cost so the
 diff --git a/apps/desktop/src/lib/renderer-loop-pause.test.ts b/apps/desktop/src/lib/renderer-loop-pause.test.ts
-index 6e96a49..51d4d44 100644
+index 617d713606..1b189c532c 100644
 --- a/apps/desktop/src/lib/renderer-loop-pause.test.ts
 +++ b/apps/desktop/src/lib/renderer-loop-pause.test.ts
-@@ -8,7 +8,7 @@ describe('installRendererAnimationPauseState', () => {
+@@ -9,7 +9,7 @@ describe('installRendererAnimationPauseState', () => {
      vi.restoreAllMocks()
    })
  
@@ -131,7 +120,7 @@ index 6e96a49..51d4d44 100644
      let focused = true
      vi.spyOn(document, 'hasFocus').mockImplementation(() => focused)
  
-@@ -17,7 +17,7 @@ describe('installRendererAnimationPauseState', () => {
+@@ -18,7 +18,7 @@ describe('installRendererAnimationPauseState', () => {
  
      focused = false
      window.dispatchEvent(new Event('blur'))
@@ -141,7 +130,7 @@ index 6e96a49..51d4d44 100644
      focused = true
      window.dispatchEvent(new Event('focus'))
 diff --git a/apps/desktop/src/lib/renderer-loop-pause.ts b/apps/desktop/src/lib/renderer-loop-pause.ts
-index 0ff1c2e..0bbdb52 100644
+index 0ff1c2ee25..0bbdb52388 100644
 --- a/apps/desktop/src/lib/renderer-loop-pause.ts
 +++ b/apps/desktop/src/lib/renderer-loop-pause.ts
 @@ -65,7 +65,10 @@ export function installRendererAnimationPauseState(): () => void {
@@ -157,10 +146,10 @@ index 0ff1c2e..0bbdb52 100644
  
    return () => {
 diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
-index 100d2c6..141e233 100644
+index 8fbc3fb090..00865ba277 100644
 --- a/apps/desktop/src/styles.css
 +++ b/apps/desktop/src/styles.css
-@@ -64,8 +64,9 @@
+@@ -67,8 +67,9 @@
    }
  }
  
@@ -172,9 +161,9 @@ index 100d2c6..141e233 100644
     wake/pet overlays retain their purpose-built visibility behavior. */
  :root[data-renderer-animations-paused]
    :is(
-@@ -80,11 +81,7 @@
-     .glyph-spinner__strip,
-     .decode-cursor-blink
+@@ -85,11 +86,7 @@
+     .portal-indicator-spin,
+     .portal-indicator-orbit
    ),
 -:root[data-renderer-animations-paused] .arc-border::before,
 -:root[data-renderer-animations-paused]
@@ -185,7 +174,7 @@ index 100d2c6..141e233 100644
    animation-play-state: paused !important;
  }
  
-@@ -2261,9 +2258,10 @@ body.guest-pointer-lock :is(webview, iframe) {
+@@ -2426,9 +2423,10 @@ body.guest-pointer-lock :is(webview, iframe) {
  }
  
  [data-slot='aui_assistant-message-content'] .aui-md [data-slot='code-card'][data-streaming='true'] {

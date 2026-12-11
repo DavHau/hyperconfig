@@ -167,7 +167,7 @@ def checkout(shop, processor):
     page.evaluate(T, "(() => { document.getElementById('ref').value = ''; return 1; })()", secret=False)
 
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+            patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         out = call_json("browser_vault", action="fill", handle=meta.id)
     check(out.get("success") is True and out.get("frames") == [processor] and len(asked) == 1,
           "the vault fills the card into the processor frame after one confirmation")
@@ -262,7 +262,7 @@ def checkout(shop, processor):
           "after back/forward no card value shows, however the page came back")
     if not restored:
         with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-                patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+                patch("approval.prompt.request_elicitation_consent", side_effect=consent):
             check(call_json("browser_vault", action="fill", handle=meta.id).get("success") is True, "filled again after back")
     call_json("browser_click", ref="@" + ref)
     call_json("browser_click", x=200, y=220)
@@ -300,7 +300,7 @@ def checkout(shop, processor):
     check(call_json("browser_navigate", url=shop + "/checkout-hosted").get("success") is True, "the checkout loads again")
     fid = processor_frame(page, processor)
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+            patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         check(call_json("browser_vault", action="fill", handle=meta.id).get("success") is True, "filled again")
     # (frame ids are per document: list the frames again rather than trust one read before the fill)
     fid = processor_frame(page, processor)
@@ -329,7 +329,7 @@ def checkout(shop, processor):
     check(call_json("browser_navigate", url=shop + "/checkout-hosted").get("success") is True, "the checkout loads again")
     processor_frame(page, processor)
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+            patch("approval.prompt.request_elicitation_consent", side_effect=consent):
         check(call_json("browser_vault", action="fill", handle=meta.id).get("success") is True, "filled again")
     # (the card frame's own app strips the mask too: only the paint is left)
     fid = processor_frame(page, processor)

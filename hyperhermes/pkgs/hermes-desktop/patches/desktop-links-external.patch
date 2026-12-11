@@ -40,22 +40,15 @@ the link.openInApp i18n key; hudForcesNativeLinks and the context menu's
 open-in-app items are removed (upstream's external-link.test.tsx, not run
 here, still names the former).
 
+v1.0.2 port: rewritten (v1.0.2 still opens web links in the in-app Browser; openLink, the context menu's "Open in in-app browser" items (now via openUrlInNewBrowserTab) and the agent's preview.open are re-pointed as before; the new redesign click paths (overview-pane and chat-items-pane file rows) use openPreviewFromClick; the external-links toggle is hidden in both layouts via NATIVE_CONTROL_OFFERED; the openExternal permission deny is dropped: v1.0.2's preview-guest-permissions.ts (cd3cb53ca3) denies every non-allowlisted permission on every preview partition; new test gets the jsdom directive. Upstream tests that assert in-app browsing (preview.test.ts, external-link.test.tsx, app-context-menu.test.tsx, preview-guest-preload.test.ts) contradict this patch by design and are not run, as before)
+
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 4b6dcf6..4ed66b7 100644
+index 223de61065..430a80c233 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -440,7 +440,7 @@ import { onPreviewWatchOwnerDestroyed, sendPreviewFileChangedToOwner } from './p
- import { hasClosePreviewFlag, previewGuestInputAction } from './preview-guest-escape'
- import { registerPreviewGuestIpc } from './preview-guest-ipc'
- import { commandFocusedGuest } from './preview-guest-offscreen'
--import { applyPreviewGuestAttachPrefs } from './preview-guest-throttle'
-+import { applyPreviewGuestAttachPrefs, PREVIEW_GUEST_PARTITION } from './preview-guest-throttle'
- import { PreviewReachRegistry } from './preview-reach'
- import { previewHttpUrlTarget } from './preview-url-target'
- import { FirstRunSetupResetError, runPrimaryBackendStartup } from './primary-backend-startup'
-@@ -12180,6 +12180,33 @@ function installPreviewGuestPreload() {
-     contents.on('will-attach-webview', (_attachEvent, webPreferences, params) => {
-       applyPreviewGuestAttachPrefs(webPreferences, params.partition, PREVIEW_GUEST_PRELOAD_PATH)
+@@ -11473,6 +11473,22 @@ function installPreviewGuestPreload() {
+         installPreviewFileScope(session.fromPartition(p))
+       )
      })
 +
 +    // Nix: a preview guest (an HTML file, the blank Browser) never leaves
@@ -73,23 +66,12 @@ index 4b6dcf6..4ed66b7 100644
 +        }
 +      })
 +    })
-+  })
-+
-+  // Nix: and no preview page (or frame of one) may launch an OS protocol
-+  // handler at all. Everything else keeps Electron's default (granted).
-+  const previewSession = session.fromPartition(PREVIEW_GUEST_PARTITION)
-+  previewSession.setPermissionRequestHandler((_contents, permission, callback) => {
-+    if (permission === 'openExternal') {
-+      rememberLog('[preview] denied a preview page opening an external app')
-+    }
-+
-+    callback(permission !== 'openExternal')
    })
  }
  
 diff --git a/apps/desktop/electron/preview-guest-links-external.test.ts b/apps/desktop/electron/preview-guest-links-external.test.ts
 new file mode 100644
-index 0000000..29247ef
+index 0000000000..29247ef5b9
 --- /dev/null
 +++ b/apps/desktop/electron/preview-guest-links-external.test.ts
 @@ -0,0 +1,75 @@
@@ -169,7 +151,7 @@ index 0000000..29247ef
 +  })
 +})
 diff --git a/apps/desktop/electron/preview-guest-preload.ts b/apps/desktop/electron/preview-guest-preload.ts
-index cee6f55..cadf0aa 100644
+index cee6f55f15..cadf0aa0be 100644
 --- a/apps/desktop/electron/preview-guest-preload.ts
 +++ b/apps/desktop/electron/preview-guest-preload.ts
 @@ -6,61 +6,83 @@
@@ -292,7 +274,7 @@ index cee6f55..cadf0aa 100644
 +  host.addEventListener('auxclick', handoff(1), true)
  }
 diff --git a/apps/desktop/src/app/chat/composer/attachments.tsx b/apps/desktop/src/app/chat/composer/attachments.tsx
-index 8ebadc6..f9ebf00 100644
+index 0a0c4b7a72..2da2fd3e61 100644
 --- a/apps/desktop/src/app/chat/composer/attachments.tsx
 +++ b/apps/desktop/src/app/chat/composer/attachments.tsx
 @@ -13,7 +13,7 @@ import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
@@ -304,7 +286,7 @@ index 8ebadc6..f9ebf00 100644
  
  export function AttachmentList({
    attachments,
-@@ -136,7 +136,7 @@ function AttachmentPill({ attachment, onRemove }: { attachment: ComposerAttachme
+@@ -187,7 +187,7 @@ function AttachmentPill({
          throw new Error(c.couldNotPreview(attachment.label))
        }
  
@@ -314,7 +296,7 @@ index 8ebadc6..f9ebf00 100644
        notifyError(error, c.previewUnavailable)
      }
 diff --git a/apps/desktop/src/app/chat/composer/status-stack/preview-row.tsx b/apps/desktop/src/app/chat/composer/status-stack/preview-row.tsx
-index 8e2eedf..0c9fcf7 100644
+index 8e2eedf613..0c9fcf7782 100644
 --- a/apps/desktop/src/app/chat/composer/status-stack/preview-row.tsx
 +++ b/apps/desktop/src/app/chat/composer/status-stack/preview-row.tsx
 @@ -9,7 +9,7 @@ import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
@@ -344,8 +326,30 @@ index 8e2eedf..0c9fcf7 100644
  
          return
        }
+diff --git a/apps/desktop/src/app/chat/items/chat-items-pane.tsx b/apps/desktop/src/app/chat/items/chat-items-pane.tsx
+index 623f60e258..7533eb0333 100644
+--- a/apps/desktop/src/app/chat/items/chat-items-pane.tsx
++++ b/apps/desktop/src/app/chat/items/chat-items-pane.tsx
+@@ -18,7 +18,7 @@ import type { PixelIconName } from '@/lib/pixel-icon-registry'
+ import { artifactPreviewTarget, type ArtifactRecord } from '@/store/artifacts'
+ import { closeChatItems } from '@/store/chat-items'
+ import { $showsAdvancedChrome } from '@/store/interface-mode'
+-import { openPreview } from '@/store/preview'
++import { openPreviewFromClick } from '@/store/preview'
+ import { $focusedStoredSessionId } from '@/store/session-focus'
+ 
+ import { PageTabs } from '../../redesign/page-header'
+@@ -94,7 +94,7 @@ function FileRow({ chat, item }: { chat: IndexedChat | undefined; item: IndexedI
+     const target = localPreviewTarget(item.value)
+ 
+     if (target) {
+-      openPreview(target)
++      openPreviewFromClick(target)
+     }
+   }
+ 
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-act.ts b/apps/desktop/src/app/chat/right-rail/preview-act.ts
-index 4310eaa..3f4098a 100644
+index 4310eaa4c5..3f4098a1db 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-act.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-act.ts
 @@ -41,7 +41,7 @@ import {
@@ -380,7 +384,7 @@ index 4310eaa..3f4098a 100644
    const nav = NAV_ACTIONS.find(verb => verb === action.kind)
  
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts b/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
-index 6a2e064..a9cb234 100644
+index 6a2e0648d9..a9cb23492a 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
 @@ -9,7 +9,12 @@ import { type RefObject, useEffect } from 'react'
@@ -407,19 +411,19 @@ index 6a2e064..a9cb234 100644
          // measurements do not include — ask the webview, not the window.
          webview.sendInputEvent(toWebviewInputSpace(event, webview.getZoomFactor?.()))
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-file.tsx b/apps/desktop/src/app/chat/right-rail/preview-file.tsx
-index f7395c1..d911d1c 100644
+index 1f278bdde6..7dca066556 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-file.tsx
 +++ b/apps/desktop/src/app/chat/right-rail/preview-file.tsx
-@@ -49,7 +49,7 @@ import {
- } from '@/lib/preview-markdown-links'
- import { previewTargetFromMarkdownHref } from '@/lib/preview-targets'
- import { cn } from '@/lib/utils'
--import { markPreviewTabMissing, openPreview, type PreviewTarget } from '@/store/preview'
-+import { markPreviewTabMissing, openPreviewFromClick, type PreviewTarget } from '@/store/preview'
+@@ -54,7 +54,7 @@ import {
+   isPreviewTargetRetargeted,
+   isRenamedPreviewTarget,
+   markPreviewTabMissing,
+-  openPreview,
++  openPreviewFromClick,
+   type PreviewTarget
+ } from '@/store/preview'
  import { setPreviewDirty } from '@/store/preview-edit'
- import { $connection, $currentCwd } from '@/store/session'
- import { notifyWorkspaceChanged } from '@/store/workspace-events'
-@@ -409,7 +409,7 @@ async function openLinkedNote(target: string, filePath?: string) {
+@@ -418,7 +418,7 @@ async function openLinkedNote(target: string, filePath?: string) {
    const preview = await normalizeOrLocalPreviewTarget(target, noteDirectory(filePath))
  
    if (preview) {
@@ -429,7 +433,7 @@ index f7395c1..d911d1c 100644
  }
  
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-input.ts b/apps/desktop/src/app/chat/right-rail/preview-input.ts
-index eca5b4e..c477d93 100644
+index eca5b4e061..c477d931b2 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-input.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-input.ts
 @@ -46,6 +46,40 @@ export function toWebviewInputSpace(event: PreviewInputEvent, zoomFactor: number
@@ -474,27 +478,27 @@ index eca5b4e..c477d93 100644
  
  /** Register a live pane's input channel; returns an idempotent unregister. */
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-pane.tsx b/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
-index 2e505cf..ecc2bdf 100644
+index 3e0277ecce..60b86a9c13 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
 +++ b/apps/desktop/src/app/chat/right-rail/preview-pane.tsx
-@@ -39,6 +39,7 @@ import {
+@@ -43,6 +43,7 @@ import {
    commitBrowserTabLocation,
    failPreviewServerRestart,
    noteBrowserPage,
 +  offerWebPage,
    popOutBrowserTab,
    type PreviewRenderMode,
-   type PreviewTarget,
-@@ -73,7 +74,7 @@ import { previewConsoleState } from './preview-console-store'
- import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } from './preview-drive-channels'
+   previewTabOwnerProfile,
+@@ -83,7 +84,7 @@ import { runPreviewGuestScript, usePreviewDriveChannels, withPreviewDeadline } f
  import { LocalFilePreview, PreviewEmptyState, PreviewModeSwitcher } from './preview-file'
+ import { usePreviewFileWatch, usePreviewReloads, useRemoteHtmlPreviewData } from './preview-file-watch'
  import { usePreviewGuestOffscreen } from './preview-guest-offscreen'
 -import { type PreviewInputEvent } from './preview-input'
 +import { agentDrivingPreview, type PreviewInputEvent } from './preview-input'
  import { PREVIEW_BROWSER_ATTR, registerPreviewNav } from './preview-nav'
  import { registerPreviewPageReader } from './preview-reader'
- import { RealProfileConsentDialog } from './real-profile-consent-dialog'
-@@ -743,6 +744,15 @@ export function PreviewPane({
+ import { watchPreviewDocumentLifecycle } from './preview-script-runner'
+@@ -812,6 +813,15 @@ export function PreviewPane({
  
    const navigateTo = useCallback(
      (url: string) => {
@@ -510,7 +514,7 @@ index 2e505cf..ecc2bdf 100644
        setLoadError(null)
        // The reach probe below is a round-trip of its own, and `did-start-loading`
        // can't fire until it resolves — so own the loading state from the moment
-@@ -1119,7 +1129,16 @@ export function PreviewPane({
+@@ -1097,7 +1107,16 @@ export function PreviewPane({
  
        const url = String(detail.args?.[0] ?? '')
  
@@ -529,12 +533,12 @@ index 2e505cf..ecc2bdf 100644
        }
      }
 diff --git a/apps/desktop/src/app/context-menu/app-context-menu.tsx b/apps/desktop/src/app/context-menu/app-context-menu.tsx
-index 46b7692..92aa758 100644
+index 3928526154..e3d39c89ea 100644
 --- a/apps/desktop/src/app/context-menu/app-context-menu.tsx
 +++ b/apps/desktop/src/app/context-menu/app-context-menu.tsx
-@@ -21,13 +21,12 @@ import { registry } from '@/contrib/registry'
- import type { Contribution } from '@/contrib/types'
+@@ -22,13 +22,12 @@ import type { Contribution } from '@/contrib/types'
  import { type Translations, useI18n } from '@/i18n'
+ import { copyImageFromUrl } from '@/lib/browser-image-copy'
  import { writeClipboardText } from '@/lib/clipboard'
 -import { hostPathLabel, hudForcesNativeLinks, normalizeExternalUrl, openExternalLink } from '@/lib/external-link'
 +import { normalizeExternalUrl, openExternalLink } from '@/lib/external-link'
@@ -543,19 +547,41 @@ index 46b7692..92aa758 100644
  import { isRemoteGateway } from '@/lib/media'
  import { reachablePreviewUrl } from '@/lib/preview-reach'
  import { isBrowserOwnedTouch } from '@/lib/touch-interaction'
--import { openPreview } from '@/store/preview'
+-import { openUrlInNewBrowserTab } from '@/store/preview'
  
  import { type ComposerMenuRow, type ComposerMenuTarget, resolveComposerMenuSections } from './composer-menu'
  import { ShellMenuItems } from './shell-menu-items'
-@@ -234,7 +233,6 @@ function domSections(
+@@ -234,20 +233,11 @@ function copyDomImage(imageUrl: string) {
+ 
+ function domImageSection(
+   target: ContextMenuDomTarget,
+-  copy: Translations['contextMenu'],
+-  openInApp: boolean
++  copy: Translations['contextMenu']
+ ): ReactNode[] {
+   const imageIsWeb = isWebUrl(target.imageUrl)
+ 
+   return [
+-    imageIsWeb && openInApp ? (
+-      <Item
+-        icon="globe"
+-        key="image-open-app"
+-        label={copy.link.openInApp}
+-        onSelect={() => openUrlInNewBrowserTab(target.imageUrl, hostPathLabel(target.imageUrl))}
+-      />
+-    ) : null,
+     imageIsWeb ? (
+       <Item
+         icon="link-external"
+@@ -293,7 +283,6 @@ function domSections(
+   const sections: ReactNode[][] = []
    const linkUrl = target.linkUrl ? normalizeExternalUrl(target.linkUrl) : ''
    const linkIsWeb = isWebUrl(linkUrl)
-   const imageIsWeb = isWebUrl(target.imageUrl)
 -  const openInApp = !hudForcesNativeLinks()
    const showResolvedCopy = linkIsWeb && isRemoteGateway() && isLoopbackUrl(linkUrl)
  
    // The edit verbs and spell-check actions act on the sender's FOCUSED
-@@ -292,14 +290,6 @@ function domSections(
+@@ -351,14 +340,6 @@ function domSections(
    if (linkUrl) {
      sections.push(
        [
@@ -564,35 +590,22 @@ index 46b7692..92aa758 100644
 -            icon="globe"
 -            key="link-open-app"
 -            label={copy.link.openInApp}
--            onSelect={() => openPreview({ kind: 'url', label: hostPathLabel(linkUrl), source: linkUrl, url: linkUrl })}
+-            onSelect={() => openUrlInNewBrowserTab(linkUrl, hostPathLabel(linkUrl))}
 -          />
 -        ) : null,
          <Item
            icon="link-external"
            key="link-open-external"
-@@ -327,21 +317,6 @@ function domSections(
+@@ -384,7 +365,7 @@ function domSections(
+   }
+ 
    if (target.onImage) {
-     sections.push(
-       [
--        imageIsWeb && openInApp ? (
--          <Item
--            icon="globe"
--            key="image-open-app"
--            label={copy.link.openInApp}
--            onSelect={() =>
--              openPreview({
--                kind: 'url',
--                label: hostPathLabel(target.imageUrl),
--                source: target.imageUrl,
--                url: target.imageUrl
--              })
--            }
--          />
--        ) : null,
-         imageIsWeb ? (
-           <Item
-             icon="link-external"
-@@ -484,7 +459,6 @@ function guestSections(open: Extract<OpenContextMenu, { kind: 'guest' }>, t: Tra
+-    sections.push(domImageSection(target, copy, openInApp))
++    sections.push(domImageSection(target, copy))
+   }
+ 
+   if (target.editable) {
+@@ -495,7 +476,6 @@ function guestSections(open: Extract<OpenContextMenu, { kind: 'guest' }>, t: Tra
    const sections: ReactNode[][] = []
    const linkUrl = params.linkURL
    const imageUrl = params.srcURL
@@ -600,7 +613,7 @@ index 46b7692..92aa758 100644
  
    // Same trap-timing rule as the dom side: dispatch AFTER the menu closes,
    // so the webview's focus() is not stolen back by the radix content.
-@@ -496,14 +470,6 @@ function guestSections(open: Extract<OpenContextMenu, { kind: 'guest' }>, t: Tra
+@@ -507,14 +487,6 @@ function guestSections(open: Extract<OpenContextMenu, { kind: 'guest' }>, t: Tra
    if (linkUrl) {
      sections.push(
        [
@@ -609,17 +622,17 @@ index 46b7692..92aa758 100644
 -            icon="globe"
 -            key="guest-link-open-app"
 -            label={copy.link.openInApp}
--            onSelect={() => openPreview({ kind: 'url', label: hostPathLabel(linkUrl), source: linkUrl, url: linkUrl })}
+-            onSelect={() => openUrlInNewBrowserTab(linkUrl, hostPathLabel(linkUrl))}
 -          />
 -        ) : null,
          <Item
            icon="link-external"
            key="guest-link-open-external"
 diff --git a/apps/desktop/src/app/contrib/panes.tsx b/apps/desktop/src/app/contrib/panes.tsx
-index 4ad93af..41d3cf4 100644
+index 9e5f70cde3..358f50cf1b 100644
 --- a/apps/desktop/src/app/contrib/panes.tsx
 +++ b/apps/desktop/src/app/contrib/panes.tsx
-@@ -25,7 +25,7 @@ import { registry } from '@/contrib/registry'
+@@ -27,7 +27,7 @@ import { registry } from '@/contrib/registry'
  import { getLogs } from '@/hermes'
  import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
  import { cn } from '@/lib/utils'
@@ -628,7 +641,7 @@ index 4ad93af..41d3cf4 100644
  import { $focusedWorkspaceCwd } from '@/store/session-states'
  
  // ---------------------------------------------------------------------------
-@@ -110,7 +110,7 @@ function previewFile(path: string) {
+@@ -113,7 +113,7 @@ function previewFile(path: string) {
    void normalizeOrLocalPreviewTarget(path, $focusedWorkspaceCwd.get() || undefined)
      .then(target => {
        if (target) {
@@ -637,11 +650,33 @@ index 4ad93af..41d3cf4 100644
        }
      })
      .catch(() => undefined)
+diff --git a/apps/desktop/src/app/redesign/overview-pane.tsx b/apps/desktop/src/app/redesign/overview-pane.tsx
+index f1720b12d0..e53bde11fd 100644
+--- a/apps/desktop/src/app/redesign/overview-pane.tsx
++++ b/apps/desktop/src/app/redesign/overview-pane.tsx
+@@ -40,7 +40,7 @@ import { $showsAdvancedChrome } from '@/store/interface-mode'
+ import { notifyError } from '@/store/notifications'
+ import { $activeOverviewContribution } from '@/store/overview-contributions'
+ import { machineOrderKey } from '@/store/portal-agent-order'
+-import { openPreview } from '@/store/preview'
++import { openPreview, openPreviewFromClick } from '@/store/preview'
+ import {
+   $activeGatewayProfile,
+   $sessionListProfileScope,
+@@ -482,7 +482,7 @@ function OverviewPaneContent() {
+     const target = localPreviewTarget(item.value)
+ 
+     if (target) {
+-      openPreview(target)
++      openPreviewFromClick(target)
+     }
+   }
+ 
 diff --git a/apps/desktop/src/app/right-sidebar/index.tsx b/apps/desktop/src/app/right-sidebar/index.tsx
-index 85f0a6c..9fe0f21 100644
+index 740e1684fb..f4f46156cd 100644
 --- a/apps/desktop/src/app/right-sidebar/index.tsx
 +++ b/apps/desktop/src/app/right-sidebar/index.tsx
-@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils'
+@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils'
  import { refreshRepoStatus, registerRepoStatusCwd } from '@/store/coding-status'
  import { $panesFlipped } from '@/store/layout'
  import { notifyError } from '@/store/notifications'
@@ -649,8 +684,8 @@ index 85f0a6c..9fe0f21 100644
 +import { openPreviewFromClick } from '@/store/preview'
  import { openFolderAsProject } from '@/store/projects'
  import { $focusedWorkspaceCwd } from '@/store/session-states'
- 
-@@ -84,7 +84,7 @@ export function RightSidebarPane({ onActivateFile, onActivateFolder }: RightSide
+ import { usePortalShell } from '@/store/shell-variant'
+@@ -88,7 +88,7 @@ export function RightSidebarPane({ onActivateFile, onActivateFolder }: RightSide
          throw new Error(r.couldNotPreview(path))
        }
  
@@ -660,7 +695,7 @@ index 85f0a6c..9fe0f21 100644
        notifyError(error, r.previewUnavailable)
      }
 diff --git a/apps/desktop/src/app/right-sidebar/review/file-tree.tsx b/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
-index 2821a32..431f9bd 100644
+index 160222a3f2..0fd819825f 100644
 --- a/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
 +++ b/apps/desktop/src/app/right-sidebar/review/file-tree.tsx
 @@ -30,7 +30,7 @@ import {
@@ -672,7 +707,7 @@ index 2821a32..431f9bd 100644
  import {
    $reviewFiles,
    $reviewLoading,
-@@ -361,7 +361,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
+@@ -362,7 +362,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
          const preview = await normalizeOrLocalPreviewTarget(dragPath)
  
          if (preview) {
@@ -681,43 +716,24 @@ index 2821a32..431f9bd 100644
          }
        } catch (error) {
          notifyError(error, t.rightSidebar.previewUnavailable)
-diff --git a/apps/desktop/src/app/settings/config-settings.tsx b/apps/desktop/src/app/settings/config-settings.tsx
-index e4e6b15..ef757ab 100644
---- a/apps/desktop/src/app/settings/config-settings.tsx
-+++ b/apps/desktop/src/app/settings/config-settings.tsx
-@@ -25,7 +25,6 @@ import {
- } from '@/store/data-url-read-max'
- import { recordSettingsSaved } from '@/store/desktop-metrics'
- import { $disableF12, setDisableF12 } from '@/store/disable-f12'
--import { $alwaysExternalLinks, setAlwaysExternalLinks } from '@/store/external-links'
- import { $keepAwakeMode, type KeepAwakeMode, setKeepAwakeMode } from '@/store/keep-awake'
- import { refreshMemoryStatus } from '@/store/memory-status'
- import { notify, notifyError } from '@/store/notifications'
-@@ -121,7 +120,6 @@ function ConfigSettingsInner({
-   ] as const satisfies readonly { id: KeepAwakeMode; label: string }[]
+diff --git a/apps/desktop/src/app/settings/settings-manifest.ts b/apps/desktop/src/app/settings/settings-manifest.ts
+index 5e56f4fd26..543786455a 100644
+--- a/apps/desktop/src/app/settings/settings-manifest.ts
++++ b/apps/desktop/src/app/settings/settings-manifest.ts
+@@ -38,8 +38,9 @@ export interface SettingDefinition {
+ const nativeControl = (works: () => boolean) => (portal: boolean) => !portal || works()
  
-   const disableF12 = useStore($disableF12)
--  const alwaysExternalLinks = useStore($alwaysExternalLinks)
-   // The editable draft is local (debounced autosave watches it), but it's seeded
-   // from — and saved back through — the shared config cache, so edits are visible
-   // in the MCP/model surfaces and reopening the page doesn't reload-flash.
-@@ -495,12 +493,8 @@ function ConfigSettingsInner({
-             label={c.disableF12Title}
-             onChange={setDisableF12}
-           />
--          <ToggleRow
--            checked={alwaysExternalLinks}
--            description={c.alwaysExternalLinksDesc}
--            label={c.alwaysExternalLinksTitle}
--            onChange={setAlwaysExternalLinks}
--          />
-+          {/* Nix: no "Always open links in external browser" toggle; every
-+              link already opens there (desktop-links-external.patch). */}
-           <QuickEntrySettings />
-           <OnboardingSettings />
-         </>
+ export const NATIVE_CONTROL_OFFERED = {
+-  /** Links leave a browser tab for another tab whatever this says; only the app has a pane to keep them in. */
+-  alwaysExternalLinks: nativeControl(() => hostHas('inAppLinks')),
++  /** Nix: never offered, in either layout; every link already opens in the
++   *  system browser (desktop-links-external.patch). */
++  alwaysExternalLinks: (_portal: boolean) => false,
+   /** F12 is blocked in the main process; the Webapp's bridge has no such member. */
+   disableF12: nativeControl(() => Boolean(window.hermesDesktop?.setDisableF12)),
+   /** The power-save blocker lives in the main process, likewise. */
 diff --git a/apps/desktop/src/components/chat/preview-attachment.tsx b/apps/desktop/src/components/chat/preview-attachment.tsx
-index f8b8612..5b40550 100644
+index c7619d0c35..ee20c62697 100644
 --- a/apps/desktop/src/components/chat/preview-attachment.tsx
 +++ b/apps/desktop/src/components/chat/preview-attachment.tsx
 @@ -9,7 +9,7 @@ import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
@@ -739,10 +755,10 @@ index f8b8612..5b40550 100644
        if (
          !mountedRef.current ||
 diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
-index 813306a..dba87f2 100644
+index d7780af753..9114555e00 100644
 --- a/apps/desktop/src/i18n/en.ts
 +++ b/apps/desktop/src/i18n/en.ts
-@@ -4310,6 +4310,8 @@ export const en: Translations = {
+@@ -4562,6 +4562,8 @@ export const en: Translations = {
      unavailable: 'Preview unavailable',
      missingTarget: 'That path does not exist on this computer',
      missingTitle: 'File no longer exists',
@@ -752,10 +768,10 @@ index 813306a..dba87f2 100644
        `${label} was deleted, moved, or its temporary location was cleared. This tab will not be restored on the next launch.`,
      opening: 'Opening...',
 diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
-index 9bfe0b7..ace4e0f 100644
+index 3907baefa2..a4c43617ab 100644
 --- a/apps/desktop/src/i18n/types.ts
 +++ b/apps/desktop/src/i18n/types.ts
-@@ -3714,6 +3714,8 @@ export interface Translations extends NoticeTranslations {
+@@ -3921,6 +3921,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
      unavailable: string
      missingTarget: string
      missingTitle: string
@@ -765,12 +781,12 @@ index 9bfe0b7..ace4e0f 100644
      opening: string
      hide: string
 diff --git a/apps/desktop/src/lib/external-link.tsx b/apps/desktop/src/lib/external-link.tsx
-index ea5b693..fcd6396 100644
+index 1502593d4e..8f74c111e5 100644
 --- a/apps/desktop/src/lib/external-link.tsx
 +++ b/apps/desktop/src/lib/external-link.tsx
 @@ -1,10 +1,8 @@
  import type { ComponentProps, ReactNode } from 'react'
- import { useEffect, useMemo, useState } from 'react'
+ import { createContext, useContext, useEffect, useMemo, useState } from 'react'
  
 -import { hostHas } from '@/lib/host-capabilities'
  import { ArrowUpRight } from '@/lib/icons'
@@ -779,25 +795,10 @@ index ea5b693..fcd6396 100644
  
  import { resolveBrandIcon } from './brand-icon'
  import { cn } from './utils'
-@@ -234,60 +232,17 @@ export function wantsNativeBrowser(event: Pick<MouseEvent, 'button' | 'ctrlKey'
+@@ -247,64 +245,17 @@ export function hudForcesNativeLinks(search = typeof window === 'undefined' ? ''
  }
  
  /**
-- * The HUD is a chrome-free bar with no in-app browser. A preview tile there
-- * either no-ops or tries to paint a webview into the transparent overlay —
-- * the OAuth-in-the-HUD case. Always hand off to the OS browser.
-+ * Where a link the user clicked should open. Nix: always the system browser
-+ * (desktop-links-external.patch); `options` stays for the callers' sake.
-  */
--export function hudForcesNativeLinks(search = typeof window === 'undefined' ? '' : window.location.search): boolean {
--  try {
--    return new URLSearchParams(search).get('win') === 'hud'
--  } catch {
--    return false
--  }
--}
--
--/**
 - * Where a link the user clicked should open.
 - *
 - * In Electron, a web page opens in the in-app browser — that pane exists so reading a doc
@@ -807,13 +808,20 @@ index ea5b693..fcd6396 100644
 - * Webapp links open in a browser tab by default because sites often reject
 - * embedded pages. Keep that handoff synchronous so it retains the click gesture.
 - *
+- * The pane lives beside the chat, so a link clicked on any other page (Plugins,
+- * Connections, Settings) opens in the OS browser, where the user can see it. The
+- * page is the one the link was clicked in (`pane`), not the window's route: a
+- * page tile docked beside a chat is still a page.
+- *
 - * Everything that ISN'T a web page — `mailto:`, `file:`, a custom scheme — has
 - * no business in the webview and always hands off to the OS. The HUD has no
 - * browser pane, so it always takes the OS path. The "Always open links in
 - * external browser" setting (`$alwaysExternalLinks`) sends every click there.
-- */
--export function openLink(href: string, options: { native?: boolean } = {}): void {
-+export function openLink(href: string, _options: { native?: boolean } = {}): void {
++ * Where a link the user clicked should open. Nix: always the system browser
++ * (desktop-links-external.patch); `options` stays for the callers' sake.
+  */
+-export function openLink(href: string, options: { native?: boolean; pane?: LinkPane | null } = {}): void {
++export function openLink(href: string, _options: { native?: boolean; pane?: LinkPane | null } = {}): void {
    const target = normalizeExternalUrl(href)
  
    if (!target) {
@@ -837,19 +845,32 @@ index ea5b693..fcd6396 100644
 -  // pulls the layout/session graph behind it. A static edge would make one
 -  // link helper drag that whole tree into anything that renders a link. The
 -  // tab lands a microtask later, which is invisible.
--  void import('@/store/preview').then(({ openPreview }) =>
+-  void Promise.all([import('@/store/preview'), import('@/app/routes')]).then(([{ openPreview }, { appViewForPath }]) => {
+-    // The in-app browser is the chat's side pane. From any other page
+-    // (Plugins, Connections, Settings) it would load out of sight, so the
+-    // click looked dead: hand those links to the OS browser instead.
+-    const pane =
+-      options.pane ?? (appViewForPath(window.location.hash.replace(/^#/, '') || '/') === 'chat' ? 'chat' : 'page')
+-
+-    if (pane !== 'chat') {
+-      openExternalLink(target)
+-
+-      return
+-    }
+-
 -    openPreview({ kind: 'url', label: hostPathLabel(target), source: target, url: target })
--  )
+-  })
 +  openExternalLink(target)
  }
  
- interface ExternalLinkProps extends Omit<ComponentProps<'a'>, 'href' | 'target'> {
+ /** What a link is rendered in: a chat (whose side pane is the in-app browser) or a page. */
 diff --git a/apps/desktop/src/store/preview-links-external.test.ts b/apps/desktop/src/store/preview-links-external.test.ts
 new file mode 100644
-index 0000000..ca99d9b
+index 0000000000..440f7eb53f
 --- /dev/null
 +++ b/apps/desktop/src/store/preview-links-external.test.ts
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,131 @@
++// @vitest-environment jsdom
 +// Nix: web pages never open inside the app, and reach the system browser
 +// only on the user's click (hyperhermes/pkgs/hermes-desktop patch
 +// desktop-links-external.patch). openPreview is the one entry every in-app
@@ -981,26 +1002,26 @@ index 0000000..ca99d9b
 +  })
 +})
 diff --git a/apps/desktop/src/store/preview.ts b/apps/desktop/src/store/preview.ts
-index 38b5720..6e295e0 100644
+index bf68e75aa0..6f522372d5 100644
 --- a/apps/desktop/src/store/preview.ts
 +++ b/apps/desktop/src/store/preview.ts
-@@ -2,6 +2,7 @@ import { randomUuid } from '@hermes/shared'
- import { atom, computed } from 'nanostores'
- 
- import { dismissTreePane, isPaneVisible } from '@/components/pane-shell/tree/store'
+@@ -10,6 +10,7 @@ import {
+   setTreeSideCollapsed
+ } from '@/components/pane-shell/tree/store'
+ import { holdTabOpeners } from '@/components/pane-shell/tree/tab-opener'
 +import { translateNow } from '@/i18n'
+ import { isWindowsAbsolutePath } from '@/lib/path-compare'
  import {
    capturePreviewAnnotateDestination,
-   clearPreviewAnnotateDestination,
-@@ -11,6 +12,7 @@ import { readJson, writeKey } from '@/lib/storage'
+@@ -26,6 +27,7 @@ import { readJson, writeKey } from '@/lib/storage'
  import { normalize } from '@/lib/text'
  
  import { recordFeatureUse } from './desktop-metrics'
 +import { notify } from './notifications'
- import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from './layout'
+ import { $rightRailActiveTabId, fileBrowserSide, type RightRailTabId, selectRightRailTab } from './layout'
+ import { $dirtyPreviewUrls } from './preview-edit'
  import { clearExplicitPreviewOpen, noteExplicitPreviewOpen, PREVIEW_TILE_PREFIX } from './preview-explicit'
- import {
-@@ -168,6 +170,8 @@ function parseTabList(parsed: unknown): PreviewTab[] {
+@@ -188,6 +190,8 @@ function parseTabList(parsed: unknown): PreviewTab[] {
      // Drop tombstoned file tabs (a previous session confirmed the file is
      // gone). Keeping them would re-probe a known-dead path on every boot.
      .filter(tab => !tab.target.missing)
@@ -1009,8 +1030,8 @@ index 38b5720..6e295e0 100644
  
    // Legacy rows (written before session scoping) have no owner and no way to
    // recover one — keep them as workspace-pinned rather than dropping them or
-@@ -906,6 +910,38 @@ export function setPreviewRenderMode(tabId: string, renderMode: PreviewRenderMod
-   $previewTabs.set(current.map((item, i) => (i === index ? { ...item, target: { ...item.target, renderMode } } : item)))
+@@ -1426,6 +1430,38 @@ function trackedPreviewTabMeta(
+   }
  }
  
 +/** Nix: http(s) pages never open inside the app (see openPreview). */
@@ -1048,9 +1069,9 @@ index 38b5720..6e295e0 100644
  /** Open (or re-front) the tab for `target`. Re-opening an existing tab refreshes
   *  its target so a stale label/path can't outlive the thing it points at. The
   *  only way anything reaches a preview.
-@@ -928,6 +964,16 @@ export function openPreview(
-    *  profile's pins may be reused. Omitted = the viewed profile. */
-   profile?: null | string
+@@ -1451,6 +1487,16 @@ export function openPreview(
+    *  whose stored session id has not bound yet). */
+   ownerConnectionId?: null | string
  ) {
 +  // Nix: a web page never opens inside the app, and never reaches the system
 +  // browser without a click. What gets here with a web URL did not come from

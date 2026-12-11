@@ -36,22 +36,44 @@ assert 2026, 02, 50200, the CVC and the expiry pass unredacted after a card
 fill while the number (plain and grouped) is still scrubbed. Applies after
 hermes-vault-card-fields-generic.patch (edits its fill hunk and tests).
 
+v1.0.2 port: rebased onto the moved registry: v1.0.2 moved the vault-value registry to agent/redact_vault_values.py (48ce11e894), so the scrubbable gate (8+ chars without separators, 12+ if digits only) lives there and agent/redact re-exports vault_redaction_value_is_scrubbable. Card fills register only the number and its layouts; _combined_expiries dropped. Not upstream in v1.0.2 (it still scrubs every card value).
+
 diff --git a/agent/redact.py b/agent/redact.py
-index 1a0fe1fa..b28f3d53 100644
+index 399b7aa101..932ead5748 100644
 --- a/agent/redact.py
 +++ b/agent/redact.py
-@@ -45,12 +45,36 @@ def _vault_scope() -> str:
+@@ -42,6 +42,7 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro
+     clear_vault_redaction_values,
+     redact_registered_vault_values,
+     register_vault_redaction_value,
++    vault_redaction_value_is_scrubbable,
+ )
+ from agent.file_safety import HOME_CREDENTIAL_FILES
+ 
+diff --git a/agent/redact_vault_values.py b/agent/redact_vault_values.py
+index 989480a217..3405ddc382 100644
+--- a/agent/redact_vault_values.py
++++ b/agent/redact_vault_values.py
+@@ -5,6 +5,7 @@ Re-exported by ``agent.redact``; moved out of it unchanged.
+ 
+ from __future__ import annotations
+ 
++import re
+ import threading
+ 
+ # ---------------------------------------------------------------------------
+@@ -28,12 +29,36 @@ def vault_scope() -> str:
      return str(get_hermes_home())
  
  
-+# hyperhermes: only high-entropy values enter the substring scrub. The scrub replaces every occurrence
-+# of a value anywhere in model-facing text, so whoever controls or watches that text (the model, a
-+# prompt injection, the user) learns a short value by printing candidates and seeing which come back
-+# redacted: a CVC from 000-999, an expiry month or year ("2026" read back as "2«redacted»6"), a postcode.
-+# A value is registered only if, without whitespace and the separators cards and dates are written with,
-+# it has at least 8 characters, and a value of digits only at least 12 (a card number; shorter digit
-+# strings are dates, postcodes, PINs, phone numbers and codes: small, structured search spaces).
-+# Short values are masked by the browser in snapshots and screenshots of the filled fields only.
++# hyperhermes (hermes-vault-redaction-no-oracle.patch): only high-entropy values enter the substring scrub.
++# The scrub replaces every occurrence of a value anywhere in model-facing text, so whoever controls or watches
++# that text (the model, a prompt injection, the user) learns a short value by printing candidates and seeing
++# which come back redacted: a CVC from 000-999, an expiry month or year ("2026" read back as "2«redacted»6"),
++# a postcode. A value is registered only if, without whitespace and the separators cards and dates are written
++# with, it has at least 8 characters, and a value of digits only at least 12 (a card number; shorter digit
++# strings are dates, postcodes, PINs, phone numbers and codes: small, structured search spaces). Short values
++# are masked by the browser in snapshots and screenshots of the filled fields only.
 +_VAULT_REDACTION_MIN_CHARS = 8
 +_VAULT_REDACTION_MIN_DIGITS = 12
 +_VAULT_REDACTION_SEPARATORS = re.compile(r"[\s\-/._:]+")
@@ -78,18 +100,37 @@ index 1a0fe1fa..b28f3d53 100644
      """
      if not isinstance(value, str) or not value:
          return
-@@ -58,7 +82,7 @@ def register_vault_redaction_value(value) -> None:
+@@ -41,7 +66,7 @@ def register_vault_redaction_value(value) -> None:
      with _VAULT_REDACTION_LOCK:
-         bucket = _VAULT_REDACTION_VALUES.setdefault(_vault_scope(), {})
+         bucket = _VAULT_REDACTION_VALUES.setdefault(vault_scope(), {})
          for v in (value, normalized):
 -            if v:
 +            if v and vault_redaction_value_is_scrubbable(v):
                  bucket.pop(v, None)  # re-registering refreshes recency
                  bucket[v] = None
          while len(bucket) > _VAULT_REDACTION_MAX_PER_PROFILE:
+diff --git a/tests/agent/test_redact_numeric_credentials.py b/tests/agent/test_redact_numeric_credentials.py
+index a2e94b4d90..facdae1780 100644
+--- a/tests/agent/test_redact_numeric_credentials.py
++++ b/tests/agent/test_redact_numeric_credentials.py
+@@ -35,9 +35,13 @@ def test_structured_masks_numeric_credentials_inside_lists_under_a_secret_key():
+ 
+ 
+ def test_structured_masks_number_equal_to_registered_secret_and_keeps_siblings():
++    # hyperhermes (hermes-vault-redaction-no-oracle.patch): only values long enough not to be an oracle are
++    # registered (digits only: 12+), so the numeric case is a card-number-sized value; a 6-digit one is not scrubbed.
++    register_vault_redaction_value("4111111111111111")
+     register_vault_redaction_value("123456")
+     try:
+-        assert redact_structured({"value": 123456, "port": 8080}) == {"value": "***", "port": 8080}
++        assert redact_structured({"value": 4111111111111111, "port": 8080}) == {"value": "***", "port": 8080}
++        assert redact_structured({"value": 123456}) == {"value": 123456}
+     finally:
+         clear_vault_redaction_values()
+ 
 diff --git a/tests/agent/test_vault_redaction_no_oracle.py b/tests/agent/test_vault_redaction_no_oracle.py
 new file mode 100644
-index 00000000..a86e1cf2
+index 0000000000..a86e1cf2e9
 --- /dev/null
 +++ b/tests/agent/test_vault_redaction_no_oracle.py
 @@ -0,0 +1,55 @@
@@ -149,10 +190,10 @@ index 00000000..a86e1cf2
 +    redact.register_vault_redaction_value("482913")
 +    assert redact.redact_registered_vault_values("code 482913") == "code 482913"
 diff --git a/tests/tools/test_vault_card_fields_generic.py b/tests/tools/test_vault_card_fields_generic.py
-index d187abb5..d5152f14 100644
+index 3a63906362..2acdce8b55 100644
 --- a/tests/tools/test_vault_card_fields_generic.py
 +++ b/tests/tools/test_vault_card_fields_generic.py
-@@ -312,7 +312,21 @@ def test_a_split_number_adds_no_short_piece_to_the_global_scrub(store):
+@@ -354,7 +354,21 @@ def test_a_split_number_adds_no_short_piece_to_the_global_scrub(store):
      out, writes, _ = _fill(store, _Doc(controls))
      assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"], out
      scrubbed = redact.redact_registered_vault_values("read back: 4111 1111 1111 1111 and 07/29 and 1111")
@@ -176,10 +217,10 @@ index d187abb5..d5152f14 100644
  
  def test_the_inspection_script_reads_no_values():
 diff --git a/tests/tools/test_vault_fill_hostile_page.py b/tests/tools/test_vault_fill_hostile_page.py
-index f2ceca51..8af9c6af 100644
+index 20be1ef31e..d9723d93e2 100644
 --- a/tests/tools/test_vault_fill_hostile_page.py
 +++ b/tests/tools/test_vault_fill_hostile_page.py
-@@ -427,17 +427,20 @@ def test_evaluate_isolated_refuses_a_session_that_holds_another_frame():
+@@ -441,17 +441,20 @@ def test_evaluate_isolated_refuses_a_session_that_holds_another_frame():
  # ── redaction of the forms a card field shows ────────────────────────────────
  
  
@@ -206,23 +247,65 @@ index f2ceca51..8af9c6af 100644
 +    assert "4111" not in text and text.count("«redacted-vault-secret»") == 3, text
 +    for short in ("07/29", "07 / 29", "0729", "2029", "07", "987", "94110", "Canary Name"):
 +        assert short in text, short
+diff --git a/tests/tui_gateway/test_vault_preview_fill.py b/tests/tui_gateway/test_vault_preview_fill.py
+index fe554a8b63..868a55df18 100644
+--- a/tests/tui_gateway/test_vault_preview_fill.py
++++ b/tests/tui_gateway/test_vault_preview_fill.py
+@@ -12,6 +12,7 @@ import types
+ import pytest
+ 
+ import tui_gateway.server as srv
++from tests.tools.vault_isolated_fake import is_phase1, phase1_answer
+ 
+ PASSWORD = "synthetic-key-button-pw"
+ ORIGIN = "https://login.example.test"
+@@ -49,7 +50,9 @@ def window(monkeypatch):
+         if req["operation"] == "close":
+             return {"value": json.dumps({"success": True})}
+         expr = req["expression"]
+-        if "location.href" in expr:
++        if is_phase1(expr):  # hyperhermes: the value-free phase 1 of a secret write (isolated-world patch)
++            result = json.dumps(phase1_answer(state["origin"] + "/signin"))
++        elif "location.href" in expr:
+             result = state["origin"] + "/signin"
+         elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expr:
+             result = json.dumps(CONTROLS)
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 41132a30..e007da70 100644
+index 9771c8862f..32381ffc7e 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -1262,23 +1262,20 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1965,17 +1965,6 @@ def _grouped_card_numbers(number: Any) -> list[str]:
+     return [sep.join(g) for g in groups for sep in (" ", "-")]
+ 
+ 
+-def _combined_expiries(secret: dict) -> list[str]:
+-    """The combined expiry as a card field shows it: MM/YY, MM / YY, MM/YYYY (the fill writes MM/YY)."""
+-    month = "".join(ch for ch in str(secret.get("exp_month") or "") if ch.isdigit())
+-    year = "".join(ch for ch in str(secret.get("exp_year") or "") if ch.isdigit())
+-    if not month or len(year) < 2:
+-        return []
+-    mm, yy = month.zfill(2)[-2:], year[-2:]
+-    out = [f"{mm}/{yy}", f"{mm} / {yy}", f"{mm}/{year}", f"{mm} / {year}"]
+-    return list(dict.fromkeys(out))
+-
+-
+ def _classify_controls(raw_controls: list, classify) -> list:
+     from agent.vault_login_classifier import LoginControl
+ 
+@@ -2212,23 +2201,21 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      # Register the secret bytes with the model-egress redaction boundary
      # BEFORE they touch the page: any later browser_* result (including
      # browser_cdp Runtime.evaluate reads) that echoes them is scrubbed.
 -    # Address values are not secrets but the card fields are: register every payment value.
 -    for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
 -        register_vault_redaction_value(value)
-+    # hyperhermes: of a card only the number, in the forms a field shows it (grouped "4242 4242 4242 4242",
-+    # dashes, the length's own layouts). The other card values (CVC, expiry month/year or combined, name,
-+    # billing postcode) and the pieces of a split number are short or guessable: a substring scrub of them in
-+    # every output is an oracle (print 000-999 and see which comes back redacted). register_vault_redaction_value
-+    # drops such values anyway. The browser masks filled fields in snapshots and screenshots; a deliberate read of
-+    # a field's value (browser_console, browser_cdp) is not scrubbed for them: no value-based scrub can be.
++    # hyperhermes (hermes-vault-redaction-no-oracle.patch): of a card only the number, in the forms a field
++    # shows it (grouped "4242 4242 4242 4242", dashes, the length's own layouts). The other card values (CVC,
++    # expiry month/year or combined, name, billing postcode) and the pieces of a split number are short or
++    # guessable: a substring scrub of them in every output is an oracle (print 000-999 and see which comes back
++    # redacted). register_vault_redaction_value drops such values anyway. The browser masks filled fields in
++    # snapshots and screenshots; a deliberate read of a field's value (browser_console, browser_cdp) is not
++    # scrubbed for them: no value-based scrub can be.
      if meta.kind == "payment":
 -        # Card fields (a provider frame especially) show the number grouped ("4242 4242 4242 4242") and the
 -        # expiry combined ("12/34", what a cc-exp field holds).
@@ -243,23 +326,5 @@ index 41132a30..e007da70 100644
 +    else:
 +        register_vault_redaction_value(secret.get("password", ""))
  
-     writes = _fill_writes(fills, frame_fills, page_origin, nonce)
-     filled, refusal = _run_fill_writes(effective_task_id, writes, secret, page_origin)
-@@ -1318,17 +1315,6 @@ def _grouped_card_numbers(number: Any) -> list[str]:
-     return [sep.join(g) for g in groups for sep in (" ", "-")]
- 
- 
--def _combined_expiries(secret: dict) -> list[str]:
--    """The combined expiry as a card field shows it: MM/YY, MM / YY, MM/YYYY (the fill writes MM/YY)."""
--    month = "".join(ch for ch in str(secret.get("exp_month") or "") if ch.isdigit())
--    year = "".join(ch for ch in str(secret.get("exp_year") or "") if ch.isdigit())
--    if not month or len(year) < 2:
--        return []
--    mm, yy = month.zfill(2)[-2:], year[-2:]
--    out = [f"{mm}/{yy}", f"{mm} / {yy}", f"{mm}/{year}", f"{mm} / {year}"]
--    return list(dict.fromkeys(out))
--
--
- def _classify_controls(raw_controls: list, classify) -> list:
-     from agent.vault_login_classifier import LoginControl
- 
+     # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
+     # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a

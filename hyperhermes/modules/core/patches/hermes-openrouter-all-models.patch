@@ -36,10 +36,10 @@ cache 22 KB, the /api/model/options payload ~50 KB.
 Upstream status: not reported; hyperhermes-only option.
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 50117f6fb..b2369174e 100644
+index 24f67d8e13..9217703a0d 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -2027,6 +2027,9 @@ DEFAULT_CONFIG = {
+@@ -1986,6 +1986,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # CLI refetches on the next /model or `hermes model` once the cache is older. Network
          # failures silently use the stale cache. Legacy `ttl_hours` is honoured if set.
          "ttl_minutes": 20,
@@ -50,10 +50,10 @@ index 50117f6fb..b2369174e 100644
          # providers: {openrouter: {url: https://example.com/my-curation.json}}.
          "providers": {},
 diff --git a/hermes_cli/model_catalog.py b/hermes_cli/model_catalog.py
-index 8927b9c95..f921efea7 100644
+index e2655777a2..653d560554 100644
 --- a/hermes_cli/model_catalog.py
 +++ b/hermes_cli/model_catalog.py
-@@ -284,6 +284,17 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
+@@ -289,6 +289,17 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
      return {}
  
  
@@ -72,10 +72,10 @@ index 8927b9c95..f921efea7 100644
      """Return the configured catalog TTL in seconds (the gateway poll cadence)."""
      return max(60.0, _load_catalog_config()["ttl_hours"] * 3600.0)
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index 0a0025081..d57b18a29 100644
+index 3d521d87e4..ecc18590a7 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -137,6 +137,9 @@ def _custom_provider_ssl_context(base_url: str):
+@@ -139,6 +139,9 @@ def _custom_provider_ssl_context(base_url: str):
  
  # Process-lifetime picker lists refreshed from the live catalogs (see fetch_*_models).
  _openrouter_catalog_cache: list[tuple[str, str]] | None = None
@@ -85,7 +85,7 @@ index 0a0025081..d57b18a29 100644
  
  # The in-memory ``_openrouter_catalog_cache`` is per-process, so without a disk cache every cold
  # picker open re-downloads the full ~686KB /api/v1/models catalog. The *curated* result
-@@ -157,10 +160,22 @@ def _openrouter_catalog_disk_path() -> Path:
+@@ -159,10 +162,22 @@ def _openrouter_catalog_disk_path() -> Path:
      return get_hermes_home() / "cache" / "openrouter_curated_catalog.json"
  
  
@@ -109,7 +109,7 @@ index 0a0025081..d57b18a29 100644
      obj = _read_json_cache(_openrouter_catalog_disk_path())
      if obj is None:
          return None
-@@ -169,6 +184,8 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
+@@ -171,6 +186,8 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
              return None
      except (TypeError, ValueError):
          return None
@@ -118,7 +118,7 @@ index 0a0025081..d57b18a29 100644
      items = obj.get("curated")
      if not isinstance(items, list):
          return None
-@@ -176,11 +193,11 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
+@@ -178,11 +195,11 @@ def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[st
      return out or None
  
  
@@ -132,7 +132,7 @@ index 0a0025081..d57b18a29 100644
      except Exception as exc:
          logger.debug("openrouter curated catalog disk write failed: %s", exc)
  _ai_gateway_catalog_cache: list[tuple[str, str]] | None = None
-@@ -659,7 +676,9 @@ def fetch_openrouter_models(
+@@ -654,7 +671,9 @@ def fetch_openrouter_models(
      # ``<home>/cache`` copy), so a routed profile keeps its own slot instead of the module one.
      from hermes_cli.models_profile_cache import profile_slot_get, profile_slot_set
      _me = sys.modules[__name__]
@@ -143,7 +143,7 @@ index 0a0025081..d57b18a29 100644
  
      if cached is not None and not force_refresh:
          return list(cached)
-@@ -670,7 +689,7 @@ def fetch_openrouter_models(
+@@ -665,7 +684,7 @@ def fetch_openrouter_models(
          disk = _read_openrouter_catalog_disk(allow_stale=cache_only)
          if disk:
              if not cache_only:  # a stale copy is served, never memoized as fresh
@@ -152,7 +152,7 @@ index 0a0025081..d57b18a29 100644
              return list(disk)
      if cache_only:
          return list(OPENROUTER_MODELS)
-@@ -711,12 +730,23 @@ def fetch_openrouter_models(
+@@ -706,12 +725,23 @@ def fetch_openrouter_models(
              desc = "free" if _openrouter_model_is_free(live_item.get("pricing")) else ""
          curated.append((preferred_id, desc))
  
@@ -180,7 +180,7 @@ index 0a0025081..d57b18a29 100644
      return list(curated)
  
  
-@@ -1954,6 +1984,11 @@ def _credential_fingerprint(provider: str) -> str:
+@@ -1938,6 +1968,11 @@ def _credential_fingerprint(provider: str) -> str:
              path = os.path.expanduser(rel)
              _mtime_part(path, path)
  
@@ -194,7 +194,7 @@ index 0a0025081..d57b18a29 100644
      # weak-sensitive-data-hashing rule flags sha256 over env vars named *API_KEY*/*TOKEN*.
 diff --git a/tests/hermes_cli/test_openrouter_all_models.py b/tests/hermes_cli/test_openrouter_all_models.py
 new file mode 100644
-index 000000000..f97d17478
+index 0000000000..f97d17478f
 --- /dev/null
 +++ b/tests/hermes_cli/test_openrouter_all_models.py
 @@ -0,0 +1,73 @@

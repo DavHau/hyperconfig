@@ -50,10 +50,10 @@ hyperhermes calls it from the agent unit's preStart
 Tests: tests/tools/test_memory_background_consolidation.py.
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index a265cf2e..c7fc7ebc 100644
+index 9217703a0d..7526b1c4e1 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1301,6 +1301,10 @@ DEFAULT_CONFIG = {
+@@ -1264,6 +1264,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # true = foreground writes prompt inline; background writes are staged (/memory
          # pending|approve <id>|reject <id>). To disable memory: memory_enabled.
          "write_approval": False,
@@ -66,7 +66,7 @@ index a265cf2e..c7fc7ebc 100644
          # Periodic built-in memory review; 0 when an external provider auto-extracts.
 diff --git a/tests/tools/test_memory_background_consolidation.py b/tests/tools/test_memory_background_consolidation.py
 new file mode 100644
-index 00000000..bb3aecd8
+index 0000000000..3d1f65b3d2
 --- /dev/null
 +++ b/tests/tools/test_memory_background_consolidation.py
 @@ -0,0 +1,289 @@
@@ -102,7 +102,7 @@ index 00000000..bb3aecd8
 +    if value is not None:
 +        cfg["memory"]["background_consolidation"] = value
 +    monkeypatch.setattr(mt, "get_builtin_memory_config", lambda config=None: cfg["memory"])
-+    monkeypatch.setattr("tools.write_approval.write_approval_enabled", lambda sub: write_approval)
++    monkeypatch.setattr("approval.write_approval.write_approval_enabled", lambda sub: write_approval)
 +
 +
 +def _bg(**kwargs):
@@ -114,7 +114,7 @@ index 00000000..bb3aecd8
 +
 +
 +def _pending():
-+    from tools.write_approval import MEMORY, list_pending
++    from approval.write_approval import MEMORY, list_pending
 +    return list_pending(MEMORY)
 +
 +
@@ -298,7 +298,7 @@ index 00000000..bb3aecd8
 +    store.add("memory", "kept C")
 +    _bg(action="remove", old_text="stale A", store=store)
 +    _bg(action="patch", old_text="stale B", content="fresh B", store=store)
-+    from tools.write_approval import MEMORY, stage_write
++    from approval.write_approval import MEMORY, stage_write
 +    stage_write(MEMORY, {"action": "add", "target": "memory", "content": "fg"}, summary="fg", origin="foreground")
 +    # B changes before the replay: its pinned entry no longer matches.
 +    store.patch("memory", "stale B", "edited B")
@@ -360,7 +360,7 @@ index 00000000..bb3aecd8
 +    assert replay_background_pending(store) == {"applied": 0, "dropped": 0, "kept": 1}
 +    assert len(_pending()) == 1
 diff --git a/tools/memory_tool.py b/tools/memory_tool.py
-index abf8342f..6283896d 100644
+index 4de9814df1..7bd17ac308 100644
 --- a/tools/memory_tool.py
 +++ b/tools/memory_tool.py
 @@ -193,6 +193,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
@@ -399,7 +399,7 @@ index abf8342f..6283896d 100644
 +    if not (isinstance(value, str) and value.strip().lower() == "auto"):
 +        return "stage"
 +    try:
-+        from tools import write_approval as wa
++        from approval import write_approval as wa
 +        if wa._normalize_enabled(section.get(wa.CONFIG_KEY, False)):
 +            return "stage"
 +    except Exception:
@@ -508,7 +508,7 @@ index abf8342f..6283896d 100644
 +
 +
 +def _stage_background(payload: dict[str, Any], action: str, target: str, reason: str) -> str:
-+    from tools import write_approval as wa
++    from approval import write_approval as wa
 +    FAILURE_CLASS.set("staged")
 +    record = wa.stage_write(wa.MEMORY, payload, summary=f"background review consolidation ({action} on "
 +                            f"{target}); {reason}"[:200], origin=wa.current_origin())
@@ -569,7 +569,7 @@ index abf8342f..6283896d 100644
 +    counts = {"applied": 0, "dropped": 0, "kept": 0}
 +    if background_consolidation_mode() != "auto":
 +        return counts
-+    from tools import write_approval as wa
++    from approval import write_approval as wa
 +    store = store or load_on_disk_store()
 +    for rec in wa.list_pending(wa.MEMORY):
 +        payload = rec.get("payload") or {}

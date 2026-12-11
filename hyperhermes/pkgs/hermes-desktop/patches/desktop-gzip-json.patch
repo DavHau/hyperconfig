@@ -11,9 +11,11 @@ through unchanged. A corrupt body rejects once and drops the socket.
 
 Tests: electron/api-transport-gzip.test.ts.
 
+v1.0.2 port: rebased (v1.0.2's fetchJson still sends no Accept-Encoding; hunks moved, import block reshaped)
+
 diff --git a/apps/desktop/electron/api-transport-gzip.test.ts b/apps/desktop/electron/api-transport-gzip.test.ts
 new file mode 100644
-index 0000000..1a458f5
+index 0000000000..1a458f5212
 --- /dev/null
 +++ b/apps/desktop/electron/api-transport-gzip.test.ts
 @@ -0,0 +1,77 @@
@@ -95,7 +97,7 @@ index 0000000..1a458f5
 +  })
 +})
 diff --git a/apps/desktop/electron/api-transport.ts b/apps/desktop/electron/api-transport.ts
-index 4b59e28..49bcae4 100644
+index c27aa08147..fd5b31fd88 100644
 --- a/apps/desktop/electron/api-transport.ts
 +++ b/apps/desktop/electron/api-transport.ts
 @@ -35,6 +35,8 @@
@@ -107,9 +109,9 @@ index 4b59e28..49bcae4 100644
  
  // JSON pool: many small concurrent calls (session lists, config, prompts).
  const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
-@@ -268,7 +270,43 @@ function isSchemeOrSlashRedirect(requestUrl: string, location: null | string): b
-   }
- }
+@@ -292,7 +294,43 @@ function isSchemeOrSlashRedirect(requestUrl: string, location: null | string): b
+ 
+ export type { BackendFetchOptions }
  
 +/**
 + * Compressed JSON over slow links. node:http neither asks for nor decodes a
@@ -152,25 +154,27 @@ index 4b59e28..49bcae4 100644
    downloadAgentFor,
    htmlResponseError,
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 4ed66b7..731c811 100644
+index 430a80c233..c2e23c348d 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -45,12 +45,14 @@ import type { Session } from 'electron'
+@@ -46,7 +46,15 @@ import type { BrowserWindowConstructorOptions, Session } from 'electron'
+ 
  import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
- import { HERMES_API_EXPECTED_404 } from './api-expected-404'
- import {
+ import { ExpectedApiNotFound } from './api-expected-404'
+-import { destroyKeepaliveAgents, htmlResponseError, httpStatusError, jsonAgentFor, withRetry } from './api-transport'
++import {
 +  decodedResponseBody,
-   destroyKeepaliveAgents,
-   htmlResponseError,
-   httpStatusError,
-   jsonAgentFor,
-   readJsonErrorBody,
-   readStatusCode,
++  destroyKeepaliveAgents,
++  htmlResponseError,
++  httpStatusError,
++  jsonAgentFor,
 +  withAcceptEncoding,
-   withRetry
- } from './api-transport'
++  withRetry
++} from './api-transport'
+ import { installAppEntryNavigationGuard } from './app-entry-navigation'
  import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
-@@ -5217,7 +5219,7 @@ function fetchJson(url, token, options: any = {}) {
+ import { createAppRelauncher, relaunchApp } from './app-relaunch'
+@@ -5114,7 +5122,7 @@ function fetchJson(url, token, options: any = {}) {
            {
              agent,
              method: options.method || 'GET',
@@ -179,7 +183,7 @@ index 4ed66b7..731c811 100644
                ...headersForRemoteRequest(url),
                ...(options.headers || {}),
                'Content-Type': contentType,
-@@ -5229,13 +5231,14 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5126,13 +5134,14 @@ function fetchJson(url, token, options: any = {}) {
                // no cookie involved.
                ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
                ...(body ? { 'Content-Length': String(body.length) } : {})
@@ -187,7 +191,7 @@ index 4ed66b7..731c811 100644
 +            })
            },
            res => {
-             const chunks = []
+             const chunks: Buffer[] = []
 -            res.on('error', reject)
 -            res.on('data', chunk => chunks.push(chunk))
 -            res.on('end', () => {

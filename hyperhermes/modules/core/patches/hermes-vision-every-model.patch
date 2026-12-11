@@ -41,11 +41,13 @@ Also fixes the docstring of tools/vision_tools.py
 _native_tool_result_images, which named the explicit backend as a reason
 for text.
 
+v1.0.2 port: rebased (not upstream: #158499 only fixes the Nous capability lookup; v1.0.2 still forces text on an explicit auxiliary.vision): tool-list key moved model_tools.py -> tools/schemas.py, main-model element also added to the new shared in-flight check_fn probe key; upstream tests asserting the old aux-forces-text rule updated, regression tests added.
+
 diff --git a/agent/image_routing.py b/agent/image_routing.py
-index 763f20a56..7194e4adc 100644
+index ce87b8fa54..29ff7b4fb0 100644
 --- a/agent/image_routing.py
 +++ b/agent/image_routing.py
-@@ -384,11 +384,14 @@ def decide_image_input_mode(
+@@ -460,11 +460,14 @@ def decide_image_input_mode(
      mode_cfg = _coerce_mode(_dict_or_empty(_dict_or_empty(cfg).get("agent")).get("image_input_mode"))
      if mode_cfg != "auto":
          return mode_cfg
@@ -63,32 +65,90 @@ index 763f20a56..7194e4adc 100644
  
  
  # Image size handling is REACTIVE: attach at full size and let
-diff --git a/model_tools.py b/model_tools.py
-index b9864a454..10f1b8b46 100644
---- a/model_tools.py
-+++ b/model_tools.py
-@@ -20,7 +20,7 @@ from typing import Dict, Any, List, Optional, Tuple
+diff --git a/tests/agent/test_image_routing.py b/tests/agent/test_image_routing.py
+index 0497b8fff3..482f752a7d 100644
+--- a/tests/agent/test_image_routing.py
++++ b/tests/agent/test_image_routing.py
+@@ -59,14 +59,18 @@ class TestDecideImageInputMode:
+         with patch("agent.image_routing._lookup_supports_vision", return_value=None):
+             assert decide_image_input_mode("openrouter", "brand-new-slug", {}) == "text"
  
- from tools.registry import (
-     CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
--    registry, tool_error)
-+    main_runtime_cache_key, registry, tool_error)
- from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN
- from toolsets import resolve_toolset, validate_toolset
- from tools.arg_coercion import coerce_tool_args
-@@ -294,6 +294,7 @@ def _tool_defs_cache_key(
-         frozenset(disabled_toolsets) if disabled_toolsets else None, registry._generation, cfg_fp,
-         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
-         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
-+        main_runtime_cache_key(),  # hyperhermes: check_fn verdicts are per main model
-     )
+-    def test_auto_explicit_aux_backend_is_the_defacto_route(self):
+-        """Maintainer decision (2026-08-28, reverses #29135): a user who
+-        NAMED a dedicated vision backend wants it used — even when the
+-        main model has native vision. Config that only takes effect when
+-        the main model gets worse is a trap, not a setting."""
++    def test_auto_explicit_aux_backend_describes_only_for_blind_mains(self):
++        """hyperhermes (hermes-vision-every-model.patch; reverses upstream's 2026-08-28 decision):
++        an explicit auxiliary.vision backend is the describer for main models that cannot see; a
++        vision-capable main keeps native pixels (agent.image_input_mode: text still forces text)."""
+         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
+         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
+-            assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "text"
++            assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "native"
++        with patch("agent.image_routing._lookup_supports_vision", return_value=False):
++            assert decide_image_input_mode("openrouter", "z-ai/glm-5", cfg) == "text"
++        text_cfg = {**cfg, "agent": {"image_input_mode": "text"}}
++        with patch("agent.image_routing._lookup_supports_vision", return_value=True):
++            assert decide_image_input_mode("anthropic", "claude-sonnet-4", text_cfg) == "text"
  
+     def test_auto_unset_aux_backend_native_remains_default(self):
+         """No configured aux backend -> native for vision-capable mains
+@@ -719,10 +723,11 @@ class TestClaudeOpusImageRoutingVariants:
+                 alias, "anthropic/claude-opus-4.8", {"model": {"base_url": "https://elsewhere.example.test/v1"}}
+             ) == "text"
  
+-    def test_explicit_auxiliary_vision_still_forces_text_for_opus(self):
++    def test_explicit_auxiliary_vision_keeps_native_for_opus(self):
++        # hyperhermes (hermes-vision-every-model.patch): the backend no longer takes pixels from a seeing model.
+         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
+         with patch("agent.models_dev.fetch_models_dev", return_value={}):
+-            assert decide_image_input_mode("anthropic", "claude-opus-4-8", cfg) == "text"
++            assert decide_image_input_mode("anthropic", "claude-opus-4-8", cfg) == "native"
+ 
+     def test_explicit_supports_vision_false_still_forces_text_for_opus(self):
+         cfg = {"model": {"supports_vision": False}}
+diff --git a/tests/tools/test_registry.py b/tests/tools/test_registry.py
+index 3bed85ecdf..6c7918b37f 100644
+--- a/tests/tools/test_registry.py
++++ b/tests/tools/test_registry.py
+@@ -667,3 +667,31 @@ class TestGetEntryOverlaySemantics:
+             merged = {**reg._tools, **reg._scoped_tools.get(scope or reg.current_scope_key(), {})}
+             for name in names:
+                 assert reg.get_entry(name, scope=scope) is merged.get(name), (scope, name)
++
++
++def test_check_fn_cache_is_per_main_model(monkeypatch):
++    """hyperhermes (hermes-vision-every-model.patch): a per-main-model check_fn verdict
++    (check_vision_requirements) never leaks into another main model's tool list."""
++    import tools.registry as reg
++    reg.invalidate_check_fn_cache()
++    current = {"key": ("openrouter", "z-ai/glm-5")}
++    monkeypatch.setattr(reg, "main_runtime_cache_key", lambda: current["key"])
++    def probe():
++        return current["key"][0] == "anthropic"
++    assert reg._check_fn_cached(probe) is False
++    current["key"] = ("anthropic", "claude-opus-5-5")
++    assert reg._check_fn_cached(probe) is True
++    assert reg.get_cached_check_fn_result(probe) is True
++    current["key"] = ("openrouter", "z-ai/glm-5")
++    assert reg.get_cached_check_fn_result(probe) is False
++    reg.invalidate_check_fn_cache()
++
++
++def test_main_runtime_cache_key_follows_runtime_main():
++    import agent.auxiliary_client as aux
++    from tools.registry import main_runtime_cache_key
++    token = aux._RUNTIME_MAIN_CONTEXT.set({"provider": "anthropic", "model": "claude-opus-5-5"})
++    try:
++        assert main_runtime_cache_key() == ("anthropic", "claude-opus-5-5")
++    finally:
++        aux._RUNTIME_MAIN_CONTEXT.reset(token)
 diff --git a/tools/registry.py b/tools/registry.py
-index 99e8d3d45..1036a7232 100644
+index cdb33762d9..6a861ddebd 100644
 --- a/tools/registry.py
 +++ b/tools/registry.py
-@@ -265,10 +265,10 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
+@@ -215,10 +215,10 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
  # catalog read or tool_call, which a probe that fails by timing out would block for its full duration.
  _CHECK_FN_GRACE_REUSE_SECONDS = 5.0
  _CHECK_FN_CACHE_MAX = 512
@@ -103,8 +163,28 @@ index 99e8d3d45..1036a7232 100644
  _check_fn_cache_lock = threading.Lock()
  CHECK_FN_CACHE_BYPASS = ""
  _NO_CACHE_CHECK_FNS: set[Callable] = set()
-@@ -343,6 +343,20 @@ def check_fn_cache_scope() -> Optional[str]:
-         return CHECK_FN_CACHE_BYPASS
+@@ -316,7 +316,7 @@ class _Probe:
+         self.before = dict(self.ctx.items())
+ 
+ 
+-_check_fn_inflight: dict[tuple[Callable, str], _Probe] = {}
++_check_fn_inflight: dict[tuple, _Probe] = {}
+ _check_fn_inflight_lock = threading.Lock()
+ _UNSET = object()
+ 
+@@ -332,7 +332,9 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+     contract) join a single worker, reserved under the lock before it starts; an unshared probe
+     (``no_cache_check_fn`` or an unresolved cache scope) answers for its own caller's context only,
+     and is recorded only once it times out. Raises what the probe raised, or ``CheckFnTimeout``."""
+-    key = (fn, hermes_home_key())
++    # hyperhermes: per main model too, so a caller on another main model never joins a probe
++    # answering for this one (check_vision_requirements).
++    key = (fn, hermes_home_key(), main_runtime_cache_key())
+     with _check_fn_inflight_lock:
+         current = _check_fn_inflight.get(key)
+         if current is not None and current.timed_out:
+@@ -384,6 +386,20 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+     return probe.outcome["value"]
  
  
 +def main_runtime_cache_key() -> tuple[str, str]:
@@ -124,7 +204,7 @@ index 99e8d3d45..1036a7232 100644
  def _run_check_fn_uncached(fn: Callable) -> bool:
      """Run an availability check without cache/grace handling."""
      from agent.secret_scope import UnscopedSecretError, current_secret_scope
-@@ -382,7 +396,7 @@ def _check_fn_cached(fn: Callable) -> bool:
+@@ -425,7 +441,7 @@ def _check_fn_cached(fn: Callable) -> bool:
      scope = check_fn_cache_scope()
      if scope == CHECK_FN_CACHE_BYPASS:
          return _run_check_fn_uncached(fn)
@@ -133,7 +213,7 @@ index 99e8d3d45..1036a7232 100644
      with _check_fn_cache_lock:
          _prune_check_fn_caches(now)  # leaves only entries within TTL
          cached = _check_fn_cache.get(cache_key)
-@@ -481,7 +495,7 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
+@@ -524,7 +540,7 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
          # Unresolved profile identity bypasses the cache; nothing trustworthy to report.
          return None
      with _check_fn_cache_lock:
@@ -142,11 +222,31 @@ index 99e8d3d45..1036a7232 100644
      return cached[1] if cached is not None and now - cached[0] < _CHECK_FN_TTL_SECONDS else None
  
  
+diff --git a/tools/schemas.py b/tools/schemas.py
+index e91c576e56..31c7288b28 100644
+--- a/tools/schemas.py
++++ b/tools/schemas.py
+@@ -19,6 +19,7 @@ from typing import Any, Optional
+ from tools import context as tool_context, schema_sanitizer
+ from tools.registry import (
+     CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
++    main_runtime_cache_key,
+     registry)
+ from tools.toolsets import _is_delegated_child_context, _is_dispatcher_owned_worker, _select_tool_names
+ 
+@@ -171,6 +172,7 @@ def _tool_defs_cache_key(
+         bool(os.environ.get("HERMES_KANBAN_TASK")), bool(skip_tool_search_assembly),
+         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
+         hosted_scope() is not None,
++        main_runtime_cache_key(),  # hyperhermes: check_fn verdicts are per main model
+     )
+ 
+ 
 diff --git a/tools/vision_tools.py b/tools/vision_tools.py
-index 78d8a431f..28eaa3569 100644
+index be496f1fb9..fb4b67e947 100644
 --- a/tools/vision_tools.py
 +++ b/tools/vision_tools.py
-@@ -573,7 +573,8 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
+@@ -574,7 +574,8 @@ def _accepts_tool_result_images(provider: str, model: str, cfg: Optional[dict[st
  def _native_tool_result_images(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> bool:
      """THE gate for every tool that can hand the main model pixels (``vision_analyze``, browser and
      ``computer_use`` screenshots, MCP ``ImageContent``): image routing resolves to ``native``

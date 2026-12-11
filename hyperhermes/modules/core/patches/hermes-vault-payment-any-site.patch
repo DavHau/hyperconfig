@@ -56,8 +56,61 @@ origin for cards (cosmetic).
 
 Not upstream; carried by hyperhermes as Dave's policy.
 
+v1.0.2 port: rewritten: fills_on_any_site in _bound_page_origin returns a _CheckedPage (pinned session) of the one tab holding the form (focus_page unique=True in browser/supervisor.py; the driven tab still wins outright), https-only cards (loopback http), consent for cards and addresses naming origin/saved-for/frames/amount, enter_code login-only, list marks cards/addresses any-site, hermes vault add hint origin.
+
+diff --git a/browser/supervisor.py b/browser/supervisor.py
+index fd6ca6c962..5c13faa24d 100644
+--- a/browser/supervisor.py
++++ b/browser/supervisor.py
+@@ -482,7 +482,7 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+         with self._state_lock:
+             self._driven_target_id = target_id
+ 
+-    def focus_page(self, origin: str | tuple[str, ...], *, accept: Optional[str] = None,
++    def focus_page(self, origin: str | tuple[str, ...], *, accept: Optional[str] = None, unique: bool = False,
+                    timeout: float = 10.0) -> dict[str, Any]:
+         """Re-attach the supervisor's page session to an open page target on ``origin``
+         (``scheme://host[:port]``, or a tuple of them for an item saved for several sites). The
+@@ -494,7 +494,11 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+         session's or a stale one, and that holds across all the origins at once (a tab on the first
+         saved site never outranks the driven tab on the second). Returns
+         ``{"ok": True, "url", "session_id"}`` (the session it attached, for the caller to pin) or
+-        ``{"ok": False, "error"}``; on failure the previous session stays."""
++        ``{"ok": False, "error"}``; on failure the previous session stays.
++
++        hyperhermes (card/address fills on any site): with ``unique`` and no driven tab among the
++        candidates, every candidate is probed and more than one match is a failure carrying ``ambiguous``
++        (their URLs): the tool cannot tell which tab the agent drives."""
+         wanted = (origin,) if isinstance(origin, str) else tuple(origin)
+         loop = self._loop
+         if loop is None or not loop.is_running():
+@@ -527,6 +531,7 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+                 # Focus our own tab even before its form renders (the fill then finds no field) rather
+                 # than let the probe fall through to another session's tab on the same origin.
+                 candidates, probe = own, None
++            matches: list[tuple[str, str]] = []
+             for target_id, url in candidates:
+                 sid = await _attach(target_id)
+                 if probe:
+@@ -535,6 +540,16 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
+                     if not probed.get("result", {}).get("result", {}).get("value"):
+                         await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
+                         continue
++                matches.append((sid, url))
++                if not unique or probe is None:
++                    break
++            if len(matches) > 1:
++                for sid, _ in matches:
++                    await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
++                return {"ok": False, "error": "several open pages hold the expected form",
++                        "ambiguous": [u for _, u in matches]}
++            if matches:
++                sid, url = matches[0]
+                 with self._state_lock:
+                     self._page_session_id = sid
+                 return {"ok": True, "url": url, "session_id": sid}
 diff --git a/hermes_cli/vault.py b/hermes_cli/vault.py
-index d9366393..a42a14f4 100644
+index d936639377..a42a14f4ee 100644
 --- a/hermes_cli/vault.py
 +++ b/hermes_cli/vault.py
 @@ -88,10 +88,10 @@ def _cmd_add(args) -> None:
@@ -76,7 +129,7 @@ index d9366393..a42a14f4 100644
              for field in fields:
                  required = field in REQUIRED_FIELDS[kind]
 diff --git a/tests/tools/test_browser_vault_origin_guard.py b/tests/tools/test_browser_vault_origin_guard.py
-index 355ee79a..1bfa4318 100644
+index 1a495bacda..bf099876f9 100644
 --- a/tests/tools/test_browser_vault_origin_guard.py
 +++ b/tests/tools/test_browser_vault_origin_guard.py
 @@ -1,4 +1,5 @@
@@ -86,21 +139,37 @@ index 355ee79a..1bfa4318 100644
  
  One behaviour per fill path (password, one-time code, payment card, address, save-then-fill): on a page
  whose origin is not one the item was saved for, the tool refuses BEFORE the backend resolves any secret
-@@ -50,9 +51,12 @@ class _FakePage:
+@@ -51,12 +52,15 @@ class _FakePage:
      def __init__(self, href: str, controls: list[dict]):
          self.href, self.controls, self.writes = href, controls, []
  
 -    def focus_page(self, origin: str, accept=None) -> dict:
-+    def focus_page(self, origin: str, accept=None, **kw) -> dict:
-         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
++    def focus_page(self, origin, accept=None, **kw) -> dict:
+         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href, "session_id": "S1"}
  
-+    def page_child_oopifs(self) -> dict:  # no processor card frames on this page
+     def current_page_session(self) -> str:
+         return "S1"
+ 
++    def page_child_oopifs(self, session_id=None) -> dict:  # no processor card frames on this page
 +        return {"ok": True, "frames": []}
 +
-     def evaluate_isolated(self, expression: str, frame_id=None) -> dict:
-         if '"stamps"' in expression or "stamps" in expression and "data-hermes-vault-slot" in expression:
-             # phase 1 of a secret write (no values): still on this origin, the inspection's stamps present
-@@ -174,27 +178,40 @@ class TestFill:
+     evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
+ 
+     def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
+@@ -65,8 +69,10 @@ class _FakePage:
+         if "let filled = 0" in expression:  # the fill script (build_fill_js)
+             self.writes.append(expression)
+             return {"ok": True, "result": json.dumps({"filled": 1})}
+-        if '"landed"' in expression:  # the read-back (build_fill_verify_js): the page kept the value
+-            return {"ok": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": []})}
++        if "let landed = 0" in expression:  # the read-back (build_fill_verify_js): the page kept the value
++            return {"ok": True, "result": json.dumps({"landed": expression.count('"index"'), "reverted": 0, "missing": []})}
++        if "unstamped" in expression or "hermes-vault-amount" in expression:  # cleanup; consent's total
++            return {"ok": True, "result": json.dumps([])}
+         return {"ok": True, "result": json.dumps(self.controls)}  # input inspection
+ 
+ 
+@@ -176,27 +182,40 @@ class TestFill:
              out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
          _refused_before_resolution(out, backend, page)
  
@@ -118,8 +187,8 @@ index 355ee79a..1bfa4318 100644
 +        meta = store.add_item(kind=kind, label="Item", origin="https://shop.example", secret=secret)
 +        page = _FakePage("https://elsewhere.example/checkout", controls)
          with _on_page(page), \
--             patch("tools.approval_prompt.request_elicitation_consent", return_value="accept") as consent:
-+             patch("tools.approval_prompt.request_elicitation_consent", return_value="decline") as consent:
+-             patch("approval.prompt.request_elicitation_consent", return_value="accept") as consent:
++             patch("approval.prompt.request_elicitation_consent", return_value="decline") as consent:
              out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
 -        _refused_before_resolution(out, backend, page)
 -        consent.assert_not_called()
@@ -142,7 +211,7 @@ index 355ee79a..1bfa4318 100644
 +        meta = store.add_item(kind=kind, label="Item", origin="https://shop.example", secret=secret)
 +        page = _FakePage("https://elsewhere.example/checkout", controls)
 +        with _on_page(page), \
-+             patch("tools.approval_prompt.request_elicitation_consent", return_value="accept") as consent:
++             patch("approval.prompt.request_elicitation_consent", return_value="accept") as consent:
              out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
 -        _refused_before_resolution(out, backend, page)
 +        assert out["success"] is True and out["origin"] == "https://elsewhere.example"
@@ -154,7 +223,7 @@ index 355ee79a..1bfa4318 100644
      def test_save_login_fill_is_refused_when_the_page_left_the_saved_origin(self, vault):
          """save_login stores the login for the page it read, then fills through the same guard: a page that
 diff --git a/tests/tools/test_browser_vault_payment_consent.py b/tests/tools/test_browser_vault_payment_consent.py
-index 31422acb..8fc4b0de 100644
+index 669eb25dcd..2b2a069ddf 100644
 --- a/tests/tools/test_browser_vault_payment_consent.py
 +++ b/tests/tools/test_browser_vault_payment_consent.py
 @@ -1,4 +1,4 @@
@@ -163,7 +232,7 @@ index 31422acb..8fc4b0de 100644
  
  The page is inspected before the prompt (no card number control: refused without asking) and again after
  it; only the post-consent inspection's controls may be written. The page is a stand-in for the CDP
-@@ -32,11 +32,12 @@ class _FakePage:
+@@ -33,11 +33,12 @@ class _FakePage:
  
      def __init__(self, href: str, controls: list[dict]):
          self.href, self.controls = href, controls
@@ -172,13 +241,13 @@ index 31422acb..8fc4b0de 100644
          self.nonces: list[str] = []
          self.writes: list[str] = []
  
--    def focus_page(self, origin: str, accept=None) -> dict:
-+    def focus_page(self, origin: str, accept=None, **kw) -> dict:
-         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href}
+-    def focus_page(self, origin, accept=None) -> dict:
++    def focus_page(self, origin, accept=None, **kw) -> dict:
+         return {"ok": bool(origin) and normalize_origin(self.href) == origin, "url": self.href, "session_id": "S1"}
  
-     def evaluate_isolated(self, expression: str, frame_id=None) -> dict:
+     def current_page_session(self) -> str:
 @@ -48,6 +49,11 @@ class _FakePage:
-     def evaluate_runtime(self, expression: str) -> dict:
+     def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
          if expression.strip() == "window.location.href":
              return {"ok": True, "result": self.href}
 +        if expression.startswith("((s) => { const w = (r)"):  # the tab probe: this page holds a card form
@@ -186,10 +255,10 @@ index 31422acb..8fc4b0de 100644
 +        if "hermes-vault-amount" in expression:  # the consent prompt's best-effort total
 +            self.events.append("amount")
 +            return {"ok": True, "result": json.dumps(self.amounts)}
-         if "expectedOrigin" in expression:  # the fill script (build_fill_js)
+         if "let filled = 0" in expression:  # the fill script (build_fill_js)
              self.writes.append(expression)
              return {"ok": True, "result": json.dumps({"filled": 1})}
-@@ -71,11 +77,13 @@ def card(tmp_path):
+@@ -76,11 +82,13 @@ def card(tmp_path):
          redact.clear_vault_redaction_values()
  
  
@@ -204,7 +273,7 @@ index 31422acb..8fc4b0de 100644
          if controls_after_consent is not None:
              page.controls = controls_after_consent
          return decision
-@@ -95,25 +103,129 @@ def test_a_page_without_a_card_number_field_is_refused_without_asking(card, cont
+@@ -100,25 +108,129 @@ def test_a_page_without_a_card_number_field_is_refused_without_asking(card, cont
      assert "prompt" not in page.events and page.writes == []
  
  
@@ -333,13 +402,13 @@ index 31422acb..8fc4b0de 100644
  def test_an_approved_card_is_written_to_the_post_consent_inspection_only(card):
      page = _FakePage("https://shop.example/checkout", _CARD_CONTROLS)
      out = _fill(card, page)
-     assert out["success"] is True and out["filled_fields"] == 1
+     assert out["success"] is True and out["filled_fields"] == 2  # card number + name, read back
 -    assert page.events == ["inspect", "prompt", "inspect"]
 +    assert page.events == ["inspect", "amount", "prompt", "inspect"]
      first, second = page.nonces
      assert first != second
      [write] = page.writes
-@@ -124,4 +236,37 @@ def test_a_card_form_removed_while_the_prompt_was_open_is_not_written(card):
+@@ -129,4 +241,37 @@ def test_a_card_form_removed_while_the_prompt_was_open_is_not_written(card):
      page = _FakePage("https://shop.example/checkout", _CARD_CONTROLS)
      out = _fill(card, page, controls_after_consent=[])
      assert out["error_type"] == "no_payment_fields"
@@ -378,24 +447,34 @@ index 31422acb..8fc4b0de 100644
 +def test_loopback_is_parsed_not_split(url, loop):
 +    from tools.browser_vault_tool import _is_loopback_origin
 +    assert _is_loopback_origin(url) is loop
-diff --git a/tests/tools/test_vault_fill_hostile_page.py b/tests/tools/test_vault_fill_hostile_page.py
-index 71056867..f2ceca51 100644
---- a/tests/tools/test_vault_fill_hostile_page.py
-+++ b/tests/tools/test_vault_fill_hostile_page.py
-@@ -204,7 +204,7 @@ class _HostileSupervisor:
-         self.calls: list[tuple[str, str | None, str]] = []
-         self.checked: set = set()
+diff --git a/tests/tools/test_browser_vault_trusted_typing.py b/tests/tools/test_browser_vault_trusted_typing.py
+index b8eeffe41a..3451ec8254 100644
+--- a/tests/tools/test_browser_vault_trusted_typing.py
++++ b/tests/tools/test_browser_vault_trusted_typing.py
+@@ -42,8 +42,8 @@ class _Supervisor:
+     def current_page_session(self):
+         return self.sid
  
 -    def focus_page(self, origin, accept=None):
-+    def focus_page(self, origin, accept=None, **kw):
-         return {"ok": origin == PAGE, "url": PAGE + "/checkout"}
+-        return {"ok": True, "url": origin + "/login", "session_id": self.sid}
++    def focus_page(self, origin, accept=None, **kw):  # unique=True: a card/address fill probes every tab
++        return {"ok": True, "url": (origin or "https://example.com") + "/login", "session_id": self.sid}
  
-     def page_child_oopifs(self):
+     evaluate_isolated = isolated_like_runtime  # secret-path scripts: same answers, isolated world
+ 
+@@ -464,6 +464,7 @@ def test_address_values_are_never_sent_as_keystrokes(tmp_path):
+          patch.object(browser_vault_tool, "_ensure_supervisor", return_value=sup), \
+          patch.object(browser_vault_tool, "_page_backend", return_value=None), \
+          patch.object(browser_vault_tool, "_bot_desktop_browser_session", return_value=False), \
++         patch.object(browser_vault_tool, "_confirm_payment_fill", return_value=True), \
+          patch.object(browser_vault_tool, "_FILL_VERIFY_STABLE_S", 0):
+         out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
+     assert out["success"] is True and out["filled_fields"] == 2, out
 diff --git a/tests/tools/test_vault_payment_iframe.py b/tests/tools/test_vault_payment_iframe.py
-index 7cfa4cdd..920e0591 100644
+index 83eddcbdfc..7bed96081e 100644
 --- a/tests/tools/test_vault_payment_iframe.py
 +++ b/tests/tools/test_vault_payment_iframe.py
-@@ -232,12 +232,15 @@ def test_evaluate_runtime_frame_id_uses_the_iframe_session():
+@@ -269,12 +269,15 @@ def test_evaluate_runtime_frame_id_uses_the_iframe_session():
      assert seen == ["frame-session"]
  
  
@@ -416,7 +495,7 @@ index 7cfa4cdd..920e0591 100644
      from dataclasses import replace
      from agent.vault_backends.local import LocalLoginBackend
  
-@@ -259,7 +262,7 @@ def test_payment_frame_fill_obeys_backend_context_and_snapshot(store, page_origi
+@@ -296,7 +299,7 @@ def test_payment_frame_fill_obeys_backend_context_and_snapshot(store, page_origi
  
          def get_meta(self, handle):
              if self.active:
@@ -425,55 +504,8 @@ index 7cfa4cdd..920e0591 100644
              return meta
  
          def resolve_secret(self, handle):
-diff --git a/tools/browser_supervisor.py b/tools/browser_supervisor.py
-index c3da64d6..d6955f75 100644
---- a/tools/browser_supervisor.py
-+++ b/tools/browser_supervisor.py
-@@ -274,12 +274,15 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
-             value = result_obj.get("description") or result_obj.get("unserializableValue")
-         return {"ok": True, "result": value, "result_type": result_type}
- 
--    def focus_page(self, origin: str, *, accept: Optional[str] = None, timeout: float = 10.0) -> dict[str, Any]:
-+    def focus_page(self, origin: str, *, accept: Optional[str] = None, unique: bool = False,
-+                   timeout: float = 10.0) -> dict[str, Any]:
-         """Re-attach the supervisor's page session to an open page target on ``origin``
-         (``scheme://host[:port]``). The initial attach picks the FIRST page target, but tools
-         that open their own tabs (browser_exec) put the login form somewhere else. With
-         ``accept`` (a JS expression) the first same-origin tab where it evaluates truthy wins,
--        so a login and a checkout tab on one site resolve to the right one. Returns
-+        so a login and a checkout tab on one site resolve to the right one. With ``unique`` (hyperhermes,
-+        card/address fills on any site) every candidate is probed and more than one match is a failure
-+        carrying ``ambiguous`` (their URLs): the tool cannot tell which tab the agent drives. Returns
-         ``{"ok": True, "url"}`` or ``{"ok": False, "error"}``; on failure the previous session stays."""
-         loop = self._loop
-         if loop is None or not loop.is_running():
-@@ -305,6 +308,7 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
-                         candidates.append((t["targetId"], url))
-                 except Exception:
-                     continue
-+            matches: list[tuple[str, str]] = []
-             for target_id, url in candidates:
-                 sid = await _attach(target_id)
-                 if accept:
-@@ -313,6 +317,16 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
-                     if not probe.get("result", {}).get("result", {}).get("value"):
-                         await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
-                         continue
-+                matches.append((sid, url))
-+                if not unique:
-+                    break
-+            if len(matches) > 1:
-+                for sid, _ in matches:
-+                    await self._cdp("Target.detachFromTarget", {"sessionId": sid}, timeout=timeout)
-+                return {"ok": False, "error": "several open pages hold the expected form",
-+                        "ambiguous": [u for _, u in matches]}
-+            if matches:
-+                sid, url = matches[0]
-                 with self._state_lock:
-                     self._page_session_id = sid
-                 return {"ok": True, "url": url}
 diff --git a/tools/browser_vault_context.py b/tools/browser_vault_context.py
-index c676a1e3..78c3b9e8 100644
+index c676a1e3cf..78c3b9e8bb 100644
 --- a/tools/browser_vault_context.py
 +++ b/tools/browser_vault_context.py
 @@ -32,8 +32,16 @@ def saved_origins(meta) -> list[str]:
@@ -504,7 +536,7 @@ index c676a1e3..78c3b9e8 100644
      return {"success": False, "error_type": "origin_mismatch",
              "error": (f"Refused: the saved item changed before the fill and no longer binds {page_origin}. "
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index b55c4254..c82a8bd0 100644
+index 9d9b36af97..ad58166c56 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
 @@ -10,8 +10,10 @@ paid per request) and available wherever a browser is. Its actions:
@@ -520,83 +552,64 @@ index b55c4254..c82a8bd0 100644
    the field is chosen by the ported login-control classifier, injection runs
    exclusively over the supervisor CDP WebSocket (never argv) — or, for a plugin browser with no CDP
    endpoint, through its registered ``BrowserPageBackend`` (Camofox's REST evaluate) — and the tool
-@@ -39,7 +41,7 @@ import logging
+@@ -46,7 +48,8 @@ from typing import Any, Dict, Generator, NamedTuple, Optional
  import string
- from typing import Any, Dict, NamedTuple, Optional
  
+ from agent.vault_store import normalize_origin
 -from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
-+from tools.browser_vault_context import fills_on_any_site, plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
++from tools.browser_vault_context import (fills_on_any_site, plugin_errors_as_refusal, saved_origins, snapshot_refusal,
++                                         write_backend_code)
  
  logger = logging.getLogger(__name__)
  
-@@ -248,12 +250,17 @@ def _parse_json_result(raw: Any) -> Any:
-     return raw
+@@ -658,13 +661,17 @@ def _write_refusal(parsed: Any, filled: int = 0) -> Optional[dict[str, Any]]:
+                       + " Call browser_vault action=fill again.")}
  
  
--def _current_page_origin(task_id: str) -> Optional[str]:
-+def _current_page_href(task_id: str) -> Optional[str]:
-     res = _eval_js(task_id, "window.location.href")
-     if not res.get("success"):
-         return None
-     href = str(res.get("result") or "").strip().strip('"').strip("'")
--    if not href or href == "about:blank":
-+    return None if not href or href == "about:blank" else href
-+
-+
-+def _current_page_origin(task_id: str) -> Optional[str]:
-+    href = _current_page_href(task_id)
-+    if not href:
-         return None
-     try:
-         from agent.vault_store import normalize_origin
-@@ -303,11 +310,13 @@ _TAB_PROBES = {
- }
- 
- 
--def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
-+def _focus_bound_origin(task_id: str, origin: str, kind: str, *, unique: bool = False) -> Optional[str] | dict[str, Any]:
-     """Point the supervisor's page session at the open tab on ``origin`` that holds a ``kind`` form
-     (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is rarely the
-     login page). Returns the origin when a tab was focused, else None (caller falls back to the current page).
+-def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
++def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str, *,
++                        unique: bool = False) -> Optional[_CheckedPage] | dict[str, Any]:
+     """Point the supervisor's page session at the open tab on one of ``origins`` that holds a ``kind``
+     form (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is
+     rarely the login page); the tab browser_exec drives wins over every other on any of them. Returns
+     the focused tab's origin (``""`` matches any http(s) page) and the session ``focus_page``
+     attached, else None (caller falls back to the current page).
 -    A plugin page backend's current page IS the tab the agent drove, so there is nothing to focus."""
 +    A plugin page backend's current page IS the tab the agent drove, so there is nothing to focus.
-+    hyperhermes: with ``unique`` several open tabs holding such a form are a refusal (returned as a dict):
-+    the tool cannot tell which one the agent drives, and the confirmation must name the right site."""
++    hyperhermes: with ``unique`` several open tabs holding such a form (none of them the driven tab) are a
++    refusal (returned as a dict): the tool cannot tell which one the agent drives, and the confirmation
++    must name the right site."""
      if _page_backend(task_id) is not None:
          return None
      try:
-@@ -316,10 +325,26 @@ def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
+@@ -673,7 +680,15 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
          supervisor = None
      if supervisor is None:
          return None
--    focused = supervisor.focus_page(origin, accept=_TAB_PROBES.get(kind))
+-    focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind))
 +    if unique:
-+        focused = supervisor.focus_page(origin, accept=_TAB_PROBES.get(kind), unique=True)
++        focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind), unique=True)
 +    else:
-+        focused = supervisor.focus_page(origin, accept=_TAB_PROBES.get(kind))
++        focused = supervisor.focus_page(origins, accept=_TAB_PROBES.get(kind))
 +    if not focused.get("ok") and focused.get("ambiguous"):
 +        sites = ", ".join(sorted({_safe_origin(u) for u in focused["ambiguous"]}))
 +        return {"success": False, "error_type": "ambiguous_page",
 +                "error": (f"Refused: several open tabs hold a {kind} form ({sites}); close the ones you are "
 +                          "not checking out on, then call fill again.")}
-     return (origin or focused.get("url")) if focused.get("ok") else None
+     if not focused.get("ok"):
+         return None
+     if isinstance(origins, str):
+@@ -681,6 +696,30 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
+     return _CheckedPage(normalize_origin(str(focused.get("url") or "")), focused.get("session_id"))
  
  
 +def _safe_origin(url: str) -> str:
 +    try:
-+        from agent.vault_store import normalize_origin
 +        return normalize_origin(url)
 +    except Exception:  # health: allow BLE001 -- a label only
 +        return "?"
 +
 +
- def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
-     """Evaluate NON-SECRET JS inside one iframe: a plugin page backend's frame, else an out-of-process
-     iframe over the supervisor."""
-@@ -451,13 +476,59 @@ def _precheck_failure(evaluate, check: _WriteCheck) -> Optional[dict[str, Any]]:
-     return None
- 
- 
 +def _is_loopback_origin(url: str) -> bool:
 +    """Whether ``url``'s host is loopback: ``localhost``/``*.localhost`` or a loopback IP (``ipaddress``;
 +    IPv6 parsed from its brackets by ``urlsplit``, never by splitting on ':')."""
@@ -609,52 +622,47 @@ index b55c4254..c82a8bd0 100644
 +    if host == "localhost" or host.endswith(".localhost"):
 +        return True
 +    try:
-+        return ipaddress.ip_address(host).is_loopback
++        return ipaddress.ip_address(host.strip("[]")).is_loopback
 +    except ValueError:
 +        return False
 +
 +
- def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> str | dict[str, Any]:
-     """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
-     BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
--    else the refusal to return. Manager items may bind several websites; matching is exact and
-+    else the refusal to return. hyperhermes: a card or address is not bound (``fills_on_any_site``): the
-+    page's origin is returned for the caller's per-fill confirmation, which names it. Manager items may bind several websites; matching is exact and
-     nothing wildcard or parent-domain is inferred. The caller hands the returned origin to ``build_fill_js``,
-     which re-asserts it inside the page immediately before the write (navigation between check and fill)."""
+ def _current_page_check(task_id: str) -> Optional[_CheckedPage]:
+     """The current page's origin, read on the channel current now (the plugin page, or the session the
+     supervisor holds) and returned with it. The read is pinned to that channel, so a reconnect or a
+@@ -727,6 +766,31 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
+     caller pins the checked session and hands the origin to ``build_fill_js``, which re-asserts it
+     inside the page immediately before the write (navigation between check and fill)."""
      allowed = saved_origins(meta)
 +    if fills_on_any_site(meta):
 +        # hyperhermes: a card or address fills on any site, after the per-fill confirmation that names
 +        # the origin returned here (the fill script then re-asserts exactly that confirmed origin). A
 +        # saved origin is only a hint, never a reason to pick a tab.
-+        # Every open tab is probed: exactly one holding a form of this kind is the page; several are a
-+        # refusal (which one the agent drives is unknown); none (or a plugin page backend, whose current
-+        # page is the driven tab) falls back to the current page.
++        # Every open tab is probed: exactly one holding a form of this kind is the page (the tab
++        # browser_exec drives wins outright); several are a refusal (which one the agent drives is
++        # unknown); none (or a plugin page backend, whose current page is the driven tab) falls back to
++        # the current page.
 +        focused = _focus_bound_origin(task_id, "", probe_kind, unique=True)
 +        if isinstance(focused, dict):
 +            return focused
-+        page_url = focused or _current_page_href(task_id)
-+        page_origin = None
-+        if page_url:
-+            from agent.vault_store import VaultError, normalize_origin
-+            try:
-+                page_origin = normalize_origin(page_url)
-+            except VaultError:
-+                page_origin = None
-+        if not page_origin:
-+            return {"success": False,
-+                    "error": "Could not determine the current page origin. Navigate to the checkout page first."}
-+        if not page_origin.startswith(("https://", "http://")):
++        page = focused if focused is not None and focused.origin else _current_page_check(task_id)
++        if page is not None and focused is not None:
++            # focus_page answered with the tab's URL: the checked origin is that URL's origin
++            page = _CheckedPage(_safe_origin(page.origin), page.session, page.page)
++        if page is None or not page.origin or page.origin == "?":
++            return _unreadable_page_refusal(task_id, "Could not determine the current page origin. "
++                                                     "Navigate to the checkout page first.")
++        if not page.origin.startswith(("https://", "http://")):
 +            return {"success": False, "error_type": "origin_mismatch",
-+                    "error": f"Refused: {meta.kind} items are filled only on http(s) pages (this page is {page_origin})."}
-+        if meta.kind == "payment" and page_origin.startswith("http://") and not _is_loopback_origin(page_url):
++                    "error": f"Refused: {meta.kind} items are filled only on http(s) pages (this page is {page.origin})."}
++        if meta.kind == "payment" and page.origin.startswith("http://") and not _is_loopback_origin(page.origin):
 +            return {"success": False, "error_type": "origin_mismatch",
-+                    "error": f"Refused: a card is filled only on https pages (this page is {page_origin})."}
-+        return page_origin
++                    "error": f"Refused: a card is filled only on https pages (this page is {page.origin})."}
++        return page
      if not allowed:
          return {"success": False, "error_type": "no_origin",
                  "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
-@@ -502,6 +573,10 @@ def browser_vault_list() -> str:
+@@ -771,6 +835,10 @@ def browser_vault_list() -> str:
          for meta in metas:
              entry = {"handle": meta.id, "backend": backend.name, "label": meta.label, "kind": meta.kind,
                       "origin": meta.origin, "available": meta.kind == "login" or bool(meta.origin)}
@@ -665,46 +673,65 @@ index b55c4254..c82a8bd0 100644
              if len(meta.allowed_origins) > 1:
                  entry["allowed_origins"] = list(meta.allowed_origins)
              if meta.has_otp or backend.needs_unlock:
-@@ -720,6 +795,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
- 
+@@ -1035,6 +1103,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+     socket and never enters the conversation. A saved login's code is only minted on its saved origin(s)."""
      effective_task_id = task_id or "default"
      backend, meta = _saved_login(handle)
 +    if meta is not None and meta.kind != "login":
 +        return json.dumps({"success": False, "error_type": "wrong_kind",
 +                           "error": "enter_code takes a login's handle (or none, to ask the user for the code)."})
      if meta is not None:
-         bound = _bound_page_origin(effective_task_id, meta, "otp")
-         if isinstance(bound, dict):
-@@ -821,17 +899,22 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
-     page_origin = _bound_page_origin(effective_task_id, meta, meta.kind)
-     if isinstance(page_origin, dict):
-         return json.dumps(page_origin)
+         page = _bound_page_origin(effective_task_id, meta, "otp")
+         if isinstance(page, dict):
+@@ -1162,23 +1233,32 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+     page = _bound_page_origin(effective_task_id, meta, meta.kind)
+     if isinstance(page, dict):
+         return json.dumps(page)
 -    if meta.kind == "payment":
 -        # Ask only when this page can take the card: a checkout whose card inputs sit in a processor's
++    consented_frames: Optional[list[str]] = None
 +    if meta.kind in ("payment", "address"):
 +        # Ask only when this page can take the item: a checkout whose card inputs sit in a processor's
-         # cross-origin frame would otherwise prompt for a fill that cannot happen. The page is inspected
--        # again after consent and only that inspection's controls are written.
-+        # again after consent and only that inspection's controls are written. hyperhermes: cards and
-+        # addresses fill on any site, so every fill is confirmed (once, never remembered) naming the
-+        # page origin the write is then pinned to and the processor frame origin(s).
-         inspected = _inspect_page(effective_task_id, meta.kind, page_origin)
+         # cross-origin frame would otherwise prompt for a fill that cannot happen. This inspection runs on
+         # the checked channel and its stamps are removed at once; the page is inspected again after
+-        # consent and only that inspection's controls are written.
++        # consent and only that inspection's controls are written. hyperhermes: cards and addresses fill
++        # on any site, so every fill is confirmed (once, never remembered) naming the page origin the
++        # write is then pinned to and the processor frame origin(s).
++        amount = None
+         with _pinned_page_session(effective_task_id, page) as unpinned:
+             if unpinned is not None:
+                 return json.dumps(unpinned)
+             pre_nonce = secrets.token_hex(8)
+             with _stamps_removed(effective_task_id, pre_nonce):
+                 inspected = _inspect_page(effective_task_id, meta.kind, pre_nonce, page.origin)
++            if not isinstance(inspected, dict) and meta.kind == "payment":
++                amount = _page_amount(effective_task_id)
          if isinstance(inspected, dict):
              return json.dumps(inspected)
-         consented_frames = sorted({t[1] for t in inspected[2]})
--        if not _confirm_payment_fill(meta.label, page_origin, consented_frames):
-+        amount = _page_amount(effective_task_id) if meta.kind == "payment" else None
-+        if not _confirm_payment_fill(meta.label, page_origin, consented_frames, kind=meta.kind,
+         consented_frames = sorted({t[1] for t in inspected[3]})
+-        if not _confirm_payment_fill(meta.label, page.origin, consented_frames):
++        if not _confirm_payment_fill(meta.label, page.origin, consented_frames, kind=meta.kind,
 +                                     saved_for=saved_origins(meta), amount=amount):
++            what = "payment card" if meta.kind == "payment" else "address"
              return json.dumps({"success": False, "error_type": "payment_declined",
 -                               "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
-+                               "error": (f"The user did not confirm filling this {'payment card' if meta.kind == 'payment' else 'address'}. "
++                               "error": (f"The user did not confirm filling this {what}. "
 +                                         "Nothing was written. Do not retry; ask them instead.")})
  
-     with backend.fill_context():
-         refusal = snapshot_refusal(backend, handle, meta, page_origin)
-@@ -1095,22 +1178,96 @@ def _run_fill_writes(task_id: str, writes: list[tuple[str, Optional[str], str, s
-     return filled, None
+     with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
+@@ -1187,7 +1267,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
+         with _stamps_removed(effective_task_id, nonce):
+             return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
+-                                    consented_frames=consented_frames if meta.kind == "payment" else None)
++                                    consented_frames=consented_frames)
+ 
+ 
+ def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
+@@ -1868,22 +1948,89 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+             "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
  
  
 -def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[str]] = None) -> bool:
@@ -723,12 +750,10 @@ index b55c4254..c82a8bd0 100644
 +    origin the write is pinned to, the origin the item was saved for when that differs (a hint only), and the
 +    amount the page shows (best effort, page-controlled, never trusted). One call, one fill: no remember_key,
 +    so no "session"/"always" choice exists and no consent carries to another fill or origin."""
-     from tools.approval_prompt import request_elicitation_consent
+     from approval.prompt import request_elicitation_consent
  
      frames = (" Card fields go into the payment processor's frame from " + ", ".join(frame_origins) + "."
                if frame_origins else "")
-+    import secrets as _secrets
-+
 +    hint = ""
 +    others = [o for o in (saved_for or []) if o != origin]
 +    if others:
@@ -738,7 +763,7 @@ index b55c4254..c82a8bd0 100644
 +    # agent-chosen label comes last. A per-fill tag keeps two identical prompts from being merged into one
 +    # answer (the gateway coalesces identical pending approvals).
 +    site = _site_for_title(origin)
-+    tag = f" [fill {_secrets.token_hex(2)}]"
++    tag = f" [fill {secrets.token_hex(2)}]"
 +    if kind == "address":
 +        return request_elicitation_consent(
 +            f"Give {site} your address? ({_one_line(label)}){tag}",
@@ -780,17 +805,12 @@ index b55c4254..c82a8bd0 100644
 +  return JSON.stringify(found);
 +})()"""
 +
-+_AMOUNT_RE = None
++_AMOUNT_RE = re.compile(r"^(?:[€$£¥฿]|EUR|USD|GBP|CHF|THB)?\s?[0-9][0-9.,' ]{0,14}[0-9](?:\s?(?:[€$£¥฿]|EUR|USD|GBP|CHF|THB))?$")
 +
 +
 +def _page_amount(task_id: str) -> Optional[str]:
 +    """Best effort: the checkout's total as the page shows it (``"€ 42.00"``), or None. The last match of a
 +    total-like label wins (order summaries list the grand total last). Never trusted, never a gate."""
-+    import re
-+
-+    global _AMOUNT_RE
-+    if _AMOUNT_RE is None:
-+        _AMOUNT_RE = re.compile(r"^(?:[€$£¥฿]|EUR|USD|GBP|CHF|THB)?\s?[0-9][0-9.,' ]{0,14}[0-9](?:\s?(?:[€$£¥฿]|EUR|USD|GBP|CHF|THB))?$")
 +    try:
 +        res = _eval_js(task_id, _AMOUNT_JS)
 +    except Exception:  # health: allow BLE001 -- no amount is fine
@@ -808,14 +828,16 @@ index b55c4254..c82a8bd0 100644
  # ---------------------------------------------------------------------------
  # Schemas + registration
  # ---------------------------------------------------------------------------
-@@ -1122,8 +1279,8 @@ BROWSER_VAULT_SCHEMA = {
+@@ -1894,9 +2041,9 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+         "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never "
          "enter the conversation. "
-         "Actions: list (call first: saved logins/cards/addresses as handles; logins carry the identifier you type "
-         "yourself with the browser's input tool; locked password managers appear under `locked`); fill (handle: "
--        "the password for a login, card fields after the user confirms, address fields; refused unless the page "
+         "Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear "
+-        "under `locked`); fill (handle: a login writes the identifier and the password, card fields after the "
+-        "user confirms, address fields; refused unless the page "
 -        "origin matches the item); create_login (identifier: signing up for a new account or a choose/set-password "
-+        "the password for a login, refused unless the page origin is the login's saved site; card or address fields "
-+        "on any site, each fill after the user confirms it for this page); create_login (identifier: signing up for a new account or a choose/set-password "
++        "under `locked`); fill (handle: a login writes the identifier and the password, refused unless the page "
++        "origin is the login's saved site; card or address fields on any site, each fill after the user "
++        "confirms it for this page); create_login (identifier: signing up for a new account or a choose/set-password "
          "step: Hermes generates a strong password, saves it with the identifier for this origin and fills the "
          "password and confirmation fields; use it instead of asking the user for a password); save_login (only for "
          "an account the user already has and nothing is saved for this site: the user enters it in a masked prompt, "

@@ -53,10 +53,13 @@ bypass on purpose, unset the variables.
 Checked by ../../../checks/managed-unit (offline, on the patched package).
 Applied with fuzz 0 (../package.nix): a moved anchor fails the build.
 
-diff -ruN a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+v1.0.2 port: rebased: upstream still discovers only hermes-gateway[-<profile>].service units; hooks moved next to run_gateway's new listen/sessions_only guards and start_gateway's _refuse_profile_run_elsewhere.
+
+diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+index cfafc61d91..f9a2d8c6aa 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -723,6 +723,13 @@
+@@ -956,6 +956,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
          os,
          threading,
      )
@@ -67,11 +70,29 @@ diff -ruN a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
 +    if (_managed_unit := refuse_gateway_run()) is not None:
 +        logger.warning("Refusing to start a gateway outside %s (it owns this home's gateway)", _managed_unit)
 +        return False
-     # Set here (not at import) so incidental gateway.run imports from CLI code don't poison it.
-     os.environ["HERMES_EXEC_ASK"] = "1"
+     _refuse_profile_run_elsewhere()
+     _start_gateway_own_process_env()
      from hermes_cli.update_proxy_env import restore_user_proxy_env
-diff -ruN a/hermes_cli/gateway_managed_unit.py b/hermes_cli/gateway_managed_unit.py
---- a/hermes_cli/gateway_managed_unit.py
+diff --git a/hermes_cli/gateway.py b/hermes_cli/gateway.py
+index 54739fcf82..c797661728 100644
+--- a/hermes_cli/gateway.py
++++ b/hermes_cli/gateway.py
+@@ -4404,6 +4404,11 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
+     kill an existing instance first (avoids systemd restart loops); force: skip the supervised guard;
+     idle_exit: a client auto-started this unsupervised gateway, so it exits once idle
+     (``gateway.unmanaged_idle_exit_seconds``); sessions_only: no bots, no cron ticker (gateway.run_sessions_only)."""
++    # hyperhermes: only the agent's systemd unit runs this home's gateway; refuse before anything
++    # (the respawn-storm log and its backoff included) runs (hermes_cli/gateway_managed_unit.py).
++    from hermes_cli.gateway_managed_unit import refuse_gateway_run
++    if refuse_gateway_run() is not None:
++        sys.exit(1)
+     from gateway.webapp_listener import ListenAddressError, resolve_listen_override, scoped_listen_override
+     try:
+         resolve_listen_override(listen)
+diff --git a/hermes_cli/gateway_managed_unit.py b/hermes_cli/gateway_managed_unit.py
+new file mode 100644
+index 0000000000..e768225719
+--- /dev/null
 +++ b/hermes_cli/gateway_managed_unit.py
 @@ -0,0 +1,170 @@
 +"""A gateway that a host service manager owns under a unit name hermes does not know.
@@ -244,33 +265,19 @@ diff -ruN a/hermes_cli/gateway_managed_unit.py b/hermes_cli/gateway_managed_unit
 +        if self._state is not None and self._since is not None and now - self._since >= self.grace:
 +            return self._state
 +        return None
-diff -ruN a/hermes_cli/gateway.py b/hermes_cli/gateway.py
---- a/hermes_cli/gateway.py
-+++ b/hermes_cli/gateway.py
-@@ -4553,6 +4553,11 @@
-     kill an existing instance first (avoids systemd restart loops); force: skip the supervised guard;
-     idle_exit: a client auto-started this unsupervised gateway, so it exits once idle
-     (``gateway.unmanaged_idle_exit_seconds``)."""
-+    # hyperhermes: only the agent's systemd unit runs this home's gateway; refuse before anything
-+    # (the respawn-storm log and its backoff included) runs (hermes_cli/gateway_managed_unit.py).
-+    from hermes_cli.gateway_managed_unit import refuse_gateway_run
-+    if refuse_gateway_run() is not None:
-+        sys.exit(1)
-     _guard_official_docker_root_gateway()
-     _attach_to_host_gateway_or_guard(force=force, replace=replace)
-     _guard_supervised_gateway_conflict(force=force)
-diff -ruN a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
+diff --git a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
+index 5610712b83..10e67d9275 100644
 --- a/hermes_cli/gateway_runtime.py
 +++ b/hermes_cli/gateway_runtime.py
-@@ -409,6 +409,7 @@
+@@ -500,6 +500,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
          start_existing_gateway_service,
      )
      from hermes_constants import get_default_hermes_root, get_process_hermes_home
 +    from hermes_cli.gateway_managed_unit import StoppedUnitWatch, refusal_message, unit_serving_home
  
-     if not math.isfinite(timeout) or timeout <= 0:
-         raise ValueError("timeout must be finite and positive")
-@@ -423,6 +424,7 @@
+     from hermes_cli.gateway_launchd_runtime import GatewayJob
+     from hermes_cli.gateway_runtime_progress import StartRunway
+@@ -516,6 +517,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
      retiring = False
      replaced: set[Path] = set()
      delay = 0.025
@@ -278,10 +285,10 @@ diff -ruN a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
      try:
          while True:
              # The install-root marker also covers profiles.
-@@ -458,6 +460,16 @@
-             # spawn a competing per-profile daemon while its reservation is pending.
+@@ -569,6 +571,16 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
              if reserved is not None:
                  requested = True
+                 waiting[reserved] = None
 +            if observed.state == "absent" and not requested and serving_unit is not None:
 +                # hyperhermes: the agent's systemd unit owns the gateway serving this home. Wait for
 +                # it while it (re)starts; starting our own would outlive the unit's restart and block
@@ -295,21 +302,22 @@ diff -ruN a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
              if observed.state == "absent" and not requested:
                  # A named profile the default multiplexer serves has no daemon of its own: start
                  # (or await) the MULTIPLEXER. A per-profile spawn here would become a second owner
-diff -ruN a/hermes_cli/gateway_runtime_start.py b/hermes_cli/gateway_runtime_start.py
+diff --git a/hermes_cli/gateway_runtime_start.py b/hermes_cli/gateway_runtime_start.py
+index bf81994396..db388c4c60 100644
 --- a/hermes_cli/gateway_runtime_start.py
 +++ b/hermes_cli/gateway_runtime_start.py
-@@ -52,6 +52,10 @@
-     needed (a named profile under a multiplexer), or it exits on the run-side guard.
-     """
+@@ -155,6 +155,10 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
+     if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
+         raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
      home = profile_home.resolve()
 +    from hermes_cli.gateway_managed_unit import unit_serving_home
 +    if unit_serving_home(home) is not None:
 +        # hyperhermes: only the agent's systemd unit runs the gateway serving this home.
 +        raise RuntimeStartError("service_managed", "starting")
-     root = Path(__file__).resolve().parent.parent
+     root = Path(project_root_str())
      # A root home is only pinned by an explicit selector: without one the child's
      # _apply_profile_override follows the sticky active_profile and boots the wrong
-@@ -103,6 +107,11 @@
+@@ -224,6 +228,11 @@ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> in
      ``gateway ensure`` starts an absent one. In the foreground, the restarting client (Desktop's
      bounded, piped call) would itself become the long-lived gateway it only meant to restart."""
      import time

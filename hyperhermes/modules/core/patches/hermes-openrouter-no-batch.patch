@@ -26,11 +26,13 @@ filter_catalog / drop_unofferable_model_ids lines).
 Tests: the offline check hyperhermes/checks/openrouter-no-batch.
 Upstream status: not reported; hyperhermes-only.
 
+v1.0.2 port: rebased (not upstream; applied cleanly): the fallback unbatch now sits in v1.0.2's resolve_route_entry_client, so bind_route_entry and 'hermes fallback check --live' both see the plain id.
+
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index a2d6d76..1aff68a 100644
+index a67d048697..db7fad78b2 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -2176,6 +2176,9 @@ def init_agent(
+@@ -2086,6 +2086,9 @@ def init_agent(
      if _native_overrides:  # an OpenRouter -fast id: the base model with fast mode on, for that model only
          request_overrides = {**(request_overrides or {}), **_native_overrides}
          agent._native_fast_route = (model, dict(_native_overrides))
@@ -41,10 +43,10 @@ index a2d6d76..1aff68a 100644
      _params = locals()
      for _name in _PASSTHROUGH_PARAMS:
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index 933ca68..d4ef13a 100644
+index 51120e19d4..5be96ce1de 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
-@@ -2402,6 +2402,8 @@ def switch_model(
+@@ -1918,6 +1918,8 @@ def switch_model(
          api_key, base_url, api_mode = _rt.get("api_key") or "", _rt.get("base_url") or "", _rt.get("api_mode") or ""
      elif (_fixed := native_id_fixup(new_provider, new_model)) is not None:
          new_model, _native_overrides = _fixed
@@ -54,10 +56,10 @@ index 933ca68..d4ef13a 100644
      old_provider = agent.provider
      # ── Reload credential pool for the new provider (issue #52727) ── Without this,
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 1414646..691f99b 100644
+index 1a2332525a..e7cde72b06 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -5343,6 +5343,8 @@ def resolve_provider_client(
+@@ -5187,6 +5187,8 @@ def resolve_provider_client(
          explicit_base_url = explicit_api_key = None
          if api_mode and api_mode != "anthropic_messages":
              api_mode = None
@@ -67,11 +69,11 @@ index 1414646..691f99b 100644
      # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
      # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.
 diff --git a/agent/route_binding.py b/agent/route_binding.py
-index 28f8898..a5a80de 100644
+index 40186d4e55..3b1ddfed8b 100644
 --- a/agent/route_binding.py
 +++ b/agent/route_binding.py
-@@ -29,6 +29,9 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
-     _native_entry = rewrite_fallback_entries(entry)  # model_catalog.openrouter_exclude_native
+@@ -43,6 +43,9 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
+     _native_entry = rewrite_fallback_entries(entry)
      if _native_entry is not entry:
          entry, provider, model = _native_entry, _native_entry["provider"], _native_entry["model"]
 +    from hermes_cli.openrouter_batch import unbatch_entries  # OpenRouter :batch never runs a chat
@@ -81,10 +83,10 @@ index 28f8898..a5a80de 100644
      # of falling through to OpenRouter defaults.
      base_url_hint = (entry.get("base_url") or "").strip() or None
 diff --git a/hermes_cli/model_switch.py b/hermes_cli/model_switch.py
-index ebd8589..ef72d48 100644
+index 2855819367..beffbefca7 100644
 --- a/hermes_cli/model_switch.py
 +++ b/hermes_cli/model_switch.py
-@@ -1758,6 +1758,16 @@ def _native_instead_of_openrouter(st: _Switch) -> Optional[ModelSwitchResult]:
+@@ -1761,6 +1761,16 @@ def _native_instead_of_openrouter(st: _Switch) -> Optional[ModelSwitchResult]:
      return None
  
  
@@ -100,8 +102,8 @@ index ebd8589..ef72d48 100644
 +
  def _build_switch_result(st: _Switch) -> ModelSwitchResult:
      """COMMON PATH part 3: final api_mode / base_url shaping, metadata, warnings."""
-     derived = model_derived_api_mode(st.target_provider, st.new_model, st.api_key)
-@@ -1819,7 +1829,8 @@ def switch_model(
+     from hermes_cli.runtime_provider_custom import persisted_provider_id
+@@ -1822,7 +1832,8 @@ def switch_model(
          explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
          new_model=raw_input.strip(), target_provider=current_provider)
      route = _route_explicit_provider if explicit_provider else _route_from_model_input
@@ -112,10 +114,10 @@ index ebd8589..ef72d48 100644
          if fail is not None:
              return fail
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index a9849f7..19cd549 100644
+index 64e543f9ed..2851134726 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -671,7 +671,8 @@ def fetch_openrouter_models(
+@@ -666,7 +666,8 @@ def fetch_openrouter_models(
      timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
      """The OpenRouter picker list without the vendors ``model_catalog.openrouter_exclude_native`` serves natively."""
      from hermes_cli.openrouter_native import filter_catalog
@@ -125,7 +127,7 @@ index a9849f7..19cd549 100644
  
  
  def _fetch_openrouter_models_all(
-@@ -1999,6 +2000,7 @@ def _credential_fingerprint(provider: str) -> str:
+@@ -1982,6 +1983,7 @@ def _credential_fingerprint(provider: str) -> str:
          # Rows of natively served vendors are hidden only while that native credential works.
          from hermes_cli.openrouter_native import fingerprint_part
          parts.append(fingerprint_part())
@@ -134,7 +136,7 @@ index a9849f7..19cd549 100644
      blob = "|".join(parts).encode("utf-8", errors="replace")
      # blake2b, not sha256: fingerprint only (collisions = a harmless cache miss), and CodeQL's
 diff --git a/hermes_cli/models_validate.py b/hermes_cli/models_validate.py
-index c1b2c26..c0e1edc 100644
+index de5e278f2b..882364469b 100644
 --- a/hermes_cli/models_validate.py
 +++ b/hermes_cli/models_validate.py
 @@ -241,6 +241,7 @@ def drop_unofferable_model_ids(rows: list) -> None:
@@ -160,7 +162,7 @@ index c1b2c26..c0e1edc 100644
                  row["models"] = filtered
 diff --git a/hermes_cli/openrouter_batch.py b/hermes_cli/openrouter_batch.py
 new file mode 100644
-index 0000000..bfc75d8
+index 0000000000..bfc75d8b8a
 --- /dev/null
 +++ b/hermes_cli/openrouter_batch.py
 @@ -0,0 +1,57 @@

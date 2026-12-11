@@ -6,16 +6,19 @@
   client.py <base-url> close <stored session id>   -> resume + session.close (the session's agent is closed)
   client.py <base-url> send <stored session id> <SCENARIO> <command> -> resume + prompt.submit in that session
   client.py <base-url> hold <seconds>              -> keeps a chat socket open that long (../core)
+  client.py <base-url> pause <1|0>                 -> delegation.pause (waits for the dashboard to serve first)
 
 `start` creates a session, submits "<SCENARIO> <command>" and returns once
 the turn has started (message.start); the client then disconnects, as a
-closed browser tab does. Auth is the loopback session token from GET /.
+closed browser tab does. Auth is the dashboard session token (token() below).
 """
 
 import asyncio
 import json
+import os
 import re
 import sys
+import time
 import urllib.request
 
 import websockets
@@ -24,6 +27,15 @@ BASE = sys.argv[1].rstrip("/")
 
 
 def token() -> str:
+    """The dashboard's session token. hermes v1 no longer puts it in the page (html_token=False on the
+    "dashboard" surface): the check provisions it as HERMES_DASHBOARD_SESSION_TOKEN (../dashboard-token.nix,
+    "file:<path>" or the literal), and the client is given the same variable. The page scrape stays as the
+    fallback for a v0.23 dashboard."""
+    env = os.environ.get("HERMES_DASHBOARD_SESSION_TOKEN", "")
+    if env.startswith("file:"):
+        return open(env[len("file:"):], encoding="utf-8").read().strip()
+    if env:
+        return env
     html = urllib.request.urlopen(BASE + "/", timeout=30).read().decode()
     return re.search(r'__HERMES_SESSION_TOKEN__\s*=\s*"([^"]+)"', html).group(1)
 
@@ -57,8 +69,21 @@ class Rpc:
                     return frame["params"]
 
 
+def token_when_up(timeout: float = 180.0) -> str:
+    """The token once the dashboard serves (polled in 0.2 s steps): `pause` is started while it is still down."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            urllib.request.urlopen(BASE + "/", timeout=30).read()
+            return token()
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
 async def main():
-    url = BASE.replace("http", "ws", 1) + "/api/ws?token=" + token()
+    url = BASE.replace("http", "ws", 1) + "/api/ws?token=" + token_when_up()
     async with websockets.connect(url, max_size=None) as ws:
         rpc = Rpc(ws)
         cmd = sys.argv[2]
@@ -93,6 +118,10 @@ async def main():
             await rpc.call("session.create", {"source": "desktop"})
             await asyncio.sleep(float(sys.argv[3]))
             print(json.dumps({"held": sys.argv[3]}))
+        elif cmd == "pause":
+            # delegation.pause: the operator's spawn gate (holds delegation.auto_resume's starts too)
+            got = await rpc.call("delegation.pause", {"paused": sys.argv[3] == "1"})
+            print(json.dumps({"paused": got.get("paused")}))
         elif cmd == "stop":
             resumed = await rpc.call("session.resume", {"session_id": sys.argv[3]})
             await rpc.call("session.interrupt", {"session_id": resumed["session_id"]})

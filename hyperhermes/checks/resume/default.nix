@@ -11,18 +11,19 @@
 #    recorded;
 #  - a user Stop retires the marker, and a restart then continues nothing.
 #  - subagents (modules/core/patches/hermes-subagents-resume-after-restart.patch):
-#    background subagents a restart kills are re-dispatched and the parent
-#    gets the original call's result, for one consolidated unit (alice) and
-#    for per-task units (bob, delegation.independent_completions as on som);
-#    the parent dispatching a re-dispatched task again starts no second child,
-#    a steer the parent sent before the restart reaches the re-dispatched
-#    child, and a steer to the killed child's id after it reaches its
-#    successor (modules/core/patches/hermes-subagents-resume-every-turn.patch).
-#  - background jobs (modules/core/patches/hermes-background-jobs-survive-restart.patch):
-#    a terminal(background=true) job keeps running through a restart in a
-#    user scope of its own and reports its exit to the next process; a PTY
-#    job dies and is reported killed; the session is told about both
-#    without a client.
+#    upstream's delegation.auto_resume, run by the legacy dashboard's own
+#    scheduler (tui_gateway/subagent_auto_resume.py): a background subagent
+#    a restart stops is CONTINUED in its own conversation (same subagent id,
+#    same child session, no second child) and the parent gets its result,
+#    for one consolidated unit (alice) and for per-task units (bob,
+#    delegation.independent_completions as on som); a steer the parent sends
+#    while the child waits to resume reaches it in its resume message, and
+#    the parent dispatching the same goal again while the continued child
+#    runs starts no second child
+#    (modules/core/patches/hermes-subagents-resume-every-turn.patch).
+#  - background jobs surviving a restart: dropped here with
+#    hermes-background-jobs-survive-restart.patch; durability-v1
+#    (hermes-restart-durability-v1.patch) re-adds that subtest.
 { pkgs, self }:
 let
   hlib = self.lib;
@@ -52,6 +53,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       self.nixosModules.core
       ../container-pam.nix
+      (import ../dashboard-token.nix [ user user2 ])
     ];
 
     services.hyperhermes = {
@@ -118,7 +120,7 @@ pkgs.testers.runNixOSTest {
     def client(*args, user="${user}", backend="${backend}"):
         quoted = " ".join(f"'{a}'" for a in args)
         return machine.succeed(
-            f"runuser -u {user} -- ${python}/bin/python3 ${./client.py} {backend} {quoted}"
+            f"runuser -u {user} -- env HERMES_DASHBOARD_SESSION_TOKEN=file:/run/hh-dash-token/{user} ${python}/bin/python3 ${./client.py} {backend} {quoted}"
         ).strip().splitlines()[-1]
 
     def record(scenario):
@@ -211,13 +213,40 @@ pkgs.testers.runNixOSTest {
         assert record("STOP-TEST") == ["tool-call"], record("STOP-TEST")
         assert "auto_continue" not in rows(sid)
 
-    with subtest("a restart re-dispatches the unfinished subagent and the parent gets the original call's result"):
+    db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
+    db2 = "sqlite3 -readonly 'file:${hermesHome2}/state.db?mode=ro' "
+
+    def child_row(dbq, scenario):
+        # resumable_subagents (upstream delegation.auto_resume): one row per subagent, its run record in record_json.
+        out = machine.succeed(
+            dbq + "\"select json_object('subagent_id', subagent_id, 'state', state, "
+            "'session', json_extract(record_json, '$.session_id'), 'origin', json_extract(record_json, '$.run_origin'), "
+            "'promised', json_extract(record_json, '$.auto_promised'), "
+            "'scheduler', json_extract(record_json, '$.scheduler')) "
+            f"from resumable_subagents where json_extract(record_json, '$.goal') like '{scenario} %'\"")
+        found = [json.loads(line) for line in out.splitlines() if line.strip()]
+        assert len(found) == 1, (scenario, found)
+        return found[0]
+
+    def delivered(dbq, sid):
+        return machine.succeed(
+            dbq + f"\"select content from messages where session_id='{sid}' and role='user' "
+            "and content like '[ASYNC DELEGATION%'\"")
+
+    def settled(dbq, sid, timeout=120):
+        # The newest subagent result the parent got has been answered (GOT-RESULT after it): its turn is over.
+        machine.wait_until_succeeds(
+            dbq + f"\"select (select max(id) from messages where session_id='{sid}' and content='GOT-RESULT') > "
+            f"(select max(id) from messages where session_id='{sid}' and role='user' "
+            "and content like '[ASYNC DELEGATION%')\" | grep -qx 1",
+            timeout=timeout)
+
+    with subtest("a restart stops the subagent resumably; it is continued in its own conversation, steered, and reports"):
         wait_dashboard()
         ws = "${workspace}"
         child_a = f"CHILDA-TEST echo a >> {ws}/childa.count"
-        # The first run leaves a mark and hangs until the restart kills it; the re-dispatched run finds the mark.
-        # The re-dispatched run takes a while (sleep 45), so the parent can dispatch it again and steer it meanwhile.
-        child_b = (f"CHILDB-TEST if test -e {ws}/childb.mark; then sleep 45; else touch {ws}/childb.mark; sleep 300; fi; "
+        # The first run leaves a mark and hangs until the restart stops it; the continued run finds the mark.
+        child_b = (f"CHILDB-TEST if test -e {ws}/childb.mark; then true; else touch {ws}/childb.mark; sleep 300; fi; "
                    f"echo b >> {ws}/childb.count")
         sid = client("start", "DELEG-TEST", f"{child_a} ||| {child_b}")
         wait_step("CHILDA-TEST", "after-tool")
@@ -226,78 +255,75 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 300'")
         # The parent's turn has ended (its dispatch returned): only the subagent unit is running.
         machine.wait_until_succeeds(
-            "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-            f"\"select 1 from messages where session_id='{sid}' and content='DONE-DELEG-TEST'\" | grep -q 1",
+            db + f"\"select 1 from messages where session_id='{sid}' and content='DONE-DELEG-TEST'\" | grep -q 1",
             timeout=60)
-        # The parent steers child B while it sits in its long command: the text waits for the command's end, which
-        # the restart prevents. The re-dispatched child must still get it (in its context).
-        client("send", sid, "STEER-TEST", "2 STEERMARK-1 use the staging db")
-        machine.wait_until_succeeds(
-            "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-            f"\"select 1 from messages where session_id='{sid}' and content='DONE-STEER-TEST'\" | grep -q 1",
-            timeout=60)
+        before = child_row(db, "CHILDB-TEST")
+        assert before["state"] == "running" and before["scheduler"] == "dashboard", before
         machine.succeed(f"systemctl restart {unit}")
         machine.fail("pgrep -u ${user} -f 'sleep 300'")
+        # Hold the new process's scheduler (delegation.pause holds its starts; its first tick is 5 s after the
+        # start), so the parent can steer the child while it waits.
+        print(client("pause", "1"))
         wait_dashboard()
-        db0 = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-        # A turn right after the start (ahead of the idle poller's first pass) re-dispatches the parked unit itself
-        # before its model call; the turn's own session context must survive that: its terminal tool still sees
-        # the session's key and UI session id (the in-turn re-dispatch once cleared them for the rest of the turn).
-        client("send", sid, "ENV-TEST", f"echo key=$HERMES_SESSION_KEY ui=$HERMES_UI_SESSION_ID > {ws}/env.out")
-        wait_step("ENV-TEST", "after-tool", timeout=120)
-        env_out = machine.succeed(f"cat {ws}/env.out").strip()
-        print(env_out, machine.succeed("grep 'subagent re-dispatch' ${hermesHome}/logs/agent.log || true"))
-        assert f"key={sid} " in env_out and not env_out.endswith("ui="), env_out
-        # While the re-dispatched child runs, the parent's next turn dispatches the same task again (as the model
-        # did on som when the re-dispatch note never reached it): delegate_task must not start a second child
-        # (modules/core/patches/hermes-subagents-resume-every-turn.patch).
-        wait_step("CHILDB-TEST", "resume-tool-call", timeout=240)
-        client("send", sid, "DELEGR-TEST", child_b)
-        wait_step("DELEGR-TEST", "after-tool", timeout=120)
-        # A steer addressed to the killed child's id (the first dispatch's) reaches its re-dispatched successor.
-        client("send", sid, "STEER-TEST", "2 STEERMARK-2 skip the backfill")
-        wait_step("CHILDB-TEST", "after-tool", timeout=240)
-        assert "context-1" in record("STEER-SEEN"), record("STEER-SEEN")
-        assert "live-2" in record("STEER-SEEN"), record("STEER-SEEN")
+        machine.wait_until_succeeds(
+            db + "\"select 1 from resumable_subagents where state='resumable' and json_extract(record_json, '$.goal') "
+            "like 'CHILDB-TEST %' and json_extract(record_json, '$.auto_promised') and "
+            "json_extract(record_json, '$.scheduler')='dashboard'\" | grep -q 1", timeout=90)
+        waiting = child_row(db, "CHILDB-TEST")
+        print(waiting)
+        assert waiting["subagent_id"] == before["subagent_id"] and waiting["promised"] == 1, waiting
+        assert record("CHILDB-TEST") == ["tool-call"], record("CHILDB-TEST")
+        # The stopped unit's notice (child A's result, child B waiting to resume) reaches the parent through the
+        # startup resume; let that turn end.
+        machine.wait_until_succeeds(
+            db + f"\"select 1 from messages where session_id='{sid}' and role='user' "
+            "and content like '[ASYNC DELEGATION%DONE-CHILDA-TEST%'\" | grep -q 1", timeout=120)
+        settled(db, sid)
+        # A steer to the waiting child is kept for its resume
+        # (modules/core/patches/hermes-subagents-resume-every-turn.patch; upstream: "No live subagent").
+        client("send", sid, "STEER-TEST", "2 STEERMARK-1 use the staging db")
+        wait_step("STEER-TEST", "after-tool")
         steers = machine.succeed(
-            db0 + f"\"select content from messages where session_id='{sid}' and role='tool' and content like '%steer%'\"")
+            db + f"\"select content from messages where session_id='{sid}' and role='tool' and content like '%steer%'\"")
         print(steers)
-        assert "No live subagent" not in steers and "routed_to" in steers, steers
-        wait_step("DELEGATION-RESULT", "result", timeout=180)
-        assert record("DELEGR-TEST") == ["tool-call", "after-tool"], record("DELEGR-TEST")
-        db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-        again = machine.succeed(
-            db + f"\"select content from messages where session_id='{sid}' and role='tool' and content like '%already_running%'\"")
-        assert "Not dispatched again" in again, again
-        assert record("CHILDA-TEST") == ["tool-call", "after-tool"], record("CHILDA-TEST")
+        assert "stored_for_resume" in steers and "No live subagent" not in steers, steers
+        print(client("pause", "0"))
+        wait_step("CHILDB-TEST", "after-tool", timeout=120)
+        machine.wait_until_succeeds(
+            "grep -q 'dashboard auto-resume: continued subagent(s) .*" + before["subagent_id"] + "' ${hermesHome}/logs/agent.log")
+        # Continued, not re-dispatched: the same subagent and child session, its first run's history before the
+        # resume message (fake-llm.py records "resume-tool-call" under its own scenario only from that history).
         assert record("CHILDB-TEST") == ["tool-call", "resume-tool-call", "after-tool"], record("CHILDB-TEST")
+        assert "resume-1" in record("STEER-SEEN"), record("STEER-SEEN")
+        machine.wait_until_succeeds(
+            db + "\"select state from resumable_subagents where subagent_id='" + before["subagent_id"] + "'\" "
+            "| grep -qx completed", timeout=60)
+        after = child_row(db, "CHILDB-TEST")
+        assert after["session"] == before["session"] and after["origin"] == "auto", (before, after)
+        resumes = machine.succeed(
+            db + f"\"select content from messages where session_id='{after['session']}' and role='user' "
+            "and content like 'Your run was stopped by%'\"")
+        assert resumes.count("Your run was stopped by a gateway restart") == 1 and "STEERMARK-1" in resumes, resumes
+        assert child_row(db, "CHILDA-TEST")["state"] == "completed"
+        assert record("CHILDA-TEST") == ["tool-call", "after-tool"], record("CHILDA-TEST")
         assert machine.succeed(f"cat {ws}/childa.count").split() == ["a"]
         assert machine.succeed(f"cat {ws}/childb.count").split() == ["b"]
-        assert record("DELEGATION-RESULT") == ["result"], record("DELEGATION-RESULT")
-        db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-        print(machine.succeed(db + "\"select delegation_id, state, delivery_state from async_delegations\""))
-        ledger = machine.succeed(db + "\"select state from async_delegations\"").split()
-        assert "unknown" not in ledger and "resumed" in ledger, ledger
+        # The parent gets each child's result once, and answers it, without a client.
         machine.wait_until_succeeds(
-            db + f"\"select 1 from messages where session_id='{sid}' and content='GOT-RESULT'\" | grep -q 1",
-            timeout=60)
-        delivered = machine.succeed(
-            db + f"\"select content from messages where session_id='{sid}' and content like '%ASYNC DELEGATION%'\"")
-        print(delivered)
-        assert delivered.count("[ASYNC DELEGATION BATCH COMPLETE") == 1, delivered
-        assert "Resumed after a restart (attempt 1)" in delivered, delivered
-        for part in ("TASK 1/2: CHILDA-TEST", "TASK 2/2: CHILDB-TEST", "DONE-CHILDA-TEST", "DONE-CHILDB-TEST"):
-            assert part in delivered, part
-        assert "outcome unknown" not in delivered, delivered
-        machine.succeed("grep -q 'subagent re-dispatch: .* resumed as' ${hermesHome}/logs/agent.log")
+            db + f"\"select count(*) from messages where session_id='{sid}' and role='user' "
+            "and content like '[ASYNC DELEGATION%DONE-CHILDB-TEST%'\" | grep -qx 1", timeout=120)
+        settled(db, sid)
+        got = delivered(db, sid)
+        print(got)
+        assert got.count("DONE-CHILDA-TEST") == 1 and got.count("DONE-CHILDB-TEST") == 1, got
+        assert "outcome unknown" not in got, got
 
-    with subtest("per-task units (independent_completions, as on som): each one resumes, one result per task"):
+    with subtest("per-task units (independent_completions, as on som): each stopped child is continued, one result per task"):
         unit2 = "hermes-dashboard-${user2}.service"
         wait_dashboard(unit2, "${user2}", "${backend2}")
         print(machine.succeed("cat ${hermesHome2}/config.yaml"))
         ws = "${workspace2}"
-        db2 = "sqlite3 -readonly 'file:${hermesHome2}/state.db?mode=ro' "
-        # One task finishes before the restart; two hang until it kills them and finish when re-dispatched.
+        # One task finishes before the restart; two hang until it stops them and finish when continued.
         hang = lambda name: (f"{name}-TEST test -e {ws}/{name}.mark || {{ touch {ws}/{name}.mark; sleep 300; }}; "
                              f"echo {name} >> {ws}/{name}.count")
         sid = client("start", "DELEGI-TEST",
@@ -308,49 +334,43 @@ pkgs.testers.runNixOSTest {
         wait_step("CHILDE-TEST", "tool-call")
         machine.wait_until_succeeds(f"test -e {ws}/CHILDD.mark && test -e {ws}/CHILDE.mark")
         machine.wait_until_succeeds("pgrep -u ${user2} -x sleep")
-        # The parent's turn has ended, and task 1's own unit has delivered its result to it (that turn is over too,
-        # so the restart leaves no turn to continue).
+        # The parent's turn has ended, and task 1's own unit has delivered its result to it.
         wait_step("DELEGI-TEST", "after-tool")
         machine.wait_until_succeeds(
             db2 + f"\"select count(*) from messages where session_id='{sid}' and content='GOT-RESULT'\" | grep -qx 1",
             timeout=120)
+        ids = {name: child_row(db2, name)["subagent_id"] for name in ("CHILDD-TEST", "CHILDE-TEST")}
+        sessions = {name: child_row(db2, name)["session"] for name in ids}
         machine.succeed(f"systemctl restart {unit2}")
         machine.fail("pgrep -u ${user2} -x sleep")
         wait_dashboard(unit2, "${user2}", "${backend2}")
+        # One continue per endpoint per tick (both share the fake model's): about 15 s apart.
         wait_step("CHILDD-TEST", "after-tool", timeout=240)
         wait_step("CHILDE-TEST", "after-tool", timeout=240)
-        # The parent has all three results (one model turn each, or fewer when they arrive together).
         machine.wait_until_succeeds(
-            db2 + f"\"select content from messages where session_id='{sid}'\" "
-            "| grep -c 'ASYNC DELEGATION BATCH COMPLETE' | grep -qx 3", timeout=180)
-        machine.wait_until_succeeds(
-            db2 + f"\"select count(*) from messages where session_id='{sid}' and content='GOT-RESULT'\" | grep -qvx 1",
-            timeout=60)
+            db2 + f"\"select count(*) from messages where session_id='{sid}' and role='user' "
+            "and content like '[ASYNC DELEGATION%' and (content like '%DONE-CHILDD-TEST%' or content like '%DONE-CHILDE-TEST%')\" "
+            "| grep -qx 2", timeout=180)
+        settled(db2, sid)
         assert record("CHILDC-TEST") == ["tool-call", "after-tool"], record("CHILDC-TEST")
-        # "resume-tool-call": the re-dispatch note frames the old transcript tail as untrusted data (fake-llm.py).
         for name in ("CHILDD-TEST", "CHILDE-TEST"):
             assert record(name) == ["tool-call", "resume-tool-call", "after-tool"], (name, record(name))
+            row = child_row(db2, name)
+            assert (row["subagent_id"], row["session"], row["origin"], row["state"]) == (
+                ids[name], sessions[name], "auto", "completed"), (name, row)
         for name in ("childc", "CHILDD", "CHILDE"):
             assert len(machine.succeed(f"cat {ws}/{name}.count").split()) == 1, name
-        print(machine.succeed(db2 + "\"select delegation_id, state, delivery_state from async_delegations\""))
-        ledger = machine.succeed(db2 + "\"select state from async_delegations\"").split()
-        assert "unknown" not in ledger and ledger.count("resumed") == 2, ledger
-        delivered = machine.succeed(
-            db2 + f"\"select content from messages where session_id='{sid}' and content like '%ASYNC DELEGATION%'\"")
-        print(delivered)
-        # One result per original task, under its original number; the two re-dispatched ones say so.
-        assert delivered.count("[ASYNC DELEGATION BATCH COMPLETE") == 3, delivered
-        assert delivered.count("Resumed after a restart (attempt 1)") == 2, delivered
-        for part in ("TASK 1/3: CHILDC-TEST", "TASK 2/3: CHILDD-TEST", "TASK 3/3: CHILDE-TEST",
-                     "DONE-CHILDC-TEST", "DONE-CHILDD-TEST", "DONE-CHILDE-TEST"):
-            assert delivered.count(part) == 1, (part, delivered)
-        assert "outcome unknown" not in delivered and "TASK FAILED" not in delivered, delivered
-        machine.succeed("test $(grep -c 'subagent re-dispatch: .* resumed as' ${hermesHome2}/logs/agent.log) -eq 2")
+        got = delivered(db2, sid)
+        print(got)
+        for part in ("DONE-CHILDC-TEST", "DONE-CHILDD-TEST", "DONE-CHILDE-TEST"):
+            assert got.count(part) == 1, (part, got)
+        assert "outcome unknown" not in got and "TASK FAILED" not in got, got
 
-    with subtest("a long profile session (lineage over max_resume_messages) resumes its subagent without a client"):
+    with subtest("a long profile session (lineage over max_resume_messages) gets its subagent continued without a client"):
         # som 2026-12-06: a weeks-old desktop session in a profile; its compression lineage was over the resume
-        # limit, so the startup resume's cold resume was refused (4130) and its parked subagents waited for the
-        # app (modules/core/patches/hermes-resume-long-sessions.patch).
+        # limit, so the server-side reopen was refused (4130) and its subagents waited for the app
+        # (modules/core/patches/hermes-resume-long-sessions.patch). Under v1 the dashboard's auto-resume scheduler
+        # reopens the parent chat through the same deferred startup-resume path to continue the child on it.
         unit2 = "hermes-dashboard-${user2}.service"
         wait_dashboard(unit2, "${user2}", "${backend2}")
         ws = "${workspace2}"
@@ -366,11 +386,11 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(
             dbp + f"\"select 1 from messages where session_id='{sid}' and content='DONE-DELEGP-TEST'\" | grep -q 1",
             timeout=120)
+        before = child_row(dbp, "CHILDP-TEST")
         machine.succeed(f"systemctl stop {unit2}")
         # Weeks of compactions: an ancestor segment the session continues, together over the limit (40).
         anc = f"anc-{sid}"
         machine.succeed(
-            # The parked subagent's unit may still hold a write lock for a moment: wait for it.
             f"runuser -u ${user2} -- sqlite3 -cmd '.timeout 30000' {prof}/state.db \""
             f"insert into sessions(id, source, started_at, ended_at, end_reason) values "
             f"('{anc}', 'desktop', strftime('%s','now')-7200, strftime('%s','now')-3600, 'compression'); "
@@ -380,67 +400,23 @@ pkgs.testers.runNixOSTest {
             f"update sessions set parent_session_id='{anc}' where id='{sid}';\"")
         machine.succeed(f"systemctl start {unit2}")
         wait_dashboard(unit2, "${user2}", "${backend2}")
-        # What the startup resume used to send is refused (the guard runs before any live-session reuse).
+        # A plain cold resume is still refused (the guard runs before any live-session reuse).
         assert json.loads(client("coldresume", sid, "work", user="${user2}", backend="${backend2}")) == {"error": 4130}
         machine.wait_until_succeeds(
-            f"grep -q 'startup resume: reopened session {sid} (profile work)' ${hermesHome2}/logs/agent.log", timeout=60)
+            f"grep -q 'startup resume: reopened session {sid} (profile work)' ${hermesHome2}/logs/agent.log", timeout=90)
         wait_step("CHILDP-TEST", "after-tool", timeout=240)
         machine.wait_until_succeeds(
             dbp + f"\"select count(*) from messages where session_id='{sid}' and content='GOT-RESULT'\" | grep -qx 1",
             timeout=180)
         assert record("CHILDP-TEST") == ["tool-call", "resume-tool-call", "after-tool"], record("CHILDP-TEST")
         assert machine.succeed(f"cat {ws}/CHILDP.count").split() == ["p"]
-        ledger = machine.succeed(dbp + "\"select state from async_delegations\"").split()
-        assert "unknown" not in ledger and "resumed" in ledger, ledger
+        after = child_row(dbp, "CHILDP-TEST")
+        assert (after["subagent_id"], after["session"], after["origin"]) == (
+            before["subagent_id"], before["session"], "auto"), (before, after)
         machine.fail(f"grep 'startup resume of session {sid} failed' ${hermesHome2}/logs/agent.log")
 
-    with subtest("background jobs survive a restart and report back; a PTY one is reported killed"):
-        # modules/core/patches/hermes-background-jobs-survive-restart.patch
-        wait_dashboard()
-        ws = "${workspace}"
-        db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
-        sid = client("start", "BG-TEST", f"sleep 90; echo bg >> {ws}/bg.count")
-        wait_step("BG-TEST", "after-tool")
-        # No completion notice asked for: nothing keeps the reopened session open, and closing it must not kill it.
-        client("send", sid, "BGQUIET-TEST", f"sleep 150; echo quiet >> {ws}/quiet.count")
-        wait_step("BGQUIET-TEST", "after-tool")
-        client("send", sid, "BGPTY-TEST", "sleep 600")
-        wait_step("BGPTY-TEST", "after-tool")
-        bg = machine.wait_until_succeeds("pgrep -u ${user} -xf 'sleep 90'").split()[0]
-        quiet = machine.wait_until_succeeds("pgrep -u ${user} -xf 'sleep 150'").split()[0]
-        cgroup = machine.succeed(f"cat /proc/{bg}/cgroup")
-        assert "/user@${toString uid}.service/" in cgroup and "hermes-bg-" in cgroup, cgroup
-        machine.wait_until_succeeds("pgrep -u ${user} -xf 'sleep 600'")
-        machine.succeed(f"systemctl restart {unit}")
-        # The plain jobs outlive the dashboard, the PTY one does not.
-        machine.succeed(f"kill -0 {bg} {quiet}")
-        machine.fail("pgrep -u ${user} -xf 'sleep 600'")
-        wait_dashboard()
-        machine.wait_until_succeeds(
-            "grep -q 'restart-safe background jobs: 2 re-adopted, 1 killed' ${hermesHome}/logs/agent.log")
-        # Nobody reopens the session: the agent hears of the killed one, and of all three in one note, on its own.
-        wait_step("BG-NOTICE", "killed-by-restart", timeout=120)
-        notes = record("BG-NOTE")
-        assert "running-2" in notes and "killed-1" in notes, notes
-        wait_step("BG-NOTICE", "exited", timeout=180)
-        assert machine.succeed(f"cat {ws}/bg.count").split() == ["bg"]
-        # Closing the session (agent.close: what the reaper does to the reopened, unattached session once nothing
-        # more is on its way to it) must not kill the re-adopted quiet job.
-        print(client("close", sid))
-        machine.sleep(2)
-        machine.succeed(f"kill -0 {quiet}")
-        machine.wait_until_succeeds(f"test -e {ws}/quiet.count", timeout=180)
-        assert machine.succeed(f"cat {ws}/quiet.count").split() == ["quiet"]
-        assert record("BG-NOTICE").count("exited") == 1, record("BG-NOTICE")
-        assert record("BG-NOTICE").count("killed-by-restart") == 1, record("BG-NOTICE")
-        assert record("BG-TEST") == ["tool-call", "after-tool"], record("BG-TEST")
-        notices = machine.succeed(
-            db + f"\"select content from messages where session_id='{sid}' and content like '%Background process%'\"")
-        print(notices)
-        assert "terminated by the Hermes restart" in notices and "completed normally" in notices, notices
-        # The scopes are collected once their jobs ended.
-        machine.wait_until_succeeds(
-            "test -z \"$(systemctl --user -M ${user}@ list-units --plain --no-legend 'hermes-bg-*')\"", timeout=30)
+    # "background jobs survive a restart and report back; a PTY one is reported killed": removed with
+    # hermes-background-jobs-survive-restart.patch; durability-v1 (hermes-restart-durability-v1.patch) re-adds it.
 
     with subtest("a gateway-only restart does not touch a running dashboard turn"):
         wait_dashboard()
@@ -503,8 +479,39 @@ pkgs.testers.runNixOSTest {
             f"test $(grep -c 'resume audit:' ${hermesHome}/logs/agent.log) -gt {audits}", timeout=120)
         assert machine.succeed(f"grep -c 20990101_000000_c0ffee {misses}").strip() == "1"
 
+    with subtest("dispatching the goal of a child running again after its resume starts no second child"):
+        # modules/core/patches/hermes-subagents-resume-every-turn.patch: upstream refuses only a goal still
+        # WAITING to resume; the patch also refuses one whose continued run is live (force: true dispatches anyway).
+        # Last: a failure here leaves every subtest above validated.
+        wait_dashboard()
+        ws = "${workspace}"
+        child_q = (f"CHILDQ-TEST if test -e {ws}/childq.mark; then sleep 60; else touch {ws}/childq.mark; sleep 300; fi; "
+                   f"echo q >> {ws}/childq.count")
+        sid = client("start", "DELEGQ-TEST", child_q)
+        wait_step("CHILDQ-TEST", "tool-call")
+        machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 300'")
+        machine.wait_until_succeeds(
+            db + f"\"select 1 from messages where session_id='{sid}' and content='DONE-DELEGQ-TEST'\" | grep -q 1",
+            timeout=60)
+        before = child_row(db, "CHILDQ-TEST")
+        machine.succeed(f"systemctl restart {unit}")
+        wait_dashboard()
+        wait_step("CHILDQ-TEST", "resume-tool-call", timeout=120)
+        machine.wait_until_succeeds("pgrep -u ${user} -xf 'sleep 60'")
+        client("send", sid, "DELEGQR-TEST", child_q)
+        wait_step("DELEGQR-TEST", "after-tool", timeout=60)
+        refused = machine.succeed(
+            db + f"\"select content from messages where session_id='{sid}' and role='tool' and content like '%Not dispatched%'\"")
+        print(refused)
+        assert before["subagent_id"] in refused and "running again" in refused, refused
+        wait_step("CHILDQ-TEST", "after-tool", timeout=120)
+        # One child: its first run and its continued run, no third.
+        assert record("CHILDQ-TEST") == ["tool-call", "resume-tool-call", "after-tool"], record("CHILDQ-TEST")
+        assert machine.succeed(f"cat {ws}/childq.count").split() == ["q"]
+        assert child_row(db, "CHILDQ-TEST")["subagent_id"] == before["subagent_id"]
+
     print(machine.succeed(
-        "grep -i 'drain\\|startup resume\\|auto-continue\\|turn finished\\|Interrupt requested\\|re-dispatch\\|async delegation' ${hermesHome}/logs/agent.log || true"
+        "grep -i 'drain\\|startup resume\\|auto-continue\\|turn finished\\|Interrupt requested\\|auto-resume\\|automatic resume\\|async delegation' ${hermesHome}/logs/agent.log || true"
     ))
   '';
 }

@@ -127,7 +127,7 @@ def popup(shop, processor):
     check(len(call_json("browser_tabs").get("tabs", [])) == 4, "three windows of the task stay open")
 
     with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
-            patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+            patch("approval.prompt.request_elicitation_consent", return_value="accept"):
         out = call_json("browser_vault", action="fill", handle=meta.id)
     check(out.get("success") is True and out.get("frames") == [processor], "the vault fills the card into the overlay frame")
 

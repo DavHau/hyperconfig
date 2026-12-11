@@ -577,7 +577,7 @@ let
             # background=true) are not in it: each runs in a user scope of
             # its own and the next start re-adopts it
             # (terminal.background_restart_safe, ./options.nix,
-            # patches/hermes-background-jobs-survive-restart.patch); only
+            # patches/hermes-restart-durability-v1.patch); only
             # PTY ones still die here, and are reported as killed. Not
             # KillMode=process: that would leave every tool child of the
             # old process running unsupervised.

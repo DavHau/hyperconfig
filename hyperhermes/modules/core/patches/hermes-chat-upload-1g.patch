@@ -35,10 +35,10 @@ test_web_server_surface.py (upload route on every surface) and
 test_webapp_uploads.py (read-back cap is the data-URL cap).
 
 diff --git a/hermes_cli/web_routers/files.py b/hermes_cli/web_routers/files.py
-index 9f2e5e3b..a8a3e80e 100644
+index bb1941641b..c39a584123 100644
 --- a/hermes_cli/web_routers/files.py
 +++ b/hermes_cli/web_routers/files.py
-@@ -898,12 +898,12 @@ async def stream_upload_to_path(
+@@ -1135,12 +1135,12 @@ async def stream_upload_to_path(
      """Stream a multipart upload to ``target`` in chunks; returns bytes written.
  
      Writes a sibling temp file first so a partial/aborted upload never clobbers
@@ -53,7 +53,7 @@ index 9f2e5e3b..a8a3e80e 100644
      tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
      tmp_path = Path(tmp_name)
      total = 0
-@@ -915,7 +915,7 @@ async def stream_upload_to_path(
+@@ -1152,7 +1152,7 @@ async def stream_upload_to_path(
                  if not chunk:
                      break
                  total += len(chunk)
@@ -63,10 +63,10 @@ index 9f2e5e3b..a8a3e80e 100644
                  # Only the read stays on the event loop, so an abort still reaches the cleanup below.
                  await asyncio.to_thread(out.write, chunk)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 6d9333a1..29582de1 100644
+index 4f05f5c1d1..aa14f389a2 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -35,7 +35,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+@@ -37,7 +37,7 @@ PROJECT_ROOT = Path(project_root_str())
  if str(PROJECT_ROOT) not in sys.path:
      sys.path.insert(0, str(PROJECT_ROOT))
  
@@ -75,7 +75,7 @@ index 6d9333a1..29582de1 100644
  from hermes_cli.config import load_config
  from hermes_cli.version_info import get_version_info
  
-@@ -657,7 +657,11 @@ elif _GATEWAY_HEALTH_TIMEOUT > _GATEWAY_HEALTH_TIMEOUT_MAX:
+@@ -684,7 +684,11 @@ elif _GATEWAY_HEALTH_TIMEOUT > _GATEWAY_HEALTH_TIMEOUT_MAX:
  
  
  _MANAGED_FILE_MAX_BYTES = 100 * 1024 * 1024
@@ -88,7 +88,7 @@ index 6d9333a1..29582de1 100644
  # Multipart uploads stream to a temp file in fixed chunks and rename into
  # place: constant memory, no base64 inflation, no proxy body-size 502s (NS-501).
  _UPLOAD_CHUNK_BYTES = 1024 * 1024
-@@ -816,7 +820,11 @@ from hermes_cli.web_server_surface import route_on as _route_on
+@@ -845,7 +849,11 @@ from hermes_cli.web_server_surface import private_launch, route_on as _route_on
  
  app.include_router(_files_routes.router)
  # The Webapp's routes exist only on the surfaces whose policy names them (404 elsewhere).
@@ -100,9 +100,9 @@ index 6d9333a1..29582de1 100644
 +app.include_router(_upload_routes.router)
  app.include_router(_desktop_plugin_routes.router, dependencies=[_Depends(_route_on("desktop_plugins"))])
  app.include_router(_git_routes.router)
- app.include_router(_local_models_routes.router)
+ app.include_router(_linear_routes.router)
 diff --git a/hermes_cli/web_upload_limit.py b/hermes_cli/web_upload_limit.py
-index 0e8dcdba..967b7e97 100644
+index 0e8dcdbae4..967b7e974e 100644
 --- a/hermes_cli/web_upload_limit.py
 +++ b/hermes_cli/web_upload_limit.py
 @@ -42,7 +42,8 @@ class ChatFileUploadLimitMiddleware:
@@ -116,10 +116,10 @@ index 0e8dcdba..967b7e97 100644
              return
  
 diff --git a/hermes_constants.py b/hermes_constants.py
-index 32dbd53c..3e88f7b7 100644
+index 6440f9a8d3..ecd80e0e80 100644
 --- a/hermes_constants.py
 +++ b/hermes_constants.py
-@@ -22,11 +22,13 @@ _HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar("_HERMES_HOME_OVERR
+@@ -22,11 +22,13 @@ _profile_fallback_warned: bool = False
  INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
  DEFAULT_INDICATOR_STYLE: str = "kaomoji"
  
@@ -137,10 +137,10 @@ index 32dbd53c..3e88f7b7 100644
 +WEBAPP_DATA_URL_MAX_BYTES: int = 16 * 1024 * 1024
  
  
- def set_hermes_home_override(path: str | Path | None) -> Token:
+ def set_hermes_home_override(path: str | Path | None):
 diff --git a/tests/hermes_cli/test_chat_upload_1g.py b/tests/hermes_cli/test_chat_upload_1g.py
 new file mode 100644
-index 00000000..9079dd64
+index 0000000000..9079dd6451
 --- /dev/null
 +++ b/tests/hermes_cli/test_chat_upload_1g.py
 @@ -0,0 +1,160 @@
@@ -305,7 +305,7 @@ index 00000000..9079dd64
 +            session, raw_path=str(source), data_url="", name="src.bin", max_bytes=1024 * 1024, staged=True)
 +    assert sorted(p.name for p in (tmp_path / "home" / "attachments").iterdir()) == ["src.bin"]
 diff --git a/tests/hermes_cli/test_web_server_surface.py b/tests/hermes_cli/test_web_server_surface.py
-index 0c2a481f..fe5e5124 100644
+index 0c2a481ff3..fe5e51244c 100644
 --- a/tests/hermes_cli/test_web_server_surface.py
 +++ b/tests/hermes_cli/test_web_server_surface.py
 @@ -73,22 +73,20 @@ def test_the_standalone_dashboard_and_serve_have_neither_web_access_nor_browser_
@@ -336,7 +336,7 @@ index 0c2a481f..fe5e5124 100644
  
  def test_the_webapp_serves_web_access_and_the_browser_file_routes(monkeypatch):
 diff --git a/tests/hermes_cli/test_webapp_uploads.py b/tests/hermes_cli/test_webapp_uploads.py
-index f9cac031..1d1082ea 100644
+index b1d833998c..a8cbc0406d 100644
 --- a/tests/hermes_cli/test_webapp_uploads.py
 +++ b/tests/hermes_cli/test_webapp_uploads.py
 @@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
@@ -360,10 +360,10 @@ index f9cac031..1d1082ea 100644
          upload = client.post(
              "/api/chat/file-upload",
 diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
-index c7e939d3..5addeaa7 100644
+index 9f85fc4f41..93b7ae4d66 100644
 --- a/tui_gateway/methods_prompt.py
 +++ b/tui_gateway/methods_prompt.py
-@@ -1123,11 +1123,22 @@ def _(rid, params: dict) -> dict:
+@@ -1164,11 +1164,22 @@ def _(rid, params: dict) -> dict:
          return err
      raw, data_url, name = (
          str(params.get(k, "") or "").strip() for k in ("path", "data_url", "name"))
@@ -390,7 +390,7 @@ index c7e939d3..5addeaa7 100644
          return _ok(rid, {
              "attached": True, "name": stored_path.name, "path": str(stored_path),
 diff --git a/tui_gateway/prompt_attachments.py b/tui_gateway/prompt_attachments.py
-index b43006ae..df08cea2 100644
+index b43006ae5e..df08cea28f 100644
 --- a/tui_gateway/prompt_attachments.py
 +++ b/tui_gateway/prompt_attachments.py
 @@ -304,8 +304,9 @@ def _stage_session_file_attachment(

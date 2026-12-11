@@ -13,9 +13,13 @@ A host launcher passes the URL as a positional
 launch relies on. A switch such as `--session <id>` does not survive
 Chromium's switches-first re-serialisation of a second launch's argv.
 
+v1.0.2 port: rebased (v1.0.2's handleDeepLink still drops a session payload; hunk moved, errorMessage() context)
+
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index ca6cb892f5..223de61065 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -17777,7 +17777,11 @@ function handleDeepLink(url) {
+@@ -16865,7 +16865,11 @@ function handleDeepLink(url) {
      // #130810 un-hide a tray-hidden window; #83998 no foreground re-pump.
      activateWindow(mainWindow)
  
@@ -27,4 +31,4 @@ Chromium's switches-first re-serialisation of a second launch's argv.
 +    }
      rememberLog(`[deeplink] delivered ${kind}/${name}`)
    } catch (err) {
-     rememberLog(`[deeplink] delivery failed: ${err.message}`)
+     rememberLog(`[deeplink] delivery failed: ${errorMessage(err)}`)

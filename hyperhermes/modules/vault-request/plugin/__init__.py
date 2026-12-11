@@ -80,7 +80,7 @@ def _create(args: dict) -> str:
 
 
 def _wait(rid: str, timeout: int) -> str:
-    from tools.interrupt import is_interrupted
+    from tools.context import is_interrupted  # hermes v1 (was tools.interrupt)
 
     deadline = time.monotonic() + max(1, min(MAX_WAIT, timeout))
     while True:

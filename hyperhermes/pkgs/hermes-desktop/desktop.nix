@@ -1,6 +1,6 @@
 # Hermes Desktop (Electron) app build + wrapper.
 #
-# Vendored from hermes-agent nix/desktop.nix, last diffed at v0.22.5;
+# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.0.2;
 # diff against upstream when bumping the input. Upstream now takes the
 # node-pty headers from `electron.headers` itself, which is what lets this
 # copy build against the caller's electron. What differs:
@@ -71,7 +71,7 @@ let
 
   # node-pty ships no Electron-tagged prebuild we can trust to match this
   # exact nixpkgs electron version, so it's always compiled from source
-  # against Electron's own headers (not whatever Node ran `npm`).
+  # against Electron's own headers (not whatever Node ran `pnpm`).
   targetPlatform =
     if stdenv.hostPlatform.isDarwin then
       "darwin"
@@ -89,7 +89,7 @@ let
       throw "hermes-desktop: unsupported host arch for node-pty staging";
 
   # Build the renderer (dist/ + electron/ + package.json).
-  renderer = hermesNpmLib.buildNpmPackage {
+  renderer = hermesNpmLib.buildPnpmPackage {
     dirs = [
       "apps/desktop"
       "apps/shared"
@@ -100,8 +100,16 @@ let
       # packaging helper (and its content-types table).
       "scripts/msix-shared.mjs"
       "scripts/release-content-types.json"
+      # The checkPhase's vitest configs import it (upstream's own package
+      # runs no vitest, so its list lacks them); CI=1 below keeps it from
+      # running the slot helper.
+      "scripts/vitest-worker-slots.mjs"
+      "scripts/worker_slots.py"
     ];
     pname = "hermes-desktop-renderer";
+
+    # node-gyp's build interpreter.
+    nativeBuildInputs = [ python3 ];
 
     doCheck = true;
 
@@ -114,6 +122,8 @@ let
         apps/desktop/src/app/shell/model-catalog-menu.test.tsx
       install -m644 ${hermesSrc}/apps/desktop/src/lib/renderer-loop-pause.test.ts \
         apps/desktop/src/lib/renderer-loop-pause.test.ts
+      install -m644 ${hermesSrc}/apps/desktop/src/components/assistant-ui/thread/list-restore-composer-resize.test.tsx \
+        apps/desktop/src/components/assistant-ui/thread/list-restore-composer-resize.test.tsx
       for t in stream-flush delta-flush; do
         install -m644 ${hermesSrc}/apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx \
           apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx
@@ -152,7 +162,7 @@ let
       # ships. `electron.headers` cannot drift from `electron.version`; the
       # sandbox has no network for node-gyp's --disturl path.
       ${lib.getExe hermesNpmLib.node-gyp} rebuild \
-        --directory=node_modules/node-pty \
+        --directory=apps/desktop/node_modules/node-pty \
         --build-from-source \
         --runtime=electron \
         --target=${electron.version} \
@@ -180,38 +190,42 @@ let
 
         node scripts/assert-dist-built.mjs
 
+        # vitest's own worker sizing, no machine-wide slot pool (a helper
+        # with flock on a host path) in the sandbox.
+        export CI=1
+
         # ./patches/desktop-model-row-full-name.patch's behaviour, plus
         # upstream's catalog-menu tests it updates.
-        node ../../node_modules/vitest/vitest.mjs run --project ui \
+        node node_modules/vitest/vitest.mjs run --project ui \
           src/app/shell/model-catalog-menu.full-name.test.tsx \
           src/app/shell/model-catalog-menu.test.tsx
 
         # ./patches/desktop-oauth-first-login.patch's behaviour, with
         # upstream's own vitest setup.
-        node ../../node_modules/vitest/vitest.mjs run --project ui \
+        node node_modules/vitest/vitest.mjs run --project ui \
           src/store/connections-oauth-first-login.test.ts \
           src/store/preview-links-external.test.ts
         # ./patches/desktop-thread-reading-anchor.patch's follow state
-        # machine, anchor correction, turn keys kept across persistence, and
-        # find-in-page's re-apply not pausing the anchor.
-        node ../../node_modules/vitest/vitest.mjs run --project ui \
+        # machine, anchor correction, and find-in-page's re-apply not
+        # pausing the anchor (turn keys across persistence are upstream's
+        # TranscriptRowKeys since v1.0).
+        node node_modules/vitest/vitest.mjs run --project ui \
           src/components/assistant-ui/thread/reading-anchor.test.ts \
-          src/components/assistant-ui/thread/stable-row-keys.test.ts \
-          src/lib/find-in-page-scope.test.ts
+          src/lib/find-in-page-reapply.test.ts
         # ./patches/desktop-messaging-auto-open.patch: platform sections open
         # when the scope has no local recents, collapse sticks.
-        node ../../node_modules/vitest/vitest.mjs run --project ui \
+        node node_modules/vitest/vitest.mjs run --project ui \
           src/app/chat/sidebar/messaging-auto-open.test.tsx
         # ./patches/desktop-streaming-heat.patch: unfocused windows pause
         # decorative loops; the flush floor and its adaptive gap; deltas
         # still flush with rAF parked.
-        node ../../node_modules/vitest/vitest.mjs run --project ui \
+        node node_modules/vitest/vitest.mjs run --project ui \
           src/lib/renderer-loop-pause.test.ts \
           src/app/session/hooks/use-message-stream/delta-flush.test.tsx \
           src/app/session/hooks/use-message-stream/stream-flush.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
-        HERMES_PYTHON=false node ../../node_modules/vitest/vitest.mjs run --project electron \
+        HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \
           electron/preview-guest-links-external.test.ts \
           electron/api-transport-gzip.test.ts \
           electron/json-revalidation.test.ts
@@ -264,23 +278,41 @@ stdenv.mkDerivation {
     # closure, so the installer ISO never staged it and every install
     # that touched this wrapper rebuilt the whole Electron renderer: 771
     # npm fetches, node-gyp, a second nodejs (2026-09). Referenced, the
-    # renderer is staged and a wrapper change costs one second. Only
-    # electron-main.mjs is a real file: it gets $out patched in below.
+    # renderer is staged and a wrapper change costs one second. Only the
+    # main-process bundles (dist/electron-*.mjs) are real files ($out patched in).
     mkdir -p $out/share/hermes-desktop/dist $out/bin
     for f in ${renderer}/*; do
       [ "$(basename "$f")" = dist ] || ln -s "$f" $out/share/hermes-desktop/
     done
-    for f in ${renderer}/dist/*; do
-      [ "$(basename "$f")" = electron-main.mjs ] || ln -s "$f" $out/share/hermes-desktop/dist/
-    done
-    cp ${renderer}/dist/electron-main.mjs $out/share/hermes-desktop/dist/
-    chmod u+w $out/share/hermes-desktop/dist/electron-main.mjs
-
     # Standard nixpkgs pattern for electron-builder apps: patch process.resourcesPath
     # to point to the app's directory. In Nix, unpackaged electron defaults this
     # to the electron distribution's resources path, breaking extraResources lookups.
-    substituteInPlace $out/share/hermes-desktop/dist/electron-main.mjs \
-      --replace-fail "process.resourcesPath" "'$out/share/hermes-desktop'"
+    # esbuild code-splitting moves main-process code out of the electron-main.mjs
+    # entry stub into dist/electron-chunk-*.mjs (v1.0). Node resolves a symlinked
+    # ES module by its realpath and its relative imports from there, so every
+    # dist/electron-*.mjs (the entry and all its chunks, < 1 MB) is a real file
+    # here, patched where it holds process.resourcesPath; everything else stays a
+    # link. Fail closed if no bundle holds it.
+    patched=0
+    for f in ${renderer}/dist/*; do
+      n=$(basename "$f")
+      case "$n" in
+        electron-*.mjs)
+          cp "$f" $out/share/hermes-desktop/dist/
+          chmod u+w $out/share/hermes-desktop/dist/$n
+          if grep -Fq "process.resourcesPath" "$f"; then
+            substituteInPlace $out/share/hermes-desktop/dist/$n \
+              --replace-fail "process.resourcesPath" "'$out/share/hermes-desktop'"
+            patched=$((patched + 1))
+          fi
+          ;;
+        *) ln -s "$f" $out/share/hermes-desktop/dist/ ;;
+      esac
+    done
+    if [ "$patched" -eq 0 ]; then
+      echo "ERROR: process.resourcesPath not found in any dist/electron-*.mjs file" >&2
+      exit 1
+    fi
 
     # Wrap the nixpkgs electron binary to launch our app.
     makeWrapper ${lib.getExe electron} $out/bin/hermes-desktop \

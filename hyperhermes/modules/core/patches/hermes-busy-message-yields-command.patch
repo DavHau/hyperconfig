@@ -22,20 +22,22 @@ turn, with its images). Explicit stops (/stop, Esc, Ctrl-C, the Stop
 button, session.interrupt) still kill. Non-local terminal backends have no
 host process to adopt and keep the old behaviour.
 
+v1.0.2 port: rebased: tools/interrupt.py merged into tools/context.py (added is_thread_yield_requested there); gateway busy/priority interrupts now use _busy_interrupt_text, yield inserted before it; test imports updated
+
 diff --git a/agent/interrupt_control.py b/agent/interrupt_control.py
-index af647a1c4f..f00b8e4447 100644
+index 17bcae77f8..02d4fa6b4a 100644
 --- a/agent/interrupt_control.py
 +++ b/agent/interrupt_control.py
 @@ -9,6 +9,7 @@ import threading
  from typing import Optional
  
  from agent.interrupt_compat import request_hard_interrupt
-+from tools.interrupt import is_thread_yield_requested as _is_thread_yield_requested
- from tools.interrupt import request_yield as _request_yield
- from tools.interrupt import set_interrupt as _set_interrupt
++from tools.context import is_thread_yield_requested as _is_thread_yield_requested
+ from tools.context import request_yield as _request_yield
+ from tools.context import set_interrupt as _set_interrupt
  
-@@ -157,6 +158,34 @@ def _ic_signal_tool_workers(agent, active: bool, **kw) -> None:
-             pass
+@@ -210,6 +211,34 @@ def _drop_pending_steers(agent) -> None:
+         _set_steer_parts(agent, [])
  
  
 +def yield_tool_commands(agent, wait: float = 0.0) -> bool:
@@ -70,42 +72,42 @@ index af647a1c4f..f00b8e4447 100644
      """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
  
 diff --git a/gateway/run_busy.py b/gateway/run_busy.py
-index 2f94d54708..58d6a1c5ad 100644
+index fefca489a2..e48991773a 100644
 --- a/gateway/run_busy.py
 +++ b/gateway/run_busy.py
-@@ -828,6 +828,10 @@ class GatewayBusySessionMixin:
-                 )
-             elif not _interrupt_text and _media_urls:
-                 _interrupt_text = _build_media_placeholder(event)
+@@ -969,6 +969,10 @@ class GatewayBusySessionMixin:
+         """Interrupt mode: abort in-flight tool calls; the agent loop exits at its next check point.
+         The event is already queued: a voice note is transcribed by its follow-up turn, not here."""
+         try:
 +            # A user message, not a Stop: a running foreground command moves to the background
 +            # (still running, notify on completion) instead of being killed by the interrupt.
 +            from agent.interrupt_control import yield_tool_commands
 +            await asyncio.get_running_loop().run_in_executor(None, lambda: yield_tool_commands(running_agent, wait=2.0))
-             running_agent.interrupt(_interrupt_text)
+             running_agent.interrupt(self._busy_interrupt_text(event))
          except Exception:
              pass  # don't let interrupt failure block the ack
 diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
-index 2391ba5941..fb7e8fb1c8 100644
+index 39a5462d35..afba8b88f1 100644
 --- a/gateway/run_inbound.py
 +++ b/gateway/run_inbound.py
-@@ -724,6 +724,10 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
-             _interrupt_text = _build_media_placeholder(event)
-         # Delivered via adapter._pending_messages (read by _run_agent); never also buffered on self
-         # — that copy was never consumed and grew unbounded.
+@@ -804,6 +804,10 @@ class GatewayInboundMixin(
+             # Queued like the demoted interrupt below: the follow-up turn transcribes it, so the
+             # interrupt never waits for STT (#143961).
+             self._queue_or_replace_pending_event(_quick_key, event)
 +        # A user message, not a Stop: a running foreground command moves to the background
 +        # (still running, notify on completion) instead of being killed by the interrupt.
 +        from agent.interrupt_control import yield_tool_commands
 +        await asyncio.get_running_loop().run_in_executor(None, lambda: yield_tool_commands(running_agent, wait=2.0))
-         running_agent.interrupt(_interrupt_text)
+         running_agent.interrupt(self._busy_interrupt_text(event))
  
-     async def _hm_busy_preempt(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
+     def _clarify_takeover(self, event: MessageEvent, _quick_key: str) -> bool:
 diff --git a/gateway/run_turn.py b/gateway/run_turn.py
-index aa5db488f3..4c584460c8 100644
+index de3c9ebc03..c7abb8f498 100644
 --- a/gateway/run_turn.py
 +++ b/gateway/run_turn.py
-@@ -1220,6 +1220,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
-             elif not pending_text and (getattr(_peek_event, "media_urls", None) or []):
-                 pending_text = _build_media_placeholder(_peek_event)
+@@ -1132,6 +1132,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+         _peek_event = adapter._pending_messages.get(session_key)
+         pending_text = None if _peek_event is None else (self._busy_interrupt_text(_peek_event) or "")
          log()
 +        # A pending user message, not a Stop: yield a running foreground command first.
 +        from agent.interrupt_control import yield_tool_commands
@@ -115,10 +117,10 @@ index aa5db488f3..4c584460c8 100644
          _interrupt_detected.set()
          # Abort streaming TTS on barge-in.
 diff --git a/hermes_cli/cli_chat_turn_mixin.py b/hermes_cli/cli_chat_turn_mixin.py
-index fadca305c3..21a92c9d90 100644
+index 251fbd179a..930046cfb2 100644
 --- a/hermes_cli/cli_chat_turn_mixin.py
 +++ b/hermes_cli/cli_chat_turn_mixin.py
-@@ -434,6 +434,13 @@ class CLIChatTurnMixin:
+@@ -628,6 +628,13 @@ class CLIChatTurnMixin:
                  interrupt_msg = None
                  continue
              _cprint(f"\n{t('cli.chat.new_message_interrupting')}")
@@ -131,10 +133,10 @@ index fadca305c3..21a92c9d90 100644
 +                pass
              if turn.stop_event is not None:
                  turn.stop_event.set()
-             self.agent.interrupt(interrupt_msg)
+             interrupted_agent = self.agent
 diff --git a/tests/tools/test_busy_message_yields_command.py b/tests/tools/test_busy_message_yields_command.py
 new file mode 100644
-index 0000000000..25f5cbbda4
+index 0000000000..a6a81e4385
 --- /dev/null
 +++ b/tests/tools/test_busy_message_yields_command.py
 @@ -0,0 +1,125 @@
@@ -151,8 +153,8 @@ index 0000000000..25f5cbbda4
 +import pytest
 +
 +from agent.interrupt_control import InterruptControlMixin, yield_tool_commands
-+from tools import interrupt as interrupt_mod
-+from tools.process_registry import process_registry
++from tools import context as interrupt_mod
++from terminal_backends.process_registry import process_registry
 +from tools.terminal_tool import terminal_tool
 +
 +pytestmark = pytest.mark.platforms("linux")
@@ -263,11 +265,30 @@ index 0000000000..25f5cbbda4
 +    agent._tool_worker_threads.add(12345)
 +    assert yield_tool_commands(agent) is False
 +    assert not interrupt_mod.is_thread_yield_requested(12345)
+diff --git a/tools/context.py b/tools/context.py
+index c2dc13f0a1..b2c38e8da1 100644
+--- a/tools/context.py
++++ b/tools/context.py
+@@ -143,6 +143,14 @@ def request_yield(thread_id: int) -> None:
+         _yield_threads.add(thread_id)
+ 
+ 
++def is_thread_yield_requested(thread_id: int | None) -> bool:
++    """Whether a yield is pending for *thread_id* (``None`` never is)."""
++    if thread_id is None:
++        return False
++    with _lock:
++        return thread_id in _yield_threads
++
++
+ def consume_yield(thread_id: int | None) -> bool:
+     """Atomically take the pending yield for *thread_id*; True if one was pending."""
+     if thread_id is None:
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 49a19afe8d..7c19a46fb7 100644
+index 0417d8cd66..599894fd6d 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
-@@ -481,6 +481,12 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
+@@ -378,6 +378,12 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
  
      def interrupt() -> None:
          try:
@@ -280,7 +301,7 @@ index 49a19afe8d..7c19a46fb7 100644
              with contextlib.suppress(Exception):
                  agent.interrupt() if use_agent else _get_compute_host_supervisor().interrupt(sid)
          finally:
-@@ -697,6 +703,12 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
+@@ -593,6 +599,12 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
      # pending steer buffer — silently destroying the earlier messages of the burst. See #86134.
      if mode == "interrupt" and not image_paths:
          _interrupt_busy_session(sid, session, agent)

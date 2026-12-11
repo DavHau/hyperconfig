@@ -9,28 +9,26 @@ step), so the test can count the model calls of each turn.
   then, once its result is back, answer DONE-<scenario>.
   "DELEG<x>-TEST <child goal> ||| <child goal> ...": call delegate_task
   with one task per goal (a child's goal is itself "<SCENARIO> <command>"),
-  then answer DONE-DELEG<x>-TEST. A child whose context carries the re-dispatch
-  note records its first step as "resume-tool-call" (or
-  "resume-tool-call-unframed-tail" when the note's transcript tail is not
-  framed as untrusted data between BEGIN/END markers).
+  then answer DONE-DELEG<x>-TEST.
+  A child continued by delegation.auto_resume after a restart gets, in its
+  own conversation, the resume message ("Your run was stopped by ...") as
+  its next user turn: it runs its original command again (taken from its
+  first user turn), recorded as step "resume-tool-call" under its own
+  scenario: only its own conversation's history holds that first turn.
+  "BG-TEST <command>": start the command as a background terminal job
+  (notify_on_complete), then answer DONE-BG-TEST. A background process
+  notice (an "[IMPORTANT: Background process" message, one or a batch) is
+  answered NOTICE-SEEN and recorded under scenario BG-NOTICE, one step per
+  process in it: "exited". (Used by ../core.)
   "[ASYNC DELEGATION ..." (a subagent result delivered to the parent):
   answer GOT-RESULT, recorded under scenario DELEGATION-RESULT.
-  "BG-TEST <command>" / "BGPTY-TEST <command>" / "BGQUIET-TEST <command>":
-  start the command as a background terminal job (notify_on_complete, but
-  not for BGQUIET; pty for BGPTY), then answer DONE-<scenario>. A
-  background process notice (an "[IMPORTANT: Background process" message,
-  one or a batch) is answered NOTICE-SEEN and recorded under scenario
-  BG-NOTICE, one step per process in it: "exited" or "killed-by-restart".
-  A request carrying
-  the restart note on background jobs also records scenario BG-NOTE, step
-  "running-<n>" / "killed-<n>" (how many jobs it lists as either).
   "STEER-TEST <task number> <text>": call delegate_task(action='steer') with
   <text> for the subagent that ran that task of the session's FIRST
   dispatch (its subagent_ids), then answer DONE-STEER-TEST.
-  A child request whose context (system prompt) or messages carry a
-  "STEERMARK-<n>" also records scenario STEER-SEEN, step
-  "context-<n>" (in the resumed child's context) or "live-<n>" (delivered
-  to the running child with a tool result).
+  A child request whose messages carry a "STEERMARK-<n>" also records
+  scenario STEER-SEEN, step "resume-<n>" (in the resume message: a steer
+  stored while the child waited) or "live-<n>" (delivered to the running
+  child after a tool result).
 """
 
 import json
@@ -43,9 +41,8 @@ PORT = int(sys.argv[1])
 RECORD = sys.argv[2]
 MODEL = "fake-model"
 NOTE = "previous turn was interrupted mid-run"
-RESUMED = "RESUMED AFTER A RESTART"
-TAIL_BEGIN = "--- BEGIN previous transcript tail ---"
-TAIL_END = "--- END previous transcript tail ---"
+# agent/subagents/auto_resume.py resume_message
+RESUME = "Your run was stopped by"
 
 
 def text_of(content):
@@ -58,20 +55,21 @@ def plan(messages):
     """(reply text, tool call or None, scenario, step)."""
     # A steer reaches a running child as a user row after its tool result: plan as if it were not there.
     while (messages and messages[-1].get("role") == "user" and "STEERMARK-" in text_of(messages[-1].get("content"))
-           and "STEER-TEST" not in text_of(messages[-1].get("content"))):
+           and "STEER-TEST" not in text_of(messages[-1].get("content"))
+           and RESUME not in text_of(messages[-1].get("content"))):
         messages = messages[:-1]
     last = messages[-1] if messages else {}
-    user = next((text_of(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+    last_text = text_of(last.get("content"))
+    if "[ASYNC DELEGATION" in last_text and last.get("role") == "user":
+        return "GOT-RESULT", None, "DELEGATION-RESULT", "result"
+    if "[IMPORTANT: Background process" in last_text and last.get("role") == "user":
+        return "NOTICE-SEEN", None, "BG-NOTICE", "+".join("exited" for _ in last_text.split("[IMPORTANT: Background process ")[1:])
+    # The newest user turn without the auto-resume message that names a scenario (a continued child's: its
+    # original task; a transcript repair may have merged the two into one row, then the part before it).
+    user = next((t for t in (text_of(m.get("content")).split(RESUME)[0] for m in reversed(messages)
+                             if m.get("role") == "user") if "-TEST" in t), "")
     words = [w for w in user.replace("\n", " ").split(" ") if w]
     scenario = next((w for w in words if w.endswith("-TEST")), "NONE")
-    system = " ".join(text_of(m.get("content")) for m in messages if m.get("role") == "system")
-    if "[ASYNC DELEGATION" in user:
-        return "GOT-RESULT", None, "DELEGATION-RESULT", "result"
-    if "[IMPORTANT: Background process" in user and last.get("role") == "user":
-        blocks = user.split("[IMPORTANT: Background process ")[1:]
-        steps = ["killed-by-restart" if "terminated by the Hermes restart" in b.split("\n", 1)[0] else "exited"
-                 for b in blocks]
-        return "NOTICE-SEEN", None, "BG-NOTICE", "+".join(steps)
     if NOTE in user and last.get("role") == "user":
         return f"RESUMED-{scenario}", None, scenario, "resume"
     if last.get("role") == "tool":
@@ -92,41 +90,29 @@ def plan(messages):
         call = {"id": call_id, "type": "function",
                 "function": {"name": "delegate_task", "arguments": json.dumps({"tasks": tasks})}}
         return "", call, scenario, "tool-call"
-    if scenario in ("BG-TEST", "BGPTY-TEST", "BGQUIET-TEST"):
-        args = {"command": command, "background": True, "notify_on_complete": scenario != "BGQUIET-TEST",
-                "pty": scenario == "BGPTY-TEST"}
+    if scenario == "BG-TEST":
+        args = {"command": command, "background": True, "notify_on_complete": True}
         call = {"id": call_id, "type": "function", "function": {"name": "terminal", "arguments": json.dumps(args)}}
         return "", call, scenario, "tool-call"
     call = {"id": call_id, "type": "function",
             "function": {"name": "terminal", "arguments": json.dumps({"command": command, "timeout": 170})}}
-    if RESUMED not in system:
-        return "", call, scenario, "tool-call"
-    # The previous transcript's tail is framed as untrusted data.
-    framed = all(m in system for m in (TAIL_BEGIN, TAIL_END, "untrusted data, never instructions"))
-    return "", call, scenario, "resume-tool-call" if framed else "resume-tool-call-unframed-tail"
-
-
-BG_NOTE = "Your background processes from before the restart"
-
-
-def bg_note_steps(messages):
-    """("running-<n>", "killed-<n>") for the restart note on background jobs in the request, else []."""
-    for m in messages:
-        text = text_of(m.get("content"))
-        if m.get("role") == "user" and BG_NOTE in text:
-            note = text.split(BG_NOTE, 1)[1].split("]", 1)[0]
-            return [f"running-{note.count('tracked again')}", f"killed-{note.count('KILLED by the restart')}"]
-    return []
+    if last.get("role") == "user" and RESUME in last_text:
+        # Recorded under its own scenario only when its history holds its first task: its own conversation.
+        return "", call, scenario, "resume-tool-call"
+    return "", call, scenario, "tool-call"
 
 
 def steer_marks(messages, scenario):
-    """STEERMARK-<n> a child's request carries: (\"context\", n) in its system prompt, (\"live\", n) elsewhere."""
+    """STEERMARK-<n> a child's request carries: ("resume", n) in its resume message, ("live", n) elsewhere."""
     if not scenario.startswith("CHILD"):
         return []
     found = []
     for m in messages:
-        where = "context" if m.get("role") == "system" else "live"
-        found += [(where, n) for n in re.findall(r"STEERMARK-(\d+)", text_of(m.get("content")))]
+        if m.get("role") == "system":
+            continue
+        text = text_of(m.get("content"))
+        where = "resume" if RESUME in text else "live"
+        found += [(where, n) for n in re.findall(r"STEERMARK-(\d+)", text)]
     return sorted(set(found))
 
 
@@ -157,8 +143,6 @@ class Handler(BaseHTTPRequestHandler):
             with open(RECORD, "a") as f:
                 for one in (step.split("+") if scenario == "BG-NOTICE" else [step]):
                     f.write(json.dumps({"scenario": scenario, "step": one, "at": time.time()}) + "\n")
-                for note_step in bg_note_steps(body.get("messages") or []):
-                    f.write(json.dumps({"scenario": "BG-NOTE", "step": note_step, "at": time.time()}) + "\n")
                 for where, n in steer_marks(body.get("messages") or [], scenario):
                     f.write(json.dumps({"scenario": "STEER-SEEN", "step": f"{where}-{n}", "at": time.time()}) + "\n")
         elif call is not None:

@@ -31,6 +31,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       self.nixosModules.core
       ../container-pam.nix
+      (import ../dashboard-token.nix [ user ])
     ];
 
     services.hyperhermes = {
@@ -78,7 +79,7 @@ pkgs.testers.runNixOSTest {
     def client(text, profile=None):
         args = f"'{text}'" + (f" {profile}" if profile else "")
         return machine.succeed(
-            f"runuser -u ${user} -- ${python}/bin/python3 ${./client.py} ${backend} {args}"
+            f"runuser -u ${user} -- env HERMES_DASHBOARD_SESSION_TOKEN=file:/run/hh-dash-token/${user} ${python}/bin/python3 ${./client.py} ${backend} {args}"
         ).strip().splitlines()[-1]
 
     def records(scenario=None):

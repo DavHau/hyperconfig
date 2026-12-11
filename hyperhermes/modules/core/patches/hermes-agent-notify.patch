@@ -31,7 +31,7 @@ reachable only over the dashboard's /api/ws with an owner login.
 - hermes_cli/web_server.py: start the listener after the bind.
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index eb8de443..aa5a3296 100644
+index fed7a8c6ae..df5d9b6602 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
 @@ -9,6 +9,7 @@ import json
@@ -42,7 +42,7 @@ index eb8de443..aa5a3296 100644
  import sys
  import threading
  from collections import OrderedDict
-@@ -572,11 +573,55 @@ STEER_MARKER_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+@@ -571,11 +572,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
  CONTROL_FRAME_OPENERS = (
      "/?OUT-OF-BAND USER MESSAGE", "CONTEXT COMPACTION", "CONTEXT SUMMARY]", "PRIOR CONTEXT", "Runtime note:",
      "System note:", "System:", "SYSTEM]", "IMPORTANT:", "Planning state preserved", "ASYNC DELEGATION",
@@ -100,10 +100,10 @@ index eb8de443..aa5a3296 100644
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 479c9d46..ac702ad2 100644
+index 4ae2d3a516..0bd8759850 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -22,7 +22,7 @@ from agent.prompt_builder import (
+@@ -23,7 +23,7 @@ from agent.prompt_builder import (
      DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
      HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
      PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
@@ -112,19 +112,19 @@ index 479c9d46..ac702ad2 100644
      TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
  )
  from agent import prompt_builder as _pb
-@@ -573,6 +573,7 @@ def _guidance_parts(agent: Any) -> list[str]:
+@@ -601,6 +601,7 @@ def _guidance_parts(agent: Any) -> list[str]:
      from agent.oneshot_footprint import agent_is_oneshot
-     if not agent_is_oneshot(agent):
+     if getattr(agent, "platform", None) != "cron" and not agent_is_oneshot(agent):
          parts.append(STEER_CHANNEL_NOTE)
 +        parts.append(AGENT_NOTICE_NOTE)
      # agent.tool_use_enforcement / agent.execution_guidance: "auto" (default)
      # matches the hardcoded model lists; true/false force; a list gives custom
      # model-name substrings.  Execution guidance is an independent gate so
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 46f5e183..6d9333a1 100644
+index 19d02513b2..4f05f5c1d1 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1403,6 +1403,15 @@ def _on_server_started(
+@@ -1434,6 +1434,15 @@ def _on_server_started(
  
      _best_effort("startup auto-continue", _startup_resume)
  
@@ -142,7 +142,7 @@ index 46f5e183..6d9333a1 100644
      # after the bind so the record carries the real port, and beside — not instead of — the
 diff --git a/tui_gateway/agent_notify.py b/tui_gateway/agent_notify.py
 new file mode 100644
-index 00000000..ffd6c8c5
+index 0000000000..e8b4bb7e68
 --- /dev/null
 +++ b/tui_gateway/agent_notify.py
 @@ -0,0 +1,262 @@
@@ -253,9 +253,9 @@ index 00000000..ffd6c8c5
 +    try:
 +        if db is None:
 +            return {"ok": False, "error": "session store unavailable"}
-+        if db.get_session(key) is None:
++        if db.sessions.get(key) is None:
 +            return {"ok": False, "error": f"no session {key} in this profile"}
-+        key = db.get_compression_tip(key) or key
++        key = db.lineage.tip(key) or key
 +    finally:
 +        if owns:
 +            S._release_db(db)

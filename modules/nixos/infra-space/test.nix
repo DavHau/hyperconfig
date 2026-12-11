@@ -1147,6 +1147,11 @@ pkgs.testers.runNixOSTest {
               guest(memberA, f"command -v {tool}")
           # a job waits for the bump's lock: it starts only once it is free
           guest(memberA, "mkdir /home/infra/hyperconfig")
+          # The VM runs on the host's clock: within 20 min before the bump's
+          # timer (01:30 +07 = 18:30 UTC) the job first waits for the bump to
+          # start (agent-job.nix, `after`), up to 30 min. Hold that timer
+          # here so the subtest does not depend on the time of day.
+          guest_root(memberA, "systemctl stop nixpkgs-bump.timer")
           guest_root(memberA, "systemd-run --unit=hold-bump --uid=infra --gid=infra flock /run/agent-jobs/nixpkgs-bump.lock ${pkgs.coreutils}/bin/sleep 20")
           guest_root(memberA, "systemctl start --no-block cve-watch.service")
           memberA.sleep(5)
@@ -1154,10 +1159,17 @@ pkgs.testers.runNixOSTest {
           assert "activating" in guest_root(memberA, "systemctl show -p ActiveState --value cve-watch.service")
           before = int(guest_root(memberA, "cat ${llmRecord} | wc -l").strip())
           assert not guest(memberA, "ls /home/infra/cve-watch/*.log 2>/dev/null || true").strip()
-          memberA.wait_until_succeeds(
-              "nixos-container run infra-space -- systemctl show -p ActiveState --value cve-watch.service | grep -qE 'failed|inactive'",
-              timeout=180,
-          )
+          try:
+              memberA.wait_until_succeeds(
+                  "nixos-container run infra-space -- systemctl show -p ActiveState --value cve-watch.service | grep -qE 'failed|inactive'",
+                  timeout=180,
+              )
+          except Exception:
+              # what the job and the gateway it follows did (the job's log and journal)
+              print(memberA.execute("nixos-container run infra-space -- journalctl --no-pager -n 200 "
+                                    "-u cve-watch.service -u hermes-agent-infra.service")[1])
+              print(memberA.execute("nixos-container run infra-space -- sh -c 'cat /home/infra/cve-watch/*.log'")[1])
+              raise
           # the stub's answer is no CVE-WATCH verdict: failed, with a log
           assert int(guest_root(memberA, "cat ${llmRecord} | wc -l").strip()) > before
           journal = guest_root(memberA, "journalctl -u cve-watch.service")
@@ -1172,6 +1184,7 @@ pkgs.testers.runNixOSTest {
           guest(memberA, "decision notice --sent $(decision notice --list | grep -o 'N[0-9]*')")
           guest(memberA, "rm -r /home/infra/hyperconfig /home/infra/cve-watch")
           guest_root(memberA, "systemctl reset-failed cve-watch.service")
+          guest_root(memberA, "systemctl start nixpkgs-bump.timer")
 
       with subtest("the nightly bump's nix: its own cores and jobs, from an untrusted client"):
           busybox = "${pkgs.pkgsStatic.busybox}"
@@ -1257,7 +1270,8 @@ pkgs.testers.runNixOSTest {
           dashboard = guest_pid("hermes-dashboard-infra.service")
           def session_ids():
               # the last column, the id (the rest has relative times)
-              return {l.split()[-1] for l in guest(m, "hermes sessions list").splitlines() if l.strip()}
+              # (hermes 1.0 hides automated sessions, `chat -Q` ones included, without --all)
+              return {l.split()[-1] for l in guest(m, "hermes sessions list --all").splitlines() if l.strip()}
           sessions = session_ids()
           # at least the one `hermes chat` above
           assert len(sessions) > 1, sessions

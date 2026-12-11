@@ -38,38 +38,25 @@
 # for the store's home, a server of the caller's own uid is refused, an
 # unreachable broker fails closed (no local vault minted). The broker
 # itself: ../vault-broker.
+# Runs in upstream's tests/ tree with every patch's test hunks (../patch-tests.nix).
 {
   pkgs,
   hermesPackage,
-  hermesSrc,
+  hermes-agent,
 }:
-let
-  py = "${hermesPackage.hermesVenv}/bin/python3";
-  pytestPath = pkgs.python314Packages.makePythonPath [ pkgs.python314Packages.pytest ];
-  patches = ../../modules/core/patches;
-in
-pkgs.runCommand "hyperhermes-vault-payment-frames-check" { nativeBuildInputs = [ pkgs.patchutils pkgs.nodejs ]; } ''
-  export HOME=$TMPDIR/home
-  mkdir -p $HOME $TMPDIR/hermes src && cd src
-  export HERMES_HOME=$TMPDIR/hermes
-  # The upstream test files these patches touch, as v0.23.0 has them (the
-  # wheel has no tests/), then every patch's test hunks in package.nix order.
-  for t in test_browser_vault_origin_guard test_bot_desktop_browser_fence test_browser_vault_page_backend; do
-    mkdir -p tests/tools && cp ${hermesSrc}/tests/tools/$t.py tests/tools/ && chmod u+w tests/tools/$t.py
-  done
-  for p in hermes-vault-payment-consent-needs-card hermes-vault-payment-iframe-fill hermes-vault-payment-iframe-page-backend hermes-vault-fill-isolated-world hermes-vault-payment-any-site hermes-vault-broker-client hermes-vault-payment-confirm-unanswered hermes-vault-card-fields-generic hermes-vault-redaction-no-oracle; do
-    filterdiff -p1 -i 'tests/*' -x 'tests/tools/test_browser_vault.py' ${patches}/$p.patch | patch -p1 -F0
-  done
-  PYTHONPATH=${pytestPath} ${py} -m pytest -q -p no:cacheprovider \
-    tests/tools/test_browser_vault_payment_consent.py \
-    tests/tools/test_vault_payment_iframe.py \
-    tests/tools/test_vault_payment_iframe_page_backend.py \
-    tests/tools/test_vault_fill_hostile_page.py \
-    tests/tools/test_browser_vault_origin_guard.py \
-    tests/tools/test_bot_desktop_browser_fence.py \
-    tests/tools/test_browser_vault_page_backend.py \
-    tests/tools/test_vault_card_fields_generic.py \
-    tests/agent/test_vault_redaction_no_oracle.py \
-    tests/agent/test_vault_broker_client.py 2>&1 | tee $out
-  [ "''${PIPESTATUS[0]}" = 0 ]
-''
+import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
+  name = "hyperhermes-vault-payment-frames-check";
+  nativeBuildInputs = [ pkgs.nodejs ];
+  tests = [
+    "tests/tools/test_browser_vault_payment_consent.py"
+    "tests/tools/test_vault_payment_iframe.py"
+    "tests/tools/test_vault_payment_iframe_page_backend.py"
+    "tests/tools/test_vault_fill_hostile_page.py"
+    "tests/tools/test_browser_vault_origin_guard.py"
+    "tests/bots/desktop/test_bot_desktop_browser_fence.py"
+    "tests/tools/test_browser_vault_page_backend.py"
+    "tests/tools/test_vault_card_fields_generic.py"
+    "tests/agent/test_vault_redaction_no_oracle.py"
+    "tests/agent/test_vault_broker_client.py"
+  ];
+}

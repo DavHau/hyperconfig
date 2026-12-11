@@ -40,10 +40,10 @@ The regression test fails before this change: stop and stop/restart
 --all never exit non-zero (stop SIGTERMs, restart --all spawns).
 
 diff --git a/hermes_cli/gateway.py b/hermes_cli/gateway.py
-index cbd3e49f79..d034745541 100644
+index 35f854b125..54739fcf82 100644
 --- a/hermes_cli/gateway.py
 +++ b/hermes_cli/gateway.py
-@@ -5355,6 +5355,9 @@ def _cmd_stop(args):
+@@ -5190,6 +5190,9 @@ def _cmd_stop(args):
          return
      if not stop_all and _dispatch_via_service_manager_if_s6("stop"):
          return
@@ -53,7 +53,7 @@ index cbd3e49f79..d034745541 100644
  
      if stop_all:
          # Stop the HOST's installed service (a bare pkill under a supervisor is a restart, not a
-@@ -5471,6 +5474,9 @@ def _cmd_restart(args):
+@@ -5306,6 +5309,9 @@ def _cmd_restart(args):
      if not restart_all and _dispatch_via_service_manager_if_s6("restart"):
          return
      if restart_all:
@@ -64,10 +64,10 @@ index cbd3e49f79..d034745541 100644
          return
  
 diff --git a/hermes_cli/gateway_supervised_restart.py b/hermes_cli/gateway_supervised_restart.py
-index 1f92986208..32818cd668 100644
+index 2864417088..8e1b909507 100644
 --- a/hermes_cli/gateway_supervised_restart.py
 +++ b/hermes_cli/gateway_supervised_restart.py
-@@ -137,6 +137,54 @@ def refuse_restart_of_service_managed_gateway(pid: int | None) -> None:
+@@ -140,6 +140,54 @@ def refuse_restart_of_service_managed_gateway(pid: int | None) -> None:
      sys.exit(1)
  
  

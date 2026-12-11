@@ -612,7 +612,7 @@ in
         # provider without its own stt.<provider>.language gets, so the
         # dashboard's voice button transcribed German as English. "" is
         # hermes' auto-detect value: _resolve_stt_language
-        # (tools/transcription_tools.py) skips empty strings and returns
+        # (speech/transcription/transcriber.py) skips empty strings and returns
         # None, and faster-whisper (the `local` provider) then detects the
         # language itself. Managed, so a dashboard pick of a fixed
         # language does not persist; set stt.language (or
@@ -672,18 +672,25 @@ in
           freshness_minutes = lib.mkDefault 1440;
         };
         dashboard.shutdown_drain_seconds = lib.mkDefault 60;
-        # Background subagents (delegate_task) of a dashboard chat run
-        # inside the dashboard and die with it on every restart. With
-        # resume_after_restart the next start re-dispatches the tasks that
-        # had not finished, with their original goal and context and a note
-        # to continue from their workspace, and the parent gets the result
-        # as the original call's
+        # hermes 1.0 relays dashboard/`hermes serve` chats into the profile's
+        # gateway unless dashboard.sessions is `legacy` (upstream #163897;
+        # hermes_cli/web_server_session_relay.py). Our dashboards keep running
+        # the chats in-process: the on-demand dashboard unit, its drain and
+        # auto-continue above, the idle exit and the SSO front all assume it,
+        # and on a NixOS-managed home the relay would only attach to the
+        # agent's gateway unit (attach_only_reason "managed_install").
+        # Moving to gateway-run chats is a separate step after the switch.
+        dashboard.sessions = lib.mkDefault "legacy";
+        # Background subagents (delegate_task) a restart, crash or usage limit
+        # stops continue in their OWN conversation and worktree: hermes 1.0's
+        # delegation.auto_resume (agent/subagents/auto_resume.py, upstream
+        # #154163 #154353 #164016), bounded by auto_resume_deadline_minutes
+        # (360) and two attempts per child. Upstream's default is off (it
+        # spends tokens unattended); Dave wants it on everywhere. Upstream
+        # runs the scheduler in the gateway only; the chats of our legacy
+        # dashboards (dashboard.sessions above) get their own
         # (patches/hermes-subagents-resume-after-restart.patch).
-        # resume_max_attempts bounds the restarts one unit survives.
-        delegation = {
-          resume_after_restart = lib.mkDefault true;
-          resume_max_attempts = lib.mkDefault 3;
-        };
+        delegation.auto_resume = lib.mkDefault true;
         # Background processes (terminal background=true) of a dashboard
         # chat ran in the dashboard's cgroup and died with it on every
         # restart, unreported. With background_restart_safe each non-PTY
@@ -691,7 +698,8 @@ in
         # the agent's lingering user manager), writes to a log, and the
         # next start re-adopts it; whatever a restart did kill is reported
         # as a completion notice and a note on the session's next turn
-        # (patches/hermes-background-jobs-survive-restart.patch).
+        # (on hermes 1.0: patches/hermes-restart-durability-v1.patch, bookmark
+        # durability-v1; without it the key is ignored).
         terminal.background_restart_safe = lib.mkDefault true;
 
         # The OpenRouter model picker (desktop app, dashboard, TUI, /model)
@@ -723,9 +731,19 @@ in
         # stats?" strip, the TUI). Every surface reads consent_state
         # (hermes_cli/observability/shared_metrics_consent.py) from the raw
         # config.yaml: answered once enabled or send is written, but an
-        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0) is
+        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 and v1.0.2) is
         # asked again; recheck it on a hermes bump. enabled is also the
         # only collection gate (relay_shared_metrics.py, enabled).
+        # hermes 1.0 installs the catalog's `default: true` plugins into
+        # every home on its own (hermes_cli/default_plugins.py: today the
+        # Hermes Mobile connector, which adds dashboard routes, background
+        # threads and a push relay) and the plugins of platforms that left
+        # core (left_core_migration). Agents here get exactly the plugins
+        # their Nix config links in: no fetch at runtime (the same switch
+        # also stops pm's other on-demand PyPI installs; Nix provides the
+        # Python env).
+        security.allow_lazy_installs = lib.mkDefault false;
+
         telemetry.shared_metrics = {
           enabled = lib.mkDefault false;
           send = lib.mkDefault false;

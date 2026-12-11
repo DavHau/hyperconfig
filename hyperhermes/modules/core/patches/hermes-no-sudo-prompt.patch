@@ -30,15 +30,17 @@ install and `hermes computer-use` install print the command to run as
 root, as on a host without sudo (a human at a terminal loses the getpass
 prompt too). A configured SUDO_PASSWORD still applies.
 
-diff --git a/tools/bot_desktop/install.py b/tools/bot_desktop/install.py
-index db603183..0fcbc98b 100644
---- a/tools/bot_desktop/install.py
-+++ b/tools/bot_desktop/install.py
-@@ -132,6 +132,11 @@ def _run(cmd: str, *, ask_password: Callable[[], str], on_line: Callable[[str],
+v1.0.2 port: rewritten onto the moved modules (terminal_backends/sudo.py, bots/desktop/install.py; tools/* are shims now); upstream's askpass rework (#154649) still prompts. Own test tests/hyperhermes/test_no_sudo_prompt.py.
+
+diff --git a/bots/desktop/install.py b/bots/desktop/install.py
+index 58ee034b8a..a190fdf5ac 100644
+--- a/bots/desktop/install.py
++++ b/bots/desktop/install.py
+@@ -119,6 +119,11 @@ def _run(cmd: str, *, ask_password: Callable[[], str], on_line: Callable[[str],
              on_line(f"install needs root and this host has no sudo; run on the host as root: {cmd[len('sudo '):]}")
              return NO_SUDO
          if not _sudo_nopasswd():
-+            from tools.terminal_tool_sudo import _sudo_prompt_disabled
++            from terminal_backends.sudo import _sudo_prompt_disabled
 +            if _sudo_prompt_disabled():
 +                # HERMES_SUDO_PROMPT=0: no password card; hand over the command as for a sudo-less host.
 +                on_line(f"install needs root and sudo prompts are off here; run on the host as root: {cmd[len('sudo '):]}")
@@ -46,33 +48,11 @@ index db603183..0fcbc98b 100644
              password = ask_password() or ""
              if not password:
                  on_line("install cancelled: no sudo password provided")
-diff --git a/tools/terminal_tool_result.py b/tools/terminal_tool_result.py
-index 47c9e7ac..c1752f3b 100644
---- a/tools/terminal_tool_result.py
-+++ b/tools/terminal_tool_result.py
-@@ -118,7 +118,7 @@ def _sudo_annotations(command: str, output: str, env_type: str) -> tuple[str, bo
-     import tools.terminal_tool as tt
-     from tools.terminal_tool_sudo import (
-         _handle_sudo_failure, _invalidate_cached_sudo_on_auth_failure, _no_sudo_user,
--        _sudo_wrong_password_failure,
-+        _sudo_prompt_disabled, _sudo_wrong_password_failure,
-     )
-     from utils import env_var_enabled
-     output = _handle_sudo_failure(output, env_type)
-@@ -126,7 +126,7 @@ def _sudo_annotations(command: str, output: str, env_type: str) -> tuple[str, bo
-     cache_cleared = _invalidate_cached_sudo_on_auth_failure(command, output)
-     can_reprompt = cache_cleared and (
-         tt._get_sudo_password_callback() is not None or env_var_enabled("HERMES_INTERACTIVE")
--    ) and not _no_sudo_user()
-+    ) and not _no_sudo_user() and not _sudo_prompt_disabled()
-     if can_reprompt:
-         output += ("\n\n⚠️ Sudo authentication failed — cached password "
-                    "cleared. You will be prompted again on the next sudo command.")
-diff --git a/tools/terminal_tool_sudo.py b/tools/terminal_tool_sudo.py
-index 643e1e28..1dc89a78 100644
---- a/tools/terminal_tool_sudo.py
-+++ b/tools/terminal_tool_sudo.py
-@@ -31,6 +31,14 @@ _sudo_password_cache_lock = threading.Lock()
+diff --git a/terminal_backends/sudo.py b/terminal_backends/sudo.py
+index a7ad5213b6..c39858a13c 100644
+--- a/terminal_backends/sudo.py
++++ b/terminal_backends/sudo.py
+@@ -35,6 +35,14 @@ _sudo_password_cache_lock = threading.Lock()
  _sudo_prompt_command: ContextVar[str] = ContextVar("sudo_prompt_command", default="")
  
  
@@ -87,25 +67,27 @@ index 643e1e28..1dc89a78 100644
  def get_sudo_prompt_command() -> str:
      """Original command for the current sudo password prompt, or '' outside its callback."""
      return _sudo_prompt_command.get()
-@@ -99,6 +107,8 @@ def _handle_sudo_failure(output: str, env_type: str) -> str:
-     if not (is_gateway or no_user) or not any(f in output for f in _SUDO_HEADLESS_FAILURES):
+@@ -115,6 +123,10 @@ def _handle_sudo_failure(output: str, env_type: str, evidence: str | None = None
+     is_gateway = env_var_enabled("HERMES_GATEWAY_SESSION")
+     no_user = _no_sudo_user()
+     evidence = output if evidence is None else evidence
++    if _sudo_prompt_disabled():
++        if any(f in evidence for f in _SUDO_HEADLESS_FAILURES):
++            return output + "\n\n💡 sudo is not available to this agent (no password, no prompt): run the command without sudo."
++        return output
+     if not (is_gateway or no_user) or not any(f in evidence for f in _SUDO_HEADLESS_FAILURES):
          return output
      from hermes_constants import display_hermes_home as _dhh
-+    if _sudo_prompt_disabled():
-+        return output + "\n\n💡 sudo is not available to this agent (no password, no prompt): run the command without sudo."
-     if no_user:
-         return output + (
-             "\n\n💡 Tip: This session cannot prompt for a sudo password. "
-@@ -186,6 +196,8 @@ def _prompt_for_sudo_password(timeout_seconds: int = 45, *, command: str = "") -
+@@ -223,6 +235,8 @@ def _prompt_for_sudo_password(timeout_seconds: int = 45, *, command: str = "") -
      """Prompt for a sudo password; "" on skip (empty Enter), timeout, or error. Prefers the
      CLI-registered callback (prompt_toolkit-integrated); otherwise reads /dev/tty (msvcrt on
      Windows) with echo disabled. Human wait time is excluded from tool deadlines (``human_wait_window``)."""
 +    if _sudo_prompt_disabled():
 +        return ""
-     from tools.human_input_hooks import human_input_request
+     from approval.human_input_hooks import human_input_request
      # The password never reaches the hook; only how the prompt ended.
      with human_input_request("sudo", prompt=command) as human:
-@@ -483,7 +495,7 @@ def _transform_sudo_command(
+@@ -535,7 +549,7 @@ def _transform_sudo_command(
      # session cache still apply.
      should_prompt_for_sudo = (
          env_var_enabled("HERMES_INTERACTIVE") or _get_sudo_password_callback() is not None
@@ -114,3 +96,62 @@ index 643e1e28..1dc89a78 100644
      if not has_configured_password and not sudo_password and should_prompt_for_sudo:
          # sudoers NOPASSWD must not be forced through the prompt or the -S pipe. The probe is
          # a round trip on the selected backend (an ssh exec for SSH), so it only runs when a
+diff --git a/tests/hyperhermes/test_no_sudo_prompt.py b/tests/hyperhermes/test_no_sudo_prompt.py
+new file mode 100644
+index 0000000000..b5941c1b77
+--- /dev/null
++++ b/tests/hyperhermes/test_no_sudo_prompt.py
+@@ -0,0 +1,31 @@
++"""hyperhermes: HERMES_SUDO_PROMPT=0 turns off every sudo password prompt (port to v1.0.2)."""
++from terminal_backends import sudo
++
++
++def test_disabled_skips_prompt_and_transform(monkeypatch):
++    monkeypatch.setenv("HERMES_SUDO_PROMPT", "0")
++    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
++    monkeypatch.delenv("SUDO_PASSWORD", raising=False)
++    called = []
++    monkeypatch.setattr(sudo, "_prompt_for_sudo_password", lambda *a, **k: called.append(1) or "x")
++    out = sudo._transform_sudo_command("sudo true")
++    cmd = out[0] if isinstance(out, tuple) else out
++    assert "-S" not in cmd and "ASKPASS" not in cmd
++    assert not called
++    assert sudo._sudo_prompt_disabled()
++
++
++def test_prompt_function_returns_empty(monkeypatch):
++    monkeypatch.setenv("HERMES_SUDO_PROMPT", "off")
++    assert sudo._prompt_for_sudo_password(command="sudo true") == ""
++
++
++def test_failure_hint(monkeypatch):
++    monkeypatch.setenv("HERMES_SUDO_PROMPT", "0")
++    out = sudo._handle_sudo_failure("sudo: a password is required", "local")
++    assert "sudo is not available to this agent" in out
++
++
++def test_unset_keeps_upstream(monkeypatch):
++    monkeypatch.delenv("HERMES_SUDO_PROMPT", raising=False)
++    assert not sudo._sudo_prompt_disabled()
+diff --git a/tools/terminal_tool_result.py b/tools/terminal_tool_result.py
+index 4f681bfd20..0aee37bb3c 100644
+--- a/tools/terminal_tool_result.py
++++ b/tools/terminal_tool_result.py
+@@ -135,7 +135,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
+     import tools.terminal_tool as tt
+     from terminal_backends.sudo import (
+         _handle_sudo_failure, _invalidate_cached_sudo_on_auth_failure, _no_sudo_user,
+-        _sudo_wrong_password_failure,
++        _sudo_prompt_disabled, _sudo_wrong_password_failure,
+     )
+     from utils import env_var_enabled
+     evidence = "\n".join([output, *raw_signals])
+@@ -144,7 +144,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
+     cache_cleared = _invalidate_cached_sudo_on_auth_failure(command, evidence)
+     can_reprompt = cache_cleared and (
+         tt._get_sudo_password_callback() is not None or env_var_enabled("HERMES_INTERACTIVE")
+-    ) and not _no_sudo_user()
++    ) and not _no_sudo_user() and not _sudo_prompt_disabled()
+     if can_reprompt:
+         output += ("\n\n⚠️ Sudo authentication failed — cached password "
+                    "cleared. You will be prompted again on the next sudo command.")

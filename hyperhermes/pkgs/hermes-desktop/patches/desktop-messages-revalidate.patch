@@ -25,11 +25,13 @@ copy). A 304/204 is never gunzipped.
 
 Tests: electron/json-revalidation.test.ts.
 
+v1.0.2 port: rebased (v1.0.2's desktop client still sends no If-None-Match; v1.0.2's dashboard now tags the session LIST routes (#165247, _conditional_list_response), which this client now revalidates too; the messages route's ETag still comes from core's hermes-dashboard-messages-etag patch. fetchJson keeps v1.0.2's Retry-After on 4xx; OAuth reads keep noteSent; cloud sign-out clears held bodies via the clearLegacyPortalCookies dep of registerHermesCloudIpc, as hermes:cloud:logout moved to hermes-cloud-runtime.ts)
+
 diff --git a/apps/desktop/electron/api-transport.ts b/apps/desktop/electron/api-transport.ts
-index 49bcae4..84aec23 100644
+index fd5b31fd88..8a4faa6cc2 100644
 --- a/apps/desktop/electron/api-transport.ts
 +++ b/apps/desktop/electron/api-transport.ts
-@@ -285,12 +285,13 @@ function withAcceptEncoding<T extends http.OutgoingHttpHeaders>(headers: T): T {
+@@ -309,12 +309,13 @@ function withAcceptEncoding<T extends http.OutgoingHttpHeaders>(headers: T): T {
    return named ? headers : { ...headers, 'Accept-Encoding': JSON_ACCEPT_ENCODING }
  }
  
@@ -47,7 +49,7 @@ index 49bcae4..84aec23 100644
  
 diff --git a/apps/desktop/electron/json-revalidation.test.ts b/apps/desktop/electron/json-revalidation.test.ts
 new file mode 100644
-index 0000000..9d281dc
+index 0000000000..9d281dc644
 --- /dev/null
 +++ b/apps/desktop/electron/json-revalidation.test.ts
 @@ -0,0 +1,315 @@
@@ -368,7 +370,7 @@ index 0000000..9d281dc
 +})
 diff --git a/apps/desktop/electron/json-revalidation.ts b/apps/desktop/electron/json-revalidation.ts
 new file mode 100644
-index 0000000..f73b781
+index 0000000000..f73b781ef5
 --- /dev/null
 +++ b/apps/desktop/electron/json-revalidation.ts
 @@ -0,0 +1,166 @@
@@ -539,18 +541,18 @@ index 0000000..f73b781
 +/** The process-wide cache fetchJson and the OAuth-session reads share. */
 +export const jsonRevalidation = new JsonRevalidationCache()
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 731c811..7dcb1d5 100644
+index c2e23c348d..6c6cb52836 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -56,6 +56,7 @@ import {
-   withRetry
+@@ -57,6 +57,7 @@ import {
  } from './api-transport'
+ import { installAppEntryNavigationGuard } from './app-entry-navigation'
  import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
 +import { hasHeader, jsonRevalidation } from './json-revalidation'
- import { stageAppInstallerFile } from './app-installer-file'
  import { createAppRelauncher, relaunchApp } from './app-relaunch'
  import {
-@@ -5190,6 +5191,13 @@ function fetchJson(url, token, options: any = {}) {
+   appVersionInfo,
+@@ -5093,6 +5094,13 @@ function fetchJson(url, token, options: any = {}) {
    // never reached the server (see shouldRetryRequest) — never double-submit.
    return withRetry(
      async (requestState: any) => {
@@ -564,7 +566,7 @@ index 731c811..7dcb1d5 100644
        // Mint inside each retry: a grant authorizes exactly one HTTP request.
        const nativeHeaders = options.gatewayDescriptor
          ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, HERMES_HOME, options.method || 'GET', options.upload ? undefined : options.body)
-@@ -5230,7 +5238,8 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5133,7 +5141,8 @@ function fetchJson(url, token, options: any = {}) {
                // the gateway's OAuth gate verifies it via the provider stack with
                // no cookie involved.
                ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
@@ -574,7 +576,7 @@ index 731c811..7dcb1d5 100644
              })
            },
            res => {
-@@ -5239,10 +5248,27 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5142,10 +5151,27 @@ function fetchJson(url, token, options: any = {}) {
              bodyStream.on('error', reject)
              bodyStream.on('data', chunk => chunks.push(chunk))
              bodyStream.on('end', () => {
@@ -589,7 +591,7 @@ index 731c811..7dcb1d5 100644
 +              )
  
 -              if ((res.statusCode || 500) >= 400) {
--                reject(httpStatusError(res.statusCode, text, res.statusMessage))
+-                const error = httpStatusError(res.statusCode, text, res.statusMessage)
 +              if (!settled) {
 +                // Our tag's 304, its body no longer held: read it again once,
 +                // without a tag (a 304 to that is rejected as a 3xx below).
@@ -601,22 +603,22 @@ index 731c811..7dcb1d5 100644
 +              const { statusCode, text } = settled
 +
 +              if (statusCode >= 400) {
-+                reject(httpStatusError(statusCode, text, res.statusMessage))
++                const error = httpStatusError(statusCode, text, res.statusMessage)
  
-                 return
-               }
-@@ -5250,8 +5276,8 @@ function fetchJson(url, token, options: any = {}) {
+                 // Rate-limit answers (portal §5 429) say when to come back.
+                 if (res.headers['retry-after']) {
+@@ -5160,8 +5186,8 @@ function fetchJson(url, token, options: any = {}) {
                // http.request never follows redirects, so any 3xx -- with an HTML
                // login page, an empty body, whatever -- is the request bouncing
                // off a proxy or a scheme/slash mismatch, never JSON.
--              if (res.statusCode >= 300) {
--                reject(htmlResponseError(url, res.statusCode, res.headers.location))
+-              if ((res.statusCode ?? 0) >= 300) {
+-                reject(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
 +              if (statusCode >= 300) {
 +                reject(htmlResponseError(url, statusCode, res.headers.location))
  
                  return
                }
-@@ -5270,7 +5296,8 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5180,7 +5206,8 @@ function fetchJson(url, token, options: any = {}) {
                const contentType = String(res.headers['content-type'] || '')
  
                if (looksHtml || contentType.includes('text/html')) {
@@ -626,7 +628,7 @@ index 731c811..7dcb1d5 100644
  
                  return
                }
-@@ -5278,7 +5305,8 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5188,7 +5215,8 @@ function fetchJson(url, token, options: any = {}) {
                try {
                  resolve(JSON.parse(text))
                } catch {
@@ -636,7 +638,7 @@ index 731c811..7dcb1d5 100644
                }
              })
            }
-@@ -7222,7 +7250,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+@@ -7054,7 +7082,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
          url,
          session: sess,
          useSessionCookies: true,
@@ -648,9 +650,9 @@ index 731c811..7dcb1d5 100644
        } as any)
  
        setJsonRequestHeaders(request)
-@@ -7237,6 +7268,16 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
-         headerBag.Cookie = mirroredCookies
-       }
+@@ -7074,6 +7105,16 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+       // The recovery deletes from the jar and the mirror this attempt used.
+       noteSent(explicit, own)
  
 +      // Conditional GET (json-revalidation.ts), as in fetchJson.
 +      const sentTag =
@@ -665,7 +667,7 @@ index 731c811..7dcb1d5 100644
        for (const [name, value] of Object.entries(headerBag)) {
          request.setHeader(name, String(value))
        }
-@@ -7262,7 +7303,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+@@ -7099,7 +7140,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
            clearTimer: (): void => clearTimeout(timer),
            resolve,
            reject,
@@ -677,15 +679,15 @@ index 731c811..7dcb1d5 100644
          })
        })
        request.on('error', error => {
-@@ -14645,6 +14689,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
-   // …and everything cached ABOUT it. Ids are recycled label slugs, so re-adding "Mac mini"
-   // gets `mac-mini` back — with the removed machine's profile list still cached under it.
-   evictConnectionCaches(key)
+@@ -13911,6 +13955,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
+   // Tear down owned backends/tunnels and evict per-id metadata (even if the teardown throws): label slugs
+   // are recycled, so cached profiles must not follow a re-added connection.
+   await stopRegistryConnectionBackends(key).finally(() => evictConnectionCaches(key))
 +  jsonRevalidation.clear()
-   // And the renderer side: without this push, secondaries scoped to the
-   // removed connection keep their WebSocket open (remote/cloud have no local
-   // process to kill) and stream ghost events until page reload.
-@@ -15388,6 +15433,8 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
+   // Secondary windows must close remote/cloud sockets with no process to stop.
+   broadcastConnectionsChanged({ connectionId: key, reason: 'removed' })
+   desktopProfilePreferences.connectionRemoved(key)
+@@ -14599,6 +14644,8 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
    // Clear before awaiting cookie I/O: a pending login/refresh cannot restore
    // logout, and a later login must not be erased when cookie clearing settles.
    nativeAccessTokenCoordinator.clearTokens(baseUrl)
@@ -694,16 +696,22 @@ index 731c811..7dcb1d5 100644
    await clearOauthSession(baseUrl)
  
    // Report against the SAME liveness notion the Settings indicator uses
-@@ -15411,6 +15458,7 @@ ipcMain.handle('hermes:cloud:login', async () => {
-   return { ok: true, signedIn: await hasLivePortalSession() }
+@@ -14614,7 +14661,12 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
+ // silent per-agent token exchange. See the Hermes Cloud helpers above.
+ registerHermesCloudIpc(ipcMain, hermesCloud, {
+   portalBaseUrl: resolvePortalBaseUrl,
+-  clearLegacyPortalCookies,
++  // Cloud sign-out: the signed-out principal's held bodies go too (json-revalidation.ts).
++  clearLegacyPortalCookies: () => {
++    jsonRevalidation.clear()
++
++    return clearLegacyPortalCookies()
++  },
+   ensureAgentToken: baseUrl => nativeAccessTokenCoordinator.ensure(baseUrl)
  })
- ipcMain.handle('hermes:cloud:logout', async () => {
-+  jsonRevalidation.clear()
-   await clearOauthSession(resolvePortalBaseUrl())
- 
-   return { ok: true, signedIn: await hasLivePortalSession() }
+ ipcMain.handle('hermes:connection-config:save', async (_event, payload) => {
 diff --git a/apps/desktop/electron/oauth-session-response.ts b/apps/desktop/electron/oauth-session-response.ts
-index e58c0e4..8c64acc 100644
+index e58c0e477d..8c64acc65e 100644
 --- a/apps/desktop/electron/oauth-session-response.ts
 +++ b/apps/desktop/electron/oauth-session-response.ts
 @@ -1,6 +1,7 @@

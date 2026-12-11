@@ -23,7 +23,7 @@ None, refresh, then re-login). The issuer emits `groups` only for the
  2 files changed, 117 insertions(+), 9 deletions(-)
 
 diff --git a/plugins/dashboard_auth/self_hosted/__init__.py b/plugins/dashboard_auth/self_hosted/__init__.py
-index f65a24ec34..c8130def68 100644
+index 20102c3137..e86310bdfc 100644
 --- a/plugins/dashboard_auth/self_hosted/__init__.py
 +++ b/plugins/dashboard_auth/self_hosted/__init__.py
 @@ -5,9 +5,14 @@ endpoints from ``{issuer}/.well-known/openid-configuration``, builds the PKCE (S
@@ -145,18 +145,10 @@ index f65a24ec34..c8130def68 100644
 +            kw["issuer"], kw["client_id"], kw["scopes"], bool(kw["client_secret"]), kw["id_token_leeway"],
 +            kw["allowed_groups"])  # never log the secret itself
 diff --git a/tests/plugins/dashboard_auth/test_self_hosted_provider.py b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
-index 19b8601864..9f36b8f963 100644
+index 653fa9db90..9b83306373 100644
 --- a/tests/plugins/dashboard_auth/test_self_hosted_provider.py
 +++ b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
-@@ -32,6 +32,7 @@ import plugins.dashboard_auth.self_hosted as oidc_plugin
- from hermes_cli.dashboard_auth import (
-     InvalidCodeError,
-     ProviderError,
-+    RefreshExpiredError,
-     Session,
-     assert_protocol_compliance,
- )
-@@ -129,6 +130,7 @@ def _make_provider(
+@@ -130,6 +130,7 @@ def _make_provider(
      *,
      scopes: str | None = None,
      client_secret: str | None = None,
@@ -164,7 +156,7 @@ index 19b8601864..9f36b8f963 100644
      auth_methods: Any = "__unset__",
  ):
      """Construct a provider with discovery + JWKS stubbed (no network).
-@@ -143,6 +145,8 @@ def _make_provider(
+@@ -144,6 +145,8 @@ def _make_provider(
          kwargs["scopes"] = scopes
      if client_secret is not None:
          kwargs["client_secret"] = client_secret
@@ -173,7 +165,7 @@ index 19b8601864..9f36b8f963 100644
      p = oidc_plugin.SelfHostedOIDCProvider(**kwargs)
      # Pre-seed discovery so nothing hits the network.
      disco = dict(_DISCOVERY_DOC)
-@@ -720,6 +724,62 @@ class TestVerifySession:
+@@ -740,6 +743,62 @@ class TestVerifySession:
  
  
  
@@ -236,7 +228,7 @@ index 19b8601864..9f36b8f963 100644
  # ---------------------------------------------------------------------------
  # Plugin entry point: env + config.yaml precedence
  # ---------------------------------------------------------------------------
-@@ -733,6 +793,7 @@ class TestPluginRegister:
+@@ -753,6 +812,7 @@ class TestPluginRegister:
              "HERMES_DASHBOARD_OIDC_CLIENT_ID",
              "HERMES_DASHBOARD_OIDC_SCOPES",
              "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
@@ -244,7 +236,7 @@ index 19b8601864..9f36b8f963 100644
          ):
              monkeypatch.delenv(var, raising=False)
  
-@@ -798,6 +859,16 @@ class TestPluginRegister:
+@@ -818,6 +878,16 @@ class TestPluginRegister:
          ctx.register_dashboard_auth_provider.assert_not_called()
  
  

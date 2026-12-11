@@ -6,7 +6,7 @@
     # that one instead.
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    hermes-agent.url = "github:NousResearch/hermes-agent/v0.23.0";
+    hermes-agent.url = "github:NousResearch/hermes-agent/v1.0.2";
     hermes-agent.inputs.nixpkgs.follows = "nixpkgs";
     # hermes-agent uses home-manager only for its own checks (its flake.nix
     # says so); pointing the input at this flake keeps home-manager out of
@@ -254,24 +254,21 @@
         };
         # Offline: memory.background_consolidation "auto" applies the
         # background review's patch/remove with a snapshot; "stage" stages.
-        memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage; };
+        memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage hermes-agent; };
         # Offline: the history page revalidates (ETag, 304 when unchanged).
-        messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage; };
+        messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
-        dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage; };
+        dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: `lazy: true` MCP servers register from the schema cache
         # (an absent ttlMs is no expiry hint).
         mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };
         # Offline: chat uploads up to 1 GiB (streamed), the 16 MiB data-URL
         # read-back, staged receipts on the TUI gateway's file.attach.
-        chat-upload-1g = import ./checks/chat-upload-1g { inherit pkgs hermesPackage; };
+        chat-upload-1g = import ./checks/chat-upload-1g { inherit pkgs hermesPackage hermes-agent; };
         # Offline: browser_vault fills a card only into a known processor's
         # card frame embedded directly in the bound checkout (CDP and the
         # Camofox page backend), after consent.
-        vault-payment-frames = import ./checks/vault-payment-frames {
-          inherit pkgs hermesPackage;
-          hermesSrc = hermes-agent;
-        };
+        vault-payment-frames = import ./checks/vault-payment-frames { inherit pkgs hermesPackage hermes-agent; };
         # Evaluation only: teamclaude, claude-auth, desktop and rea on a
         # system without clan, secrets as runtime paths.
         client-features = import ./checks/client-features { inherit pkgs self; };
