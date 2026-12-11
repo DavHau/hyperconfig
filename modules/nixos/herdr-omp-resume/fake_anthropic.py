@@ -19,8 +19,10 @@ Script, by the last message:
     then (a restore re-running the call) text ROOT-RESTORED;
   - contains "[restart]" in LongSub's conversation (its LONGTOOL task, not
     the parent's SUBTASK; the notice afk's patched `omp --restore` gives a session
-    whose cut-off call it did not run again): a `yield` with SUB-CONTINUED
-    (the revived subagent finishes its own transcript);
+    whose cut-off call it did not run again): text SUB-CONTINUED (the revived
+    subagent finishes its own transcript; afk's subagents are unstructured,
+    without `task.structured` they have no `yield` tool and their final
+    message is the result);
   - contains SUB-CONTINUED (the parent receives the revived subagent's
     result as its job's delivery): text PARENT-GOT-SUB;
   - contains "[restart]" (omp-resume's notice): text NOTICE-SEEN;
@@ -71,7 +73,7 @@ def script(msgs):
     prompts = [text_of(m) for m in msgs if m.get("role") == "user" and not is_tool_result(m)]
     if ("[restart]" in text and any("LONGTOOL in a subagent" in p for p in prompts)
             and not any("SUBTASK" in p for p in prompts)):
-        return ("yield", {"data": {"result": "SUB-CONTINUED"}}), None, False
+        return None, "SUB-CONTINUED", False
     if "SUB-CONTINUED" in text:
         return None, "PARENT-GOT-SUB", False
     if "[restart]" in text:

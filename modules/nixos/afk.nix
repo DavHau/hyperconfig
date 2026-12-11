@@ -68,7 +68,7 @@ let
     patches = (old.patches or [ ]) ++ ompPatches;
     postBuild = (old.postBuild or "") + ''
       echo "afk-omp-patches: unit tests"
-      (cd packages/coding-agent && HOME=$TMPDIR bun test test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts)
+      (cd packages/coding-agent && HOME=$TMPDIR bun test test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts test/task/restore.test.ts test/task/restore-revive.test.ts test/task/restore-no-blind-replay.test.ts)
     '';
   });
   afkWithDefaultModel =

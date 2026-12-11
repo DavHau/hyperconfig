@@ -1,4 +1,4 @@
-diff -ru a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
 --- a/packages/coding-agent/src/session/agent-session.ts	2026-12-11 22:17:04.607479838 +0700
 +++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-11 23:13:34.324483911 +0700
 @@ -239,7 +239,7 @@
@@ -116,7 +116,7 @@ diff -ru a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-
  	}
  
  	// =========================================================================
-diff -ru a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+diff -ruN a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
 --- a/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:17:04.614479968 +0700
 +++ b/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:59:04.538778304 +0700
 @@ -14,6 +14,7 @@
@@ -175,7 +175,7 @@ diff -ru a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-
  			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
  		}
  
-diff -ru a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
+diff -ruN a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
 --- a/packages/coding-agent/src/task/restore.ts	2026-12-11 22:17:04.620480080 +0700
 +++ b/packages/coding-agent/src/task/restore.ts	2026-12-11 23:04:18.568856737 +0700
 @@ -50,7 +50,7 @@
@@ -187,7 +187,7 @@ diff -ru a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src
  	return { turn, subagents };
  }
  
-diff -ru a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/coding-agent/test/agent-session-restore.test.ts
+diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/coding-agent/test/agent-session-restore.test.ts
 --- a/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 22:35:45.005995708 +0700
 +++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 23:13:42.118652647 +0700
 @@ -43,12 +43,13 @@
@@ -356,3 +356,182 @@ diff -ru a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/c
  				content: [{ type: "text", text: "Execution interrupted" }],
  				isError: true,
  				timestamp: Date.now(),
+diff -ruN a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts
+--- a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	1970-01-01 07:00:00.000000000 +0700
++++ b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	2026-12-12 00:36:17.814108392 +0700
+@@ -0,0 +1,175 @@
++/**
++ * `omp --restore` for a subagent a restart cut off mid call that changes things
++ * (afk patch omp-restore-no-blind-replay): revived from its own transcript, the
++ * call is NOT run again, the model is told so (`[restart]`) and goes on, and the
++ * parent receives its answer as the subagent's job.
++ */
++import { afterEach, beforeEach, expect, it, vi } from "bun:test";
++import * as fs from "node:fs/promises";
++import * as os from "node:os";
++import * as path from "node:path";
++import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
++import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
++import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
++import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
++import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
++import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
++import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
++import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
++import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
++import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
++import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
++
++const AGENT_ID = "Writer";
++const MOCK_API_SOURCE = "test/restore-no-blind-replay";
++const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
++
++let savedEnv: Record<string, string | undefined> = {};
++let root: string;
++let manager: AsyncJobManager;
++
++function restoreEnvValue(key: string, value: string | undefined): void {
++	if (value === undefined) {
++		delete process.env[key];
++		delete Bun.env[key];
++		return;
++	}
++	process.env[key] = value;
++	Bun.env[key] = value;
++}
++
++beforeEach(async () => {
++	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
++	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-restore-no-blind-replay-"));
++	const home = path.join(root, "home");
++	await fs.mkdir(home, { recursive: true });
++	restoreEnvValue("HOME", home);
++	vi.spyOn(os, "homedir").mockReturnValue(home);
++	setAgentDir(path.join(home, ".omp", "agent"));
++	AgentRegistry.resetGlobalForTests();
++	AgentLifecycleManager.resetGlobalForTests();
++	registerMockApi(MOCK_API_SOURCE);
++	manager = new AsyncJobManager({ maxRunningJobs: 4 });
++	AsyncJobManager.setInstance(manager);
++});
++
++afterEach(async () => {
++	await AgentLifecycleManager.global().dispose();
++	AgentLifecycleManager.resetGlobalForTests();
++	AgentRegistry.resetGlobalForTests();
++	AsyncJobManager.setInstance(undefined);
++	await manager.dispose({ timeoutMs: 1_000 });
++	unregisterCustomApis(MOCK_API_SOURCE);
++	vi.restoreAllMocks();
++	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
++	__resetDirsFromEnvForTests();
++	AgentStorage.close();
++	closeModelCache();
++	await removeWithRetries(root);
++});
++
++it.each([
++	["unstructured (final message is the result)", ["bash"]],
++	["structured (`yield`)", ["bash", "yield"]],
++])("a revived %s subagent cut off mid bash does not run it again and its parent gets its answer", async (_label, tools) => {
++	const structured = tools.includes("yield");
++	const cwd = path.join(root, "home", "work");
++	await fs.mkdir(cwd, { recursive: true });
++	const marker = path.join(cwd, "ran-again");
++
++	const main = SessionManager.create(cwd, path.join(root, "sessions"));
++	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
++	const mainFile = main.getSessionFile();
++	if (!mainFile) throw new Error("Expected a persisted session file");
++	await main.close();
++	const child = await SessionManager.open(path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`), undefined, undefined, {
++		initialCwd: cwd,
++		parentSession: mainFile,
++		suppressBreadcrumb: true,
++	});
++	child.appendSessionInit({
++		systemPrompt: ["test"],
++		task: "change things",
++		tools,
++		agent: "task",
++		resolvedModel: "mock/mock-model",
++	});
++	child.appendMessage({ role: "user", content: "change things", timestamp: Date.now() });
++	child.appendMessage({
++		role: "assistant",
++		content: [{ type: "toolCall", id: "call_bash", name: "bash", arguments: { command: `touch ${marker}` } }],
++		api: "mock",
++		provider: "mock",
++		model: "mock-model",
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++		stopReason: "toolUse",
++		timestamp: Date.now(),
++	});
++	await child.close();
++
++	const authStorage = createInMemoryAuthStorage();
++	authStorage.keys.setRuntime("mock", "test-key");
++	const modelRegistry = new ModelRegistry(authStorage);
++	const notices: string[] = [];
++	const mock = createMockModel({
++		id: "mock-model",
++		handler: context => {
++			const tail = JSON.stringify(context.messages.slice(-2));
++			if (!tail.includes("[restart]")) return { content: ["no notice"] };
++			notices.push(tail);
++			return structured
++				? { content: [{ type: "toolCall", id: "call_y", name: "yield", arguments: { data: { result: "checked, went on" } } }] }
++				: { content: ["checked, went on"] };
++		},
++	});
++	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
++	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
++	const settings = Settings.isolated({
++		"task.agentIdleTtlMs": 0,
++		"compaction.enabled": false,
++		"retry.enabled": false,
++		"todo.enabled": false,
++		"todo.reminders": false,
++		"advisor.enabled": false,
++		modelRoles: { default: "mock/mock-model" },
++	});
++	const session = {
++		sessionManager: { getSessionFile: () => mainFile, getCwd: () => cwd, getArtifactManager: () => undefined },
++		asyncJobManager: manager,
++		settings,
++		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
++		preparedExtensions: undefined,
++		restoreInterruptedTurn: async () => false,
++	} as unknown as AgentSession;
++	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
++		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
++		() => 0,
++	);
++	const delivered = Promise.withResolvers<string>();
++	manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => delivered.resolve(text));
++
++	try {
++		const outcome = await restoreSession(session);
++		expect(outcome.subagents).toEqual([AGENT_ID]);
++		const text = await delivered.promise;
++		expect(text).toContain("checked, went on");
++		expect(text).toContain('status="completed"');
++	} finally {
++		authStorage.close();
++	}
++	expect(await Bun.file(marker).exists()).toBe(false);
++	expect(notices).toHaveLength(1);
++	expect(notices[0]).toContain("NOT run again");
++	expect(notices[0]).toContain("bash");
++}, 20_000);

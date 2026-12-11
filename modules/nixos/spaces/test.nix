@@ -1004,9 +1004,10 @@ pkgs.testers.runNixOSTest {
           assert ("LongSub" in n and "revived: it continues its own transcript" in n and "not revived" not in n
                   and "continue the work" in n), n
           # busy: the subagent cut off mid-eval was revived on its own transcript: its model got the cut-off
-          # eval answered as NOT run again plus the [restart] notice (no replay), and went on (a `yield`) ...
+          # eval answered as NOT run again plus the [restart] notice (no replay), and went on (its final
+          # answer: afk's subagents are unstructured, no `yield`) ...
           def sub_notice():
-              return [e for e in fake_log() if e.get("tool") == "yield" and "[restart]" in e["text"]]
+              return [e for e in fake_log() if e.get("reply") == "SUB-CONTINUED" and "[restart]" in e["text"]]
           until(lambda _: sub_notice(), 180)
           sn = sub_notice()[0]["text"]
           assert "NOT run again" in sn and "eval" in sn, sn
@@ -1015,7 +1016,9 @@ pkgs.testers.runNixOSTest {
           host.wait_until_succeeds(f"nixos-container run {g} -- grep -lq SUB-CONTINUED {sub_dir}/LongSub.jsonl", timeout=60)
           space_root(g, f"grep -q 'LONGTOOL in a subagent' {sub_dir}/LongSub.jsonl")
           # ... and the parent received its result as the original job's
-          until(lambda _: any(e.get("reply") == "PARENT-GOT-SUB" and "SUBTASK" in e.get("first", "") for e in fake_log()), 180)
+          # (only LongSub's parent gets SUB-CONTINUED; the fake log's `first` is cut short, so its own transcript says)
+          until(lambda _: any(e.get("reply") == "PARENT-GOT-SUB" for e in fake_log()), 180)
+          host.wait_until_succeeds(f"nixos-container run {g} -- grep -q PARENT-GOT-SUB {sessions['busy']}", timeout=60)
           until(lambda _: notice_for("READPARENT"), 120)
           assert "ReadSub" in notice_for("READPARENT")[0] and "may have continued" in notice_for("READPARENT")[0]
           until(lambda _: notice_for("ROOTHANG"), 120)
