@@ -58,7 +58,19 @@ let
   # config layer, OMP_DISTRO_CONFIG): afk's wrapper points at two store
   # files (with and without superpowers); copy the package and repoint both
   # at edited copies. afk's own default stays visible in its source.
-  afkUpstream = inputs.afk.packages.${pkgs.stdenv.hostPlatform.system}.afk;
+  afkPkgs = inputs.afk.packages.${pkgs.stdenv.hostPlatform.system};
+  afkUpstream = afkPkgs.afk;
+  # afk's omp plus our patches (./afk-omp-patches, the header of each says
+  # why), their omp unit tests run at build. afk's wrapper execs its omp by
+  # store path: the copy below points it (and lib/omp) at this one.
+  ompPatches = [ ./afk-omp-patches/omp-restore-no-blind-replay.patch ];
+  ompPatched = afkPkgs.omp-patched.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ ompPatches;
+    postBuild = (old.postBuild or "") + ''
+      echo "afk-omp-patches: unit tests"
+      (cd packages/coding-agent && HOME=$TMPDIR bun test test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts)
+    '';
+  });
   afkWithDefaultModel =
     pkgs.runCommand "afk"
       {
@@ -84,6 +96,14 @@ let
           done
         done
         [ "$found" -ge 2 ] || { echo "afk: expected 2 distro configs, patched $found" >&2; exit 1; }
+        # our patched omp (ompPatched) in place of afk's own
+        grep -q '${afkPkgs.omp-patched}/' $out/bin/afk || { echo "afk: wrapper does not exec ${afkPkgs.omp-patched}" >&2; exit 1; }
+        substituteInPlace $out/bin/afk --replace-fail '${afkPkgs.omp-patched}/' '${ompPatched}/'
+        for l in $out/lib/omp/*; do
+          t=$(readlink "$l")
+          ln -sfn "${ompPatched}''${t#${afkPkgs.omp-patched}}" "$l"
+        done
+        ! grep -rq '${afkPkgs.omp-patched}' $out/bin || { echo "afk: unpatched omp left in bin/" >&2; exit 1; }
       '';
 in
 {

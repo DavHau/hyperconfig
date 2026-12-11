@@ -1,0 +1,358 @@
+diff -ru a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+--- a/packages/coding-agent/src/session/agent-session.ts	2026-12-11 22:17:04.607479838 +0700
++++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-11 23:13:34.324483911 +0700
+@@ -239,7 +239,7 @@
+ } from "@oh-my-pi/pi-tui/thinking";
+ import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
+ import type { ImageAttachmentEntry, ToolSession } from "../tools";
+-import { resolveApproval } from "../tools/approval";
++import { resolveApproval, resolveToolTier } from "../tools/approval";
+ import { type AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
+ import { recoverAskHtml } from "../tools/ask";
+ import {
+@@ -512,13 +512,53 @@
+ import type { ShakeMode, ShakeResult } from "./shake-types";
+ import { ToolChoiceQueue } from "./tool-choice-queue";
+ import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
++import { TurnRecovery, type TurnRecoveryHost, toolReplayCalls } from "./turn-recovery";
+ import { YieldQueue } from "./yield-queue";
+ 
+ export * from "./agent-session-events";
+ export * from "./agent-session-types";
+ export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
+ 
++/**
++ * What `omp --restore` tells a session whose cut-off tool batch it did not run
++ * again (see {@link AgentSession.restoreInterruptedTurn}).
++ */
++export function restartReplayNotice(calls: readonly ToolCall[], revivedSubagents: readonly string[] = []): string {
++	const lines = calls.slice(0, 12).map(call => {
++		const args = summarizeToolArguments(call.arguments);
++		const what = args?.command ?? args?.path;
++		return `- ${call.name}${what ? ` \`${what.replace(/\s+/g, " ")}\`` : ""}`;
++	});
++	if (calls.length > 12) lines.push(`- ... and ${calls.length - 12} more`);
++	const revived =
++		revivedSubagents.length > 0
++			? [
++					`The subagents that were running were revived and continue their own transcripts in the background: ${revivedSubagents.join(", ")}. Each one's result arrives as the result of a background job with its id: wait for them, do not start them again.`,
++				]
++			: [];
++	return [
++		"[restart] This agent's process was stopped by a restart while these tool calls ran; they were NOT run again:",
++		...lines,
++		...revived,
++		"They may have finished, half-finished or not run at all. First check the current state (files, VCS status, processes, what the call had already done), then continue your task from where it left off: re-run a call only once you verified it is still needed, and never one that changes things without checking first.",
++	].join("\n");
++}
++
++/** Tools whose cut-off call `omp --restore` may run again (only reads; lsp only at read tier). */
++const RESTORE_REPLAY_TOOLS: ReadonlySet<string> = new Set([
++	"read",
++	"grep",
++	"glob",
++	"find",
++	"ast_grep",
++	"wait",
++	"web_search",
++	"recall",
++	"reflect",
++	"yield",
++	"lsp",
++]);
++
+ const SESSION_STOP_CONTINUATION_CAP = 8;
+ /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
+ const DEFERRED_TITLE_MIN_WORDS = 40;
+@@ -13493,7 +13533,7 @@
+ 	 * @returns whether a continuation was scheduled; false while a turn runs, without
+ 	 * a model, or with nothing left unfinished.
+ 	 */
+-	async restoreInterruptedTurn(): Promise<boolean> {
++	async restoreInterruptedTurn(options?: { revivedSubagents?: readonly string[] }): Promise<boolean> {
+ 		const branch = this.sessionManager.getBranch();
+ 		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
+ 		const model = this.model;
+@@ -13508,7 +13548,40 @@
+ 			this.sessionManager.appendMessage(abort);
+ 			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
+ 		}
+-		return this.retry();
++		// Never run a cut-off call that changes things again unseen (afk patch
++		// omp-restore-no-blind-replay): only a batch of read-tier calls replays.
++		// Otherwise the model answers the cut-off batch, told what was cut off,
++		// and checks before it runs anything again.
++		const replay = toolReplayCalls(this.agent.state.messages);
++		const unsafe = replay.filter(call => !this.#replaySafe(call));
++		if (unsafe.length === 0) return this.retry();
++		if (!(await this.#recovery.retry(this.#prunedTerminalFailure, { toolReplay: false }))) return false;
++		this.#advisors.autoResumeSuppressed = false;
++		this.agent.steer({
++			role: "user",
++			content: [{ type: "text", text: restartReplayNotice(unsafe, options?.revivedSubagents) }],
++			attribution: "agent",
++			timestamp: Date.now(),
++		});
++		return true;
++	}
++
++	/**
++	 * A cut-off call `omp --restore` may run again unseen: a tool that only reads
++	 * ({@link RESTORE_REPLAY_TOOLS}; the read tier alone also holds todo, memory and
++	 * checkpoint writes), read-tier for these arguments, and no argument names a URL
++	 * (a remote or internal handler decides what such a read does).
++	 */
++	#replaySafe(call: ToolCall): boolean {
++		if (!RESTORE_REPLAY_TOOLS.has(call.name)) return false;
++		const tool = this.agent.state.tools.find(t => t.name === call.name) ?? this.getToolByName(call.name);
++		if (!tool) return false;
++		if (JSON.stringify(call.arguments ?? {}).includes("://")) return false;
++		try {
++			return resolveToolTier(tool, call.arguments) === "read";
++		} catch {
++			return false;
++		}
+ 	}
+ 
+ 	// =========================================================================
+diff -ru a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+--- a/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:17:04.614479968 +0700
++++ b/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:59:04.538778304 +0700
+@@ -14,6 +14,7 @@
+ 	Model,
+ 	ModelUsageHealth,
+ 	TextContent,
++	ToolCall,
+ 	ToolChoice,
+ 	AnthropicFallbackCreditHandle,
+ } from "@oh-my-pi/pi-ai";
+@@ -246,6 +247,19 @@
+ 	return start;
+ }
+ 
++/**
++ * The tool calls a {@link TurnRecovery.retry} would run again for `messages`: the
++ * anchor's calls when the tail is a fully failed batch {@link toolReplayStart}
++ * replays, else none.
++ */
++export function toolReplayCalls(messages: readonly AgentMessage[]): ToolCall[] {
++	const start = toolReplayStart(messages);
++	if (start === undefined) return [];
++	const anchor = messages[start - 1];
++	if (anchor?.role !== "assistant") return [];
++	return anchor.content.filter((block): block is ToolCall => block.type === "toolCall");
++}
++
+ /** Result shape shared with automatic maintenance recovery. */
+ export interface RecoveryCompactionResult {
+ 	continuationScheduled: boolean;
+@@ -3503,13 +3517,16 @@
+ 	 *
+ 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
+ 	 */
+-	async retry(prunedTerminalFailure?: AssistantMessage): Promise<boolean> {
++	async retry(prunedTerminalFailure?: AssistantMessage, options?: { toolReplay?: boolean }): Promise<boolean> {
+ 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+ 
+ 		const messages = this.#host.agent.state.messages;
+ 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
++		// `toolReplay: false` (`omp --restore` with a cut-off call that changes things): the
++		// model answers the failed batch instead of its calls running again.
++		const replay = options?.toolReplay !== false;
+ 		if (activeTurnEnd !== undefined) {
+-			const replayStart = toolReplayStart(messages);
++			const replayStart = replay ? toolReplayStart(messages) : undefined;
+ 			if (replayStart !== undefined) {
+ 				await this.#stripForToolReplay(messages, replayStart);
+ 			} else {
+@@ -3529,7 +3546,7 @@
+ 			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
+ 			// The boundary is already gone from active context; when the intact
+ 			// failed batch is still the tail, replay the tools directly.
+-			const replayStart = toolReplayStart(messages);
++			const replayStart = replay ? toolReplayStart(messages) : undefined;
+ 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+ 		}
+ 
+diff -ru a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
+--- a/packages/coding-agent/src/task/restore.ts	2026-12-11 22:17:04.620480080 +0700
++++ b/packages/coding-agent/src/task/restore.ts	2026-12-11 23:04:18.568856737 +0700
+@@ -50,7 +50,7 @@
+  */
+ export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
+ 	const subagents = await restoreSubagents(session, options);
+-	const turn = await session.restoreInterruptedTurn();
++	const turn = await session.restoreInterruptedTurn({ revivedSubagents: subagents });
+ 	return { turn, subagents };
+ }
+ 
+diff -ru a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/coding-agent/test/agent-session-restore.test.ts
+--- a/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 22:35:45.005995708 +0700
++++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 23:13:42.118652647 +0700
+@@ -43,12 +43,13 @@
+ 
+ const probeSchema = type({ value: "string" });
+ 
+-/** A `probe` tool recording each run's `value` in `executed`. */
+-function probeTool(executed: string[]): AgentTool {
++/** A `probe` tool recording each run's `value` in `executed` (read-tier unless `tier` says otherwise). */
++function probeTool(executed: string[], tier: "read" | "exec" = "read"): AgentTool {
+ 	const tool: AgentTool<typeof probeSchema, { value: string }> = {
+-		name: "probe",
++		name: "grep",
+ 		label: "Probe",
+ 		description: "Probe tool",
++		approval: tier,
+ 		parameters: probeSchema,
+ 		async execute(_toolCallId, params) {
+ 			executed.push(params.value);
+@@ -144,7 +145,7 @@
+ 			[
+ 				{ role: "user", content: "run the probe", timestamp: Date.now() },
+ 				assistant(model, {
+-					content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
++					content: [{ type: "toolCall", id: "call_1", name: "grep", arguments: { value: "again" } }],
+ 					stopReason: "toolUse",
+ 				}),
+ 			],
+@@ -161,6 +162,93 @@
+ 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
+ 	});
+ 
++	it("never runs a cut-off call that changes things again: the model is told and goes on (afk patch)", async () => {
++		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
++		for (const recorded of [false, true]) {
++			const executed: string[] = [];
++			const persisted: Message[] = [
++				{ role: "user", content: "run the probe", timestamp: Date.now() },
++				assistant(model, {
++					content: [{ type: "toolCall", id: "call_1", name: "grep", arguments: { value: "rm -rf x" } }],
++					stopReason: "toolUse",
++				}),
++			];
++			const { session, mock } = reopen(
++				model,
++				recorded ? closedByExitRecovery(persisted) : persisted,
++				[probeTool(executed, "exec")],
++				[{ content: ["checked, going on"], stopReason: "stop" }],
++			);
++			await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
++			await session.waitForIdle();
++			expect({ recorded, executed }).toEqual({ recorded, executed: [] });
++			expect(mock.calls.length).toBe(1);
++			const sent = JSON.stringify(mock.calls[0]);
++			expect(sent).toContain("[restart]");
++			expect(sent).toContain("NOT run again");
++			expect(sent).toContain("its outcome is unknown");
++			const last = session.agent.state.messages.at(-1);
++			expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "checked, going on" });
++			// the notice is part of the transcript, so a later restart does not replay the call either
++			expect(session.sessionManager.getBranch().some(e => e.type === "message" && JSON.stringify(e.message).includes("NOT run again"))).toBe(true);
++			await session.dispose();
++		}
++		session = undefined;
++	});
++
++	it("a cut-off batch with a call that changes things replays none of it, the read-only ones neither", async () => {
++		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
++		const reads: string[] = [];
++		const writes: string[] = [];
++		const write = { ...probeTool(writes, "exec"), name: "write_probe" } as AgentTool;
++		const { session, mock } = reopen(
++			model,
++			[
++				{ role: "user", content: "both", timestamp: Date.now() },
++				assistant(model, {
++					content: [
++						{ type: "toolCall", id: "call_r", name: "grep", arguments: { value: "r" } },
++						{ type: "toolCall", id: "call_w", name: "write_probe", arguments: { value: "w" } },
++					],
++					stopReason: "toolUse",
++				}),
++			],
++			[probeTool(reads), write],
++			[{ content: ["ok"], stopReason: "stop" }],
++		);
++		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
++		await session.waitForIdle();
++		expect({ reads, writes }).toEqual({ reads: [], writes: [] });
++		const sent = JSON.stringify(mock.calls[0]);
++		expect(sent).toContain("write_probe");
++		expect(mock.calls.length).toBe(1);
++	});
++
++	it("does not replay a read-tier tool that writes state (todo) either (afk patch)", async () => {
++		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
++		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
++		const executed: string[] = [];
++		const todo = { ...probeTool(executed), name: "todo" } as AgentTool;
++		const { session, mock } = reopen(
++			model,
++			[
++				{ role: "user", content: "track it", timestamp: Date.now() },
++				assistant(model, {
++					content: [{ type: "toolCall", id: "call_t", name: "todo", arguments: { value: "t" } }],
++					stopReason: "toolUse",
++				}),
++			],
++			[todo],
++			[{ content: ["ok"], stopReason: "stop" }],
++		);
++		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
++		await session.waitForIdle();
++		expect(executed).toEqual([]);
++		expect(JSON.stringify(mock.calls[0])).toContain("NOT run again");
++	});
++
+ 	it("goes on with a turn exit recovery closed when the eval state snapshot follows it (#16195)", async () => {
+ 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+ 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+@@ -194,7 +282,7 @@
+ 				assistant(model, { content: [{ type: "text", text: "evaluated" }] }),
+ 				{ role: "user", content: "run the probe", timestamp: Date.now() },
+ 				assistant(model, {
+-					content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
++					content: [{ type: "toolCall", id: "call_1", name: "grep", arguments: { value: "again" } }],
+ 					stopReason: "toolUse",
+ 				}),
+ 			]),
+@@ -274,9 +362,10 @@
+ 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+ 		let started = Promise.withResolvers<void>();
+ 		const hang: AgentTool<typeof probeSchema> = {
+-			name: "probe",
++			name: "grep",
+ 			label: "Probe",
+ 			description: "Probe tool",
++			approval: "read",
+ 			parameters: probeSchema,
+ 			async execute(_toolCallId, _params, signal) {
+ 				started.resolve();
+@@ -293,7 +382,7 @@
+ 			model,
+ 			sessionManager,
+ 			[hang as AgentTool],
+-			[{ content: [{ type: "toolCall", name: "probe", arguments: { value: "again" } }] }],
++			[{ content: [{ type: "toolCall", name: "grep", arguments: { value: "again" } }] }],
+ 		).session;
+ 		const running = first.prompt("run the probe").catch(() => {});
+ 		await started.promise;
+@@ -326,13 +415,13 @@
+ 		const interrupted: Message[] = [
+ 			{ role: "user", content: "run the probe", timestamp: Date.now() },
+ 			assistant(model, {
+-				content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "x" } }],
++				content: [{ type: "toolCall", id: "call_1", name: "grep", arguments: { value: "x" } }],
+ 				stopReason: "toolUse",
+ 			}),
+ 			{
+ 				role: "toolResult",
+ 				toolCallId: "call_1",
+-				toolName: "probe",
++				toolName: "grep",
+ 				content: [{ type: "text", text: "Execution interrupted" }],
+ 				isError: true,
+ 				timestamp: Date.now(),
