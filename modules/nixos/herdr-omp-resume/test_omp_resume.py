@@ -608,6 +608,25 @@ class Case(unittest.TestCase):
                     text("assistant", "waiting", stopReason="stop"), exit_()], p)
         self.assertEqual([j[0] for j in o.lost_jobs(o.read_entries(p))], ["B2"])
 
+    def test_task_jobs_carry_their_agent_id(self):
+        # Worker's job id collided (Worker-1); Worker-2 is another agent of the same kind
+        one = result("task", "Spawned", id_="c5", **{
+            "async": {"state": "running", "jobId": "Worker-1", "type": "task"},
+            "progress": [{"id": "Worker", "status": "running", "task": "one"}]})
+        two = result("task", "Spawned", id_="c6", **{
+            "async": {"state": "running", "jobId": "Worker-2", "type": "task"},
+            "progress": [{"id": "Worker-2", "status": "running", "task": "two"}]})
+        p = os.path.join(self.dir, "r.jsonl")
+        self.write([text("user", "fan out"), call("task", id_="c5"), one, call("task", id_="c6"), two,
+                    text("assistant", "waiting", stopReason="stop"), exit_()], p)
+        jobs = o.lost_jobs(o.read_entries(p))
+        self.assertEqual([(j[0], j[3]) for j in jobs], [("Worker-1", "Worker"), ("Worker-2", "Worker-2")])
+        state = {"mode": "busy", "reasons": [], "jobs": jobs, "pending": [], "replay": [],
+                 "subagents": [("Worker", p, True, [], True), ("Worker-2", p, False, [], True)]}
+        n = o.notice(state, p, "restore", safe_restore=True)
+        self.assertIn("`Worker-1`: one (revived", n)
+        self.assertIn("`Worker-2`: two (lost", n)
+
     def test_normal_exit_loses_nothing(self):
         p = os.path.join(self.dir, "r.jsonl")
         self.write([text("user", "task"), call("eval", code="sleep"), bg("bg_1"),

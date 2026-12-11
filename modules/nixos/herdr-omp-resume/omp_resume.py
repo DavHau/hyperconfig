@@ -204,12 +204,21 @@ def lost_jobs(entries):
         if e["kind"] == "message" and e["role"] == "toolResult":
             a = details.get("async")
             if isinstance(a, dict) and a.get("state") == "running" and isinstance(a.get("jobId"), str):
-                running[a["jobId"]] = (a.get("type") or e.get("tool") or "job", label_of(e))
-                # a task call that started several background subagents names only the first in `async`
+                # a task call that started several background subagents names only the first in `async`;
+                # each one is tracked by its agent id, the first one's job id may carry a collision suffix
+                active = [sp["id"] for sp in details.get("progress") or []
+                          if isinstance(sp, dict) and isinstance(sp.get("id"), str)
+                          and sp.get("status") in ("pending", "running")]
+                typ = a.get("type") or e.get("tool") or "job"
+                primary = None
+                if typ == "task":
+                    primary = next((i for i in active if i == a["jobId"]),
+                                   next((i for i in active if i == re.sub(r"-\d+$", "", a["jobId"])), None))
+                running[a["jobId"]] = (typ, label_of(e), primary)
                 for sp in details.get("progress") or []:
-                    if (isinstance(sp, dict) and isinstance(sp.get("id"), str) and sp["id"] != a["jobId"]
+                    if (isinstance(sp, dict) and isinstance(sp.get("id"), str) and sp["id"] != primary
                             and sp.get("status") in ("pending", "running")):
-                        running[sp["id"]] = ("task", re.sub(r"\s+", " ", str(sp.get("task") or ""))[:160])
+                        running[sp["id"]] = ("task", re.sub(r"\s+", " ", str(sp.get("task") or ""))[:160], sp["id"])
                 continue
         if not running:
             continue
@@ -217,8 +226,11 @@ def lost_jobs(entries):
         proc = details.get("proc") if isinstance(details.get("proc"), dict) else {}
         for j in [*(details.get("jobs") or []), *(proc.get("jobs") or []), *(proc.get("cancelled") or [])]:
             jid = j.get("jobId", j.get("id")) if isinstance(j, dict) else None
-            if jid in running and j.get("status") != "running":
-                running.pop(jid)
+            if isinstance(j, dict) and j.get("status") != "running":
+                # a fan-out subagent is tracked by its agent id, its result names its (maybe suffixed) job id
+                for k in (jid, j.get("agentId")):
+                    if isinstance(k, str):
+                        running.pop(k, None)
         if e["kind"] == "custom" or (e["kind"] == "message" and e["role"] == "toolResult"):
             text = text_of(e)
             for jid in [j for j in running if j in text]:
@@ -226,7 +238,7 @@ def lost_jobs(entries):
                     if SETTLED.search(text[m.end():m.end() + 200]):
                         running.pop(jid, None)
                         break
-    return [(i, t, lbl) for i, (t, lbl) in (running if after_exit else at_exit).items()]
+    return [(i, t, lbl, agent) for i, (t, lbl, agent) in (running if after_exit else at_exit).items()]
 
 
 def waiting_on_lost_jobs(entries):
@@ -583,9 +595,10 @@ def notice(state, path, action, safe_restore=False):
         lines.append(f"- {r}")
     for c in state["pending"][:MAX_LIST]:
         lines.append(f"- interrupted tool call: {describe_call(c)}")
-    for i, t, lbl in state["jobs"][:MAX_LIST]:
+    for i, t, lbl, agent in state["jobs"][:MAX_LIST]:
         lbl = re.sub(r"\s+", " ", lbl).strip()[:160]
-        fate = "revived: its subagent continues, wait for it" if i in revived else "lost: not running any more"
+        fate = ("revived: its subagent continues, wait for it" if t == "task" and (agent or i) in revived
+                else "lost: not running any more")
         lines.append(f"- background {t} job `{i}`" + (f": {lbl}" if lbl else "") + f" ({fate})")
     if len(state["jobs"]) > MAX_LIST:
         lines.append(f"- ... and {len(state['jobs']) - MAX_LIST} more background jobs")

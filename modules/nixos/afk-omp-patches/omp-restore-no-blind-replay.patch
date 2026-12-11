@@ -1,6 +1,6 @@
 diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
 --- a/packages/coding-agent/src/session/agent-session.ts	2026-12-11 22:17:04.607479838 +0700
-+++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-12 02:12:41.256238138 +0700
++++ b/packages/coding-agent/src/session/agent-session.ts	2026-12-12 02:43:33.344930153 +0700
 @@ -239,7 +239,7 @@
  } from "@oh-my-pi/pi-tui/thinking";
  import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
@@ -102,7 +102,7 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  const SESSION_STOP_CONTINUATION_CAP = 8;
  /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
  const DEFERRED_TITLE_MIN_WORDS = 40;
-@@ -13493,9 +13563,31 @@
+@@ -13493,9 +13563,30 @@
  	 * @returns whether a continuation was scheduled; false while a turn runs, without
  	 * a model, or with nothing left unfinished.
  	 */
@@ -117,9 +117,8 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
 +		if (this.isStreaming) return false;
 +		// Jobs of subagents this restore revives are not lost: their results arrive and wake the turn.
 +		const revived = new Set(options?.revivedSubagents ?? []);
-+		// (a collided job id is suffixed, `Foo-2`, while its agent id stays `Foo`)
-+		const notRevived = (job: LostAsyncJob) =>
-+			!(job.type === "task" && (revived.has(job.jobId) || revived.has(job.jobId.replace(/-\d+$/, ""))));
++		// (a collided job id is suffixed, `Foo-2`, while its agent id stays `Foo`; `Foo-2` is also another agent's id)
++		const notRevived = (job: LostAsyncJob) => !(job.type === "task" && revived.has(job.agentId ?? job.jobId));
 +		if (!hasRestorableTurn(branch)) {
 +			const lost = (options?.lostJobs ? waitingOnLostAsyncJobs(branch) : []).filter(notRevived);
 +			if (lost.length === 0 || !this.model) return false;
@@ -136,7 +135,7 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  		const model = this.model;
  		if (!model) return false;
  		const abort = createInterruptedTurnAbortMessage(
-@@ -13508,7 +13600,53 @@
+@@ -13508,7 +13599,53 @@
  			this.sessionManager.appendMessage(abort);
  			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
  		}
@@ -193,8 +192,8 @@ diff -ruN a/packages/coding-agent/src/session/agent-session.ts b/packages/coding
  	// =========================================================================
 diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/coding-agent/src/session/exit-diagnostics.ts
 --- a/packages/coding-agent/src/session/exit-diagnostics.ts	2026-12-12 01:19:32.010918761 +0700
-+++ b/packages/coding-agent/src/session/exit-diagnostics.ts	2026-12-12 02:11:47.498172613 +0700
-@@ -172,6 +172,155 @@
++++ b/packages/coding-agent/src/session/exit-diagnostics.ts	2026-12-12 02:43:33.346930202 +0700
+@@ -172,6 +172,167 @@
  	return { tail, previousAssistant, recordedAt: exit.recordedAt };
  }
  
@@ -216,6 +215,8 @@ diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/cod
 +	type: string;
 +	/** What the job ran: the starting call's title, command or path, when it had one. */
 +	label?: string;
++	/** A task job's subagent (its agent id; the job id can be suffixed, `Foo-2`, on a collision). */
++	agentId?: string;
 +}
 +
 +/**
@@ -275,21 +276,28 @@ diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/cod
 +			if (isObject(async) && typeof async.jobId === "string") {
 +				// a task call that started several background subagents names only the first in `async`;
 +				// each one's job (its agent id) is still running until its own result arrives
-+				const spawned =
++				const active =
 +					async.state === "running" && isObject(details) && Array.isArray(details.progress)
 +						? details.progress.filter(
-+								(spawn): spawn is Record<string, unknown> =>
++								(spawn): spawn is Record<string, unknown> & { id: string } =>
 +									isObject(spawn) &&
 +									typeof spawn.id === "string" &&
-+									spawn.id !== async.jobId &&
 +									(spawn.status === "pending" || spawn.status === "running"),
 +							)
 +						: [];
-+				for (const spawn of spawned) {
++				// the first one's agent: its job id, or that id without a collision suffix
++				const primaryAgent =
++					async.type === "task" || message.toolName === "task"
++						? (active.find(spawn => spawn.id === async.jobId) ??
++							active.find(spawn => spawn.id === (async.jobId as string).replace(/-\d+$/, "")))?.id
++						: undefined;
++				for (const spawn of active) {
++					if (spawn.id === primaryAgent) continue;
 +					const task = typeof spawn.task === "string" ? spawn.task : undefined;
-+					running.set(spawn.id as string, {
-+						jobId: spawn.id as string,
++					running.set(spawn.id, {
++						jobId: spawn.id,
 +						type: "task",
++						agentId: spawn.id,
 +						...(task ? { label: task.replace(/\s+/g, " ").slice(0, 160) } : {}),
 +					});
 +				}
@@ -303,6 +311,7 @@ diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/cod
 +						jobId: async.jobId,
 +						type: typeof async.type === "string" ? async.type : message.toolName,
 +						...(label ? { label: label.replace(/\s+/g, " ").slice(0, 160) } : {}),
++						...(primaryAgent ? { agentId: primaryAgent } : {}),
 +					});
 +				} else {
 +					running.delete(async.jobId);
@@ -324,6 +333,8 @@ diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/cod
 +			// `async-result` rows carry `jobId`, `wait`/`cancel` snapshots `id`
 +			const id = typeof job.jobId === "string" ? job.jobId : typeof job.id === "string" ? job.id : undefined;
 +			if (id) running.delete(id);
++			// a fan-out subagent is tracked by its agent id, its result names its (maybe suffixed) job id
++			if (typeof job.agentId === "string") running.delete(job.agentId);
 +		}
 +	}
 +	return [...(afterExit ? running : atExit).values()];
@@ -352,7 +363,7 @@ diff -ruN a/packages/coding-agent/src/session/exit-diagnostics.ts b/packages/cod
  	return (
 diff -ruN a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
 --- a/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:17:04.614479968 +0700
-+++ b/packages/coding-agent/src/session/turn-recovery.ts	2026-12-11 22:59:04.538778304 +0700
++++ b/packages/coding-agent/src/session/turn-recovery.ts	2026-12-12 02:43:33.349930276 +0700
 @@ -14,6 +14,7 @@
  	Model,
  	ModelUsageHealth,
@@ -411,7 +422,7 @@ diff -ruN a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding
  
 diff -ruN a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
 --- a/packages/coding-agent/src/task/executor.ts	2026-12-12 01:19:32.020918943 +0700
-+++ b/packages/coding-agent/src/task/executor.ts	2026-12-12 01:49:12.117469132 +0700
++++ b/packages/coding-agent/src/task/executor.ts	2026-12-12 02:43:33.352930349 +0700
 @@ -2593,6 +2593,8 @@
  		onPromptBusy?: () => Promise<void>;
  		/** Go on with the interrupted turn instead of sending `task`, which only labels the run. */
@@ -462,7 +473,7 @@ diff -ruN a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/s
  				onPromptBusy: async () => {
 diff -ruN a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
 --- a/packages/coding-agent/src/task/restore.ts	2026-12-11 22:17:04.620480080 +0700
-+++ b/packages/coding-agent/src/task/restore.ts	2026-12-12 01:49:12.117469132 +0700
++++ b/packages/coding-agent/src/task/restore.ts	2026-12-12 02:43:33.354930397 +0700
 @@ -4,7 +4,8 @@
   * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
   *
@@ -531,7 +542,7 @@ diff -ruN a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/sr
  					workPoolYieldItems: init.workPoolYieldItems,
 diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/coding-agent/test/agent-session-restore.test.ts
 --- a/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-11 22:35:45.005995708 +0700
-+++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-12 00:54:12.237550663 +0700
++++ b/packages/coding-agent/test/agent-session-restore.test.ts	2026-12-12 02:43:33.356930446 +0700
 @@ -43,12 +43,13 @@
  
  const probeSchema = type({ value: "string" });
@@ -758,8 +769,8 @@ diff -ruN a/packages/coding-agent/test/agent-session-restore.test.ts b/packages/
  				timestamp: Date.now(),
 diff -ruN a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts
 --- a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	1970-01-01 07:00:00.000000000 +0700
-+++ b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	2026-12-12 02:12:02.757475148 +0700
-@@ -0,0 +1,533 @@
++++ b/packages/coding-agent/test/task/restore-no-blind-replay.test.ts	2026-12-12 02:43:33.358930495 +0700
+@@ -0,0 +1,571 @@
 +/**
 + * `omp --restore` for a subagent a restart cut off mid call that changes things
 + * (afk patch omp-restore-no-blind-replay): revived from its own transcript, the
@@ -1187,6 +1198,44 @@ diff -ruN a/packages/coding-agent/test/task/restore-no-blind-replay.test.ts b/pa
 +		["exit", "signal"],
 +	]);
 +	expect(ids(waitingOnLostAsyncJobs(fanOut))).toEqual(["B2"]);
++});
++
++it("lostAsyncJobs: a task job carries its agent id, so a suffixed job id is never taken for another agent", () => {
++	// Worker's job id collided (Worker-1); Worker-2 is another agent of the same kind
++	const jobs = lostAsyncJobs(
++		branch([
++			["user", "fan out"],
++			["call", "c6", "task"],
++			[
++				"result",
++				"c6",
++				"task",
++				{
++					async: { state: "running", jobId: "Worker-1", type: "task" },
++					progress: [{ id: "Worker", status: "running", task: "one" }],
++				},
++			],
++			["call", "c7", "task"],
++			[
++				"result",
++				"c7",
++				"task",
++				{
++					async: { state: "running", jobId: "Worker-2", type: "task" },
++					progress: [{ id: "Worker-2", status: "running", task: "two" }],
++				},
++			],
++			["reply", "waiting"],
++			["exit", "signal"],
++		]),
++	);
++	expect(jobs.map(job => [job.jobId, job.agentId])).toEqual([
++		["Worker-1", "Worker"],
++		["Worker-2", "Worker-2"],
++	]);
++	// what restoreInterruptedTurn keeps with Worker revived: Worker-2 is still reported lost
++	const revived = new Set(["Worker"]);
++	expect(jobs.filter(job => !revived.has(job.agentId ?? job.jobId)).map(job => job.jobId)).toEqual(["Worker-2"]);
 +});
 +
 +it("lostAsyncJobs: two stops in a row with no work between keep what the first one lost; a [restart] message clears it", () => {
