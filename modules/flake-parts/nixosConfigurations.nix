@@ -229,7 +229,11 @@ in {
             dave-backup = {
               module.name = "borgbackup";
               module.input = "clan-core";
-              roles.server.machines.nas = {};
+              # nas.d (yggdrasil), not `nas` (192.168.194.2 on the old
+              # zerotier net af415e486f4514ce, whose external controller
+              # denies som since som's 2026-12-11 reboot). Same server,
+              # same key.
+              roles.server.machines.nas.settings.address = "nas.d";
               roles.client.machines.amy = {};
               # som: the hermes agents' homes and state, nightly
               # (modules/nixos/hermes-agents-backup).

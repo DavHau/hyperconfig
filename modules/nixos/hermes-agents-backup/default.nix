@@ -28,7 +28,7 @@
   the 02:30 / weekend 03:30 security jobs, before the users' day.
 
   Restore (on som as root; bash, root's login shell is fish):
-  - Repo: BORG_REPO=borg@nas:. (nas's authorized_keys command pins
+  - Repo: BORG_REPO=borg@nas.d:. (nas's authorized_keys command pins
     it to /pool11/enc/clan-backup/som behind enc-guard: the enc dataset
     must be unlocked). `borg-job-nas` (in the system PATH)
     is borg with the job's env: BORG_RSH uses the ssh key of clan var
