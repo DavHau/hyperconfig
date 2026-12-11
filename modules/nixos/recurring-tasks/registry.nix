@@ -50,7 +50,10 @@ in
   # for: main's nixpkgs no older than a week.
   nixpkgs-bump = infraSpace // {
     unit = "nixpkgs-bump.service";
-    runSlo = h 26;
+    # A run may take up to its 16 h timeout (2026-12-11 01:32 to
+    # 2026-12-12 04:19 = 26.8 h between successes, both healthy): a day plus
+    # that timeout, plus the timer's 15 min jitter.
+    runSlo = h 24 + h 16 + h 1;
     result = {
       command = lockAge "nixpkgs";
       slo = d 7;
