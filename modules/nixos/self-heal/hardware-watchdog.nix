@@ -24,8 +24,9 @@
 #
 # Suspend: PID 1 is frozen, so nobody pings while asleep. iTCO stops its
 # timer for s2idle (iTCO_wdt_suspend_noirq) and the firmware stops it for
-# S3. Hibernation (iTCO keeps counting) is impossible fleet-wide: no swap
-# device or resumeDevice. sp5100_tco has no suspend hooks, so an AMD laptop
+# S3. Hibernation (iTCO keeps counting) is impossible fleet-wide: no
+# resumeDevice, and som's only disk swap has a random key per boot
+# (machines/som/swap.nix). sp5100_tco has no suspend hooks, so an AMD laptop
 # in s2idle could be reset by a counter nobody pings. amy and joy run without
 # it anyway: unattended reboots are off on them (hyper.selfHeal.unattendedReboot,
 # their disks ask for a passphrase at boot), and vit (never sleeps) keeps it.

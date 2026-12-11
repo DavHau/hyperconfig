@@ -32,6 +32,7 @@
     ./storage.nix
     ./self-heal.nix
     ./memory-priorities.nix
+    ./swap.nix
     ./v6-fallback.nix
     ../../modules/nixos/vault-nfs-client.nix
     ../../modules/nixos/users/hsjobeki-vault.nix
