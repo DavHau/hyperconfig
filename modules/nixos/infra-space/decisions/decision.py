@@ -665,6 +665,8 @@ class Store:
                 if not isinstance(obj, dict):
                     raise Fail("not a JSON object")
                 if obj.get("kind") == "notice":
+                    # never `about` from the inbox (untrusted writers): only
+                    # the CLI settles a job's failure in the brief
                     self.add_notice(obj.get("text"), obj.get("source") or obj.get("source job") or by)
                     continue
                 if obj.get("kind") == "work":
@@ -707,12 +709,14 @@ class Store:
     def notices_path(self):
         return os.path.join(self.dir, "notices.jsonl")
 
-    def add_notice(self, text, source):
+    def add_notice(self, text, source, about=None):
         text = clean(text, "short")
         if not text:
             raise Fail("a notice needs a text")
         source = clean(source, "title")
-        digest = hashlib.sha256(f"{source}\0{text}".encode()).hexdigest()[:16]
+        about = clean(about, "title") if about else None
+        key = f"{source}\0{about}\0{text}" if about else f"{source}\0{text}"
+        digest = hashlib.sha256(key.encode()).hexdigest()[:16]
         for old in self.notices():
             # the same notice still unsent (an inbox re-ingested after a
             # crash, a job filing twice): one line in the brief is enough
@@ -722,6 +726,10 @@ class Store:
         if os.path.exists(path) and os.path.getsize(path) > INBOX_MAX_BYTES:
             raise Fail("too many unsent notices")
         n = {"id": f"N{time.time_ns()}", "hash": digest, "at": now(), "source": source, "text": text}
+        if about:
+            # the job this line settles (job-doctor's repair report): the
+            # brief drops that job's raw failure notice and line for it
+            n["about"] = about
         with open(path, "a") as f:
             f.write(json.dumps(n, ensure_ascii=False) + "\n")
         self.log("notice", n["id"], n["source"], text=text)
@@ -842,6 +850,22 @@ def job_failed(log_dir, tag, ok, at=None):
     return not bump_running(log_dir)
 
 
+def settled_run(log_dir, settled_at):
+    """True when a settling notice (job-doctor's) came after the job's
+    newest run started: that run's failure is already told."""
+    if settled_at is None:
+        return False
+    try:
+        names = [m.group(1) for m in map(LOG_NAME_RE.fullmatch, os.listdir(log_dir)) if m]
+    except OSError:
+        return True
+    if not names:
+        return True
+    newest = datetime.strptime(max(names), "%Y-%m-%dT%H%M").replace(tzinfo=timezone.utc)
+    # minute precision: a re-run started in the settling minute is newer
+    return newest + timedelta(minutes=1) <= settled_at
+
+
 def bump_running(log_dir):
     try:
         fd = os.open(os.path.join(log_dir, ".lock"), os.O_RDONLY)
@@ -937,6 +961,26 @@ def brief(store, digest, at=None, digest_failed=False, bump_log_dir=None, recurr
     n_unsorted = sum(1 for d in store.all() if unsorted(d))
     n_work = sum(1 for d in store.all() if d["status"] == "work")
     notices = store.notices()
+    # Jobs a later notice settles (job-doctor: "fixed" or "still broken",
+    # `notice --about <job>`): their raw "<job> failed on ..." notice
+    # (./agent-job.nix's OnFailure=) and failed-run line are left out, so
+    # the brief says each failure once; the dropped notices count as shown.
+    # Only settling notices shown today count, and only for what failed
+    # before them: a failure after the repair is still said.
+    settled = {}
+    for n in notices[:BRIEF_NOTICES]:
+        t = parse_time(n.get("at") or "")
+        if isinstance(n.get("about"), str) and t and (n["about"] not in settled or t > settled[n["about"]]):
+            settled[n["about"]] = t
+
+    def is_raw(n):
+        src, t = n.get("source"), parse_time(n.get("at") or "")
+        if n.get("about") or src not in settled or t is None or t > settled[src]:
+            return False
+        return str(n.get("text", "")).startswith(f"{src} failed")
+
+    raw = [n for n in notices if is_raw(n)]
+    notices = [n for n in notices if n not in raw]
     warnings = digest_lines(digest)
     parts = []
     if open_:
@@ -972,12 +1016,13 @@ def brief(store, digest, at=None, digest_failed=False, bump_log_dir=None, recurr
         if parts:
             parts.append("")
         parts.append("The warning digest could not be read today (check Grafana).")
-    if bump_log_dir and bump_failed(bump_log_dir, at):
+    if bump_log_dir and not settled_run(bump_log_dir, settled.get("nixpkgs-bump")) and bump_failed(bump_log_dir, at):
         if parts:
             parts.append("")
         parts.append("Nightly nixpkgs bump failed last night (~/nixpkgs-bump in infra-space).")
     for j in jobs or []:
-        if j["logDir"] == bump_log_dir or not job_failed(j["logDir"], j["verdictTag"], j["okVerdicts"], at):
+        if j["logDir"] == bump_log_dir or settled_run(j["logDir"], settled.get(j["name"])) \
+                or not job_failed(j["logDir"], j["verdictTag"], j["okVerdicts"], at):
             continue
         if parts:
             parts.append("")
@@ -996,7 +1041,7 @@ def brief(store, digest, at=None, digest_failed=False, bump_log_dir=None, recurr
         parts.extend(f"- {clean(n['text'], 'short')}" for n in shown_notices)
         if len(notices) > BRIEF_NOTICES:
             parts.append(f"- +{len(notices) - BRIEF_NOTICES} more (tomorrow, or: decision notice --list)")
-    return "\n".join(parts), [n.get("id") for n in shown_notices]
+    return "\n".join(parts), [n.get("id") for n in shown_notices + raw]
 
 
 def digest_lines(digest):
@@ -1156,6 +1201,8 @@ def main(argv=None, store_dir=DIR):
     no = sub.add_parser("notice", help="a line for the next morning brief (e.g. a service taken down)")
     no.add_argument("text", nargs="?")
     no.add_argument("--source", default=None)
+    no.add_argument("--about", default=None, metavar="JOB",
+                    help="the job this line settles (job-doctor): the brief then leaves out JOB's own failure notice and line")
     no.add_argument("--sent", nargs="+", metavar="ID", help="drop these notices (the brief went out)")
     no.add_argument("--list", action="store_true")
 
@@ -1462,7 +1509,7 @@ def run(st, args, by, ingested):
             return 0
         if not args.text:
             raise Fail("notice: give the text")
-        print(st.add_notice(args.text, args.source or by)["id"], file=out)
+        print(st.add_notice(args.text, args.source or by, args.about)["id"], file=out)
         return 0
 
     if args.cmd == "brief":

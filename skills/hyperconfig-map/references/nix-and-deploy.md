@@ -75,3 +75,16 @@ the bump and cve-watch (After=, their locks); they share
 `decision notice` per change, keep `~/<job>/notes.md`. Helper
 `agent-stats` (`review-jobs/agent_stats.py`): read-only state.db
 numbers; on som `ssh som.d python3 - --som < $(command -v agent-stats)`.
+
+## Failed jobs repaired: `modules/nixos/infra-space/job-doctor.nix`
+Detector `job-doctor-scan` (`job-doctor/jobdoctor.py`, tested at build):
+the guest's failed units, stale recurring tasks (edi's
+`recurring-json`), Dave's own agents' hermes cron jobs on som
+(`infraSpace.jobDoctor.cronHomes`, read-only over ssh). Trigger
+`job-doctor-trigger` (every agent job's OnFailure= + every 15 min;
+new failures only, 30 min gap, 4/day, never its own units; state
+`~/job-doctor/trigger-state.json`) starts the agent job `job-doctor`
+(also daily 07:00 +07), skill `job-doctor/SKILL.md`: diagnose, fix or
+re-run, verify, `decision notice --source job-doctor --about <job>`;
+the brief then drops that job's raw failure line. Notes
+`~/job-doctor/notes.md`.

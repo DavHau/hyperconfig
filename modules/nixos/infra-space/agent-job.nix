@@ -61,7 +61,8 @@
   Failures: the unit fails (journal, `systemctl --failed` in the guest;
   a stale recurring task once ../recurring-tasks/registry.nix lists it,
   read from som's host), OnFailure= files `decision notice "<name> failed, see <log>"`
-  for the 09:00 brief, and the job registers itself in
+  for the 09:00 brief (and ./job-doctor.nix adds its debounced trigger,
+  which has the agent repair it), and the job registers itself in
   `infraSpace.agentJobs` (log dir, verdict tag, ok verdicts), from which
   the brief also reports a failed or crashed last run (./decisions.nix).
 

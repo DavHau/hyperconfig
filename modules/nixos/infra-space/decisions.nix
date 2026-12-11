@@ -33,7 +33,9 @@
       content). Caps: 200 pending decisions, log.jsonl
       rotated at 4 MiB. The store path is fixed at build (no --dir).
       notices.jsonl holds one-off lines for the next brief (a service
-      the CVE watch took down).
+      the CVE watch took down); a notice `--about <job>` (job-doctor's
+      repair report, ./job-doctor.nix) settles that job: the brief drops
+      its raw failure notice and failed-run line.
     - decisions-curate.timer, 08:00 Asia/Bangkok: the agent with
       ./decisions/curate/SKILL.md, unattended (challenges every open
       decision daily: hands work items back, verifies "only Dave can"

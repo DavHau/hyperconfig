@@ -134,6 +134,10 @@ the named owner and leave the copies to their unification.
   infra, one skill `SKILL.md` (`weekly-review`: measure, fix + deploy or
   ignore, notes in `~/<job>/notes.md`); helper `agent-stats`
   (state.db numbers, `--sample` reads calls in context).
+- failed scheduled jobs (agent jobs, recurring tasks, Dave's hermes
+  crons) noticed and repaired: `infra-space/job-doctor{.nix,/}`
+  (detector `job-doctor-scan`, debounced trigger on failure, agent job
+  daily 07:00 Asia/Bangkok, skill `job-doctor`).
 - skills shipped to agents: infra-space `infra-space/hermes.nix`
   (`nixSkills`), som agents `machines/som/hermes-agents.nix` (`skillDirs`),
   afk `hyper.afk.extraSkills`, personal `modules/nixos/skills/`.

@@ -236,7 +236,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
-- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
+- modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
@@ -250,6 +250,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/infra-space/default.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
 - modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
+- modules/nixos/infra-space/job-doctor.nix — job-doctor: notices automatically that a scheduled job failed and has the infra agent fix it, without Dave (2026-12-11:… <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
 - modules/nixos/infra-space/nix-slots-test.nix — ./nix-slots.nix with a stub nix and 3 slots, no VM: <- flake.nix
 - modules/nixos/infra-space/nix-slots.nix — The `nix` on infra-space's PATH: <- m/infra-space/guest.nix, m/infra-space/nix-slots-test.nix
@@ -261,16 +262,19 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
-- modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix
+- modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix
 - modules/nixos/infra-space/auto-deploy/test.nix — auto-deploy.sh's reboot guard (can_auto_unlock) with ssh and nix stubbed: <- flake.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix
+- modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix
 - modules/nixos/infra-space/decisions/curate/SKILL.md — The daily 08:00 curation of the decision registry - challenge every open item (does it really need Dave?), hand work ite <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/hermes-skill/SKILL.md — Manage Dave's NixOS fleet from infra-space - change hyperconfig, push it, deploy machines with clan, reach the other inf <- m/infra-space/agent-tools.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix
+- modules/nixos/infra-space/job-doctor/SKILL.md — Repairs the fleet's failed scheduled jobs unattended - infra-space agent jobs, recurring tasks, Dave's own hermes cron j <- m/infra-space/hermes.nix, m/infra-space/job-doctor.nix
+- modules/nixos/infra-space/job-doctor/jobdoctor.py — - <- m/infra-space/job-doctor.nix
+- modules/nixos/infra-space/job-doctor/test_jobdoctor.py — - <- m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/nixpkgs-bump/SKILL.md — The nightly nixpkgs-unstable bump of hyperconfig - move nixpkgs and searxng, make every machine build and every check ev <- m/infra-space/hermes.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/nixpkgs-bump/busy-test.nix — ./busy.sh against a scratch state.db with hermes' two tables (only the columns it reads): <- flake.nix
 - modules/nixos/infra-space/nixpkgs-bump/busy.nix — nixpkgs-bump-busy (./busy.sh), for ../nixpkgs-bump.nix (the unit's no-overlap check) and ./busy-test.nix. <- m/infra-space/nixpkgs-bump.nix, m/infra-space/nixpkgs-bump/busy-test.nix
@@ -343,7 +347,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
 - modules/nixos/porkbun-records/sync.sh — porkbun-records-sync [--dry-run] <config.json> <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/test.nix — ./default.nix against ./stub.py (porkbun's API on 127.0.0.1:8053): <- flake.nix
-- modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/infra-space/decisions.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
+- modules/nixos/recurring-tasks/default.nix — Freshness of the fleet's recurring tasks: <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/infra-space/decisions.nix, m/infra-space/job-doctor.nix, m/recurring-tasks/test.nix, m/telegram-send/default.nix
 - modules/nixos/recurring-tasks/promql.nix — The recurring-task SLO checks as PromQL, shared by the Grafana rules (../monitoring-alerts.nix) and the VM test (./test… <- m/monitoring-alerts.nix, m/recurring-tasks/default.nix, m/recurring-tasks/test.nix
 - modules/nixos/recurring-tasks/recurring_tasks.py — - <- m/recurring-tasks/default.nix
 - modules/nixos/recurring-tasks/registry.nix — The fleet's recurring tasks, as data: <- m/infra-space/agent-job.nix, m/monitoring-alerts.nix, m/recurring-tasks/default.nix

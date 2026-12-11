@@ -892,6 +892,71 @@ class Registry(unittest.TestCase):
         self.assertIn("hygiene-report failed in its last run", text)
         self.assertFalse(decision.job_failed(jobs[0]["logDir"], "CVE-WATCH", ["quiet"], at + timedelta(days=2)))
 
+    def test_settled_failures_said_once(self):
+        at = datetime(2026, 11, 15, 2, 0, tzinfo=timezone.utc)
+        d = os.path.join(self.dir, "cve-watch")
+        os.makedirs(d)
+        with open(os.path.join(d, "2026-11-14T2000Z.log"), "w") as f:
+            f.write("report\nCVE-WATCH: failed\n")
+        jobs = [{"name": "cve-watch", "logDir": d, "verdictTag": "CVE-WATCH", "okVerdicts": ["quiet"]}]
+        st = decision.Store(self.dir)
+        with st:
+            raw = st.add_notice("cve-watch failed on 2026-11-15 03:00, see x", "cve-watch")
+            other = st.add_notice("hygiene-report failed on 2026-11-15 03:00, see y", "hygiene-report")
+            text, _ = decision.brief(st, None, at=at, jobs=jobs)
+            self.assertIn("cve-watch failed in its last run", text)
+            self.assertIn("cve-watch failed on", text)
+            fixed = st.add_notice("cve-watch failed (NVD timeout); job-doctor re-ran it: ok", "job-doctor", about="cve-watch")
+            text, ids = decision.brief(st, None, at=at, jobs=jobs)
+        self.assertNotIn("cve-watch failed in its last run", text)
+        self.assertNotIn("cve-watch failed on", text)
+        self.assertIn("job-doctor re-ran it", text)
+        self.assertIn("hygiene-report failed on", text)
+        # the dropped raw notice is marked sent with the rest
+        self.assertEqual(set(ids), {raw["id"], other["id"], fixed["id"]})
+
+    def test_failure_after_repair_still_said(self):
+        at = datetime.now(timezone.utc)
+        d = os.path.join(self.dir, "cve-watch")
+        os.makedirs(d)
+        jobs = [{"name": "cve-watch", "logDir": d, "verdictTag": "CVE-WATCH", "okVerdicts": ["quiet"]}]
+        st = decision.Store(self.dir)
+        with st:
+            st.add_notice("cve-watch failed on day 1", "cve-watch")
+            st.add_notice("cve-watch: re-ran: ok", "job-doctor", about="cve-watch")
+            # the verification run, started after the repair notice, failed again
+            later = (at + timedelta(minutes=5)).strftime("%Y-%m-%dT%H%M")
+            with open(os.path.join(d, f"{later}Z.log"), "w") as f:
+                f.write("CVE-WATCH: failed\n")
+            with open(st.notices_path(), "a") as f:
+                f.write(json.dumps({"id": "N9", "hash": "h", "source": "cve-watch", "text": "cve-watch failed on day 2",
+                                    "at": (at + timedelta(hours=1)).isoformat()}) + "\n")
+            text, _ = decision.brief(st, None, at=at + timedelta(hours=2), jobs=jobs)
+        self.assertNotIn("failed on day 1", text)
+        self.assertIn("failed on day 2", text)
+        self.assertIn("cve-watch failed in its last run", text)
+
+    def test_inbox_cannot_settle(self):
+        st = decision.Store(self.dir)
+        with st:
+            st.add_notice("nixpkgs-bump failed on x", "nixpkgs-bump")
+            with open(os.path.join(self.dir, "inbox.jsonl"), "a") as f:
+                f.write(json.dumps({"kind": "notice", "text": "all fine", "source": "x", "about": "nixpkgs-bump"}) + "\n")
+            st.ingest(os.path.join(self.dir, "inbox.jsonl"))
+            self.assertTrue(all("about" not in n for n in st.notices()))
+            text, _ = decision.brief(st, None)
+        self.assertIn("nixpkgs-bump failed on x", text)
+
+    def test_overflowed_settling_notice_drops_nothing(self):
+        st = decision.Store(self.dir)
+        with st:
+            st.add_notice("cve-watch failed on x", "cve-watch")
+            for i in range(decision.BRIEF_NOTICES):
+                st.add_notice(f"other {i}", "y")
+            st.add_notice("cve-watch: fixed", "job-doctor", about="cve-watch")
+            text, _ = decision.brief(st, None)
+        self.assertIn("cve-watch failed on x", text)
+
     def test_new_marker(self):
         st = decision.Store(self.dir)
         with st:

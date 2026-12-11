@@ -189,6 +189,8 @@ let
         guestModules = lib.optional (me == "memberA") {
           # the morning brief's real ssh path, to managed as edi
           space.decisions.ediHost = "managed";
+          # the stub model's failed runs must not start real repair runs
+          infraSpace.jobDoctor.maxStartsPerDay = 0;
         }
         ++ [
           (
@@ -880,7 +882,7 @@ pkgs.testers.runNixOSTest {
           assert script is not None, unit
           assert "-t terminal,file,todo,delegation,no_mcp " in guest_root(memberA, f"cat {script.group(1)}")
           # a failed run files a notice for the morning brief (OnFailure=)
-          assert "OnFailure=nixpkgs-bump-failed-notice.service" in unit, unit
+          assert re.search(r"^OnFailure=.*\bnixpkgs-bump-failed-notice\.service", unit, re.M), unit
           memberA.wait_until_succeeds(
               "nixos-container run infra-space -- runuser -u infra -- decision notice --list | grep -q 'nixpkgs-bump failed on '",
               timeout=60,
@@ -1035,7 +1037,8 @@ pkgs.testers.runNixOSTest {
               assert "Requires=hermes-agent-infra.service" not in deps, deps
               # missed nights: after the bump, not racing it for its lock
               assert "nixpkgs-bump.service" in deps.split("After=")[1].split("\n")[0], deps
-              assert f"OnFailure={job}-failed-notice.service" in deps, deps
+              assert re.search(rf"^OnFailure=.*\b{job}-failed-notice\.service", deps, re.M), deps
+              assert "job-doctor-trigger.service" in deps, deps
               assert "X-RestartIfChanged=false" in guest_root(memberA, f"systemctl cat {job}.service")
               assert guest_root(memberA, f"systemctl show -p User --value {job}.service").strip() == "infra"
           # Dave's schedule at +07: CVE watch daily 02:30, hygiene Saturday
@@ -1058,7 +1061,8 @@ pkgs.testers.runNixOSTest {
               assert "Wants=hermes-agent-infra.service" in deps, deps
               after = deps.split("After=")[1].split("\n")[0]
               assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, deps
-              assert f"OnFailure={job}-failed-notice.service" in deps, deps
+              assert re.search(rf"^OnFailure=.*\b{job}-failed-notice\.service", deps, re.M), deps
+              assert "job-doctor-trigger.service" in deps, deps
               assert "X-RestartIfChanged=false" in guest_root(memberA, f"systemctl cat {job}.service")
               assert guest_root(memberA, f"systemctl show -p User --value {job}.service").strip() == "infra"
               timer = guest_root(memberA, f"systemctl show -p TimersCalendar --value {job}.timer")
@@ -1068,6 +1072,33 @@ pkgs.testers.runNixOSTest {
               script = re.search(r"ExecStart=(\S+)", guest_root(memberA, f"systemctl cat {job}.service"))
               assert script is not None
               assert "-s weekly-review " in guest_root(memberA, f"cat {script.group(1)}")
+          # job-doctor (./job-doctor.nix): daily 07:00 +07, and every
+          # agent job's failure starts its debounced trigger, never its own
+          deps = guest_root(memberA, "systemctl show -p OnFailure nixpkgs-bump.service cve-watch.service")
+          assert deps.count("job-doctor-trigger.service") == 2, deps
+          deps = guest_root(memberA, "systemctl show -p OnFailure --value job-doctor.service")
+          assert "job-doctor-trigger" not in deps and "job-doctor-failed-notice.service" in deps, deps
+          assert "07:00:00 Asia/Bangkok" in guest_root(memberA, "systemctl show -p TimersCalendar --value job-doctor.timer")
+          guest_root(memberA, "systemctl is-active job-doctor-trigger.timer")
+          script = re.search(r"ExecStart=(\S+)", guest_root(memberA, "systemctl cat job-doctor.service"))
+          assert script is not None
+          assert "-s job-doctor " in guest_root(memberA, f"cat {script.group(1)}")
+          # infra may start job-doctor (the trigger) and nothing else
+          status, _ = guest(memberA, "systemctl start --no-block decisions-curate.service", check=False)
+          assert status != 0, status
+          # the trigger ran on the bump's failure above (OnFailure=), saw
+          # it, and started nothing (cap 0 here); som is not reachable
+          # here: an error, never a failure
+          guest_root(memberA, "systemctl start job-doctor-trigger.service")
+          journal = guest_root(memberA, "journalctl -u job-doctor-trigger.service")
+          assert "0 starts in 24 h" in journal or "nothing new" in journal, journal
+          assert "hermes cron:" in journal, journal
+          assert guest_root(memberA, "systemctl show -p ActiveState --value job-doctor.service").strip() == "inactive"
+          guest(memberA, "test -s /home/infra/job-doctor/trigger-state.json")
+          out = guest(memberA, "job-doctor-scan scan --config $(systemctl cat job-doctor-trigger.service | grep -o '/nix/store/[^ ]*job-doctor-scan.json')")
+          assert '"failures"' in out, out
+          memberB.fail("nixos-container run infra-space -- systemctl cat job-doctor.timer")
+
           # agent-stats reads a state.db (infra's own, read-only)
           out = guest(memberA, "agent-stats --days 1 ${lockedHome}/state.db")
           assert "tool calls" in out, out

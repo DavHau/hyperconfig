@@ -120,6 +120,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - infraSpace.hermes.extraSkills: modules/nixos/infra-space/hermes.nix
 - infraSpace.hermes.extraToolsets: modules/nixos/infra-space/hermes.nix
 - infraSpace.hermes.skills: modules/nixos/infra-space/hermes.nix
+- infraSpace.jobDoctor: modules/nixos/infra-space/job-doctor.nix
 - infraSpace.secretPrompt: modules/nixos/infra-space/secret-prompt/default.nix
 - infraSpace.voiceApi: modules/nixos/infra-space/voice-api.nix
 - mail: hyperhermes/modules/mail/default.nix
