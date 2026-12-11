@@ -35,6 +35,14 @@
                                        key); credential `git-geninf`.
     space-geninf-space-git-clan-lol    git on git.clan.lol (davhau-clan-bot's
                                        key); credential `git-clan-lol`.
+    space-geninf-space-zero-age        decrypts project-zero's vars
+                                       (zero/project-zero on git.geninf.io,
+                                       ~/project-zero): an `agents` key in
+                                       its clan.nix (age recipient only, no
+                                       root ssh there, which `agents` also
+                                       grants: never used as ssh identity
+                                       here); credential `zero-age`, the
+                                       AGE_KEYFILE of ~/project-zero/.env.
   API tokens (prompted clan vars, entered by Dave) of the bot accounts the
   ssh keys belong to, for PRs with `tea` (./forges.nix) and the org's
   repository list (space.orgCheckouts, ./guest.nix):
@@ -180,6 +188,7 @@ in
       "${gen}-root-ssh-agave" = sshKey "${name} (root on agave-infra)";
       "${gen}-git-geninf" = sshKey "${name} (git.geninf.io)";
       "${gen}-git-clan-lol" = sshKey "${name} (git.clan.lol)";
+      "${gen}-zero-age" = sshKey "${name} (project-zero agent)";
       # API tokens of the forge bot accounts (PRs: open, comment, merge),
       # entered by Dave: `clan vars generate <machine> --generator <name>`.
       "${gen}-token-geninf" =
@@ -219,6 +228,7 @@ in
         root-ssh-agave = vars."${gen}-root-ssh-agave".files.id_ed25519.path;
         git-geninf = vars."${gen}-git-geninf".files.id_ed25519.path;
         git-clan-lol = vars."${gen}-git-clan-lol".files.id_ed25519.path;
+        zero-age = vars."${gen}-zero-age".files.id_ed25519.path;
         token-geninf = vars."${gen}-token-geninf".files.token.path;
         token-clan-lol = vars."${gen}-token-clan-lol".files.token.path;
       }

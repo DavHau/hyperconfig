@@ -12,7 +12,7 @@ same shared keys), and `agave-host` on som, Dave's self-hosted Agave
 
 | space        | ssh                        | user         | veth             | TPM | own keys (shared clan vars) |
 |--------------|----------------------------|--------------|------------------|-----|-----------------------------|
-| geninf-space | `[som's/amy's ygg address]:2224` | geninf-space | 10.235.0.4/30, fd23:5ace:0:1::/64 | yes | root-ssh, root-ssh-agave, git-geninf, git-clan-lol, token-geninf, token-clan-lol |
+| geninf-space | `[som's/amy's ygg address]:2224` | geninf-space | 10.235.0.4/30, fd23:5ace:0:1::/64 | yes | root-ssh, root-ssh-agave, git-geninf, git-clan-lol, zero-age, token-geninf, token-clan-lol |
 | agave-host   | `[som's ygg address]:2226` | agave-host | 10.235.0.12/30, fd23:5ace:0:3::/64 | no | teamclaude-key (som's), agave-geninf-ro (infra-space's, shared); github, tenant-ssh (som's) for Agave's backend only |
 
 Homes persist per machine at `/var/lib/spaces/<name>/home` (not
@@ -134,6 +134,12 @@ on the old machine.
 - `space-geninf-space-git-geninf`: davhau-gi-bot on git.geninf.io (team
   bots-write, every repository of the org).
 - `space-geninf-space-git-clan-lol`: davhau-clan-bot on git.clan.lol.
+- `space-geninf-space-zero-age`: zero/project-zero, `clan.nix` `agents`
+  (as `davhau-geninf-space`), then `clan vars fix` there (re-encrypts
+  the store to it) by someone who decrypts already (Dave's
+  davhau-sbox key on amy). Used only as age identity:
+  `AGE_KEYFILE=/run/geninf-space/secrets/zero-age` in
+  ~/project-zero/.env.
 
 `clan vars get som <generator>/id_ed25519.pub` for agave-host
 (`./agave-host.nix`):

@@ -281,6 +281,7 @@ pkgs.testers.runNixOSTest {
         "test-vars/space-geninf-space-root-ssh-agave/id_ed25519" = fake "geninf-space-root-ssh-agave";
         "test-vars/space-geninf-space-git-geninf/id_ed25519" = fake "geninf-space-git-geninf";
         "test-vars/space-geninf-space-git-clan-lol/id_ed25519" = fake "geninf-space-git-clan-lol";
+        "test-vars/space-geninf-space-zero-age/id_ed25519" = fake "geninf-space-zero-age";
         "test-vars/space-geninf-space-token-geninf/token" = fake "geninf-space-token-geninf";
         "test-vars/space-geninf-space-token-clan-lol/token" = fake "geninf-space-token-clan-lol";
         "test-vars/space-geninf-space-token-ci/token" = fake "geninf-space-token-ci";
