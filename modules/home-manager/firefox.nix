@@ -117,6 +117,10 @@ in
   programs.firefox = {
     enable = true;
 
+    # Profiles stay where they are (home-manager 26.11's new default would be
+    # ~/.config/mozilla/firefox and needs a manual move of ~/.mozilla).
+    configPath = ".mozilla/firefox";
+
     package = firefoxNoTabs;
 
     # The hand-installed "No Tabs" extension is obsolete with the patched
