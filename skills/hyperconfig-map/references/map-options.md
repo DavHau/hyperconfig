@@ -113,6 +113,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
 - hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
+- hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix
 - infraSpace: modules/nixos/infra-space/guest.nix
 - infraSpace.agentJobs: modules/nixos/infra-space/hermes.nix
 - infraSpace.agentTools: modules/nixos/infra-space/agent-tools-guest.nix

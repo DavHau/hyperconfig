@@ -193,3 +193,15 @@ Dave: the slot is a computer `roman` of Roman's hosted Agave (instance
   `networking.firewall.allowedTCPPorts` (in the fleet's
   `machines/roman/configuration.nix`), deploy. v6 visitors reach the
   slot directly, v4 visitors through nas's nginx (https there).
+
+## His devices on zt-eu (2026-12-11)
+
+Dave: Roman may add arbitrary devices of his to zt-eu himself, as full
+members (same reach as any member, home LANs included). edi runs
+`modules/nixos/zt-member-api` (:9980 on zt-eu, reachable from this slot's
+192.168.20.12 only, bearer token = shared clan var `zt-member-api-roman`,
+in the slot as system credential `zt-member-api-token`). His Agave's
+connector `zerotier` (fleet `connectors/zerotier/`) calls it with `ssh
+roman`. Members it adds are named `roman-<label>` in the controller and
+survive edi deploys (clan's autoaccept never deauthorizes); they are not
+in `allowedIds`.

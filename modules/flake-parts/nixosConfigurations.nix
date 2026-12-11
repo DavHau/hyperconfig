@@ -60,6 +60,13 @@
         "machines/som/hermes-dashboards.nix names accounts the oidc instance does not declare: ${toString unknown}";
       lib.mapAttrs (name: u: u // { groups = (u.groups or [ ]) ++ dashboardGroups.${name} or [ ]; }) users;
   homeNetworks = import ../../home-networks { inherit lib; };
+  # zt-eu members outside the clan: authorized at every start of edi's
+  # controller (zerotier-autoaccept-zt-eu).
+  ztEuAllowedIds = [
+    "2f4e835d67" # stefan's laptop (external)
+    "49278f6f8c" # Roman's laptop computer-a (his own fleet, joins in its config)
+    "9c08b4011b" # Roman's device, requested 2026-12-10, approved by Dave 2026-12-11
+  ] ++ map (r: r.ztNodeId) homeNetworks.routers;
   fleetMachines = lib.attrNames (lib.filterAttrs (_: type: type == "directory") (builtins.readDir ../../machines));
 in {
   flake =
@@ -132,12 +139,19 @@ in {
               module.name = "zerotier";
               roles.peer.tags.all = {};
               roles.controller.machines.edi = {};
-              roles.controller.extraModules = [ ../nixos/zt-eu-sites.nix ];
-              roles.controller.settings.allowedIds = [
-                "2f4e835d67" # stefan's laptop (external)
-                "49278f6f8c" # Roman's laptop computer-a (his own fleet, joins in its config)
-                "9c08b4011b" # Roman's device, requested 2026-12-10, approved by Dave 2026-12-11
-              ] ++ map (r: r.ztNodeId) homeNetworks.routers;
+              # Roman adds and removes further devices of his himself, at
+              # runtime: ../nixos/zt-member-api (never these ids).
+              roles.controller.extraModules = [
+                ../nixos/zt-eu-sites.nix
+                ../nixos/zt-member-api
+                {
+                  hyper.ztMemberApi = {
+                    interface = "ztxwywyczu";
+                    protectedIds = ztEuAllowedIds;
+                  };
+                }
+              ];
+              roles.controller.settings.allowedIds = ztEuAllowedIds;
             };
             importer.roles.default.extraModules = [
               ../../modules/nixos/common.nix

@@ -24,7 +24,10 @@ let
   gen = config.clan.core.vars.generators;
 in
 {
-  imports = [ inputs.hyperhermes.nixosModules.container-slots ];
+  imports = [
+    inputs.hyperhermes.nixosModules.container-slots
+    ../../modules/nixos/zt-member-api/tokens.nix
+  ];
 
   config = lib.mkMerge [
     {
@@ -99,6 +102,9 @@ in
             import ./roman-agent-ssh-keys.nix { inherit config lib; }
           );
           credentials.roman-password-hash = gen.nas-user-password-roman.files.user-password-hash.path;
+          # his bearer token for edi's zt-eu member API
+          # (../../modules/nixos/zt-member-api), for root in the slot only
+          credentials.zt-member-api-token = gen.zt-member-api-roman.files.token.path;
           # the casa router forwards tcp/22 of nas.bruch-bu.de to nas
           forwardPorts = [ { port = 22; } ];
           # his file browser, no login of its own: nginx below only

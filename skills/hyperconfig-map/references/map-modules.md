@@ -491,6 +491,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zt-eu-lan-guard/default.nix — Keeps listed users off the zt-eu sites' routed LANs (Roman's playa and casa, ../../../home-networks/sites.nix). <- som, m/hermes-agents-gpu-host.nix, m/nix-sandbox-strict.nix, m/spaces/slot-forwards.nix, m/zt-eu-lan-guard/test.nix
 - modules/nixos/zt-eu-lan-guard/nix-build-egress.nix — Internet-only egress for the nix-daemon's build users. <- m/zt-eu-lan-guard/default.nix
 - modules/nixos/zt-eu-lan-guard/test.nix — ./default.nix: `site` plays a routed site LAN (playa's 192.168.10.0/24 and fd2a:8abf:35da::/48, from home-networks) beh… <- flake.nix
+- modules/nixos/zt-member-api/clients.nix — The clients of ./default.nix: <- m/zt-member-api/default.nix, m/zt-member-api/tokens.nix
+- modules/nixos/zt-member-api/default.nix — A small HTTP API on a ZeroTier controller that lets named clients add, list and remove their OWN members of one network… <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/zt-member-api/server.py — - <- flake.nix, m/zt-member-api/default.nix
+- modules/nixos/zt-member-api/test.py — - <- flake.nix
+- modules/nixos/zt-member-api/tokens.nix — The bearer tokens of ./default.nix's clients (./clients.nix), one shared clan var `zt-member-api-<client>` each: <- machines/nas/container-slots.nix, m/zt-member-api/default.nix
 ### modules/clan
 - modules/clan/cctl/default.nix — - <- modules/flake-parts/nixosConfigurations.nix
 - modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix

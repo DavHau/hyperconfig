@@ -293,6 +293,17 @@
           import ./modules/nixos/yggdrasil/test-one-peering.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+        # edi's zt-eu member API (unit test against a stub controller).
+        zt-member-api =
+          let
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          in
+          pkgs.runCommand "zt-member-api-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            cp ${./modules/nixos/zt-member-api/server.py} server.py
+            cp ${./modules/nixos/zt-member-api/test.py} test.py
+            python3 -W ignore test.py
+            touch $out
+          '';
         # som's agents kept off Roman's site LANs.
         zt-eu-lan-guard =
           import ./modules/nixos/zt-eu-lan-guard/test.nix {
