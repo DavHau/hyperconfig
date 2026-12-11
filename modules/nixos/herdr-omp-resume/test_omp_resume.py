@@ -7,7 +7,10 @@ import unittest
 
 import omp_resume as o
 
-ABORT = {"role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Request was aborted"}
+# Dave's Esc (omp's USER_INTERRUPT_LABEL)
+ABORT = {"role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Interrupted by user"}
+# omp's dispose on a signal aborting a model call (no reason)
+REASONLESS = {"role": "assistant", "content": [], "stopReason": "aborted", "errorMessage": "Request was aborted"}
 
 
 def msg(role, **kw):
@@ -92,6 +95,98 @@ class Case(unittest.TestCase):
                          text("assistant", "ok", stopReason="stop"), exit_()])
         self.assertEqual(s["mode"], "idle", s)
 
+    def test_finished_with_old_undelivered_jobs_is_idle(self):
+        # the dongle shape: a turn started subagents and ended; later turns (Dave's prompts) finished with a
+        # final reply; a restart notice (a new process) took the session back up, it finished everything and
+        # stopped. The old jobs never delivered, but nothing was waiting for them.
+        s = self.assess([text("user", "go"), call("task"), bg("IdentifyLog", "task"),
+                         text("assistant", "spawned", stopReason="stop"),
+                         text("user", "next?"), call("eval", "c3"), bg("bg_9", id_="c3"),
+                         call("task", "c4"), bg("InfraCheck", "task", id_="c4"),
+                         text("assistant", "CI failed, InfraCheck is on it", stopReason="stop"),
+                         text("user", o.NOTICE_TAG + " This session was interrupted ..."),
+                         call("eval", "c5"), bg("bg_1", id_="c5"), text("assistant", "checked", stopReason="stop"),
+                         delivery("bg_1"), call("todo", "c6"), result("todo", "33/33 done", id_="c6"),
+                         text("assistant", "Everything on the list is done", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "idle", s)
+
+    def test_job_of_an_earlier_turn_still_pending_is_busy(self):
+        # a turn started a deploy job and ended; Dave asked how it goes and got an answer: the job's delivery
+        # would still wake the session (omp wakes it for any job its process owns), so it was working
+        s = self.assess([text("user", "go"), call("eval"), bg("bg_1"), text("assistant", "deploying, will report", stopReason="stop"),
+                         text("user", "how is it going?"), text("assistant", "still running", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+        self.assertEqual([j[0] for j in s["jobs"]], ["bg_1"])
+
+    def test_restored_turn_jobs_survive_the_restore_notice(self):
+        # --restore: the restore record, the restored turn starts bg_1, then the notice (same process) and
+        # a turn waiting for it: busy at the next stop
+        s = self.assess([text("user", "look"), call("read", path="/x"), exit_(pending=["read"]),
+                         msg(**INTERRUPTED), result("read", "x"), call("eval", "c3"), bg("bg_1", id_="c3"),
+                         text("assistant", "started bg_1, waiting", stopReason="stop"),
+                         text("user", o.NOTICE_TAG + " ... has just been resumed with `--restore`: ..."),
+                         text("assistant", "bg_1 is running, waiting for it", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+
+    def test_two_restores_in_a_row(self):
+        head = [text("user", "look"), call("read", path="/x"), exit_(pending=["read"]), msg(**INTERRUPTED),
+                result("read", "x"), call("eval", "c3"), bg("bg_1", id_="c3"), text("assistant", "w", stopReason="stop"),
+                text("user", o.NOTICE_TAG + " ... `--restore` ..."), call("read", "c4", path="/y")]
+        # the second restore's turn starts bg_1 again and waits: busy
+        s = self.assess(head + [exit_(pending=["read"]), msg(**INTERRUPTED), result("read", "y", id_="c4"),
+                                call("eval", "c5"), bg("bg_1", id_="c5"), text("assistant", "waiting", stopReason="stop"),
+                                exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+        # bg_1 of the first restore process died at the second restore, which finished: idle
+        s = self.assess(head + [exit_(pending=["read"]), msg(**INTERRUPTED), result("read", "y", id_="c4"),
+                                text("assistant", "all done", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "idle", s)
+
+    def test_resume_notice_after_a_restore_record_of_an_earlier_process_resets(self):
+        # restore record, its turn starts bg_1, killed; the next restart resumes (no record) and its notice
+        # comes from a new process: bg_1 died
+        s = self.assess([text("user", "look"), call("read", path="/x"), exit_(pending=["read"]),
+                         msg(**INTERRUPTED), result("read", "x"), call("eval", "c3"), bg("bg_1", id_="c3"),
+                         text("assistant", "waiting", stopReason="stop"),
+                         text("user", o.NOTICE_TAG + " ... resumed WITHOUT re-running anything ..."),
+                         text("assistant", "bg_1 is lost; redone, all finished", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "idle", s)
+
+    def test_waiting_on_a_job_of_the_last_turn_is_busy(self):
+        # the last turn started a job and ended waiting for its delivery (omp would wake it): working
+        s = self.assess([text("user", "old"), call("task"), bg("Old", "task"), text("assistant", "ok", stopReason="stop"),
+                         text("user", "deploy it"), call("eval", "c3"), bg("bg_7", id_="c3"),
+                         text("assistant", "deploy running in bg_7, I'll report when it finishes", stopReason="stop"),
+                         exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+        self.assertEqual(sorted(j[0] for j in s["jobs"]), ["Old", "bg_7"])
+        self.assertIn("waiting", s["reasons"][0])
+
+    def test_waiting_on_a_job_a_delivery_turn_started_is_busy(self):
+        # a delivery woke the session, its turn started another job and ended waiting: still the last turn
+        s = self.assess([text("user", "go"), call("eval"), bg("bg_1"), text("assistant", "waiting", stopReason="stop"),
+                         delivery("bg_1"), call("eval", "c3"), bg("bg_2", id_="c3"),
+                         text("assistant", "next step running", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+        self.assertEqual([j[0] for j in s["jobs"]], ["bg_2"])
+
+    def test_steer_during_the_turn_keeps_its_jobs(self):
+        # Dave typed while the model was working (a steer, not a new turn): the turn's job still counts
+        s = self.assess([text("user", "go"), call("eval"), bg("bg_1"), text("user", "also check x"),
+                         text("assistant", "waiting for bg_1", stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "busy", s)
+
+    def test_esc_after_starting_a_job_is_idle(self):
+        s = self.assess([text("user", "go"), call("eval"), bg("bg_1"), msg(**ABORT), exit_()])
+        self.assertEqual(s["mode"], "idle", s)
+
+    def test_jobs_before_a_restart_notice_died_with_that_process(self):
+        # a restart (killed, no exit record) then the notice's turn: the earlier jobs are gone
+        s = self.assess([text("user", "go"), call("eval"), bg("bg_5"), text("assistant", "waiting", stopReason="stop"),
+                         text("user", o.NOTICE_TAG + " interrupted"), text("assistant", "bg_5 is lost, re-ran it: done",
+                                                                          stopReason="stop"), exit_()])
+        self.assertEqual(s["mode"], "idle", s)
+
     def test_jobs_of_an_earlier_process_are_not_lost_now(self):
         # bg_1 died with process 1 long ago; process 2 finished its turn and was stopped
         s = self.assess([text("user", "go"), call("eval"), bg("bg_1"), text("assistant", "ok", stopReason="stop"),
@@ -109,6 +204,17 @@ class Case(unittest.TestCase):
     def test_model_streaming_at_signal_stop(self):
         s = self.assess([text("user", "think hard"), exit_(), msg(**ABORT)])
         self.assertEqual(s["mode"], "busy")
+
+    def test_signal_in_the_first_model_call_is_busy(self):
+        # no exit record (no assistant message yet), only the dispose's abort tail (the VM test's roothang)
+        s = self.assess([text("user", "ROOTHANG go"), msg(**REASONLESS)])
+        self.assertEqual(s["mode"], "busy", s)
+        # Esc there is Dave's: idle
+        self.assertEqual(self.assess([text("user", "go"), msg(**ABORT)])["mode"], "idle")
+        # a later turn has an exit record: the abort tail after it is handled as before
+        s = self.assess([text("user", "a"), text("assistant", "ok", stopReason="stop"), text("user", "think"),
+                         exit_(), msg(**REASONLESS)])
+        self.assertEqual(s["mode"], "busy", s)
 
     def test_killed_mid_tool(self):
         s = self.assess([text("user", "LONG"), call("eval")])
@@ -188,7 +294,7 @@ class Case(unittest.TestCase):
         self.assertEqual(o.plan(s), "resume")
         n = o.notice(s, self.path, "resume")
         self.assertIn("git push origin main", n)
-        self.assertIn("WITHOUT continuing", n)
+        self.assertIn("WITHOUT re-running anything", n)
 
     def test_root_killed_mid_bash_resumes_without_replay(self):
         # SIGKILL/OOM: no exit record; `--restore` would run the call again
@@ -377,28 +483,41 @@ class Case(unittest.TestCase):
                 os.environ["XDG_STATE_HOME"] = old[2]
         return rc, calls
 
-    def test_idle_waits_for_enter_then_resumes(self):
-        rc, calls = self.run_resume([text("user", "hi"), text("assistant", "done", stopReason="stop"), exit_()], "\n")
+    def test_idle_resumes_at_once_without_a_notice(self):
+        # no Enter, nothing read from the terminal, no hook: loaded and idle, no turn
+        os.environ.pop("OMP_RESUME_NOTICE", None)
+        rc, calls = self.run_resume([text("user", "hi"), text("assistant", "done", stopReason="stop"), exit_()])
         self.assertEqual(calls, [["afk", f"--resume={self.path}"]])
+        self.assertNotIn("OMP_RESUME_NOTICE", os.environ)
 
-    def test_idle_dismissed_starts_nothing(self):
-        rc, calls = self.run_resume([text("user", "hi"), text("assistant", "done", stopReason="stop"), exit_()], "")
-        self.assertEqual((rc, calls), (0, []))
-        os.environ["XDG_STATE_HOME"] = self.dir
+    def test_esc_stopped_resumes_idle_without_a_notice(self):
+        os.environ.pop("OMP_RESUME_NOTICE", None)
+        rc, calls = self.run_resume([text("user", "rm"), call("bash", command="rm -rf b"),
+                                     result("bash", "Command aborted", is_error=True), msg(**ABORT), exit_()])
+        self.assertEqual(calls, [["afk", f"--resume={self.path}"]])
+        self.assertNotIn("OMP_RESUME_NOTICE", os.environ)
+
+    def busy_run(self, entries):
+        hook = os.path.join(self.dir, "hook.ts")
+        open(hook, "w").close()
+        old = o.NOTICE_HOOK
+        o.NOTICE_HOOK = hook
         try:
-            self.assertIn(self.path, o.dismissed_since(0))
+            rc, calls = self.run_resume(entries)
+            return calls, os.environ.pop("OMP_RESUME_NOTICE", None), hook
         finally:
-            del os.environ["XDG_STATE_HOME"]
+            o.NOTICE_HOOK = old
 
     def test_busy_with_a_write_resumes_with_the_notice(self):
-        rc, calls = self.run_resume([text("user", "deploy"), call("bash", command="./deploy.sh")])
-        self.assertEqual(calls[0][0], "afk")
-        self.assertIn(f"--resume={self.path}", calls[0])
-        self.assertNotIn("--restore", calls[0])
+        calls, n, hook = self.busy_run([text("user", "deploy"), call("bash", command="./deploy.sh")])
+        self.assertEqual(calls, [["afk", f"--hook={hook}", f"--resume={self.path}"]])
+        self.assertIn("./deploy.sh", n)
+        self.assertIn("continue the work", n)
 
-    def test_busy_read_only_restores(self):
-        rc, calls = self.run_resume([text("user", "look"), call("read", path="/etc/hosts")])
-        self.assertEqual(calls[0][-2:], ["--restore", self.path])
+    def test_busy_read_only_restores_with_the_notice(self):
+        calls, n, hook = self.busy_run([text("user", "look"), call("read", path="/etc/hosts")])
+        self.assertEqual(calls, [["afk", f"--hook={hook}", "--restore", self.path]])
+        self.assertTrue(n.startswith(o.NOTICE_TAG))
 
     def test_session_id_resumes_as_before(self):
         calls = []
@@ -459,15 +578,8 @@ class Case(unittest.TestCase):
         r, here = self.check_case((1, 3600.0))
         self.assertEqual((r["sessions"], r["unrecoverable"], r["missed"], r["which"]), (3, 2, 1, [here]))
 
-    def test_check_live_or_dismissed_is_not_missed(self):
+    def test_check_live_is_not_missed(self):
         r, here = self.check_case((1, 3600.0), live=[os.path.join(self.dir, "here.jsonl")])
-        self.assertEqual(r["missed"], 0)
-        os.environ["XDG_STATE_HOME"] = self.dir
-        try:
-            o.log({"session": here, "mode": "dismissed"})
-        finally:
-            del os.environ["XDG_STATE_HOME"]
-        r, _ = self.check_case((1, 3600.0))
         self.assertEqual(r["missed"], 0)
 
     def test_check_no_server(self):

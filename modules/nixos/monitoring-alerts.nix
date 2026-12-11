@@ -592,7 +592,7 @@ in
               })
               # The same for Dave's afk sessions in the spaces' herdr panes
               # (./herdr-omp-resume): a session herdr still shows that runs
-              # no process (nor omp-resume's Enter prompt) 10 min after
+              # no omp process 10 min after
               # herdr's server came back, or herdr's server did not come
               # back (herdr-resume failed). Not: sessions whose file or
               # directory is gone (afk_resume_unrecoverable, no alert), a

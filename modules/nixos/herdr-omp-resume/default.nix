@@ -11,12 +11,14 @@
   resume_agents_on_restore` (`resumeAgents`, pinned by ../herdr-jj.nix) it
   also types the agent's resume command into each restored pane. For omp
   that command is patched (../herdr-package.nix) to `omp-resume
-  <session.jsonl>` (./omp_resume.py, its header has the rules): idle
-  sessions (finished, or stopped by Dave) wait for Enter, no omp runs until
-  he wants it; busy ones start with a restart notice listing what was
-  running, and re-run their interrupted tool calls (omp's `--restore`) only
-  when every one of them is read-only: a bash, eval, edit, ... is never run
-  again on its own, the model checks the state first.
+  <session.jsonl>` (./omp_resume.py, its header has the rules), no input
+  needed anywhere: idle sessions (finished, or stopped by Dave) come back
+  loaded and idle (`--resume`, no prompt); busy ones go on working: a
+  restart notice listing what was running is sent as a prompt (a new model
+  turn), and their interrupted tool calls are re-run by omp itself
+  (`--restore`) only when every one of them is read-only: a bash, eval,
+  edit, ... is never run again blindly, the model checks the state first
+  and re-runs what is still needed.
 
   - `resumeAgents`: on only where `bootUsers` is set (the spaces' guests).
     Off on Dave's desktops: there herdr would resume every other agent
@@ -124,7 +126,8 @@ in
           # that grew, never the server with every pane (with `stop`,
           # Restart would then restore and start the busy sessions again).
           # MemoryMax only guards against a runaway: 20G, far above
-          # geninf-space's whole container peak (~7 GB for ~30 panes), below
+          # geninf-space's whole container peak (~7 GB for ~30 panes; an idle
+          # resumed omp holds ~320 MB RSS, measured on som), below
           # what som can spare (60 GB). The memory controller is delegated
           # down to the user managers in the spaces' containers (checked on
           # som in geninf-space: memory is in cgroup.controllers of

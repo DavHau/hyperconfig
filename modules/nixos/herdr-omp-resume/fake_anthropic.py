@@ -14,9 +14,13 @@ Script, by the last message:
   - a user message with LONGTOOL[:name]: a js `eval` call that marks
     $HOME/<name or longtool>.started and sleeps 600 s (a long-running tool
     that changes things: it must never run again on its own);
+  - a user message with ROOTHANG: no answer, ever, until $FAKE_RELEASE
+    exists (the root's model call in flight when the container restarts);
+    then (a restore re-running the call) text ROOT-RESTORED;
   - contains "[restart]" (omp-resume's notice): text NOTICE-SEEN;
   - anything else: text idle-ok.
-Every request's last message and the answer are appended to $FAKE_LOG.
+Every request's last message, its earlier prompts ("first") and the answer
+are appended to $FAKE_LOG.
 """
 import itertools
 import json
@@ -28,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = os.environ.get("FAKE_LOG", "/tmp/fake-llm.log")
 READ = os.environ.get("FAKE_READ", "/tmp/readme.txt")
+RELEASE = os.environ.get("FAKE_RELEASE", "/tmp/roothang.release")
 IDS = itertools.count(1)
 
 
@@ -66,6 +71,8 @@ def script(msgs):
         if any("READSUB" in p for p in prompts):
             return (None, "SUB-RESTORED", False) if "READ-ME-CONTENT" in text else (None, None, True)
         return None, "idle-ok", False
+    if "ROOTHANG" in text and not is_tool_result(last):
+        return (None, "ROOT-RESTORED", False) if os.path.exists(RELEASE) else (None, None, True)
     if "READSUB" in text:
         return ("read", {"path": READ}), None, False
     if "SUBTASK" in text and "LONGTOOL" not in text:
@@ -101,7 +108,10 @@ class H(BaseHTTPRequestHandler):
         last = msgs[-1] if msgs else {}
         tool, reply, hang = script(msgs)
         with open(LOG, "a") as f:
+            # the conversation's earlier prompts (which session this is), not the last message
+            first = " | ".join(text_of(m)[:200] for m in msgs[:-1] if m.get("role") == "user" and not is_tool_result(m))
             f.write(json.dumps({"path": self.path, "role": last.get("role"), "text": text_of(last)[:8000],
+                                "first": first[:2000],
                                 "tool": tool and tool[0], "reply": reply, "hang": hang}) + "\n")
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")

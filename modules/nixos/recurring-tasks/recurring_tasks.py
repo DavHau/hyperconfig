@@ -568,7 +568,7 @@ def render(cfg, now, last, probe, cron, resume=None, omp=None):
     omp = omp or {}
     family("afk_resume_sessions", "afk/omp sessions a guest user's herdr holds in its panes.",
            [({"machine": k[0], "user": k[1]}, v[0]) for k, v in sorted(omp.items()) if v is not None])
-    family("afk_resume_missed", "Of those, sessions no process runs (nor omp-resume's Enter prompt) once herdr is up 10 min (a restart stopped them, none resumed).",
+    family("afk_resume_missed", "Of those, sessions no omp process runs once herdr is up 10 min (a restart stopped them, none resumed).",
            [({"machine": k[0], "user": k[1]}, v[1]) for k, v in sorted(omp.items()) if v is not None])
     family("afk_resume_unrecoverable", "Of those, sessions whose file or pane directory is gone: nothing can bring them back (not a miss).",
            [({"machine": k[0], "user": k[1]}, v[2]) for k, v in sorted(omp.items()) if v is not None])

@@ -9,18 +9,20 @@ bare `omp`), reads the session file and:
 
   - idle when it stopped (its last turn had finished, Dave stopped it with
     Esc, a provider error left it waiting for him, or it was quit on
-    purpose): no omp is started. The pane shows `restored session <title>:
-    press Enter to resume` and execs `--resume` on Enter (a restore at boot
-    starts nothing for the sessions nobody works in: som's memory). Ctrl+C or
-    Ctrl+D dismisses it (logged, so the miss check does not count it).
-  - busy when it stopped (a model turn or tool calls in flight, background
-    jobs or subagents whose result never came; whether omp recorded its exit
-    on SIGHUP/SIGTERM or was killed outright): it starts at once, with a
-    notice queued after it (./omp-resume-notice.ts) saying it was
-    interrupted by a restart, what was running (tool calls with their
-    commands, background jobs, subagents and their transcripts), and to
-    check the state before doing anything again. How it starts depends on
-    what omp would run again on its own:
+    purpose): `--resume`, nothing else. omp runs in the pane, loaded and
+    idle; no prompt is sent, no Enter needed (an idle omp holds ~320 MB; the
+    restore starts the panes 4 s apart and herdr-resume's MemoryMax guards a
+    runaway, ./default.nix).
+  - busy when it stopped (a model turn or tool calls in flight, or background
+    jobs/subagents its last turn started and was still waiting for; whether
+    omp recorded its exit on SIGHUP/SIGTERM or was killed outright): it starts
+    at once and goes on working: the notice hook (./omp-resume-notice.ts)
+    sends a restart notice as a prompt, which starts a model turn. The notice
+    says it was interrupted by a restart, lists what was running (tool calls
+    with their commands, background jobs, subagents and their transcripts),
+    and tells the model to check the state first, re-run what is still needed
+    once verified, and carry on. How omp starts depends on what it would run
+    again on its own:
       - `--restore` (omp's own continuation: it re-runs the interrupted turn,
         re-executing an interrupted tool batch, and revives the interrupted
         subagents, which do the same) only when every tool call it would
@@ -28,9 +30,15 @@ bare `omp`), reads the session file and:
         read-only (READ_ONLY). The subagents are every transcript omp would
         revive, of any age (`interrupted_subagents`): one an earlier restart
         left mid-bash is still revived by a later `--restore`;
-      - else `--resume`: nothing re-runs by itself, no subagent is revived;
-        the notice lists the subagents as not revived with their pending
-        commands, and the model checks the state first.
+      - else `--resume`: nothing re-runs blindly, no subagent is revived;
+        the notice lists them as not revived with their pending commands, and
+        the model decides after checking.
+    Background jobs: omp wakes an idle session when any job its process owns
+    delivers (#hasPendingAsyncWake), so a session with a job of the stopped
+    process still pending was working, whichever turn started it. Jobs of an
+    earlier process (before an exit record, omp's restore record, or a restart
+    notice from a `--resume`) died with it and do not count; nor do jobs when
+    the last turn ended by Dave's Esc or a provider error waiting for him.
 
 A non-path session reference (`omp-resume <id>`) execs `omp --resume=<id>`,
 as herdr does without the patch.
@@ -41,8 +49,8 @@ for while no live process has that session file open or on its command line,
 once the herdr server has been up for GRACE seconds; or herdr's saved panes
 hold sessions but no herdr server runs while herdr-resume (./default.nix)
 failed or never started it. Not misses: sessions whose file or pane cwd is
-gone (`unrecoverable`: nothing can bring them back), sessions Dave dismissed
-at the Enter prompt, and a server Dave stopped (herdr-resume ended cleanly).
+gone (`unrecoverable`: nothing can bring them back), and a server Dave stopped
+(herdr-resume ended cleanly).
 JSON on stdout.
 
 Every decision is appended to ~/.local/state/omp-resume/log.jsonl.
@@ -136,21 +144,42 @@ def text_of(e):
     return ""
 
 
+def is_notice(e):
+    """omp-resume's own restart notice (a user message the notice hook sent from a new process)."""
+    return e["kind"] == "message" and e["role"] == "user" and text_of(e).lstrip().startswith(NOTICE_TAG)
+
+
 def lost_jobs(entries):
     """Background jobs (async bash/eval, task subagents) the most recent process started and never
-    settled: [(id, type, label)]. Ids restart per process (bg_1, ...), so the set restarts at every
-    recorded exit: what was running at the last exit is what that stop lost; with messages after the
-    last exit (a later process, killed without a record) it is what that process had running. A job
-    counts as settled once a later delivery (async-result) or tool result (wait, poll, cancel, ...)
-    names it with a final status."""
-    running, at_exit, after_exit = {}, {}, False
+    settled: [(id, type, label)]. omp wakes an idle session when any job its process owns delivers, so
+    each of these was still to be followed up, whichever turn started it.
+
+    Ids restart per process (bg_1, ...), so the set restarts at every process boundary: a recorded exit
+    (what was running then is what that stop lost; with new work after it, a later process, killed without
+    a record, owns the set), omp's restore record (INTERRUPTED_TURN_ERROR, written by a `--restore`
+    process), or a restart notice of a `--resume` (written by a new process). A `--restore` notice right
+    after its restore record comes from that same process: the restored turn's jobs stay. A job counts as
+    settled once a later delivery (async-result) or tool result (wait, poll, cancel, ...) names it with a
+    final status."""
+    running, at_exit, after_exit, restored = {}, {}, False, False
     for e in entries:
         if e["kind"] == "exit":
-            at_exit, running, after_exit = dict(running), {}, False
+            at_exit, running, after_exit, restored = dict(running), {}, False, False
             continue
-        if e["kind"] == "message" and new_work(e):
-            # new work: a later process (the abort tail a signal stop writes after its exit record is not)
-            after_exit = True
+        if e["kind"] == "message":
+            if new_work(e):
+                # new work: a later process (the abort tail a signal stop writes after its exit record is not)
+                after_exit = True
+            if e["role"] == "assistant" and e.get("stop") == "aborted" and e.get("error") == INTERRUPTED_TURN_ERROR:
+                # a `--restore` process: the earlier one's jobs died with it
+                running, after_exit, restored = {}, True, True
+            elif is_notice(e):
+                # (a restore process killed in the hook's few seconds before its notice, followed by another
+                # `--restore` that writes no new record, keeps its jobs here: at worst one extra notice turn)
+                if not (restored and "`--restore`" in text_of(e)):
+                    # a new process (`--resume`, or nothing restored): the earlier one's jobs died with it
+                    running, after_exit = {}, True
+                restored = False
         details = e.get("details") if isinstance(e.get("details"), dict) else {}
         if e["kind"] == "message" and e["role"] == "toolResult":
             a = details.get("async")
@@ -195,6 +224,8 @@ def iso_ts(s):
 
 
 INTERRUPTED_TURN_ERROR = "Previous OMP process exited before completing the turn."
+# omp's abort text without a reason (abortReasonText): its dispose on a signal; an Esc is "Interrupted by user"
+REASONLESS_ABORT = "Request was aborted"
 
 
 def restorable(entries):
@@ -398,9 +429,19 @@ def assess(path):
     starts = exits[:-1] if recorded else exits
     since = iso_ts(entries[starts[-1]]["data"].get("recordedAt")) if starts else 0.0
     reasons, interrupted = [], []
+    # the last message of the stopped process's conversation (before its exit record's abort tail)
+    last = [entries[i] for i in msgs if entries[i]["role"] in ("user", "assistant", "toolResult")
+            and (not recorded or i < last_exit)] or [None]
     if not recorded:
-        # the last process left no exit record: killed outright (SIGKILL, OOM, a crash)
-        if in_flight(entries[msgs[-1]]):
+        # the last process left no exit record: killed outright (SIGKILL, OOM, a crash), or stopped by a signal
+        # in its first model call: omp records no exit while the session has no assistant message, and its
+        # dispose aborts the call without a reason ("Request was aborted"; Dave's Esc: "Interrupted by user")
+        tail = entries[msgs[-1]]
+        if (tail["role"] == "assistant" and tail.get("stop") == "aborted" and tail.get("error") == REASONLESS_ABORT
+                and not tool_calls(tail)
+                and not any(entries[i]["role"] == "assistant" for i in msgs[:-1])):
+            reasons.append("a model turn was in flight when it stopped (now aborted)")
+        elif in_flight(entries[msgs[-1]]):
             reasons.append("it was killed mid-turn")
             interrupted = interrupted_calls(entries)
     else:
@@ -414,8 +455,11 @@ def assess(path):
         prior = [entries[i] for i in msgs if i < last_exit]
         if not pending and prior and in_flight(prior[-1]):
             reasons.append("a model turn was in flight when it stopped (now aborted)")
-    if jobs:
-        reasons.append(f"{len(jobs)} background job(s) or subagent(s) never delivered their result")
+    if jobs and not stopped(last[-1]):
+        # omp would have woken it with their results: it was waiting for them (a turn Dave stopped with Esc,
+        # or a provider error waiting for him, waits for nobody)
+        reasons.append(f"{len(jobs)} background job(s) or subagent(s) never delivered their result "
+                       "(it was waiting for them)")
     if not reasons:
         # a finished or stopped turn (an Esc, a provider error) with nothing in the background: whatever
         # subagent transcripts say, nothing was running for this session any more
@@ -442,8 +486,8 @@ def notice(state, path, action):
         head = ("and has just been resumed with `--restore`: omp may have continued the interrupted turn "
                 "(re-running only read-only tool calls) and revived the interrupted subagents it could.")
     else:
-        head = ("and has just been resumed WITHOUT continuing: the interrupted tool calls were not run "
-                "again and no subagent was revived, because some of them change things.")
+        head = ("and has just been resumed WITHOUT re-running anything: the interrupted tool calls were not "
+                "run again and no subagent was revived, because some of them change things.")
     lines = [f"{NOTICE_TAG} This session was interrupted by a restart (its container or machine restarted) "
              f"while it was working, {head} What was running then:"]
     for r in state["reasons"]:
@@ -464,11 +508,13 @@ def notice(state, path, action):
             if calls:
                 how += "; it was running " + ", ".join(describe_call(c) for c in calls[:4])
         lines.append(f"- subagent `{i}` ({how}), transcript: {p}")
-    lines.append("Background bash/eval jobs never survive a restart; an interrupted command may have "
-                 "finished, half-finished or not run. First check the current state (files, VCS status, "
-                 "processes, what the interrupted work had already done). Do not run a command that "
-                 "changes things (writes, pushes, deploys, deletes) again unless you verified it did not "
-                 "complete and it is still wanted; when unsure, ask Dave. Then continue where it left off.")
+    lines.append("Background bash/eval jobs and subagents never survive a restart; an interrupted command may "
+                 "have finished, half-finished or not run. First check the current state (files, VCS status, "
+                 "processes, PRs/deploys, what the interrupted work had already done). Then continue the work "
+                 "where it left off on your own: re-run a command, job or subagent that is still needed once "
+                 "you verified it did not complete (never one that changes things, e.g. writes, pushes, "
+                 "deploys, deletes, without checking first). Ask Dave only if you are genuinely unsure what "
+                 "is safe or still wanted.")
     return "\n".join(lines)
 
 
@@ -500,17 +546,6 @@ def log(record):
         pass
 
 
-def wait_for_enter(label, stdin=None):
-    """An idle session: start nothing until Dave asks (memory: a restore brings back every session at
-    once). True on Enter, False when dismissed (Ctrl+C, Ctrl+D)."""
-    print(f"omp-resume: restored session {label}\n  press Enter to resume it (Ctrl+C: leave it closed)",
-          flush=True)
-    try:
-        return (stdin or sys.stdin).readline() != ""
-    except KeyboardInterrupt:
-        return False
-
-
 def resume(path):
     path = os.path.abspath(os.path.expanduser(path))
     cmd = harness(path)
@@ -523,24 +558,18 @@ def resume(path):
     except Exception as e:  # an unreadable file still resumes, idle
         state = {"mode": "idle", "reasons": [f"unreadable: {e!r}"], "jobs": [], "subagents": [], "pending": [],
                  "replay": []}
-    action = "prompt" if state["mode"] == "idle" else plan(state)
+    action = "resume" if state["mode"] == "idle" else plan(state)
     log({"session": path, "mode": state["mode"], "action": action, "reasons": state["reasons"],
          "jobs": [j[0] for j in state["jobs"]], "subagents": [s[0] for s in state["subagents"]],
          "pending": [c["name"] for c in state["pending"]], "replay": [c["name"] for c in state["replay"]]})
-    if action == "prompt":
-        h = read_header(path)
-        label = " in ".join(x for x in (h.get("title"), h.get("cwd")) if isinstance(x, str) and x) or path
-        if not wait_for_enter(label):
-            log({"session": path, "mode": "dismissed"})
-            return 0
-        argv = cmd + [f"--resume={path}"]
-    elif action == "restore":
+    if action == "restore":
         # omp's own continuation first (the interrupted turn, the subagents it can revive), then the
         # notice as a follow-up through the hook (--restore takes no prompt)
         argv = cmd + ["--restore", path]
     else:
         argv = cmd + [f"--resume={path}"]
-    if action != "prompt" and os.path.isfile(NOTICE_HOOK):
+    if state["mode"] == "busy" and os.path.isfile(NOTICE_HOOK):
+        # the hook sends the notice as a prompt: a model turn starts and the session goes on working
         os.environ["OMP_RESUME_NOTICE"] = notice(state, path, action)
         argv[len(cmd):len(cmd)] = [f"--hook={NOTICE_HOOK}"]
     os.execvp(argv[0], argv)
@@ -588,8 +617,7 @@ def herdr_server():
 
 def open_sessions():
     """Session files a process of this user runs: open (omp holds its session file open once it has
-    written to it) or named on its command line (an idle resumed session has written nothing yet;
-    omp-resume waiting for Enter)."""
+    written to it) or named on its command line (an idle resumed session has written nothing yet)."""
     uid, out = os.getuid(), set()
     for p in os.listdir("/proc"):
         if not p.isdigit():
@@ -628,24 +656,6 @@ def saved_sessions(config):
                 s = pane.get("agent_session") or {}
                 if s.get("agent") == "omp" and s.get("kind") == "path" and isinstance(s.get("value"), str):
                     out[s["value"]] = pane.get("cwd") if isinstance(pane.get("cwd"), str) else None
-    return out
-
-
-def dismissed_since(since):
-    """Sessions Dave dismissed at the Enter prompt since `since` (unix time)."""
-    out = set()
-    for p in (log_path() + ".1", log_path()):
-        try:
-            with open(p) as f:
-                for line in f:
-                    try:
-                        r = json.loads(line)
-                    except ValueError:
-                        continue
-                    if r.get("mode") == "dismissed" and r.get("at", 0) >= since and isinstance(r.get("session"), str):
-                        out.add(r["session"])
-        except OSError:
-            continue
     return out
 
 
@@ -699,7 +709,7 @@ def check(config, grace=GRACE, unit_state=resume_unit_state):
         return {**base, "missed": len(alive), "server": False, "which": alive[:20]}
     if server[1] < grace:
         return {**base, "missed": 0, "server": True}
-    live = open_sessions() | dismissed_since(time.time() - server[1])
+    live = open_sessions()
     missed = [s for s in alive if s not in live]
     return {**base, "missed": len(missed), "server": True, "which": missed[:20]}
 
