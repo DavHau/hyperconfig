@@ -269,6 +269,15 @@ pkgs.testers.runNixOSTest {
         listed = json.loads(machine.succeed(f"runuser -u alice -- curl -sf -H 'Authorization: Bearer {key}' 'http://127.0.0.1:${port}/tabs?userId=a'"))
         assert len(listed["tabs"]) == 1, listed
 
+    with subtest("1.19's cookie-jar export, localStorage writes and init scripts are off, even with the key"):
+        auth = f"-H 'Authorization: Bearer {key}' -H 'Content-Type: application/json' "
+        tab = listed["tabs"][0]["tabId"]
+        for args in ["'http://127.0.0.1:${port}/sessions/a/storage_state?userId=a'",
+                     "-X POST -d '{\"userId\":\"a\",\"origins\":[]}' http://127.0.0.1:${port}/sessions/a/local-storage",
+                     f"-X POST -d '{{\"userId\":\"a\",\"script\":\"1\"}}' http://127.0.0.1:${port}/tabs/{tab}/init-script"]:
+            code = machine.succeed(f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' {auth}{args}").strip()
+            assert code == "403", (args, code)
+
     with subtest("browser_downloads saves alice's downloads, and only into her workspace"):
         machine.wait_for_unit("download-site.service")
         out = machine.succeed("${driver "alice" "owner http://127.0.0.1:8765 ${site}"}")

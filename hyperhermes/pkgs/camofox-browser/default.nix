@@ -87,6 +87,22 @@ buildNpmPackage (finalAttrs: {
     cp ${./vault-frames-plugin/png.js} plugins/vault-frames/png.js
     cp ${./residential-plugin/index.js} plugins/residential/index.js
     cp ${./task-contexts-plugin/index.js} plugins/task-contexts/index.js
+    # 1.19's storage-state export (every cookie, HttpOnly session cookies
+    # included), localStorage writes for any origin and per-tab init scripts
+    # are refused: the agent holds the access key, and a login a vault fill
+    # made must not leave the browser as a cookie jar, nor a script outlive
+    # the page next to vault-filled fields. The persistence plugin's DELETE
+    # storage_state (task-contexts' cleanup) stays.
+    substituteInPlace server.js \
+      --replace-fail "app.get('/sessions/:userId/storage_state', authMiddleware()," \
+        "app.get('/sessions/:userId/storage_state', refusedRoute," \
+      --replace-fail "app.post('/sessions/:userId/local-storage', authMiddleware()," \
+        "app.post('/sessions/:userId/local-storage', refusedRoute," \
+      --replace-fail "app.post('/tabs/:tabId/init-script', authMiddleware()," \
+        "app.post('/tabs/:tabId/init-script', refusedRoute," \
+      --replace-fail "app.use(accessKeyMiddleware(CONFIG));" \
+        "app.use(accessKeyMiddleware(CONFIG));
+    const refusedRoute = (req, res) => res.status(403).json({ error: 'This route is turned off here.', code: 'route_disabled' });"
     substituteInPlace server.js --replace-fail \
       "const args = super.xvfb_args;" \
       "const args = [...super.xvfb_args, '-nolisten', 'local'];"

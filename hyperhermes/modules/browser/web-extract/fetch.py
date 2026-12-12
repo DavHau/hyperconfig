@@ -553,8 +553,10 @@ def render(url, deadline):
         exclude_addons=[DefaultAddons.UBO], pin_cpu_cores=False,
         # WebRTC's UDP would reach private addresses past the proxy.
         block_webrtc=True,
-        # camoufox 0.5.9 would probe the host GPU with an extra launch and
-        # may turn on canvas/WebGL readback noise; keep 0.5.8's rendering.
+        # camoufox 0.5.9's default (None) may add canvas/WebGL readback noise
+        # when the identity's GPU differs from the host's; off, as in 0.5.8.
+        # It still probes the host GPU (a short extra launch on about:blank)
+        # and claims it when fpgen knows it; a software renderer changes nothing.
         canvas_noise=False,
         firefox_user_prefs={
             # Firefox sends loopback past any proxy unless told otherwise.

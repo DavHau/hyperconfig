@@ -488,6 +488,9 @@ in
         # key there; the anthropic-usage bar widget on amy reads it
         # (../noctalia-anthropic-usage).
         locations."^~ /teamclaude/".return = "404";
+        # TeamClaude rewrites /teamrouter/ to /teamclaude/ (its new name):
+        # the same control plane, kept off the public name the same way.
+        locations."^~ /teamrouter/".return = "404";
         locations."= /teamclaude/status" = {
           proxyPass = "http://127.0.0.1:3456";
           extraConfig = ''

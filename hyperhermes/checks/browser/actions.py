@@ -112,6 +112,12 @@ def actions(site):
     check(r.get("success") is False and "could not be reached" in r.get("error", "")
           and "Internal server error" not in r.get("error", ""), "a host that does not resolve says so")
     nav = call("browser_navigate", url=site + "/actions")
+    # Firefox may still be loading its error page for the failed host: the
+    # server answers navigation_race with recovery snapshot_then_retry, which
+    # is what an agent does.
+    if nav.get("success") is not True and "navigation_race" in nav.get("error", ""):
+        call("browser_snapshot")
+        nav = call("browser_navigate", url=site + "/actions")
     check(nav.get("success") is True, "back on the actions page")
 
     r = call("browser_click", ref="@e999")
