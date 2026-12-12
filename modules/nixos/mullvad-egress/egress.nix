@@ -132,6 +132,9 @@ let
 
   # directPrefixes' 5999 rules hang off one link: the default tunnel's, or
   # (without it) the first active one. Twice would be one rule twice.
+  # Known gap: with that link down and another tunnel up, the other
+  # tunnel's uids lose the direct route to directPrefixes and send it into
+  # their tunnel (reachability, not a leak).
   prefixOwner =
     if active ? default then
       "default"
@@ -183,7 +186,7 @@ let
     users = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Users (static uid required) whose traffic may leave only through this tunnel; each in one tunnel only.";
+      description = "Users (static uid required) whose traffic may leave only through this tunnel; each in one tunnel only. The top-level `hyper.mullvadEgress.users` holds only what was set there (users that modules put into `tunnels.<name>.users` directly, e.g. via `crawler`, are not in it); the module's internal allUsers covers every tunnel.";
     };
     addresses = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -226,8 +229,10 @@ let
         itself. The default tunnel's failover also restarts
         mullvad-egress-dns first whenever ./dns.nix is imported, even with
         this list empty (the resolver every tunnel's users ask goes
-        through it). A restart that fails stays pending and is retried by
-        the next run (./failover.sh); the unit also shows failed.
+        through it). A restart that fails stays pending for the next run
+        (./failover.sh), which retries it only if the unit is still
+        running (try-restart); a unit left failed is up to its own
+        Restart= and shows in `systemctl --failed`.
       '';
     };
   };

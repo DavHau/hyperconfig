@@ -11,8 +11,9 @@
 # a relay that answers only after this run's wait, a restart that failed
 # or a run killed mid-way (TimeoutStartSec) leaves exactly the units not
 # yet restarted, and the next run with a live relay restarts those (a
-# failed one is retried every run until it succeeds; it also shows in
-# `systemctl --failed`).
+# unit left failed is a no-op for `try-restart`, so it leaves the marker
+# on that next run; recovering it is up to its own Restart=, and it shows
+# in `systemctl --failed`).
 iface=$1
 restart_units=$2
 shift 2

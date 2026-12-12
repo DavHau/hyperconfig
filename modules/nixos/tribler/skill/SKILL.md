@@ -40,8 +40,8 @@ rate = delta n / delta minutes, per index. Tribler's
 `num_torrents` counts its metadata store; bitmagnet's number is its
 torrent metrics (torrents created, summed), close to
 `select count(*) from torrents`. Both start from different points, so
-compare rates, not totals. Tribler needs ~10 min after a restart to
-find peers.
+compare rates, not totals. Tribler finds peers within seconds of a
+restart, but its rate is low for the first ~15 min while it fills up.
 
 ## Rules
 
