@@ -75,6 +75,14 @@
       "$HOME/.ssh/id_ed25519_github1.pub".to = "$HOME/.ssh/id_ed25519.pub";
       # VSCode extensions (nix-managed) and CLI
       "$HOME/.vscode" = {};
+      # GPU (Vulkan/GL) inside the sandbox: /dev/dri is already there, but
+      # Mesa (RADV, radeonsi) finds the device through sysfs (drmGetDevices
+      # reads /sys/dev/char/<maj:min> -> /sys/devices/...) and, without it,
+      # silently falls back to llvmpipe (som's iGPU looked absent to
+      # dave-hermes' omd2 agent). Read-only; sysfs only describes devices
+      # the sandbox can already open.
+      "/sys/dev/char" = {};
+      "/sys/devices" = {};
     } // lib.optionalAttrs (config ? hyper && config.hyper ? providerKeyPaths) (
       # Provider keys: omp/afk resolve them INSIDE the sandbox by running
       # `<name>-api-key` (./provider-keys.nix), which reads the var file
