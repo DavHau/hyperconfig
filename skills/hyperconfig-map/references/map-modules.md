@@ -461,7 +461,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
 - modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, m/agent-user.nix
 - modules/nixos/users/hsjobeki-vault.nix — hsjobeki on som: SSH login with read-only access to /vault/parquet mounted at /vault (vault-nfs-client.nix) via the `va… <- som
-- modules/nixos/users/roman-keys.nix — Roman's ssh public keys (other than clan vars), the one registry for them. <- amy, machines/nas/roman-agent-ssh-keys.nix
+- modules/nixos/users/roman-keys.nix — Roman's ssh public keys (other than clan vars), the one registry for them. <- amy, machines/nas/roman-agent-ssh-keys.nix, machines/som/roman-pq-ssh.nix, modules/flake-parts/apps.site-routers-apply.nix
 - modules/nixos/users/stefan-keys.nix — stefan's ssh public keys, the one registry for them. <- machines/edi/users.nix, machines/som/stefan-pq.nix, m/users/stefan.nix
 - modules/nixos/users/stefan-vault.nix — stefan on the wg-vault client machines (som, vit): <- vit, machines/som/hermes-agents.nix
 - modules/nixos/users/stefan.nix — User account `stefan`; ssh keys in ./stefan-keys.nix. <- machines/nas/users.nix, m/users/stefan-vault.nix
@@ -526,7 +526,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zt-member-api/default.nix — A small HTTP API on a ZeroTier controller that lets named clients add, list and remove their OWN members of one network… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/zt-member-api/server.py — - <- flake.nix, m/zt-member-api/default.nix
 - modules/nixos/zt-member-api/test.py — - <- flake.nix
-- modules/nixos/zt-member-api/tokens.nix — The bearer tokens of ./default.nix's clients (./clients.nix), one shared clan var `zt-member-api-<client>` each: <- machines/nas/container-slots.nix, m/zt-member-api/default.nix
+- modules/nixos/zt-member-api/tokens.nix — The bearer tokens of ./default.nix's clients (./clients.nix), one shared clan var `zt-member-api-<client>` each: <- machines/nas/container-slots.nix, machines/som/roman-zt-member-api.nix, m/zt-member-api/default.nix
 ### modules/clan
 - modules/clan/cctl/default.nix — - <- modules/flake-parts/nixosConfigurations.nix
 - modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix

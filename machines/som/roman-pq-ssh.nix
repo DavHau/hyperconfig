@@ -16,6 +16,9 @@
 # compiled in either. Only the key exchange needs to be PQ against
 # store-now-decrypt-later; the ed25519 signatures (host and user key) only
 # have to hold at login time.
+#
+# Also root in that slot (`ssh roman-root`) and on Roman's laptop
+# computer-a (`ssh computer-a`), the access his Agave has (Dave, D69).
 { config, lib, ... }:
 let
   agent = "roman";
@@ -51,17 +54,48 @@ let
         user = agent;
         hostKey = readVar "per-machine/nas/openssh/ssh.id_ed25519.pub";
       };
-  hosts = routers ++ [ nas ];
+  # Root in that slot (Dave, D69: as Roman's Agave has): `ssh roman-root`,
+  # the same address and host key; the slot's root keys come from nas
+  # (../nas/container-slots.nix `rootKeys`).
+  slotRoot = lib.optional romanSlot.live (
+    nas
+    // {
+      name = "roman-root";
+      user = "root";
+    }
+  );
+  # Roman's laptop computer-a (his own fleet, run by his Agave), root as
+  # his Agave has it (Dave, D69): `ssh computer-a`. Its zt-eu ULA (RFC
+  # 4193 form: network id + 9993 + node id, stable with the node id that
+  # ../../modules/flake-parts/nixosConfigurations.nix admits) and its host
+  # key (../../modules/nixos/users/roman-keys.nix). His fleet authorizes
+  # this agent's key for root there.
+  laptop =
+    let
+      nw = readVar "shared/zerotier-network-zt-eu/network-id";
+      node = "49278f6f8c";
+      s = lib.substring;
+    in
+    {
+      name = "computer-a";
+      address = "fd${s 0 2 nw}:${s 2 4 nw}:${s 6 4 nw}:${s 10 4 nw}:${s 14 2 nw}99:93${s 0 2 node}:${s 2 4 node}:${s 6 4 node}";
+      port = 22;
+      user = "root";
+      hostKey = (import ../../modules/nixos/users/roman-keys.nix).computer-a-host;
+    };
+  hosts = routers ++ [ nas ] ++ slotRoot ++ [ laptop ];
   # known_hosts form: the bare address on 22, [address]:port otherwise.
   knownName = h: if h.port == 22 then h.address else "[${h.address}]:${toString h.port}";
 in
 {
   # roman is a noLan user (./hermes-agents-data.nix): each host's zt-eu
   # address, on its ssh port only.
-  hyper.ztEuLanGuard.noLan.allow.${agent} = map (h: {
-    inherit (h) address;
-    ports = [ h.port ];
-  }) hosts;
+  hyper.ztEuLanGuard.noLan.allow.${agent} = lib.unique (
+    map (h: {
+      inherit (h) address;
+      ports = [ h.port ];
+    }) hosts
+  );
 
   programs.ssh.knownHosts = lib.listToAttrs (
     lib.concatMap (

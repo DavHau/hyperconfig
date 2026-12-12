@@ -116,6 +116,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
 - hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix
+- hyper.ztMemberApiTokens.clients: modules/nixos/zt-member-api/tokens.nix
 - infraSpace: modules/nixos/infra-space/guest.nix
 - infraSpace.agentJobs: modules/nixos/infra-space/hermes.nix
 - infraSpace.agentTools: modules/nixos/infra-space/agent-tools-guest.nix
@@ -195,6 +196,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - evomi-proxy: modules/nixos/residential-proxy/default.nix
 - grafana-telegram: modules/nixos/monitoring-alerts.nix
 - ha-climate-token: modules/nixos/ha-climate/default.nix
+- ha-playa-agave-token: machines/nas/container-slots.nix
 - ha-rack-plug-token: machines/som/dave-hermes-ha.nix
 - inference-api-key: modules/nixos/provider-keys.nix
 - infra-space-brief: modules/nixos/infra-space/default.nix

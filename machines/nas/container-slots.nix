@@ -31,6 +31,7 @@ in
 
   config = lib.mkMerge [
     {
+      hyper.ztMemberApiTokens.clients = [ "roman" ];
       # The slot's host key, made before the slot exists so its clients
       # can pin it ahead of the cutover (public half in the repo).
       clan.core.vars.generators.roman-slot-ssh-host = {
@@ -40,6 +41,19 @@ in
         script = ''
           ssh-keygen -q -t ed25519 -N "" -C roman-slot -f "$out"/ssh_host_ed25519_key
         '';
+      };
+      # The admin token of HA user agave-roman on playa
+      # (../../home-assistant/hosts.nix), for Roman's Agave through his slot:
+      # `nix run .#home-assistant-apply -- playa` mints it into this var
+      # (`clan vars set nas ha-playa-agave-token/token`). A persisted prompt
+      # IS the file. A new token reaches the slot at its next start.
+      clan.core.vars.generators.ha-playa-agave-token = {
+        prompts.token = {
+          type = "hidden";
+          persist = true;
+          description = "HA long-lived access token of user agave-roman on playa, for Roman's container slot on nas";
+        };
+        files.token.restartUnits = lib.optional d.live "container@roman.service";
       };
       # No user manager of Roman's outlives his sessions (the import's
       # --back writes into his old home as root).
@@ -101,10 +115,20 @@ in
           managedFiles."authorized_keys.roman" = lib.concatLines (
             import ./roman-agent-ssh-keys.nix { inherit config lib; }
           );
+          # root in the slot for his hermes agent too, as his Agave has
+          # (Dave, D69), with the same restrictions (from som's zt-eu
+          # address, no forwarding); the slot's sshd reads
+          # authorized_keys.%u here (./slots/roman/configuration.nix, and
+          # his Agave fleet's roman machine, which owns the slot's system now)
+          managedFiles."authorized_keys.root" = lib.concatLines [
+            ''from="${readVar "shared/zerotier-ip-som-zt-eu/ip"}",restrict,pty ${readVar "per-machine/som/hermes-agent-ssh-roman/key.pub"}''
+          ];
           credentials.roman-password-hash = gen.nas-user-password-roman.files.user-password-hash.path;
           # his bearer token for edi's zt-eu member API
           # (../../modules/nixos/zt-member-api), for root in the slot only
           credentials.zt-member-api-token = gen.zt-member-api-roman.files.token.path;
+          # admin token of HA user agave-roman on playa (above), root only
+          credentials.ha-playa-token = gen.ha-playa-agave-token.files.token.path;
           # the casa router forwards tcp/22 of nas.bruch-bu.de to nas
           forwardPorts = [ { port = 22; } ];
           # his file browser, no login of its own: nginx below only

@@ -13,4 +13,14 @@
     maxMembers = 50;
     changesPerHour = 20;
   };
+  # Roman's hermes agent roman on som (Dave, D69: the same access as his
+  # Agave): token in the agent's env as ZT_MEMBER_API_TOKEN
+  # (../../../machines/som/roman-zt-member-api.nix). som's zt-eu IPv4, from
+  # the pool (../../../home-networks/sites.nix), kept by its member record.
+  # Its own client: it lists and removes only the members it added.
+  roman-hermes = {
+    sources = [ "10.194.0.151" ];
+    maxMembers = 50;
+    changesPerHour = 20;
+  };
 }

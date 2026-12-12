@@ -36,6 +36,23 @@ som routes directly into both home LANs:
 - `ssh nas` (roman only): Roman's own NixOS container on the nas (user
   `roman`, home `/home/roman` on its encrypted pool; Roman is root there
   via `sudo`, its config is `/etc/nixos`). Not the nas itself.
+- `ssh roman-root`: the same container as root (its system is owned by
+  Roman's Agave fleet: a `nixos-rebuild` there is undone by its next
+  deploy; change config through Roman's Agave, or tell Roman).
+- `ssh computer-a`: root on Roman's laptop (over zt-eu; off whenever he
+  does not use it, so "no route"/timeout is normal). Its system is his
+  Agave fleet's too: never rebuild it from here; no screenshots of his
+  screen unless he asks for help on screen.
+- Devices' own web pages (port 80 on both LANs, e.g. the ESPHome plugs'
+  REST switch `POST http://<ip>/switch/<name>/turn_off`) and the casa
+  router's LTE-stick page `http://192.168.20.1:8088`. Port 80 also
+  reaches the routers' and nas' web logins: read only, never log in.
+- Roman's devices on zt-eu: edi's member API at
+  `http://10.194.0.192:9980` with `Authorization: Bearer
+  $ZT_MEMBER_API_TOKEN` (`GET /v1/members`, `POST /v1/members`
+  `{"node_id":"<10 hex>","name":"<label>"}`, `DELETE /v1/members/<node>`).
+  Add only devices Roman names as his own, read the node id back to him;
+  you see and remove only members you added. Never print the token.
 - Roman's domain for that container: `roman.bruch-bu.de` (DNS follows
   casa's changing IPv6 prefix within minutes). To publish a web service
   there: listen on port 80 (and 443 with its own certificate for IPv6

@@ -44,6 +44,8 @@
     ./roman-home-assistant.nix
     # roman's ESPHome builds and OTA uploads for those instances' devices.
     ./roman-esphome.nix
+    # roman's own client of edi's zt-eu member API.
+    ./roman-zt-member-api.nix
     # Pointers to Roman's home LANs for roman and dave-hermes.
     ./home-networks-agents.nix
     ./stefan-pq.nix
