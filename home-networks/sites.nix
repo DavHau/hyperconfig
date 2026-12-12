@@ -22,11 +22,23 @@
     # Collides with nothing in the fleet (10.42/10.43/10.64/10.77/10.99/
     # 10.147/10.233/10.241, the spaces' 10.235.0.0/28 and the hermes
     # desktop apps' 10.235.1.0/26 are taken).
-    # Routers are pinned below .100, every other member draws from the pool.
+    # Routers are pinned below .100 (their `ztIpv4`), and so are the
+    # members in `pinned`; every other member draws from the pool.
     ipv4 = {
       subnet = "10.194.0.0/24";
       poolStart = "10.194.0.100";
       poolEnd = "10.194.0.250";
+    };
+    # Members whose zt-eu IPv4 something allows by address (a pool address
+    # follows whoever is admitted next once its member is gone). edi's
+    # controller pins them like the routers (../modules/nixos/zt-eu-sites.nix).
+    pinned = {
+      # som: edi's zt-member-api lets roman's hermes agent in by it
+      # (../modules/nixos/zt-member-api/clients.nix `roman-hermes`).
+      som = {
+        ztNodeId = "294b1e152d";
+        ztIpv4 = "10.194.0.90";
+      };
     };
   };
 

@@ -1,6 +1,7 @@
 # zt-eu's controller side of the bridged home LANs (../../home-networks):
 # an IPv4 pool for every member, the routes to the sites' LANs via their
-# routers, and each router's pinned IPv4 (the address those routes name).
+# routers, and the pinned IPv4 of each router (the address those routes
+# name) and of the members in sites.nix's `zerotier.pinned`.
 # Imported through the zt-eu instance's controller role (edi,
 # ../flake-parts/nixosConfigurations.nix), which also authorizes the routers.
 #
@@ -32,7 +33,7 @@ in
   # Type=simple unit, so After= would only wait for its start): a POST
   # merges into the member record, and autoaccept sets `authorized` only.
   systemd.services."zerotier-pin-${net.instance}" = {
-    description = "Pin the site routers' IPv4 on zerotier network ${net.instance}";
+    description = "Pin the site routers' and pinned members' IPv4 on zerotier network ${net.instance}";
     wantedBy = [ "multi-user.target" ];
     after = [ "zerotierone.service" ];
     requires = [ "zerotierone.service" ];
@@ -51,7 +52,7 @@ in
           -d ${lib.escapeShellArg (builtins.toJSON { ipAssignments = [ r.ztIpv4 ]; })} \
           http://localhost:9993/controller/network/${net.networkId}/member/${r.ztNodeId}
         echo "${r.name} (${r.ztNodeId}): ${r.ztIpv4}"
-      '') net.routers}
+      '') net.pinnedMembers}
     '';
   };
 }

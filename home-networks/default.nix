@@ -65,6 +65,12 @@ in
 
   routers = lib.mapAttrsToList (_: s: s.router) sites;
 
+  # Every member edi pins (../modules/nixos/zt-eu-sites.nix): the routers
+  # and ./sites.nix's `pinned`, as { name; ztNodeId; ztIpv4; }.
+  pinnedMembers =
+    map (r: { inherit (r) name ztNodeId ztIpv4; }) (lib.mapAttrsToList (_: s: s.router) sites)
+    ++ lib.mapAttrsToList (name: m: { inherit name; inherit (m) ztNodeId ztIpv4; }) data.zerotier.pinned;
+
   # The controller's `routes`: zt-eu's own IPv4 on-link, then each routed
   # site's LAN via its router.
   routes = [
