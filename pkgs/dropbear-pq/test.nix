@@ -62,6 +62,8 @@ testers.runNixOSTest {
   testScript = ''
     start_all()
     router.wait_for_open_port(2222)
+    # The client's own network comes up independently of the router's port.
+    client.wait_until_succeeds("ping -c1 -W1 router", timeout=60)
     client.succeed("install -m 600 ${clientKey}/k /root/k")
     client.succeed("ssh-keygen -q -t ed25519 -N ''' -f /root/other")
     ssh = ("ssh -F none -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no "
