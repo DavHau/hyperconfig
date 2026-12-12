@@ -323,7 +323,7 @@ in
           SELECT '$key', user_id, 'hermes-agents', '{api:read,api:write}' FROM \"user\" WHERE email = 'admin'
           ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;"
         # web-ui migrates the schema at its first start: wait for the table.
-        for i in $(seq 1 120); do
+        for _ in $(seq 1 120); do
           if ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -qtAc 'SELECT 1 FROM access_token LIMIT 0'" >/dev/null 2>&1; then
             printf '%s\n' "$sql" | ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -q"
             exit 0
