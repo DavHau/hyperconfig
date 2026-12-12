@@ -91,7 +91,9 @@ done'
 compare='T=$1; B=$(readlink -f /run/booted-system); C=$(readlink -f /run/current-system)
 echo "kernel-version: booted $(basename "$(dirname "$(readlink -f "$B/kernel")")") -> new $(basename "$(dirname "$(readlink -f "$T/kernel")")")"
 for f in $(cd "$T/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null) $(cd "$C/etc/systemd/system" && ls -d zfs-import* *.mount 2>/dev/null); do
-  cmp -s "$C/etc/systemd/system/$f" "$T/etc/systemd/system/$f" 2>/dev/null || echo "CHANGE mount-unit $f"
+  # drop-in dirs (zfs-import.target.d) too: cmp fails on any directory
+  a=$(readlink -f "$C/etc/systemd/system/$f"); b=$(readlink -f "$T/etc/systemd/system/$f")
+  [ "$a" = "$b" ] || diff -rq "$a" "$b" >/dev/null 2>&1 || echo "CHANGE mount-unit $f"
 done | sort -u
 cmp -s "$C/switch-inhibitors" "$T/switch-inhibitors" 2>/dev/null || echo "CHANGE switch-inhibitors (systemd/dbus: a live switch is refused)"
 echo "--- dry-activate"
