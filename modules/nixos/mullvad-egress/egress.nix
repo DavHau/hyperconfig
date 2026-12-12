@@ -26,6 +26,13 @@
 # networkd starts and every 3 minutes it compares the rules with the
 # kernel and has networkd reconfigure the link if one is missing.
 #
+# Failover (./failover.sh, every 2 min): no handshake for 5 min moves the
+# peer to the next relay. Once that relay answers it restarts the tunnel's
+# resolver (unbound keeps the dead path's upstream marked down for
+# minutes) and the units in `restartOnExitChange`: software that learned
+# its network from the old exit and does not recover by itself (a DHT
+# crawler's emptied routing table).
+#
 # `sources` (interfaces, e.g. a container's host-side veth) do the same for
 # traffic this host forwards: the same two rules with `iif <interface>`
 # instead of `uid X` (6000/6001), and the forward chain is their kill
@@ -146,7 +153,11 @@ let
 
   failover = pkgs.writeShellApplication {
     name = "mullvad-egress-failover";
-    runtimeInputs = [ pkgs.wireguard-tools ];
+    runtimeInputs = [
+      pkgs.wireguard-tools
+      pkgs.gawk
+      config.systemd.package
+    ];
     text = builtins.readFile ./failover.sh;
   };
 in
@@ -197,6 +208,19 @@ in
         may leave only through the tunnel, its DNS redirected to Mullvad's
         resolver (see the header). This host's own connections on their
         behalf (nix-daemon fetches) stay direct.
+      '';
+    };
+    restartOnExitChange = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "bitmagnet" ];
+      description = ''
+        System units (names without `.service`) that mullvad-egress-failover
+        restarts (try-restart: only if running) after it moved the tunnel
+        to another relay and that relay answered: the exit address changed
+        under them. For peer-to-peer software that learns its own public
+        address from its peers (a DHT node's routing table, contacts and
+        tokens bound to the old exit) and never recovers by itself.
       '';
     };
     tunnelOnly = lib.mkOption {
@@ -257,7 +281,11 @@ in
               && listeners != [ ]
               && lib.all (l: builtins.match "127\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+" l != null) listeners;
             message = "hyper.mullvadEgress.tunnelOnly.${name}: not a unit of a tunneled user, or a listener that is not IPv4 loopback address:port.";
-          }) cfg.tunnelOnly;
+          }) cfg.tunnelOnly
+          ++ map (name: {
+            assertion = config.systemd.services ? ${name} && builtins.match "[A-Za-z0-9@_.:-]+" name != null;
+            message = "hyper.mullvadEgress.restartOnExitChange: '${name}' is not a system unit name (without .service).";
+          }) cfg.restartOnExitChange;
 
         systemd.services = lib.mapAttrs (_: listeners: {
           serviceConfig = {
@@ -491,10 +519,19 @@ in
           after = [ "systemd-networkd.service" ];
           serviceConfig = {
             Type = "oneshot";
+            # its restart marker (./failover.sh), kept between runs
+            RuntimeDirectory = "mullvad-egress-failover";
+            RuntimeDirectoryPreserve = "yes";
+            # up to 60 s waiting for the new relay, then the restarts
+            TimeoutStartSec = "5min";
             ExecStart = lib.escapeShellArgs (
               [
                 (lib.getExe failover)
                 iface
+                (lib.concatMapStringsSep " " (u: "${u}.service") (
+                  lib.optional (config.systemd.services ? mullvad-egress-dns) "mullvad-egress-dns"
+                  ++ cfg.restartOnExitChange
+                ))
               ]
               ++ lib.concatMap (r: [
                 r.publicKey

@@ -114,11 +114,13 @@ in
         http_server.local_address = backend;
         # Crawler concurrency (default 10). Measured (som, behind Mullvad, no
         # inbound DHT port): 3 -> ~145 torrents/min on ~3% of a core; 30 ->
-        # ~650/min; 100 -> ~900-2000/min, conntrack ~20-40k of 262k, ~230 MB,
-        # searx through the same tunnel unaffected. Bound by concurrency,
-        # not resources; the unit's low weights keep it behind everything
-        # else on som.
-        dht_crawler.scaling_factor = 100;
+        # ~650/min at ~1600-2200 packets/s out of wg-mullvad. 100 (~3500/s,
+        # ~2000 torrents/min) got the tunnel's device key refused by the
+        # relay within ~5 min, twice in a row (2026-12-12: sg-sin-wg-003,
+        # then -103; both kept refusing it while -001 took the same key),
+        # which takes searx and every other tunneled user down with it.
+        # Stay at 30 until the crawler has a Mullvad device of its own.
+        dht_crawler.scaling_factor = 30;
       };
     };
     services.postgresql.enable = true;
@@ -209,10 +211,19 @@ in
     };
 
     # Through Mullvad, and off the tunnel only its own listener and DNS.
+    # Restarted when the failover moves the tunnel to another relay: every
+    # DHT node times out during the outage and is dropped from its routing
+    # table, and the crawler re-seeds its bootstrap nodes only every 10 min
+    # (upstream reseedBootstrapNodesInterval); the one re-seed in the
+    # outage's wake got SERVFAIL from the tunnel's resolver, so it crawled
+    # ~1 torrent/min until restarted (2026-12-12). Its node ID is random,
+    # not derived from the exit address (no BEP 42), so a restart is all
+    # it needs.
     hyper.mullvadEgress = {
       users = [ user ];
       dns.services = [ "bitmagnet" ];
       tunnelOnly.bitmagnet = [ backend ];
+      restartOnExitChange = [ "bitmagnet" ];
     };
 
     services.nginx = {

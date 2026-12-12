@@ -317,7 +317,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/mullvad-egress/default.nix — Mullvad egress for hyper.mullvadEgress.users (mechanism in ./egress.nix, their DNS in ./dns.nix), exiting in Singapore. <- som, m/spaces/agave-host.nix
 - modules/nixos/mullvad-egress/dns.nix — DNS of the tunneled users (./egress.nix) through the tunnel too, so the names they look up do not reach the host's reso… <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
 - modules/nixos/mullvad-egress/egress.nix — Selected users reach the internet only through a Mullvad WireGuard tunnel; <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
-- modules/nixos/mullvad-egress/failover.sh — Usage: mullvad-egress-failover IFACE PUBKEY ENDPOINT [PUBKEY ENDPOINT]... Moves the tunnel to the next relay of the lis… <- m/mullvad-egress/egress.nix
+- modules/nixos/mullvad-egress/failover.sh — Usage: mullvad-egress-failover IFACE RESTART_UNITS PUBKEY ENDPOINT [PUBKEY ENDPOINT]... Moves the tunnel to the next re… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/register.sh — !/usr/bin/env bash Usage (repo root, logged-in Mullvad app on this machine):
 - modules/nixos/mullvad-egress/rules-check.sh — Usage: mullvad-egress-rules-check IFACE EXPECTED Checks that every routing rule ./egress.nix gives IFACE is in the kern… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/test.nix — ./egress.nix and ./dns.nix against a fake Mullvad relay. <- flake.nix

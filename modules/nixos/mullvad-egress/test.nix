@@ -185,6 +185,8 @@ pkgs.testers.runNixOSTest {
           "listener"
         ];
         tunnelOnly.listener = [ "127.0.0.1:8081" ];
+        # restarted by the failover once the next relay answers
+        restartOnExitChange = [ "listener" ];
         addresses = [
           "10.64.0.2/32"
           "fc00:bbbb:bbbb:bb01::2/128"
@@ -354,12 +356,20 @@ pkgs.testers.runNixOSTest {
         assert client.execute("runuser -u tunneled -- curl -sS --max-time 3 http://203.0.113.10/")[0] != 0
 
     with subtest("failover moves to the next relay, then leaves a live one alone"):
+        client.wait_for_unit("listener.service")
+        inv = lambda: client.succeed("systemctl show -p InvocationID --value listener.service").strip()
+        before = inv()
         client.succeed("wg show wg-mullvad peers | grep -qF '${deadPub}'")
         client.succeed("systemctl start mullvad-egress-failover.service")
         client.succeed("wg show wg-mullvad peers | grep -qF '${relayPub}'")
         client.wait_until_succeeds("wg show wg-mullvad latest-handshakes | awk '$2 > 0 { ok = 1 } END { exit !ok }'", timeout=30)
+        # restartOnExitChange: restarted once the new relay answered
+        after = inv()
+        assert after != before, "listener was not restarted after the exit changed"
+        client.succeed("journalctl -u mullvad-egress-failover.service --no-pager | grep -q 'exit changed; restarting: mullvad-egress-dns.service listener.service'")
         client.succeed("systemctl start mullvad-egress-failover.service")
         client.succeed("wg show wg-mullvad peers | grep -qF '${relayPub}'")
+        assert inv() == after, "listener restarted although the relay did not change"
 
     with subtest("the tunneled user leaves through the tunnel, v4 and v6"):
         assert curl("tunneled", public[0]) == "10.64.0.2"
