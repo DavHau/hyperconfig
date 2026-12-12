@@ -458,7 +458,9 @@ let
           # gateway never stopped at all (som, the 1.0 switch: 5 agents
           # left on the old runtime). Same for the dashboard below.
           # ./runtime-check.nix reports any process still on another
-          # package.
+          # package. Note: the old process is stopped with the NEW unit's
+          # KillMode/TimeoutStopSec, so a change to those applies to the
+          # process being replaced during that switch already.
           stopIfChanged = false;
           # The profiles last, after every feature's block (camofox's is
           # mkAfter); bounded like the memory replay, so a process of the

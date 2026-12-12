@@ -36,6 +36,7 @@ let
       config.systemd.package
     ];
     text = ''
+      [ "$(id -u)" = 0 ] || { echo "hermes-runtime-check: run as root (reads other users' process environment)" >&2; exit 2; }
       want=${lib.escapeShellArg "${cfg.package.hermesVenv}/bin/python3"}
       stale=0
       for unit in ${lib.escapeShellArgs units}; do
@@ -43,7 +44,14 @@ let
         pid=$(systemctl show -p MainPID --value "$unit")
         [ "''${pid:-0}" != 0 ] || continue
         # Only this one variable is read: the environment holds secrets.
-        got=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^HERMES_PYTHON=//p' | head -n 1) || true
+        got=$( (tr '\0' '\n' < "/proc/$pid/environ") 2>/dev/null | sed -n 's/^HERMES_PYTHON=//p' | head -n 1) || true
+        if [ -z "$got" ]; then
+          # The process may have exited between show and read (a restart):
+          # not stale unless the same process is still the unit's main one.
+          [ "$(systemctl show -p ActiveState --value "$unit")" = active ] || continue
+          [ "$(systemctl show -p MainPID --value "$unit")" = "$pid" ] || continue
+          [ -e "/proc/$pid" ] || continue
+        fi
         if [ "$got" != "$want" ]; then
           started=$(ps -o lstart= -p "$pid" 2>/dev/null || true)
           echo "STALE $unit pid=$pid started=''${started:-?} HERMES_PYTHON=''${got:-unset} want=$want"
