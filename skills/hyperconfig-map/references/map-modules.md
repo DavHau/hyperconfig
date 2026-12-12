@@ -198,7 +198,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bandwidth-saver/default.nix — Bandwidth-saving mode for a laptop on a slow link: <- amy, joy, m/bandwidth-saver/test.nix
 - modules/nixos/bandwidth-saver/test.nix — ./default.nix in a VM: a laptop peered over yggdrasil with `edi` (the kept machine, reached as edi.wg-edi like the flee… <- flake.nix
 - modules/nixos/bitmagnet/default.nix — bitmagnet (BitTorrent DHT crawler, torrent metadata index and search: <- som
-- modules/nixos/bitmagnet/test.nix — ./web.nix against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
+- modules/nixos/bitmagnet/test.nix — ./web.nix in ../lan-front's vhosts against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
 - modules/nixos/bitmagnet/web.nix — bitmagnet's HTTP exposure and unit sandbox, shared by ./default.nix and ./test.nix (checks.x86_64-linux.bitmagnet), so… <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/skill/SKILL.md — Search BitTorrent metadata (torrent names, sizes, files, magnet links, seeders) on the local bitmagnet index via its web <- m/bitmagnet/default.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
@@ -300,6 +300,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/tribler/default.nix
+- modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- som, modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/tribler/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/lan-front/default.nix, m/tribler/test.nix
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -451,6 +455,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/telegram-send/test_send.py — - <- m/telegram-send/default.nix
 - modules/nixos/toolchain-cache-dirs/default.nix — Tool defaults that keep rebuildable downloads (module caches, package stores, model files) in ~/.cache, for hosts where… <- som
 - modules/nixos/toolchain-cache-dirs/storage-skill/SKILL.md — Where to put files on this machine. Your home is small and backed up, ~/scratch and ~/.cache are large and not. Read bef <- machines/som/hermes-agents.nix
+- modules/nixos/tribler/default.nix — Tribler (BitTorrent client with its own peer-to-peer metadata network, IPv8) on som, next to ../bitmagnet, for METADATA… <- som
+- modules/nixos/tribler/test.nix — ./web.nix in ../lan-front's vhosts against a stub Tribler (checks.x86_64-linux.tribler), as som serves it, in a NixOS c… <- flake.nix
+- modules/nixos/tribler/web.nix — Tribler's HTTP exposure, shared by ./default.nix and ./test.nix (checks.x86_64-linux.tribler), so the test exercises th… <- m/tribler/default.nix, m/tribler/test.nix
+- modules/nixos/tribler/skill/SKILL.md — Search torrent metadata on this host's Tribler (P2P-gossiped index) and compare its discovery rate with bitmagnet. Use w <- m/tribler/default.nix
 - modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/voice.nix, m/voice-gateway/default.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix

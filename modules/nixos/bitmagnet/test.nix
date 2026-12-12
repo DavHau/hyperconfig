@@ -1,6 +1,11 @@
-# ./web.nix against a stub bitmagnet (checks.x86_64-linux.bitmagnet): the
-# same nginx vhosts and rules som serves, in a NixOS container, with a
-# python stub on the backend port answering 200 "upstream <method> <path>".
+# ./web.nix in ../lan-front's vhosts against a stub bitmagnet
+# (checks.x86_64-linux.bitmagnet): the same nginx vhosts and rules som
+# serves, in a NixOS container, with a python stub on the backend port
+# answering 200 "upstream <method> <path> cookie=<Cookie>" and a stub
+# oauth2-proxy on its unix socket (../lan-front/test-stubs.nix).
+# Public vhost (plain HTTP on publicPort here, TLS on som): no session ->
+# 307 to /oauth2/start (oauth2-proxy -> pocket-id); a session -> the
+# backend, without the cookie; the same 404/415 refusals as the LAN port.
 # Covered: listed Host names pass, any other Host (DNS rebinding) and none
 # get 444 (connection closed); /debug, /metrics, /import are 404 at the
 # front; /graphql passes GET and POST application/json (with charset),
@@ -13,30 +18,25 @@ let
   inherit (pkgs) lib;
   port = 3333;
   backendPort = 3335;
+  publicPort = 8443;
   web = import ./web.nix { inherit lib; } {
     backend = "127.0.0.1:${toString backendPort}";
+    lanOrigin = "http://som.lan:${toString port}";
+  };
+  stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
+  vhosts = import ../lan-front/vhosts.nix { inherit lib; } {
+    name = "bitmagnet";
     inherit port;
+    inherit (web) locations;
     hostNames = [
       "som.lan"
       "127.0.0.1"
     ];
-    lanOrigin = "http://som.lan:${toString port}";
+    public = stubs.public {
+      host = "bitmagnet.example";
+      port = publicPort;
+    };
   };
-  stub = pkgs.writeText "stub.py" ''
-    import http.server
-    class H(http.server.BaseHTTPRequestHandler):
-        def answer(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n:
-                self.rfile.read(n)
-            body = f"upstream {self.command} {self.path}\n".encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        do_GET = do_POST = do_HEAD = answer
-    http.server.HTTPServer(("127.0.0.1", ${toString backendPort}), H).serve_forever()
-  '';
 in
 assert web.settings.http_server.options == [
   "cors"
@@ -54,12 +54,10 @@ pkgs.testers.runNixOSTest {
     networking.firewall.enable = false;
     services.nginx = {
       enable = true;
-      inherit (web.nginx) appendHttpConfig virtualHosts;
+      inherit (web) appendHttpConfig;
+      inherit (vhosts) virtualHosts;
     };
-    systemd.services.stub = {
-      wantedBy = [ "multi-user.target" ];
-      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${stub}";
-    };
+    systemd.services = stubs.services { inherit backendPort; };
     environment.systemPackages = [ pkgs.curl ];
   };
   testScript = ''
@@ -67,6 +65,7 @@ pkgs.testers.runNixOSTest {
     som.wait_for_unit("stub.service")
     som.wait_for_open_port(${toString port})
     som.wait_for_open_port(${toString backendPort})
+    som.wait_for_unit("stub-oauth2.service")
 
     def code(args):
         return som.succeed(
@@ -111,5 +110,32 @@ pkgs.testers.runNixOSTest {
         assert c == "415", ("none", c)
         c = code(f"-X PUT -H 'Host: som.lan' -H 'Content-Type: application/json' --data '{{}}' {base}/graphql")
         assert c == "415", ("PUT", c)
+
+    pub = "http://127.0.0.1:${toString publicPort}"
+    ph = "-H 'Host: bitmagnet.example'"
+    ok = "-H 'Cookie: _stub_session=ok'"
+
+    with subtest("public: no session -> pocket-id login"):
+        for p in ["/webui/", "/graphql?query=%7B__typename%7D", "/torznab/api?t=caps", "/"]:
+            out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}{p}'")
+            assert out.startswith("307 https://bitmagnet.example/oauth2/start?rd=https://bitmagnet.example/"), (p, out)
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} {pub}/oauth2/start")
+        assert out.startswith("302 https://id.example/authorize"), out
+        c = code(f"{ph} -H 'Cookie: _stub_session=forged' {pub}/webui/")
+        assert c == "307", c
+
+    with subtest("public: session -> backend, cookie stripped"):
+        out = som.succeed(f"curl -sf {ph} {ok} {pub}/webui/")
+        assert out.startswith("upstream GET /webui/ cookie=None"), out
+        c = code(f"{ph} {ok} -H 'Content-Type: application/json' --data '{{}}' {pub}/graphql")
+        assert c == "200", c
+
+    with subtest("public: same refusals as the LAN port"):
+        for p in ["/debug/pprof/", "/metrics", "/import"]:
+            assert code(f"{ph} {ok} '{pub}{p}'") == "404", p
+        c = code(f"{ph} {ok} -H 'Content-Type: text/plain' --data '{{}}' {pub}/graphql")
+        assert c == "415", c
+        c = code(f"{ph} {ok} -F 'operations={{}}' {pub}/graphql")
+        assert c == "415", c
   '';
 }

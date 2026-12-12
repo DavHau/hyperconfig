@@ -54,6 +54,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.initrdSsh.enable: modules/nixos/initrd-ssh.nix
 - hyper.initrdWifi: modules/nixos/initrd-wifi.nix
 - hyper.ipv4Forward: modules/nixos/ipv4-forward.nix
+- hyper.lanFront: modules/nixos/lan-front/default.nix
 - hyper.lanPrinter: modules/nixos/lan-printer.nix
 - hyper.luksUnlock.name: modules/nixos/luks-unlock/default.nix
 - hyper.meshDashboards: modules/nixos/dave-desktop/mesh-dashboards.nix
@@ -98,6 +99,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.teamclaudeGateway.upstreamAccounts: modules/nixos/teamclaude-gateway/default.nix
 - hyper.textfileMetrics: modules/nixos/textfile-metrics.nix
 - hyper.toolchainCacheDirs: modules/nixos/toolchain-cache-dirs/default.nix
+- hyper.tribler: modules/nixos/tribler/default.nix
 - hyper.tvRemote: modules/nixos/tv-remote/default.nix
 - hyper.unlockTarget: modules/nixos/unlock-target.nix
 - hyper.v6Fallback: modules/nixos/v6-fallback/default.nix
@@ -204,6 +206,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - initrd-wifi: modules/nixos/initrd-wifi.nix
 - iodine-password: modules/nixos/iodine-password.nix
 - ipv4-forward-wg: modules/nixos/ipv4-forward.nix
+- lan-front-oauth2-proxy: modules/nixos/lan-front/default.nix
 - ledger-live-password: modules/nixos/ledger-live-password.nix
 - luks-key: modules/nixos/luks-unlock/default.nix
 - luks-tang: modules/nixos/luks-unlock/default.nix
@@ -225,6 +228,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - storagebox: modules/nixos/storagebox.nix
 - tang: modules/nixos/tang-server.nix
 - teamclaude-api-key: modules/nixos/provider-keys.nix
+- tribler-api: modules/nixos/tribler/default.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - url: flake.nix

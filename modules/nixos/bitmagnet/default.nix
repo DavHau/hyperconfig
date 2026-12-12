@@ -16,15 +16,12 @@
 #     it reaches only its own HTTP listener and the tunnel's DNS (peers a
 #     DHT announces with LAN addresses stay unreachable). No inbound DHT
 #     port: Mullvad forwards none.
-#   - HTTP: bitmagnet listens on 127.0.0.1:`backendPort`; nginx serves it on
-#     `port` (all addresses), opened in the firewall only on
-#     `lanInterface` from the home LAN's IPv4 (../../../home-networks/sites.nix),
-#     on ve-infra-space for the infra agent, and on loopback for every
-#     noLan hermes agent (zt-eu-lan-guard's `noLan.localPorts`, answered by
-#     nginx's uid only). No authentication: LAN and local accounts only.
-#     ./web.nix narrows it: only the UI/API/Torznab handlers, a Host
-#     allowlist (`hostNames`; DNS rebinding), JSON-only GraphQL POSTs
-#     (no preflight-free cross-site mutations), CORS for the LAN name.
+#   - HTTP: bitmagnet listens on 127.0.0.1:`backendPort`; ../lan-front
+#     serves it on `port` to the LAN, infra-space and every noLan hermes
+#     agent (Host allowlist, no login) and, with `publicHost`, publicly
+#     behind pocket-id. ./web.nix narrows it on both: only the
+#     UI/API/Torznab handlers, JSON-only GraphQL POSTs (no preflight-free
+#     cross-site mutations), CORS for the LAN name.
 #   - Agents: the `bitmagnet` skill (./skill/SKILL.md) for every hermes
 #     agent on som and the infra-space agent.
 #   - Resources: the unit runs at low priority (CPU/IO weight, nice),
@@ -42,12 +39,10 @@ let
   user = "bitmagnet";
   uid = 1225; # ../vault-ids.nix ladder
   tablespaceDir = "${cfg.dataDir}/tablespace";
-  homeLan = (import ../../../home-networks/sites.nix).sites.home.lan.ipv4;
   backend = "127.0.0.1:${toString cfg.backendPort}";
   psql = "${config.services.postgresql.finalPackage}/bin/psql";
   web = import ./web.nix { inherit lib; } {
     inherit backend;
-    inherit (cfg) port hostNames;
     lanOrigin = "http://som.lan:${toString cfg.port}";
   };
   skill = inputs.hyperhermes.lib.mkAgentSkill pkgs {
@@ -59,6 +54,8 @@ let
   };
 in
 {
+  imports = [ ../lan-front ];
+
   options.hyper.bitmagnet = {
     enable = lib.mkEnableOption "bitmagnet for the LAN and the hermes agents";
     dataset = lib.mkOption {
@@ -86,14 +83,10 @@ in
       default = "100G";
       description = "ZFS quota of `dataset` (a size like 100G; never `none`), set at every start of bitmagnet-storage.";
     };
-    hostNames = lib.mkOption {
-      type = lib.types.nonEmptyListOf lib.types.str;
-      description = "Host header values nginx answers on `port` (names and addresses, without port; the first is the server name); any other is dropped.";
-    };
-    lanInterface = lib.mkOption {
-      type = lib.types.str;
-      example = "br0";
-      description = "Interface of the home LAN; `port` opens there for its IPv4 only.";
+    publicHost = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Public name behind pocket-id (../lan-front).";
     };
   };
 
@@ -226,24 +219,11 @@ in
       restartOnExitChange = [ "bitmagnet" ];
     };
 
-    services.nginx = {
-      enable = true;
-      inherit (web.nginx) appendHttpConfig virtualHosts;
+    services.nginx.appendHttpConfig = web.appendHttpConfig;
+    hyper.lanFront.sites.bitmagnet = {
+      inherit (cfg) port publicHost;
+      inherit (web) locations;
     };
-
-    networking.firewall.extraInputRules = ''
-      iifname "${cfg.lanInterface}" ip saddr ${homeLan} tcp dport ${toString cfg.port} accept
-    '';
-    networking.firewall.interfaces."ve-infra-space".allowedTCPPorts = [ cfg.port ];
-
-    # Every noLan agent may dial it on som's own addresses, answered only
-    # by nginx (dave-hermes has no such gate).
-    hyper.ztEuLanGuard.noLan.localPorts = [
-      {
-        inherit (cfg) port;
-        owner = config.services.nginx.user;
-      }
-    ];
 
     services.hyperhermes.skillDirs = [ "${skill}/share/skills" ];
     hyper.infraSpace.guestModules = lib.optional config.hyper.infraSpace.hermes {

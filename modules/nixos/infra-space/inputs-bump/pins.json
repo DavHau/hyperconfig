@@ -63,6 +63,18 @@
       "derived": [ "vendorHash = \"(?P<h>[^\"]+)\";" ]
     },
     {
+      "id": "tribler",
+      "file": "pkgs/tribler/default.nix",
+      "follow": true,
+      "version": "^  version = \"(?P<v>[^\"]+)\";",
+      "upstream": { "type": "github-tag", "repo": "Tribler/tribler", "tag": "^v(?P<v>\\d+\\.\\d+\\.\\d+)$" },
+      "fetch": { "type": "github", "repo": "tribler/Tribler", "ref": "v{v}" },
+      "hash": "tag = \"v\\$\\{version\\}\";\\n\\s*hash = \"(?P<h>[^\"]+)\";",
+      "derived": [ "npmDepsHash = \"(?P<h>[^\"]+)\";" ],
+      "checks": [ "checks.x86_64-linux.tribler" ],
+      "recipe": "som's Tribler, own package because nixpkgs' is broken on libtorrent 2.1. Build it (nixpkgs-bump-nix build -L --no-link --impure --expr '(builtins.getFlake \"git+file://'$PWD'\").nixosConfigurations.som.pkgs.callPackage ./pkgs/tribler { }'): the postPatch --replace-fail lines (discovery knobs) must still apply and the unit tests pass on libtorrent 2.0. If nixpkgs' tribler is unbroken and current, drop pkgs/tribler and this pin. Check the changelog's REST API changes against modules/nixos/tribler/web.nix's allowlist."
+    },
+    {
       "id": "camofox-browser",
       "file": "hyperhermes/pkgs/camofox-browser/default.nix",
       "follow": true,

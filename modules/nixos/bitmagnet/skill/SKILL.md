@@ -18,6 +18,7 @@ missing.
 | Hermes agents on this host | `http://127.0.0.1:3333/` |
 | infra-space agent | `http://10.235.0.1:3333/` |
 | Home LAN (people) | `http://som.lan:3333/` |
+| Public (pocket-id login, people) | `https://bitmagnet.davhau.com/` |
 
 - Web UI: `/webui/`
 - GraphQL API: `POST /graphql` with `Content-Type: application/json`

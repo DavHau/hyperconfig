@@ -58,6 +58,7 @@
     # Kodi web password of the living-room TV (deploy = false).
     ../../modules/nixos/tv-kodi-web.nix
     ../../modules/nixos/bitmagnet
+    ../../modules/nixos/tribler
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
     ../../modules/nixos/rgb-off.nix
@@ -237,11 +238,12 @@
   # is not a brain; p0 is (./hermes-inference.nix). Off, as on vit.
   services.llama-swap.enable = false;
 
-  # Torrent metadata search for the LAN (http://som.lan:3333/) and the
-  # agents; its index is churn, so unbacked (../../modules/nixos/bitmagnet).
-  hyper.bitmagnet = { enable = true; dataset = "zroot/root/nobackup/bitmagnet"; lanInterface = "br0";
-    # LAN name and addresses (br0 DHCP + voice), infra-space's veth, loopback.
+  # LAN fronts (../../modules/nixos/lan-front) of bitmagnet (:3333) and Tribler (:3336),
+  # also public behind pocket-id (its public-hosts.nix); indexes are churn: unbacked.
+  hyper.lanFront = { lanInterface = "br0";
     hostNames = [ "som.lan" "som" "localhost" "127.0.0.1" "[::1]" "10.235.0.1" "192.168.8.176" "192.168.8.20" ]; };
+  hyper.bitmagnet = { enable = true; dataset = "zroot/root/nobackup/bitmagnet"; publicHost = "bitmagnet.davhau.com"; };
+  hyper.tribler = { enable = true; dataset = "zroot/root/nobackup/tribler"; publicHost = "tribler.davhau.com"; };
 
   system.stateVersion = "25.11";
 }

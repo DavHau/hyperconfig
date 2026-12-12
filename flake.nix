@@ -271,8 +271,13 @@
           mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-          # som's bitmagnet front: Host allowlist, JSON-only GraphQL.
+          # som's bitmagnet front (modules/nixos/lan-front): Host allowlist, JSON-only
+          # GraphQL, the public vhost behind pocket-id.
           bitmagnet = import ./modules/nixos/bitmagnet/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # som's Tribler front: read/search allowlist, server-side API key.
+          tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
           # som's residential proxy gateway (Evomi) behind Mullvad.

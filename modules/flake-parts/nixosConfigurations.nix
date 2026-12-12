@@ -59,6 +59,10 @@
       assert lib.assertMsg (unknown == [ ])
         "machines/som/hermes-dashboards.nix names accounts the oidc instance does not declare: ${toString unknown}";
       lib.mapAttrs (name: u: u // { groups = (u.groups or [ ]) ++ dashboardGroups.${name} or [ ]; }) users;
+  # som's public LAN fronts admit any pocket-id account: pocket-id needs a
+  # group per client, so every declared user joins `lan-front`.
+  lanFrontHosts = import ../../modules/nixos/lan-front/public-hosts.nix;
+  withLanFrontGroup = lib.mapAttrs (_: u: u // { groups = (u.groups or [ ]) ++ [ "lan-front" ]; });
   homeNetworks = import ../../home-networks { inherit lib; };
   # zt-eu members outside the clan: authorized at every start of edi's
   # controller (zerotier-autoaccept-zt-eu).
@@ -293,7 +297,7 @@ in {
                 appUrl = "https://id.davhau.com";
                 appName = "DavHau";
                 logo = ../../assets/davhau-avatar.png;
-                users = withDashboardGroups {
+                users = withLanFrontGroup (withDashboardGroups {
                   dave = {
                     email = "need-more-ram@davhau.com";
                     displayName = "Dave";
@@ -329,7 +333,7 @@ in {
                   # session, no passkey needed). In `hermes` on purpose: it
                   # owns no agent, so it exercises the front door's 403 path.
                   agent = { email = "agent@davhau.com"; displayName = "Agent"; groups = [ "apps" "hermes" ]; };
-                };
+                });
               };
               roles.client.machines.bam.settings.clients = {
                 nextcloud = {
@@ -361,6 +365,15 @@ in {
                     ++ lib.mapAttrsToList (name: _: "https://*.${name}.${somDashboards.domain}${hermesSso.publishLoginPrefix}/callback") somSpaces;
                   allowedGroups = somHermesClients.${hermesSso.publishClientId}.allowedGroups
                     ++ map spaceGroupOf (lib.attrNames somSpaces);
+                };
+                # som's public LAN fronts (modules/nixos/lan-front): one
+                # oauth2-proxy for <site>.davhau.com, any pocket-id account
+                # (group lan-front, given to every user above).
+                lan-front = {
+                  name = "som services";
+                  callbackURLs = lib.mapAttrsToList (_: host: "https://${host}/oauth2/callback") lanFrontHosts;
+                  pkce = true;
+                  allowedGroups = [ "lan-front" ];
                 };
                 # The voice unlock app at voice.davhau.com (som's
                 # voice-gateway, modules/nixos/voice-gateway), Dave only.
