@@ -271,7 +271,8 @@ let
 
     rea-evaluates = evaluates rea && failedAssertions rea == [ ];
     # node on REA's entry script; every tool setting is a store path (the
-    # provider name and the browser sandbox flag are plain values).
+    # provider name, the browser sandbox flag and the update-notice switch
+    # are plain values).
     rea-mcp-server =
       lib.hasSuffix "/bin/node" reaServer.command
       && reaServer.args == [
@@ -280,11 +281,12 @@ let
       ]
       && reaServer.env.GHIDRA_INSTALL_DIR == "${pkgs.ghidra}/lib/ghidra"
       && reaServer.env.REA_BROWSER_NO_SANDBOX == "true"
+      && reaServer.env.NO_UPDATE_NOTIFIER == "1"
       # started on first use, stopped when idle
       && reaServer.lazy
       && reaServer.idle_timeout_seconds == 3600
       && lib.all (lib.hasPrefix builtins.storeDir) (
-        lib.attrValues (removeAttrs reaServer.env [ "REA_ANALYSIS_PROVIDER" "REA_BROWSER_NO_SANDBOX" ])
+        lib.attrValues (removeAttrs reaServer.env [ "REA_ANALYSIS_PROVIDER" "REA_BROWSER_NO_SANDBOX" "NO_UPDATE_NOTIFIER" ])
       );
     rea-skill-and-cli =
       lib.any (d: lib.hasSuffix "-agent-skill-reverse-engineer-anything/share/skills" d) (agentCfg rea "alice").skillDirs

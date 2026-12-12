@@ -112,6 +112,9 @@ let
     REA_BROWSER_NO_SANDBOX = "true";
     REA_ILSPY_CMD_PATH = lib.getExe pkgs.ilspycmd;
     REA_YARA_COMMAND = lib.getExe pkgs.yara;
+    # 7.1.0 asks the npm registry for a newer release once a day; the
+    # version is nix's, so the notice is noise and the request unwanted.
+    NO_UPDATE_NOTIFIER = "1";
   };
 
   # The CLI with the MCP server's environment as defaults, so a shell

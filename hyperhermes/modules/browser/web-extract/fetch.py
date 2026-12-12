@@ -553,6 +553,9 @@ def render(url, deadline):
         exclude_addons=[DefaultAddons.UBO], pin_cpu_cores=False,
         # WebRTC's UDP would reach private addresses past the proxy.
         block_webrtc=True,
+        # camoufox 0.5.9 would probe the host GPU with an extra launch and
+        # may turn on canvas/WebGL readback noise; keep 0.5.8's rendering.
+        canvas_noise=False,
         firefox_user_prefs={
             # Firefox sends loopback past any proxy unless told otherwise.
             "network.proxy.allow_hijacking_localhost": True,

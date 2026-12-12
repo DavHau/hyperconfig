@@ -303,6 +303,8 @@ def _camoufox(headless: bool, disable_coop: bool = False) -> Callable[[], dict]:
             # Lets a mouse click reach Turnstile's cross-origin frame (Firefox pref
             # browser.tabs.remote.useCrossOriginOpenerPolicy=false); camoufox warns about it as a leak.
             disable_coop=disable_coop, i_know_what_im_doing=disable_coop or None,
+            # camoufox 0.5.9: no host-GPU probe launch, no readback noise (0.5.8's rendering).
+            canvas_noise=False,
         )
         # What camoufox.sync_api.NewBrowser adds for a persistent context:
         # Playwright's default viewport deadlocks Juggler on a spoofed window,
