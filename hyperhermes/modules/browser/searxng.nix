@@ -233,9 +233,20 @@ in
     # minus @privileged/@resources, ProtectSystem=strict); it leaves the
     # capability bounding set unset (null: full). A web app needs none. Network reach is
     # the host's call (som: hyper.mullvadEgress.tunnelOnly).
-    systemd.services.searx.serviceConfig = {
-      CapabilityBoundingSet = lib.mkForce "";
-      AmbientCapabilities = "";
+    #
+    # Restart on failure: searxng-run checks the network at startup
+    # (check_network) and exits on a DNS timeout; at boot the tunnel's
+    # resolver is not up yet (som 2026-12-13: failed 16 s after start,
+    # Restart=no left it down until a manual restart).
+    systemd.services.searx = {
+      startLimitIntervalSec = 600;
+      startLimitBurst = 20;
+      serviceConfig = {
+        CapabilityBoundingSet = lib.mkForce "";
+        AmbientCapabilities = "";
+        Restart = "on-failure";
+        RestartSec = 10;
+      };
     };
 
     systemd.services.hermes-searxng-secret = {
