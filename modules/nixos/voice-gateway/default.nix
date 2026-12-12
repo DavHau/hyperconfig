@@ -199,7 +199,7 @@ let
         "ยกเลิก"
       ];
     };
-    replyTimeout = 40;
+    inherit (cfg) replyTimeout;
     agents = {
       voice = {
         url = "http://127.0.0.1:${toString apiPort}";
@@ -348,6 +348,11 @@ in
         model = "claude-sonnet-5-5";
       };
       description = "Model the voice agent answers with, per request (null: the agent's own model, p0's Qwen).";
+    };
+    replyTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 40;
+      description = "Seconds a turn waits for the agent; later replies are delivered afterwards (HA route: announced on the satellite; /v1/ask: ntfy push). ../voice-sophon's askTimeout is derived from it.";
     };
     askSocket = lib.mkOption {
       type = lib.types.str;

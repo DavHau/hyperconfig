@@ -29,11 +29,20 @@
   shares a ControlMaster mux, which would take the forward and end the
   unit). A forward-only key restricted on the guest is the follow-up.
 
-  Token: clan var voice-sophon-token/token (owner voice-sophon), the same
-  value for the unix socket and the device listener; clients send it as
-  an Authorization Bearer header or the WebSocket subprotocol
-  `bearer.<token>`. The Voice PE firmware gets it as `va_token`
-  (locations/home/esphome/voice-pe-realtime.yaml header).
+  Tokens: clan var voice-sophon-token/token (owner voice-sophon) for the
+  unix socket, voice-sophon-device-token/token for the device listener
+  (the Voice PE firmware's `va_token`, written by
+  locations/common/esphome/esphome-secrets.sh): a token read off the
+  device opens nothing else. Clients send it as an Authorization Bearer
+  header or the WebSocket subprotocol `bearer.<token>`.
+  deviceListener.acceptBridgeToken keeps the bridge token valid on the
+  listener too, for firmware flashed before the split; off once the device
+  is re-flashed.
+
+  askTimeout = the gateway's replyTimeout + 5 s: the gateway answers
+  "still working" itself at replyTimeout (and pushes the late reply to
+  Dave's phone), so the bridge never reports "not reachable" for a request
+  that may still be carried out.
 
   Device listener (deviceListener): a second instance of the bridge,
   voice-sophon-device, speaks the va_client firmware's protocol
@@ -42,7 +51,9 @@
   LAN interface only from allowedSources, the unit's IPAddressAllow
   admits only them too, everything else is dropped. The listener gets a
   static secondary IPv4 on the LAN bridge (som's own one is DHCP), so the
-  firmware's URL does not move.
+  firmware's URL does not move; the listener binds to it and 127.0.0.1
+  only. One wake = one conversation (one Sophon session, follow-ups
+  without a wake word, barge-in): ./device.py's header.
 */
 {
   config,
@@ -92,21 +103,32 @@ let
     inherit (config.hyper.voiceGateway) askSocket;
     tokenFile = config.clan.core.vars.generators.voice-sophon-token.files.token.path;
     socket = "/run/voice-sophon/bridge.sock";
+    askTimeout = config.hyper.voiceGateway.replyTimeout + 5;
   };
   dl = cfg.deviceListener;
   deviceSettings = removeAttrs settings [ "socket" ] // {
     device = true;
-    # Both families explicitly: asyncio sets IPV6_V6ONLY on a "::" socket,
-    # so "::" alone refused the device's IPv4 connection (RST).
+    tokenFile = config.clan.core.vars.generators.voice-sophon-device-token.files.token.path;
+    legacyTokenFiles = lib.optional dl.acceptBridgeToken settings.tokenFile;
+    conversationIdle = dl.conversationIdle;
+    conversationMax = dl.conversationMax;
+    # Each address explicitly (one socket per family: asyncio sets
+    # IPV6_V6ONLY on a v6 socket, so a v6 wildcard alone refused the
+    # device's IPv4 connection). Loopback for voice-sophon-device-bench.
     host = [
-      "0.0.0.0"
-      "::"
-    ];
+      (lib.head (lib.splitString "/" dl.address))
+      "127.0.0.1"
+    ]
+    ++ lib.optional (dl.address6 != null) (lib.head (lib.splitString "/" dl.address6));
     inherit (dl) port;
   };
   isV6 = a: lib.hasInfix ":" a;
   v4Sources = lib.filter (a: !isV6 a) dl.allowedSources;
   v6Sources = lib.filter isV6 dl.allowedSources;
+  firewallRules =
+    lib.optional (v4Sources != [ ]) ''iifname "${dl.interface}" ip saddr { ${lib.concatStringsSep ", " v4Sources} } tcp dport ${toString dl.port} accept''
+    ++ lib.optional (v6Sources != [ ]) ''iifname "${dl.interface}" ip6 saddr { ${lib.concatStringsSep ", " v6Sources} } tcp dport ${toString dl.port} accept'';
+  ipAllow = [ "localhost" ] ++ dl.allowedSources;
   hardening = {
     User = user;
     Group = user;
@@ -170,7 +192,28 @@ in
       address = lib.mkOption {
         type = lib.types.str;
         example = "192.168.8.20/24";
-        description = "Static secondary IPv4 (with prefix) the firmware connects to; outside the DHCP pool.";
+        description = "Static secondary IPv4 (with prefix) the firmware connects to; outside the DHCP pool. The listener binds to it (and 127.0.0.1) only.";
+      };
+      address6 = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "fd00:8::20/64";
+        description = "Optional static IPv6 (with prefix) for the listener, added to the interface and bound too.";
+      };
+      conversationIdle = lib.mkOption {
+        type = lib.types.ints.between 3 60;
+        default = 20;
+        description = "Seconds the device keeps listening after a reply without a wake word (its follow_up_ms); silence this long ends the conversation.";
+      };
+      conversationMax = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 600;
+        description = "A conversation (one Sophon session) ends after this many seconds whatever happens.";
+      };
+      acceptBridgeToken = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Also accept voice-sophon-token (the bridge's) on the listener: firmware flashed before the device got its own token. Turn off after re-flashing.";
       };
       port = lib.mkOption {
         type = lib.types.port;
@@ -193,6 +236,32 @@ in
         assertion = !dl.enable || config.networking.nftables.enable;
         message = "hyper.voiceSophon.deviceListener's firewall rule is nftables only.";
       }
+      {
+        assertion = !dl.enable || dl.allowedSources != [ ];
+        message = "hyper.voiceSophon.deviceListener.allowedSources is empty.";
+      }
+      # Both fences admit exactly allowedSources (plus localhost for the
+      # socket), whatever else merges into these options.
+      {
+        assertion =
+          !dl.enable
+          || config.systemd.services.voice-sophon-device.serviceConfig.IPAddressAllow == ipAllow
+          && config.systemd.services.voice-sophon-device.serviceConfig.IPAddressDeny == "any";
+        message = "voice-sophon-device: IPAddressAllow must be exactly localhost + deviceListener.allowedSources.";
+      }
+      {
+        assertion =
+          !dl.enable
+          || (
+            let
+              rules = lib.filter (l: lib.hasInfix "dport ${toString dl.port} " l) (
+                lib.splitString "\n" config.networking.firewall.extraInputRules
+              );
+            in
+            rules == firewallRules
+          );
+        message = "networking.firewall.extraInputRules for port ${toString dl.port} must be exactly the deviceListener's (allowedSources).";
+      }
     ];
 
     users.users.${user} = {
@@ -206,7 +275,16 @@ in
     clan.core.vars.generators.voice-sophon-token = {
       files.token = {
         owner = user;
-        restartUnits = [ "voice-sophon.service" ] ++ lib.optional dl.enable "voice-sophon-device.service";
+        restartUnits = [ "voice-sophon.service" ] ++ lib.optional (dl.enable && dl.acceptBridgeToken) "voice-sophon-device.service";
+      };
+      runtimeInputs = [ pkgs.openssl pkgs.coreutils ];
+      script = ''openssl rand -hex 32 | tr -d '\n' > "$out/token"'';
+    };
+    # The Voice PE's own token (va_token in its firmware).
+    clan.core.vars.generators.voice-sophon-device-token = lib.mkIf dl.enable {
+      files.token = {
+        owner = user;
+        restartUnits = [ "voice-sophon-device.service" ];
       };
       runtimeInputs = [ pkgs.openssl pkgs.coreutils ];
       script = ''openssl rand -hex 32 | tr -d '\n' > "$out/token"'';
@@ -253,18 +331,15 @@ in
         # Second fence behind nftables: the socket admits only the device
         # (and som itself, for voice-sophon-device-bench on 127.0.0.1).
         IPAddressDeny = "any";
-        IPAddressAllow = [ "localhost" ] ++ dl.allowedSources;
+        IPAddressAllow = ipAllow;
       };
     };
 
-    systemd.network.networks.${dl.networkdUnit}.address = lib.mkIf dl.enable [ dl.address ];
-
-    networking.firewall.extraInputRules = lib.mkIf dl.enable (
-      lib.concatStringsSep "\n" (
-        lib.optional (v4Sources != [ ]) ''iifname "${dl.interface}" ip saddr { ${lib.concatStringsSep ", " v4Sources} } tcp dport ${toString dl.port} accept''
-        ++ lib.optional (v6Sources != [ ]) ''iifname "${dl.interface}" ip6 saddr { ${lib.concatStringsSep ", " v6Sources} } tcp dport ${toString dl.port} accept''
-      )
+    systemd.network.networks.${dl.networkdUnit}.address = lib.mkIf dl.enable (
+      [ dl.address ] ++ lib.optional (dl.address6 != null) dl.address6
     );
+
+    networking.firewall.extraInputRules = lib.mkIf dl.enable (lib.concatStringsSep "\n" firewallRules);
 
     systemd.services.voice-sophon-forward = lib.mkIf cfg.sophonForward.enable {
       description = "ssh forward to Sophon-Realtime v2's Live gateway (inference guest)";

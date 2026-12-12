@@ -559,7 +559,12 @@ class Gateway:
             return reply
         token = SESSION_KEY.set("voice-sophon")
         try:
-            return (await self._ask("voice", text))[0]
+            # A reply after replyTimeout can't be announced: this caller's
+            # speaker (the Voice PE on the Sophon firmware) is not HA's
+            # satellite any more, and the satellite entity may be another
+            # device. It goes to Dave's phone instead.
+            return (await self._ask("voice", text, late=self.late_push,
+                                    still="I'm still working on that; the answer will come to your phone."))[0]
         except AgentUnreachable as e:
             log.warning("voice agent unreachable: %s", e)
             return "Sorry, I can't reach the assistant right now."
@@ -581,7 +586,14 @@ class Gateway:
             return f"error: weather service failed ({type(e).__name__})"
         return text or f"error: unknown place {place!r}"
 
-    async def _ask(self, agent: str, text: str) -> tuple[str, bool]:
+    def late_push(self, reply: str) -> None:
+        self.notify_bg("Voice: late answer", reply)
+
+    async def _ask(self, agent: str, text: str, late: Optional[Callable[[str], None]] = None,
+                   still: str = "I'm still working on that and will tell you when it's done.") -> tuple[str, bool]:
+        """The agent's reply within replyTimeout; after that `still` now and
+        the reply later via `late` (default: announced on HA's satellite)."""
+        deliver = late or self.announce_bg
         task = asyncio.ensure_future(self.agent_call(agent, text))
         timeout = float(self.cfg.get("replyTimeout", 40))
         done, _ = await asyncio.wait({task}, timeout=timeout)
@@ -589,13 +601,13 @@ class Gateway:
             reply, wants = split_marker(task.result())
             return strip_markdown(reply), wants
 
-        def late(t: asyncio.Task) -> None:
+        def done_late(t: asyncio.Task) -> None:
             if not t.cancelled() and t.exception() is None and t.result():
-                self.announce_bg(strip_markdown(split_marker(t.result())[0])[:600])
-        task.add_done_callback(late)
+                deliver(strip_markdown(split_marker(t.result())[0])[:600])
+        task.add_done_callback(done_late)
         self.background.add(task)
         task.add_done_callback(self.background.discard)
-        return "I'm still working on that and will tell you when it's done.", False
+        return still, False
 
     # ------------------------------------------------------ unlock requests
     def request_for(self, device: Optional[str]) -> Optional[Request]:

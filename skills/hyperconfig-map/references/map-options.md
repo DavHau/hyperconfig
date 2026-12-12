@@ -228,6 +228,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - voice-desk-token: modules/nixos/voice-gateway/desk-token.nix
 - voice-gateway-ha: modules/nixos/voice-gateway/shared-vars.nix
 - voice-ntfy: modules/nixos/voice-gateway/shared-vars.nix
+- voice-sophon-device-token: modules/nixos/voice-sophon/default.nix
 - voice-sophon-token: modules/nixos/voice-sophon/default.nix
 - voices-oauth2-proxy: modules/nixos/wyoming-local-speech/voices-sso.nix
 - wifi-parasit: modules/nixos/role-parasit.nix

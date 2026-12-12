@@ -910,6 +910,24 @@ def test_late_reply_strips_marker(env):
     run(t())
 
 
+def test_late_reply_on_the_ask_path_is_pushed_not_announced(env):
+    """/v1/ask (the Sophon bridge, the Voice PE off HA's pipeline): a late
+    reply goes to Dave's phone, never to HA's satellite."""
+    async def t():
+        async def slow(name, text):
+            await asyncio.sleep(0.05)
+            return "The backup finished."
+        env.gw.agent_call = slow
+        env.gw.cfg["replyTimeout"] = 0.01
+        r = await env.gw.ask_untrusted("how is the backup doing")
+        assert "your phone" in r
+        await asyncio.sleep(0.1)
+        await settle()
+        assert env.announces == []
+        assert [(t, m) for t, m, _ in env.pushes] == [("Voice: late answer", "The backup finished.")]
+    run(t())
+
+
 def test_time_injection(env, monkeypatch):
     monkeypatch.setenv("TZ", "<+07>-7")  # POSIX form: no tzdata in the build sandbox
     import time as _t

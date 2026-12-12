@@ -165,21 +165,44 @@ answer audio; the HA action itself happens at ~1.5 s.
   only, one allowed source, and the firmware has no CA handling for a
   private cert. The device's DHCP lease is not reserved: if it moves,
   update `allowedSources` (machines/som/configuration.nix).
-- Shim: the device sends `wake`, then 16 kHz PCM16 mic audio (16 ms
-  frames) until we say `replying`. Per wake the shim opens a FRESH Sophon
-  session and closes it when the turn ends (no context from an earlier
-  question, nothing spoken after the turn). Mic audio goes up at 16 kHz in
-  whole 20 ms frames after 0.5 s of silence (the Live gateway's speech
-  detector reads only whole 20 ms frames and takes its noise floor from
-  what it has seen), and only until the reply starts. Sophon's
+- Conversation (since 2026-12-12 afternoon; the morning version answered
+  one question per wake and closed the session): one wake word opens ONE
+  Sophon session for the whole conversation. Follow-ups need no wake word
+  and keep their context ("and tomorrow?" after the weather); Sophon's
+  speech detector does the turn-taking. The listener's `hello` sets the
+  firmware's follow-up window (`follow_up_ms` = `conversationIdle`, 20 s):
+  after each reply the device keeps its mic open with the LED ring on
+  "listening". The conversation ends when that window expires without
+  speech (the device sends `flush`; a bridge-side timer is the fallback),
+  on a goodbye (Sophon is told to answer "bye/tschüss/ลาก่อน" to a
+  goodbye; the listener matches that in its reply and then sends idle
+  with `"followup":false`), on the stop word / button, after
+  `conversationMax` (600 s), after 3 turns in a row without an answer,
+  or when one utterance runs 25 s without an end (constant noise: the room
+  is not streamed). Sophon failing (unreachable, no handshake within 5 s,
+  the session or an engine error before the answer) gives the device an
+  audible error (`"audible":true`: its error sound).
+- Barge-in: the firmware runs with `barge_in: true` (mic open while it
+  speaks). The XMOS AEC lets about a tenth of the speaker through, and
+  upstream's feedback loops came from forwarding that to the model. So
+  the listener never forwards mic audio while a reply plays (playback
+  estimated from the audio sent + 0.6 s tail); there it only looks for
+  speech well above the echo level (300 ms above max(0.03, 3x the median
+  mic level during the reply)). On a barge-in it cancels the response
+  (its late audio is dropped), sends "listening" (the firmware flushes its
+  speaker queue) and forwards the mic again with 0.6 s of pre-roll.
+  Speech before a reply has started (over the lead-in, while ask_hermes
+  runs) starts a new turn too; a pending ask_hermes result then goes up
+  as "cancelled, say nothing". A user transcript repeating Sophon's last
+  reply would be treated as echo (only if Sophon sends user transcripts;
+  the Live gateway on the inference guest sends none today).
+- Mic audio goes up at 16 kHz in whole 20 ms frames after 0.5 s of silence
+  (the Live gateway's speech detector reads only whole 20 ms frames and
+  takes its noise floor from what it has seen). Sophon's
   speech_started/stopped/audio/response.done map to the phases
-  listening/thinking/replying/idle (LED ring, mic gate, 12 s no-speech
-  watchdog); reply PCM goes out in <= 4800-byte frames. One answer per
-  wake: after the lead-in ("Let me check.") the turn waits for the tool
-  call and its answer; speech after the answer is cancelled; idle 1.5 s
-  after the answer. `interrupt` (stop word, the device's watchdog, a wake
-  over a reply) cancels the response and ends the turn. No `utt_*`
-  framing (legacy framing on the device).
+  listening/thinking/replying/idle; reply PCM goes out in <= 4800-byte
+  frames. After the lead-in ("Let me check.") a turn waits for the tool
+  call and its answer. No `utt_*` framing (legacy framing on the device).
 - Everything sent to the device is compact JSON: va_client finds keys by
   substring (`"value":"replying"`, no space). With Python's default
   `": "` the first version's phases never reached the device, so its mic
@@ -188,21 +211,40 @@ answer audio; the HA action itself happens at ~1.5 s.
   watchdog sent `interrupt(no_speech)` 12 s after every wake.
 - Journal per turn: `speech stopped (audio N ms, M ms ago)` (the speech
   end from Sophon's `audio_end_ms`, mapped to when that audio was sent),
-  `answer audio, N ms after speech end`, and a `turn done` line with wake
-  -> speech end, speech end -> first audio (lead-in) / tool call /
-  ask_hermes result / answer audio. Device-side timings arrive as `device
+  `answer audio, N ms after speech end`, and a `turn N done` line with
+  speech end -> first audio (lead-in) / tool call / ask_hermes result /
+  answer audio; `barge-in: reply cut N ms after the user started talking`;
+  `conversation over (<why>)`. Device-side timings arrive as `device
   metrics`.
 - Firmware `locations/home/esphome/voice-pe-realtime.yaml` (va_client fork
   pinned, Hey Diggi by default, Okay Nabu selectable in HA's wake word
-  select; same api key, OTA password). `va_token` comes from
-  `esphome-secrets.sh locations/home/esphome` (reads som's var).
+  select; same api key, OTA password; `barge_in: true`). `va_token` comes
+  from `esphome-secrets.sh locations/home/esphome` (reads som's
+  `voice-sophon-device-token`, the device's own token since 2026-12-12;
+  the listener also accepts the bridge token `voice-sophon-token` the
+  first flash carried while `deviceListener.acceptBridgeToken` is on:
+  turn it off after the re-flash).
 - Lost on that device while on Sophon: HA timers, announcements
   (`assist_satellite.announce`, so also the voice gateway's late
   replies), and the trusted-voice unlock (the bridge path is untrusted
   only). HA keeps its entities (LEDs, volume, wake word select).
 - Bench without the device: `voice-sophon-device-bench
-  ws://127.0.0.1:8790/v1/device <tokenfile> <outdir> a.wav ...` on som
-  (plays the device side: wake, 16 kHz mic, phases, reply audio).
+  ws://127.0.0.1:8790/v1/device <tokenfile> <outdir> a.wav [+3:b.wav] ...`
+  on som: ONE wake, each WAV a turn of the same conversation (`+N:`
+  = spoken N s into the previous answer: a barge-in), the mic streaming
+  all the time with a tenth of the reply mixed in as echo, then silence
+  until the conversation ends. 2026-12-12 afternoon (real Sophon, temp
+  instance, 4 conversations of 6 turns: weather EN, "and what about
+  tomorrow?", weather DE / TH, a story, a barge-in "what time is it?",
+  "bye"): one session each; the follow-up answered about tomorrow every
+  time; speech end -> first audio (the lead-in, or the answer when there
+  is none) EN 1.2-2.1 s, follow-up 0.9-1.1 s, DE 1.0-2.3 s, TH 1.0-2.5 s;
+  speech end -> answer audio 2.1-4.1 s (TH 4.1-4.4 s); barge-in cut 0.35-0.74 s
+  after the user started talking (the listener's detector; the device's
+  speaker flush adds its own few ms), the interrupting question answered
+  2.0-2.1 s (lead-in) / 4.0-5.0 s (answer) after it ended; "bye" -> Sophon
+  "Bye!" and the conversation over at once; without it over 20 s after
+  the last reply. Earlier (one question per wake):
   2026-12-12 (dev instance, real Sophon, device-sized 16 ms frames, two
   runs of weather EN/DE/TH + small talk): every turn one lead-in and one
   answer in the turn's language, nothing after it. After the end of
@@ -218,10 +260,18 @@ answer audio; the HA action itself happens at ~1.5 s.
   (gi-infra: no lead-in, `TOOL_FILL_EN=""`; or the result spoken
   verbatim instead of rewritten).
 - Flash (OTA, from vit: on the home LAN and reaches the device; never
-  compile on som):
-  `esphome run locations/home/esphome/voice-pe-realtime.yaml --device
-  192.168.8.249 --no-logs`. Back: `esphome run
-  locations/home/esphome/voice-pe.yaml --device 192.168.8.249`.
+  compile on som): copy the yaml and the secrets
+  (`esphome-secrets.sh locations/home/esphome`) to vit:/root/vpe-build/esphome,
+  then as root on vit `systemd-run -u vpe-flash --collect -E
+  PATH=/run/current-system/sw/bin -E HOME=/root
+  /run/current-system/sw/bin/bash /root/vpe-build/build.sh
+  voice-pe-realtime.yaml run --device 192.168.8.249 --no-logs`. Back:
+  the same with `voice-pe.yaml`.
+- Late ask_hermes replies: the bridge waits askTimeout = the gateway's
+  replyTimeout + 5 s (45 s), so the gateway answers "still working" itself
+  at 40 s; a reply after that goes to Dave's phone (ntfy "Voice: late
+  answer"), not to HA's satellite (this firmware is no longer on HA's
+  pipeline).
 - Still open: the forward uses root's key on the inference guest (a
   restricted `restrict,port-forwarding,permitopen="127.0.0.1:30013"` key
   of its own is the follow-up: needs a gi-infra change).

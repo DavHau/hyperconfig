@@ -60,11 +60,11 @@ trap 'rm -f "$tmp"' EXIT
         printf '%s: ' "$f"
         clan vars get amy "$generator/$f" | jq -Rs 'sub("\n+$"; "")'
     done
-    # Keys owned by a service elsewhere: the Voice PE's token for som's
-    # Sophon bridge (modules/nixos/voice-sophon, deviceListener).
+    # Keys owned by a service elsewhere: the Voice PE's own token for som's
+    # Sophon device listener (modules/nixos/voice-sophon, deviceListener).
     if [[ $owner == home ]]; then
         printf 'va_token: '
-        clan vars get som voice-sophon-token/token | jq -Rs 'sub("\n+$"; "")'
+        clan vars get som voice-sophon-device-token/token | jq -Rs 'sub("\n+$"; "")'
     fi
 } >"$tmp"
 mv -f "$tmp" "$dir/secrets.yaml"

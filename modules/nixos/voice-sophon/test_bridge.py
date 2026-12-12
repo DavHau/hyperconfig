@@ -120,3 +120,13 @@ def test_ask_unreachable_is_an_error_not_a_guess(tmp_path):
     cfg = {"upstream": "ws://x", "askSocket": str(tmp_path / "none.sock"), "tokenFile": "/dev/null"}
     out = run(b.Bridge(cfg).ask("turn on the tv"))
     assert out.startswith("Error:") and "do not guess" in out
+
+
+def test_listen_socket_binds_exactly_the_address():
+    import socket as so
+    s4 = b.listen_socket("127.0.0.1", 0)
+    assert s4.getsockname()[0] == "127.0.0.1" and s4.family == so.AF_INET
+    s4.close()
+    s = b.listen_socket("192.0.2.77", 0)  # not on this host: FREEBIND binds anyway
+    assert s.getsockname()[0] == "192.0.2.77"
+    s.close()

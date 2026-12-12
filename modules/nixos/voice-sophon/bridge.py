@@ -25,6 +25,7 @@ import hmac
 import json
 import logging
 import os
+import socket
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -97,17 +98,28 @@ def bearer_ok(req: web.Request, token: str) -> bool:
     return bool(token) and hmac.compare_digest(got.encode(), token.encode())
 
 
+def read_token(path: str) -> str:
+    try:
+        return Path(path).read_text().strip()
+    except OSError as e:
+        log.warning("token file %s: %s", path, e)
+        return ""
+
+
 class Bridge:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.upstream = cfg["upstream"]
         self.upstream_socket = cfg.get("upstreamSocket")
         self.ask_socket = cfg["askSocket"]
-        self.timeout = float(cfg.get("askTimeout", 30))
+        # Longer than the gateway's replyTimeout (default.nix: + 5 s): the
+        # gateway answers "still working" itself at replyTimeout, so the
+        # bridge never gives up on a request that may still be carried out.
+        self.timeout = float(cfg.get("askTimeout", 45))
         self.instructions = cfg.get("instructions") or INSTRUCTIONS
 
     def token(self) -> str:
-        return Path(self.cfg["tokenFile"]).read_text().strip()
+        return read_token(self.cfg["tokenFile"])
 
     async def ask(self, task: str) -> str:
         t0 = time.monotonic()
@@ -236,17 +248,37 @@ def device_app(cfg: dict) -> web.Application:
     import device
 
     b = Bridge(cfg)
-    a = web.Application()
+    a = web.Application(client_max_size=4096)
+    limits = device.Limits(int(cfg.get("maxConnections", device.MAX_CONNS)))
+
+    def tokens() -> list[str]:
+        # tokenFile: the device's own token; legacyTokenFiles: tokens the
+        # flashed firmware may still carry (accepted until it is re-flashed)
+        return [b.token()] + [t for t in (read_token(f) for f in cfg.get("legacyTokenFiles", [])) if t]
 
     async def dev(req):
-        if not bearer_ok(req, b.token()):
+        if not any(bearer_ok(req, t) for t in tokens()):
             log.warning("device %s: bad token", req.remote)
             return web.json_response({"error": "unauthorized"}, status=401)
-        return await device.handle(b, req, float(cfg.get("idleGrace", device.IDLE_GRACE)),
-                                   float(cfg.get("leadinWait", device.LEADIN_WAIT)),
-                                   float(cfg.get("answerWait", device.ANSWER_WAIT)))
+        return await device.handle(b, req, {k: cfg[k] for k in device.OPTS if k in cfg}, limits)
     a.router.add_get("/v1/device", dev)
     return a
+
+
+def listen_socket(host: str, port: int) -> socket.socket:
+    """A listening socket on exactly `host` (no wildcard: the device
+    listener answers only on its LAN address and loopback). IP_FREEBIND:
+    the static secondary address may come up after the service."""
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if fam == socket.AF_INET6:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.setsockopt(socket.SOL_IP, getattr(socket, "IP_FREEBIND", 15), 1)
+    s.bind((host, port))
+    s.listen(16)
+    s.setblocking(False)
+    return s
 
 
 def main() -> None:
@@ -255,7 +287,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = json.loads(Path(ap.parse_args().config).read_text())
     if cfg.get("device"):
-        web.run_app(device_app(cfg), host=cfg["host"], port=int(cfg["port"]), access_log=None, print=None)
+        hosts = cfg["host"] if isinstance(cfg["host"], list) else [cfg["host"]]
+        web.run_app(device_app(cfg), sock=[listen_socket(h, int(cfg["port"])) for h in hosts], access_log=None,
+                    print=None)
     elif cfg.get("socket"):
         web.run_app(app(cfg), path=cfg["socket"], access_log=None, print=None)
     else:

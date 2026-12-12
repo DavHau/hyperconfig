@@ -1,8 +1,11 @@
 # The Voice PE as a full-duplex thin client of Sophon-Realtime v2, through
 # som's Sophon bridge (modules/nixos/voice-sophon, its deviceListener at
 # ws://192.168.8.20:8790/v1/device, token = clan var
-# voice-sophon-token/token as `va_token`), instead of HA's Assist pipeline
-# (voice-pe.yaml stays the production firmware; docs/voice-sophon-v2.md).
+# voice-sophon-device-token/token as `va_token`), instead of HA's Assist
+# pipeline (voice-pe.yaml stays the production firmware;
+# docs/voice-sophon-v2.md). One wake word = one conversation: follow-ups
+# without the wake word (the listener's hello sets the follow-up window),
+# and you can talk over the answer (barge_in below).
 #
 # Base: TristanBrotherton/voicepe-realtime-firmware (MIT), a fork of the
 # official Voice PE config whose va_client component streams 16 kHz PCM16 mic
@@ -16,8 +19,12 @@
 # (assist_satellite.announce, so the voice gateway's late replies), and the
 # trusted-voice unlock. Kept from voice-pe.yaml: device name, api key, OTA
 # password (both ways OTA works), Wi-Fi from Improv in NVS.
-# barge_in stays false, as upstream ships it: the XMOS AEC lets ~10x
-# speaker->mic leak through and an open mic during replies fed back.
+# barge_in: true (upstream's yaml ships false): the mic stays open while
+# the device speaks, so the listener can hear the user talk over a reply.
+# The XMOS AEC lets about a tenth of the speaker through, and upstream's
+# feedback loops came from forwarding that to the model; the listener
+# never forwards mic audio while a reply plays, it only looks for speech
+# well above the echo level there (modules/nixos/voice-sophon/device.py).
 #
 # Build and flash OTA from vit (on the home LAN, 192.168.8.112, reaches the
 # device; som is memory-tight, never compile there). One ESPHome HOME per
@@ -36,7 +43,7 @@ substitutions:
   va_url: "ws://192.168.8.20:8790/v1/device"
   va_token: !secret va_token
   va_client_ref: 83a618fc378a8430e9cf64758462d89e22f91068
-  fw_version: "1.4.1-diggi.1"
+  fw_version: "1.4.1-diggi.2"
   # Our model through the fork's primary slot (`alexa` id, select label
   # "Hey Leonard" in HA = Hey Diggi here). sha256 of hey_diggi.tflite.
   wake_word_model: hey_diggi/hey_diggi.json
@@ -52,6 +59,10 @@ packages:
     ref: 83a618fc378a8430e9cf64758462d89e22f91068
     files: [home-assistant-voice.realtime.yaml]
     refresh: 1000d
+
+# Talk over replies (merged into the package's va_client block).
+va_client:
+  barge_in: true
 
 # Wi-Fi stays as Improv left it in NVS (see voice-pe.yaml's header).
 wifi:
