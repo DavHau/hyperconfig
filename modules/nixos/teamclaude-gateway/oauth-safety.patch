@@ -1,6 +1,8 @@
+diff --git a/src/config.js b/src/config.js
+index 8ea0d81..8ffe171 100644
 --- a/src/config.js
 +++ b/src/config.js
-@@ -295,14 +295,15 @@
+@@ -307,13 +307,14 @@ function lockIsStale(lockPath) {
    try {
      ({ pid, at } = JSON.parse(readFileSync(lockPath, 'utf8')));
    } catch (err) {
@@ -17,18 +19,17 @@
 +  if (!Number.isInteger(pid) || pid <= 0) return Date.now() - at > LOCK_STALE_MS;
    try { process.kill(pid, 0); return false; } catch (err) { return err.code === 'ESRCH'; }
  }
-
- /** Break a stale lock. True when this caller attempted the break and should
-@@ -333,7 +334,7 @@
+ 
+@@ -345,7 +346,7 @@ async function breakStaleLock(lockPath) {
    }
  }
-
+ 
 -/** True when the lock is ours; false when we gave up and proceed without it. */
 +/** Acquire the lock, or refuse the write. */
  async function acquireConfigLock(lockPath) {
    const waitMs = lockWaitMs();
    const deadline = Date.now() + waitMs;
-@@ -343,16 +344,10 @@
+@@ -355,16 +356,10 @@ async function acquireConfigLock(lockPath) {
        try { writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); } finally { closeSync(fd); }
        return true;
      } catch (err) {
@@ -47,11 +48,13 @@
      await new Promise(resolve => setTimeout(resolve, LOCK_POLL_MS));
    }
  }
+diff --git a/src/prober.js b/src/prober.js
+index 2136373..90a2ff5 100644
 --- a/src/prober.js
 +++ b/src/prober.js
-@@ -217,8 +217,12 @@
+@@ -267,8 +267,12 @@ export class Prober {
        this.am.applyUsageData(account.index, usage);
-       await this._readProfile(account);
+       const profileError = await this._readProfile(account, profileOpts);
        const finishedAt = Date.now();
 +      // Recovery must not mistake cached quota (or inference headers) for
 +      // a complete reading from this request. Keep both fields together.
@@ -59,10 +62,10 @@
        this._recordAccount(account, {
          status: 'ok',
 +        weekly: { utilization: utilization ?? null, resetAt: resetAt ?? null },
-         error: null,
+         error: profileError ? `profile: ${profileError}` : null,
          startedAt,
          finishedAt,
-@@ -301,6 +305,7 @@
+@@ -376,6 +380,7 @@ export class Prober {
            lastProbedAt: iso(status?.finishedAt),
            startedAt: iso(status?.startedAt),
            durationMs: status?.durationMs ?? null,
