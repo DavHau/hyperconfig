@@ -1,28 +1,31 @@
-# PROTOTYPE, NOT FLASHED: the Voice PE as a full-duplex thin client of the
-# realtime voice front on vit (Sophon-Realtime-4B-Flash), instead of HA's
-# Assist pipeline (voice-pe.yaml, which stays the production firmware).
+# The Voice PE as a full-duplex thin client of Sophon-Realtime v2, through
+# som's Sophon bridge (modules/nixos/voice-sophon, its deviceListener at
+# ws://192.168.8.20:8790/v1/device, token = clan var
+# voice-sophon-token/token as `va_token`), instead of HA's Assist pipeline
+# (voice-pe.yaml stays the production firmware; docs/voice-sophon-v2.md).
 #
 # Base: TristanBrotherton/voicepe-realtime-firmware (MIT), a fork of the
 # official Voice PE config whose va_client component streams 16 kHz PCM16 mic
 # audio over a WebSocket and plays the 24 kHz PCM16 reply (device protocol:
-# github.com/TristanBrotherton/voicepe-realtime/blob/main/docs/device-protocol.md).
-# The wake word stays on the device; HA's api stays on (entities, LEDs), but
-# the HA voice pipeline, timers and announcements are gone (the fork stubs
-# timers). Kept from voice-pe.yaml: the device name and the api key (HA keeps
-# its entry), Wi-Fi from Improv in NVS (no ssid here), Hey Diggi as the wake
-# word, the cutoff 0.9 from its held-out eval.
-#
-# Needs a va_client endpoint on vit first (ws://<vit>:8790/, not built yet:
-# the Sophon live gateway speaks the OpenAI Realtime protocol, not va_client's),
-# so flashing this today gives a device that wakes and then can't answer.
+# github.com/TristanBrotherton/voicepe-realtime/blob/main/docs/device-protocol.md;
+# the bridge side is modules/nixos/voice-sophon/device.py).
+# The wake word stays on the device (Hey Diggi by default; Okay Nabu and the
+# fork's others are selectable in HA's "Wake word" select). HA's api stays on
+# (entities, LEDs, the same api key, so HA keeps its entry), but the HA voice
+# pipeline is gone and with it: HA timers, announcements
+# (assist_satellite.announce, so the voice gateway's late replies), and the
+# trusted-voice unlock. Kept from voice-pe.yaml: device name, api key, OTA
+# password (both ways OTA works), Wi-Fi from Improv in NVS.
 # barge_in stays false, as upstream ships it: the XMOS AEC lets ~10x
 # speaker->mic leak through and an open mic during replies fed back.
 #
-# Build (no flash) and flash, from an x86_64 host on the home LAN:
+# Build and flash OTA from vit (on the home LAN, 192.168.8.112, reaches the
+# device; som is memory-tight, never compile there). One ESPHome HOME per
+# build dir; the 2026-12-12 build is in vit:/root/vpe-build/esphome:
 #   locations/common/esphome/esphome-secrets.sh locations/home/esphome
 #   esphome compile locations/home/esphome/voice-pe-realtime.yaml
-#   esphome run locations/home/esphome/voice-pe-realtime.yaml --device 192.168.8.248 --no-logs
-# Back to production: esphome run locations/home/esphome/voice-pe.yaml --device 192.168.8.248
+#   esphome run locations/home/esphome/voice-pe-realtime.yaml --device 192.168.8.249 --no-logs
+# Back to production: esphome run locations/home/esphome/voice-pe.yaml --device 192.168.8.249
 substitutions:
   name: home-assistant-voice-09fcea
   friendly_name: Home Assistant Voice 09fcea
@@ -30,8 +33,8 @@ substitutions:
   ota_password: !secret ota_password
   wifi_ssid: ""
   wifi_password: ""
-  va_url: "ws://192.168.8.112:8790/?device_id=voice-pe"
-  va_token: ""
+  va_url: "ws://192.168.8.20:8790/v1/device"
+  va_token: !secret va_token
   va_client_ref: 83a618fc378a8430e9cf64758462d89e22f91068
   fw_version: "1.4.1-diggi.1"
   # Our model through the fork's primary slot (`alexa` id, select label

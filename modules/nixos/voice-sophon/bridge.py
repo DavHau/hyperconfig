@@ -2,10 +2,12 @@
 ONE tool, ask_hermes, answered by the voice gateway's untrusted path
 (fast path, else the hermes `voice` agent). See ./default.nix.
 
-    client (browser test page, CLI, later the Voice PE) --ws + token-->
+    client (browser test page, CLI) --ws + token-->
     this bridge (unix socket) --ws over the forward's unix socket-->
     Sophon's Live gateway /v1/realtime (no auth: never exposed);
     ask_hermes -> POST /v1/ask on the gateway's unix socket.
+    Voice PE (va_client firmware) --ws /v1/device + token--> device_app
+    (a second instance, LAN listener) -> ./device.py -> the same upstream.
 
 The bridge owns the session's instructions and tools: client events are
 allowlisted (audio in, commit/clear, response.create/cancel without
@@ -125,6 +127,16 @@ class Bridge:
         log.info("ask_hermes %.0f ms: %r -> %r", (time.monotonic() - t0) * 1000, task[:120], reply[:120])
         return reply
 
+    async def tool_output(self, name: str, args: str) -> str:
+        """The output of one tool call: ask_hermes's reply, or an error."""
+        if name != ASK_TOOL["name"]:
+            return f"Error: there is no tool {name!r}; the only tool is ask_hermes."
+        try:
+            task = str((json.loads(args or "{}") or {}).get("task") or "").strip()
+        except (ValueError, AttributeError):
+            task = str(args or "").strip()
+        return await self.ask(task) if task else "Error: empty task; ask the user to repeat."
+
     def session_update(self, client: Optional[dict] = None) -> dict:
         s = {k: v for k, v in (client or {}).items() if k in CLIENT_SESSION_KEYS}
         s.update(instructions=self.instructions, tools=[ASK_TOOL], tool_choice="auto")
@@ -151,14 +163,7 @@ class Bridge:
             pending: set[asyncio.Task] = set()
 
             async def answer(call_id: str, name: str, args: str) -> None:
-                if name != ASK_TOOL["name"]:
-                    out = f"Error: there is no tool {name!r}; the only tool is ask_hermes."
-                else:
-                    try:
-                        task = str((json.loads(args or "{}") or {}).get("task") or "").strip()
-                    except (ValueError, AttributeError):
-                        task = str(args or "").strip()
-                    out = await self.ask(task) if task else "Error: empty task; ask the user to repeat."
+                out = await self.tool_output(name, args)
                 await ws.send_json({"type": "bridge.ask_hermes.result", "call_id": call_id, "output": out})
                 await up.send_json({"type": "conversation.item.create",
                                     "item": {"type": "function_call_output", "call_id": call_id, "output": out}})
@@ -225,12 +230,32 @@ def app(cfg: dict) -> web.Application:
     return a
 
 
+def device_app(cfg: dict) -> web.Application:
+    """The Voice PE listener (./device.py): va_client's protocol on
+    /v1/device, the same forced session as /v1/realtime."""
+    import device
+
+    b = Bridge(cfg)
+    a = web.Application()
+
+    async def dev(req):
+        if not bearer_ok(req, b.token()):
+            log.warning("device %s: bad token", req.remote)
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return await device.handle(b, req, float(cfg.get("idleClose", 30)),
+                                   float(cfg.get("idleGrace", device.IDLE_GRACE)))
+    a.router.add_get("/v1/device", dev)
+    return a
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = json.loads(Path(ap.parse_args().config).read_text())
-    if cfg.get("socket"):
+    if cfg.get("device"):
+        web.run_app(device_app(cfg), host=cfg["host"], port=int(cfg["port"]), access_log=None, print=None)
+    elif cfg.get("socket"):
         web.run_app(app(cfg), path=cfg["socket"], access_log=None, print=None)
     else:
         web.run_app(app(cfg), host=cfg.get("host", "127.0.0.1"), port=int(cfg.get("port", 8654)), access_log=None,

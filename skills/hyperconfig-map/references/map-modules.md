@@ -477,7 +477,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-sophon/bench_client.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bridge.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/default.nix — voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for the voice setup, with ONE tool, ask_hermes, a… <- som, m/voice-gateway/default.nix
+- modules/nixos/voice-sophon/device.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/device_bench.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_bridge.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/test_device.py — - <- m/voice-sophon/default.nix
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix

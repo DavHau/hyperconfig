@@ -29,11 +29,20 @@
   shares a ControlMaster mux, which would take the forward and end the
   unit). A forward-only key restricted on the guest is the follow-up.
 
-  Token: generated on first start into /var/lib/voice-sophon/token (0600
-  voice-sophon); clients send it as `Authorization: Bearer` or the
-  WebSocket subprotocol `bearer.<token>`. Not a clan var on purpose: it
-  guards a socket only root reaches today; when a Voice PE connects
-  (doc), make it one.
+  Token: clan var voice-sophon-token/token (owner voice-sophon), the same
+  value for the unix socket and the device listener; clients send it as
+  an Authorization Bearer header or the WebSocket subprotocol
+  `bearer.<token>`. The Voice PE firmware gets it as `va_token`
+  (locations/home/esphome/voice-pe-realtime.yaml header).
+
+  Device listener (deviceListener): a second instance of the bridge,
+  voice-sophon-device, speaks the va_client firmware's protocol
+  (./device.py) on ws://<address>:<port>/v1/device, plain ws (LAN only,
+  one allowed source, token required): nftables accepts the port on the
+  LAN interface only from allowedSources, the unit's IPAddressAllow
+  admits only them too, everything else is dropped. The listener gets a
+  static secondary IPv4 on the LAN bridge (som's own one is DHCP), so the
+  firmware's URL does not move.
 */
 {
   config,
@@ -49,14 +58,18 @@ let
     ps.aiohttp
     ps.numpy
   ]);
-  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.pytest ])) ]; } ''
+  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.numpy ps.pytest ])) ]; } ''
     mkdir -p $out/bin $out/lib
     cp ${./bridge.py} $out/lib/bridge.py
+    cp ${./device.py} $out/lib/device.py
     cp ${./test_page.html} $out/lib/test_page.html
     cp ${./bench_client.py} $out/lib/bench_client.py
+    cp ${./device_bench.py} $out/lib/device_bench.py
     cp ${./bridge.py} bridge.py
+    cp ${./device.py} device.py
     cp ${./test_bridge.py} test_bridge.py
-    python -m pytest -q -p no:cacheprovider test_bridge.py
+    cp ${./test_device.py} test_device.py
+    python -m pytest -q -p no:cacheprovider test_bridge.py test_device.py
     cat > $out/bin/voice-sophon-bridge <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bridge.py "\$@"
@@ -64,6 +77,10 @@ let
     cat > $out/bin/voice-sophon-bench <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bench_client.py "\$@"
+    EOF
+    cat > $out/bin/voice-sophon-device-bench <<EOF
+    #!${pkgs.runtimeShell}
+    exec ${python}/bin/python3 $out/lib/device_bench.py "\$@"
     EOF
     chmod +x $out/bin/*
   '';
@@ -73,8 +90,38 @@ let
     upstream = "ws://sophon/v1/realtime";
     upstreamSocket = fwdSocket;
     inherit (config.hyper.voiceGateway) askSocket;
-    tokenFile = "/var/lib/voice-sophon/token";
+    tokenFile = config.clan.core.vars.generators.voice-sophon-token.files.token.path;
     socket = "/run/voice-sophon/bridge.sock";
+  };
+  dl = cfg.deviceListener;
+  deviceSettings = removeAttrs settings [ "socket" ] // {
+    device = true;
+    host = "::";
+    inherit (dl) port;
+    idleClose = 30;
+  };
+  isV6 = a: lib.hasInfix ":" a;
+  v4Sources = lib.filter (a: !isV6 a) dl.allowedSources;
+  v6Sources = lib.filter isV6 dl.allowedSources;
+  hardening = {
+    User = user;
+    Group = user;
+    UMask = "0077";
+    Restart = "always";
+    RestartSec = 5;
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    RestrictNamespaces = true;
+    RestrictSUIDSGID = true;
+    LockPersonality = true;
+    SystemCallArchitectures = "native";
+    CapabilityBoundingSet = "";
   };
   knownHosts = pkgs.writeText "voice-sophon-known-hosts" "${cfg.sophonForward.host} ${cfg.sophonForward.hostKey}\n";
 in
@@ -104,6 +151,32 @@ in
         default = 30013;
       };
     };
+    deviceListener = {
+      enable = lib.mkEnableOption "the Voice PE (va_client firmware) listener on the LAN";
+      interface = lib.mkOption {
+        type = lib.types.str;
+        example = "br0";
+        description = "LAN interface the port is opened on (only for allowedSources).";
+      };
+      networkdUnit = lib.mkOption {
+        type = lib.types.str;
+        example = "40-br0";
+        description = "systemd-networkd unit of that interface; gets the static address.";
+      };
+      address = lib.mkOption {
+        type = lib.types.str;
+        example = "192.168.8.20/24";
+        description = "Static secondary IPv4 (with prefix) the firmware connects to; outside the DHCP pool.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 8790;
+      };
+      allowedSources = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        description = "The device's addresses (IPv4 and IPv6); everything else is dropped.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -111,6 +184,10 @@ in
       {
         assertion = config.hyper.voiceGateway.enable;
         message = "hyper.voiceSophon needs hyper.voiceGateway (its ask socket).";
+      }
+      {
+        assertion = !dl.enable || config.networking.nftables.enable;
+        message = "hyper.voiceSophon.deviceListener's firewall rule is nftables only.";
       }
     ];
 
@@ -122,44 +199,68 @@ in
     };
     users.groups.${user}.gid = uid;
 
+    clan.core.vars.generators.voice-sophon-token = {
+      files.token = {
+        owner = user;
+        restartUnits = [ "voice-sophon.service" ] ++ lib.optional dl.enable "voice-sophon-device.service";
+      };
+      runtimeInputs = [ pkgs.openssl pkgs.coreutils ];
+      script = ''openssl rand -hex 32 | tr -d '\n' > "$out/token"'';
+    };
+
     systemd.services.voice-sophon = {
       description = "Sophon-Realtime v2 bridge (ask_hermes -> voice gateway)";
       wantedBy = [ "multi-user.target" ];
       after = [ "voice-gateway.service" ] ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
       wants = [ "voice-gateway.service" ] ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
       environment.PYTHONUNBUFFERED = "1";
-      serviceConfig = {
-        ExecStartPre = pkgs.writeShellScript "voice-sophon-token" ''
-          t=/var/lib/voice-sophon/token
-          [ -s "$t" ] || ${pkgs.openssl}/bin/openssl rand -hex 32 | ${pkgs.coreutils}/bin/tr -d '\n' > "$t"
-        '';
+      serviceConfig = hardening // {
         ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon.json" (builtins.toJSON settings)}";
-        User = user;
-        Group = user;
-        StateDirectory = "voice-sophon";
-        StateDirectoryMode = "0700";
         RuntimeDirectory = "voice-sophon";
         RuntimeDirectoryMode = "0700";
-        UMask = "0077";
-        Restart = "always";
-        RestartSec = 5;
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
         PrivateNetwork = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictNamespaces = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        SystemCallArchitectures = "native";
-        CapabilityBoundingSet = "";
         RestrictAddressFamilies = [ "AF_UNIX" ];
       };
     };
+
+    # The Voice PE's listener: va_client protocol -> the same upstream,
+    # tool and session rules (./device.py).
+    systemd.services.voice-sophon-device = lib.mkIf dl.enable {
+      description = "Sophon bridge, Voice PE (va_client) listener on the LAN";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network-online.target"
+        "voice-gateway.service"
+      ]
+      ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
+      wants = [
+        "network-online.target"
+        "voice-gateway.service"
+      ]
+      ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
+      environment.PYTHONUNBUFFERED = "1";
+      serviceConfig = hardening // {
+        ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon-device.json" (builtins.toJSON deviceSettings)}";
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        # Second fence behind nftables: the socket admits only the device
+        # (and som itself, for voice-sophon-device-bench on 127.0.0.1).
+        IPAddressDeny = "any";
+        IPAddressAllow = [ "localhost" ] ++ dl.allowedSources;
+      };
+    };
+
+    systemd.network.networks.${dl.networkdUnit}.address = lib.mkIf dl.enable [ dl.address ];
+
+    networking.firewall.extraInputRules = lib.mkIf dl.enable (
+      lib.concatStringsSep "\n" (
+        lib.optional (v4Sources != [ ]) ''iifname "${dl.interface}" ip saddr { ${lib.concatStringsSep ", " v4Sources} } tcp dport ${toString dl.port} accept''
+        ++ lib.optional (v6Sources != [ ]) ''iifname "${dl.interface}" ip6 saddr { ${lib.concatStringsSep ", " v6Sources} } tcp dport ${toString dl.port} accept''
+      )
+    );
 
     systemd.services.voice-sophon-forward = lib.mkIf cfg.sophonForward.enable {
       description = "ssh forward to Sophon-Realtime v2's Live gateway (inference guest)";

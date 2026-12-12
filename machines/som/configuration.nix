@@ -154,11 +154,24 @@
   };
   # Sophon-Realtime v2 (inference) in front of it, ask_hermes -> the
   # gateway's untrusted path (../../modules/nixos/voice-sophon,
-  # ../../docs/voice-sophon-v2.md). Test page / bench clients only until
-  # a Voice PE is switched over.
+  # ../../docs/voice-sophon-v2.md). deviceListener: the Voice PE on the
+  # va_client firmware (locations/home/esphome/voice-pe-realtime.yaml)
+  # at ws://192.168.8.20:8790/v1/device, only from the Voice PE
+  # (DHCP lease 192.168.8.249, MAC 20:f8:3b:09:fc:ea, its SLAAC address);
+  # .20 is outside the Beryl's pool (.100-.249).
   hyper.voiceSophon = {
     enable = true;
     sophonForward.enable = true;
+    deviceListener = {
+      enable = true;
+      interface = "br0";
+      networkdUnit = "40-br0";
+      address = "192.168.8.20/24";
+      allowedSources = [
+        "192.168.8.249"
+        "2405:9800:b901:94e3:22f8:3bff:fe09:fcea"
+      ];
+    };
   };
 
   # Users move over one at a time: list one, deploy, then

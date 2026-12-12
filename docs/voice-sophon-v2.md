@@ -60,8 +60,8 @@ browser / CLI / (later Voice PE) --ws+token--> voice-sophon   voice-gateway (som
   only: the forward (`/run/voice-sophon-forward/sophon.sock`, root:
   voice-sophon), the bridge (`/run/voice-sophon/bridge.sock`, 0700), the
   gateway's ask socket (`/run/voice-gateway-ask/ask.sock`, 0660 group
-  voice-ask): no port anyone could squat. Token in
-  `/var/lib/voice-sophon/token` (Bearer or WebSocket subprotocol
+  voice-ask): no port anyone could squat. Token: clan var
+  `voice-sophon-token/token` (som; Bearer or WebSocket subprotocol
   `bearer.<token>`). The bridge path is untrusted only: no unlock, no
   trusted mode; those stay with HA. Bridge turns have their own agent
   session family (`voice-sophon-*`).
@@ -151,27 +151,58 @@ answer audio; the HA action itself happens at ~1.5 s.
   `voice-sophon-bench ws://127.0.0.1:8654/v1/realtime <tokenfile> <outdir>
   sessions.json` (sessions: `[{id, turns: [{id, wav}]}]`).
 
-## Switching a Voice PE to Sophon (not done)
+## The Voice PE on Sophon (device listener)
 
-1. Expose the bridge to the device: a listener on the home LAN side (or
-   cm-pi as relay) with TLS, and the token as a clan var then; keep
-   Sophon's own ports closed. Give the forward a key of its own,
-   restricted on the guest (`restrict,port-forwarding,
-   permitopen="127.0.0.1:30013"`), instead of root's.
-2. Firmware: the prepared `locations/home/esphome/voice-pe-realtime.yaml`
-   (va_client thin client) speaks the GPT-Live protocol to one endpoint;
-   point it at the bridge (OpenAI Realtime, 24 kHz PCM) or add a small
-   protocol shim in the bridge. Flash ONE device, daytime, with Dave.
-3. What is lost on that device: HA timers, announcements, the trusted
-   unlock by voice (the bridge path is untrusted only).
-4. Back: `esphome run locations/home/esphome/voice-pe.yaml`.
+- `voice-sophon-device` (som): a second bridge instance with the same
+  session rules, speaking the va_client firmware's protocol
+  (`modules/nixos/voice-sophon/device.py`) at
+  `ws://192.168.8.20:8790/v1/device`. 192.168.8.20/24 is a static
+  secondary address on som's br0 (som's own .176 is DHCP; .20 is outside
+  the Beryl's pool .100-.249). nftables accepts 8790 on br0 only from
+  the Voice PE (192.168.8.249 and its SLAAC
+  2405:9800:b901:94e3:22f8:3bff:fe09:fcea), the unit's `IPAddressAllow`
+  admits only those plus localhost; token required. Plain ws, no TLS: LAN
+  only, one allowed source, and the firmware has no CA handling for a
+  private cert. The device's DHCP lease is not reserved: if it moves,
+  update `allowedSources` (machines/som/configuration.nix).
+- Shim: the device sends `wake`, then 16 kHz PCM16 mic audio until we say
+  `replying`; the shim opens one Sophon session per conversation (closed
+  after 30 s idle), resamples to 24 kHz, maps Sophon's
+  speech_started/stopped/audio/response.done to the phases
+  listening/thinking/replying/idle (LED ring, mic gate, 12 s no-speech
+  watchdog) and forwards reply PCM in <= 4800-byte frames. Idle waits
+  2.5 s after the last response.done: Sophon's lead-in ends ~1 s before
+  its ask_hermes call. `interrupt` (stop word, button) cancels the
+  response. No `utt_*` framing (legacy framing on the device).
+- Firmware `locations/home/esphome/voice-pe-realtime.yaml` (va_client fork
+  pinned, Hey Diggi by default, Okay Nabu selectable in HA's wake word
+  select; same api key, OTA password). `va_token` comes from
+  `esphome-secrets.sh locations/home/esphome` (reads som's var).
+- Lost on that device while on Sophon: HA timers, announcements
+  (`assist_satellite.announce`, so also the voice gateway's late
+  replies), and the trusted-voice unlock (the bridge path is untrusted
+  only). HA keeps its entities (LEDs, volume, wake word select).
+- Bench without the device: `voice-sophon-device-bench
+  ws://127.0.0.1:8790/v1/device <tokenfile> <outdir> a.wav ...` on som
+  (plays the device side: wake, 16 kHz mic, phases, reply audio).
+  2026-12-12 (dev instance, real Sophon): weather EN/DE/TH all answered
+  in the turn's language; first audio 1.0/0.7/0.6 s after end of speech
+  (lead-in), answer audio follows the ask_hermes result.
+- Flash (OTA, from vit: on the home LAN and reaches the device; never
+  compile on som):
+  `esphome run locations/home/esphome/voice-pe-realtime.yaml --device
+  192.168.8.249 --no-logs`. Back: `esphome run
+  locations/home/esphome/voice-pe.yaml --device 192.168.8.249`.
+- Still open: the forward uses root's key on the inference guest (a
+  restricted `restrict,port-forwarding,permitopen="127.0.0.1:30013"` key
+  of its own is the follow-up: needs a gi-infra change).
 
 ## Review
 
 Independent read-only review (fresh hermes, Opus): "request changes", 19
 findings, all addressed before landing except two kept on purpose (the
-bridge token as a runtime file instead of a clan var, root's key for the
-forward: both until a device connects, see above). Fixed: the matcher no
+bridge token as a runtime file instead of a clan var, since made a clan
+var; root's key for the forward, still open). Fixed: the matcher no
 longer fires on substrings ("place", "backlight", "Klimawandel"), Thai
 negations/questions or number words inside words; "turn up/down" is no
 on/off; weather declines days it can't answer (weekdays, weekend, noon);

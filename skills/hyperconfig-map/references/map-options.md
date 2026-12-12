@@ -226,6 +226,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - vault-key: machines/bam/zfs.nix
 - voice-gateway-ha: modules/nixos/voice-gateway/shared-vars.nix
 - voice-ntfy: modules/nixos/voice-gateway/shared-vars.nix
+- voice-sophon-token: modules/nixos/voice-sophon/default.nix
 - voices-oauth2-proxy: modules/nixos/wyoming-local-speech/voices-sso.nix
 - wifi-parasit: modules/nixos/role-parasit.nix
 - wireguard-network-${instanceName}: modules/clan/wireguard/default.nix
