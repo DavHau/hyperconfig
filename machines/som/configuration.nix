@@ -55,6 +55,7 @@
     ../../modules/nixos/public-ipv6-token.nix
     # Kodi web password of the living-room TV (deploy = false).
     ../../modules/nixos/tv-kodi-web.nix
+    ../../modules/nixos/bitmagnet
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
     ../../modules/nixos/rgb-off.nix
@@ -233,6 +234,10 @@
   # hermes settings, and omp picks it as the first-run default. som's iGPU
   # is not a brain; p0 is (./hermes-inference.nix). Off, as on vit.
   services.llama-swap.enable = false;
+
+  # Torrent metadata search for the LAN (http://som.lan:3333/) and the
+  # agents; its index is churn, so unbacked (../../modules/nixos/bitmagnet).
+  hyper.bitmagnet = { enable = true; dataset = "zroot/root/nobackup/bitmagnet"; lanInterface = "br0"; };
 
   system.stateVersion = "25.11";
 }
