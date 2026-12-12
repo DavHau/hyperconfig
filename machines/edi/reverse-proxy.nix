@@ -1,4 +1,32 @@
-{lib, config, ...}: {
+# edi's public reverse proxies.
+{ ... }:
+let
+  # Roman's two Home Assistant instances (../../home-assistant/hosts.nix),
+  # over the old zerotier "home" net at their 6plane addresses (fixed: the
+  # net id and their node ids), so edi always connects from its own 6plane
+  # address, the one proxy they trust (hosts.nix `http`). They see the
+  # client's address in X-Forwarded-For (overwritten, never appended to:
+  # nothing a client sends reaches them), so local_only users are refused
+  # from the internet. The location's own proxy_set_header lines replace
+  # the global recommendedProxySettings ones, hence the full set here.
+  haProxy = backend: {
+    forceSSL = true;
+    enableACME = true;
+    locations."/" = {
+      proxyPass = "http://[${backend}]:8123";
+      recommendedProxySettings = false;
+      proxyWebsockets = true;
+      extraConfig = ''
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass_header Authorization;
+      '';
+    };
+  };
+in
+{
   networking.firewall.allowedTCPPorts = [ 80 443 ];
   services.nginx.enable = true;
   services.nginx.virtualHosts."bearhouse.davhau.com" = {
@@ -37,35 +65,8 @@
         ;
     };
   };
-  services.nginx.virtualHosts."playa.bruch-bu.de" = {
-    forceSSL = true;
-    enableACME = true;
-    locations."/" = {
-      proxyPass = "http://192.168.194.30:8123";
-      # Global recommendedProxySettings (modules/clan/oidc) adds
-      # X-Forwarded-For; this HA does not trust edi as a proxy -> 400.
-      recommendedProxySettings = false;
-      proxyWebsockets = true; # needed if you need to use WebSocket
-      extraConfig =
-        # required when the server wants to use HTTP Authentication
-        "proxy_pass_header Authorization;"
-        ;
-    };
-  };
-  services.nginx.virtualHosts."casa.bruch-bu.de" = {
-    forceSSL = true;
-    enableACME = true;
-    locations."/" = {
-      proxyPass = "http://[fcc0:044a:8669:8c81:6d54::1]:8123";
-      # See playa: HA rejects untrusted X-Forwarded-For with 400.
-      recommendedProxySettings = false;
-      proxyWebsockets = true; # needed if you need to use WebSocket
-      extraConfig =
-        # required when the server wants to use HTTP Authentication
-        "proxy_pass_header Authorization;"
-        ;
-    };
-  };
+  services.nginx.virtualHosts."playa.bruch-bu.de" = haProxy "fcc0:44a:8642:bb16:41a1::1";
+  services.nginx.virtualHosts."casa.bruch-bu.de" = haProxy "fcc0:44a:8669:8c81:6d54::1";
   security.acme = {
     acceptTerms = true;
     defaults.email = "info@davhau.com";

@@ -21,10 +21,15 @@ someone else's custom component and is never touched.
 
 Official APIs only: Supervisor REST (add-ons, backups, Core info and
 restart), Core REST via the Supervisor proxy (config entries), Core
-websocket via the Supervisor proxy (users, credentials), and Core's own
-login flow plus the user's websocket to mint the long-lived token. The one
-file system write is the patched integrations' custom_components in /config,
-the documented place for custom integrations.
+websocket via the Supervisor proxy (users, credentials, http settings), and
+Core's own login flow plus the user's websocket to mint the long-lived
+token. The one file system write is the patched integrations'
+custom_components in /config, the documented place for custom integrations.
+
+http settings (reverse proxy trust) are a stable/pending pair in Core's
+storage: a change is stored as pending, Core restarts into it and is
+promoted only once it answers again on both ways in; otherwise Core reverts
+to the old config by itself after 5 minutes (Run.http).
 
 Moving off a declared-absent SSH add-on that holds the session (the
 official core_ssh, as on casa) takes two runs, since that add-on cannot be
@@ -39,6 +44,7 @@ declared port with the detached restart.
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import secrets
@@ -541,6 +547,143 @@ class Run:
             self._admin_ws = None
         supervisor("POST", "/core/restart")
 
+    # Core: http settings ----------------------------------------------------
+
+    def http(self, want):
+        """Converge Core's http settings (`http` of hosts.nix); return whether Core restarted.
+
+        Since HA 2026.10 they live in .storage/http as a stable/pending pair
+        (YAML `http:` is ignored after its one-time migration). The official
+        websocket API stores a new config as pending and restarts Core; Core
+        tries it and reverts to stable by itself unless it is promoted within
+        5 minutes. So: configure, wait for Core, check it answers on both
+        ways in (the Supervisor's proxy and Core's own port) and that it runs
+        the pending config, then promote. Anything else: no promotion, and
+        Core falls back to the old config.
+        """
+        if not want:
+            return False
+        cur = self.admin_ws.call("http/config")
+        desired = http_desired(cur["stable"], want)
+        if http_matches(cur["stable"], want):
+            return False
+        pending = cur.get("pending")
+        resume = (
+            pending is not None
+            and pending.get("error") is None
+            and http_matches(pending, want)
+            and cur.get("active_config_type") == "pending"
+        )
+        what = ", ".join(f"{k}={want[k]}" for k in sorted(want))
+        if resume:
+            if not self.core_change(f"promote the running pending http config ({what})"):
+                return False
+        else:
+            if not self.core_change(f"set http {what} (Core restarts, then promote)"):
+                return False
+            ws = self.admin_ws
+            reply = ws.call("http/config/configure", config=desired)
+            ws.close()
+            self._admin_ws = None
+            if not reply.get("restart"):
+                # The same config already waits as pending (an earlier run
+                # stopped before Core restarted into it): restart into it.
+                supervisor("POST", "/core/restart")
+            # Let the restart begin before polling, or the old Core answers.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and core_answers():
+                time.sleep(1)
+        self.http_promote(want)
+        return not resume
+
+    def http_promote(self, want):
+        deadline = time.monotonic() + 240
+        last = "no answer"
+        while time.monotonic() < deadline:
+            try:
+                ws = WebSocket("ws://supervisor/core/websocket").auth(TOKEN)
+            except (ApplyError, OSError) as e:
+                last = f"websocket: {e}"
+                time.sleep(1)
+                continue
+            try:
+                cur = ws.call("http/config")
+                pending = cur.get("pending") or {}
+                if not http_matches(pending, want):
+                    raise ApplyError(f"http: another pending config appeared: {pending}")
+                if pending.get("error") is not None:
+                    raise ApplyError(
+                        f"http: Core rejected the pending config ({pending['error']}:"
+                        f" {pending.get('error_message')}); it stays on the old one"
+                    )
+                if cur.get("active_config_type") != "pending":
+                    # The old Core still runs, or the new one is starting.
+                    last = f"Core runs its {cur.get('active_config_type')} http config"
+                    time.sleep(1)
+                    continue
+                # Both ways in answer under the new config (an untrusted
+                # proxy or a rejected header would give 400 here).
+                if not core_answers():
+                    last = "the Supervisor's proxy to Core does not answer"
+                    time.sleep(1)
+                    continue
+                if not core_answers(self.state["coreUrl"]):
+                    last = f"{self.state['coreUrl']}/api/ does not answer"
+                    time.sleep(1)
+                    continue
+                ws.call("http/config/promote")
+                print("http: pending config promoted to stable", file=sys.stderr)
+                return
+            except (ApplyError, OSError) as e:
+                if str(e).startswith("http: "):
+                    raise
+                last = str(e)
+                time.sleep(1)
+            finally:
+                ws.close()
+        raise ApplyError(
+            f"http: Core did not come up on the pending config ({last}); not promoted,"
+            " Core reverts to the old one within 5 minutes of its start"
+        )
+
+
+def http_matches(conf, want):
+    """Whether an http config already has the wanted settings (proxies as networks)."""
+    for key, value in want.items():
+        have = conf.get(key)
+        if key == "trusted_proxies":
+            if have is None or {str(ipaddress.ip_network(p)) for p in have} != {
+                str(ipaddress.ip_network(p)) for p in value
+            }:
+                return False
+        elif have != value:
+            return False
+    return True
+
+
+def http_desired(stable, want):
+    """The stable http config with the wanted settings, without its metadata."""
+    conf = {k: v for k, v in stable.items() if k not in ("created_at", "error", "error_message")}
+    conf.update(want)
+    return conf
+
+
+def core_answers(url=None):
+    """Whether Core answers HTTP: through the Supervisor's proxy (url None) or at url/api/.
+
+    Core's own port answers 401 to an unauthenticated request; 400 (a
+    rejected forwarded header) or no answer counts as down.
+    """
+    target = f"{SUPERVISOR}/core/api/" if url is None else url + "/api/"
+    req = urllib.request.Request(target, headers={"Authorization": f"Bearer {TOKEN}"} if url is None else {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except urllib.error.HTTPError as e:
+        return url is not None and e.code == 401
+    except OSError:
+        return False
+
 
 def read_tree(path):
     """{relative path: bytes} of the files under path (bytecode caches aside), None if absent."""
@@ -604,6 +747,10 @@ def main():
                 token = run.mint(name, user_ids[name])
                 if token is not None:
                     tokens[name] = token
+            # Last but the restarts: it restarts Core itself (which then
+            # also loads the patched integrations written above).
+            if run.http(state.get("http")):
+                restart = False
             if restart:
                 run.restart_core()
             if pending:

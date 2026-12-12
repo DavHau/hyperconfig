@@ -81,12 +81,11 @@ let
     # Roman's hermes agent on som (../machines/som/roman-home-assistant.nix):
     # MCP and the admin REST/WebSocket API, so this user is an admin. It has
     # no password: apply mints its long-lived token through a throwaway one
-    # and removes that again.
-    # local_only does NOT confine this token: edi proxies playa.bruch-bu.de
-    # to 192.168.194.30:8123 (and casa.bruch-bu.de to casa) without
-    # X-Forwarded-For (../machines/edi/reverse-proxy.nix), so HA sees edi's
-    # private address and counts every request, internet ones included, as
-    # local.
+    # and removes that again. local_only: HA refuses it from any public
+    # address. Requests through edi's reverse proxy (playa.bruch-bu.de,
+    # casa.bruch-bu.de, ../machines/edi/reverse-proxy.nix) count by the
+    # client's address in X-Forwarded-For (`http` below), so the token works
+    # from the LANs and zt-eu only, not from the internet.
     users.hermes-roman = {
       group_ids = [ "system-admin" ];
       local_only = true;
@@ -97,6 +96,20 @@ let
         clientName = "hermes-roman (hyperconfig)";
         lifespanDays = 3650;
       };
+    };
+
+    # Core's http settings (stable/pending pair in .storage/http since HA
+    # 2026.10; YAML `http:` is ignored): trust edi's nginx as the reverse
+    # proxy, so HA sees the internet client's address instead of edi's
+    # private one. edi reaches both instances over the old zerotier "home"
+    # net af415e486f4514ce at their 6plane address
+    # (../machines/edi/reverse-proxy.nix), so it connects from its own:
+    # fcc0:44a:86e6:a1d6:5b10::1 (fc, the net id folded to 32 bits, edi's
+    # node id e6a1d65b10: fixed, unlike the net's pool IPv4). Anyone else
+    # sending X-Forwarded-For gets 400.
+    http = {
+      use_x_forwarded_for = true;
+      trusted_proxies = [ "fcc0:44a:86e6:a1d6:5b10::1/128" ];
     };
 
     # "Model Context Protocol Server" (mcp_server, single entry): the Assist
@@ -133,7 +146,8 @@ in
       # equal access; casa already has an admin token of Roman's own there).
       # Its token goes into nas's var (../machines/nas/container-slots.nix),
       # handed to his container slot on nas, which Agave reaches as `roman`;
-      # calls come from the slot's casa address (private: local_only holds).
+      # calls come from the slot's casa address (private, so allowed;
+      # local_only refuses it from the internet, see hermes-roman above).
       users = i.users // {
         agave-roman = {
           group_ids = [ "system-admin" ];
