@@ -22,6 +22,10 @@ let
   infraSpaceKey = lib.trim (
     builtins.readFile ../vars/shared/infra-space-ssh/id_ed25519.pub/value
   );
+  # Roman's hosted Agave instance (its tenant's main key,
+  # ../modules/nixos/users/roman-keys.nix): root here too, the same access
+  # as his hermes agent (Dave, D69).
+  agaveKey = (import ../modules/nixos/users/roman-keys.nix).agave-tenant;
 
   instance = name: {
     # Core as seen from inside the add-on (login flow, the user's own
@@ -45,6 +49,7 @@ let
             authorized_keys = adminKeys ++ [
               infraSpaceKey
               romanAgentKey
+              agaveKey
             ];
             sftp = false;
             compatibility_mode = false;
@@ -116,10 +121,33 @@ let
   };
 in
 {
-  playa = instance "playa" // {
-    address = "192.168.10.3";
-    sshPort = 22;
-  };
+  playa =
+    let
+      i = instance "playa";
+    in
+    i
+    // {
+      address = "192.168.10.3";
+      sshPort = 22;
+      # Roman's hosted Agave instance, an admin like hermes-roman (Dave, D69:
+      # equal access; casa already has an admin token of Roman's own there).
+      # Its token goes into nas's var (../machines/nas/container-slots.nix),
+      # handed to his container slot on nas, which Agave reaches as `roman`;
+      # calls come from the slot's casa address (private: local_only holds).
+      users = i.users // {
+        agave-roman = {
+          group_ids = [ "system-admin" ];
+          local_only = true;
+          is_active = true;
+          token = {
+            machine = "nas";
+            var = "ha-playa-agave-token/token";
+            clientName = "agave-roman (hyperconfig)";
+            lifespanDays = 3650;
+          };
+        };
+      };
+    };
   casa = instance "casa" // {
     address = "192.168.20.3";
     sshPort = 22;

@@ -24,6 +24,9 @@ let
   romanAgentKey = lib.trim (
     builtins.readFile ../../vars/per-machine/som/hermes-agent-ssh-roman/key.pub/value
   );
+  # Roman's hosted Agave instance (its tenant's main key): the same root
+  # there, through the same PQ listener (Dave, D69: equal access).
+  agaveKey = (import ../nixos/users/roman-keys.nix).agave-tenant;
 in
 {
   perSystem =
@@ -36,7 +39,10 @@ in
           { };
       pq = {
         binaries.aarch64 = lib.getExe dropbear-pq-aarch64;
-        authorizedKeys = adminKeys ++ [ romanAgentKey ];
+        authorizedKeys = adminKeys ++ [
+          romanAgentKey
+          agaveKey
+        ];
       };
       states = lib.mapAttrs (_: homeNetworks.routerState adminKeys pq) homeNetworks.sites;
       program = pkgs.writeShellApplication {
