@@ -332,7 +332,8 @@ in
         set -eu
         key=$(cat "$CREDENTIALS_DIRECTORY/key")
         case "$key" in *[!0-9a-f-]*|"") echo "webtor-api-key: bad key" >&2; exit 1 ;; esac
-        sql="INSERT INTO \"user\" (email) VALUES ('admin') ON CONFLICT (email) DO NOTHING;
+        sql="SET log_min_error_statement = panic;
+        INSERT INTO \"user\" (email) VALUES ('admin') ON CONFLICT (email) DO NOTHING;
         INSERT INTO access_token (token, user_id, name, scope)
           SELECT '$key', user_id, 'hermes-agents', '{api:read,api:write}' FROM \"user\" WHERE email = 'admin'
           ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;"
