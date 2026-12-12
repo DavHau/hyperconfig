@@ -19,6 +19,11 @@
   hostNames,
   locations,
   public ? null,
+  # Cookie names the backend gets on the public vhost (an app with its
+  # own session, e.g. Webtor's `session`): rebuilt from nginx's
+  # $cookie_<name>, so the gate's `__Host-lan-front` cookie never reaches
+  # the backend. Default: no Cookie header at all.
+  passCookies ? [ ],
 }:
 let
   listen = [
@@ -31,10 +36,11 @@ let
       inherit port;
     }
   ];
+  cookieHeader = lib.concatMapStringsSep "; " (c: "${c}=$cookie_${c}") passCookies;
   gate = ''
     auth_request /.lan-front-auth;
     error_page 401 = @lan-front-login;
-    proxy_set_header Cookie "";
+    proxy_set_header Cookie "${cookieHeader}";
   '';
   oauth2Headers = ''
     proxy_set_header Host $host;

@@ -96,6 +96,11 @@ let
           example = "${name}.davhau.com";
           description = "Public name behind pocket-id; must be listed in ./public-hosts.nix (the inventory's callbacks).";
         };
+        passCookies = lib.mkOption {
+          type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9_]+");
+          default = [ ];
+          description = "Cookie names passed to the backend on the public vhost (an app with its own login); the gate's cookie never is (./vhosts.nix).";
+        };
       };
     };
 in
@@ -147,7 +152,7 @@ in
               name: s:
               (render {
                 inherit name;
-                inherit (s) port locations;
+                inherit (s) port locations passCookies;
                 inherit (cfg) hostNames;
                 public =
                   if s.publicHost == null then

@@ -300,7 +300,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
-- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/tribler/default.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/tribler/default.nix, m/webtor/default.nix
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
 - modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/tribler/test.nix
 - modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/lan-front/default.nix, m/tribler/test.nix
@@ -508,6 +508,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix
+- modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix
+- modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix
 - modules/nixos/wyoming-local-speech/bt-speaker.nix — Bluetooth speaker output for speech-tts (./tts.py --bt-*): <- m/wyoming-local-speech/default.nix
 - modules/nixos/wyoming-local-speech/default.nix — Local speech for Home Assistant (cm-pi) on vit: <- vit
 - modules/nixos/wyoming-local-speech/stt.py — -

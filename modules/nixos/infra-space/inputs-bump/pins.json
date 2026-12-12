@@ -2,6 +2,15 @@
   "_doc": "Pins outside flake.lock, for the weekly inputs bump (../inputs-bump.nix, ./SKILL.md, read by ./pins.py). follow=true: the job moves it to upstream's newest release (or branch tip); regexes have a group v (version/rev; every one gets the new value), hash a group h (the source hash, prefetched), derived a group h each (vendor hashes: a placeholder, the build says the real one). follow=false: frozen, `reason` says why (a comment in the file, a coupling). `audit` fails on any .nix file with a fetcher call that is in neither list nor in `ignore`.",
   "pins": [
     {
+      "id": "webtor",
+      "file": "modules/nixos/webtor/default.nix",
+      "follow": true,
+      "group": "webtor",
+      "version": "ghcr\\.io/webtor-io/self-hosted:(?P<v>\\d+\\.\\d+\\.\\d+)@sha256:",
+      "upstream": {"type": "github-tag", "repo": "webtor-io/self-hosted", "tag": "^v(?P<v>\\d+\\.\\d+\\.\\d+)$"},
+      "recipe": "the image digest after the tag decides, and `set` does not move it: write the new tag's index digest (the docker-content-digest header of https://ghcr.io/v2/webtor-io/self-hosted/manifests/<v> with an anonymous pull token, or `skopeo inspect --raw docker://ghcr.io/webtor-io/self-hosted:<v> | sha256sum`) after `@sha256:`; read the release notes for env changes; after the deploy run the probes in modules/nixos/webtor/default.nix's header."
+    },
+    {
       "id": "afk",
       "file": "flake.nix",
       "follow": true,

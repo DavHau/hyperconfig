@@ -108,6 +108,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.voiceSophon: modules/nixos/voice-sophon/default.nix
 - hyper.voxtypeArchive: modules/nixos/voxtype-archive.nix
 - hyper.webcamSnap: modules/nixos/webcam-snap/default.nix
+- hyper.webtor: modules/nixos/webtor/default.nix
 - hyper.wyomingLocalSpeech: modules/nixos/wyoming-local-speech/default.nix
 - hyper.wyomingLocalSpeech.btSpeaker: modules/nixos/wyoming-local-speech/bt-speaker.nix
 - hyper.yggdrasil: modules/nixos/yggdrasil/peers.nix
@@ -239,6 +240,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - voice-sophon-device-token: modules/nixos/voice-sophon/default.nix
 - voice-sophon-token: modules/nixos/voice-sophon/default.nix
 - voices-oauth2-proxy: modules/nixos/wyoming-local-speech/voices-sso.nix
+- webtor-admin: modules/nixos/webtor/default.nix
+- webtor-api: modules/nixos/webtor/default.nix
 - wifi-parasit: modules/nixos/role-parasit.nix
 - wireguard-network-${instanceName}: modules/clan/wireguard/default.nix
 - zfs-key: machines/nas/automount/default.nix, modules/nixos/zfs-remote-unlock/default.nix
