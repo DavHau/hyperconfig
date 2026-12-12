@@ -3,7 +3,7 @@
 # kept flat in one directory: the libraries read fontconfig/, fonts/,
 # properties.json and version.json beside the executable they are given.
 #
-# The default is the build camoufox 0.5.8 pins (browser-pin.json);
+# The default is the build camoufox 0.5.9 pins (browser-pin.json);
 # consumers pinned to another build override version and hash.
 {
   lib,
@@ -20,11 +20,11 @@
   libva,
   libxtst,
   pciutils,
-  version ? "156.0.1-beta.36",
-  hash ? "sha256-cmN4he5nyTRmrTd4McZHGS+PCPtcb9knneEyC0ndK1M=",
+  version ? "158.0.1-beta.41",
+  hash ? "sha256-Py6x0EUfpY5F5D5V9eYYFWUGl5GuYMBXTwzrHwE0HDM=",
 }:
 let
-  # "156.0.1-beta.36" -> 156.0.1, beta.36
+  # "158.0.1-beta.41" -> 158.0.1, beta.41
   parts = lib.splitString "-" version;
 in
 stdenv.mkDerivation (finalAttrs: {

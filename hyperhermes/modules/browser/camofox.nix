@@ -52,7 +52,7 @@ let
   lim = cfg.browser.limits;
 
   # The default build (pkgs/camoufox/browser.nix), as web-extract uses.
-  # camofox-browser 1.18.1 downloads 152.0.4-beta.30 for itself
+  # camofox-browser 1.19.0 downloads 152.0.4-beta.30 for itself
   # (lib/camoufox-download.js), but its camoufox-js 0.11.5 runs 156 as
   # well, and 152 can drop a humanized mouse event on the content's top
   # row and then hold every later mouse event of the browser behind it

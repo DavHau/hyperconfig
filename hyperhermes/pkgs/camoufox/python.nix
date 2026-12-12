@@ -30,7 +30,7 @@
   zstandard,
 }:
 let
-  # The model camoufox 0.5.8 pins in camoufox/fpgen-model.json.
+  # The model camoufox 0.5.9 pins in camoufox/fpgen-model.json.
   fpgenModel = fetchurl {
     url = "https://github.com/scrapfly/fingerprint-generator/releases/download/model-2/2026/model-release.zip";
     sha256 = "6530b8322cdaa4ec042921c8d9a0369a0e6e0269ba636c01a7203e4a2f109936";
@@ -69,11 +69,11 @@ let
 in
 buildPythonPackage rec {
   pname = "camoufox";
-  version = "0.5.8";
+  version = "0.5.9";
   pyproject = true;
   src = fetchPypi {
     inherit pname version;
-    hash = "sha256-QK0jpelWSGLfJVCuU6HfMBa2Y9pSmWlP/9hZTsqJ4tI=";
+    hash = "sha256-jXHxyNNjI+4NLqH9TG3j7kp835W/KWuQuW2QltwvgCw=";
   };
   build-system = [ poetry-core ];
   dependencies = [
@@ -98,7 +98,7 @@ buildPythonPackage rec {
   # The pinned model is already inside fpgen (read-only store); skip the
   # installer, which would download it or try to re-date the files.
   postPatch = ''
-    substituteInPlace camoufox/fpgen_model.py --replace-fail \
+    substituteInPlace src/camoufox/fpgen_model.py --replace-fail \
       '    if os.getenv(CUSTOM_MODEL_ENV):' \
       '    if True:  # Nix: fpgen ships the pinned model'
   '';

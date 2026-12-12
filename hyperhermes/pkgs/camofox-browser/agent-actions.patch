@@ -18,10 +18,10 @@ What the agent-action tools need from the server (hermes' camofox plugin,
 Not upstream.
 
 diff --git a/server.js b/server.js
-index a308c64..d15d30d 100644
+index cd48658..122d788 100644
 --- a/server.js
 +++ b/server.js
-@@ -329,6 +329,14 @@ async function fillLocator(locator, text) {
+@@ -336,6 +336,14 @@ async function fillLocator(locator, text) {
  function safeError(err) {
    if (CONFIG.nodeEnv === 'production') {
      log('error', 'internal error', { error: err.message, stack: err.stack });
@@ -36,8 +36,8 @@ index a308c64..d15d30d 100644
      return 'Internal server error';
    }
    return err.message;
-@@ -2750,6 +2758,47 @@ async function getAriaSnapshot(page) {
-   return mainYaml;
+@@ -3146,6 +3154,47 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
+   };
  }
  
 +// hyperhermes (agent-actions.patch): click by visible text, for controls no ref reaches (a div with a
@@ -84,7 +84,7 @@ index a308c64..d15d30d 100644
  function refToLocator(page, ref, refs) {
    const info = refs.get(ref);
    if (!info) return null;
-@@ -3961,13 +4010,30 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4880,13 +4929,30 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
   */
  app.post('/tabs/:tabId/wait', async (req, res) => {
    try {
@@ -116,28 +116,29 @@ index a308c64..d15d30d 100644
      const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
      
      res.json({ ok: true, ready });
-@@ -4046,7 +4112,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -4972,7 +5038,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
    const tabId = req.params.tabId;
    
    try {
--    const { userId, ref, selector } = req.body;
-+    const { userId, ref, selector, text } = req.body;
-     if (!userId) return res.status(400).json({ error: 'userId required' });
-     const session = sessions.get(normalizeUserId(userId));
-     const found = session && findTab(session, tabId);
-@@ -4056,8 +4122,8 @@ app.post('/tabs/:tabId/click', async (req, res) => {
-     const { tabState } = found;
+-    const { userId, ref, selector, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
++    const { userId, ref, selector, text, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
+     const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
+       ? expectedRoleInput.trim().toLowerCase()
+       : undefined;
+@@ -4989,8 +5055,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
      tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
      
--    if (!ref && !selector) {
--      return res.status(400).json({ error: 'ref or selector required' });
-+    if (!ref && !selector && !(typeof text === 'string' && text.trim())) {
-+      return res.status(400).json({ error: 'ref, selector or text required' });
+     const hasCoordinates = coordinates && Number.isFinite(Number(coordinates.x)) && Number.isFinite(Number(coordinates.y));
+-    if (!ref && !selector && !hasCoordinates) {
+-      return res.status(400).json({ error: 'ref, selector, or coordinates {x, y} required' });
++    const hasText = typeof text === 'string' && text.trim();
++    if (!ref && !selector && !hasCoordinates && !hasText) {
++      return res.status(400).json({ error: 'ref, selector, text, or coordinates {x, y} required' });
      }
      const selectorErr = selectorValidationError(selector);
      if (selectorErr) throw invalidSelectorError(selectorErr);
-@@ -4198,6 +4264,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
-           throw new StaleRefsError(ref, maxRef, tabState.refs.size);
+@@ -5158,6 +5225,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+           if (!locator) throw new StaleRefsError(ref, 'none', tabState.refs.size);
          }
          await doClick(locator, true);
 +      } else if (!selector) {
@@ -146,10 +147,10 @@ index a308c64..d15d30d 100644
        } else {
          await doClick(selector, false);
        }
-@@ -5702,6 +5771,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
-     res.json({ ok: true, result });
-   } catch (err) {
-     log('error', 'evaluate failed', { reqId: req.reqId, tabId: req.params.tabId, error: err.message });
+@@ -7276,6 +7346,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
+         code: 'evaluate_timeout', retryable: false, tabKept: true,
+       });
+     }
 +    // hyperhermes (agent-actions.patch): say what happened instead of 'Internal server error'. The
 +    // page's own script error is the caller's to fix (its first line: no stack, no server paths); a
 +    // navigation that destroyed the context usually means the expression's click or submit worked.

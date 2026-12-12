@@ -8,6 +8,9 @@ the capture: the route answers 409 capture_refused, never the unguarded data.
   the legacy /snapshot) goes through captureScreenshot, never to a file;
 - the accessibility snapshot (iframes included), the Google SERP text and the
   page structure go through captureText before they are cached or returned;
+- the routes 1.19 added that hand out page text (GET /tabs/:id/ax,
+  /actionables, /tables/:tableId/rows, a snapshot's annotateScreenshot boxes)
+  pass them too;
 - GET /tabs/:id/screenshot also answers X-Camofox-Viewport (CSS width,
   height, scrollX, scrollY) for a coordinate click on what it shows;
 - plugins get registerCaptureGuard, captureScreenshot and CaptureRefusedError.
@@ -15,10 +18,10 @@ the capture: the route answers 409 capture_refused, never the unguarded data.
 Not upstream.
 
 diff --git a/server.js b/server.js
-index 1a18be2..a308c64 100644
+index ce51d73..cd48658 100644
 --- a/server.js
 +++ b/server.js
-@@ -106,6 +106,51 @@ reporter.startWatchdog(30_000, () => {
+@@ -116,6 +116,51 @@ reporter.startWatchdog(30_000, () => {
  // --- Plugin event bus ---
  const pluginEvents = createPluginEvents();
  
@@ -70,7 +73,7 @@ index 1a18be2..a308c64 100644
  // --- Shared auth middleware ---
  const authMiddleware = () => requireAuth(CONFIG);
  
-@@ -1547,6 +1592,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
+@@ -1790,6 +1835,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
    if (tabId) {
      pluginEvents.emit('tab:error', { userId, tabId, error: err, ...sentryContext });
    }
@@ -81,7 +84,7 @@ index 1a18be2..a308c64 100644
    if (isPageCrashedError(err)) {
      if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
      return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
-@@ -3742,7 +3791,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4464,11 +4513,11 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -89,8 +92,13 @@ index 1a18be2..a308c64 100644
 +        const pngBuffer = await captureScreenshot(tabState.page, { type: 'png' });
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
+       if (req.query.annotateScreenshot === 'true') {
+-        response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
++        response.screenshotAnnotations = await captureStructure(tabState.page, await getRefAnnotations(tabState.page, tabState.refs));
+       }
        log('info', 'snapshot (cached offset)', { reqId: req.reqId, tabId: req.params.tabId, offset, totalChars: win.totalChars });
-@@ -3773,7 +3822,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+       return res.json(response);
+@@ -4498,7 +4547,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        
        // Google SERP fast path -- DOM extraction instead of ariaSnapshot
        if (isGoogleSerp(pageUrl)) {
@@ -100,13 +108,17 @@ index 1a18be2..a308c64 100644
          tabState.refs = googleRefs;
          tabState.lastSnapshot = googleSnapshot;
          snapshotBytes.labels('google_serp').observe(Buffer.byteLength(googleSnapshot, 'utf8'));
-@@ -3789,15 +3839,15 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4514,18 +4564,18 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
            nextOffset: win.nextOffset,
          };
          if (req.query.includeScreenshot === 'true') {
 -          const pngBuffer = await tabState.page.screenshot({ type: 'png' });
 +          const pngBuffer = await captureScreenshot(tabState.page, { type: 'png' });
            response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
+         }
+         if (req.query.annotateScreenshot === 'true') {
+-          response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
++          response.screenshotAnnotations = await captureStructure(tabState.page, await getRefAnnotations(tabState.page, tabState.refs));
          }
          return response;
        }
@@ -116,10 +128,10 @@ index 1a18be2..a308c64 100644
 -      const structure = attachStructureRefs(await extractPageStructure(tabState.page), tabState.refs);
 +      const ariaYaml = await captureText(tabState.page, await getAriaSnapshot(tabState.page));
 +      const structure = attachStructureRefs(await captureStructure(tabState.page, await extractPageStructure(tabState.page)), tabState.refs);
-       let annotatedYaml = ariaYaml || '';
-       if (annotatedYaml && tabState.refs.size > 0) {
-         const refsByKey = new Map();
-@@ -3848,7 +3898,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+       let annotatedYaml = annotateAriaSnapshotRefs(ariaYaml || '', tabState.refs);
+       
+       tabState.lastSnapshot = annotatedYaml;
+@@ -4545,11 +4595,11 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        };
  
        if (req.query.includeScreenshot === 'true') {
@@ -127,8 +139,54 @@ index 1a18be2..a308c64 100644
 +        const pngBuffer = await captureScreenshot(tabState.page, { type: 'png' });
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
+       if (req.query.annotateScreenshot === 'true') {
+-        response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
++        response.screenshotAnnotations = await captureStructure(tabState.page, await getRefAnnotations(tabState.page, tabState.refs));
+       }
  
-@@ -5477,9 +5527,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
+       return response;
+@@ -4619,7 +4669,8 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
+     const result = await withUserLimit(userId, () => withTimeout((async () => {
+       const url = tabState.page.url();
+       const title = await tabState.page.title().catch(() => '');
+-      return { url, title, viewport: tabState.page.viewportSize() || null, snapshot: await getAriaSnapshot(tabState.page) };
++      // hyperhermes (capture-guard.patch): the raw snapshot passes the capture guards too.
++      return { url, title, viewport: tabState.page.viewportSize() || null, snapshot: await captureText(tabState.page, await getAriaSnapshot(tabState.page)) };
+     })(), requestTimeoutMs(), 'ax'));
+     log('info', 'ax', { reqId: req.reqId, tabId: req.params.tabId, url: result.url, snapshotLen: result.snapshot?.length });
+     res.json(result);
+@@ -4689,10 +4740,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
+     const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
+       const { tabState } = found;
+       tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
++      // hyperhermes (capture-guard.patch): labels are page text: through the capture guards.
+       return {
+         url: tabState.page.url(),
+-        actionables: await actionablesForRefs(tabState.page, tabState.refs, { limit }),
+-        inputs: await inputsForRefs(tabState.page, tabState.refs),
++        ...await captureStructure(tabState.page, {
++          actionables: await actionablesForRefs(tabState.page, tabState.refs, { limit }),
++          inputs: await inputsForRefs(tabState.page, tabState.refs),
++        }),
+       };
+     }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
+     res.json(result);
+@@ -4765,11 +4819,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
+     if (!found) return tabNotFoundResponse(res, req.params.tabId);
+     session.lastAccess = Date.now();
+ 
+-    const table = await withUserLimit(userId, () => withTabLock(req.params.tabId, () => extractTableRows(
++    // hyperhermes (capture-guard.patch): cell text through the capture guards.
++    const table = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => captureStructure(found.tabState.page, await extractTableRows(
+       found.tabState.page,
+       req.params.tableId,
+       offset || 0,
+-    ), HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
++    )), HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
+     if (!table) return res.status(404).json({ error: 'Rendered table not found or unavailable' });
+     res.json({ url: found.tabState.page.url(), ...table });
+   } catch (err) {
+@@ -7010,9 +7065,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
      session.lastAccess = Date.now();
      
      const { tabState } = found;
@@ -142,7 +200,7 @@ index 1a18be2..a308c64 100644
      res.send(buffer);
    } catch (err) {
      log('error', 'screenshot failed', { reqId: req.reqId, error: err.message });
-@@ -6853,7 +6906,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8486,7 +8544,7 @@ app.get('/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { ok: true, format: 'aria', targetId, url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -151,7 +209,7 @@ index 1a18be2..a308c64 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -6863,7 +6916,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8496,7 +8554,8 @@ app.get('/snapshot', async (req, res) => {
      
      // Google SERP fast path
      if (isGoogleSerp(pageUrl)) {
@@ -161,7 +219,7 @@ index 1a18be2..a308c64 100644
        tabState.refs = googleRefs;
        tabState.lastSnapshot = googleSnapshot;
        tabState.lastStructure = null;
-@@ -6877,7 +6931,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8510,7 +8569,7 @@ app.get('/snapshot', async (req, res) => {
          hasMore: win.hasMore, nextOffset: win.nextOffset,
        };
        if (req.query.includeScreenshot === 'true') {
@@ -170,7 +228,7 @@ index 1a18be2..a308c64 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -6885,8 +6939,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8518,8 +8577,8 @@ app.get('/snapshot', async (req, res) => {
      
      tabState.refs = await buildRefs(tabState.page);
      
@@ -181,7 +239,7 @@ index 1a18be2..a308c64 100644
      let annotatedYaml = ariaYaml || '';
      if (annotatedYaml && tabState.refs.size > 0) {
        const refsByKey = new Map();
-@@ -6930,7 +6984,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8563,7 +8622,7 @@ app.get('/snapshot', async (req, res) => {
      };
  
      if (req.query.includeScreenshot === 'true') {
@@ -190,7 +248,7 @@ index 1a18be2..a308c64 100644
        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
      }
  
-@@ -7309,6 +7363,13 @@ const pluginCtx = {
+@@ -8937,6 +8996,13 @@ const pluginCtx = {
    destroyTimedOutTab,
    tabNotFoundResponse,
    handleRouteError,

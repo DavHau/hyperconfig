@@ -26,6 +26,9 @@
 # ./popups.patch: windows a page opens are allowed (Firefox's popup blocker
 # off) and listed with their opener; a network failure says so (for hermes'
 # browser_tabs, ../hermes-camofox-plugin/popups.patch).
+# ./downloads.patch: script-built (blob:) downloads are saved by the browser,
+# and one over the 50 MiB limit is listed with its size (for hermes'
+# browser_downloads, ../hermes-camofox-plugin/camofox_extras.py).
 {
   lib,
   buildNpmPackage,
@@ -38,15 +41,15 @@ let
 in
 buildNpmPackage (finalAttrs: {
   pname = "camofox-browser";
-  version = "1.18.1";
+  version = "1.19.0";
 
   src = fetchFromGitHub {
     owner = "jo-inc";
     repo = "camofox-browser";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-ZB9K8bZxvyW+wodLMFGvAY2FlyJX8etQ4Wu8vKJFbLs=";
+    hash = "sha256-pTfAcYBgXGCvZfxXTduqOHjx3+w0jB/zv3sPs26476E=";
   };
-  npmDepsHash = "sha256-Ff4ErNqHVQ3C59a2M21IE5FkPvcO0r4LNFHF6D/QhuA=";
+  npmDepsHash = "sha256-p0kdCqBthG8pWHCBwNhCd0l7GHmRZ8Hf8img16X+lXU=";
 
   patches = [
     ./challenge-wait.patch
@@ -55,6 +58,7 @@ buildNpmPackage (finalAttrs: {
     ./capture-guard.patch
     ./agent-actions.patch
     ./popups.patch
+    ./downloads.patch
   ];
 
   # Crash reports go to a public relay unless opted out: off unless opted
@@ -64,9 +68,10 @@ buildNpmPackage (finalAttrs: {
   # the display, so only the filesystem socket (in the caller's /tmp)
   # stays. Orphan cleanup matches Xvfb wherever it is installed.
   #
-  # The lockfile disagrees with `overrides` on the dev tree (jest's glob),
-  # so npm ci would ask the registry; nothing here needs the dev tree, so
-  # it and the overrides go.
+  # Nothing here needs the dev tree, so it goes from package.json and the
+  # lockfile. The `overrides` stay: 1.19's lockfile resolves the runtime
+  # tree (glob, minimatch, ...) through them, and npm ci without them would
+  # ask the registry.
   postPatch = ''
     substituteInPlace lib/config.js --replace-fail \
       "process.env.CAMOFOX_CRASH_REPORT_ENABLED !== 'false'" \
@@ -90,7 +95,6 @@ buildNpmPackage (finalAttrs: {
     ${lib.getExe nodejs} -e '
       const fs = require("fs");
       const p = JSON.parse(fs.readFileSync("package.json"));
-      delete p.overrides;
       delete p.devDependencies;
       p.files.push("plugins/captcha/index.js", "plugins/vault-frames/index.js", "plugins/vault-frames/mask.js", "plugins/vault-frames/png.js", "plugins/residential/index.js", "plugins/task-contexts/index.js");
       fs.writeFileSync("package.json", JSON.stringify(p, null, 2));

@@ -290,8 +290,10 @@ pkgs.testers.runNixOSTest {
         assert "ALL PASSED" in out
 
     with subtest("closing a session deletes the server's copies of its downloads"):
-        copies = "ls ${privateTmp} | grep -c '^camofox-download-' || true"
-        assert machine.succeed(copies).strip() == str(len(ids)), machine.succeed("ls ${privateTmp}")
+        # camofox-browser 1.19 keeps them as camofox-downloads/<id>.bin; the
+        # 60 MiB one (over its 50 MiB limit) is listed but keeps no copy.
+        copies = "ls ${privateTmp}/camofox-downloads | grep -c '\\.bin$' || true"
+        assert machine.succeed(copies).strip() == str(len(ids) - 1), machine.succeed("ls -R ${privateTmp}")
         for u in users:
             machine.succeed(f"runuser -u alice -- curl -sf -X DELETE -H 'Authorization: Bearer {key}' http://127.0.0.1:${port}/sessions/{u}")
         assert machine.succeed(copies).strip() == "0", machine.succeed("ls ${privateTmp}")

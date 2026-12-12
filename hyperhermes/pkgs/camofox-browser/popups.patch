@@ -18,7 +18,8 @@ Windows a page opens, for hermes' browser_tabs and its new-window following
   "Target closed" 500s; a request on a page that closed itself (a Confirm
   click's window.close()) is a 410 page_closed for that tab, not a dead
   context that destroyed the whole session with the opener's tab in it.
-  The closed window's downloads are cleared and tab:destroyed is emitted.
+  The closed window's downloads are cleared (1.19's own page-close
+  deregistration, deregisterClosedTab, removes it and emits tab:destroyed).
   GET /tabs waits at most 500 ms for a page's title.
 - POST /tabs/:tabId/navigate: a site that cannot be reached (DNS, refused,
   reset, timeout, proxy) is a 502 network_error saying so, not
@@ -26,10 +27,10 @@ Windows a page opens, for hermes' browser_tabs and its new-window following
   core's proxy rotation runs instead, as before.
 Not upstream.
 diff --git a/server.js b/server.js
-index 0903544..32b30ec 100644
+index 122d788..1d8d983 100644
 --- a/server.js
 +++ b/server.js
-@@ -1160,6 +1160,13 @@ function _countActiveHandles() {
+@@ -1372,6 +1372,13 @@ function _countActiveHandles() {
  }
  
  const GEOIP_SETUP_TIMEOUT_MS = 10000;
@@ -43,7 +44,7 @@ index 0903544..32b30ec 100644
  
  function isCamoufoxGeoipError(err) {
    return /Invalid locale:|GeoLite|MaxMind|geolocation|public proxy IP address|GeoIP setup timed out/i.test(err?.message || String(err || ''));
-@@ -1242,6 +1249,11 @@ async function launchBrowserInstance() {
+@@ -1454,6 +1461,11 @@ async function launchBrowserInstance() {
          locale: launchLocale({ hasProxy: !!proxyPool, directIdentity: CONFIG.directIdentity }),
          virtual_display: vdDisplay,
          exclude_addons: CONFIG.disableDefaultAddons ? ['UBO'] : undefined,
@@ -55,7 +56,7 @@ index 0903544..32b30ec 100644
        }, {
          attempt,
          proxyServer: launchProxy?.server || null,
-@@ -1608,6 +1620,17 @@ function handleRouteError(err, req, res, extraFields = {}) {
+@@ -1851,6 +1863,17 @@ function handleRouteError(err, req, res, extraFields = {}) {
      if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
      return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
    }
@@ -71,9 +72,24 @@ index 0903544..32b30ec 100644
 +      code: 'page_closed', retryable: false, recovery: 'switch_tab', ...extraFields });
 +  }
    if (userId && isDeadContextError(err)) {
-     destroySession(userId).catch(() => {});
-   }
-@@ -1891,21 +1914,95 @@ function createTabState(page) {
+     // "Target page, context or browser has been closed" is raised both when the
+     // whole BrowserContext dies AND when a single page closed itself (an OAuth
+@@ -2160,6 +2183,14 @@ function deregisterClosedTab(tabState, page) {
+       for (const [tabId, entry] of group) {
+         if (entry !== tabState) continue;
+         if (entry.page !== page) return; // replaced by a live page under same id
++        // hyperhermes (popups.patch): a window the page opened that closed itself (a finished 3-D
++        // Secure step) is remembered, so a request racing the close answers page_closed (410), not
++        // a dead session; its downloads go with it.
++        if (entry.openerTabId !== undefined) {
++          selfClosedTabs.add(tabId);
++          while (selfClosedTabs.size > 64) selfClosedTabs.delete(selfClosedTabs.values().next().value);
++          clearTabDownloads(entry).catch(() => {});
++        }
+         group.delete(tabId);
+         dropEmptyTabGroup(session, listItemId, group);
+         const lock = tabLocks.get(tabId);
+@@ -2250,20 +2281,78 @@ async function maybeResizeSmallPopup(popupPage) {
   * The handler registers the popup in the same session's '__popups__' tab group
   * and recursively attaches itself to the new page.
   */
@@ -152,35 +168,18 @@ index 0903544..32b30ec 100644
 +    popupTabState.openedAt = now;
 +    log('info', 'popup registered as managed tab', { userId: key, tabId: popupTabId, openerTabId: popupTabState.openerTabId, url: safePageUrl(popupPage) });
      pluginEvents.emit('tab:created', { userId: key, tabId: popupTabId, page: popupPage, url: safePageUrl(popupPage) });
-+    // hyperhermes (popups.patch): a window that closes itself (a finished 3-D Secure step) leaves the
-+    // tab list, so a client on it gets 404 and returns to its opener instead of "Target closed" 500s.
-+    popupPage.once('close', () => {
-+      const found = findTab(currentSession, popupTabId);
-+      // (still in its group: the page closed itself; a tab the server closed has left it already)
-+      if (!found || found.tabState.page !== popupPage) return;
-+      selfClosedTabs.add(popupTabId);
-+      while (selfClosedTabs.size > 64) selfClosedTabs.delete(selfClosedTabs.values().next().value);
-+      clearTabDownloads(found.tabState).catch(() => {});
-+      pluginEvents.emit('tab:destroyed', { userId: key, tabId: popupTabId, reason: 'page_closed' });
-+      found.group.delete(popupTabId);
-+      { const _l = tabLocks.get(popupTabId); if (_l) _l.drain(); tabLocks.delete(popupTabId); refreshTabLockQueueDepth(); }
-+      dropEmptyTabGroup(currentSession, found.listItemId, found.group);
-+      refreshActiveTabsGauge();
-+      log('info', 'popup closed itself', { userId: key, tabId: popupTabId });
-+    });
-     // Recursively handle popups from the popup
-     attachPopupHandler(popupPage, userId, sessionKey);
-   });
-@@ -3302,6 +3399,8 @@ app.post('/tabs', async (req, res) => {
+     // Best-effort, post-registration: nudge an implausibly-small headed popup to
+     // a usable size so Google ux_mode=popup OAuth is operable. Fire-and-forget so
+@@ -4017,6 +4106,8 @@ app.post('/tabs', async (req, res) => {
          recoverable: false,
        });
      }
 +    // hyperhermes (popups.patch): the site could not be reached (netErrorResponse).
 +    if (netErrorResponse(err, res, 'No tab was opened.')) return;
-     // Memory pressure / max sessions → bounce through LB to another machine
-     if (FLY_MACHINE_ID && err.statusCode === 503) {
-       res.set('fly-replay', `app=${CONFIG.flyAppName || 'camofox-browser'}`);
-@@ -3750,6 +3849,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
+     // Memory pressure / max sessions → bounce through LB to another machine.
+     // A responsive new-page timeout must stay on this machine with its live session.
+     if (FLY_MACHINE_ID && err.statusCode === 503 && err.code !== 'new_page_timeout') {
+@@ -4466,6 +4557,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
          recoverable: false,
        });
      }
@@ -189,7 +188,7 @@ index 0903544..32b30ec 100644
      handleRouteError(err, req, res);
    }
  });
-@@ -6605,8 +6706,13 @@ app.get('/tabs', async (req, res) => {
+@@ -8244,8 +8337,13 @@ app.get('/tabs', async (req, res) => {
            targetId: tabId,
            tabId,
            url: tabState.page.url(),
