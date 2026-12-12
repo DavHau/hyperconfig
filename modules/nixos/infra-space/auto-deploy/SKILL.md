@@ -80,7 +80,11 @@ when one gets stuck. Your last message is the report.
    checks it booted/runs the new toplevel, lists NEW failed units and
    runs `selfheal confirm`. Exit codes: 3 refused live switch, 4 not
    back / unreachable, 5 runs another generation (self-heal fell back),
-   6 new failed units, 7 would not unlock on its own (nothing changed).
+   6 new failed units, 7 would not unlock on its own (nothing changed),
+   8 a hermes agent process still runs the old package (`STALE <unit>`
+   lines: `systemctl restart` each, then `hermes-runtime-check` on the
+   machine must say ok; som's detached switch is checked by its
+   `hermes-runtime-check.timer`, a failed unit then).
 4. **Check the machine yourself** beyond that: nas: pools unlocked,
    `/pool11` mounted; edi: `curl -fsS https://id.davhau.com/.well-known/openid-configuration`,
    `zerotier-cli info` online; a desktop: the session survived (switch).

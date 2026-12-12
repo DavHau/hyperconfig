@@ -25,6 +25,9 @@
 #   - messages from another agent into a chat session only from root, framed
 #     as never the owner's (agent-notify.nix).
 #
+# A switch restarts every agent onto the new package; runtime-check.nix
+# reports a process left on another one.
+#
 # `hermes-agent` is this flake's input: the package source and its
 # config merge script.
 { hermes-agent }:
@@ -50,5 +53,6 @@ in
     ./remotes.nix
     ./agent-notify.nix
     ./paused.nix
+    ./runtime-check.nix
   ];
 }

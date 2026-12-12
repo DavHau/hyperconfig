@@ -194,6 +194,10 @@
         # agents.<name>.paused: switches exit 0, the others' user units
         # still reload, a paused agent's units and manager stay down.
         paused = import ./checks/paused { inherit pkgs self; };
+        # A switch to another hermes package restarts gateway and
+        # dashboard onto it even when a client starts them mid-switch;
+        # hermes-runtime-check names a process left on the old one.
+        package-switch = import ./checks/package-switch { inherit pkgs self; };
 
         local-sso = import ./checks/local-sso {
           inherit pkgs self hermesPackage;

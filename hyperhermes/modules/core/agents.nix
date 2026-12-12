@@ -447,6 +447,19 @@ let
           };
           environment = unitEnv;
           path = rt.path;
+          # Restarted after the switch's daemon-reload, never stopped
+          # before it. Stopped first (the default), the unit sat stopped
+          # while systemd still had its OLD definition loaded, and
+          # anything that started it in that window started the old
+          # package: a connection to the on-demand dashboard's forward
+          # (Upholds= the dashboard, which Wants= this unit) did, and
+          # the switch's later start was a no-op on a running unit. A
+          # still-queued stop was even replaced by that start, so the
+          # gateway never stopped at all (som, the 1.0 switch: 5 agents
+          # left on the old runtime). Same for the dashboard below.
+          # ./runtime-check.nix reports any process still on another
+          # package.
+          stopIfChanged = false;
           # The profiles last, after every feature's block (camofox's is
           # mkAfter); bounded like the memory replay, so a process of the
           # agent holding the lock on profiles/ can't stall the start.
@@ -531,6 +544,10 @@ let
           unitConfig.RequiresMountsFor = mounts;
           environment = unitEnv;
           path = rt.path;
+          # Restarted after the switch's daemon-reload (the gateway's
+          # stopIfChanged above): stopped before it, its forward's next
+          # connection started it again from the old definition.
+          stopIfChanged = false;
           # The agent may have written keys the dashboard must not see
           # since the agent's preStart ran (options.nix, dashboardDropEnv);
           # killing the dashboard restarts it through here. Both files

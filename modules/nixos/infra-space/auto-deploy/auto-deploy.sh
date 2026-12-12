@@ -324,7 +324,12 @@ case "$cmd" in
     new_failed=$(comm -13 <(echo "$before" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) <(echo "$after" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) | grep . | tr '\n' ' ')
     echo "new-failed=${new_failed:-none}"
     T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1'
+    # Every hermes agent process on the new package (hyperhermes'
+    # runtime-check.nix); a unit mid-restart is skipped, so a miss is real.
+    stale=$(T=60 r "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime-check on $m did not answer"
+    echo "$stale" | sed 's/^hermes-runtime-check: ok.*//; /^$/d'
     [ -z "$new_failed" ] || exit 6
+    case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; exit 8 ;; esac
     ;;
   *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | lock CMD..." ;;
 esac
