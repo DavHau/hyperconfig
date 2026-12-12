@@ -50,6 +50,23 @@ let
   socket = "/run/oauth2-proxy-lan-front.sock";
   publicSites = lib.filterAttrs (_: s: s.publicHost != null) cfg.sites;
   anyPublic = publicSites != { };
+  rendered = lib.mapAttrs (
+    name: s:
+    render {
+      inherit name;
+      inherit (s) port locations passCookies;
+      inherit (cfg) hostNames;
+      public =
+        if s.publicHost == null then
+          null
+        else
+          {
+            host = s.publicHost;
+            virtualHost = exposure.virtualHost s.publicHost;
+            authAddress = "unix:${socket}:";
+          };
+    }
+  ) cfg.sites;
   ports = lib.mapAttrsToList (_: s: s.port) cfg.sites;
   args = lib.cli.toCommandLineShellGNU { } {
     provider = "oidc";
@@ -147,25 +164,9 @@ in
         services.hyperhermes.exposure.fetchMetadataGate.virtualHosts = lib.attrNames cfg.sites;
         services.nginx = {
           enable = true;
-          virtualHosts = lib.mkMerge (
-            lib.mapAttrsToList (
-              name: s:
-              (render {
-                inherit name;
-                inherit (s) port locations passCookies;
-                inherit (cfg) hostNames;
-                public =
-                  if s.publicHost == null then
-                    null
-                  else
-                    {
-                      host = s.publicHost;
-                      virtualHost = exposure.virtualHost s.publicHost;
-                      authAddress = "unix:${socket}:";
-                    };
-              }).virtualHosts
-            ) cfg.sites
-          );
+          virtualHosts = lib.mkMerge (lib.mapAttrsToList (_: r: r.virtualHosts) rendered);
+          # passCookies' maps (http context)
+          appendHttpConfig = lib.concatStrings (lib.mapAttrsToList (_: r: r.httpConfig) rendered);
         };
 
         networking.firewall.extraInputRules = lib.concatMapStrings (p: ''

@@ -11,7 +11,8 @@
 #     307 to /oauth2/start, i.e. to pocket-id. The session cookie never
 #     reaches the backend.
 # `locations` are nginx module locations; their extraConfig is kept and
-# the gate prepended on the public vhost.
+# the gate prepended on the public vhost. `httpConfig` (http context, for
+# services.nginx.appendHttpConfig) holds the maps `passCookies` needs.
 { lib }:
 {
   name,
@@ -22,7 +23,9 @@
   # Cookie names the backend gets on the public vhost (an app with its
   # own session, e.g. Webtor's `session`): rebuilt from nginx's
   # $cookie_<name>, so the gate's `__Host-lan-front` cookie never reaches
-  # the backend. Default: no Cookie header at all.
+  # the backend. Only the cookies the browser sent: none -> no Cookie
+  # header (nginx drops a header set to ""), never `session=`. Default: no
+  # Cookie header at all.
   passCookies ? [ ],
 }:
 let
@@ -36,7 +39,27 @@ let
       inherit port;
     }
   ];
-  cookieHeader = lib.concatMapStringsSep "; " (c: "${c}=$cookie_${c}") passCookies;
+  # nginx variables of this site (cookie names are [A-Za-z0-9_], checked
+  # by ./default.nix's option type).
+  var = "lan_front_" + lib.replaceStrings [ "-" "." ] [ "_" "_" ] name;
+  # Per cookie "; <c>=<value>" if sent, else ""; the header is their
+  # concatenation without the leading "; ".
+  cookieMaps = lib.concatMapStrings (c: ''
+    map $cookie_${c} ''$${var}_cookie_${c} {
+      "" "";
+      default "; ${c}=$cookie_${c}";
+    }
+  '') passCookies;
+  httpConfig = lib.optionalString (passCookies != [ ]) (
+    cookieMaps
+    + ''
+      map "${lib.concatMapStrings (c: "\$${var}_cookie_${c}") passCookies}" ''$${var}_cookies {
+        "~^; (?<${var}_rest>.*)$" ''$${var}_rest;
+        default "";
+      }
+    ''
+  );
+  cookieHeader = lib.optionalString (passCookies != [ ]) "\$${var}_cookies";
   gate = ''
     auth_request /.lan-front-auth;
     error_page 401 = @lan-front-login;
@@ -52,6 +75,7 @@ let
   gated = lib.mapAttrs (_: l: l // { extraConfig = gate + (l.extraConfig or ""); }) locations;
 in
 {
+  inherit httpConfig;
   virtualHosts = {
     ${name} = {
       serverName = lib.head hostNames;

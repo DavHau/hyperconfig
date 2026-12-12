@@ -23,7 +23,10 @@
 #     /pgdata and /storage (accounts, library, vault, .torrent files: not
 #     disposable; /storage needs xattrs, ZFS xattr=sa) on `stateDataset`,
 #     a snapshotted dataset in clan state `webtor` (som's nightly borg),
-#     with a pg_dumpall taken before each backup.
+#     with a pg_dumpall taken before each backup, and `stateQuota`: every
+#     agent can write there (vault pledges, torrent uploads), so it must
+#     not fill the pool or bloat the backup. Both quotas are set at create
+#     and re-applied on every start of the storage units.
 #   - HTTP: the container publishes 8080 on 127.0.0.1:`backendPort` only;
 #     ../lan-front serves it on `port` to the LAN, infra-space and every
 #     noLan hermes agent (Host allowlist, no login) and, at `publicHost`,
@@ -145,7 +148,12 @@ in
     stateDataset = lib.mkOption {
       type = lib.types.str;
       example = "zroot/root/webtor";
-      description = "ZFS dataset for /pgdata and /storage: snapshotted and backed up (clan state `webtor`).";
+      description = "ZFS dataset for /pgdata and /storage: snapshotted and backed up (clan state `webtor`), with `stateQuota`.";
+    };
+    stateQuota = lib.mkOption {
+      type = lib.types.strMatching "[0-9]+[KMGT]";
+      default = "100G";
+      description = "ZFS quota of `stateDataset` (every agent writes there; it is backed up).";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -225,7 +233,11 @@ in
     };
     # The hermes agents' API key (Bearer), a row of Webtor's access_token.
     clan.core.vars.generators.webtor-api = {
-      files.key.restartUnits = [ "webtor-api-key.service" ];
+      # The agents read it at start (secretEnv): a new key restarts them too.
+      files.key.restartUnits = [
+        "webtor-api-key.service"
+      ]
+      ++ map (a: "hermes-agent-${a}.service") cfg.agents;
       runtimeInputs = [ pkgs.util-linux pkgs.coreutils ];
       script = ''
         uuidgen -r | tr -d '\n' > "$out"/key
@@ -233,7 +245,7 @@ in
     };
 
     systemd.services.webtor-storage-data = storageUnit "data" cfg.dataDataset dataDir cfg.dataQuota;
-    systemd.services.webtor-storage-state = (storageUnit "state" cfg.stateDataset stateDir null) // {
+    systemd.services.webtor-storage-state = (storageUnit "state" cfg.stateDataset stateDir cfg.stateQuota) // {
       postStart = ''
         install -d -o ${user} -g ${user} -m 0700 ${stateDir}/pgdata ${stateDir}/storage ${stateDir}/dump
       '';
@@ -314,6 +326,8 @@ in
         TimeoutStartSec = "15min";
       };
       path = [ pkgs.coreutils ];
+      # psql terse and quiet, its output dropped: an error's DETAIL/LINE
+      # context would echo the key into the journal.
       script = ''
         set -eu
         key=$(cat "$CREDENTIALS_DIRECTORY/key")
@@ -325,8 +339,11 @@ in
         # web-ui migrates the schema at its first start: wait for the table.
         for _ in $(seq 1 120); do
           if ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -qtAc 'SELECT 1 FROM access_token LIMIT 0'" >/dev/null 2>&1; then
-            printf '%s\n' "$sql" | ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -q"
-            exit 0
+            if printf '%s\n' "$sql" | ${inContainer} su -s /bin/sh postgres -c "psql -d app -v VERBOSITY=terse -v ON_ERROR_STOP=1 -q" >/dev/null 2>&1; then
+              exit 0
+            fi
+            echo "webtor-api-key: writing the key into access_token failed (psql output suppressed)" >&2
+            exit 1
           fi
           sleep 5
         done
