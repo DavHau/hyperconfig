@@ -27,9 +27,29 @@ The device protocol (that repo's va_client.cpp):
 The conversation: a wake opens ONE Sophon session (OpenAI Realtime
 protocol, the bridge's forced instructions and its one tool ask_hermes)
 that stays open across turns, so follow-ups ("and tomorrow?") keep their
-context. Sophon's speech detector does the turn-taking. It ends when
-  - the device's follow-up window expires (flush) or, as a fallback, no
-    speech for conversationIdle (+ playback and the window's delay);
+context. Sophon's speech detector does the turn-taking.
+
+Whom it talks to (2026-12-12 18:23-18:30: Sophon answered people talking
+Thai in the room for 7 minutes, and that kept the conversation open): the
+person who woke the device. Near field: the first utterance after the
+wake sets their level at the mic (`addressee:` log line; a median of
+their recent utterances after that); speech more than nearDb under it is
+room talk: no turn (no "listening", the device's window runs on),
+whatever Sophon says on it is cancelled and never played, a tool call for
+it is not run (NOT_FOR_US goes up instead). Relative only, no absolute
+level: a soft voice that woke the device is followed at its own level,
+and follow-ups up to nearDb softer are theirs. Language: a reply or
+ask_hermes task in another script than the conversation's first answer
+(Thai in an English/German conversation) answers overheard speech unless
+the utterance was within SWITCH_DB of the waker: dropped the same way.
+CONVERSATION_NOTE tells Sophon the same (answer only the person who
+started, say nothing to others, keep their language).
+
+It ends when
+  - nobody speaks TO it for conversationIdle after the last answer has
+    played (the follow-up window, "quiet"): only a reply to the waker
+    starts that clock again, room talk never does; the device's own window
+    (follow_up_ms, flush) ends it the same way;
   - the user says goodbye: Sophon is told (CONVERSATION_NOTE) to answer
     with a short goodbye, matched in its short reply (REPLY_BYE_RE: only
     the words it is told to say) or in a short user transcript, if Sophon
@@ -115,8 +135,25 @@ ANSWER_WAIT = 15.0
 PRIME_MS = 500  # silence ahead of the session's mic audio (the detector's noise floor)
 CONNECT_TIMEOUT = 5.0  # opening the session; well below the firmware's 12 s watchdog
 LISTEN_MAX = 25.0  # one utterance (speech started .. stopped) at most
-CONV_IDLE = 20.0  # the device's follow-up window: no speech this long after a reply ends it
+# The follow-up window: no speech for us this long after a reply has played
+# ends the conversation. 2026-12-12 18:24:07 Dave's slowest follow-up came
+# 7.5 s after the window opened.
+CONV_IDLE = 10.0
 CONV_MAX = 600.0  # a conversation ends after this long whatever happens
+# Near field (who the conversation is with): the person who woke the device
+# stands close to it; an utterance whose level (p90 at the mic, before the
+# gate) is more than NEAR_DB under the waker's is room talk, not a turn.
+# Just above the soft-speech range Dave needs (follow-ups up to 15 dB softer
+# than his first utterance are his). 2026-12-12 18:23-18:30: Dave -8..-23
+# dBFS (first utterance -11), the room's Thai talk -24..-30: this level
+# alone catches the farther half; Sophon answering in another language
+# (SWITCH_DB) and the follow-up window catch the rest.
+NEAR_DB = 16.0
+# A reply (or ask_hermes task) in another script than the conversation's
+# answers overheard speech, unless the utterance was this close to the
+# waker's level (the user switching language themselves).
+SWITCH_DB = 6.0
+HOLD_MAX_S = 1.5  # such a reply's audio is held at most this long waiting for its transcript
 EMPTY_TURNS_MAX = 3  # turns in a row without an answer (noise) end the conversation
 PLAY_LATENCY = 0.3  # the device's prebuffer before the first reply sample plays
 ECHO_TAIL = 0.6  # after the estimated playback end the mic still carries the speaker's tail
@@ -165,10 +202,39 @@ without the wake word. When the user says goodbye or that they are done
 (bye, that's all, tschüss, das war's, ลาก่อน, พอแล้ว), answer with a short
 goodbye that contains the word "bye" (or "tschüss" in German, "ลาก่อน" in
 Thai) and nothing else.
+Other people may be talking in the room. Answer only what is said to you,
+by the person who started this conversation. Speech that is not meant for
+you (people talking to each other, a phone call, the TV) gets no answer at
+all: say nothing and do not call ask_hermes. Keep to the language that
+person speaks with you; never switch to another language because of
+speech you overheard.
 """
 # A tool result the user no longer waits for (they talked over it):
 # Sophon gets this instead, so it does not answer the old question.
 STALE_RESULT = "Cancelled: the user interrupted and asked something else. Say nothing about this request."
+# A tool call for speech that was not meant for the device (room talk, or
+# a request in another language than the conversation's): not run.
+NOT_FOR_US = ("Not done: that was other people talking in the room, not the user speaking to you. "
+              "Say nothing about it.")
+
+
+def script_of(text: str, min_letters: int = 3) -> Optional[str]:
+    """'thai' or 'latin' by the letters of `text` (None: too few letters).
+    The conversation keeps the script of its first answer: a reply or
+    task in the other one answers overheard speech (Sophon switched to
+    Thai for people talking in the room)."""
+    letters = [c for c in text or "" if c.isalpha()]
+    if len(letters) < min_letters:
+        return None
+    thai = sum(1 for c in letters if "\u0e00" <= c <= "\u0e7f")
+    return "thai" if thai * 2 > len(letters) else "latin"
+
+
+LANG_HINT_RE = re.compile(r"^\(Say this to the user in ([^.)]{1,20})\.\) ")
+
+
+def db(v: float) -> float:
+    return 20 * float(np.log10(max(v, 1e-6)))
 
 OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "idleGrace": IDLE_GRACE, "leadinWait": LEADIN_WAIT, "answerWait": ANSWER_WAIT,
@@ -179,10 +245,11 @@ OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "stopAfterBarge": STOP_AFTER_BARGE,
     "gateK": GATE_K, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS, "gateRatio": GATE_RATIO,
     "followUpOpenDelay": 1.5,  # the firmware's default delay before its window opens
+    "nearDb": NEAR_DB,
 }
 # What TUNING_FILE may override (numbers only; the rest is fixed per deploy).
 TUNABLE = ("playLatency", "echoTail", "bargeOnsetIgnore", "bargeMs", "bargeRms", "bargeK", "bargeEnvMs",
-           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs", "gateRatio")
+           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs", "gateRatio", "nearDb")
 
 
 def compact(ev: dict) -> str:
@@ -350,7 +417,6 @@ class Device:
         self.play_start = 0.0  # the current stretch of playback on the device (estimated)
         self.play_end = 0.0
         self.barge_at = 0.0  # our last barge-in (the firmware's stop word may follow it)
-        self.speech_start_ms: Optional[float] = None
         # The mic's level while the device plays (per connection: same room,
         # same volume): the barge-in detector's echo reference.
         self.echo_hist: deque = deque(maxlen=int(ECHO_HIST_S * 1000 / 16))
@@ -363,7 +429,21 @@ class Device:
         # a cancelled response's late audio is not played, across turns:
         # until its response.done or the next response.created
         self.dropping = False
+        self.reset_addressee()
         self.new_turn()
+
+    def reset_addressee(self) -> None:
+        """Who the conversation is with: set by the first utterance after a wake."""
+        self.ref_db: Optional[float] = None  # the waker's level (dBFS, p90 at the mic)
+        self.conv_script: Optional[str] = None  # the script of the conversation's first answer
+        self.far = False  # the latest speech was room talk: what Sophon says on it is not played
+        self.overheard = False  # Sophon's speech detector is in an utterance that is room talk
+        self.resp_suppressed = False  # the open response answers speech not for us: dropped
+        self.n_suppressed = 0
+        self.held: Optional[list] = None  # reply audio held back until its language is known
+        self.held_leadin: Optional[list] = None  # a soft turn's lead-in, played once its task passes
+        self.conv_lang: Optional[str] = None  # the language of the conversation's first ask_hermes result
+        self.last_db: Optional[float] = None  # the latest utterance's level (dBFS)
 
     def apply_opts(self, o: dict) -> None:
         self.idle_grace = float(o["idleGrace"])
@@ -388,6 +468,7 @@ class Device:
         self.gate_target = float(o["gateTarget"])
         self.gate_hang = float(o["gateHangMs"])
         self.gate_ratio = float(o["gateRatio"])
+        self.near_db = float(o["nearDb"])
         env = getattr(self, "env", None)
         if env is not None and env.maxlen != max(1, int(self.barge_env_ms // 16)):
             self.env = deque(env, maxlen=max(1, int(self.barge_env_ms // 16)))
@@ -424,6 +505,10 @@ class Device:
         self.barge_pending = False  # barged in, Sophon has not heard speech yet
         self.t = {}  # monotonic times of this turn's events
         self.ev_counts: dict[str, int] = {}  # Sophon's events this turn (logged with the turn)
+        self.turn_ms = getattr(self, "sent_ms", 0.0)  # mic audio sent when the turn began
+        self.speech_start_ms: Optional[float] = None  # Sophon's audio_start_ms of this turn's utterance
+        self.held_leadin = None
+        self.room_since_turn = False  # room talk was overheard while this turn waited for its answer
 
     # --- helpers ------------------------------------------------------------
     def spawn(self, coro) -> asyncio.Task:
@@ -552,6 +637,7 @@ class Device:
 
     async def cancel_response(self) -> None:
         """Cancel what Sophon is saying; its remaining audio is dropped."""
+        self.held = self.held_leadin = None
         if self.open_resp > 0 or self.replying:
             await self.up_send({"type": "response.cancel"})
             self.dropping = True
@@ -583,7 +669,9 @@ class Device:
         self.echo_until = 0.0
         self.play_start = self.play_end = 0.0
         self.said.clear()
+        self.reset_addressee()
         self.timer("conv_max", self.conv_max, lambda: self.end_conversation("conversation max"))
+        self.arm_quiet()  # nothing said to us after the wake: over (the device's watchdog also)
         self.open_task = self.spawn(self.start_session())
 
     async def start_session(self) -> None:
@@ -616,6 +704,160 @@ class Device:
                 await self.send_text(phase("idle", followup=False))
         self.close_upstream()
         self.new_turn()
+
+    # --- who is talking to us ------------------------------------------------
+    def level_db(self, start_ms: float, end_ms: float, loudest: bool = False) -> Optional[float]:
+        """An utterance's level at the mic before the gate: the p90 of its
+        20 ms frames in dBFS (the `utterance level` log line's number);
+        loudest: the mean of its loudest 300 ms instead (a stretch of mic
+        audio mostly without speech). None: no audio there."""
+        fr = [r for ms, r, _ in self.mic_trace if start_ms <= ms < end_ms]
+        if len(fr) < 5:  # a very short span: the last 200 ms before its end
+            fr = [r for ms, r, _ in self.mic_trace if ms < end_ms][-10:]
+        if len(fr) < 3:
+            return None
+        return db(float(np.mean(sorted(fr)[-15:]))) if loudest else db(float(np.percentile(fr, 90)))
+
+    def near_floor(self) -> Optional[float]:
+        """Speech under this level (dBFS) is room talk: nearDb under the
+        level of the person who woke the device (None: not known yet)."""
+        return None if self.ref_db is None else self.ref_db - self.near_db
+
+    def classify(self, start_ms: float, end_ms: float, why: str, learn: bool = True, loudest: bool = False) -> bool:
+        """True if the speech in [start_ms, end_ms) is for us. The first
+        utterance after a wake sets the reference (the waker, close to the
+        device: they just said the wake word to it); later ones count if
+        they reach within nearDb of it. Speech far below it is other people
+        in the room. No absolute level plays a part: a soft voice that woke
+        the device is followed at its own level. learn=False: a first look
+        (speech_started) that neither logs nor moves the reference."""
+        lv = self.level_db(start_ms, end_ms, loudest)
+        if lv is None:
+            return True
+        floor = self.near_floor()
+        if floor is None:
+            if learn:
+                self.ref_hist = [lv]
+                self.ref_db = self.last_db = lv
+                log.info("%s addressee: the waker's level %.0f dBFS (%s); speech under %.0f dBFS is room talk",
+                         self.peer, lv, why, lv - self.near_db)
+            return True
+        near = lv >= floor
+        if not learn:
+            return near
+        self.last_db = lv
+        log.info("%s %s: %.0f dBFS, %s (waker %.0f dBFS, floor %.0f)", self.peer, why, lv,
+                 "for us" if near else "ROOM TALK, not for us", self.ref_db, floor)
+        if lv >= self.ref_db - SWITCH_DB:
+            # the waker's level follows them (moving, turning to the device),
+            # robustly: the median of their recent utterances that are
+            # clearly theirs (within SWITCH_DB). Softer speech that still
+            # counts as theirs does not pull it down: room talk just over the
+            # floor would otherwise lower the bar step by step (the replay of
+            # 18:23-18:30 drifted from -11 to -24 dBFS that way).
+            self.ref_hist = (self.ref_hist + [lv])[-5:]
+            self.ref_db = float(np.median(self.ref_hist))
+        return near
+
+    async def suppress(self, why: str) -> None:
+        """Sophon answers speech that was not for us: the response is
+        cancelled and its audio never reaches the device; the turn state for
+        the user is not touched, and the conversation's silence clock keeps
+        running (room talk never keeps a conversation open)."""
+        log.info("%s response not played: %s", self.peer, why)
+        self.n_suppressed += 1
+        self.resp_suppressed = True
+        await self.up_send({"type": "response.cancel"})
+        self.dropping = True
+        if "quiet" not in self.timers:
+            self.arm_quiet()
+
+    async def reject_reply(self, why: str) -> None:
+        """A reply in another language: Sophon answers overheard speech.
+        While the user's own question still waits for its answer (room talk
+        came in between), only this reply is dropped; else the turn."""
+        self.n_suppressed += 1
+        if self.room_since_turn and self.turn_waiting():
+            self.held = None
+            await self.suppress(why)
+        else:
+            await self.drop_turn(why)
+
+    async def drop_turn(self, why: str) -> None:
+        """The current turn's speech was not for us (judged at its end, or by
+        Sophon answering it in another language): what Sophon says on it is
+        not played, the device goes back to its follow-up window, and the
+        silence clock keeps running."""
+        log.info("%s not a turn for us: %s", self.peer, why)
+        was_replying = self.replying
+        await self.cancel_response()
+        self.timer("idle", None)
+        self.timer("listen", None)
+        if was_replying:
+            await self.send_text(phase("listening"))  # flushes what the device still has queued
+        await self.send_text(phase("thinking"))
+        await self.send_text(phase("idle"))
+        self.play_end = min(self.play_end, time.monotonic())
+        self.new_turn()
+        self.far = True  # Sophon may still answer it: not played
+        if "quiet" not in self.timers:
+            self.arm_quiet()
+
+    def arm_quiet(self) -> None:
+        """The conversation ends conversationIdle after the last reply has
+        played (plus the device's window delay) unless the user speaks to us
+        again: the silence clock only speech for us resets (reply_over)."""
+        delay = max(0.0, self.play_end - time.monotonic()) + self.window_delay + self.conv_idle + 1.0
+        self.timer("quiet", delay, self.quiet_over)
+
+    async def quiet_over(self) -> None:
+        if not self.conv_open:
+            return
+        talking = self.in_speech and self.classify(self.sent_ms - 1500, self.sent_ms, "", learn=False,
+                                                   loudest=True)
+        if talking or self.barge_pending or self.turn_waiting() or (
+                (self.busy() or self.replying) and not self.resp_suppressed) or self.play_end > time.monotonic():
+            self.timer("quiet", 1.0, self.quiet_over)  # the user talks to us / their answer is under way
+            return
+        await self.cancel_response()
+        await self.end_conversation("no speech for us for %.0f s" % self.conv_idle)
+
+    def keep_language(self, out: str) -> str:
+        """The result's language hint (the gateway's guess from the task):
+        the conversation's language, unless the user spoke at the waker's
+        level (they switched language themselves). Overheard Thai mixed
+        into Sophon's context made it pass on a Thai hint for Dave's next
+        English question, and answer him in Thai."""
+        m = LANG_HINT_RE.match(out)
+        if not m:
+            return out
+        lang = m.group(1)
+        if self.conv_lang is None:
+            self.conv_lang = lang
+            return out
+        close = self.last_db is not None and self.ref_db is not None and self.last_db >= self.ref_db - SWITCH_DB
+        thai = lambda x: x.strip().lower().startswith("thai")
+        if thai(lang) != thai(self.conv_lang) and not close:
+            # only a switch of script is overheard speech's mark (Thai room
+            # talk); English <-> German stays the user's choice at any level
+            log.info("%s answer language kept: %s, not %s (the speaker was not at the waker's level)",
+                     self.peer, self.conv_lang, lang)
+            return f"(Say this to the user in {self.conv_lang}.) " + out[m.end():]
+        if close or thai(lang) == thai(self.conv_lang):
+            self.conv_lang = lang
+        return out
+
+    def wrong_script(self, text: str, min_letters: int = 3) -> bool:
+        """A reply/task in another script than the conversation's (Sophon
+        answering overheard Thai in an English/German conversation)."""
+        sc = script_of(text, min_letters)
+        if self.conv_script is None or sc is None or sc == self.conv_script:
+            return False
+        close = self.last_db is not None and self.ref_db is not None and self.last_db >= self.ref_db - SWITCH_DB
+        # room talk came after the user's (near) question: a reply in another
+        # language is the room's, however near the question was (not the
+        # answer to the user's own call: that one is theirs)
+        return not close or self.room_since_turn and not self.answer_resp
 
     def speech_level(self, start_ms: float, end_ms: float) -> None:
         """One line per utterance: its level at the mic (before the gate) and
@@ -679,12 +921,15 @@ class Device:
         if self.empty_turns >= EMPTY_TURNS_MAX:
             await self.end_conversation("%d turns without an answer" % self.empty_turns)
             return
-        play_left = max(0.0, self.play_end - time.monotonic())
+        answered = self.answered  # an answer, not just a lead-in
         await self.send_text(phase("idle"))
         self.new_turn()
-        # the device's window ends it (flush); this is the fallback
-        self.timer("quiet", play_left + self.window_delay + self.conv_idle + 3,
-                   lambda: self.end_conversation("conversation idle"))
+        # The follow-up window: conversationIdle after this reply has played
+        # (the device's own window ends it the same way with a flush). Only
+        # a reply to the user opens it again; a turn without an answer
+        # (speech Sophon took not for itself) leaves the clock running.
+        if answered or "quiet" not in self.timers:
+            self.arm_quiet()
 
     async def listen_cap(self) -> None:
         if self.in_speech and self.conv_open:
@@ -696,7 +941,7 @@ class Device:
     async def answer(self, call_id: str, name: str, args: str) -> None:
         t0 = time.monotonic()
         turn = self.n_turn
-        out = await self.b.tool_output(name, args)
+        out = self.keep_language(await self.b.tool_output(name, args))
         log.info("%s ask_hermes result after %d ms: %r", self.peer, int((time.monotonic() - t0) * 1000), out[:160])
         if turn != self.n_turn:
             # the user moved on (talked over it, a wake): Sophon's back office
@@ -837,6 +1082,70 @@ class Device:
             st["run"] = max(st["run"], voiced)
         return self.voiced_ms >= self.barge_ms
 
+    async def begin_speech(self, st_ms: Optional[float]) -> None:
+        """Sophon hears the user (speech_started for us): a turn."""
+        self.overheard = False
+        self.far = False
+        if self.t.get("speech_end"):
+            # a new question before this turn's reply is over: the user
+            # talks over it (or the lead-in / the wait for ask_hermes)
+            await self.cancel_response()
+            self.timer("idle", None)
+            self.new_turn()
+        elif self.replying:
+            await self.cancel_response()
+            self.listening_sent = False
+        self.in_speech = True
+        self.barge_pending = False
+        self.timer("barge", None)
+        self.speech_start_ms = st_ms
+        self.mark("speech_start")
+        self.timer("listen", self.listen_max, self.listen_cap)
+        log.info("%s speech started (turn %d)", self.peer, self.n_turn)
+        if not self.busy():
+            self.timer("idle", None)  # still talking
+        if not self.listening_sent:
+            self.listening_sent = True
+            await self.send_text(phase("listening"))
+
+    async def play_pcm(self, pcm: bytes, now: float) -> None:
+        """Reply audio to the device (phases, playback estimate, timings)."""
+        if not self.replying:
+            self.replying = True
+            if not self.listening_sent:
+                # "listening" lifts the device's drop of reply audio after
+                # a stop / a wake over a reply (legacy framing).
+                self.listening_sent = True
+                await self.send_text(phase("listening"))
+            await self.send_text(phase("replying"))
+        if self.play_end + self.echo_tail < now:
+            # nothing playing (its tail included): a new stretch
+            self.play_start = now + self.play_latency
+            self.play_end = self.play_start
+            self.stretch_start()
+        elif self.play_end < now:
+            self.play_end = now  # a gap shorter than the tail: the same stretch
+        self.play_end += len(pcm) / 2 / OUT_RATE
+        if "first_audio" not in self.t:
+            self.mark("first_audio")
+            log.info("%s first reply audio, %s after speech end", self.peer, self.since("first_audio"))
+        if not self.resp_audio:
+            self.resp_audio = True
+            self.resp_t_audio = now
+            if self.answer_resp and "answer_audio" not in self.t:
+                self.mark("answer_audio")
+                log.info("%s answer audio, %s after speech end", self.peer, self.since("answer_audio"))
+        self.audio_out += len(pcm)
+        await self.send_pcm(pcm)
+
+    async def release_held(self) -> None:
+        held, self.held = self.held or [], None
+        if held:
+            log.info("%s soft turn's reply held %.2f s for its language: played", self.peer,
+                     sum(map(len, held)) / 2 / OUT_RATE)
+        for pcm in held:
+            await self.play_pcm(pcm, time.monotonic())
+
     async def on_upstream(self, ev: dict) -> None:
         if not self.conv_open:
             return
@@ -846,33 +1155,43 @@ class Device:
             log.debug("%s upstream %s", self.peer, t)
         self.ev_counts[t] = self.ev_counts.get(t, 0) + 1
         if t == "input_audio_buffer.speech_started":
-            if self.t.get("speech_end"):
-                # a new question before this turn's reply is over: the user
-                # talks over it (or the lead-in / the wait for ask_hermes)
-                await self.cancel_response()
-                self.timer("idle", None)
-                self.new_turn()
-            elif self.replying:
-                await self.cancel_response()
-                self.listening_sent = False
-            self.in_speech = True
-            self.barge_pending = False
-            self.timer("barge", None)
             st_ms = ev.get("audio_start_ms")
-            self.speech_start_ms = float(st_ms) if isinstance(st_ms, (int, float)) else None
-            self.mark("speech_start")
-            self.timer("quiet", None)
-            self.timer("listen", self.listen_max, self.listen_cap)
-            log.info("%s speech started (turn %d)", self.peer, self.n_turn)
-            if not self.busy():
-                self.timer("idle", None)  # still talking
-            if not self.listening_sent:
-                self.listening_sent = True
-                await self.send_text(phase("listening"))
+            st_ms = float(st_ms) if isinstance(st_ms, (int, float)) else None
+            if st_ms is not None and not self.classify(st_ms, self.sent_ms, "", learn=False):
+                # far under the waker: other people in the room. Not a turn:
+                # no listening (the device's follow-up window runs on), the
+                # reply and the silence clock untouched; judged again on its
+                # whole length at its end.
+                self.overheard = True
+                self.overheard_ms = st_ms
+                log.info("%s speech started, far under the waker: overheard (turn %d)", self.peer, self.n_turn)
+                return
+            await self.begin_speech(st_ms)
         elif t == "input_audio_buffer.speech_stopped":
+            end_ms = ev.get("audio_end_ms")
+            if self.overheard:
+                self.overheard = False
+                end = float(end_ms) if isinstance(end_ms, (int, float)) else self.sent_ms
+                self.speech_level(self.overheard_ms, end)
+                if not self.classify(self.overheard_ms, end, "overheard utterance", learn=not self.turn_waiting()):
+                    if self.turn_waiting():
+                        log.info("%s room talk while the user's turn waits: its replies get the language check",
+                                 self.peer)
+                        self.room_since_turn = True  # the user's turn stays
+                    else:
+                        self.far = True  # Sophon may still answer it: not played
+                    return
+                # its onset was soft, the whole of it is the user's: a turn
+                log.info("%s the overheard utterance was the user's after all: a turn", self.peer)
+                await self.begin_speech(self.overheard_ms)
+            elif self.speech_start_ms is not None and isinstance(end_ms, (int, float)):
+                if not self.classify(self.speech_start_ms, float(end_ms), "utterance"):
+                    # started near (a loud onset), far as a whole: room talk
+                    self.speech_level(self.speech_start_ms, float(end_ms))
+                    await self.drop_turn("room talk")
+                    return
             self.in_speech = False
             self.timer("listen", None)
-            end_ms = ev.get("audio_end_ms")
             at = self.time_of_audio(float(end_ms)) if isinstance(end_ms, (int, float)) else None
             self.t["speech_end"] = at if at is not None else now
             # audio_*_ms count from the session's first sample: the
@@ -897,47 +1216,90 @@ class Device:
             self.answer_resp = self.awaiting_answer
             self.awaiting_answer = False
             self.dropping = False
+            self.resp_suppressed = False
+            # a reply to a turn clearly softer than the waker (room talk that
+            # passed the level test, or the user turned away) waits for the
+            # first words of its transcript: another language = not played
+            soft = self.last_db is not None and self.ref_db is not None and self.last_db < self.ref_db - SWITCH_DB
+            # room talk overheard while the user's turn waits for its answer:
+            # this response may be Sophon's reply to it (language check too)
+            mixed = self.room_since_turn
+            self.held = [] if self.conv_script is not None and (mixed or soft and not self.answer_resp) else None
             if now < self.echo_until:
                 log.info("%s response to an echo: cancelled", self.peer)
                 await self.cancel_response()
+            elif not self.answer_resp and not self.turn_waiting() and not self.barge_pending:
+                # nothing of the user's is waiting for an answer: Sophon
+                # answers speech we judged room talk, or speech its detector
+                # never reported (judged here over the mic since the turn began)
+                if self.far or self.overheard:
+                    await self.suppress("it answers room talk")
+                elif "speech_start" not in self.t and not self.classify(
+                        self.turn_ms, self.sent_ms, "", learn=False, loudest=True):
+                    self.far = True
+                    await self.suppress("it answers unreported speech far under the waker")
         elif t in ("response.output_audio.delta", "response.audio.delta"):
             if self.dropping:
                 return
             pcm = base64.b64decode(ev.get("delta") or "")
             if not pcm:
                 return
-            if not self.replying:
-                self.replying = True
-                self.timer("quiet", None)
-                if not self.listening_sent:
-                    # "listening" lifts the device's drop of reply audio after
-                    # a stop / a wake over a reply (legacy framing).
-                    self.listening_sent = True
-                    await self.send_text(phase("listening"))
-                await self.send_text(phase("replying"))
-            if self.play_end + self.echo_tail < now:
-                # nothing playing (its tail included): a new stretch
-                self.play_start = now + self.play_latency
-                self.play_end = self.play_start
-                self.stretch_start()
-            elif self.play_end < now:
-                self.play_end = now  # a gap shorter than the tail: the same stretch
-            self.play_end += len(pcm) / 2 / OUT_RATE
-            if "first_audio" not in self.t:
-                self.mark("first_audio")
-                log.info("%s first reply audio, %s after speech end", self.peer, self.since("first_audio"))
-            if not self.resp_audio:
-                self.resp_audio = True
-                self.resp_t_audio = now
-                if self.answer_resp and "answer_audio" not in self.t:
-                    self.mark("answer_audio")
-                    log.info("%s answer audio, %s after speech end", self.peer, self.since("answer_audio"))
-            self.audio_out += len(pcm)
-            await self.send_pcm(pcm)
+            if self.held is not None:
+                # a soft turn's reply: held until its transcript shows the
+                # language (on_transcript), at most HOLD_MAX_S of audio
+                self.held.append(pcm)
+                if sum(map(len, self.held)) < HOLD_MAX_S * OUT_RATE * 2:
+                    return
+                log.info("%s reply held %.1f s without a transcript: played", self.peer, HOLD_MAX_S)
+                await self.release_held()
+                return
+            await self.play_pcm(pcm, now)
         elif t in ("response.output_audio_transcript.delta", "response.audio_transcript.delta"):
             if not self.dropping:
                 self.resp_text += str(ev.get("delta") or "")
+                # streaming: judged once enough words are there (a Thai name
+                # at the start of an English answer is no switch); the whole
+                # reply is judged again at response.done
+                if self.wrong_script(self.resp_text, 15) and not is_leadin(self.resp_text):
+                    # Sophon switched language: it answers overheard speech
+                    # (Thai room talk in Dave's English conversation)
+                    await self.reject_reply("Sophon answers in another language than the conversation: %r"
+                                            % self.resp_text[:80])
+                elif self.held is not None and len(self.resp_text.strip()) >= 30 and not is_leadin(self.resp_text):
+                    await self.release_held()  # long enough to know its language, and no lead-in
         elif t == "response.function_call_arguments.done":
+            args = str(ev.get("arguments") or "")
+            try:
+                task = str((json.loads(args or "{}") or {}).get("task") or "")
+            except (ValueError, AttributeError):
+                task = args
+            if self.resp_suppressed or self.dropping or self.far and not self.turn_waiting() \
+                    or self.wrong_script(task) or self.room_since_turn and self.tool_called:
+                log.info("%s tool call not run (speech not for us): %s", self.peer, task[:160])
+                if self.room_since_turn and self.turn_waiting():
+                    # the room's call while the user's own answer is pending:
+                    # only this call is refused, the user's turn goes on
+                    self.held = self.held_leadin = None  # nor its lead-in
+                    await self.up_send({"type": "conversation.item.create",
+                                        "item": {"type": "function_call_output",
+                                                 "call_id": str(ev.get("call_id") or ""), "output": NOT_FOR_US}})
+                    return
+                if not self.far:
+                    # a turn whose task gives it away (another language): its
+                    # lead-in may have played, but it reopens no window
+                    await self.drop_turn("its ask_hermes task is in another language than the conversation")
+                self.far = True
+                await self.up_send({"type": "conversation.item.create",
+                                    "item": {"type": "function_call_output", "call_id": str(ev.get("call_id") or ""),
+                                             "output": NOT_FOR_US}})
+                return
+            if self.held is not None and is_leadin(self.resp_text):
+                # the lead-in and the call in one response: its task passed
+                self.held_leadin, self.held = self.held, None
+            if self.held_leadin is not None:
+                held, self.held_leadin = self.held_leadin, None
+                for pcm in held:
+                    await self.play_pcm(pcm, time.monotonic())
             self.timer("idle", None)
             self.mark("tool_call")
             self.tool_called = True
@@ -965,9 +1327,22 @@ class Device:
             log.info("%s %s: %r", self.peer, t, str(ev.get("transcript") or "")[:200])
         elif t == "response.done":
             self.open_resp = max(0, self.open_resp - 1)
+            if self.held is not None and not self.dropping and self.wrong_script(self.resp_text):
+                # a short reply in another language ("ยังหาไม่เจอครับ"), held: not played
+                await self.reject_reply("Sophon answers in another language than the conversation: %r"
+                                        % self.resp_text[:80])
+                self.dropping = False
+                return
+            if self.held is not None and not self.dropping:
+                if is_leadin(self.resp_text):
+                    # a soft turn's lead-in: it says nothing about the
+                    # language; its ask_hermes task will (played with it)
+                    self.held_leadin, self.held = self.held, None
+                else:
+                    await self.release_held()  # its whole text was in the conversation's language
             if self.dropping:
                 self.dropping = False
-                if not self.t.get("speech_end"):
+                if not self.t.get("speech_end") and not self.far:
                     # a cut reply's end; a question asked over it (barge-in)
                     # is still to be answered: that answer ends the turn
                     self.maybe_reply_over(False)
@@ -975,12 +1350,14 @@ class Device:
             text = self.resp_text
             if text:
                 self.said.append((now, text))
-            leadin = self.resp_audio and not self.answer_resp and is_leadin(text)
+            leadin = (self.resp_audio or self.held_leadin is not None) and not self.answer_resp and is_leadin(text)
             if self.resp_audio and not leadin and not self.answer_resp and is_reply_goodbye(text):
                 log.info("%s Sophon said goodbye: the conversation ends after it", self.peer)
                 self.ending = True
             if self.resp_audio and not leadin:
                 self.answered = True
+                if self.conv_script is None:
+                    self.conv_script = script_of(text)
                 if "answer_audio" not in self.t:
                     # an answer without a tool call (small talk, or Sophon's
                     # back office answered by itself)
@@ -1016,10 +1393,13 @@ class Device:
                 await self.cancel_response()
                 self.new_turn()
                 self.timer("idle", None)
-                self.timer("quiet", None)
                 self.play_end = 0.0
                 self.mic_open = True
                 self.mark("wake")
+                # the addressee and the silence clock stay (a wake inside the
+                # conversation is often the device's own playback, 18:25:52 /
+                # 18:26:51); a question after it is answered and that answer
+                # opens the window again
                 log.info("%s wake inside the conversation: session kept", self.peer)
                 return
             self.new_turn()
@@ -1108,6 +1488,11 @@ class Device:
             ms += NoiseGate.FRAME / IN_RATE * 1000
         await self.up_send({"type": "input_audio_buffer.append", "audio": base64.b64encode(out).decode()})
         self.sent_ms += n / 2 / IN_RATE * 1000
+        if self.overheard and self.classify(self.sent_ms - 300, self.sent_ms, "", learn=False, loudest=True):
+            # an utterance that started soft (taken for room talk) has
+            # reached the user's level: theirs, a turn from its start
+            log.info("%s overheard speech rose to the waker's level: a turn", self.peer)
+            await self.begin_speech(self.overheard_ms)
         self.sent_marks.append((self.sent_ms, time.monotonic()))
         del self.sent_marks[:-2000]
 

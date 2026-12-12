@@ -22,7 +22,15 @@ audio]), "first_audio" = speech end -> first reply audio, and for a
 barge-in "barge_cut" = barge speech start -> the listener's "listening"
 (the cut). Saves the reply audio per turn.
 
-usage: device_bench.py URL TOKENFILE OUTDIR a.wav [+2.0:b.wav ...]
+A WAV given as `~N:file.wav` is room talk: other people in the room,
+scaled to N dB under the first turn's level (the waker), spoken in the
+follow-up window after the previous reply; it must NOT be answered: its
+line reports the reply audio that came within 2.5 s after it ("answered":
+bytes, 0 = not answered) and whether the device saw "listening".
+The last line reports how the conversation ended and how long after the
+last reply had played ("after_play_s").
+
+usage: device_bench.py URL TOKENFILE OUTDIR a.wav [+2.0:b.wav ~12:room.wav ...]
 """
 import asyncio, json, os, sys, time, wave
 from pathlib import Path
@@ -48,6 +56,18 @@ def load(path):
         n = int(len(x) * RATE / w.getframerate())
         x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
     return x.astype("<i2").tobytes()
+
+
+def p90(pcm):
+    x = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
+    n = len(x) // 320
+    rms = np.sqrt((x[: n * 320].reshape(n, 320) ** 2).mean(axis=1))
+    return float(np.percentile(rms[rms > max(0.005, rms.max() * 0.05)], 90))
+
+
+def scaled(pcm, gain):
+    x = np.frombuffer(pcm, "<i2").astype(np.float32) * gain
+    return np.clip(x, -32768, 32767).astype("<i2").tobytes()
 
 
 def speech_end(pcm):
@@ -166,14 +186,38 @@ async def main():
             await ws.send_str(json.dumps({"type": "start", "caps": ["ireason1"], "fw": "bench"}))
             await ws.send_str(json.dumps({"type": "wake", "v": 2, "turn": "bench", "src": "bench"}))
             prev = 0  # events index where the previous turn started
+            ref = None  # the waker's level (the first turn's p90)
             for n, arg in enumerate(sys.argv[4:]):
                 barge = None
+                room_db = None
                 if arg.startswith("+"):
                     barge, arg = float(arg[1:].split(":", 1)[0]), arg.split(":", 1)[1]
+                elif arg.startswith("~"):
+                    room_db, arg = float(arg[1:].split(":", 1)[0]), arg.split(":", 1)[1]
                 pcm = load(arg)
+                if ref is None:
+                    ref = p90(pcm)
                 if dev.over:
                     print(json.dumps({"wav": Path(arg).name, "error": "conversation over"}), flush=True)
                     break
+                if room_db is not None:
+                    # room talk: as the window opens, then 2.5 s of the room
+                    # (Sophon's reply to it would come within that); nothing
+                    # of it may be answered
+                    pcm = scaled(pcm, ref * 10 ** (-room_db / 20) / p90(pcm))
+                    mark = len(dev.events)
+                    await dev.mic(SILENCE, until=lambda: time.monotonic() > max(dev.play_until, 0) + OPEN_DELAY + 0.2)
+                    t0 = time.monotonic()
+                    a0 = len(dev.audio)
+                    await dev.mic(pcm)
+                    t_end = time.monotonic() + 2.5
+                    await dev.mic(b"", until=lambda: time.monotonic() > t_end or dev.over)
+                    ev = dev.events[mark:]
+                    print(json.dumps({"wav": Path(arg).name, "room_db": -room_db, "answered": len(dev.audio) - a0,
+                                      "listening": any(k == "listening" for _, k, _ in ev),
+                                      "phases": [[round(t - t0, 2), k] for t, k, _ in ev if k in PHASES],
+                                      "over": dev.over}, ensure_ascii=False), flush=True)
+                    continue
                 if barge is not None:
                     # the previous turn's reply audio, then talk over it
                     first = None
@@ -197,7 +241,9 @@ async def main():
                     if barge is None and n + 1 < len(sys.argv) - 4 and sys.argv[4 + n + 1].startswith("+"):
                         # the next turn barges in: return once this answer has started
                         return answer_start(dev.events[mark:]) is not None
-                    idle = [e for e in dev.events[mark:] if e[1] == "idle"]
+                    # its reply's idle (after the speech end: a late idle of the
+                    # room talk before it is not this turn's)
+                    idle = [e for e in dev.events[mark:] if e[1] == "idle" and e[0] > end_t]
                     return bool(idle) and time.monotonic() > max(idle[-1][0], dev.play_until) + OPEN_DELAY + 0.3
                 await dev.mic(pcm, until=done)
                 ev = dev.events[mark:]
@@ -228,12 +274,15 @@ async def main():
             # silence until the conversation ends: by the listener, or the
             # follow-up window expires (flush, as the firmware sends it)
             t_end = time.monotonic()
-            await dev.mic(b"", until=lambda: dev.over or time.monotonic() > t_end + dev.follow_up)
+            played = max(t_end, dev.play_until)
+            await dev.mic(b"", until=lambda: dev.over or time.monotonic() > played + OPEN_DELAY + dev.follow_up)
             if not dev.over:
                 await ws.send_str('{"type":"flush"}')
+            t_over = time.monotonic()
             await asyncio.sleep(0.5)
             print(json.dumps({"end": "listener" if dev.over else "window expired (flush)",
-                              "after_s": round(time.monotonic() - t_end, 2)}), flush=True)
+                              "after_s": round(t_over - t_end, 2), "after_play_s": round(t_over - played, 2)}),
+                  flush=True)
             rx.cancel()
 
 

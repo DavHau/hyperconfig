@@ -53,7 +53,9 @@
   static secondary IPv4 on the LAN bridge (som's own one is DHCP), so the
   firmware's URL does not move; the listener binds to it and 127.0.0.1
   only. One wake = one conversation (one Sophon session, follow-ups
-  without a wake word, barge-in): ./device.py's header.
+  without a wake word, barge-in) with the person who woke it: speech far
+  under their level is room talk and never answered, and the conversation
+  ends conversationIdle after the last answer: ./device.py's header.
   deviceListener.tuning: the barge-in detector's and noise gate's values;
   /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
   overrides them at each conversation start, so they can be calibrated on
@@ -207,13 +209,13 @@ in
       };
       conversationIdle = lib.mkOption {
         type = lib.types.ints.between 3 60;
-        default = 20;
-        description = "Seconds the device keeps listening after a reply without a wake word (its follow_up_ms); silence this long ends the conversation.";
+        default = 10;
+        description = "The follow-up window: seconds after a reply (once it has played) in which the user who woke the device can go on without a wake word (the device's follow_up_ms). Only a reply to that user opens it again; room talk (speech far under the waker's level, answers in another language) never does, so the conversation ends this long after the last answer.";
       };
       conversationMax = lib.mkOption {
         type = lib.types.ints.positive;
         default = 600;
-        description = "A conversation (one Sophon session) ends after this many seconds whatever happens.";
+        description = "A conversation (one Sophon session) ends after this many seconds whatever happens (safety net).";
       };
       tuning = lib.mkOption {
         type = lib.types.attrsOf lib.types.number;
@@ -228,8 +230,10 @@ in
           gateTarget = 0.003;
           gateK = 2.0;
           gateRatio = 4.0;
+          # near field: speech this many dB under the waker's level is room talk
+          nearDb = 16;
         };
-        description = "Barge-in detector and noise gate values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
+        description = "Barge-in detector, noise gate and near-field (nearDb) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
       };
       acceptBridgeToken = lib.mkOption {
         type = lib.types.bool;

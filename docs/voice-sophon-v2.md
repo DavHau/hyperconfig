@@ -170,10 +170,12 @@ answer audio; the HA action itself happens at ~1.5 s.
   Sophon session for the whole conversation. Follow-ups need no wake word
   and keep their context ("and tomorrow?" after the weather); Sophon's
   speech detector does the turn-taking. The listener's `hello` sets the
-  firmware's follow-up window (`follow_up_ms` = `conversationIdle`, 20 s):
+  firmware's follow-up window (`follow_up_ms` = `conversationIdle`, 10 s):
   after each reply the device keeps its mic open with the LED ring on
-  "listening". The conversation ends when that window expires without
-  speech (the device sends `flush`; a bridge-side timer is the fallback),
+  "listening". The conversation ends when nobody speaks TO it for that
+  long after the last answer has played (the listener's "quiet" clock;
+  the device's `flush` ends it the same way; only a reply to the waker
+  starts the clock again, room talk never does),
   on a goodbye (Sophon is told to answer "bye/tschüss/ลาก่อน" to a
   goodbye; the listener matches that in its reply and then sends idle
   with `"followup":false`), on the stop word / button, after
@@ -182,6 +184,81 @@ answer audio; the HA action itself happens at ~1.5 s.
   is not streamed). Sophon failing (unreachable, no handshake within 5 s,
   the session or an engine error before the answer) gives the device an
   audible error (`"audible":true`: its error sound).
+- Whom it answers (2026-12-12 18:23-18:30: Dave woke it, then people
+  talking Thai in the room kept ONE conversation open for 7 min over 41
+  turns; Sophon answered them in Thai, called ask_hermes for them and
+  said "Let me check." before each). Cause: nothing in the path decided
+  whether speech was meant for the device. Sophon's engine takes every
+  utterance its energy detector hears as the user's; the listener's
+  soft-speech gate (2abde223, rightly) let distant talk through; every
+  answer reopened the 20 s follow-up window, so room talk alone kept the
+  conversation alive. Fix (device.py, "who is talking to us"):
+  - near field: the first utterance after the wake sets the waker's level
+    at the mic (p90, before the gate; `addressee:` log line, then the
+    median of their recent utterances within 6 dB of it). Speech more
+    than `nearDb` (16 dB) under it is room talk: no turn, no
+    "listening", whatever Sophon says on it is cancelled and never
+    played, an ask_hermes call for it is not run (`NOT_FOR_US` goes up
+    instead). Relative only: a soft voice that woke the device is followed
+    at its own level, follow-ups up to 16 dB softer are theirs.
+  - language: Sophon switching language (a reply or ask_hermes task in
+    another script than the conversation's first answer) means it answers
+    overheard speech, unless that utterance was within 6 dB of the waker
+    (the user switching language): dropped the same way. A reply to a
+    turn more than 6 dB under the waker is held until its first words
+    show the language (a lead-in until its ask_hermes task), and the
+    gateway's "(Say this in X)" hint keeps the conversation's language.
+  - the window: only a reply to the waker reopens it; the conversation
+    ends `conversationIdle` (10 s) after the last answer has played,
+    whatever the room says. Sophon is also told (CONVERSATION_NOTE) to
+    answer only the person who started and to stay in their language.
+  Replay of the 18:23-18:30 per-utterance log through these rules: the
+  conversation ends at 18:24:39 (10 s window after the last answer for
+  Dave); of the 13 Thai/room replies, every one after that point is moot,
+  and inside it the language rule drops all Thai replies and tasks.
+  Silent bench (real Sophon, temp listener on loopback, `ROOM=0.018`
+  noise all the time; `device_bench.py` `~N:room.wav` = other people N dB
+  under the waker, Thai and English TTS):
+
+  | run | waker turns (level) | answered | room talk (dB under waker) | answered | end after last reply |
+  |---|---|---|---|---|---|
+  | b1 | en 0, tomorrow -10, de -15, en -15 | 4/4 (first audio 0.9-2.7 s) | none | - | 11.0 s (listener) |
+  | b3 | en 0 | 1/1 | th -12, en -18, th -10, th -20, th -15 | 0/5 | 10 s (listener), room still talking |
+  | b4 | en 0, tomorrow 0, barge-in 0 | 3/3 (barge-in cut, answered) | - | - | listener |
+  | b5 | en 0, tomorrow -10, de -15 | 3/3 | th -12, en -15, th -12 | 0/3 | listener |
+  | c1 (after review fixes) | en 0, tomorrow -10, de -15, en -15 | 4/4 (first audio 1.0-2.7 s) | - | - | 11.0 s |
+  | c2 | en 0 | 1/1 | th -12, en -18, th -10, th -20, th -15 | 0/5 | 8.8 s |
+  | c3 | en 0, tomorrow -10, de -15 | 1/3 | th -12, th -12 | 0/2 | 10 s after the last answer |
+  | c4 (= c3) | en 0, tomorrow -10, de -15 | 2/3 | th -12, th -12 | 0/2 | 10 s |
+  | d2 (= c3, 2nd review fixes) | en 0, tomorrow -10 | 1/2 | th -12 | 0/1 | 10 s (de not reached) |
+  | d3 | en 0, tomorrow -15, de -10, en -15 | 4/4 (first audio 0.9-2.7 s) | - | - | 11.0 s |
+
+  c3 shows the limit of level + language: room talk only 12 dB under the
+  waker is inside the soft-speech range (nearDb 16, needed for Dave's
+  -15 dB follow-ups), so it counts as a turn; Sophon merged it with
+  Dave's next soft question into one Thai task, which was dropped, and
+  Dave's two soft follow-ups went unanswered (the same sequence in b5 was
+  answered 3/3). Nothing Thai was played and the conversation still
+  ended 10 s after the last answer. Closing it needs Sophon to tell
+  speakers apart (a speaker embedding of the waker) or to report its own
+  "not for me" decision; neither exists in its realtime face today.
+  Trade-off (decision for Dave): nearDb 16 keeps his -15 dB follow-ups;
+  room talk within 16 dB of him then counts as speech, and when it comes
+  right before his soft follow-up Sophon may answer both in Thai: nothing
+  is played, but that follow-up is lost (c3/c4/d2: 4 of his 8 soft
+  follow-ups after close room talk; 0 lost without room talk, b1/c1/d3
+  12/12). A smaller nearDb (10) would catch -12 dB room talk by level but
+  drop his -15 dB follow-ups. `nearDb` is tunable in tuning.json.
+  A guest-side VAD change (the parked relative VAD draft) would make
+  this worse, not better: speech_started for room talk is exactly what
+  must not get easier. Useful on the guest instead: a VAD threshold
+  relative to the WAKER's level (start only above ref - nearDb), which
+  only the listener knows today (it could pass it per session).
+  The other unsolved class: an overheard ENGLISH (or German) question
+  close to the device and in the conversation's language (b5: "did you
+  see the message from your sister" at -15 dB was answered as if Dave
+  asked it). Level and language can't tell it from Dave; it still never
+  keeps the conversation open past one answer plus the window.
 - Barge-in: the firmware runs with `barge_in: true` (mic open while it
   speaks). The XMOS AEC lets about a tenth of the speaker through, and
   upstream's feedback loops came from forwarding that to the model. So

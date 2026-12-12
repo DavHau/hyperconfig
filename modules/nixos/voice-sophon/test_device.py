@@ -67,11 +67,15 @@ class FakeSophon:
         ms = 0
         tasks = set()
 
-        async def say(text, n=6000):
+        async def say(text, n=6000, audio_first=False):
             await ws.send_json({"type": "response.created"})
+            if audio_first:  # the real engine: audio may come before the words
+                await ws.send_json({"type": "response.output_audio.delta",
+                                    "delta": base64.b64encode(b"\x01\x00" * n).decode()})
             await ws.send_json({"type": "response.output_audio_transcript.delta", "delta": text})
-            await ws.send_json({"type": "response.output_audio.delta",
-                                "delta": base64.b64encode(b"\x01\x00" * n).decode()})
+            if not audio_first:
+                await ws.send_json({"type": "response.output_audio.delta",
+                                    "delta": base64.b64encode(b"\x01\x00" * n).decode()})
             await ws.send_json({"type": "response.output_audio_transcript.done", "transcript": text})
             await ws.send_json({"type": "response.done"})
 
@@ -85,7 +89,7 @@ class FakeSophon:
             elif k == "error":
                 await ws.send_json({"type": "error", "error": {"message": "engine overloaded"}})
             elif k == "direct":
-                await say(item.get("say", "Hello there!"))
+                await say(item.get("say", "Hello there!"), audio_first=item.get("audio_first", False))
             elif k == "tool":
                 await say("Let me check.", 1200)
                 await asyncio.sleep(0.1)
@@ -212,8 +216,8 @@ class Dev:
         await self.ws.send_str(WAKE)
         self.mic = True
 
-    async def say(self, seconds=0.25):
-        self.level = SPEECH
+    async def say(self, seconds=0.25, level=SPEECH):
+        self.level = level
         await asyncio.sleep(seconds)
         self.level = 0
 
@@ -250,6 +254,8 @@ async def setup(tmp_path, script=(), cfg_extra=None):
         body = await req.json()
         fake.seen["ask"].append(body["text"])
         reply = {"weather today": "Sunny, 31 degrees.", "and tomorrow?": "Tomorrow rain, 27 degrees."}
+        if body["text"].startswith("slow "):
+            await asyncio.sleep(1.5)  # the user waits; room talk comes in between
         return web.json_response({"reply": reply.get(body["text"], "Es ist 15 Uhr."), "language": "English"})
 
     sophon = web.Application()
@@ -933,4 +939,383 @@ def test_one_conversation_per_device(tmp_path):
         assert fake.seen["open"] == 1
         await a.close()
         await teardown(c, rest, b2)
+    run(t())
+
+
+# --- who the conversation is with (near field, language, the window) ----------
+def db_under(level, dB):
+    return int(level * 10 ** (-dB / 20))
+
+
+def test_script_of():
+    assert d.script_of("The living room aircon is on.") == "latin"
+    assert d.script_of("Es ist 15 Uhr.") == "latin"
+    assert d.script_of("ยังหาไม่เจอครับ รบกวนบอกชื่อโรงอาหาร") == "thai"
+    assert d.script_of("ok") is None and d.script_of("27") is None
+
+
+def test_soft_follow_ups_are_answered(tmp_path):
+    """The waker's follow-ups 10 and 15 dB softer than the wake utterance
+    are theirs (Dave: soft voices must work): answered, one session."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "tool", "task": "weather today"},
+            {"kind": "tool", "task": "and tomorrow?"},
+            {"kind": "direct", "say": "You're welcome!"},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        for lvl in (SPEECH, db_under(SPEECH, 10), db_under(SPEECH, 15)):
+            start = len(dev.events)
+            await dev.say(0.3, lvl)
+            await dev.until(lambda e: e[1] == "idle", 6, start)
+            assert dev.phases(start)[-3:] == ["thinking", "replying", "idle"], (lvl, dev.phases(start))
+            await asyncio.sleep(0.3)
+        assert fake.seen["ask"] == ["weather today", "and tomorrow?"]
+        assert fake.seen["sessions"] == 1
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_soft_waker_keeps_a_soft_conversation(tmp_path):
+    """No absolute level: a soft voice that woke the device (-15 dB) is
+    followed at its own level, also -10 dB under that."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"}, {"kind": "direct", "say": "Sure."},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        await asyncio.sleep(0.5)  # the gate learns the (quiet) room first, as with the real device
+        soft = db_under(SPEECH, 15)
+        for lvl in (soft, db_under(soft, 10)):
+            start = len(dev.events)
+            await dev.say(0.3, lvl)
+            await dev.until(lambda e: e[1] == "idle", 6, start)
+            assert "replying" in dev.phases(start)
+            await asyncio.sleep(0.3)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_room_talk_is_not_answered_and_the_conversation_ends(tmp_path):
+    """2026-12-12 18:23-18:30: people talking in the room (Thai, 11-20 dB
+    under Dave at the device) kept the conversation open for 7 min, Sophon
+    answering them. Now: speech far under the waker is no turn (no
+    listening, nothing played, no ask_hermes), and the conversation ends
+    conversationIdle after the last reply although the room keeps talking."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "tool", "task": "weather today"},
+            {"kind": "direct", "say": "อยากรู้เรื่องอะไรครับ?"},
+            {"kind": "tool", "task": "หาโรงอาหาร"},
+            {"kind": "direct", "say": "ยังหาไม่เจอครับ"},
+            {"kind": "direct", "say": "ยังหาไม่เจอครับ"},
+        ], cfg_extra={"conversationIdle": 2.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 6)
+        pcm = dev.pcm
+        t_reply = dev.now()
+        start = len(dev.events)
+        room = db_under(SPEECH, 20)
+
+        async def chatter():
+            while True:
+                await dev.say(0.4, room)
+                await asyncio.sleep(0.3)
+        ch = asyncio.ensure_future(chatter())
+        # over: by the listener (idle, no window) or the device's window
+        # (it never went back to listening, so it closes on time)
+        i = await dev.until(lambda e: over(e) or e[1] == "window closed", 8, start)
+        ch.cancel()
+        assert len(fake.seen["utterances"]) >= 3  # Sophon heard the room talk ...
+        assert dev.pcm == pcm, "room talk was answered"  # ... nothing of it played
+        assert fake.seen["ask"] == ["weather today"]  # no tool call for it ran
+        assert "listening" not in dev.phases(start) and "replying" not in dev.phases(start)
+        # over within the window (2 s after the reply played + delays), not later
+        assert dev.events[i][0] - t_reply < 2.0 + 1.5, dev.events[i][0] - t_reply
+        await asyncio.sleep(0.2)
+        assert fake.seen["open"] == 0
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_ends_by_itself_after_the_last_answer(tmp_path):
+    """No goodbye, nobody speaks: over conversationIdle after the reply,
+    by the listener (also without the device's window)."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [{"kind": "direct", "say": "Hi!"}],
+                                    cfg_extra={"conversationIdle": 1.0})
+        dev = await connect(c, flush=False)
+        await dev.wake()
+        await dev.say()
+        j = await dev.until(lambda e: e[1] == "idle", 4)
+        i = await dev.until(over, 4)
+        assert 0.8 < dev.events[i][0] - dev.events[j][0] < 2.0 + 1.0
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_room_talk_between_follow_ups_does_not_cut_the_user(tmp_path):
+    """Room talk, then the waker asks again within the window: answered."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"},
+            {"kind": "direct", "say": "สวัสดีครับ"},
+            {"kind": "tool", "task": "and tomorrow?"},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm = dev.pcm
+        await dev.say(0.4, db_under(SPEECH, 22))
+        await asyncio.sleep(0.6)
+        assert dev.pcm == pcm
+        start = len(dev.events)
+        await dev.say(0.3, db_under(SPEECH, 6))
+        await dev.until(lambda e: e[1] == "idle", 6, start)
+        assert "replying" in dev.phases(start) and fake.seen["ask"] == ["and tomorrow?"]
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_reply_in_another_language_is_not_played(tmp_path):
+    """Sophon switching to Thai in an English conversation answers speech
+    it overheard (its detector took it for the user's): not played."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "direct", "say": "อ่อ ขอโทษครับ ผมถามชื่อโรงอาหารน่ะครับ", "audio_first": True},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm = dev.pcm
+        start = len(dev.events)
+        await dev.say(0.3, db_under(SPEECH, 12))  # near enough to be a turn; the reply gives it away
+        await dev.until(lambda e: e[1] == "idle", 4, start)
+        await asyncio.sleep(0.3)
+        assert dev.pcm == pcm
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_user_switching_language_is_answered(tmp_path):
+    """The waker themselves switching language (at their own level): answered."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "direct", "say": "วันนี้แดดดีครับ อากาศร้อน"},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm = dev.pcm
+        start = len(dev.events)
+        await dev.say(0.3, db_under(SPEECH, 2))
+        await dev.until(lambda e: e[1] == "idle", 4, start)
+        assert dev.pcm > pcm and "replying" in dev.phases(start)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_task_in_another_language_is_not_run_and_reopens_no_window(tmp_path):
+    """A turn near enough by level whose ask_hermes task is in another
+    language than the conversation (overheard Thai): not run, and the
+    conversation still ends conversationIdle after the last real answer."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "tool", "task": "ช่วยหาข้อมูลโรงอาหาร"},
+        ], cfg_extra={"conversationIdle": 1.5})
+        dev = await connect(c, flush=False)
+        await dev.wake()
+        await dev.say(0.3)
+        j = await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        await dev.say(0.3, db_under(SPEECH, 12))
+        i = await dev.until(over, 6)
+        assert fake.seen["ask"] == []
+        assert dev.events[i][0] - dev.events[j][0] < 1.5 + 0.1 + 1.0 + 1.0
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_soft_turn_lead_in_waits_for_its_task(tmp_path):
+    """A soft turn (room talk just over the floor): its lead-in is held
+    until the ask_hermes task shows the language. Thai task in an English
+    conversation: neither the lead-in nor the call; an English task: both."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "tool", "task": "ช่วยหาข้อมูลโรงอาหาร"},
+            {"kind": "tool", "task": "and tomorrow?"},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm = dev.pcm
+        await dev.say(0.3, db_under(SPEECH, 12))
+        await asyncio.sleep(1.0)
+        assert dev.pcm == pcm and fake.seen["ask"] == []
+        start = len(dev.events)
+        await dev.say(0.3, db_under(SPEECH, 12))
+        await dev.until(lambda e: e[1] == "idle", 6, start)
+        assert fake.seen["ask"] == ["and tomorrow?"] and dev.pcm > pcm
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_short_thai_reply_and_task_are_caught(tmp_path):
+    assert d.script_of("ยังหาไม่เจอครับ") == "thai" and d.script_of("หาโรงอาหาร") == "thai"
+    dev = d.Device.__new__(d.Device)
+    dev.conv_script, dev.ref_db, dev.last_db = "latin", -15.0, -27.0
+    assert d.Device.wrong_script(dev, "หาโรงอาหาร") and d.Device.wrong_script(dev, "สวัสดีครับ")
+    assert not d.Device.wrong_script(dev, "สวัสดีครับ", 15)  # streaming: too short to judge yet
+
+
+def test_tool_call_for_room_talk_is_not_run(tmp_path):
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"},
+            {"kind": "tool", "task": "ช่วยหาข้อมูลโรงอาหาร"},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        await dev.say(0.4, db_under(SPEECH, 20))
+        await asyncio.sleep(1.0)
+        assert fake.seen["ask"] == []
+        outs = [e for e in fake.seen["up"] if e["type"] == "conversation.item.create"]
+        assert outs and outs[-1]["item"]["output"] == d.NOT_FOR_US
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_soft_onset_rising_to_the_users_level_is_a_turn(tmp_path):
+    """An utterance that starts soft (taken for room talk at its onset)
+    and goes on at the waker's level is the user's: answered."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"}, {"kind": "direct", "say": "Sure, here you go."},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        dev.level = db_under(SPEECH, 25)
+        await asyncio.sleep(0.4)
+        dev.level = SPEECH
+        await asyncio.sleep(0.4)
+        dev.level = 0
+        await dev.until(lambda e: e[1] == "idle", 4, start)
+        assert "listening" in dev.phases(start) and "replying" in dev.phases(start)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_german_soft_follow_up_keeps_its_language(tmp_path):
+    """The language hint is only overridden across scripts (Thai vs Latin):
+    a soft German follow-up in an English conversation is answered in German."""
+    dev = d.Device.__new__(d.Device)
+    dev.peer = "x"
+    dev.conv_lang, dev.ref_db, dev.last_db = "English", -15.0, -30.0
+    assert d.Device.keep_language(dev, "(Say this to the user in German.) Es ist 15 Uhr.").startswith(
+        "(Say this to the user in German.)")
+    assert d.Device.keep_language(dev, "(Say this to the user in Thai.) Es ist 15 Uhr.").startswith(
+        "(Say this to the user in German.)")
+    dev.last_db = -16.0  # at the waker's level: their own switch
+    assert d.Device.keep_language(dev, "(Say this to the user in Thai.) x").startswith("(Say this to the user in Thai.)")
+
+
+def test_room_talk_while_the_user_waits_is_not_answered(tmp_path):
+    """Room talk overheard while the user's question waits for its answer:
+    the user's answer comes; Sophon's Thai reply to the room is not played."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "tool", "task": "slow weather today"},
+            {"kind": "direct", "say": "อ่อ ขอโทษครับ ผมถามชื่อโรงอาหารน่ะครับ บอกมาได้เลยครับ", "audio_first": True},
+        ], cfg_extra={"answerWait": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        await dev.say(0.3)  # the user's question (its answer comes, 1.5 s later)
+        await asyncio.sleep(0.5)  # a real gap: two utterances for Sophon
+        await dev.say(0.4, db_under(SPEECH, 22))  # room talk while it waits
+        await dev.until(lambda e: e[1] == "idle", 8, start)
+        await asyncio.sleep(0.5)
+        assert fake.seen["ask"] == ["slow weather today"]
+        assert len(fake.seen["utterances"]) == 3  # the room talk was its own utterance, and Sophon answered it
+        heard = [x for _, k, x in dev.events[start:] if k == "pcm"]
+        # the lead-in and the answer (1200 + 6000 samples), nothing of the Thai reply
+        assert sum(heard) <= (1200 + 6000) * 2, sum(heard)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_room_tool_call_while_the_user_waits_keeps_the_users_answer(tmp_path):
+    """Room talk makes Sophon call ask_hermes while the user's own call is
+    pending: that call is refused, the user's answer still comes."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "tool", "task": "slow weather today"},
+            {"kind": "tool", "task": "find the canteen"},
+        ], cfg_extra={"answerWait": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        await dev.say(0.3)
+        await asyncio.sleep(0.5)
+        await dev.say(0.4, db_under(SPEECH, 22))
+        await dev.until(lambda e: e[1] == "idle", 8, start)
+        assert fake.seen["ask"] == ["slow weather today"]
+        outs = [e["item"]["output"] for e in fake.seen["up"] if e["type"] == "conversation.item.create"]
+        assert d.NOT_FOR_US in outs
+        heard = sum(x for _, k, x in dev.events[start:] if k == "pcm")
+        assert heard >= (1200 + 6000) * 2, heard  # the lead-in and the user's answer
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_short_thai_reply_to_room_talk_is_not_played(tmp_path):
+    """A short reply in another language (too short for the streaming
+    check) to a soft turn: held, judged whole at its end, not played."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "direct", "say": "สวัสดีครับ", "audio_first": True},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        pcm = dev.pcm
+        await dev.say(0.3, db_under(SPEECH, 12))
+        await dev.until(lambda e: len(fake.seen["utterances"]) == 2, 4)
+        await asyncio.sleep(0.6)
+        assert dev.pcm == pcm
+        await teardown(c, rest, dev)
     run(t())
