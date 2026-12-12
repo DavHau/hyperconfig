@@ -100,7 +100,11 @@ let
     InaccessiblePaths = [ "-/run/nscd" ];
   };
 
-  uids = map (name: config.users.users.${name}.uid) cfg.users;
+  # every tunnel's users (./egress.nix `tunnels`): one resolver for all
+  uids = map (name: config.users.users.${name}.uid) cfg.allUsers;
+  ifaces = lib.concatMapStringsSep ", " (i: ''"${i}"'') (
+    if cfg.interfaces == [ ] then [ "wg-mullvad" ] else cfg.interfaces
+  );
 
   # Re-applies the confinement to running units, e.g. after the first
   # deploy of the nscd hide (above). try-restart: only units that run.
@@ -162,7 +166,7 @@ in
       }
     ]
     ++ map (name: {
-      assertion = lib.elem (config.systemd.services.${name}.serviceConfig.User or null) cfg.users;
+      assertion = lib.elem (config.systemd.services.${name}.serviceConfig.User or null) cfg.allUsers;
       message = "hyper.mullvadEgress.dns.services: '${name}' does not run as a tunneled user.";
     }) cfg.dns.services
     ++ map (name: {
@@ -247,20 +251,21 @@ in
           <policy user="${name}">
             <deny send_destination="org.freedesktop.resolve1"/>
           </policy>
-        '') cfg.users}
+        '') cfg.allUsers}
         </busconfig>
       '')
     ];
 
     # With the tunnel down, its resolver's address would match 10.0.0.0/8 in
-    # the kill switch and go out the uplink in clear.
+    # the kill switch and go out the uplink in clear. Every tunnel's
+    # gateway has that address; through any tunnel is fine.
     networking.nftables.tables.mullvad-egress-dns = {
       family = "inet";
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
-          ip daddr ${upstream4} oifname != "wg-mullvad" reject with icmpx no-route
-          ip6 daddr ${upstream6} oifname != "wg-mullvad" reject with icmpx no-route
+          ip daddr ${upstream4} oifname != { ${ifaces} } reject with icmpx no-route
+          ip6 daddr ${upstream6} oifname != { ${ifaces} } reject with icmpx no-route
         }
       '';
     };
