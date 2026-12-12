@@ -2,6 +2,14 @@
 # their DNS in ./dns.nix), exiting in Singapore. The device is registered by
 # ./register.sh, which fills the vars below; until then the listed users
 # simply have no internet.
+#
+# A crawler tunnel of its own (./egress.nix `tunnels`, `crawler`): a
+# second device on the same account. Pending a free device slot (the
+# account holds at most five): `register.sh som mullvad-egress-crawler`,
+# a generator mullvad-egress-crawler shaped like the one below, and
+# `tunnels.crawler` (interface wg-mv-crawler, table 51831, the same relays
+# with the failover order rotated) plus `crawler = "crawler"`. Until then
+# bitmagnet and tribler ride the default tunnel.
 { config, lib, ... }:
 let
   vars = config.clan.core.vars.generators.mullvad-egress;

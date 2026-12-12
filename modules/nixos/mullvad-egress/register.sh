@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Usage (repo root, logged-in Mullvad app on this machine):
 #   nix shell nixpkgs#curl nixpkgs#jq nixpkgs#wireguard-tools \
-#     -c bash modules/nixos/mullvad-egress/register.sh MACHINE
+#     -c bash modules/nixos/mullvad-egress/register.sh MACHINE [GENERATOR]
 #
 # Registers a new WireGuard device for MACHINE with the account of the local
 # Mullvad app and stores its key and addresses as the clan vars
-# mullvad-egress/privateKey (secret) and mullvad-egress/device (public). The
+# GENERATOR/privateKey (secret) and GENERATOR/device (public). GENERATOR
+# defaults to mullvad-egress (the default tunnel); another tunnel's device
+# (./egress.nix `tunnels`) is mullvad-egress-<tunnel>, declared like
+# mullvad-egress in ./default.nix. The
 # account number, access token and private key only ever travel on stdin or
 # through a pipe: never argv, never output. An account holds at most five
 # devices; revoke one (`mullvad account revoke-device`) if registration says
 # the account is full.
 set -euo pipefail
 
-machine=${1:?usage: register.sh MACHINE}
+machine=${1:?usage: register.sh MACHINE [GENERATOR]}
+gen=${2:-mullvad-egress}
 api=https://api.mullvad.net
-if [ -e "vars/per-machine/$machine/mullvad-egress/device/value" ]; then
+if [ -e "vars/per-machine/$machine/$gen/device/value" ]; then
   echo "$machine already has a Mullvad device; revoke it and remove its vars first" >&2
   exit 1
 fi
@@ -39,8 +43,8 @@ jq -e '.ipv4_address and .ipv6_address' <<<"$device" >/dev/null
 # Storing failed: give the slot back rather than leave an unknown device.
 trap 'curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null || true' ERR
 export CLAN_NO_COMMIT=1
-printf '%s' "$key" | clan vars set "$machine" mullvad-egress/privateKey
+printf '%s' "$key" | clan vars set "$machine" "$gen/privateKey"
 jq -c '{id, name, pubkey, ipv4_address, ipv6_address}' <<<"$device" |
-  clan vars set "$machine" mullvad-egress/device
+  clan vars set "$machine" "$gen/device"
 trap - ERR
-echo "registered Mullvad device '$(jq -r .name <<<"$device")' for $machine"
+echo "registered Mullvad device '$(jq -r .name <<<"$device")' for $machine ($gen)"
