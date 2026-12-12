@@ -39,13 +39,13 @@ let
 in
 buildNpmPackage (finalAttrs: {
   pname = "rea-agents";
-  version = "6.9.0";
+  version = "7.1.0";
 
   src = fetchurl {
     url = "https://registry.npmjs.org/rea-agents/-/rea-agents-${finalAttrs.version}.tgz";
-    hash = "sha256-MiM4oVBeJVdwKhYBLn1Gq9tXKWQdmJOGYnYt+/t5Jio=";
+    hash = "sha256-pd8XwAf9aoUHKjaMm5RPV2mRhZCc3u5pDQuidMvr9Dk=";
   };
-  npmDepsHash = "sha256-YGyG5NSbxKfMb8oCxZzGtF+vOhHSXZkZsQC64Khix0Y=";
+  npmDepsHash = "sha256-fep3OIYqYcb4aBW0p+uT+lgi9tUn5hd6EnjqbAm8EO8=";
 
   inherit nodejs;
 

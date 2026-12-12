@@ -8,22 +8,25 @@
 #
 # Tools (REA's version pins checked in its source; overrides in
 # ../../pkgs/rea-agents where nixpkgs differs):
-#   - Ghidra 12.1.4 (REA's verified release) on JDK 21: the native
-#     analysis provider (open_binary, decompile, xrefs, ...), pinned with
+#   - Ghidra 12.2 (REA's verified release; 7.1.0 refuses 12.1.x, its
+#     bridge needs 12.2's API) on JDK 25: the native analysis provider
+#     (open_binary, decompile, xrefs, ...), pinned with
 #     REA_ANALYSIS_PROVIDER since `auto` refuses two usable providers;
-#   - Kuna 1.833 (verified release, prebuilt): the second provider, by
+#   - Kuna 1.1000 (verified release, prebuilt): the second provider, by
 #     open_binary's provider_id "kuna";
-#   - jadx-headless-mcp 0.7.1 (REA's pinned jar) for Android/DEX,
+#   - jadx-headless-mcp 0.8.0 (REA's pinned jar) for Android/DEX,
 #     apktool, adb (android-tools);
 #   - TShark/capinfos 4.x (wireshark-cli), sigrok-cli 0.7.2 (exact pin,
 #     overridden), binwalk 3.1, unblob 26.6, WABT 1.0.42 (exact pin,
-#     overridden), mitmdump 12.2.3 (exact pin), util-linux prlimit for
+#     overridden), mitmdump 12.3.1 (exact pin), util-linux prlimit for
 #     every resource-limited lane (REA defaults to /usr/bin/prlimit);
 #   - rizin, GDB, all-targets GNU objdump, a Python with REA's exact
 #     pwntools 4.15.0 / pyelftools 0.33 / unicorn 2.1.2 (overridden);
 #   - Wakaru 1.14.0 (verified, prebuilt) for JavaScript source recovery,
 #     Chromium for web module tracing and browser scenarios, ilspycmd
 #     for .NET (REA's doctor checks it; the agent runs it itself);
+#   - YARA 4.x (7.0+'s inspect_yara_matches; REA checks no exact
+#     version, bundles no rules: the caller supplies rule files);
 #   - procps `ps` on PATH: REA refuses Linux child processes without it.
 #
 # Left out, and what is lost:
@@ -62,8 +65,8 @@ let
   wakaru = pkgs.callPackage ../../pkgs/rea-agents/wakaru.nix { };
   kuna = pkgs.callPackage ../../pkgs/rea-agents/kuna.nix { };
   jadxMcpJar = pkgs.fetchurl {
-    url = "https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar";
-    hash = "sha256-bl6s9QC2QpK/tzxJeXwZWPbuRGRuQ+hoA5rn/rVz/3U=";
+    url = "https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar";
+    hash = "sha256-S5oBwjhFwSPCF4QBgtK18sJqfKIN7D0IgQsxD8gKI3I=";
   };
   prlimit = "${pkgs.util-linux.bin}/bin/prlimit";
 
@@ -77,7 +80,7 @@ let
 
   environment = {
     GHIDRA_INSTALL_DIR = "${pkgs.ghidra}/lib/ghidra";
-    JAVA_HOME = pkgs.jdk21.home;
+    JAVA_HOME = pkgs.jdk25.home;
     REA_ANALYSIS_PROVIDER = "ghidra";
     REA_KUNA_COMMAND = lib.getExe kuna;
     REA_JADX_MCP_JAR = "${jadxMcpJar}";
@@ -108,6 +111,7 @@ let
     # hardening like every other tool the agent runs.
     REA_BROWSER_NO_SANDBOX = "true";
     REA_ILSPY_CMD_PATH = lib.getExe pkgs.ilspycmd;
+    REA_YARA_COMMAND = lib.getExe pkgs.yara;
   };
 
   # The CLI with the MCP server's environment as defaults, so a shell
@@ -133,7 +137,7 @@ let
   tools = [
     pkgs.procps
     pkgs.ghidra
-    pkgs.jdk21
+    pkgs.jdk25
     kuna
     pkgs.apktool
     pkgs.android-tools
@@ -148,6 +152,7 @@ let
     wakaru
     pkgs.chromium
     pkgs.ilspycmd
+    pkgs.yara
   ];
 in
 {
@@ -155,7 +160,7 @@ in
     rea.package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ../../pkgs/rea-agents { };
-      defaultText = lib.literalMD "rea-agents 6.9.0 (../../pkgs/rea-agents)";
+      defaultText = lib.literalMD "rea-agents 7.1.0 (../../pkgs/rea-agents)";
       description = "The rea-agents package (the `rea` CLI and MCP server).";
     };
 
