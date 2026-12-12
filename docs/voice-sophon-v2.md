@@ -228,6 +228,21 @@ answer audio; the HA action itself happens at ~1.5 s.
   unchanged. Channel 1 (no AGC) was tried and is too quiet across the
   room (nothing detected). Each turn logs Sophon's event counts and the
   mic floor/p90 (`turn N events from Sophon`).
+- Soft speech (Dave: the old pipeline handled it badly): the first gate
+  was a hard gate at 2.5 x the room's floor, so in a 0.018 room it ate
+  most of a voice 15 dB under the test level (bench, real Sophon, 0.018
+  room noise on the mic all the time: -15 dB and -20 dB questions got NO
+  answer and the conversation ended). It is a downward expander relative
+  to the room now (`gateRatio` 4, `gateK` 2): the room's floor comes out
+  at `gateTarget`, anything 3-5 dB above the room passes at full level,
+  with no fixed level a talker must reach. Same bench after: every turn
+  answered at 0, -10, -15 and -20 dB (first audio 1.0-2.1 s), barge-in at
+  -10 dB still cut. The remaining floor is in Sophon's Live gateway on
+  the guest (`SOPHON_LIVE_VAD_RMS`, default 0.015, a fixed level: at -20
+  dB its speech_started/stopped often don't fire while the engine still
+  answers, so the listener logs no speech-end timings for that turn).
+  Each utterance logs its level at the mic before the gate and how many
+  of its voiced frames the gate brought down (`utterance level: ...`).
 - Mic audio goes up at 16 kHz in whole 20 ms frames after 0.5 s of silence
   (the Live gateway's speech detector reads only whole 20 ms frames and
   takes its noise floor from what it has seen). Sophon's

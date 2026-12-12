@@ -226,6 +226,8 @@ in
           bargePct = 95;
           bargeWait = 4.0;
           gateTarget = 0.003;
+          gateK = 2.0;
+          gateRatio = 4.0;
         };
         description = "Barge-in detector and noise gate values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
       };

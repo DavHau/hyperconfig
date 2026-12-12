@@ -138,8 +138,9 @@ MAX_MSG = 64 * 1024  # the device's largest message: a trigger_audio snippet, ~6
 MAX_CONNS = 2  # connections per source address (a reconnect overlapping the old one)
 WAKES_PER_MIN = 20  # per source address; more are ignored
 # Noise gate (NoiseGate) on the mic audio that goes to Sophon.
-GATE_K = 2.5  # a frame this many times above the room's floor is speech: passed as is
+GATE_K = 2.0  # a frame this many times above the room's floor holds the gate open for GATE_HANG_MS
 GATE_TARGET = 0.003  # the room between words is brought down to this rms (Sophon's VAD floor is 0.01)
+GATE_RATIO = 4.0  # expander slope over the floor: unity from (floor / target)^(1/(ratio-1)) x the floor
 GATE_HANG_MS = 300.0  # the gate stays open this long after the last loud frame (word tails)
 GATE_FLOOR_MAX = 0.03  # the floor estimate is capped here (a long utterance must not become "the room")
 TUNING_FILE = "/var/lib/voice-sophon/tuning.json"
@@ -176,12 +177,12 @@ OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "bargeOnsetIgnore": BARGE_ONSET_IGNORE, "bargeMs": BARGE_MS, "bargeRms": BARGE_RMS, "bargeK": BARGE_K,
     "bargeEnvMs": BARGE_ENV_MS, "bargePct": BARGE_PCT, "bargeWait": BARGE_WAIT,
     "stopAfterBarge": STOP_AFTER_BARGE,
-    "gateK": GATE_K, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS,
+    "gateK": GATE_K, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS, "gateRatio": GATE_RATIO,
     "followUpOpenDelay": 1.5,  # the firmware's default delay before its window opens
 }
 # What TUNING_FILE may override (numbers only; the rest is fixed per deploy).
 TUNABLE = ("playLatency", "echoTail", "bargeOnsetIgnore", "bargeMs", "bargeRms", "bargeK", "bargeEnvMs",
-           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs")
+           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs", "gateRatio")
 
 
 def compact(ev: dict) -> str:
@@ -257,19 +258,30 @@ class NoiseGate:
     frames below the threshold: a room whose floor is above ~0.01 rms
     (aircon, fan) makes every frame "speech" from the first one on, the
     turn never ends and Sophon never answers. So the room between words is
-    brought down to `target` rms before it goes up; speech (above k x the
-    floor, plus `hang_ms` after it) passes unchanged. The floor is the 10th
-    percentile of the last 5 s of 20 ms frames."""
+    brought down to `target` rms before it goes up.
+
+    Relative, not a fixed level: a downward expander around the room's
+    floor (the 10th percentile of the last 5 s of 20 ms frames). A frame
+    at the floor comes out at `target`; above it the output rises with
+    the `ratio`-th power of (level / floor) until it meets the input, from
+    there on (about 1.4-1.8 x the floor, i.e. 3-5 dB over the room) it
+    passes unchanged. So speech that stands out from the room at all is
+    never cut, however soft, and the room keeps no fixed threshold that a
+    quiet talker must reach (a hard gate at k x the floor ate soft speech:
+    at -15 dB in a 0.018 room most of its frames). After a frame over k x
+    the floor the gain stays at 1 for `hang_ms` (word tails)."""
 
     FRAME = 320  # 20 ms at 16 kHz
 
-    def __init__(self, k: float = GATE_K, target: float = GATE_TARGET, hang_ms: float = GATE_HANG_MS):
-        self.k, self.target, self.hang = k, target, hang_ms
+    def __init__(self, k: float = GATE_K, target: float = GATE_TARGET, hang_ms: float = GATE_HANG_MS,
+                 ratio: float = GATE_RATIO):
+        self.k, self.target, self.hang, self.ratio = k, target, hang_ms, ratio
         self.hist: deque = deque(maxlen=250)
         self.gain = 1.0
         self.open_ms = 0.0  # hang time left
         self.attenuated = 0  # frames brought down (logged per turn)
         self.frames = 0
+        self.trace: list[tuple[float, float]] = []  # the last process() call: (rms in, gain) per frame
 
     def floor(self) -> float:
         return min(GATE_FLOOR_MAX, float(np.percentile(self.hist, 10))) if self.hist else 0.0
@@ -279,6 +291,7 @@ class NoiseGate:
         x = np.frombuffer(pcm, "<i2").astype(np.float32)
         out = np.empty_like(x)
         n = self.FRAME
+        self.trace = []
         for i in range(0, x.size, n):
             f = x[i:i + n]
             rms = float(np.sqrt((f * f).mean())) / 32768 if f.size else 0.0
@@ -289,13 +302,18 @@ class NoiseGate:
                 self.open_ms = self.hang
             elif self.open_ms > 0:
                 self.open_ms -= f.size / IN_RATE * 1000
-            want = 1.0 if self.open_ms > 0 or fl <= self.target else self.target / fl
+            if self.open_ms > 0 or fl <= self.target or rms <= 0:
+                want = 1.0
+            else:
+                # expander: target x (rms / floor)^ratio, never above the input
+                want = min(1.0, self.target / fl * (max(rms, fl) / fl) ** self.ratio * fl / rms)
             if want < 1.0:
                 self.attenuated += 1
             g0 = self.gain
             # open at once (speech onsets), close smoothly (no clicks)
             self.gain = want if want > g0 else g0 + 0.5 * (want - g0)
             out[i:i + n] = f * np.linspace(g0, self.gain, f.size, dtype=np.float32)
+            self.trace.append((rms, min(g0, self.gain)))
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
 
 
@@ -339,6 +357,9 @@ class Device:
         self.env: deque = deque(maxlen=max(1, int(self.barge_env_ms // 16)))
         self.stretch: Optional[dict] = None  # this stretch's echo stats (echo_report)
         self.gate = NoiseGate()
+        # (sent_ms, rms before the gate, the gate's gain) per 20 ms frame
+        # sent to Sophon: each utterance's level is logged (speech_level)
+        self.mic_trace: deque = deque(maxlen=int(LISTEN_MAX * 50) + 100)
         # a cancelled response's late audio is not played, across turns:
         # until its response.done or the next response.created
         self.dropping = False
@@ -366,6 +387,7 @@ class Device:
         self.gate_k = float(o["gateK"])
         self.gate_target = float(o["gateTarget"])
         self.gate_hang = float(o["gateHangMs"])
+        self.gate_ratio = float(o["gateRatio"])
         env = getattr(self, "env", None)
         if env is not None and env.maxlen != max(1, int(self.barge_env_ms // 16)):
             self.env = deque(env, maxlen=max(1, int(self.barge_env_ms // 16)))
@@ -553,7 +575,7 @@ class Device:
     # --- the conversation ---------------------------------------------------
     async def start_conversation(self) -> None:
         self.load_tuning()
-        self.gate = NoiseGate(self.gate_k, self.gate_target, self.gate_hang)
+        self.gate = NoiseGate(self.gate_k, self.gate_target, self.gate_hang, self.gate_ratio)
         self.conv_open = True
         self.mic_open = True  # held in micbuf until the session is open
         self.ending = False
@@ -594,6 +616,23 @@ class Device:
                 await self.send_text(phase("idle", followup=False))
         self.close_upstream()
         self.new_turn()
+
+    def speech_level(self, start_ms: float, end_ms: float) -> None:
+        """One line per utterance: its level at the mic (before the gate) and
+        how much of it the gate brought down (calibration: a soft talker's
+        words must pass the gate)."""
+        fr = [(r, g) for ms, r, g in self.mic_trace if start_ms <= ms < end_ms]
+        if not fr:
+            return
+        lv = np.asarray([r for r, _ in fr])
+        p90 = float(np.percentile(lv, 90))
+        # the utterance's voiced frames: within 12 dB of its loud part
+        voiced = [(r, g) for r, g in fr if r >= p90 / 4]
+        cut = sum(1 for _, g in voiced if g < 0.5)
+        db = lambda v: 20 * np.log10(max(v, 1e-6))
+        log.info("%s utterance level: p50 %.4f, p90 %.4f (%.0f dBFS), peak %.4f; room floor %.4f; "
+                 "gate cut %d of %d voiced frames", self.peer, float(np.median(lv)), p90, db(p90),
+                 float(lv.max()), self.gate.floor(), cut, len(voiced))
 
     def log_turn_events(self) -> None:
         g = self.gate
@@ -842,6 +881,8 @@ class Device:
                    if isinstance(end_ms, (int, float)) and self.speech_start_ms is not None else "?")
             log.info("%s speech stopped (utterance %s, ended %d ms ago)", self.peer, dur,
                      int((now - self.t["speech_end"]) * 1000))
+            if isinstance(end_ms, (int, float)) and self.speech_start_ms is not None:
+                self.speech_level(self.speech_start_ms, float(end_ms))
             if not self.replying:
                 await self.send_text(phase("thinking"))
             if not self.busy():
@@ -1061,6 +1102,10 @@ class Device:
             return
         out, self.micbuf = self.micbuf[:n], self.micbuf[n:]
         out = self.gate.process(out)
+        ms = self.sent_ms
+        for rms, gain in self.gate.trace:
+            self.mic_trace.append((ms, rms, gain))
+            ms += NoiseGate.FRAME / IN_RATE * 1000
         await self.up_send({"type": "input_audio_buffer.append", "audio": base64.b64encode(out).decode()})
         self.sent_ms += n / 2 / IN_RATE * 1000
         self.sent_marks.append((self.sent_ms, time.monotonic()))

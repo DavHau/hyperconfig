@@ -11,7 +11,9 @@ leaves about a tenth of the speaker). A WAV given as `+N:file.wav` is a
 barge-in: spoken N s into the previous turn's answer (its first stretch of
 reply audio longer than 3 s, not the lead-in), over that answer. After the last turn: silence until the conversation is over
 (idle with "followup":false) or the follow-up window (follow_up_ms)
-expires, then `flush` as the firmware sends it.
+expires, then `flush` as the firmware sends it. ROOM (env, rms, default 0)
+adds the room's noise to the mic all the time, as the device's AGC'd
+channel carries it (0.015-0.02 in the living room), between the turns too.
 
 Phases are read as the firmware reads them (substring '"value":"<phase>"').
 Prints one JSON line per turn: times in s after the turn's speech start,
@@ -22,7 +24,7 @@ barge-in "barge_cut" = barge speech start -> the listener's "listening"
 
 usage: device_bench.py URL TOKENFILE OUTDIR a.wav [+2.0:b.wav ...]
 """
-import asyncio, json, sys, time, wave
+import asyncio, json, os, sys, time, wave
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +36,7 @@ SILENCE = b"\0" * CHUNK * 2
 PHASES = ("listening", "thinking", "replying", "idle")
 ECHO = 0.1  # the speaker's leak into the mic after the XMOS AEC
 OPEN_DELAY = 1.5  # the firmware's delay before its follow-up window opens
+ROOM = float(os.environ.get("ROOM", "0"))  # the room's noise on the mic (rms, full scale 1.0)
 
 
 def load(path):
@@ -84,6 +87,7 @@ class Device:
         self.events = []  # (t, kind, data)
         self.over = False
         self.audio = bytearray()
+        self.rng = np.random.default_rng(0)
 
     async def recv(self):
         async for m in self.ws:
@@ -121,6 +125,13 @@ class Device:
                 self.play.pop(0)
         return out
 
+    def room(self, n):
+        """n samples of the room (ROOM rms of noise, all the time: the AGC'd
+        mic channel never goes silent)."""
+        if ROOM <= 0:
+            return np.zeros(n, np.float32)
+        return self.rng.normal(0, ROOM * 32768, n).astype(np.float32)
+
     async def mic(self, pcm=b"", until=None):
         """Stream pcm (then silence until `until`() holds, if given) in real
         time, with the echo mixed in."""
@@ -132,7 +143,7 @@ class Device:
                 if until is None or until():
                     return
                 chunk = np.pad(chunk, (0, CHUNK - chunk.size))
-            x = np.clip(chunk + self.echo(CHUNK), -32768, 32767).astype("<i2")
+            x = np.clip(chunk + self.echo(CHUNK) + self.room(CHUNK), -32768, 32767).astype("<i2")
             await self.ws.send_bytes(x.tobytes())
             sent += CHUNK * 2
             await asyncio.sleep(max(0.0, t0 + sent / 2 / RATE - time.monotonic()))

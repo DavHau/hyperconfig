@@ -822,6 +822,31 @@ def test_noise_gate_brings_the_room_down_and_passes_speech():
     assert out == g.process(b"") + out  # length kept; a quiet room is not touched further
 
 
+def test_noise_gate_never_cuts_soft_speech():
+    """The gate is relative to the room: speech 6 dB over a 0.018 rms room
+    (a soft talker across the room, -20 dB under a normal one) passes at
+    full level, with no fixed threshold to reach; the room alone is still
+    brought down."""
+    rng = np.random.default_rng(4)
+    for room, speech in ((0.018, 0.036), (0.009, 0.016), (0.004, 0.008)):
+        g = d.NoiseGate()
+        noise = (rng.normal(0, room, 16000 * 5) * 32768).astype("<i2").tobytes()
+        g.process(noise)
+        t = np.arange(16000) / 16000
+        # a syllable rhythm: 4 Hz on/off over the room noise
+        sp = speech * np.sqrt(2) * np.sin(2 * np.pi * 200 * t) * (np.sin(2 * np.pi * 4 * t) > 0)
+        x = sp + rng.normal(0, room, t.size)
+        pcm = (x * 32768).astype("<i2").tobytes()
+        out = np.frombuffer(g.process(pcm), "<i2").astype(np.float32) / 32768
+        on = np.sin(2 * np.pi * 4 * t) > 0
+        assert float(np.sqrt((out[on] ** 2).mean())) > 0.9 * float(np.sqrt((x[on] ** 2).mean())), (room, speech)
+        if room > 2 * d.GATE_TARGET:
+            g2 = d.NoiseGate()
+            g2.process(noise)
+            tail = np.frombuffer(g2.process(noise[-32000:]), "<i2").astype(np.float32) / 32768
+            assert float(np.sqrt((tail ** 2).mean())) < 0.5 * room  # the room alone still goes down
+
+
 def test_false_barge_in_ends_the_turn_instead_of_streaming_the_room(tmp_path):
     """A barge-in Sophon hears no speech after (a knock over the reply): the
     turn is over within bargeWait (thinking, idle: the device's window), the
