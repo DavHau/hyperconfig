@@ -1,0 +1,19 @@
+# Voice unlock code in the bar (../desk.nix): while the voice gateway has
+# an open admin-unlock request, shows its one-time 6-digit code in large
+# digits with a countdown; hidden otherwise. Reads
+# $XDG_RUNTIME_DIR/voice-unlock.json, kept by the voice-unlock-desk user
+# service (../desk.py); the plugin never sees the gateway's token.
+#
+# plugin_api 23: readFileAsync (everything else is older).
+id = "hyperconfig/voice-unlock"
+name = "Voice Unlock Code"
+version = "1.0.0"
+plugin_api = 23
+author = "hyperconfig"
+license = "MIT"
+icon = "lock-open"
+description = "Shows the voice assistant's one-time admin unlock code while a request is open."
+
+[[widget]]
+id = "code"
+entry = "widget.luau"

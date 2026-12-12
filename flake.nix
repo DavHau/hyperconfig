@@ -190,13 +190,19 @@
     # omp 18.20.3 on bun 1.4.4).
     agave.inputs.llm-agents.follows = "llm-agents";
 
-
   };
 
-  outputs = inputs@{ self, flake-parts, nixpkgs, ... }:
+  outputs =
+    inputs@{
+      self,
+      flake-parts,
+      nixpkgs,
+      ...
+    }:
     let
       inherit (nixpkgs.lib)
-        genAttrs;
+        genAttrs
+        ;
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
 
@@ -217,354 +223,321 @@
       flake.packages.x86_64-linux.vit-vm = self.nixosConfigurations.vit.config.system.build.vm;
       flake.packages.x86_64-linux.nas-vm = self.nixosConfigurations.nas.config.system.build.vm;
 
-      flake.packages.x86_64-linux.ssh-tpm-agent =
-        import ./modules/nixos/ssh-tpm-agent-package.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
+      flake.packages.x86_64-linux.ssh-tpm-agent = import ./modules/nixos/ssh-tpm-agent-package.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
       flake.packages.x86_64-linux.ssh-tpm-confirm-dialog =
-        import ./modules/nixos/ssh-tpm-confirm-dialog.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
+        import ./modules/nixos/ssh-tpm-confirm-dialog.nix
+          {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
 
-      flake.checks.x86_64-linux = (genAttrs
-        [
+      flake.checks.x86_64-linux =
+        (genAttrs [
           "amy"
           "bam"
           "cm-pi"
           "nas"
-        ]
-        (
-          host: self.nixosConfigurations.${host}.config.system.build.toplevel
-        ))
-      # The other machines: evaluated, not built (`nix flake check
-      # --no-build` and the check itself fail on any eval error; the
-      # deploy builds them). The drvPath's context is discarded, so building
-      # the check builds nothing of the machine.
-      // nixpkgs.lib.mapAttrs' (host: _: nixpkgs.lib.nameValuePair "eval-${host}" (
-        nixpkgs.legacyPackages.x86_64-linux.writeText "eval-${host}"
-          (builtins.unsafeDiscardStringContext
-            self.nixosConfigurations.${host}.config.system.build.toplevel.drvPath)
-      )) (genAttrs [ "som" "vit" "edi" "sgp" "joy" "installer" ] (_: null))
-      // {
-        ssh-tpm-confirm-cache =
-          import ./modules/nixos/ssh-tpm-agent-confirm-test.nix {
+        ] (host: self.nixosConfigurations.${host}.config.system.build.toplevel))
+        # The other machines: evaluated, not built (`nix flake check
+        # --no-build` and the check itself fail on any eval error; the
+        # deploy builds them). The drvPath's context is discarded, so building
+        # the check builds nothing of the machine.
+        // nixpkgs.lib.mapAttrs' (
+          host: _:
+          nixpkgs.lib.nameValuePair "eval-${host}" (
+            nixpkgs.legacyPackages.x86_64-linux.writeText "eval-${host}" (
+              builtins.unsafeDiscardStringContext
+                self.nixosConfigurations.${host}.config.system.build.toplevel.drvPath
+            )
+          )
+        ) (genAttrs [ "som" "vit" "edi" "sgp" "joy" "installer" ] (_: null))
+        // {
+          ssh-tpm-confirm-cache = import ./modules/nixos/ssh-tpm-agent-confirm-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Sandboxed GTK dialog test; its $out also holds the screenshots.
-        ssh-tpm-confirm-dialog =
-          import ./modules/nixos/ssh-tpm-confirm-dialog-test.nix {
+          # Sandboxed GTK dialog test; its $out also holds the screenshots.
+          ssh-tpm-confirm-dialog = import ./modules/nixos/ssh-tpm-confirm-dialog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # greetd's idle restart decision against mocked systemctl/loginctl.
-        greetd-idle-restart =
-          import ./modules/nixos/greetd-idle-restart-test.nix {
+          # greetd's idle restart decision against mocked systemctl/loginctl.
+          greetd-idle-restart = import ./modules/nixos/greetd-idle-restart-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit (self.nixosConfigurations.amy.config.systemd) units;
           };
-        niri-terminal-cwd =
-          import ./modules/nixos/niri-terminal-cwd-test.nix {
+          niri-terminal-cwd = import ./modules/nixos/niri-terminal-cwd-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        mullvad-egress =
-          import ./modules/nixos/mullvad-egress/test.nix {
+          mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # som's residential proxy gateway (Evomi) behind Mullvad.
-        residential-proxy =
-          import ./modules/nixos/residential-proxy/test.nix {
+          # som's residential proxy gateway (Evomi) behind Mullvad.
+          residential-proxy = import ./modules/nixos/residential-proxy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # amy's IPv6 through som over yggdrasil on v4-only networks.
-        v6-fallback =
-          import ./modules/nixos/v6-fallback/test.nix {
+          # amy's IPv6 through som over yggdrasil on v4-only networks.
+          v6-fallback = import ./modules/nixos/v6-fallback/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Patched yggdrasil: a no-transit node carries only its own traffic.
-        yggdrasil-no-transit =
-          import ./modules/nixos/yggdrasil/test.nix {
+          # Patched yggdrasil: a no-transit node carries only its own traffic.
+          yggdrasil-no-transit = import ./modules/nixos/yggdrasil/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Patched yggdrasil: peerings survive a lossy high-latency link.
-        yggdrasil-peer-timeout =
-          import ./modules/nixos/yggdrasil/test-peer-timeout.nix {
+          # Patched yggdrasil: peerings survive a lossy high-latency link.
+          yggdrasil-peer-timeout = import ./modules/nixos/yggdrasil/test-peer-timeout.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Patched yggdrasil: one peering per neighbour and underlay.
-        yggdrasil-one-peering =
-          import ./modules/nixos/yggdrasil/test-one-peering.nix {
+          # Patched yggdrasil: one peering per neighbour and underlay.
+          yggdrasil-one-peering = import ./modules/nixos/yggdrasil/test-one-peering.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # edi's zt-eu member API (unit test against a stub controller).
-        zt-member-api =
-          let
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          in
-          pkgs.runCommand "zt-member-api-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-            cp ${./modules/nixos/zt-member-api/server.py} server.py
-            cp ${./modules/nixos/zt-member-api/test.py} test.py
-            python3 -W ignore test.py
-            touch $out
-          '';
-        # som's agents kept off Roman's site LANs.
-        zt-eu-lan-guard =
-          import ./modules/nixos/zt-eu-lan-guard/test.nix {
+          # edi's zt-eu member API (unit test against a stub controller).
+          zt-member-api =
+            let
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            in
+            pkgs.runCommand "zt-member-api-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+              cp ${./modules/nixos/zt-member-api/server.py} server.py
+              cp ${./modules/nixos/zt-member-api/test.py} test.py
+              python3 -W ignore test.py
+              touch $out
+            '';
+          # som's agents kept off Roman's site LANs.
+          zt-eu-lan-guard = import ./modules/nixos/zt-eu-lan-guard/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # TeamClaude usage pages: som's exporter and edi's ledger.
-        monitoring-teamclaude =
-          import ./modules/nixos/monitoring-teamclaude/test.nix {
+          # TeamClaude usage pages: som's exporter and edi's ledger.
+          monitoring-teamclaude = import ./modules/nixos/monitoring-teamclaude/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit (self.nixosConfigurations.som.config.services.teamclaude) package;
             teamclaudeRules = builtins.filter (r: nixpkgs.lib.hasPrefix "teamclaude-" r.uid) (
-              nixpkgs.lib.concatMap (g: g.rules)
-                self.nixosConfigurations.edi.config.services.grafana.provision.alerting.rules.settings.groups
+              nixpkgs.lib.concatMap (
+                g: g.rules
+              ) self.nixosConfigurations.edi.config.services.grafana.provision.alerting.rules.settings.groups
             );
           };
-        # OwnTracks reports into HA and the agents' location endpoint.
-        owntracks =
-          import ./modules/nixos/owntracks/test.nix {
+          # OwnTracks reports into HA and the agents' location endpoint.
+          owntracks = import ./modules/nixos/owntracks/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        porkbun-records =
-          import ./modules/nixos/porkbun-records/test.nix {
+          porkbun-records = import ./modules/nixos/porkbun-records/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Dave's PDS on som: accounts, did:web, password var, port gate.
-        atproto-pds =
-          import ./modules/nixos/atproto-pds/test.nix {
+          # Dave's PDS on som: accounts, did:web, password var, port gate.
+          atproto-pds = import ./modules/nixos/atproto-pds/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # som's loopback gates on ollama and Alloy (per owner uid).
-        ollama-loopback-gate = import ./modules/nixos/ollama-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          alloyGate = self.nixosConfigurations.som.config.networking.nftables.tables.alloy-gate.content;
-        };
-        per-user-tmp =
-          import ./modules/nixos/per-user-tmp/test.nix {
+          # som's loopback gates on ollama and Alloy (per owner uid).
+          ollama-loopback-gate = import ./modules/nixos/ollama-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            alloyGate = self.nixosConfigurations.som.config.networking.nftables.tables.alloy-gate.content;
+          };
+          per-user-tmp = import ./modules/nixos/per-user-tmp/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # LAN scan page (eSCL pull, OCR deu+eng+tha, vault delivery) and
-        # the shared USB print queue, against a fake ipp-usb device.
-        scan-trigger =
-          import ./modules/nixos/scan-trigger/test.nix {
+          # LAN scan page (eSCL pull, OCR deu+eng+tha, vault delivery) and
+          # the shared USB print queue, against a fake ipp-usb device.
+          scan-trigger = import ./modules/nixos/scan-trigger/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # A space home moving onto its scratch dataset.
-        space-home-migrate =
-          import ./modules/nixos/spaces/home-migrate-test.nix {
+          # A space home moving onto its scratch dataset.
+          space-home-migrate = import ./modules/nixos/spaces/home-migrate-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        entity-storage =
-          import ./modules/nixos/entity-storage/test.nix {
+          entity-storage = import ./modules/nixos/entity-storage/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # scratchDirs (vit): idle entries go, used or read ones stay.
-        scratch-dirs-age-out =
-          import ./modules/nixos/entity-storage/dirs-test.nix {
+          # scratchDirs (vit): idle entries go, used or read ones stay.
+          scratch-dirs-age-out = import ./modules/nixos/entity-storage/dirs-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Space containers' GUI apps on a Wayland session.
-        space-gui =
-          import ./modules/nixos/space-gui/test.nix {
+          # Space containers' GUI apps on a Wayland session.
+          space-gui = import ./modules/nixos/space-gui/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # A live switch that cuts the machine off is restored, then rolled
-        # back with a reboot (systemd-boot VM); good switches confirmed.
-        self-heal-deploy-guard =
-          import ./modules/nixos/self-heal/test.nix {
+          # A live switch that cuts the machine off is restored, then rolled
+          # back with a reboot (systemd-boot VM); good switches confirmed.
+          self-heal-deploy-guard = import ./modules/nixos/self-heal/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # systemd-boot boot counting with the local health gate: a generation
-        # that never boots healthy reboots itself twice, then the last good
-        # entry boots and stays.
-        self-heal-boot-counting =
-          import ./modules/nixos/self-heal/boot-counting-test.nix {
+          # systemd-boot boot counting with the local health gate: a generation
+          # that never boots healthy reboots itself twice, then the last good
+          # entry boots and stays.
+          self-heal-boot-counting = import ./modules/nixos/self-heal/boot-counting-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # The runtime watchdog: no action on an upstream outage, staged
-        # repair and one reboot on a local fault, the seat warning, the tang
-        # peer gate, report-only laptops.
-        self-heal-net-watchdog =
-          import ./modules/nixos/self-heal/watchdog-test.nix {
+          # The runtime watchdog: no action on an upstream outage, staged
+          # repair and one reboot on a local fault, the seat warning, the tang
+          # peer gate, report-only laptops.
+          self-heal-net-watchdog = import ./modules/nixos/self-heal/watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # A hung PID 1 gets the VM reset by its (virtual) hardware watchdog.
-        self-heal-hardware-watchdog =
-          import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
+          # A hung PID 1 gets the VM reset by its (virtual) hardware watchdog.
+          self-heal-hardware-watchdog = import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Emergency/rescue mode: a failing mount reboots after the console
-        # countdown; deliberate use (kernel command line, console login,
-        # hold) doesn't; the initrd emergency shell takes root's password.
-        self-heal-emergency =
-          import ./modules/nixos/self-heal/emergency-test.nix {
+          # Emergency/rescue mode: a failing mount reboots after the console
+          # countdown; deliberate use (kernel command line, console login,
+          # hold) doesn't; the initrd emergency shell takes root's password.
+          self-heal-emergency = import ./modules/nixos/self-heal/emergency-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        user-manager-restart =
-          import ./modules/nixos/user-manager-restart/test.nix {
+          user-manager-restart = import ./modules/nixos/user-manager-restart/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        zfs-keylocation-sync =
-          import ./modules/nixos/zfs-keylocation-sync/test.nix {
+          zfs-keylocation-sync = import ./modules/nixos/zfs-keylocation-sync/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # A non-legacy ZFS data pool survives a switch that re-runs its
-        # import; nas' former duplicate fileSystems entry entered emergency.
-        zfs-double-mount =
-          import ./modules/nixos/zfs-mount-guard/test.nix {
+          # A non-legacy ZFS data pool survives a switch that re-runs its
+          # import; nas' former duplicate fileSystems entry entered emergency.
+          zfs-double-mount = import ./modules/nixos/zfs-mount-guard/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # nas: clevis/tang unlock of pool11/enc and rpool/enc, and nothing
-        # writes under them unless mounted (machines/nas/automount).
-        nas-enc-guard =
-          import ./machines/nas/automount/test.nix {
+          # nas: clevis/tang unlock of pool11/enc and rpool/enc, and nothing
+          # writes under them unless mounted (machines/nas/automount).
+          nas-enc-guard = import ./machines/nas/automount/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # nas' real zfs-tang generator binds offline, without a
-        # prompt, against the pinned advertisement of the casa tang.
-        nas-zfs-tang-bind =
-          let
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-            gen = self.nixosConfigurations.nas.config.clan.core.vars.generators.zfs-tang;
-          in
-          pkgs.runCommand "nas-zfs-tang-bind" { nativeBuildInputs = gen.runtimeInputs; } ''
-            export in=$PWD/in out=$PWD/gen
-            mkdir -p $in/zfs-key $out
-            printf %s not-the-passphrase > $in/zfs-key/passphrase
-            (${gen.script}) < /dev/null
-            test -s $out/zfs-key.jwe
-            touch ${placeholder "out"}
-          '';
-        # The fleet's mirror of the clan secrets repo.
-        clan-secrets-mirror =
-          import ./modules/nixos/clan-secrets-mirror-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          };
-        # restartUnits of clan vars with the age backend, in real switches.
-        clan-vars-restart-units =
-          import ./modules/nixos/clan-vars-restart-units-test.nix {
+          # nas' real zfs-tang generator binds offline, without a
+          # prompt, against the pinned advertisement of the casa tang.
+          nas-zfs-tang-bind =
+            let
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              gen = self.nixosConfigurations.nas.config.clan.core.vars.generators.zfs-tang;
+            in
+            pkgs.runCommand "nas-zfs-tang-bind" { nativeBuildInputs = gen.runtimeInputs; } ''
+              export in=$PWD/in out=$PWD/gen
+              mkdir -p $in/zfs-key $out
+              printf %s not-the-passphrase > $in/zfs-key/passphrase
+              (${gen.script}) < /dev/null
+              test -s $out/zfs-key.jwe
+              touch ${placeholder "out"}
+            '';
+          # The fleet's mirror of the clan secrets repo.
+          clan-secrets-mirror = import ./modules/nixos/clan-secrets-mirror-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        noctalia-anthropic-usage =
-          import ./modules/nixos/noctalia-anthropic-usage/test.nix {
+          # restartUnits of clan vars with the age backend, in real switches.
+          clan-vars-restart-units = import ./modules/nixos/clan-vars-restart-units-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # The taskbar's reboot-owed check (booted vs current kernel/initrd/modules).
-        restart-needed =
-          import ./modules/nixos/restart-needed/test.nix {
+          noctalia-anthropic-usage = import ./modules/nixos/noctalia-anthropic-usage/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
-        auto-deploy-unlock =
-          import ./modules/nixos/infra-space/auto-deploy/test.nix {
+          # Voice Unlock phone app's signed payloads/push vs the gateway's.
+          voice-unlock-protocol = import ./modules/nixos/voice-gateway/android/protocol-test {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # Recurring tasks' freshness exporter (host + nspawn guest) and
-        # the alert rule's PromQL against a local Prometheus.
-        recurring-tasks =
-          import ./modules/nixos/recurring-tasks/test.nix {
+          # The voice unlock code on the desktop bar: poller + bar plugin.
+          voice-unlock-desk = import ./modules/nixos/voice-gateway/test-desk.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # The laptops' bandwidth-saving mode (units held, yggdrasil cut to
-        # edi and back).
-        bandwidth-saver =
-          import ./modules/nixos/bandwidth-saver/test.nix {
+          # The taskbar's reboot-owed check (booted vs current kernel/initrd/modules).
+          restart-needed = import ./modules/nixos/restart-needed/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # bam's storagebox automount errors out instead of hanging.
-        storagebox =
-          import ./modules/nixos/storagebox-test.nix {
+          # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
+          auto-deploy-unlock = import ./modules/nixos/infra-space/auto-deploy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # ipv4-forward's return path into hyperhermes' container slots.
-        ipv4-forward-slots =
-          import ./modules/nixos/ipv4-forward-slots-test {
+          # Recurring tasks' freshness exporter (host + nspawn guest) and
+          # the alert rule's PromQL against a local Prometheus.
+          recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # The laptops' bandwidth-saving mode (units held, yggdrasil cut to
+          # edi and back).
+          bandwidth-saver = import ./modules/nixos/bandwidth-saver/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # bam's storagebox automount errors out instead of hanging.
+          storagebox = import ./modules/nixos/storagebox-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # ipv4-forward's return path into hyperhermes' container slots.
+          ipv4-forward-slots = import ./modules/nixos/ipv4-forward-slots-test {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit (inputs) hyperhermes;
           };
-        # som's agents see images whatever the model: hyperhermes' vision
-        # check on som's hermes package and its p0/auxiliary settings
-        # (machines/som/hermes-inference.nix).
-        hermes-vision =
-          let
-            hyperhermes = self.nixosConfigurations.som.config.services.hyperhermes;
-          in
-          import "${inputs.hyperhermes}/checks/vision" {
+          # som's agents see images whatever the model: hyperhermes' vision
+          # check on som's hermes package and its p0/auxiliary settings
+          # (machines/som/hermes-inference.nix).
+          hermes-vision =
+            let
+              hyperhermes = self.nixosConfigurations.som.config.services.hyperhermes;
+            in
+            import "${inputs.hyperhermes}/checks/vision" {
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              hermesPackage = hyperhermes.package;
+              settings = { inherit (hyperhermes.settings) providers auxiliary; };
+            };
+          # Only the agent's unit runs its gateway: hyperhermes' managed-unit
+          # check on som's hermes package, so a hermes bump that moves the
+          # patch's code paths fails here.
+          hermes-managed-unit = import "${inputs.hyperhermes}/checks/managed-unit" {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
-            hermesPackage = hyperhermes.package;
-            settings = { inherit (hyperhermes.settings) providers auxiliary; };
+            hermesPackage = self.nixosConfigurations.som.config.services.hyperhermes.package;
           };
-        # Only the agent's unit runs its gateway: hyperhermes' managed-unit
-        # check on som's hermes package, so a hermes bump that moves the
-        # patch's code paths fails here.
-        hermes-managed-unit = import "${inputs.hyperhermes}/checks/managed-unit" {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          hermesPackage = self.nixosConfigurations.som.config.services.hyperhermes.package;
-        };
-        # hyperhermes' wheel-libs container check with som's own nix
-        # (input `nix`, its own nixpkgs): an agent's terminal runs it,
-        # which the venv's wheel libraries in the environment broke.
-        hermes-wheel-libs = import "${inputs.hyperhermes}/checks/wheel-libs" {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          self = inputs.hyperhermes;
-          nixPackage = self.nixosConfigurations.som.config.nix.package;
-        };
-        # Idle afk worktrees deleted daily, git metadata pruned, fresh and
-        # owned ones kept, symlinks not followed.
-        afk-worktree-age-out =
-          import ./modules/nixos/afk-worktree-age-out/test.nix {
+          # hyperhermes' wheel-libs container check with som's own nix
+          # (input `nix`, its own nixpkgs): an agent's terminal runs it,
+          # which the venv's wheel libraries in the environment broke.
+          hermes-wheel-libs = import "${inputs.hyperhermes}/checks/wheel-libs" {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            self = inputs.hyperhermes;
+            nixPackage = self.nixosConfigurations.som.config.nix.package;
+          };
+          # Idle afk worktrees deleted daily, git metadata pruned, fresh and
+          # owned ones kept, symlinks not followed.
+          afk-worktree-age-out = import ./modules/nixos/afk-worktree-age-out/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-        # A user's own skill in ~/.agents/skills survives relinks and
-        # switches and afk lists it, on the host and inside sbox.
-        afk-user-skills =
-          import ./modules/nixos/afk-user-skills-test.nix {
+          # A user's own skill in ~/.agents/skills survives relinks and
+          # switches and afk lists it, on the host and inside sbox.
+          afk-user-skills = import ./modules/nixos/afk-user-skills-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit inputs;
           };
-        # infra-space's containers on two members, root on a third machine.
-        infra-space =
-          import ./modules/nixos/infra-space/test.nix {
+          # infra-space's containers on two members, root on a third machine.
+          infra-space = import ./modules/nixos/infra-space/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit inputs;
           };
-        # The infra agent's mailbox and browser on som's host side.
-        infra-space-agent-tools = import ./modules/nixos/infra-space/agent-tools-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          inherit inputs;
-        };
-        # The named agent spaces beside infra-space on one host (amy), and
-        # Dave's herdr machines for them.
-        spaces =
-          import ./modules/nixos/spaces/test.nix {
+          # The infra agent's mailbox and browser on som's host side.
+          infra-space-agent-tools = import ./modules/nixos/infra-space/agent-tools-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit inputs;
           };
-        # The search canary's verdict on a recorded junk and good SearXNG
-        # answer (no network).
-        searxng-canary = import ./modules/nixos/searxng-canary/test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          # The named agent spaces beside infra-space on one host (amy), and
+          # Dave's herdr machines for them.
+          spaces = import ./modules/nixos/spaces/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit inputs;
+          };
+          # The search canary's verdict on a recorded junk and good SearXNG
+          # answer (no network).
+          searxng-canary = import ./modules/nixos/searxng-canary/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # The nightly bump's pre-push guard in a scratch repo, with stubs
+          # for GitHub and the prefetch (no network).
+          nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
+          nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # The bump's no-overlap check against a scratch state.db.
+          nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # The weekly inputs bump's pin helper: its unit tests (stubbed
+          # network) and its registry against this tree (every fetcher
+          # registered, every regex matching once).
+          inputs-bump-pins = import ./modules/nixos/infra-space/inputs-bump/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            src = ./.;
+          };
         };
-        # The nightly bump's pre-push guard in a scratch repo, with stubs
-        # for GitHub and the prefetch (no network).
-        nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
-        # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
-        nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
-        # The bump's no-overlap check against a scratch state.db.
-        nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-        };
-        # The weekly inputs bump's pin helper: its unit tests (stubbed
-        # network) and its registry against this tree (every fetcher
-        # registered, every regex matching once).
-        inputs-bump-pins = import ./modules/nixos/infra-space/inputs-bump/test.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          src = ./.;
-        };
-      };
     };
 }

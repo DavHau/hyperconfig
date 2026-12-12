@@ -10,7 +10,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### amy
 - header: -
 - own files: disko.nix
-- imports: m/dave.nix, m/laptop.nix, m/user-grmpf.nix, m/home-printer.nix, m/amdgpu.nix, m/llama-swap.nix, m/llama-swap-qwen36-amy.nix, m/llama-swap-k2-horizon-amy.nix, m/bluetooth-resume-fix.nix, m/noctalia-anthropic-usage/default.nix, m/ha-climate/default.nix, m/fw-fanctrl.nix, m/amd-powersave-limits.nix, m/powersave-panel-refresh.nix, m/chores-on-ac.nix, m/ledger-live-password.nix, m/vault-nfs-client.nix, m/router-ais.nix, m/router-cm-beryl.nix, m/router-playa-isp.nix, m/esphome-secrets.nix, m/agent-upload/default.nix, m/disk-hygiene/default.nix, m/rust-build-cache.nix, m/cloudflare-warp/default.nix, m/v6-fallback/default.nix, m/bandwidth-saver/default.nix, m/houses-grmpf.nix, m/kernel-latest-zfs.nix, m/oomd.nix, m/t3code.nix, m/infra-space/default.nix, m/spaces/default.nix, m/user-dave.nix, m/users/roman-keys.nix
+- imports: m/dave.nix, m/laptop.nix, m/user-grmpf.nix, m/home-printer.nix, m/amdgpu.nix, m/llama-swap.nix, m/llama-swap-qwen36-amy.nix, m/llama-swap-k2-horizon-amy.nix, m/bluetooth-resume-fix.nix, m/noctalia-anthropic-usage/default.nix, m/voice-gateway/desk.nix, m/ha-climate/default.nix, m/fw-fanctrl.nix, m/amd-powersave-limits.nix, m/powersave-panel-refresh.nix, m/chores-on-ac.nix, m/ledger-live-password.nix, m/vault-nfs-client.nix, m/router-ais.nix, m/router-cm-beryl.nix, m/router-playa-isp.nix, m/esphome-secrets.nix, m/agent-upload/default.nix, m/disk-hygiene/default.nix, m/rust-build-cache.nix, m/cloudflare-warp/default.nix, m/v6-fallback/default.nix, m/bandwidth-saver/default.nix, m/houses-grmpf.nix, m/kernel-latest-zfs.nix, m/oomd.nix, m/t3code.nix, m/infra-space/default.nix, m/spaces/default.nix, m/user-dave.nix, m/users/roman-keys.nix
 - input modules: home-manager.nixosModules.home-manager, nixos-hardware.nixosModules.framework-13-7040-amd, nixos-hardware.nixosModules.framework-amd-ai-300-series, nixos-hardware.nixosModules.lenovo-yoga-7-14ARH7-amdgpu, nixos-hardware.nixosModules.tuxedo-pulse-14-gen3
 - vars generated: agave-tunnel agent-upload-wolfgang-ssh borgbackup infra-space-hostkey nix-cache-nix-cache openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh remote-building-remote-building space-geninf-space-hostkey state-version wireguard-keys-wg-edi wireguard-keys-wg-vault wireguard-network-wg-edi wireguard-network-wg-vault yggdrasil
 
@@ -83,59 +83,6 @@ Shared vars generated (vars/shared): agave-geninf-ro clan-secrets-pull esphome-c
 ## Flake checks (checks.x86_64-linux.<name> -> source)
 
 - toplevel builds: amy bam cm-pi nas (system.build.toplevel)
-- ssh-tpm-confirm-cache: modules/nixos/ssh-tpm-agent-confirm-test.nix
-- ssh-tpm-confirm-dialog: modules/nixos/ssh-tpm-confirm-dialog-test.nix
-- greetd-idle-restart: modules/nixos/greetd-idle-restart-test.nix
-- niri-terminal-cwd: modules/nixos/niri-terminal-cwd-test.nix
-- mullvad-egress: modules/nixos/mullvad-egress/test.nix
-- residential-proxy: modules/nixos/residential-proxy/test.nix
-- v6-fallback: modules/nixos/v6-fallback/test.nix
-- yggdrasil-no-transit: modules/nixos/yggdrasil/test.nix
-- yggdrasil-peer-timeout: modules/nixos/yggdrasil/test-peer-timeout.nix
-- yggdrasil-one-peering: modules/nixos/yggdrasil/test-one-peering.nix
-- zt-eu-lan-guard: modules/nixos/zt-eu-lan-guard/test.nix
-- monitoring-teamclaude: modules/nixos/monitoring-teamclaude/test.nix
-- owntracks: modules/nixos/owntracks/test.nix
-- porkbun-records: modules/nixos/porkbun-records/test.nix
-- atproto-pds: modules/nixos/atproto-pds/test.nix
-- ollama-loopback-gate: modules/nixos/ollama-test.nix
-- per-user-tmp: modules/nixos/per-user-tmp/test.nix
-- scan-trigger: modules/nixos/scan-trigger/test.nix
-- space-home-migrate: modules/nixos/spaces/home-migrate-test.nix
-- entity-storage: modules/nixos/entity-storage/test.nix
-- scratch-dirs-age-out: modules/nixos/entity-storage/dirs-test.nix
-- space-gui: modules/nixos/space-gui/test.nix
-- self-heal-deploy-guard: modules/nixos/self-heal/test.nix
-- self-heal-boot-counting: modules/nixos/self-heal/boot-counting-test.nix
-- self-heal-net-watchdog: modules/nixos/self-heal/watchdog-test.nix
-- self-heal-hardware-watchdog: modules/nixos/self-heal/hardware-watchdog-test.nix
-- self-heal-emergency: modules/nixos/self-heal/emergency-test.nix
-- user-manager-restart: modules/nixos/user-manager-restart/test.nix
-- zfs-keylocation-sync: modules/nixos/zfs-keylocation-sync/test.nix
-- zfs-double-mount: modules/nixos/zfs-mount-guard/test.nix
-- nas-enc-guard: machines/nas/automount/test.nix
-- clan-secrets-mirror: modules/nixos/clan-secrets-mirror-test.nix
-- clan-vars-restart-units: modules/nixos/clan-vars-restart-units-test.nix
-- noctalia-anthropic-usage: modules/nixos/noctalia-anthropic-usage/test.nix
-- restart-needed: modules/nixos/restart-needed/test.nix
-- auto-deploy-unlock: modules/nixos/infra-space/auto-deploy/test.nix
-- recurring-tasks: modules/nixos/recurring-tasks/test.nix
-- bandwidth-saver: modules/nixos/bandwidth-saver/test.nix
-- storagebox: modules/nixos/storagebox-test.nix
-- ipv4-forward-slots: modules/nixos/ipv4-forward-slots-test
-- hermes-vision: ${inputs.hyperhermes}/checks/vision
-- hermes-managed-unit: ${inputs.hyperhermes}/checks/managed-unit
-- hermes-wheel-libs: ${inputs.hyperhermes}/checks/wheel-libs
-- afk-worktree-age-out: modules/nixos/afk-worktree-age-out/test.nix
-- afk-user-skills: modules/nixos/afk-user-skills-test.nix
-- infra-space: modules/nixos/infra-space/test.nix
-- infra-space-agent-tools: modules/nixos/infra-space/agent-tools-test.nix
-- spaces: modules/nixos/spaces/test.nix
-- searxng-canary: modules/nixos/searxng-canary/test.nix
-- nixpkgs-bump-guard: modules/nixos/infra-space/nixpkgs-bump/guard-test.nix
-- nix-slots: modules/nixos/infra-space/nix-slots-test.nix
-- nixpkgs-bump-busy: modules/nixos/infra-space/nixpkgs-bump/busy-test.nix
-- inputs-bump-pins: modules/nixos/infra-space/inputs-bump/test.nix
 - dropbear-pq: modules/flake-parts/apps.site-routers-apply.nix
 - dns-guard: modules/flake-parts/apps.site-routers-apply.nix
 - remote-building (clan test): modules/flake-parts/clan-tests.nix

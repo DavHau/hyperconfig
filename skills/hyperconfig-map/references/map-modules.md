@@ -464,17 +464,28 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix
 - modules/nixos/v6-fallback/test.nix — ./default.nix in a VM: `client` (v4-only, like amy on a hotel Wi-Fi) gets global IPv6 through `gw` (som's role) over yg… <- flake.nix
 - modules/nixos/voice-gateway/cm-pi.nix — cm-pi's part of ./default.nix: <- cm-pi, m/voice-gateway/default.nix
-- modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix, m/voice-sophon/default.nix
+- modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix, m/voice-gateway/desk.nix, m/voice-gateway/test-desk.nix, m/voice-sophon/default.nix
+- modules/nixos/voice-gateway/desk-token.nix — The clan var voice-desk-token: <- m/voice-gateway/default.nix, m/voice-gateway/desk.nix
+- modules/nixos/voice-gateway/desk.nix — The desk half of the voice unlock code (./default.nix): <- amy, m/voice-gateway/default.nix
+- modules/nixos/voice-gateway/desk.py — - <- m/voice-gateway/desk.nix, m/voice-gateway/test-desk.nix
 - modules/nixos/voice-gateway/edi.nix — edi's part of ./default.nix: <- edi, m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/fastpath.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/gateway.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/shared-vars.nix — Clan vars shared between som (./default.nix, the router) and its peers: <- m/voice-gateway/cm-pi.nix, m/voice-gateway/default.nix, m/voice-gateway/edi.nix
+- modules/nixos/voice-gateway/test-desk-poller.py — - <- m/voice-gateway/test-desk.nix
+- modules/nixos/voice-gateway/test-desk.nix — Behaviour tests for the desk half of the voice unlock (./desk.nix): <- flake.nix, m/voice-gateway/desk.nix
 - modules/nixos/voice-gateway/test_fastpath.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/test_gateway.py — - <- m/voice-gateway/default.nix
+- modules/nixos/voice-gateway/unlock.py — - <- m/voice-gateway/android/protocol-test/default.nix, m/voice-gateway/default.nix
+- modules/nixos/voice-gateway/android/package.nix — Voice Unlock (./app), unsigned and zip-aligned, built by hyperhermes' Android builder (hyperhermes/pkgs/android-apps/bu… <- modules/flake-parts/voice-unlock.nix
+- modules/nixos/voice-gateway/android/protocol-test/check.py — - <- m/voice-gateway/android/protocol-test/default.nix
+- modules/nixos/voice-gateway/android/protocol-test/default.nix — The phone app's signing payloads and push decryption against the gateway (ProtocolTest.kt + check.py): <- flake.nix
 - modules/nixos/voice-gateway/hermes_conversation/__init__.py — -
 - modules/nixos/voice-gateway/hermes_conversation/config_flow.py — -
 - modules/nixos/voice-gateway/hermes_conversation/const.py — -
 - modules/nixos/voice-gateway/hermes_conversation/conversation.py — -
+- modules/nixos/voice-gateway/pebble/package.nix — The Voice Unlock watchapp (.pbw) for the Pebble Time 2 (emery; <- modules/flake-parts/voice-unlock.nix
+- modules/nixos/voice-gateway/pebble/test-emulator.sh — !/usr/bin/env bash Emulator check of the watchapp on the Pebble Time 2 platform (emery):
 - modules/nixos/voice-sophon/bench_client.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bridge.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/default.nix — voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for the voice setup, with ONE tool, ask_hermes, a… <- som, m/voice-gateway/default.nix
@@ -544,6 +555,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/slot-onboard.nix — -
 - modules/flake-parts/t3code.nix — -
 - modules/flake-parts/templates.nix — -
+- modules/flake-parts/voice-unlock.nix — packages.voice-unlock-apk / voice-unlock-pbw:
 - modules/flake-parts/web-bench.nix — -
 - modules/flake-parts/apps.deploy-/default.nix — -
 - modules/flake-parts/apps.deploy-/linux.nix — populates apps.{system}.deploy-... <- modules/flake-parts/apps.deploy-/default.nix

@@ -16,7 +16,10 @@ in
   clan.core.vars.generators.voice-gateway-ha = {
     share = true;
     files.secret = { };
-    runtimeInputs = [ bp.openssl bp.coreutils ];
+    runtimeInputs = [
+      bp.openssl
+      bp.coreutils
+    ];
     script = ''
       openssl rand -hex 32 | tr -d '\n' > "$out"/secret
     '';

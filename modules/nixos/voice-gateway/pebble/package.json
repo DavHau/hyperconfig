@@ -1,0 +1,28 @@
+{
+  "name": "voice-unlock",
+  "author": "hyperconfig",
+  "version": "1.0.0",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Voice Unlock",
+    "uuid": "66ca45cd-3555-4eda-b8f9-284c301d255b",
+    "sdkVersion": "3",
+    "enableMultiJS": false,
+    "targetPlatforms": ["emery", "basalt", "diorite"],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": ["Code", "Device", "ExpiresIn", "Dismiss"],
+    "companionApp": {
+      "android": {
+        "url": "https://hermes.davhau.com/apps/",
+        "apps": [{ "package": "com.davhau.voiceunlock" }]
+      }
+    },
+    "resources": {
+      "media": []
+    }
+  }
+}

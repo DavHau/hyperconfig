@@ -30,7 +30,10 @@ over ours, nor ours over theirs, without an uninstall.
 Add app -> URL `https://hermes.davhau.com/apps/`, override source type
 **HTML**; in the additional options set "Filter APKs by regular
 expression" to `hermes-mobile-.*\.apk` (one entry) or
-`hermes-relay-.*\.apk` (the other). The version comes from the file name.
+`hermes-relay-.*\.apk` (the other). The version comes from the file name. Voice Unlock
+(hyperconfig `modules/nixos/voice-gateway/android`, built with
+`builder.nix` here, served from som next to these) is
+`voice-unlock-.*\.apk`.
 Replacing an upstream install needs an uninstall first (other signer);
 sign in again afterwards.
 

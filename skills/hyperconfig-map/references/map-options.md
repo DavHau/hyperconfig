@@ -225,6 +225,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - url: flake.nix
 - vault-key: machines/bam/zfs.nix
+- voice-desk-token: modules/nixos/voice-gateway/desk-token.nix
 - voice-gateway-ha: modules/nixos/voice-gateway/shared-vars.nix
 - voice-ntfy: modules/nixos/voice-gateway/shared-vars.nix
 - voice-sophon-token: modules/nixos/voice-sophon/default.nix

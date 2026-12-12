@@ -19,6 +19,8 @@
     ../../modules/nixos/llama-swap-k2-horizon-amy.nix
     ../../modules/nixos/bluetooth-resume-fix.nix
     ../../modules/nixos/noctalia-anthropic-usage
+    # the voice unlock code in the bar (../../modules/nixos/voice-gateway)
+    ../../modules/nixos/voice-gateway/desk.nix
     # living-room aircon in the bar (HA on cm-pi; token var ha-climate-token)
     ../../modules/nixos/ha-climate
     ../../modules/nixos/fw-fanctrl.nix

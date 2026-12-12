@@ -14,21 +14,42 @@
   Trusted mode is bound to the satellite device that asked and ends after
   idleMinutes without a request from it, or when an agent calls the MCP
   tool voice_trusted_mode_off (served here on mcpPort, one bearer token per
-  agent; there is no unlock tool). Unlock:
-    - passkey: "unlock" -> ntfy push (edi, ./edi.nix) with a one-time link
-      https://voice.davhau.com/unlock/<id> (2 min, single use, 3 per 10 min)
+  agent; there is no unlock tool). Unlock: "unlock" on a known satellite
+  opens one request (90 s, 3 per 10 min, bound to that satellite; handled
+  here, never forwarded to an agent) confirmed by any one of:
+    - the phone app Voice Unlock (./android, served signed at
+      https://hermes.davhau.com/apps/): the request reaches it end-to-end
+      encrypted (RFC 8291) by UnifiedPush through the ntfy app; Dave's
+      fingerprint unlocks a Keystore EC key (per use, strong biometric,
+      StrongBox where present, invalidated by a new fingerprint) that signs
+      (request id, nonce, satellite, expiry, key id); POST /api/approve
+      checks it against the enrolled keys, single use, 3 bad signatures end
+      the request. Deny ends it. Keys are enrolled by a pairing the app
+      signs and Dave confirms with a fresh passkey login on
+      https://voice.davhau.com/pair/<id> (fingerprint shown on both; the
+      key attestation is required: TEE/StrongBox, fingerprint per use, no
+      timeout; its root is recorded, Google's or not); /keys lists and
+      removes them. state.json (0600) holds them;
+    - the one-time code: 6 digits (CSPRNG, 60 s, 3 wrong attempts end the
+      request, 6 in total lock spoken codes until an unlock by phone or
+      passkey, compared in constant time, never logged), shown in the
+      phone app (and its notification, mirrored to a Pebble, and the
+      Pebble watchapp ./pebble), and on amy's noctalia bar (./desk.nix:
+      deskPort, amy's ygg address only, bearer var voice-desk-token).
+      Dave says the digits (EN/DE/TH words or digits) to the satellite;
+      only an utterance of digits (plus fillers like "the code is") is an
+      attempt; 6+ digits inside other speech are refused without comparing
+      (no oracle), an open code said at another satellite or the Sophon
+      bridge voids its request; neither reaches an agent. Accepted exposure (a 60 s code
+      that only works spoken at the bound satellite): apps with
+      notification access read it on the phone, and PebbleKit intents go
+      to the Pebble apps by package name;
+    - the passkey link: ntfy push (edi, ./edi.nix, topic voice-unlock, no
+      code in it) with https://voice.davhau.com/unlock/<id> (single use)
       -> pocket-id with prompt=login&max_age=0 (pocket-id re-authenticates
       with a passkey assertion that requires user verification, its
       default) -> the callback checks nonce, auth_time within 60 s, user
-      dave, group voice;
-    - voice code: the start phrase -> two rounds of "<p1>, <p2>." answered
-      with (code[p1] + code[p2]) mod 10; handled here, never forwarded to an
-      agent or logged. 2 wrong answers lock it until the next passkey
-      unlock; after maxUses successes it needs a new code. The code is the
-      clan var voice-unlock-code on first start, then
-      /var/lib/voice-gateway/state.json (0600, authoritative after a
-      rotation); https://voice.davhau.com/code shows it after a fresh
-      passkey login and can generate a new one.
+      dave, group voice.
   Every trusted request is logged to the journal (timestamp, transcript).
 
   Follow-up listening (gateway.py `turn`): /v1/converse answers
@@ -42,8 +63,8 @@
   ("you", "Oh.") on a reopened mic end the chain unanswered. Every user
   message carries the current local time.
 
-  Listeners: haPort and webPort on som's ygg address, admitted from cm-pi's
-  and edi's ygg addresses respectively; mcpPort on 127.0.0.1 (the voice
+  Listeners: haPort, webPort and deskPort on som's ygg address, admitted
+  from cm-pi's, edi's and amy's ygg addresses respectively; mcpPort on 127.0.0.1 (the voice
   agent) and the infra-space veth host address (the infra agent). Local
   uids other than root and the agents reach the ygg listeners only through
   their secrets (the ha secret, OIDC); the nft output rule below refuses
@@ -73,6 +94,7 @@ let
   somYgg = ygg "som";
   cmPiYgg = ygg "cm-pi";
   ediYgg = ygg "edi";
+  deskYgg = map ygg cfg.deskMachines;
   vethHost = config.containers.infra-space.hostAddress;
   infraGuest = config.containers.infra-space.localAddress;
 
@@ -91,26 +113,41 @@ let
     ps.pyjwt
     ps.cryptography
   ]);
-  gateway = pkgs.runCommand "voice-gateway" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.pytest ps.pyjwt ps.cryptography ])) ]; } ''
-    mkdir -p $out/bin $out/lib
-    cp ${./gateway.py} $out/lib/gateway.py
-    cp ${./fastpath.py} $out/lib/fastpath.py
-    cp ${./test_gateway.py} test_gateway.py
-    cp ${./test_fastpath.py} test_fastpath.py
-    cp ${./gateway.py} gateway.py
-    cp ${./fastpath.py} fastpath.py
-    python -m pytest -q -p no:cacheprovider test_gateway.py test_fastpath.py
-    cat > $out/bin/voice-gateway <<EOF
-    #!${pkgs.runtimeShell}
-    exec ${python}/bin/python3 $out/lib/gateway.py "\$@"
-    EOF
-    chmod +x $out/bin/voice-gateway
-  '';
+  gateway =
+    pkgs.runCommand "voice-gateway"
+      {
+        nativeBuildInputs = [
+          (pkgs.python3.withPackages (ps: [
+            ps.aiohttp
+            ps.pytest
+            ps.pyjwt
+            ps.cryptography
+          ]))
+        ];
+      }
+      ''
+        mkdir -p $out/bin $out/lib
+        cp ${./gateway.py} $out/lib/gateway.py
+        cp ${./fastpath.py} $out/lib/fastpath.py
+        cp ${./unlock.py} $out/lib/unlock.py
+        cp ${./test_gateway.py} test_gateway.py
+        cp ${./test_fastpath.py} test_fastpath.py
+        cp ${./gateway.py} gateway.py
+        cp ${./fastpath.py} fastpath.py
+        cp ${./unlock.py} unlock.py
+        python -m pytest -q -p no:cacheprovider test_gateway.py test_fastpath.py
+        cat > $out/bin/voice-gateway <<EOF
+        #!${pkgs.runtimeShell}
+        exec ${python}/bin/python3 $out/lib/gateway.py "\$@"
+        EOF
+        chmod +x $out/bin/voice-gateway
+      '';
 
   settings = {
     stateDir = "/var/lib/voice-gateway";
     publicUrl = "https://${cfg.publicHost}";
     allowedDevices = cfg.satelliteDevices;
+    deviceNames = cfg.satelliteNames;
     idleMinutes = cfg.idleMinutes;
     unlockPhrases = [
       "unlock"
@@ -127,19 +164,42 @@ let
       "lock"
       "trusted modus aus"
     ];
-    unlockTtl = 120;
     unlockRate = [
       3
       600
     ];
-    replyTimeout = 40;
-    voiceCode = {
-      seedFile = cred "voice-code";
-      maxUses = 5;
-      maxFails = 2;
-      challengeTtl = 30;
-      startPhrases = [ cfg.startPhrase ] ++ cfg.extraStartPhrases;
+    unlock = {
+      requestTtl = 90;
+      codeTtl = 60;
+      maxCodeFails = 3;
+      # Wrong codes in total (any requests) that lock spoken codes
+      # (state.json) until an unlock by phone or passkey.
+      codeLockFails = 6;
+      maxSigFails = 3;
+      pairTtl = 600;
+      pairRate = [
+        5
+        3600
+      ];
+      # UnifiedPush endpoints the app may register (the gateway POSTs
+      # there with its ntfy token): our ntfy only.
+      pushHosts = [ cfg.ntfyHost ];
+      # Google's hardware attestation roots (SPKI SHA-256,
+      # https://android.googleapis.com/attestation/root): a pairing whose
+      # chain ends elsewhere is still accepted (GrapheneOS on a Pixel
+      # chains to Google), but the confirm page says "unknown".
+      attestationRoots = [
+        "feb2ea7551ee316ed4bb443c8293b884dbfdea40b603ee3e4f4a897e4580fbae"
+        "3ee44512a1af2beb39c889490c60ea3f82e43f5d5a5532f5ab9419f676cd07ec"
+      ];
+      cancelPhrases = [
+        "cancel"
+        "abbrechen"
+        "stop"
+        "ยกเลิก"
+      ];
     };
+    replyTimeout = 40;
     agents = {
       voice = {
         url = "http://127.0.0.1:${toString apiPort}";
@@ -172,12 +232,18 @@ let
       maxAuthAge = 60;
     };
     haSecretFile = cred "ha-secret";
+    deskSecretFile = cred "desk-token";
     # ./fastpath.py: common commands and the weather without the agent, as
     # the voice agent's HA user (its token, the same MCP tools).
     fastPath = {
       haUrl = "http://cm-pi.d:8123";
       tokenFile = cred "ha-mcp-token";
-      inherit (cfg.fastPath) entities acName acArea tvName;
+      inherit (cfg.fastPath)
+        entities
+        acName
+        acArea
+        tvName
+        ;
       apps = lib.concatLists (lib.attrValues config.hyper.tvRemote.apps);
     };
     # /v1/ask for ../voice-sophon: its own runtime directory, socket 0660
@@ -189,11 +255,33 @@ let
       infra = cred "mcp-infra";
     };
     listen = {
-      ha = [ [ somYgg cfg.haPort ] ];
-      web = [ [ somYgg cfg.webPort ] ];
+      ha = [
+        [
+          somYgg
+          cfg.haPort
+        ]
+      ];
+      web = [
+        [
+          somYgg
+          cfg.webPort
+        ]
+      ];
+      desk = [
+        [
+          somYgg
+          cfg.deskPort
+        ]
+      ];
       mcp = [
-        [ "127.0.0.1" cfg.mcpPort ]
-        [ vethHost cfg.mcpPort ]
+        [
+          "127.0.0.1"
+          cfg.mcpPort
+        ]
+        [
+          vethHost
+          cfg.mcpPort
+        ]
       ];
     };
   };
@@ -202,13 +290,17 @@ let
   '';
   keyGen = n: {
     files.key = { };
-    runtimeInputs = [ pkgs.openssl pkgs.coreutils ];
+    runtimeInputs = [
+      pkgs.openssl
+      pkgs.coreutils
+    ];
     script = hex n;
   };
 in
 {
   imports = [
     ./shared-vars.nix
+    ./desk-token.nix
     # hyper.tvRemote.apps: the TV apps the fast path opens by name.
     ../tv-remote/default.nix
   ];
@@ -228,6 +320,16 @@ in
       type = lib.types.listOf lib.types.str;
       description = "HA device ids that may unlock (trusted mode binds to the one that asked).";
     };
+    satelliteNames = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Spoken/shown names of the satellites (device id -> name) in the unlock prompts.";
+    };
+    deskMachines = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "amy" ];
+      description = "Machines whose desk bar may read the open unlock codes (./desk.nix; their ygg addresses).";
+    };
     satelliteEntity = lib.mkOption {
       type = lib.types.str;
       description = "assist_satellite entity for announcements.";
@@ -236,15 +338,6 @@ in
       type = lib.types.ints.positive;
       default = 10;
       description = "Trusted mode ends after this long without a request from the bound satellite.";
-    };
-    startPhrase = lib.mkOption {
-      type = lib.types.str;
-      default = "what's on the list";
-      description = "Starts the voice-code challenge (matched loosely, case-insensitive).";
-    };
-    extraStartPhrases = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ "was steht auf der liste" ];
     };
     voiceModel = lib.mkOption {
       type = lib.types.nullOr (lib.types.attrsOf lib.types.str);
@@ -299,17 +392,14 @@ in
       type = lib.types.port;
       default = 8653;
     };
+    deskPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8654;
+    };
   };
 
   config = lib.mkIf cfg.enable {
     clan.core.vars.generators = {
-      voice-unlock-code = {
-        files.code = { };
-        runtimeInputs = [ pkgs.python3 ];
-        script = ''
-          python3 -c 'import secrets; print("".join(str(secrets.randbelow(10)) for _ in range(6)), end="")' > "$out"/code
-        '';
-      };
       voice-api-key = keyGen 32 // {
         files.key.restartUnits = [ "hermes-agent-voice.service" ];
       };
@@ -346,6 +436,7 @@ in
       };
       voice-gateway-ha.files.secret.restartUnits = [ "voice-gateway.service" ];
       voice-ntfy.files.publisher-token.restartUnits = [ "voice-gateway.service" ];
+      voice-desk-token.files.token.restartUnits = [ "voice-gateway.service" ];
     };
 
     users.users.${user} = {
@@ -355,6 +446,11 @@ in
     };
     users.groups.${user}.gid = uid;
     users.groups.voice-ask = { };
+
+    # Voice Unlock (./android) next to the Hermes phone apps: signed with
+    # the same clan key, https://hermes.davhau.com/apps/ (Obtainium).
+    services.hyperhermes.androidApps.apps.voice-unlock =
+      inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.voice-unlock-apk;
 
     systemd.services.voice-gateway = {
       description = "Voice PE -> hermes router (trusted mode, unlock)";
@@ -377,7 +473,6 @@ in
         Restart = "always";
         RestartSec = 5;
         LoadCredential = [
-          "voice-code:${vars.voice-unlock-code.files.code.path}"
           "voice-api-key:${vars.voice-api-key.files.key.path}"
           "infra-api-key:${vars.voice-infra-api-key.files.key.path}"
           "mcp-voice:${vars.voice-mcp-voice.files.key.path}"
@@ -386,6 +481,7 @@ in
           "ha-token:${vars.voice-ha-announce-token.files.token.path}"
           "ha-mcp-token:${vars.voice-ha-mcp-token.files.token.path}"
           "ha-secret:${vars.voice-gateway-ha.files.secret.path}"
+          "desk-token:${vars.voice-desk-token.files.token.path}"
           "oidc-secret:${config.hyper.oidc.clients.voice.secretFile}"
         ];
         NoNewPrivileges = true;
@@ -402,7 +498,11 @@ in
         MemoryDenyWriteExecute = true;
         SystemCallArchitectures = "native";
         CapabilityBoundingSet = "";
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
       };
     };
 
@@ -493,7 +593,9 @@ in
     networking.firewall.extraInputRules = ''
       iifname "ygg" ip6 saddr ${cmPiYgg} tcp dport ${toString cfg.haPort} accept
       iifname "ygg" ip6 saddr ${ediYgg} tcp dport ${toString cfg.webPort} accept
-    '';
+      ${lib.concatMapStrings (a: ''
+        iifname "ygg" ip6 saddr ${a} tcp dport ${toString cfg.deskPort} accept
+      '') deskYgg}'';
     networking.firewall.interfaces."ve-infra-space".allowedTCPPorts = [ cfg.mcpPort ];
 
     # Local users other than root never open the ygg listeners (they would
@@ -503,7 +605,7 @@ in
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
-          ip6 daddr ${somYgg} tcp dport { ${toString cfg.haPort}, ${toString cfg.webPort} } ct state new meta skuid != 0 reject with tcp reset
+          ip6 daddr ${somYgg} tcp dport { ${toString cfg.haPort}, ${toString cfg.webPort}, ${toString cfg.deskPort} } ct state new meta skuid != 0 reject with tcp reset
         }
       '';
     };

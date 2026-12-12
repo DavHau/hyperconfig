@@ -1,18 +1,22 @@
 """voice-gateway: routes Home Assistant Assist turns to hermes agents.
 
-Untrusted by default (the `voice` agent); trusted (the infra agent) after a
-passkey unlock (ntfy push -> pocket-id with forced re-authentication) or the
-voice-code challenge, bound to the satellite that asked, ended by 10 minutes
-without a request from it or by the agents' MCP tool voice_trusted_mode_off.
-See ./default.nix for the deployment and the threat notes.
+Untrusted by default (the `voice` agent); trusted (the infra agent) after an
+unlock request ("unlock") is confirmed by one of: the Voice Unlock phone app
+(fingerprint-gated Keystore signature), the one-time 6-digit code spoken back
+(shown on the phone, the desk bar and the Pebble), or the passkey link
+(ntfy push -> pocket-id with forced re-authentication). Bound to the
+satellite that asked, ended by 10 minutes without a request from it or by
+the agents' MCP tool voice_trusted_mode_off. See ./default.nix for the
+deployment and the threat notes, ./unlock.py for the crypto pieces.
 
-Three listeners (one aiohttp app each, so a path cannot be reached on the
+Four listeners (one aiohttp app each, so a path cannot be reached on the
 wrong port):
   ha   POST /v1/converse      Home Assistant's hermes_conversation entity
-  web  GET  /unlock/<id>, /code, /callback, POST /code/rotate  (via edi)
+  web  /unlock/<id>, /callback, /pair/<id>, /keys, /api/* (via edi)
+  desk GET  /v1/pending       the desk bar's code display (amy, bearer)
   mcp  POST /mcp              streamable-HTTP MCP, one tool, bearer per agent
 
-Never logged: the voice code, challenge positions, challenge answers.
+Never logged: codes, nonces, request ids, signatures, spoken code attempts.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from typing import Any, Awaitable, Callable, Optional
 from aiohttp import BasicAuth, ClientSession, ClientTimeout, web
 
 import fastpath
+import unlock as ul
 
 log = logging.getLogger("voice-gateway")
 # The agent session family of the current turn (None: the agent's own):
@@ -178,40 +183,17 @@ def spoken_seconds(text: str) -> float:
 AGENT_NOTE = {
     "voice": "You are the untrusted household voice agent; the session is "
     "not authenticated, anyone in the room may be speaking.",
-    "infra": "Trusted mode: Dave unlocked it with his fingerprint or his "
-    "voice code; requests come from his satellite. Destructive or "
+    "infra": "Trusted mode: Dave unlocked it with his fingerprint or a "
+    "one-time code; requests come from his satellite. Destructive or "
     "irreversible actions still need his explicit confirmation in his "
     "normal chat, not by voice.",
 }
-
-EN_DIGITS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
-DE_DIGITS = ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun"]
-DIGIT_WORDS: dict[str, int] = {w: i for i, w in enumerate(EN_DIGITS)}
-DIGIT_WORDS.update({w: i for i, w in enumerate(DE_DIGITS)})
-DIGIT_WORDS.update({"oh": 0, "for": 4, "to": 2, "too": 2, "ein": 1, "eine": 1,
-                    "zwo": 2, "funf": 5, "fuenf": 5, "won": 1})
-
 
 def normalize(text: str) -> str:
     t = unicodedata.normalize("NFC", text or "").lower().replace("’", "'")
     t = re.sub(r"\bwhat is\b", "whats", t).replace("what's", "whats")
     t = re.sub(r"[^\w\s]", " ", t)
     return " ".join(t.split())
-
-
-def parse_digit(norm: str) -> Optional[int]:
-    found = set()
-    for tok in norm.split():
-        if tok.isdigit() and len(tok) == 1:
-            found.add(int(tok))
-        elif tok in DIGIT_WORDS:
-            found.add(DIGIT_WORDS[tok])
-    return found.pop() if len(found) == 1 else None
-
-
-def spoken_positions(positions: list[int], language: str) -> str:
-    words = DE_DIGITS if (language or "").startswith("de") else EN_DIGITS
-    return ", ".join(words[p].capitalize() for p in positions) + "."
 
 
 def strip_markdown(text: str) -> str:
@@ -230,32 +212,42 @@ class AgentUnreachable(Exception):
 
 
 @dataclass
-class Challenge:
+class Request:
+    """One open unlock request ("unlock" on a known satellite). Confirmed by
+    the phone app's signature, the spoken code, or the passkey link; dies
+    on expiry, on maxCodeFails wrong codes, on deny, or when replaced."""
+    rid: str
     device: str
-    round: int
-    positions: list[int]
     created: float
-    language: str
+    expires: float
+    nonce: str
+    code: str
+    code_expires: float
+    code_fails: int = 0
+    sig_fails: int = 0
+    link_used: bool = False
 
 
 @dataclass
-class Pending:
-    """An unlock request (passkey path): the push carries its id."""
-    device: str
+class Pairing:
+    """A phone key waiting for Dave's passkey confirmation (/pair/<pid>)."""
+    challenge: str
     created: float
-    used: bool = False
+    key: Optional[dict] = None
 
 
 @dataclass
 class OidcFlow:
-    intent: str  # "unlock:<id>" | "code"
+    intent: str  # "unlock:<rid>" | "pair:<pid>"
     verifier: str
     nonce: str
     created: float
 
 
 @dataclass
-class CodeView:
+class ConfirmView:
+    """The pairing confirm page's one-time form token."""
+    pid: str
     created: float
 
 
@@ -269,13 +261,22 @@ class Gateway:
     announce: Optional[Callable[[str], Awaitable[None]]] = None
     verify_login: Optional[Callable[[str, OidcFlow, str], Awaitable[dict]]] = None
 
+    # (endpoint, body, headers) -> None: the UnifiedPush POST (tests mock it).
+    push: Optional[Callable[[str, bytes, dict], Awaitable[None]]] = None
+
     trusted_device: Optional[str] = None
     last_activity: float = 0.0
-    challenge: Optional[Challenge] = None
-    unlocks: dict[str, Pending] = field(default_factory=dict)
+    requests: dict[str, Request] = field(default_factory=dict)
     unlock_times: list[float] = field(default_factory=list)
     flows: dict[str, OidcFlow] = field(default_factory=dict)
-    views: dict[str, CodeView] = field(default_factory=dict)
+    pairings: dict[str, Pairing] = field(default_factory=dict)
+    pair_times: list[float] = field(default_factory=list)
+    views: dict[str, ConfirmView] = field(default_factory=dict)
+    enrolled: set = field(default_factory=set)
+    # Bumped (and `changed` set) whenever the open requests change: the
+    # desk long-poll waits for a generation other than the one it saw.
+    generation: int = 0
+    changed: Optional[asyncio.Event] = None
     state: dict = field(default_factory=dict)
     background: set = field(default_factory=set)
     # Conversation sessions per agent: a new Hermes session after
@@ -290,14 +291,22 @@ class Gateway:
         c = self.cfg
         self.idle = float(c.get("idleMinutes", 10)) * 60
         self.allowed = set(c.get("allowedDevices", []))
-        vc = c.get("voiceCode", {})
-        self.max_uses = int(vc.get("maxUses", 5))
-        self.max_fails = int(vc.get("maxFails", 2))
-        self.challenge_ttl = float(vc.get("challengeTtl", 30))
-        self.start_phrases = [normalize(p) for p in vc.get("startPhrases", ["what's on the list"])]
+        self.device_names = dict(c.get("deviceNames", {}))
+        u = c.get("unlock", {})
+        self.request_ttl = float(u.get("requestTtl", 90))
+        self.code_ttl = float(u.get("codeTtl", 60))
+        self.max_code_fails = int(u.get("maxCodeFails", 3))
+        # Wrong codes in total (any requests) before spoken codes lock until
+        # the next unlock by phone or passkey (persisted: a restart keeps it).
+        self.code_lock_fails = int(u.get("codeLockFails", 6))
+        self.max_sig_fails = int(u.get("maxSigFails", 3))
+        self.pair_ttl = float(u.get("pairTtl", 600))
+        self.pair_rate = u.get("pairRate", [5, 3600])
+        self.push_hosts = set(u.get("pushHosts", []))
+        self.trusted_roots = tuple(u.get("attestationRoots", []))
+        self.cancel_phrases = {normalize(p) for p in u.get("cancelPhrases", ["cancel", "abbrechen", "ยกเลิก"])}
         self.unlock_phrases = {normalize(p) for p in c.get("unlockPhrases", [])}
         self.off_phrases = {normalize(p) for p in c.get("offPhrases", [])}
-        self.unlock_ttl = float(c.get("unlockTtl", 120))
         self.rate_n, self.rate_window = c.get("unlockRate", [3, 600])
         self.state_path = Path(c["stateDir"]) / "state.json"
         f = c.get("followUp", {})
@@ -312,18 +321,28 @@ class Gateway:
         self.notify = self.notify or self._ntfy
         self.announce = self.announce or self._ha_announce
         self.verify_login = self.verify_login or self._oidc_verify
+        self.push = self.push or self._http_push
         self._load_state()
 
     # ---------------------------------------------------------------- state
     def _load_state(self) -> None:
-        if self.state_path.exists():
-            self.state = json.loads(self.state_path.read_text())
-        else:
-            seed = read_secret(self.cfg["voiceCode"]["seedFile"])
-            if not re.fullmatch(r"\d{6}", seed):
-                raise SystemExit("voice code seed is not 6 digits")
-            self.state = {"code": seed, "uses": 0, "fails": 0, "source": "seed"}
+        """state.json: the enrolled phone keys and the spoken-code strikes.
+        The old voice code's fields (code, uses, fails, source) are dropped
+        on the first start."""
+        st = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        keys = st.get("keys") if isinstance(st.get("keys"), dict) else {}
+        strikes = st.get("codeStrikes") if isinstance(st.get("codeStrikes"), int) else 0
+        self.state = {"version": 2, "keys": keys, "codeStrikes": strikes}
+        if st != self.state:
             self._save_state()
+
+    @property
+    def keys(self) -> dict:
+        return self.state["keys"]
+
+    @property
+    def code_locked(self) -> bool:
+        return self.state["codeStrikes"] >= self.code_lock_fails
 
     def _save_state(self) -> None:
         tmp = self.state_path.with_suffix(".tmp")
@@ -335,6 +354,14 @@ class Gateway:
     @property
     def trusted(self) -> bool:
         return self.trusted_device is not None
+
+    @staticmethod
+    def _loop_running() -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:  # a synchronous caller (tests): nothing to send on
+            return False
 
     def _spawn(self, coro) -> None:
         task = asyncio.ensure_future(coro)
@@ -348,10 +375,12 @@ class Gateway:
             log.warning("%s failed: %s", what, e)
 
     def notify_bg(self, title: str, message: str, **kw) -> None:
-        self._spawn(self._safe(self.notify(title, message, **kw), "ntfy"))
+        if self._loop_running():
+            self._spawn(self._safe(self.notify(title, message, **kw), "ntfy"))
 
     def announce_bg(self, message: str) -> None:
-        self._spawn(self._safe(self.announce(message), "announce"))
+        if self._loop_running():
+            self._spawn(self._safe(self.announce(message), "announce"))
 
     # ---------------------------------------------------------- trust state
     def enter_trusted(self, device: str, via: str) -> None:
@@ -373,16 +402,18 @@ class Gateway:
         now = self.clock()
         if self.trusted and now - self.last_activity >= self.idle:
             self.relock("idle")
-        if self.challenge and now - self.challenge.created > self.challenge_ttl:
-            self.challenge = None
-        for k, p in list(self.unlocks.items()):
-            if now - p.created > self.unlock_ttl + 60:
-                del self.unlocks[k]
+        for rid, r in list(self.requests.items()):
+            # A passkey login begun in time may finish 2 min later.
+            if now > r.expires + (120 if r.link_used else 0):
+                self._drop(rid, "expired")
         for k, f in list(self.flows.items()):
             if now - f.created > 300:
                 del self.flows[k]
+        for k, p in list(self.pairings.items()):
+            if now - p.created > self.pair_ttl:
+                del self.pairings[k]
         for k, v in list(self.views.items()):
-            if now - v.created > 60:
+            if now - v.created > 300:
                 del self.views[k]
 
     # ------------------------------------------------------------ the turn
@@ -418,8 +449,7 @@ class Gateway:
             cv.mode, cv.auto = True, 0
             log.info("conversation mode ON for %s", key)
             return self._reply(cv, "Okay, ich höre zu." if de else "Okay, I'm listening.", True)
-        pending_challenge = self.challenge is not None and self.challenge.device == device
-        if followup and is_filler(norm) and not pending_challenge:
+        if followup and is_filler(norm) and self.request_for(device) is None:
             # Empty or chatter on a reopened mic ends the chain, conversation
             # mode included: the agent is not asked, nothing is spoken.
             log.info("follow-up on %s was filler (%r): chain ended", key, text[:40])
@@ -452,14 +482,34 @@ class Gateway:
         norm = normalize(text)
         known = device is not None and device in self.allowed
 
-        ch = self.challenge
-        if ch is not None and device == ch.device:
-            return self._answer(ch, norm), False
+        req = self.request_for(device)
+        if req is not None:
+            digits, pure = ul.code_attempt(text)
+            if pure and len(digits) == 6:
+                if self.code_locked:
+                    return ("Spoken codes are locked after wrong codes. Approve on your phone, "
+                            "or with your passkey."), False
+                return self._check_code(req, digits)
+            if pure and 3 <= len(digits) <= 12:
+                # A misheard code: ask again, no attempt counted.
+                return f"I heard {len(digits)} digits. Please say the six digits again.", True
+            if len(digits) >= 6:
+                # Maybe the code inside a sentence: never to the agent (or
+                # its provider's transcript), no attempt counted, and the
+                # answer never depends on the code (no guessing oracle).
+                return "Please say only the six digits.", True
+            if norm in self.cancel_phrases or norm in self.unlock_phrases:
+                if norm in self.cancel_phrases:
+                    self._drop(req.rid, "cancelled by voice")
+                    return "Cancelled.", False
+                return "Check your phone, or tell me the code.", True
+        elif self.requests:
+            refused = self._void_codes_heard(text, "satellite")
+            if refused:
+                return refused, False
 
-        if known and self._is_start_phrase(norm):
-            return self._start_challenge(device, language), False
         if known and norm in self.unlock_phrases:
-            return await self._request_unlock(device), False
+            return await self._request_unlock(device)
 
         if self.trusted and device == self.trusted_device:
             self.last_activity = now
@@ -499,8 +549,11 @@ class Gateway:
     async def ask_untrusted(self, text: str) -> str:
         """One turn on the untrusted path for a speech front other than HA's
         (the Sophon bridge): fast path, else the voice agent. Never trusted
-        mode, never the unlock or voice-code phrases (those stay with the
+        mode, never the unlock phrases or spoken codes (those stay with the
         satellite's route)."""
+        refused = self._void_codes_heard(text, "Sophon")
+        if refused:
+            return refused
         reply = await self.fast_reply(text)
         if reply is not None:
             return reply
@@ -528,9 +581,6 @@ class Gateway:
             return f"error: weather service failed ({type(e).__name__})"
         return text or f"error: unknown place {place!r}"
 
-    def _is_start_phrase(self, norm: str) -> bool:
-        return any(p and p in norm and len(norm) <= len(p) + 12 for p in self.start_phrases)
-
     async def _ask(self, agent: str, text: str) -> tuple[str, bool]:
         task = asyncio.ensure_future(self.agent_call(agent, text))
         timeout = float(self.cfg.get("replyTimeout", 40))
@@ -547,103 +597,361 @@ class Gateway:
         task.add_done_callback(self.background.discard)
         return "I'm still working on that and will tell you when it's done.", False
 
-    # --------------------------------------------------- passkey unlock path
-    async def _request_unlock(self, device: str) -> str:
+    # ------------------------------------------------------ unlock requests
+    def request_for(self, device: Optional[str]) -> Optional[Request]:
+        now = self.clock()
+        for r in self.requests.values():
+            if r.device == device and now <= r.expires:
+                return r
+        return None
+
+    def device_name(self, device: str) -> str:
+        return self.device_names.get(device, "the voice satellite")
+
+    def _changed(self) -> None:
+        self.generation += 1
+        if self.changed is not None:
+            self.changed.set()
+            self.changed = asyncio.Event()
+
+    def _drop(self, rid: str, reason: str) -> None:
+        r = self.requests.pop(rid, None)
+        if r is None:
+            return
+        log.warning("unlock request for %s ended: %s", r.device, reason)
+        self._changed()
+        self.push_bg({"t": "done", "rid": rid, "reason": reason})
+
+    async def _request_unlock(self, device: str) -> tuple[str, bool]:
         if self.trusted:
-            return "Trusted mode is already on."
+            return "Trusted mode is already on.", False
         now = self.clock()
         self.unlock_times = [t for t in self.unlock_times if now - t < self.rate_window]
         if len(self.unlock_times) >= self.rate_n:
             log.warning("unlock request rate-limited")
-            return "Too many unlock requests. Try again later."
+            return "Too many unlock requests. Try again later.", False
         self.unlock_times.append(now)
-        uid = secrets.token_urlsafe(18)
-        self.unlocks[uid] = Pending(device=device, created=now)
-        url = f"{self.cfg['publicUrl']}/unlock/{uid}"
+        for rid, r in list(self.requests.items()):
+            if r.device == device:
+                self._drop(rid, "replaced")
+        rid = secrets.token_urlsafe(18)
+        req = Request(rid=rid, device=device, created=now, expires=now + self.request_ttl,
+                      nonce=secrets.token_urlsafe(24), code=f"{secrets.randbelow(10 ** 6):06d}",
+                      code_expires=now + self.code_ttl)
+        self.requests[rid] = req
+        self._changed()
         log.warning("unlock requested from device %s", device)
+        name = self.device_name(device)
+        pushed = await self._push_request(req)
+        url = f"{self.cfg['publicUrl']}/unlock/{rid}"
+        # The ntfy topic is not end-to-end encrypted: never the code here.
+        # The request id alone grants nothing (approve needs an enrolled
+        # key's signature), so the app's deep link may carry it.
+        actions = [{"action": "view", "label": "Passkey", "url": url, "clear": True}]
+        if self.keys:
+            actions.insert(0, {"action": "view", "label": "Fingerprint", "url": f"voiceunlock://approve/{rid}",
+                               "clear": True})
         try:
-            await self.notify("Voice unlock", "Tap Unlock to turn on trusted mode (fingerprint).",
-                              click=url, actions=[{"action": "view", "label": "Unlock", "url": url, "clear": True}],
-                              priority=5)
+            await self.notify(
+                "Voice unlock",
+                f"Admin access for {name}. " + ("Approve in Voice Unlock, or log in with your passkey."
+                                                if self.keys else "Tap to approve with your passkey."),
+                click=url, actions=actions, priority=3 if pushed else 5)
         except Exception as e:
             log.warning("ntfy failed: %s", e)
-            return "I could not reach your phone."
-        return "Check your phone."
+            if not pushed:
+                self._drop(rid, "no push channel")
+                return "I could not reach your phone.", False
+        return "Check your phone, or tell me the code.", True
 
-    def begin_unlock(self, uid: str) -> bool:
-        """GET /unlock/<id>: single use, valid unlockTtl seconds."""
-        p = self.unlocks.get(uid)
-        if p is None or p.used or self.clock() - p.created > self.unlock_ttl:
+    def _void_codes_heard(self, text: str, where: str) -> Optional[str]:
+        """An open code said where it does not work (another satellite,
+        the Sophon bridge): its request ends, so hearing whether it matched
+        is worth nothing, and the text never reaches an agent."""
+        digits = ul.spoken_digits(text)
+        if len(digits) < 6:
+            return None
+        hit = [r for r in list(self.requests.values()) if r.code in digits]
+        for r in hit:
+            self._drop(r.rid, f"code said at another {where}")
+            self.notify_bg("Voice unlock: code said elsewhere",
+                           f"The code for {self.device_name(r.device)} was said at another {where}; "
+                           "that request is void.", priority=4)
+        if hit:
+            return "That code is void here. Say unlock again at the satellite you want."
+        return None
+
+    def _check_code(self, req: Request, spoken: str) -> tuple[str, bool]:
+        now = self.clock()
+        if now > req.code_expires:
+            self._drop(req.rid, "code expired")
+            return "That code has expired. Say unlock again.", False
+        if hmac.compare_digest(spoken.encode(), req.code.encode()):
+            self._complete(req.rid, "code", announce=False)
+            return "Trusted mode on.", False
+        req.code_fails += 1
+        # Every wrong code counts towards the lock, however the request ends.
+        self.state["codeStrikes"] += 1
+        self._save_state()
+        log.warning("unlock code attempt failed (%d/%d) on %s", req.code_fails, self.max_code_fails, req.device)
+        if self.code_locked:
+            self._drop(req.rid, "spoken codes locked")
+            self.notify_bg("Voice unlock: spoken codes locked",
+                           f"{self.code_lock_fails} wrong codes since your last phone or passkey unlock "
+                           f"(latest from {self.device_name(req.device)}). "
+                           "Spoken codes are locked until you unlock by phone or passkey.", priority=5)
+            return "Wrong code. Spoken codes are now locked.", False
+        if req.code_fails >= self.max_code_fails:
+            self._drop(req.rid, "too many wrong codes")
+            self.notify_bg("Voice unlock: wrong codes",
+                           f"{self.max_code_fails} wrong codes from {self.device_name(req.device)}; "
+                           "the request was cancelled.", priority=5)
+            return "Wrong code. The request is cancelled.", False
+        return "Wrong code. Try again.", True
+
+    def _complete(self, rid: str, via: str, announce: bool = True) -> bool:
+        r = self.requests.pop(rid, None)
+        if r is None:
             return False
-        p.used = True
+        self.enter_trusted(r.device, via)
+        if via != "code" and self.state["codeStrikes"]:
+            # A strong factor (fingerprint, passkey) clears the strikes.
+            self.state["codeStrikes"] = 0
+            self._save_state()
+        for other, o in list(self.requests.items()):
+            if o.device == r.device:
+                self._drop(other, "unlocked")
+        self._changed()
+        self.push_bg({"t": "done", "rid": rid, "reason": "unlocked"})
+        if announce:
+            self.announce_bg("Trusted mode on.")
+        self.notify_bg("Trusted mode on", f"Unlocked by {via.split(':')[0]} for {self.device_name(r.device)}.")
         return True
 
-    def complete_unlock(self, uid: str) -> bool:
-        p = self.unlocks.pop(uid, None)
-        if p is None:
+    # ------------------------------------------------- phone app (approve)
+    def approve(self, rid: str, kid: str, sig: str) -> str:
+        """POST /approve: 'ok' | 'unknown' | 'expired' | 'bad-key' | 'bad-signature'."""
+        r = self.requests.get(rid) if isinstance(rid, str) else None
+        if r is None:
+            return "unknown"
+        if self.clock() > r.expires:
+            return "expired"
+        k = self.keys.get(kid) if isinstance(kid, str) else None
+        if k is None:
+            log.warning("approval with an unenrolled key")
+            return "bad-key"
+        msg = ul.approval_message(rid, r.nonce, r.device, int(r.expires), kid)
+        if not isinstance(sig, str) or not ul.verify_signature(k["spki"], msg, sig):
+            r.sig_fails += 1
+            log.warning("approval signature invalid (key %s, %d/%d)", kid, r.sig_fails, self.max_sig_fails)
+            if r.sig_fails >= self.max_sig_fails:
+                self._drop(rid, "too many bad signatures")
+            return "bad-signature"
+        k["lastUsed"] = int(self.clock())
+        self._save_state()
+        self._complete(rid, f"phone:{kid}")
+        return "ok"
+
+    def deny(self, rid: str) -> bool:
+        if isinstance(rid, str) and rid in self.requests:
+            self._drop(rid, "denied on the phone")
+            self.announce_bg("Unlock denied.")
+            return True
+        return False
+
+    def request_info(self, rid: str) -> Optional[dict]:
+        """What the app needs to sign (deep-link fallback without push)."""
+        r = self.requests.get(rid) if isinstance(rid, str) else None
+        if r is None or self.clock() > r.expires:
+            return None
+        return {"rid": rid, "nonce": r.nonce, "device": r.device, "deviceName": self.device_name(r.device),
+                "expires": int(r.expires), "created": int(r.created)}
+
+    def push_payload(self, r: Request, kid: str) -> dict:
+        out = {"t": "req", **(self.request_info(r.rid) or {}), "kid": kid, "code": r.code,
+               "codeExpires": int(r.code_expires)}
+        if self.code_locked:
+            out.pop("code")
+        return out
+
+    def push_bg(self, payload: dict) -> None:
+        if self._loop_running() and any(k.get("push") for k in self.keys.values()):
+            self._spawn(self._safe(self._push_all(lambda _kid: payload), "push"))
+
+    async def _push_request(self, r: Request) -> bool:
+        if not any(k.get("push") for k in self.keys.values()):
             return False
-        self.enter_trusted(p.device, "passkey")
-        # A fingerprint unlock re-enables the voice code after lockout.
-        if self.state.get("fails"):
-            self.state["fails"] = 0
-            self._save_state()
-        self.challenge = None
-        self.announce_bg("Trusted mode on.")
+        try:
+            return await self._push_all(lambda kid: self.push_payload(r, kid)) > 0
+        except Exception as e:
+            log.warning("push failed: %s", e)
+            return False
+
+    async def _push_all(self, payload: Callable[[str], dict]) -> int:
+        sent = 0
+        for kid, k in list(self.keys.items()):
+            p = k.get("push")
+            if not p:
+                continue
+            body = ul.webpush_encrypt(json.dumps(payload(kid)).encode(), p["p256dh"], p["auth"])
+            try:
+                await self.push(p["endpoint"], body, {"Content-Encoding": "aes128gcm", "TTL": "120",
+                                                      "Urgency": "high"})
+                sent += 1
+            except Exception as e:
+                log.warning("push to key %s failed: %s", kid, e)
+        return sent
+
+    def valid_push(self, p: Any) -> Optional[dict]:
+        """A push subscription from the app: https on an allowed host only
+        (the gateway POSTs there with its ntfy token)."""
+        if not isinstance(p, dict):
+            return None
+        ep, dh, auth = p.get("endpoint"), p.get("p256dh"), p.get("auth")
+        if not all(isinstance(x, str) and 0 < len(x) < 512 for x in (ep, dh, auth)):
+            return None
+        u = urllib.parse.urlsplit(ep)
+        if u.scheme != "https" or u.hostname not in self.push_hosts or u.username or u.port not in (None, 443):
+            return None
+        # ntfy's UnifiedPush endpoints: https://<host>/up<random>?up=1
+        # (?up=1 makes ntfy pass the binary body on base64-wrapped).
+        if not re.fullmatch(r"/up[A-Za-z0-9_-]{6,64}", u.path) or u.query != "up=1" or u.fragment:
+            return None
+        try:
+            if len(ul.unb64u(dh)) != 65 or len(ul.unb64u(auth)) != 16:
+                return None
+        except ValueError:
+            return None
+        return {"endpoint": ep, "p256dh": dh, "auth": auth}
+
+    def update_endpoint(self, body: dict) -> str:
+        """POST /key/endpoint: the app's new UnifiedPush endpoint, signed."""
+        kid = body.get("kid")
+        k = self.keys.get(kid) if isinstance(kid, str) else None
+        push = self.valid_push(body.get("push"))
+        ts = body.get("ts")
+        if k is None:
+            return "bad-key"
+        if push is None or not isinstance(ts, int) or abs(self.clock() - ts) > 300:
+            return "invalid"
+        msg = ul.endpoint_message(kid, push, ts)
+        if not ul.verify_signature(k["spki"], msg, str(body.get("sig", ""))):
+            return "bad-signature"
+        k["push"] = push
+        self._save_state()
+        log.warning("push endpoint updated for key %s", kid)
+        return "ok"
+
+    # ------------------------------------------------------------ pairing
+    def pair_start(self) -> Optional[tuple[str, str]]:
+        now = self.clock()
+        n, window = self.pair_rate
+        self.pair_times = [t for t in self.pair_times if now - t < window]
+        if len(self.pair_times) >= n:
+            return None
+        self.pair_times.append(now)
+        pid = secrets.token_urlsafe(18)
+        self.pairings[pid] = Pairing(challenge=ul.b64u(secrets.token_bytes(32)), created=now)
+        return pid, self.pairings[pid].challenge
+
+    def pair_submit(self, body: dict) -> tuple[str, Optional[dict]]:
+        pid = body.get("pid")
+        p = self.pairings.get(pid) if isinstance(pid, str) else None
+        if p is None or p.key is not None:
+            return "unknown", None
+        spki = body.get("spki")
+        name = str(body.get("name") or "phone")[:40]
+        try:
+            ul.load_public_key(spki)
+        except Exception:
+            return "invalid-key", None
+        raw_push = body.get("push") or {}
+        if not isinstance(raw_push, dict):
+            return "bad-push", None
+        # The signature covers the push subscription too: nobody can swap
+        # in their own endpoint between the phone and the gateway.
+        msg = ul.pair_message(pid, p.challenge, spki, raw_push)
+        if not ul.verify_signature(spki, msg, str(body.get("sig", ""))):
+            return "bad-signature", None
+        chain = body.get("attestation")
+        # Required: the hardware's word that the key is in the TEE/StrongBox
+        # and needs the fingerprint per use (Pixels under GrapheneOS always
+        # attest; the root, Google's or not, is recorded and shown).
+        if not (isinstance(chain, list) and chain):
+            return "bad-attestation", None
+        try:
+            att = {"present": True, **ul.parse_attestation([str(c) for c in chain[:8]], spki,
+                                                             ul.unb64u(p.challenge), self.trusted_roots)}
+        except Exception as e:
+            log.warning("pairing refused: attestation invalid (%s)", e)
+            return "bad-attestation", None
+        hw = att.get("hardwareEnforced", {})
+        # The hardware's own word on the key: it must need a strong
+        # biometric (userAuthType bit 2 = fingerprint) for every use.
+        if (hw.get("noAuthRequired") or not int(hw.get("userAuthType", 0)) & 2 or hw.get("authTimeout", 0)
+                or att.get("keymasterSecurityLevel") not in ("tee", "strongbox")):
+            log.warning("pairing refused: attested key does not require the fingerprint per use")
+            return "bad-attestation", None
+        push = self.valid_push(raw_push) if raw_push else None
+        if raw_push and push is None:
+            return "bad-push", None
+        p.key = {"spki": spki, "name": name, "attestation": att, "push": push}
+        log.warning("pairing submitted (key %s, %s)", ul.key_id(spki), att.get("keymasterSecurityLevel"))
+        return "ok", {"url": f"{self.cfg['publicUrl']}/pair/{pid}", "fingerprint": ul.fingerprint(spki),
+                      "kid": ul.key_id(spki)}
+
+    def pair_status(self, pid: str) -> str:
+        p = self.pairings.get(pid)
+        if p is not None:
+            return "waiting" if p.key is None else "submitted"
+        return "unknown"
+
+    def pair_confirm(self, pid: str) -> Optional[str]:
+        p = self.pairings.pop(pid, None)
+        if p is None or p.key is None:
+            return None
+        kid = ul.key_id(p.key["spki"])
+        self.keys[kid] = {**p.key, "created": int(self.clock())}
+        self._save_state()
+        self.enrolled.add(pid)
+        log.warning("phone key %s enrolled (%s)", kid, p.key["name"])
+        self.notify_bg("Voice unlock: phone enrolled",
+                       f"Key {ul.fingerprint(p.key['spki'])} ({p.key['name']}) can now approve admin access.",
+                       priority=4)
+        return kid
+
+    def remove_key(self, kid: str) -> bool:
+        if self.keys.pop(kid, None) is None:
+            return False
+        self._save_state()
+        log.warning("phone key %s removed", kid)
         return True
 
-    # ------------------------------------------------------ voice-code path
-    def voice_code_available(self) -> bool:
-        return self.state["fails"] < self.max_fails and self.state["uses"] < self.max_uses
+    # ------------------------------------------------ passkey unlock path
+    def begin_unlock(self, rid: str) -> bool:
+        """GET /unlock/<id>: single use, within the request's lifetime."""
+        r = self.requests.get(rid)
+        if r is None or r.link_used or self.clock() > r.expires:
+            return False
+        r.link_used = True
+        return True
 
-    def _start_challenge(self, device: str, language: str) -> str:
-        if self.trusted:
-            return "Trusted mode is already on."
-        if not self.voice_code_available():
-            log.warning("voice-code start refused (locked or expired)")
-            return "The list is empty."
-        positions = _rng.sample(range(1, 7), 2)
-        self.challenge = Challenge(device, 1, positions, self.clock(), language)
-        log.warning("voice-code challenge started")
-        return spoken_positions(positions, language)
+    def complete_unlock(self, rid: str) -> bool:
+        r = self.requests.get(rid)
+        # The login may finish after the request's own expiry: allow 2 min.
+        if r is None or not r.link_used or self.clock() > r.expires + 120:
+            return False
+        return self._complete(rid, "passkey")
 
-    def _answer(self, ch: Challenge, norm: str) -> str:
-        digit = parse_digit(norm)
-        if digit is None:
-            return spoken_positions(ch.positions, ch.language)
-        code = self.state["code"]
-        expected = sum(int(code[p - 1]) for p in ch.positions) % 10
-        if not hmac.compare_digest(str(digit), str(expected)):
-            self.challenge = None
-            self.state["fails"] += 1
-            self._save_state()
-            log.warning("voice-code attempt fail")
-            n = self.state["fails"]
-            msg = f"Wrong voice-code answer ({n}/{self.max_fails})."
-            if n >= self.max_fails:
-                msg += " Voice-code unlock is locked until the next fingerprint unlock."
-            self.notify_bg("Voice code: wrong answer", msg, priority=5)
-            return "No."
-        if ch.round == 1:
-            positions = _rng.sample(range(1, 7), 2)
-            self.challenge = Challenge(ch.device, 2, positions, self.clock(), ch.language)
-            return spoken_positions(positions, ch.language)
-        self.challenge = None
-        self.state["uses"] += 1
-        self._save_state()
-        log.warning("voice-code attempt ok")
-        self.enter_trusted(ch.device, "voice-code")
-        self.notify_bg("Trusted mode on", "Trusted mode unlocked by voice code.")
-        if self.state["uses"] >= self.max_uses:
-            self.notify_bg("Voice code: new code needed",
-                           f"Used {self.max_uses} times; open {self.cfg['publicUrl']}/code and generate a new code.")
-        return "Trusted mode on."
-
-    def rotate_code(self) -> str:
-        code = "".join(str(_rng.randrange(10)) for _ in range(6))
-        self.state.update(code=code, uses=0, fails=0, source="rotated")
-        self._save_state()
-        log.warning("voice code rotated")
-        return code
+    # --------------------------------------------------------------- desk
+    def pending_view(self) -> dict:
+        now = self.clock()
+        out = []
+        for r in sorted(self.requests.values(), key=lambda r: r.created):
+            if now <= r.expires and now <= r.code_expires and not self.code_locked:
+                out.append({"device": self.device_name(r.device), "code": r.code,
+                            "codeExpires": int(r.code_expires), "remaining": int(r.code_expires - now)})
+        return {"now": int(now), "generation": self.generation, "requests": out}
 
     # -------------------------------------------------------- MCP: lock tool
     def tool_lock(self, agent: str) -> str:
@@ -707,6 +1015,16 @@ class Gateway:
                               headers={"Authorization": f"Bearer {read_secret(n['tokenFile'])}"}) as r:
                 if r.status != 200:
                     raise RuntimeError(f"ntfy HTTP {r.status}")
+
+    async def _http_push(self, endpoint: str, body: bytes, headers: dict) -> None:
+        """UnifiedPush to the app via ntfy (its endpoint is a topic there;
+        the gateway's ntfy token may only write the up* topics)."""
+        n = self.cfg["ntfy"]
+        async with ClientSession(timeout=ClientTimeout(total=15)) as s:
+            async with s.post(endpoint, data=body, allow_redirects=False,
+                              headers={**headers, "Authorization": f"Bearer {read_secret(n['tokenFile'])}"}) as r:
+                if r.status not in (200, 201, 202):
+                    raise RuntimeError(f"push HTTP {r.status}")
 
     async def _ha_announce(self, message: str) -> None:
         h = self.cfg["ha"]
@@ -805,17 +1123,38 @@ def page(body: str, status: int = 200) -> web.Response:
     return web.Response(text=PAGE.format(body=body), status=status, content_type="text/html", headers=HEADERS)
 
 
-def code_page(code: str, token: str) -> web.Response:
-    return page(f"""<h1>Voice code</h1><div id=c class=code>{html.escape(code)}</div>
-<p class=m id=t>Hidden in 60 s.</p>
-<form method=post action="/code/rotate"><input type=hidden name=t value="{html.escape(token)}">
-<button>Generate new code</button></form>
-<script>let n=60;const t=setInterval(()=>{{n--;document.getElementById('t').textContent='Hidden in '+n+' s.';
-if(n<=0){{clearInterval(t);document.body.innerHTML='<p>Hidden.</p>';}}}},1000);</script>""")
+def confirm_page(gw: Gateway, token: str, pid: str) -> web.Response:
+    p = gw.pairings.get(pid)
+    if p is None or p.key is None:
+        return page("<h1>Expired</h1><p>Start the pairing in the app again.</p>", 410)
+    k = p.key
+    att = k["attestation"]
+    level = html.escape(str(att.get("keymasterSecurityLevel", "none"))) if att.get("present") else "none"
+    boot = html.escape(str(att.get("hardwareEnforced", {}).get("verifiedBootState", "?")))
+    root = "Google" if att.get("rootTrusted") else ("unknown" if att.get("present") else "-")
+    return page(f"""<h1>Pair phone</h1><p>{html.escape(k['name'])}</p>
+<div class=code>{html.escape(ul.fingerprint(k['spki']))}</div>
+<p class=m>Compare with the code in the Voice Unlock app.<br>Key storage: {level}, boot: {boot}, attestation root: {root}</p>
+<form method=post action="/pair/confirm"><input type=hidden name=t value="{html.escape(token)}">
+<button>Allow this phone to unlock</button></form>""")
+
+
+def keys_page(gw: Gateway, token: str) -> web.Response:
+    rows = "".join(
+        f"""<li>{html.escape(k['name'])} <code>{html.escape(ul.fingerprint(k['spki']))}</code>
+<form method=post action="/keys/remove" style="display:inline"><input type=hidden name=t value="{html.escape(token)}">
+<input type=hidden name=k value="{html.escape(kid)}"><button>Remove</button></form></li>"""
+        for kid, k in gw.keys.items()) or "<li>none</li>"
+    return page(f"<h1>Phones that can unlock</h1><ul style='list-style:none;padding:0'>{rows}</ul>")
 
 
 def web_app(gw: Gateway) -> web.Application:
-    app = web.Application(client_max_size=4096)
+    """Public through edi (voice.davhau.com). Browser pages (passkey login
+    first) and the phone app's JSON API: approve and endpoint updates
+    carry an enrolled key's signature, a pairing counts only after the
+    passkey confirm; deny needs only the request id (it can only end a
+    request, never grant one)."""
+    app = web.Application(client_max_size=32 * 1024)
     cookie = "__Host-vg_state"
 
     def redirect_to_login(intent: str) -> web.Response:
@@ -824,18 +1163,34 @@ def web_app(gw: Gateway) -> web.Application:
         r.set_cookie(cookie, state, max_age=300, secure=True, httponly=True, samesite="Lax", path="/")
         return r
 
+    def j(data: dict, status: int = 200) -> web.Response:
+        return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+
+    async def body_of(req) -> dict:
+        try:
+            b = await req.json()
+        except Exception:
+            return {}
+        return b if isinstance(b, dict) else {}
+
     async def index(_req):
-        return page('<h1>Voice</h1><p><a class=b href="/code">Show voice code</a></p>'
-                    '<p class=m>Every view asks for your fingerprint.</p>')
+        return page('<h1>Voice</h1><p><a class=b href="/keys">Phones that can unlock</a></p>'
+                    '<p class=m>Asks for your passkey.</p>')
 
     async def unlock(req):
-        uid = req.match_info["uid"]
-        if not gw.begin_unlock(uid):
+        rid = req.match_info["uid"]
+        if not gw.begin_unlock(rid):
             return page("<h1>Expired</h1><p>This unlock link is used or expired. Say “unlock” again.</p>", 410)
-        return redirect_to_login(f"unlock:{uid}")
+        return redirect_to_login(f"unlock:{rid}")
 
-    async def code(_req):
-        return redirect_to_login("code")
+    async def pair_page(req):
+        pid = req.match_info["pid"]
+        if gw.pair_status(pid) != "submitted":
+            return page("<h1>Expired</h1><p>Start the pairing in the app again.</p>", 410)
+        return redirect_to_login(f"pair:{pid}")
+
+    async def keys(_req):
+        return redirect_to_login("keys")
 
     async def callback(req):
         state = req.query.get("state", "")
@@ -848,35 +1203,130 @@ def web_app(gw: Gateway) -> web.Application:
             await gw.verify_login(req.query["code"], flow, state)
         except Exception as e:
             log.warning("login refused: %s", e)
-            return page("<h1>Refused</h1><p>A fresh fingerprint login as Dave is required.</p>", 403)
+            return page("<h1>Refused</h1><p>A fresh passkey login as Dave is required.</p>", 403)
         if flow.intent.startswith("unlock:"):
             if gw.complete_unlock(flow.intent.split(":", 1)[1]):
                 return page("<h1>Trusted mode on</h1><p class=m>Ends after 10 minutes without a request, "
                             "or when you say you are done.</p>")
             return page("<h1>Expired</h1>", 410)
-        if flow.intent == "code":
-            token = secrets.token_urlsafe(24)
-            gw.views[token] = CodeView(gw.clock())
-            log.warning("voice code shown")
-            return code_page(gw.state["code"], token)
+        token = secrets.token_urlsafe(24)
+        if flow.intent.startswith("pair:"):
+            pid = flow.intent.split(":", 1)[1]
+            gw.views[token] = ConfirmView(pid, gw.clock())
+            return confirm_page(gw, token, pid)
+        if flow.intent == "keys":
+            gw.views[token] = ConfirmView("keys", gw.clock())
+            return keys_page(gw, token)
         return page("<h1>?</h1>", 400)
 
-    async def rotate(req):
-        data = await req.post()
-        token = str(data.get("t", ""))
+    def take_view(token: str) -> Optional[ConfirmView]:
         v = gw.views.pop(token, None)
-        if v is None or gw.clock() - v.created > 60:
-            return page("<h1>Expired</h1><p>Open “Show voice code” again.</p>", 403)
-        new = gw.rotate_code()
-        token = secrets.token_urlsafe(24)
-        gw.views[token] = CodeView(gw.clock())
-        return code_page(new, token)
+        if v is None or gw.clock() - v.created > 300:
+            return None
+        return v
 
+    async def pair_confirm(req):
+        data = await req.post()
+        v = take_view(str(data.get("t", "")))
+        if v is None or v.pid == "keys" or gw.pair_confirm(v.pid) is None:
+            return page("<h1>Expired</h1><p>Start the pairing in the app again.</p>", 403)
+        return page("<h1>Phone paired</h1><p class=m>It can now approve admin access with your fingerprint.</p>")
+
+    async def keys_remove(req):
+        data = await req.post()
+        v = take_view(str(data.get("t", "")))
+        if v is None or v.pid != "keys":
+            return page("<h1>Expired</h1>", 403)
+        gw.remove_key(str(data.get("k", "")))
+        token = secrets.token_urlsafe(24)
+        gw.views[token] = ConfirmView("keys", gw.clock())
+        return keys_page(gw, token)
+
+    # ---- the phone app's API (JSON)
+    async def api_pair_start(_req):
+        r = gw.pair_start()
+        if r is None:
+            return j({"error": "rate-limited"}, 429)
+        return j({"pid": r[0], "challenge": r[1]})
+
+    async def api_pair_submit(req):
+        status, info = gw.pair_submit(await body_of(req))
+        return j({"status": status, **(info or {})}, 200 if status == "ok" else 400)
+
+    async def api_pair_status(req):
+        pid = req.match_info["pid"]
+        st = gw.pair_status(pid)
+        if st == "unknown" and pid in gw.enrolled:
+            st = "enrolled"
+        return j({"status": st})
+
+    async def api_request(req):
+        info = gw.request_info(req.match_info["rid"])
+        if info is None:
+            return j({"error": "unknown"}, 404)
+        return j(info)
+
+    async def api_approve(req):
+        b = await body_of(req)
+        st = gw.approve(b.get("rid"), b.get("kid"), b.get("sig"))
+        return j({"status": st}, 200 if st == "ok" else 403 if st in ("bad-key", "bad-signature") else 410)
+
+    async def api_deny(req):
+        b = await body_of(req)
+        # Deny needs no signature: it only ever cancels (anyone holding the
+        # request id could only stop an unlock, never start one).
+        return j({"status": "ok" if gw.deny(b.get("rid")) else "unknown"})
+
+    async def api_endpoint(req):
+        st = gw.update_endpoint(await body_of(req))
+        return j({"status": st}, 200 if st == "ok" else 400)
+
+    rid_re = r"{rid:[A-Za-z0-9_-]{16,64}}"
     app.router.add_get("/", index)
     app.router.add_get(r"/unlock/{uid:[A-Za-z0-9_-]{16,64}}", unlock)
-    app.router.add_get("/code", code)
+    app.router.add_get(r"/pair/{pid:[A-Za-z0-9_-]{16,64}}", pair_page)
+    app.router.add_post("/pair/confirm", pair_confirm)
+    app.router.add_get("/keys", keys)
+    app.router.add_post("/keys/remove", keys_remove)
     app.router.add_get("/callback", callback)
-    app.router.add_post("/code/rotate", rotate)
+    app.router.add_post("/api/pair/start", api_pair_start)
+    app.router.add_post("/api/pair/submit", api_pair_submit)
+    app.router.add_get(r"/api/pair/{pid:[A-Za-z0-9_-]{16,64}}", api_pair_status)
+    app.router.add_get("/api/request/" + rid_re, api_request)
+    app.router.add_post("/api/approve", api_approve)
+    app.router.add_post("/api/deny", api_deny)
+    app.router.add_post("/api/endpoint", api_endpoint)
+    return app
+
+
+def desk_app(gw: Gateway, secret: Callable[[], str]) -> web.Application:
+    """GET /v1/pending[?since=<generation>&wait=<s>]: the open requests'
+    codes for the desk bar (amy). Bearer-only, served on som's ygg address
+    and admitted from amy's only. With since = the current generation the
+    answer waits (up to wait s) until a request opens or ends."""
+    app = web.Application(client_max_size=1024)
+
+    async def pending(req):
+        if not _bearer_ok(req, secret()):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            wait = min(55.0, max(0.0, float(req.query.get("wait", "0"))))
+            since = int(req.query.get("since", "-1"))
+        except ValueError:
+            wait, since = 0.0, -1
+        gw.tick()
+        if wait and since == gw.generation:
+            if gw.changed is None:
+                gw.changed = asyncio.Event()
+            try:
+                await asyncio.wait_for(gw.changed.wait(), wait)
+            except asyncio.TimeoutError:
+                pass
+            gw.tick()
+        view = gw.pending_view()
+        return web.json_response(view, headers={"Cache-Control": "no-store"})
+
+    app.router.add_get("/v1/pending", pending)
     return app
 
 
@@ -1098,12 +1548,14 @@ async def main(cfg_path: str) -> None:
             log.warning("OIDC discovery failed (%s), retrying", e)
             await asyncio.sleep(10)
     gw = Gateway(cfg)
+    gw.changed = asyncio.Event()
     if cfg.get("fastPath"):
         gw.fast = await make_fastpath(cfg["fastPath"])
     runners = []
     apps = {
         "ha": ha_app(gw, lambda: read_secret(cfg["haSecretFile"])),
         "web": web_app(gw),
+        "desk": desk_app(gw, lambda: read_secret(cfg["deskSecretFile"])),
         "mcp": mcp_app(gw, lambda: {a: read_secret(p) for a, p in cfg["mcpTokens"].items()}),
     }
     for name, app in apps.items():
