@@ -195,6 +195,26 @@
       "recipe": "rebase the patches and re-record deps-hermes-relay.json as hyperhermes/pkgs/android-apps/README.md (Updating) says; build ./hyperhermes#checks.x86_64-linux.android-apps."
     },
 
+    {
+      "id": "nix-index-database",
+      "file": "hyperhermes/modules/core/software/nix-index-db.nix",
+      "follow": true,
+      "version": "^  version = \"(?P<v>[^\"]+)\";",
+      "upstream": { "type": "github-tag", "repo": "nix-community/nix-index-database", "tag": "^(?P<v>\\d{4}-\\d{2}-\\d{2}-\\d{6})$" },
+      "fetch": { "type": "url", "url": "https://github.com/nix-community/nix-index-database/releases/download/{v}/index-x86_64-linux" },
+      "hash": "  hash = \"(?P<h>[^\"]+)\";",
+      "recipe": "a weekly upstream release (data only, nothing to read): the agents' nix-locate and comma database. Gate: nixpkgs-bump-nix build -L --no-link ./hyperhermes#checks.x86_64-linux.software."
+    },
+    {
+      "id": "flake-registry",
+      "file": "hyperhermes/modules/core/software/flake-registry.nix",
+      "follow": true,
+      "version": "^  rev = \"(?P<v>[0-9a-f]{40})\";",
+      "upstream": { "type": "github-branch", "repo": "NixOS/flake-registry", "branch": "master" },
+      "fetch": { "type": "url", "url": "https://raw.githubusercontent.com/NixOS/flake-registry/{v}/flake-registry.json" },
+      "hash": "  hash = \"(?P<h>[^\"]+)\";",
+      "recipe": "the global flake registry as a store file (nix.settings.flake-registry on hosts with hermes agents): read the diff of flake-registry.json for redirected or new names. Gate: nixpkgs-bump-nix build -L --no-link ./hyperhermes#checks.x86_64-linux.software."
+    },
     { "id": "nixpkgs-android-apps", "file": "hyperhermes/flake.nix", "follow": false,
       "reason": "the phone apps' own nixpkgs, pinned by rev: it moves only together with their gradle lock files (hyperhermes/pkgs/android-apps/README.md, Updating), with the hermes-mobile/hermes-relay pins" },
     { "id": "t3code-spdx", "file": "pkgs/t3code/unwrapped.nix", "follow": false,

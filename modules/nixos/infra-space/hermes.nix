@@ -197,6 +197,8 @@ let
   allowedSkills = map (s: s.passthru.skillName) (nixSkills ++ cfg.extraSkills) ++ [
     "systematic-debugging"
     "codebase-inspection"
+    # hyperhermes core's, in every agent's skill roots
+    config.services.hyperhermes.software.skill.passthru.skillName
   ];
   # The bundled skills of the package in use, by the name hermes disables
   # them by: the frontmatter `name:`, else the directory's
@@ -374,7 +376,9 @@ in
       allowed = allowedSkills;
       essential = essentialSkills;
       bundled = bundledSkills;
-      nix = map (s: s.passthru.skillName) (nixSkills ++ cfg.extraSkills);
+      nix = map (s: s.passthru.skillName) (
+        nixSkills ++ cfg.extraSkills ++ [ config.services.hyperhermes.software.skill ]
+      );
     };
   };
 

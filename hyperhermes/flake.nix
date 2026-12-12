@@ -191,6 +191,9 @@
         compaction = import ./checks/compaction { inherit pkgs self; };
         # services.hyperhermes.hardening, with io_uring off host-wide.
         hardening = import ./checks/hardening { inherit pkgs self; };
+        # getting-software: the skill in every agent's roots, and nix
+        # shell/run, nix-locate and comma working from an agent, offline.
+        software = import ./checks/software { inherit pkgs self; };
         # agents.<name>.paused: switches exit 0, the others' user units
         # still reload, a paused agent's units and manager stay down.
         paused = import ./checks/paused { inherit pkgs self; };

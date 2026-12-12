@@ -25,6 +25,9 @@
 #   - messages from another agent into a chat session only from root, framed
 #     as never the owner's (agent-notify.nix).
 #
+# Every agent also gets the getting-software skill and the nix setup it
+# relies on (software.nix): software without root.
+#
 # A switch restarts every agent onto the new package; runtime-check.nix
 # reports a process left on another one.
 #
@@ -54,5 +57,6 @@ in
     ./agent-notify.nix
     ./paused.nix
     ./runtime-check.nix
+    ./software.nix
   ];
 }
