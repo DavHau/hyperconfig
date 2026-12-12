@@ -17,6 +17,10 @@ in {
     port = 8083;
     frontendScheme = "https";
     frontendHostname = "tasks.davhau.com";
+    # No self-signup on the public tasks.davhau.com (vikunja's default is
+    # on: anyone could create a local account). Accounts come from
+    # pocket-id (OIDC logins are not gated by this) or an invite link.
+    settings.service.enableregistration = false;
     settings.auth = {
       local.enabled = true;
       openid = {

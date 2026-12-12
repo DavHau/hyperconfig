@@ -110,7 +110,7 @@ let
   cfg = config.hyper.yggdrasil;
 in
 {
-  imports = [ ./peers.nix ];
+  imports = [ ./peers.nix ./allowed-keys.nix ];
 
   options.hyper.yggdrasil.noTransit = lib.mkOption {
     type = lib.types.bool;

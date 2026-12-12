@@ -231,6 +231,7 @@ in {
               module.input = "clan-core";
               roles.default.settings.networks.home = {};
               roles.default.tags.wifi-home = {};
+              roles.default.extraModules = [ ../nixos/wifi-secrets-mode.nix ];
             };
             nix-cache = {
               module.name = "nix-cache";
