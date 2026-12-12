@@ -8,10 +8,12 @@
 #   - nginx: a Host allowlist on `port` (anything else, DNS-rebinding
 #     names included, is dropped with 444 by a default_server), the
 #     disabled handlers refused at the front too, and /graphql only as GET
-#     (playground; gqlgen's GET transport refuses mutations) or POST with
-#     Content-Type application/json: a cross-site page can send
-#     multipart/form-data or text/plain without a CORS preflight
-#     (gqlgen's MultipartForm transport would execute it), JSON needs one.
+#     (bitmagnet 0.10 serves the playground page there; gqlgen only sits on
+#     POST) or POST with Content-Type application/json: a cross-site page
+#     can send multipart/form-data or text/plain without a CORS preflight
+#     (gqlgen's MultipartForm transport would execute it), JSON needs one,
+#     and that preflight (OPTIONS) is refused with 415, so the CORS origin
+#     below is a second layer only (the web UI is same-origin).
 #   - serviceConfig: hardening on top of nixpkgs' sandbox.
 { lib }:
 {
@@ -78,8 +80,10 @@
             proxyWebsockets = true;
           };
           "~* ^/(debug|metrics|import)".return = "404";
-          # Websocket upgrades (GET) pass: gorilla's default origin check
-          # (Origin host == Host) refuses cross-site ones.
+          # GET /graphql is bitmagnet's playground page, never gqlgen, so a
+          # browser websocket upgrade (always GET) can't reach the
+          # Websocket transport (live: upgrades with any Origin get 200,
+          # the page, not 101).
           "/graphql" = {
             proxyPass = "http://${backend}";
             proxyWebsockets = true;

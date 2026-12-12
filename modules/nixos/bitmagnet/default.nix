@@ -82,9 +82,9 @@ in
       description = "bitmagnet's own HTTP listener on 127.0.0.1.";
     };
     quota = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "[0-9]+[KMGTP]";
       default = "100G";
-      description = "ZFS quota of `dataset`, set at every start of bitmagnet-storage.";
+      description = "ZFS quota of `dataset` (a size like 100G; never `none`), set at every start of bitmagnet-storage.";
     };
     hostNames = lib.mkOption {
       type = lib.types.nonEmptyListOf lib.types.str;
@@ -112,12 +112,13 @@ in
           name = "bitmagnet";
         };
         http_server.local_address = backend;
-        # Crawler concurrency (default 10). Measured at 3: ~140 torrents/min
-        # on ~3% of one core and 290 MB, i.e. bound by concurrency, not by
-        # resources (and by having no inbound DHT port behind Mullvad). 30
-        # for faster discovery; the unit's low weights keep it behind
-        # everything else on som.
-        dht_crawler.scaling_factor = 30;
+        # Crawler concurrency (default 10). Measured (som, behind Mullvad, no
+        # inbound DHT port): 3 -> ~145 torrents/min on ~3% of a core; 30 ->
+        # ~650/min; 100 -> ~900-2000/min, conntrack ~20-40k of 262k, ~230 MB,
+        # searx through the same tunnel unaffected. Bound by concurrency,
+        # not resources; the unit's low weights keep it behind everything
+        # else on som.
+        dht_crawler.scaling_factor = 100;
       };
     };
     services.postgresql.enable = true;
