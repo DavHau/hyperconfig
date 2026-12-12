@@ -90,7 +90,9 @@ let
   # (the adapter's `.hermes-pkg-hash`: first 16 hex of package.json's
   # sha256) tells the adapter the deps match, so it runs this read-only
   # tree in place and never npm-installs (patch
-  # hermes-whatsapp-packaged-bridge.patch).
+  # hermes-whatsapp-packaged-bridge.patch). A customised bridge in
+  # ~/.hermes/scripts/whatsapp-bridge is ignored now (upstream overwrote
+  # that mirror anyway); point `whatsapp.bridge_script` in config at it.
   whatsappBridgeSrc = "${hermes-agent}/scripts/whatsapp-bridge";
   whatsappBridgeDeps = hermesPkgs.importNpmLock.buildNodeModules {
     npmRoot = whatsappBridgeSrc;
