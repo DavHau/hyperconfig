@@ -1,11 +1,11 @@
 { pkgs, inputs, ... }:
 let
-  version = "2.10.2";
+  version = "2.10.3";
 
   src = pkgs.fetchFromGitHub {
     owner = "DavHau";
     repo = "fish-ai";
-    rev = "main";
+    rev = "75277688ba73c284002cb705dc8c7834244ab43d";
     hash = "sha256-DFTws/0dgUqoq9epujAbFvSjw57BRIxKJAU4+ScklUc=";
   };
 
