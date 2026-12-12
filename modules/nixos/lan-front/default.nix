@@ -18,7 +18,18 @@
 #     (`__Host-lan-front`), so a login is per site. Any pocket-id account
 #     gets in: the client's group `lan-front` is given to every declared
 #     user (modules/flake-parts/nixosConfigurations.nix); pocket-id needs a
-#     group, or a client admits everyone, the unenrolled included.
+#     group, or a client admits everyone, the unenrolled included; the
+#     proxy checks that group in the ID token's `groups` claim too
+#     (allowed-group), so losing it on the issuer side fails closed.
+#   - Both: hyperhermes exposure's Fetch Metadata gate on every vhost
+#     (LAN port and public): a browser request from another site is 403
+#     unless it is a top-level GET navigation, so a web page a LAN visitor
+#     opens cannot drive the unauthenticated LAN port (CSRF). Clients that
+#     send no Sec-Fetch-* headers (agents' curl, Torznab clients) and the
+#     services' own same-origin web UIs pass. Refusals (gate, per-site
+#     allowlists) answer in nginx's rewrite phase, before the public
+#     login: an anonymous visitor can tell refused paths (403/404/415)
+#     from gated ones (307); accepted, the allowlists are public code.
 #     A/AAAA records like pds.davhau.com's (sgp's forwarded IPv4, som's
 #     own IPv6) and a DNS-01 certificate (hyperhermes exposure's helpers).
 {
@@ -34,6 +45,8 @@ let
   publicHosts = import ./public-hosts.nix;
   render = import ./vhosts.nix { inherit lib; };
   clientId = "lan-front";
+  # The client's allowedGroups in modules/flake-parts/nixosConfigurations.nix.
+  group = "lan-front";
   socket = "/run/oauth2-proxy-lan-front.sock";
   publicSites = lib.filterAttrs (_: s: s.publicHost != null) cfg.sites;
   anyPublic = publicSites != { };
@@ -58,6 +71,9 @@ let
     reverse-proxy = "true";
     trusted-proxy-ip = "127.0.0.1";
     oidc-email-claim = "preferred_username";
+    scope = "openid email profile groups";
+    oidc-groups-claim = "groups";
+    allowed-group = group;
     insecure-oidc-allow-unverified-email = "true";
     code-challenge-method = "S256";
     skip-provider-button = "true";
@@ -110,6 +126,10 @@ in
             message = "hyper.lanFront.hostNames is empty.";
           }
           {
+            assertion = exposure.enable;
+            message = "hyper.lanFront needs services.hyperhermes.exposure (its Fetch Metadata gate).";
+          }
+          {
             assertion = lib.allUnique ports;
             message = "hyper.lanFront.sites: two sites share a port.";
           }
@@ -119,6 +139,7 @@ in
           message = "hyper.lanFront.sites.${n}.publicHost must be publicHosts.${n} in modules/nixos/lan-front/public-hosts.nix (the pocket-id callbacks).";
         }) cfg.sites;
 
+        services.hyperhermes.exposure.fetchMetadataGate.virtualHosts = lib.attrNames cfg.sites;
         services.nginx = {
           enable = true;
           virtualHosts = lib.mkMerge (

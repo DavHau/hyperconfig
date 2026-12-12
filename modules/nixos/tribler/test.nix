@@ -5,7 +5,8 @@
 # Covered: the read/search allowlist passes with the key injected
 # server-side (a client's own key and cookie are replaced/stripped);
 # downloads, settings, files, shutdown, torrentinfo, createtorrent, tags,
-# upgrades are 403; Host allowlist (444 otherwise); the public vhost sends
+# upgrades and the per-torrent health check (it starts swarm work) are
+# 403; the Fetch Metadata gate on both vhosts; Host allowlist (444 otherwise); the public vhost sends
 # a request without session to the pocket-id login and passes one with a
 # session, with the same 403s. Tribler itself (and its egress) is checked
 # live after a deploy.
@@ -41,6 +42,15 @@ pkgs.testers.runNixOSTest {
   name = "tribler";
   globalTimeout = 600;
   containers.som = {
+    # The Fetch Metadata gate as ../lan-front applies it (LAN + public vhost).
+    imports = [ ../../../hyperhermes/modules/exposure.nix ];
+    services.hyperhermes.exposure = {
+      enable = true;
+      fetchMetadataGate.virtualHosts = [
+        "tribler"
+        "tribler-public"
+      ];
+    };
     networking.firewall.enable = false;
     services.nginx = {
       enable = true;
@@ -72,7 +82,6 @@ pkgs.testers.runNixOSTest {
         ("GET", "/api/metadata/search/local?fts_text=ubuntu&first=1&last=5"),
         ("GET", "/api/metadata/search/completions?q=ubu"),
         ("GET", "/api/metadata/torrents/popular"),
-        ("GET", "/api/metadata/torrents/" + "a" * 40 + "/health"),
         ("PUT", "/api/search/remote?fts_text=ubuntu"),
         ("GET", "/api/statistics/tribler"),
         ("GET", "/api/statistics/ipv8"),
@@ -95,6 +104,7 @@ pkgs.testers.runNixOSTest {
         ("PUT", "/api/torrentinfo/file"),
         ("POST", "/api/createtorrent"),
         ("PUT", "/api/metadata/torrents/" + "a" * 40 + "/tags"),
+        ("GET", "/api/metadata/torrents/" + "a" * 40 + "/health?timeout=99999"),
         ("POST", "/api/versioning/upgrade"),
         ("PUT", "/api/statistics/dirspace"),
         ("GET", "/api/events/info"),
@@ -139,5 +149,17 @@ pkgs.testers.runNixOSTest {
         for m, p in refused[:6]:
             c = code(f"-X {m} {ph} {ok} '{pub}{p}'")
             assert c == "403", (m, p, c)
+
+    with subtest("Fetch Metadata gate: cross-site browser requests 403, no headers / same-origin / navigation pass"):
+        for base, hh in [(lan, "-H 'Host: som.lan'"), (pub, ph + " " + ok)]:
+            p = "/api/statistics/tribler"
+            assert code(f"{hh} '{base}{p}'") == "200", ("no Sec-Fetch", base)
+            assert code(f"{hh} -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' '{base}{p}'") == "200", ("same-origin", base)
+            assert code(f"{hh} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' '{base}{p}'") == "200", ("navigate", base)
+            for mode, dest, extra in [("no-cors", "image", ""), ("cors", "empty", ""), ("navigate", "document", "-X POST"), ("navigate", "iframe", "")]:
+                c = code(f"{hh} {extra} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: {mode}' -H 'Sec-Fetch-Dest: {dest}' '{base}{p}'")
+                assert c == "403", (base, mode, dest, extra, c)
+                c = code(f"{hh} {extra} -H 'Sec-Fetch-Site: same-site' -H 'Sec-Fetch-Mode: {mode}' -H 'Sec-Fetch-Dest: {dest}' '{base}{p}'")
+                assert c == "403", ("same-site", base, mode, dest, extra, c)
   '';
 }

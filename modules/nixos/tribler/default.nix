@@ -6,16 +6,25 @@
 #
 #   - What runs: the content discovery community (popularity gossip of
 #     torrent health and remote search: what fills Tribler's metadata
-#     store), the torrent checker (feeds that gossip), the DHT discovery
-#     community and libtorrent's DHT (metainfo lookups). Off: the
-#     anonymity tunnels (`tunnel_community`: no relaying for others, no
-#     exit node; Tribler's 0-hop downloads need none), RSS, the watch
-#     folder, version checks, the recommender, UPnP/NAT-PMP/LSD.
+#     store), the torrent checker (direct UDP/HTTP tracker scrapes over
+#     the tunnel; feeds that gossip) and the DHT discovery community (IPv8
+#     peers, not BitTorrent's DHT). Off: the anonymity tunnels
+#     (`tunnel_community`: no relaying for others, no exit node), RSS, the
+#     watch folder, version checks, the recommender, UPnP/NAT-PMP/LSD.
+#     The package fixes IPv8 receiving with the tunnels off (its header).
+#   - Not working, by design: libtorrent does nothing. Tribler opens a
+#     libtorrent session only for a download or a metainfo lookup, and
+#     lookups (the checker's swarm join when trackers report no peers,
+#     the per-torrent health route) use hops -1 = at least 1 hop: a
+#     session behind the Rust endpoint's SOCKS5 server on a random
+#     127.0.0.1 port, which the loopback gate (../mullvad-egress
+#     tunnelOnly) refuses (and without the tunnel community it has no
+#     circuits anyway). So no BitTorrent DHT and no swarm joins; the
+#     health route is not exposed either (./web.nix).
 #   - No content: downloads default to 0 hops, seeding_mode "never", one
 #     active download/seed at most, rate limits of 1 KiB/s each way, and the
 #     API that starts downloads is never exposed (./web.nix); nothing auto-
-#     downloads in 8.x (channels are gone). Metainfo lookups for health
-#     checks join swarms briefly in upload mode (metadata only, no files).
+#     downloads in 8.x (channels are gone).
 #   - Tuning (discovery throughput), within som's shared conntrack (~262k,
 #     bitmagnet uses ~20-40k): IPv8 walker target 60 peers per community
 #     (20), content discovery max 100 peers (30), popularity gossip every

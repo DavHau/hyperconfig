@@ -10,7 +10,8 @@
 # get 444 (connection closed); /debug, /metrics, /import are 404 at the
 # front; /graphql passes GET and POST application/json (with charset),
 # refuses multipart/form-data, text/plain, urlencoded and no type with 415.
-# Also the rendered settings (handler list, CORS origin) and unit
+# The Fetch Metadata gate on both vhosts (cross-site 403, curl and
+# same-origin pass). Also the rendered settings (handler list, CORS origin) and unit
 # hardening keys. bitmagnet itself, postgres and the ZFS quota are not
 # covered (no zfs in containers); they are checked live after a deploy.
 { pkgs }:
@@ -51,6 +52,15 @@ pkgs.testers.runNixOSTest {
   name = "bitmagnet";
   globalTimeout = 600;
   containers.som = {
+    # The Fetch Metadata gate as ../lan-front applies it (LAN + public vhost).
+    imports = [ ../../../hyperhermes/modules/exposure.nix ];
+    services.hyperhermes.exposure = {
+      enable = true;
+      fetchMetadataGate.virtualHosts = [
+        "bitmagnet"
+        "bitmagnet-public"
+      ];
+    };
     networking.firewall.enable = false;
     services.nginx = {
       enable = true;
@@ -137,5 +147,17 @@ pkgs.testers.runNixOSTest {
         assert c == "415", c
         c = code(f"{ph} {ok} -F 'operations={{}}' {pub}/graphql")
         assert c == "415", c
+
+    with subtest("Fetch Metadata gate: cross-site browser requests 403, no headers / same-origin / navigation pass"):
+        for base, hh in [(base, "-H 'Host: som.lan'"), (pub, ph + " " + ok)]:
+            p = "/webui/"
+            assert code(f"{hh} '{base}{p}'") == "200", ("no Sec-Fetch", base)
+            assert code(f"{hh} -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: cors' -H 'Sec-Fetch-Dest: empty' '{base}{p}'") == "200", ("same-origin", base)
+            assert code(f"{hh} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' '{base}{p}'") == "200", ("navigate", base)
+            for mode, dest, extra in [("no-cors", "image", ""), ("cors", "empty", ""), ("navigate", "document", "-X POST"), ("navigate", "iframe", "")]:
+                c = code(f"{hh} {extra} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: {mode}' -H 'Sec-Fetch-Dest: {dest}' '{base}{p}'")
+                assert c == "403", (base, mode, dest, extra, c)
+                c = code(f"{hh} {extra} -H 'Sec-Fetch-Site: same-site' -H 'Sec-Fetch-Mode: {mode}' -H 'Sec-Fetch-Dest: {dest}' '{base}{p}'")
+                assert c == "403", ("same-site", base, mode, dest, extra, c)
   '';
 }

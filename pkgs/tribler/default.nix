@@ -15,6 +15,14 @@
 # values), so the module can tune discovery throughput without a fork;
 # substituteInPlace --replace-fail stops the build if a release changes
 # those lines.
+#
+# It also fixes receiving with the tunnel community off: ipv8-rust-tunnels'
+# socket hands a datagram to Python only if its community prefix is in a
+# Rust-side list, which the endpoint pushes only from `setup_tunnels`
+# (tunnel community) or for listeners added after `open()`. The
+# communities register before `open()`, so without the tunnel community
+# every IPv8 packet was dropped as "unknown prefix" (0 peers, total_down
+# 0). Session.start pushes the prefixes once IPv8 is up.
 {
   lib,
   buildNpmPackage,
@@ -106,6 +114,12 @@ python.pkgs.buildPythonApplication {
       --replace-fail 'return [(RandomWalk, {}, 20)]' \
         'import os
             return [(RandomWalk, {}, int(os.environ.get("TRIBLER_WALK_PEERS", "20")))]'
+
+    # Receive without the tunnel community (see the header).
+    substituteInPlace src/tribler/core/session.py \
+      --replace-fail 'await self.ipv8.start()' 'await self.ipv8.start()
+            if self.rust_endpoint and self.rust_endpoint.is_open():
+                self.rust_endpoint.rust_ep.set_prefixes(list(self.rust_endpoint._prefix_map.keys()))'
   '';
 
   buildPhase = ''
