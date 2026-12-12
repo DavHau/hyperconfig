@@ -96,7 +96,12 @@ let
   dl = cfg.deviceListener;
   deviceSettings = removeAttrs settings [ "socket" ] // {
     device = true;
-    host = "::";
+    # Both families explicitly: asyncio sets IPV6_V6ONLY on a "::" socket,
+    # so "::" alone refused the device's IPv4 connection (RST).
+    host = [
+      "0.0.0.0"
+      "::"
+    ];
     inherit (dl) port;
     idleClose = 30;
   };
