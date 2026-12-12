@@ -46,7 +46,8 @@ in
       # (../../home-assistant/hosts.nix), for Roman's Agave through his slot:
       # `nix run .#home-assistant-apply -- playa` mints it into this var
       # (`clan vars set nas ha-playa-agave-token/token`). A persisted prompt
-      # IS the file. A new token reaches the slot at its next start.
+      # IS the file. A new token restarts the slot at the switch that
+      # deploys it (the slot's restartIfChanged below).
       clan.core.vars.generators.ha-playa-agave-token = {
         prompts.token = {
           type = "hidden";
@@ -87,6 +88,10 @@ in
           # once automount has unlocked and mounted pool11/enc
           autoStart = false;
           startedBy = [ "automount.service" ];
+          # restarted by a switch that changes its unit or deploys a new
+          # ha-playa-agave-token (above): without it nixpkgs' template
+          # default (off, no autoStart) makes the switch skip the restart
+          restartIfChanged = true;
           memoryHigh = "6G";
           memoryMax = "8G";
           storage = {

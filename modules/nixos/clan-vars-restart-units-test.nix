@@ -4,8 +4,10 @@
 # "decrypted" secret from `testSecret.*`, which the specialisations change.
 # A service reading the secret only at start (demo) and a template
 # instance (tpl@a) name it in restartUnits; a second var names a unit that
-# doesn't exist. Covered: boot and an unchanged switch restart nothing; a
-# changed secret restarts both units, which then see the new value; the
+# doesn't exist. A third var names a unit with restartIfChanged = false
+# (as nixpkgs gives a non-autoStart container): warned at eval, and a
+# switch indeed skips it. Covered: boot and an unchanged switch restart
+# nothing; a changed secret restarts both units, which then see the new value; the
 # first switch without recorded state only records; a secret that goes
 # missing restarts nothing (and its return does); a read-only state dir
 # still restarts and never fails the switch.
@@ -50,6 +52,8 @@ pkgs.testers.runNixOSTest {
           "tpl@a.service"
           "nonexistent.service"
         ] "/run/secrets/demo/token";
+        # Names a unit a switch never restarts: warned about.
+        clan.core.vars.generators.pinned.files.token = secret [ "pinned.service" ] "/run/secrets/demo/token";
         # Never deployed: its file stays missing.
         clan.core.vars.generators.ghost.files.key = secret [ "demo.service" ] "/run/secrets/ghost/key";
         # Not a secret: ignored.
@@ -85,6 +89,11 @@ pkgs.testers.runNixOSTest {
             exec sleep infinity
           '';
         };
+        systemd.services.pinned = {
+          wantedBy = [ "multi-user.target" ];
+          restartIfChanged = false;
+          serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+        };
         systemd.services."tpl@" = {
           serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
         };
@@ -114,6 +123,10 @@ pkgs.testers.runNixOSTest {
           table = machine.succeed("cat ${table}")
           assert "nonexistent" not in table and "/nonexistent" not in table, table
           assert "tpl@a.service" in table, table
+      with subtest("a unit with restartIfChanged = false warns at eval"):
+          hits = [w for w in warnings if "pinned.service" in w]
+          assert len(hits) == 1 and "pinned/token" in hits[0] and "restartIfChanged = false" in hits[0], warnings
+          assert not any("demo.service" in w and "restartIfChanged" in w for w in warnings), warnings
 
       def ids():
           return {
@@ -149,8 +162,9 @@ pkgs.testers.runNixOSTest {
           assert seen() == "one"
           machine.succeed("test -s /run/clan-vars-restart-units/.salt")
           machine.succeed("[ $(stat -c %a /run/clan-vars-restart-units) = 700 ]")
-          # demo/token and ghost/key; the missing one is recorded as absent.
-          machine.succeed("[ $(ls /run/clan-vars-restart-units | wc -l) = 2 ]")
+          # demo/token, pinned/token and ghost/key; the missing one is
+          # recorded as absent.
+          machine.succeed("[ $(ls /run/clan-vars-restart-units | wc -l) = 3 ]")
           machine.succeed("grep -qx absent /run/clan-vars-restart-units/*")
 
       with subtest("unchanged secret: no restart"):
@@ -161,10 +175,14 @@ pkgs.testers.runNixOSTest {
 
       with subtest("changed secret: both units restart and see the new value"):
           i = ids()
+          p = machine.succeed("systemctl show -P InvocationID pinned.service").strip()
           out = switch("two")
           assert "/run/secrets/demo/token changed, restarting: demo.service tpl@a.service" in out, out
           expect(i, restarted=True)
           assert seen() == "two"
+          # what nas's container@roman hit: listed, yet skipped by the switch
+          assert "changed, restarting: pinned.service" in out, out
+          assert machine.succeed("systemctl show -P InvocationID pinned.service").strip() == p, "pinned was restarted"
 
       with subtest("same secret again: no restart"):
           i = ids()

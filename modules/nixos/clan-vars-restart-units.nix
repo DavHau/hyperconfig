@@ -14,7 +14,8 @@
 # previous activation, and hands the units of the changed files to
 # switch-to-configuration through /run/nixos/activation-restart-list (it
 # restarts them like changed units: restartIfChanged/reloadIfChanged hold,
-# an inactive unit gets started). The first activation after boot only
+# so a unit with restartIfChanged = false is skipped and warned about at
+# eval; an inactive unit gets started). The first activation after boot only
 # records: every unit starts fresh then anyway. The hashes live in
 # /run/clan-vars-restart-units (root, 0700, salted per boot), never on
 # disk.
@@ -53,6 +54,21 @@ let
       in
       m != null && lib.elem (lib.concatStrings m) knownUnits
     );
+  # switch-to-configuration skips a listed unit whose X-RestartIfChanged is
+  # false, as for any changed unit: the restart silently never happens (a
+  # non-autoStart nixos container inherits that from nixpkgs' template).
+  # Services only; an instance without its own definition uses its
+  # template's.
+  restartable =
+    u:
+    let
+      svc = lib.removeSuffix ".service" u;
+      m = builtins.match "(.*@).*" svc;
+      def =
+        config.systemd.services.${svc}
+          or (if m != null then config.systemd.services.${lib.head m} or null else null);
+    in
+    !(lib.hasSuffix ".service" u) || def == null || def.restartIfChanged;
 
   entries = lib.concatLists (
     lib.mapAttrsToList (
@@ -75,6 +91,7 @@ let
               inherit (file) path restartUnits;
               units = lib.filter isKnown file.restartUnits;
               unknown = lib.filter (u: !isKnown u) file.restartUnits;
+              unrestartable = lib.filter (u: isKnown u && !restartable u) file.restartUnits;
             }
         ) gen.files
       )
@@ -147,6 +164,12 @@ in
         lib.optional (
           e.unknown != [ ]
         ) "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unknown} name no unit of this system; ignored."
+      ) entries
+      ++ lib.concatMap (
+        e:
+        lib.optional (
+          e.unrestartable != [ ]
+        ) "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unrestartable} have restartIfChanged = false, so a switch never restarts them on a new value; set it to true."
       ) entries;
 
     system.activationScripts.clanVarsRestartUnits = lib.mkIf (!useSystemdActivation) {

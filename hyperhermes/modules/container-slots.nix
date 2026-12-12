@@ -166,7 +166,10 @@
 # system credentials) as $CREDENTIALS_DIRECTORY/<id>, or with
 # `ImportCredential = "<id>";`. nspawn reads the file when the slot starts:
 # a changed file reaches the guest at the next restart of container@<slot>,
-# and a missing one keeps the slot from starting.
+# and a missing one keeps the slot from starting. A clan var's
+# `restartUnits = [ "container@<slot>.service" ]` makes that restart happen
+# at the switch that deploys the new value only where the unit has
+# restartIfChanged (`autoStart` slots; others set `restartIfChanged = true`).
 #
 # Modes (host-side only; the guest cannot tell and need not care):
 #   isolated  routed veth; this host answers NDP on the bridge for the /128
@@ -818,6 +821,11 @@ let
         default = true;
         description = "Start the slot at boot. Off: container@<slot> starts only when something starts it.";
       };
+      restartIfChanged = mkOption {
+        type = types.nullOr types.bool;
+        default = null;
+        description = "Restart a running slot at a switch when container@<slot> changed or a unit restart is requested for it (a clan var's restartUnits naming container@<slot>.service, e.g. one of its `credentials`). null: as nixpkgs has it, on with `autoStart`, off without (nixpkgs builds non-autoStart containers from its template, which has it off, so a rotated credential would wait for a manual restart). Set true on a non-autoStart slot whose credentials rotate; it then also restarts when its unit changes (a nixpkgs bump of the container start script).";
+      };
       publicIPv4Ports = mkOption {
         type = types.listOf types.port;
         default = [ ];
@@ -1394,6 +1402,14 @@ in
           # there, so other hosts' units stay as they are.
           environment.root = lib.mkIf (lib.versionOlder config.system.stateVersion "22.05") (
             lib.mkForce "${containerRoot "%i"}"
+          );
+          # nixpkgs gives a non-autoStart container its template's
+          # restartIfChanged = false, and switch-to-configuration skips such
+          # a unit even when the activation script asked for its restart
+          # (../../modules/nixos/clan-vars-restart-units.nix): a rotated
+          # credential never reached the slot. The slot's option decides.
+          restartIfChanged = lib.mkIf (slot.restartIfChanged != null) (
+            lib.mkForce slot.restartIfChanged
           );
           wantedBy = slot.startedBy;
           after = slot.startedBy ++ lib.optional (portsUnit && portSlots ? ${name}) "container-slots-ports.service";
