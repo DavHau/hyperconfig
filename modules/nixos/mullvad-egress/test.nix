@@ -513,23 +513,36 @@ pkgs.testers.runNixOSTest {
         status, log = rules_check_log()
         assert status == "0" and "missing" not in log, f"{status}: {log}"
         expected = client.succeed("ip rule; ip -6 rule")
+        # The failover moved the peer to relays[1] with `wg set` (above);
+        # the reconfigure must not put relays[0] back from the .netdev.
+        live = "${relayPub}\t192.0.2.2:51820"
+        assert client.succeed("wg show wg-mullvad endpoints").strip() == live
         # What the Mullvad app did on som: one 6000 rule gone, v4 and v6
         # (its LAN traffic then goes into the tunnel),
         client.succeed("ip -4 rule del priority 6000 uidrange 1210-1210 table main suppress_prefixlength 0")
         client.succeed("ip -6 rule del priority 6000 uidrange 1210-1210 table main suppress_prefixlength 0")
-        # and another user's 6001, v4 only: refused, never the uplink.
+        # another user's 6001, v4 only: refused, never the uplink,
         client.succeed("ip -4 rule del priority 6001 uidrange 1213-1213 table 51830")
+        # a source's rules and a directPrefixes one.
+        client.succeed("ip -4 rule del priority 6000 iif ve-guest table main suppress_prefixlength 0")
+        client.succeed("ip -6 rule del priority 6001 iif ve-guest table 51830")
+        client.succeed("ip -4 rule del priority 5999 to 198.51.100.0/24 table main")
         refused("listener", public[0])
         assert curl("listener", public[1]) == "fc00:bbbb:bbbb:bb01::2"
         client.succeed("systemctl start mullvad-egress-rules-check.service")
         status, log = rules_check_log()
         print(log)
         assert status == "0", f"{status}: {log}"
-        for rule in ["-4 6000 uidrange 1210-1210", "-6 6000 uidrange 1210-1210", "-4 6001 uidrange 1213-1213"]:
+        for rule in ["-4 6000 uidrange 1210-1210", "-6 6000 uidrange 1210-1210", "-4 6001 uidrange 1213-1213",
+                     "-4 6000 iif ve-guest", "-6 6001 iif ve-guest", "-4 5999 to 198.51.100.0/24"]:
             assert f"missing routing rule of wg-mullvad: {rule}" in log, log
         assert "all rules restored" in log, log
         after = client.succeed("ip rule; ip -6 rule")
         assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
+        endpoints = client.succeed("wg show wg-mullvad endpoints").strip()
+        assert endpoints == live, f"the reconfigure moved the peer: {endpoints}"
+        assert gcurl(public[1]) == "fc00:bbbb:bbbb:bb01::2"
+        assert curl("tunneled", "http://198.51.100.10/") == "192.168.1.1"
         assert curl("tunneled", "http://192.168.1.2/") == "192.168.1.1"
         assert curl("tunneled", "http://[2001:db8:1::2]/") == "2001:db8:1::1"
         assert curl("listener", public[0]) == "10.64.0.2"
@@ -542,15 +555,46 @@ pkgs.testers.runNixOSTest {
         assert status == "0" and "missing" not in log, f"{status}: {log}"
         after = client.succeed("ip rule; ip -6 rule")
         assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
+        # (a networkd restart, unlike a reconfigure, re-applies the .netdev:
+        # relays[0] again until the failover timer moves on; logged only)
+        print(client.succeed("wg show wg-mullvad endpoints"))
+
+    with subtest("rules check: a rule networkd does not restore fails the unit"):
+        # The same unit (hardening included), pointed at a rule networkd
+        # never adds.
+        client.succeed("echo '-4 6002 uidrange 4242-4242 table main -' > /run/bogus-rules")
+        client.succeed("mkdir -p /run/systemd/system/mullvad-egress-rules-check.service.d")
+        exe = client.succeed("systemctl show -p ExecStart --value mullvad-egress-rules-check.service | sed -n 's/.*argv\\[\\]=\\([^ ]*\\) .*/\\1/p'").strip()
+        client.succeed(f"printf '[Service]\\nExecStart=\\nExecStart={exe} wg-mullvad /run/bogus-rules\\n' > /run/systemd/system/mullvad-egress-rules-check.service.d/bogus.conf")
+        client.succeed("systemctl daemon-reload")
+        client.fail("systemctl start mullvad-egress-rules-check.service")
+        status, log = rules_check_log()
+        print(log)
+        assert status == "1", f"{status}: {log}"
+        assert client.succeed("systemctl is-failed mullvad-egress-rules-check.service").strip() == "failed"
+        assert "missing routing rule of wg-mullvad: -4 6002 uidrange 4242-4242" in log, log
+        assert "still missing after reconfigure: -4 6002 uidrange 4242-4242" in log, log
+        client.succeed("rm -r /run/systemd/system/mullvad-egress-rules-check.service.d /run/bogus-rules")
+        client.succeed("systemctl daemon-reload")
+        client.succeed("systemctl reset-failed mullvad-egress-rules-check.service")
+        # the reconfigure it did restored our rules and kept the relay
+        after = client.succeed("ip rule; ip -6 rule")
+        assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
 
     with subtest("tunnel down: refused v4 and v6, no fallback to the uplink"):
         client.succeed("ip link set wg-mullvad down")
         # networkd drops the link's rules: only nftables stands in the way.
         client.fail("ip rule | grep -q uidrange")
         client.fail("ip -6 rule | grep -q uidrange")
-        # and the rules check leaves it so
+        # and the rules check leaves it so, without failing
         client.succeed("systemctl start mullvad-egress-rules-check.service")
+        status, log = rules_check_log()
+        assert status == "0" and "is not configured" in log and "missing" not in log, f"{status}: {log}"
+        assert client.succeed("systemctl show -p Result --value mullvad-egress-rules-check.service").strip() == "success"
         client.fail("ip rule | grep -q uidrange")
+        client.fail("ip -6 rule | grep -q uidrange")
+        client.fail("ip rule | grep -q 'iif ve-guest'")
+        client.fail("ip -6 rule | grep -q 'iif ve-guest'")
         for url in public:
             refused("tunneled", url)
         assert curl("direct", public[0]) == "192.168.1.1"

@@ -455,9 +455,27 @@ in
           description = "Restore missing routing rules of the Mullvad tunnel";
           after = [ "systemd-networkd.service" ];
           wantedBy = [ "systemd-networkd.service" ];
+          # `networkctl reconfigure` only re-applies the .network (addresses,
+          # routes, rules), never the .netdev: the peer mullvad-egress-failover
+          # chose with `wg set` stays (systemd 262: wireguard_set_interface()
+          # runs only when a NetDev is (re)loaded, i.e. at networkd start or
+          # `networkctl reload` of a changed .netdev). The test asserts it.
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${lib.getExe rulesCheck} ${iface} ${expectedRules}";
+            # 60 s for the link to settle + 30 s after the reconfigure.
+            TimeoutStartSec = "3min";
+            # Reads rules over netlink and asks networkd over its varlink
+            # socket, which trusts uid 0 without any capability.
+            CapabilityBoundingSet = "";
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            RestrictAddressFamilies = [
+              "AF_UNIX"
+              "AF_NETLINK"
+            ];
           };
         };
         systemd.timers.mullvad-egress-rules-check = {
