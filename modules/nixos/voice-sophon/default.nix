@@ -103,7 +103,6 @@ let
       "::"
     ];
     inherit (dl) port;
-    idleClose = 30;
   };
   isV6 = a: lib.hasInfix ":" a;
   v4Sources = lib.filter (a: !isV6 a) dl.allowedSources;

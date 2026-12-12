@@ -165,15 +165,33 @@ answer audio; the HA action itself happens at ~1.5 s.
   only, one allowed source, and the firmware has no CA handling for a
   private cert. The device's DHCP lease is not reserved: if it moves,
   update `allowedSources` (machines/som/configuration.nix).
-- Shim: the device sends `wake`, then 16 kHz PCM16 mic audio until we say
-  `replying`; the shim opens one Sophon session per conversation (closed
-  after 30 s idle), resamples to 24 kHz, maps Sophon's
-  speech_started/stopped/audio/response.done to the phases
+- Shim: the device sends `wake`, then 16 kHz PCM16 mic audio (16 ms
+  frames) until we say `replying`. Per wake the shim opens a FRESH Sophon
+  session and closes it when the turn ends (no context from an earlier
+  question, nothing spoken after the turn). Mic audio goes up at 16 kHz in
+  whole 20 ms frames after 0.5 s of silence (the Live gateway's speech
+  detector reads only whole 20 ms frames and takes its noise floor from
+  what it has seen), and only until the reply starts. Sophon's
+  speech_started/stopped/audio/response.done map to the phases
   listening/thinking/replying/idle (LED ring, mic gate, 12 s no-speech
-  watchdog) and forwards reply PCM in <= 4800-byte frames. Idle waits
-  2.5 s after the last response.done: Sophon's lead-in ends ~1 s before
-  its ask_hermes call. `interrupt` (stop word, button) cancels the
-  response. No `utt_*` framing (legacy framing on the device).
+  watchdog); reply PCM goes out in <= 4800-byte frames. One answer per
+  wake: after the lead-in ("Let me check.") the turn waits for the tool
+  call and its answer; speech after the answer is cancelled; idle 1.5 s
+  after the answer. `interrupt` (stop word, the device's watchdog, a wake
+  over a reply) cancels the response and ends the turn. No `utt_*`
+  framing (legacy framing on the device).
+- Everything sent to the device is compact JSON: va_client finds keys by
+  substring (`"value":"replying"`, no space). With Python's default
+  `": "` the first version's phases never reached the device, so its mic
+  stayed open through the reply (Sophon heard itself: answers spoken 2-3
+  times, an unsolicited English answer after a Thai turn) and its
+  watchdog sent `interrupt(no_speech)` 12 s after every wake.
+- Journal per turn: `speech stopped (audio N ms, M ms ago)` (the speech
+  end from Sophon's `audio_end_ms`, mapped to when that audio was sent),
+  `answer audio, N ms after speech end`, and a `turn done` line with wake
+  -> speech end, speech end -> first audio (lead-in) / tool call /
+  ask_hermes result / answer audio. Device-side timings arrive as `device
+  metrics`.
 - Firmware `locations/home/esphome/voice-pe-realtime.yaml` (va_client fork
   pinned, Hey Diggi by default, Okay Nabu selectable in HA's wake word
   select; same api key, OTA password). `va_token` comes from
@@ -185,9 +203,20 @@ answer audio; the HA action itself happens at ~1.5 s.
 - Bench without the device: `voice-sophon-device-bench
   ws://127.0.0.1:8790/v1/device <tokenfile> <outdir> a.wav ...` on som
   (plays the device side: wake, 16 kHz mic, phases, reply audio).
-  2026-12-12 (dev instance, real Sophon): weather EN/DE/TH all answered
-  in the turn's language; first audio 1.0/0.7/0.6 s after end of speech
-  (lead-in), answer audio follows the ask_hermes result.
+  2026-12-12 (dev instance, real Sophon, device-sized 16 ms frames, two
+  runs of weather EN/DE/TH + small talk): every turn one lead-in and one
+  answer in the turn's language, nothing after it. After the end of
+  speech: lead-in 1.2 s (EN/DE) / 2.1 s (TH), ask_hermes call 1.5 / 2.4-2.6
+  s (fast path 1-2 ms), answer audio 2.7 / 2.9 / 4.8-5.1 s; small talk
+  3.6 s (no lead-in). All of that is Sophon's: its engine decides on the
+  call (~1.2 s, nothing is spoken before), speaks the lead-in, its Live
+  gateway's back office (qwen) relays the call (~0.2 s) and writes the
+  result up (~0.15 s), then the engine writes and voices the answer
+  (~1.1 s after the result). The fast path itself costs 1-2 ms, and the
+  lead-in is already spoken when the bridge sees the call, so dropping it
+  here would only add silence; a shorter path needs Sophon-side changes
+  (gi-infra: no lead-in, `TOOL_FILL_EN=""`; or the result spoken
+  verbatim instead of rewritten).
 - Flash (OTA, from vit: on the home LAN and reaches the device; never
   compile on som):
   `esphome run locations/home/esphome/voice-pe-realtime.yaml --device

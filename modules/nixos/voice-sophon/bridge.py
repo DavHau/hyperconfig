@@ -242,8 +242,9 @@ def device_app(cfg: dict) -> web.Application:
         if not bearer_ok(req, b.token()):
             log.warning("device %s: bad token", req.remote)
             return web.json_response({"error": "unauthorized"}, status=401)
-        return await device.handle(b, req, float(cfg.get("idleClose", 30)),
-                                   float(cfg.get("idleGrace", device.IDLE_GRACE)))
+        return await device.handle(b, req, float(cfg.get("idleGrace", device.IDLE_GRACE)),
+                                   float(cfg.get("leadinWait", device.LEADIN_WAIT)),
+                                   float(cfg.get("answerWait", device.ANSWER_WAIT)))
     a.router.add_get("/v1/device", dev)
     return a
 
