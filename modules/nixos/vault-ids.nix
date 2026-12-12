@@ -101,7 +101,9 @@
 # voice-sophon/; not a vault principal). 1225 bitmagnet (uid and gid;
 # som's Mullvad-tunneled DHT crawler, bitmagnet/; not a vault principal).
 # 1226 tribler (uid and gid; som's Mullvad-tunneled Tribler, tribler/;
-# not a vault principal).
+# not a vault principal). 1227 webtor (uid and gid; som's
+# Mullvad-tunneled rootless Webtor container, webtor/; its subuid/subgid
+# range is 0x70000000 + 65536; not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,

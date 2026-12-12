@@ -8,4 +8,5 @@
 {
   bitmagnet = "bitmagnet.davhau.com";
   tribler = "tribler.davhau.com";
+  webtor = "webtor.davhau.com";
 }
