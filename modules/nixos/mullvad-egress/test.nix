@@ -5,7 +5,10 @@
 # uplink". Its DNS server is both Mullvad's in-tunnel resolver and the
 # uplink's: marker.example.net is 203.0.113.53 when asked through the tunnel
 # and 198.51.100.53 when asked over the uplink. The client's netns `guest`
-# behind veth ve-guest stands in for a container (`sources`).
+# behind veth ve-guest stands in for a container (`sources`). A second
+# tunnel (`tunnels.crawler`, its own key, wg-mv-crawler, table 51831)
+# carries uid 1214 and arrives at the relay as 10.64.0.3: each uid leaves
+# through its own tunnel, and each tunnel's kill switch holds on its own.
 { pkgs }:
 let
   # Not under .test: unbound answers that itself (RFC 6761).
@@ -15,6 +18,9 @@ let
   clientPub = "cPO7htK35VbRGFJsVIomGX9hau09HpGGgNdv7SBbKTw=";
   relayKey = pkgs.writeText "relay.key" "EJI6HBbdnope4OYeIWH24MLGfOYkxPe9cRzaZHmG40E=";
   relayPub = "brG6NaMb5h/iC8RwTcGQ7sXKr6kL9N0gaPUOnrZisgI=";
+  # The crawler tunnel's device.
+  crawlerKey = pkgs.writeText "crawler.key" "iPe67RutZ33nm4JXyHdEPVxlTlJK78zlpS1kz+XB6Gs=";
+  crawlerPub = "dQXMTCr+59P2rLcW+xc4bj9gA32vcyKtILlvnIpDX3E=";
   # Nothing listens for this one: the failover has to move off it.
   deadPub = "LgBD+YGGtYEOgvHvaTh1JWq5pgEGKrWQnKz0vEKJAy0=";
 in
@@ -46,6 +52,13 @@ pkgs.testers.runNixOSTest {
           allowedIPs = [
             "10.64.0.2/32"
             "fc00:bbbb:bbbb:bb01::2/128"
+          ];
+        }
+        {
+          publicKey = crawlerPub;
+          allowedIPs = [
+            "10.64.0.3/32"
+            "fc00:bbbb:bbbb:bb01::3/128"
           ];
         }
       ];
@@ -161,6 +174,18 @@ pkgs.testers.runNixOSTest {
           ExecStart = "${pkgs.python3}/bin/python3 -m http.server --bind 127.0.0.1 --directory ${pkgs.writeTextDir "index.html" "listener"} 8081";
         };
       };
+      # The crawler tunnel's user, and its unit restarted on an exit change.
+      users.users.crawler = {
+        isNormalUser = true;
+        uid = 1214;
+      };
+      systemd.services.crawler = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          User = "crawler";
+          ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+        };
+      };
       users.users.direct = {
         isNormalUser = true;
         uid = 1212;
@@ -183,7 +208,30 @@ pkgs.testers.runNixOSTest {
         dns.services = [
           "dns-probe"
           "listener"
+          "crawler"
         ];
+        crawler = "crawler";
+        tunnels.crawler = {
+          interface = "wg-mv-crawler";
+          table = 51831;
+          users = [ "crawler" ];
+          restartOnExitChange = [ "crawler" ];
+          addresses = [
+            "10.64.0.3/32"
+            "fc00:bbbb:bbbb:bb01::3/128"
+          ];
+          privateKeyFile = "${crawlerKey}";
+          relays = [
+            {
+              endpoint = "192.0.2.2:51821";
+              publicKey = deadPub;
+            }
+            {
+              endpoint = "192.0.2.2:51820";
+              publicKey = relayPub;
+            }
+          ];
+        };
         tunnelOnly.listener = [ "127.0.0.1:8081" ];
         # restarted by the failover once the next relay answers
         restartOnExitChange = [ "listener" ];
@@ -292,6 +340,8 @@ pkgs.testers.runNixOSTest {
       # would race it.
       systemd.timers.mullvad-egress-failover.enable = false;
       systemd.timers.mullvad-egress-rules-check.enable = false;
+      systemd.timers.mullvad-egress-crawler-failover.enable = false;
+      systemd.timers.mullvad-egress-crawler-rules-check.enable = false;
 
       environment.systemPackages = [
         pkgs.curl
@@ -367,6 +417,7 @@ pkgs.testers.runNixOSTest {
         after = inv()
         assert after != before, "listener was not restarted after the exit changed"
         client.succeed("journalctl -u mullvad-egress-failover.service --no-pager | grep -q 'exit changed; restarting: mullvad-egress-dns.service listener.service'")
+        client.fail("test -e /run/mullvad-egress-failover/restart-pending")
         client.succeed("systemctl start mullvad-egress-failover.service")
         client.succeed("wg show wg-mullvad peers | grep -qF '${relayPub}'")
         assert inv() == after, "listener restarted although the relay did not change"
@@ -374,6 +425,62 @@ pkgs.testers.runNixOSTest {
     with subtest("the tunneled user leaves through the tunnel, v4 and v6"):
         assert curl("tunneled", public[0]) == "10.64.0.2"
         assert curl("tunneled", public[1]) == "fc00:bbbb:bbbb:bb01::2"
+
+    crawler_pending = "/run/mullvad-egress-crawler-failover/restart-pending"
+
+    with subtest("crawler tunnel: a relay answering only after the wait leaves the restart pending"):
+        client.wait_until_succeeds("ip rule | grep -q 'uidrange 1214-1214 lookup 51831'", timeout=60)
+        client.wait_for_unit("crawler.service")
+        cinv = lambda: client.succeed("systemctl show -p InvocationID --value crawler.service").strip()
+        before = cinv()
+        client.succeed("wg show wg-mv-crawler peers | grep -qF '${deadPub}'")
+        # the relay ignores the crawler device for now
+        relay.succeed("wg set wg0 peer ${crawlerPub} remove")
+        client.succeed("systemctl set-environment FAILOVER_WAIT=3")
+        client.succeed("systemctl start mullvad-egress-crawler-failover.service")
+        client.succeed("systemctl unset-environment FAILOVER_WAIT")
+        client.succeed("wg show wg-mv-crawler peers | grep -qF '${relayPub}'")
+        assert client.succeed(f"cat {crawler_pending}").split() == ["crawler.service"]
+        assert cinv() == before, "crawler restarted before its relay answered"
+        # only the crawler tunnel moved; the default one is untouched
+        client.succeed("wg show wg-mullvad peers | grep -qF '${relayPub}'")
+
+    with subtest("crawler tunnel: the next run restarts it once the relay answers"):
+        relay.succeed("wg set wg0 peer ${crawlerPub} allowed-ips 10.64.0.3/32,fc00:bbbb:bbbb:bb01::3/128")
+        client.wait_until_succeeds("wg show wg-mv-crawler latest-handshakes | awk '$2 > 0 { ok = 1 } END { exit !ok }'", timeout=60)
+        client.succeed("systemctl start mullvad-egress-crawler-failover.service")
+        client.fail(f"test -e {crawler_pending}")
+        after = cinv()
+        assert after != before, "crawler was not restarted by the next run"
+        flog = client.succeed("journalctl -u mullvad-egress-crawler-failover.service --no-pager -o cat")
+        assert "exit changed; restarting: crawler.service" in flog, flog
+        # the default tunnel's resolver is not the crawler tunnel's to restart
+        assert "mullvad-egress-dns" not in flog, flog
+        client.succeed("systemctl start mullvad-egress-crawler-failover.service")
+        assert cinv() == after, "crawler restarted although the relay did not change"
+
+    with subtest("each uid leaves through its own tunnel"):
+        assert curl("crawler", public[0]) == "10.64.0.3"
+        assert curl("crawler", public[1]) == "fc00:bbbb:bbbb:bb01::3"
+        assert curl("tunneled", public[0]) == "10.64.0.2"
+        assert curl("crawler", "http://192.168.1.2/") == "192.168.1.1"
+        # resolves through the tunnel inside its unit (just restarted, so
+        # retried until its mount namespace is in place)
+        client.wait_until_succeeds("nsenter -t $(systemctl show -p MainPID --value crawler.service) -m -S 1214 -G 100 -- getent ahostsv4 ${marker} | grep -q '^203.0.113.53 '", timeout=30)
+        refused_dig = client.execute("runuser -u crawler -- dig +short +time=3 +tries=1 @127.0.0.53 ${marker} 2>&1")
+        assert refused_dig[0] != 0 and "198.51.100.53" not in refused_dig[1], refused_dig
+
+    with subtest("kill switch per tunnel: the crawler tunnel down cuts only its uid"):
+        client.succeed("ip link set wg-mv-crawler down")
+        client.fail("ip rule | grep -q 'uidrange 1214-1214'")
+        for url in public:
+            refused("crawler", url)
+        assert curl("tunneled", public[0]) == "10.64.0.2"
+        assert curl("listener", public[0]) == "10.64.0.2"
+        assert curl("direct", public[0]) == "192.168.1.1"
+        client.succeed("ip link set wg-mv-crawler up")
+        client.wait_until_succeeds("ip rule | grep -q 'uidrange 1214-1214 lookup 51831'", timeout=60)
+        client.wait_until_succeeds("runuser -u crawler -- curl -sS --max-time 5 http://203.0.113.10/ | grep -qx 10.64.0.3", timeout=60)
 
     def guest(cmd):
         return client.execute(f"ip netns exec guest {cmd} 2>&1")
@@ -594,19 +701,23 @@ pkgs.testers.runNixOSTest {
     with subtest("tunnel down: refused v4 and v6, no fallback to the uplink"):
         client.succeed("ip link set wg-mullvad down")
         # networkd drops the link's rules: only nftables stands in the way.
-        client.fail("ip rule | grep -q uidrange")
-        client.fail("ip -6 rule | grep -q uidrange")
+        client.fail("ip rule | grep uidrange | grep -qv 1214-1214")
+        client.fail("ip -6 rule | grep uidrange | grep -qv 1214-1214")
         # and the rules check leaves it so, without failing
         client.succeed("systemctl start mullvad-egress-rules-check.service")
         status, log = rules_check_log()
         assert status == "0" and "is not configured" in log and "missing" not in log, f"{status}: {log}"
         assert client.succeed("systemctl show -p Result --value mullvad-egress-rules-check.service").strip() == "success"
-        client.fail("ip rule | grep -q uidrange")
-        client.fail("ip -6 rule | grep -q uidrange")
+        client.fail("ip rule | grep uidrange | grep -qv 1214-1214")
+        client.fail("ip -6 rule | grep uidrange | grep -qv 1214-1214")
         client.fail("ip rule | grep -q 'iif ve-guest'")
         client.fail("ip -6 rule | grep -q 'iif ve-guest'")
         for url in public:
             refused("tunneled", url)
+        # the crawler tunnel is still up: its uid keeps its own exit (the
+        # networkd restart above put it back on relays[0], the dead one)
+        client.succeed("systemctl start mullvad-egress-crawler-failover.service")
+        client.wait_until_succeeds("runuser -u crawler -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.3", timeout=60)
         assert curl("direct", public[0]) == "192.168.1.1"
         assert curl("direct", public[1]) == "2001:db8:1::1"
         # Excluded and LAN prefixes need no tunnel.

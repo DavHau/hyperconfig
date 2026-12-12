@@ -112,7 +112,8 @@ in
         # relay within ~5 min, twice in a row (2026-12-12: sg-sin-wg-003,
         # then -103; both kept refusing it while -001 took the same key),
         # which takes searx and every other tunneled user down with it.
-        # Stay at 30 until the crawler has a Mullvad device of its own.
+        # 30 is enough (Dave); the crawler tunnel (hyper.mullvadEgress.crawler)
+        # keeps a refused key from cutting the other tunneled users.
         dht_crawler.scaling_factor = 30;
       };
     };
@@ -212,11 +213,15 @@ in
     # ~1 torrent/min until restarted (2026-12-12). Its node ID is random,
     # not derived from the exit address (no BEP 42), so a restart is all
     # it needs.
+    # On the crawler tunnel (hyper.mullvadEgress.crawler): its packet rate
+    # gets a device key refused, which must not cut the other users.
     hyper.mullvadEgress = {
-      users = [ user ];
+      tunnels.${config.hyper.mullvadEgress.crawler} = {
+        users = [ user ];
+        restartOnExitChange = [ "bitmagnet" ];
+      };
       dns.services = [ "bitmagnet" ];
       tunnelOnly.bitmagnet = [ backend ];
-      restartOnExitChange = [ "bitmagnet" ];
     };
 
     services.nginx.appendHttpConfig = web.appendHttpConfig;

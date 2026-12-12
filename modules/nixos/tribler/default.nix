@@ -374,8 +374,9 @@ in
       };
     };
 
+    # On the crawler tunnel (hyper.mullvadEgress.crawler), like bitmagnet.
     hyper.mullvadEgress = {
-      users = [ user ];
+      tunnels.${config.hyper.mullvadEgress.crawler}.users = [ user ];
       dns.services = [ "tribler" ];
       tunnelOnly.tribler = [ backend ];
     };
