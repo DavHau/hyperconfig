@@ -59,7 +59,6 @@ let
   inherit (lib) mkOption types;
   pds = config.services.tranquil-pds;
   upstream = "http://127.0.0.1:${toString cfg.port}";
-  nginxUid = config.users.users.${config.services.nginx.user}.uid;
   stateDir = "/var/lib/atproto-pds-accounts";
   genOf = name: "atproto-pds-${name}-password";
   didOf = a: "did:web:${a.handle}";
@@ -270,8 +269,14 @@ in
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
-          ip daddr 127.0.0.1 tcp dport ${toString cfg.port} meta skuid != { 0, ${toString nginxUid} } reject with tcp reset
-        }
+        ${lib.concatMapStrings (r: "  ${r}\n") (
+          (import ../loopback-gate.nix { inherit lib; }).allowOnlyRules {
+            inherit config;
+            where = "hyper.atprotoPds (services.nginx.user)";
+            inherit (cfg) port;
+            users = [ config.services.nginx.user ];
+          }
+        )}}
       '';
     };
 

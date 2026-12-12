@@ -10,6 +10,10 @@
 #     `noLan.localPortsFor.<user>`, the local ports a noLan user may open,
 #     each checked against its `owner` on the server's SYN-ACK.
 # Per-user grants are `<scope>PortsFor.<user> = [ entry ]` in both.
+# The simpler single-port shape, "only these accounts (and root) may dial
+# this loopback port", is `allowOnlyRules`: ./ollama.nix
+# (`hyper.ollama.allowedUsers`) and ./monitoring-client.nix
+# (`hyper.monitoringClient.uiUsers`), ./atproto-pds (nginx only).
 # A plain function (`import ./loopback-gate.nix { inherit lib; }`), no
 # options of its own.
 { lib }:
@@ -78,6 +82,30 @@ rec {
         lib.concatStringsSep ", " (lib.unique (map (e: "${toString e.port} . ${ownerMatch uidOf e}") owned))
       } } return"
     ++ lib.optional (anyOwner != [ ]) "${prefix}tcp sport { ${lib.concatStringsSep ", " (ports anyOwner)} } return";
+
+  # Output-chain rules resetting every connection to loopback `port` whose
+  # socket is not owned by root or one of `users` (pinned uids; `where`
+  # names the option in the error). Lines, for an `output` filter chain.
+  allowOnlyRules =
+    {
+      config,
+      where,
+      port,
+      users,
+    }:
+    let
+      uidOf =
+        n:
+        let
+          u = config.users.users.${n}.uid;
+        in
+        if u == null then throw "${where}: ${n} has no pinned uid" else toString u;
+      uids = lib.concatStringsSep ", " (lib.unique ([ "0" ] ++ map uidOf users));
+    in
+    [
+      "ip daddr 127.0.0.0/8 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
+      "ip6 daddr ::1 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
+    ];
 
   # Assertions every user of the model shares: unprivileged ports name
   # their owner, owners have static uids.

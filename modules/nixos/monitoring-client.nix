@@ -53,7 +53,8 @@
 #
 # Multi-tenant hosts (som) set `hyper.monitoringClient.uiUsers`: an
 # nftables output gate keeps every other uid off Alloy's unauthenticated
-# HTTP server on 127.0.0.1:12345 (test: ./ollama-test.nix).
+# HTTP server on 127.0.0.1:12345 (rules from ./loopback-gate.nix; test:
+# ./ollama-test.nix).
 { config, lib, pkgs, ... }:
 let
   cfg = config.hyper.monitoringClient;
@@ -239,28 +240,18 @@ in
       enable = true;
       tables.alloy-gate = {
         family = "inet";
-        content =
-          let
-            uids = lib.concatStringsSep ", " (
-              lib.unique (
-                [ "0" ]
-                ++ map (
-                  n:
-                  let
-                    u = config.users.users.${n}.uid;
-                  in
-                  if u == null then throw "hyper.monitoringClient.uiUsers: ${n} has no pinned uid" else toString u
-                ) cfg.uiUsers
-              )
-            );
-          in
-          ''
-            chain output {
-              type filter hook output priority filter; policy accept;
-              ip daddr 127.0.0.0/8 tcp dport ${toString uiPort} meta skuid != { ${uids} } reject with tcp reset
-              ip6 daddr ::1 tcp dport ${toString uiPort} meta skuid != { ${uids} } reject with tcp reset
+        content = ''
+          chain output {
+            type filter hook output priority filter; policy accept;
+          ${lib.concatMapStrings (r: "  ${r}\n") (
+            (import ./loopback-gate.nix { inherit lib; }).allowOnlyRules {
+              inherit config;
+              where = "hyper.monitoringClient.uiUsers";
+              port = uiPort;
+              users = cfg.uiUsers;
             }
-          '';
+          )}}
+        '';
       };
     };
 

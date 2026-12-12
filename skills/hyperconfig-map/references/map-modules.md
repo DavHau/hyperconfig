@@ -80,7 +80,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
-- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/infra-space/default.nix, m/zt-eu-lan-guard/default.nix
+- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/infra-space/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
@@ -180,6 +180,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/vpn.nix — VPN clients on Dave's desktops: <- m/dave.nix
 - modules/nixos/wdisplays.nix — wdisplays + niri-display persistence. <- m/dave.nix
 - modules/nixos/web-bench-mullvad.nix — The fixed identity of `web-bench launch --egress mullvad` (tools/web-bench): <- som
+- modules/nixos/wifi-secrets-mode.nix — clan-core's wifi service writes the NetworkManager env file with the wifi SSID and PSK (/run/secrets/NetworkManager/wif… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/wired-link-local.nix — Keep wired interfaces usable on a peer-to-peer cable (laptop <-> laptop). <- m/networking-desktop.nix
 - modules/nixos/zfs-arc-max.nix — Cap the ZFS ARC. Unbounded it grows to nearly all of RAM and gives it back only under pressure, which shows up as "used… <- som
 - modules/nixos/zfs-ephemeral-tmp.nix — /tmp on a ZFS dataset instead of tmpfs: <- som, m/per-user-tmp/test.nix
@@ -516,6 +517,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/wyoming-local-speech/translate.py — -
 - modules/nixos/wyoming-local-speech/tts.py — -
 - modules/nixos/wyoming-local-speech/voices-sso.nix — vit's TTS voice picker (./tts.py's HTTP API: <- edi
+- modules/nixos/yggdrasil/allowed-keys.nix — Inbound peerings only from fleet machines (security-audit 2026-12-13). <- m/yggdrasil/default.nix
 - modules/nixos/yggdrasil/default.nix — yggdrasil patched with a no-transit switch (`hyper.yggdrasil.noTransit`) and a longer peer timeout (`hyper.yggdrasil.pe… <- modules/flake-parts/nixosConfigurations.nix, m/yggdrasil/test-one-peering.nix, m/yggdrasil/test-peer-timeout.nix, m/yggdrasil/test.nix
 - modules/nixos/yggdrasil/multicast-interfaces.nix — The fleet's yggdrasil MulticastInterfaces (clan's yggdrasil service setting `multicastInterfaces`, set in modules/flake… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/yggdrasil/peers.nix — One yggdrasil peering per neighbour and underlay (Dave, 2026-11-27). <- m/yggdrasil/default.nix

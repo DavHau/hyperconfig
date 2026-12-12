@@ -5,7 +5,7 @@
 # fetches the URL), delete them and load the GPU. On a multi-tenant host
 # set `hyper.ollama.allowedUsers`: an nftables output gate then resets
 # every other uid's connection to that port on loopback (root always
-# passes). Test: ./ollama-test.nix.
+# passes; rules from ./loopback-gate.nix). Test: ./ollama-test.nix.
 {
   config,
   lib,
@@ -14,14 +14,7 @@
 }:
 let
   cfg = config.hyper.ollama;
-  uidOf =
-    name:
-    let
-      u = config.users.users.${name}.uid;
-    in
-    if u == null then throw "hyper.ollama.allowedUsers: ${name} has no pinned uid" else toString u;
-  uids = lib.concatStringsSep ", " (lib.unique ([ "0" ] ++ map uidOf cfg.allowedUsers));
-  port = toString config.services.ollama.port;
+  gate = import ./loopback-gate.nix { inherit lib; };
 in
 {
   options.hyper.ollama.allowedUsers = lib.mkOption {
@@ -47,9 +40,14 @@ in
         content = ''
           chain output {
             type filter hook output priority filter; policy accept;
-            ip daddr 127.0.0.0/8 tcp dport ${port} meta skuid != { ${uids} } reject with tcp reset
-            ip6 daddr ::1 tcp dport ${port} meta skuid != { ${uids} } reject with tcp reset
-          }
+          ${lib.concatMapStrings (r: "  ${r}\n") (
+            gate.allowOnlyRules {
+              inherit config;
+              where = "hyper.ollama.allowedUsers";
+              port = config.services.ollama.port;
+              users = cfg.allowedUsers;
+            }
+          )}}
         '';
       };
     })
