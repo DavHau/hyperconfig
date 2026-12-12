@@ -67,14 +67,7 @@
   ];
 
   image.modules.kexecTarball = {config, ...}: {
-    # nixos-images' restore-remote-access.nix sets the removed
-    # boot.initrd.systemd.enable = true (nix-community/nixos-images#453, open
-    # as of 2026-11): keep its initrd service, drop the option.
-    disabledModules = [ "${inputs.nixos-images}/nix/restore-remote-access.nix" ];
-    imports = [
-      inputs.nixos-images.nixosModules.kexec-installer
-      { boot.initrd.systemd.services = (import "${inputs.nixos-images}/nix/restore-remote-access.nix").boot.initrd.systemd.services; }
-    ];
+    imports = [ inputs.nixos-images.nixosModules.kexec-installer ];
     system.build.image = lib.mkForce config.system.build.kexecInstallerTarball;
 
     # needed to prevent conflict in module eval
