@@ -81,10 +81,44 @@ let
           filterdiff -p1 -i 'plugins/*' ${p} | patch -p2 -F0
         '') hermesWheelPatches
       );
+  # The WhatsApp bridge (Node/Baileys) with its npm deps, ready to run:
+  # upstream's package ships neither (its code root is the sealed venv, so
+  # the adapter found no scripts/whatsapp-bridge and kept spawning the
+  # bridge an older version had mirrored into HERMES_HOME; one without
+  # /auth-proof, which the v1 adapter requires). Installed from the
+  # bridge's own lockfile with the node the package runs; the stamp
+  # (the adapter's `.hermes-pkg-hash`: first 16 hex of package.json's
+  # sha256) tells the adapter the deps match, so it runs this read-only
+  # tree in place and never npm-installs (patch
+  # hermes-whatsapp-packaged-bridge.patch).
+  whatsappBridgeSrc = "${hermes-agent}/scripts/whatsapp-bridge";
+  whatsappBridgeDeps = hermesPkgs.importNpmLock.buildNodeModules {
+    npmRoot = whatsappBridgeSrc;
+    nodejs = hermesPkgs.nodejs_26;
+    derivationArgs = {
+      pname = "hermes-whatsapp-bridge-node-modules";
+      postInstall = ''
+        printf %s ${
+          builtins.substring 0 16 (builtins.hashFile "sha256" "${whatsappBridgeSrc}/package.json")
+        } > $out/node_modules/.hermes-pkg-hash
+      '';
+    };
+  };
+  whatsappBridge = hermesPkgs.runCommand "hermes-whatsapp-bridge" { } ''
+    cp -r ${whatsappBridgeSrc} $out
+    chmod -R u+w $out
+    rm -rf $out/node_modules
+    ln -s ${whatsappBridgeDeps}/node_modules $out/node_modules
+  '';
 in
 # The node fix: ../../pkgs/hermes-agent-node.nix.
 (import ../../pkgs/hermes-agent-node.nix hermesPkgs hermesUpstream.packages.default).overrideAttrs (old: {
   postInstall = (old.postInstall or "") + ''
     ln -sfn ${patchedPlugins} $out/share/hermes-agent/plugins
+    mkdir -p $out/share/hermes-agent/scripts
+    ln -sfn ${whatsappBridge} $out/share/hermes-agent/scripts/whatsapp-bridge
   '';
+  passthru = (old.passthru or { }) // {
+    inherit whatsappBridge;
+  };
 })

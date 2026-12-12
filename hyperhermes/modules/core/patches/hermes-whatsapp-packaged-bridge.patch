@@ -1,0 +1,153 @@
+hermes v1.0.2: a Nix-packaged hermes never runs its own WhatsApp bridge.
+
+Symptom: after the update from v0.23 a paired WhatsApp agent no longer
+connects: "[Whatsapp] Bridge HTTP server did not start in 15s", retried
+forever, while bridge.log shows the bridge listening and "WhatsApp
+connected!" each time.
+
+Mechanism: gateway/platforms/whatsapp_common.py resolves the bridge as
+<code root>/scripts/whatsapp-bridge. In the Nix package the code root is
+the sealed venv's site-packages (no scripts/); the resources live under
+HERMES_INSTALL_ROOT (share/hermes-agent). The install bridge is missing,
+so the write probe fails and an existing $HERMES_HOME mirror is
+returned; its refresh copy fails on the missing source and is swallowed.
+The agent keeps spawning the mirror an older version left there, which
+has no /auth-proof route (404), and the v1 adapter only accepts a bridge
+that proves the session token there.
+
+Fix: look for the install bridge under HERMES_INSTALL_ROOT when the code
+root has none, and run a read-only install bridge in place when its
+node_modules carry the adapter's own deps stamp for its package.json
+(.hermes-pkg-hash), as Photon's sidecar resolver already does; nothing
+installs into such a tree and a mirror would only copy it. Without that
+stamp the mirror path is unchanged, now with a source to refresh from.
+The package (hyperhermes modules/core/package.nix) ships the bridge with
+its lockfile's node_modules and that stamp.
+
+diff --git a/gateway/platforms/whatsapp_common.py b/gateway/platforms/whatsapp_common.py
+index 41fd183..f8a327d 100644
+--- a/gateway/platforms/whatsapp_common.py
++++ b/gateway/platforms/whatsapp_common.py
+@@ -305,15 +305,41 @@ def locate_whatsapp_bridge_dir(project_root: Optional[Path] = None) -> Path:
+     from hermes_constants import get_hermes_home
+ 
+     root = Path(project_root) if project_root is not None else Path(project_root_str())
+-    install_bridge = root / "scripts" / "whatsapp-bridge"
++    install_bridge = _install_bridge_dir(root)
+     hermes_home_bridge = get_hermes_home() / "scripts" / "whatsapp-bridge"
+     if is_bundled_payload(root):
+         return hermes_home_bridge
+-    if os.access(install_bridge, os.W_OK) or not hermes_home_bridge.exists():
++    if os.access(install_bridge, os.W_OK) or _baked_bridge_deps_current(install_bridge) \
++            or not hermes_home_bridge.exists():
+         return install_bridge
+     return hermes_home_bridge
+ 
+ 
++def _install_bridge_dir(project_root: Path) -> Path:
++    """The install's bridge source: ``<code root>/scripts/whatsapp-bridge``, or, when the code root has none
++    (a Nix package: the code lives in a sealed venv, the resources under ``HERMES_INSTALL_ROOT``), the one
++    under the install root the steward wrapper names."""
++    install_bridge = project_root / "scripts" / "whatsapp-bridge"
++    if (install_bridge / "bridge.js").is_file():
++        return install_bridge
++    from pm.paths import install_root
++    packaged = install_root() / "scripts" / "whatsapp-bridge"
++    return packaged if (packaged / "bridge.js").is_file() else install_bridge
++
++
++def _baked_bridge_deps_current(bridge_dir: Path) -> bool:
++    """True when *bridge_dir* ships node_modules installed for its own package.json (the adapter's
++    ``node_modules/.hermes-pkg-hash`` stamp matches): a read-only tree like that runs in place, as Photon's
++    sidecar does; nothing would ever install into it."""
++    import hashlib
++    try:
++        want = hashlib.sha256((bridge_dir / "package.json").read_bytes()).hexdigest()[:16]
++        have = (bridge_dir / "node_modules" / ".hermes-pkg-hash").read_text(encoding="utf-8-sig").strip()
++    except OSError:
++        return False
++    return bool(want) and have == want
++
++
+ # config.yaml ``whatsapp.web_version``: an operator pin for the WhatsApp Web build the Baileys bridge
+ # presents, for when automatic resolution keeps getting 405. bridge.js reads it from this env var.
+ WEB_VERSION_ENV = "WHATSAPP_WEB_VERSION"
+@@ -379,7 +405,7 @@ def resolve_whatsapp_bridge_dir() -> Path:
+     from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+ 
+     project_root = Path(project_root_str())
+-    install_bridge = project_root / "scripts" / "whatsapp-bridge"
++    install_bridge = _install_bridge_dir(project_root)
+     hermes_home_bridge = get_hermes_home() / "scripts" / "whatsapp-bridge"
+     bundled = is_bundled_payload(project_root)
+     # A macOS .app bundle is user-writable, so probing it would mutate its code seal.
+@@ -390,6 +416,10 @@ def resolve_whatsapp_bridge_dir() -> Path:
+             return install_bridge
+         except OSError:
+             pass
++        # A read-only install with its deps baked for this bridge (a Nix package) runs in place: a mirror
++        # would only copy the same source next to an npm install the package already did.
++        if _baked_bridge_deps_current(install_bridge):
++            return install_bridge
+     if hermes_home_bridge.exists():
+         # Refresh the source on every resolve: a mirror frozen at its first copy would keep spawning a pre-update
+         # bridge (one without /auth-proof can never pass the adapter's token proof). node_modules is the mirror's
+diff --git a/tests/gateway/test_whatsapp_bridge_dir_nix_package.py b/tests/gateway/test_whatsapp_bridge_dir_nix_package.py
+new file mode 100644
+index 0000000..cf318b8
+--- /dev/null
++++ b/tests/gateway/test_whatsapp_bridge_dir_nix_package.py
+@@ -0,0 +1,53 @@
++"""A Nix package ships the bridge under HERMES_INSTALL_ROOT (the code root, a sealed venv, has no scripts/)
++with node_modules baked for its package.json: the resolver runs that tree in place. Without it the resolver
++kept returning a mirror an older version left in HERMES_HOME (its refresh copy found no source), whose
++bridge has no /auth-proof, and every connect ended in "Bridge HTTP server did not start in 15s"."""
++import hashlib
++from pathlib import Path
++
++from gateway.platforms import whatsapp_common
++
++
++def _bridge(path: Path, body: str = "// bridge\n", stamp: bool = True) -> Path:
++    path.mkdir(parents=True, exist_ok=True)
++    (path / "bridge.js").write_text(body)
++    (path / "package.json").write_text('{"name": "hermes-whatsapp-bridge"}\n')
++    if stamp:
++        (path / "node_modules").mkdir()
++        digest = hashlib.sha256((path / "package.json").read_bytes()).hexdigest()[:16]
++        (path / "node_modules" / ".hermes-pkg-hash").write_text(digest)
++    return path
++
++
++def _setup(tmp_path, monkeypatch, *, stamp=True):
++    code_root = tmp_path / "venv-site-packages"
++    code_root.mkdir()
++    install_root = tmp_path / "share" / "hermes-agent"
++    packaged = _bridge(install_root / "scripts" / "whatsapp-bridge", "// new bridge\n", stamp=stamp)
++    hermes_home = tmp_path / "home"
++    mirror = _bridge(hermes_home / "scripts" / "whatsapp-bridge", "// stale mirror\n")
++    monkeypatch.setenv("HERMES_INSTALL_ROOT", str(install_root))
++    monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(code_root))
++    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: hermes_home)
++    real_touch = Path.touch
++
++    def _read_only(self, *a, **kw):  # the store is read-only (chmod does not bind root)
++        if self.name == ".write_test" and install_root in self.parents:
++            raise PermissionError("read-only store")
++        return real_touch(self, *a, **kw)
++
++    monkeypatch.setattr(Path, "touch", _read_only)
++    return packaged, mirror
++
++
++def test_packaged_bridge_with_baked_deps_runs_in_place(tmp_path, monkeypatch):
++    packaged, mirror = _setup(tmp_path, monkeypatch)
++    assert whatsapp_common.resolve_whatsapp_bridge_dir() == packaged
++    assert whatsapp_common.locate_whatsapp_bridge_dir() == packaged
++    assert (mirror / "bridge.js").read_text() == "// stale mirror\n"  # never written
++
++
++def test_packaged_bridge_without_deps_refreshes_the_mirror(tmp_path, monkeypatch):
++    _packaged, mirror = _setup(tmp_path, monkeypatch, stamp=False)
++    assert whatsapp_common.resolve_whatsapp_bridge_dir() == mirror
++    assert (mirror / "bridge.js").read_text() == "// new bridge\n"  # the source now reaches the mirror

@@ -268,6 +268,9 @@
         # Offline: `lazy: true` MCP servers register from the schema cache
         # (an absent ttlMs is no expiry hint).
         mcp-lazy = import ./checks/mcp-lazy { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: the packaged WhatsApp bridge is the one that runs (not a
+        # stale HERMES_HOME mirror) and passes the adapter's token proof.
+        whatsapp-bridge = import ./checks/whatsapp-bridge { inherit pkgs hermesPackage hermes-agent; };
         # Offline: chat uploads up to 1 GiB (streamed), the 16 MiB data-URL
         # read-back, staged receipts on the TUI gateway's file.attach.
         chat-upload-1g = import ./checks/chat-upload-1g { inherit pkgs hermesPackage hermes-agent; };

@@ -89,6 +89,10 @@
     # failed startup resumes are retried. After the resume and notify
     # patches (session_auto_continue.py, agent_notify.py).
     ./patches/hermes-resume-long-sessions.patch
+    # The WhatsApp bridge the package ships (./package.nix) runs in place
+    # from HERMES_INSTALL_ROOT, not a stale mirror in HERMES_HOME.
+    # Order-free: touches only gateway/platforms/whatsapp_common.py.
+    ./patches/hermes-whatsapp-packaged-bridge.patch
     # Last: nothing a gateway restart stops is lost. Background jobs
     # outlive a graceful stop (re-adopted with output, exit status and
     # completion notice), a subagent's auto-resume budget is refunded
