@@ -74,6 +74,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/kernel-latest-zfs.nix — Use the newest kernel series that the configured ZFS package supports. <- amy
 - modules/nixos/lan-printer.nix — lan-printer: one driverless (IPP Everywhere / AirPrint) CUPS queue, created by our own oneshot instead of hardware.prin… <- m/home-printer-host.nix, m/home-printer.nix
 - modules/nixos/laptop.nix — Battery-only behaviour. Compose next to ./dave.nix on laptops. <- amy, vit
+- modules/nixos/ledger-live-password.nix — Ledger Live's app password on amy (view-only: <- amy
 - modules/nixos/linger-normal-users.nix — Lingering for every normal user: <- som
 - modules/nixos/llama-swap-k2-horizon-amy.nix — K2-Horizon-3.7B (MBZUAI IFM, 2026-09; <- amy
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy

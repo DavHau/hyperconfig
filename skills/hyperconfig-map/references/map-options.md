@@ -200,6 +200,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - initrd-wifi: modules/nixos/initrd-wifi.nix
 - iodine-password: modules/nixos/iodine-password.nix
 - ipv4-forward-wg: modules/nixos/ipv4-forward.nix
+- ledger-live-password: modules/nixos/ledger-live-password.nix
 - luks-key: modules/nixos/luks-unlock/default.nix
 - luks-tang: modules/nixos/luks-unlock/default.nix
 - maker-1: machines/edi/reverse-proxy-maker.nix

@@ -25,6 +25,7 @@
     ../../modules/nixos/amd-powersave-limits.nix
     ../../modules/nixos/powersave-panel-refresh.nix
     ../../modules/nixos/chores-on-ac.nix
+    ../../modules/nixos/ledger-live-password.nix
     ../../modules/nixos/vault-nfs-client.nix
     ../../modules/nixos/router-ais.nix
     ../../modules/nixos/router-cm-beryl.nix
