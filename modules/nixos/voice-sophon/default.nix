@@ -54,6 +54,10 @@
   firmware's URL does not move; the listener binds to it and 127.0.0.1
   only. One wake = one conversation (one Sophon session, follow-ups
   without a wake word, barge-in): ./device.py's header.
+  deviceListener.tuning: the barge-in detector's and noise gate's values;
+  /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
+  overrides them at each conversation start, so they can be calibrated on
+  the live device without a deploy; bake the result in here.
 */
 {
   config,
@@ -106,12 +110,13 @@ let
     askTimeout = config.hyper.voiceGateway.replyTimeout + 5;
   };
   dl = cfg.deviceListener;
-  deviceSettings = removeAttrs settings [ "socket" ] // {
+  deviceSettings = removeAttrs settings [ "socket" ] // dl.tuning // {
     device = true;
     tokenFile = config.clan.core.vars.generators.voice-sophon-device-token.files.token.path;
     legacyTokenFiles = lib.optional dl.acceptBridgeToken settings.tokenFile;
     conversationIdle = dl.conversationIdle;
     conversationMax = dl.conversationMax;
+    tuningFile = "/var/lib/voice-sophon/tuning.json";
     # Each address explicitly (one socket per family: asyncio sets
     # IPV6_V6ONLY on a v6 socket, so a v6 wildcard alone refused the
     # device's IPv4 connection). Loopback for voice-sophon-device-bench.
@@ -209,6 +214,20 @@ in
         type = lib.types.ints.positive;
         default = 600;
         description = "A conversation (one Sophon session) ends after this many seconds whatever happens.";
+      };
+      tuning = lib.mkOption {
+        type = lib.types.attrsOf lib.types.number;
+        default = {
+          # calibrated on the Voice PE in the living room (2026-12-12)
+          bargeOnsetIgnore = 0.8;
+          bargeMs = 250;
+          bargeK = 2.0;
+          bargeEnvMs = 300;
+          bargePct = 95;
+          bargeWait = 4.0;
+          gateTarget = 0.003;
+        };
+        description = "Barge-in detector and noise gate values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
       };
       acceptBridgeToken = lib.mkOption {
         type = lib.types.bool;
@@ -332,6 +351,9 @@ in
         # (and som itself, for voice-sophon-device-bench on 127.0.0.1).
         IPAddressDeny = "any";
         IPAddressAllow = ipAllow;
+        # tuning.json (root writes it; the listener only reads)
+        StateDirectory = "voice-sophon";
+        StateDirectoryMode = "0750";
       };
     };
 

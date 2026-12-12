@@ -260,7 +260,7 @@ def device_app(cfg: dict) -> web.Application:
         if not any(bearer_ok(req, t) for t in tokens()):
             log.warning("device %s: bad token", req.remote)
             return web.json_response({"error": "unauthorized"}, status=401)
-        return await device.handle(b, req, {k: cfg[k] for k in device.OPTS if k in cfg}, limits)
+        return await device.handle(b, req, {k: cfg[k] for k in (*device.OPTS, "tuningFile") if k in cfg}, limits)
     a.router.add_get("/v1/device", dev)
     return a
 

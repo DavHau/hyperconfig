@@ -31,10 +31,14 @@ context. Sophon's speech detector does the turn-taking. It ends when
   - the device's follow-up window expires (flush) or, as a fallback, no
     speech for conversationIdle (+ playback and the window's delay);
   - the user says goodbye: Sophon is told (CONVERSATION_NOTE) to answer
-    with a short goodbye, matched in its reply's transcript (GOODBYE_RE;
-    also in the user's transcript, if Sophon sends them); after that reply
-    the device gets idle with "followup":false;
-  - the stop word / button (interrupt), the device's no-speech watchdog;
+    with a short goodbye, matched in its short reply (REPLY_BYE_RE: only
+    the words it is told to say) or in a short user transcript, if Sophon
+    sends them (USER_BYE_RE); after that reply the device gets idle with
+    "followup":false;
+  - the stop word / button (interrupt), the device's no-speech watchdog.
+    A stop word within stopAfterBarge of our barge-in (or while Sophon
+    still waits for that speech) belongs to the barge-in ("stop, what time
+    is it?"): that question is answered, then the conversation ends;
   - one utterance runs longer than LISTEN_MAX (constant noise keeps the
     speech detector "in speech": the room is not streamed for long),
     EMPTY_TURNS_MAX turns in a row get no answer, CONV_MAX in total;
@@ -45,10 +49,19 @@ Echo: while the device plays a reply (estimated from the audio sent, plus
 ECHO_TAIL), the mic audio is NOT forwarded to Sophon: the XMOS AEC leaves
 about a tenth of the speaker in the mic, enough for Sophon to answer
 itself. Instead a local detector looks for the user talking over the
-reply (BARGE_MS above max(BARGE_RMS, BARGE_K x the echo level)); on a
+reply (detect_barge): bargeMs voiced above max(bargeRms, bargeK x the echo
+reference), the reference being the higher of the mic's envelope over the
+last bargeEnvMs and the bargePct percentile of the echo heard so far; the
+first bargeOnsetIgnore of each stretch of playback is never a barge-in
+(the AEC has not converged there: both false triggers seen live were ~300
+ms into "Let me check."). One log line per stretch reports the echo
+(median, p95, peak, longest voiced run, peak ratio) for calibration. On a
 barge-in the response is cancelled, the device gets "listening" (its TTS
 queue is flushed) and the mic audio (with PREROLL_MS before the onset)
-goes to Sophon again. A user transcript (if Sophon sends them) that
+goes to Sophon again; if Sophon hears no speech within bargeWait, the turn
+is over (thinking + idle: the device's follow-up window, not an open mic).
+The barge-in parameters (TUNABLE) can be overridden at run time in
+TUNING_FILE, read at each conversation start (no deploy to calibrate). A user transcript (if Sophon sends them) that
 repeats what Sophon just said is taken as echo: the response it triggers is
 cancelled. Speech before a turn's reply is over (the lead-in, the wait for
 ask_hermes, the answer) starts a new turn: the open response is cancelled
@@ -56,7 +69,14 @@ and a pending ask_hermes result goes up as STALE_RESULT.
 
 Mic audio goes up at 16 kHz (no resampling) in whole 20 ms frames (the
 Live gateway's speech detector reads only whole 20 ms frames), after
-PRIME_MS of silence at the session's start (its noise floor). The session
+PRIME_MS of silence at the session's start (its noise floor), through
+NoiseGate: Sophon's engine takes the turn with its own energy detector
+(threshold max(0.01, 4 x a noise estimate learned only between
+utterances, and pulled to zero by the Live gateway's silence feed while
+we hold the mic during replies); a room above 0.01 rms (the XMOS AGC
+channel, an aircon) never ended an utterance there, so Sophon never
+answered. The gate brings the room between words down to gateTarget.
+Each turn logs Sophon's events and the mic floor. The session
 opens in a task of its own, bounded by CONNECT_TIMEOUT (the ssh forward
 accepts even when the guest is gone): interrupts and wakes are handled
 meanwhile, mic audio is held until it is open. Limits: 64 KiB per device
@@ -100,20 +120,40 @@ CONV_MAX = 600.0  # a conversation ends after this long whatever happens
 EMPTY_TURNS_MAX = 3  # turns in a row without an answer (noise) end the conversation
 PLAY_LATENCY = 0.3  # the device's prebuffer before the first reply sample plays
 ECHO_TAIL = 0.6  # after the estimated playback end the mic still carries the speaker's tail
-BARGE_GUARD = 0.4  # no barge-in detection this early in a reply
-BARGE_MS = 300.0  # voiced this long over the echo -> barge-in
-BARGE_RMS = 0.03  # ... at least this loud (full scale 1.0)
-BARGE_K = 3.0  # ... and this many times the echo level (median mic level during the reply)
+# Barge-in detector (detect_barge). Its parameters can be changed at run
+# time in TUNING_FILE (read at each conversation start), so they can be
+# calibrated on the live device without a deploy.
+BARGE_ONSET_IGNORE = 0.8  # no detection this early in a stretch of playback (AEC not converged)
+BARGE_MS = 250.0  # voiced this long (within 1.6 x it) over the threshold -> barge-in
+BARGE_RMS = 0.03  # threshold at least this loud (full scale 1.0)
+BARGE_K = 2.0  # ... and this many times the echo reference
+BARGE_ENV_MS = 300.0  # the echo reference: the mic's envelope (max) over this long before the onset ...
+BARGE_PCT = 95.0  # ... or this percentile of the conversation's echo frames, whichever is higher
+ECHO_HIST_S = 10.0  # echo frames kept for that percentile (per conversation)
+BARGE_WAIT = 4.0  # a barge-in Sophon hears no speech after: the turn is over (no stuck listening)
+STOP_AFTER_BARGE = 1.5  # the firmware's stop word this soon after a barge-in belongs to it
 PREROLL_MS = 600  # mic audio before the barge-in onset that goes to Sophon too
 ECHO_GUARD_S = 3.0  # after an echo transcript, responses starting this soon are cancelled
 MAX_MSG = 64 * 1024  # the device's largest message: a trigger_audio snippet, ~6 KiB
 MAX_CONNS = 2  # connections per source address (a reconnect overlapping the old one)
 WAKES_PER_MIN = 20  # per source address; more are ignored
+# Noise gate (NoiseGate) on the mic audio that goes to Sophon.
+GATE_K = 2.5  # a frame this many times above the room's floor is speech: passed as is
+GATE_TARGET = 0.003  # the room between words is brought down to this rms (Sophon's VAD floor is 0.01)
+GATE_HANG_MS = 300.0  # the gate stays open this long after the last loud frame (word tails)
+GATE_FLOOR_MAX = 0.03  # the floor estimate is capped here (a long utterance must not become "the room")
+TUNING_FILE = "/var/lib/voice-sophon/tuning.json"
 LEADIN_RE = re.compile(r"^\W*(let me (check|see|look)|one moment|hold on|just a (moment|sec)|我查一下|让我)\W*\w{0,12}\W*$",
                        re.I)
-GOODBYE_RE = re.compile(
-    r"\b(good ?bye|bye( bye)?|that'?s (all|it)|that is (all|it)|see you|stop listening|"
-    r"tsch(ü|ue)ss|das war'?s|das wäre es|auf wiedersehen|ciao)\b|ลาก่อน|บาย|แค่นี้|พอแล้ว", re.I)
+# Goodbyes. The user's (if Sophon sends user transcripts): the phrases
+# CONVERSATION_NOTE lists, in a short utterance. Sophon's reply: only the
+# words it is told to answer with, in a short reply (a reply that merely
+# contains "that's it" or "see you at 3 pm" goes on).
+USER_BYE_RE = re.compile(
+    r"\b(good ?bye|bye( bye)?|that'?s (all|it)|that is (all|it)|stop listening|"
+    r"tsch(ü|ue)ss?|das war'?s|das wäre es|auf wiedersehen)\b|ลาก่อน|บ๊ายบาย|(?<![\u0E00-\u0E7F])บาย|พอแล้ว|แค่นี้", re.I)
+REPLY_BYE_RE = re.compile(r"\b(good ?bye|bye( bye)?|tsch(ü|ue)ss?)\b|ลาก่อน|บ๊ายบาย", re.I)
+THAI_RE = re.compile(r"[\u0E00-\u0E7F]")
 
 # Added to the bridge's instructions for the device's conversations: the
 # goodbye then shows in Sophon's own reply (the Live gateway sends user
@@ -133,9 +173,15 @@ OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "idleGrace": IDLE_GRACE, "leadinWait": LEADIN_WAIT, "answerWait": ANSWER_WAIT,
     "connectTimeout": CONNECT_TIMEOUT, "listenMax": LISTEN_MAX, "conversationIdle": CONV_IDLE,
     "conversationMax": CONV_MAX, "playLatency": PLAY_LATENCY, "echoTail": ECHO_TAIL,
-    "bargeGuard": BARGE_GUARD, "bargeMs": BARGE_MS, "bargeRms": BARGE_RMS, "bargeK": BARGE_K,
+    "bargeOnsetIgnore": BARGE_ONSET_IGNORE, "bargeMs": BARGE_MS, "bargeRms": BARGE_RMS, "bargeK": BARGE_K,
+    "bargeEnvMs": BARGE_ENV_MS, "bargePct": BARGE_PCT, "bargeWait": BARGE_WAIT,
+    "stopAfterBarge": STOP_AFTER_BARGE,
+    "gateK": GATE_K, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS,
     "followUpOpenDelay": 1.5,  # the firmware's default delay before its window opens
 }
+# What TUNING_FILE may override (numbers only; the rest is fixed per deploy).
+TUNABLE = ("playLatency", "echoTail", "bargeOnsetIgnore", "bargeMs", "bargeRms", "bargeK", "bargeEnvMs",
+           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs")
 
 
 def compact(ev: dict) -> str:
@@ -151,9 +197,42 @@ def is_leadin(text: str) -> bool:
     return bool(LEADIN_RE.match((text or "").strip()))
 
 
-def is_goodbye(text: str) -> bool:
+def _short(t: str, words: int) -> bool:
+    """At most `words` words; Thai (no spaces) at most 40 characters."""
+    return len(t) <= 40 if THAI_RE.search(t) else len(t.split()) <= words
+
+
+def is_user_goodbye(text: str) -> bool:
     t = (text or "").strip()
-    return bool(t) and len(t.split()) <= 10 and bool(GOODBYE_RE.search(t))
+    return bool(t) and _short(t, 8) and bool(USER_BYE_RE.search(t))
+
+
+def is_reply_goodbye(text: str) -> bool:
+    """Sophon's goodbye: CONVERSATION_NOTE tells it to answer with a short
+    goodbye containing exactly these words."""
+    t = (text or "").strip()
+    return bool(t) and _short(t, 6) and bool(REPLY_BYE_RE.search(t))
+
+
+def read_tuning(path: str) -> dict:
+    """TUNING_FILE's numeric TUNABLE keys; {} if it is missing or broken."""
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("tuning file %s ignored: %s", path, e)
+        return {}
+    if not isinstance(raw, dict):
+        log.warning("tuning file %s ignored: not an object", path)
+        return {}
+    out = {k: float(v) for k, v in raw.items()
+           if k in TUNABLE and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    bad = sorted(set(raw) - set(out))
+    if bad:
+        log.warning("tuning file %s: ignored keys %s", path, bad)
+    return out
 
 
 def _grams(text: str) -> set[str]:
@@ -172,6 +251,54 @@ def is_echo(heard: str, said: list[str]) -> bool:
     return len(h & s) / len(h) >= 0.6
 
 
+class NoiseGate:
+    """Sophon's engine ends a turn by an energy detector whose threshold is
+    max(0.01, 4 x its noise estimate), and that estimate learns only from
+    frames below the threshold: a room whose floor is above ~0.01 rms
+    (aircon, fan) makes every frame "speech" from the first one on, the
+    turn never ends and Sophon never answers. So the room between words is
+    brought down to `target` rms before it goes up; speech (above k x the
+    floor, plus `hang_ms` after it) passes unchanged. The floor is the 10th
+    percentile of the last 5 s of 20 ms frames."""
+
+    FRAME = 320  # 20 ms at 16 kHz
+
+    def __init__(self, k: float = GATE_K, target: float = GATE_TARGET, hang_ms: float = GATE_HANG_MS):
+        self.k, self.target, self.hang = k, target, hang_ms
+        self.hist: deque = deque(maxlen=250)
+        self.gain = 1.0
+        self.open_ms = 0.0  # hang time left
+        self.attenuated = 0  # frames brought down (logged per turn)
+        self.frames = 0
+
+    def floor(self) -> float:
+        return min(GATE_FLOOR_MAX, float(np.percentile(self.hist, 10))) if self.hist else 0.0
+
+    def process(self, pcm: bytes) -> bytes:
+        """Whole frames of PCM16 in, the same length out."""
+        x = np.frombuffer(pcm, "<i2").astype(np.float32)
+        out = np.empty_like(x)
+        n = self.FRAME
+        for i in range(0, x.size, n):
+            f = x[i:i + n]
+            rms = float(np.sqrt((f * f).mean())) / 32768 if f.size else 0.0
+            self.hist.append(rms)
+            fl = self.floor()
+            self.frames += 1
+            if rms > self.k * fl:
+                self.open_ms = self.hang
+            elif self.open_ms > 0:
+                self.open_ms -= f.size / IN_RATE * 1000
+            want = 1.0 if self.open_ms > 0 or fl <= self.target else self.target / fl
+            if want < 1.0:
+                self.attenuated += 1
+            g0 = self.gain
+            # open at once (speech onsets), close smoothly (no clicks)
+            self.gain = want if want > g0 else g0 + 0.5 * (want - g0)
+            out[i:i + n] = f * np.linspace(g0, self.gain, f.size, dtype=np.float32)
+        return np.clip(out, -32768, 32767).astype("<i2").tobytes()
+
+
 class Device:
     """One device connection (va_client) and its conversation's Sophon session."""
 
@@ -180,21 +307,9 @@ class Device:
         self.b = bridge
         self.ws = ws
         self.peer = peer
-        o = {**OPTS, **(opts or {})}
-        self.idle_grace = float(o["idleGrace"])
-        self.leadin_wait = float(o["leadinWait"])
-        self.answer_wait = float(o["answerWait"])
-        self.connect_timeout = float(o["connectTimeout"])
-        self.listen_max = float(o["listenMax"])
-        self.conv_idle = float(o["conversationIdle"])
-        self.conv_max = float(o["conversationMax"])
-        self.play_latency = float(o["playLatency"])
-        self.echo_tail = float(o["echoTail"])
-        self.barge_guard = float(o["bargeGuard"])
-        self.barge_ms = float(o["bargeMs"])
-        self.barge_rms = float(o["bargeRms"])
-        self.barge_k = float(o["bargeK"])
-        self.window_delay = float(o["followUpOpenDelay"])
+        self.base = {**OPTS, **(opts or {})}
+        self.tuning_file = str((opts or {}).get("tuningFile") or TUNING_FILE)
+        self.apply_opts(self.base)
         self.wakes = wakes  # this source's recent wake times (shared by its connections)
         self.http: Optional[ClientSession] = None
         self.up = None
@@ -214,12 +329,54 @@ class Device:
         self.ending = False
         self.empty_turns = 0
         self.echo_until = 0.0
-        self.play_start = 0.0  # the current reply's playback on the device (estimated)
+        self.play_start = 0.0  # the current stretch of playback on the device (estimated)
         self.play_end = 0.0
+        self.barge_at = 0.0  # our last barge-in (the firmware's stop word may follow it)
+        self.speech_start_ms: Optional[float] = None
+        # The mic's level while the device plays (per connection: same room,
+        # same volume): the barge-in detector's echo reference.
+        self.echo_hist: deque = deque(maxlen=int(ECHO_HIST_S * 1000 / 16))
+        self.env: deque = deque(maxlen=max(1, int(self.barge_env_ms // 16)))
+        self.stretch: Optional[dict] = None  # this stretch's echo stats (echo_report)
+        self.gate = NoiseGate()
         # a cancelled response's late audio is not played, across turns:
         # until its response.done or the next response.created
         self.dropping = False
         self.new_turn()
+
+    def apply_opts(self, o: dict) -> None:
+        self.idle_grace = float(o["idleGrace"])
+        self.leadin_wait = float(o["leadinWait"])
+        self.answer_wait = float(o["answerWait"])
+        self.connect_timeout = float(o["connectTimeout"])
+        self.listen_max = float(o["listenMax"])
+        self.conv_idle = float(o["conversationIdle"])
+        self.conv_max = float(o["conversationMax"])
+        self.play_latency = float(o["playLatency"])
+        self.echo_tail = float(o["echoTail"])
+        self.barge_onset_ignore = float(o["bargeOnsetIgnore"])
+        self.barge_ms = float(o["bargeMs"])
+        self.barge_rms = float(o["bargeRms"])
+        self.barge_k = float(o["bargeK"])
+        self.barge_env_ms = float(o["bargeEnvMs"])
+        self.barge_pct = float(o["bargePct"])
+        self.barge_wait = float(o["bargeWait"])
+        self.stop_after_barge = float(o["stopAfterBarge"])
+        self.window_delay = float(o["followUpOpenDelay"])
+        self.gate_k = float(o["gateK"])
+        self.gate_target = float(o["gateTarget"])
+        self.gate_hang = float(o["gateHangMs"])
+        env = getattr(self, "env", None)
+        if env is not None and env.maxlen != max(1, int(self.barge_env_ms // 16)):
+            self.env = deque(env, maxlen=max(1, int(self.barge_env_ms // 16)))
+
+    def load_tuning(self) -> None:
+        """TUNING_FILE over the configured values, at each conversation start."""
+        tuning = read_tuning(self.tuning_file)
+        self.apply_opts({**self.base, **tuning})
+        if tuning:
+            log.info("%s tuning from %s: %s", self.peer, self.tuning_file,
+                     " ".join(f"{k}={v:g}" for k, v in sorted(tuning.items())))
 
     def new_turn(self) -> None:
         self.n_turn += 1
@@ -238,11 +395,13 @@ class Device:
         self.engine_error = False
         self.n_resp = 0
         self.audio_out = 0
-        self.echo_rms: deque = deque(maxlen=125)  # mic level during the reply (2 s)
         self.preroll: deque = deque(maxlen=max(1, PREROLL_MS // 16))
         self.voiced_ms = 0.0
+        self.vwin: deque = deque()  # (ms, loud) of the last frames (detect_barge)
         self.onset: Optional[float] = None
+        self.barge_pending = False  # barged in, Sophon has not heard speech yet
         self.t = {}  # monotonic times of this turn's events
+        self.ev_counts: dict[str, int] = {}  # Sophon's events this turn (logged with the turn)
 
     # --- helpers ------------------------------------------------------------
     def spawn(self, coro) -> asyncio.Task:
@@ -393,6 +552,8 @@ class Device:
 
     # --- the conversation ---------------------------------------------------
     async def start_conversation(self) -> None:
+        self.load_tuning()
+        self.gate = NoiseGate(self.gate_k, self.gate_target, self.gate_hang)
         self.conv_open = True
         self.mic_open = True  # held in micbuf until the session is open
         self.ending = False
@@ -422,6 +583,7 @@ class Device:
             return
         failed = why in ("engine closed", "engine error", "no answer") and self.turn_waiting()
         log.info("%s conversation over (%s), turn %d", self.peer, why, self.n_turn)
+        self.log_turn_events()
         self.conv_open = self.mic_open = False
         self.micbuf = b""
         self.cancel_timers()
@@ -433,6 +595,13 @@ class Device:
         self.close_upstream()
         self.new_turn()
 
+    def log_turn_events(self) -> None:
+        g = self.gate
+        p90 = float(np.percentile(g.hist, 90)) if g.hist else 0.0
+        log.info("%s turn %d events from Sophon: %s; mic floor %.4f, p90 %.4f, gate attenuated %d of %d frames",
+                 self.peer, self.n_turn, " ".join(f"{k}={v}" for k, v in sorted(self.ev_counts.items())) or "none",
+                 g.floor(), p90, g.attenuated, g.frames)
+
     def turn_waiting(self) -> bool:
         """The user said something this turn and no answer came yet."""
         return "speech_end" in self.t and not self.answered
@@ -441,6 +610,8 @@ class Device:
         return self.open_resp > 0 or self.open_calls > 0 or self.awaiting_answer
 
     def maybe_reply_over(self, leadin: bool) -> None:
+        if self.in_speech or self.barge_pending:
+            return  # the user is talking (a barge-in): their turn, not the end of one
         if self.awaiting_answer and self.open_resp <= 0 and self.open_calls == 0:
             self.timer("idle", self.answer_wait, self.reply_over)
         elif not self.busy():
@@ -450,7 +621,7 @@ class Device:
     async def reply_over(self) -> None:
         """The turn's reply is done (or none came): the device opens its
         follow-up window; the conversation waits for the next question."""
-        if not self.conv_open:
+        if not self.conv_open or self.in_speech or self.barge_pending:
             return
         if self.busy() and not (self.awaiting_answer and self.open_calls == 0 and self.open_resp <= 0):
             return
@@ -458,6 +629,7 @@ class Device:
                  "tool call %s, ask_hermes result %s, answer audio %s", self.peer, self.n_turn, self.n_resp,
                  self.audio_out, self.since("first_audio"), self.since("tool_call"), self.since("tool_result"),
                  self.since("answer_audio"))
+        self.log_turn_events()
         if self.ending:
             await self.end_conversation("goodbye")
             return
@@ -526,15 +698,62 @@ class Device:
     async def barge_in(self, now: float) -> None:
         """The user talks over the reply: stop it, listen."""
         onset = self.onset or now
+        self.echo_report("barge-in")
         await self.cancel_response()
         await self.send_text(phase("listening"))  # the firmware flushes its TTS queue
         pre = b"".join(self.preroll)
         self.new_turn()  # an ask_hermes call still running belongs to the old turn (answer())
         self.listening_sent = True
+        self.barge_pending = True
+        self.barge_at = now
         self.play_end = 0.0  # the device dropped the rest: the mic is the user's again
         self.timer("idle", None)
+        # Sophon must hear speech soon, else it was no barge-in: the turn
+        # ends (follow-up window) instead of streaming the room
+        self.timer("barge", self.barge_wait, self.barge_unheard)
         log.info("%s barge-in: reply cut %d ms after the user started talking", self.peer, int((now - onset) * 1000))
         await self.forward(pre)
+
+    async def barge_unheard(self) -> None:
+        if not self.conv_open or not self.barge_pending or self.in_speech:
+            return
+        log.info("%s barge-in without speech for %.1f s: turn over", self.peer, self.barge_wait)
+        self.barge_pending = False
+        # "idle" right after "listening" would close the firmware's mic
+        # without a follow-up window (an orphaned stream to it); after
+        # "thinking" it opens the window.
+        await self.send_text(phase("thinking"))
+        await self.reply_over()
+
+    def stretch_start(self) -> None:
+        """A new stretch of playback (nothing played before it)."""
+        self.echo_report("next stretch")
+        self.voiced_ms = 0.0
+        self.vwin.clear()
+        self.onset = None
+        self.env.clear()
+        self.stretch = {"n": 0, "lv": [], "run": 0.0, "ratio": 0.0, "since": self.play_start}
+
+    def echo_report(self, why: str) -> None:
+        """One line per stretch of playback: the echo level the detector saw
+        (calibration: bargeK, bargeMs, bargeOnsetIgnore, bargeEnvMs)."""
+        st, self.stretch = self.stretch, None
+        if not st or not st["lv"]:
+            return
+        lv = np.asarray(st["lv"])
+        log.info("%s echo over %.1f s of playback (%s): median %.4f, p95 %.4f, peak %.4f; "
+                 "most voiced ms in a window %d, peak ratio over the echo reference %.1f (bargeK %g, bargeMs %g)",
+                 self.peer, len(lv) * 0.016, why, float(np.median(lv)), float(np.percentile(lv, 95)),
+                 float(lv.max()), int(st["run"]), st["ratio"], self.barge_k, self.barge_ms)
+
+    def echo_ref(self) -> float:
+        """The echo level speech must beat: the mic's envelope over the
+        last bargeEnvMs (the echo right now) or the bargePct percentile of
+        this connection's echo (a loud syllable after a pause), whichever
+        is higher."""
+        env = max(self.env) if self.env else 0.0
+        hist = float(np.percentile(self.echo_hist, self.barge_pct)) if self.echo_hist else 0.0
+        return max(env, hist)
 
     def detect_barge(self, pcm: bytes, now: float) -> bool:
         x = np.frombuffer(pcm[: len(pcm) // 2 * 2], "<i2").astype(np.float32) / 32768
@@ -543,18 +762,40 @@ class Device:
         rms = float(np.sqrt((x * x).mean()))
         dur = x.size / IN_RATE * 1000
         self.preroll.append(pcm)
-        ref = float(np.median(self.echo_rms)) if self.echo_rms else 0.0
-        self.echo_rms.append(rms)
-        if now - self.play_start < self.barge_guard:
+        if now < self.play_start:
+            return False  # still the device's prebuffer: not echo yet
+        st = self.stretch
+        if st is not None:
+            st["lv"].append(rms)
+        if now - self.play_start < self.barge_onset_ignore:
+            # the AEC has not converged on this stretch yet: echo only
+            self.env.append(rms)
+            self.echo_hist.append(rms)
             return False
-        if rms > max(self.barge_rms, self.barge_k * ref):
-            if self.voiced_ms == 0:
-                self.onset = now - dur / 1000
-            self.voiced_ms += dur
-        else:
-            self.voiced_ms = max(0.0, self.voiced_ms - 2 * dur)  # short dips inside a word
-            if self.voiced_ms == 0:
-                self.onset = None
+        ref = self.echo_ref()
+        thr = max(self.barge_rms, self.barge_k * ref)
+        if st is not None and ref > 0:
+            st["ratio"] = max(st["ratio"], rms / ref)
+        loud = rms > thr
+        # speech has gaps between syllables: count the voiced time in a
+        # window of 1.6 x bargeMs, not one unbroken run
+        self.vwin.append((dur, loud))
+        win = 1.6 * self.barge_ms
+        while sum(x for x, _ in self.vwin) - self.vwin[0][0] >= win:
+            self.vwin.popleft()
+        voiced = sum(x for x, v in self.vwin if v)
+        if loud and self.onset is None:
+            self.onset = now - dur / 1000
+        elif not loud and voiced == 0:
+            self.onset = None
+        if not loud and voiced == 0:
+            # the reference learns only from echo: not from the quieter
+            # frames of someone talking (they would raise the bar)
+            self.env.append(rms)
+            self.echo_hist.append(rms)
+        self.voiced_ms = voiced
+        if st is not None:
+            st["run"] = max(st["run"], voiced)
         return self.voiced_ms >= self.barge_ms
 
     async def on_upstream(self, ev: dict) -> None:
@@ -562,6 +803,9 @@ class Device:
             return
         t = ev.get("type", "")
         now = time.monotonic()
+        if t not in ("response.output_audio.delta", "response.audio.delta"):
+            log.debug("%s upstream %s", self.peer, t)
+        self.ev_counts[t] = self.ev_counts.get(t, 0) + 1
         if t == "input_audio_buffer.speech_started":
             if self.t.get("speech_end"):
                 # a new question before this turn's reply is over: the user
@@ -573,6 +817,10 @@ class Device:
                 await self.cancel_response()
                 self.listening_sent = False
             self.in_speech = True
+            self.barge_pending = False
+            self.timer("barge", None)
+            st_ms = ev.get("audio_start_ms")
+            self.speech_start_ms = float(st_ms) if isinstance(st_ms, (int, float)) else None
             self.mark("speech_start")
             self.timer("quiet", None)
             self.timer("listen", self.listen_max, self.listen_cap)
@@ -588,7 +836,11 @@ class Device:
             end_ms = ev.get("audio_end_ms")
             at = self.time_of_audio(float(end_ms)) if isinstance(end_ms, (int, float)) else None
             self.t["speech_end"] = at if at is not None else now
-            log.info("%s speech stopped (audio %s ms, %d ms ago)", self.peer, end_ms,
+            # audio_*_ms count from the session's first sample: the
+            # utterance is their difference
+            dur = (f"{int(float(end_ms) - self.speech_start_ms)} ms"
+                   if isinstance(end_ms, (int, float)) and self.speech_start_ms is not None else "?")
+            log.info("%s speech stopped (utterance %s, ended %d ms ago)", self.peer, dur,
                      int((now - self.t["speech_end"]) * 1000))
             if not self.replying:
                 await self.send_text(phase("thinking"))
@@ -622,11 +874,13 @@ class Device:
                     self.listening_sent = True
                     await self.send_text(phase("listening"))
                 await self.send_text(phase("replying"))
-            if self.play_end < now:
+            if self.play_end + self.echo_tail < now:
+                # nothing playing (its tail included): a new stretch
                 self.play_start = now + self.play_latency
                 self.play_end = self.play_start
-                self.echo_rms.clear()
-                self.voiced_ms = 0.0
+                self.stretch_start()
+            elif self.play_end < now:
+                self.play_end = now  # a gap shorter than the tail: the same stretch
             self.play_end += len(pcm) / 2 / OUT_RATE
             if "first_audio" not in self.t:
                 self.mark("first_audio")
@@ -661,7 +915,7 @@ class Device:
                 log.info("%s that was Sophon's own voice (echo): its response is cancelled", self.peer)
                 self.echo_until = now + ECHO_GUARD_S
                 await self.cancel_response()
-            elif is_goodbye(text):
+            elif is_user_goodbye(text):
                 log.info("%s goodbye: the conversation ends after this reply", self.peer)
                 self.ending = True
         elif t.endswith("transcript.done"):
@@ -672,13 +926,16 @@ class Device:
             self.open_resp = max(0, self.open_resp - 1)
             if self.dropping:
                 self.dropping = False
-                self.maybe_reply_over(False)
+                if not self.t.get("speech_end"):
+                    # a cut reply's end; a question asked over it (barge-in)
+                    # is still to be answered: that answer ends the turn
+                    self.maybe_reply_over(False)
                 return
             text = self.resp_text
             if text:
                 self.said.append((now, text))
             leadin = self.resp_audio and not self.answer_resp and is_leadin(text)
-            if self.resp_audio and not leadin and not self.answer_resp and is_goodbye(text):
+            if self.resp_audio and not leadin and not self.answer_resp and is_reply_goodbye(text):
                 log.info("%s Sophon said goodbye: the conversation ends after it", self.peer)
                 self.ending = True
             if self.resp_audio and not leadin:
@@ -726,15 +983,28 @@ class Device:
                 return
             self.new_turn()
             self.mark("wake")
-            await self.start_conversation()
+            await self.start_conversation()  # (handle() ended an older connection's conversation)
         elif t == "interrupt":
             why = ev.get("reason")
             log.info("%s interrupt (%s)", self.peer, why)
             await self.cancel_response()
-            if why == "residual":
-                # a wake over the reply: the wake follows, the conversation goes on
+            if why in ("residual", "wake"):
+                # a wake over the reply (the firmware says "wake" or
+                # "residual"): the wake follows, the conversation goes on
                 self.new_turn()
                 self.timer("idle", None)
+            elif why == "stop" and self.conv_open and (
+                    self.barge_pending or self.in_speech or time.monotonic() - self.barge_at < self.stop_after_barge):
+                # The firmware's stop word over a reply we just cut for a
+                # barge-in (the user said "stop, ..." and goes on talking):
+                # part of the barge-in, not the end. Its interrupt closed the
+                # mic: "listening" opens it again. It opens no follow-up
+                # window after this turn's reply (suppress_followup), so the
+                # conversation ends after that reply.
+                log.info("%s stop word within the barge-in: the turn goes on, the conversation ends after it",
+                         self.peer)
+                self.ending = True
+                await self.send_text(phase("listening"))
             else:
                 # stop word, button, the no-speech watchdog: the device is at
                 # rest already (an idle could close a following wake's mic)
@@ -774,6 +1044,8 @@ class Device:
             if self.detect_barge(pcm, now):
                 await self.barge_in(now)
             return
+        if self.stretch is not None:
+            self.echo_report("played out")
         await self.forward(pcm)
 
     async def forward(self, pcm: bytes) -> None:
@@ -788,6 +1060,7 @@ class Device:
         if n == 0:
             return
         out, self.micbuf = self.micbuf[:n], self.micbuf[n:]
+        out = self.gate.process(out)
         await self.up_send({"type": "input_audio_buffer.append", "audio": base64.b64encode(out).decode()})
         self.sent_ms += n / 2 / IN_RATE * 1000
         self.sent_marks.append((self.sent_ms, time.monotonic()))
@@ -801,6 +1074,7 @@ class Limits:
         self.max_conns = max_conns
         self.conns: dict[str, int] = {}
         self.wakes: dict[str, deque] = {}
+        self.current: dict[str, "Device"] = {}  # the source's newest connection: its only conversation
 
 
 async def handle(bridge, req: web.Request, opts: Optional[dict] = None,
@@ -817,6 +1091,11 @@ async def handle(bridge, req: web.Request, opts: Optional[dict] = None,
         await ws.prepare(req)
         d = Device(bridge, ws, peer, opts, wakes=limits.wakes.setdefault(peer, deque()))
         log.info("device %s connected", peer)
+        old = limits.current.get(peer)
+        limits.current[peer] = d
+        if old is not None and old.conv_open:
+            # one conversation per device: a reconnect replaces the old one
+            await old.end_conversation("replaced by a new connection", notify=False)
         await ws.send_str(compact({"type": "hello", "follow_up_ms": int(d.conv_idle * 1000)}))
         await ws.send_str(phase("idle"))
         try:
@@ -831,6 +1110,8 @@ async def handle(bridge, req: web.Request, opts: Optional[dict] = None,
             d.close_upstream()
             for t in list(d.bg):
                 t.cancel()
+            if limits.current.get(peer) is d:
+                del limits.current[peer]
             log.info("device %s disconnected (%s)", peer, ws.exception() or ws.close_code)
     finally:
         limits.conns[peer] -= 1

@@ -43,7 +43,7 @@ substitutions:
   va_url: "ws://192.168.8.20:8790/v1/device"
   va_token: !secret va_token
   va_client_ref: 83a618fc378a8430e9cf64758462d89e22f91068
-  fw_version: "1.4.1-diggi.2"
+  fw_version: "1.4.1-diggi.4"
   # Our model through the fork's primary slot (`alexa` id, select label
   # "Hey Leonard" in HA = Hey Diggi here). sha256 of hey_diggi.tflite.
   wake_word_model: hey_diggi/hey_diggi.json
@@ -61,6 +61,11 @@ packages:
     refresh: 1000d
 
 # Talk over replies (merged into the package's va_client block).
+# mic_channel stays 0 (the XMOS AEC+IC+NS+AGC output): channel 1 (no AGC)
+# is too quiet across the room for Sophon's speech detector (tested
+# 2026-12-12: no speech detected at all). The AGC lifts a quiet room to
+# 0.015-0.02 rms, above Sophon's engine speech floor (0.01): the listener's
+# noise gate (device.py NoiseGate) brings the room between words down.
 va_client:
   barge_in: true
 

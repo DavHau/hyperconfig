@@ -9,6 +9,7 @@ import asyncio
 import base64
 import json
 import logging
+from collections import deque
 
 import numpy as np
 from aiohttp import WSMsgType, web
@@ -24,7 +25,7 @@ SPEECH, ECHO = 6000, 800  # sample values: rms 0.18 (the user) / 0.024 (the spea
 AUTH = {"Authorization": "Bearer t0k"}
 WAKE = json.dumps({"type": "wake", "v": 2, "turn": "x", "src": "wake_word"})
 FAST = {"idleGrace": 0.2, "leadinWait": 1.0, "answerWait": 1.0, "conversationIdle": 1.0,
-        "followUpOpenDelay": 0.1, "playLatency": 0.0, "echoTail": 0.2, "bargeGuard": 0.2}
+        "followUpOpenDelay": 0.1, "playLatency": 0.0, "echoTail": 0.2, "bargeOnsetIgnore": 0.2, "tuningFile": "/nonexistent/tuning.json"}
 
 
 def run(coro):
@@ -53,6 +54,7 @@ class FakeSophon:
         self.script = list(script)
         self.seen = {"up": [], "ask": [], "sessions": 0, "open": 0, "utterances": [], "cancels": 0}
         self.cancelled = False
+        self.deaf = False  # its speech detector hears nothing (a noise that is no speech)
 
     async def handler(self, req):
         seen = self.seen
@@ -120,7 +122,7 @@ class FakeSophon:
                 raw = base64.b64decode(ev["audio"])
                 seen.setdefault("chunks", []).append(len(raw))
                 ms += len(raw) / 32
-                if rms(raw) > 0.01:
+                if rms(raw) > 0.01 and not self.deaf:
                     loud, quiet = loud + 1, 0
                     if not on and loud >= 2:
                         on = True
@@ -296,10 +298,21 @@ def test_everything_sent_is_compact_json():
 def test_leadin_goodbye_echo_detection():
     assert d.is_leadin("Let me check.") and d.is_leadin(" Let me check that.") and d.is_leadin("我查一下。")
     assert not d.is_leadin("It's 26 degrees and clear right now.")
-    for bye in ("Okay, bye!", "Goodbye.", "That's all, thanks.", "Tschüss!", "Das war's.", "ลาก่อนนะ", "พอแล้วครับ"):
-        assert d.is_goodbye(bye), bye
-    for q in ("What's the weather like in Bangkok, bye the way?" * 2, "Is the TV on?", "Wie warm ist es?", ""):
-        assert not d.is_goodbye(q), q
+    # the user's goodbyes (if Sophon sends user transcripts)
+    for bye in ("Okay, bye!", "Goodbye.", "That's all, thanks.", "Tschüss!", "Das war's.", "ลาก่อนนะ", "พอแล้วครับ",
+                "บายนะ", "โอเค บาย"):
+        assert d.is_user_goodbye(bye), bye
+    for q in ("What's the weather like in Bangkok, bye the way?" * 2, "Is the TV on?", "Wie warm ist es?", "",
+              "สบายดีไหม", "ช่วยอธิบายหน่อย", "I'm doing fine"):
+        assert not d.is_user_goodbye(q), q
+    # Sophon's goodbye: only the words it is told to say, in a short reply
+    for bye in ("Bye, Dave!", "Goodbye!", "Okay, bye bye.", "Tschüss!", "Tschüs, bis bald.", "ลาก่อนค่ะ", "บ๊ายบายครับ"):
+        assert d.is_reply_goodbye(bye), bye
+    for q in ("That's it for today: sunny, 31 degrees.", "See you at the dentist at 3 pm.",
+              "Ciao! Ich hoffe, das hilft.", "สบายดีค่ะ ขอบคุณที่ถาม", "ช่วยอธิบายได้ค่ะ", "That's all I know about it.",
+              "Okay, I said bye to the old schedule, here is the new one for the whole week.",
+              "วันนี้อากาศดี ลาก่อนที่ฝนจะตกให้พกร่มไปด้วยนะคะ เพราะช่วงบ่ายมีโอกาสฝนตกสูง", ""):
+        assert not d.is_reply_goodbye(q), q
     said = ["It's 28 degrees and clear right now, with a high of 29."]
     assert d.is_echo("it's 28 degrees and clear right now", said)
     assert not d.is_echo("and what about tomorrow?", said)
@@ -618,7 +631,11 @@ def test_stop_during_the_reply_cancels_and_ends(tmp_path):
     run(t())
 
 
-def test_wake_over_a_reply_keeps_the_conversation(tmp_path):
+import pytest
+
+
+@pytest.mark.parametrize("reason", ["residual", "wake"])
+def test_wake_over_a_reply_keeps_the_conversation(tmp_path, reason):
     """interrupt(residual) + wake during a reply: the reply is cut, the
     session stays (context kept), the next question is answered."""
     async def t():
@@ -631,7 +648,7 @@ def test_wake_over_a_reply_keeps_the_conversation(tmp_path):
         await dev.say()
         await dev.until(lambda e: e[1] == "replying", 4)
         await asyncio.sleep(0.2)
-        await dev.ws.send_str(json.dumps({"type": "interrupt", "reason": "residual"}))
+        await dev.ws.send_str(json.dumps({"type": "interrupt", "reason": reason}))
         await dev.wake()
         dev.play_until = 0  # the device flushed its queue
         await asyncio.sleep(0.5)
@@ -696,4 +713,199 @@ def test_barge_in_while_ask_hermes_runs(tmp_path):
         finally:
             b.Bridge.tool_output = real
         await teardown(c, rest, dev)
+    run(t())
+
+
+# --- barge-in detector, tuning, gate -------------------------------------------------
+def frames(level, n, seed=0):
+    """n device mic frames (16 ms) of noise-like audio at rms `level` (full scale 1)."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(n):
+        x = rng.normal(0, level * 32768, DEV_FRAME // 2)
+        out.append(np.clip(x, -32768, 32767).astype("<i2").tobytes())
+    return out
+
+
+def bare_device(**opts):
+    dev = d.Device.__new__(d.Device)
+    dev.peer = "p"
+    dev.base = {**d.OPTS, **opts}
+    dev.env = None
+    d.Device.apply_opts(dev, dev.base)
+    dev.echo_hist = deque(maxlen=int(d.ECHO_HIST_S * 1000 / 16))
+    dev.env = deque(maxlen=max(1, int(dev.barge_env_ms // 16)))
+    dev.stretch = None
+    dev.play_start = 0.0
+    dev.n_turn = 0
+    dev.tuning_file = "/nonexistent"
+    d.Device.new_turn(dev)
+    return dev
+
+
+def test_echo_with_loud_peaks_never_barges_in():
+    """Speech-like echo: syllables (loud peaks, 4-8x the median) and pauses,
+    a loud onset while the AEC converges: no barge-in, across many replies."""
+    rng = np.random.default_rng(7)
+    for reply in range(20):
+        dev = bare_device()
+        d.Device.stretch_start(dev)
+        t = 0.0
+        # the first 700 ms: unconverged AEC, loud (the onset ignore covers it)
+        lv = [0.08] * 44
+        # then syllables: 120-250 ms at 0.02-0.06, pauses 60-200 ms at 0.004
+        while len(lv) < 600:
+            lv += [rng.uniform(0.02, 0.06)] * int(rng.integers(8, 16))
+            lv += [0.004] * int(rng.integers(4, 13))
+        for i, level in enumerate(lv):
+            pcm = frames(level, 1, seed=reply * 1000 + i)[0]
+            t += 0.016
+            assert not dev.detect_barge(pcm, t), (reply, i, level)
+
+
+def test_user_over_echo_barges_in_quickly():
+    dev = bare_device()
+    d.Device.stretch_start(dev)
+    t = 0.0
+    for i in range(120):  # 1.9 s of echo at 0.02-0.03
+        t += 0.016
+        assert not dev.detect_barge(frames(0.02 + 0.01 * (i % 3 == 0), 1, i)[0], t)
+    t0 = t
+    for i in range(60):  # the user, close to the device
+        t += 0.016
+        if dev.detect_barge(frames(0.2, 1, 500 + i)[0], t):
+            break
+    else:
+        raise AssertionError("no barge-in")
+    assert t - t0 < 0.45, t - t0  # bargeMs 300 + frames
+
+
+def test_nothing_detected_in_the_onset_window():
+    dev = bare_device(bargeOnsetIgnore=0.8)
+    d.Device.stretch_start(dev)
+    t = 0.0
+    for i in range(45):  # 720 ms of very loud "echo" at the start
+        t += 0.016
+        assert not dev.detect_barge(frames(0.3, 1, i)[0], t)
+
+
+def test_tuning_file(tmp_path, caplog):
+    f = tmp_path / "tuning.json"
+    assert d.read_tuning(str(f)) == {}
+    f.write_text(json.dumps({"bargeK": 2.5, "bargeMs": 350, "bogus": 1, "bargeRms": "x", "gateK": True}))
+    with caplog.at_level(logging.WARNING):
+        assert d.read_tuning(str(f)) == {"bargeK": 2.5, "bargeMs": 350.0}
+    assert any("ignored keys" in r.message for r in caplog.records)
+    f.write_text("{broken")
+    assert d.read_tuning(str(f)) == {}
+    dev = bare_device()
+    dev.tuning_file = str(tmp_path / "t2.json")
+    (tmp_path / "t2.json").write_text(json.dumps({"bargeK": 4, "bargeEnvMs": 480}))
+    dev.load_tuning()
+    assert dev.barge_k == 4.0 and dev.env.maxlen == 30
+    (tmp_path / "t2.json").unlink()
+    dev.load_tuning()  # gone again: the configured values
+    assert dev.barge_k == d.BARGE_K
+
+
+def test_noise_gate_brings_the_room_down_and_passes_speech():
+    g = d.NoiseGate()
+    room = b"".join(frames(0.018, 200, 1))  # an AGC'd room above Sophon's 0.01 floor
+    out = np.frombuffer(g.process(room[: len(room) // 640 * 640]), "<i2").astype(np.float32) / 32768
+    tail = out[-16000:]  # after the floor is learned
+    assert float(np.sqrt((tail ** 2).mean())) < 0.006
+    speech = b"".join(frames(0.15, 60, 2))
+    out = np.frombuffer(g.process(speech[: len(speech) // 640 * 640]), "<i2").astype(np.float32) / 32768
+    assert float(np.sqrt((out[640:] ** 2).mean())) > 0.13  # speech passes (the gate opens at once)
+    quiet = b"".join(frames(0.002, 100, 3))
+    out = g.process(quiet[: len(quiet) // 640 * 640])
+    assert out == g.process(b"") + out  # length kept; a quiet room is not touched further
+
+
+def test_false_barge_in_ends_the_turn_instead_of_streaming_the_room(tmp_path):
+    """A barge-in Sophon hears no speech after (a knock over the reply): the
+    turn is over within bargeWait (thinking, idle: the device's window), the
+    mic is not streamed on and on."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [{"kind": "long", "say": "A long story.", "heard": "Story!"}],
+                                    cfg_extra={"bargeWait": 0.6})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say()
+        i = await dev.until(lambda e: e[1] == "replying", 4)
+        await asyncio.sleep(0.5)
+        fake.deaf = True
+        await dev.say(0.45)  # loud for the listener, no speech for Sophon
+        j = await dev.until(lambda e: e[1] == "listening", 2, i)
+        k = await dev.until(lambda e: e[1] == "idle", 2, j)
+        assert 0.4 < dev.events[k][0] - dev.events[j][0] < 1.5
+        assert dev.phases(j)[:3] == ["listening", "thinking", "idle"]
+        assert not any(over(e) for e in dev.events)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_stop_word_inside_a_barge_in_does_not_end_the_conversation(tmp_path):
+    """"Actually, stop. What time is it?" over a reply: the listener cuts it,
+    the firmware's stop word fires on the same words; the question is still
+    answered, then the conversation ends (the firmware opens no window after
+    a stop)."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "long", "say": "Here is a very long story about the weather.", "heard": "Tell me a story."},
+            {"kind": "direct", "say": "It is half past two.", "heard": "Stop. What time is it?"},
+        ])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say()
+        i = await dev.until(lambda e: e[1] == "replying", 4)
+        await asyncio.sleep(0.6)
+        talk = asyncio.ensure_future(dev.say(0.7))
+        j = await dev.until(lambda e: e[1] == "listening", 2, i)
+        await asyncio.sleep(0.2)
+        await dev.ws.send_str(json.dumps({"type": "interrupt", "reason": "stop"}))
+        await talk
+        k = await dev.until(over, 5, j)
+        assert len(fake.seen["utterances"]) == 2
+        assert dev.events[k][1] == "idle"  # after the answer, not an error
+        replying = [e for e in dev.events[j:k] if e[1] == "replying"]
+        assert replying, "the question asked over the reply was not answered"
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_stop_word_without_a_barge_in_ends_the_conversation(tmp_path):
+    async def t():
+        c, fake, rest = await setup(tmp_path, [{"kind": "long", "say": "A long story.", "heard": "Story!"}])
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say()
+        await dev.until(lambda e: e[1] == "replying", 4)
+        await asyncio.sleep(0.3)
+        await dev.ws.send_str(json.dumps({"type": "interrupt", "reason": "stop"}))
+        await asyncio.sleep(0.4)
+        assert fake.seen["open"] == 0
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_one_conversation_per_device(tmp_path):
+    """A reconnect from the same address ends the old connection's conversation."""
+    async def t():
+        c, fake, rest = await setup(tmp_path)
+        a = await connect(c)
+        await a.wake()
+        await asyncio.sleep(0.2)
+        assert fake.seen["open"] == 1
+        b2 = await connect(c)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 2
+        while fake.seen["open"] and loop.time() < end:
+            await asyncio.sleep(0.05)
+        assert fake.seen["open"] == 0
+        await b2.wake()
+        await asyncio.sleep(0.2)
+        assert fake.seen["open"] == 1
+        await a.close()
+        await teardown(c, rest, b2)
     run(t())

@@ -187,15 +187,47 @@ answer audio; the HA action itself happens at ~1.5 s.
   upstream's feedback loops came from forwarding that to the model. So
   the listener never forwards mic audio while a reply plays (playback
   estimated from the audio sent + 0.6 s tail); there it only looks for
-  speech well above the echo level (300 ms above max(0.03, 3x the median
-  mic level during the reply)). On a barge-in it cancels the response
-  (its late audio is dropped), sends "listening" (the firmware flushes its
-  speaker queue) and forwards the mic again with 0.6 s of pre-roll.
+  speech well above the echo (`bargeMs` voiced within 1.6x that window
+  above max(`bargeRms`, `bargeK` x the echo reference = the higher of the
+  mic's envelope over `bargeEnvMs` and the `bargePct` percentile of the
+  echo so far)), never in the first `bargeOnsetIgnore` (0.8 s) of a
+  stretch of playback: the AEC has not converged there (both false
+  triggers seen live, 2026-12-12, were ~300 ms into "Let me check.").
+  On a barge-in it cancels the response (its late audio is dropped),
+  sends "listening" (the firmware flushes its speaker queue) and forwards
+  the mic again with 0.6 s of pre-roll; if Sophon hears no speech within
+  `bargeWait` (4 s), the turn is over (the device's follow-up window, not
+  an open mic). The firmware's stop word on the same words ("stop, what
+  time is it?") within `stopAfterBarge` (1.5 s) belongs to the barge-in:
+  that question is answered, then the conversation ends (the firmware
+  opens no window after a stop). A wake over a reply (`interrupt` wake /
+  residual) keeps the session.
+  Calibration: `hyper.voiceSophon.deviceListener.tuning` (defaults); a
+  root-written `/var/lib/voice-sophon/tuning.json` with any of those keys
+  overrides them at each conversation start (no deploy); one journal line
+  per stretch of playback reports the echo (median, p95, peak, the most
+  voiced ms in a window, the peak ratio over the reference).
   Speech before a reply has started (over the lead-in, while ask_hermes
   runs) starts a new turn too; a pending ask_hermes result then goes up
   as "cancelled, say nothing". A user transcript repeating Sophon's last
   reply would be treated as echo (only if Sophon sends user transcripts;
   the Live gateway on the inference guest sends none today).
+- Turns Sophon never answered (2026-12-12 14:31 and 14:35, first turns of
+  fresh sessions too): Sophon's ENGINE (`/sophon/gateway.py` on the
+  guest) takes the turn with its own energy detector, threshold max(0.01,
+  4 x a noise estimate learned only between utterances; the Live
+  gateway's silence feed pulls it to ~0 while we hold the mic during a
+  reply). The Voice PE streams the XMOS channel 0 (AEC+IC+NS+AGC); the AGC
+  lifts a quiet room to 0.015-0.02 rms (live.log input p10/p50
+  0.0175/0.0223 at 14:35), so the engine heard one endless utterance and
+  never released the turn (no `response.created`; the Live gateway's own
+  detector still sent speech_started/stopped). Bench repro with 0.015 rms
+  noise under the question: the answer only after the noise stopped.
+  Fix: the listener's noise gate (`NoiseGate`) brings the room between
+  words down to `gateTarget` (0.003 rms) before Sophon; speech passes
+  unchanged. Channel 1 (no AGC) was tried and is too quiet across the
+  room (nothing detected). Each turn logs Sophon's event counts and the
+  mic floor/p90 (`turn N events from Sophon`).
 - Mic audio goes up at 16 kHz in whole 20 ms frames after 0.5 s of silence
   (the Live gateway's speech detector reads only whole 20 ms frames and
   takes its noise floor from what it has seen). Sophon's
@@ -209,8 +241,9 @@ answer audio; the HA action itself happens at ~1.5 s.
   stayed open through the reply (Sophon heard itself: answers spoken 2-3
   times, an unsolicited English answer after a Thai turn) and its
   watchdog sent `interrupt(no_speech)` 12 s after every wake.
-- Journal per turn: `speech stopped (audio N ms, M ms ago)` (the speech
-  end from Sophon's `audio_end_ms`, mapped to when that audio was sent),
+- Journal per turn: `speech stopped (utterance N ms, ended M ms ago)` (the
+  speech end from Sophon's `audio_end_ms`, mapped to when that audio was
+  sent; `audio_*_ms` count from the session's start),
   `answer audio, N ms after speech end`, and a `turn N done` line with
   speech end -> first audio (lead-in) / tool call / ask_hermes result /
   answer audio; `barge-in: reply cut N ms after the user started talking`;
@@ -267,6 +300,15 @@ answer audio; the HA action itself happens at ~1.5 s.
   /run/current-system/sw/bin/bash /root/vpe-build/build.sh
   voice-pe-realtime.yaml run --device 192.168.8.249 --no-logs`. Back:
   the same with `voice-pe.yaml`.
+- Bench with room noise (2026-12-12 15:13-15:30, real Sophon, temp
+  instance of this listener, every WAV with 0.018 rms noise under it, 4
+  conversations of en / "and tomorrow?" / "what is the aircon in the
+  bedroom set to?" / de / story / barge-in): every turn answered (3
+  responses: lead-in, call, answer), speech end -> lead-in 0.7-1.3 s,
+  answer audio 2.1-5.0 s, barge-in cut 335-383 ms after the user started,
+  0 false barge-ins over 27 stretches of playback, end by the follow-up
+  window. Offline sweep over 21 recorded replies (echo 0.1, 0.2, 0.4 of
+  the reply): 0 false triggers at bargeK 2 up to echo 0.2.
 - Late ask_hermes replies: the bridge waits askTimeout = the gateway's
   replyTimeout + 5 s (45 s), so the gateway answers "still working" itself
   at 40 s; a reply after that goes to Dave's phone (ntfy "Voice: late
