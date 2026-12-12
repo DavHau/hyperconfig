@@ -111,13 +111,13 @@ let
 in
 buildNpmPackage rec {
   pname = "hermes-one";
-  version = "0.7.8";
+  version = "0.7.9";
 
   src = fetchFromGitHub {
     owner = "fathah";
     repo = "hermes-desktop";
     rev = "v${version}";
-    hash = "sha256-tjzxSWFRNEsJ0EJS0zXFIdR4Z4q6HlaZRl9l10l2FBo=";
+    hash = "sha256-aGCdjaclptbNaaFdNnm5LdFyME0jvaPZUJ/bnWU0XUM=";
   };
 
   patches = [
@@ -148,7 +148,7 @@ buildNpmPackage rec {
       tests/system-notices-history.test.ts
   '';
 
-  npmDepsHash = "sha256-yjLIByolfYcOjgCZ+gZuOSf9sx8AwwQZiW5hEr64fRY=";
+  npmDepsHash = "sha256-14ZLGa+Szd41zwRxAn5PIfJLyM6gzyNnTkEFYouvqo0=";
   nodejs = nodejs_22;
 
   # postinstall downloads electron and runs electron-builder; neither here.
