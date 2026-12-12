@@ -21,6 +21,9 @@ let
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        # HA trusts edi as a proxy: never pass a client's own
+        # X-Forwarded-Host through (it would override host-derived URLs).
+        proxy_set_header X-Forwarded-Host $host;
         proxy_pass_header Authorization;
       '';
     };
