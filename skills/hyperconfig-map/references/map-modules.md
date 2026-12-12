@@ -314,6 +314,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/mullvad-egress/egress.nix — Selected users reach the internet only through a Mullvad WireGuard tunnel; <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
 - modules/nixos/mullvad-egress/failover.sh — Usage: mullvad-egress-failover IFACE PUBKEY ENDPOINT [PUBKEY ENDPOINT]... Moves the tunnel to the next relay of the lis… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/register.sh — !/usr/bin/env bash Usage (repo root, logged-in Mullvad app on this machine):
+- modules/nixos/mullvad-egress/rules-check.sh — Usage: mullvad-egress-rules-check IFACE EXPECTED Checks that every routing rule ./egress.nix gives IFACE is in the kern… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/test.nix — ./egress.nix and ./dns.nix against a fake Mullvad relay. <- flake.nix
 - modules/nixos/niri-spaces/desktop-profile.nix — The desktop-profile wiring the spaces `spaces` module used to do around the niri + noctalia desktop, recreated locally. <- m/dave.nix
 - modules/nixos/niri-spaces/keybinds.nix — Shared keybinding table (spawn, navigation, workspace binds) checked for shape. <- m/niri-spaces/niri.nix

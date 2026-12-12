@@ -286,8 +286,10 @@ pkgs.testers.runNixOSTest {
         '';
       };
 
-      # The test triggers failover itself; the timer would race it.
+      # The test triggers failover and the rules check itself; the timers
+      # would race it.
       systemd.timers.mullvad-egress-failover.enable = false;
+      systemd.timers.mullvad-egress-rules-check.enable = false;
 
       environment.systemPackages = [
         pkgs.curl
@@ -498,11 +500,57 @@ pkgs.testers.runNixOSTest {
         out = client.fail(f"runuser -u tunneled -- {call} 2>&1")
         assert "denied" in out.lower(), out
 
+    def rules_check_log():
+        """The last run's journal, once it finished."""
+        unit = "mullvad-egress-rules-check.service"
+        client.wait_until_succeeds(f"test $(systemctl show -p ExecMainExitTimestampMonotonic --value {unit}) != 0 && test $(systemctl show -p ActiveState --value {unit}) != activating", timeout=90)
+        inv = client.succeed(f"systemctl show -p InvocationID --value {unit}").strip()
+        status = client.succeed(f"systemctl show -p ExecMainStatus --value {unit}").strip()
+        return status, client.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} --no-pager -o cat")
+
+    with subtest("rules check: lost rules come back, a missing 6001 never leaks"):
+        # It ran after networkd started, and found nothing to do.
+        status, log = rules_check_log()
+        assert status == "0" and "missing" not in log, f"{status}: {log}"
+        expected = client.succeed("ip rule; ip -6 rule")
+        # What the Mullvad app did on som: one 6000 rule gone, v4 and v6
+        # (its LAN traffic then goes into the tunnel),
+        client.succeed("ip -4 rule del priority 6000 uidrange 1210-1210 table main suppress_prefixlength 0")
+        client.succeed("ip -6 rule del priority 6000 uidrange 1210-1210 table main suppress_prefixlength 0")
+        # and another user's 6001, v4 only: refused, never the uplink.
+        client.succeed("ip -4 rule del priority 6001 uidrange 1213-1213 table 51830")
+        refused("listener", public[0])
+        assert curl("listener", public[1]) == "fc00:bbbb:bbbb:bb01::2"
+        client.succeed("systemctl start mullvad-egress-rules-check.service")
+        status, log = rules_check_log()
+        print(log)
+        assert status == "0", f"{status}: {log}"
+        for rule in ["-4 6000 uidrange 1210-1210", "-6 6000 uidrange 1210-1210", "-4 6001 uidrange 1213-1213"]:
+            assert f"missing routing rule of wg-mullvad: {rule}" in log, log
+        assert "all rules restored" in log, log
+        after = client.succeed("ip rule; ip -6 rule")
+        assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
+        assert curl("tunneled", "http://192.168.1.2/") == "192.168.1.1"
+        assert curl("tunneled", "http://[2001:db8:1::2]/") == "2001:db8:1::1"
+        assert curl("listener", public[0]) == "10.64.0.2"
+        # A networkd restart runs it again; networkd itself set up the
+        # same rules, so it finds them all.
+        before = client.succeed("systemctl show -p InvocationID --value mullvad-egress-rules-check.service")
+        client.succeed("systemctl restart systemd-networkd.service")
+        client.wait_until_succeeds(f"test \"$(systemctl show -p InvocationID --value mullvad-egress-rules-check.service)\" != '{before.strip()}'", timeout=60)
+        status, log = rules_check_log()
+        assert status == "0" and "missing" not in log, f"{status}: {log}"
+        after = client.succeed("ip rule; ip -6 rule")
+        assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
+
     with subtest("tunnel down: refused v4 and v6, no fallback to the uplink"):
         client.succeed("ip link set wg-mullvad down")
         # networkd drops the link's rules: only nftables stands in the way.
         client.fail("ip rule | grep -q uidrange")
         client.fail("ip -6 rule | grep -q uidrange")
+        # and the rules check leaves it so
+        client.succeed("systemctl start mullvad-egress-rules-check.service")
+        client.fail("ip rule | grep -q uidrange")
         for url in public:
             refused("tunneled", url)
         assert curl("direct", public[0]) == "192.168.1.1"

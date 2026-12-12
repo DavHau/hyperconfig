@@ -15,6 +15,17 @@
 # ports stay reachable, which only software pointed at them explicitly
 # would use.
 #
+# The rules must not get lost while the link stays up: without its 6000
+# rule a user's LAN/mesh/ygg traffic goes into the tunnel (2026-12-12: an
+# agent lost vit.d for a day), without 6001 it has no internet (the kill
+# switch refuses the uplink). The Mullvad app's daemon did exactly that:
+# at every start and stop it deletes the first rule per family matching
+# its own `lookup main suppress_prefixlength 0`, i.e. one of our 6000
+# rules (hence the assertion against services.mullvad-vpn). Any other
+# loss is caught by mullvad-egress-rules-check (./rules-check.sh): after
+# networkd starts and every 3 minutes it compares the rules with the
+# kernel and has networkd reconfigure the link if one is missing.
+#
 # `sources` (interfaces, e.g. a container's host-side veth) do the same for
 # traffic this host forwards: the same two rules with `iif <interface>`
 # instead of `uid X` (6000/6001), and the forward chain is their kill
@@ -106,6 +117,33 @@ let
   first = lib.head cfg.relays;
   registered = cfg.addresses != [ ];
 
+  # The rules below as `ip rule show` filters, one per line:
+  # <family> <priority> <selector...> table <table> <suppress 0|->.
+  # ./rules-check.sh compares them with the kernel.
+  ruleLines =
+    let
+      both = sel: prio: tbl: sup: [
+        "-4 ${toString prio} ${sel} table ${tbl} ${sup}"
+        "-6 ${toString prio} ${sel} table ${tbl} ${sup}"
+      ];
+      pair = sel: both sel 6000 "main" "0" ++ both sel 6001 (toString table) "-";
+    in
+    map (p: "${if lib.hasInfix ":" p then "-6" else "-4"} 5999 to ${p} table main -") cfg.directPrefixes
+    ++ lib.concatMap (uid: pair "uidrange ${toString uid}-${toString uid}") uids
+    ++ lib.concatMap (i: pair "iif ${i}") cfg.sources;
+  expectedRules = pkgs.writeText "mullvad-egress-rules" (lib.concatLines ruleLines);
+  rulesCheck = pkgs.writeShellApplication {
+    name = "mullvad-egress-rules-check";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gawk
+      pkgs.gnugrep
+      pkgs.iproute2
+      config.systemd.package
+    ];
+    text = builtins.readFile ./rules-check.sh;
+  };
+
   failover = pkgs.writeShellApplication {
     name = "mullvad-egress-failover";
     runtimeInputs = [ pkgs.wireguard-tools ];
@@ -195,8 +233,16 @@ in
   config = lib.mkIf (cfg.users != [ ] || cfg.sources != [ ]) (
     lib.mkMerge [
       {
-        assertions =
-          map (name: {
+        assertions = [
+          {
+            # Its daemon deletes, at every start and stop, the first rule
+            # per family that looks like its own `lookup main
+            # suppress_prefixlength 0`: one of our 6000 rules (header).
+            assertion = !config.services.mullvad-vpn.enable;
+            message = "hyper.mullvadEgress: services.mullvad-vpn's daemon deletes one of the egress' 6000 routing rules whenever it starts or stops; disable the app on this machine.";
+          }
+        ]
+        ++ map (name: {
             assertion = config.users.users ? ${name} && config.users.users.${name}.uid != null;
             message = "hyper.mullvadEgress.users: '${name}' needs a static uid (uid rules and nftables match numbers).";
           }) cfg.users
@@ -399,6 +445,28 @@ in
         networking.firewall.extraReversePathFilterRules = ''
           iifname "${iface}" accept
         '';
+
+        # Self-check of the rules above (see the header): after networkd
+        # starts and every few minutes, a missing rule gets the link
+        # reconfigured, logged at err. Missing rules never leak (the kill
+        # switch holds); they cut the users off the LAN/meshes (6000) or
+        # the internet (6001).
+        systemd.services.mullvad-egress-rules-check = {
+          description = "Restore missing routing rules of the Mullvad tunnel";
+          after = [ "systemd-networkd.service" ];
+          wantedBy = [ "systemd-networkd.service" ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${lib.getExe rulesCheck} ${iface} ${expectedRules}";
+          };
+        };
+        systemd.timers.mullvad-egress-rules-check = {
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnBootSec = "2min";
+            OnUnitActiveSec = "3min";
+          };
+        };
 
         systemd.services.mullvad-egress-failover = lib.mkIf (lib.length cfg.relays > 1) {
           description = "Switch the Mullvad tunnel to the next relay when the current one is dead";

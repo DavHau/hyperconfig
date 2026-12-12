@@ -32,6 +32,10 @@ in
   };
   # searx's uid as allocated on som, pinned so the uid rules can name it.
   users.users.searx.uid = lib.mkIf (mullvadStage >= 2) 986;
+  # ../../modules/nixos/vpn.nix's Mullvad app (never logged in here) would
+  # delete one of the egress' routing rules at each start and stop
+  # (../../modules/nixos/mullvad-egress/egress.nix, header).
+  services.mullvad-vpn.enable = lib.mkForce false;
 
   # zt-eu routes Roman's site LANs to every member, som included
   # (../../home-networks). Of the agents only those all of whose dashboard
