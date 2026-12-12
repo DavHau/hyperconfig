@@ -1,24 +1,31 @@
 diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
-index 05df914323..fea65eb386 100644
+index 831f6dca609f1658556cdf6a993261b5e01ad013..8ce212eb59a8093362624d77599dd44e2a812c86 100644
 --- a/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
 +++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.test.ts
-@@ -24,11 +24,14 @@ import * as PortScanner from "../preview/PortScanner.ts";
+@@ -7,16 +7,21 @@ import {
+   SecretProviderKind,
+   type ServerSettings,
+ } from "@t3tools/contracts";
++import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { it as effectIt } from "@effect/vitest";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ import * as Queue from "effect/Queue";
+ import * as Stream from "effect/Stream";
+ import { describe, expect, it } from "vite-plus/test";
++import * as ServerConfig from "../config.ts";
  import { ServerSettingsService } from "../serverSettings.ts";
  import {
-   DEV_REPLAY_INSTANCE_ID,
 +  PACKAGED_OMP_INSTANCE_ID,
    deriveProviderInstanceConfigMap,
    layerSettingsWatcher,
-   providerHostLayer,
-   seedDevReplayInstance,
 +  seedPackagedOmpInstance,
  } from "./ProviderInstanceRegistryHydration.ts";
-+import * as HostProcess from "@t3tools/shared/HostProcess";
- import * as ProviderHostLive from "./ProviderHostLive.ts";
  import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
  
-@@ -155,6 +158,83 @@ describe("seedDevReplayInstance", () => {
-   );
+@@ -59,6 +64,83 @@ describe("deriveProviderInstanceConfigMap", () => {
+   });
  });
  
 +describe("seedPackagedOmpInstance", () => {
@@ -102,12 +109,12 @@ index 05df914323..fea65eb386 100644
    const provider = (label: string) => ({
      [SecretProviderId.make("personal")]: {
 diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
-index 1e882e3796..39071db8e8 100644
+index 737b30e88f6f71d43e8fc5afc4b61bf05ae8376d..954df3e9627b2c88633d6d28cb145ccbba58a6e4 100644
 --- a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
 +++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
-@@ -127,6 +127,35 @@ export const seedDevReplayInstance = Effect.fn(
-   });
- });
+@@ -127,6 +127,35 @@ const seedDevReplayInstance = Effect.fn("ProviderInstanceRegistryHydration.seedD
+   },
+ );
  
 +export const PACKAGED_OMP_INSTANCE_ID = ProviderInstanceId.make("omp");
 +

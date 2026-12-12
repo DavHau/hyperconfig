@@ -1,0 +1,11 @@
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -1225,7 +1225,7 @@
+         specifier: 0.4.1
+         version: 0.4.1
+       undici:
+-        specifier: 8.12.4
++        specifier: 'catalog:'
+         version: 8.12.4
+       yaml:
+         specifier: ^2.9.0
