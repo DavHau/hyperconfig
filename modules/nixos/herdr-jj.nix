@@ -23,12 +23,12 @@ let
 
   herdr-jj = pkgs.rustPlatform.buildRustPackage {
     pname = "herdr-jj";
-    version = "0.1.0-unstable-2026-09-03";
+    version = "0.1.0-unstable-2026-10-12";
     src = pkgs.fetchFromGitHub {
       owner = "OliverGilan";
       repo = "herdr-jj";
-      rev = "4fe4efacf70bf5986c1e2ed49f11772d6358bc81";
-      hash = "sha256-kjbLFtCd3vMIA0wwpgOXo7yps8QJDIlvgTaHoPwZgKU=";
+      rev = "b69e5e90d62ac2cee9773d4dbff04d6f1d67b580";
+      hash = "sha256-6uZvcYZVRXs1IgL8glOSs14DNkiyLQVWWujPXc9ElUg=";
     };
     cargoHash = "sha256-0Yp58X/ldgJdA/CpTzH8CGk0HnvE4toPRMSwD4VJ+20=";
     # Tests build real temp jj repos and a fake herdr executable; they need
