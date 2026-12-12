@@ -22,10 +22,14 @@
 #     on ve-infra-space for the infra agent, and on loopback for every
 #     noLan hermes agent (zt-eu-lan-guard's `noLan.localPorts`, answered by
 #     nginx's uid only). No authentication: LAN and local accounts only.
+#     ./web.nix narrows it: only the UI/API/Torznab handlers, a Host
+#     allowlist (`hostNames`; DNS rebinding), JSON-only GraphQL POSTs
+#     (no preflight-free cross-site mutations), CORS for the LAN name.
 #   - Agents: the `bitmagnet` skill (./skill/SKILL.md) for every hermes
 #     agent on som and the infra-space agent.
-#   - Resources: a small crawler (`dht_crawler.scaling_factor`), the unit
-#     capped in memory and CPU, expendable under OOM.
+#   - Resources: the unit runs at low priority (CPU/IO weight, nice),
+#     capped in memory and CPU, expendable under OOM; the dataset has a
+#     `quota`.
 {
   config,
   lib,
@@ -41,6 +45,11 @@ let
   homeLan = (import ../../../home-networks/sites.nix).sites.home.lan.ipv4;
   backend = "127.0.0.1:${toString cfg.backendPort}";
   psql = "${config.services.postgresql.finalPackage}/bin/psql";
+  web = import ./web.nix { inherit lib; } {
+    inherit backend;
+    inherit (cfg) port hostNames;
+    lanOrigin = "http://som.lan:${toString cfg.port}";
+  };
   skill = inputs.hyperhermes.lib.mkAgentSkill pkgs {
     name = "bitmagnet";
     src = lib.fileset.toSource {
@@ -72,6 +81,15 @@ in
       default = 3335;
       description = "bitmagnet's own HTTP listener on 127.0.0.1.";
     };
+    quota = lib.mkOption {
+      type = lib.types.str;
+      default = "100G";
+      description = "ZFS quota of `dataset`, set at every start of bitmagnet-storage.";
+    };
+    hostNames = lib.mkOption {
+      type = lib.types.nonEmptyListOf lib.types.str;
+      description = "Host header values nginx answers on `port` (names and addresses, without port; the first is the server name); any other is dropped.";
+    };
     lanInterface = lib.mkOption {
       type = lib.types.str;
       example = "br0";
@@ -87,16 +105,19 @@ in
       enable = true;
       # The database lives in its own tablespace: bitmagnet-db below.
       useLocalPostgresDB = false;
-      settings = {
+      settings = lib.recursiveUpdate web.settings {
         postgres = {
           host = "/run/postgresql";
           inherit user;
           name = "bitmagnet";
         };
         http_server.local_address = backend;
-        # Crawler concurrency (default 10): som is busy, the index fills
-        # more slowly, the load stays small.
-        dht_crawler.scaling_factor = 3;
+        # Crawler concurrency (default 10). Measured at 3: ~140 torrents/min
+        # on ~3% of one core and 290 MB, i.e. bound by concurrency, not by
+        # resources (and by having no inbound DHT port behind Mullvad). 30
+        # for faster discovery; the unit's low weights keep it behind
+        # everything else on som.
+        dht_crawler.scaling_factor = 30;
       };
     };
     services.postgresql.enable = true;
@@ -104,12 +125,12 @@ in
     systemd.services.bitmagnet = {
       after = [ "bitmagnet-db.service" ];
       requires = [ "bitmagnet-db.service" ];
-      serviceConfig = {
+      serviceConfig = web.serviceConfig // {
         # A static uid for mullvad-egress' uid rules.
         DynamicUser = lib.mkForce false;
-        MemoryHigh = "768M";
-        MemoryMax = "1536M";
-        CPUQuota = "200%";
+        MemoryHigh = "3G";
+        MemoryMax = "6G";
+        CPUQuota = "400%";
         CPUWeight = 20;
         IOWeight = 20;
         Nice = 10;
@@ -119,7 +140,7 @@ in
       };
     };
 
-    # The dataset, mounted, with an empty postgres-owned tablespace dir.
+    # The dataset (with its quota), mounted, with an empty postgres-owned tablespace dir.
     # Wanted, not required, by postgres: a failure here costs bitmagnet only.
     systemd.services.bitmagnet-storage = {
       description = "bitmagnet's ZFS dataset (database tablespace)";
@@ -136,11 +157,15 @@ in
         ds=${lib.escapeShellArg cfg.dataset}
         dir=${lib.escapeShellArg cfg.dataDir}
         if ! zfs list -H -o name "$ds" >/dev/null 2>&1; then
-          zfs create -o mountpoint="$dir" -o setuid=off -o devices=off -o exec=off "$ds"
+          zfs create -o mountpoint="$dir" -o quota=${lib.escapeShellArg cfg.quota} -o setuid=off -o devices=off -o exec=off "$ds"
         fi
         if [ "$(zfs get -H -o value mountpoint "$ds")" != "$dir" ]; then
           echo "bitmagnet-storage: $ds is not mounted at $dir (mountpoint)" >&2
           exit 1
+        fi
+        # Existing datasets too (idempotent).
+        if [ "$(zfs get -H -p -o value quota "$ds")" != "$(numfmt --from=iec ${lib.escapeShellArg cfg.quota})" ]; then
+          zfs set quota=${lib.escapeShellArg cfg.quota} "$ds"
         fi
         if [ "$(zfs get -H -o value mounted "$ds")" != yes ]; then
           zfs mount "$ds"
@@ -191,24 +216,7 @@ in
 
     services.nginx = {
       enable = true;
-      virtualHosts.bitmagnet = {
-        serverName = "som.lan";
-        default = true;
-        listen = [
-          {
-            addr = "0.0.0.0";
-            inherit (cfg) port;
-          }
-          {
-            addr = "[::]";
-            inherit (cfg) port;
-          }
-        ];
-        locations."/" = {
-          proxyPass = "http://${backend}";
-          proxyWebsockets = true;
-        };
-      };
+      inherit (web.nginx) appendHttpConfig virtualHosts;
     };
 
     networking.firewall.extraInputRules = ''

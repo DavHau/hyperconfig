@@ -237,7 +237,9 @@
 
   # Torrent metadata search for the LAN (http://som.lan:3333/) and the
   # agents; its index is churn, so unbacked (../../modules/nixos/bitmagnet).
-  hyper.bitmagnet = { enable = true; dataset = "zroot/root/nobackup/bitmagnet"; lanInterface = "br0"; };
+  hyper.bitmagnet = { enable = true; dataset = "zroot/root/nobackup/bitmagnet"; lanInterface = "br0";
+    # LAN name and addresses (br0 DHCP + voice), infra-space's veth, loopback.
+    hostNames = [ "som.lan" "som" "localhost" "127.0.0.1" "[::1]" "10.235.0.1" "192.168.8.176" "192.168.8.20" ]; };
 
   system.stateVersion = "25.11";
 }

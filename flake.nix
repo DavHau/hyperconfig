@@ -271,6 +271,10 @@
           mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som's bitmagnet front: Host allowlist, JSON-only GraphQL.
+          bitmagnet = import ./modules/nixos/bitmagnet/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's residential proxy gateway (Evomi) behind Mullvad.
           residential-proxy = import ./modules/nixos/residential-proxy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

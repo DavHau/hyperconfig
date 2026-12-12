@@ -20,7 +20,8 @@ missing.
 | Home LAN (people) | `http://som.lan:3333/` |
 
 - Web UI: `/webui/`
-- GraphQL API: `POST /graphql` (`{"query": "{ version }"}` checks it is up)
+- GraphQL API: `POST /graphql` with `Content-Type: application/json`
+  (`{"query": "{ version }"}` checks it is up; other content types get 415)
 - Torznab (Sonarr/Radarr/Prowlarr style): `/torznab/api?t=caps`,
   `/torznab/api?t=search&q=<terms>`
 - Health: `/status`

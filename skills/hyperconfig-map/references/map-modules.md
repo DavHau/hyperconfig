@@ -198,6 +198,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bandwidth-saver/default.nix — Bandwidth-saving mode for a laptop on a slow link: <- amy, joy, m/bandwidth-saver/test.nix
 - modules/nixos/bandwidth-saver/test.nix — ./default.nix in a VM: a laptop peered over yggdrasil with `edi` (the kept machine, reached as edi.wg-edi like the flee… <- flake.nix
 - modules/nixos/bitmagnet/default.nix — bitmagnet (BitTorrent DHT crawler, torrent metadata index and search: <- som
+- modules/nixos/bitmagnet/test.nix — ./web.nix against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
+- modules/nixos/bitmagnet/web.nix — bitmagnet's HTTP exposure and unit sandbox, shared by ./default.nix and ./test.nix (checks.x86_64-linux.bitmagnet), so… <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/skill/SKILL.md — Search BitTorrent metadata (torrent names, sizes, files, magnet links, seeders) on the local bitmagnet index via its web <- m/bitmagnet/default.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
