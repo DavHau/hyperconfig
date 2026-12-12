@@ -31,8 +31,6 @@
     profiles.default.extensions = with pkgs.vscode-extensions; [
       jnoortheen.nix-ide
       ms-pyright.pyright
-      github.copilot
-      github.copilot-chat
       tomoki1207.pdf
       twxs.cmake
       streetsidesoftware.code-spell-checker
