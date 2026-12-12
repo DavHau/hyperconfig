@@ -114,11 +114,14 @@ async function solveIn(page, frame, log, captureScreenshot) {
   // screenshot (its fallback for a widget bigger than the viewport) would bypass the guards, so a
   // widget that does not fit is a failed round, never an unguarded photo.
   const { cropPng } = require('captchakraken/dist/png.js');
-  solver.shot = async function guardedShot(el, p, timeout = 2500, animations = 'disabled') {
+  // `style` (CSS hiding the driver's own feedback while it hashes a board) and `scale` ('css': one
+  // pixel per CSS pixel, the slide loop's) are passed through as the driver's own shot does.
+  solver.shot = async function guardedShot(el, p, timeout = 2500, animations = 'disabled', style, scale = 'device') {
     const view = this.page.viewportSize() ?? await this.page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
     const rect = await this.rectInView(el, view);
     if (!rect) throw new Error('the captcha widget does not fit the viewport: no guarded screenshot of it');
-    fs.writeFileSync(p, cropPng(await this.page.screenshot({ timeout, animations }), rect, view.width));
+    const options = { timeout, animations, ...(style ? { style } : {}), ...(scale === 'css' ? { scale } : {}) };
+    fs.writeFileSync(p, cropPng(await this.page.screenshot(options), rect, view.width));
   };
   const solveSingle = solver.solveSingle;
   solver.solveSingle = function countedRound(...args) {

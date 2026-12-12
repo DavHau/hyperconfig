@@ -11,7 +11,7 @@
 # an interpreter that has it (`.venv/bin/python`, which the driver prefers
 # over python3 on PATH).
 #
-# Source-available licence (internal use permitted), as ./python.nix.
+# LGPL-3.0-only since 4.x, as ./python.nix.
 {
   lib,
   buildNpmPackage,
@@ -24,16 +24,16 @@ let
 in
 buildNpmPackage (finalAttrs: {
   pname = "captchakraken-js";
-  version = "3.2.0";
+  version = "5.3.0";
 
   src = fetchFromGitHub {
     owner = "CaptchaKraken";
     repo = "CaptchaKraken";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-ZzpQ6CXGowJGlfRpwqf/eQJTLnkGqyxhLyYyRcGeVpw=";
+    hash = "sha256-OkPubXgcgTwP8CAZ2JyfoqyYr/6vw6I9SBYfTqM0964=";
   };
   sourceRoot = "${finalAttrs.src.name}/js";
-  npmDepsHash = "sha256-MpnRtuCRPlEv7NV81dLC56DOhkBQl89nk7c0Gb84URw=";
+  npmDepsHash = "sha256-7kMuhuf1vKHnNb8LuquEbFB2+4/iJ6S8DXTxlS3o8PA=";
 
   # postinstall is the venv bootstrap above.
   npmFlags = [ "--ignore-scripts" ];
@@ -45,24 +45,25 @@ buildNpmPackage (finalAttrs: {
     runHook postBuild
   '';
 
+  # Before each ask the driver runs `captchakraken server ensure` when
+  # `captchakraken fetch` left ~/.captchakraken/selfhost.json: that command
+  # is removed from the engine and nothing here starts a local server.
+  postPatch = ''
+    substituteInPlace src/solver.ts --replace-fail \
+      "if (fs.existsSync(path.join(stateDir, 'selfhost.json'))) await" \
+      "if (false) await"
+  '';
+
   # The driver asks the engine to POST each solve's outcome to the
   # endpoint; the patched engine refuses, so the spawn is skipped as well.
   #
   # reCAPTCHA Enterprise (a sitekey of Google's paid tier, common on shop
   # logins) serves the same widget from /recaptcha/enterprise/ instead of
-  # /recaptcha/api2/; this version's table names only api2, so such a widget
-  # was "no captcha". Upstream's table gained both paths in 5.x
-  # (captchakraken.config.json); the same entries here, frames and verdict
-  # endpoints.
+  # /recaptcha/api2/. Upstream's selector table (captchakraken.config.json)
+  # has both paths since 5.x, but its verdict endpoints still name only
+  # api2: the enterprise ones are added here.
   postInstall = ''
     pkg=$out/lib/node_modules/captchakraken
-    substituteInPlace $pkg/dist/selectors.js \
-      --replace-fail \
-        "challenge: ['iframe[src*=\"recaptcha/api2/bframe\"]']," \
-        "challenge: ['iframe[src*=\"recaptcha/api2/bframe\"]', 'iframe[src*=\"recaptcha/enterprise/bframe\"]']," \
-      --replace-fail \
-        "checkbox: ['iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"])']," \
-        "checkbox: ['iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"])', 'iframe[src*=\"recaptcha/enterprise/anchor\"]:not([src*=\"size=invisible\"])'],"
     substituteInPlace $pkg/dist/verdicts.js \
       --replace-fail \
         "{ marker: '/recaptcha/api2/reload', read: newBoard }," \
@@ -86,5 +87,6 @@ buildNpmPackage (finalAttrs: {
   meta = {
     description = "CaptchaKraken's Playwright captcha driver, on the self-hosted engine";
     homepage = "https://github.com/CaptchaKraken/CaptchaKraken";
+    license = lib.licenses.lgpl3Only;
   };
 })
