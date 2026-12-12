@@ -1354,7 +1354,7 @@
    "aar": "sha256-jwGSom0BtyigGhWmINgp//cJWCKCJpRDipMSfATLFvs="
   },
   "play-sdk/index/snapshot": {
-   "gz": "sha256-Qse+oZofJsXmNTRotYFUVZciaMCH4VVA298wlGcYBTM="
+   "gz": "sha256-v2rB254avz2jr5BsBiBm0xSIgLqtgKFhrn+qR/cJgNM="
   }
  },
  "https://jitpack.io/com/github": {
@@ -1386,10 +1386,10 @@
    "xml": "sha256-GSRVzOKpbeccB9+DKs0BHcxoWQJcxoxuUtICceJeopc="
   },
   "androidx/compose/group-index": {
-   "xml": "sha256-VukHdFcDNvFfFWm+m889rEuHIMz1ZAnzCP9AoVQCuk4="
+   "xml": "sha256-OQIOI+xh5putB8cx+UADVRzUpuyzaEpCJUY++OSvNfU="
   },
   "androidx/core/group-index": {
-   "xml": "sha256-vf1qQ7oowAsJeP7XonMg0Fkz2HI51ao+Oxv7P1P+veQ="
+   "xml": "sha256-e1skKF16JhSXhT60slr6tPW06Xti4kzvB8Qs5wZy11o="
   },
   "androidx/datastore/group-index": {
    "xml": "sha256-cGqE9oWOyvCTYRs4IpiAlBTfQwgsWWrlwPgK0AClLgY="
@@ -1398,16 +1398,16 @@
    "xml": "sha256-qwtT1vl6E5sNYn/XeFaIK4M028FjvKoumvq2WbvDxKA="
   },
   "androidx/lifecycle/group-index": {
-   "xml": "sha256-e59KDVJHxiz82VbjvT/pIJLJxc6SHqFBWxaumWHA+v0="
+   "xml": "sha256-z2zjYN5wlD4/r2UEopEQRjKvzk766MmLy9yM5xtw71E="
   },
   "androidx/media3/group-index": {
-   "xml": "sha256-HPGsTcEdyCGI2E2XqqYD0EwaXaP20mV0d3smve1//UE="
+   "xml": "sha256-Wafy9afiJSww/w23D7e2/CCTQT6YYe/BWVMJa91dzbQ="
   },
   "androidx/navigation/group-index": {
    "xml": "sha256-GGfe1Qb0bnd6lIXjGlE1U01gQZfKOn5fUysqdULeQrE="
   },
   "androidx/security/group-index": {
-   "xml": "sha256-qEOCXeC+ZRjqKpmIRZFoA3OETtGcMXKOQi+1hYuVqFA="
+   "xml": "sha256-o74UEoX0WLrSgrvzNOzoSjDY3CxUDG9C/MwHery2670="
   },
   "androidx/test/espresso/group-index": {
    "xml": "sha256-x76SXhDoD1bdUm86zOqgFKtLm+bQfdRngJUpCgYEvtg="
@@ -1419,16 +1419,16 @@
    "xml": "sha256-EWKKEzk6i7yQeNMk9pafmvI6ZyxDibDqPRCi9ugsgbM="
   },
   "com/android/application/group-index": {
-   "xml": "sha256-4Xg9dBCXLCPHpvYYp+iRFbrdWietPwMAuZZlyAiiTs8="
+   "xml": "sha256-R3gS0cC7d82AVE0LLpSCZqr9Xg24Z8TQoZ1G3Su2vQY="
   },
   "com/google/android/play/group-index": {
    "xml": "sha256-c1DrBQPJfJUER47xhALdkhpWSghl3kssNKpLGbibrvQ="
   },
   "com/google/mlkit/group-index": {
-   "xml": "sha256-nrCDbKE84228NOJGT6ptMvhrOGytKF0fRulRKZh+LQA="
+   "xml": "sha256-i64soGznGgpTFTqoA5f7P+AaMWBvocCpqKr5uHXtb6s="
   },
   "master-index": {
-   "xml": "sha256-bSHnsKAmpz5WAp1Ja3cXJLGrqMM4UEqX4MwQeItX0ZE="
+   "xml": "sha256-pmf5qyFqnhS0dxKAVKmhKOCTUrujw+Xyxxof835d+qc="
   }
  },
  "https://plugins.gradle.org/m2": {

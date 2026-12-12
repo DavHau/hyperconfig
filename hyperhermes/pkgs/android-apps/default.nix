@@ -19,24 +19,21 @@ in
 {
   hermes-mobile = app {
     pname = "hermes-mobile";
-    version = "3.5.3";
+    version = "4.7.0";
     src = fetchFromGitHub {
       owner = "Hy4ri";
       repo = "hermes-mobile";
-      tag = "v3.5.3";
-      hash = "sha256-JLj9oycW1BDQuTezsBJXCYHVh/wuSm2NpUnN5PLh5BE=";
+      tag = "v4.7.0";
+      hash = "sha256-mLDn4iNbRbfGE+Pc16fefkhtMS9um+c+kaTi/viTLUA=";
     };
-    # Release signing is ours (the module); upstream's config would demand
-    # its CI keystore.
-    patches = [
-      ./hermes-mobile-keep-socket-on-app-switch.patch
-      ./hermes-mobile-unsigned-release.patch
-    ];
+    # Release signing is ours (the module); since v4 upstream's release
+    # build type signs with nothing (its CI signs outside Gradle).
+    patches = [ ./hermes-mobile-keep-socket-on-app-switch.patch ];
     jdks = [ jdk21_headless ];
     task = ":app:assembleRelease";
     extraGradleFlags = [
-      "-PversionName=3.5.3"
-      "-PversionCode=30503"
+      "-PversionName=4.7.0"
+      "-PversionCode=40700"
     ];
     apkGlob = "app/build/outputs/apk/release/app-release-unsigned.apk";
     deps = ./deps-hermes-mobile.json;

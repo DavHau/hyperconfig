@@ -1,4 +1,4 @@
-From 58c0301548a2ca3d720af01bcbbc969106d955b7 Mon Sep 17 00:00:00 2001
+From b4d4104aa403b724a5b1a8a2cc87033e24c9d067 Mon Sep 17 00:00:00 2001
 From: infra <infra@davhau.com>
 Date: Fri, 20 Nov 2026 16:16:56 +0700
 Subject: [PATCH] fix(ws): keep the socket and the composer across a quick app
@@ -26,10 +26,10 @@ the composer disabled (enabled = isConnected) until it finished.
  6 files changed, 153 insertions(+), 3 deletions(-)
 
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-index dfe024a1..7d343815 100644
+index 6012e9c7..de47233a 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-@@ -360,6 +360,9 @@ object HermesWsClient {
+@@ -666,6 +666,9 @@ object HermesWsClient {
      @VisibleForTesting
      internal fun setReconnectBackoffForTest(initialMillis: Long) = transport.setReconnectBackoffForTest(initialMillis)
  
@@ -40,10 +40,10 @@ index dfe024a1..7d343815 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) = transport.setConnectionStatusForTest(status)
  
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
-index ed238d36..01c0c65e 100644
+index 03f5f2d2..d54bf15e 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
-@@ -58,8 +58,14 @@ internal class WsTransport(
+@@ -66,8 +66,14 @@ internal class WsTransport(
          private const val OPEN_SOCKET_IDLE_TIMEOUT_MS = 10_000L
          private const val MAX_OUTBOUND_MESSAGE_BYTES = 16 * 1024 * 1024
          private const val OUTBOUND_DRAIN_TIMEOUT_MS = 60_000L
@@ -58,7 +58,7 @@ index ed238d36..01c0c65e 100644
      private val connectionGeneration = AtomicInteger(0)
  
      internal val currentGeneration: Int get() = connectionGeneration.get()
-@@ -100,15 +106,65 @@ internal class WsTransport(
+@@ -118,15 +124,65 @@ internal class WsTransport(
  
      val isConnected: Boolean get() = connected.get()
  
@@ -125,7 +125,7 @@ index ed238d36..01c0c65e 100644
      fun acquireExternalActivityConnectionLease() {
          externalActivityConnectionLease.set(true)
      }
-@@ -129,8 +185,15 @@ internal class WsTransport(
+@@ -147,8 +203,15 @@ internal class WsTransport(
  
      internal fun hasBackgroundConnectionLease(): Boolean = backgroundConnectionLease.get()
  
@@ -142,9 +142,9 @@ index ed238d36..01c0c65e 100644
              if (!appInForeground.get() &&
                  !externalActivityConnectionLease.get() &&
                  !backgroundConnectionLease.get() &&
-@@ -896,6 +959,11 @@ internal class WsTransport(
-     @VisibleForTesting
-     internal fun createListenerForTest(generation: Int): WebSocketListener = WsListenerImpl(generation)
+@@ -988,6 +1051,11 @@ internal class WsTransport(
+         owner: DataScope? = null,
+     ): WebSocketListener = WsListenerImpl(generation, owner)
  
 +    @VisibleForTesting
 +    internal fun setBackgroundIdleGraceForTest(graceMs: Long) {
@@ -155,7 +155,7 @@ index ed238d36..01c0c65e 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) {
          _connectionStatus.value = status
 diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-index 7a1e30a8..8538e6f6 100644
+index e45ce23b..981c5af0 100644
 --- a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
 @@ -424,7 +424,10 @@ fun ChatInputBar(
@@ -193,7 +193,7 @@ index 3ea56819..638e25f3 100644
          HermesWsClient.releaseExternalActivityConnectionLease()
          HermesWsClient.releaseBackgroundConnectionLease()
 diff --git a/app/src/test/java/com/m57/hermescontrol/data/ws/HermesWsClientTest.kt b/app/src/test/java/com/m57/hermescontrol/data/ws/HermesWsClientTest.kt
-index e1c89583..26d85fbf 100644
+index f790eb1d..1411574f 100644
 --- a/app/src/test/java/com/m57/hermescontrol/data/ws/HermesWsClientTest.kt
 +++ b/app/src/test/java/com/m57/hermescontrol/data/ws/HermesWsClientTest.kt
 @@ -113,12 +113,16 @@ class HermesWsClientTest {
@@ -214,10 +214,10 @@ index e1c89583..26d85fbf 100644
              HermesWsClient.releaseBackgroundConnectionLease()
              HermesWsClient.disconnect(clearPendingMessages = true)
 diff --git a/app/src/test/java/com/m57/hermescontrol/data/ws/WsTransportTest.kt b/app/src/test/java/com/m57/hermescontrol/data/ws/WsTransportTest.kt
-index f00331f3..0e33e9fd 100644
+index 8718b911..a0214279 100644
 --- a/app/src/test/java/com/m57/hermescontrol/data/ws/WsTransportTest.kt
 +++ b/app/src/test/java/com/m57/hermescontrol/data/ws/WsTransportTest.kt
-@@ -456,6 +456,7 @@ class WsTransportTest {
+@@ -505,6 +505,7 @@ class WsTransportTest {
      fun combinedLeasesSurviveIdleBackgroundUntilBothReleased() =
          runTest {
              val fixture = Fixture(this, testJson)
@@ -225,7 +225,7 @@ index f00331f3..0e33e9fd 100644
              val socket = mockk<WebSocket>(relaxed = true)
  
              fixture.transport.connectedForTest.set(true)
-@@ -484,6 +485,7 @@ class WsTransportTest {
+@@ -533,6 +534,7 @@ class WsTransportTest {
      fun observeEventMarksPendingReplyStartAndCompleteRespectingIdlePolicy() =
          runTest {
              val fixture = Fixture(this, testJson)
@@ -233,7 +233,7 @@ index f00331f3..0e33e9fd 100644
              val socket = mockk<WebSocket>(relaxed = true)
  
              fixture.transport.connectedForTest.set(true)
-@@ -625,4 +627,70 @@ class WsTransportTest {
+@@ -700,4 +702,70 @@ class WsTransportTest {
              scope.cancel()
          }
      }
@@ -305,5 +305,5 @@ index f00331f3..0e33e9fd 100644
 +        }
  }
 -- 
-2.56.0
+2.56.1
 

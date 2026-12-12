@@ -24,6 +24,8 @@ let
       platformVersions = [
         "36"
         "37.0"
+        # Hermes Mobile >= 3.7 compiles against the minor platform 37.1.
+        "37.1"
       ];
       includeEmulator = false;
       includeSystemImages = false;

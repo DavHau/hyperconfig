@@ -8,7 +8,7 @@ over ours, nor ours over theirs, without an uninstall.
 | app | package | source | base |
 |---|---|---|---|
 | Hermes Relay | `com.axiomlabs.hermesrelay.sideload` | github.com/Codename-11/hermes-relay | tag `android-v1.19.0`, flavor `sideload` |
-| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v3.5.3` |
+| Hermes Mobile | `com.m57.hermescontrol` | github.com/Hy4ri/hermes-mobile | tag `v4.7.0` |
 
 ## Where they come from
 
@@ -56,9 +56,10 @@ history reload (1-3 MB of JSON, two or three times per return).
   The socket now outlives the background for 60 s, a dropped one is
   redialed at once on return (no backoff wait), and the text field stays
   editable while reconnecting (only Send waits).
-- `*-unsigned-release.patch`: the release build type signs with nothing
-  (upstream wants its CI keystore, or falls back to the debug key); the
-  module signs.
+- `hermes-relay-unsigned-release.patch`: the release build type signs
+  with nothing (upstream wants its CI keystore, or falls back to the debug
+  key); the module signs. Hermes Mobile needs none since v4: its release
+  build type signs with nothing upstream already.
 
 Upstream: not reported yet; ready-to-paste PR texts for both fixes are in
 infra-space's `~/.local/share/reminders/hermes-app-prs/`.
