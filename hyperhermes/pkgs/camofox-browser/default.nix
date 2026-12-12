@@ -89,10 +89,12 @@ buildNpmPackage (finalAttrs: {
     cp ${./task-contexts-plugin/index.js} plugins/task-contexts/index.js
     # 1.19's storage-state export (every cookie, HttpOnly session cookies
     # included), localStorage writes for any origin and per-tab init scripts
-    # are refused: the agent holds the access key, and a login a vault fill
-    # made must not leave the browser as a cookie jar, nor a script outlive
-    # the page next to vault-filled fields. The persistence plugin's DELETE
-    # storage_state (task-contexts' cleanup) stays.
+    # are refused over the API: the agent holds the access key, and a login a
+    # vault fill made must not be handed out as a cookie jar, nor a script
+    # outlive the page next to vault-filled fields. (The persistence plugin's
+    # storage-state.json is the agent's own uid's file; the vnc plugin's copy
+    # of the export route is off with the plugin.) The persistence plugin's
+    # DELETE storage_state (task-contexts' cleanup) stays.
     substituteInPlace server.js \
       --replace-fail "app.get('/sessions/:userId/storage_state', authMiddleware()," \
         "app.get('/sessions/:userId/storage_state', refusedRoute," \

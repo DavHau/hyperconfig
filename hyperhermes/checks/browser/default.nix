@@ -275,8 +275,9 @@ pkgs.testers.runNixOSTest {
         for args in ["'http://127.0.0.1:${port}/sessions/a/storage_state?userId=a'",
                      "-X POST -d '{\"userId\":\"a\",\"origins\":[]}' http://127.0.0.1:${port}/sessions/a/local-storage",
                      f"-X POST -d '{{\"userId\":\"a\",\"script\":\"1\"}}' http://127.0.0.1:${port}/tabs/{tab}/init-script"]:
-            code = machine.succeed(f"runuser -u alice -- curl -s -o /dev/null -w '%{{http_code}}' {auth}{args}").strip()
-            assert code == "403", (args, code)
+            out = machine.succeed(f"runuser -u alice -- curl -s -w '\\n%{{http_code}}' {auth}{args}").strip()
+            body, code = out.rsplit("\n", 1)
+            assert code == "403" and json.loads(body).get("code") == "route_disabled", (args, out)
 
     with subtest("browser_downloads saves alice's downloads, and only into her workspace"):
         machine.wait_for_unit("download-site.service")
