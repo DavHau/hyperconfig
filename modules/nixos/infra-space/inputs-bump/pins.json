@@ -315,7 +315,18 @@
     { "id": "stt-models", "file": "hyperhermes/modules/stt/models.nix", "follow": false,
       "reason": "Whisper weights at pinned Hugging Face revisions (header)" },
     { "id": "speech-models", "file": "modules/nixos/wyoming-local-speech/default.nix", "follow": false,
-      "reason": "speech model files at pinned revisions/releases (comments)" }
+      "reason": "speech model files at pinned revisions/releases (comments)" },
+    {
+      "id": "dubbing-hls-js",
+      "file": "pkgs/dubbing/default.nix",
+      "follow": true,
+      "group": "dubbing",
+      "version": "hls\\.js-(?P<v>\\d+\\.\\d+\\.\\d+)\\.tgz",
+      "upstream": { "type": "npm", "package": "hls.js" },
+      "fetch": { "type": "url", "url": "https://registry.npmjs.org/hls.js/-/hls.js-{v}.tgz" },
+      "hash": "hls\\.js-[0-9.]+\\.tgz\";\\n\\s*hash = \"(?P<h>[^\"]+)\";",
+      "recipe": "the dashboard's player (pkgs/dubbing): move the URL's version and the hash; checks.dubbing covers the playlists, not hls.js: play a job on https://webtor.davhau.com/dub/ after the deploy."
+    }
   ],
   "ignore": {
     "pkgs/t3code/default.nix": "takes llm-agents' fetchPnpmDeps; pins nothing itself"

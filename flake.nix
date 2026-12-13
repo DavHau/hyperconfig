@@ -300,6 +300,11 @@
           webtor-native = import ./modules/nixos/webtor/native-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # AI dubbing: dubd (som) behind Webtor's front + the stub GPU worker
+          # (vit): button endpoint, growing HLS, ENDLIST, auth, GPU yield.
+          dubbing = import ./modules/nixos/dubbing/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
           # front with the token prefix.
           # som's Jackett: the real service, key from its var, loopback

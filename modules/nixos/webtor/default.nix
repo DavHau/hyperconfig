@@ -526,6 +526,8 @@ in
         "${stateDir}/storage:/storage"
         # the add-on's resolve fix (./web-ui.nix), over the image's binary
         "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
+        # upstream's templates with the "Dub (AI)" form (./web-ui-dub.patch)
+        "${webUi.templates}:/app/web-ui/templates:ro"
       ]
       ++ lib.optional forwardPort
         # the same commit's seeder plus TORRENT_CLIENT_LISTEN_PORT

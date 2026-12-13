@@ -16,6 +16,10 @@
 #   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
+# `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
+# "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md);
+# templates only, so the binary above stays as tested. Every template is
+# parsed in the build (text/template/parse), so a broken patch fails here.
 # ./default.nix mounts this binary over the image's /app/web-ui/web-ui. Drop
 # parts once upstream has them; an image bump fails the assertion in
 # ./default.nix until `rev` (and its hashes) follow the new image's web-ui
@@ -24,8 +28,10 @@
   lib,
   buildGoModule,
   fetchFromGitHub,
+  runCommand,
+  go,
 }:
-buildGoModule {
+buildGoModule (finalAttrs: {
   pname = "webtor-web-ui";
   version = "0-unstable-2026-11-25";
 
@@ -44,6 +50,50 @@ buildGoModule {
 
   # the self-hosted image (pin `webtor`) whose web-ui this is
   passthru.forImage = "sha256:0aa8bff5ca4b7ef13290e87d3c45f442e56ecc6074350271ff60441afe56bfc0";
+  passthru.templates =
+    runCommand "webtor-web-ui-templates"
+      {
+        nativeBuildInputs = [ go ];
+        src = finalAttrs.src;
+      }
+      ''
+        cp -r $src/templates templates
+        chmod -R u+w templates
+        patch -p1 < ${./web-ui-dub.patch}
+        grep -q 'action="/dub/new"' templates/partials/file.html
+        export HOME=$TMPDIR GOCACHE=$TMPDIR/go GOFLAGS=-mod=mod GO111MODULE=off
+        cat > check.go <<'EOF'
+        package main
+
+        import (
+        	"os"
+        	"path/filepath"
+        	"strings"
+        	"text/template/parse"
+        )
+
+        func main() {
+        	err := filepath.Walk("templates", func(p string, i os.FileInfo, err error) error {
+        		if err != nil || i.IsDir() || !strings.HasSuffix(p, ".html") {
+        			return err
+        		}
+        		b, err := os.ReadFile(p)
+        		if err != nil {
+        			return err
+        		}
+        		t := parse.New(p)
+        		t.Mode = parse.SkipFuncCheck | parse.ParseComments
+        		_, err = t.Parse(string(b), "{{", "}}", map[string]*parse.Tree{})
+        		return err
+        	})
+        	if err != nil {
+        		panic(err)
+        	}
+        }
+        EOF
+        go run check.go
+        cp -r templates $out
+      '';
 
   env.CGO_ENABLED = 0;
   # upstream's Dockerfile: two protobuf packages register the same file
@@ -75,4 +125,4 @@ buildGoModule {
     license = lib.licenses.mit;
     mainProgram = "web-ui";
   };
-}
+})

@@ -6,13 +6,18 @@
 # answering torrent streams the TV's own engine plays (docs/nuvio-tv.md).
 # subtitle-ai (../../modules/nixos/subtitle-ai): Thai subtitles for both,
 # translated on the fly from the English OpenSubtitles file.
+# AI dubbing (../../modules/nixos/dubbing, docs/ai-dubbing.md): the "Dub
+# (AI)" button and https://webtor.davhau.com/dub/, the GPU stages on vit.
 { config, ... }:
 {
   imports = [
     ../../modules/nixos/webtor
     ../../modules/nixos/comet
     ../../modules/nixos/subtitle-ai
+    ../../modules/nixos/dubbing
   ];
+
+  hyper.dubbing.enable = true;
 
   hyper.comet.enable = true;
   hyper.subtitleAi.enable = true;

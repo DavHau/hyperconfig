@@ -1,0 +1,844 @@
+"""dubd: the dubbing orchestrator on som.
+
+Two listeners (systemd sockets, LISTEN_FDNAMES `ui` and `worker`):
+  ui      unix socket, only nginx may connect: the dashboard, its JSON API,
+          the HLS of every job and the Stremio add-on. nginx puts the UI
+          behind pocket-id and leaves only /dub/addon/<token>/ ungated
+          (the add-on token is checked here).
+  worker  TCP on som's mesh address, only vit's address passes the
+          firewall; every request carries the shared worker token.
+A scheduler thread walks each job through store.STAGES; CPU stages
+(fetch, ffmpeg prepare, chunk mixing and HLS append) run here, GPU stages
+are tasks the worker leases (docs/ai-dubbing.md, "Stage API").
+"""
+import hmac
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler
+
+from . import media, store, ui
+
+log = logging.getLogger("dubd")
+
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+CONTENT = re.compile(r"^[0-9a-zA-Z_-]{1,64}$")
+LANGS = {"th": "Thai", "de": "German", "en": "English", "zh": "Chinese", "ja": "Japanese", "es": "Spanish", "fr": "French"}
+FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}$")
+VIDEO_ID = re.compile(r"^tt\d{5,10}(:\d{1,4}:\d{1,4})?$")
+TASK_INPUTS = {
+    "separate": ["audio.flac"],
+    "transcribe": ["vocals.flac"],
+    "translate": ["script.json"],
+    "voice": ["vocals.flac", "lines.json"],
+}
+TASK_OUTPUTS = {
+    "separate": ["vocals.flac", "background.flac"],
+    "transcribe": ["script.json"],
+    "translate": ["translation.json"],
+    "voice": ["voice.flac"],
+}
+MAX_UPLOAD = 4 << 30
+MAX_JSON = 64 << 20
+
+
+def env(name, default=None):
+    v = os.environ.get(name, default)
+    if v is None:
+        sys.exit(f"dubd: {name} is not set")
+    return v
+
+
+def read_secret(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def parse_size(s):
+    """'20G', '512M', '0' -> bytes (IEC)."""
+    s = s.strip().upper().rstrip("B").rstrip("I")
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+    return int(float(s[:-1]) * mult[s[-1]]) if s and s[-1] in mult else int(s)
+
+
+def validate_script(d):
+    """A worker's script/translation: {"segments": [{start, end, ...}]}
+    with finite, ordered times and short strings (dubd plans chunks and
+    writes lines.json from it)."""
+    segs = d.get("segments") if isinstance(d, dict) else None
+    if not isinstance(segs, list) or len(segs) > 200_000:
+        raise ValueError("segments: a list of at most 200000")
+    for s in segs:
+        if not isinstance(s, dict):
+            raise ValueError("segment: an object")
+        st, en = s.get("start"), s.get("end")
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e6 for x in (st, en)) or en < st:
+            raise ValueError("segment: start <= end, seconds")
+        for k, v in s.items():
+            if isinstance(v, str) and len(v) > 10_000:
+                raise ValueError(f"segment: {k} too long")
+
+
+class Dubd:
+    def __init__(self):
+        self.state = env("DUB_STATE_DIR")
+        self.db = store.DB(os.path.join(self.state, "dubd.sqlite"))
+        cred = os.environ.get("CREDENTIALS_DIRECTORY", "")
+        self.worker_token = read_secret(os.path.join(cred, "worker-token"))
+        self.addon_token = read_secret(os.path.join(cred, "addon-token"))
+        self.webtor_key = read_secret(os.path.join(cred, "webtor-key"))
+        self.webtor_url = env("DUB_WEBTOR_URL").rstrip("/")
+        self.public_url = env("DUB_PUBLIC_URL").rstrip("/")   # https://webtor.davhau.com/dub
+        self.lease_s = float(os.environ.get("DUB_LEASE_SECONDS", "120"))
+        self.min_free = parse_size(os.environ.get("DUB_MIN_FREE", "20G"))
+        self.chunk_target = float(os.environ.get("DUB_CHUNK_SECONDS", "180"))
+        self.first_chunk = float(os.environ.get("DUB_FIRST_CHUNK_SECONDS", "60"))
+        self.worker_seen = 0.0
+        self.worker_state = {}
+        self.wake = threading.Event()
+        self.fetch_slot = threading.Semaphore(1)
+        # held by every scheduler step and by deletes: a delete never races
+        # a mix that would recreate the job's files
+        self.step_lock = threading.Lock()
+        self.logs = {}   # job -> [lines]
+
+    # -- paths
+    def jdir(self, jid, *p):
+        return os.path.join(self.state, "jobs", str(int(jid)), *p)
+
+    def jlog(self, jid, msg):
+        line = time.strftime("%H:%M:%S ") + msg
+        log.info("job %s: %s", jid, msg)
+        self.logs.setdefault(jid, []).append(line)
+        del self.logs[jid][:-200]
+
+    # -- scheduler ----------------------------------------------------------
+    def scheduler(self):
+        while True:
+            self.wake.wait(5)
+            self.wake.clear()
+            try:
+                self.db.expire_leases()
+                for j in self.db.jobs():
+                    if j["state"] != "active":
+                        continue
+                    try:
+                        with self.step_lock:
+                            if self.db.job(j["id"]) is None:
+                                continue
+                            self.step(j)
+                    except Exception as e:
+                        self.jlog(j["id"], "failed: " + str(e)[:500])
+                        log.error("job %s: %s", j["id"], traceback.format_exc())
+                        self.db.set(j["id"], state="failed", error=str(e)[:2000])
+            except Exception:
+                log.error("scheduler: %s", traceback.format_exc())
+
+    def step(self, j):
+        jid, stage = j["id"], j["stage"]
+        if stage == "queued":
+            # one download/prepare at a time: the swarm's bandwidth and the
+            # free-space check are per job
+            if not self.fetch_slot.acquire(blocking=False):
+                return
+            self.db.advance(jid, "fetch")
+
+            def run():
+                try:
+                    self.guard(jid, self.fetch)
+                finally:
+                    self.fetch_slot.release()
+            threading.Thread(target=run, daemon=True).start()
+        elif stage in store.GPU_WHOLE_FILM:
+            t = self.db.task_of(jid, stage)
+            if t is None:
+                self.db.add_task(jid, stage)
+                self.jlog(jid, f"{stage}: queued for the GPU worker")
+            elif t["state"] == "done":
+                nxt = store.STAGES[store.STAGES.index(stage) + 1]
+                self.db.advance(jid, nxt)
+                if nxt == "plan":
+                    self.plan(jid)
+            elif t["state"] == "failed":
+                raise RuntimeError(f"{stage} failed: {t['error']}")
+            else:
+                self.db.set(jid, stage_progress=t["progress"])
+        elif stage == "plan":   # after a restart or a retry
+            self.plan(jid)
+        elif stage == "voice":
+            self.voice_step(j)
+
+    def guard(self, jid, fn):
+        try:
+            fn(jid)
+            if self.db.job(jid) is None:   # deleted while it ran
+                shutil.rmtree(self.jdir(jid), ignore_errors=True)
+        except Exception as e:
+            if self.db.job(jid) is None:   # deleted meanwhile
+                shutil.rmtree(self.jdir(jid), ignore_errors=True)
+                return
+            self.jlog(jid, "failed: " + str(e)[:500])
+            log.error("job %s: %s", jid, traceback.format_exc())
+            self.db.set(jid, state="failed", error=str(e)[:2000])
+        self.wake.set()
+
+    # fetch: the file through Webtor (its API's export link, on the local front)
+    def export_url(self, j):
+        u = (f"{self.webtor_url}/api/v1/resource/{j['infohash']}/export/"
+             f"{urllib.parse.quote(j['content'], safe='')}?output=download")
+        req = urllib.request.Request(u, headers={"Authorization": "Bearer " + self.webtor_key})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            d = json.load(r)
+        url = d["exports"]["download"]["url"]
+        p = urllib.parse.urlsplit(url)
+        if not p.path.startswith("/torrent-http-proxy/") or ".." in p.path:
+            raise RuntimeError("unexpected download link from Webtor")
+        # the link names the public host; fetch it on Webtor's local front
+        local = self.webtor_url + p.path + ("?" + p.query if p.query else "")
+        name = (d.get("source") or {}).get("name") or ""
+        size = (d.get("source") or {}).get("size")
+        return local, name, size
+
+    def fetch(self, jid):
+        j = self.db.job(jid)
+        os.makedirs(self.jdir(jid), exist_ok=True)
+        url, name, size = self.export_url(j)
+        if name and not j["title"]:
+            self.db.set(jid, title=name[:200])
+        self.db.set(jid, fetch_total=size)
+        while shutil.disk_usage(self.state).free < (size or 0) * 1.5 + self.min_free:
+            self.db.set(jid, error="waiting for disk space")
+            time.sleep(30)
+            if self.db.job(jid)["state"] != "active":
+                return
+        self.db.set(jid, error=None)
+        dst = self.jdir(jid, "source")
+        for attempt in range(1, 31):
+            have = os.path.getsize(dst) if os.path.exists(dst) else 0
+            if size and have >= size:
+                break
+            if attempt > 1:
+                url, _, _ = self.export_url(j)   # links are short-lived
+            req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r, open(dst, "ab" if r.status == 206 else "wb") as f:
+                    got = have if r.status == 206 else 0
+                    last = 0.0
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b)
+                        got += len(b)
+                        if time.time() - last > 2:
+                            last = time.time()
+                            self.db.set(jid, fetch_bytes=got, stage_progress=(got / size) if size else 0)
+                            cur = self.db.job(jid)
+                            if cur is None or cur["state"] != "active":
+                                return
+                if not size:
+                    break
+            except Exception as e:
+                self.jlog(jid, f"fetch attempt {attempt}: {e}")
+                time.sleep(min(60, 5 * attempt))
+        have = os.path.getsize(dst)
+        if size and have < size:
+            raise RuntimeError("download incomplete")
+        self.db.set(jid, fetch_bytes=have, stage_progress=1.0)
+        self.jlog(jid, f"fetched {have >> 20} MiB")
+        self.db.advance(jid, "prepare")
+        self.prepare(jid)
+
+    # prepare: video copied into HLS once; original audio to AAC HLS and FLAC for the GPU
+    def prepare(self, jid):
+        src = self.jdir(jid, "source")
+        info = media.probe(src)
+        if not info["video"]:
+            raise RuntimeError("no video stream")
+        aud = media.pick_audio(info["audio"])
+        if aud is None:
+            raise RuntimeError("no audio stream")
+        dur = info["duration"]
+        self.db.set(jid, duration=dur)
+        hls = self.jdir(jid, "hls")
+        for d in ("video", "orig", "dub"):
+            os.makedirs(os.path.join(hls, d), exist_ok=True)
+        inp = media.untrusted_input(src)
+        vcodec = info["video"].get("codec_name")
+        tag = ["-tag:v", "hvc1"] if vcodec == "hevc" else []
+        self.jlog(jid, f"prepare: {dur:.0f}s, video {vcodec}, audio #{aud['index']} {aud.get('codec_name')}")
+        media.run([media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + inp +
+                  ["-map", "0:v:0", "-c:v", "copy", *tag, "-an", "-sn", "-dn", "-map_metadata", "-1"]
+                  + media.hls_args(os.path.join(hls, "video", "v-"), "v-init.mp4", os.path.join(hls, "video", "index.m3u8")),
+                  timeout=6 * 3600)
+        self.db.set(jid, stage_progress=0.5)
+        a = f"0:{aud['index']}"
+        media.run([media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + inp +
+                  ["-map", a, "-vn", "-sn", "-dn", "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000", "-map_metadata", "-1"]
+                  + media.hls_args(os.path.join(hls, "orig", "o-"), "o-init.mp4", os.path.join(hls, "orig", "index.m3u8"))
+                  + ["-map", a, "-vn", "-sn", "-dn", "-ac", "2", "-ar", "48000", "-c:a", "flac", "-map_metadata", "-1",
+                     self.jdir(jid, "audio.flac")],
+                  timeout=6 * 3600)
+        size = os.path.getsize(src)
+        br = int(size * 8 / dur) if dur else 5_000_000
+        # audio.flac starts at 0; in the HLS the audio sits where the source put
+        # it relative to the video, so the dub is shifted by the same offset
+        av = float(aud.get("start_time") or 0) - info["start"]
+        self.db.set_meta(jid, codecs=media.codec_string(info["video"]), bandwidth=br + 200_000, av_offset=round(av, 3))
+        os.unlink(src)   # the HLS copy and audio.flac hold all we need
+        self.jlog(jid, "prepared: video HLS, original audio, audio.flac")
+        self.db.advance(jid, "separate")
+
+    # plan: chunks for the voice stage, cut at pauses of the script
+    def plan(self, jid):
+        j = self.db.job(jid)
+        with open(self.jdir(jid, "translation.json")) as f:
+            segs = json.load(f)["segments"]
+        bounds = media.plan_chunks(j["duration"], segs, target=self.chunk_target, first_target=self.first_chunk,
+                                   lo=self.chunk_target * 2 / 3, hi=self.chunk_target * 2, first_lo=self.first_chunk / 2)
+        self.db.set_chunks(jid, bounds)
+        self.jlog(jid, f"plan: {len(bounds)} chunks")
+        self.db.advance(jid, "voice")
+
+    def chunk_inputs(self, jid, idx):
+        """vocals and lines of one chunk, times relative to its start."""
+        c = self.db.one("SELECT * FROM chunks WHERE job=? AND idx=?", jid, idx)
+        d = self.jdir(jid, "chunks", f"{idx:04d}")
+        os.makedirs(d, exist_ok=True)
+        with open(self.jdir(jid, "translation.json")) as f:
+            segs = json.load(f)["segments"]
+        lines = [dict(s, start=round(float(s["start"]) - c["start"], 3), end=round(float(s["end"]) - c["start"], 3))
+                 for s in media.segments_in(segs, c["start"], c["end"])]
+        with open(os.path.join(d, "lines.json"), "w") as f:
+            json.dump({"chunk": idx, "start": c["start"], "end": c["end"], "duration": round(c["end"] - c["start"], 3),
+                       "lang": self.db.job(jid)["lang"], "lines": lines}, f)
+        self.slice(self.jdir(jid, "vocals.flac"), c["start"], c["end"], os.path.join(d, "vocals.flac"))
+
+    def slice(self, src, start, end, dst):
+        media.run([media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-t",
+                   f"{end - start:.3f}"] + media.worker_audio(src) + ["-ac", "2", "-ar", "48000", "-c:a", "flac", dst], timeout=900)
+
+    def voice_step(self, j):
+        jid = j["id"]
+        chunks = self.db.chunks(jid)
+        # keep the worker two chunks ahead; mix in order
+        queued = 0
+        for c in chunks:
+            t = self.db.task_of(jid, "voice", c["idx"])
+            if c["state"] == "mixed":
+                continue
+            if t is None and queued < 2:
+                self.chunk_inputs(jid, c["idx"])
+                self.db.add_task(jid, "voice", c["idx"])
+                t = self.db.task_of(jid, "voice", c["idx"])
+            if t is None:
+                break
+            queued += 1
+            if t["state"] == "failed":
+                raise RuntimeError(f"voice chunk {c['idx']} failed: {t['error']}")
+        nxt = next((c for c in chunks if c["state"] != "mixed"), None)
+        if nxt is None:
+            return self.finish(jid)
+        t = self.db.task_of(jid, "voice", nxt["idx"])
+        if t is not None and t["state"] == "done":
+            self.mix(jid, nxt)
+            self.wake.set()
+        done = sum(1 for c in chunks if c["state"] == "mixed")
+        self.db.set(jid, stage_progress=done / len(chunks))
+
+    def mix(self, jid, c):
+        d = self.jdir(jid, "chunks", f"{c['idx']:04d}")
+        bg = os.path.join(d, "background.flac")
+        self.slice(self.jdir(jid, "background.flac"), c["start"], c["end"], bg)
+        wav = os.path.join(d, "mix.wav")
+        dur = c["end"] - c["start"]
+        media.run([media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + media.worker_audio(bg)
+                  + media.worker_audio(os.path.join(d, "voice.flac")) + ["-filter_complex",
+                   f"[1:a]aresample=48000,apad[v];[0:a][v]amix=inputs=2:duration=first:normalize=0,atrim=0:{dur:.3f}[m]",
+                   "-map", "[m]", "-ac", "2", "-ar", "48000", wav], timeout=900)
+        off = self.db.meta(jid).get("av_offset", 0.0)
+        entries = media.encode_chunk_audio(wav, self.jdir(jid, "hls", "dub"), c["idx"], c["start"] + off)
+        self.db.append_segments(jid, c["idx"], entries, c["end"])
+        shutil.rmtree(d, ignore_errors=True)
+        self.jlog(jid, f"chunk {c['idx']} mixed: dubbed up to {c['end']:.0f}s")
+
+    def finish(self, jid):
+        for f in ("audio.flac", "vocals.flac", "background.flac"):
+            try:
+                os.unlink(self.jdir(jid, f))
+            except FileNotFoundError:
+                pass
+        shutil.rmtree(self.jdir(jid, "chunks"), ignore_errors=True)
+        j = self.db.job(jid)
+        self.db.set(jid, stage="done", state="done", stage_progress=1.0, dubbed_until=j["duration"])
+        self.jlog(jid, "done; intermediates deleted")
+
+    # -- views -----------------------------------------------------------------
+    def job_view(self, j):
+        jid = j["id"]
+        tasks = {f"{t['kind']}{'' if t['chunk'] is None else ':' + str(t['chunk'])}": dict(t)
+                 for t in self.db.q("SELECT kind, chunk, state, progress, message, attempts FROM tasks WHERE job=?", jid)}
+        chunks = self.db.chunks(jid)
+        dur = j["duration"] or 0
+        pct = (j["dubbed_until"] / dur * 100) if dur else 0
+        eta = None
+        if j["stage"] == "voice" and j["stage_started"] and j["dubbed_until"] > 0:
+            mixed = [c for c in chunks if c["state"] == "mixed"]
+            if mixed:
+                done_s = sum(c["end"] - c["start"] for c in mixed)
+                rate = done_s / max(1.0, time.time() - j["stage_started"])
+                eta = (dur - j["dubbed_until"]) / rate if rate > 0 else None
+        last = self.db.one("SELECT MAX(chunk) AS c FROM segments WHERE job=?", jid)["c"]
+        return {
+            "id": jid, "infohash": j["infohash"], "content": j["content"], "lang": j["lang"],
+            "language": LANGS.get(j["lang"], j["lang"]), "title": j["title"], "stage": j["stage"],
+            "stages": store.STAGES, "state": j["state"], "priority": j["priority"], "error": j["error"],
+            "stage_progress": round(j["stage_progress"], 3), "duration": dur, "dubbed_until": j["dubbed_until"],
+            "percent": round(pct, 1), "eta_seconds": round(eta) if eta else None,
+            "fetch_bytes": j["fetch_bytes"], "fetch_total": j["fetch_total"],
+            "chunks": [{"idx": c["idx"], "start": c["start"], "end": c["end"], "state": c["state"]} for c in chunks],
+            "tasks": tasks, "sample_chunk": last, "video_id": json.loads(j["meta"]).get("video_id"),
+            "log": self.logs.get(jid, [])[-40:],
+        }
+
+    def gpu_view(self):
+        age = time.time() - self.worker_seen if self.worker_seen else None
+        return {"worker_seen_seconds_ago": round(age) if age is not None else None,
+                "online": age is not None and age < 90, **self.worker_state}
+
+    def playlist(self, jid, track, prefix):
+        j = self.db.job(jid)
+        if not j or j["stage"] not in ("voice", "done"):
+            return None
+        complete = j["state"] == "done"
+        if track == "dub":
+            return media.render_media_playlist(self.db.segments(jid), prefix, complete)
+        with open(self.jdir(jid, "hls", track, "index.m3u8")) as f:
+            entries = media.parse_media_playlist(f.read())
+        return media.render_media_playlist(entries, prefix, complete, until=j["dubbed_until"], target=media.target_duration(entries))
+
+    def master(self, jid, base, dub_only=False):
+        j = self.db.job(jid)
+        m = json.loads(j["meta"])
+        name = f"{LANGS.get(j['lang'], j['lang'])} (AI dub)"
+        tracks = [(name, j["lang"], f"{base}/dub.m3u8", True)]
+        if not dub_only:
+            tracks.append(("Original", "en", f"{base}/orig.m3u8", False))
+        return media.render_master(tracks, f"{base}/video.m3u8", m.get("bandwidth", 5_000_000), m.get("codecs"))
+
+    def sample(self, jid, chunk, prefix):
+        """The playlists of one finished chunk: the newest dubbed minutes."""
+        segs = [(r["dur"], r["uri"], r["map"]) for r in
+                self.db.q("SELECT * FROM segments WHERE job=? AND chunk=? ORDER BY seq", jid, chunk)]
+        return media.render_media_playlist(segs, prefix, True) if segs else None
+
+
+def make_handler(app, kind):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "dubd"
+
+        def log_message(self, fmt, *a):
+            log.debug("%s %s", kind, fmt % a)
+
+        def address_string(self):
+            return kind
+
+        def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None):
+            if isinstance(body, str):
+                body = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def json(self, obj, code=200):
+            self.send(code, json.dumps(obj), "application/json")
+
+        def body(self, limit=1 << 20):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n < 0 or n > limit:
+                raise ValueError("bad body length")
+            return self.rfile.read(n) if n else b""
+
+        def sendfile(self, path, ctype):
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                return self.send(404, "not found\n")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(st.st_size))
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 1 << 20)
+
+        def route(self):
+            path = urllib.parse.urlsplit(self.path).path
+            # Stremio sends series ids as tt..%3AS%3AE; nothing else may be encoded
+            path = re.sub(r"%3[aA]", ":", path)
+            if "%" in path or "/." in path or "//" in path:
+                return self.send(400, "bad path\n")
+            try:
+                if kind == "worker":
+                    return worker_route(app, self, path)
+                return ui_route(app, self, path)
+            except (ValueError, KeyError, json.JSONDecodeError) as e:
+                return self.send(400, f"bad request: {e}\n")
+            except BrokenPipeError:
+                pass
+            except Exception:
+                log.error("%s %s: %s", kind, path, traceback.format_exc())
+                return self.send(500, "internal error\n")
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = route
+    return H
+
+
+def worker_route(app, h, path):
+    tok = h.headers.get("Authorization", "")
+    if not hmac.compare_digest(tok.encode(), ("Bearer " + app.worker_token).encode()):
+        return h.send(401, "unauthorized\n")
+    app.worker_seen = time.time()
+    p = path.split("/")
+    # /worker/v1/<verb>...
+    if p[:3] != ["", "worker", "v1"]:
+        return h.send(404, "not found\n")
+    rest = p[3:]
+    if rest == ["lease"] and h.command == "POST":
+        req = json.loads(h.body() or b"{}")
+        app.worker_state = {"gpu": req.get("gpu", {}), "worker": req.get("worker", {})}
+        if req.get("gpu", {}).get("yielding"):
+            return h.send(204)
+        kinds = [k for k in req.get("kinds", list(TASK_INPUTS)) if k in TASK_INPUTS]
+        t = app.db.lease(kinds, app.lease_s) if kinds else None
+        if not t:
+            return h.send(204)
+        j = app.db.job(t["job"])
+        if j is None:
+            return h.send(204)
+        if t["kind"] == "voice":
+            os.path.exists(app.jdir(j["id"], "chunks", f"{t['chunk']:04d}", "lines.json")) or app.chunk_inputs(j["id"], t["chunk"])
+        app.jlog(j["id"], f"{t['kind']}{'' if t['chunk'] is None else ' chunk ' + str(t['chunk'])}: leased by the worker (attempt {t['attempts']})")
+        return h.json({"task": {"id": t["id"], "kind": t["kind"], "job": j["id"], "chunk": t["chunk"], "lang": j["lang"],
+                                "title": j["title"], "duration": j["duration"], "inputs": TASK_INPUTS[t["kind"]],
+                                "outputs": TASK_OUTPUTS[t["kind"]], "lease_seconds": app.lease_s}})
+    if len(rest) >= 2 and rest[0] == "tasks" and rest[1].isdigit():
+        t = app.db.task(int(rest[1]))
+        if not t:
+            return h.send(404, "no such task\n")
+        if t["state"] != "leased" or app.db.job(t["job"])["state"] != "active":
+            return h.send(410, "task no longer yours\n")   # cancelled, paused or re-leased
+        jid = t["job"]
+        cdir = app.jdir(jid, "chunks", f"{t['chunk']:04d}") if t["kind"] == "voice" else app.jdir(jid)
+        if len(rest) == 4 and rest[2] == "input" and h.command in ("GET", "HEAD"):
+            name = rest[3]
+            if name not in TASK_INPUTS[t["kind"]]:
+                return h.send(404, "no such input\n")
+            return h.sendfile(os.path.join(cdir, name), "application/octet-stream")
+        if len(rest) == 4 and rest[2] == "output" and h.command == "PUT":
+            name = rest[3]
+            if name not in TASK_OUTPUTS[t["kind"]]:
+                return h.send(404, "no such output\n")
+            try:
+                n = int(h.headers.get("Content-Length") or -1)
+            except ValueError:
+                n = -1
+            if n < 0 or n > (MAX_JSON if name.endswith(".json") else MAX_UPLOAD):
+                return h.send(413, "missing length or too large\n")
+            if shutil.disk_usage(app.state).free - n < app.min_free // 2:
+                return h.send(507, "no space\n")
+            tmp = os.path.join(cdir, "." + name + ".part")
+            try:
+                with open(tmp, "wb") as f:
+                    left = n
+                    while left:
+                        b = h.rfile.read(min(left, 1 << 20))
+                        if not b:
+                            raise ValueError("short upload")
+                        f.write(b)
+                        left -= len(b)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+                raise
+            if name.endswith(".json"):
+                try:
+                    with open(tmp) as f:
+                        validate_script(json.load(f))
+                except ValueError:   # JSONDecodeError included
+                    os.unlink(tmp)
+                    raise
+            os.replace(tmp, os.path.join(cdir, name))
+            return h.send(204)
+        if len(rest) == 3 and rest[2] == "heartbeat" and h.command == "POST":
+            req = json.loads(h.body() or b"{}")
+            prog = req.get("progress")
+            app.db.renew(t["id"], app.lease_s, float(prog) if prog is not None else None, str(req.get("message", ""))[:200] or None)
+            if "gpu" in req:
+                app.worker_state["gpu"] = req["gpu"]
+            return h.json({"lease_seconds": app.lease_s})
+        if len(rest) == 3 and rest[2] == "done" and h.command == "POST":
+            missing = [o for o in TASK_OUTPUTS[t["kind"]] if not os.path.exists(os.path.join(cdir, o))]
+            if missing:
+                return h.send(409, f"missing outputs: {', '.join(missing)}\n")
+            app.db.finish_task(t["id"])
+            app.jlog(jid, f"{t['kind']}{'' if t['chunk'] is None else ' chunk ' + str(t['chunk'])}: done on the worker")
+            app.wake.set()
+            return h.send(204)
+        if len(rest) == 3 and rest[2] in ("fail", "yield") and h.command == "POST":
+            req = json.loads(h.body() or b"{}")
+            if rest[2] == "yield":   # preempted for the GPU's owners: back to the queue, no attempt spent
+                app.db.q("UPDATE tasks SET state='pending', lease_until=NULL, attempts=MAX(attempts-1,0), message='yielded the GPU' WHERE id=?", t["id"])
+                app.jlog(jid, f"{t['kind']}: worker yielded the GPU")
+            else:
+                st = app.db.fail_task(t["id"], str(req.get("error", "unknown"))[:2000])
+                app.jlog(jid, f"{t['kind']}: worker failed ({st}): {str(req.get('error'))[:300]}")
+            app.wake.set()
+            return h.send(204)
+    return h.send(404, "not found\n")
+
+
+def hls_file(app, h, jid, rest):
+    """/<track>/<file> of a job's HLS."""
+    if len(rest) != 2 or rest[0] not in ("video", "orig", "dub") or not FILE_RE.match(rest[1]):
+        return h.send(404, "not found\n")
+    name = rest[1]
+    if not (name.endswith(".m4s") or name.endswith(".mp4")):
+        return h.send(404, "not found\n")
+    return h.sendfile(app.jdir(jid, "hls", rest[0], name), "video/mp4" if rest[0] == "video" else "audio/mp4")
+
+
+def serve_hls(app, h, jid, rest, base, dub_only=False):
+    j = app.db.job(jid)
+    if not j:
+        return h.send(404, "no such job\n")
+    m3u8 = "application/vnd.apple.mpegurl"
+    if rest == ["master.m3u8"]:
+        if j["stage"] not in ("voice", "done"):
+            return h.send(409, "not playable yet\n")
+        return h.send(200, app.master(jid, base, dub_only), m3u8)
+    if len(rest) == 1 and rest[0] in ("video.m3u8", "orig.m3u8", "dub.m3u8"):
+        tr = rest[0][:-5]
+        pl = app.playlist(jid, tr, f"{base}/{tr}")
+        return h.send(200, pl, m3u8) if pl else h.send(409, "not playable yet\n")
+    if len(rest) == 2 and rest[0] == "sample" and rest[1].endswith(".m3u8") and rest[1][:-5].isdigit():
+        pl = app.sample(jid, int(rest[1][:-5]), f"{base}/dub")
+        return h.send(200, pl, m3u8) if pl else h.send(404, "no such chunk\n")
+    return hls_file(app, h, jid, rest)
+
+
+def ui_route(app, h, path):
+    p = path.split("/")[1:]
+    if p[:1] != ["dub"]:
+        return h.send(404, "not found\n")
+    p = p[1:]
+    # --- ungated (nginx): the Stremio add-on, token checked here
+    if p[:1] == ["addon"]:
+        if len(p) < 3 or not hmac.compare_digest(p[1].encode(), app.addon_token.encode()):
+            return h.send(404, "not found\n")
+        return addon_route(app, h, p[2:], f"{app.public_url}/addon/{p[1]}")
+    # --- behind pocket-id from here (nginx); state changes need the header
+    #     a cross-site form cannot send (and nginx's fetch-metadata gate)
+    if h.command in ("POST", "PUT", "DELETE") and h.headers.get("X-Dub-Request") != "1":
+        return h.send(403, "missing X-Dub-Request\n")
+    if p in ([], [""]):
+        return h.send(200, ui.DASHBOARD, "text/html; charset=utf-8", {"Content-Security-Policy": ui.CSP})
+    if p == ["new"]:
+        return h.send(200, ui.NEW, "text/html; charset=utf-8", {"Content-Security-Policy": ui.CSP})
+    if p == ["static", "hls.js"]:
+        return h.sendfile(os.environ["DUB_HLSJS"], "text/javascript")
+    if p == ["static", "app.js"]:
+        return h.send(200, ui.APP_JS, "text/javascript")
+    if p == ["api", "jobs"] and h.command in ("GET", "HEAD"):
+        return h.json({"jobs": [app.job_view(j) for j in app.db.jobs()], "gpu": app.gpu_view(),
+                       "languages": LANGS, "addon": None})
+    if p == ["api", "addon"] and h.command == "GET":
+        return h.json({"manifest": f"{app.public_url}/addon/{app.addon_token}/manifest.json"})
+    if p == ["api", "jobs"] and h.command == "POST":
+        req = json.loads(h.body())
+        ih = str(req.get("infohash", "")).lower()
+        content, lang = str(req.get("content", "")), str(req.get("lang", ""))
+        if not HEX40.match(ih) or not CONTENT.match(content) or lang not in LANGS:
+            raise ValueError("infohash (40 hex), content (file id or index) and lang (" + ",".join(LANGS) + ") required")
+        title = re.sub(r"[\x00-\x1f]", "", str(req.get("title", "")))[:200]
+        vid = str(req.get("video_id") or "")
+        if vid and not VIDEO_ID.match(vid):
+            raise ValueError("video_id: an IMDb id (tt123, tt123:1:2)")
+        jid, new = app.db.create_job(ih, content, lang, title)
+        if vid:
+            app.db.set_meta(jid, video_id=vid)
+        if new:
+            app.jlog(jid, f"created: {title or ih} -> {lang}")
+        app.wake.set()
+        return h.json({"id": jid, "created": new, "dashboard": f"{app.public_url}/#job-{jid}"}, 201 if new else 200)
+    if len(p) >= 3 and p[:2] == ["api", "jobs"] and p[2].isdigit():
+        jid = int(p[2])
+        j = app.db.job(jid)
+        if not j:
+            return h.send(404, "no such job\n")
+        act = p[3:]
+        if act == [] and h.command == "GET":
+            return h.json(app.job_view(j))
+        if act == [] and h.command == "DELETE":
+            with app.step_lock:
+                app.db.release_job_tasks(jid)
+                app.db.q("DELETE FROM jobs WHERE id=?", jid)
+                shutil.rmtree(app.jdir(jid), ignore_errors=True)
+            app.logs.pop(jid, None)
+            return h.send(204)
+        if act == ["pause"] and h.command == "POST":
+            if j["state"] == "active":
+                app.db.set(jid, state="paused")
+                app.db.release_job_tasks(jid)
+            return h.send(204)
+        if act == ["resume"] and h.command == "POST":
+            if j["state"] in ("paused", "failed"):
+                if j["state"] == "failed":
+                    app.db.q("UPDATE tasks SET state='pending', attempts=0 WHERE job=? AND state='failed'", jid)
+                    if j["stage"] in ("fetch", "prepare"):
+                        app.db.set(jid, stage="queued")
+                elif j["stage"] in ("fetch",):
+                    app.db.set(jid, stage="queued")   # restart the download thread (it resumes)
+                app.db.set(jid, state="active", error=None)
+                app.wake.set()
+            return h.send(204)
+        if act == ["priority"] and h.command == "POST":
+            req = json.loads(h.body())
+            app.db.set(jid, priority=max(-10, min(10, int(req["priority"]))))
+            return h.send(204)
+        if act == ["video-id"] and h.command == "POST":
+            req = json.loads(h.body())
+            vid = str(req.get("video_id") or "")
+            if vid and not VIDEO_ID.match(vid):
+                raise ValueError("video_id: an IMDb id")
+            app.db.set_meta(jid, video_id=vid or None)
+            return h.send(204)
+    if len(p) >= 3 and p[0] == "hls" and p[1].isdigit():
+        return serve_hls(app, h, int(p[1]), p[2:], f"{app.public_url}/hls/{p[1]}")
+    return h.send(404, "not found\n")
+
+
+def addon_route(app, h, p, base):
+    cors = {"Access-Control-Allow-Origin": "*"}
+    if p == ["manifest.json"]:
+        return h.send(200, json.dumps({
+            "id": "com.davhau.dubd", "version": "0.1.0", "name": "AI dubs",
+            "description": "AI-dubbed audio for films in Webtor, playable while dubbing",
+            "resources": ["stream"], "types": ["movie", "series"], "idPrefixes": ["tt"], "catalogs": []}),
+            "application/json", cors)
+    if len(p) == 3 and p[0] == "stream" and p[1] in ("movie", "series") and p[2].endswith(".json"):
+        vid = p[2][:-5]
+        if not VIDEO_ID.match(vid):
+            return h.send(200, json.dumps({"streams": []}), "application/json", cors)
+        streams = []
+        for j in app.db.jobs():
+            if json.loads(j["meta"]).get("video_id") != vid or j["stage"] not in ("voice", "done") or j["dubbed_until"] <= 0:
+                continue
+            v = app.job_view(j)
+            lang = v["language"]
+            status = "" if j["state"] == "done" else f" - {v['percent']:.0f}% done"
+            streams.append({"name": f"{lang} dub (AI)", "title": f"{lang} dub (AI){status}\n{j['title']}",
+                            "url": f"{base}/hls/{j['id']}/dub-only/master.m3u8",
+                            "behaviorHints": {"notWebReady": False, "bingeGroup": f"dubd-{j['lang']}"}})
+        return h.send(200, json.dumps({"streams": streams}), "application/json", cors)
+    if len(p) >= 3 and p[0] == "hls" and p[1].isdigit():
+        jid = int(p[1])
+        if p[2] == "dub-only":
+            return serve_hls(app, h, jid, p[3:], f"{base}/hls/{jid}/dub-only", dub_only=True)
+    return h.send(404, "not found\n")
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.BaseServer):
+    daemon_threads = True
+
+    def __init__(self, sock, handler):
+        socketserver.BaseServer.__init__(self, sock.getsockname(), handler)
+        self.socket = sock
+
+    def fileno(self):
+        return self.socket.fileno()
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if isinstance(e, (BrokenPipeError, ConnectionResetError)):
+            return
+        log.error("request: %s", traceback.format_exc())
+
+    def get_request(self):
+        c, a = self.socket.accept()
+        return c, a or ("unix", 0)
+
+    def shutdown_request(self, request):
+        try:
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        request.close()
+
+
+def listeners():
+    """systemd socket activation: {name: socket}."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()):
+        sys.exit("dubd: no sockets passed (run through dubd.socket / dubd-worker.socket)")
+    n = int(os.environ.get("LISTEN_FDS", "0"))
+    names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+    if len(set(names)) != n:
+        names = ["ui", "worker"][:n]   # unnamed: in the order ui, worker
+    out = {}
+    for i in range(n):
+        s = socket.socket(fileno=3 + i)
+        out[names[i] if i < len(names) else str(i)] = s
+    return out
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    app = Dubd()
+    # leases survive a restart: the worker's heartbeats renew them, and
+    # expire_leases() returns those nobody renews
+    # job directories without a job (a delete raced an upload)
+    jobs_dir = os.path.join(app.state, "jobs")
+    if os.path.isdir(jobs_dir):
+        known = {str(j["id"]) for j in app.db.jobs()}
+        for n in os.listdir(jobs_dir):
+            if n not in known:
+                shutil.rmtree(os.path.join(jobs_dir, n), ignore_errors=True)
+    # a download or prepare that was running restarts (the download resumes)
+    app.db.q("UPDATE jobs SET stage='queued' WHERE state='active' AND stage IN ('fetch', 'prepare')")
+    socks = listeners()
+    threads = []
+    for name, kind in (("ui", "ui"), ("worker", "worker")):
+        if name in socks:
+            srv = Server(socks[name], make_handler(app, kind))
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            threads.append(t)
+    log.info("dubd: serving %s", ", ".join(socks))
+    app.scheduler()
+
+
+if __name__ == "__main__":
+    main()

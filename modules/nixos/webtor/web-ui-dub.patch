@@ -1,0 +1,37 @@
+diff --git a/templates/partials/file.html b/templates/partials/file.html
+index fe12c48..88daac0 100644
+--- a/templates/partials/file.html
++++ b/templates/partials/file.html
+@@ -54,6 +54,32 @@
+         {{ if $fileInfo }}
+         {{ template "button" withContext $ (makeFileInfo $ .) }}
+         {{ end }}
++        {{/* hyperconfig (modules/nixos/webtor/web-ui-dub.patch): AI dubbing
++             (docs/ai-dubbing.md). A plain GET form (no data-async-target:
++             a real navigation) to dubd's confirm page /dub/new on the same
++             origin, behind the same pocket-id gate; the job is created there
++             by a same-origin POST. */}}
++        {{ if and (eq .Item.MediaFormat "video") (has . "Resource") .Resource }}
++        <form class="shrink-0 flex gap-1 items-center" method="get" action="/dub/new" data-dub-ai>
++            <input type="hidden" name="infohash" value="{{ .Resource.ID }}">
++            <input type="hidden" name="content" value="{{ .Item.ID }}">
++            <input type="hidden" name="title" value="{{ .Item.Name }}">
++            {{- if has . "Movie" }}{{ with .Movie }}{{ with .MovieMetadata }}{{ with .VideoMetadata }}
++            <input type="hidden" name="video_id" value="{{ .VideoID }}">
++            {{- end }}{{ end }}{{ end }}{{ end }}
++            <select name="lang" class="select select-sm w-auto" aria-label="Dub language">
++                <option value="th" selected>Thai</option>
++                <option value="de">German</option>
++                <option value="en">English</option>
++                <option value="zh">Chinese</option>
++                <option value="ja">Japanese</option>
++                <option value="es">Spanish</option>
++                <option value="fr">French</option>
++            </select>
++            <button type="submit" class="btn btn-soft whitespace-nowrap">Dub (AI)</button>
++            <a href="/dub/" class="link text-xs text-w-muted whitespace-nowrap">dubs</a>
++        </form>
++        {{ end }}
+     </div>
+     {{/* The job's log, its cards and the player: right under the buttons, where
+          the press was. It used to close the card, after the footnote -- at

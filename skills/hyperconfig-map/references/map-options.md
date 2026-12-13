@@ -26,7 +26,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
+- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -41,6 +41,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.daveDesktop.hermesOne.package: modules/nixos/dave-desktop/hermes-one.nix
 - hyper.daveDesktop.restrictForwarding: modules/nixos/dave-desktop/isolated-apps.nix
 - hyper.daveDesktop.user: modules/nixos/dave-desktop/default.nix
+- hyper.dubWorker: modules/nixos/dubbing/worker.nix
+- hyper.dubbing: modules/nixos/dubbing/default.nix
 - hyper.encryptedDns: modules/nixos/encrypted-dns.nix
 - hyper.entityStorage: modules/nixos/entity-storage/default.nix
 - hyper.execUsage: modules/nixos/exec-usage/default.nix
@@ -142,7 +144,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
+- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
@@ -205,6 +207,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - dave-hermes-nmm-ssh: machines/som/dave-hermes-nmm.nix
 - davhau-bot-gitea: machines/som/davhau-bot.nix
 - davhau-bot-zulip: machines/som/davhau-bot.nix
+- dubbing-addon: modules/nixos/dubbing/default.nix
+- dubbing-worker: modules/nixos/dubbing/default.nix, modules/nixos/dubbing/worker.nix
 - evomi-account: modules/nixos/residential-proxy/default.nix
 - evomi-proxy: modules/nixos/residential-proxy/default.nix
 - grafana-telegram: modules/nixos/monitoring-alerts.nix
@@ -257,7 +261,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - voice-sophon-token: modules/nixos/voice-sophon/default.nix
 - voices-oauth2-proxy: modules/nixos/wyoming-local-speech/voices-sso.nix
 - webtor-admin: modules/nixos/webtor/default.nix
-- webtor-api: modules/nixos/webtor/default.nix
+- webtor-api: modules/nixos/dubbing/test.nix, modules/nixos/webtor/default.nix
 - webtor-internal: modules/nixos/webtor/native.nix
 - webtor-session: modules/nixos/webtor/default.nix
 - webtor-stremio: modules/nixos/webtor/default.nix

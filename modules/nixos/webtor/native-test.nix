@@ -431,6 +431,8 @@ pkgs.testers.runNixOSTest {
         for marker in ["failed to register the torrent", "warm-up store failed"]:
             out = som.succeed(f"strings ${webUiBin}/bin/web-ui | grep -c '{marker}' || true").strip()
             assert out != "0", (marker, out)
+        # the "Dub (AI)" form (./web-ui-dub.patch) is in the templates it serves
+        som.succeed("grep -q 'action=\"/dub/new\"' ${webtor.web-ui}/share/web-ui/templates/partials/file.html")
 
     with subtest("add-on rate limit"):
         codes = som.succeed(

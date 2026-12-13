@@ -1,0 +1,121 @@
+"""The dashboard: one static page and its script (no build step; hls.js
+from nixpkgs-free npm tarball is served at static/hls.js). Same origin as
+Webtor (webtor.davhau.com/dub/), behind the same pocket-id gate."""
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; img-src 'self' data:; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+_STYLE = """
+body{font:15px system-ui,sans-serif;background:#0a0e1a;color:#dde;margin:0;padding:1rem;max-width:1100px;margin:auto}
+a{color:#a8f}h1{font-size:1.3rem}.job{background:#151a2a;border:1px solid #2a3150;border-radius:12px;padding:1rem;margin:.8rem 0}
+.bar{height:8px;background:#2a3150;border-radius:4px;overflow:hidden;margin:.3rem 0}.bar>i{display:block;height:100%;background:#a8f}
+.st{display:flex;gap:.3rem;flex-wrap:wrap;font-size:.8rem}.st span{padding:.1rem .4rem;border-radius:4px;background:#2a3150}
+.st .done{background:#2d5a3a}.st .cur{background:#7a4fd0}button,select,input{background:#2a3150;color:#dde;border:1px solid #445;border-radius:6px;padding:.3rem .6rem;font:inherit}
+pre{font-size:.75rem;max-height:10rem;overflow:auto;background:#0004;padding:.5rem}video{width:100%;max-height:60vh;background:#000;margin-top:.5rem}
+.muted{color:#889}.err{color:#f88}
+"""
+
+DASHBOARD = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI dubs</title><style>{_STYLE}</style></head><body>
+<h1>AI dubs <span class="muted" id="gpu"></span></h1>
+<p class="muted">Start a dub from a film's page in <a href="/">Webtor</a> ("Dub (AI)"). Nuvio/Stremio add-on: <a id="addon" href="#">copy manifest URL</a></p>
+<div id="player" hidden><div><b id="ptitle"></b> <button id="pclose">close</button>
+<label>Audio <select id="ptrack"></select></label> <span class="muted" id="pnote"></span></div><video id="video" controls playsinline></video></div>
+<div id="jobs"></div>
+<script src="static/hls.js"></script><script src="static/app.js"></script></body></html>
+"""
+
+NEW = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>New AI dub</title><style>{_STYLE}</style></head><body>
+<h1>Dub (AI)</h1><div class="job"><p id="what"></p>
+<label>Language <select id="lang"></select></label>
+<label>IMDb id (for Nuvio, optional) <input id="vid" size="14" placeholder="tt0000000"></label>
+<p><button id="go">Start dubbing</button> <a href="./">dashboard</a></p><p id="msg" class="err"></p></div>
+<script src="static/app.js"></script></body></html>
+"""
+
+APP_JS = r"""
+'use strict';
+const H = {'X-Dub-Request': '1', 'Content-Type': 'application/json'};
+const $ = (s) => document.querySelector(s);
+const el = (t, a = {}, ...c) => { const e = document.createElement(t); for (const k in a) { if (k === 'class') e.className = a[k]; else if (k.startsWith('on')) e.addEventListener(k.slice(2), a[k]); else e.setAttribute(k, a[k]); } for (const x of c) e.append(x); return e; };
+const post = (u, b) => fetch(u, {method: 'POST', headers: H, body: JSON.stringify(b || {}), credentials: 'same-origin'});
+const fmt = (s) => { if (s == null) return '?'; s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h${String(m).padStart(2, '0')}` : `${m}m${String(s % 60).padStart(2, '0')}`; };
+
+if (location.pathname.endsWith('/new')) newPage(); else dashboard();
+
+async function newPage() {
+  const q = new URLSearchParams(location.search);
+  const r = await fetch('api/jobs', {credentials: 'same-origin'}); const d = await r.json();
+  const sel = $('#lang');
+  for (const [k, v] of Object.entries(d.languages)) sel.append(el('option', {value: k}, v));
+  sel.value = q.get('lang') || 'th';
+  $('#vid').value = q.get('video_id') || '';
+  $('#what').textContent = (q.get('title') || q.get('infohash') || '') + (q.get('content') ? ` (file ${q.get('content')})` : '');
+  $('#go').addEventListener('click', async () => {
+    const res = await post('api/jobs', {infohash: q.get('infohash'), content: q.get('content'), title: q.get('title') || '', lang: sel.value, video_id: $('#vid').value.trim()});
+    const b = await res.json().catch(() => null);
+    if (res.ok && b) location.href = './#job-' + b.id; else $('#msg').textContent = 'Refused: ' + res.status + ' ' + (await res.text().catch(() => ''));
+  });
+}
+
+let hls = null, playing = null;
+function play(job, sample) {
+  $('#player').hidden = false;
+  const v = $('#video');
+  if (hls) { hls.destroy(); hls = null; }
+  const src = sample != null ? `hls/${job.id}/sample/${sample}.m3u8` : `hls/${job.id}/master.m3u8`;
+  playing = {id: job.id, sample};
+  $('#ptitle').textContent = `${job.title || job.infohash} - ${job.language}` + (sample != null ? ` - sample (chunk ${sample + 1})` : '');
+  $('#pnote').textContent = sample != null ? 'dubbed audio of the newest finished chunk' : (job.state === 'done' ? '' : `playable up to ${fmt(job.dubbed_until)} (grows while dubbing)`);
+  const ts = $('#ptrack'); ts.innerHTML = ''; ts.parentElement.hidden = sample != null;
+  if (!window.Hls || !Hls.isSupported()) { v.src = src; v.play(); return; }
+  hls = new Hls({liveDurationInfinity: false, startPosition: sample != null ? -1 : 0});
+  hls.loadSource(src); hls.attachMedia(v);
+  hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => { ts.innerHTML = ''; hls.audioTracks.forEach((t, i) => ts.append(el('option', {value: i}, t.name))); ts.value = hls.audioTrack; });
+  ts.onchange = () => { hls.audioTrack = +ts.value; };
+  hls.on(Hls.Events.MANIFEST_PARSED, () => v.play().catch(() => {}));
+}
+$('#pclose') && $('#pclose').addEventListener('click', () => { if (hls) hls.destroy(); hls = null; $('#video').removeAttribute('src'); $('#player').hidden = true; playing = null; });
+
+function stages(j) {
+  const i = j.stages.indexOf(j.stage);
+  return el('div', {class: 'st'}, ...j.stages.slice(1).map((s, k) => el('span', {class: k + 1 < i || j.stage === 'done' ? 'done' : (k + 1 === i ? 'cur' : '')}, s + (k + 1 === i && j.stage !== 'done' ? ` ${Math.round(j.stage_progress * 100)}%` : ''))));
+}
+function jobCard(j) {
+  const act = (verb, body) => async () => { await post(`api/jobs/${j.id}/${verb}`, body); refresh(); };
+  const playable = (j.stage === 'voice' && j.dubbed_until > 0) || j.stage === 'done';
+  const prio = el('select', {onchange: (e) => act('priority', {priority: +e.target.value})()}, ...[-5, 0, 5].map((p) => el('option', {value: p}, `priority ${p}`)));
+  prio.value = j.priority;
+  const card = el('div', {class: 'job', id: `job-${j.id}`},
+    el('div', {}, el('b', {}, `${j.title || j.infohash} `), el('span', {class: 'muted'}, `→ ${j.language} · ${j.state}` + (j.eta_seconds ? ` · ETA ${fmt(j.eta_seconds)}` : ''))),
+    stages(j),
+    el('div', {class: 'bar', title: 'dubbed'}, el('i', {style: `width:${j.percent}%`})),
+    el('div', {class: 'muted'}, `dubbed ${fmt(j.dubbed_until)} of ${fmt(j.duration)} (${j.percent}%)` + (j.stage === 'fetch' && j.fetch_total ? ` · download ${Math.round(j.fetch_bytes / 1048576)} of ${Math.round(j.fetch_total / 1048576)} MiB` : '') + ` · ${j.chunks.filter((c) => c.state === 'mixed').length}/${j.chunks.length} chunks`),
+    j.error ? el('div', {class: 'err'}, j.error) : '',
+    el('p', {},
+      playable ? el('button', {onclick: () => play(j)}, j.state === 'done' ? '▶ play' : '▶ play what is dubbed') : '', ' ',
+      j.sample_chunk != null ? el('button', {onclick: () => play(j, j.sample_chunk)}, '▶ sample (newest chunk)') : '', ' ',
+      j.state === 'active' ? el('button', {onclick: act('pause')}, 'pause') : '',
+      j.state === 'paused' || j.state === 'failed' ? el('button', {onclick: act('resume')}, j.state === 'failed' ? 'retry' : 'resume') : '', ' ',
+      j.state !== 'done' ? prio : '', ' ',
+      el('button', {onclick: async () => { if (confirm(j.state === 'done' ? 'Delete this dub?' : 'Cancel and delete this job?')) { await fetch(`api/jobs/${j.id}`, {method: 'DELETE', headers: H}); refresh(); } }}, j.state === 'done' ? 'delete' : 'cancel')),
+    el('details', {}, el('summary', {class: 'muted'}, 'log'), el('pre', {}, j.log.join('\n'))));
+  return card;
+}
+async function refresh() {
+  const r = await fetch('api/jobs', {credentials: 'same-origin'}); if (!r.ok) return;
+  const d = await r.json();
+  const g = d.gpu;
+  $('#gpu').textContent = g.online ? `· GPU worker online${g.gpu && g.gpu.yielding ? ' (yielding to ' + (g.gpu.reason || 'others') + ')' : g.gpu && g.gpu.busy ? ' (busy: ' + g.gpu.busy + ')' : ''}` : '· GPU worker offline';
+  const box = $('#jobs'); const open = new Set([...box.querySelectorAll('details[open]')].map((x) => x.parentElement.id));
+  box.replaceChildren(...d.jobs.map(jobCard));
+  for (const id of open) { const x = document.getElementById(id); if (x) x.querySelector('details').open = true; }
+  if (!d.jobs.length) box.append(el('p', {class: 'muted'}, 'No dubs yet.'));
+}
+function dashboard() {
+  $('#addon').addEventListener('click', async (e) => { e.preventDefault(); const r = await fetch('api/addon'); const d = await r.json(); try { await navigator.clipboard.writeText(d.manifest); e.target.textContent = 'copied'; } catch (_) { prompt('Add-on manifest URL', d.manifest); } });
+  refresh(); setInterval(refresh, 5000);
+}
+"""

@@ -228,6 +228,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/dave-desktop/shared-app.nix — The shared "Hermes Desktop" app on Dave's desktops (./default.nix) for som's agents (machines/som/hermes-agents.nix), t… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one.nix, m/space-gui/hermes-app.nix
 - modules/nixos/disk-hygiene/cargo-build-gc.sh — Delete cargo build dirs (see ../rust-build-cache.nix) that are dead: <- m/disk-hygiene/default.nix
 - modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/rust-build-cache.nix
+- modules/nixos/dubbing/default.nix — AI dubbing on som (docs/ai-dubbing.md): <- machines/som/webtor.nix, m/dubbing/test.nix
+- modules/nixos/dubbing/front.nix — nginx locations of the dubbing dashboard and add-on for ../lan-front, mounted into Webtor's site (webtor.davhau.com/dub… <- m/dubbing/default.nix
+- modules/nixos/dubbing/test-webtor.py — A stand-in for Webtor's API in ./test.nix: <- m/dubbing/test.nix
+- modules/nixos/dubbing/test.nix — AI dubbing in two VMs (checks.x86_64-linux.dubbing): <- flake.nix
+- modules/nixos/dubbing/worker.nix — The GPU side of AI dubbing (docs/ai-dubbing.md) on vit: <- vit, m/dubbing/test.nix
 - modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix
 - modules/nixos/entity-storage/common.sh — Shared by entity-storage-reconcile and entity-storage-migrate. <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/dirs-test.nix, m/entity-storage/test.nix, m/hermes-agents-gpu-host.nix, m/infra-space/default.nix
@@ -322,8 +327,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/jackett/test.nix — ./default.nix in a VM (checks.x86_64-linux.jackett): <- flake.nix
 - modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/comet/native-test.nix, m/headwind-mdm/default.nix, m/jackett/default.nix, m/subtitle-ai/default.nix, m/subtitle-ai/test.nix, m/tribler/default.nix, +2
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
-- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
-- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/lan-front/default.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, +2
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/dubbing/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/lan-front/default.nix, m/subtitle-ai/test.nix, +3
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -624,7 +629,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
-- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/dubbing/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1
 - hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…

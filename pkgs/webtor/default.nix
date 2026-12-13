@@ -176,7 +176,9 @@ lib.recurseIntoAttrs rec {
   } ''
     d=$out/share/web-ui
     mkdir -p $d/assets $out/bin
-    cp -r ${webUiSrc}/templates ${webUiSrc}/pub ${webUiSrc}/migrations $d/
+    # templates: upstream's with the "Dub (AI)" form (web-ui.nix `templates`)
+    cp -r ${webUiBin.templates} $d/templates
+    cp -r ${webUiSrc}/pub ${webUiSrc}/migrations $d/
     ln -s ${webUiAssets} $d/assets/dist
     # ffmpeg: the thumbnail fallback (services/thumbnail)
     makeWrapper ${lib.getExe webUiBin} $out/bin/web-ui --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
