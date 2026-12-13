@@ -297,7 +297,8 @@ case "$cmd" in
       # som (--detach): the reboot also waits until no agent job of this
       # container runs (at most 3 h): a reboot 180 s after the deploy
       # killed cve-watch and hygiene-report mid-run (2026-12-12/13), and
-      # the shutdown even dropped their OnFailure=. The caller (this
+      # the shutdown even dropped their OnFailure=; it also waits for the
+      # host's borgbackup jobs (same kill). The caller (this
       # run's own agent job) ends right after, so it never waits on itself
       # for long.
       [ "$detach" = --detach ] && delay=180 jobs="@agentJobs@"
@@ -322,8 +323,13 @@ while [ "$(date +%s)" -lt "$end" ]; do
       active | activating | deactivating | reloading) busy="$busy $u" ;;
     esac
   done
+  # and the host backups (borg), on the detached (som) path only: a som
+  # reboot cut off the 04:30 run on 2026-12-12 and 2026-12-13
+  [ "$1" = , ] || for u in $(systemctl list-units --plain --no-legend --state=active,activating,deactivating "borgbackup-job-*.service" | cut -d" " -f1); do
+    busy="$busy ${u%.service}"
+  done
   [ -n "$busy" ] || break
-  [ "$busy" = "$last" ] || echo "reboot waits for agent jobs:$busy"
+  [ "$busy" = "$last" ] || echo "reboot waits for agent jobs/backups:$busy"
   last=$busy
   sleep 1
 done
