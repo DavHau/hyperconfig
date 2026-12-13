@@ -1,0 +1,104 @@
+A browser that cannot launch is said so: /health answers 503 with reason
+launch_failed and the error, routes answer 503 browser_launch_failed with
+the error's first line instead of "Internal server error", and with
+CAMOFOX_LAUNCH_FAILURE_EXIT_MS set the server exits 3 once launches have
+failed that long, so its unit fails visibly. Not upstream.
+
+diff --git a/server.js b/server.js
+index 1d8d983..48377f8 100644
+--- a/server.js
++++ b/server.js
+@@ -334,6 +334,8 @@ async function fillLocator(locator, text) {
+ }
+ 
+ function safeError(err) {
++  // hyperhermes (launch-failure.patch): names paths and versions, no page content.
++  if (err?.browserLaunchFailed) return `Browser could not start: ${launchErrorText(err)}`;
+   if (CONFIG.nodeEnv === 'production') {
+     log('error', 'internal error', { error: err.message, stack: err.stack });
+     // hyperhermes (agent-actions.patch): a caller error (4xx: a stale ref, an element that cannot be
+@@ -351,7 +353,7 @@ function safeError(err) {
+ 
+ function sendError(res, err, extraFields = {}) {
+   const status = browserErrorStatus(err) || 500;
+-  const code = browserErrorCode(err);
++  const code = err?.browserLaunchFailed ? 'browser_launch_failed' : browserErrorCode(err);
+   const recovery = browserErrorRecovery(err);
+   const body = {
+     error: safeError(err),
+@@ -1504,6 +1506,7 @@ async function launchBrowserInstance() {
+       // should be nudged to a usable size.
+       browserLaunchedHeaded = useVirtualDisplay || useDesktopWindow;
+       _lastBrowserStopReason = null; // clear — browser is healthy
++      noteBrowserLaunch(null); // hyperhermes (launch-failure.patch): also a launch that outlived its timeout
+       _lastBrowserRestartAt = Date.now();
+       attachBrowserCleanup(browser, localVirtualDisplay);
+       pluginEvents.emit('browser:launched', { browser, display: vdDisplay });
+@@ -1553,10 +1556,48 @@ async function ensureBrowser() {
+   browserLaunchPromise = Promise.race([
+     launchBrowserInstance(),
+     new Promise((_, reject) => setTimeout(() => reject(new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`)), launchTimeoutMs)),
+-  ]).finally(() => { browserLaunchPromise = null; });
++  ]).then(
++    (b) => { noteBrowserLaunch(null); return b; },
++    (err) => { noteBrowserLaunch(err); throw err; },
++  ).finally(() => { browserLaunchPromise = null; });
+   return browserLaunchPromise;
+ }
+ 
++// hyperhermes (launch-failure.patch): a browser that cannot start is said
++// so, by /health (503, reason launch_failed, the error) and by every route
++// that needed it (503 browser_launch_failed with the error's first line,
++// not "Internal server error"). Still failing CAMOFOX_LAUNCH_FAILURE_EXIT_MS
++// after the first failure (0: never), the server exits with 3, so its unit
++// turns failed (RestartPreventExitStatus) instead of staying active.
++let _lastLaunchError = null;
++let _launchFailingSince = null;
++const LAUNCH_FAILURE_EXIT_MS = Number(process.env.CAMOFOX_LAUNCH_FAILURE_EXIT_MS || 0);
++function launchErrorText(err) {
++  return String(err?.message || err || 'unknown error').split('\n')[0].trim().slice(0, 400);
++}
++function noteBrowserLaunch(err) {
++  if (!err) {
++    _lastLaunchError = null;
++    _launchFailingSince = null;
++    return;
++  }
++  const now = Date.now();
++  _launchFailingSince ??= now;
++  _lastLaunchError = { error: launchErrorText(err), at: new Date(now).toISOString(), since: new Date(_launchFailingSince).toISOString() };
++  if (err && typeof err === 'object') {
++    err.browserLaunchFailed = true;
++    err.statusCode = 503;
++  }
++  log('error', 'browser launch failed', { error: _lastLaunchError.error, failingSince: _lastLaunchError.since });
++  // Keep trying (also after a failure a route hit), so "failing that long"
++  // means failing all along; after the launch promise has settled.
++  setImmediate(() => scheduleBrowserWarmRetry());
++  if (LAUNCH_FAILURE_EXIT_MS > 0 && now - _launchFailingSince >= LAUNCH_FAILURE_EXIT_MS && !browser?.isConnected?.()) {
++    log('error', 'browser launch failing persistently; exiting', { error: _lastLaunchError.error, failingSince: _lastLaunchError.since });
++    setImmediate(() => process.exit(3));
++  }
++}
++
+ // Helper to normalize userId to string (JSON body may parse as number)
+ function normalizeUserId(userId) {
+   return String(userId);
+@@ -3649,6 +3690,17 @@ app.get('/health', (req, res) => {
+   const heapUsedMb = Math.round(mem.heapUsed / 1048576);
+   const nativeMemMb = rssMb - heapUsedMb;
+ 
++  // hyperhermes (launch-failure.patch): the last launch failed.
++  if (!running && _lastLaunchError) {
++    return res.status(503).json({
++      ok: false,
++      engine: 'camoufox',
++      browserRunning: false,
++      reason: 'launch_failed',
++      ..._lastLaunchError,
++    });
++  }
++
+   // Browser not running: distinguish intentional idle stop from unexpected death
+   if (!running && _lastBrowserStopReason && !INTENTIONAL_STOP_REASONS.has(_lastBrowserStopReason)) {
+     // Unexpected browser absence — schedule recovery and report unhealthy

@@ -39,7 +39,12 @@
 #   - Camoufox draws on an Xvfb that camofox-browser starts with the
 #     browser and kills with it (5 idle minutes), so the display costs
 #     memory only while the agent browses. Its socket lives only in the
-#     unit's private /tmp; the abstract socket is off (pkgs/camofox-browser).
+#     unit's private /tmp; the abstract socket is off (pkgs/camofox-browser),
+#   - camoufox-js's cache ($HOME/.cache/camoufox: version.json plus links
+#     into the Camoufox store path) follows a Camoufox bump by itself
+#     (pkgs/camofox-browser/external-cache.patch); a browser that still
+#     cannot start is reported by /health and the routes and, after 5
+#     minutes, fails the unit (launch-failure.patch).
 {
   config,
   lib,
@@ -157,6 +162,13 @@ let
         # Restarting Firefox drops every task's pages: well under MemoryMax,
         # but not before the contexts' working set fits.
         BROWSER_RSS_RESTART_THRESHOLD_MB = toString (lim.memoryMaxMB * 4 / 5);
+        # A browser that kept failing to launch for 5 minutes ends the
+        # server with 3 (pkgs/camofox-browser/launch-failure.patch): the
+        # unit shows failed (RestartPreventExitStatus below) instead of
+        # active while every call fails. The agent's next connection
+        # starts it again, so under steady use it flips between the two;
+        # the agent sees the launch error in every failing call.
+        CAMOFOX_LAUNCH_FAILURE_EXIT_MS = "300000";
       }
       # hermes' browser_solve_captcha: the captcha plugin
       # (pkgs/camofox-browser) runs CaptchaKraken's engine, which reads
@@ -187,6 +199,7 @@ let
         # Firefox would be gone before the save.
         KillMode = "mixed";
         Restart = "on-failure";
+        RestartPreventExitStatus = 3;
         RestartSec = 5;
         MemoryMax = "${toString lim.memoryMaxMB}M";
         TasksMax = 1024;

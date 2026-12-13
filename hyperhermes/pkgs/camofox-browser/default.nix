@@ -29,6 +29,12 @@
 # ./downloads.patch: script-built (blob:) downloads are saved by the browser,
 # and one over the 50 MiB limit is listed with its size (for hermes'
 # browser_downloads, ../hermes-camofox-plugin/camofox_extras.py).
+# ./external-cache.patch: the camoufox-js cache made for CAMOUFOX_EXECUTABLE
+# (symlinks into the bundle, its version.json) is re-pointed when the bundle
+# changes; 1.19 refused every launch after a Camoufox upgrade instead.
+# ./launch-failure.patch: a browser that cannot start says why (/health 503
+# launch_failed, routes 503 browser_launch_failed with the error), and with
+# CAMOFOX_LAUNCH_FAILURE_EXIT_MS the server exits 3 once it kept failing.
 {
   lib,
   buildNpmPackage,
@@ -59,6 +65,8 @@ buildNpmPackage (finalAttrs: {
     ./agent-actions.patch
     ./popups.patch
     ./downloads.patch
+    ./external-cache.patch
+    ./launch-failure.patch
   ];
 
   # Crash reports go to a public relay unless opted out: off unless opted

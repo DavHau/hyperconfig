@@ -1,0 +1,115 @@
+A camoufox-js cache made for an external bundle (CAMOUFOX_EXECUTABLE) is
+re-pointed when the bundle changes (a Camoufox upgrade) instead of refusing
+every launch with "Existing cache version does not match external Camoufox
+bundle". Only a cache whose entries are all symlinks (the shape this file
+makes) is rewritten; a real camoufox-js download is left alone. Upstreamable.
+
+diff --git a/lib/camoufox-executable.js b/lib/camoufox-executable.js
+index c8c93c4..1184b44 100644
+--- a/lib/camoufox-executable.js
++++ b/lib/camoufox-executable.js
+@@ -3,10 +3,12 @@ import {
+   accessSync,
+   constants,
+   existsSync,
++  lstatSync,
+   mkdirSync,
+   readdirSync,
+   readFileSync,
+   realpathSync,
++  renameSync,
+   rmSync,
+   statSync,
+   symlinkSync,
+@@ -93,14 +95,11 @@ function findResourceDir(executablePath) {
+   return null;
+ }
+ 
+-function ensureSymlink(target, linkPath, type = 'file') {
++function ensureSymlink(target, linkPath, type = 'file', replace = false) {
+   const resolvedTarget = realpathSync(target);
++  const linkType = platform() === 'win32' && type === 'dir' ? 'junction' : type;
+   try {
+-    symlinkSync(
+-      resolvedTarget,
+-      linkPath,
+-      platform() === 'win32' && type === 'dir' ? 'junction' : type,
+-    );
++    symlinkSync(resolvedTarget, linkPath, linkType);
+     return;
+   } catch (err) {
+     if (err?.code !== 'EEXIST') throw err;
+@@ -110,11 +109,22 @@ function ensureSymlink(target, linkPath, type = 'file') {
+   try {
+     existingTarget = realpathSync(linkPath);
+   } catch {
+-    throw new Error(`Existing cache path is not a valid symlink target: ${linkPath}`);
++    existingTarget = null;
+   }
+-  if (existingTarget !== resolvedTarget) {
+-    throw new Error(`Existing cache link points to an unexpected target: ${linkPath}`);
++  if (existingTarget === resolvedTarget) return;
++  // A link into a bundle that is gone or was replaced: re-point it
++  // (a new link renamed over the old one, never a half-made state).
++  if (replace && lstatSync(linkPath).isSymbolicLink()) {
++    const tmp = `${linkPath}.${process.pid}.tmp`;
++    rmSync(tmp, { force: true });
++    symlinkSync(resolvedTarget, tmp, linkType);
++    renameSync(tmp, linkPath);
++    return;
++  }
++  if (existingTarget === null) {
++    throw new Error(`Existing cache path is not a valid symlink target: ${linkPath}`);
+   }
++  throw new Error(`Existing cache link points to an unexpected target: ${linkPath}`);
+ }
+ 
+ function shimRootFor(executablePath, resourceDir) {
+@@ -186,19 +196,43 @@ function ensureCamoufoxJsCache(resourceDir, cacheDir, executablePath) {
+   }
+ 
+   mkdirSync(cacheDir, { recursive: true });
++  // hyperhermes (external-cache.patch): a cache this function made for
++  // another bundle (its links are symlinks; the bundle was upgraded) is
++  // re-pointed at this one instead of refusing every launch; a real
++  // camoufox-js download (a regular camoufox-bin) is still never touched.
++  const replace = isExternalBundleCache([cacheProperties, cacheFontconfig, cacheExecutable]);
+   try {
+     writeFileSync(cacheVersion, versionBytes, { flag: 'wx', mode: 0o600 });
+   } catch (err) {
+     if (err?.code !== 'EEXIST') throw err;
+     const existingVersion = readFileSync(cacheVersion);
+     if (!existingVersion.equals(versionBytes)) {
+-      throw new Error(`Existing cache version does not match external Camoufox bundle: ${cacheVersion}`);
++      if (!replace) {
++        throw new Error(`Existing cache version does not match external Camoufox bundle: ${cacheVersion}`);
++      }
++      const tmp = `${cacheVersion}.${process.pid}.tmp`;
++      rmSync(tmp, { force: true });
++      writeFileSync(tmp, versionBytes, { mode: 0o600 });
++      renameSync(tmp, cacheVersion);
+     }
+   }
+-  ensureSymlink(realPropertiesFile, cacheProperties);
+-  ensureSymlink(realFontconfig, cacheFontconfig, 'dir');
++  ensureSymlink(realPropertiesFile, cacheProperties, 'file', replace);
++  ensureSymlink(realFontconfig, cacheFontconfig, 'dir', replace);
+   mkdirSync(dirname(cacheExecutable), { recursive: true });
+-  ensureSymlink(executablePath, cacheExecutable);
++  ensureSymlink(executablePath, cacheExecutable, 'file', replace);
++}
++
++// Whether every managed entry of the cache is a symlink or absent: the
++// shape ensureCamoufoxJsCache leaves for an external bundle.
++function isExternalBundleCache(paths) {
++  return paths.every((p) => {
++    try {
++      return lstatSync(p).isSymbolicLink();
++    } catch (err) {
++      if (err?.code === 'ENOENT') return true;
++      throw err;
++    }
++  });
+ }
+ 
+ function ensureMacCamoufoxJsCompatibility(executablePath, resourceDir, cacheDir) {
