@@ -7,6 +7,7 @@
 # A/AAAA (to som); names below these would lose the wildcard (RFC 4592).
 {
   bitmagnet = "bitmagnet.davhau.com";
+  headwind-mdm = "mdm.davhau.com";
   tribler = "tribler.davhau.com";
   webtor = "webtor.davhau.com";
 }

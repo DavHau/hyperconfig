@@ -32,6 +32,10 @@
 #     from gated ones (307); accepted, the allowlists are public code.
 #     A/AAAA records like pds.davhau.com's (sgp's forwarded IPv4, som's
 #     own IPv6) and a DNS-01 certificate (hyperhermes exposure's helpers).
+#   - A site with `port = null` is public only (no LAN/agent front), and
+#     `publicLocations` are served on its public vhost without the
+#     pocket-id gate (clients that cannot log in: Headwind MDM's phone
+#     agent, ../headwind-mdm); their own rules must limit them.
 {
   config,
   lib,
@@ -54,7 +58,12 @@ let
     name: s:
     render {
       inherit name;
-      inherit (s) port locations passCookies;
+      inherit (s)
+        port
+        locations
+        publicLocations
+        passCookies
+        ;
       inherit (cfg) hostNames;
       public =
         if s.publicHost == null then
@@ -67,7 +76,7 @@ let
           };
     }
   ) cfg.sites;
-  ports = lib.mapAttrsToList (_: s: s.port) cfg.sites;
+  ports = lib.filter (p: p != null) (lib.mapAttrsToList (_: s: s.port) cfg.sites);
   args = lib.cli.toCommandLineShellGNU { } {
     provider = "oidc";
     oidc-issuer-url = config.hyper.oidc.issuer;
@@ -100,8 +109,8 @@ let
     {
       options = {
         port = lib.mkOption {
-          type = lib.types.port;
-          description = "LAN/agent port nginx serves the site on.";
+          type = lib.types.nullOr lib.types.port;
+          description = "LAN/agent port nginx serves the site on; null: public only (publicHost).";
         };
         locations = lib.mkOption {
           type = lib.types.attrsOf lib.types.anything;
@@ -112,6 +121,11 @@ let
           default = null;
           example = "${name}.davhau.com";
           description = "Public name behind pocket-id; must be listed in ./public-hosts.nix (the inventory's callbacks).";
+        };
+        publicLocations = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+          description = "nginx locations on the public vhost only, WITHOUT the pocket-id gate (for clients that cannot log in); they must carry their own limits.";
         };
         passCookies = lib.mkOption {
           type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9_]+");
@@ -157,11 +171,34 @@ in
           }
         ]
         ++ lib.mapAttrsToList (n: s: {
+          assertion =
+            s.publicLocations == { }
+            || (
+              s.publicHost != null
+              &&
+                lib.intersectLists (
+                  lib.attrNames s.locations
+                  ++ [
+                    "/oauth2/"
+                    "= /.lan-front-auth"
+                    "@lan-front-login"
+                  ]
+                ) (lib.attrNames s.publicLocations) == [ ]
+            );
+          message = "hyper.lanFront.sites.${n}.publicLocations: needs publicHost and must not reuse a gated or reserved location (it would un-gate it).";
+        }) cfg.sites
+        ++ lib.mapAttrsToList (n: s: {
+          assertion = s.port != null || s.publicHost != null;
+          message = "hyper.lanFront.sites.${n}: neither a port nor a publicHost.";
+        }) cfg.sites
+        ++ lib.mapAttrsToList (n: s: {
           assertion = s.publicHost == null || publicHosts.${n} or null == s.publicHost;
           message = "hyper.lanFront.sites.${n}.publicHost must be publicHosts.${n} in modules/nixos/lan-front/public-hosts.nix (the pocket-id callbacks).";
         }) cfg.sites;
 
-        services.hyperhermes.exposure.fetchMetadataGate.virtualHosts = lib.attrNames cfg.sites;
+        services.hyperhermes.exposure.fetchMetadataGate.virtualHosts = lib.attrNames (
+          lib.filterAttrs (_: s: s.port != null) cfg.sites
+        );
         services.nginx = {
           enable = true;
           virtualHosts = lib.mkMerge (lib.mapAttrsToList (_: r: r.virtualHosts) rendered);

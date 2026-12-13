@@ -14,17 +14,18 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - clan.core.postgresql: modules/nixos/atproto-pds/test.nix
 - clan.core.settings: modules/nixos/spaces/test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
-- clan.core.state: modules/nixos/atproto-pds/test.nix
+- clan.core.state: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix
 - clan.core.vars: modules/nixos/clan-vars-restart-units-test.nix
-- clan.core.vars.generators: modules/nixos/atproto-pds/test.nix, modules/nixos/clan-secrets-mirror-test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/porkbun-records/test.nix, modules/nixos/spaces/test.nix, modules/nixos/storagebox-test.nix
+- clan.core.vars.generators: modules/nixos/atproto-pds/test.nix, modules/nixos/clan-secrets-mirror-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/porkbun-records/test.nix, modules/nixos/spaces/test.nix, modules/nixos/storagebox-test.nix
 - clanSecretsMirror.url: modules/nixos/clan-secrets-mirror.nix
 - clients: modules/clan/oidc/default.nix
 - containerSlot.cacheUsers: hyperhermes/modules/slot/default.nix
 - controller: modules/clan/wireguard/default.nix
 - dashboard.url: hyperhermes/modules/dashboards/default.nix
+- description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/nixos/atproto-pds/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix
+- files: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -43,6 +44,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.execUsage: modules/nixos/exec-usage/default.nix
 - hyper.firmwareOnly: modules/nixos/firmware-only.nix
 - hyper.geninfSpace.ciToken: modules/nixos/spaces/geninf-space.nix
+- hyper.headwindMdm: modules/nixos/headwind-mdm/default.nix, modules/nixos/headwind-mdm/server.nix
+- hyper.headwindMdm.agent.package: modules/nixos/headwind-mdm/agent-sign.nix
 - hyper.hermesForges: modules/nixos/hermes-agent-forges.nix
 - hyper.homePrinterHost: modules/nixos/home-printer-host.nix
 - hyper.infraSpace: modules/nixos/infra-space/default.nix
@@ -135,7 +138,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/nixos/atproto-pds/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix
+- path: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
@@ -202,6 +205,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ha-climate-token: modules/nixos/ha-climate/default.nix
 - ha-playa-agave-token: machines/nas/container-slots.nix
 - ha-rack-plug-token: machines/som/dave-hermes-ha.nix
+- headwind-mdm: modules/nixos/headwind-mdm/server.nix
+- headwind-mdm-agent: modules/nixos/headwind-mdm/agent-sign.nix
 - inference-api-key: modules/nixos/provider-keys.nix
 - infra-space-brief: modules/nixos/infra-space/default.nix
 - initrd-ssh: modules/nixos/initrd-ssh.nix

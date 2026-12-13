@@ -80,7 +80,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
-- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/infra-space/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
+- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/infra-space/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
@@ -233,6 +233,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
+- modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/default.nix — Headwind MDM on som at `publicHost` (mdm.davhau.com): <- machines/som/headwind-mdm.nix
+- modules/nixos/headwind-mdm/server.nix — Headwind MDM Community Edition (h-mdm/hmdm-server-v7: <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/test.nix — ./server.nix and ./agent-sign.nix with som's settings in a NixOS container, fronted by ./web.nix in ../lan-front's vhos… <- flake.nix
+- modules/nixos/headwind-mdm/web.nix — The nginx rules of Headwind MDM's public vhost (mdm.davhau.com), shared by ./default.nix (through ../lan-front) and ./t… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/agent/package.nix — Headwind MDM's Android agent (h-mdm/hmdm-android), built from its release tag for our server (../default.nix), unsigned… <- modules/flake-parts/headwind-mdm.nix
 - modules/nixos/herdr-omp-resume/default.nix — afk/omp sessions come back after a restart, through herdr. <- m/herdr-jj.nix, m/herdr-omp-resume/package.nix, m/recurring-tasks/default.nix, m/spaces/instance.nix
 - modules/nixos/herdr-omp-resume/fake_anthropic.py — - <- m/spaces/test.nix
 - modules/nixos/herdr-omp-resume/omp_resume.py — - <- m/herdr-omp-resume/default.nix, m/herdr-omp-resume/package.nix
@@ -301,10 +307,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
-- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/tribler/default.nix, m/webtor/default.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/headwind-mdm/default.nix, m/tribler/default.nix, m/webtor/default.nix
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
-- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/tribler/test.nix
-- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/lan-front/default.nix, m/tribler/test.nix
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/tribler/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/tribler/test.nix
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -560,6 +566,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
 - modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
 - modules/flake-parts/fleet-ssh.nix — packages.fleet-ssh: the `ssh` the flake apps that log in to non-clan devices put on PATH (./apps.site-routers-apply.nix…
+- modules/flake-parts/headwind-mdm.nix — packages.headwind-mdm-agent-apk:
 - modules/flake-parts/hermes-onboard.nix — -
 - modules/flake-parts/hermes-one.nix — -
 - modules/flake-parts/hygiene.nix — Repo hygiene lint (../../tools/hygiene, rules in ../../CONVENTIONS.md):

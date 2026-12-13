@@ -282,6 +282,12 @@
           tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som's Headwind MDM: vars admin login, pocket-id gate on the admin
+          # UI, the signed device API and agent APK without it.
+          headwind-mdm = import ./modules/nixos/headwind-mdm/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
+          };
           # som's residential proxy gateway (Evomi) behind Mullvad.
           residential-proxy = import ./modules/nixos/residential-proxy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

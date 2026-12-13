@@ -9,7 +9,10 @@
 #     `public.host` (TLS from `public.virtualHost`), every location behind
 #     oauth2-proxy (auth_request to `public.authAddress`): no session ->
 #     307 to /oauth2/start, i.e. to pocket-id. The session cookie never
-#     reaches the backend.
+#     reaches the backend. `publicLocations` are added there WITHOUT the
+#     gate (endpoints for clients that cannot log in, e.g. a phone's MDM
+#     agent; they bring their own checks and limits).
+#   - `port = null`: public only, no LAN/agent front (the first two).
 # `locations` are nginx module locations; their extraConfig is kept and
 # the gate prepended on the public vhost. `httpConfig` (http context, for
 # services.nginx.appendHttpConfig) holds the maps `passCookies` needs.
@@ -20,6 +23,7 @@
   hostNames,
   locations,
   public ? null,
+  publicLocations ? { },
   # Cookie names the backend gets on the public vhost (an app with its
   # own session, e.g. Webtor's `session`): rebuilt from nginx's
   # $cookie_<name>, so the gate's `__Host-lan-front` cookie never reaches
@@ -76,40 +80,45 @@ let
 in
 {
   inherit httpConfig;
-  virtualHosts = {
-    ${name} = {
-      serverName = lib.head hostNames;
-      serverAliases = lib.tail hostNames;
-      inherit listen locations;
-    };
-    "${name}-other-hosts" = {
-      default = true;
-      serverName = "_";
-      inherit listen;
-      locations."/".return = "444";
-    };
-  }
-  // lib.optionalAttrs (public != null) {
-    "${name}-public" = public.virtualHost // {
-      serverName = public.host;
-      locations = gated // {
-        "/oauth2/" = {
-          proxyPass = "http://${public.authAddress}";
-          recommendedProxySettings = false;
-          extraConfig = oauth2Headers;
-        };
-        "= /.lan-front-auth" = {
-          proxyPass = "http://${public.authAddress}/oauth2/auth";
-          recommendedProxySettings = false;
-          extraConfig = ''
-            internal;
-            proxy_pass_request_body off;
-            proxy_set_header Content-Length "";
-          ''
-          + oauth2Headers;
-        };
-        "@lan-front-login".return = "307 https://${public.host}/oauth2/start?rd=https://${public.host}$request_uri";
+  virtualHosts =
+    lib.optionalAttrs (port != null) {
+      ${name} = {
+        serverName = lib.head hostNames;
+        serverAliases = lib.tail hostNames;
+        inherit listen locations;
+      };
+      "${name}-other-hosts" = {
+        default = true;
+        serverName = "_";
+        inherit listen;
+        locations."/".return = "444";
+      };
+    }
+    // lib.optionalAttrs (public != null) {
+      "${name}-public" = public.virtualHost // {
+        serverName = public.host;
+        locations =
+          gated
+          // publicLocations
+          // {
+            "/oauth2/" = {
+              proxyPass = "http://${public.authAddress}";
+              recommendedProxySettings = false;
+              extraConfig = oauth2Headers;
+            };
+            "= /.lan-front-auth" = {
+              proxyPass = "http://${public.authAddress}/oauth2/auth";
+              recommendedProxySettings = false;
+              extraConfig = ''
+                internal;
+                proxy_pass_request_body off;
+                proxy_set_header Content-Length "";
+              ''
+              + oauth2Headers;
+            };
+            "@lan-front-login".return =
+              "307 https://${public.host}/oauth2/start?rd=https://${public.host}$request_uri";
+          };
       };
     };
-  };
 }
