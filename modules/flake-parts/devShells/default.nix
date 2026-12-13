@@ -1,13 +1,6 @@
 { self, lib, inputs, ... }: {
   perSystem = { config, self', inputs', pkgs, system, ... }:
     let
-      # clan-cli's wrapper prepends its own bundled nix (pinned to 2.31 upstream)
-      # to PATH, so the client-side nix clan uses (nix copy, flake fetches) is
-      # whatever this override says -- not what's on the devshell PATH. Point it
-      # at the parallel-downloads build the daemon runs (modules/nixos/nix.nix).
-      clan-cli = inputs'.clan-core.packages.clan-cli.override {
-        nix = inputs.nix.packages.${system}.default;
-      };
       # nixpkgs' esphome cannot build esp32/esp-idf configs: pioarduino's
       # tool-esp_install runs idf_tools.py with a python that lacks the
       # platformio module (NixOS/nixpkgs#227230). Instead, run a pip-installed
@@ -33,7 +26,9 @@
     {
       devShells.default = pkgs.mkShell {
         packages = [
-          clan-cli
+          # in infra-space the container's clan wrapper (vars store, sync
+          # with GitHub), else clan-cli (../clan-system.nix)
+          self'.packages.clan-devshell
           self'.packages.clan-unlock
           esphome-fhs
           self'.packages.router-ais

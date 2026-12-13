@@ -22,10 +22,13 @@
 
   Clan vars store: clan's external age store, the git checkout
   ~/clan-secrets of DavHau/hyperconfig-secrets, into which clan commits
-  every var it writes. Only the `clan` on PATH (a wrapper, below) points
-  clan at it (CLAN_AGE_STORE_DIR, set nowhere else): any other clan (the
-  devshell's, first on PATH where direnv loads hyperconfig's .envrc)
-  fails for want of it instead of running on a store out of sync. Both
+  every var it writes. Only the `clan` wrapper (below) points clan at it
+  (CLAN_AGE_STORE_DIR, set nowhere else, so a raw clan-cli fails for want
+  of it instead of running on a store out of sync). The wrapper is on
+  PATH and at /etc/infra-space/clan, which hyperconfig's own clan (the
+  devshell's, first on PATH where direnv loads its .envrc, and the flake
+  apps': ../../../tools/clan-system) execs whenever it exists: plain
+  `clan` in ~/hyperconfig is the wrapper too, on every member. Both
   instances and Dave write to it, so it is kept in sync with GitHub's
   main by clan-secrets-sync: `pull` rebases local commits onto it, `push`
   pushes them, never forced. Run by the wrapper (pull before, push after
@@ -501,6 +504,8 @@ in
         IdentitiesOnly yes
     '';
 
+    # hyperconfig's devshell clan hands over to this path (header)
+    environment.etc."infra-space/clan".source = lib.getExe clanWrapper;
     environment.systemPackages = [
       clanWrapper
       secretsSync

@@ -699,6 +699,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/wallet/skill/SKILL.md — Send and receive bitcoin over Lightning (invoices, Lightning addresses, offers, LNURL) or on-chain, check the balance an <- hyperhermes/modules/wallet/default.nix
 - hyperhermes/modules/zulip/default.nix — Zulip as an agent's chat front-end and as tools (`services.hyperhermes.agents.<name>.zulip`):
 - hyperhermes/modules/zulip/skill/SKILL.md — "Use when you work on Zulip: answering an @-mention or DM, reading or searching streams, topics and DMs, posting, or cha <- hyperhermes/modules/zulip/default.nix
+### tools/clan-system
+- tools/clan-system/default.nix — The `clan` of hyperconfig's devshell and of the flake apps (../../modules/flake-parts/clan-system.nix builds both): <- modules/flake-parts/clan-system.nix, m/infra-space/guest.nix, m/infra-space/test.nix
 ### tools/clan-unlock
 - tools/clan-unlock/clan-unlock.sh — - <- tools/clan-unlock/default.nix
 - tools/clan-unlock/default.nix — clan-unlock <machine>: feed a machine waiting for its disk passphrase, over ssh into its initrd. Where it is, which pas… <- modules/flake-parts/clan-unlock.nix

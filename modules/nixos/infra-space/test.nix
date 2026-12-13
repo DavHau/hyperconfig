@@ -14,7 +14,11 @@
 # stub as the real clan-cli (no-op, or committing slowly or in a burst;
 # the wrapper itself is the production one): only the `clan` wrapper sets
 # CLAN_AGE_STORE_DIR (not a login shell, not the push unit) and hands it
-# to clan; it pushes a local commit; an upstream commit to the same file
+# to clan; hyperconfig's devshell clan (../../../tools/clan-system, its
+# clan-cli a failing stub), first on PATH as direnv puts it, runs the
+# wrapper: reads unlocked, writes under the sync's lock (waiting for it),
+# pulled and pushed; on the host (no wrapper) it runs its own clan-cli;
+# the wrapper pushes a local commit; an upstream commit to the same file
 # makes it fail with the conflicting file and the runbook, no rebase left
 # in progress and the local commit intact, and the runbook
 # (./hermes-skill/SKILL.md) resolves it; a failed infra-space-secrets-push
@@ -120,6 +124,15 @@ let
     "memberB"
   ];
 
+  # hyperconfig's devshell clan, its clan-cli a stub that must not run in
+  # the guest (the wrapper must win)
+  devshellClan = pkgs.callPackage ../../../tools/clan-system {
+    clan-cli = pkgs.writeShellScriptBin "clan" ''
+      echo "devshell clan-cli ran: $*"
+      exit 3
+    '';
+  };
+
   # What clan provides to ./default.nix (./test-clan-stub.nix).
   clanStub = ./test-clan-stub.nix;
 
@@ -145,7 +158,10 @@ let
       virtualisation.tpm.enable = true;
       # the test build's builder, in the store the daemon serves (no
       # substituters in the sandbox)
-      virtualisation.additionalPaths = [ pkgs.pkgsStatic.busybox ];
+      virtualisation.additionalPaths = [
+        pkgs.pkgsStatic.busybox
+        devshellClan
+      ];
       # as on som and amy (../encrypted-dns.nix; clan's networkd)
       networking.nftables.enable = true;
       networking.useNetworkd = true;
@@ -205,7 +221,8 @@ let
           )
           # the real clan-cli needs the fleet's flake; the wrapper around it
           # is what is tested. The stub records its argv in ~/clan-argv
-          # (one line each) and its CLAN_AGE_STORE_DIR in ~/clan-store-dir.
+          # (one line each), its CLAN_AGE_STORE_DIR in ~/clan-store-dir and
+          # whether the sync's lock was held in ~/clan-lock.
           # `clan slow-commit` writes and commits vars slowly, as `clan vars
           # generate` does, so the push unit fires mid-run, and holds the
           # wrapper's lock (~10 s) longer than the push unit's start
@@ -221,6 +238,13 @@ let
                 set -eu
                 printf '%s\n' "$@" > "$HOME/clan-argv"
                 printf '%s\n' "''${CLAN_AGE_STORE_DIR-unset}" > "$HOME/clan-store-dir"
+                # whether the sync's lock is held (by the wrapper) during the run
+                lock=''${CLAN_AGE_STORE_DIR:-/nonexistent}/.git/clan-secrets-sync.lock
+                if [ -e "$lock" ] && ! ${pkgs.util-linux}/bin/flock -n "$lock" true; then
+                  echo locked > "$HOME/clan-lock"
+                else
+                  echo unlocked > "$HOME/clan-lock"
+                fi
                 export PATH=${pkgs.git}/bin:$PATH
                 case "''${1:-}" in
                   slow-commit)
@@ -458,9 +482,11 @@ pkgs.testers.runNixOSTest {
               guest_root(m, "test ! -e /run/infra-space/secrets/ssh-host-key")
               out = guest_root(m, "stat -c '%a %U' /run/infra-space/ssh_host_ed25519_key").strip()
               assert out == "600 root", out
-              # only the `clan` wrapper sets the store: a clan run
-              # otherwise (the devshell's) fails instead of using it unsynced
+              # only the `clan` wrapper sets the store (a raw clan-cli fails
+              # instead of using it unsynced); hyperconfig's clan finds the
+              # wrapper at /etc/infra-space/clan
               assert guest(m, "echo \"''${CLAN_AGE_STORE_DIR-unset}\"").strip() == "unset"
+              guest(m, "test -x /etc/infra-space/clan && test \"$(readlink -f /etc/infra-space/clan)\" = \"$(readlink -f /run/current-system/sw/bin/clan)\"")
               guest_root(m, "sh -c '! systemctl show -p Environment infra-space-secrets-push.service | grep -q CLAN_AGE_STORE_DIR'")
 
       with subtest("the members reach each other's container"):
@@ -598,6 +624,41 @@ pkgs.testers.runNixOSTest {
           assert tip(remote) == tip(store)
           # the wrapper hands the real clan its store
           assert guest(m, "cat ~/clan-store-dir").strip() == store
+          assert guest(m, "cat ~/clan-lock").strip() == "locked"
+
+          # hyperconfig's devshell clan first on PATH (direnv's `use flake`):
+          # the wrapper runs, not its clan-cli. A read: the store, no lock.
+          devshell = "export PATH=${devshellClan}/bin:$PATH;"
+          assert guest(m, f"{devshell} command -v clan").strip() == "${devshellClan}/bin/clan"
+          guest(m, f"rm -f ~/clan-argv && {devshell} clan vars get testbox api/token")
+          assert guest(m, "cat ~/clan-argv").split() == ["vars", "get", "testbox", "api/token"]
+          assert guest(m, "cat ~/clan-store-dir").strip() == store
+          assert guest(m, "cat ~/clan-lock").strip() == "unlocked"
+          # a write: under the sync's lock, pulled before and pushed after
+          guest(m, f"cd {upstream} && git pull --quiet --ff-only origin main && echo up0 > other && git add other && git commit --quiet -m up0 && git push --quiet origin main")
+          guest(m, f"cd {store} && echo local0 > var && git commit --quiet -am local0")
+          guest(m, f"{devshell} clan vars generate")
+          assert guest(m, "cat ~/clan-lock").strip() == "locked"
+          assert guest(m, f"cat {store}/other").strip() == "up0"
+          assert tip(remote) == tip(store)
+          # and it waits for a sync holding the lock: nothing runs until
+          # the holder lets go
+          lock = f"{store}/.git/clan-secrets-sync.lock"
+          guest(m, "rm -f ~/release ~/clan-argv ~/devshell-rc")
+          guest_root(m, f"systemd-run --uid=infra --gid=infra --unit=devshell-lockholder ${pkgs.util-linux}/bin/flock {lock} ${pkgs.bash}/bin/bash -c 'until [ -e /home/infra/release ]; do sleep 0.1; done'")
+          guest(m, f"timeout 10 bash -c 'while flock -n {lock} true; do sleep 0.1; done'")
+          guest_root(m, "systemd-run --uid=infra --gid=infra --unit=devshell-write -p WorkingDirectory=/home/infra -E HOME=/home/infra -E PATH=${devshellClan}/bin:/run/current-system/sw/bin ${pkgs.bash}/bin/bash -c 'clan vars generate; echo $? > /home/infra/devshell-rc'")
+          guest_root(m, "sleep 2")
+          guest(m, "test ! -e ~/clan-argv")
+          guest_root(m, "systemctl is-active devshell-write.service")
+          guest(m, "touch ~/release")
+          m.wait_until_succeeds("nixos-container run infra-space -- test -e /home/infra/devshell-rc", timeout=30)
+          assert guest(m, "cat ~/devshell-rc").strip() == "0"
+          assert guest(m, "cat ~/clan-argv").split() == ["vars", "generate"]
+          assert tip(remote) == tip(store)
+          # outside infra-space (the host: no wrapper) it is plain clan-cli
+          rc, out = m.execute("${devshellClan}/bin/clan vars get x y 2>&1")
+          assert rc == 3 and "devshell clan-cli ran: vars get x y" in out, (rc, out)
 
           # the same var written upstream and here
           guest(m, f"cd {upstream} && git pull --quiet --ff-only origin main && echo upstream > var && git commit --quiet -am upstream && git push --quiet origin main")

@@ -40,13 +40,15 @@ Treat that as what it is: one wrong command takes a machine down.
   store: the git checkout `~/clan-secrets` of the private repository
   `DavHau/hyperconfig-secrets`, branch `main`. It is not part of the
   hyperconfig checkout and never goes into it.
-- Always run the system's `clan` (`/run/current-system/sw/bin/clan`), a
-  wrapper: it points clan at the store (`CLAN_AGE_STORE_DIR`, set nowhere
-  else), rebases the store onto GitHub's `main` before running clan and
-  pushes its new commits after. A `clan` from hyperconfig's devshell
-  (direnv in `~/hyperconfig` and in workspaces puts it first on PATH)
-  fails on purpose, for want of `CLAN_AGE_STORE_DIR`: call the wrapper by
-  its full path there, never set the variable yourself.
+- Every `clan` here is the container's wrapper: it points clan at the
+  store (`CLAN_AGE_STORE_DIR`, set nowhere else), rebases the store onto
+  GitHub's `main` before running clan and pushes its new commits after,
+  under the store's sync lock. That holds for plain `clan` in
+  `~/hyperconfig` and in workspaces too: the devshell's `clan` (direnv
+  puts it first on PATH) and the flake apps' run the wrapper
+  (`/etc/infra-space/clan`) whenever it exists. Never set the variable
+  yourself and never call a raw clan-cli: it would read or write the
+  store unsynced (it fails for want of the variable).
 - clan commits to the store itself whenever it writes a var. You do not
   push it: the wrapper does, and `infra-space-secrets-push.service` does
   the same on every commit and every 5 minutes. Never force-push it and
@@ -289,6 +291,15 @@ mesh. Use it to coordinate (who deploys what), to deploy this member from
 there, or to check that this instance came back after a self-deploy.
 There is no lock between the instances: before deploying, fetch and look
 at what was pushed recently.
+
+With som down, amy's instance still manages the fleet on its own: the
+vars decrypt with its own TPM identity, the store and hyperconfig sync
+with GitHub, `*.d` names are static hosts entries over yggdrasil, and
+deploys from there build on the targets (clan's default, Deploying),
+substituting past som's cache. What is lost: the always-on infra agent
+and the nightly jobs (som only), and Claude through TeamClaude (a
+gateway on som): pick an OpenRouter or p0 model in afk (`/model`)
+meanwhile.
 
 ## Telling another agent what changed (hermes-notify)
 
