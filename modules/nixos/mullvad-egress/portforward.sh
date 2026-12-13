@@ -1,10 +1,13 @@
 # One round of ./portforward.nix: renew the NAT-PMP mapping, publish its port.
 # Args: <gateway> <user> <nft set: family table set> <port file> <units>
+#       <interface> <retry seconds>
 gateway=$1
 user=$2
 read -r -a set <<<"$3"
 portfile=$4
 read -r -a units <<<"${5:-}"
+iface=$6
+retryFor=$7
 
 current=$(cat "$portfile" 2>/dev/null || true)
 [[ $current =~ ^[1-9][0-9]{0,4}$ ]] || current=
@@ -25,12 +28,31 @@ map() {
   fi
 }
 
-udp=$(map udp)
-tcp=$(map tcp)
-if ! [[ $udp =~ ^[1-9][0-9]{0,4}$ ]] || [ "$udp" -gt 65535 ] || [ "$udp" != "$tcp" ]; then
-  echo "<4>no usable mapping from $gateway (udp: '${udp}', tcp: '${tcp}'); keeping ${current:-none}"
-  exit 1
-fi
+usable() { [[ $udp =~ ^[1-9][0-9]{0,4}$ ]] && [ "$udp" -le 65535 ] && [ "$udp" = "$tcp" ]; }
+handshake() { wg show "$iface" latest-handshakes 2>/dev/null | awk '$2 > 0 { ok = 1 } END { exit !ok }'; }
+
+# A tunnel that just came up (a switch recreating it, boot) has no
+# handshake yet, and the provider's NAT-PMP refuses or ignores requests
+# for a while after it: retry (the requests themselves start the
+# handshake) for up to `retryFor` seconds; only a round that got nothing
+# by then fails, so a tunnel that never maps still fails loudly.
+deadline=$((SECONDS + retryFor))
+tries=0
+while :; do
+  tries=$((tries + 1))
+  udp=$(map udp)
+  tcp=$(map tcp)
+  usable && break
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    hs=yes
+    handshake || hs=no
+    echo "<4>no usable mapping from $gateway after $tries tries (handshake on $iface: $hs; udp: '${udp}', tcp: '${tcp}'); keeping ${current:-none}"
+    exit 1
+  fi
+  echo "try $tries: no usable mapping yet (udp: '${udp}', tcp: '${tcp}'); retrying"
+  sleep 1
+done
+[ "$tries" -eq 1 ] || echo "mapped after $tries tries"
 
 if [ "$udp" != "$current" ]; then
   echo "forwarded port: ${current:-none} -> $udp"

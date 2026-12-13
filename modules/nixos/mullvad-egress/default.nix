@@ -26,6 +26,8 @@
 # same for UDP and TCP, forwarded unchanged and stable while renewed;
 # further TCP mappings get other public ports (public != private), a
 # second UDP mapping is refused ("out of resources"): one UDP-capable port.
+# So only Webtor gets inbound peers; bitmagnet (DHT crawler) and tribler
+# share the tunnel's exit but take no inbound connections (outbound only).
 { config, lib, ... }:
 let
   # Not generated: a key is only useful once Mullvad knows it, so

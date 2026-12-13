@@ -6,7 +6,8 @@
 # 10.2.0.1: marker = 203.0.113.53; over the uplink 192.168.1.2 it says
 # 198.51.100.53) and a NAT-PMP responder (python, port from
 # /tmp/natpmp-port, like ProtonVPN: one port for UDP and TCP whatever was
-# asked). The client's `seeder` unit (a tunnel user) listens on the
+# asked; refusing the next N requests when told to, like a provider not
+# ready yet right after the tunnel came up). The client's `seeder` unit (a tunnel user) listens on the
 # forwarded port it reads at start; the port forwarder must publish the
 # port, open exactly it on wg-proton and restart the seeder when it changes.
 { pkgs }:
@@ -31,6 +32,18 @@ let
             continue
         op = d[1]
         epoch = int(time.time() - start)
+        # like a provider not ready yet (a tunnel just up): refuse the
+        # next N requests (count in /tmp/natpmp-refuse) with result 3
+        try:
+            refuse = int(open("/tmp/natpmp-refuse").read())
+        except (OSError, ValueError):
+            refuse = 0
+        if refuse > 0:
+            open("/tmp/natpmp-refuse", "w").write(str(refuse - 1))
+            with open("/tmp/natpmp.log", "a") as f:
+                f.write(f"{a[0]} op={op} refused\n")
+            s.sendto(struct.pack("!BBHI", 0, 128 + op, 3, epoch), a)
+            continue
         if op == 0:
             # natpmpc refuses a reserved "public" address (TEST-NET etc.)
             s.sendto(struct.pack("!BBHI4s", 0, 128, 0, epoch, socket.inet_aton("74.63.204.213")), a)
@@ -63,7 +76,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "mullvad-egress-portforward";
-  globalTimeout = 600;
+  globalTimeout = 900;
 
   containers.proton = {
     networking.firewall.enable = false;
@@ -315,6 +328,16 @@ pkgs.testers.runNixOSTest {
         proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 41000 | grep -qx seeder", timeout=30)
         client.fail("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 40000")
 
+    with subtest("a provider not ready yet (tunnel just up): the round retries and succeeds"):
+        proton.succeed("echo 42000 > /tmp/natpmp-port; echo 8 > /tmp/natpmp-refuse")
+        pf_round()
+        assert proton.succeed("cat /tmp/natpmp-refuse").strip() == "0"
+        assert proton.succeed("grep -c refused /tmp/natpmp.log").strip() == "8"
+        assert client.succeed("cat ${portFile}").strip() == "42000"
+        client.succeed("journalctl -u mullvad-egress-proton-portforward --no-pager -o cat | grep -q 'mapped after'")
+        client.wait_until_succeeds("ss -ltn | grep -q ':42000 '", timeout=30)
+        proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 42000 | grep -qx seeder", timeout=30)
+
     with subtest("tunnel down: no traffic leaves, the gateway is not reached off the tunnel"):
         client.succeed("ip link set wg-proton down")
         rc, out = as_torrent("curl -sS --max-time 3 http://203.0.113.10/")
@@ -324,8 +347,9 @@ pkgs.testers.runNixOSTest {
         # even root: the provider's in-tunnel addresses only through it
         rc, out = client.execute("curl -sS --max-time 3 http://10.2.0.1/")
         assert rc == 7, f"10.2.0.1 off the tunnel: curl exited {rc}: {out}"
-        # a round fails and keeps the last port
+        # a round fails (after its retries) and keeps the last port
         client.fail("systemctl start mullvad-egress-proton-portforward.service")
-        assert client.succeed("cat ${portFile}").strip() == "41000"
+        assert client.succeed("cat ${portFile}").strip() == "42000"
+        client.succeed("journalctl -u mullvad-egress-proton-portforward --no-pager -o cat | grep -q 'no usable mapping from 10.2.0.1 after'")
   '';
 }

@@ -18,7 +18,9 @@
 #     to P (TCP or UDP); nixos-fw accepts what passes;
 #   - try-restarts `portForward.restartUnits` when P changes (first P
 #     included), so their listeners move to it.
-# With the tunnel down a round fails and P stays what it was (or unset).
+# A round retries for up to a minute (a tunnel just (re)created needs its
+# handshake and the provider a moment before mappings work); with the tunnel
+# down it then fails and P stays what it was (or unset).
 #
 # Only the consumer that listens on P gets inbound connections: nothing else
 # on this host is meant to bind P, and every other port is closed on the
@@ -34,6 +36,12 @@ let
   forwarded = lib.filterAttrs (
     _: t: t.portForward.enable && (t.users != [ ] || t.sources != [ ]) && t.addresses != [ ]
   ) cfg.tunnels;
+  # Seconds a round keeps retrying before it fails: a tunnel (re)created by
+  # a switch or at boot gets mappings only once networkd has configured it
+  # (before that natpmpc's send fails: "sendpublicaddressrequest returned
+  # -10"), its handshake is done and the provider's NAT-PMP answers, so the
+  # round that nftables' start/reload pulls in must not fail the switch.
+  retryFor = 60;
   # the tunnel's IPv4 address: the one the provider forwards to
   addr4 = t: lib.head (lib.splitString "/" (lib.head (lib.filter (a: !lib.hasInfix ":" a) t.addresses)));
 
@@ -41,10 +49,12 @@ let
     name = "mullvad-egress-portforward";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.gawk
       pkgs.gnused
       pkgs.libnatpmp
       pkgs.nftables
       pkgs.util-linux
+      pkgs.wireguard-tools
       config.systemd.package
     ];
     text = builtins.readFile ./portforward.sh;
@@ -95,8 +105,8 @@ in
         wantedBy = [ "timers.target" ];
         timerConfig = {
           OnBootSec = "30s";
-          # well below the mapping's 60 s lifetime: one failed round
-          # (2 x 8 s) still renews in time
+          # well below the mapping's 60 s lifetime: a round that needs
+          # a few tries still renews in time
           OnUnitActiveSec = "30s";
           AccuracySec = "1s";
         };
@@ -131,12 +141,15 @@ in
             "inet mullvad-egress-${name}-inbound forwarded"
             t.portForward.portFile
             (lib.concatMapStringsSep " " (u: "${u}.service") t.portForward.restartUnits)
+            t.interface
+            (toString retryFor)
           ];
           RuntimeDirectory = "mullvad-egress-${name}-portforward";
           RuntimeDirectoryMode = "0755";
           # consumers read the port at their start, also across a restart
           RuntimeDirectoryPreserve = "yes";
-          TimeoutStartSec = "25s";
+          # the last try starts before retryFor ends and takes up to 2 x 8 s
+          TimeoutStartSec = "${toString (retryFor + 30)}s";
           # root for nft and systemctl; natpmpc runs as the tunnel's user
           CapabilityBoundingSet = [
             "CAP_NET_ADMIN"
