@@ -1,26 +1,86 @@
-Capture guards: every screenshot and snapshot text the server hands out passes
-through the guards plugins register, so a plugin can keep what must not leave
-the browser out of all of them (the vault-frames plugin masks the fields a
-vault fill wrote, ./vault-frames-plugin/mask.js). A guard that throws refuses
-the capture: the route answers 409 capture_refused, never the unguarded data.
+Capture guards: every screenshot and every piece of page text the server hands
+out passes through the guards plugins register, so a plugin can keep what must
+not leave the browser out of all of them (the vault-frames plugin masks the
+fields a vault fill wrote, ./vault-frames-plugin/mask.js). A guard that throws
+refuses the capture: the route answers 409 capture_refused, never the
+unguarded data.
 
 - every page.screenshot of a route (screenshot, snapshot includeScreenshot,
   the legacy /snapshot) goes through captureScreenshot, never to a file;
-- the accessibility snapshot (iframes included), the Google SERP text and the
-  page structure go through captureText before they are cached or returned;
-- the routes 1.19 added that hand out page text (GET /tabs/:id/ax with its
-  title, /actionables, /tables/:tableId/rows, a snapshot's annotateScreenshot
-  boxes: getRefAnnotations itself) pass them too, and so does a click refused
-  as semantic_target_mismatch (its snapshot, cached as lastSnapshot, and the
-  ref's actual name);
+- page text goes through captureText/captureStructure at its source where a
+  route builds it (table below: "source"), and every JSON answer for a user
+  passes the text guards of every live page of that user's session once more
+  before it leaves (the backstop: a res.json wrapper, "backstop" below), so a
+  field a future bump adds is masked before anyone lists it here; a tab
+  route is refused (409 capture_refused) only by its own tab's guards (and
+  by another tab mid-fill, briefly); the other pages' guards mask with the
+  values they recorded; the server's base64 payloads skip
+  the text pass; answers of only flags, counts and server ids are sent as
+  they are;
 - GET /tabs/:id/screenshot also answers X-Camofox-Viewport (CSS width,
   height, scrollX, scrollY) for a coordinate click on what it shows;
 - plugins get registerCaptureGuard, captureScreenshot and CaptureRefusedError.
 
+Page-controlled text in camofox-browser's answers (1.19 + these patches).
+CHECKLIST for every bump: grep server.js and plugins/ for res.json / res.send /
+res.set and add each new page-derived field here (source mask where the route
+builds it; the backstop covers JSON in any case, headers and binary it does not).
+
+  route                                 page text in it                     guard
+  GET  /tabs/:id/snapshot (+legacy      aria snapshot, structure, SERP      source (captureText/Structure),
+       GET /snapshot)                   text, url, annotateScreenshot       backstop; screenshot: captureScreenshot
+                                        names, cached lastSnapshot
+  GET  /tabs/:id/ax                     title, snapshot, url                source, backstop
+  GET  /tabs/:id/actionables            labels, input names, url            source, backstop
+  GET  /tabs/:id/tables/:t/rows         cell text, url                      source, backstop
+  POST /tabs/:id/click                  semantic_target_mismatch snapshot   source, backstop
+                                        + actual name; text-click 422
+                                        listing the matches' text           source (agent-actions.patch), backstop
+                                        (agent-actions.patch); url
+  GET  /tabs                            title, url (every tab, popups)      source (popups.patch), backstop
+  POST /tabs, /tabs/open                url; title (/tabs/open)             source (/tabs/open), backstop
+  POST /tabs/:id/navigate, /navigate,   url (a page-set fragment/query,     backstop
+       back, forward, refresh, wait,    a redirect target)
+       stats (+visitedUrls), /act
+  GET  /tabs/:id/links                  link text, href                     backstop
+  GET  /tabs/:id/images                 alt, src, a page's data: src        backstop (dataUrl held out only when
+                                                                            it is not the page's own src)
+  GET  /tabs/:id/downloads              filename, url (page-chosen)         backstop (dataBase64 held out)
+  GET  /tabs/:id/downloads/:d/content   Content-Disposition filename,       source (header: no backstop);
+                                        Content-Type (a blob's type)        the file's bytes are not masked
+  POST /tabs/:id/evaluate               result, script error first line     backstop
+  POST /tabs/:id/extract                ref names (data), 422 + snapshot    backstop
+  POST /tabs/:id/fetch-current-resource download record                     backstop
+  POST /tabs/:id/solve-captcha,         url                                 backstop
+       /click-at (captcha plugin)
+  any 4xx error (safeError first line,  a Playwright message quoting a      backstop
+  handleRouteError)                     selector/text, page_changed url
+  the server's log (journal of the       urls, download names, errors        log() masks every Luhn-valid card
+  agent's own uid)                      quoting the page                    number (no page, so no guard)
+  console messages, dialog text         not returned by any route (the      -
+                                        reporter only counts them)
+  GET  /sessions/:u/traces/:f           a trace zip (DOM, screenshots)      not masked: tracing is chosen at
+                                                                            session creation, and vault fills
+                                                                            refuse a traced session
+  vault-frames plugin routes            fill results (no values), origins   left out on purpose: the vault
+                                                                            tool's own channel
+
+Residual by design: the vault-frames routes are unguarded, so anyone holding
+the access key can read a filled field there (the agent's tools reach only the
+vault tool's own scripts; the key must stay out of the agent's shell); and a
+value a fill wrote into a document it could not track (taint) is unknown, so
+it cannot be masked anywhere; and a download's bytes (a page can save a filled
+value as a file the agent then reads) are not masked. Written values are kept
+per browser context (mask.js), so they stay masked after their tab closes.
+The log scrub matches groups split by spaces, dashes, %20 or + only.
+The content route's Content-Type only drops a type with 4-digit runs (a
+page-chosen alphabetic type passes; no agent tool reads that route). A page
+can hand out a value in pieces too small to mask (4 digits per evaluate).
+
 Not upstream.
 
 diff --git a/server.js b/server.js
-index ce51d73..d5e06f7 100644
+index ce51d73..f457527 100644
 --- a/server.js
 +++ b/server.js
 @@ -116,6 +116,51 @@ reporter.startWatchdog(30_000, () => {
@@ -54,11 +114,11 @@ index ce51d73..d5e06f7 100644
 +  }
 +  return take(options);
 +}
-+async function captureText(page, text) {
++async function captureText(page, text, options = {}) {
 +  let out = text;
 +  for (const guard of captureGuards) {
 +    if (!guard.text || typeof out !== 'string' || !out) continue;
-+    try { out = await guard.text(page, out); } catch (err) {
++    try { out = await guard.text(page, out, options); } catch (err) {
 +      throw new CaptureRefusedError(`snapshot refused: ${err.message}`);
 +    }
 +  }
@@ -75,7 +135,169 @@ index ce51d73..d5e06f7 100644
  // --- Shared auth middleware ---
  const authMiddleware = () => requireAuth(CONFIG);
  
-@@ -1790,6 +1835,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
+@@ -128,6 +173,22 @@ const {
+ } = await initMetrics({ enabled: CONFIG.prometheusEnabled });
+ 
+ // --- Structured logging ---
++// hyperhermes (capture-guard.patch): the server's log lines carry page text too (urls with a
++// page-set fragment, download names, Playwright errors quoting the page) and land in the journal of
++// the agent's own uid. The guards need a page and are async; the log is neither: any card number
++// (13-19 digits, Luhn-valid, grouped by spaces, dashes, %20 or +) becomes the mask instead.
++function luhnValid(digits) {
++  let sum = 0;
++  for (let i = 0; i < digits.length; i++) {
++    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
++    if (i % 2) { d *= 2; if (d > 9) d -= 9; }
++    sum += d;
++  }
++  return sum % 10 === 0;
++}
++function scrubCardNumbers(line) {
++  return line.replace(/\d(?:(?:[ -]|%20|\+)?\d){12,18}/g, (m) => (luhnValid(m.replace(/%20/g, '').replace(/\D/g, '')) ? '••••' : m));
++}
+ function log(level, msg, fields = {}) {
+   const entry = {
+     ts: new Date().toISOString(),
+@@ -135,7 +196,7 @@ function log(level, msg, fields = {}) {
+     msg,
+     ...fields,
+   };
+-  const line = JSON.stringify(entry);
++  const line = scrubCardNumbers(JSON.stringify(entry));
+   if (level === 'error') {
+     process.stderr.write(line + '\n');
+   } else {
+@@ -197,6 +258,129 @@ app.use('/tabs/:tabId', fly.replayMiddleware(log));
+ // so each key gates a distinct surface. When unset, behavior is unchanged.
+ app.use(accessKeyMiddleware(CONFIG));
+ 
++// hyperhermes (capture-guard.patch): the backstop of the capture guards for page text in any JSON
++// answer. Every JSON body a route sends for a user (req userId, or /sessions/:userId) passes the text
++// guards of every live page of that user's session before it leaves (a value filled in one tab and
++// mirrored by another, a 3-D Secure popup, is masked too): titles, urls (a page sets its own fragment
++// or query), element text and names, link texts, image alts and srcs, download filenames, error
++// messages that quote the page (a 422 listing matches, a script error's first line), evaluate
++// results. A tab route is refused only by its own tab's guards (as its snapshot is); the tab list and
++// the session routes by any. Left out: the vault-frames plugin's own routes (the vault tool's channel:
++// fill scripts that return no values, frame origins) and the server's base64 payloads (a
++// screenshot's data, a download's dataBase64, an image's fetched dataUrl), which skip the text pass.
++// A refusal answers 409 capture_refused instead of the body. The routes and fields, and the explicit
++// masks at their source: the table in capture-guard.patch's header.
++const CAPTURE_UNGUARDED_ROUTES = /^\/tabs\/[^/]+\/vault-(?:evaluate|mark|frames(?:\/[^/]+\/evaluate)?)\/?$/;
++function sessionPagesFor(userId) {
++  const pages = [];
++  if (userId === undefined || userId === null || userId === '') return pages;
++  const session = sessions.get(normalizeUserId(userId));
++  if (!session) return pages;
++  for (const group of session.tabGroups.values()) {
++    for (const tabState of group.values()) {
++      if (tabState?.page && !tabState.page.isClosed()) pages.push(tabState.page);
++    }
++  }
++  return pages;
++}
++// `strict`: the tab route's own page (null: every page) is fully strict; the other pages' guards run
++// lenient (mask.js): one whose fill could not be tracked masks the values it knows instead of
++// refusing, so it refuses its own captures, not every other tab's answers.
++async function captureTextAll(pages, text, strict = null) {
++  let out = text;
++  for (const page of pages) {
++    // lenient: a tab whose fill could not be tracked still masks the values it recorded (and a tab
++    // mid-fill refuses, briefly), instead of refusing every other tab's answers.
++    out = await captureText(page, out, { lenient: strict !== null && page !== strict });
++  }
++  return out;
++}
++const BASE64_PAYLOAD = /^[A-Za-z0-9+/=\s]+$/;
++const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+(?:;[^,;]*)*;base64,[A-Za-z0-9+/=\s]+$/i;
++// The server's own binary payloads, by path from the body's top (a page's evaluate result sits under
++// `result`, so a page cannot name one): they skip the text pass and are put back unchanged.
++function binaryPaths(body) {
++  const paths = [['screenshot', 'data']];
++  (Array.isArray(body.downloads) ? body.downloads : []).forEach((_, i) => paths.push(['downloads', i, 'dataBase64']));
++  (Array.isArray(body.images) ? body.images : []).forEach((_, i) => paths.push(['images', i, 'dataUrl']));
++  return paths;
++}
++async function captureBody(pages, body, strict = null) {
++  if (!body || typeof body !== 'object' || !pages.length || !captureGuards.some((g) => g.text)) return body;
++  // (what res.json would send: toJSON applied, functions and undefined dropped)
++  const copy = JSON.parse(JSON.stringify(body));
++  const held = [];
++  for (const path of binaryPaths(copy)) {
++    const parent = path.slice(0, -1).reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), copy);
++    const key = path[path.length - 1];
++    const v = parent && typeof parent === 'object' ? parent[key] : undefined;
++    // (an image's data: src is the page's own text, its src beside it: masked as text, not held)
++    const binary = key === 'dataUrl' ? (v !== parent.src && IMAGE_DATA_URL) : BASE64_PAYLOAD;
++    if (binary && typeof v === 'string' && v.length > 256 && binary.test(v)) { held.push([path, v]); parent[key] = ''; }
++  }
++  let out;
++  try { out = JSON.parse(await captureTextAll(pages, JSON.stringify(copy), strict)); } catch (err) {
++    if (err instanceof CaptureRefusedError) throw err;
++    throw new CaptureRefusedError('response refused: page text in it could not be masked');
++  }
++  for (const [path, v] of held) {
++    const parent = path.slice(0, -1).reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), out);
++    if (parent && typeof parent === 'object') parent[path[path.length - 1]] = v;
++  }
++  return out;
++}
++// Does the body hold anything a page could have put there? An answer whose top-level fields are only
++// flags, small counts and the server's own ids ({ ok: true } of a type, press, scroll or DELETE) does
++// not: it is sent as is, so a page whose fill could not be tracked (every capture refused until it
++// navigates) still gets its keystrokes and cleanup acknowledged. Only the top level is exempt: below
++// it (an evaluate result, extract data, a tab list) every string and every number counts, whatever
++// its key (a page can name a key `id`, or split a card number into small numbers).
++const SERVER_KEYS = new Set(['tabId', 'targetId', 'listItemId', 'sessionKey', 'code', 'recovery', 'mimeType', 'via', 'profile', 'engine', 'format', 'id', 'downloadId']);
++function carriesPageText(value, key, depth = 0) {
++  if (depth > 64) return true;
++  const top = depth === 1 && typeof key === 'string';
++  if (typeof value === 'string') return value !== '' && !(top && SERVER_KEYS.has(key));
++  if (typeof value === 'number') return !top || (!SERVER_KEYS.has(key) && Math.abs(value) >= 1e7);
++  if (Array.isArray(value)) return value.some((v) => carriesPageText(v, key, depth + 1));
++  if (value && typeof value === 'object') return Object.entries(value).some(([k, v]) => carriesPageText(v, k, depth + 1));
++  return false;
++}
++app.use((req, res, next) => {
++  if (CAPTURE_UNGUARDED_ROUTES.test(req.path)) return next();
++  const send = res.json.bind(res);
++  let pending = false;
++  res.json = (body) => {
++    if (pending) {
++      log('warn', 'second response while the first was being masked: dropped', { reqId: req.reqId, path: req.path });
++      return res;
++    }
++    // Read when the route answers: a route's own body parser (evaluate) has run by then.
++    const userId = req.body?.userId ?? req.query?.userId ?? (/^\/sessions\/([^/]+)/.exec(req.path) || [])[1];
++    const pages = res.headersSent ? [] : sessionPagesFor(userId);
++    // A tab route's (or a legacy route's targetId) own page is the strict one, if it is still there.
++    const tabId = (/^\/tabs\/([^/]+)\//.exec(req.path) || [])[1] || req.body?.targetId || req.query?.targetId;
++    const session = tabId && sessions.get(normalizeUserId(userId));
++    const own = session && findTab(session, decodeURIComponent(String(tabId)))?.tabState?.page;
++    const strict = own && pages.includes(own) ? own : null;
++    if (!pages.length || !body || typeof body !== 'object' || !captureGuards.some((g) => g.text) || !carriesPageText(body)) return send(body);
++    pending = true;
++    const status = res.statusCode;
++    captureBody(pages, body, strict).then((out) => {
++      pending = false;
++      if (!res.headersSent) send(res.status(status) && out);
++    }, (err) => {
++      pending = false;
++      if (res.headersSent) return;
++      // The request itself ran (a click clicked): only its answer is withheld.
++      const why = err instanceof CaptureRefusedError ? err.message : `response refused: ${err?.message || err}`;
++      res.status(409);
++      send({ error: `${why} (the request ran; its answer is withheld)`, code: 'capture_refused', retryable: false });
++    }).catch((err) => log('error', 'masked response failed', { reqId: req.reqId, error: err?.message }));
++    return res;
++  };
++  next();
++});
++
+ const ALLOWED_URL_SCHEMES = ['http:', 'https:'];
+ 
+ // Accessible control roles are defined in lib/interactive-roles.js.
+@@ -1790,6 +1974,10 @@ function handleRouteError(err, req, res, extraFields = {}) {
    if (tabId) {
      pluginEvents.emit('tab:error', { userId, tabId, error: err, ...sentryContext });
    }
@@ -86,7 +308,7 @@ index ce51d73..d5e06f7 100644
    if (isPageCrashedError(err)) {
      if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
      return res.status(410).json({ error: 'Page crashed. Open a new tab.', code: 'page_crashed', retryable: true, recovery: 'create_new_tab', ...extraFields });
-@@ -3069,7 +3118,8 @@ async function getAriaSnapshot(page) {
+@@ -3069,7 +3257,8 @@ async function getAriaSnapshot(page) {
  // Returns null when the target still matches (proceed), or a structured
  // mismatch result (with a fresh annotated snapshot) when it no longer does.
  async function semanticTargetMismatchResult(tabState, ref, expectedRole, expectedAccessibleName) {
@@ -96,7 +318,7 @@ index ce51d73..d5e06f7 100644
    tabState.refs = await refreshTabRefs(tabState, { reason: 'semantic_precondition' });
    const current = tabState.refs.get(ref);
    const roleMatches = !expectedRole || current?.role === expectedRole;
-@@ -3090,7 +3140,8 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
+@@ -3090,7 +3279,8 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
        ...(expectedRole ? { role: expectedRole } : {}),
        ...(expectedAccessibleName !== undefined ? { accessibleName: expectedAccessibleName } : {}),
      },
@@ -106,7 +328,7 @@ index ce51d73..d5e06f7 100644
      url: tabState.page.url(),
      snapshot,
      refsCount: tabState.refs.size,
-@@ -3163,7 +3214,9 @@ async function getRefAnnotations(page, refs) {
+@@ -3163,7 +3353,9 @@ async function getRefAnnotations(page, refs) {
        // Element may have disappeared — skip silently
      }
    }
@@ -117,7 +339,7 @@ index ce51d73..d5e06f7 100644
  }
  
  function actionableName(value) {
-@@ -4464,7 +4517,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4464,7 +4656,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -126,7 +348,7 @@ index ce51d73..d5e06f7 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        if (req.query.annotateScreenshot === 'true') {
-@@ -4498,7 +4551,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4498,7 +4690,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        
        // Google SERP fast path -- DOM extraction instead of ariaSnapshot
        if (isGoogleSerp(pageUrl)) {
@@ -136,7 +358,7 @@ index ce51d73..d5e06f7 100644
          tabState.refs = googleRefs;
          tabState.lastSnapshot = googleSnapshot;
          snapshotBytes.labels('google_serp').observe(Buffer.byteLength(googleSnapshot, 'utf8'));
-@@ -4514,7 +4568,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4514,7 +4707,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
            nextOffset: win.nextOffset,
          };
          if (req.query.includeScreenshot === 'true') {
@@ -145,7 +367,7 @@ index ce51d73..d5e06f7 100644
            response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
          }
          if (req.query.annotateScreenshot === 'true') {
-@@ -4524,8 +4578,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4524,8 +4717,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        }
        
        tabState.refs = await refreshTabRefs(tabState, { reason: 'snapshot' });
@@ -156,7 +378,7 @@ index ce51d73..d5e06f7 100644
        let annotatedYaml = annotateAriaSnapshotRefs(ariaYaml || '', tabState.refs);
        
        tabState.lastSnapshot = annotatedYaml;
-@@ -4545,7 +4599,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
+@@ -4545,7 +4738,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
        };
  
        if (req.query.includeScreenshot === 'true') {
@@ -165,7 +387,7 @@ index ce51d73..d5e06f7 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        if (req.query.annotateScreenshot === 'true') {
-@@ -4618,8 +4672,10 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
+@@ -4618,8 +4811,10 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
      // manufacture site-specific candidates.
      const result = await withUserLimit(userId, () => withTimeout((async () => {
        const url = tabState.page.url();
@@ -178,7 +400,7 @@ index ce51d73..d5e06f7 100644
      })(), requestTimeoutMs(), 'ax'));
      log('info', 'ax', { reqId: req.reqId, tabId: req.params.tabId, url: result.url, snapshotLen: result.snapshot?.length });
      res.json(result);
-@@ -4689,10 +4745,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
+@@ -4689,10 +4884,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
      const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
        const { tabState } = found;
        tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
@@ -194,7 +416,7 @@ index ce51d73..d5e06f7 100644
        };
      }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
      res.json(result);
-@@ -4765,11 +4824,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
+@@ -4765,11 +4963,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
      if (!found) return tabNotFoundResponse(res, req.params.tabId);
      session.lastAccess = Date.now();
  
@@ -209,7 +431,41 @@ index ce51d73..d5e06f7 100644
      if (!table) return res.status(404).json({ error: 'Rendered table not found or unavailable' });
      res.json({ url: found.tabState.page.url(), ...table });
    } catch (err) {
-@@ -7010,9 +7070,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
+@@ -6814,10 +7013,9 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
+       downloadUrl: (downloadId) => `/tabs/${encodeURIComponent(req.params.tabId)}/downloads/${encodeURIComponent(downloadId)}/content?userId=${encodeURIComponent(userId)}`,
+     });
+ 
+-    if (consume) {
+-      await clearTabDownloads(tabState);
+-    }
+-
++    // hyperhermes (capture-guard.patch): cleared once the (masked) answer went out, not before: a
++    // refused answer must not lose the listing.
++    if (consume) res.once('finish', () => { if (res.statusCode < 400) clearTabDownloads(tabState).catch(() => {}); });
+     res.json({ tabId: req.params.tabId, downloads });
+   } catch (err) {
+     failuresTotal.labels(classifyError(err), 'downloads').inc();
+@@ -6865,11 +7063,16 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
+     if (!found) return tabNotFoundResponse(res, req.params.tabId);
+     const result = await readDownloadContent(found.tabState, req.params.downloadId, userId);
+     if (!result) return res.status(404).json({ error: 'Download not found' });
+-    const filename = sanitizeFilename(result.record.filename || result.record.suggestedFilename);
++    // hyperhermes (capture-guard.patch): the page chose the name (a download attribute, a blob's
++    // name): through the capture guards of the user's pages, like the listing's JSON.
++    const filename = sanitizeFilename(await captureTextAll(sessionPagesFor(userId), sanitizeFilename(result.record.filename || result.record.suggestedFilename)));
+     res.set({
+-      'Content-Type': result.record.mimeType || 'application/octet-stream',
++      // (the type is page-chosen too, a blob's: only a plain type/subtype without digit runs)
++      'Content-Type': /^[\w.+-]{1,64}\/[\w.+-]{1,64}$/.test(result.record.mimeType || '') && !/\d{4}/.test(result.record.mimeType)
++        ? result.record.mimeType : 'application/octet-stream',
+       'Content-Length': String(result.data.length),
+-      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
++      // (the plain form ASCII only: a header must be latin1, and the mask is not)
++      'Content-Disposition': `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+       'Cache-Control': 'no-store',
+     });
+     return res.send(result.data);
+@@ -7010,9 +7213,12 @@ app.get('/tabs/:tabId/screenshot', async (req, res) => {
      session.lastAccess = Date.now();
      
      const { tabState } = found;
@@ -223,7 +479,20 @@ index ce51d73..d5e06f7 100644
      res.send(buffer);
    } catch (err) {
      log('error', 'screenshot failed', { reqId: req.reqId, error: err.message });
-@@ -8486,7 +8549,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8229,8 +8435,10 @@ app.post('/tabs/open', async (req, res) => {
+       ok: true,
+       targetId: tabId,
+       tabId,
+-      url: page.url(),
+-      title: await page.title().catch(() => '')
++      // hyperhermes (capture-guard.patch): url and title are page text (a fragment the page set,
++      // document.title): through the capture guards at their source.
++      url: await captureText(page, page.url()),
++      title: await captureText(page, await page.title().catch(() => '')),
+     });
+   } catch (err) {
+     log('error', 'openclaw tab open failed', { reqId: req.reqId, error: err.message });
+@@ -8486,7 +8694,7 @@ app.get('/snapshot', async (req, res) => {
        const win = windowSnapshot(tabState.lastSnapshot, offset);
        const response = { ok: true, format: 'aria', targetId, url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
        if (req.query.includeScreenshot === 'true') {
@@ -232,7 +501,7 @@ index ce51d73..d5e06f7 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -8496,7 +8559,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8496,7 +8704,8 @@ app.get('/snapshot', async (req, res) => {
      
      // Google SERP fast path
      if (isGoogleSerp(pageUrl)) {
@@ -242,7 +511,7 @@ index ce51d73..d5e06f7 100644
        tabState.refs = googleRefs;
        tabState.lastSnapshot = googleSnapshot;
        tabState.lastStructure = null;
-@@ -8510,7 +8574,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8510,7 +8719,7 @@ app.get('/snapshot', async (req, res) => {
          hasMore: win.hasMore, nextOffset: win.nextOffset,
        };
        if (req.query.includeScreenshot === 'true') {
@@ -251,7 +520,7 @@ index ce51d73..d5e06f7 100644
          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
        }
        return res.json(response);
-@@ -8518,8 +8582,8 @@ app.get('/snapshot', async (req, res) => {
+@@ -8518,8 +8727,8 @@ app.get('/snapshot', async (req, res) => {
      
      tabState.refs = await buildRefs(tabState.page);
      
@@ -262,7 +531,7 @@ index ce51d73..d5e06f7 100644
      let annotatedYaml = ariaYaml || '';
      if (annotatedYaml && tabState.refs.size > 0) {
        const refsByKey = new Map();
-@@ -8563,7 +8627,7 @@ app.get('/snapshot', async (req, res) => {
+@@ -8563,7 +8772,7 @@ app.get('/snapshot', async (req, res) => {
      };
  
      if (req.query.includeScreenshot === 'true') {
@@ -271,7 +540,7 @@ index ce51d73..d5e06f7 100644
        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
      }
  
-@@ -8937,6 +9001,13 @@ const pluginCtx = {
+@@ -8937,6 +9146,13 @@ const pluginCtx = {
    destroyTimedOutTab,
    tabNotFoundResponse,
    handleRouteError,

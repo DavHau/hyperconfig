@@ -178,7 +178,108 @@ def server_routes_masked(page, fid):
     page.evaluate(T, "(() => { document.title = 'Order 4242 4242 4242 4242'; return 1; })()", secret=False)
     ax = get("ax")
     check("••••" in ax.get("title", ""), "GET ax masks a card number in the page title")
+    page_text_routes_masked(page, base, s, q)
     page.evaluate(T, "(() => { document.title = 'hosted checkout'; return 1; })()", secret=False)
+
+
+def page_text_routes_masked(page, base, s, q):
+    """Every other route that hands out page text (the table in capture-guard.patch's header): the shop
+    page (it cannot read the card frame; the test writes the TEST card number it knows) mirrors the
+    filled number into its title, url fragment, element text, a link, an image's alt, a download's
+    name and an evaluate result, and opens a second tab on a url holding it. Each answer must show
+    the mask or no number at all. Every path is checked (and printed) before the first failure
+    stops the run, so a run against an unguarded server lists all of them."""
+    failed = []
+
+    def soft(cond, what):
+        print(("PASS " if cond else "FAIL ") + what, flush=True)
+        if not cond:
+            failed.append(what)
+
+    h = bc._auth_headers()
+    tab = s["tab_id"]
+
+    def req(method, path, what, **kw):
+        r = requests.request(method, f"{base}{path}", headers=h, timeout=60, **kw)
+        print(f"--- {method} {path} -> {r.status_code} {r.text[:400]}", flush=True)
+        # (a url carries the number with %20 or + between groups: compared without separators)
+        flat = r.text.replace("%20", "").replace("+", "").replace(" ", "").replace("-", "")
+        soft(clean(r.text) and CARD["card_number"] not in flat, f"{what} carries no card value")
+        try:
+            return r, r.json()
+        except ValueError:
+            return r, {}
+
+    url0 = page.evaluate(T, "location.href", secret=False)
+    num = CARD["card_number"]
+    grouped = " ".join(num[i:i + 4] for i in range(0, 16, 4))
+    page.evaluate(T, "(() => { document.title = 'Order " + grouped + "'; history.replaceState(null, '', '#card-" + num + "');"
+                     " for (const t of ['Pick " + grouped + "', 'Pick " + grouped + " again']) { const d = document.createElement('div');"
+                     " d.className = 'dup'; d.textContent = t; document.body.appendChild(d); }"
+                     " const a = document.createElement('a'); a.className = 'dup'; a.href = 'http://127.0.0.1:8765/#" + num + "';"
+                     " a.textContent = 'Receipt " + grouped + "'; document.body.appendChild(a);"
+                     " const i = document.createElement('img'); i.className = 'dup'; i.alt = 'Card " + grouped + "'; i.src = '/x-" + num + ".png';"
+                     " document.body.appendChild(i); return 1; })()", secret=False)
+
+    # agent-actions.patch: click by text with two matches lists them (their text) in a 422.
+    r, out = req("POST", f"/tabs/{tab}/click", "a click by ambiguous text (422 listing the matches)", json={**q, "text": "Pick"})
+    soft(r.status_code == 422 and out.get("code") == "text_not_matched" and "••••" in out.get("error", ""),
+         "the ambiguous-click 422 lists the matches with the number masked")
+    # GET /tabs: title and url (the fragment the page set).
+    r, out = req("GET", "/tabs", "GET /tabs", params=q)
+    mine = [t for t in out.get("tabs") or [] if t.get("tabId") == tab]
+    soft(len(mine) == 1 and "••••" in mine[0].get("title", "") and "••••" in mine[0].get("url", ""),
+         "GET /tabs masks the number in the tab's title and url")
+    # The url in a tab route's answer (stats, snapshot), link texts and hrefs, image alts and srcs.
+    r, out = req("GET", f"/tabs/{tab}/stats", "GET stats", params=q)
+    soft("••••" in out.get("url", ""), "GET stats masks the number in the url")
+    r, out = req("GET", f"/tabs/{tab}/links", "GET links", params={**q, "limit": "200"})
+    soft(any("••••" in ln.get("text", "") for ln in out.get("links") or []), "GET links masks the number in a link's text")
+    r, out = req("GET", f"/tabs/{tab}/images", "GET images", params=q)
+    soft(any("••••" in im.get("alt", "") for im in out.get("images") or []), "GET images masks the number in an image's alt")
+    # evaluate (browser_console's route): a script reading the title back.
+    r, out = req("POST", f"/tabs/{tab}/evaluate", "POST evaluate reading the title", json={**q, "expression": "document.title"})
+    soft("••••" in str(out.get("result", "")), "POST evaluate masks the number in its result")
+    # ... also under a key the server uses for its own ids, and split into small numbers (masked
+    # digits are no JSON number: the answer is refused, 409 capture_refused; either way no number)
+    r, out = req("POST", f"/tabs/{tab}/evaluate", "POST evaluate returning {id, code, groups}",
+                 json={**q, "expression": "({id: " + num + ", code: document.title, groups: [" + grouped.replace(" ", ",") + "]})"})
+    res = out.get("result") or {}
+    soft((r.status_code == 409 and out.get("code") == "capture_refused")
+         or (isinstance(res, dict) and "••••" in str(res.get("code", "")) and num not in json.dumps(res)),
+         "POST evaluate masks or refuses the number under server-like keys and as small numbers")
+    # A download the page names after the number: the listing and the content route's header.
+    page.evaluate(T, "(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['receipt']));"
+                     " a.download = 'receipt-" + num + ".txt'; document.body.appendChild(a); a.click(); a.remove(); return 1; })()",
+                  secret=False)
+    dl, lst = [], None
+    deadline = time.monotonic() + 15
+    while lst is None or (time.monotonic() < deadline and not dl):
+        lst = requests.get(f"{base}/tabs/{tab}/downloads", params=q, headers=h, timeout=60)
+        dl = [d for d in (lst.json().get("downloads") or []) if "receipt" in str(d.get("filename"))]
+        if not dl:
+            time.sleep(0.5)
+    print(f"--- GET downloads -> {lst.status_code} {lst.text[:400]}", flush=True)
+    soft(len(dl) == 1 and clean(lst.text) and "••••" in dl[0].get("filename", ""),
+         "GET downloads masks the number in a page-named download's filename")
+    if dl:
+        c = requests.get(f"{base}/tabs/{tab}/downloads/{dl[0]['id']}/content", params=q, headers=h, timeout=60)
+        cd = c.headers.get("Content-Disposition", "")
+        print(f"--- GET downloads/content -> {c.status_code} Content-Disposition: {cd}", flush=True)
+        soft(c.status_code == 200 and num not in cd and "4242" not in cd.replace("%E2%80%A2", ""),
+             "the download's Content-Disposition carries no card value")
+    # POST /tabs/open and a navigate of that second tab: their urls (and title) hold the number.
+    r, out = req("POST", "/tabs/open", "POST /tabs/open", json={**q, "url": f"http://127.0.0.1:8765/actions#card-{num}"})
+    second = out.get("tabId")
+    soft(r.status_code == 200 and "••••" in out.get("url", ""), "POST /tabs/open masks the number in the new tab's url")
+    if second:
+        r, out = req("POST", f"/tabs/{second}/navigate", "POST navigate", json={**q, "url": f"http://127.0.0.1:8765/actions-done#to-{grouped}"})
+        soft(r.status_code == 200 and "••••" in out.get("url", ""), "POST navigate masks the number in the url it answers")
+        req("DELETE", f"/tabs/{second}", "DELETE the second tab", params=q)
+
+    page.evaluate(T, "(() => { document.querySelectorAll('.dup').forEach((e) => e.remove());"
+                     " history.replaceState(null, '', " + json.dumps(url0) + "); return 1; })()", secret=False)
+    check(not failed, f"every route with page text masks the number ({len(failed)} did not: {failed})")
 
 
 def checkout(shop, processor):

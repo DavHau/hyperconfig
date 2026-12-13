@@ -4,7 +4,8 @@ What the agent-action tools need from the server (hermes' camofox plugin,
 - POST /tabs/:tabId/click takes `text` (with `exact`, `nth`) besides ref and
   selector: the visible element showing that text (Playwright getByText,
   visible only), in the page first, then its frames. More than one match
-  without nth, or none, is a 422 text_not_matched that lists the matches.
+  without nth, or none, is a 422 text_not_matched that lists the matches
+  (their text through the capture guards, ./capture-guard.patch).
 - POST /tabs/:tabId/wait takes `text`: polls (250 ms) until the text is
   visible in the page or a frame, at most `timeout` (cap 60 s); answers
   found and waitedMs.
@@ -18,10 +19,10 @@ What the agent-action tools need from the server (hermes' camofox plugin,
 Not upstream.
 
 diff --git a/server.js b/server.js
-index cd48658..122d788 100644
+index f457527..af97edf 100644
 --- a/server.js
 +++ b/server.js
-@@ -336,6 +336,14 @@ async function fillLocator(locator, text) {
+@@ -475,6 +475,14 @@ async function fillLocator(locator, text) {
  function safeError(err) {
    if (CONFIG.nodeEnv === 'production') {
      log('error', 'internal error', { error: err.message, stack: err.stack });
@@ -36,7 +37,7 @@ index cd48658..122d788 100644
      return 'Internal server error';
    }
    return err.message;
-@@ -3146,6 +3154,47 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
+@@ -3287,6 +3295,49 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
    };
  }
  
@@ -76,7 +77,9 @@ index cd48658..122d788 100644
 +      const box = await el.boundingBox({ timeout: 500 }).catch(() => null);
 +      shown.push(`nth ${i}: ${tag} ${JSON.stringify(label)}${box ? ` at y ${Math.round(box.y)}` : ''}`);
 +    }
-+    throw new TextMatchError(`${count} visible elements show ${JSON.stringify(needle)}; pass nth (0-based, -1 the last) or exact text. ${shown.join('; ')}${count > 6 ? '; ...' : ''}`);
++    // The matches' own text is the page's (a filled field mirrored into a label): through the capture
++    // guards before it goes into the error (capture-guard.patch).
++    throw new TextMatchError(await captureText(page, `${count} visible elements show ${JSON.stringify(needle)}; pass nth (0-based, -1 the last) or exact text. ${shown.join('; ')}${count > 6 ? '; ...' : ''}`));
 +  }
 +  throw new TextMatchError(`No visible element shows ${JSON.stringify(needle)}${exact ? ' exactly' : ''}. Check the snapshot's wording, or scroll it into view.`);
 +}
@@ -84,7 +87,7 @@ index cd48658..122d788 100644
  function refToLocator(page, ref, refs) {
    const info = refs.get(ref);
    if (!info) return null;
-@@ -4880,13 +4929,30 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
+@@ -5024,13 +5075,30 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
   */
  app.post('/tabs/:tabId/wait', async (req, res) => {
    try {
@@ -116,7 +119,7 @@ index cd48658..122d788 100644
      const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
      
      res.json({ ok: true, ready });
-@@ -4972,7 +5038,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -5116,7 +5184,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
    const tabId = req.params.tabId;
    
    try {
@@ -125,7 +128,7 @@ index cd48658..122d788 100644
      const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
        ? expectedRoleInput.trim().toLowerCase()
        : undefined;
-@@ -4989,8 +5055,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -5133,8 +5201,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
      tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
      
      const hasCoordinates = coordinates && Number.isFinite(Number(coordinates.x)) && Number.isFinite(Number(coordinates.y));
@@ -137,7 +140,7 @@ index cd48658..122d788 100644
      }
      const selectorErr = selectorValidationError(selector);
      if (selectorErr) throw invalidSelectorError(selectorErr);
-@@ -5158,6 +5225,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
+@@ -5302,6 +5371,9 @@ app.post('/tabs/:tabId/click', async (req, res) => {
            if (!locator) throw new StaleRefsError(ref, 'none', tabState.refs.size);
          }
          await doClick(locator, true);
@@ -147,7 +150,7 @@ index cd48658..122d788 100644
        } else {
          await doClick(selector, false);
        }
-@@ -7276,6 +7346,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
+@@ -7424,6 +7496,17 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
          code: 'evaluate_timeout', retryable: false, tabKept: true,
        });
      }

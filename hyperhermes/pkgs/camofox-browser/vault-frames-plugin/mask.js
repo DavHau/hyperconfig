@@ -53,6 +53,11 @@ const MIN_SEARCH = 8;
 const filled = new WeakMap();
 // page -> Set of the values the vault wrote (raw strings).
 const written = new WeakMap();
+// browser context -> Set of the values written into any of its pages: a value outlives the tab it was
+// filled in (a popup that closed after the payment, its opener holding a copy), so every page of
+// the context masks it in text.
+const contextWritten = new WeakMap();
+const contextOf = (page) => { try { return page.context(); } catch { return null; } };
 // pages with a vault script running: no capture until it is recorded.
 const filling = new WeakSet();
 // page -> count of vault scripts started: a capture that saw it change refuses itself.
@@ -89,6 +94,13 @@ function remember(page, v) {
   set.delete(v);
   set.add(v);
   while (set.size > MAX_VALUES) set.delete(set.values().next().value);
+  const ctx = contextOf(page);
+  if (!ctx) return;
+  let all = contextWritten.get(ctx);
+  if (!all) contextWritten.set(ctx, (all = new Set()));
+  all.delete(v);
+  all.add(v);
+  while (all.size > MAX_VALUES) all.delete(all.values().next().value);
 }
 
 // One screenshot at a time per page: two overlapping ones would save each other's mask as the style.
@@ -513,10 +525,18 @@ function maskSplitCard(text, card) {
   return found ? chars.join('') : text;
 }
 
-async function text(page, input) {
+async function text(page, input, { lenient = false } = {}) {
   // Mirrors in text are found by the values themselves; no element scan.
-  const alive = await tracked(page);
-  const values = new Set(written.get(page) || []);
+  // lenient (another tab's answer, server.js captureTextAll): a fill running here still refuses (its
+  // values are not recorded yet), but a document whose fill could not be tracked masks the values it
+  // recorded instead of refusing: its own captures stay refused (tracked() below, not lenient).
+  if (lenient && filling.has(page)) throw new Error('a vault fill is running in another tab; try again in a moment');
+  const alive = lenient ? (await prune(page)).filter((e) => !e.tainted) : await tracked(page);
+  const ctx = contextOf(page);
+  // Other tabs' values only when long enough to be searched for anywhere (a card number, 8+ chars):
+  // a short one (a month, a select's shown text) would mask every line ending in it everywhere.
+  const shared = [...((ctx && contextWritten.get(ctx)) || [])].filter((v) => cardDigits(v) || v.trim().length >= MIN_SEARCH);
+  const values = new Set([...(written.get(page) || []), ...shared]);
   if (!alive.length && !values.size) return input;
   for (const { handle } of alive) {
     const v = await handle.evaluate((e) => String(e.value));
@@ -531,10 +551,14 @@ async function text(page, input) {
       .replace(new RegExp(`("value":)${escape(JSON.stringify(v))}`, 'g'), `$1${JSON.stringify(MASK)}`);
     const card = cardDigits(v);
     if (card) {
-      // Wherever it appears, whatever the grouping.
-      out = maskSplitCard(out.replace(new RegExp(card.split('').join('[\\s-]*'), 'g'), MASK), card);
+      // Wherever it appears, whatever the grouping (a url's %20 or + between groups too).
+      out = maskSplitCard(out.replace(new RegExp(card.split('').join('(?:[\\s-]|%20|\\+)*'), 'g'), MASK), card);
     } else if (v.trim().length >= MIN_SEARCH) {
       out = out.split(v).join(MASK);
+      // and as it reads inside a JSON answer (server.js' backstop masks the serialized body): a value
+      // with a quote, backslash or control character is escaped there
+      const j = JSON.stringify(v).slice(1, -1);
+      if (j !== v) out = out.split(j).join(MASK);
     }
   }
   return out;
