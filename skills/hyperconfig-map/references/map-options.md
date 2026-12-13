@@ -26,7 +26,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
+- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -140,7 +140,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
+- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix

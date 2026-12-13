@@ -301,6 +301,11 @@
           comet = import ./modules/nixos/comet/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # The native Comet (hyper.comet.native) in a VM: built from source,
+          # the same front, egress filters and token, loopback answer gate.
+          comet-native = import ./modules/nixos/comet/native-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Tribler front: read/search allowlist, server-side API key.
           tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

@@ -45,6 +45,11 @@
 #     /var/lib/comet (disposable: Comet rebuilds it by searching again).
 #   - Resources: low priority, capped memory/CPU, --cgroups=disabled keeps
 #     the container's processes in the unit's cgroup.
+#   - `native` (off on som until the cut-over, ../../../docs/comet-native.md):
+#     no container; Comet built from source (../../../pkgs/comet) runs as
+#     the hardened unit `comet` of the same uid (./native.nix), listening
+#     on `backendPort` itself. Egress, tokens, front and the SQLite file
+#     (`home`/data/comet.db, the container's /app/data) are the same.
 {
   config,
   lib,
@@ -58,7 +63,7 @@ let
   # Container uids 1..65535 on the host; none has a socket outside the
   # container's network namespace.
   subIdStart = 1879113728; # 0x70010000, ../vault-ids.nix
-  unit = "podman-comet";
+  unit = if cfg.native then "comet" else "podman-comet";
   backend = "127.0.0.1:${toString cfg.backendPort}";
   vars = config.clan.core.vars.generators;
   pin = import ./image.nix;
@@ -66,7 +71,10 @@ let
   network = import ./network.nix { inherit (cfg) bitmagnetPort; };
 in
 {
-  imports = [ ../lan-front ];
+  imports = [
+    ../lan-front
+    ./native.nix
+  ];
 
   options.hyper.comet = {
     enable = lib.mkEnableOption "Comet, a Stremio/Nuvio add-on answering torrent streams from bitmagnet, on the LAN";
@@ -89,7 +97,12 @@ in
     backendPort = lib.mkOption {
       type = lib.types.port;
       default = 3345;
-      description = "Loopback port the container publishes Comet's 8000 on (pasta, as uid comet).";
+      description = "Loopback port Comet answers on for nginx: the container's published 8000 (pasta, as uid comet), natively Comet's own listener.";
+    };
+    native = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Run Comet natively (./native.nix: a hardened systemd unit of uid comet, built from source) instead of the podman container.";
     };
     bitmagnetPort = lib.mkOption {
       type = lib.types.port;
@@ -107,6 +120,11 @@ in
       home = cfg.home;
       createHome = true;
       homeMode = "0700";
+    }
+    # natively no user manager: false (not unset) so NixOS removes the
+    # container's linger and its user@ tree stops
+    // lib.optionalAttrs cfg.native { linger = false; }
+    // lib.optionalAttrs (!cfg.native) {
       # rootless podman needs a user manager and /run/user/<uid>
       linger = true;
       subUidRanges = [
@@ -148,8 +166,8 @@ in
 
     systemd.tmpfiles.rules = [ "d ${cfg.home}/data 0700 ${user} ${user} -" ];
 
-    virtualisation.podman.enable = true;
-    virtualisation.oci-containers.containers.comet = {
+    virtualisation.podman.enable = lib.mkIf (!cfg.native) true;
+    virtualisation.oci-containers.containers.comet = lib.mkIf (!cfg.native) {
       inherit (cfg) image;
       pull = "missing";
       podman.user = user;
@@ -163,7 +181,7 @@ in
       inherit (network) extraOptions;
     };
 
-    systemd.services.${unit} = {
+    systemd.services.${unit} = lib.mkIf (!cfg.native) {
       after = [ "bitmagnet.service" ];
       serviceConfig = {
         # The container's processes share this cgroup (--cgroups=disabled).
