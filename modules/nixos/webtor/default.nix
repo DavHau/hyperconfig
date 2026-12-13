@@ -71,6 +71,12 @@
 #     (webtor-session): the image's own lived in the container layer and
 #     changed on every recreate.
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
+#   - `native` (off on som until the cut-over, ../../../docs/webtor-native.md):
+#     the same services without podman, each a systemd unit of uid webtor
+#     built from source (../../../pkgs/webtor, ./native.nix). Everything
+#     above holds for it but the container parts: egress, datasets, front,
+#     tokens, provision and backup are shared; the database moves into
+#     this host's postgres.
 {
   config,
   lib,
@@ -88,7 +94,8 @@ let
   # Container uids 1..65535 (postgres, nginx, ... inside) on the host;
   # none of them has a socket outside the container's network namespace.
   subIdStart = 1879048192; # 0x70000000, ../vault-ids.nix
-  unit = "podman-webtor";
+  # the unit everything else hangs off (restarts, provision, backup)
+  unit = if cfg.native then "webtor-web-ui" else "podman-webtor";
   backend = "127.0.0.1:${toString cfg.backendPort}";
   vars = config.clan.core.vars.generators;
   front = import ./front.nix { inherit lib; } { inherit backend; };
@@ -154,9 +161,43 @@ let
   inContainer = pkgs.writeShellScript "webtor-exec" ''
     exec ${lib.getExe podman} exec -i webtor "$@"
   '';
+  # psql/pg_dump on web-ui's database as uid webtor (SQL on stdin; args
+  # without spaces, they pass through `su -c` in the container):
+  # inside the container its own postgres, natively this host's (peer).
+  pgBin = config.services.postgresql.finalPackage;
+  appPsql = pkgs.writeShellScript "webtor-psql" (
+    if cfg.native then
+      ''exec ${pgBin}/bin/psql -h /run/postgresql -d ${native.db.app} "$@"''
+    else
+      ''exec ${inContainer} su -s /bin/sh postgres -c "psql -d app $*"''
+  );
+  pgDump = pkgs.writeShellScript "webtor-pgdump" (
+    if cfg.native then
+      ''
+        set -eu
+        for d in ${native.db.app} ${native.db.vault}; do
+          ${pgBin}/bin/pg_dump -h /run/postgresql --format=custom "$d" > ${stateDir}/dump/"$d".pgdump.new
+          mv ${stateDir}/dump/"$d".pgdump.new ${stateDir}/dump/"$d".pgdump
+        done
+      ''
+    else
+      ''
+        set -eu
+        if ! ${lib.getExe podman} container exists webtor; then
+          echo "webtor-pgdump: container not running, keeping the last dump" >&2
+          exit 0
+        fi
+        ${inContainer} su -s /bin/sh postgres -c pg_dumpall > ${stateDir}/dump/all.sql.new
+        mv ${stateDir}/dump/all.sql.new ${stateDir}/dump/all.sql
+      ''
+  );
+  native = import ./native-names.nix;
 in
 {
-  imports = [ ../lan-front ];
+  imports = [
+    ../lan-front
+    ./native.nix
+  ];
 
   options.hyper.webtor = {
     enable = lib.mkEnableOption "Webtor self-hosted (torrent streaming) for the LAN, the hermes agents and pocket-id users";
@@ -221,6 +262,11 @@ in
         description = "Host loopback TCP ports the container reaches at its own 127.0.0.1 (pasta -T) and uid webtor may connect to on lo: the indexers' listeners.";
       };
     };
+    native = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Run Webtor's services natively (./native.nix: systemd units of uid webtor, packages built from source, this host's postgres) instead of the podman container.";
+    };
     agents = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -235,7 +281,7 @@ in
         message = "hyper.webtor.publicHost: DOMAIN is the public https name (a plain-http DOMAIN would put the session cookie on http).";
       }
       {
-        assertion = lib.hasSuffix "@${webUi.forImage}" cfg.image;
+        assertion = cfg.native || lib.hasSuffix "@${webUi.forImage}" cfg.image;
         message = "hyper.webtor.image moved: ./web-ui.nix rebuilds web-ui from the old image's commit and is mounted over the new image's. Move its rev, hashes and forImage to the web-ui commit the new image carries, or drop it if upstream's resolve stores the magnet before the file pick.";
       }
     ];
@@ -247,6 +293,8 @@ in
       home = cfg.home;
       createHome = true;
       homeMode = "0700";
+    }
+    // lib.optionalAttrs (!cfg.native) {
       # rootless podman needs a user manager and /run/user/<uid>
       linger = true;
       subUidRanges = [
@@ -330,8 +378,8 @@ in
       '';
     };
 
-    virtualisation.podman.enable = true;
-    virtualisation.oci-containers.containers.webtor = {
+    virtualisation.podman.enable = lib.mkIf (!cfg.native) true;
+    virtualisation.oci-containers.containers.webtor = lib.mkIf (!cfg.native) {
       inherit (cfg) image;
       pull = "missing";
       podman.user = user;
@@ -377,7 +425,7 @@ in
       ];
     };
 
-    systemd.services.${unit} = {
+    systemd.services.podman-webtor = lib.mkIf (!cfg.native) {
       requires = [
         "webtor-storage-data.service"
         "webtor-storage-state.service"
@@ -432,7 +480,9 @@ in
         for v in "$key" "$stremio"; do
           case "$v" in *[!0-9a-f-]*|"") echo "webtor-provision: malformed token" >&2; exit 1 ;; esac
         done
-        sql="SET log_min_error_statement = panic;
+        # (natively the role has it as its default: ./native.nix, webtor-db;
+        # SET needs a superuser)
+        sql="${lib.optionalString (!cfg.native) "SET log_min_error_statement = panic;"}
         INSERT INTO \"user\" (email) VALUES ('admin') ON CONFLICT (email) DO NOTHING;
         INSERT INTO access_token (token, user_id, name, scope)
           SELECT '$key', user_id, 'hermes-agents', '{api:read,api:write}' FROM \"user\" WHERE email = 'admin'
@@ -449,8 +499,8 @@ in
         )}"
         # web-ui migrates the schema at its first start: wait for the tables.
         for _ in $(seq 1 120); do
-          if ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -qtAc 'SELECT 1 FROM access_token, torznab_indexer LIMIT 0'" >/dev/null 2>&1; then
-            if printf '%s\n' "$sql" | ${inContainer} su -s /bin/sh postgres -c "psql -d app -v VERBOSITY=terse -v ON_ERROR_STOP=1 -q" >/dev/null 2>&1; then
+          if echo 'SELECT 1 FROM access_token, torznab_indexer LIMIT 0' | ${appPsql} -v ON_ERROR_STOP=1 -qtA >/dev/null 2>&1; then
+            if printf '%s\n' "$sql" | ${appPsql} -v VERBOSITY=terse -v ON_ERROR_STOP=1 -q >/dev/null 2>&1; then
               exit 0
             fi
             echo "webtor-provision: writing the rows failed (psql output suppressed)" >&2
@@ -470,22 +520,15 @@ in
       preBackupScript = "${config.systemd.package}/bin/systemctl start webtor-pgdump.service";
     };
     systemd.services.webtor-pgdump = {
-      description = "Webtor: pg_dumpall for the backup";
+      description = "Webtor: database dump for the backup";
       environment = podmanEnv;
+      after = lib.optional cfg.native "postgresql.service";
       serviceConfig = {
         Type = "oneshot";
         User = user;
         UMask = "0077";
       };
-      script = ''
-        set -eu
-        if ! ${lib.getExe podman} container exists webtor; then
-          echo "webtor-pgdump: container not running, keeping the last dump" >&2
-          exit 0
-        fi
-        ${inContainer} su -s /bin/sh postgres -c pg_dumpall > ${stateDir}/dump/all.sql.new
-        mv ${stateDir}/dump/all.sql.new ${stateDir}/dump/all.sql
-      '';
+      script = "${pgDump}";
     };
 
     # Egress: Mullvad only (uid rules + kill switch) on the crawler tunnel
@@ -502,6 +545,8 @@ in
     # Off the tunnel, uid webtor (pasta's sockets: everything the
     # container sends) gets nothing but the tunnel's resolver and the
     # replies of its published port: no LAN, no mesh, no host loopback.
+    # Native, it also dials its own services' loopback ports and postgres
+    # (./native-names.nix; ./native.nix gates who answers there).
     networking.nftables.tables.webtor-egress = {
       family = "inet";
       content = ''
@@ -513,6 +558,17 @@ in
           oifname "${tunnelIface}" accept
           ct state established,related accept
           ip daddr 127.0.0.153 meta l4proto { tcp, udp } th dport 53 accept
+          ${lib.optionalString cfg.native ''
+            oifname "lo" ip daddr 127.0.0.1 tcp dport { ${
+              lib.concatMapStringsSep ", " toString (
+                lib.attrValues native.ports
+                ++ [
+                  cfg.backendPort
+                  config.services.postgresql.settings.port
+                ]
+              )
+            } } accept
+          ''}
           ${lib.optionalString (cfg.torznab.loopbackPorts != [ ]) ''
             oifname "lo" ip daddr 127.0.0.1 tcp dport { ${
               lib.concatMapStringsSep ", " toString cfg.torznab.loopbackPorts

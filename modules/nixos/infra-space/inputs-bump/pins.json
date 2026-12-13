@@ -17,6 +17,12 @@
       "reason": "web-ui rebuilt from the commit the pinned self-hosted image carries (pin webtor) with the add-on resolve patch: it moves only with that image (default.nix asserts the image digest is web-ui.nix's forImage; set rev, hash, vendorHash and forImage to the new image's web-ui commit, or drop the patch once upstream has the fix)"
     },
     {
+      "id": "webtor-native",
+      "file": "pkgs/webtor/default.nix",
+      "follow": false,
+      "reason": "Webtor's services built from source (modules/nixos/webtor/native.nix), each at the commit the pinned self-hosted image (pin webtor) carries: it moves only with that image. On a move: for every component image the new tag's Dockerfile names, read its org.opencontainers.image.revision label (ghcr anonymous pull token, manifest, config blob) into pkgs/webtor/sources.json (rev, hash; vendorHash a placeholder, the build says the real one); in default.nix the self-hosted rev and hash, the vod/secure-token module commits (webtor-io/nginx-vod's Dockerfile) and web-ui's npmDepsHash; then nix build .#checks.x86_64-linux.webtor-packages and .#checks.x86_64-linux.webtor-native"
+    },
+    {
       "id": "comet",
       "file": "modules/nixos/comet/test.nix",
       "follow": false,

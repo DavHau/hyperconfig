@@ -315,10 +315,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
-- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/headwind-mdm/default.nix, m/tribler/default.nix, m/webtor/default.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/headwind-mdm/default.nix, m/tribler/default.nix, m/webtor/default.nix, m/webtor/native-test.nix
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
-- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/tribler/test.nix, m/webtor/test.nix
-- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/tribler/test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -524,8 +524,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix
-- modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix
-- modules/nixos/webtor/front.nix — Webtor's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves): <- m/webtor/default.nix, m/webtor/test.nix
+- modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix, m/webtor/native-test.nix
+- modules/nixos/webtor/front.nix — Webtor's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves): <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/webtor/native-names.nix — Names and loopback ports of the native Webtor services (./native.nix), shared with ./default.nix (egress table, provisi… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/native.nix
+- modules/nixos/webtor/native-test.nix — The native Webtor (./native.nix, `hyper.webtor.native`) in a VM (checks.x86_64-linux.webtor-native): <- flake.nix
+- modules/nixos/webtor/native.nix — Webtor without podman (`hyper.webtor.native`, ./default.nix): <- m/webtor/default.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
 - modules/nixos/webtor/web-ui.nix — Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted), built from the commit the pinned image carries, w… <- m/webtor/default.nix, m/webtor/test.nix
 - modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix
@@ -601,7 +604,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
-- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/test.nix, m/tribler/test.nix, m/webtor/test.nix
+- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…

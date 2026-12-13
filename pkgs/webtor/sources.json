@@ -1,0 +1,72 @@
+{
+  "content-prober": {
+    "rev": "273fb9939c3dd0a0f2835f3f28711e5a7dcdfcd0",
+    "hash": "sha256-o/C8gLIlGTpS12ASJ73a9iNFJAuXWI+M36gbdkvmSN4=",
+    "vendorHash": "sha256-/zajBLh4Re5HeKq2LxJ/EOSM1r0+lolKDmygsh1oAko="
+  },
+  "content-transcoder": {
+    "rev": "ca64a8094b41bb8bc689d67754d0b6a1c1ecfa2d",
+    "hash": "sha256-luqe4w6m/aAFx+F3QCg2HnJDOGvMu9Oa6lcPbBNYKoU=",
+    "vendorHash": "sha256-R/zMD/8ITtybB7/3lpwsN5E9sGC8bQR6ly2WW/n/DzM="
+  },
+  "external-proxy": {
+    "rev": "54cd2f75291a477f021b61bc84cda6e127f4cb3a",
+    "hash": "sha256-5hUpMa3W5Bby8yXn5Q7Cz45hZhPsDG0RxV9Vv/W8d0Q=",
+    "vendorHash": "sha256-cCvYdisUe+Cdm6OqhTi5LRYnrwkHiIlsWt14ZPz8FSE="
+  },
+  "magnet2torrent": {
+    "rev": "733d1efe207c85a6d2c47d3aee5c0f636f225db8",
+    "hash": "sha256-0NbI1Nd3yWBOXWtvT0ghqfFONmoMLKj9JTGH7GMGZ10=",
+    "vendorHash": "sha256-HjGkr9uCB9aJDLWgGSOSxqnwrBxp5dFaUtoK3QBJOlE="
+  },
+  "rest-api": {
+    "rev": "8187495860250bd5e7e89d2f7e49509eabf62441",
+    "hash": "sha256-CHRT2IkSCw9B4xVwjoPAsYOjAZ7T9XEJUmt0svA6rbw=",
+    "vendorHash": "sha256-0LwCOPHM1kFj131+34tGMSnigiQfVEZ6M8ezuA3e1UA="
+  },
+  "srt2vtt": {
+    "rev": "09b1dea865364dbb3874c919db1404e7b1640dfd",
+    "hash": "sha256-PTb2/CdssKc9zDJ7OQPmYk+hrz+Ki4fcUmNOEP/4/Ak=",
+    "vendorHash": "sha256-Lvpw8OaG3XNO7y5lJ6vQxUqctZePTaBMMRB+4Xs+I3c="
+  },
+  "subtitle-translate": {
+    "rev": "19f20cbb0604303aa8a136af77f8798508cec964",
+    "hash": "sha256-Rz4iizgr+DeFlUTkiuxbHQ4amUV6bprwqThYXJZu6uU=",
+    "vendorHash": "sha256-nZ96dfG2Jkx0rFSuEPkmBtw1mZBQK1xrQaUsFLYs6ug="
+  },
+  "torrent-archiver": {
+    "rev": "1fa9995e4eab450cb425fb4dbca5316302fd0ff4",
+    "hash": "sha256-dTVqtbbavOBMibbDgEWkbAIWpPIDhSgM1moJlOw55zQ=",
+    "vendorHash": "sha256-ULkqMCUsojitouNa6DB/gz78+pdKDv48HGrFtpQ7XlU="
+  },
+  "torrent-http-proxy": {
+    "rev": "d68cab7f3d864bcdc9854f906053d71d3a25af7a",
+    "hash": "sha256-FqFRGZ5WHZ+U+ZRi5g7NKxebsMT/pUlpSJNBH2x9LmE=",
+    "vendorHash": "sha256-l4D1StuyGLm09RRvfctK8BE380d2QxNpguoCKWQIT24="
+  },
+  "torrent-store": {
+    "rev": "ce0f91a48b8257e12437e6c5d165a2b09325a621",
+    "hash": "sha256-6p0Jni9MQ//A0jN/ZS8HneuMO4FPQDopSJG8pjV2O3k=",
+    "vendorHash": "sha256-7glq2nYFENbMmVbHTFbeEMcJEe6hCvk7opu3IwKc04g="
+  },
+  "torrent-web-seeder": {
+    "rev": "aaa96a28d008a5b6471db9868f4df50b918a5d3e",
+    "hash": "sha256-pDMp68xcnd1YOTBDhsBvYcd6iEGMSq2QmjEmW/hP2Qo=",
+    "vendorHash": "sha256-HlOBph6D8Wmwq9U4obXbd8oBncDflXcfDSjoxMsPUD4="
+  },
+  "torrent-web-seeder-cleaner": {
+    "rev": "0965d3fba1047ef46135636a5c53ac43d9059206",
+    "hash": "sha256-lgVOErYGtzjhe+7jYyVpsRPd5KxdO8bumutzERjiX2U=",
+    "vendorHash": "sha256-smzksZ4pVwOjYlq8PyL9zxRLx2EAjQYMHejHo2R/T9U="
+  },
+  "vault": {
+    "rev": "b8f14d6c99405a13084ce4484432fc5451c5afb7",
+    "hash": "sha256-88O+MtPZ71g0h3hzxBz/gR6BlHySDs7gBa1B1wC5r3g=",
+    "vendorHash": "sha256-dJ7JPJSw/tODftqg5mggFCH/MzX8aKf8DjWmQSL7aVM="
+  },
+  "video-info": {
+    "rev": "e88ee54eae36f5396e79bd3318a26f11169b8d97",
+    "hash": "sha256-ALwG9s8hsbnusQC//xhLnoXllhIJ6b2onWxaZxS8iBI=",
+    "vendorHash": "sha256-Dp/+ihEMg7pnf5Q+LGtK+ARareKe//IbJLl0NK7O5LI="
+  }
+}

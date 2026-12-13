@@ -283,6 +283,19 @@
           webtor = import ./modules/nixos/webtor/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # Webtor's services built from source (pkgs/webtor), the native
+          # module's packages: every component builds.
+          webtor-packages =
+            let
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              webtor = pkgs.callPackage ./pkgs/webtor { };
+            in
+            pkgs.linkFarm "webtor-packages" (nixpkgs.lib.filterAttrs (_: nixpkgs.lib.isDerivation) webtor);
+          # The native Webtor (hyper.webtor.native) in a VM: every service
+          # from source, provision, API/add-on through the front, loopback gate.
+          webtor-native = import ./modules/nixos/webtor/native-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
           # front with the token prefix.
           comet = import ./modules/nixos/comet/test.nix {

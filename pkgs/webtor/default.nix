@@ -1,0 +1,212 @@
+# Webtor's services (github.com/webtor-io/*, Go, MIT) built from source, for
+# the native Webtor (../../modules/nixos/webtor/native.nix). Each component
+# is built from the commit the pinned all-in-one image
+# ghcr.io/webtor-io/self-hosted (pin `webtor`, ../../modules/nixos/webtor)
+# carries: the `org.opencontainers.image.revision` label of the component
+# image its Dockerfile names (./sources.json: rev, source hash, vendorHash;
+# pins.json `webtor-native`, frozen: it moves with that image). Upstream's
+# Dockerfiles build static (CGO off, `-s -w`) binaries named `server`; here
+# each binary carries its component's name. web-ui is
+# ../../modules/nixos/webtor/web-ui.nix (the image's commit plus our add-on
+# resolve patch) with the files it reads relative to its working directory
+# (templates, pub, migrations, locales, the webpack assets) next to it.
+# nginx-vod is nginx with Kaltura's vod and secure-token modules at the
+# commits webtor-io's nginx-vod image pins (from webtor-io's mirrors).
+# `config` holds self-hosted's own files (torrent-http-proxy's route table,
+# the inner nginx template, the crontab) at the image's commit.
+{
+  lib,
+  buildGoModule,
+  buildNpmPackage,
+  fetchFromGitHub,
+  nginx,
+  nginxModules,
+  openssl,
+  callPackage,
+  runCommand,
+  makeWrapper,
+  ffmpeg-headless,
+}:
+let
+  sources = lib.importJSON ./sources.json;
+  # two protobuf packages register the same file (upstream's ldflags; a -X
+  # for a symbol a binary does not link is ignored)
+  ldflags = [
+    "-s"
+    "-w"
+    "-X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore"
+  ];
+  component =
+    name:
+    {
+      subPackage ? ".",
+      cgo ? false,
+      extra ? { },
+    }:
+    let
+      s = sources.${name};
+    in
+    buildGoModule (
+      {
+        pname = "webtor-${name}";
+        version = "0-unstable-${builtins.substring 0 8 s.rev}";
+        src = fetchFromGitHub {
+          owner = "webtor-io";
+          repo = name;
+          inherit (s) rev hash;
+        };
+        inherit (s) vendorHash;
+        inherit ldflags;
+        env.CGO_ENABLED = if cgo then 1 else 0;
+        subPackages = [ subPackage ];
+        # Upstream's tests need postgres, redis, S3 or the network.
+        doCheck = false;
+        postInstall = ''
+          for f in $out/bin/*; do
+            [ "$(basename "$f")" = ${lib.escapeShellArg name} ] || mv "$f" $out/bin/${lib.escapeShellArg name}
+          done
+        '';
+        passthru = { inherit (s) rev; };
+        meta = {
+          description = "Webtor ${name}";
+          homepage = "https://github.com/webtor-io/${name}";
+          license = lib.licenses.mit;
+          mainProgram = name;
+          platforms = lib.platforms.linux;
+        };
+      }
+      // extra
+    );
+
+  webUiBin = callPackage ../../modules/nixos/webtor/web-ui.nix { };
+  webUiSrc = webUiBin.src;
+
+  # web-ui's webpack bundle (assets/dist), what upstream's node stage builds.
+  webUiAssets = buildNpmPackage {
+    pname = "webtor-web-ui-assets";
+    inherit (webUiBin) version;
+    src = webUiSrc;
+    npmDepsHash = "sha256-nBUnElng7lREW3KcSfwU9eI6jvraNf+WXse9FKRAyhQ=";
+    npmBuildScript = "build";
+    installPhase = ''
+      runHook preInstall
+      cp -r assets/dist $out
+      runHook postInstall
+    '';
+  };
+
+  config = fetchFromGitHub {
+    owner = "webtor-io";
+    repo = "self-hosted";
+    # tag v2.2.3, the image's revision label
+    rev = "cf1065efa99b61eaa86baab77ec9ca06b4b3adee";
+    hash = "sha256-qnmK3OVQXBegErgN9eMAILXtUBADcMk3GFidRQh0zJk=";
+  };
+in
+lib.recurseIntoAttrs rec {
+  rest-api = component "rest-api" { };
+  torrent-store = component "torrent-store" { };
+  magnet2torrent = component "magnet2torrent" { subPackage = "server"; };
+  # go-libutp (uTP) is C: the one cgo component (upstream links it static)
+  torrent-web-seeder = component "torrent-web-seeder" {
+    subPackage = "server";
+    cgo = true;
+  };
+  torrent-web-seeder-cleaner = component "torrent-web-seeder-cleaner" { };
+  torrent-http-proxy = component "torrent-http-proxy" { };
+  torrent-archiver = component "torrent-archiver" { };
+  srt2vtt = component "srt2vtt" { };
+  external-proxy = component "external-proxy" { };
+  video-info = component "video-info" { };
+  subtitle-translate = component "subtitle-translate" { };
+  # shells out to ffmpeg/ffprobe (PATH lookup); `player` is its HTML player
+  content-transcoder = component "content-transcoder" {
+    extra = {
+      nativeBuildInputs = [ makeWrapper ];
+      postFixup = ''
+        wrapProgram $out/bin/content-transcoder --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
+        mkdir -p $out/share/content-transcoder
+        cp -r $src/player $out/share/content-transcoder/player
+      '';
+    };
+  };
+  content-prober = component "content-prober" {
+    subPackage = "server";
+    extra = {
+      nativeBuildInputs = [ makeWrapper ];
+      postFixup = ''
+        wrapProgram $out/bin/content-prober --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
+      '';
+    };
+  };
+  # reads its migrations directory relative to its working directory: share/vault
+  vault = component "vault" {
+    extra.postFixup = ''
+      mkdir -p $out/share/vault
+      cp -r $src/migrations $out/share/vault/migrations
+    '';
+  };
+
+  # web-ui's working directory: the binary and what it reads relative to it
+  # (the unit's WorkingDirectory is share/web-ui).
+  web-ui = runCommand "webtor-web-ui-app-${webUiBin.version}" {
+    nativeBuildInputs = [ makeWrapper ];
+    passthru = {
+      bin = webUiBin;
+      assets = webUiAssets;
+    };
+    meta.mainProgram = "web-ui";
+  } ''
+    d=$out/share/web-ui
+    mkdir -p $d/assets $out/bin
+    cp -r ${webUiSrc}/templates ${webUiSrc}/pub ${webUiSrc}/migrations $d/
+    ln -s ${webUiAssets} $d/assets/dist
+    # ffmpeg: the thumbnail fallback (services/thumbnail)
+    makeWrapper ${lib.getExe webUiBin} $out/bin/web-ui --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
+    ln -s $out/bin/web-ui $d/web-ui
+  '';
+
+  # nixpkgs' vod (dio-az's fork) and secure-token module definitions with
+  # the sources swapped for the commits webtor-io's nginx-vod image pins.
+  nginx-vod =
+    (nginx.override {
+      modules = [
+        (nginxModules.vod.overrideAttrs {
+          version = "0-unstable-2024-03-18";
+          src = fetchFromGitHub {
+            owner = "webtor-io";
+            repo = "nginx-vod-module";
+            rev = "26f06877b0f2a2336e59cda93a3de18d7b23a3e2";
+            hash = "sha256-D+l9SNri/+5kfHFkOwwkhc9EaF56EZGyIq3WniuOfE8=";
+          };
+          # nixpkgs raises MAX_CLIPS; the image keeps upstream's
+          postPatch = "";
+          # as the image: no ffmpeg/libxml2 (its build stage has neither
+          # -dev package), so no audio filtering, thumbnails or DFXP; the
+          # old module does not build against ffmpeg 8+ anyway
+          buildInputs = [ openssl ];
+        })
+        (nginxModules.secure-token.overrideAttrs {
+          version = "0-unstable-2024-03-03";
+          src = fetchFromGitHub {
+            owner = "webtor-io";
+            repo = "nginx-secure-token-module";
+            rev = "24f7b99d9b665e11c92e585d6645ed6f45f7d310";
+            hash = "sha256-wDBGp9h80XRU6FYNDxRGEV7NAsJHiNW8Iph7tcRRivk=";
+          };
+        })
+      ];
+    }).overrideAttrs
+      (o: {
+        pname = "webtor-nginx-vod";
+        # gcc 15's C23 default breaks the vod module's `void f()` exit
+        # handlers (upstream's image builds with -std=gnu17 as well); nginx
+        # here has libxml2 (xslt), so its DFXP subtitles build, against a
+        # libxml2 that deprecates `recovery`
+        env = (o.env or { }) // {
+          NIX_CFLAGS_COMPILE = toString (o.env.NIX_CFLAGS_COMPILE or "") + " -std=gnu17 -Wno-error=deprecated-declarations";
+        };
+      });
+
+  inherit config;
+}
