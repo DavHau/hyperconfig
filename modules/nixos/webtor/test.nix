@@ -16,7 +16,8 @@
 # that 404s until the bare magnet is POSTed; the file pick must store it
 # first; the store outlives a cancelled request; a Torznab stub's UHD
 # results survive the cap), and the binary the container mounts is that
-# build. Not covered (live only): Webtor itself, the
+# build; that binary has the WEBTOR_EXTERNAL_AUTH switch (no open-instance
+# banner, its Go test in checkPhase). Not covered (live only): Webtor itself, the
 # provision unit's rows, the Torznab search and the pasta forward; they
 # are checked on som (docs/stremio-webtor.md, Verification).
 { pkgs }:
@@ -174,6 +175,13 @@ pkgs.testers.runNixOSTest {
         for marker in ["failed to register the torrent", "warm-up store failed"]:
             out = som.succeed(f"strings /etc/webtor-web-ui | grep -c '{marker}' || true").strip()
             assert out != "0", (marker, out)
+
+    with subtest("open-instance banner: the mounted web-ui has the switch"):
+        # the stub backend renders no pages; ${webUi}'s checkPhase runs
+        # TestExternalAuthHidesOpenInstanceBanner, checks.webtor-native
+        # asserts the real front page; ./default.nix sets the env.
+        out = som.succeed("strings /etc/webtor-web-ui | grep -c WEBTOR_EXTERNAL_AUTH || true").strip()
+        assert out != "0", out
 
     with subtest("add-on rate limit"):
         codes = som.succeed(

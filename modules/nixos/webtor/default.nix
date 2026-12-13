@@ -449,6 +449,9 @@ in
         # pocket-id is the login: no Webtor password, so every request
         # behind the gate is the one account (overrides the env file's).
         ADMIN_PASSWORD = "";
+        # ./web-ui-resolve.patch: pocket-id gates access, so no password
+        # is not an "open instance": no "set a password" banner.
+        WEBTOR_EXTERNAL_AUTH = "true";
         ONLY_AUTHORIZED = "true";
         USE_EMBED = "false";
         DISABLE_EMBED = "true";

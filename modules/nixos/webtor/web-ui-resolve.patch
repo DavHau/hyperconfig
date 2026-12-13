@@ -606,3 +606,133 @@ index 1e29009..8eb6f83 100644
 +		t.Errorf("default resolutions = %+v, want 4k enabled first", p)
 +	}
 +}
+diff --git a/services/auth/auth.go b/services/auth/auth.go
+index 1f6d9d8..5d49143 100644
+--- a/services/auth/auth.go
++++ b/services/auth/auth.go
+@@ -49,6 +49,7 @@ const (
+ 	patreonClientSecretFlag = "patreon-client-secret"
+ 	overrideUserEmail       = "override-user-email"
+ 	adminPasswordFlag       = "admin-password"
++	externalAuthFlag        = "external-auth"
+ )
+ 
+ func RegisterFlags(f []cli.Flag) []cli.Flag {
+@@ -94,6 +95,11 @@ func RegisterFlags(f []cli.Flag) []cli.Flag {
+ 			Usage:  "password for the single self-hosted administrator; overrides the stored one and disables changing it from the profile",
+ 			EnvVar: "ADMIN_PASSWORD",
+ 		},
++		cli.BoolFlag{
++			Name:   externalAuthFlag,
++			Usage:  "access is gated in front of web-ui (e.g. an SSO proxy): no administrator password is not an open instance, so no open-instance banner",
++			EnvVar: "WEBTOR_EXTERNAL_AUTH",
++		},
+ 	)
+ }
+ 
+@@ -115,6 +121,9 @@ type Auth struct {
+ 	hasSupetokens       bool
+ 	overrideUserEmail   string
+ 	adminStore          *adminauth.Store
++	// externalAuth: a proxy in front gates access, so a missing
++	// administrator password does not mark the instance open.
++	externalAuth bool
+ 	// userIDs remembers which web-ui user a SuperTokens user resolved to
+ 	// (resolveUser).
+ 	userIDs *lazymap.LazyMap[uuid.UUID]
+@@ -144,6 +153,7 @@ func New(c *cli.Context, cl *http.Client, pg *cs.PG) *Auth {
+ 		patreonClientSecret: c.String(patreonClientSecretFlag),
+ 		overrideUserEmail:   c.String(overrideUserEmail),
+ 		adminStore:          adminauth.NewStore(c.String(adminPasswordFlag), adminauth.NewPGRepo(pg)),
++		externalAuth:        c.Bool(externalAuthFlag),
+ 		userIDs: lazymap.New[uuid.UUID](&lazymap.Config{
+ 			Expire:      userIDsExpire,
+ 			Capacity:    10000,
+@@ -644,8 +654,12 @@ func (s *Auth) RegisterHandler(r *gin.Engine, corsExemptPrefixes ...string) {
+ 			}
+ 			admin := true
+ 			if !configured {
+-				ctx := context.WithValue(c.Request.Context(), IsOpenInstanceContext{}, true)
+-				c.Request = c.Request.WithContext(ctx)
++				// Behind an external gate the auto-admin stays, the
++				// open-instance flag (and its banner) does not.
++				if !s.externalAuth {
++					ctx := context.WithValue(c.Request.Context(), IsOpenInstanceContext{}, true)
++					c.Request = c.Request.WithContext(ctx)
++				}
+ 			} else {
+ 				admin = adminSessionActive(c)
+ 			}
+diff --git a/services/auth/external_auth_test.go b/services/auth/external_auth_test.go
+new file mode 100644
+index 0000000..54322ef
+--- /dev/null
++++ b/services/auth/external_auth_test.go
+@@ -0,0 +1,67 @@
++package auth
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/urfave/cli"
++
++	cs "github.com/webtor-io/common-services"
++	"github.com/webtor-io/web-ui/services/adminauth"
++)
++
++// openInstance builds Auth through New from the process environment (the
++// flag's EnvVar), with no administrator password, and reports whether one
++// request through RegisterHandler reached the page and saw OpenInstance.
++// (No Postgres here, so registerAdminUser is a no-op: the auto-admin branch
++// itself is untouched by the switch.)
++func openInstance(t *testing.T) (reached, open bool) {
++	t.Helper()
++	gin.SetMode(gin.TestMode)
++	app := cli.NewApp()
++	app.Flags = RegisterFlags(nil)
++	app.Action = func(c *cli.Context) error {
++		a := New(c, nil, &cs.PG{})
++		a.adminStore = adminauth.NewStore("", noPasswordRepo{})
++		r := gin.New()
++		withSession(r)
++		a.RegisterHandler(r)
++		r.GET("/", func(c *gin.Context) {
++			reached, open = true, IsOpenInstance(c)
++			c.Status(http.StatusOK)
++		})
++		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
++		return nil
++	}
++	if err := app.Run([]string{"web-ui"}); err != nil {
++		t.Fatal(err)
++	}
++	return
++}
++
++// WEBTOR_EXTERNAL_AUTH=true: no banner (OpenInstance false), the page is
++// still served without a login.
++func TestExternalAuthHidesOpenInstanceBanner(t *testing.T) {
++	t.Setenv("WEBTOR_EXTERNAL_AUTH", "true")
++	reached, open := openInstance(t)
++	if !reached {
++		t.Error("page not served with WEBTOR_EXTERNAL_AUTH=true")
++	}
++	if open {
++		t.Error("OpenInstance true with WEBTOR_EXTERNAL_AUTH=true: banner shown")
++	}
++}
++
++// Without the switch upstream's behaviour stays: the banner.
++func TestNoExternalAuthKeepsOpenInstanceBanner(t *testing.T) {
++	t.Setenv("WEBTOR_EXTERNAL_AUTH", "")
++	reached, open := openInstance(t)
++	if !reached {
++		t.Error("page not served without WEBTOR_EXTERNAL_AUTH")
++	}
++	if !open {
++		t.Error("OpenInstance false without WEBTOR_EXTERNAL_AUTH: banner gone")
++	}
++}

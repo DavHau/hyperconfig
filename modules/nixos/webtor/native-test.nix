@@ -14,7 +14,8 @@
 # account routes are 403 (with language/token prefixes, case and slash
 # tricks), the LAN port serves no UI (403), encoded traversal never reaches
 # the app, the add-on rate limit answers 429 (./test.nix's front checks,
-# here against the real app); /resolve accepts links signed with the
+# here against the real app); the front page through the gate has no
+# open-instance banner (WEBTOR_EXTERNAL_AUTH); /resolve accepts links signed with the
 # webtor-session clan var's SESSION_SECRET and refuses others (401), and
 # a held link still verifies after a web-ui restart (the podman image's
 # generated secret broke them on every recreate); the unit runs
@@ -312,6 +313,14 @@ pkgs.testers.runNixOSTest {
         assert code(f"-X POST {ph} {ok} '{pub}/profile/password'") == "403"
         assert code(f"{ph} {ok} '{pub}/profile/export'") == "403"
         assert code(f"{lh} {lan}/") == "403"
+
+    with subtest("front page: no open-instance banner (WEBTOR_EXTERNAL_AUTH)"):
+        # no admin password on purpose (pocket-id is the login); upstream
+        # would show "set an administrator password" on every page
+        body = som.succeed(f"curl -sf {ph} {ok} '{pub}/'")
+        assert "<html" in body.lower(), body[:300]
+        assert "open-instance-banner" not in body, "open-instance banner rendered"
+        assert "WEBTOR_EXTERNAL_AUTH=true" in env("webtor-web-ui").splitlines()
 
     with subtest("front: encoded traversal and path tricks never reach the app"):
         for p in [

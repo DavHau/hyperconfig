@@ -12,7 +12,10 @@
 #   - Torznab results are capped per resolution (4k 8, 1080p 8, 720p 4,
 #     other 4) instead of 30 by seeders (1080p pushed every UHD release
 #     out), the stream name carries HDR/DV, and the default resolution
-#     preferences keep 4k (the add-on's players decode HEVC/HDR).
+#     preferences keep 4k (the add-on's players decode HEVC/HDR);
+#   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
+#     password is not flagged "open" (no "set a password" banner on every
+#     page): pocket-id gates access in front. The auto-admin stays.
 # ./default.nix mounts this binary over the image's /app/web-ui/web-ui. Drop
 # parts once upstream has them; an image bump fails the assertion in
 # ./default.nix until `rev` (and its hashes) follow the new image's web-ui
@@ -53,12 +56,14 @@ buildGoModule {
 
   # The patched packages' tests, the regression tests among them (unknown
   # torrent stored before its listing, store outlives a cancelled request,
-  # UHD kept); upstream's other packages are not ours to gate.
+  # UHD kept, no open-instance banner with WEBTOR_EXTERNAL_AUTH, upstream's
+  # own auth tests); upstream's other packages are not ours to gate.
   checkPhase = ''
     runHook preCheck
     go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore \
       github.com/webtor-io/web-ui/services/link_resolver/... \
       github.com/webtor-io/web-ui/services/stremio \
+      github.com/webtor-io/web-ui/services/auth \
       github.com/webtor-io/web-ui/handlers/stremio \
       github.com/webtor-io/web-ui/models
     runHook postCheck

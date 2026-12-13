@@ -341,6 +341,9 @@ let
 
   webUiDir = "${webtor.web-ui}/share/web-ui";
   webUiEnv = {
+    # ./web-ui-resolve.patch: pocket-id gates access, so no password is not
+    # an "open instance": no "set a password" banner (auto-admin unchanged).
+    WEBTOR_EXTERNAL_AUTH = "true";
     WEB_HOST = lo;
     WEB_PORT = toString p.web-ui;
     TORRENT_HTTP_PROXY_SERVICE_HOST = lo;
