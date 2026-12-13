@@ -115,6 +115,21 @@ in
         # 30 is enough (Dave); the crawler tunnel (hyper.mullvadEgress.crawler)
         # keeps a refused key from cutting the other tunneled users.
         dht_crawler.scaling_factor = 30;
+        # No TMDB lookups in classification. With the shared default key
+        # bitmagnet throttles TMDB to 1 request/s (2 in flight, 10 s
+        # timeout, 3 retries), and movie/TV torrents need 1-3 requests
+        # each: the classifier (processor.concurrency 1, jobs of up to 100
+        # torrents) managed ~2 jobs/min (~180 torrents) while the crawler
+        # at 30 queues ~650 torrents/min, so the queue only grew and the
+        # UI (torrent_contents) fell ~220k torrents behind (2026-12-13:
+        # 4.2k pending jobs; the only fast stretch was a boot whose TMDB
+        # lookups failed at once on DNS). With TMDB off the same backlog
+        # drains at ~1800 jobs/min. Content
+        # types, titles, years, episodes, resolution etc. still come from
+        # the name parser; only TMDB enrichment (canonical title, poster,
+        # TMDB/IMDb ids, genres) is gone. A personal TMDB key (20 req/s)
+        # would be the way back, from clan vars.
+        tmdb.enabled = false;
       };
     };
     services.postgresql.enable = true;
