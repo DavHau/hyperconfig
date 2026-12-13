@@ -115,21 +115,31 @@ in
         # 30 is enough (Dave); the crawler tunnel (hyper.mullvadEgress.crawler)
         # keeps a refused key from cutting the other tunneled users.
         dht_crawler.scaling_factor = 30;
-        # No TMDB lookups in classification. With the shared default key
-        # bitmagnet throttles TMDB to 1 request/s (2 in flight, 10 s
-        # timeout, 3 retries), and movie/TV torrents need 1-3 requests
-        # each: the classifier (processor.concurrency 1, jobs of up to 100
-        # torrents) managed ~2 jobs/min (~180 torrents) while the crawler
-        # at 30 queues ~650 torrents/min, so the queue only grew and the
-        # UI (torrent_contents) fell ~220k torrents behind (2026-12-13:
-        # 4.2k pending jobs; the only fast stretch was a boot whose TMDB
-        # lookups failed at once on DNS). With TMDB off the same backlog
-        # drains at ~1800 jobs/min. Content
-        # types, titles, years, episodes, resolution etc. still come from
-        # the name parser; only TMDB enrichment (canonical title, poster,
-        # TMDB/IMDb ids, genres) is gone. A personal TMDB key (20 req/s)
-        # would be the way back, from clan vars.
-        tmdb.enabled = false;
+        # TMDB enrichment (canonical title, poster, TMDB/IMDb ids, genres;
+        # Torznab's imdbid/tmdbid search depends on it) with our own key
+        # (TMDB_API_KEY from the bitmagnet-tmdb var, below). With bitmagnet's
+        # shared default key it throttles TMDB to 1 request/s, and movie/TV
+        # torrents need 1-3 requests each: the classifier managed ~180
+        # torrents/min while the crawler at 30 queues ~650/min, so the UI
+        # fell ~220k torrents behind (2026-12-13), and TMDB was off for a
+        # while. A personal key gets bitmagnet's default 20 requests/s.
+        tmdb.enabled = true;
+      };
+    };
+
+    # Our own TMDB v3 API key (a free developer key of an agent account).
+    # Only the key, as an env file: bitmagnet reads TMDB_API_KEY from its
+    # environment (config path tmdb.api_key). Set with
+    # `printf 'TMDB_API_KEY=%s\n' <key> | clan vars set som bitmagnet-tmdb/env`.
+    clan.core.vars.generators.bitmagnet-tmdb = {
+      prompts.env = {
+        description = "bitmagnet's TMDB env file: one line TMDB_API_KEY=<v3 key>";
+        type = "hidden";
+        persist = true;
+      };
+      files.env = {
+        owner = user;
+        restartUnits = [ "bitmagnet.service" ];
       };
     };
     services.postgresql.enable = true;
@@ -149,6 +159,7 @@ in
         OOMScoreAdjust = 500;
         TasksMax = 512;
         RestartSec = 10;
+        EnvironmentFile = [ config.clan.core.vars.generators.bitmagnet-tmdb.files.env.path ];
       };
     };
 

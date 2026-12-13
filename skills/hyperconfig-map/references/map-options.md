@@ -189,6 +189,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ## Clan vars generators declared (generator -> file)
 
 - agent-ssh: modules/nixos/agent-user.nix
+- bitmagnet-tmdb: modules/nixos/bitmagnet/default.nix
 - cctl-${instanceName}: modules/clan/cctl/default.nix
 - clan-secrets-pull: modules/nixos/clan-secrets-mirror.nix
 - dave-hermes-nmm-root-ssh: machines/som/dave-hermes-nmm.nix
