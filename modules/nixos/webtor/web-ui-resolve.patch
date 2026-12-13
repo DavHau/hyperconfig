@@ -1,0 +1,123 @@
+diff --git a/services/link_resolver/link_resolver.go b/services/link_resolver/link_resolver.go
+index fc2d8a0..62e6574 100644
+--- a/services/link_resolver/link_resolver.go
++++ b/services/link_resolver/link_resolver.go
+@@ -204,9 +204,34 @@ func (s *LinkResolver) PickPrimaryFileIdx(ctx context.Context, apiClaims *api.Cl
+ 	if s.api == nil {
+ 		return 0, errors.New("api service is not configured")
+ 	}
++	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
++		return 0, err
++	}
+ 	return pickFileIdx(ctx, s.api, apiClaims, hash, nil)
+ }
+ 
++// ensureMetadataTimeout bounds how long a file pick waits for rest-api to
++// fetch a fresh torrent's metadata (DHT, trackers): below the players'
++// request timeout, so a slow swarm answers 404 rather than a hung player.
++// A store cut short keeps going in the background (Webtor.EnsureResource).
++const ensureMetadataTimeout = 25 * time.Second
++
++// ensureResource registers the hash-only magnet with rest-api before the
++// file pick lists the torrent. A Torznab stream names a torrent Webtor may
++// never have seen; without this the listing is a 404 ("torrent has no video
++// file") and ResolveLink, which would store it, is never reached.
++func (s *LinkResolver) ensureResource(ctx context.Context, apiClaims *api.Claims, hash string) error {
++	if s.webtorBackend == nil {
++		return nil
++	}
++	ctx, cancel := context.WithTimeout(ctx, ensureMetadataTimeout)
++	defer cancel()
++	if err := s.webtorBackend.EnsureResource(ctx, apiClaims, hash); err != nil {
++		return errors.Wrap(err, "failed to register the torrent")
++	}
++	return nil
++}
++
+ // PickEpisodeFileIdx returns the index of the file holding a given episode,
+ // falling back to the largest video when the torrent holds no file that
+ // names it.
+@@ -219,6 +244,9 @@ func (s *LinkResolver) PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Cl
+ 	if s.api == nil {
+ 		return 0, errors.New("api service is not configured")
+ 	}
++	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
++		return 0, err
++	}
+ 	return pickFileIdx(ctx, s.api, apiClaims, hash, newEpisodeMatcher(season, episode))
+ }
+ 
+diff --git a/services/link_resolver/ensure_test.go b/services/link_resolver/ensure_test.go
+new file mode 100644
+index 0000000..40dfc30
+--- /dev/null
++++ b/services/link_resolver/ensure_test.go
+@@ -0,0 +1,68 @@
++package link_resolver
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++
++	cs "github.com/webtor-io/common-services"
++	ra "github.com/webtor-io/rest-api/services"
++
++	"github.com/webtor-io/web-ui/services/api"
++)
++
++// A Torznab stream names a torrent rest-api has never seen. The file pick
++// must store its bare magnet first: rest-api answers 404 for the resource
++// and its listing until then.
++func TestPickPrimaryFileIdxStoresAnUnknownTorrent(t *testing.T) {
++	const hash = "e43ae60250a49ef49474395d43962ebda00809f3"
++	var mu sync.Mutex
++	stored := false
++	var body string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		defer mu.Unlock()
++		switch {
++		case r.Method == http.MethodPost && r.URL.Path == "/resource":
++			b, _ := io.ReadAll(r.Body)
++			body = string(b)
++			stored = true
++			_ = json.NewEncoder(w).Encode(ra.ResourceResponse{ID: hash, Name: "x"})
++		case r.Method == http.MethodGet && r.URL.Path == "/resource/"+hash:
++			if !stored {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			_ = json.NewEncoder(w).Encode(ra.ResourceResponse{ID: hash, Name: "x"})
++		case r.Method == http.MethodGet && r.URL.Path == "/resource/"+hash+"/list":
++			if !stored {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			_ = json.NewEncoder(w).Encode(ra.ListResponse{Count: 2, Items: []ra.ListItem{
++				{Name: "sample.mkv", Type: ra.ListTypeFile, Size: 10, MediaFormat: ra.Video, Index: 0},
++				{Name: "movie.mkv", Type: ra.ListTypeFile, Size: 1000, MediaFormat: ra.Video, Index: 1},
++			}})
++		default:
++			t.Errorf("unexpected %v %v", r.Method, r.URL.Path)
++			w.WriteHeader(http.StatusTeapot)
++		}
++	}))
++	t.Cleanup(srv.Close)
++	s := New(srv.Client(), &cs.PG{}, restAPI(t, srv), nil)
++
++	idx, err := s.PickPrimaryFileIdx(context.Background(), &api.Claims{Uid: "76543210fedcba9876543210fedcba9876543210"}, hash)
++	if err != nil {
++		t.Fatalf("PickPrimaryFileIdx: %v", err)
++	}
++	if idx != 1 {
++		t.Errorf("idx = %d, want 1 (the largest video)", idx)
++	}
++	if body != "magnet:?xt=urn:btih:"+hash {
++		t.Errorf("stored %q, want the bare magnet", body)
++	}
++}

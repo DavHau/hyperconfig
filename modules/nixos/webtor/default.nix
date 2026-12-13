@@ -63,6 +63,9 @@
 #     table allows uid webtor exactly those ports on lo.
 #   - Resources: --cgroups=disabled keeps the container's processes in the
 #     unit's cgroup, so its CPU/memory/IO limits and low priority apply.
+#   - web-ui: ./web-ui.nix (the image's web-ui commit with the add-on's
+#     resolve fix: store the magnet before the file pick) is mounted over
+#     the image's binary; it is tied to the image digest (assertion).
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
 {
   config,
@@ -98,6 +101,9 @@ let
       fileset = ./skill/SKILL.md;
     };
   };
+  # web-ui rebuilt from the image's own commit with the add-on resolve fix;
+  # it is tied to that image (assertion below).
+  webUi = pkgs.callPackage ./web-ui.nix { };
   dataDir = "${cfg.home}/data";
   stateDir = "${cfg.home}/state";
   storageUnit =
@@ -224,6 +230,10 @@ in
         assertion = cfg.publicHost != null;
         message = "hyper.webtor.publicHost: DOMAIN is the public https name (a plain-http DOMAIN would put the session cookie on http).";
       }
+      {
+        assertion = lib.hasSuffix "@${webUi.forImage}" cfg.image;
+        message = "hyper.webtor.image moved: ./web-ui.nix rebuilds web-ui from the old image's commit and is mounted over the new image's. Move its rev, hashes and forImage to the web-ui commit the new image carries, or drop it if upstream's resolve stores the magnet before the file pick.";
+      }
     ];
 
     users.users.${user} = {
@@ -311,6 +321,8 @@ in
         "${dataDir}:/data"
         "${stateDir}/pgdata:/pgdata"
         "${stateDir}/storage:/storage"
+        # the add-on's resolve fix (./web-ui.nix), over the image's binary
+        "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
       ];
       environmentFiles = [ vars.webtor-admin.files.env.path ];
       environment = {

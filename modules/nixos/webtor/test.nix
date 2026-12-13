@@ -11,7 +11,10 @@
 # and malformed tokens do not; the manifest's catalogs get their `name`;
 # encoded traversal is refused; the add-on
 # rate limit answers 429. LAN port: only /api/, the file links and the
-# add-on; the UI is 403. Not covered (live only): Webtor itself, the
+# add-on; the UI is 403. The add-on's resolve for a torrent Webtor has not
+# stored: ./web-ui.nix's build runs the regression test (a stub rest-api
+# that 404s until the bare magnet is POSTed; the file pick must store it
+# first), and the binary the container mounts is that build. Not covered (live only): Webtor itself, the
 # provision unit's rows, the Torznab search and the pasta forward; they
 # are checked on som (docs/stremio-webtor.md, Verification).
 { pkgs }:
@@ -24,6 +27,8 @@ let
     backend = "127.0.0.1:${toString backendPort}";
   };
   stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
+  # what ./default.nix mounts over the image's web-ui
+  webUi = pkgs.callPackage ./web-ui.nix { };
   # Webtor 2.2.3's manifest shape (catalogs without `name`).
   manifestTok = "11111111-2222-4333-8444-555555555555";
   manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.1.0","catalogs":[{"type":"movie","id":"Webtor.io"},{"type":"series","id":"Webtor.io"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
@@ -64,7 +69,11 @@ pkgs.testers.runNixOSTest {
       inherit backendPort;
       pages."/token/${manifestTok}/stremio/manifest.json" = manifest;
     };
-    environment.systemPackages = [ pkgs.curl ];
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.binutils
+    ];
+    environment.etc."webtor-web-ui".source = "${webUi}/bin/web-ui";
   };
   testScript = ''
     som.wait_for_unit("nginx.service")
@@ -155,6 +164,12 @@ pkgs.testers.runNixOSTest {
         assert out.startswith("upstream GET /api/v1/library"), out
         for q in ["/api/../profile/export", "/api/%2e%2e/profile", "/api/v1/..%2fprofile"]:
             assert code(f"--path-as-is {lh} '{lan}{q}'") in ("400", "403"), q
+
+    with subtest("add-on resolve stores an unknown torrent's magnet first"):
+        # ${webUi} passed its checkPhase (TestPickPrimaryFileIdxStoresAnUnknownTorrent);
+        # this is that binary, with the patched code path in it.
+        out = som.succeed("strings /etc/webtor-web-ui | grep -c 'failed to register the torrent' || true").strip()
+        assert out != "0", out
 
     with subtest("add-on rate limit"):
         codes = som.succeed(

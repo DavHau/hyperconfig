@@ -76,3 +76,9 @@ Use the paste box or the `/magnet:?...` form for a new torrent.
 - Results depend on bitmagnet's index (only what the crawler has seen,
   matched by title; no TMDB enrichment) and on live peers: a torrent
   without seeders lists but does not play.
+- The first tap on a stream Webtor has never stored fetches the torrent's
+  metadata through Mullvad (a few seconds, up to 25 s, then a "link
+  expired" error: tap again, the fetch keeps going). Webtor 2.2.3 picked
+  the file before storing the magnet, so every such tap was a 404; som
+  runs a patched web-ui (`modules/nixos/webtor/web-ui.nix`) until
+  upstream fixes the order.

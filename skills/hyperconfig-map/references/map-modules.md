@@ -526,6 +526,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix
 - modules/nixos/webtor/front.nix — Webtor's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves): <- m/webtor/default.nix, m/webtor/test.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
+- modules/nixos/webtor/web-ui.nix — Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted), built from the commit the pinned image carries, w… <- m/webtor/default.nix, m/webtor/test.nix
 - modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix
 - modules/nixos/wyoming-local-speech/bt-speaker.nix — Bluetooth speaker output for speech-tts (./tts.py --bt-*): <- m/wyoming-local-speech/default.nix
 - modules/nixos/wyoming-local-speech/default.nix — Local speech for Home Assistant (cm-pi) on vit: <- vit

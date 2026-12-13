@@ -8,7 +8,13 @@
       "group": "webtor",
       "version": "ghcr\\.io/webtor-io/self-hosted:(?P<v>\\d+\\.\\d+\\.\\d+)@sha256:",
       "upstream": {"type": "github-tag", "repo": "webtor-io/self-hosted", "tag": "^v(?P<v>\\d+\\.\\d+\\.\\d+)$"},
-      "recipe": "the image digest after the tag decides, and `set` does not move it: write the new tag's index digest (the docker-content-digest header of https://ghcr.io/v2/webtor-io/self-hosted/manifests/<v> with an anonymous pull token, or `skopeo inspect --raw docker://ghcr.io/webtor-io/self-hosted:<v> | sha256sum`) after `@sha256:`; read the release notes for env changes; after the deploy run the probes in modules/nixos/webtor/default.nix's header."
+      "recipe": "the image digest after the tag decides, and `set` does not move it: write the new tag's index digest (the docker-content-digest header of https://ghcr.io/v2/webtor-io/self-hosted/manifests/<v> with an anonymous pull token, or `skopeo inspect --raw docker://ghcr.io/webtor-io/self-hosted:<v> | sha256sum`) after `@sha256:`; read the release notes for env changes; then move pin webtor-web-ui (its web-ui.nix header); after the deploy run the probes in modules/nixos/webtor/default.nix's header."
+    },
+    {
+      "id": "webtor-web-ui",
+      "file": "modules/nixos/webtor/web-ui.nix",
+      "follow": false,
+      "reason": "web-ui rebuilt from the commit the pinned self-hosted image carries (pin webtor) with the add-on resolve patch: it moves only with that image (default.nix asserts the image digest is web-ui.nix's forImage; set rev, hash, vendorHash and forImage to the new image's web-ui commit, or drop the patch once upstream has the fix)"
     },
     {
       "id": "comet",
