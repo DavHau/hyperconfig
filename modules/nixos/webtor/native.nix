@@ -694,7 +694,7 @@ in
 
     # Torrent peers learned the old exit; the DHT is rebuilt by a restart.
     hyper.mullvadEgress = {
-      tunnels.${config.hyper.mullvadEgress.crawler}.restartOnExitChange = [
+      tunnels.${config.hyper.webtor.tunnel}.restartOnExitChange = [
         "webtor-torrent-web-seeder"
         "webtor-magnet2torrent"
       ];

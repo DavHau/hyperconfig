@@ -2,7 +2,8 @@
 # the rest of the host keeps its normal route. Clan wiring and the pinned
 # Singapore relays are in ./default.nix; ./test.nix exercises this file.
 #
-# Tunnels: `tunnels.<name>`, each its own Mullvad device (key), interface,
+# Tunnels: `tunnels.<name>`, each its own device (key; Mullvad's, or
+# another provider's: `resolver`, `gateways`, ./portforward.nix), interface,
 # routing table, kill switch, rules check and failover, so a relay that
 # refuses one device's key (Mullvad does that to a high packet rate) cuts
 # only that tunnel's users. The top-level options (users, addresses,
@@ -115,8 +116,12 @@ let
   ]
   ++ ipv6Prefixes;
 
-  # The only DNS a tunneled uid may ask off the tunnel: ./dns.nix's unbound.
-  tunnelResolver = "127.0.0.153";
+  # The only DNS a tunneled uid may ask off the tunnel: its tunnel's
+  # resolver (`dnsAddress`: ./dns.nix's shared unbound, or the tunnel's own).
+  # user -> address, for ./dns.nix and the loopback rule below.
+  dnsAddressOf = lib.listToAttrs (
+    lib.concatMap (t: map (u: lib.nameValuePair u t.dnsAddress) t.users) (lib.attrValues active)
+  );
 
   # What a source may reach off the tunnel: direct4/6 without multicast
   # and broadcast, which a container has no business sending through
@@ -135,6 +140,9 @@ let
     in
     if uid == null then acc else acc // { ${toString uid} = lib.unique ((acc.${toString uid} or [ ]) ++ listeners); }
   ) { } cfg.tunnelOnly;
+
+  # uid (string) -> its tunnel's resolver address
+  uidDns = lib.mapAttrs' (u: a: lib.nameValuePair (toString config.users.users.${u}.uid) a) dnsAddressOf;
 
   # directPrefixes' 5999 rules hang off one link: the default tunnel's, or
   # (without it) the first active one. Twice would be one rule twice.
@@ -223,6 +231,12 @@ let
         behalf (nix-daemon fetches) stay direct.
       '';
     };
+    gateways = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "10.2.0.1" ];
+      description = "The provider's addresses inside the tunnel (its resolver, NAT-PMP gateway): nobody reaches them but through this tunnel.";
+    };
     restartOnExitChange = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -262,6 +276,9 @@ let
 
       # WireGuard's encrypted packets still carry the sending socket's uid, so
       # the kill switch must let them reach the relays over the uplink.
+      gw4 = lib.filter (a: !lib.hasInfix ":" a) t.gateways;
+      gw6 = lib.filter (lib.hasInfix ":") t.gateways;
+
       relayEndpoints = map (
         r:
         let
@@ -336,20 +353,31 @@ let
         nftables."mullvad-egress${sfx}" = {
           family = "inet";
           content =
-            lib.optionalString (uids != [ ]) ''
+            # The provider's in-tunnel addresses (resolver, NAT-PMP) are
+            # private ones the kill switch lets through off the tunnel:
+            # for everyone, only through it (with it down they would go
+            # out the uplink in clear).
+            lib.optionalString (t.gateways != [ ]) ''
+              chain gateways {
+                type filter hook output priority filter; policy accept;
+                ${lib.optionalString (gw4 != [ ]) ''ip daddr { ${lib.concatStringsSep ", " gw4} } oifname != "${iface}" reject with icmpx no-route''}
+                ${lib.optionalString (gw6 != [ ]) ''ip6 daddr { ${lib.concatStringsSep ", " gw6} } oifname != "${iface}" reject with icmpx no-route''}
+              }
+            ''
+            + lib.optionalString (uids != [ ]) ''
               chain output {
                 type filter hook output priority filter; policy accept;
                 meta skuid { ${lib.concatMapStringsSep ", " toString uids} } jump tunneled
               }
 
               chain tunneled {
-                # DNS (53, DoT 853) off the tunnel only to ./dns.nix's resolver:
+                # DNS (53, DoT 853) off the tunnel only to its resolver (dnsAddress):
                 # resolved's stub (127.0.0.53/54, DNSStubListenerExtra),
                 # dnscrypt-proxy (127.0.5.3), the LAN router or tailscale's
                 # 100.100.100.100 would answer over the host's path. Before
                 # the loopback accept; through ${iface} (unbound's own
                 # forwards, a tunneled dig @1.1.1.1) is the tunnel, untouched.
-                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != "${iface}" ip daddr != ${tunnelResolver} reject with icmpx port-unreachable
+                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != "${iface}" ip daddr != ${t.dnsAddress} reject with icmpx port-unreachable
                 meta l4proto { tcp, udp } th dport { 53, 853 } oifname != "${iface}" meta nfproto ipv6 reject with icmpx port-unreachable
                 oifname { "lo", "${iface}" } accept
                 ip daddr . udp dport { ${lib.concatStringsSep ", " relayEndpoints} } accept
@@ -570,7 +598,10 @@ in
       '';
       type = lib.types.attrsOf (
         lib.types.submodule (
-          { name, ... }:
+          { name, config, ... }:
+          let
+            tcfg = config;
+          in
           {
             options = tunnelOptions // {
               interface = lib.mkOption {
@@ -584,6 +615,62 @@ in
                 default = if name == "default" then 51830 else null;
                 example = 51831;
                 description = "Routing table of the tunnel's default route; one per tunnel.";
+              };
+              resolver = lib.mkOption {
+                default = null;
+                description = ''
+                  The tunnel's own resolver (./dns.nix): an unbound on
+                  `address`:53 forwarding to `gateways`, run as `user` (one of
+                  this tunnel's users). Null: the shared resolver, whose
+                  queries leave through the default tunnel.
+                '';
+                type = lib.types.nullOr (
+                  lib.types.submodule {
+                    options = {
+                      address = lib.mkOption {
+                        type = lib.types.strMatching "127\\.[0-9]+\\.[0-9]+\\.[0-9]+";
+                        example = "127.0.0.154";
+                      };
+                      user = lib.mkOption { type = lib.types.str; };
+                    };
+                  }
+                );
+              };
+              dnsAddress = lib.mkOption {
+                type = lib.types.str;
+                readOnly = true;
+                default = if tcfg.resolver != null then tcfg.resolver.address else "127.0.0.153";
+                description = "The resolver this tunnel's users ask (loopback, port 53).";
+              };
+              portForward = lib.mkOption {
+                default = { };
+                description = "NAT-PMP port forwarding by the provider (./portforward.nix).";
+                type = lib.types.submodule {
+                  options = {
+                    enable = lib.mkEnableOption "keeping a NAT-PMP mapping of the provider alive";
+                    gateway = lib.mkOption {
+                      type = lib.types.str;
+                      example = "10.2.0.1";
+                      description = "NAT-PMP gateway inside the tunnel.";
+                    };
+                    user = lib.mkOption {
+                      type = lib.types.str;
+                      description = "One of this tunnel's users, which asks for the mapping.";
+                    };
+                    restartUnits = lib.mkOption {
+                      type = lib.types.listOf lib.types.str;
+                      default = [ ];
+                      example = [ "podman-webtor" ];
+                      description = "System units (without .service) restarted (try-restart) when the forwarded port changes; they read it at start from `portFile`.";
+                    };
+                    portFile = lib.mkOption {
+                      type = lib.types.str;
+                      readOnly = true;
+                      default = "/run/mullvad-egress-${name}-portforward/port";
+                      description = "The forwarded port (the same number outside and inside, TCP and UDP), once known.";
+                    };
+                  };
+                };
               };
             };
           }
@@ -600,6 +687,17 @@ in
         into `tunnels.<crawler>`. A machine with a crawler device sets it,
         so a key Mullvad refuses for the crawlers' rate cuts only them,
         never the default tunnel's users.
+      '';
+    };
+    torrent = lib.mkOption {
+      type = lib.types.str;
+      default = cfg.crawler;
+      defaultText = lib.literalExpression "config.hyper.mullvadEgress.crawler";
+      example = "proton";
+      description = ''
+        The tunnel BitTorrent clients default to (their modules' `tunnel`
+        option: bitmagnet, tribler, webtor), e.g. one whose provider
+        forwards a port (`portForward`), so peers can connect in.
       '';
     };
     directPrefixes = lib.mkOption {
@@ -635,6 +733,13 @@ in
         are not limited by this (clients send their own packets); who may
         connect is the listener's own gate.
       '';
+    };
+    dnsAddressOf = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      internal = true;
+      default = dnsAddressOf;
+      description = "Every tunneled user's resolver address (for ./dns.nix).";
     };
     allUsers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -689,8 +794,8 @@ in
             message = "hyper.mullvadEgress.tunnels: two tunnels share an interface or a table.";
           }
           {
-            assertion = cfg.tunnels ? ${cfg.crawler};
-            message = "hyper.mullvadEgress.crawler: '${cfg.crawler}' names no tunnel.";
+            assertion = cfg.tunnels ? ${cfg.crawler} && cfg.tunnels ? ${cfg.torrent};
+            message = "hyper.mullvadEgress.crawler/torrent: '${cfg.crawler}' or '${cfg.torrent}' names no tunnel.";
           }
         ]
         ++ map (name: {
@@ -741,8 +846,8 @@ in
                       "${lib.head p} . tcp . ${lib.last p}"
                     ) listeners
                     ++ [
-                      "${cfg.dns.address} . udp . 53"
-                      "${cfg.dns.address} . tcp . 53"
+                      "${uidDns.${uid}} . udp . 53"
+                      "${uidDns.${uid}} . tcp . 53"
                     ]
                   )
                 } } accept

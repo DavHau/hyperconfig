@@ -78,11 +78,15 @@ let
         clan.core.state = lib.mkOption { type = lib.types.anything; };
         hyper.mullvadEgress = {
           crawler = lib.mkOption { default = "crawler"; };
+          torrent = lib.mkOption { default = "crawler"; };
           tunnels = lib.mkOption {
             type = lib.types.attrsOf (
               lib.types.submodule {
                 options = {
                   interface = lib.mkOption { default = "wg-mv-crawler"; };
+                  dnsAddress = lib.mkOption { default = "127.0.0.153"; };
+                  addresses = lib.mkOption { default = [ ]; };
+                  portForward = lib.mkOption { type = lib.types.anything; default = { enable = false; }; };
                   users = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
                   restartOnExitChange = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
                 };

@@ -1,0 +1,331 @@
+# ./portforward.nix and the per-tunnel resolver (./dns.nix `resolver`)
+# against a fake provider: container `proton` is the WireGuard server
+# (10.2.0.1 inside the tunnel), "the internet" (nginx on 203.0.113.10
+# answering with the client address it saw: 10.2.0.2 = through the tunnel,
+# 192.168.1.1 = over the uplink), the in-tunnel resolver (unbound on
+# 10.2.0.1: marker = 203.0.113.53; over the uplink 192.168.1.2 it says
+# 198.51.100.53) and a NAT-PMP responder (python, port from
+# /tmp/natpmp-port, like ProtonVPN: one port for UDP and TCP whatever was
+# asked). The client's `seeder` unit (a tunnel user) listens on the
+# forwarded port it reads at start; the port forwarder must publish the
+# port, open exactly it on wg-proton and restart the seeder when it changes.
+{ pkgs }:
+let
+  marker = "marker.example.net";
+  # Test-only keys.
+  clientKey = pkgs.writeText "client.key" "oDo351gr0UPzU4ex3TzYbnJCvCDP5TGQMxnLUsPr0mo=";
+  clientPub = "cPO7htK35VbRGFJsVIomGX9hau09HpGGgNdv7SBbKTw=";
+  serverKey = pkgs.writeText "server.key" "EJI6HBbdnope4OYeIWH24MLGfOYkxPe9cRzaZHmG40E=";
+  serverPub = "brG6NaMb5h/iC8RwTcGQ7sXKr6kL9N0gaPUOnrZisgI=";
+  portFile = "/run/mullvad-egress-proton-portforward/port";
+
+  natpmpd = pkgs.writeText "natpmpd.py" ''
+    import socket, struct, time
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_IP, 15, 1)  # IP_FREEBIND: wg0 may come later
+    s.bind(("10.2.0.1", 5351))
+    start = time.time()
+    while True:
+        d, a = s.recvfrom(64)
+        if len(d) < 2 or d[0] != 0:
+            continue
+        op = d[1]
+        epoch = int(time.time() - start)
+        if op == 0:
+            # natpmpc refuses a reserved "public" address (TEST-NET etc.)
+            s.sendto(struct.pack("!BBHI4s", 0, 128, 0, epoch, socket.inet_aton("74.63.204.213")), a)
+        elif op in (1, 2) and len(d) >= 12:
+            internal, _, life = struct.unpack("!HHI", d[4:12])
+            port = int(open("/tmp/natpmp-port").read())
+            with open("/tmp/natpmp.log", "a") as f:
+                f.write(f"{a[0]} op={op} internal={internal} life={life} -> {port}\n")
+            s.sendto(struct.pack("!BBHIHHI", 0, 128 + op, 0, epoch, internal, port, min(life, 60)), a)
+  '';
+
+  # tcp + udp on the forwarded port; answers "seeder"
+  seeder = pkgs.writeText "seeder.py" ''
+    import os, socket, threading, time
+    # like Webtor: runs without a forwarded port, restarted with one
+    if not os.path.exists("${portFile}"):
+        while True:
+            time.sleep(3600)
+    port = int(open("${portFile}").read())
+    def tcp():
+        t = socket.socket(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind(("0.0.0.0", port)); t.listen()
+        while True:
+            c, _ = t.accept(); c.sendall(b"seeder\n"); c.close()
+    threading.Thread(target=tcp, daemon=True).start()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", port))
+    while True:
+        _, a = u.recvfrom(100); u.sendto(b"seeder\n", a)
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "mullvad-egress-portforward";
+  globalTimeout = 600;
+
+  containers.proton = {
+    networking.firewall.enable = false;
+    networking.wireguard.interfaces.wg0 = {
+      ips = [
+        "10.2.0.1/32"
+        "203.0.113.10/32"
+        "192.0.2.2/32"
+      ];
+      listenPort = 51820;
+      privateKeyFile = "${serverKey}";
+      peers = [
+        {
+          publicKey = clientPub;
+          allowedIPs = [ "10.2.0.2/32" ];
+        }
+      ];
+    };
+    services.nginx = {
+      enable = true;
+      virtualHosts.whoami = {
+        default = true;
+        locations."/".return = ''200 "$remote_addr\n"'';
+      };
+    };
+    services.unbound = {
+      enable = true;
+      resolveLocalQueries = false;
+      enableRootTrustAnchor = false;
+      settings = {
+        server = {
+          interface = [
+            "10.2.0.1"
+            "192.168.1.2"
+          ];
+          ip-freebind = true;
+          access-control = [ "0.0.0.0/0 allow" ];
+          access-control-view = [
+            "10.2.0.0/16 tunnel"
+            "192.168.1.0/24 uplink"
+          ];
+        };
+        view =
+          map
+            (v: {
+              inherit (v) name;
+              local-zone = ''"${marker}." static'';
+              local-data = ''"${marker}. A ${v.addr}"'';
+            })
+            [
+              {
+                name = "tunnel";
+                addr = "203.0.113.53";
+              }
+              {
+                name = "uplink";
+                addr = "198.51.100.53";
+              }
+            ];
+      };
+    };
+    systemd.services.natpmpd = {
+      wantedBy = [ "multi-user.target" ];
+      preStart = "echo 40000 > /tmp/natpmp-port";
+      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${natpmpd}";
+    };
+    environment.systemPackages = [
+      pkgs.socat
+      pkgs.netcat
+    ];
+  };
+
+  containers.client =
+    { lib, pkgs, ... }:
+    {
+      imports = [
+        ./egress.nix
+        ./dns.nix
+        ./portforward.nix
+      ];
+      networking.useNetworkd = true;
+      networking.nftables.enable = true;
+      networking.firewall.enable = true;
+      networking.defaultGateway = {
+        address = "192.168.1.2";
+        interface = "eth1";
+      };
+      boot.kernel.sysctl."net.ipv4.conf.all.rp_filter" = 1;
+      services.resolved.enable = true;
+      networking.useHostResolvConf = false;
+      networking.nameservers = [ "192.168.1.2" ];
+
+      users.users.protonvpn = {
+        isSystemUser = true;
+        uid = 1230;
+        group = "protonvpn";
+      };
+      users.groups.protonvpn = { };
+      users.users.torrent = {
+        isNormalUser = true;
+        uid = 1240;
+      };
+      systemd.services.seeder = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          User = "torrent";
+          ExecStart = "${pkgs.python3}/bin/python3 ${seeder}";
+        };
+      };
+      # another listener of the same user, on a port nobody forwards
+      systemd.services.other = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          User = "torrent";
+          ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:9999,fork,reuseaddr SYSTEM:'echo other'";
+        };
+      };
+
+      hyper.mullvadEgress = {
+        # the default tunnel stays unregistered (no addresses): no link
+        relays = [
+          {
+            endpoint = "192.0.2.9:51820";
+            publicKey = serverPub;
+          }
+        ];
+        dns.services = [
+          "seeder"
+          "other"
+        ];
+        tunnels.proton = {
+          interface = "wg-proton";
+          table = 51832;
+          privateKeyFile = "${clientKey}";
+          addresses = [ "10.2.0.2/32" ];
+          relays = [
+            {
+              endpoint = "192.0.2.2:51820";
+              publicKey = serverPub;
+            }
+          ];
+          users = [
+            "protonvpn"
+            "torrent"
+          ];
+          gateways = [ "10.2.0.1" ];
+          resolver = {
+            address = "127.0.0.154";
+            user = "protonvpn";
+          };
+          portForward = {
+            enable = true;
+            gateway = "10.2.0.1";
+            user = "protonvpn";
+            restartUnits = [ "seeder" ];
+          };
+        };
+      };
+      # the test runs the rounds itself
+      systemd.timers.mullvad-egress-proton-portforward.enable = false;
+      systemd.timers.mullvad-egress-proton-rules-check.enable = false;
+
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.dig
+        pkgs.wireguard-tools
+        pkgs.nftables
+      ];
+    };
+
+  testScript = ''
+    def as_torrent(cmd):
+        return client.execute(f"runuser -u torrent -- {cmd}")
+
+    def pf_round():
+        rc, out = client.execute("systemctl start mullvad-egress-proton-portforward.service")
+        if rc != 0:
+            print(client.execute("journalctl -u mullvad-egress-proton-portforward --no-pager -o cat | tail -n 30")[1])
+            raise AssertionError("port forward round failed")
+
+    start_all()
+    proton.wait_for_unit("wireguard-wg0.service", timeout=120)
+    proton.wait_for_unit("natpmpd.service", timeout=120)
+    proton.wait_for_unit("unbound.service", timeout=120)
+    proton.wait_for_unit("nginx.service", timeout=120)
+    client.wait_until_succeeds("ip route show table 51832 | grep -q 'default dev wg-proton'", timeout=90)
+    client.wait_until_succeeds("ss -lnu | grep -q '127.0.0.154:53 '", timeout=60)
+
+    with subtest("the tunnel user leaves through wg-proton"):
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.2.0.2", timeout=60)
+        # root (not a tunnel user) keeps the uplink
+        assert client.succeed("curl -sS --max-time 3 http://203.0.113.10/").strip() == "192.168.1.1"
+
+    with subtest("DNS: the tunnel's own resolver, and only that"):
+        assert as_torrent("dig +short +time=3 +tries=1 @127.0.0.154 ${marker}")[1].strip() == "203.0.113.53"
+        rc, out = as_torrent("dig +short +time=2 +tries=1 @127.0.0.53 ${marker}")
+        assert rc != 0 or out.strip() == "", f"resolved's stub answered the tunnel user: {out}"
+        rc, out = as_torrent("dig +short +time=2 +tries=1 @192.168.1.2 ${marker}")
+        assert rc != 0 or out.strip() == "", f"the uplink resolver answered: {out}"
+        # a dns.services unit's resolv.conf names the tunnel's resolver
+        pid = client.succeed("systemctl show -p MainPID --value other.service").strip()
+        client.succeed(f"nsenter -t {pid} -m -- grep -qx 'nameserver 127.0.0.154' /etc/resolv.conf")
+
+    with subtest("boot: nftables' start pulls in a round that maps the port"):
+        client.wait_until_succeeds("test -s ${portFile}", timeout=60)
+        assert client.succeed("cat ${portFile}").strip() == "40000"
+
+    with subtest("an emptied set: nothing comes in until a round refills it"):
+        client.wait_until_succeeds("ss -ltn | grep -q ':40000 '", timeout=30)
+        client.succeed("nft flush set inet mullvad-egress-proton-inbound forwarded")
+        proton.fail("nc -z -w 3 10.2.0.2 40000")
+
+    with subtest("a round publishes the port, opens it and the seeder listens on it"):
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "40000"
+        client.succeed("stat -c %a ${portFile} | grep -qx 644")
+        mlog = proton.succeed("cat /tmp/natpmp.log")
+        assert "10.2.0.2 op=1" in mlog and "10.2.0.2 op=2" in mlog, mlog
+        client.succeed("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 'tcp . 40000'")
+        client.wait_until_succeeds("ss -ltn | grep -q ':40000 '", timeout=30)
+        proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 40000 | grep -qx seeder", timeout=30)
+        client.succeed("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 'udp . 40000'")
+        out = proton.succeed("echo hi | socat -t 3 - UDP:10.2.0.2:40000,bind=203.0.113.10 || true").strip()
+        if "seeder" not in out.split():
+            print(client.execute("set -x; ss -lunp; nft list table inet mullvad-egress-proton-inbound; nft list chain inet mullvad-egress-proton tunneled; conntrack -L -p udp 2>&1 | head; journalctl -u seeder --no-pager | tail -n 5; ip route get 203.0.113.10 uid 1240")[1])
+            raise AssertionError(f"UDP to the forwarded port: {out!r}")
+
+    with subtest("only the forwarded port reaches in"):
+        client.succeed("ss -ltn | grep -q ':9999 '")
+        proton.fail("nc -z -w 3 10.2.0.2 9999")
+        # over the LAN (not the tunnel) nixos-fw keeps 40000 closed as before
+        client.succeed("nft list chain inet nixos-fw input-allow | grep -q 'iifname \"wg-proton\"'")
+
+    with subtest("a ruleset reload empties the set; the reload refills it"):
+        client.succeed("systemctl reload nftables.service")
+        client.wait_until_succeeds("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 'tcp . 40000'", timeout=30)
+        proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 40000 | grep -qx seeder", timeout=30)
+
+    with subtest("same port: renewal, no restart"):
+        inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
+        pf_round()
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == inv
+
+    with subtest("a new port moves the gate and the seeder"):
+        proton.succeed("echo 41000 > /tmp/natpmp-port")
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "41000"
+        client.wait_until_succeeds("ss -ltn | grep -q ':41000 '", timeout=30)
+        proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 41000 | grep -qx seeder", timeout=30)
+        client.fail("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 40000")
+
+    with subtest("tunnel down: no traffic leaves, the gateway is not reached off the tunnel"):
+        client.succeed("ip link set wg-proton down")
+        rc, out = as_torrent("curl -sS --max-time 3 http://203.0.113.10/")
+        assert rc == 7, f"tunnel down: curl exited {rc} (7 = refused at once): {out}"
+        rc, out = as_torrent("dig +short +time=2 +tries=1 @127.0.0.154 ${marker}")
+        assert out.strip() != "198.51.100.53", "the tunnel resolver answered over the uplink"
+        # even root: the provider's in-tunnel addresses only through it
+        rc, out = client.execute("curl -sS --max-time 3 http://10.2.0.1/")
+        assert rc == 7, f"10.2.0.1 off the tunnel: curl exited {rc}: {out}"
+        # a round fails and keeps the last port
+        client.fail("systemctl start mullvad-egress-proton-portforward.service")
+        assert client.succeed("cat ${portFile}").strip() == "41000"
+  '';
+}

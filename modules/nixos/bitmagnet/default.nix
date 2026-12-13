@@ -10,12 +10,13 @@
 #     dataset: the index is churn and rebuilds itself by crawling). The
 #     dataset is created by bitmagnet-storage, the role/tablespace/database
 #     by bitmagnet-db (nixpkgs' ensureDatabases knows no tablespace).
-#   - Egress: the static user `bitmagnet` is Mullvad-tunneled
-#     (../mullvad-egress: DHT traffic, metadata fetches and TMDB leave from
-#     Mullvad's exit, never som's address) and tunnelOnly: off the tunnel
-#     it reaches only its own HTTP listener and the tunnel's DNS (peers a
-#     DHT announces with LAN addresses stay unreachable). No inbound DHT
-#     port: Mullvad forwards none.
+#   - Egress: the static user `bitmagnet` is VPN-tunneled on `tunnel`
+#     (../mullvad-egress, default its `torrent` tunnel: DHT traffic,
+#     metadata fetches and TMDB leave from the VPN's exit, never som's
+#     address) and tunnelOnly: off the tunnel it reaches only its own HTTP
+#     listener and the tunnel's DNS (peers a DHT announces with LAN
+#     addresses stay unreachable). No inbound DHT port: the ProtonVPN
+#     device forwards one UDP port, which Webtor has.
 #   - HTTP: bitmagnet listens on 127.0.0.1:`backendPort`; ../lan-front
 #     serves it on `port` to the LAN, infra-space and every noLan hermes
 #     agent (Host allowlist, no login) and, with `publicHost`, publicly
@@ -71,6 +72,12 @@ in
       type = lib.types.str;
       default = "/var/lib/bitmagnet-db";
       description = "Mountpoint of `dataset`.";
+    };
+    tunnel = lib.mkOption {
+      type = lib.types.str;
+      default = config.hyper.mullvadEgress.torrent;
+      defaultText = lib.literalExpression "config.hyper.mullvadEgress.torrent";
+      description = "The ../mullvad-egress tunnel bitmagnet leaves through.";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -254,10 +261,12 @@ in
     # ~1 torrent/min until restarted (2026-12-12). Its node ID is random,
     # not derived from the exit address (no BEP 42), so a restart is all
     # it needs.
-    # On the crawler tunnel (hyper.mullvadEgress.crawler): its packet rate
-    # gets a device key refused, which must not cut the other users.
+    # On its own `tunnel` (default hyper.mullvadEgress.torrent, else the
+    # crawler tunnel): its packet rate gets a Mullvad device key refused,
+    # which must not cut the other users. Its DHT port gets no forwarding:
+    # the provider forwards one UDP port per device, and Webtor has it.
     hyper.mullvadEgress = {
-      tunnels.${config.hyper.mullvadEgress.crawler} = {
+      tunnels.${cfg.tunnel} = {
         users = [ user ];
         restartOnExitChange = [ "bitmagnet" ];
       };

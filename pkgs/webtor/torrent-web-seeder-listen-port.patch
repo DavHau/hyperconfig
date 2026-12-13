@@ -1,0 +1,50 @@
+--- a/server/services/torrent_client.go	2026-12-13 23:52:09.313324875 +0700
++++ b/server/services/torrent_client.go	2026-12-13 23:52:09.368325979 +0700
+@@ -170,6 +170,7 @@
+ 	perTorrentCacheBudget      int64
+ 	torrentClientDebug         bool
+ 	allowLocalNetworks         bool
++	listenPort                 int // 0: the library's default (42069)
+ 	// The limiters are built once in NewTorrentClient and shared by every
+ 	// Client of the pod, so its ceiling does not grow with the accounts.
+ 	downloadLimiter *rate.Limiter // nil: unlimited
+@@ -235,6 +236,7 @@
+ 	DialRateLimitFlag              = "dial-rate-limit"
+ 	PerTorrentCacheBudgetFlag      = "per-torrent-cache-budget"
+ 	AllowLocalNetworksFlag         = "allow-local-networks"
++	ListenPortFlag                 = "listen-port"
+ )
+ 
+ func RegisterTorrentClientFlags(f []cli.Flag) []cli.Flag {
+@@ -299,6 +301,11 @@
+ 			EnvVar: "ALLOW_LOCAL_NETWORKS",
+ 		},
+ 		cli.IntFlag{
++			Name:   ListenPortFlag,
++			Usage:  "peer listen port (TCP and uTP); 0: the library's default",
++			EnvVar: "TORRENT_CLIENT_LISTEN_PORT",
++		},
++		cli.IntFlag{
+ 			Name:   EstablishedConnsPerTorrentFlag,
+ 			Usage:  "established conns per torrent",
+ 			EnvVar: "ESTABLISHED_CONNS_PER_TORRENT",
+@@ -477,6 +484,7 @@
+ 		clientIdleTimeout:  c.Duration("client-idle-timeout"),
+ 		torrentClientDebug: c.Bool(TorrentClientDebugFlag),
+ 		allowLocalNetworks: c.Bool(AllowLocalNetworksFlag),
++		listenPort:         c.Int(ListenPortFlag),
+ 	}}, nil
+ }
+ 
+@@ -514,6 +522,11 @@
+ 	cfg.DisableIPv6 = s.dIPv6
+ 	cfg.DisableWebtorrent = s.dWebTorrent
+ 	cfg.DisableWebseeds = s.dWebseeds
++	if s.listenPort != 0 {
++		// a port forwarded to this host (e.g. a VPN's NAT-PMP mapping):
++		// peers connect in on it, and it is the port announced
++		cfg.ListenPort = s.listenPort
++	}
+ 	var proxyAddr string
+ 	if s.proxy != "" {
+ 		u, err := url.Parse(s.proxy)

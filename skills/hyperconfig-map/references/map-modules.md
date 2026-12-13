@@ -335,11 +335,14 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/monitoring-teamclaude/test_ledger.py — - <- m/monitoring-teamclaude/test.nix
 - modules/nixos/monitoring-teamclaude/test_oauth_rules.py — - <- m/monitoring-teamclaude/test.nix
 - modules/nixos/monitoring-teamclaude/test_upstream_rule.py — - <- m/monitoring-teamclaude/test.nix
-- modules/nixos/mullvad-egress/default.nix — Mullvad egress for hyper.mullvadEgress.users (mechanism in ./egress.nix, their DNS in ./dns.nix), exiting in Singapore. <- som, m/spaces/agave-host.nix
-- modules/nixos/mullvad-egress/dns.nix — DNS of the tunneled users (./egress.nix) through the tunnel too, so the names they look up do not reach the host's reso… <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
-- modules/nixos/mullvad-egress/egress.nix — Selected users reach the internet only through a Mullvad WireGuard tunnel; <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
+- modules/nixos/mullvad-egress/default.nix — Mullvad egress for hyper.mullvadEgress.users (mechanism in ./egress.nix, their DNS in ./dns.nix), exiting in Singapore. <- som, m/bitmagnet/default.nix, m/spaces/agave-host.nix, m/tribler/default.nix, m/webtor/default.nix
+- modules/nixos/mullvad-egress/dns.nix — DNS of the tunneled users (./egress.nix) through the tunnel too, so the names they look up do not reach the host's reso… <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/portforward-test.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
+- modules/nixos/mullvad-egress/egress.nix — Selected users reach the internet only through a Mullvad WireGuard tunnel; <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/portforward-test.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
 - modules/nixos/mullvad-egress/failover-test.nix — ./failover.sh's decisions without a VM: <- flake.nix
 - modules/nixos/mullvad-egress/failover.sh — Keeps a Mullvad tunnel on a relay that answers its key. <- m/mullvad-egress/egress.nix, m/mullvad-egress/failover-test.nix
+- modules/nixos/mullvad-egress/portforward-test.nix — ./portforward.nix and the per-tunnel resolver (./dns.nix `resolver`) against a fake provider: <- flake.nix
+- modules/nixos/mullvad-egress/portforward.nix — NAT-PMP port forwarding of a tunnel's provider (`tunnels.<name>.portForward`, ./egress.nix), e.g. <- m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/portforward-test.nix
+- modules/nixos/mullvad-egress/portforward.sh — One round of ./portforward.nix: <- m/mullvad-egress/portforward.nix
 - modules/nixos/mullvad-egress/register.sh — !/usr/bin/env bash Usage (repo root, logged-in Mullvad app on this machine): <- m/mullvad-egress/failover-test.nix
 - modules/nixos/mullvad-egress/rules-check.sh — Usage: mullvad-egress-rules-check IFACE EXPECTED Checks that every routing rule ./egress.nix gives IFACE is in the kern… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/test.nix — ./egress.nix and ./dns.nix against a fake Mullvad relay. <- flake.nix

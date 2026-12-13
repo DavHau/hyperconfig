@@ -1,0 +1,47 @@
+# One round of ./portforward.nix: renew the NAT-PMP mapping, publish its port.
+# Args: <gateway> <user> <nft set: family table set> <port file> <units>
+gateway=$1
+user=$2
+read -r -a set <<<"$3"
+portfile=$4
+read -r -a units <<<"${5:-}"
+
+current=$(cat "$portfile" 2>/dev/null || true)
+[[ $current =~ ^[1-9][0-9]{0,4}$ ]] || current=
+# a ruleset reload emptied the set: put the known port back before asking
+[ -z "$current" ] || nft add element "${set[@]}" "{ tcp . $current, udp . $current }"
+
+# one mapping request as the tunnel's user; prints the public port, or
+# natpmpc's last output lines (prefixed "!") when it got none
+map() {
+  local out port
+  out=$(setpriv --reuid="$user" --regid="$user" --clear-groups --inh-caps=-all \
+    timeout 8 natpmpc -a 1 0 "$1" 60 -g "$gateway" 2>&1) || true
+  port=$(sed -n 's/^Mapped public port \([0-9][0-9]*\) protocol .* lifetime .*/\1/p' <<<"$out" | tail -n 1)
+  if [ -n "$port" ]; then
+    echo "$port"
+  else
+    echo "!$(tail -n 2 <<<"$out" | tr '\n' ' ')"
+  fi
+}
+
+udp=$(map udp)
+tcp=$(map tcp)
+if ! [[ $udp =~ ^[1-9][0-9]{0,4}$ ]] || [ "$udp" -gt 65535 ] || [ "$udp" != "$tcp" ]; then
+  echo "<4>no usable mapping from $gateway (udp: '${udp}', tcp: '${tcp}'); keeping ${current:-none}"
+  exit 1
+fi
+
+if [ "$udp" != "$current" ]; then
+  echo "forwarded port: ${current:-none} -> $udp"
+  nft add element "${set[@]}" "{ tcp . $udp, udp . $udp }"
+  [ -z "$current" ] || nft delete element "${set[@]}" "{ tcp . $current, udp . $current }" || true
+  printf '%s\n' "$udp" >"$portfile.tmp"
+  mv "$portfile.tmp" "$portfile"
+  current=$udp
+  for u in "${units[@]}"; do
+    systemctl try-restart --no-block "$u" || echo "<4>try-restart $u failed"
+  done
+fi
+# idempotent; puts it back after a ruleset reload emptied the set
+nft add element "${set[@]}" "{ tcp . $current, udp . $current }"

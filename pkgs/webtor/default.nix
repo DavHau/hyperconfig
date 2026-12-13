@@ -26,6 +26,7 @@
   runCommand,
   makeWrapper,
   ffmpeg-headless,
+  glibc,
 }:
 let
   sources = lib.importJSON ./sources.json;
@@ -108,10 +109,24 @@ lib.recurseIntoAttrs rec {
   torrent-store = component "torrent-store" { };
   magnet2torrent = component "magnet2torrent" { subPackage = "server"; };
   # go-libutp (uTP) is C: the one cgo component (upstream links it static)
+  # ./torrent-web-seeder-listen-port.patch: TORRENT_CLIENT_LISTEN_PORT sets
+  # the peer listen port (upstream: always the library's 42069), for a port
+  # a VPN forwards (../../modules/nixos/mullvad-egress/portforward.nix).
   torrent-web-seeder = component "torrent-web-seeder" {
     subPackage = "server";
     cgo = true;
+    extra.patches = [ ./torrent-web-seeder-listen-port.patch ];
   };
+  # The same, linked static like upstream's image build (CGO_LDFLAGS
+  # -static on glibc), to be mounted over the all-in-one image's binary
+  # (alpine: no glibc to load a dynamic one).
+  torrent-web-seeder-static = torrent-web-seeder.overrideAttrs (old: {
+    pname = "webtor-torrent-web-seeder-static";
+    buildInputs = (old.buildInputs or [ ]) ++ [ glibc.static ];
+    env = old.env // {
+      CGO_LDFLAGS = "-static";
+    };
+  });
   torrent-web-seeder-cleaner = component "torrent-web-seeder-cleaner" { };
   torrent-http-proxy = component "torrent-http-proxy" { };
   torrent-archiver = component "torrent-archiver" { };

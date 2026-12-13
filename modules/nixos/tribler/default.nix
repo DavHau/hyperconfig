@@ -31,10 +31,11 @@
 #     1 s (5 s) to 20 peers' health requests (5), remote queries to 40
 #     peers (20); libtorrent connection limit 400. The package turns the
 #     gossip constants into these TRIBLER_* variables.
-#   - Egress: the static user `tribler` is Mullvad-tunneled
-#     (../mullvad-egress) and tunnelOnly: off the tunnel only its own
-#     listener and the tunnel's DNS. No inbound port (Mullvad forwards
-#     none); IPv8 punches through by its walker.
+#   - Egress: the static user `tribler` is VPN-tunneled on `tunnel`
+#     (../mullvad-egress, default its `torrent` tunnel) and tunnelOnly: off
+#     the tunnel only its own listener and the tunnel's DNS. No inbound
+#     port (the ProtonVPN device's one forwarded port is Webtor's); IPv8
+#     punches through by its walker.
 #   - API key: clan vars generator `tribler-api` (never in the store);
 #     Tribler reads it from CORE_API_KEY, nginx sends it server-side for
 #     ./web.nix's read/search allowlist only (an include in /run).
@@ -200,10 +201,16 @@ in
       default = 3337;
       description = "Tribler's REST API and web UI on 127.0.0.1.";
     };
+    tunnel = lib.mkOption {
+      type = lib.types.str;
+      default = config.hyper.mullvadEgress.torrent;
+      defaultText = lib.literalExpression "config.hyper.mullvadEgress.torrent";
+      description = "The ../mullvad-egress tunnel Tribler leaves through.";
+    };
     libtorrentPort = lib.mkOption {
       type = lib.types.port;
       default = 3338;
-      description = "libtorrent's listen port (tunnel side; nothing forwards it).";
+      description = "libtorrent's listen port (tunnel side; not forwarded).";
     };
     ipv8Port = lib.mkOption {
       type = lib.types.port;
@@ -383,9 +390,10 @@ in
       };
     };
 
-    # On the crawler tunnel (hyper.mullvadEgress.crawler), like bitmagnet.
+    # On its own `tunnel` (default hyper.mullvadEgress.torrent), like
+    # bitmagnet; no forwarded port (Webtor has the tunnel's one).
     hyper.mullvadEgress = {
-      tunnels.${config.hyper.mullvadEgress.crawler}.users = [ user ];
+      tunnels.${cfg.tunnel}.users = [ user ];
       dns.services = [ "tribler" ];
       tunnelOnly.tribler = [ backend ];
     };

@@ -33,8 +33,37 @@ let
   upstream6 = "fc00:bbbb:bbbb:bb01::1";
 
   # One resolver for every tunneled user, so no cache: a cached answer would
-  # tell one agent what another looked up.
-  unboundConf = pkgs.writeText "mullvad-egress-dns.conf" ''
+  # tell one agent what another looked up. A tunnel with its own `resolver`
+  # gets the same, on its address, forwarding to its `gateways`.
+  mkUnboundConf =
+    name: addr: upstreams:
+    pkgs.writeText "${name}.conf" (
+      ''
+        server:
+          interface: ${addr}
+          port: 53
+          access-control: 127.0.0.0/8 allow
+          do-daemonize: no
+          username: ""
+          chroot: ""
+          directory: "/"
+          pidfile: ""
+          use-syslog: no
+          logfile: ""
+          log-queries: no
+          log-replies: no
+          module-config: "iterator"
+          cache-max-ttl: 0
+          cache-max-negative-ttl: 0
+          prefetch: no
+          hide-identity: yes
+          hide-version: yes
+        forward-zone:
+          name: "."
+      ''
+      + lib.concatMapStrings (u: "    forward-addr: ${u}\n") upstreams
+    );
+  unboundConfShared = pkgs.writeText "mullvad-egress-dns.conf" ''
     server:
       interface: ${address}
       port: 53
@@ -63,13 +92,14 @@ let
   # Stands in for resolved's directory: /etc/resolv.conf links into it, and
   # a whole-directory mount survives resolved replacing its files.
   resolveDir =
+    addr:
     let
       conf = pkgs.writeText "resolv.conf" ''
-        nameserver ${address}
+        nameserver ${addr}
         options edns0
       '';
     in
-    pkgs.linkFarm "mullvad-egress-resolve" {
+    pkgs.linkFarm "mullvad-egress-resolve${lib.optionalString (addr != address) "-${addr}"}" {
       "stub-resolv.conf" = conf;
       "resolv.conf" = conf;
     };
@@ -89,9 +119,9 @@ let
   # systemd deletes /run/nscd and the hide in every running tunneled unit
   # detaches from the new directory. After that deploy run
   # `mullvad-egress-restart-tunneled` (below) once.
-  confine = {
+  confine = addr: {
     BindReadOnlyPaths = [
-      "${resolveDir}:/run/systemd/resolve"
+      "${resolveDir addr}:/run/systemd/resolve"
       # Defence in depth only: this lands on a store file that GC may
       # delete once the system using it is gone; resolv.conf and the hidden
       # nscd are what keep these lookups on the tunnel.
@@ -100,11 +130,47 @@ let
     InaccessiblePaths = [ "-/run/nscd" ];
   };
 
-  # every tunnel's users (./egress.nix `tunnels`): one resolver for all
+  # every tunnel's users (./egress.nix `tunnels`), each asking its tunnel's
+  # resolver (dnsAddressOf)
   uids = map (name: config.users.users.${name}.uid) cfg.allUsers;
+  addrOfUid = lib.listToAttrs (
+    map (n: lib.nameValuePair (toString config.users.users.${n}.uid) cfg.dnsAddressOf.${n}) cfg.allUsers
+  );
+  # a dns.services unit's resolver: its user's tunnel's
+  addrOfUnit =
+    name: cfg.dnsAddressOf.${config.systemd.services.${name}.serviceConfig.User or ""} or address;
+  # tunnels with their own resolver (./egress.nix `resolver`)
+  ownResolvers = lib.filterAttrs (
+    _: t: t.resolver != null && (t.users != [ ] || t.sources != [ ])
+  ) cfg.tunnels;
   ifaces = lib.concatMapStringsSep ", " (i: ''"${i}"'') (
     if cfg.interfaces == [ ] then [ "wg-mullvad" ] else cfg.interfaces
   );
+
+  # one unbound as `user`, hardened alike for the shared and own resolvers
+  resolverService =
+    { conf, user }:
+    {
+      ExecStart = "${pkgs.unbound}/bin/unbound -d -p -c ${conf}";
+      User = user;
+      Group = config.users.users.${user}.group;
+      AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+      CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      PrivateDevices = true;
+      # Netlink: unbound lists the interfaces at start.
+      RestrictAddressFamilies = [
+        "AF_INET"
+        "AF_INET6"
+        "AF_NETLINK"
+        "AF_UNIX"
+      ];
+      Restart = "on-failure";
+      RestartSec = 2;
+    };
 
   # Re-applies the confinement to running units, e.g. after the first
   # deploy of the nscd hide (above). try-restart: only units that run.
@@ -169,6 +235,10 @@ in
       assertion = lib.elem (config.systemd.services.${name}.serviceConfig.User or null) cfg.allUsers;
       message = "hyper.mullvadEgress.dns.services: '${name}' does not run as a tunneled user.";
     }) cfg.dns.services
+    ++ lib.mapAttrsToList (tname: t: {
+      assertion = lib.elem t.resolver.user t.users && t.gateways != [ ] && t.resolver.address != address;
+      message = "hyper.mullvadEgress.tunnels.${tname}.resolver: its user must be one of the tunnel's users, the tunnel needs `gateways` (the upstreams), and its address is not the shared ${address}.";
+    }) ownResolvers
     ++ map (name: {
       assertion = lib.elem name cfg.dns.services;
       message = "hyper.mullvadEgress.tunnelOnly.${name}: also list it in dns.services (its DNS is the tunnel's resolver, the only other loopback address it gets).";
@@ -189,11 +259,25 @@ in
     systemd.services =
       lib.genAttrs cfg.dns.services (name: {
         serviceConfig =
-          confine
+          confine (addrOfUnit name)
           # ./egress.nix's tunnelOnly denies the rest of loopback (cgroup
           # filter by address; nftables by port: 53 here).
-          // lib.optionalAttrs (cfg.tunnelOnly ? ${name}) { IPAddressAllow = [ address ]; };
+          // lib.optionalAttrs (cfg.tunnelOnly ? ${name}) { IPAddressAllow = [ (addrOfUnit name) ]; };
       })
+      // lib.mapAttrs' (
+        tname: t:
+        lib.nameValuePair "mullvad-egress-${tname}-dns" {
+          description = "DNS resolver of the ${t.interface} tunnel's users";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" ];
+          serviceConfig = resolverService {
+            conf = mkUnboundConf "mullvad-egress-${tname}-dns" t.resolver.address (
+              lib.filter (a: !lib.hasInfix ":" a) t.gateways ++ lib.filter (lib.hasInfix ":") t.gateways
+            );
+            inherit (t.resolver) user;
+          };
+        }
+      ) ownResolvers
       // lib.optionalAttrs config.services.nscd.enable {
         nscd.serviceConfig.RuntimeDirectoryPreserve = "yes";
       }
@@ -202,26 +286,9 @@ in
           description = "DNS resolver of the Mullvad-tunneled users";
           wantedBy = [ "multi-user.target" ];
           after = [ "network.target" ];
-          serviceConfig = {
-            ExecStart = "${pkgs.unbound}/bin/unbound -d -p -c ${unboundConf}";
-            User = user;
-            Group = user;
-            AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
-            CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
-            NoNewPrivileges = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            PrivateTmp = true;
-            PrivateDevices = true;
-            # Netlink: unbound lists the interfaces at start.
-            RestrictAddressFamilies = [
-              "AF_INET"
-              "AF_INET6"
-              "AF_NETLINK"
-              "AF_UNIX"
-            ];
-            Restart = "on-failure";
-            RestartSec = 2;
+          serviceConfig = resolverService {
+            conf = unboundConfShared;
+            inherit user;
           };
         };
       };
@@ -235,8 +302,8 @@ in
           overrideStrategy = "asDropin";
           text = ''
             [Service]
-            ${lib.concatMapStrings (p: "BindReadOnlyPaths=${p}\n") confine.BindReadOnlyPaths}
-            ${lib.concatMapStrings (p: "InaccessiblePaths=${p}\n") confine.InaccessiblePaths}
+            ${lib.concatMapStrings (p: "BindReadOnlyPaths=${p}\n") (confine addrOfUid.${toString uid}).BindReadOnlyPaths}
+            ${lib.concatMapStrings (p: "InaccessiblePaths=${p}\n") (confine addrOfUid.${toString uid}).InaccessiblePaths}
           '';
         }
       ) uids

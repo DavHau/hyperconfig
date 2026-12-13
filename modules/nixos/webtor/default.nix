@@ -8,15 +8,22 @@
 #     follows upstream's releases, ../infra-space/inputs-bump/pins.json).
 #     Its network is pasta: every packet the container sends to the world
 #     leaves from a socket of uid `webtor` on this host.
-#   - Egress: uid `webtor` is Mullvad-tunneled on the crawler tunnel
-#     (../mullvad-egress `crawler`: uid rules, kill switch on the uplink), so torrent peers, trackers, DHT
-#     and HTTP fetches leave from Mullvad's exit or not at all. Off the
+#   - Egress: uid `webtor` is tunneled on `tunnel` (../mullvad-egress,
+#     default its `torrent` tunnel, ProtonVPN on som; uid rules, kill switch
+#     on the uplink), so torrent peers, trackers, DHT and HTTP fetches
+#     leave from the VPN's exit or not at all. With the tunnel's
+#     `portForward` on (container only), pasta forwards the forwarded port
+#     from the tunnel address into the container (TCP and UDP, via
+#     CONTAINERS_CONF_OVERRIDE written before each start) and
+#     torrent-web-seeder (../../../pkgs/webtor, patched for
+#     TORRENT_CLIENT_LISTEN_PORT, mounted over the image's) listens on it,
+#     so peers connect in; a new port restarts the container. Off the
 #     tunnel the `webtor-egress` nftables table below refuses the uid
 #     everything (LAN, meshes, this host's loopback, which pasta maps as
 #     the container's gateway) but the tunnel's resolver and replies on
 #     its own published port. DNS: pasta forwards the container's to the
 #     host's resolver of the unit, which mullvad-egress' dns.services
-#     confinement makes the tunnel's (127.0.0.153). The failover restarts
+#     confinement makes the tunnel's resolver. The failover restarts
 #     the container on an exit change (restartOnExitChange).
 #   - Storage: /data (download cache, disposable) on `dataDataset`
 #     (nobackup, with a quota; the autocleaner keeps it under it);
@@ -91,8 +98,39 @@
 let
   cfg = config.hyper.webtor;
   egress = config.hyper.mullvadEgress;
-  # The crawler tunnel's interface (wg-mullvad until a machine sets one).
-  tunnelIface = egress.tunnels.${egress.crawler}.interface;
+  # `tunnel`'s interface and resolver
+  tunnel = egress.tunnels.${cfg.tunnel};
+  tunnelIface = tunnel.interface;
+  tunnelDns = tunnel.dnsAddress;
+  # The tunnel's forwarded port (../mullvad-egress/portforward.nix), when
+  # its provider forwards one: torrent-web-seeder listens on it.
+  pf = tunnel.portForward;
+  forwardPort = pf.enable && !cfg.native;
+  # the tunnel's IPv4 address, where pasta takes the forwarded port
+  tunnelAddr4 = lib.head (map (a: lib.head (lib.splitString "/" a)) (lib.filter (a: !lib.hasInfix ":" a) tunnel.addresses));
+  # torrent-web-seeder with TORRENT_CLIENT_LISTEN_PORT, static for the image
+  seederStatic = (pkgs.callPackage ../../../pkgs/webtor { }).torrent-web-seeder-static;
+  # Written before each container start: pasta forwards the port into the
+  # container (TCP and UDP, only from the tunnel address), the seeder
+  # listens on it. podman reads CONTAINERS_CONF_OVERRIDE last.
+  forwardConf = "/run/webtor/forward.conf";
+  forwardEnv = "/run/webtor/forward.env";
+  writeForward = pkgs.writeShellScript "webtor-forward" ''
+    set -eu
+    port=$(cat ${lib.escapeShellArg pf.portFile} 2>/dev/null || true)
+    case "$port" in
+      "" | *[!0-9]* | 0* | ??????*)
+        echo "no forwarded port yet; the seeder listens on its default"
+        printf '[network]\npasta_options = []\n' >${forwardConf}
+        : >${forwardEnv}
+        ;;
+      *)
+        echo "forwarded port $port"
+        printf '[network]\npasta_options = ["-t", "${tunnelAddr4}/%s", "-u", "${tunnelAddr4}/%s"]\n' "$port" "$port" >${forwardConf}
+        printf 'TORRENT_CLIENT_LISTEN_PORT=%s\n' "$port" >${forwardEnv}
+        ;;
+    esac
+  '';
   user = "webtor";
   uid = 1227; # ../vault-ids.nix ladder
   # Container uids 1..65535 (postgres, nginx, ... inside) on the host;
@@ -294,6 +332,13 @@ in
       ];
       description = "Open trackers (DEFAULT_TRACKERS): announced by magnet2torrent on top of a magnet's own and added as an extra tier by torrent-store to every non-private torrent it stores.";
     };
+    tunnel = lib.mkOption {
+      type = lib.types.str;
+      default = config.hyper.mullvadEgress.torrent;
+      defaultText = lib.literalExpression "config.hyper.mullvadEgress.torrent";
+      example = "crawler";
+      description = "The ../mullvad-egress tunnel Webtor leaves through; with its `portForward` on, torrent-web-seeder listens on the forwarded port (container only).";
+    };
     seederEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       # One stream as fast as the swarm allows (anacrolix defaults: 50
@@ -439,11 +484,15 @@ in
         "${stateDir}/storage:/storage"
         # the add-on's resolve fix (./web-ui.nix), over the image's binary
         "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
-      ];
+      ]
+      ++ lib.optional forwardPort
+        # the same commit's seeder plus TORRENT_CLIENT_LISTEN_PORT
+        "${seederStatic}/bin/torrent-web-seeder:/app/torrent-web-seeder:ro";
       environmentFiles = [
         vars.webtor-admin.files.env.path
         vars.webtor-session.files.env.path
-      ];
+      ]
+      ++ lib.optional forwardPort forwardEnv;
       environment = {
         DOMAIN = "https://${cfg.publicHost}";
         # pocket-id is the login: no Webtor password, so every request
@@ -474,7 +523,7 @@ in
         # tunnel's resolver (never /etc/resolv.conf's, which depends on
         # the mount namespace of podman's pause process); no gateway
         # mapping to this host's loopback.
-        "--network=pasta:--dns-forward,169.254.1.1,--dns-host,127.0.0.153,--no-map-gw${
+        "--network=pasta:--dns-forward,169.254.1.1,--dns-host,${tunnelDns},--no-map-gw${
           lib.concatMapStrings (p: ",-T,${toString p}") cfg.torznab.loopbackPorts
         }"
         "--dns=169.254.1.1"
@@ -489,8 +538,16 @@ in
       after = [
         "webtor-storage-data.service"
         "webtor-storage-state.service"
-      ];
+      ]
+      ++ lib.optional forwardPort "mullvad-egress-${cfg.tunnel}-portforward.service";
+      # the forwarded port's pasta option and the seeder's env (above); the
+      # port forwarder's first round first, if the tunnel is up
+      environment = lib.mkIf forwardPort { CONTAINERS_CONF_OVERRIDE = forwardConf; };
+      wants = lib.optional forwardPort "mullvad-egress-${cfg.tunnel}-portforward.service";
       serviceConfig = {
+        # before podman's own pre-start; /run/webtor is the unit's
+        # RuntimeDirectory (oci-containers)
+        ExecStartPre = lib.mkIf forwardPort (lib.mkBefore [ "${writeForward}" ]);
         # the s6 tree inside answers SIGTERM slowly (postgres shutdown)
         TimeoutStopSec = lib.mkForce 180;
         RestartSec = 15;
@@ -592,9 +649,11 @@ in
     # rate must not get the default tunnel's key refused), the tunnels'
     # DNS, restarted on an exit change (torrent peers learned the old one).
     hyper.mullvadEgress = {
-      tunnels.${egress.crawler} = {
+      tunnels.${cfg.tunnel} = {
         users = [ user ];
         restartOnExitChange = [ unit ];
+        # a new forwarded port: restart, so pasta and the seeder take it
+        portForward.restartUnits = lib.optional forwardPort unit;
       };
       dns.services = [ unit ];
     };
@@ -613,7 +672,7 @@ in
         chain webtor {
           oifname "${tunnelIface}" accept
           ct state established,related accept
-          ip daddr 127.0.0.153 meta l4proto { tcp, udp } th dport 53 accept
+          ip daddr ${tunnelDns} meta l4proto { tcp, udp } th dport 53 accept
           ${lib.optionalString cfg.native ''
             oifname "lo" ip daddr 127.0.0.1 tcp dport { ${
               lib.concatMapStringsSep ", " toString (

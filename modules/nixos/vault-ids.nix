@@ -109,6 +109,8 @@
 # rootless Comet add-on container, comet/; its subuid/subgid range is
 # 0x70010000 + 65536; not a vault principal). 1230 subtitle-ai (uid and
 # gid; som's Thai subtitle add-on, subtitle-ai/; not a vault principal).
+# 1231 protonvpn (uid and gid; som's ProtonVPN tunnel resolver and NAT-PMP
+# port forwarder, mullvad-egress/; not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,

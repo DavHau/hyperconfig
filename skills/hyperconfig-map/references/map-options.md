@@ -232,6 +232,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
 - porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
+- protonvpn-wg: modules/nixos/mullvad-egress/default.nix
 - remote-building-${instanceName}: modules/clan/remote-building/default.nix
 - roman-slot-ssh-host: machines/nas/container-slots.nix
 - router-ais: modules/nixos/router-ais.nix
