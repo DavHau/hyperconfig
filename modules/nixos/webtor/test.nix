@@ -8,7 +8,8 @@
 # account routes refused; the Stremio add-on paths (/token/<uuid>/stremio/
 # manifest/catalog/stream/meta/resolve) and /torrent-http-proxy/ reach the
 # backend WITHOUT a session, other /token/ paths, other /stremio/ paths
-# and malformed tokens do not; encoded traversal is refused; the add-on
+# and malformed tokens do not; the manifest's catalogs get their `name`;
+# encoded traversal is refused; the add-on
 # rate limit answers 429. LAN port: only /api/, the file links and the
 # add-on; the UI is 403. Not covered (live only): Webtor itself, the
 # provision unit's rows, the Torznab search and the pasta forward; they
@@ -23,6 +24,9 @@ let
     backend = "127.0.0.1:${toString backendPort}";
   };
   stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
+  # Webtor 2.2.3's manifest shape (catalogs without `name`).
+  manifestTok = "11111111-2222-4333-8444-555555555555";
+  manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.1.0","catalogs":[{"type":"movie","id":"Webtor.io"},{"type":"series","id":"Webtor.io"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
   vhosts = import ../lan-front/vhosts.nix { inherit lib; } {
     name = "webtor";
     inherit port;
@@ -56,7 +60,10 @@ pkgs.testers.runNixOSTest {
       appendHttpConfig = front.appendHttpConfig + vhosts.httpConfig;
       inherit (vhosts) virtualHosts;
     };
-    systemd.services = stubs.services { inherit backendPort; };
+    systemd.services = stubs.services {
+      inherit backendPort;
+      pages."/token/${manifestTok}/stremio/manifest.json" = manifest;
+    };
     environment.systemPackages = [ pkgs.curl ];
   };
   testScript = ''
@@ -110,6 +117,13 @@ pkgs.testers.runNixOSTest {
             for p in addon:
                 out = som.succeed(f"curl -sf {hh} '{base}{p}'")
                 assert out.startswith(f"upstream GET {p} cookie=None"), (base, p, out)
+
+    with subtest("manifest: catalogs get a name (Nuvio requires it)"):
+        import json
+        for base, hh in [(pub, ph), (lan, lh)]:
+            m = json.loads(som.succeed(f"curl -sf {hh} '{base}/token/${manifestTok}/stremio/manifest.json'"))
+            assert [c.get("name") for c in m["catalogs"]] == ["Webtor", "Webtor"], m
+            assert m["name"] == "Webtor.io" and m["id"] == "org.stremio.webtor.io", m
 
     with subtest("not the add-on: other token routes, bad tokens, traversal"):
         for p in [

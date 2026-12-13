@@ -5,7 +5,8 @@
 # the cookie `_stub_session=ok`, else 401; /oauth2/start is a 302 to a
 # fake issuer. `public` gives vhosts.nix's `public` argument for it, on a
 # plain-HTTP port (som's is TLS). `services { pages = { "<path>" = <file>; }; }`
-# makes the backend answer those exact paths with the file as text/html.
+# makes the backend answer those exact paths with the file as text/html
+# (application/json for a file ending in .json).
 { pkgs }:
 let
   socket = "/run/stub-oauth2/sock";
@@ -20,7 +21,7 @@ let
             if self.path in pages:
                 body = open(pages[self.path], "rb").read()
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", "application/json; charset=utf-8" if pages[self.path].endswith(".json") else "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
