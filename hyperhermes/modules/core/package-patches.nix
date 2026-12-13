@@ -101,5 +101,9 @@
     # (agent.restart_auto_continue), and a one-shot client whose turn the
     # gateway dropped exits 75.
     ./patches/hermes-restart-durability-v1.patch
+    # After every patch that extends tui_gateway/agent_notify.py: root's
+    # hermes-notify --new starts a fresh, titled chat session
+    # (./agent-notify.nix).
+    ./patches/hermes-agent-notify-new-session.patch
   ];
 }

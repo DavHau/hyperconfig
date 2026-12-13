@@ -1,7 +1,15 @@
 # Messages from another agent into an agent's chat session: root's
-# `hermes-notify <agent> [--profile P] [--session ID|--latest]
-# [--from NAME] [MESSAGE]` (./agent-notify-cli.py), for every agent and
-# every profile.
+# `hermes-notify <agent> [--profile P] (--new [--title T]|--session ID|
+# --latest) [--from NAME] [--wait-reply SECS] [MESSAGE]`
+# (./agent-notify-cli.py), for every agent and every profile.
+#
+#   - --new (patches/hermes-agent-notify-new-session.patch): an unrelated
+#     task gets a fresh chat session, minted like the apps' own (source
+#     desktop, listed in the desktop apps and the dashboard) and titled
+#     "From NAME: T"; never pushed into the chat the owner has open. At
+#     most 10 per sender and hour (budget in the agent's home). --session
+#     is for follow-ups; --latest stays the default for old callers, with
+#     a hint on stderr. --wait-reply prints the turn's last answer.
 #
 #   - patches/hermes-agent-notify.patch: the dashboard (which runs the
 #     desktop and web chat sessions) listens on

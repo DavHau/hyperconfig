@@ -11,6 +11,11 @@
 #  - --profile reaches a named profile's latest session, not the main one;
 #  - a session no backend holds (after a dashboard restart) is reopened;
 #  - the agent's own uid is refused, by the CLI and by the socket itself;
+#  - --new: a fresh chat session (source desktop, in the sessions list
+#    API, titled "From infra: ...") whose first turn is the framed
+#    message, the open session untouched; --wait-reply prints the answer;
+#    --new with --session/--latest is refused (CLI and socket); fresh
+#    sessions are rate-limited per sender, across a dashboard restart;
 #  - the journal has one audit line per call, without the text.
 { pkgs, self }:
 let
@@ -53,6 +58,9 @@ pkgs.testers.runNixOSTest {
       "d /run/hh-secrets 0700 root root - -"
       "f ${secret} 0400 root root - fake-key"
     ];
+
+    # A small new-session budget, so the check reaches it.
+    systemd.services."hermes-dashboard-${user}".environment.HERMES_AGENT_NOTIFY_NEW_PER_HOUR = "3";
 
     systemd.services.fake-llm = {
       wantedBy = [ "multi-user.target" ];
@@ -200,11 +208,85 @@ pkgs.testers.runNixOSTest {
         machine.sleep(3)
         assert len(records()) == before
 
+    def api_sessions():
+        out = machine.succeed(
+            "runuser -u ${user} -- sh -c 'curl -sf -H \"X-Hermes-Session-Token: $(cat /run/hh-dash-token/${user})\" "
+            "\"${backend}/api/sessions?limit=100&order=recent\"'")
+        data = json.loads(out)
+        return {r["id"]: r for r in (data["sessions"] if isinstance(data, dict) else data)}
+
+    def count_rows(sid):
+        return machine.succeed(db() + f"\"select count(*) from messages where session_id='{sid}'\"").strip()
+
+    with subtest("--new: a fresh, titled chat session with the framed message; the open one untouched"):
+        open_sid = client("OPEN-TEST true")
+        wait_row(open_sid, "DONE-OPEN-TEST")
+        before = count_rows(open_sid)
+        got = notify("${user}", "--new", "--title", "Disk report", "-", stdin="NEWTASK-ONE please check the disks")
+        new_sid = got["session"]
+        assert got["delivery"] == "started" and got.get("created") == "yes" and new_sid != open_sid, got
+        machine.wait_until_succeeds(
+            "grep '\"step\": \"notice\"' ${llmRecord} | grep -q 'NEWTASK-ONE'", timeout=120)
+        rec = [r for r in records() if r["step"] == "notice" and "NEWTASK-ONE" in r["users"][-1]][-1]
+        check_framed(rec["users"][-1])
+        assert not any("-TEST" in u for u in rec["users"]), rec  # nothing of the open session in it
+        wait_row(new_sid, "ACK-NOTICE")
+        first = machine.succeed(db() + f"\"select role, display_kind from messages where session_id='{new_sid}' order by id limit 1\"").strip()
+        assert first == "user|process_complete", first
+        rows = api_sessions()
+        assert new_sid in rows, sorted(rows)
+        print(rows[new_sid])
+        assert rows[new_sid]["source"] == "desktop", rows[new_sid]
+        assert rows[new_sid]["title"] == "From infra: Disk report", rows[new_sid]
+        assert count_rows(open_sid) == before, (before, count_rows(open_sid))
+        assert machine.succeed(db() + f"\"select count(*) from messages where session_id='{open_sid}' and content like '%NEWTASK%'\"").strip() == "0"
+
+    with subtest("--new without a title: titled from the first line; --wait-reply prints the answer"):
+        out = machine.succeed("printf '%s\\n%s' 'NEWTASK-TWO first line' 'more detail' | hermes-notify ${user} --new --wait-reply 120 -")
+        print(out)
+        head = dict(kv.split("=", 1) for kv in out.splitlines()[0].split(" ") if "=" in kv)
+        assert head["delivery"] == "started" and head["created"] == "yes", out
+        assert out.splitlines()[1:] == ["--- reply ---", "ACK-NOTICE"], out
+        assert api_sessions()[head["session"]]["title"] == "From infra: NEWTASK-TWO first line"
+
+    with subtest("--new is refused with --session/--latest, --title without --new; no target prints a hint"):
+        for bad in ("--new --session 20990101_000000_abcdef", "--new --latest", "--title x --latest"):
+            code, err = machine.execute(f"hermes-notify ${user} {bad} hi 2>&1")
+            print(err)
+            assert code == 2, (bad, code, err)
+        # The socket refuses the combination too.
+        out = machine.succeed(
+            "${pkgs.python3}/bin/python3 -c \""
+            "import socket,json; s=socket.socket(socket.AF_UNIX); s.connect('/run/hermes-notify/${user}/notify.sock'); "
+            "s.sendall(json.dumps({'sender':'infra','text':'hi','new':True,'session_id':'x'}).encode()+b'\\\\n'); print(s.recv(4096).decode())\"")
+        assert "exclude each other" in out, out
+        _, err = machine.execute("hermes-notify nobody hi 2>&1")
+        assert "--new --title" in err, err
+
+    with subtest("--new is rate-limited per sender (3 per hour in this check)"):
+        got = notify("${user}", "--new", "NEWTASK-THREE")
+        assert got["created"] == "yes", got
+        listed = len(api_sessions())
+        code, err = machine.execute("hermes-notify ${user} --new NEWTASK-FOUR 2>&1")
+        print(err)
+        assert code != 0 and "new sessions in the last hour" in err, err
+        assert len(api_sessions()) == listed  # a refused --new makes no session
+        # Another sender has its own budget, and the budget survives a dashboard restart.
+        machine.succeed(f"systemctl restart {unit}")
+        wait_dashboard()
+        code, err = machine.execute("hermes-notify ${user} --new NEWTASK-FIVE 2>&1")
+        assert code != 0 and "new sessions in the last hour" in err, err
+        got = notify("${user}", "--new", "--from", "builder", "NEWTASK-SIX")
+        assert got["created"] == "yes", got
+
     with subtest("audit: one journal line per call, never the text"):
         audit = machine.succeed("journalctl -t hermes-notify --no-pager -o cat")
         print(audit)
-        # 4 deliveries and 2 refused targets (an unknown agent or a bad name stops before)
-        assert audit.count('agent="${user}"') == 6, audit
+        # 4 + 4 new deliveries, 2 refused new sessions and 2 refused targets (an unknown agent, a bad name,
+        # a refused flag combination stop before)
+        assert audit.count('agent="${user}"') == 12, audit
+        assert audit.count('requested_session="new"') == 6 and audit.count("created=true") == 4, audit
+        assert "Disk report" not in audit and "NEWTASK" not in audit, audit
         assert 'sender="builder"' in audit and "chars=22" in audit and 'result="steered"' in audit, audit
         for words in ("remote leak", "staging db", "profile note", "after the restart"):
             assert words not in audit, words

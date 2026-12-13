@@ -1,0 +1,427 @@
+hermes v1.0.2: hermes-notify can start a fresh chat session (hyperhermes).
+
+Need: root's hermes-notify could only talk into an existing session (the
+latest by default), so a task unrelated to what the owner is doing landed
+in whatever chat they had open. An unrelated task gets its own session.
+
+After hermes-agent-notify.patch and everything that extends
+tui_gateway/agent_notify.py (resume-long-sessions); last in the list.
+
+- tui_gateway/agent_notify.py: a request with "new": true mints a session
+  through session.create (source desktop, the way the apps mint theirs, so
+  the desktop apps and the dashboard list it), owned by the host owner,
+  its row and title ("From <sender>: <title>", default the text's first
+  line) persisted at once; its first turn is the framed notice, exactly as
+  for an idle session. "new" with a session id is refused. Fresh sessions
+  are limited per sender and rolling hour (default 10,
+  HERMES_AGENT_NOTIFY_NEW_PER_HOUR), the budget kept in the agent's home
+  (agent-notify-new.json) so an on-demand dashboard's restart does not
+  reset it. "wait_reply": N waits up to N s for a started or steered turn
+  to end and answers its last assistant message. A fresh session whose
+  first turn cannot start is archived and its slot given back.
+
+diff --git a/tui_gateway/agent_notify.py b/tui_gateway/agent_notify.py
+index 59c027fa..2cc44b95 100644
+--- a/tui_gateway/agent_notify.py
++++ b/tui_gateway/agent_notify.py
+@@ -6,8 +6,15 @@ CLI: one JSON request line, one JSON answer line. Only uid 0 is served (SO_PEERC
+ agent's own tools, which run as the socket's owner, are refused, so nothing the model runs can
+ put words into a session under another agent's name.
+ 
+-Request: ``{"sender": str, "text": str, "profile": str|null, "session_id": str|null}`` (no
+-``session_id``: the profile's most recently active chat session). Delivery:
++Request: ``{"sender": str, "text": str, "profile": str|null, "session_id": str|null, "new": bool,
++"title": str|null, "wait_reply": int|null}`` (no ``session_id``: the profile's most recently active chat
++session). ``new``: a fresh chat session instead (source ``desktop``, so it is listed in the desktop apps and
++the dashboard like one the user opened), titled "From <sender>: <title>" (default title: the text's first
++line), whose first turn is the framed message; at most NEW_SESSIONS_PER_HOUR per sender and hour, counted
++in the agent's launch home (``agent-notify-new.json``, shared by its profiles); a fresh session whose first
++turn cannot start is archived and its slot given back. ``wait_reply``: after a started or steered delivery,
++wait up to that many seconds for the turn to end and answer its last assistant message as ``reply``.
++Delivery:
+ 
+ - a turn is running: steered into it (``agent.steer``), as the user's own mid-turn messages are,
+   but framed as a message from another agent (``agent.prompt_builder.format_agent_notice``), kept
+@@ -17,8 +24,8 @@ Request: ``{"sender": str, "text": str, "profile": str|null, "session_id": str|n
+ - the session's user pressed Stop (no automatic turn until their next message), or the agent is
+   still being built mid-turn or compressing: queued for the session's next turn.
+ 
+-Answer: ``{"ok": true, "session_id", "profile", "delivery": "steered"|"started"|"queued"}`` or
+-``{"ok": false, "error"}``. The text itself is never logged.
++Answer: ``{"ok": true, "session_id", "profile", "delivery": "steered"|"started"|"queued", "created": bool,
++"reply"?: str, "reply_timeout"?: true}`` or ``{"ok": false, "error"}``. The text (and a title) is never logged.
+ """
+ 
+ from __future__ import annotations
+@@ -33,6 +40,7 @@ import sqlite3
+ import struct
+ import threading
+ import time
++import unicodedata
+ from pathlib import Path
+ 
+ logger = logging.getLogger(__name__)
+@@ -45,7 +53,17 @@ SENDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ CHAT_SOURCES = ("desktop", "tui", "webui")
+ # Sender names a reader could take for the owner or the harness.
+ RESERVED_SENDERS = frozenset({"user", "owner", "you", "me", "system", "hermes", "root", "admin", "dave"})
++# A runaway sender must not bury the user's session list: fresh sessions per sender and rolling hour.
++try:
++    NEW_SESSIONS_PER_HOUR = max(1, int(os.environ.get("HERMES_AGENT_NOTIFY_NEW_PER_HOUR") or 10))
++except ValueError:
++    NEW_SESSIONS_PER_HOUR = 10
++NEW_SESSION_SOURCE = "desktop"
++MAX_TITLE_CHARS = 80
++MAX_WAIT_REPLY_S = 1800
++MAX_REPLY_CHARS = 16000
+ _started = False
++_rate_lock = threading.Lock()
+ 
+ 
+ def _peer_uid(conn: socket.socket) -> int | None:
+@@ -75,6 +93,153 @@ def _session_source(home: Path, key: str) -> str | None:
+     return (row[0] or "").strip().lower() if row else None
+ 
+ 
++def _plain_title(text: str) -> str:
++    """One printable line: controls and format characters dropped, whitespace collapsed."""
++    text = unicodedata.normalize("NFKC", text)
++    text = "".join(ch for ch in text if ch.isprintable() or ch.isspace())
++    return " ".join(text.split())
++
++
++def default_title(text: str) -> str:
++    """The text's first non-empty line, cut to MAX_TITLE_CHARS."""
++    first = next((line for line in text.splitlines() if line.strip()), "")
++    title = _plain_title(first) or "message"
++    return title if len(title) <= MAX_TITLE_CHARS else title[:MAX_TITLE_CHARS - 1].rstrip() + "\u2026"
++
++
++_stamps: dict | None = None  # sender -> start times of its fresh sessions (the last hour), mirrored to disk
++
++
++def _rate_file(launch_home: Path) -> Path:
++    return launch_home / "agent-notify-new.json"
++
++
++def _load_stamps(launch_home: Path, now: float) -> dict:
++    """The in-memory budget, seeded once from the agent's home so a dashboard restart (an on-demand one exits
++    when idle) does not reset it. Caller holds _rate_lock."""
++    global _stamps
++    if _stamps is None:
++        try:
++            loaded = json.loads(_rate_file(launch_home).read_text())
++        except (OSError, ValueError):
++            loaded = {}
++        _stamps = loaded if isinstance(loaded, dict) else {}
++    # The file is the agent's to write: only finite stamps of the last hour count.
++    _stamps = {k: [float(t) for t in v if isinstance(t, (int, float)) and not isinstance(t, bool)
++                   and 0 <= now - t < 3600]
++               for k, v in _stamps.items() if isinstance(v, list)}
++    _stamps = {k: v for k, v in _stamps.items() if v}
++    return _stamps
++
++
++def _save_stamps(launch_home: Path) -> None:
++    path = _rate_file(launch_home)
++    try:
++        tmp = path.with_name(path.name + ".tmp")
++        tmp.write_text(json.dumps(_stamps or {}))
++        os.replace(tmp, path)
++    except OSError:
++        logger.warning("agent notify: could not persist the new-session budget to %s", path, exc_info=True)
++
++
++def _take_new_session_slot(launch_home: Path, sender: str) -> str | None:
++    """Count one fresh session for *sender*; an error text when its hourly budget is spent."""
++    now = time.time()
++    with _rate_lock:
++        stamps = _load_stamps(launch_home, now)
++        recent = stamps.get(sender, [])
++        if len(recent) >= NEW_SESSIONS_PER_HOUR:
++            wait = int(3600 - (now - min(recent))) + 1
++            return (f"sender {sender!r} started {len(recent)} new sessions in the last hour (at most "
++                    f"{NEW_SESSIONS_PER_HOUR}); retry in {wait} s or use an existing session")
++        stamps[sender] = recent + [now]
++        _save_stamps(launch_home)
++    return None
++
++
++def _refund_new_session_slot(launch_home: Path, sender: str) -> None:
++    """Give back the slot of a fresh session that could not be created."""
++    with _rate_lock:
++        stamps = _load_stamps(launch_home, time.time())
++        if stamps.get(sender):
++            stamps[sender] = stamps[sender][:-1]
++            _save_stamps(launch_home)
++
++
++def _new_session(S, profile: str | None, title: str) -> tuple[str, dict, str] | dict:
++    """A fresh chat session minted the way the apps mint theirs (``session.create``), its row and title
++    persisted now so the user's session lists show it at once. (sid, session, stored key) or an error answer."""
++    params = {"source": NEW_SESSION_SOURCE, "title": title, **({"profile": profile} if profile else {})}
++    token = S.bind_transport(S._detached_ws_transport)  # no client attached: emits are dropped
++    try:
++        resp = S.handle_request({"jsonrpc": "2.0", "id": f"agent-notify-create-{int(time.time() * 1000)}",
++                                 "method": "session.create", "params": params}) or {}
++    finally:
++        S.reset_transport(token)
++    result = resp.get("result") if isinstance(resp, dict) else None
++    sid = str((result or {}).get("session_id") or "")
++    if not sid or (session := S._sessions.get(sid)) is None:
++        return {"ok": False, "error": f"could not create a session: {(resp or {}).get('error')}"}
++    key = str(session["session_key"])
++    # Owned by the host owner like a session the owner's signed-in app creates (the transport here names no
++    # login), so the native desktop app resumes it as its own.
++    with contextlib.suppress(Exception):
++        from gateway.owner_identity import host_owner_subject
++        session["auth_user_id"] = host_owner_subject()
++    session["_server_resumed"] = True
++    if S._ensure_session_db_row(session) is False:
++        return {"ok": False, "error": "session store unavailable"}
++    from persistence.conversation.sessions import TitleConflict
++    with S._session_db(session) as db, S._persistence_for(db) as persistence:
++        if persistence is not None:
++            for candidate in (title, f"{title[:90]} ({key[-6:]})"):
++                try:
++                    persistence.sessions.set_title(key, candidate)
++                    session["pending_title"] = None
++                    break
++                except TitleConflict:
++                    continue
++                except Exception:  # health: allow BLE001 -- the title is cosmetic; the post-turn hook retries it
++                    logger.debug("agent notify: title write failed for %s", key, exc_info=True)
++                    break
++    return sid, session, key
++
++
++def _discard_new_session(S, session: dict, sender: str) -> None:
++    """A fresh session whose first turn could not start: archived (no empty "From X" row left in the owner's
++    list) and its slot given back."""
++    _refund_new_session_slot(Path(S._hermes_home), sender)
++    with contextlib.suppress(Exception), S._session_db(session) as db, S._persistence_for(db) as persistence:
++        if persistence is not None:
++            persistence.sessions.set_archived(str(session["session_key"]), True)
++
++
++def _last_message_id(home: Path, key: str) -> int:
++    with contextlib.closing(sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True, timeout=5)) as conn:
++        row = conn.execute("SELECT max(id) FROM messages WHERE session_id = ?", (key,)).fetchone()
++    return int(row[0] or 0) if row else 0
++
++
++def _wait_reply(home: Path, session: dict, after_id: int, seconds: int) -> dict:
++    """Wait for the session's turn to end; its last assistant text (stored after *after_id*)."""
++    deadline = time.monotonic() + seconds
++    time.sleep(0.5)
++    while session.get("running") and time.monotonic() < deadline:
++        time.sleep(0.5)
++    if session.get("running"):
++        return {"reply_timeout": True}
++    key = str(session.get("session_key") or "")
++    for _ in range(20):  # the turn's rows land just before it releases the session
++        with contextlib.closing(sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True, timeout=5)) as conn:
++            row = conn.execute(
++                "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' AND id > ? "
++                "AND coalesce(content, '') <> '' ORDER BY id DESC LIMIT 1", (key, after_id)).fetchone()
++        if row:
++            return {"reply": str(row[0])[:MAX_REPLY_CHARS]}
++        time.sleep(0.25)
++    return {"reply": ""}
++
++
+ def deliver(request: dict) -> dict:
+     """One request (already peer-checked) -> its answer. Runs on the listener's worker thread."""
+     from agent.prompt_builder import format_agent_notice
+@@ -83,6 +248,9 @@ def deliver(request: dict) -> dict:
+     sender, text = request.get("sender"), request.get("text")
+     profile = request.get("profile") or None
+     wanted = request.get("session_id") or None
++    new = request.get("new") is True
++    title = request.get("title")
++    wait = request.get("wait_reply")
+     if not isinstance(sender, str) or not SENDER_RE.fullmatch(sender):
+         return {"ok": False, "error": "sender must be a plain name ([A-Za-z0-9._-], up to 64)"}
+     if sender.lower() in RESERVED_SENDERS:
+@@ -93,29 +261,49 @@ def deliver(request: dict) -> dict:
+         return {"ok": False, "error": "invalid profile name"}
+     if wanted is not None and (not isinstance(wanted, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", wanted)):
+         return {"ok": False, "error": "invalid session id"}
++    if new and wanted is not None:
++        return {"ok": False, "error": "a new session and a session id exclude each other"}
++    if title is not None and (not new or not isinstance(title, str) or not _plain_title(title)
++                              or len(_plain_title(title)) > MAX_TITLE_CHARS):
++        return {"ok": False, "error": f"title: only with a new session, 1..{MAX_TITLE_CHARS} printable characters"}
++    if wait is not None and (isinstance(wait, bool) or not isinstance(wait, int) or not 0 < wait <= MAX_WAIT_REPLY_S):
++        return {"ok": False, "error": f"wait_reply must be 1..{MAX_WAIT_REPLY_S} seconds"}
+     try:
+         profile_home = S._profile_home(profile)
+     except Exception as exc:
+         return {"ok": False, "error": str(exc) or "unknown profile"}
+     home = Path(profile_home) if profile_home else Path(S._hermes_home)
+-    key = wanted or latest_session(home)
+-    if not key:
+-        return {"ok": False, "error": "no chat session in this profile"}
+-    db, owns = S._profile_session_db(profile_home)
+-    try:
+-        if db is None:
+-            return {"ok": False, "error": "session store unavailable"}
+-        if db.sessions.get(key) is None:
+-            return {"ok": False, "error": f"no session {key} in this profile"}
+-        key = db.lineage.tip(key) or key
+-    finally:
+-        if owns:
+-            S._release_db(db)
+     notice = format_agent_notice(sender, text)
+-    answer = {"ok": True, "session_id": key, "profile": profile or "default"}
+-
+-    with S._session_resume_lock:
+-        live = S._find_live_session_by_key(key, profile_home)
++    if new:
++        from hermes_cli.backend_retirement import retirement
++        with retirement.work() as admitted:  # no empty session left behind by a dashboard on its way out
++            if not admitted:
++                return {"ok": False, "error": "the dashboard is shutting down; retry once it is back"}
++        if (refused := _take_new_session_slot(Path(S._hermes_home), sender)) is not None:
++            return {"ok": False, "error": refused}
++        made = _new_session(S, profile, f"From {sender}: {_plain_title(title) if title else default_title(text)}"[:100])
++        if isinstance(made, dict):
++            _refund_new_session_slot(Path(S._hermes_home), sender)
++            return made
++        sid, session, key = made
++        live = (sid, session)
++    else:
++        key = wanted or latest_session(home)
++        if not key:
++            return {"ok": False, "error": "no chat session in this profile"}
++        db, owns = S._profile_session_db(profile_home)
++        try:
++            if db is None:
++                return {"ok": False, "error": "session store unavailable"}
++            if db.sessions.get(key) is None:
++                return {"ok": False, "error": f"no session {key} in this profile"}
++            key = db.lineage.tip(key) or key
++        finally:
++            if owns:
++                S._release_db(db)
++        with S._session_resume_lock:
++            live = S._find_live_session_by_key(key, profile_home)
++    answer = {"ok": True, "session_id": key, "profile": profile or "default", "created": new}
+     if live is None:
+         source = _session_source(home, key)
+         if source not in CHAT_SOURCES:
+@@ -163,38 +351,61 @@ def deliver(request: dict) -> dict:
+             session["last_active"] = time.time()
+         return {**answer, "delivery": "steered"}
+ 
+-    for _attempt in range(3):
+-        if session.get("running"):
+-            if (done := steer()) is not None:
+-                return done
++    after_id = _last_message_id(home, key) if wait else 0
++
++    def waited(done: dict) -> dict:
++        if wait and done.get("delivery") in ("started", "steered"):
++            try:  # delivered: a failed wait must not read as a failed (or discarded) delivery
++                return {**done, **_wait_reply(home, session, after_id, wait)}
++            except Exception:  # health: allow BLE001
++                logger.warning("agent notify: waiting for the reply failed", exc_info=True)
++                return {**done, "reply_timeout": True}
++        return done
++
++    def run() -> dict:
++        for _attempt in range(3):
+             if session.get("running"):
+-                return queue("a turn is starting")
+-        S._start_agent_build(sid, session)
+-        if (err := S._wait_agent(session, "agent-notify", timeout=120.0)) is not None:
+-            return {"ok": False, "error": f"agent of session {key} not ready: {err.get('error')}"}
+-        if session.get("_turn_cancel_requested"):
+-            return queue("its user stopped the last turn; it runs with their next message")
+-        from hermes_cli.backend_retirement import retirement
+-        with retirement.work() as admitted:
+-            if not admitted:
+-                return {"ok": False, "error": "the dashboard is shutting down; retry once it is back"}
+-        if S._notif_claim_turn(session):
+-            rid = f"__agent_notify__{int(time.time() * 1000)}"
+-            try:
+-                with S._session_profile_runtime_scope(session):
+-                    ok = S._notif_submit(
+-                        rid, sid, session, notice, "agent notify dispatch failed", report_ownership_refusal=False,
+-                        display_kind="process_complete",
+-                        display_metadata={"display_text": f"Message from agent {sender}",
+-                                          "agent_notice": {"from": sender}})
+-            except BaseException:
+-                S._notif_release_turn(session)  # a failed scope bind must not leave the claim held
+-                raise
+-            if ok:
+-                return {**answer, "delivery": "started"}
+-            return {"ok": False, "error": f"session {key} refused the turn (another backend owns it?)"}
+-        # Lost the claim to a turn that just started: steer into it on the next pass.
+-    return queue("the session was busy")
++                if (done := steer()) is not None:
++                    return waited(done)
++                if session.get("running"):
++                    return queue("a turn is starting")
++            S._start_agent_build(sid, session)
++            if (err := S._wait_agent(session, "agent-notify", timeout=120.0)) is not None:
++                return {"ok": False, "error": f"agent of session {key} not ready: {err.get('error')}"}
++            if session.get("_turn_cancel_requested"):
++                return queue("its user stopped the last turn; it runs with their next message")
++            from hermes_cli.backend_retirement import retirement
++            with retirement.work() as admitted:
++                if not admitted:
++                    return {"ok": False, "error": "the dashboard is shutting down; retry once it is back"}
++            if S._notif_claim_turn(session):
++                rid = f"__agent_notify__{int(time.time() * 1000)}"
++                try:
++                    with S._session_profile_runtime_scope(session):
++                        ok = S._notif_submit(
++                            rid, sid, session, notice, "agent notify dispatch failed", report_ownership_refusal=False,
++                            display_kind="process_complete",
++                            display_metadata={"display_text": f"Message from agent {sender}",
++                                              "agent_notice": {"from": sender}})
++                except BaseException:
++                    S._notif_release_turn(session)  # a failed scope bind must not leave the claim held
++                    raise
++                if ok:
++                    return waited({**answer, "delivery": "started"})
++                return {"ok": False, "error": f"session {key} refused the turn (another backend owns it?)"}
++            # Lost the claim to a turn that just started: steer into it on the next pass.
++        return queue("the session was busy")
++
++    try:
++        done = run()
++    except BaseException:
++        if new:
++            with contextlib.suppress(Exception):
++                _discard_new_session(S, session, sender)
++        raise
++    if new and done.get("ok") is not True:
++        _discard_new_session(S, session, sender)
++    return done
+ 
+ 
+ def _serve_one(conn: socket.socket) -> None:
+@@ -219,15 +430,18 @@ def _serve_one(conn: socket.socket) -> None:
+             request = json.loads(data.split(b"\n", 1)[0] or b"null")
+             if not isinstance(request, dict):
+                 raise ValueError("request must be a JSON object")
+-            conn.settimeout(300)  # a cold session's agent build takes a while
++            # A cold session's agent build takes a while; wait_reply holds the answer for the turn.
++            wait = request.get("wait_reply")
++            conn.settimeout(300 + (wait if isinstance(wait, int) and not isinstance(wait, bool) and wait > 0 else 0))
+             answer = deliver(request)
+         except Exception as exc:  # health: allow BLE001 -- one bad request must not end the listener
+             logger.warning("agent notify request failed", exc_info=True)
+             answer = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+         req = request if isinstance(request, dict) else {}
+         text = req.get("text")
+-        logger.info("agent notify: sender=%r profile=%s session=%s chars=%s -> %s", str(req.get("sender"))[:64],
+-                    answer.get("profile"), answer.get("session_id"), len(text) if isinstance(text, str) else "-",
++        logger.info("agent notify: sender=%r profile=%s session=%s new=%s chars=%s -> %s", str(req.get("sender"))[:64],
++                    answer.get("profile"), answer.get("session_id"), bool(answer.get("created")),
++                    len(text) if isinstance(text, str) else "-",
+                     answer.get("delivery") or str(answer.get("error"))[:200])
+         with contextlib.suppress(OSError):
+             conn.sendall(json.dumps(answer).encode() + b"\n")
