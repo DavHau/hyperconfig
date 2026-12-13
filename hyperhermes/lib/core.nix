@@ -20,6 +20,12 @@ rec {
   # (core's locked-config.nix).
   lockedHermesHome = user: "${baseDir user}/home";
 
+  # Root's copies of an agent's Nix skill roots, one directory per root
+  # (core's agents.nix, hermes-skills-<name>): config.yaml names these
+  # rather than the store paths, so a skill edit leaves it unchanged.
+  skillsRoot = "/var/lib/hyperhermes-skills";
+  skillsDir = user: "${skillsRoot}/${user}";
+
   # The agent's directory in the owner's home, and its working directory.
   hermesDir = user: "/home/${user}/hermes";
   workspace = user: "${hermesDir user}/workspace";

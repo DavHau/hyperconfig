@@ -20,7 +20,9 @@
 #     key Nix does not declare): the Nix settings with initialModel as
 #     `model`. The managed scope (HERMES_MANAGED_DIR) stays as in core, a
 #     store path in the unit environment, now with no agent-written .env
-#     to move it.
+#     to move it. Its skills.external_dirs name root's copies of the Nix
+#     skill roots (core's hermes-skills-<name>, agents.nix): root-owned
+#     and read-only to the agent like these pins, and outside its home.
 #   - .op.env (the 1Password bootstrap, loaded after .env), empty;
 #     active_profile (re-homes the dashboard and the CLI into
 #     profiles/<x>), empty; gateway.json (legacy gateway config below

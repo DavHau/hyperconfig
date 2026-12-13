@@ -122,6 +122,92 @@ let
     exit 0
   '';
 
+  # hermes-skills-<agent>: root's real copies of the agent's Nix skill
+  # roots at the stable paths config.yaml names (./agent-config.nix,
+  # skillCopies). $1 is the agent's directory, $2 a file of "<key>
+  # <store path>" lines. Each copy is dereferenced (cp -L), root's, dirs
+  # and executables 0755, other files 0644, so the agent reads its Nix
+  # skills but cannot change them (the lockedConfig promise, and the
+  # store's own for the others). Root copies inside a sandbox that shows
+  # it the store and its own directory only, so a link out of the store
+  # finds nothing to copy; on top of that, a root with any entry (followed
+  # through links, as cp -L does) resolving outside the store is refused
+  # with a message and the unit fails. It is built
+  # beside the live one and swapped in with one rename (renameat2
+  # RENAME_EXCHANGE through mv --exchange), so hermes never sees a
+  # half-written root. A root whose store path and copying script are
+  # the ones already used (.sources/<key>) is left alone; a key no
+  # longer listed goes.
+  syncSkills = pkgs.writeShellScript "hermes-sync-skills" ''
+    set -euo pipefail
+    # The symlink check's loop runs in this shell, so it can set $escape.
+    shopt -s lastpipe
+    PATH=${
+      lib.makeBinPath [
+        pkgs.coreutils
+        pkgs.findutils
+      ]
+    }
+    dir=$1
+    list=$2
+    umask 0022
+    install -d -m 0755 -o 0 -g 0 ${hlib.skillsRoot} "$dir" "$dir/.sources"
+    # Whatever an interrupted run left.
+    find "$dir" -mindepth 1 -maxdepth 1 -name '.stage-*' -exec rm -rf {} +
+    declare -A keep=()
+    refused=0
+    while read -r key src; do
+      [ -n "$key" ] || continue
+      keep[$key]=1
+      stamp="$src $0"
+      if [ -d "$dir/$key" ] && [ ! -L "$dir/$key" ] \
+        && [ "$(cat "$dir/.sources/$key" 2>/dev/null)" = "$stamp" ]; then
+        continue
+      fi
+      case $(realpath -e "$src") in
+        ${builtins.storeDir}/*) ;;
+        *) echo "hermes-skills: $key: $src is not in the store, not copied" >&2; refused=1; continue ;;
+      esac
+      escape=""
+      find -L "$src" -print0 | while IFS= read -r -d "" l; do
+        case $(realpath -e "$l" 2>/dev/null || true) in
+          ${builtins.storeDir}/*) ;;
+          *) escape="$escape $l" ;;
+        esac
+      done
+      if [ -n "$escape" ]; then
+        echo "hermes-skills: $key: symlinks out of the store, not copied:$escape" >&2
+        refused=1
+        continue
+      fi
+      stage=$dir/.stage-$key
+      cp -rL --preserve=mode "$src" "$stage"
+      chown -R 0:0 "$stage"
+      chmod -R u+w,go-w,a+rX "$stage"
+      if [ -d "$dir/$key" ] && [ ! -L "$dir/$key" ]; then
+        mv --exchange -T "$stage" "$dir/$key"
+        rm -rf "$stage"
+      else
+        rm -rf "$dir/$key"
+        mv -T "$stage" "$dir/$key"
+      fi
+      printf '%s\n' "$stamp" > "$dir/.sources/$key.tmp"
+      mv -T "$dir/.sources/$key.tmp" "$dir/.sources/$key"
+      echo "hermes-skills: $key from $src"
+    done < "$list"
+    for p in "$dir"/* "$dir"/.sources/*; do
+      [ -e "$p" ] || [ -L "$p" ] || continue
+      key=''${p##*/}
+      if [ -z "''${keep[$key]:-}" ]; then
+        rm -rf "$p"
+        if [ "''${p%/*}" = "$dir" ]; then echo "hermes-skills: removed $key"; fi
+      fi
+    done
+    # A refused root fails the unit (visible in systemctl --failed and to
+    # job-doctor); the gateway only Wants it and keeps running.
+    exit "$refused"
+  '';
+
   # Drops .env keys before a dashboard start (./drop-env-keys.py, which
   # reads the file the way hermes does).
   dropEnvKeys = pkgs.writers.writePython3 "hermes-drop-env-keys" {
@@ -235,6 +321,13 @@ let
         }
       );
       syncProfiles = "${profileEnv} ${hermesHome} ${profileSpec}";
+      # "<key> <store path>" per Nix skill root (ac.skillCopies), for
+      # hermes-skills-<agent>.
+      skillList = pkgs.writeText "hermes-skills-${user}" (
+        lib.concatMapStrings (c: "${c.key} ${c.source}\n") (
+          lib.filter (c: c ? key) (ac.skillCopies user ucfg)
+        )
+      );
       # Opt-in hardening of both units (options.nix, hardening).
       hardening = lib.optionalAttrs cfg.hardening.enable cfg.hardening.serviceConfig;
       mounts = [
@@ -392,7 +485,47 @@ let
       # shim enters the workspace by path.
       shimCaseArm = if locked then lockedShimCaseArm else openShimCaseArm;
 
-      services = venv.services // lib.optionalAttrs (!locked) {
+      services = venv.services // {
+        # Root's copies of the Nix skill roots config.yaml names
+        # (syncSkills above). Its ExecStart names the list of store paths,
+        # so a skill edit changes this unit alone and the switch reruns
+        # it; the gateway and the dashboard only Want it and start after
+        # it, so its restart never reaches them (no Requires/PartOf), and
+        # neither unit's text holds a skill's store path. A failed copy
+        # leaves the previous one in place and the agent running.
+        "hermes-skills-${user}" = {
+          description = "Nix skill roots of ${user}, copied where config.yaml names them";
+          wantedBy = [ "multi-user.target" ];
+          before = [
+            "hermes-agent-${user}.service"
+            "hermes-dashboard-${user}.service"
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${syncSkills} ${hlib.skillsDir user} ${skillList}";
+            # Sees the store and its own directory, nothing else: a skill
+            # that got past the symlink check still finds no secret, home
+            # or agent state to copy.
+            # systemd creates it (root 0755) before the namespace below.
+            StateDirectory = lib.removePrefix "/var/lib/" hlib.skillsRoot;
+            StateDirectoryMode = "0755";
+            TemporaryFileSystem = "/:ro";
+            BindReadOnlyPaths = [ builtins.storeDir ];
+            BindPaths = [ hlib.skillsRoot ];
+            PrivateTmp = true;
+            PrivateNetwork = true;
+            PrivateDevices = true;
+            NoNewPrivileges = true;
+            CapabilityBoundingSet = [
+              "CAP_CHOWN"
+              "CAP_FOWNER"
+              "CAP_DAC_OVERRIDE"
+            ];
+          };
+        };
+      }
+      // lib.optionalAttrs (!locked) {
         "hermes-profile-env-${user}" = {
           description = "hermes-native .env blocks into the profiles of ${user}";
           unitConfig = {
@@ -423,10 +556,14 @@ let
             "network-online.target"
             "hermes-firewall.service"
             "${venv.unitName}.service"
+            "hermes-skills-${user}.service"
           ];
+          # Wants, never Requires or PartOf: rerunning hermes-skills-<agent>
+          # after a skill edit must not restart the gateway.
           wants = [
             "network-online.target"
             "${venv.unitName}.service"
+            "hermes-skills-${user}.service"
           ];
           unitConfig = {
             RequiresMountsFor = mounts;
@@ -537,10 +674,12 @@ let
             "network-online.target"
             "hermes-firewall.service"
             "${venv.unitName}.service"
+            "hermes-skills-${user}.service"
             "hermes-agent-${user}.service"
           ];
           wants = [
             "network-online.target"
+            "hermes-skills-${user}.service"
             "hermes-agent-${user}.service"
           ];
           unitConfig.RequiresMountsFor = mounts;

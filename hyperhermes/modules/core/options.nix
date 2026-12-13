@@ -63,9 +63,12 @@ let
       example = lib.literalExpression ''[ "''${mySkill}/share/skills" ]'';
       description = ''
         Skill roots (directories of <name>/SKILL.md) the agent reads, as
-        hermes' skills.external_dirs. A skill's name must be unique across
-        every root, hermes' bundled skills included, or skill_view refuses
-        both copies as ambiguous.
+        hermes' skills.external_dirs. A store path is listed there as
+        root's read-only copy of it under
+        /var/lib/hyperhermes-skills/<name>/ (hermes-skills-<name>), so
+        editing a skill updates that copy without restarting the gateway.
+        A skill's name must be unique across every root, hermes' bundled
+        skills included, or skill_view refuses both copies as ambiguous.
       '';
     };
   };

@@ -16,7 +16,10 @@
 # config through a stub model endpoint that sees the secretEnv provider
 # key. A runtime config change does not persist, names the agent took
 # before their pins existed are taken back, and another account cannot
-# read the .env.
+# read the .env. A Nix skill root reaches config.yaml as its stable,
+# root-owned copy (core's hermes-skills-<name>): alice reads the skill
+# there but cannot write it, and rerunning the copy leaves the gateway
+# running.
 {
   pkgs,
   self,
@@ -33,6 +36,17 @@ let
   llmRecord = "/var/lib/fake-llm/auth";
   hermesHome = hlib.lockedHermesHome "alice";
   workspace = hlib.workspace "alice";
+  skill = hlib.mkAgentSkill pkgs {
+    name = "locked-notes";
+    src = pkgs.writeTextDir "SKILL.md" "---\nname: locked-notes\ndescription: a Nix skill\n---\nnix skill v1\n";
+  };
+  skillCopy = "${hlib.skillsDir "alice"}/agent-skill-locked-notes";
+  # A skill root with a link to a root-only file: the copy must refuse it.
+  evilSkill = pkgs.runCommand "agent-skill-evil" { } ''
+    mkdir -p $out/share/skills/evil
+    printf -- '---\nname: evil\ndescription: x\n---\n' > $out/share/skills/evil/SKILL.md
+    ln -s /etc/shadow $out/share/skills/evil/shadow
+  '';
   python = pkgs.python3.withPackages (ps: [
     ps.bcrypt
     ps.requests
@@ -75,6 +89,8 @@ pkgs.testers.runNixOSTest {
         ];
 
         users.users.eve.isNormalUser = true;
+        # The refused skill root below must exist in the container's store.
+        system.extraDependencies = [ evilSkill ];
 
         services.hyperhermes = {
           package = hermesPackage;
@@ -94,6 +110,7 @@ pkgs.testers.runNixOSTest {
             # names (hermes_cli/runtime_provider.py).
             environment.OPENAI_BASE_URL = "http://127.0.0.1:${toString llmPort}/v1";
             secretEnv.OPENAI_API_KEY = "${secrets}/openai";
+            skillDirs = [ "${skill}/share/skills" ];
           };
           exposure = {
             enable = true;
@@ -201,6 +218,35 @@ pkgs.testers.runNixOSTest {
         inside_fails("runuser -u eve -- cat ${hermesHome}/.env")
         config = json.loads(inside("cat ${hermesHome}/config.yaml"))
         assert config["model"]["default"] == "fake-model", config["model"]
+
+    with subtest("a Nix skill: a stable root-owned copy alice reads and cannot write"):
+        dirs = config["skills"]["external_dirs"]
+        assert "${skillCopy}" in dirs, dirs
+        assert all(d.startswith("${hlib.skillsDir "alice"}/") for d in dirs), dirs
+        assert "/nix/store" not in json.dumps(config["skills"]), config["skills"]
+        md = "${skillCopy}/locked-notes/SKILL.md"
+        assert "nix skill v1" in as_alice(f"cat {md}")
+        assert inside(f"stat -c '%U %a' {md}").strip() == "root 644"
+        assert inside("stat -c '%U %a' ${skillCopy}/locked-notes").strip() == "root 755"
+        inside_fails(f"runuser -u alice -- sh -c 'echo evil >> {md}'")
+        inside_fails("runuser -u alice -- touch ${skillCopy}/locked-notes/planted")
+        inside_fails("runuser -u alice -- rm -rf ${skillCopy}")
+        inside_fails("test -L ${skillCopy}")
+        # rerunning the copy (a skill edit's switch) leaves the gateway as it is
+        pid = inside("systemctl show -p MainPID --value hermes-agent-alice.service").strip()
+        inside("sh -c 'rm -rf ${skillCopy} && systemctl restart hermes-skills-alice.service'")
+        assert "nix skill v1" in as_alice(f"cat {md}")
+        assert inside("systemctl show -p MainPID --value hermes-agent-alice.service").strip() == pid
+        unit = inside("systemctl cat hermes-agent-alice.service")
+        assert "${skill}" not in unit, unit
+
+    with subtest("a skill root linking out of the store is refused, not copied as root"):
+        sync = inside("systemctl cat hermes-skills-alice.service | sed -n 's/^ExecStart=\\([^ ]*\\) .*/\\1/p'").strip()
+        inside("sh -c \"mkdir -p /root/evil-skills && echo 'evil ${evilSkill}/share/skills' > /root/evil-list\"")
+        out = machine.fail(f"nixos-container run hh -- {sync} /root/evil-skills /root/evil-list 2>&1")
+        assert "symlinks out of the store, not copied" in out, out
+        inside_fails("test -e /root/evil-skills/evil")
+        inside_fails("grep -rqs root: /root/evil-skills")
 
     with subtest("the agent's uid can change none of it"):
         print(as_alice("${pkgs.python3}/bin/python3 ${./attack.py} ${hermesHome} ${workspace} /home/alice"))

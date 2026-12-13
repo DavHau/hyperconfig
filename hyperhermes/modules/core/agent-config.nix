@@ -87,13 +87,86 @@ rec {
       // lib.optionalAttrs (plugins != [ ]) { plugins.enabled = plugins; }
     );
 
-  # One agent's config.yaml settings: settingsFor plus the workspace as the
-  # terminal's cwd. settingsFile is the same as a store file.
+  # The skill roots as config.yaml names them: every store path in
+  # skills.external_dirs becomes a stable directory of root's,
+  # hlib.skillsDir <agent>/<key>, that hermes-skills-<agent> (./agents.nix)
+  # fills with a real copy of it. A store path changes with every edit of a
+  # skill's text, and config.yaml sits in the managed dir whose store path
+  # is in the gateway unit's environment (HERMES_MANAGED_DIR), and for a
+  # lockedConfig agent in hermes-locked-<agent>'s pins: each skill edit
+  # restarted the gateway on the next switch, ending its running turns and
+  # subagents (som, 2026-12: 36 of 58 switches restarted infra's gateway
+  # for that alone, mostly hyperconfig-map, whose generated references
+  # change with nearly every commit). Now only adding or removing a root
+  # changes config.yaml.
+  #
+  # Copies, not symlinks: hermes caches the RESOLVED external dirs per
+  # config.yaml version (agent/skill_utils.py, get_external_skills_dirs),
+  # so a link farm would keep serving the old store path, and it warns
+  # about a SKILL.md that resolves outside those dirs
+  # (tools/skills_tool.py, _log_security_warnings). An updated copy is
+  # picked up live: hermes re-reads skills against a content-signature
+  # manifest (agent/prompt_builder.py, _build_skills_manifest).
+  #
+  # The key is the store path's name without its hash, plus the subpath
+  # when it is not the usual share/skills (an agent skill's root is
+  # agent-skill-<name>), so it never carries the hash. Two roots with the
+  # same key get -2, -3, ... in list order. Entries that are no store path
+  # stay as they are. The stable path carries no string context: config.yaml
+  # must not depend on the skill derivations.
+  skillCopies =
+    user: acfg:
+    let
+      storePrefix = "${builtins.storeDir}/";
+      keyOf =
+        s:
+        let
+          parts = lib.filter (p: p != "") (lib.splitString "/" (lib.removePrefix storePrefix s));
+          base = lib.head parts;
+          name = builtins.substring 33 (lib.stringLength base) base;
+          sub = lib.concatStringsSep "/" (lib.tail parts);
+          raw = name + lib.optionalString (sub != "" && sub != "share/skills") "-${sub}";
+        in
+        lib.replaceStrings [ "/" ] [ "-" ] raw;
+      step =
+        acc: entry:
+        let
+          s = builtins.unsafeDiscardStringContext entry;
+          base = keyOf s;
+          free = n: if acc.used ? "${base}-${toString n}" then free (n + 1) else "${base}-${toString n}";
+          key = if acc.used ? ${base} then free 2 else base;
+        in
+        if !lib.hasPrefix storePrefix s then
+          acc // { list = acc.list ++ [ { inherit entry; } ]; }
+        else
+          {
+            used = acc.used // { ${key} = true; };
+            list = acc.list ++ [
+              {
+                inherit key;
+                source = entry;
+                entry = "${hlib.skillsDir user}/${key}";
+              }
+            ];
+          };
+    in
+    (lib.foldl' step {
+      used = { };
+      list = [ ];
+    } ((settingsFor acfg).skills.external_dirs or [ ])).list;
+
+  # One agent's config.yaml settings: settingsFor with the skill roots'
+  # stable paths (skillCopies) and the workspace as the terminal's cwd.
+  # settingsFile is the same as a store file.
   agentSettings =
     user: acfg:
-    lib.recursiveUpdate {
-      terminal.cwd = hlib.workspace user;
-    } (settingsFor acfg);
+    lib.recursiveUpdate
+      (lib.recursiveUpdate {
+        terminal.cwd = hlib.workspace user;
+      } (settingsFor acfg))
+      {
+        skills.external_dirs = map (c: c.entry) (skillCopies user acfg);
+      };
   settingsFile =
     user: acfg:
     pkgs.writeText "hermes-settings-${user}.json" (builtins.toJSON (agentSettings user acfg));
