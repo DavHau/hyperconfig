@@ -283,6 +283,11 @@
           webtor = import ./modules/nixos/webtor/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
+          # front with the token prefix.
+          comet = import ./modules/nixos/comet/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Tribler front: read/search allowlist, server-side API key.
           tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

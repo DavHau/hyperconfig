@@ -11,6 +11,12 @@
       "recipe": "the image digest after the tag decides, and `set` does not move it: write the new tag's index digest (the docker-content-digest header of https://ghcr.io/v2/webtor-io/self-hosted/manifests/<v> with an anonymous pull token, or `skopeo inspect --raw docker://ghcr.io/webtor-io/self-hosted:<v> | sha256sum`) after `@sha256:`; read the release notes for env changes; after the deploy run the probes in modules/nixos/webtor/default.nix's header."
     },
     {
+      "id": "comet",
+      "file": "modules/nixos/comet/test.nix",
+      "follow": false,
+      "reason": "ghcr publishes no release tags for Comet (only latest and sha-<commit>): move by hand, digest and hash together in modules/nixos/comet/image.nix (test.nix fetches it): digest = docker-content-digest of https://ghcr.io/v2/g0ldyy/comet/manifests/latest (anonymous pull token), its org.opencontainers.image.revision label names the upstream commit; hash = what nix reports for dockerTools.pullImage of it (amd64); then nix build .#checks.x86_64-linux.comet and read the release notes for env changes (modules/nixos/comet/env.nix)"
+    },
+    {
       "id": "afk",
       "file": "flake.nix",
       "follow": true,

@@ -2,9 +2,16 @@
 # on :3340 (API), people at https://webtor.davhau.com/ behind pocket-id,
 # Nuvio/Stremio through the token-protected add-on. The
 # library (/pgdata, /storage) is backed up, the download cache is not.
+# Comet (../../modules/nixos/comet): the same bitmagnet as a LAN add-on
+# answering torrent streams the TV's own engine plays (docs/nuvio-tv.md).
 { config, ... }:
 {
-  imports = [ ../../modules/nixos/webtor ];
+  imports = [
+    ../../modules/nixos/webtor
+    ../../modules/nixos/comet
+  ];
+
+  hyper.comet.enable = true;
 
   hyper.webtor = {
     enable = true;

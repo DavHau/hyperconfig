@@ -36,6 +36,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.atprotoPds: modules/nixos/atproto-pds/default.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
 - hyper.bitmagnet: modules/nixos/bitmagnet/default.nix
+- hyper.comet: modules/nixos/comet/default.nix
 - hyper.coolerLcd.usbPort: modules/nixos/cooler-lcd/default.nix
 - hyper.daveDesktop.hermesOne.package: modules/nixos/dave-desktop/hermes-one.nix
 - hyper.daveDesktop.restrictForwarding: modules/nixos/dave-desktop/isolated-apps.nix
@@ -196,6 +197,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - bitmagnet-tmdb: modules/nixos/bitmagnet/default.nix
 - cctl-${instanceName}: modules/clan/cctl/default.nix
 - clan-secrets-pull: modules/nixos/clan-secrets-mirror.nix
+- comet-addon: modules/nixos/comet/default.nix
 - dave-hermes-nmm-root-ssh: machines/som/dave-hermes-nmm.nix
 - dave-hermes-nmm-ssh: machines/som/dave-hermes-nmm.nix
 - davhau-bot-gitea: machines/som/davhau-bot.nix
