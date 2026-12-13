@@ -77,8 +77,13 @@ Use the paste box or the `/magnet:?...` form for a new torrent.
   matched by title; no TMDB enrichment) and on live peers: a torrent
   without seeders lists but does not play.
 - The first tap on a stream Webtor has never stored fetches the torrent's
-  metadata through Mullvad (a few seconds, up to 25 s, then a "link
-  expired" error: tap again, the fetch keeps going). Webtor 2.2.3 picked
+  metadata through Mullvad (a few seconds; the player may give up first
+  and say "link expired": tap again, the fetch keeps going). Webtor 2.2.3 picked
   the file before storing the magnet, so every such tap was a 404; som
   runs a patched web-ui (`modules/nixos/webtor/web-ui.nix`) until
   upstream fixes the order.
+- A stream list starts fetching the metadata of its first five indexer
+  results right away, and a tap's fetch keeps going when the player gives
+  up, so a second tap finds it. Indexer results are kept per resolution
+  (4K 8, 1080p 8, 720p 4, other 4, best seeded first); the stream name
+  shows the resolution and HDR10+/HDR/DV.

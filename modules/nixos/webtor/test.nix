@@ -12,9 +12,11 @@
 # encoded traversal is refused; the add-on
 # rate limit answers 429. LAN port: only /api/, the file links and the
 # add-on; the UI is 403. The add-on's resolve for a torrent Webtor has not
-# stored: ./web-ui.nix's build runs the regression test (a stub rest-api
+# stored: ./web-ui.nix's build runs the regression tests (a stub rest-api
 # that 404s until the bare magnet is POSTed; the file pick must store it
-# first), and the binary the container mounts is that build. Not covered (live only): Webtor itself, the
+# first; the store outlives a cancelled request; a Torznab stub's UHD
+# results survive the cap), and the binary the container mounts is that
+# build. Not covered (live only): Webtor itself, the
 # provision unit's rows, the Torznab search and the pasta forward; they
 # are checked on som (docs/stremio-webtor.md, Verification).
 { pkgs }:
@@ -166,10 +168,12 @@ pkgs.testers.runNixOSTest {
             assert code(f"--path-as-is {lh} '{lan}{q}'") in ("400", "403"), q
 
     with subtest("add-on resolve stores an unknown torrent's magnet first"):
-        # ${webUi} passed its checkPhase (TestPickPrimaryFileIdxStoresAnUnknownTorrent);
-        # this is that binary, with the patched code path in it.
-        out = som.succeed("strings /etc/webtor-web-ui | grep -c 'failed to register the torrent' || true").strip()
-        assert out != "0", out
+        # ${webUi} passed its checkPhase (TestPickPrimaryFileIdxStoresAnUnknownTorrent,
+        # TestStoreOutlivesACancelledRequest, TestTorznabStreamKeepsUHD);
+        # this is that binary, with the patched code paths in it.
+        for marker in ["failed to register the torrent", "warm-up store failed"]:
+            out = som.succeed(f"strings /etc/webtor-web-ui | grep -c '{marker}' || true").strip()
+            assert out != "0", (marker, out)
 
     with subtest("add-on rate limit"):
         codes = som.succeed(

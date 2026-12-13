@@ -64,8 +64,12 @@
 #   - Resources: --cgroups=disabled keeps the container's processes in the
 #     unit's cgroup, so its CPU/memory/IO limits and low priority apply.
 #   - web-ui: ./web-ui.nix (the image's web-ui commit with the add-on's
-#     resolve fix: store the magnet before the file pick) is mounted over
+#     fixes: resolve stores the magnet first, detached from the request;
+#     stream lists warm their top results and keep UHD) is mounted over
 #     the image's binary; it is tied to the image digest (assertion).
+#     SESSION_SECRET (signs the add-on's /resolve links) is a clan var
+#     (webtor-session): the image's own lived in the container layer and
+#     changed on every recreate.
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
 {
   config,
@@ -282,6 +286,21 @@ in
         } > "$out"/env
       '';
     };
+    # Webtor's SESSION_SECRET (signs the session cookie and the add-on's
+    # /resolve links): the image generates it inside the container layer,
+    # so every container recreate made a new one and every stream list a
+    # player held answered 401 at /resolve. Its own generator: adding it to
+    # webtor-admin would regenerate PRIVATE_TRACKERS_KEY.
+    clan.core.vars.generators.webtor-session = {
+      files.env = {
+        owner = user;
+        restartUnits = [ "${unit}.service" ];
+      };
+      runtimeInputs = [ pkgs.openssl ];
+      script = ''
+        printf 'SESSION_SECRET=%s\n' "$(openssl rand -hex 32)" > "$out"/env
+      '';
+    };
     # The hermes agents' API key (Bearer), a row of Webtor's access_token.
     clan.core.vars.generators.webtor-api = {
       # The agents read it at start (secretEnv): a new key restarts them too.
@@ -324,7 +343,10 @@ in
         # the add-on's resolve fix (./web-ui.nix), over the image's binary
         "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
       ];
-      environmentFiles = [ vars.webtor-admin.files.env.path ];
+      environmentFiles = [
+        vars.webtor-admin.files.env.path
+        vars.webtor-session.files.env.path
+      ];
       environment = {
         DOMAIN = "https://${cfg.publicHost}";
         # pocket-id is the login: no Webtor password, so every request

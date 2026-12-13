@@ -1,58 +1,185 @@
-diff --git a/services/link_resolver/link_resolver.go b/services/link_resolver/link_resolver.go
-index fc2d8a0..62e6574 100644
---- a/services/link_resolver/link_resolver.go
-+++ b/services/link_resolver/link_resolver.go
-@@ -204,9 +204,34 @@ func (s *LinkResolver) PickPrimaryFileIdx(ctx context.Context, apiClaims *api.Cl
- 	if s.api == nil {
- 		return 0, errors.New("api service is not configured")
+diff --git a/handlers/stremio/handler.go b/handlers/stremio/handler.go
+index bb4f07e..6708405 100644
+--- a/handlers/stremio/handler.go
++++ b/handlers/stremio/handler.go
+@@ -176,9 +176,31 @@ func (s *Handler) stream(c *gin.Context) {
+ 		_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to get streams response"))
+ 		return
  	}
-+	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
-+		return 0, err
++	if s.lr != nil {
++		s.lr.Warm(apiClaims, warmHashes(resp), warmStreams)
 +	}
- 	return pickFileIdx(ctx, s.api, apiClaims, hash, nil)
+ 	c.JSON(http.StatusOK, resp)
  }
  
-+// ensureMetadataTimeout bounds how long a file pick waits for rest-api to
-+// fetch a fresh torrent's metadata (DHT, trackers): below the players'
-+// request timeout, so a slow swarm answers 404 rather than a hung player.
-+// A store cut short keeps going in the background (Webtor.EnsureResource).
-+const ensureMetadataTimeout = 25 * time.Second
++// warmStreams is how many of a stream list's torrents get their metadata
++// fetched ahead of a click: the top of the list, where the viewer picks.
++const warmStreams = 5
 +
-+// ensureResource registers the hash-only magnet with rest-api before the
-+// file pick lists the torrent. A Torznab stream names a torrent Webtor may
-+// never have seen; without this the listing is a 404 ("torrent has no video
-+// file") and ResolveLink, which would store it, is never reached.
-+func (s *LinkResolver) ensureResource(ctx context.Context, apiClaims *api.Claims, hash string) error {
-+	if s.webtorBackend == nil {
++// warmHashes lists, in order, the torrents of a stream list that /resolve
++// would have to store first: indexer results naming no file, not cached.
++func warmHashes(resp *stremio.StreamsResponse) []string {
++	if resp == nil {
 +		return nil
 +	}
-+	ctx, cancel := context.WithTimeout(ctx, ensureMetadataTimeout)
-+	defer cancel()
-+	if err := s.webtorBackend.EnsureResource(ctx, apiClaims, hash); err != nil {
-+		return errors.Wrap(err, "failed to register the torrent")
++	var out []string
++	for _, st := range resp.Streams {
++		if st.InfoHash != "" && st.FileIdxUnknown && !st.Cached {
++			out = append(out, st.InfoHash)
++		}
 +	}
-+	return nil
++	return out
 +}
 +
- // PickEpisodeFileIdx returns the index of the file holding a given episode,
- // falling back to the largest video when the torrent holds no file that
- // names it.
-@@ -219,6 +244,9 @@ func (s *LinkResolver) PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Cl
- 	if s.api == nil {
- 		return 0, errors.New("api service is not configured")
- 	}
-+	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
-+		return 0, err
-+	}
- 	return pickFileIdx(ctx, s.api, apiClaims, hash, newEpisodeMatcher(season, episode))
+ func (s *Handler) cleanResourceID(rawID string) string {
+ 	return strings.TrimPrefix(strings.TrimSuffix(rawID, ".json"), "/")
+ }
+diff --git a/models/stremio_settings.go b/models/stremio_settings.go
+index 0b7d1b0..acd3ea2 100644
+--- a/models/stremio_settings.go
++++ b/models/stremio_settings.go
+@@ -118,7 +118,7 @@ func SetUserPreferredLanguage(ctx context.Context, db *pg.DB, userID uuid.UUID,
+ func GetDefaultStremioSettings() *StremioSettingsData {
+ 	return &StremioSettingsData{
+ 		PreferredResolutions: []ResolutionSetting{
+-			{Resolution: "4k", Enabled: false},
++			{Resolution: "4k", Enabled: true},
+ 			{Resolution: "1080p", Enabled: true},
+ 			{Resolution: "720p", Enabled: true},
+ 			{Resolution: "other", Enabled: true},
+diff --git a/services/link_resolver/backends/webtor.go b/services/link_resolver/backends/webtor.go
+index a1e347e..40248b6 100644
+--- a/services/link_resolver/backends/webtor.go
++++ b/services/link_resolver/backends/webtor.go
+@@ -18,29 +18,35 @@ import (
+ type Webtor struct {
+ 	api      *api.Api
+ 	storeMap *lazymap.LazyMap[*ra.ResourceResponse]
+-	bgMap    *lazymap.LazyMap[*ra.ResourceResponse]
  }
  
+ // NewWebtor creates a new Webtor backend
+ func NewWebtor(apiService *api.Api) *Webtor {
+ 	return &Webtor{
+ 		api: apiService,
++		// A failed store (a refusal, a metadata timeout) is kept for its
++		// ErrorExpire: the callers that arrive meanwhile get that answer
++		// instead of each starting another store.
+ 		storeMap: lazymap.New[*ra.ResourceResponse](&lazymap.Config{
+ 			Expire:      5 * time.Minute,
+ 			ErrorExpire: 10 * time.Second,
+-		}),
+-		bgMap: lazymap.New[*ra.ResourceResponse](&lazymap.Config{
+-			Expire:      5 * time.Minute,
+-			ErrorExpire: 10 * time.Second,
++			StoreErrors: true,
+ 		}),
+ 	}
+ }
+ 
++// storeTimeout bounds one detached store: rest-api's metadata fetch for a
++// bare magnet (DHT, trackers) can take a minute on a thin swarm.
++const storeTimeout = 2 * time.Minute
++
+ // EnsureResource registers the bare (hash-only) magnet with rest-api when
+-// it isn't already aware of the resource. Idempotent — concurrent calls
+-// for the same hash coalesce into a single StoreResource. If the inline
+-// call hits the request deadline, a background goroutine retries with a
+-// longer budget so the resource still ends up registered for next time.
++// it isn't already aware of the resource. Concurrent calls for the same hash
++// coalesce into a single StoreResource (storeMap). The store runs detached
++// from the caller's context with its own budget: a player that gives up
++// after a few seconds must not cancel the metadata fetch, or its retry
++// starts from zero every time. The caller waits for the store or for its own
++// context, whichever ends first; nil then means "registered or still being
++// registered", the caller checks which.
+ //
+ // Stremio addons (Torrentio etc.) typically only ship the infohash, so a
+ // hash-only magnet is what we have. rest-api uses DHT (and any trackers
+@@ -54,33 +60,27 @@ func (s *Webtor) EnsureResource(ctx context.Context, apiClaims *api.Claims, hash
+ 		return nil
+ 	}
+ 	magnet := fmt.Sprintf("magnet:?xt=urn:btih:%s", hash)
+-	_, err = s.storeMap.Get(hash, func() (*ra.ResourceResponse, error) {
+-		return s.api.StoreResource(ctx, apiClaims, []byte(magnet))
+-	})
+-	if err != nil {
++	done := make(chan error, 1)
++	go func() {
++		_, err := s.storeMap.Get(hash, func() (*ra.ResourceResponse, error) {
++			sctx, cancel := context.WithTimeout(context.Background(), storeTimeout)
++			defer cancel()
++			return s.api.StoreResource(sctx, apiClaims, []byte(magnet))
++		})
++		done <- err
++	}()
++	select {
++	case err := <-done:
+ 		// The bare magnet of a private torrent is refused until someone
+-		// stores its .torrent (or a magnet with its tracker). Said even to a
+-		// caller whose deadline ran out while it waited on another one's
+-		// store of this hash -- a background store would only be refused
+-		// again.
+-		if errors.Is(err, api.ErrPrivateMagnet) {
++		// stores its .torrent (or a magnet with its tracker).
++		if err != nil {
+ 			return errors.Wrap(err, "failed to store resource")
+ 		}
+-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+-			go s.backgroundStore(apiClaims, hash, magnet)
+-			return nil
+-		}
+-		return errors.Wrap(err, "failed to store resource")
++		return nil
++	case <-ctx.Done():
++		// The store goes on; a retry finds it done or joins it.
++		return nil
+ 	}
+-	return nil
+-}
+-
+-func (s *Webtor) backgroundStore(apiClaims *api.Claims, hash, magnet string) {
+-	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+-	defer cancel()
+-	_, _ = s.bgMap.Get(hash, func() (*ra.ResourceResponse, error) {
+-		return s.api.StoreResource(bgCtx, apiClaims, []byte(magnet))
+-	})
+ }
+ 
+ // getExportItem asks rest-api for the export descriptor of the file at the
+diff --git a/services/link_resolver/backends/webtor_private_test.go b/services/link_resolver/backends/webtor_private_test.go
+index a8d3eb5..704cfdb 100644
+--- a/services/link_resolver/backends/webtor_private_test.go
++++ b/services/link_resolver/backends/webtor_private_test.go
+@@ -79,6 +79,12 @@ func TestEnsureResourcePrivateMagnetIsFinal(t *testing.T) {
+ 	}{{"first", first}, {"second", second}} {
+ 		select {
+ 		case err := <-c.ch:
++			// The second caller's wait ended before the answer existed: the
++			// store is detached, so it may only say "still registering"
++			// (nil); the refusal reaches the next caller (below).
++			if c.name == "second" && err == nil {
++				continue
++			}
+ 			if !errors.Is(err, api.ErrPrivateMagnet) {
+ 				t.Errorf("%s caller: %v, want api.ErrPrivateMagnet", c.name, err)
+ 			}
+@@ -88,6 +94,9 @@ func TestEnsureResourcePrivateMagnetIsFinal(t *testing.T) {
+ 	}
+ 	// A background store would have arrived by now.
+ 	time.Sleep(300 * time.Millisecond)
++	if err := s.EnsureResource(context.Background(), cl, hash); !errors.Is(err, api.ErrPrivateMagnet) {
++		t.Errorf("caller after the refusal: %v, want api.ErrPrivateMagnet", err)
++	}
+ 	if n := posts.Load(); n != 1 {
+ 		t.Errorf("%d stores, want 1: a refusal is not tried again", n)
+ 	}
 diff --git a/services/link_resolver/ensure_test.go b/services/link_resolver/ensure_test.go
 new file mode 100644
-index 0000000..40dfc30
+index 0000000..f248631
 --- /dev/null
 +++ b/services/link_resolver/ensure_test.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,168 @@
 +package link_resolver
 +
 +import (
@@ -63,6 +190,7 @@ index 0000000..40dfc30
 +	"net/http/httptest"
 +	"sync"
 +	"testing"
++	"time"
 +
 +	cs "github.com/webtor-io/common-services"
 +	ra "github.com/webtor-io/rest-api/services"
@@ -119,5 +247,362 @@ index 0000000..40dfc30
 +	}
 +	if body != "magnet:?xt=urn:btih:"+hash {
 +		t.Errorf("stored %q, want the bare magnet", body)
++	}
++}
++
++// A store that outlives the pick's deadline continues in the background; the
++// pick must then fail without listing (an empty listing would stay cached
++// for a minute and fail the retry after the metadata arrived).
++func TestPickPrimaryFileIdxDoesNotListBeforeTheMetadata(t *testing.T) {
++	const hash = "0123456789abcdef0123456789abcdef01234567"
++	var mu sync.Mutex
++	listed := 0
++	release := make(chan struct{})
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch {
++		case r.Method == http.MethodPost && r.URL.Path == "/resource":
++			<-release // metadata never arrives in time
++		case r.URL.Path == "/resource/"+hash+"/list":
++			mu.Lock()
++			listed++
++			mu.Unlock()
++			w.WriteHeader(http.StatusNotFound)
++		default:
++			w.WriteHeader(http.StatusNotFound)
++		}
++	}))
++	t.Cleanup(srv.Close)
++	t.Cleanup(func() { close(release) })
++	s := New(srv.Client(), &cs.PG{}, restAPI(t, srv), nil)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	if _, err := s.PickPrimaryFileIdx(ctx, &api.Claims{Uid: "76543210fedcba9876543210fedcba9876543210"}, hash); err == nil {
++		t.Fatal("PickPrimaryFileIdx succeeded without metadata")
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if listed != 0 {
++		t.Errorf("listed %d times before the metadata was there", listed)
++	}
++}
++
++// A player that gives up after a few seconds must not cancel the metadata
++// fetch: the store runs on, and the retry finds the torrent.
++func TestStoreOutlivesACancelledRequest(t *testing.T) {
++	const hash = "4b39d8c9c3cbe39bc4513d003106dacde423542f"
++	var mu sync.Mutex
++	stored, posts := false, 0
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch {
++		case r.Method == http.MethodPost && r.URL.Path == "/resource":
++			mu.Lock()
++			posts++
++			mu.Unlock()
++			time.Sleep(300 * time.Millisecond) // the slow metadata fetch
++			if r.Context().Err() != nil {
++				return
++			}
++			mu.Lock()
++			stored = true
++			mu.Unlock()
++			_ = json.NewEncoder(w).Encode(ra.ResourceResponse{ID: hash, Name: "x"})
++		case r.URL.Path == "/resource/"+hash:
++			mu.Lock()
++			ok := stored
++			mu.Unlock()
++			if !ok {
++				w.WriteHeader(http.StatusNotFound)
++				return
++			}
++			_ = json.NewEncoder(w).Encode(ra.ResourceResponse{ID: hash, Name: "x"})
++		case r.URL.Path == "/resource/"+hash+"/list":
++			_ = json.NewEncoder(w).Encode(ra.ListResponse{Count: 1, Items: []ra.ListItem{
++				{Name: "e01.mkv", Type: ra.ListTypeFile, Size: 1000, MediaFormat: ra.Video, Index: 0},
++			}})
++		default:
++			w.WriteHeader(http.StatusNotFound)
++		}
++	}))
++	t.Cleanup(srv.Close)
++	s := New(srv.Client(), &cs.PG{}, restAPI(t, srv), nil)
++	cl := &api.Claims{Uid: "76543210fedcba9876543210fedcba9876543210"}
++
++	// three impatient attempts, as a player retrying
++	for i := 0; i < 3; i++ {
++		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++		_, _ = s.PickPrimaryFileIdx(ctx, cl, hash)
++		cancel()
++	}
++	time.Sleep(500 * time.Millisecond)
++	mu.Lock()
++	gotStored, gotPosts := stored, posts
++	mu.Unlock()
++	if !gotStored {
++		t.Fatal("the store was cancelled with the request")
++	}
++	if gotPosts != 1 {
++		t.Errorf("%d stores for one hash, want 1 (coalesced)", gotPosts)
++	}
++	if _, err := s.PickPrimaryFileIdx(context.Background(), cl, hash); err != nil {
++		t.Fatalf("retry after the store: %v", err)
++	}
++}
+diff --git a/services/link_resolver/link_resolver.go b/services/link_resolver/link_resolver.go
+index fc2d8a0..99def83 100644
+--- a/services/link_resolver/link_resolver.go
++++ b/services/link_resolver/link_resolver.go
+@@ -204,9 +204,71 @@ func (s *LinkResolver) PickPrimaryFileIdx(ctx context.Context, apiClaims *api.Cl
+ 	if s.api == nil {
+ 		return 0, errors.New("api service is not configured")
+ 	}
++	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
++		return 0, err
++	}
+ 	return pickFileIdx(ctx, s.api, apiClaims, hash, nil)
+ }
+ 
++// ensureMetadataTimeout bounds how long a file pick waits for rest-api to
++// fetch a fresh torrent's metadata (DHT, trackers): below the players'
++// request timeout, so a slow swarm answers 404 rather than a hung player.
++// The store itself is detached and keeps going (Webtor.EnsureResource).
++const ensureMetadataTimeout = 25 * time.Second
++
++// warmTimeout bounds a warm-up's wait; the detached store runs on.
++const warmTimeout = 10 * time.Second
++
++// Warm starts the metadata fetch of up to max torrents in the background, so
++// the one a viewer picks from a stream list is usually stored by the time
++// /resolve asks for it. Stores coalesce per hash; it never blocks.
++func (s *LinkResolver) Warm(apiClaims *api.Claims, hashes []string, max int) {
++	if s.webtorBackend == nil {
++		return
++	}
++	if len(hashes) > max {
++		hashes = hashes[:max]
++	}
++	for _, h := range hashes {
++		go func(hash string) {
++			ctx, cancel := context.WithTimeout(context.Background(), warmTimeout)
++			defer cancel()
++			if err := s.webtorBackend.EnsureResource(ctx, apiClaims, hash); err != nil {
++				log.WithError(err).WithField("hash", hash).Debug("warm-up store failed")
++			}
++		}(h)
++	}
++}
++
++// ensureResource registers the hash-only magnet with rest-api before the
++// file pick lists the torrent. A Torznab stream names a torrent Webtor may
++// never have seen; without this the listing is a 404 ("torrent has no video
++// file") and ResolveLink, which would store it, is never reached.
++func (s *LinkResolver) ensureResource(ctx context.Context, apiClaims *api.Claims, hash string) error {
++	if s.webtorBackend == nil {
++		return nil
++	}
++	storeCtx, cancel := context.WithTimeout(ctx, ensureMetadataTimeout)
++	defer cancel()
++	if err := s.webtorBackend.EnsureResource(storeCtx, apiClaims, hash); err != nil {
++		return errors.Wrap(err, "failed to register the torrent")
++	}
++	// EnsureResource also returns nil when this request's wait ended while
++	// the detached store goes on. Listing then would read rest-api's
++	// 404 as an empty listing and keep it in the list cache for a minute, so
++	// a retry after the metadata arrived would still fail: ask for the
++	// resource itself (that cache keeps no misses) and list only once it is
++	// there.
++	res, err := s.api.GetResourceCached(ctx, apiClaims, hash)
++	if err != nil {
++		return errors.Wrap(err, "failed to look up resource")
++	}
++	if res == nil {
++		return errors.New("torrent metadata not fetched yet")
++	}
++	return nil
++}
++
+ // PickEpisodeFileIdx returns the index of the file holding a given episode,
+ // falling back to the largest video when the torrent holds no file that
+ // names it.
+@@ -219,6 +281,9 @@ func (s *LinkResolver) PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Cl
+ 	if s.api == nil {
+ 		return 0, errors.New("api service is not configured")
+ 	}
++	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
++		return 0, err
++	}
+ 	return pickFileIdx(ctx, s.api, apiClaims, hash, newEpisodeMatcher(season, episode))
+ }
+ 
+@@ -324,7 +389,6 @@ func newEpisodeMatcher(season, episode int) func(ra.ListItem) bool {
+ 	}
+ }
+ 
+-
+ // CheckTorrentAvailability answers, for a stream whose file is not known yet
+ // (see stremio.StreamItem.FileIdxUnknown), the two things that do not depend
+ // on which file it is: whether this user gets a Webtor-served link at all,
+diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
+index dedc6fd..140b27a 100644
+--- a/services/stremio/torznab_stream.go
++++ b/services/stremio/torznab_stream.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"math"
++	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -155,9 +156,56 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 		}
+ 	}
+ 
++	results = capPerResolution(results)
++
+ 	return &StreamsResponse{Streams: s.toStreamItems(ctx, results)}, nil
+ }
+ 
++// resolutionCaps is how many results of each resolution bucket a query
++// keeps, best seeded first (the client sorts). A single seeders-ordered cap
++// let the many well-seeded 1080p releases push every UHD one out of the
++// list; per bucket, each resolution keeps its best few.
++var resolutionCaps = map[string]int{"4k": 8, "1080p": 8, "720p": 4, "other": 4}
++
++// capPerResolution keeps the first resolutionCaps[bucket] results of each
++// resolution bucket, in the incoming (seeders) order.
++func capPerResolution(results []tn.Result) []tn.Result {
++	seen := map[string]int{}
++	out := make([]tn.Result, 0, len(results))
++	for _, r := range results {
++		b := ResolutionBucket(r.Title)
++		if seen[b] >= resolutionCaps[b] {
++			continue
++		}
++		seen[b]++
++		out = append(out, r)
++	}
++	return out
++}
++
++var (
++	dvPattern     = regexp.MustCompile(`(?i)(^|[^a-z0-9])(dv|dovi|dolby[ ._-]?vision)([^a-z0-9]|$)`)
++	hdr10pPattern = regexp.MustCompile(`(?i)hdr10(\+|plus)`)
++	hdrPattern    = regexp.MustCompile(`(?i)(^|[^a-z0-9])hdr(10)?([^a-z0-9]|$)`)
++)
++
++// dynamicRange names a release's HDR format ("DV", "HDR10+", "HDR", "DV
++// HDR"), or "" for SDR: players list the stream name, and a UHD release
++// without it reads the same as any other.
++func dynamicRange(name string) string {
++	var parts []string
++	if dvPattern.MatchString(name) {
++		parts = append(parts, "DV")
++	}
++	switch {
++	case hdr10pPattern.MatchString(name):
++		parts = append(parts, "HDR10+")
++	case hdrPattern.MatchString(name):
++		parts = append(parts, "HDR")
++	}
++	return strings.Join(parts, " ")
++}
++
+ // learnTrackerName records the name a feed gives itself, so the profile row,
+ // the Discover chip and the stream label all read "RuTracker.org" rather than
+ // the "rutracker" slug the feed URL happens to carry.
+@@ -375,8 +423,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+ 	if t := strings.TrimSpace(r.Tracker); t != "" {
+ 		name = t
+ 	}
+-	if res := parseResolution(r.Title); res != "" {
+-		return name + "\n" + res
++	label := parseResolution(r.Title)
++	if dr := dynamicRange(r.Title); dr != "" {
++		label = strings.TrimSpace(label + " " + dr)
++	}
++	if label != "" {
++		return name + "\n" + label
+ 	}
+ 	return name
+ }
+diff --git a/services/stremio/torznab_stream_test.go b/services/stremio/torznab_stream_test.go
+index 1e29009..8eb6f83 100644
+--- a/services/stremio/torznab_stream_test.go
++++ b/services/stremio/torznab_stream_test.go
+@@ -2,6 +2,7 @@ package stremio
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/url"
+@@ -818,3 +819,67 @@ func TestIndexerStreamsAreLabelledWT(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// A feed's many well-seeded 1080p releases must not push its UHD ones out:
++// each resolution keeps its best few, and the stream name says UHD and HDR.
++func TestTorznabStreamKeepsUHD(t *testing.T) {
++	var b strings.Builder
++	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`)
++	item := func(title string, seeders, n int) {
++		fmt.Fprintf(&b, `<item><title>%s</title><size>4000000000</size><torznab:attr name="seeders" value="%d"/><torznab:attr name="infohash" value="%040x"/></item>`, title, seeders, n)
++	}
++	for i := 0; i < 25; i++ {
++		item(fmt.Sprintf("Dune.2021.1080p.BluRay.x264-G%d", i), 500-i, i+1)
++	}
++	item("Dune.2021.2160p.UHD.BluRay.x265.10bit.HDR.DV-UHD1", 12, 100)
++	item("Dune.2021.2160p.WEB-DL.DDP5.1.HDR10+.HEVC-UHD2", 7, 101)
++	b.WriteString(`</channel></rss>`)
++	feed := b.String()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{MovieParams: []string{"q", "imdbid"}, Categories: []int{2000}}
++	s := NewTorznabStream(
++		tn.NewWithOptions(tn.Options{AllowPrivateNetwork: true, Timeout: 5 * time.Second, MaxResults: 100}),
++		models.TorznabIndexer{ID: uuid.NewV4(), Url: srv.URL, Name: strp("bitmagnet"), Caps: caps},
++		&fakeTitles{}, lazymap.New[*StreamsResponse](&lazymap.Config{Expire: time.Minute}), nil,
++	)
++	resp, err := s.GetStreams(context.Background(), "movie", "tt1160419")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	uhd, fhd := 0, 0
++	var names []string
++	for _, st := range resp.Streams {
++		names = append(names, st.Name)
++		switch ResolutionBucket(st.Name) {
++		case "4k":
++			uhd++
++		case "1080p":
++			fhd++
++		}
++	}
++	if uhd != 2 {
++		t.Errorf("got %d UHD streams, want 2: %q", uhd, names)
++	}
++	if fhd != resolutionCaps["1080p"] {
++		t.Errorf("got %d 1080p streams, want the cap %d", fhd, resolutionCaps["1080p"])
++	}
++	want := map[string]bool{"bitmagnet\n2160p DV HDR": false, "bitmagnet\n2160p HDR10+": false}
++	for _, n := range names {
++		if _, ok := want[n]; ok {
++			want[n] = true
++		}
++	}
++	for n, ok := range want {
++		if !ok {
++			t.Errorf("no stream named %q in %q", n, names)
++		}
++	}
++	// PreferredStream's defaults keep 4k (Nuvio and Stremio's players
++	// decode HEVC/HDR), first.
++	if p := models.GetDefaultStremioSettings().PreferredResolutions; p[0].Resolution != "4k" || !p[0].Enabled {
++		t.Errorf("default resolutions = %+v, want 4k enabled first", p)
 +	}
 +}

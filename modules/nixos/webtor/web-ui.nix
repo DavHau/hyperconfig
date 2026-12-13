@@ -1,12 +1,22 @@
 # Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted),
-# built from the commit the pinned image carries, with ./web-ui-resolve.patch:
-# the Stremio add-on's /resolve registers a stream's magnet with rest-api
-# before it picks the file to play. Upstream picks first, so a Torznab
-# result (bitmagnet) Webtor has not stored yet answered 404 ("torrent has
-# no video file"). ./default.nix mounts this binary over the image's
-# /app/web-ui/web-ui. Drop it once upstream fixes the order; an image bump
-# fails the assertion in ./default.nix until `rev` (and its hashes) follow
-# the new image's web-ui commit.
+# built from the commit the pinned image carries, with ./web-ui-resolve.patch
+# for the Stremio add-on:
+#   - /resolve registers a stream's magnet with rest-api before it picks the
+#     file to play (upstream picks first: a Torznab result Webtor had not
+#     stored answered 404 "torrent has no video file");
+#   - that store is detached from the request (2 min, coalesced per hash):
+#     a player giving up after a few seconds no longer cancels the metadata
+#     fetch, its retry finds the torrent; /resolve waits at most 25 s;
+#   - a stream list starts the metadata fetch of its first 5 uncached
+#     indexer results, so the one picked is usually there already;
+#   - Torznab results are capped per resolution (4k 8, 1080p 8, 720p 4,
+#     other 4) instead of 30 by seeders (1080p pushed every UHD release
+#     out), the stream name carries HDR/DV, and the default resolution
+#     preferences keep 4k (the add-on's players decode HEVC/HDR).
+# ./default.nix mounts this binary over the image's /app/web-ui/web-ui. Drop
+# parts once upstream has them; an image bump fails the assertion in
+# ./default.nix until `rev` (and its hashes) follow the new image's web-ui
+# commit.
 {
   lib,
   buildGoModule,
@@ -41,13 +51,16 @@ buildGoModule {
   ];
   subPackages = [ "." ];
 
-  # The patched package's tests, the regression test among them (an unknown
-  # torrent's magnet is stored before its listing); upstream's other
-  # packages are not ours to gate (some need a database).
+  # The patched packages' tests, the regression tests among them (unknown
+  # torrent stored before its listing, store outlives a cancelled request,
+  # UHD kept); upstream's other packages are not ours to gate.
   checkPhase = ''
     runHook preCheck
     go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore \
-      github.com/webtor-io/web-ui/services/link_resolver/...
+      github.com/webtor-io/web-ui/services/link_resolver/... \
+      github.com/webtor-io/web-ui/services/stremio \
+      github.com/webtor-io/web-ui/handlers/stremio \
+      github.com/webtor-io/web-ui/models
     runHook postCheck
   '';
 
