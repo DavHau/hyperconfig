@@ -231,6 +231,10 @@ pkgs.testers.runNixOSTest {
 
     with subtest("enrollment window: APK at the token path only while open"):
         som.succeed("systemctl start headwind-mdm-enroll-window.service")
+        # nginx's group on the dir once the main process runs (systemd
+        # re-chowns a RuntimeDirectory at ExecStart), the URL root-only
+        assert som.succeed("stat -c %U:%G:%a /run/headwind-mdm-enroll").strip() == "root:nginx:750"
+        assert som.succeed("stat -c %U:%G:%a /run/headwind-mdm-enroll.url").strip() == "root:root:600"
         tok = som.succeed("cat /run/headwind-mdm-enroll.url").strip().rsplit("/", 1)[1][:-4]
         curl(f"-f -o /tmp/enroll.apk {U}/enroll/{tok}.apk")
         assert som.succeed("sha256sum /tmp/enroll.apk").split()[0] == meta["apkSha256"]

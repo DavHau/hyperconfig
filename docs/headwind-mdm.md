@@ -49,7 +49,8 @@ App label on the phone: "MDM Agent".
 | clan vars `headwind-mdm`, `headwind-mdm-agent` generated | done (signing cert SHA-256 `85613464fa60fa9d4210ee5116d1a95a8ad1e42977c4b056ab73c428151da67e`, `vars/per-machine/som/headwind-mdm-agent/cert-sha256/value`) |
 | independent security review | three rounds; findings fixed (see commit body) |
 | deploy som; `mdm.davhau.com` resolves publicly, cert issued | parent |
-| enroll `papa-pixel10a` (GrapheneOS, adb on dad's laptop) | sibling script, waits on deploy |
+| end-to-end enrollment against the live server (Android 17 emulator, test number, our signed APK from the enroll window) | done: owner set, label "MDM Agent", config fetched, AOSP launcher stays home, push `configUpdated` via `POST /rest/private/push` reached the agent in ~1 s (long polling) |
+| enroll `papa-pixel10a` (GrapheneOS, adb on dad's laptop) | `docs/grapheneos-phone-setup/` |
 
 ## Enrolling a phone
 
@@ -57,12 +58,16 @@ App label on the phone: "MDM Agent".
    in `machines/som/headwind-mdm.nix`, deploy som.
 2. `ssh som.d systemctl start headwind-mdm-enroll-window` (open 2 h), the
    URL (fresh per window) is in `/run/headwind-mdm-enroll.url` on som.
-3. On the freshly set-up phone (no accounts): download that URL,
-   check its SHA-256 and signing cert against `/agent.json`, `adb install`,
-   `adb shell dpm set-device-owner com.hmdm.launcher/.AdminReceiver`, push
-   `{"com.hmdm.DEVICE_ID": "<number>"}` as
-   `/sdcard/Android/data/com.hmdm.launcher/files/init.json` (or type the
-   number when the agent asks), start the agent.
+3. On the freshly set-up phone (no accounts), from the laptop it is
+   plugged into: `docs/grapheneos-phone-setup/` (`gos-enroll.sh`, phases
+   preflight fetch install owner configure verify; settings in
+   `scripts/enroll.env.example`, `AGENT_APK_URL` = that URL). It downloads
+   the URL, checks SHA-256 and signing cert against the values in
+   `enroll.env` (copied from `/agent.json`),
+   `adb install`, `dpm set-device-owner com.hmdm.launcher/.AdminReceiver`,
+   pushes `{"com.hmdm.BASE_URL": ..., "com.hmdm.DEVICE_ID": "<number>"}` as
+   `/sdcard/Download/hmdm_init.json` (read once on the first start, removed
+   after), starts the agent and waits for its "Configuration updated".
 4. `ssh som.d systemctl stop headwind-mdm-enroll-window`.
 
 ## Apps and policies later

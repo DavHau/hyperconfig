@@ -173,6 +173,10 @@ in
         RuntimeMaxSec = "2h 5min";
         RuntimeDirectory = "headwind-mdm-enroll";
         RuntimeDirectoryMode = "0750";
+        # systemd chowns the RuntimeDirectory to the unit's User:Group again
+        # when the main process starts (a chgrp in ExecStartPre is undone):
+        # root:nginx comes from Group= only. The URL file stays 0600.
+        Group = config.services.nginx.group;
         PrivateNetwork = true;
         ProtectHome = true;
         NoNewPrivileges = true;
@@ -181,11 +185,12 @@ in
           t=$(${pkgs.coreutils}/bin/head -c 16 /dev/urandom | ${pkgs.coreutils}/bin/od -An -tx1 | ${pkgs.coreutils}/bin/tr -d ' \n')
           [ ''${#t} = 32 ]
           d=/run/headwind-mdm-enroll
-          ${pkgs.coreutils}/bin/chgrp ${config.services.nginx.group} $d
           ${pkgs.coreutils}/bin/install -m 0640 -o root -g ${config.services.nginx.group} \
             ${cfg.stateDir}/agent/${file} "$d/$t.apk"
           umask 077
           echo "https://${cfg.publicHost}/enroll/$t.apk" > /run/headwind-mdm-enroll.url
+          # Group= makes new files group nginx: keep the URL root:root
+          ${pkgs.coreutils}/bin/chgrp root /run/headwind-mdm-enroll.url
           echo "enroll-window: open for 2 h (${file})"
         '';
         # ends cleanly after 2 h (RuntimeMaxSec only as a backstop)

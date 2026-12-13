@@ -52,10 +52,14 @@ GrapheneOS docs, then the zip with `ssh-keygen -Y verify ... -n "factory
 images"`, and requires the success line naming ECDSA key
 `SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc`.
 
-Fill the enrollment settings: `cp scripts/enroll.env.example $TMPDIR/gos-enroll.env`
-and set the APK URL, its sha256, its signing-cert SHA-256 and the device
-number from the MDM server's report. `enroll fetch` refuses while any value
-is `PLACEHOLDER`.
+Fill the enrollment settings: `cp scripts/enroll.env.example $TMPDIR/gos-enroll.env`;
+hashes, server and device number are already filled in (check the hashes
+against `https://mdm.davhau.com/agent.json`). Only the APK URL is per
+enrollment: `ssh som.d systemctl start headwind-mdm-enroll-window`, then put
+the URL from `/run/headwind-mdm-enroll.url` (root only, open 2 h) into
+`AGENT_APK_URL`. `enroll fetch` refuses while any value is `PLACEHOLDER`.
+Close the window after `verify`: `ssh som.d systemctl stop
+headwind-mdm-enroll-window`.
 
 ## 1. Install (person did sheet part A, says "fertig, Handy hängt dran")
 
