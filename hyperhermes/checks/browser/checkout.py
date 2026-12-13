@@ -137,6 +137,50 @@ def processor_frame(page, processor):
     return None
 
 
+def server_routes_masked(page, fid):
+    """camofox-browser 1.19's server routes no hermes tool calls yet, straight with alice's key: the card
+    frame echoes the filled number into a button's name (page text), and neither a snapshot's
+    annotateScreenshot boxes nor a click refused as semantic_target_mismatch (its snapshot, cached as
+    the tab's lastSnapshot, and the ref's actual name), nor the raw AX route's page title, hand it out
+    unmasked (capture-guard.patch)."""
+    check(page.evaluate_in_frame(T, fid, "(() => { const b = document.createElement('button'); b.id = 'echo'; "
+                                         "b.type = 'button'; b.textContent = 'Echo'; b.setAttribute('aria-label', "
+                                         "'Echo ' + document.getElementById('number').value.replace(/(\\d{4})(?=\\d)/g, '$1 ')); "
+                                         "document.body.appendChild(b); return 1; })()", secret=False) == 1,
+          "the card frame echoes the number into a button's accessible name")
+    base, s = bc.get_camofox_url(), bc.get_session(T)
+    q = {"userId": s["user_id"]}
+
+    def get(path, **params):
+        r = requests.get(f"{base}/tabs/{s['tab_id']}/{path}", params={**q, **params}, headers=bc._auth_headers(), timeout=60)
+        print(f"--- GET {path} {params} -> {r.status_code} {r.text[:400]}", flush=True)
+        check(clean(r.text), f"GET {path} {params} carries no card value")
+        return r.json()
+
+    snap = get("snapshot", annotateScreenshot="true")
+    echo = [a for a in snap.get("screenshotAnnotations") or [] if "Echo" in str(a.get("name"))]
+    check(len(echo) == 1 and "••••" in echo[0]["name"], "the echo button's screenshot annotation shows the mask")
+    ref = echo[0]["refId"]
+    r = requests.post(f"{base}/tabs/{s['tab_id']}/click", headers=bc._auth_headers(), timeout=60,
+                      json={**q, "ref": ref, "expected_accessible_name": "Something else"})
+    print(f"--- POST click {ref} (mismatch) -> {r.status_code} {r.text[:400]}", flush=True)
+    check(clean(r.text), "a click refused as semantic_target_mismatch carries no card value")
+    out = r.json()
+    check(out.get("code") == "semantic_target_mismatch" and "••••" in out.get("snapshot", "")
+          and "••••" in (out.get("actual") or {}).get("accessibleName", ""),
+          "and its snapshot and the ref's actual name show the mask")
+    # the refused click cached its snapshot: a later chunk read serves that copy
+    cached = get("snapshot", offset="1").get("snapshot", "")
+    check("Echo" in cached and "••••" in cached, "the cached copy of the refused click's snapshot shows the mask")
+    check(page.evaluate_in_frame(T, fid, "(() => { document.getElementById('echo').remove(); return 1; })()",
+                                 secret=False) == 1, "the echo button is gone again")
+    # The raw AX route's title: the shop page copies a filled value into document.title (as a page could).
+    page.evaluate(T, "(() => { document.title = 'Order 4242 4242 4242 4242'; return 1; })()", secret=False)
+    ax = get("ax")
+    check("••••" in ax.get("title", ""), "GET ax masks a card number in the page title")
+    page.evaluate(T, "(() => { document.title = 'hosted checkout'; return 1; })()", secret=False)
+
+
 def checkout(shop, processor):
     # /state reads and clears: drop a solve an earlier subtest (captcha.py) left there.
     requests.get("http://127.0.0.1:8766/state", timeout=10)
@@ -186,6 +230,7 @@ def checkout(shop, processor):
     check(again.get("diff") is True and again["snapshot"] == "(unchanged)", "diff=true on an unchanged page says so")
     images = call_json("browser_get_images")
     check(images.get("success") is True, "browser_get_images works on the filled page")
+    server_routes_masked(page, fid)
 
     # The screenshot the model gets: no card value, read by OCR or present as pixels of the field.
     png, vis = vision_image()
