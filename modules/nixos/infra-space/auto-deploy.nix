@@ -68,7 +68,7 @@ let
     ];
     text =
       builtins.replaceStrings
-        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" ]
+        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" "@agentJobs@" ]
         [
           lock
           "${config.nix.package}/bin/nix"
@@ -77,6 +77,8 @@ let
           # the fleet's one reboot rule and the unlock check, run on targets
           "${../restart-needed/restart-needed.sh}"
           "${../restart-needed/can-auto-unlock.sh}"
+          # this container's agent jobs: som's detached reboot waits for them
+          (lib.concatStringsSep "," (lib.attrNames config.infraSpace.agentJobs))
         ]
         (builtins.readFile ./auto-deploy/auto-deploy.sh);
   };

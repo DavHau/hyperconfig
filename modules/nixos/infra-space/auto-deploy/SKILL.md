@@ -103,7 +103,8 @@ when one gets stuck. Your last message is the report.
 6. **som last**, after the report text is ready: its switch/reboot
    restarts this container and ends this run. `auto-deploy apply som
    switch|reboot --detach` writes the boot entry / schedules the
-   activation 180 s later and returns. Write the report text BEFORE
+   activation 180 s later and returns (a reboot also waits until no
+   other agent job runs in this container, at most 3 h). Write the report text BEFORE
    calling it, then end your turn right after with that report (ending
    with the AUTO-DEPLOY line). Its deploy guard confirms or rolls back on its own; the
    next run (step 1) checks the result.

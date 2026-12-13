@@ -13,7 +13,9 @@
 #   auto-deploy apply MACHINE switch|reboot --detach
 #                                        som only: everything up to the
 #                                        activation, which starts 180 s later
-#                                        on som (it restarts this container)
+#                                        on som (it restarts this container);
+#                                        a reboot also waits until no agent
+#                                        job of infra-space runs (max 3 h)
 #   auto-deploy lock CMD...             CMD under the fleet deploy lock
 #
 # deploy-parallel.sh (the fleet-change-delegation skill) reboots servers
@@ -129,7 +131,8 @@ can_auto_unlock() {
   v=$(T=60 r "$1" $peers <"$unlock_script") || { echo "${v:-no: the unlock check on $1 failed}"; return 1; }
   # Tang servers (machine names: vit <-> som) must stay up while MACHINE
   # boots: none may have a reboot scheduled (som's --detach reboot runs
-  # 180 s after its deploy lock is released). MACHINE's own pending
+  # 180 s after its deploy lock is released, or later once no agent job
+  # runs, up to 3 h; its waiting unit counts as pending). MACHINE's own pending
   # reboot is not checked: it is the one going down anyway, and apply
   # replaces it with its own (`systemctl stop` before scheduling).
   # Unreachable: retried for ~1 min (a mesh path re-converging after a
@@ -290,10 +293,53 @@ case "$cmd" in
       # boot entry first, then a clean reboot a few seconds after ssh returns
       T=600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
         die "switch-to-configuration boot failed on $m (profile set; nothing activated)"
-      delay=5; [ "$detach" = --detach ] && delay=180
-      # an earlier run's still-pending timer on $m is replaced, not doubled
-      T=30 r "$m" "$delay" <<<'systemctl stop auto-deploy-reboot.timer 2>/dev/null; systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null; systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot systemctl reboot' || die "scheduling the reboot failed on $m"
-      if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s (this job's container goes down with it)"; exit 0; fi
+      delay=5 jobs=''
+      # som (--detach): the reboot also waits until no agent job of this
+      # container runs (at most 3 h): a reboot 180 s after the deploy
+      # killed cve-watch and hygiene-report mid-run (2026-12-12/13), and
+      # the shutdown even dropped their OnFailure=. The caller (this
+      # run's own agent job) ends right after, so it never waits on itself
+      # for long.
+      [ "$detach" = --detach ] && delay=180 jobs="@agentJobs@"
+      # The Tang peers checked above must still answer when the reboot
+      # finally runs (the wait can be long): none answers by the deadline
+      # means no reboot (the boot entry stays; the next deploy reboots).
+      tang=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.bootHealth.tangPeers" \
+        --apply 'ps: builtins.concatStringsSep "," (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
+        die "evaluating $m's Tang peers failed (boot entry written, no reboot scheduled)"
+      # an earlier run's still-pending timer (or waiting reboot) on $m is
+      # replaced, not doubled. Lists are comma-separated (ssh joins the
+      # arguments into one command line, so a space would split them; an
+      # empty one is sent as "," because ssh drops empty arguments).
+      T=30 r "$m" "$delay" "${jobs:-,}" "${tang:-,}" <<'EOF' || die "scheduling the reboot failed on $m"
+systemctl stop auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
+systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
+waiter='end=$(($(date +%s) + 10800)) last=
+while [ "$(date +%s)" -lt "$end" ]; do
+  busy=
+  for u in $(echo "$1" | tr , " "); do
+    case $(systemctl -M infra-space show -p ActiveState --value "$u.service" 2>/dev/null) in
+      active | activating | deactivating | reloading) busy="$busy $u" ;;
+    esac
+  done
+  [ -n "$busy" ] || break
+  [ "$busy" = "$last" ] || echo "reboot waits for agent jobs:$busy"
+  last=$busy
+  sleep 1
+done
+[ -z "$busy" ] || echo "still running after 3 h:$busy; rebooting anyway"
+tang=$(echo "$2" | tr , " ")
+[ -n "${tang// /}" ] || exec systemctl reboot
+while :; do
+  for p in $tang; do
+    timeout 5 bash -c "exec 3<>/dev/tcp/\$1/7654" _ "$p" 2>/dev/null && exec systemctl reboot
+  done
+  [ "$(date +%s)" -lt "$((end + 600))" ] || { echo "no Tang peer ($tang) answers: not rebooting; the boot entry waits for the next deploy"; exit 1; }
+  sleep 1
+done'
+systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
+EOF
+      if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it)"; exit 0; fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
       # back = a new boot id (40 min: encrypted pools wait for tang, a
