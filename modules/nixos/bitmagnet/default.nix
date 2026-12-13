@@ -22,6 +22,9 @@
 #     behind pocket-id. ./web.nix narrows it on both: only the
 #     UI/API/Torznab handlers, JSON-only GraphQL POSTs (no preflight-free
 #     cross-site mutations), CORS for the LAN name.
+#   - Webtor: with `webtorUrl` (default: ../webtor's public name when it
+#     is enabled) a "Play in Webtor" button next to every magnet link of
+#     the web UI (./web.nix, ./webtor-button.js).
 #   - Agents: the `bitmagnet` skill (./skill/SKILL.md) for every hermes
 #     agent on som and the infra-space agent.
 #   - Resources: the unit runs at low priority (CPU/IO weight, nice),
@@ -44,6 +47,7 @@ let
   web = import ./web.nix { inherit lib; } {
     inherit backend;
     lanOrigin = "http://som.lan:${toString cfg.port}";
+    inherit (cfg) webtorUrl;
   };
   skill = inputs.hyperhermes.lib.mkAgentSkill pkgs {
     name = "bitmagnet";
@@ -87,6 +91,16 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Public name behind pocket-id (../lan-front).";
+    };
+    webtorUrl = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "https?://[A-Za-z0-9.-]+(:[0-9]+)?");
+      default =
+        if config.hyper.webtor.enable or false && config.hyper.webtor.publicHost or null != null then
+          "https://${config.hyper.webtor.publicHost}"
+        else
+          null;
+      defaultText = lib.literalExpression ''"https://''${config.hyper.webtor.publicHost}" when Webtor is enabled, else null'';
+      description = "Webtor base URL for the web UI's \"Play in Webtor\" button next to each magnet link (opens <url>/ext/magnet?url=<magnet>; ./web.nix); null: no button.";
     };
   };
 

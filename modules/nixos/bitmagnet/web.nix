@@ -17,11 +17,41 @@
 #     (the web UI is same-origin). The same on the LAN port and on the public vhost (where
 #     these refusals, rewrite-phase `return`s, answer before the login).
 #   - serviceConfig: hardening on top of nixpkgs' sandbox.
+#   - webtorUrl (a Webtor base like https://webtor.example, or null): a
+#     "Play in Webtor" button next to every magnet link of the web UI,
+#     opening <webtorUrl>/ext/magnet?url=<magnet> in a new tab
+#     (./webtor-button.js). The UI is prebuilt upstream and embedded in
+#     the binary (webui/dist, go:embed), so nginx injects the script into
+#     the HTML pages (sub_filter before </head>) and serves it itself.
 _:
 {
   backend,
   lanOrigin,
+  webtorUrl ? null,
 }:
+let
+  inherit (builtins) match readFile replaceStrings toFile;
+  # Spliced into a JS string literal: scheme, host and port only.
+  safeUrl =
+    if match "https?://[A-Za-z0-9.-]+(:[0-9]+)?" webtorUrl != null then
+      webtorUrl
+    else
+      throw "bitmagnet web.nix: webtorUrl must be http(s)://host[:port], got ${webtorUrl}";
+  scriptPath = "/webui-webtor-button.js";
+  script = toFile "bitmagnet-webtor-button.js" (
+    replaceStrings [ "@WEBTOR_URL@" ] [ safeUrl ] (readFile ./webtor-button.js)
+  );
+  # Only text/html (sub_filter_types' default) is rewritten: the web UI's
+  # index.html (also its fallback for every /webui/<route>); JSON, Torznab
+  # XML and assets pass untouched. sub_filter needs plain upstream bodies;
+  # bitmagnet (gin) does not compress today, so this only guards an upgrade.
+  inject = ''
+    proxy_set_header Accept-Encoding "";
+    sub_filter_once on;
+    sub_filter '</head>' '<script src="${scriptPath}" defer></script></head>';
+  '';
+  withWebtor = webtorUrl != null;
+in
 {
   settings.http_server = {
     options = [
@@ -63,7 +93,8 @@ _:
     "/" = {
       proxyPass = "http://${backend}";
       proxyWebsockets = true;
-    };
+    }
+    // (if withWebtor then { extraConfig = inject; } else { });
     "~* ^/(debug|metrics|import)".return = "404";
     # GET /graphql is bitmagnet's playground page, never gqlgen, so a
     # browser websocket upgrade (always GET) can't reach the Websocket
@@ -77,5 +108,19 @@ _:
         }
       '';
     };
-  };
+  }
+  // (
+    if withWebtor then
+      {
+        "= ${scriptPath}" = {
+          alias = script;
+          extraConfig = ''
+            add_header Cache-Control "no-cache";
+            add_header X-Content-Type-Options nosniff;
+          '';
+        };
+      }
+    else
+      { }
+  );
 }
