@@ -690,6 +690,32 @@ pkgs.testers.runNixOSTest {
         print(rlog)
         client.wait_until_succeeds("runuser -u tunneled -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.2", timeout=30)
 
+    with subtest("failover restore: a networkd reload ends on the saved relays"):
+        # A switch reloads networkd (reloadTriggers), and a reload of a
+        # changed .netdev puts relays[0] back like a restart: the restore
+        # reruns after every reload (ReloadPropagatedFrom + ExecReload).
+        # Nothing changed here, so both tunnels must stay where they are.
+        # `systemctl reload` returns before the propagated reload jobs
+        # ran: wait until no restore job is queued or running.
+        def reload_networkd():
+            client.succeed("systemctl reload systemd-networkd.service")
+            client.wait_until_succeeds("! systemctl list-jobs --no-legend | grep -q failover-restore", timeout=60)
+        reload_networkd()
+        client.succeed("systemctl is-active mullvad-egress-failover-restore.service mullvad-egress-crawler-failover-restore.service")
+        assert client.succeed("wg show wg-mullvad endpoints").strip() == live
+        assert client.succeed("wg show wg-mv-crawler endpoints").strip() == crawler_live
+        # Stand-in for a reload of a changed .netdev: relays[0] is back on
+        # the default tunnel, and the reload's restore moves it off again.
+        client.succeed("wg set wg-mullvad peer '${relayPub}' remove peer '${deadPub}' endpoint 192.0.2.2:51821 allowed-ips 0.0.0.0/0,::/0")
+        reload_networkd()
+        try:
+            assert client.succeed("wg show wg-mullvad endpoints").strip() == live
+        except Exception:
+            print(client.execute("wg show; journalctl -u mullvad-egress-failover-restore --no-pager -o cat")[1])
+            raise
+        assert client.succeed("wg show wg-mv-crawler endpoints").strip() == crawler_live
+        client.wait_until_succeeds("runuser -u tunneled -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.2", timeout=30)
+
     with subtest("rules check: a rule networkd does not restore fails the unit"):
         # The same unit (hardening included), pointed at a rule networkd
         # never adds.

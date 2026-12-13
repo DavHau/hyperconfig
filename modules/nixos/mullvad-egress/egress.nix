@@ -46,9 +46,9 @@
 # not recently dead for this tunnel's key first (Mullvad refuses a key
 # per relay), the one another tunnel is on last. The relay last seen
 # answering is saved (/var/lib/mullvad-egress[-<name>]-failover/relay)
-# and put back after every networkd start (failover-restore), which
-# would otherwise reset the peer to the .netdev's relays[0] at every
-# deploy. Once a new relay answers it restarts,
+# and put back after every networkd start, restart and reload
+# (failover-restore), which would otherwise reset the peer to the
+# .netdev's relays[0] at every deploy. Once a new relay answers it restarts,
 # on the tunnel that carries it, the tunnel's resolver (unbound keeps the
 # dead path's upstream marked down for minutes) and the units in
 # `restartOnExitChange`: software that learned its network from the old
@@ -518,16 +518,26 @@ let
           };
         };
         # networkd puts the .netdev's peer (relays[0]) back at every start
-        # (boot, deploys); this puts back the relay the failover last saw
-        # answer (./failover.sh restore), as rules-check runs after it.
+        # (boot, deploys) and may at a reload (a switch reloads networkd
+        # when a .network changes: reloadTriggers; `networkctl reload`
+        # re-applies a changed .netdev); this puts back the relay the
+        # failover last saw answer (./failover.sh restore), as rules-check
+        # runs after it.
+        # RemainAfterExit + PartOf: a networkd restart restarts it (a
+        # finished oneshot would only rerun on start); ReloadPropagatedFrom
+        # + ExecReload: a networkd reload reruns it, after networkd's own.
         ${unit "failover-restore"} = {
-          description = "Put the Mullvad tunnel ${iface} back on its last live relay after networkd starts";
+          description = "Put the Mullvad tunnel ${iface} back on its last live relay after networkd starts or reloads";
           after = [ "systemd-networkd.service" ];
           wantedBy = [ "systemd-networkd.service" ];
+          partOf = [ "systemd-networkd.service" ];
+          unitConfig.ReloadPropagatedFrom = [ "systemd-networkd.service" ];
           serviceConfig = failoverService // {
-            # 10 s for networkd's peer, after a check run holding the lock
-            TimeoutStartSec = "3min";
+            RemainAfterExit = true;
+            # up to 150 s for a check run's lock + 30 s for networkd's peer
+            TimeoutSec = "4min";
             ExecStart = failoverCmd "restore";
+            ExecReload = failoverCmd "restore";
           };
         };
         };

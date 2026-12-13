@@ -269,6 +269,10 @@
           mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # mullvad-egress failover script: relay order and restore, fake `wg`, no VM.
+          mullvad-egress-failover = import ./modules/nixos/mullvad-egress/failover-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's bitmagnet front (modules/nixos/lan-front): Host allowlist, JSON-only
           # GraphQL, the public vhost behind pocket-id.
           bitmagnet = import ./modules/nixos/bitmagnet/test.nix {

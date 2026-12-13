@@ -38,17 +38,25 @@ device=$(jq -n --arg k "$(wg pubkey <<<"$key")" '{pubkey: $k, hijack_dns: false}
   curl_api -H @<(auth) -d @- "$api/accounts/v1/devices") ||
   { echo "registration failed (all five device slots used?): $device" >&2; exit 1; }
 device_id=$(jq -er .id <<<"$device")
-# From here on any failure or interruption gives the slot back and drops
-# the device var a partial run wrote, rather than leave an unknown device
-# (and a var that makes the next run refuse).
+# From here on any exit before the end (a failure, set -u, a signal,
+# a closed terminal) gives the slot back and drops the device var a
+# partial run wrote, rather than leave an unknown device (and a var that
+# makes the next run refuse).
+done=false key_set=false
 cleanup() {
-  trap - ERR INT TERM
-  echo "registration incomplete: revoking the new device" >&2
-  curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null || true
+  $done && return 0
+  # no errexit here: a failing echo (terminal gone) must not skip the revoke
+  set +e
+  curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null
   rm -f "vars/per-machine/$machine/$gen/device/value"
-  rmdir "vars/per-machine/$machine/$gen/device" "vars/per-machine/$machine/$gen" 2>/dev/null || true
+  rmdir "vars/per-machine/$machine/$gen/device" "vars/per-machine/$machine/$gen" 2>/dev/null
+  echo "registration incomplete: revoked the new device" >&2
+  if $key_set; then
+    echo "the secrets store may hold an uncommitted $gen/privateKey for $machine from this run: discard it there (git status / git checkout in the clan secrets store)" >&2
+  fi
 }
-trap 'cleanup; exit 1' ERR INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 jq -e '.ipv4_address and .ipv6_address' <<<"$device" >/dev/null
 
 export CLAN_NO_COMMIT=1
@@ -57,7 +65,8 @@ export CLAN_NO_COMMIT=1
 # refuses to run on a store left dirty by an uncommitted earlier set.
 jq -c '{id, name, pubkey, ipv4_address, ipv6_address}' <<<"$device" |
   clan vars set "$machine" "$gen/device"
+key_set=true
 printf '%s' "$key" | clan vars set "$machine" "$gen/privateKey"
-trap - ERR INT TERM
+done=true
 echo "registered Mullvad device '$(jq -r .name <<<"$device")' for $machine ($gen)"
 echo "commit (and push) the secrets store's new $gen/privateKey, and this repo's vars/per-machine/$machine/$gen" >&2
