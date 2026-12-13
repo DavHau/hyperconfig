@@ -210,6 +210,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/comet/env.nix — Comet's environment (./default.nix and ./test.nix run the same): <- m/comet/default.nix, m/comet/test.nix
 - modules/nixos/comet/front.nix — Comet's nginx locations for ../lan-front's LAN port (a plain function, so ./test.nix renders exactly what som serves). <- m/comet/default.nix, m/comet/test.nix
 - modules/nixos/comet/image.nix — Comet's container image: registry digest (som pulls it at start) and the same image as a fixed-output tarball for ./tes… <- m/comet/default.nix, m/comet/test.nix
+- modules/nixos/comet/network.nix — The container's network, shared by ./default.nix and ./test.nix (the test runs the same rootless pasta setup and cgroup… <- m/comet/default.nix, m/comet/test.nix
 - modules/nixos/comet/test.nix — Comet with som's settings against a stub bitmagnet (checks.x86_64-linux.comet): <- flake.nix
 - modules/nixos/cooler-lcd/default.nix — Show the NixOS snowflake on the LCD of a Thermalright AIO pump head (USB 0416:5302 "USBDISPLAY", firmware 4.07, PM=51 F… <- som
 - modules/nixos/cooler-lcd/render.py — - <- m/cooler-lcd/default.nix

@@ -10,12 +10,18 @@
 # client's engine plays them); Comet asked the stub with imdbid; no
 # debrid; wrong token 404; the configure page, admin dashboard, Kodi,
 # Torznab, playback and docs routes are 403 at the front; traversal 400.
-# Not covered (live only): rootless podman/pasta as uid comet, the
-# Mullvad egress, real bitmagnet; checked on som (docs/nuvio-tv.md).
+# The container runs as on som: rootless podman as uid comet, pasta with
+# ./network.nix's options (the port forward onto the container's
+# loopback), the unit's tunnelOnly cgroup address filter, the
+# comet-egress table and the uid's loopback chain; /health through the
+# forward is checked first. Not covered (live only): the Mullvad tunnel
+# itself, real bitmagnet; checked on som (docs/nuvio-tv.md).
 { pkgs }:
 let
   inherit (pkgs) lib;
   pin = import ./image.nix;
+  uid = 1229;
+  network = import ./network.nix { inherit bitmagnetPort; };
   imageFile = pkgs.dockerTools.pullImage {
     imageName = pin.name;
     imageDigest = pin.digest;
@@ -106,23 +112,78 @@ pkgs.testers.runNixOSTest {
       PUBLIC_API_TOKEN=${token}
       ADMIN_DASHBOARD_PASSWORD=test-admin-password-not-default
     '';
+    # As on som: rootless podman as uid comet, pasta with ./network.nix's
+    # options, the unit's cgroup filter as mullvad-egress' tunnelOnly sets
+    # it, the comet-egress table and the uid's loopback chain. The VM's
+    # default route makes pasta copy its LAN address (192.168.1.x) into
+    # the namespace, as som's 192.168.8.x.
+    networking.defaultGateway = "192.168.1.254";
+    networking.nftables.enable = true;
+    networking.nftables.tables.comet-egress = {
+      family = "inet";
+      content = network.egressTable {
+        inherit uid;
+        tunnelInterface = "wg-mullvad";
+      };
+    };
+    networking.nftables.tables.mullvad-egress-loopback = {
+      family = "inet";
+      content = ''
+        chain output {
+          type filter hook output priority filter; policy accept;
+          oifname "lo" meta skuid ${toString uid} jump uid_${toString uid}
+        }
+        chain uid_${toString uid} {
+          ct state established,related accept
+          ip daddr . meta l4proto . th dport { 127.0.0.1 . tcp . ${toString bitmagnetPort}, 127.0.0.1 . tcp . ${toString backendPort}, 127.0.0.153 . tcp . 53, 127.0.0.153 . udp . 53 } accept
+          counter drop
+        }
+      '';
+    };
+    users.users.comet = {
+      inherit uid;
+      isSystemUser = true;
+      group = "comet";
+      home = "/var/lib/comet";
+      createHome = true;
+      linger = true;
+      subUidRanges = [ { startUid = 1879113728; count = 65536; } ];
+      subGidRanges = [ { startGid = 1879113728; count = 65536; } ];
+    };
+    users.groups.comet.gid = uid;
     virtualisation.podman.enable = true;
     virtualisation.oci-containers.backend = "podman";
     virtualisation.oci-containers.containers.comet = {
       image = "${pin.name}:latest";
       inherit imageFile;
+      podman.user = "comet";
+      ports = [ "127.0.0.1:${toString backendPort}:8000" ];
       volumes = [ "/var/lib/comet/data:/app/data" ];
       environmentFiles = [ "/etc/comet.env" ];
       environment = import ./env.nix {
         bitmagnetUrl = "http://127.0.0.1:${toString bitmagnetPort}";
-      }
-      // {
-        FASTAPI_HOST = "127.0.0.1";
-        FASTAPI_PORT = toString backendPort;
       };
-      extraOptions = [ "--network=host" ];
+      inherit (network) extraOptions;
     };
-    systemd.tmpfiles.rules = [ "d /var/lib/comet/data 0700 root root -" ];
+    systemd.services.podman-comet.serviceConfig = {
+      # mullvad-egress' tunnelOnly on som (../mullvad-egress/egress.nix)
+      IPAddressDeny = [
+        "10.0.0.0/8"
+        "100.64.0.0/10"
+        "127.0.0.0/8"
+        "169.254.0.0/16"
+        "172.16.0.0/12"
+        "192.168.0.0/16"
+        "::1/128"
+        "fc00::/7"
+        "fe80::/10"
+      ];
+      IPAddressAllow = network.ipAddressAllow ++ [
+        "127.0.0.1"
+        "127.0.0.153"
+      ];
+    };
+    systemd.tmpfiles.rules = [ "d /var/lib/comet/data 0700 comet comet -" ];
     systemd.services.stub-torznab = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${torznab} ${toString bitmagnetPort}";
@@ -139,6 +200,9 @@ pkgs.testers.runNixOSTest {
     som.wait_for_unit("stub-torznab.service")
     som.wait_for_unit("podman-comet.service")
     som.wait_for_open_port(${toString backendPort}, timeout=300)
+
+    with subtest("pasta's forward reaches Comet through the cgroup filter"):
+        som.wait_until_succeeds("curl -sf -m 5 http://127.0.0.1:${toString backendPort}/health", timeout=300)
 
     lan = "http://127.0.0.1:${toString port}"
     lh = "-H 'Host: som.lan'"
@@ -158,7 +222,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("stream: bitmagnet's torrents as infoHash streams"):
         # schema exists after the first request; seed Memento's metadata
-        som.succeed("python3 ${seed}")
+        som.succeed("runuser -u comet -- python3 ${seed}")
         s: dict = json.loads(som.succeed(f"curl -sf -m 120 {lh} {lan}/s/{tok}/stream/movie/tt0209144.json"))
         streams = s["streams"]
         hashes = {x.get("infoHash") for x in streams}

@@ -27,6 +27,9 @@
 #     listener, bitmagnet's and the tunnel's DNS (no other loopback
 #     service); the comet-egress table refuses uid comet the LAN and the
 #     meshes outright (every socket of the uid, like ../webtor's).
+#     Network: ./network.nix (pasta's inbound forward lands on the
+#     container's loopback: tunnelOnly's cgroup filter drops the LAN
+#     address pasta would use otherwise).
 #   - Access: Stremio/Nuvio add-ons cannot log in (no pocket-id), so the
 #     add-on routes live under Comet's token prefix /s/<token>/ (generator
 #     comet-addon, PUBLIC_API_TOKEN; the token is in the add-on URL like
@@ -60,6 +63,7 @@ let
   vars = config.clan.core.vars.generators;
   pin = import ./image.nix;
   front = import ./front.nix { inherit lib; } { inherit backend; };
+  network = import ./network.nix { inherit (cfg) bitmagnetPort; };
 in
 {
   imports = [ ../lan-front ];
@@ -155,23 +159,15 @@ in
       environment = import ./env.nix {
         bitmagnetUrl = "http://127.0.0.1:${toString cfg.bitmagnetPort}";
       };
-      extraOptions = [
-        "--cgroups=disabled"
-        # DNS through pasta to the tunnel's resolver; bitmagnet's listener
-        # forwarded to the container's own 127.0.0.1; no gateway mapping
-        # to this host's loopback.
-        "--network=pasta:--dns-forward,169.254.1.1,--dns-host,127.0.0.153,--no-map-gw,-T,${toString cfg.bitmagnetPort}"
-        "--dns=169.254.1.1"
-      ];
+      # pasta, DNS, bitmagnet's forward, inbound onto the container's lo
+      inherit (network) extraOptions;
     };
 
     systemd.services.${unit} = {
       after = [ "bitmagnet.service" ];
       serviceConfig = {
-        # The container's processes share this cgroup (--cgroups=disabled):
-        # their DNS goes to pasta's address 169.254.1.1, which tunnelOnly's
-        # IPAddressDeny (link-local) would drop.
-        IPAddressAllow = [ "169.254.1.1" ];
+        # The container's processes share this cgroup (--cgroups=disabled).
+        IPAddressAllow = network.ipAddressAllow;
         RestartSec = 15;
         MemoryHigh = "1500M";
         MemoryMax = "2G";
@@ -195,25 +191,12 @@ in
     };
 
     # LAN-only (no publicHost): the add-on routes under the token.
-    # Off the tunnel, uid comet (every socket of it, in the unit's cgroup
-    # or not: pasta, the pause process) gets nothing but loopback (which
-    # tunnelOnly narrows to its listeners and the tunnel's DNS) and
-    # replies: no LAN, no mesh. Like ../webtor's webtor-egress.
     networking.nftables.tables.comet-egress = {
       family = "inet";
-      content = ''
-        chain output {
-          type filter hook output priority filter; policy accept;
-          meta skuid ${toString uid} jump comet
-        }
-        chain comet {
-          oifname "${config.hyper.mullvadEgress.tunnels.default.interface}" accept
-          oifname "lo" accept
-          ct state established,related accept
-          meta l4proto tcp reject with tcp reset
-          reject with icmpx admin-prohibited
-        }
-      '';
+      content = network.egressTable {
+        inherit uid;
+        tunnelInterface = config.hyper.mullvadEgress.tunnels.default.interface;
+      };
     };
 
     services.nginx.appendHttpConfig = front.appendHttpConfig;
