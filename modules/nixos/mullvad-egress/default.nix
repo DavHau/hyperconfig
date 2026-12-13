@@ -142,7 +142,9 @@ in
     # BitTorrent clients through ProtonVPN, for its forwarded port; back to
     # Mullvad: remove this line (or set a client's own `tunnel`). The
     # crawler device stays registered for that, without users (no rules).
-    torrent = "proton";
+    # Off while Proton's US-UT#43 stopped answering handshakes (2026-12-14
+    # 01:51); set back to "proton" once a working server/key is configured.
+    # torrent = "proton";
     tunnels.crawler = device "mullvad-egress-crawler" // {
       interface = "wg-mv-crawler";
       table = 51831;
