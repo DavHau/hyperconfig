@@ -1,0 +1,78 @@
+# Webtor: browser and Stremio add-on (som)
+
+Webtor (`modules/nixos/webtor/`) streams torrents in the browser at
+https://webtor.davhau.com/ and serves a Stremio add-on that any
+Stremio-protocol app can install. bitmagnet (`modules/nixos/bitmagnet/`) is
+its Torznab indexer, so the add-on's stream lists come from som's own DHT
+index.
+
+## Who can use it
+
+- **Browser:** every pocket-id user. pocket-id is the only login; Webtor's
+  own password is off, so there is no second sign-in after pocket-id.
+- **Add-on:** whoever holds the add-on URL. It carries a secret token
+  (clan var `webtor-stremio/token`, scope `stremio:read`), so it needs no
+  login, which media apps cannot do. Treat the URL like a password; a new
+  token = regenerating that var plus a som deploy (every installed copy
+  then stops working).
+- **Agents:** the API on the LAN port with `WEBTOR_API_KEY` (skill
+  `webtor`).
+
+## Add-on URL
+
+```
+https://webtor.davhau.com/token/<token>/stremio/manifest.json
+```
+
+`<token>`: `clan vars get som webtor-stremio/token` (infra prints it for
+you on request). Webtor's own "generate add-on URL" button on the profile
+page is switched off: the token is declarative.
+
+## Install in Nuvio (Android/iOS, open source)
+
+Nuvio (github.com/tapframe/NuvioMobile) installs Stremio add-ons by URL:
+
+1. Settings -> Content & Discovery -> Addons.
+2. Paste the add-on URL into "Addon URL", tap "Install Addon" (Nuvio
+   checks the manifest first, then shows "Addon Installed").
+3. Open a movie or episode (Nuvio's own catalogs work; Webtor adds a
+   "library" catalog with what is already in Webtor): the stream list shows
+   Webtor's entries, found through bitmagnet. Tap one to play.
+
+A `stremio://webtor.davhau.com/token/...` link works too (Nuvio rewrites it
+to https).
+
+## Stremio (closed source alternative)
+
+Stremio on Android and Android TV takes the same URL: Add-ons -> paste the
+URL into the search field -> Install. Stremio is closed source and wants a
+Stremio account; Nuvio needs neither. Stremio Web and the desktop app load
+add-ons from a web view (cross-site browser requests), which the public
+front refuses (Fetch Metadata gate): use Nuvio or the Android app.
+
+## Browser fallback
+
+https://webtor.davhau.com/ after the pocket-id login: paste a magnet link, a
+bare 40-character infohash (or `urn:btih:<hash>`) into the box on the front
+page, or drop a .torrent file. A URL of the form
+`https://webtor.davhau.com/magnet:?xt=urn:btih:<hash>` opens it directly.
+
+`https://webtor.davhau.com/<hash>` alone is not an "add" route: it only
+opens a torrent Webtor already has, and is a 404 for a hash it has never
+seen (that is why a bare-hash URL fails while Sintel, added before, opens).
+Use the paste box or the `/magnet:?...` form for a new torrent.
+
+## Limits
+
+- **One shared library:** without Webtor's own accounts, every pocket-id
+  user and the add-on act as the same Webtor account: library, watch
+  history and settings are shared by everyone. Don't use it for anything a
+  member should not see from another.
+- Account pages that would bring back a second login or leak tokens
+  (password, delete, e-mail, export, add-on URL generation) are refused.
+- The add-on and the file links are reachable without pocket-id (they are
+  token- or signature-protected) and rate-limited per address; a media app
+  streaming a file is well within the limit.
+- Results depend on bitmagnet's index (only what the crawler has seen,
+  matched by title; no TMDB enrichment) and on live peers: a torrent
+  without seeders lists but does not play.

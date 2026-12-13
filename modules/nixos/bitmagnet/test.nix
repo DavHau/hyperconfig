@@ -12,7 +12,8 @@
 # refuses multipart/form-data, text/plain, urlencoded and no type with 415.
 # The Fetch Metadata gate on both vhosts (cross-site 403, curl and
 # same-origin pass). Also the rendered settings (handler list, CORS origin) and unit
-# hardening keys. The "Play in Webtor" button (webtorUrl): the stub serves
+# hardening keys, and som's patched package (./package.nix: its Go test of
+# the numeric Torznab <category> runs in the build). The "Play in Webtor" button (webtorUrl): the stub serves
 # a UI-like page at /webui/torrents with hostile magnets (quotes, markup,
 # &, an injected javascript: try) plus one added and one changed later
 # by script; nginx must inject the script into that HTML only, and
@@ -107,6 +108,9 @@ pkgs.testers.runNixOSTest {
       pkgs.curl
       pkgs.chromium
     ];
+    # Builds som's patched bitmagnet, whose postCheck runs the Go test of
+    # ./torznab-numeric-category.patch (numeric Torznab <category>).
+    system.extraDependencies = [ (import ./package.nix { inherit pkgs; }) ];
   };
   testScript = ''
     som.wait_for_unit("nginx.service")

@@ -17,10 +17,13 @@ cleans by itself.
 |---|---|
 | Hermes agents on this host | `$WEBTOR_URL` (`http://127.0.0.1:3340`) |
 | infra-space agent | `http://10.235.0.1:3340` |
-| People (pocket-id login, then the Webtor password) | `https://webtor.davhau.com/` |
+| People (pocket-id login only) | `https://webtor.davhau.com/` |
+| Nuvio/Stremio add-on (token in the URL) | `docs/stremio-webtor.md` in hyperconfig |
 
-The browser UI only works at the public URL (its session cookie is for
-https). Agents use the API with their key.
+The browser UI is only served at the public URL (the LAN port answers
+403 outside `/api/` and file links). Agents use the API with their key.
+bitmagnet is wired in as Webtor's Torznab indexer: the add-on's and
+Discover's stream lists include its results.
 
 ## API (`/api/v1`, Bearer key)
 
@@ -28,9 +31,11 @@ Every agent has `WEBTOR_API_KEY` in its environment.
 
 ```sh
 H="Authorization: Bearer $WEBTOR_API_KEY"
-# add a magnet (body = the magnet) or a .torrent file; returns the resource id
-curl -s -H "$H" --data-binary 'magnet:?xt=urn:btih:<infohash>' "$WEBTOR_URL/api/v1/resource"
-curl -s -H "$H" --data-binary @file.torrent "$WEBTOR_URL/api/v1/resource"
+# add a magnet (body = the magnet) or a .torrent file; returns the resource id.
+# Set a Content-Type: curl's default (form-urlencoded) gets a 400.
+# A bare hash is not a body: wrap it as magnet:?xt=urn:btih:<infohash>.
+curl -s -H "$H" -H 'Content-Type: text/plain' --data-binary 'magnet:?xt=urn:btih:<infohash>' "$WEBTOR_URL/api/v1/resource"
+curl -s -H "$H" -H 'Content-Type: application/x-bittorrent' --data-binary @file.torrent "$WEBTOR_URL/api/v1/resource"
 # file list (content ids)
 curl -s -H "$H" "$WEBTOR_URL/api/v1/resource/<resource_id>/list"
 # export links of one file: download, stream (HLS), subtitles, ...

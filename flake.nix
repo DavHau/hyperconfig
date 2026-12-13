@@ -278,6 +278,11 @@
           bitmagnet = import ./modules/nixos/bitmagnet/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som's Webtor front: app behind pocket-id, ungated Stremio add-on
+          # and signed file links, API-only LAN port.
+          webtor = import ./modules/nixos/webtor/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Tribler front: read/search allowlist, server-side API key.
           tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

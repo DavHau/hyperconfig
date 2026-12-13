@@ -35,7 +35,10 @@
 #   - A site with `port = null` is public only (no LAN/agent front), and
 #     `publicLocations` are served on its public vhost without the
 #     pocket-id gate (clients that cannot log in: Headwind MDM's phone
-#     agent, ../headwind-mdm); their own rules must limit them.
+#     agent, ../headwind-mdm; Webtor's Stremio add-on and signed file
+#     links, ../webtor/front.nix); their own rules must limit them. A
+#     site's `lanLocations` replace `locations` on the LAN port (an app
+#     whose UI only the gated public vhost may serve).
 {
   config,
   lib,
@@ -62,6 +65,7 @@ let
         port
         locations
         publicLocations
+        lanLocations
         passCookies
         ;
       inherit (cfg) hostNames;
@@ -115,6 +119,11 @@ let
         locations = lib.mkOption {
           type = lib.types.attrsOf lib.types.anything;
           description = "nginx locations (services.nginx.virtualHosts.<n>.locations shape), served on the LAN port and, gated, at publicHost.";
+        };
+        lanLocations = lib.mkOption {
+          type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+          default = null;
+          description = "The LAN port's locations instead of `locations` (null: the same); for an app whose UI only the public, gated vhost may serve.";
         };
         publicHost = lib.mkOption {
           type = lib.types.nullOr lib.types.str;

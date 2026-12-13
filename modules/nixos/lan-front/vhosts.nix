@@ -22,6 +22,9 @@
   port,
   hostNames,
   locations,
+  # The LAN port's locations instead of `locations` (null: the same), for
+  # an app whose UI must only be reached through the public gate.
+  lanLocations ? null,
   public ? null,
   publicLocations ? { },
   # Cookie names the backend gets on the public vhost (an app with its
@@ -85,7 +88,8 @@ in
       ${name} = {
         serverName = lib.head hostNames;
         serverAliases = lib.tail hostNames;
-        inherit listen locations;
+        inherit listen;
+        locations = if lanLocations == null then locations else lanLocations;
       };
       "${name}-other-hosts" = {
         default = true;

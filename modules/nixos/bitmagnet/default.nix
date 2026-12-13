@@ -110,6 +110,7 @@ in
 
     services.bitmagnet = {
       enable = true;
+      package = import ./package.nix { inherit pkgs; };
       # The database lives in its own tablespace: bitmagnet-db below.
       useLocalPostgresDB = false;
       settings = lib.recursiveUpdate web.settings {

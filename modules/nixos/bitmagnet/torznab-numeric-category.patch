@@ -1,0 +1,78 @@
+--- a/internal/torznab/adapter/search.go
++++ b/internal/torznab/adapter/search.go
+@@ -174,10 +174,6 @@
+ func (a adapter) transformSearchResult(req torznab.SearchRequest, res search.TorrentContentResult) torznab.SearchResult {
+ 	entries := make([]torznab.SearchResultItem, 0, len(res.Items))
+ 	for _, item := range res.Items {
+-		category := "Unknown"
+-		if item.ContentType.Valid {
+-			category = item.ContentType.ContentType.Label()
+-		}
+ 		categoryId := torznab.CategoryOther.ID
+ 		if item.ContentType.Valid {
+ 			switch item.ContentType.ContentType {
+@@ -300,7 +296,7 @@
+ 		entries = append(entries, torznab.SearchResultItem{
+ 			Title:    item.Torrent.Name,
+ 			Size:     item.Torrent.Size,
+-			Category: category,
++			Category: strconv.Itoa(categoryId),
+ 			GUID:     item.InfoHash.String(),
+ 			PubDate:  torznab.RssDate(item.PublishedAt),
+ 			Enclosure: torznab.SearchResultItemEnclosure{
+--- a/internal/torznab/adapter/category_test.go
++++ b/internal/torznab/adapter/category_test.go
+@@ -0,0 +1,53 @@
++package adapter
++
++import (
++	"encoding/xml"
++	"strconv"
++	"testing"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
++	"github.com/bitmagnet-io/bitmagnet/internal/model"
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	"github.com/bitmagnet-io/bitmagnet/internal/torznab"
++)
++
++// Torznab clients (Webtor's go-jackett, Sonarr/Radarr) read <category>
++// as a numeric Newznab category id; a label ("movie") makes them drop
++// the whole response.
++func TestItemCategoryIsNumeric(t *testing.T) {
++	cases := map[string]struct {
++		ct   model.NullContentType
++		want int
++	}{
++		"movie":   {model.NewNullContentType(model.ContentTypeMovie), 2000},
++		"tv_show": {model.NewNullContentType(model.ContentTypeTvShow), 5000},
++		"unknown": {model.NullContentType{}, 8000},
++	}
++	for name, c := range cases {
++		item := search.TorrentContentResultItem{}
++		item.InfoHash = protocol.MustParseID("08ada5a7a6183aae1e09d831df6748d566095a10")
++		item.Torrent.InfoHash = item.InfoHash
++		item.Torrent.Name = "Sintel"
++		item.ContentType = c.ct
++		res := search.TorrentContentResult{Items: []search.TorrentContentResultItem{item}}
++		out, err := adapter{title: "bitmagnet"}.transformSearchResult(torznab.SearchRequest{}, res).Xml()
++		if err != nil {
++			t.Fatal(err)
++		}
++		var feed struct {
++			Items []struct {
++				Category string `xml:"category"`
++			} `xml:"channel>item"`
++		}
++		if err := xml.Unmarshal(out, &feed); err != nil {
++			t.Fatalf("%s: %v\n%s", name, err, out)
++		}
++		if len(feed.Items) != 1 {
++			t.Fatalf("%s: want 1 item\n%s", name, out)
++		}
++		got, err := strconv.ParseUint(feed.Items[0].Category, 10, 32)
++		if err != nil || int(got) != c.want {
++			t.Fatalf("%s: <category>%s</category>, want %d\n%s", name, feed.Items[0].Category, c.want, out)
++		}
++	}
++}

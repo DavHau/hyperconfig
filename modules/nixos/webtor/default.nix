@@ -28,18 +28,39 @@
 #     not fill the pool or bloat the backup. Both quotas are set at create
 #     and re-applied on every start of the storage units.
 #   - HTTP: the container publishes 8080 on 127.0.0.1:`backendPort` only;
-#     ../lan-front serves it on `port` to the LAN, infra-space and every
-#     noLan hermes agent (Host allowlist, no login) and, at `publicHost`,
-#     behind pocket-id (any pocket-id user). DOMAIN is the public https
-#     name: links and the Secure session cookie follow it, so people use
-#     the public URL (a browser on http://som.lan:<port> gets CSRF errors);
-#     agents use the API with a key on the LAN port.
-#   - Auth: Webtor's one administrator account, ADMIN_PASSWORD from the
-#     clan vars generator webtor-admin (Dave: `clan vars get som
-#     webtor-admin/password`), ONLY_AUTHORIZED: pocket-id first, then
-#     that password. The agents' API key (generator webtor-api, a UUID) is
-#     written into Webtor's access_token table for the admin account by
-#     webtor-api-key after each start; agents get it as WEBTOR_API_KEY.
+#     ../lan-front serves it at `publicHost` behind pocket-id (any
+#     pocket-id user) and on `port` to the LAN, infra-space and every
+#     noLan hermes agent (Host allowlist, no login), there only the
+#     key-checked API (/api/), the signed file links (/torrent-http-proxy/)
+#     and the add-on paths: Webtor's UI is the public URL's. DOMAIN is the
+#     public https name (links, the Secure session cookie).
+#   - Auth: pocket-id is the only login. Self-hosted Webtor (no
+#     SuperTokens) has one account, `admin`; without an admin password
+#     (ADMIN_PASSWORD forced empty; the hash column stays empty) every
+#     request is that account, so everyone behind the gate shares one
+#     library. Its account-changing routes (set a password, which would
+#     put a second login in front of everyone, delete, export of all
+#     tokens, email) are refused at the front.
+#   - Tokens, written into Webtor's access_token table for `admin` by
+#     webtor-provision after each start, from clan vars (UUIDs): the
+#     agents' API key (generator webtor-api, scope api:read/write; agents
+#     get WEBTOR_API_KEY) and the Stremio add-on token (generator
+#     webtor-stremio, scope stremio:read: the add-on's
+#     manifest/catalog/stream/meta/resolve only; Webtor's token gate gives
+#     it no identity anywhere else). The add-on paths
+#     (/token/<token>/stremio/...) and the signed file links are ungated
+#     `publicLocations` with rate limits, so Nuvio/Stremio (no OIDC) play
+#     from anywhere (../../../docs/stremio-webtor.md).
+#   - Torznab: `torznab.indexers` (e.g. bitmagnet's Torznab on this host's
+#     loopback) are rows of Webtor's torznab_indexer table for `admin`,
+#     upserted by webtor-provision; their results join the add-on's and
+#     Discover's streams. TORZNAB_ALLOW_PRIVATE_NETWORK lets Webtor reach
+#     them (one account behind pocket-id: only the front's users can add
+#     indexer URLs, and it holds for those too: they can reach the
+#     container's own loopback services, which that one account owns
+#     anyway); pasta forwards the container's 127.0.0.1:<p> to the
+#     host's for each of `torznab.loopbackPorts`, and the webtor-egress
+#     table allows uid webtor exactly those ports on lo.
 #   - Resources: --cgroups=disabled keeps the container's processes in the
 #     unit's cgroup, so its CPU/memory/IO limits and low priority apply.
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
@@ -63,6 +84,8 @@ let
   unit = "podman-webtor";
   backend = "127.0.0.1:${toString cfg.backendPort}";
   vars = config.clan.core.vars.generators;
+  front = import ./front.nix { inherit lib; } { inherit backend; };
+  sqlStr = s: "'" + lib.replaceStrings [ "'" ] [ "''" ] s + "'";
   podman = config.virtualisation.podman.package;
   podmanEnv = {
     HOME = cfg.home;
@@ -173,6 +196,21 @@ in
       default = null;
       description = "Public name behind pocket-id (../lan-front); also Webtor's DOMAIN.";
     };
+    torznab = {
+      indexers = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          bitmagnet = "http://127.0.0.1:3333/torznab/api";
+        };
+        description = "Torznab feeds (name -> URL without API key) bound to Webtor's account, upserted and enabled at every start (rows added in the UI are left alone; a feed removed here, or its old URL after a change, stays in the table: delete it in the UI).";
+      };
+      loopbackPorts = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
+        default = [ ];
+        description = "Host loopback TCP ports the container reaches at its own 127.0.0.1 (pasta -T) and uid webtor may connect to on lo: the indexers' listeners.";
+      };
+    };
     agents = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -238,12 +276,21 @@ in
     clan.core.vars.generators.webtor-api = {
       # The agents read it at start (secretEnv): a new key restarts them too.
       files.key.restartUnits = [
-        "webtor-api-key.service"
+        "webtor-provision.service"
       ]
       ++ map (a: "hermes-agent-${a}.service") cfg.agents;
       runtimeInputs = [ pkgs.util-linux pkgs.coreutils ];
       script = ''
         uuidgen -r | tr -d '\n' > "$out"/key
+      '';
+    };
+    # The Stremio add-on's token (in the add-on URL; scope stremio:read).
+    # Dave: `clan vars get som webtor-stremio/token`.
+    clan.core.vars.generators.webtor-stremio = {
+      files.token.restartUnits = [ "webtor-provision.service" ];
+      runtimeInputs = [ pkgs.util-linux pkgs.coreutils ];
+      script = ''
+        uuidgen -r | tr -d '\n' > "$out"/token
       '';
     };
 
@@ -268,6 +315,9 @@ in
       environmentFiles = [ vars.webtor-admin.files.env.path ];
       environment = {
         DOMAIN = "https://${cfg.publicHost}";
+        # pocket-id is the login: no Webtor password, so every request
+        # behind the gate is the one account (overrides the env file's).
+        ADMIN_PASSWORD = "";
         ONLY_AUTHORIZED = "true";
         USE_EMBED = "false";
         DISABLE_EMBED = "true";
@@ -275,6 +325,9 @@ in
         # 15% free (30G of 200G) until 30% is.
         CLEANER_KEEP_FREE = "15%";
         CLEANER_FREE = "30%";
+      }
+      // lib.optionalAttrs (cfg.torznab.indexers != { }) {
+        TORZNAB_ALLOW_PRIVATE_NETWORK = "true";
       };
       extraOptions = [
         # the container's processes stay in the unit's cgroup (limits below)
@@ -283,7 +336,9 @@ in
         # tunnel's resolver (never /etc/resolv.conf's, which depends on
         # the mount namespace of podman's pause process); no gateway
         # mapping to this host's loopback.
-        "--network=pasta:--dns-forward,169.254.1.1,--dns-host,127.0.0.153,--no-map-gw"
+        "--network=pasta:--dns-forward,169.254.1.1,--dns-host,127.0.0.153,--no-map-gw${
+          lib.concatMapStrings (p: ",-T,${toString p}") cfg.torznab.loopbackPorts
+        }"
         "--dns=169.254.1.1"
       ];
     };
@@ -313,10 +368,12 @@ in
       };
     };
 
-    # The agents' key into the admin account (created as Webtor creates it
-    # at a login: email "admin"), name hermes-agents, read and write.
-    systemd.services.webtor-api-key = {
-      description = "Webtor: the hermes agents' API key";
+    # Into the admin account (created as Webtor creates it: email "admin"):
+    # the agents' key (hermes-agents, read and write), the add-on token
+    # (stremio, stremio:read; the name the profile page shows) and the
+    # Torznab indexers.
+    systemd.services.webtor-provision = {
+      description = "Webtor: API key, add-on token, Torznab indexers";
       wantedBy = [ "${unit}.service" ];
       after = [ "${unit}.service" ];
       bindsTo = [ "${unit}.service" ];
@@ -325,7 +382,10 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         User = user;
-        LoadCredential = [ "key:${vars.webtor-api.files.key.path}" ];
+        LoadCredential = [
+          "key:${vars.webtor-api.files.key.path}"
+          "stremio:${vars.webtor-stremio.files.token.path}"
+        ];
         TimeoutStartSec = "15min";
       };
       path = [ pkgs.coreutils ];
@@ -334,24 +394,37 @@ in
       script = ''
         set -eu
         key=$(cat "$CREDENTIALS_DIRECTORY/key")
-        case "$key" in *[!0-9a-f-]*|"") echo "webtor-api-key: bad key" >&2; exit 1 ;; esac
+        stremio=$(cat "$CREDENTIALS_DIRECTORY/stremio")
+        for v in "$key" "$stremio"; do
+          case "$v" in *[!0-9a-f-]*|"") echo "webtor-provision: malformed token" >&2; exit 1 ;; esac
+        done
         sql="SET log_min_error_statement = panic;
         INSERT INTO \"user\" (email) VALUES ('admin') ON CONFLICT (email) DO NOTHING;
         INSERT INTO access_token (token, user_id, name, scope)
           SELECT '$key', user_id, 'hermes-agents', '{api:read,api:write}' FROM \"user\" WHERE email = 'admin'
-          ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;"
-        # web-ui migrates the schema at its first start: wait for the table.
+          ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
+        INSERT INTO access_token (token, user_id, name, scope)
+          SELECT '$stremio', user_id, 'stremio', '{stremio:read}' FROM \"user\" WHERE email = 'admin'
+          ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: url: ''
+            INSERT INTO torznab_indexer (url, user_id, name, enabled)
+              SELECT ${sqlStr url}, user_id, ${sqlStr name}, true FROM \"user\" WHERE email = 'admin'
+              ON CONFLICT (url, user_id) DO UPDATE SET name = EXCLUDED.name, enabled = true;
+          '') cfg.torznab.indexers
+        )}"
+        # web-ui migrates the schema at its first start: wait for the tables.
         for _ in $(seq 1 120); do
-          if ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -qtAc 'SELECT 1 FROM access_token LIMIT 0'" >/dev/null 2>&1; then
+          if ${inContainer} su -s /bin/sh postgres -c "psql -d app -v ON_ERROR_STOP=1 -qtAc 'SELECT 1 FROM access_token, torznab_indexer LIMIT 0'" >/dev/null 2>&1; then
             if printf '%s\n' "$sql" | ${inContainer} su -s /bin/sh postgres -c "psql -d app -v VERBOSITY=terse -v ON_ERROR_STOP=1 -q" >/dev/null 2>&1; then
               exit 0
             fi
-            echo "webtor-api-key: writing the key into access_token failed (psql output suppressed)" >&2
+            echo "webtor-provision: writing the rows failed (psql output suppressed)" >&2
             exit 1
           fi
           sleep 5
         done
-        echo "webtor-api-key: no access_token table after 10 min" >&2
+        echo "webtor-provision: no access_token table after 10 min" >&2
         exit 1
       '';
     };
@@ -406,29 +479,25 @@ in
           oifname "${tunnelIface}" accept
           ct state established,related accept
           ip daddr 127.0.0.153 meta l4proto { tcp, udp } th dport 53 accept
+          ${lib.optionalString (cfg.torznab.loopbackPorts != [ ]) ''
+            oifname "lo" ip daddr 127.0.0.1 tcp dport { ${
+              lib.concatMapStringsSep ", " toString cfg.torznab.loopbackPorts
+            } } accept
+          ''}
           meta l4proto tcp reject with tcp reset
           reject with icmpx admin-prohibited
         }
       '';
     };
 
-    # Front: streams of large files, uploads of .torrent files, Webtor's
-    # own session cookie on the public vhost (the gate's never).
+    # Front (./front.nix): the app behind pocket-id, the API on the LAN
+    # port, the add-on and signed file links ungated; Webtor's own session
+    # cookie on the public vhost (the gate's never).
+    services.nginx.appendHttpConfig = front.appendHttpConfig;
     hyper.lanFront.sites.webtor = {
       inherit (cfg) port publicHost;
+      inherit (front) locations lanLocations publicLocations;
       passCookies = [ "session" ];
-      locations."/" = {
-        proxyPass = "http://${backend}";
-        proxyWebsockets = true;
-        extraConfig = ''
-          proxy_buffering off;
-          proxy_request_buffering off;
-          proxy_read_timeout 6h;
-          proxy_send_timeout 6h;
-          client_max_body_size 64m;
-          proxy_max_temp_file_size 0;
-        '';
-      };
     };
 
     services.hyperhermes.skillDirs = [ "${skill}/share/skills" ];
