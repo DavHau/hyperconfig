@@ -8,6 +8,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ## Options declared in the repo (option -> file)
 
 - accounts: modules/nixos/screen-relay.nix
+- apps: modules/nixos/headwind-mdm/server.nix
 - ashift: machines/amy/disko.nix, machines/som/disko.nix
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix

@@ -235,6 +235,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
+- modules/nixos/headwind-mdm/apps.nix — Pinned third-party apps for hyper.headwindMdm.apps (./server.nix): <- machines/som/headwind-mdm.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/default.nix — Headwind MDM on som at `publicHost` (mdm.davhau.com): <- machines/som/headwind-mdm.nix
 - modules/nixos/headwind-mdm/server.nix — Headwind MDM Community Edition (h-mdm/hmdm-server-v7: <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
 - modules/nixos/headwind-mdm/test.nix — ./server.nix and ./agent-sign.nix with som's settings in a NixOS container, fronted by ./web.nix in ../lan-front's vhos… <- flake.nix

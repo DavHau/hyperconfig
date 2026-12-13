@@ -72,12 +72,30 @@ App label on the phone: "MDM Agent".
 
 ## Apps and policies later
 
-In the admin UI (pocket-id, then `mdm-admin`): upload an APK under
+Pinned apps are declarative: `hyper.headwindMdm.apps.<package>` (official
+URL, APK SHA-256, signing-cert SHA-256; fetched and checked with
+apksigner/aapt2 at build time; data in
+`modules/nixos/headwind-mdm/apps.nix`) and
+`configurations.<name>.apps = [ "<package>" ... ]`. headwind-mdm-setup
+copies the APKs to `files/<package>_<versionCode>.apk`, upserts each as
+the app's latest version, links it to the configuration as "install" and
+queues a `configUpdated` push for its phones when a link changed. Bump =
+new versionCode/url/sha256 from F-Droid's signed index, deploy. On som:
+F-Droid (`org.fdroid.fdroid`) and Aurora Store (`com.aurora.store`, F-Droid's
+build) on `agent-mode`, installed silently on `papa-pixel10a`.
+
+Who updates them afterwards (Android 14+ update ownership): the agent
+installs as device owner without claiming update ownership, so F-Droid and
+Aurora can update apps they install themselves; their own self-updates
+(and updates of the MDM-installed apps by another store) may show a
+confirmation prompt on the phone. Bumping the pin updates silently.
+
+Ad hoc, in the admin UI (pocket-id, then `mdm-admin`): upload an APK under
 Applications, add it to configuration `agent-mode` (or a new one), the
 phones install it at their next sync. Note that `headwind-mdm-setup`
 re-asserts on every start only what `server.nix` sets for the declared
 configurations (main app, not launcher, no kiosk, permissive, polling,
-device password); everything else made in the UI stays.
+device password, the pinned apps); everything else made in the UI stays.
 
 Agent updates: bump `version`/`tag`/`hash` in `agent/package.nix`,
 refresh `agent/deps.json` (command in its header), deploy: the signing

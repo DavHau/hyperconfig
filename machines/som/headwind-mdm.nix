@@ -11,7 +11,11 @@
     stateDataset = "zroot/root/headwind-mdm";
     stateQuota = "10G";
     agent.package = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.headwind-mdm-agent-apk;
-    configurations.agent-mode = { };
+    configurations.agent-mode.apps = [
+      "org.fdroid.fdroid"
+      "com.aurora.store"
+    ];
+    apps = import ../../modules/nixos/headwind-mdm/apps.nix;
     devices.papa-pixel10a = {
       configuration = "agent-mode";
       description = "Pixel 10a (GrapheneOS)";

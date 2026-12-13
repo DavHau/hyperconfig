@@ -25,7 +25,12 @@
 #     permissive, push by HTTPS long polling, the device admin password
 #     from clan vars) and the `devices` pre-registered on it. New devices
 #     are never created on demand (settings.createNewDevices stays false):
-#     only a listed number can enroll.
+#     only a listed number can enroll. The pinned `apps` (official APKs,
+#     hash + signing cert + manifest checked at build time, ./apps.nix)
+#     are copied to files/ and upserted as each app's latest version; a
+#     configuration's `apps` are linked to it as "install", and its phones
+#     get a configUpdated push whenever those links change. Apps added in
+#     the UI stay; removing one from `apps` only stops managing it.
 #   - Device auth: secure.enrollment=1 with hash.secret from clan vars:
 #     every device call must carry SHA-1(secret + number/path), which only
 #     our agent build knows (./agent-sign.nix adds it at signing).
@@ -146,7 +151,65 @@ let
       type = lib.types.str;
       default = "Agent mode (not the launcher, no kiosk, no restrictions)";
     };
+    options.apps = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "org.fdroid.fdroid" ];
+      description = "Package names of `apps` the phones on this configuration install (silently).";
+    };
   };
+  hex64 = lib.types.strMatching "[0-9a-f]{64}";
+  appType = lib.types.submodule {
+    options = {
+      name = lib.mkOption { type = lib.types.str; };
+      version = lib.mkOption {
+        type = lib.types.strMatching "[A-Za-z0-9._+-]+";
+        description = "versionName as in the APK (checked at build time).";
+      };
+      versionCode = lib.mkOption { type = lib.types.ints.positive; };
+      url = lib.mkOption {
+        type = lib.types.str;
+        description = "Official download of the APK (fetched at build time).";
+      };
+      sha256 = lib.mkOption {
+        type = hex64;
+        description = "SHA-256 of the APK file.";
+      };
+      certSha256 = lib.mkOption {
+        type = hex64;
+        description = "SHA-256 of the APK's (single) signing certificate, checked with apksigner.";
+      };
+    };
+  };
+  appFile = pkg: a: "${pkg}_${toString a.versionCode}.apk";
+  # The pinned APK, refused at build time unless its signature verifies,
+  # it has exactly the one expected signer and its manifest names the
+  # declared package, versionCode and versionName.
+  appApk =
+    pkg: a:
+    pkgs.runCommand "headwind-mdm-app-${appFile pkg a}"
+      {
+        src = pkgs.fetchurl {
+          inherit (a) url;
+          sha256 = a.sha256;
+        };
+        nativeBuildInputs = [
+          pkgs.apksigner
+          pkgs.aapt
+        ];
+      }
+      ''
+        set -euo pipefail
+        apksigner verify --print-certs "$src" > certs
+        # every signer line (v1..v3 / "Signer #n") must name the one cert
+        certs=$(sed -n 's/.*[Ss]igner.*certificate SHA-256 digest: \([0-9a-f]*\)$/\1/p' certs | sort -u)
+        [ "$certs" = ${a.certSha256} ] \
+          || { echo "${pkg}: signers are not exactly ${a.certSha256}" >&2; cat certs >&2; exit 1; }
+        aapt2 dump badging "$src" > badging
+        head -n1 badging | grep -qF "package: name='${pkg}' versionCode='${toString a.versionCode}' versionName='${a.version}'" \
+          || { echo "${pkg}: manifest mismatch: $(head -n1 badging)" >&2; exit 1; }
+        cp "$src" $out
+      '';
   deviceType = lib.types.submodule {
     options = {
       configuration = lib.mkOption {
@@ -202,6 +265,54 @@ let
             AND NOT EXISTS (SELECT 1 FROM configurationApplications ca WHERE ca.configurationId = c.id AND ca.applicationId = a.id);
       '') cfg.configurations
     )}
+    -- the pinned apps (`apps`): adopt a same-package app made in the UI,
+    -- make the pinned version its latest, link it to the configurations
+    -- that list it (install, no icon); phones on a configuration whose
+    -- links changed get a configUpdated push (delivered at their next
+    -- long poll, at most polling.timeout later)
+    CREATE TEMP TABLE hw_changed (cid integer) ON COMMIT DROP;
+    ${lib.concatStrings (
+      lib.mapAttrsToList (pkg: a: ''
+        INSERT INTO applications (pkg, name, showIcon, customerId, system, type, runAfterInstall, runAtBoot, useKiosk)
+          SELECT ${sqlStr pkg}, ${sqlStr a.name}, false, 1, false, 'app', false, false, false
+          WHERE NOT EXISTS (SELECT 1 FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1);
+        UPDATE applications SET name = ${sqlStr a.name}
+          WHERE pkg = ${sqlStr pkg} AND customerId = 1 AND name IS DISTINCT FROM ${sqlStr a.name};
+        INSERT INTO applicationVersions (applicationId, version, versionCode, url, split)
+          SELECT id, ${sqlStr a.version}, ${toString a.versionCode}, ${sqlStr "${baseUrl}/files/${appFile pkg a}"}, false
+          FROM applications WHERE pkg = ${sqlStr pkg} AND customerId = 1
+          ON CONFLICT (applicationId, version) DO UPDATE SET versionCode = EXCLUDED.versionCode, url = EXCLUDED.url, split = false
+          WHERE applicationVersions.versionCode IS DISTINCT FROM EXCLUDED.versionCode
+            OR applicationVersions.url IS DISTINCT FROM EXCLUDED.url OR applicationVersions.split;
+        UPDATE applications a SET latestVersion = v.id FROM applicationVersions v
+          WHERE v.applicationId = a.id AND v.version = ${sqlStr a.version}
+            AND a.pkg = ${sqlStr pkg} AND a.customerId = 1 AND a.latestVersion IS DISTINCT FROM v.id;
+      '') cfg.apps
+    )}
+    ${lib.concatStrings (
+      lib.concatLists (
+        lib.mapAttrsToList (
+          name: c:
+          map (pkg: ''
+            WITH want AS (
+              SELECT c.id AS cid, a.id AS aid, a.latestVersion AS vid FROM configurations c, applications a
+              WHERE c.name = ${sqlStr name} AND c.customerId = 1 AND a.pkg = ${sqlStr pkg} AND a.customerId = 1),
+            upd AS (
+              UPDATE configurationApplications ca SET applicationVersionId = w.vid, action = 1, remove = false
+              FROM want w WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid
+                AND (ca.applicationVersionId IS DISTINCT FROM w.vid OR ca.action <> 1 OR ca.remove)
+              RETURNING ca.configurationId),
+            ins AS (
+              INSERT INTO configurationApplications (configurationId, applicationId, remove, showIcon, applicationVersionId, action)
+              SELECT w.cid, w.aid, false, false, w.vid, 1 FROM want w
+              WHERE NOT EXISTS (SELECT 1 FROM configurationApplications ca
+                WHERE ca.configurationId = w.cid AND ca.applicationId = w.aid)
+              RETURNING configurationId)
+            INSERT INTO hw_changed SELECT configurationId FROM upd UNION SELECT configurationId FROM ins;
+          '') c.apps
+        ) cfg.configurations
+      )
+    )}
     ${lib.concatStrings (
       lib.mapAttrsToList (number: d: ''
         INSERT INTO devices (number, description, lastUpdate, configurationId, customerId)
@@ -212,6 +323,12 @@ let
           WHERE number = ${sqlStr number};
       '') cfg.devices
     )}
+    WITH m AS (
+      INSERT INTO pushMessages (messageType, deviceId)
+      SELECT 'configUpdated', d.id FROM devices d WHERE d.configurationId IN (SELECT cid FROM hw_changed)
+      RETURNING id)
+    INSERT INTO pendingPushes (messageId, status, createTime)
+      SELECT id, 0, (extract(epoch FROM clock_timestamp()) * 1000)::bigint FROM m;
     COMMIT;
   '';
   hardening = {
@@ -280,13 +397,39 @@ in
       default = { };
       description = "Device numbers pre-registered (only these can enroll).";
     };
+    apps = lib.mkOption {
+      type = lib.types.attrsOf appType;
+      default = { };
+      description = ''
+        Third-party apps by package name, pinned (URL, SHA-256, signing
+        cert) and checked at build time; headwind-mdm-setup serves each as
+        files/<pkg>_<versionCode>.apk and makes it the app's latest
+        version. A configuration installs those in its `apps`.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.mapAttrsToList (n: d: {
-      assertion = cfg.configurations ? ${d.configuration};
-      message = "hyper.headwindMdm.devices.${n}.configuration: no configuration ${d.configuration}.";
-    }) cfg.devices;
+    assertions =
+      lib.mapAttrsToList (n: d: {
+        assertion = cfg.configurations ? ${d.configuration};
+        message = "hyper.headwindMdm.devices.${n}.configuration: no configuration ${d.configuration}.";
+      }) cfg.devices
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          n: c:
+          map (pkg: {
+            assertion = cfg.apps ? ${pkg};
+            message = "hyper.headwindMdm.configurations.${n}.apps: no hyper.headwindMdm.apps.\"${pkg}\".";
+          }) c.apps
+        ) cfg.configurations
+      )
+      ++ map (pkg: {
+        assertion =
+          builtins.match "[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+" pkg != null
+          && pkg != "com.hmdm.launcher";
+        message = "hyper.headwindMdm.apps.\"${pkg}\": not an Android package name (or the agent's).";
+      }) (lib.attrNames cfg.apps);
 
     users.users.${user} = {
       inherit uid;
@@ -478,12 +621,17 @@ in
       after = [ "headwind-mdm.service" ];
       bindsTo = [ "headwind-mdm.service" ];
       restartTriggers = [ setupSql ];
-      path = [ pkgs.coreutils ];
+      path = [
+        pkgs.coreutils
+        pkgs.diffutils
+        pkgs.findutils
+      ];
       serviceConfig = hardening // {
         Type = "oneshot";
         RemainAfterExit = true;
         User = user;
         Group = user;
+        ReadWritePaths = [ "${work}/files" ];
         LoadCredential = [
           "admin-password-hash:${vars.headwind-mdm.files.admin-password-hash.path}"
           "device-password:${vars.headwind-mdm.files.device-password.path}"
@@ -507,12 +655,30 @@ in
           sleep 2
         done
         [ "$n" = 1 ] || { echo "headwind-mdm-setup: init SQL never ran" >&2; exit 1; }
+        # the pinned apps' APKs (checked at build time) into Headwind's
+        # files/, before the SQL points the phones at them
+        ${lib.concatStrings (
+          lib.mapAttrsToList (pkg: a: ''
+            f=${lib.escapeShellArg (appFile pkg a)}
+            if ! cmp -s ${appApk pkg a} ${work}/files/"$f"; then
+              install -m 0600 ${appApk pkg a} ${work}/files/."$f".new
+              mv ${work}/files/."$f".new ${work}/files/"$f"
+            fi
+          '') cfg.apps
+        )}
         # values on stdin (printf is a builtin): never in psql's argv
         if ! { printf '\\set admin_hash %s\n\\set device_password %s\n' "$hash" "$dev"; cat ${setupSql}; } \
             | ${psql} -d hmdm -v VERBOSITY=terse -v admin_login=${lib.escapeShellArg cfg.adminLogin} >/dev/null 2>&1; then
           echo "headwind-mdm-setup: setup SQL failed (psql output suppressed)" >&2
           exit 1
         fi
+        # older pinned versions, only once the SQL points away from them
+        ${lib.concatStrings (
+          lib.mapAttrsToList (pkg: a: ''
+            find ${work}/files -maxdepth 1 -type f -name ${lib.escapeShellArg "${pkg}_[0-9]*.apk"} \
+              ! -name ${lib.escapeShellArg (appFile pkg a)} -delete
+          '') cfg.apps
+        )}
       '';
     };
 

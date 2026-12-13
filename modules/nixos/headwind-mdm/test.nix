@@ -99,7 +99,11 @@ pkgs.testers.runNixOSTest {
         enable = true;
         publicHost = host;
         agent.package = agentApk;
-        configurations.agent-mode = { };
+        configurations.agent-mode.apps = [
+          "org.fdroid.fdroid"
+          "com.aurora.store"
+        ];
+        apps = import ./apps.nix;
         devices.papa-pixel10a = {
           configuration = "agent-mode";
           description = "test phone";
@@ -228,6 +232,36 @@ pkgs.testers.runNixOSTest {
         assert code(f"{U}/files/") in ("403", "404")
         assert code(f"{U}/files/x.apk") == "403"
         assert code(f"-X PUT {U}/rest/plugins/deviceinfo/deviceinfo/public/papa-pixel10a") == "307"
+
+    with subtest("pinned apps: in the configuration, served signed, idempotent"):
+        n = "papa-pixel10a"
+        apps = json.loads('${builtins.toJSON (import ./apps.nix)}')
+        d = json.loads(curl(f"-H 'X-Request-Signature: {sig(n)}' {U}/rest/public/sync/configuration/{n}"))["data"]
+        for pkg, a in apps.items():
+            got = [x for x in d["applications"] if x["pkg"] == pkg]
+            assert len(got) == 1, (pkg, d["applications"])
+            x = got[0]
+            f = f"{pkg}_{a['versionCode']}.apk"
+            assert x["url"] == f"https://${host}/files/{f}", x
+            assert x["version"] == a["version"] and x["code"] == a["versionCode"], x
+            assert not any(x.get(k) for k in ("remove", "runAfterInstall", "useKiosk", "runAtBoot")), x
+            assert code(f"{U}/files/{f}") == "403"
+            assert code(f"-H 'X-Request-Signature: 00' {U}/files/{f}") == "403"
+            curl(f"-H 'X-Request-Signature: {sig(f)}' -f -o /tmp/app.apk {U}/files/{f}")
+            assert som.succeed("sha256sum /tmp/app.apk").split()[0] == a["sha256"], pkg
+        q = "runuser -u headwind-mdm -- ${lib.getExe' pkgs.postgresql_17 "psql"} -h /run/headwind-mdm-pg -p 3343 -d hmdm -tA -c "
+        state = "\"SELECT (SELECT count(*) FROM pushMessages), (SELECT count(*) FROM applications), (SELECT count(*) FROM applicationVersions), (SELECT count(*) FROM configurationApplications)\""
+        # the first setup linked the apps: one configUpdated for the phone
+        assert som.succeed(q + "\"SELECT count(*) FROM pushMessages m JOIN devices d ON d.id = m.deviceId WHERE d.number = 'papa-pixel10a' AND m.messageType = 'configUpdated'\"").strip() == "1"
+        before = som.succeed(q + state)
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert som.succeed(q + state) == before, (before, som.succeed(q + state))
+        # an app unlinked in the UI comes back (and the phone is told)
+        som.succeed(q + "\"DELETE FROM configurationApplications WHERE applicationId = (SELECT id FROM applications WHERE pkg = 'com.aurora.store')\"")
+        som.succeed("systemctl restart headwind-mdm-setup.service")
+        assert som.succeed(q + state) != before
+        assert som.succeed(q + "\"SELECT count(*) FROM pushMessages\"").strip() == "2"
+        assert som.succeed(q + "\"SELECT count(*) FROM configurationApplications ca JOIN applications a ON a.id = ca.applicationId WHERE a.pkg = 'com.aurora.store' AND ca.action = 1\"").strip() == "1"
 
     with subtest("enrollment window: APK at the token path only while open"):
         som.succeed("systemctl start headwind-mdm-enroll-window.service")
