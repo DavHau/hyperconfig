@@ -1,5 +1,6 @@
 # Anleitung: GrapheneOS auf dem neuen Handy
 
+Diese Anleitung ist für dich: Du sitzt an deinem Laptop, dein neues Handy liegt daneben.
 Du brauchst: das Handy, deinen Laptop, ein **USB-C-Kabel, das Daten kann**
 (am besten das aus der Handy-Schachtel). Kein USB-Hub, direkt in den Laptop.
 Wir machen alles Übrige aus der Ferne. Dauer: etwa 1 Stunde, meist warten.
@@ -34,24 +35,32 @@ Wenn etwas anders aussieht als hier beschrieben: **nichts drücken, Dave Beschei
 12. Das Handy startet. Ein **gelber Bildschirm** zeigt „Your device is loading a
     different operating system“ und eine **ID**. Sie muss mit
     **d8f879d1** anfangen. Foto davon an Dave schicken (oder die ersten Zeichen vorlesen).
+    Der Bildschirm ist nur etwa 10 Sekunden zu sehen. Verpasst ist nicht schlimm:
+    er kommt bei jedem Neustart wieder.
 
 ## C. GrapheneOS einrichten
 
 13. Sprache **Deutsch** wählen, dann *Weiter*.
 14. **WLAN** verbinden. SIM-Karte: wie du magst.
+    **„Wiederherstellen“ / „Restore from backup“: überspringen.**
 15. **Standort**: wie du magst (an oder aus, geht später zu ändern).
 16. **PIN** festlegen (und Fingerabdruck, wenn du willst). PIN gut merken!
 17. **KEIN Konto hinzufügen** (kein Google, keine E-Mail, keine Apps einrichten).
-18. Letzter Bildschirm: Haken bei **„OEM-Entsperrung deaktivieren“ drin lassen**. → *Starten*.
+18. Letzter Bildschirm: Haken bei **„OEM-Entsperrung deaktivieren“** (englisch
+    *„Disable OEM unlocking“*) **drin lassen**. → *Starten*.
 19. **Noch einmal Entwickleroptionen:** Einstellungen → *Über das Telefon* →
     7-mal auf **„Build-Nummer“** → PIN eingeben.
 20. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ an**.
 21. Handy **entsperrt lassen**, am Kabel. „USB-Debugging zulassen?“ →
     Haken **„Immer zulassen“** → **„Zulassen“**.
 22. Dave sagen: **„fertig, GrapheneOS läuft“**. Wir richten jetzt die Verwaltung ein (ca. 5 Minuten).
-    Bitte noch kein Konto und keine Apps hinzufügen.
+    **Bildschirm an und entsperrt lassen, bis wir „fertig“ sagen** (sperrt sich
+    das Handy, bricht die Verbindung zum Laptop ab). Bitte noch kein Konto und keine Apps hinzufügen.
 
 ## D. Zum Schluss (wenn wir sagen „fertig“)
+
+Das Handy sieht dann aus wie ein normales GrapheneOS-Handy mit dem gewohnten
+Startbildschirm. Neu ist nur eine App: **„Headwind MDM“** (unsere Verwaltung).
 
 23. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ AUS**.
     (Das ist wichtig für die Sicherheit: so kann niemand per Kabel ins Handy.)

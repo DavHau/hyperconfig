@@ -146,6 +146,11 @@ gos_wait() {
     if [ -e "$rc" ]; then
       local r; r=$(cat "$rc"); echo "phase=$phase exit=$r"; return "$r"
     fi
+    if ! systemctl is-active --quiet "gos-$phase"; then
+      # the unit ended without writing rc (killed, or never started)
+      sleep 1; [ -e "$rc" ] && continue
+      echo "phase=$phase unit gone, no rc"; return 1
+    fi
     if [ "$t" -ge "$secs" ]; then echo "phase=$phase still running after ${secs}s (wait again)"; return 75; fi
     sleep 1; t=$((t + 1))
   done

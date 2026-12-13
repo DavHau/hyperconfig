@@ -8,11 +8,17 @@
 # usage: gos-enroll.sh <phase>
 #   preflight  adb authorized, GrapheneOS, no device owner, no accounts, one user
 #   fetch      download the agent APK, verify its SHA-256 and signing cert SHA-256
-#   install    adb install the verified APK
+#   install    verify the APK again (same checks), adb install it
 #   owner      dpm set-device-owner + verify with dpm list-owners
 #   configure  hand the server URL + device number to the agent and start it
 #   verify     owner, package, agent process, recent agent log lines
 #   all        preflight fetch install owner configure verify
+#   cleanup    screen timeout back to normal, stop the adb server unit
+#
+# GrapheneOS's USB-C default is "charging-only when locked": a screen lock
+# mid-enrollment drops adb. Every adb phase sets `svc power stayon usb`
+# (screen stays on while on USB); verify, cleanup and any failing phase reset
+# it (`svc power stayon false`).
 #
 # Settings come from enroll.env next to this script (copied by gos-remote.sh):
 #   AGENT_APK_URL       https URL of the signed agent APK
@@ -34,6 +40,32 @@ AGENT_COMPONENT=com.hmdm.launcher/.AdminReceiver
 AGENT_PKG=${AGENT_COMPONENT%%/*}
 APK=$GOS_DIR/agent.apk
 
+# --- stay awake on USB (see header) ---
+STAYON_SET=""
+stay_awake() {
+  STAYON_SET=1
+  if adb_sh svc power stayon usb; then ok "screen stays on while on USB (until verify)"
+  else warn "svc power stayon usb failed: the person must keep the screen unlocked"; fi
+}
+stay_awake_off() {
+  [ -n "$ADB" ] && systemctl is-active --quiet "$GOS_ADB_UNIT" && [ "$(adb_state)" = device ] || return 0
+  if adb_sh svc power stayon false; then ok "screen timeout back to normal"
+  else warn "svc power stayon false failed (phone: Developer options > Stay awake off)"; fi
+}
+INIT_PUSHED=""
+on_exit() {
+  local rc=$?
+  set +e
+  # hmdm_init.json holds the server URL + device number: never leave it behind
+  rm -f "$GOS_DIR/hmdm_init.json"
+  if [ -n "$INIT_PUSHED" ] && systemctl is-active --quiet "$GOS_ADB_UNIT"; then
+    adb_sh rm -f /sdcard/Download/hmdm_init.json >/dev/null 2>&1
+  fi
+  # a failed phone phase leaves the screen timeout as it was before
+  if [ "$rc" != 0 ] && [ -n "$STAYON_SET" ]; then stay_awake_off; fi
+  return "$rc"
+}
+
 need_var() {
   local v
   for v in "$@"; do
@@ -43,6 +75,7 @@ need_var() {
 
 phase_preflight() {
   wait_adb_authorized "${1:-300}"
+  stay_awake
   say "phone state"
   local fp owners users accts
   fp=$(adb_sh getprop ro.build.fingerprint)
@@ -65,29 +98,43 @@ phase_preflight() {
   ok "no owner, no accounts, one user"
 }
 
-phase_fetch() {
-  need_var AGENT_APK_URL AGENT_APK_SHA256 AGENT_CERT_SHA256
+# verify_apk <file>: sha256 + exactly one signer with the expected cert digest.
+# Device owner is irreversible: install runs this again right before adb install.
+verify_apk() {
+  local f=$1
+  need_var AGENT_APK_SHA256 AGENT_CERT_SHA256
   ensure_apksigner
-  say "download agent APK"
-  curl -fsS --retry 3 -o "$APK.part" "$AGENT_APK_URL" || die "download $AGENT_APK_URL"
-  local sum; sum=$(sha256sum "$APK.part" | awk '{print $1}')
+  [ -f "$f" ] || die "no APK at $f (run: fetch)"
+  local sum; sum=$(sha256sum "$f" | awk '{print $1}')
   [ "$sum" = "${AGENT_APK_SHA256,,}" ] || die "APK sha256 $sum != expected $AGENT_APK_SHA256"
   ok "sha256 $sum"
-  say "signing certificate"
   local out certs
-  out=$("$APKSIGNER" verify --print-certs "$APK.part" 2>&1) || { echo "$out"; die "apksigner verify"; }
+  out=$("$APKSIGNER" verify --print-certs "$f" 2>&1) || { echo "$out"; die "apksigner verify"; }
   # "Signer #1 certificate SHA-256 digest:" or per scheme "V3.0 Signer: certificate SHA-256 digest:"
   certs=$(echo "$out" | sed -n 's/^.*[Ss]igner.*certificate SHA-256 digest: *//p' | sort -u)
   [ "$(echo "$certs" | grep -c .)" = 1 ] || die "expected exactly one signer, got: $certs"
   local want=${AGENT_CERT_SHA256//:/}
   [ "${certs,,}" = "${want,,}" ] || die "signing cert $certs != expected $want"
   ok "signed by $certs"
+}
+
+phase_fetch() {
+  need_var AGENT_APK_URL AGENT_APK_SHA256 AGENT_CERT_SHA256
+  # a failed fetch must never leave an earlier APK behind for install
+  rm -f "$APK" "$APK.part"
+  say "download agent APK"
+  curl -fsS --retry 3 -o "$APK.part" "$AGENT_APK_URL" || die "download $AGENT_APK_URL"
+  say "verify the download"
+  verify_apk "$APK.part"
   mv "$APK.part" "$APK"
 }
 
 phase_install() {
   [ -f "$APK" ] || die "no verified APK (run: fetch)"
+  say "verify $APK again before installing"
+  verify_apk "$APK"
   wait_adb_authorized 60
+  stay_awake
   say "adb install"
   "$ADB" install -r "$APK" || die "adb install"
   adb_sh pm path "$AGENT_PKG" | grep -q package: || die "$AGENT_PKG not installed"
@@ -96,6 +143,7 @@ phase_install() {
 
 phase_owner() {
   wait_adb_authorized 60
+  stay_awake
   if adb_sh dpm list-owners | grep -q "$AGENT_COMPONENT\|$AGENT_PKG"; then ok "already device owner"; return 0; fi
   say "dpm set-device-owner $AGENT_COMPONENT"
   local out; out=$(adb_sh dpm set-device-owner --user 0 "$AGENT_COMPONENT" 2>&1) || true
@@ -106,7 +154,14 @@ phase_owner() {
 
 phase_configure() {
   need_var MDM_BASE_URL MDM_DEVICE_ID
+  # both go into the JSON unescaped: allow only values that need no escaping
+  [[ "$MDM_DEVICE_ID" =~ ^[A-Za-z0-9._-]+$ ]] || die "MDM_DEVICE_ID '$MDM_DEVICE_ID': only A-Z a-z 0-9 . _ - allowed"
+  local url_re='^https://[^"\[:space:][:cntrl:]]+$'   # in a bracket expression \ is a literal backslash
+  [[ "$MDM_BASE_URL" =~ $url_re ]] || die "MDM_BASE_URL '$MDM_BASE_URL': must start with https:// and hold no quote, backslash, space or control char"
   wait_adb_authorized 60
+  stay_awake
+  # Download/hmdm_init.json is removed on any exit, also when a step below
+  # dies: the EXIT trap on_exit (set for every phase) keys on INIT_PUSHED
   # hmdm-android: MainActivity reads hmdm_init.json from Download/ while the
   # device id is empty (AdminReceiver.updateSettingsFromFile: flat string keys,
   # the same ones as the QR provisioning extras).
@@ -115,6 +170,7 @@ phase_configure() {
   json=$(printf '{"com.hmdm.BASE_URL":"%s","com.hmdm.SECONDARY_BASE_URL":"%s","com.hmdm.SERVER_PROJECT":"","com.hmdm.DEVICE_ID":"%s"}' \
     "$MDM_BASE_URL" "$MDM_BASE_URL" "$MDM_DEVICE_ID")
   printf '%s\n' "$json" > "$GOS_DIR/hmdm_init.json"
+  INIT_PUSHED=1
   "$ADB" push "$GOS_DIR/hmdm_init.json" /sdcard/Download/hmdm_init.json >/dev/null || die "adb push init json"
   # reading a Download/ file pushed by the shell uid needs all-files access
   # (the agent auto-grants it to itself as device owner too; this makes sure
@@ -130,6 +186,7 @@ phase_configure() {
 
 phase_verify() {
   wait_adb_authorized 60
+  STAYON_SET=1   # set by an earlier phase: reset it on failure too
   say "verify"
   local owners; owners=$(adb_sh dpm list-owners)
   echo "    $owners"
@@ -138,10 +195,12 @@ phase_verify() {
   echo "    last agent log lines:"
   "$ADB" logcat -d -s HeadwindMDM:V | tail -n 15 | sed 's/^/      /' || true
   ok "device owner = $AGENT_COMPONENT; check the device on the server (online, number $MDM_DEVICE_ID)"
+  stay_awake_off
   echo "    NEXT (on the phone, by the person): Settings > System > Developer options > USB debugging OFF"
 }
 
 p=${1:-}; [ $# -gt 0 ] && shift
+trap on_exit EXIT
 case "$p" in
   preflight) phase_preflight "$@" ;;
   fetch) phase_fetch ;;
@@ -150,8 +209,8 @@ case "$p" in
   configure) phase_configure ;;
   verify) phase_verify ;;
   all) phase_preflight; phase_fetch; phase_install; phase_owner; phase_configure; phase_verify ;;
-  cleanup) ensure_platform_tools; adb_server_down; ok "adb server stopped" ;;
+  cleanup) ensure_platform_tools; stay_awake_off; adb_server_down; ok "adb server stopped" ;;
   start) gos_start "$SELF" "$@" ;;
   wait) gos_wait "$@" ;;
-  *) sed -n '2,24p' "$SELF"; exit 2 ;;
+  *) sed -n '2,29p' "$SELF"; exit 2 ;;
 esac

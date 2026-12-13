@@ -13,7 +13,8 @@
 #   unlock      `fastboot flashing unlock`, waits for the on-phone confirmation
 #   flash       flash-all.sh of the prepared release (phone unlocked, in fastboot)
 #   lock        `fastboot flashing lock`, waits for the on-phone confirmation
-#   boot        `fastboot reboot` into GrapheneOS (same as pressing Start)
+#   boot        `fastboot reboot` into GrapheneOS (same as pressing Start); refuses
+#               unless locked, `boot --unlocked` boots an unlocked phone anyway
 #   status      what is staged, units, devices
 #   cleanup     stop the adb server unit, restart fwupd if we stopped it
 #   start <phase> / wait <phase> [secs]   run a long phase detached / follow it
@@ -145,19 +146,26 @@ phase_flash() {
   [ -f "$dir/flash-all.sh" ] || die "missing $dir/flash-all.sh (run: prepare)"
   need_one_fastboot
   [ "$(fb_var unlocked)" = yes ] || die "bootloader is locked (run: unlock)"
+  local serial; serial=$(fb_var serialno)
+  [ -n "$serial" ] || die "fastboot reports no serialno (needed to tie lock to this phone)"
   say "flash-all.sh of $ver: DO NOT TOUCH THE PHONE until this finishes"
   mkdir -p "$dir/tmp"
   ( cd "$dir" && TMPDIR="$dir/tmp" bash flash-all.sh ) || die "flash-all.sh (see output above; rerun flash)"
   # flash-all.sh ends in the bootloader
   timeout 120 bash -c "until [ \"\$('$FASTBOOT' getvar product 2>&1 | sed -n 's/^product: *//p')\" = '$GOS_DEVICE' ]; do sleep 1; done" \
     || die "phone not back in fastboot after flashing"
-  echo "$ver" > "$GOS_DIR/FLASHED"
+  # release + this phone's serial: lock refuses a different phone
+  echo "$ver $serial" > "$GOS_DIR/FLASHED"
   ok "flashed GrapheneOS $ver; next: lock"
 }
 
 phase_lock() {
   need_one_fastboot
-  [ "$(cat "$GOS_DIR/FLASHED" 2>/dev/null)" = "$(current_release)" ] || die "no successful flash recorded (run: flash); locking stock firmware would be pointless"
+  local fver fserial serial
+  read -r fver fserial < "$GOS_DIR/FLASHED" 2>/dev/null || true
+  [ -n "${fver:-}" ] && [ "$fver" = "$(current_release)" ] || die "no successful flash recorded (run: flash); locking stock firmware would be pointless"
+  serial=$(fb_var serialno)
+  [ -n "${fserial:-}" ] && [ "$serial" = "$fserial" ] || die "phone serial '$serial' is not the one flashed ('${fserial:-}'): rerun flash on this phone"
   [ "$(fb_var unlocked)" = no ] && { ok "already locked"; return 0; }
   say "fastboot flashing lock: CONFIRM ON THE PHONE (volume key -> 'Lock the bootloader', power key)"
   timeout 300 "$FASTBOOT" flashing lock || warn "fastboot flashing lock returned non-zero, polling state"
@@ -171,12 +179,18 @@ phase_lock() {
 
 phase_boot() {
   need_one_fastboot
+  local u; u=$(fb_var unlocked)
+  if [ "${1:-}" = --unlocked ]; then
+    warn "booting with unlocked=$u on purpose (--unlocked): no verified boot, do not enroll"
+  else
+    [ "$u" = no ] || die "bootloader unlocked=$u (expected no): run lock first (boot --unlocked to boot anyway)"
+  fi
   "$FASTBOOT" reboot
   ok "booting GrapheneOS: yellow screen must show ID ${GOS_AVB_HASH:0:8}... (full: $GOS_AVB_HASH)"
 }
 
 phase_status() {
-  echo "dir: $GOS_DIR  release staged: $(current_release)  flashed: $(cat "$GOS_DIR/FLASHED" 2>/dev/null || echo -)"
+  echo "dir: $GOS_DIR  release staged: $(current_release)  flashed (release serial): $(cat "$GOS_DIR/FLASHED" 2>/dev/null || echo -)"
   for f in "$GOS_DIR"/*.zip.sha256; do [ -e "$f" ] && echo "    $(cat "$f")"; done
   systemctl list-units --all --no-legend 'gos-*' | sed 's/^/    unit: /' || true
   if [ -n "$(ls -A "$GOS_LOG" 2>/dev/null)" ]; then
@@ -205,10 +219,10 @@ case "$p" in
   unlock) phase_unlock ;;
   flash) phase_flash ;;
   lock) phase_lock ;;
-  boot) phase_boot ;;
+  boot) phase_boot "$@" ;;
   status) phase_status ;;
   cleanup) phase_cleanup ;;
   start) gos_start "$SELF" "$@" ;;
   wait) gos_wait "$@" ;;
-  *) sed -n '2,21p' "$SELF"; exit 2 ;;
+  *) sed -n '2,20p' "$SELF"; exit 2 ;;
 esac
