@@ -70,6 +70,10 @@
 #     SESSION_SECRET (signs the add-on's /resolve links) is a clan var
 #     (webtor-session): the image's own lived in the container layer and
 #     changed on every recreate.
+#   - Swarm: `trackers` (DEFAULT_TRACKERS, an open tracker list merged
+#     into every stored non-private torrent: bitmagnet's magnets often
+#     carry none) and `seederEnv` (torrent-web-seeder's readahead and
+#     connection limits, raised for one fast stream over the tunnel).
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
 #   - `native` (off on som until the cut-over, ../../../docs/webtor-native.md):
 #     the same services without podman, each a systemd unit of uid webtor
@@ -262,6 +266,51 @@ in
         description = "Host loopback TCP ports the container reaches at its own 127.0.0.1 (pasta -T) and uid webtor may connect to on lo: the indexers' listeners.";
       };
     };
+    trackers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      # ngosang/trackerslist trackers_best (2026-12) plus the image's
+      # default list; magnets from bitmagnet often carry no tracker, so
+      # these are most of the peer sources besides the DHT.
+      default = [
+        "udp://open.stealth.si:80/announce"
+        "udp://tracker.opentrackr.org:1337/announce"
+        "udp://open.demonii.com:1337/announce"
+        "udp://tracker.qu.ax:6969/announce"
+        "udp://tracker.torrent.eu.org:451/announce"
+        "udp://open.tracker.cl:1337/announce"
+        "udp://exodus.desync.com:6969/announce"
+        "udp://tracker-udp.gbitt.info:80/announce"
+        "udp://tracker.corpscorp.online:80/announce"
+        "udp://tracker.startwork.cv:1337/announce"
+        "udp://tracker.bittor.pw:1337/announce"
+        "udp://tracker2.dler.org:80/announce"
+        "udp://explodie.org:6969/announce"
+        "udp://tracker.tryhackx.org:6969/announce"
+        "udp://bittorrent-tracker.e-n-c-r-y-p-t.net:1337/announce"
+        "udp://tracker.auctor.tv:6969/announce"
+        "http://tracker.dler.org:6969/announce"
+        "https://tracker.pmman.tech:443/announce"
+        "https://tracker.aburaya.live:443/announce"
+      ];
+      description = "Open trackers (DEFAULT_TRACKERS): announced by magnet2torrent on top of a magnet's own and added as an extra tier by torrent-store to every non-private torrent it stores.";
+    };
+    seederEnv = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      # One stream as fast as the swarm allows (anacrolix defaults: 50
+      # established, 25 half-open per torrent, 100 total, 10 dials/s,
+      # high water 500; the seeder's readahead 20MB): a 4K stream got
+      # ~0.7 MiB/s with a 20-piece window and idle peers.
+      default = {
+        MAX_READAHEAD = "256MB";
+        ESTABLISHED_CONNS_PER_TORRENT = "200";
+        HALF_OPEN_CONNS_PER_TORRENT = "100";
+        TOTAL_HALF_OPEN_CONNS = "400";
+        TORRENT_PEERS_HIGH_WATER = "2000";
+        TORRENT_PEERS_LOW_WATER = "300";
+        DIAL_RATE_LIMIT = "60";
+      };
+      description = "Environment of torrent-web-seeder (its flags' env names: readahead, connection limits, dial rate).";
+    };
     native = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -407,7 +456,11 @@ in
         # 15% free (30G of 200G) until 30% is.
         CLEANER_KEEP_FREE = "15%";
         CLEANER_FREE = "30%";
+        # s6's with-contenv hands these to every service; common.env
+        # only defaults DEFAULT_TRACKERS, the seeder's flags read theirs.
+        DEFAULT_TRACKERS = lib.concatStringsSep "," cfg.trackers;
       }
+      // cfg.seederEnv
       // lib.optionalAttrs (cfg.torznab.indexers != { }) {
         TORZNAB_ALLOW_PRIVATE_NETWORK = "true";
       };

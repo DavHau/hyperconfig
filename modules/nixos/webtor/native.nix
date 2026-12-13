@@ -85,16 +85,7 @@ let
       SUBTITLE_TRANSLATE_AWS_BUCKET = buckets.subtitle-translate;
       VIDEO_INFO_AWS_BUCKET = buckets.video-info;
       TORRENT_STORE_AWS_BUCKET = buckets.torrent-store;
-      DEFAULT_TRACKERS = lib.concatStringsSep "," [
-        "udp://tracker.opentrackr.org:1337/announce"
-        "udp://open.demonii.com:1337/announce"
-        "udp://open.stealth.si:80/announce"
-        "udp://tracker.torrent.eu.org:451/announce"
-        "udp://tracker.qu.ax:6969/announce"
-        "udp://bittorrent-tracker.e-n-c-r-y-p-t.net:1337/announce"
-        "udp://tracker.auctor.tv:6969/announce"
-        "https://tracker.pmman.tech:443/announce"
-      ];
+      DEFAULT_TRACKERS = lib.concatStringsSep "," cfg.trackers;
       USE_INTERNAL_TORRENT_HTTP_PROXY = "true";
       PG_HOST = lo;
       PG_PORT = toString pgPort;
@@ -542,7 +533,8 @@ in
             WEB_PORT = toString p.torrent-web-seeder;
             USE_STAT = "false";
             DEBUG_STATUS_PORT = "0";
-          };
+          }
+          // cfg.seederEnv;
           envFiles = [ internalEnv ];
           rw = [ dataDir ];
           after = [ "webtor-torrent-store.service" ];

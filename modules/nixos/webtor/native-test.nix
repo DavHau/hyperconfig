@@ -271,6 +271,16 @@ pkgs.testers.runNixOSTest {
     key = som.succeed("cat /run/test-vars/webtor-api/key").strip()
     tok = som.succeed("cat /run/test-vars/webtor-stremio/token").strip()
 
+    with subtest("swarm: seeder limits and the tracker list reach the services"):
+        def env(u):
+            pid = som.succeed(f"systemctl show -p MainPID --value {u}.service").strip()
+            return som.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ")
+        e = env("webtor-torrent-web-seeder")
+        for kv in ["MAX_READAHEAD=256MB", "ESTABLISHED_CONNS_PER_TORRENT=200", "DIAL_RATE_LIMIT=60"]:
+            assert kv in e.splitlines(), kv
+        for u in ["webtor-torrent-store", "webtor-magnet2torrent"]:
+            assert "udp://tracker.bittor.pw:1337/announce" in env(u), u
+
     with subtest("NATS: stream common and the four consumers"):
         out = som.succeed("nats -s nats://127.0.0.1:3368 consumer ls common -n")
         for c in ["web-ui-resource-vaulted", "web-ui-resource-banned", "web-ui-user-updated", "vault-resource-banned"]:
