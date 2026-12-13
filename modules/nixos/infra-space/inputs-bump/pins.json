@@ -17,6 +17,18 @@
       "reason": "web-ui rebuilt from the commit the pinned self-hosted image carries (pin webtor) with the add-on resolve patch: it moves only with that image (default.nix asserts the image digest is web-ui.nix's forImage; set rev, hash, vendorHash and forImage to the new image's web-ui commit, or drop the patch once upstream has the fix)"
     },
     {
+      "id": "headwind-mdm-server",
+      "file": "modules/nixos/headwind-mdm/server.nix",
+      "follow": false,
+      "reason": "Headwind MDM server WAR + the matching install bundle (lib jars, init SQL) from h-mdm.com (no release feed; the WAR migrates the database at start and the enrolled phones' agent talks to it, so a bump is a deliberate step) (docs/headwind-mdm.md, Server updates: bump serverVersion and both hashes, run checks.headwind-mdm, deploy)"
+    },
+    {
+      "id": "headwind-mdm-agent",
+      "file": "modules/nixos/headwind-mdm/agent/package.nix",
+      "follow": false,
+      "reason": "the device-owner agent (hmdm-android, source-built, signed on som with the headwind-mdm-agent keystore): every new version is pushed to the enrolled phones automatically and a device-owner app cannot be uninstalled (only updated with the same package and key), so a bump is a deliberate step, never unattended. Keep package name and signing key (a new key = factory reset of every enrolled phone). On a move (docs/headwind-mdm.md, Agent updates): version/tag/hash and passthru.versionCode (must equal the new APK's; the server publishes the file under it), re-record agent/deps.json (command in the header), check the postPatch build.gradle edits still apply and support-transfer-ownership is asserted, run checks.headwind-mdm, deploy"
+    },
+    {
       "id": "webtor-native",
       "file": "pkgs/webtor/default.nix",
       "follow": false,

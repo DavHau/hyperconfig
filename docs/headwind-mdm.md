@@ -97,7 +97,8 @@ re-asserts on every start only what `server.nix` sets for the declared
 configurations (main app, not launcher, no kiosk, permissive, polling,
 device password, the pinned apps); everything else made in the UI stays.
 
-Agent updates: bump `version`/`tag`/`hash` in `agent/package.nix`,
+Agent updates: bump `version`/`tag`/`hash` and `passthru.versionCode`
+(the new APK's) in `agent/package.nix`,
 refresh `agent/deps.json` (command in its header), deploy: the signing
 unit publishes the new file and points the main app at it; phones update.
 
