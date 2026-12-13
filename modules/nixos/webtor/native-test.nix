@@ -11,8 +11,17 @@
 # answers the agents' key through the LAN port and refuses a wrong one;
 # the add-on manifest answers through the public vhost without a login
 # and gets the catalogs' name; the app is behind the gate (307), the
-# account routes are 403, the LAN port serves no UI (403) (./test.nix's
-# front checks, here against the real app); the S3 store keeps an object
+# account routes are 403 (with language/token prefixes, case and slash
+# tricks), the LAN port serves no UI (403), encoded traversal never reaches
+# the app, the add-on rate limit answers 429 (./test.nix's front checks,
+# here against the real app); /resolve accepts links signed with the
+# webtor-session clan var's SESSION_SECRET and refuses others (401), and
+# a held link still verifies after a web-ui restart (the podman image's
+# generated secret broke them on every recreate); the unit runs
+# pkgs/webtor's web-ui, which wraps exactly ./web-ui.nix (eval asserts:
+# ./web-ui-resolve.patch applied, its regression tests run in checkPhase:
+# detached store, warm-up, UHD caps), with the patched paths in the
+# binary; the S3 store keeps an object
 # as a file under stateDir/storage; the backup dump has both databases;
 # another uid cannot dial the internal ports (redis, NATS, S3, rest-api,
 # torrent-http-proxy, web-ui) nor the backend port; the egress table lets
@@ -24,6 +33,10 @@ let
   publicPort = 8443;
   host = "webtor.example";
   stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
+  webtor = pkgs.callPackage ../../../pkgs/webtor { };
+  # the podman path's web-ui (./web-ui.nix: ./web-ui-resolve.patch, its
+  # regression tests in checkPhase); the native app must wrap exactly it
+  webUiBin = pkgs.callPackage ./web-ui.nix { };
   # minimal stand-ins for options ./default.nix sets on other modules
   stubOptions =
     { lib, ... }:
@@ -89,6 +102,9 @@ let
       };
     };
 in
+assert webtor.web-ui.unwrapped.drvPath == webUiBin.drvPath;
+assert lib.elem ./web-ui-resolve.patch webUiBin.patches;
+assert webUiBin.doCheck && lib.hasInfix "services/link_resolver" webUiBin.checkPhase;
 pkgs.testers.runNixOSTest {
   name = "webtor-native";
   globalTimeout = 1800;
@@ -226,6 +242,7 @@ pkgs.testers.runNixOSTest {
         pkgs.jq
         pkgs.natscli
         pkgs.awscli2
+        pkgs.binutils
         config.services.postgresql.finalPackage
       ];
     };
@@ -285,6 +302,99 @@ pkgs.testers.runNixOSTest {
         assert code(f"-X POST {ph} {ok} '{pub}/profile/password'") == "403"
         assert code(f"{ph} {ok} '{pub}/profile/export'") == "403"
         assert code(f"{lh} {lan}/") == "403"
+
+    with subtest("front: encoded traversal and path tricks never reach the app"):
+        for p in [
+            f"/token/{tok}/stremio/stream/..%2f..%2fapi/v1/library",
+            f"/token/{tok}/stremio/stream/%2e%2e/%2e%2e/api",
+            f"/token/{tok}/stremio/meta/../../../profile/export",
+            "/torrent-http-proxy/..%2Fprofile",
+        ]:
+            assert code(f"--path-as-is {ph} '{pub}{p}'") in ("400", "403", "307"), p
+        for q in ["/api/../profile/export", "/api/%2e%2e/profile", "/api/v1/..%2fprofile"]:
+            assert code(f"--path-as-is {lh} -H 'Authorization: Bearer {key}' '{lan}{q}'") in ("400", "403"), q
+        for m, p in [("POST", "/profile/password"), ("POST", "/profile/delete"), ("GET", "/profile/export"), ("POST", "/profile/email"), ("POST", "/stremio/url/regenerate"), ("POST", "/stremio/url/generate")]:
+            for pre in ["", "/ru", "/es", f"/token/{tok}", f"/de/token/{tok}"]:
+                assert code(f"-X {m} {ph} {ok} '{pub}{pre}{p}'") == "403", (pre + p)
+        assert code(f"-X POST {ph} {ok} '{pub}/profile/settings'") not in ("403", "307"), "settings refused"
+        assert code(f"{ph} {ok} '{pub}/Profile/Export'") == "403"
+        assert code(f"{ph} {ok} '{pub}//ru//profile/export'") == "403"
+        assert code(f"{ph} {ok} '{pub}/ru/profile%2Fexport'") == "403"
+
+    # The add-on's /resolve links are JWTs signed with SESSION_SECRET (clan
+    # var webtor-session). A link signed with it but naming no torrent gets
+    # past the signature check (400); any other key is 401.
+    import base64, hashlib, hmac
+    def b64(b):
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    def resolve_link(secret, claims):
+        h = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+        c = b64(json.dumps(claims).encode())
+        sig = b64(hmac.new(secret.encode(), f"{h}.{c}".encode(), hashlib.sha256).digest())
+        return f"/token/{tok}/stremio/resolve/{h}.{c}.{sig}"
+    def secret():
+        env = som.succeed("cat /run/test-vars/webtor-session/env").strip()
+        assert env.startswith("SESSION_SECRET=") and len(env) > 40, "no session secret"
+        return env.split("=", 1)[1]
+    import time
+    held = resolve_link(secret(), {"exp": int(time.time()) + 3 * 86400})
+
+    with subtest("not the add-on: other token routes and bad tokens stay gated"):
+        for p in [
+            f"/token/{tok}/api/v1/library",
+            f"/token/{tok}/stremio/manifest.json/x",
+            "/token/not-a-uuid/stremio/manifest.json",
+            f"/token/{tok}x/stremio/manifest.json",
+        ]:
+            assert code(f"{ph} '{pub}{p}'") == "307", p
+
+    with subtest("add-on and file links: ungated on both vhosts, UI not on the LAN port"):
+        for base, hh in [(pub, ph), (lan, lh)]:
+            for p in [
+                f"/token/{tok}/stremio/catalog/movie/webtor.json",
+                f"/token/{tok}/stremio/stream/movie/tt1727587.json",
+                f"/token/{tok}/stremio/meta/movie/tt1727587.json",
+                "/torrent-http-proxy/08ada5a7a6183aae1e09d831df6748d566095a10/Sintel/Sintel.mp4?token=x",
+            ]:
+                c = code(f"{hh} '{base}{p}'")
+                assert c != "307", (base, p, c)
+                if c == "403":
+                    # torrent-http-proxy refuses the unsigned link itself;
+                    # the front's own 403 is nginx's page
+                    body = som.succeed(f"curl -s {hh} '{base}{p}'")
+                    assert p.startswith("/torrent-http-proxy/") and "<center>nginx" not in body, (base, p, body)
+        assert code(f"{lh} {lan}/profile") == "403"
+        assert code(f"{lh} {lan}/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2") == "403"
+
+    with subtest("resolve: links signed with the clan var's SESSION_SECRET"):
+        assert code(f"{ph} '{pub}{held}'") == "400"
+        assert code(f"{ph} '{pub}{resolve_link('not-the-secret', {'exp': int(time.time()) + 3600})}'") == "401"
+
+    with subtest("session secret: held links survive a web-ui restart"):
+        som.succeed("systemctl restart webtor-web-ui.service")
+        som.wait_for_unit("webtor-web-ui.service")
+        som.wait_until_succeeds(f"curl -sf {lh} -H 'Authorization: Bearer {key}' {lan}/api/v1/profile", timeout=120)
+        # the var file is static (test-vars runs once); the proof is the
+        # held link still verifying against the restarted web-ui
+        assert code(f"{ph} '{pub}{held}'") == "400"
+
+    with subtest("resolve fix: the unit runs the patched, tested web-ui"):
+        # ${webUiBin} is ./web-ui.nix (the podman path's binary, with
+        # ./web-ui-resolve.patch and its regression tests in checkPhase:
+        # unknown torrent stored first, store outlives a cancelled request,
+        # UHD kept per resolution); eval asserts the native package is it.
+        exe = som.succeed("systemctl show -P ExecStart webtor-web-ui.service")
+        assert "${webtor.web-ui}/bin/web-ui" in exe, exe
+        for marker in ["failed to register the torrent", "warm-up store failed"]:
+            out = som.succeed(f"strings ${webUiBin}/bin/web-ui | grep -c '{marker}' || true").strip()
+            assert out != "0", (marker, out)
+
+    with subtest("add-on rate limit"):
+        codes = som.succeed(
+            f"for i in $(seq 1 120); do curl -s -o /dev/null -w '%{{http_code}}\\n' {ph} '{pub}/token/{tok}/stremio/manifest.json'; done"
+        ).split()
+        assert "429" in codes, codes
+        assert codes[0] == "200", codes
 
     with subtest("S3: objects are files under the state dataset"):
         som.succeed(

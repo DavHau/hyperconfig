@@ -151,8 +151,10 @@ lib.recurseIntoAttrs rec {
   # (the unit's WorkingDirectory is share/web-ui).
   web-ui = runCommand "webtor-web-ui-app-${webUiBin.version}" {
     nativeBuildInputs = [ makeWrapper ];
+    # not `bin`: lib.getExe (via getBin) would pick that output and run the
+    # binary without the ffmpeg PATH wrapper
     passthru = {
-      bin = webUiBin;
+      unwrapped = webUiBin;
       assets = webUiAssets;
     };
     meta.mainProgram = "web-ui";

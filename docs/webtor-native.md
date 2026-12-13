@@ -10,6 +10,7 @@ from the rootless podman container to systemd units built from source.
 | 0 | plan: podman users, Webtor's components and their upstream commits | done |
 | 1 | `pkgs/webtor`: every Go service (buildGoModule), web-ui assets (npm), nginx with the vod/secure-token modules; `checks.webtor-packages`; pin `webtor-native` (pins.json) | landed |
 | 2 | `hyper.webtor.native` (modules/nixos/webtor/native.nix), VM test `checks.webtor-native`; som keeps the container | landed |
+| 2b | parity with `checks.webtor`: account routes, gated non-add-on routes, ungated add-on paths, traversal/path tricks, add-on rate limit, the add-on fixes (./web-ui.nix + resolve patch: detached store, warm-up, UHD caps; eval asserts the native web-ui wraps that build), /resolve links signed with the `webtor-session` var and still valid after a web-ui restart | landed |
 | 3 | cut-over on som (below) | waits for the parent's deploy window |
 | 4 | Comet the same way (Python: buildPythonApplication on nixpkgs' packages plus demagnetize, mediaflow-proxy, torrent-parse-rank) | not started |
 | 5 | drop `virtualisation.podman.enable` on som once nothing uses it | after 3 and 4 |
@@ -25,6 +26,9 @@ from the rootless podman container to systemd units built from source.
 
 1. Generate the new var on a tree with `hyper.webtor.native = true` in
    machines/som/webtor.nix: `clan vars generate som` (webtor-internal).
+   `webtor-admin` (PRIVATE_TRACKERS_KEY) and `webtor-session`
+   (SESSION_SECRET) already exist and are reused byte for byte, so
+   stream lists a player holds keep resolving across the switch.
 2. Before the deploy: `systemctl start webtor-pgdump` (pg_dumpall of the
    container's cluster to state/dump/all.sql) and
    `zfs snapshot zroot/root/webtor@pre-native`.
