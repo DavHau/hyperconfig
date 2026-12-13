@@ -67,6 +67,7 @@ let
         publicLocations
         lanLocations
         passCookies
+        quietLogs
         ;
       inherit (cfg) hostNames;
       public =
@@ -135,6 +136,11 @@ let
           type = lib.types.attrsOf lib.types.anything;
           default = { };
           description = "nginx locations on the public vhost only, WITHOUT the pocket-id gate (for clients that cannot log in); they must carry their own limits.";
+        };
+        quietLogs = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "The site's requests carry a secret in the query string: its virtual hosts log no request and only critical errors (server level), and the login's return address drops the query (./vhosts.nix). Not covered: nginx's own plain-HTTP redirect server of the public name (forceSSL), which a client sending the key over cleartext would hit.";
         };
         passCookies = lib.mkOption {
           type = lib.types.listOf (lib.types.strMatching "[A-Za-z0-9_]+");

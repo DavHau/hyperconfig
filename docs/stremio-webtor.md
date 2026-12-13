@@ -2,9 +2,10 @@
 
 Webtor (`modules/nixos/webtor/`) streams torrents in the browser at
 https://webtor.davhau.com/ and serves a Stremio add-on that any
-Stremio-protocol app can install. bitmagnet (`modules/nixos/bitmagnet/`) is
-its Torznab indexer, so the add-on's stream lists come from som's own DHT
-index.
+Stremio-protocol app can install. Its Torznab indexers are bitmagnet
+(`modules/nixos/bitmagnet/`, som's own DHT index) and Jackett
+(`modules/nixos/jackett/`, public torrent sites searched by title through
+the torrent clients' VPN tunnel); entries are named after the site that found them.
 
 ## Who can use it
 
@@ -74,8 +75,9 @@ Use the paste box or the `/magnet:?...` form for a new torrent.
   token- or signature-protected) and rate-limited per address; a media app
   streaming a file is well within the limit.
 - Results depend on bitmagnet's index (only what the crawler has seen,
-  matched by title; no TMDB enrichment) and on live peers: a torrent
-  without seeders lists but does not play.
+  matched by title; no TMDB enrichment), on what Jackett's sites answer
+  within 8 s (the list waits that long at most for the slowest indexer),
+  and on live peers: a torrent without seeders lists but does not play.
 - The first tap on a stream Webtor has never stored fetches the torrent's
   metadata through Mullvad (a few seconds; the player may give up first
   and say "link expired": tap again, the fetch keeps going). Webtor 2.2.3 picked

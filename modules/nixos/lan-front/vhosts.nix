@@ -34,6 +34,12 @@
   # header (nginx drops a header set to ""), never `session=`. Default: no
   # Cookie header at all.
   passCookies ? [ ],
+  # Secrets in query strings (an API key, e.g. ../jackett): the site's
+  # virtual hosts (LAN, other Host names, public) log no request and only
+  # critical errors (server level: the Fetch Metadata gate, the auth
+  # subrequest and the login redirect too), and the login's return address
+  # drops the query, so it reaches neither nginx's nor oauth2-proxy's log.
+  quietLogs ? false,
 }:
 let
   listen = [
@@ -57,15 +63,23 @@ let
       default "; ${c}=$cookie_${c}";
     }
   '') passCookies;
-  httpConfig = lib.optionalString (passCookies != [ ]) (
-    cookieMaps
-    + ''
-      map "${lib.concatMapStrings (c: "\$${var}_cookie_${c}") passCookies}" ''$${var}_cookies {
-        "~^; (?<${var}_rest>.*)$" ''$${var}_rest;
-        default "";
+  httpConfig =
+    lib.optionalString (passCookies != [ ]) (
+      cookieMaps
+      + ''
+        map "${lib.concatMapStrings (c: "\$${var}_cookie_${c}") passCookies}" ''$${var}_cookies {
+          "~^; (?<${var}_rest>.*)$" ''$${var}_rest;
+          default "";
+        }
+      ''
+    )
+    # the request's path as sent (still encoded), without its query
+    + lib.optionalString quietLogs ''
+      map $request_uri ''$${var}_path {
+        "~^(?<${var}_p>[^?]*)" ''$${var}_p;
+        default "/";
       }
-    ''
-  );
+    '';
   cookieHeader = lib.optionalString (passCookies != [ ]) "\$${var}_cookies";
   gate = ''
     auth_request /.lan-front-auth;
@@ -79,6 +93,10 @@ let
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
   '';
+  quiet = ''
+    access_log off;
+    error_log stderr crit;
+  '';
   gated = lib.mapAttrs (_: l: l // { extraConfig = gate + (l.extraConfig or ""); }) locations;
 in
 {
@@ -90,17 +108,20 @@ in
         serverAliases = lib.tail hostNames;
         inherit listen;
         locations = if lanLocations == null then locations else lanLocations;
+        extraConfig = lib.optionalString quietLogs quiet;
       };
       "${name}-other-hosts" = {
         default = true;
         serverName = "_";
         inherit listen;
         locations."/".return = "444";
+        extraConfig = lib.optionalString quietLogs quiet;
       };
     }
     // lib.optionalAttrs (public != null) {
       "${name}-public" = public.virtualHost // {
         serverName = public.host;
+        extraConfig = (public.virtualHost.extraConfig or "") + lib.optionalString quietLogs quiet;
         locations =
           gated
           // publicLocations
@@ -121,7 +142,9 @@ in
               + oauth2Headers;
             };
             "@lan-front-login".return =
-              "307 https://${public.host}/oauth2/start?rd=https://${public.host}$request_uri";
+              "307 https://${public.host}/oauth2/start?rd=https://${public.host}${
+                if quietLogs then "\$${var}_path" else "$request_uri"
+              }";
           };
       };
     };

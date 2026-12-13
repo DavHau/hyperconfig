@@ -2,7 +2,7 @@
 # shared with ./default.nix (egress table, provision, backup). The ports
 # replace the container's private 8090-8103/4222/6379/50051-50053 (its own
 # network namespace) on this host's loopback: 3350-3369, after the other
-# self-hosted services' 3333-3345; ./native.nix gates them to uid webtor.
+# self-hosted services' 3333-3348; ./native.nix gates them to uid webtor.
 {
   db = {
     app = "webtor";

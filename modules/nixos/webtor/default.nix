@@ -60,8 +60,11 @@
 #     from anywhere (../../../docs/stremio-webtor.md).
 #   - Torznab: `torznab.indexers` (e.g. bitmagnet's Torznab on this host's
 #     loopback) are rows of Webtor's torznab_indexer table for `admin`,
-#     upserted by webtor-provision; their results join the add-on's and
-#     Discover's streams. TORZNAB_ALLOW_PRIVATE_NETWORK lets Webtor reach
+#     upserted by webtor-provision (with an API key from a clan var as a
+#     systemd credential, and a caps snapshot that picks id or title
+#     queries, where given: ../jackett); their results join the add-on's
+#     and Discover's streams, the list waiting at most `torznab.timeout`
+#     for the slowest. TORZNAB_ALLOW_PRIVATE_NETWORK lets Webtor reach
 #     them (one account behind pocket-id: only the front's users can add
 #     indexer URLs, and it holds for those too: they can reach the
 #     container's own loopback services, which that one account owns
@@ -142,6 +145,14 @@ let
   vars = config.clan.core.vars.generators;
   front = import ./front.nix { inherit lib; } { inherit backend; };
   sqlStr = s: "'" + lib.replaceStrings [ "'" ] [ "''" ] s + "'";
+  # Webtor's Torznab settings, for both variants (./native.nix too).
+  torznabEnv =
+    lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
+    // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; };
+  # indexers with a key: credential torznab-<name> of webtor-provision
+  keyedIndexers = lib.filterAttrs (_: i: i.apiKeyFile != null) cfg.torznab.indexers;
+  credVar = name: "tz_" + lib.replaceStrings [ "-" "." ] [ "_" "_" ] name;
+  dq = lib.replaceStrings [ "\\" "\"" "$" "`" ] [ "\\\\" "\\\"" "\\$" "\\`" ];
   podman = config.virtualisation.podman.package;
   podmanEnv = {
     HOME = cfg.home;
@@ -291,12 +302,43 @@ in
     };
     torznab = {
       indexers = lib.mkOption {
-        type = lib.types.attrsOf lib.types.str;
+        type = lib.types.attrsOf (
+          lib.types.coercedTo lib.types.str (url: { inherit url; }) (
+            lib.types.submodule {
+              options = {
+                url = lib.mkOption {
+                  type = lib.types.str;
+                  description = "Torznab feed URL, without its API key.";
+                };
+                apiKeyFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "Runtime path of the feed's API key (a clan var; letters and digits only), stored as the row's api_key; null: none.";
+                };
+                caps = lib.mkOption {
+                  type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+                  default = null;
+                  example = {
+                    movieParams = [ "q" ];
+                    categories = [ 2000 ];
+                  };
+                  description = "The row's caps snapshot (web-ui's TorznabCaps JSON: searchParams, movieParams, tvParams, categories), which picks the query shape: imdbid in movieParams/tvParams = search by IMDb id, else by title. Null: left as it is (a new row's is NULL: by id).";
+                };
+              };
+            }
+          )
+        );
         default = { };
         example = {
           bitmagnet = "http://127.0.0.1:3333/torznab/api";
         };
-        description = "Torznab feeds (name -> URL without API key) bound to Webtor's account, upserted and enabled at every start (rows added in the UI are left alone; a feed removed here, or its old URL after a change, stays in the table: delete it in the UI).";
+        description = "Torznab feeds (name -> URL, or { url, apiKeyFile, caps }) bound to Webtor's account, upserted and enabled at every start (rows added in the UI are left alone; a feed removed here, or its old URL after a change, stays in the table: delete it in the UI).";
+      };
+      timeout = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "[0-9]+s");
+        default = null;
+        example = "8s";
+        description = "TORZNAB_TIMEOUT: one indexer search's budget (web-ui's default 12s). The add-on's stream list waits for the slowest indexer up to it, so it bounds how long a slow feed delays the others' results.";
       };
       loopbackPorts = lib.mkOption {
         type = lib.types.listOf lib.types.port;
@@ -513,9 +555,7 @@ in
         DEFAULT_TRACKERS = lib.concatStringsSep "," cfg.trackers;
       }
       // cfg.seederEnv
-      // lib.optionalAttrs (cfg.torznab.indexers != { }) {
-        TORZNAB_ALLOW_PRIVATE_NETWORK = "true";
-      };
+      // torznabEnv;
       extraOptions = [
         # the container's processes stay in the unit's cgroup (limits below)
         "--cgroups=disabled"
@@ -580,7 +620,8 @@ in
         LoadCredential = [
           "key:${vars.webtor-api.files.key.path}"
           "stremio:${vars.webtor-stremio.files.token.path}"
-        ];
+        ]
+        ++ lib.mapAttrsToList (name: i: "torznab-${name}:${i.apiKeyFile}") keyedIndexers;
         TimeoutStartSec = "15min";
       };
       path = [ pkgs.coreutils ];
@@ -593,6 +634,12 @@ in
         for v in "$key" "$stremio"; do
           case "$v" in *[!0-9a-f-]*|"") echo "webtor-provision: malformed token" >&2; exit 1 ;; esac
         done
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: _: ''
+            ${credVar name}=$(cat "$CREDENTIALS_DIRECTORY/torznab-${name}")
+            case "''$${credVar name}" in *[!A-Za-z0-9]*|"") echo "webtor-provision: malformed key of indexer ${name}" >&2; exit 1 ;; esac
+          '') keyedIndexers
+        )}
         # (natively the role has it as its default: ./native.nix, webtor-db;
         # SET needs a superuser)
         sql="${lib.optionalString (!cfg.native) "SET log_min_error_statement = panic;"}
@@ -604,11 +651,21 @@ in
           SELECT '$stremio', user_id, 'stremio', '{stremio:read}' FROM \"user\" WHERE email = 'admin'
           ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
         ${lib.concatStrings (
-          lib.mapAttrsToList (name: url: ''
-            INSERT INTO torznab_indexer (url, user_id, name, enabled)
-              SELECT ${sqlStr url}, user_id, ${sqlStr name}, true FROM \"user\" WHERE email = 'admin'
-              ON CONFLICT (url, user_id) DO UPDATE SET name = EXCLUDED.name, enabled = true;
-          '') cfg.torznab.indexers
+          lib.mapAttrsToList (
+            name: i:
+            let
+              key = if i.apiKeyFile != null then "'\$${credVar name}'" else "NULL";
+              # inside the script's sql="..." (a double-quoted shell string)
+              caps = if i.caps != null then "${dq (sqlStr (builtins.toJSON i.caps))}::jsonb" else "NULL";
+            in
+            ''
+              INSERT INTO torznab_indexer (url, user_id, name, enabled, api_key, caps)
+                SELECT ${sqlStr i.url}, user_id, ${sqlStr name}, true, ${key}, ${caps} FROM \"user\" WHERE email = 'admin'
+                ON CONFLICT (url, user_id) DO UPDATE SET name = EXCLUDED.name, enabled = true${
+                  lib.optionalString (i.apiKeyFile != null) ", api_key = EXCLUDED.api_key"
+                }${lib.optionalString (i.caps != null) ", caps = EXCLUDED.caps"};
+            ''
+          ) cfg.torznab.indexers
         )}"
         # web-ui migrates the schema at its first start: wait for the tables.
         for _ in $(seq 1 120); do

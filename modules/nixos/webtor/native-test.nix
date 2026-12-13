@@ -7,7 +7,8 @@
 # interface that exists). No internet: no torrent is fetched.
 # Covered: every service unit comes up (web-ui migrates its schema, vault
 # its own, NATS has the stream and its four consumers); webtor-provision
-# writes the agents' key, the add-on token and the Torznab row; the API
+# writes the agents' key, the add-on token and the Torznab rows (bitmagnet;
+# jackett with its key file and caps snapshot; TORZNAB_TIMEOUT); the API
 # answers the agents' key through the LAN port and refuses a wrong one;
 # the add-on manifest answers through the public vhost without a login
 # and gets the catalogs' name; the app is behind the gate (307), the
@@ -174,6 +175,16 @@ pkgs.testers.runNixOSTest {
         stateDataset = "test/webtor";
         torznab = {
           indexers.bitmagnet = "http://127.0.0.1:3333/torznab/api";
+          # som's Jackett row: a key from a file, a caps snapshot
+          indexers.jackett = {
+            url = "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api";
+            apiKeyFile = "/run/test-vars/jackett-api/key";
+            caps = {
+              movieParams = [ "q" ];
+              categories = [ 2000 ];
+            };
+          };
+          timeout = "8s";
           loopbackPorts = [ 3333 ];
         };
       };
@@ -223,6 +234,8 @@ pkgs.testers.runNixOSTest {
           set -eu
           install -d -m 0755 /run/test-vars
           ${makeVars}
+          install -d -m 0755 /run/test-vars/jackett-api
+          printf 0123456789abcdef0123456789abcdef > /run/test-vars/jackett-api/key
         '';
       };
       services.hyperhermes.exposure = {
@@ -296,7 +309,14 @@ pkgs.testers.runNixOSTest {
         out = som.succeed(f"echo \"{q}\" | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA")
         assert "hermes-agents|{api:read,api:write}" in out and "stremio|{stremio:read}" in out, out
         out = som.succeed("echo 'SELECT name, url, enabled FROM torznab_indexer' | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA")
-        assert out.strip() == "bitmagnet|http://127.0.0.1:3333/torznab/api|t", out
+        rows = sorted(out.strip().splitlines())
+        assert rows == ["bitmagnet|http://127.0.0.1:3333/torznab/api|t",
+                        "jackett|http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/api|t"], rows
+        q = "SELECT name, coalesce(api_key, '-'), coalesce(caps->>'movieParams', '-') FROM torznab_indexer ORDER BY name"
+        out = som.succeed(f"echo \"{q}\" | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA")
+        assert out.split() == ["bitmagnet|-|-", 'jackett|0123456789abcdef0123456789abcdef|["q"]'], out
+        e = som.succeed("tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value webtor-web-ui.service)/environ")
+        assert "TORZNAB_TIMEOUT=8s" in e.splitlines(), "TORZNAB_TIMEOUT"
         out = som.succeed("echo 'SELECT count(*) FROM gopg_migrations' | runuser -u webtor -- psql -h /run/postgresql -d webtor_vault -tA")
         assert int(out.strip()) > 0, out
 

@@ -1,0 +1,192 @@
+{
+  "1337x": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://1337x.to/"
+    },
+    {
+      "id": "filterbyuploader",
+      "name": "Filter by Uploader",
+      "type": "inputstring",
+      "value": null
+    },
+    {
+      "id": "downloadlink",
+      "name": "Download link",
+      "type": "inputselect",
+      "value": "http://itorrents.org/"
+    },
+    {
+      "id": "downloadlink(fallback)",
+      "name": "Download link (fallback)",
+      "type": "inputselect",
+      "value": "magnet:"
+    },
+    {
+      "id": "disablesorting-1337xpreventssortingsearchesduringhighserverload,whichbreakstheindexerwhenperformingakeywordsearch-disableifyougetzeroresults",
+      "name": "Disable sorting - 1337x prevents sorting searches during high server load, which breaks the indexer when performing a keyword search - disable if you get zero results",
+      "type": "inputbool",
+      "value": false
+    },
+    {
+      "id": "sortrequestedfromsite",
+      "name": "Sort requested from site",
+      "type": "inputselect",
+      "value": "time"
+    },
+    {
+      "id": "orderrequestedfromsite",
+      "name": "Order requested from site",
+      "type": "inputselect",
+      "value": "desc"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "eztv": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://eztvx.to/"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "kickasstorrents-to": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://kickass.torrentbay.st/"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "rutracker-ru": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "http://rutracker.ru/"
+    },
+    {
+      "id": "stripcyrillicletters",
+      "name": "Strip Cyrillic Letters",
+      "type": "inputbool",
+      "value": false
+    },
+    {
+      "id": "addrustoendofalltitlestoimprovelanguagedetectionbysonarrandradarr.willcauseenglish-onlyresultstobemisidentified.",
+      "name": "Add RUS to end of all titles to improve language detection by Sonarr and Radarr. Will cause English-only results to be misidentified.",
+      "type": "inputbool",
+      "value": false
+    },
+    {
+      "id": "sortrequestedfromsite",
+      "name": "Sort requested from site",
+      "type": "inputselect",
+      "value": "1"
+    },
+    {
+      "id": "orderrequestedfromsite",
+      "name": "Order requested from site",
+      "type": "inputselect",
+      "value": "2"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "thepiratebay": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://thepiratebay.org/"
+    },
+    {
+      "id": "filterbyuploader",
+      "name": "Filter by Uploader",
+      "type": "inputstring",
+      "value": null
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "therarbg": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://therarbg.to/"
+    },
+    {
+      "id": "sortrequestedfromsite",
+      "name": "Sort requested from site",
+      "type": "inputselect",
+      "value": "-a"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "torrentgalaxyclone": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://torrentgalaxy.one/"
+    },
+    {
+      "id": "filterbyuploader",
+      "name": "Filter by Uploader",
+      "type": "inputstring",
+      "value": null
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ],
+  "yts": [
+    {
+      "id": "sitelink",
+      "name": "Site Link",
+      "type": "inputstring",
+      "value": "https://yts.lt/"
+    },
+    {
+      "id": "tags",
+      "name": "Tags",
+      "type": "inputtags",
+      "value": ""
+    }
+  ]
+}

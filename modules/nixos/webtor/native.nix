@@ -115,6 +115,7 @@ let
       CLEANER_FREE = "30%";
     }
     // lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
+    // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; }
     // host "TORRENT_STORE" p.torrent-store
     // host "MAGNET2TORRENT" p.magnet2torrent
     // host "EXTERNAL_PROXY" p.external-proxy

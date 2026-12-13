@@ -23,11 +23,26 @@
     stateDataset = "zroot/root/webtor";
     dataDataset = "zroot/root/nobackup/webtor-data";
     dataQuota = "200G";
-    # bitmagnet's Torznab (its LAN front on this host's loopback) as the
-    # add-on's and Discover's search (docs/stremio-webtor.md).
+    # bitmagnet's and Jackett's Torznab (their LAN fronts on this host's
+    # loopback) as the add-on's and Discover's search
+    # (docs/stremio-webtor.md). Jackett's aggregate feed `all` by title
+    # (its sites ignore IMDb ids: 2 results by id where the title found
+    # 149); the timeout caps how long its fan-out holds up the stream list.
     torznab = {
       indexers.bitmagnet = "http://127.0.0.1:${toString config.hyper.bitmagnet.port}/torznab/api";
-      loopbackPorts = [ config.hyper.bitmagnet.port ];
+      indexers.jackett = {
+        url = "http://127.0.0.1:${toString config.hyper.jackett.port}/api/v2.0/indexers/all/results/torznab/api";
+        apiKeyFile = config.clan.core.vars.generators.jackett-api.files.key.path;
+        caps = {
+          server = "Jackett";
+          searchParams = [ "q" ];
+          movieParams = [ "q" ];
+          tvParams = [ "q" "season" "ep" ];
+          categories = [ 2000 5000 ];
+        };
+      };
+      timeout = "8s";
+      loopbackPorts = [ config.hyper.bitmagnet.port config.hyper.jackett.port ];
     };
     agents = builtins.attrNames (import ./hermes-agents-data.nix);
   };

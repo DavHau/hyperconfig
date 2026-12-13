@@ -80,7 +80,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
-- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/infra-space/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
+- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
@@ -317,10 +317,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
-- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/comet/native-test.nix, m/headwind-mdm/default.nix, m/subtitle-ai/default.nix, m/subtitle-ai/test.nix, m/tribler/default.nix, m/webtor/default.nix, +1
+- modules/nixos/jackett/default.nix — Jackett (Torznab proxy for public torrent sites) on som, its searches leaving through a VPN tunnel only, for Webtor's a… <- machines/som/jackett.nix, m/jackett/test.nix
+- modules/nixos/jackett/front.nix — Jackett's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves). <- m/jackett/default.nix
+- modules/nixos/jackett/test.nix — ./default.nix in a VM (checks.x86_64-linux.jackett): <- flake.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/comet/native-test.nix, m/headwind-mdm/default.nix, m/jackett/default.nix, m/subtitle-ai/default.nix, m/subtitle-ai/test.nix, m/tribler/default.nix, +2
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
-- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
-- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/jackett/test.nix, m/lan-front/default.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, +2
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -621,7 +624,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
-- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/jackett/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…

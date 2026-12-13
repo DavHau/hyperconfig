@@ -302,6 +302,11 @@
           };
           # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
           # front with the token prefix.
+          # som's Jackett: the real service, key from its var, loopback
+          # bind, seeded indexers, the LAN port's Torznab-only allowlist.
+          jackett = import ./modules/nixos/jackett/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           comet = import ./modules/nixos/comet/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
