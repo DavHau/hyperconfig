@@ -11,15 +11,16 @@ Wenn etwas anders aussieht als hier beschrieben: **nichts drücken, Dave Beschei
 1. Handy **voll aufladen** (mindestens 50 %).
 2. Handy einschalten, die Einrichtung durchtippen, **mit dem WLAN verbinden**.
    Kein Google-Konto nötig (überspringen geht).
-3. **Entwickleroptionen einschalten:** Einstellungen → *Über das Telefon* →
-   ganz unten **7-mal auf „Build-Nummer“ tippen**, bis „Du bist jetzt Entwickler“ erscheint.
+3. **Entwickleroptionen einschalten:** Einstellungen → *Über das Smartphone* →
+   ganz unten **7-mal auf „Build-Nummer“ tippen**, bis „Du bist jetzt Entwickler!“ erscheint
+   (hast du eine PIN, fragt das Handy danach).
 4. Einstellungen → *System* → *Entwickleroptionen*:
-   - **„OEM-Entsperrung“ einschalten** (braucht Internet; ist es grau, 1 Stunde
-     am WLAN lassen und noch mal schauen),
-   - **„USB-Debugging“ einschalten**.
+   - **„OEM-Entsperrung“ einschalten**, Frage „OEM-Entsperrung zulassen?“ → **„Aktivieren“**
+     (braucht Internet; ist es grau, 1 Stunde am WLAN lassen und noch mal schauen),
+   - **„USB-Debugging“ einschalten**, Frage „USB-Debugging zulassen?“ → **„OK“**.
 5. Handy mit dem Kabel **an den Laptop** stecken. Laptop bleibt an und am Internet.
-6. Auf dem Handy kommt **„USB-Debugging zulassen?“**: Haken bei
-   **„Von diesem Computer immer zulassen“**, dann **„Zulassen“**.
+6. Auf dem Handy kommt noch einmal **„USB-Debugging zulassen?“** (mit einem langen
+   „Fingerabdruck“): Haken bei **„Von diesem Computer immer zulassen“**, dann **„Erlauben“**.
 7. Dave sagen: **„fertig, Handy hängt dran“**.
 
 ## B. Während der Installation (wir sagen dir Bescheid)
@@ -40,28 +41,37 @@ Wenn etwas anders aussieht als hier beschrieben: **nichts drücken, Dave Beschei
 
 ## C. GrapheneOS einrichten
 
-13. Sprache **Deutsch** wählen, dann *Weiter*.
-14. **WLAN** verbinden. SIM-Karte: wie du magst.
-    **„Wiederherstellen“ / „Restore from backup“: überspringen.**
-15. **Standort**: wie du magst (an oder aus, geht später zu ändern).
-16. **PIN** festlegen (und Fingerabdruck, wenn du willst). PIN gut merken!
-17. **KEIN Konto hinzufügen** (kein Google, keine E-Mail, keine Apps einrichten).
-18. Letzter Bildschirm: Haken bei **„OEM-Entsperrung deaktivieren“** (englisch
-    *„Disable OEM unlocking“*) **drin lassen**. → *Starten*.
-19. **Noch einmal Entwickleroptionen:** Einstellungen → *Über das Telefon* →
+Die Einrichtung von GrapheneOS ist **auf Englisch**, auch nachdem du Deutsch
+gewählt hast (nur die WLAN- und PIN-Seiten sind dann deutsch). Weiter geht es
+immer mit **„Next“** unten rechts (auf den deutschen Seiten **„Weiter“**); „Skip“ heißt überspringen.
+
+13. „Welcome to GrapheneOS“: auf **„English (United States)“** tippen → **Deutsch**
+    wählen (ggf. „Deutschland“), dann **„Next“**.
+14. **WLAN** verbinden.
+15. „Date and time“: passt meist schon → **„Next“**.
+16. „Location services“: wie du magst (an oder aus, geht später zu ändern) → **„Next“**.
+17. **PIN** festlegen (und Fingerabdruck, wenn du willst). PIN gut merken!
+18. „Security preview releases“: Schalter so lassen, wie er ist → **„Next“**.
+19. „Restore apps & data“: **„Skip“** (nicht „Restore“).
+20. „Swipe to navigate your phone“: **„Skip“** (oder „Try it“, wenn du magst).
+21. Letzter Bildschirm „You're all set now!“: Haken bei **„Disable OEM unlocking“**
+    **drin lassen** → **„Start“**.
+    Ein Google-Konto wird nirgends abgefragt. **Bitte auch danach kein Konto und keine Apps hinzufügen**, bis wir „fertig“ sagen.
+22. **Noch einmal Entwickleroptionen:** Einstellungen → *Über das Smartphone* →
     7-mal auf **„Build-Nummer“** → PIN eingeben.
-20. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ an**.
-21. Handy **entsperrt lassen**, am Kabel. „USB-Debugging zulassen?“ →
-    Haken **„Immer zulassen“** → **„Zulassen“**.
-22. Dave sagen: **„fertig, GrapheneOS läuft“**. Wir richten jetzt die Verwaltung ein (ca. 5 Minuten).
+23. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ an** → **„OK“**.
+24. Handy **entsperrt lassen**, am Kabel. „USB-Debugging zulassen?“ →
+    Haken **„Von diesem Computer immer zulassen“** → **„Erlauben“**.
+25. Dave sagen: **„fertig, GrapheneOS läuft“**. Wir richten jetzt die Verwaltung ein (ca. 5 Minuten).
     **Bildschirm an und entsperrt lassen, bis wir „fertig“ sagen** (sperrt sich
     das Handy, bricht die Verbindung zum Laptop ab). Bitte noch kein Konto und keine Apps hinzufügen.
 
 ## D. Zum Schluss (wenn wir sagen „fertig“)
 
 Das Handy sieht dann aus wie ein normales GrapheneOS-Handy mit dem gewohnten
-Startbildschirm. Neu ist nur eine App: **„Headwind MDM“** (unsere Verwaltung).
+Startbildschirm. Neu ist nur eine App: **„MDM Agent“** (unsere Verwaltung). Sie
+kann beim ersten Start kurz eigene Meldungen zeigen; einfach in Ruhe lassen.
 
-23. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ AUS**.
+26. Einstellungen → *System* → *Entwickleroptionen* → **„USB-Debugging“ AUS**.
     (Das ist wichtig für die Sicherheit: so kann niemand per Kabel ins Handy.)
-24. Kabel abziehen. **Fertig!** Jetzt darfst du Apps und Konten einrichten.
+27. Kabel abziehen. **Fertig!** Jetzt darfst du Apps und Konten einrichten.

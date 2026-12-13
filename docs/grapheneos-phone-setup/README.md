@@ -61,26 +61,31 @@ is `PLACEHOLDER`.
 
 | step | command | expect | on failure |
 |---|---|---|---|
-| 1 | `R install to-fastboot` | `adb device authorized`, `phone in fastboot mode` | `unauthorized`: person taps "Immer zulassen" + "Zulassen". No device: cable (data cable, no hub), USB debugging on. Fallback without adb: person powers the phone off, holds **volume down** while pressing power until "Fastboot Mode" |
+| 1 | `R install to-fastboot` | `adb device authorized`, `phone in fastboot mode` | `unauthorized`: person ticks "Von diesem Computer immer zulassen" + taps "Erlauben". No device: cable (data cable, no hub), USB debugging on. Fallback without adb: person powers the phone off, holds **volume down** while pressing power until "Fastboot Mode" |
 | 2 | `R install check` | `product=stallion unlocked=no ... unlock_ability=1`, `check passed` | `OEM unlocking is OFF`: person boots normally (power key on "Start"), connects to Wi-Fi (stock checks carrier lock online), toggles OEM unlocking, then step 1 again. `found 0`: cable / fwupd (the script stops `fwupd.service` and restarts it in cleanup) |
 | 3 | tell the person "jetzt entsperren", then `R install unlock` | `bootloader unlocked (data wiped)` within 300 s | declined or timed out: rerun `unlock`. **Abort point:** before this nothing on the phone changed |
 | 4 | `R install start flash`, then `R install wait flash 300` (repeat until done) | `flashed GrapheneOS <ver>`, `phase=flash exit=0` (~5-10 min) | person must not touch the phone. On error: read the log, rerun `start flash` (unlocked phone with half-flashed images just gets flashed again; the bootloader stays reachable) |
 | 5 | "jetzt sperren", `R install lock` | `bootloader locked` | declined: rerun. Never lock without a successful flash: the script refuses unless `FLASHED` records the staged release AND this phone's fastboot serial |
 | 6 | `R install boot` (refuses unless `unlocked=no`; `boot --unlocked` overrides) | phone boots; yellow screen ID starts with `d8f879d1` (full `d8f879d10419eddc9fcda6280718be763f6bf12299e1f72df3ea8ad8a8eb7f80`) | another ID: stop, do not enroll, reflash after unlocking |
 
-Then the person runs the GrapheneOS setup wizard (sheet part C: no accounts,
-"Disable OEM unlocking" left checked, USB debugging on again, prompt accepted).
+Then the person runs the GrapheneOS setup wizard (sheet part C). Its own
+screens are English only (GrapheneOS SetupWizard2 ships no translations; Wi-Fi
+and PIN pages are Settings and follow the language): Welcome (language) ->
+Wi-Fi -> Date and time -> Location services -> PIN/fingerprint -> Security
+preview releases (Updater) -> Restore apps & data (Skip) -> Swipe gestures
+(Skip) -> "You're all set now!" with "Disable OEM unlocking" checked -> Start.
+There is no account step. Then USB debugging on again, prompt accepted.
 
 ## 2. Enrollment (person says "fertig, GrapheneOS läuft")
 
 | step | command | expect | on failure |
 |---|---|---|---|
-| 1 | `R enroll preflight` | `screen stays on while on USB`, `device=stallion`, `verifiedbootstate=yellow flash.locked=1`, `dpm list-owners: no owners`, `no owner, no accounts, one user` | an account was added: person removes it (Settings > Passwords & accounts); if that fails, factory reset and redo the wizard (no reinstall needed). Extra user/private space: remove it |
+| 1 | `R enroll preflight` | `screen stays on while on USB`, `device=stallion`, `verifiedbootstate=yellow flash.locked=1`, `dpm list-owners: no owners` (Android 17 prints nothing: `<empty>`), `no owner, no accounts, one user` | an account was added: person removes it (Settings > Passwords & accounts); if that fails, factory reset and redo the wizard (no reinstall needed). Extra user/private space: remove it |
 | 2 | `R enroll fetch` | `sha256 <x>`, `signed by <cert>` | hash or cert mismatch: STOP, the published APK is not ours |
 | 3 | `R enroll install` | `sha256 <x>`, `signed by <cert>` (verified again), `installed <version>` | mismatch: STOP, as in step 2 |
 | 4 | `R enroll owner` | `Device Owner ... com.hmdm.launcher` in list-owners | "already some accounts": back to step 1; "not allowed ... already provisioned": factory reset needed (wizard again) |
-| 5 | `R enroll configure` | `agent started` | the agent reads `hmdm_init.json` (server URL + device number) from its external files dir or `Download/` on first start while its device id is empty; if it still shows its own "enter device id" screen, the person types the device number there |
-| 6 | `R enroll verify` | device owner, agent running, recent `HeadwindMDM` log lines, `screen timeout back to normal`; device shows online on the server | |
+| 5 | `R enroll configure` | `agent started`, `agent got its configuration from the server` (waits up to 120 s) | `server refused the agent`: device number not registered on the server, or the APK's request signature differs from the server's. `cannot reach`: phone offline or server down (the agent keeps retrying; rerun `verify` later). The agent reads `hmdm_init.json` (server URL + device number) from `Download/` on first start while its device id is empty |
+| 6 | `R enroll verify` | device owner, agent running, `last server contact: configuration updated`, `home screen app:` not the agent, `screen timeout back to normal`; device shows on the server (lastUpdate set) | |
 | 7 | `R install cleanup` | adb unit stopped, fwupd restarted | |
 
 GrapheneOS's USB-C port default is "charging-only when locked": a screen lock
@@ -125,9 +130,26 @@ Tested without a phone on the laptop: tools (adb 1.0.41 / 37.0.3,
 fastboot 37.0.3-16887417, empty device lists, adb unit survives the ssh
 session), `prepare` end to end with signature verification (and its rerun:
 skips the download, verifies again), `enroll fetch` refusing placeholders,
-exit status through the hops, cleanup. `enroll fetch` verification (sha256 +
-signer digest, both mismatch cases) tested on the operator host with a
-third-party signed APK. Not tested:
-every phase that needs the phone (fastboot getvar output parsing,
-unlock/lock polling, flash-all, adb enrollment, the agent picking up
-`hmdm_init.json`).
+exit status through the hops, cleanup.
+
+Enrollment end to end on a headless AOSP emulator (Android 17 `default`
+x86_64 image, no Google services, fresh `-wipe-data`): preflight, fetch
+(sha256 + signer), install, owner, configure, verify, and reruns
+(idempotent), with upstream hmdm-android 6.42 (not our build) against a local
+Headwind server where the device number was registered: the agent read
+`hmdm_init.json`, got its configuration and appeared on the server
+(`lastUpdate` set); GrapheneOS's launcher stayed the home app. The
+emulator has no bootloader, so preflight ran with `GOS_EMULATOR_TEST=1`,
+which skips only the device/fingerprint/verified-boot checks (and lets
+configure accept plain http) and refuses to run unless `ro.boot.qemu=1`.
+gos-install.sh's control flow ran against a fake `fastboot`/`adb` (getvar
+product/unlocked/serialno, get_unlock_ability 0/1, confirmation accepted,
+declined, confirmed after fastboot returned an error, wrong product, no
+device, flash-all success/failure, lock on another serial, boot refused while
+unlocked). The wizard screens of sheet part C were checked against the
+GrapheneOS SetupWizard2 / Updater / Settings / SystemUI sources (branch 17),
+not on a GrapheneOS build (an emulator build needs ~300 GB and hours).
+
+Not testable without the phone: the real bootloader (fastboot output on a
+Pixel 10a, the unlock/lock screens, flash-all, the yellow boot screen),
+verified-boot props on GrapheneOS, and our own signed agent build.

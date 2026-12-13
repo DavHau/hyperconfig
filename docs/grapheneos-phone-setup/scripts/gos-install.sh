@@ -162,7 +162,7 @@ phase_flash() {
 phase_lock() {
   need_one_fastboot
   local fver fserial serial
-  read -r fver fserial < "$GOS_DIR/FLASHED" 2>/dev/null || true
+  read -r fver fserial 2>/dev/null < "$GOS_DIR/FLASHED" || true
   [ -n "${fver:-}" ] && [ "$fver" = "$(current_release)" ] || die "no successful flash recorded (run: flash); locking stock firmware would be pointless"
   serial=$(fb_var serialno)
   [ -n "${fserial:-}" ] && [ "$serial" = "$fserial" ] || die "phone serial '$serial' is not the one flashed ('${fserial:-}'): rerun flash on this phone"

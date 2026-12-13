@@ -35,8 +35,10 @@ HERE=$(dirname "$SELF")
 
 AGENT_APK_URL="" AGENT_APK_SHA256="" AGENT_CERT_SHA256="" MDM_BASE_URL="" MDM_DEVICE_ID=""
 AGENT_COMPONENT=com.hmdm.launcher/.AdminReceiver
+_emu=${GOS_EMULATOR_TEST:-}
 # shellcheck source=/dev/null
 [ -f "$HERE/enroll.env" ] && . "$HERE/enroll.env"
+GOS_EMULATOR_TEST=$_emu   # emulator test flag: process env only, never from enroll.env
 AGENT_PKG=${AGENT_COMPONENT%%/*}
 APK=$GOS_DIR/agent.apk
 
@@ -80,17 +82,30 @@ phase_preflight() {
   local fp owners users accts
   fp=$(adb_sh getprop ro.build.fingerprint)
   echo "    model=$(adb_sh getprop ro.product.model) device=$(adb_sh getprop ro.product.device) build=$fp"
-  [ "$(adb_sh getprop ro.product.device)" = "$GOS_DEVICE" ] || die "not a $GOS_DEVICE"
-  case "$fp" in google/"$GOS_DEVICE"/*) ;; *) warn "unusual build fingerprint: $fp";; esac
   # locked + GrapheneOS key = yellow (green is stock, orange is unlocked)
   local vbs; vbs=$(adb_sh getprop ro.boot.verifiedbootstate)
   echo "    verifiedbootstate=$vbs flash.locked=$(adb_sh getprop ro.boot.flash.locked)"
-  [ "$vbs" = yellow ] || die "verifiedbootstate=$vbs, expected yellow (GrapheneOS, locked)"
-  [ "$(adb_sh getprop ro.boot.flash.locked)" = 1 ] || die "bootloader is not locked: finish gos-install.sh lock first"
+  if [ "${GOS_EMULATOR_TEST:-}" = 1 ]; then
+    # test runs on an AOSP emulator only: it has no bootloader, no verified
+    # boot state and another device name. Refused on anything but an emulator.
+    [ "$(adb_sh getprop ro.boot.qemu)" = 1 ] || die "GOS_EMULATOR_TEST=1 on a device that is not an emulator"
+    warn "GOS_EMULATOR_TEST=1: device, fingerprint and verified-boot checks SKIPPED (emulator)"
+  else
+    [ "$(adb_sh getprop ro.product.device)" = "$GOS_DEVICE" ] || die "not a $GOS_DEVICE"
+    case "$fp" in google/"$GOS_DEVICE"/*) ;; *) warn "unusual build fingerprint: $fp";; esac
+    [ "$vbs" = yellow ] || die "verifiedbootstate=$vbs, expected yellow (GrapheneOS, locked)"
+    [ "$(adb_sh getprop ro.boot.flash.locked)" = 1 ] || die "bootloader is not locked: finish gos-install.sh lock first"
+  fi
   owners=$(adb_sh dpm list-owners)
-  echo "    dpm list-owners: $owners"
-  if adb_sh dpm list-owners | grep -q "$AGENT_PKG"; then ok "our agent already owns the device"; return 0; fi
-  echo "$owners" | grep -qi 'no owners' || die "a device/profile owner already exists"
+  echo "    dpm list-owners: ${owners:-<empty>}"
+  if echo "$owners" | grep -q "$AGENT_PKG"; then ok "our agent already owns the device"; return 0; fi
+  # "no owners" (Android 16), nothing at all (Android 17), else
+  # "N owner(s):" + "User  0: admin=...,DeviceOwner" lines
+  case "$owners" in
+    ""|"no owners") ;;
+    *admin=*) die "a device/profile owner already exists" ;;
+    *) die "unexpected dpm list-owners output: $owners" ;;
+  esac
   users=$(adb_sh pm list users | grep -c 'UserInfo{' || true)
   [ "$users" = 1 ] || die "$users users on the phone; set-device-owner needs exactly one (remove extra users/private space)"
   accts=$(adb_sh dumpsys account | sed -n 's/^ *Accounts: *\([0-9]*\).*/\1/p' | head -n1)
@@ -157,8 +172,13 @@ phase_configure() {
   # both go into the JSON unescaped: allow only values that need no escaping
   [[ "$MDM_DEVICE_ID" =~ ^[A-Za-z0-9._-]+$ ]] || die "MDM_DEVICE_ID '$MDM_DEVICE_ID': only A-Z a-z 0-9 . _ - allowed"
   local url_re='^https://[^"\[:space:][:cntrl:]]+$'   # in a bracket expression \ is a literal backslash
+  # emulator test only: a local plain-http test server (gated on ro.boot.qemu below)
+  [ "${GOS_EMULATOR_TEST:-}" = 1 ] && url_re='^https?://[^"\[:space:][:cntrl:]]+$'
   [[ "$MDM_BASE_URL" =~ $url_re ]] || die "MDM_BASE_URL '$MDM_BASE_URL': must start with https:// and hold no quote, backslash, space or control char"
   wait_adb_authorized 60
+  if [ "${GOS_EMULATOR_TEST:-}" = 1 ]; then
+    [ "$(adb_sh getprop ro.boot.qemu)" = 1 ] || die "GOS_EMULATOR_TEST=1 on a device that is not an emulator"
+  fi
   stay_awake
   # Download/hmdm_init.json is removed on any exit, also when a step below
   # dies: the EXIT trap on_exit (set for every phase) keys on INIT_PUSHED
@@ -176,12 +196,40 @@ phase_configure() {
   # (the agent auto-grants it to itself as device owner too; this makes sure
   # it is in place before the first start). Must precede `am start`.
   adb_sh appops set "$AGENT_PKG" MANAGE_EXTERNAL_STORAGE allow || warn "appops MANAGE_EXTERNAL_STORAGE"
+  # only this start's log lines count (device clock, logcat -T epoch form)
+  LOG_SINCE="$(adb_sh date +%s).000"
   adb_sh am start -W -n "$AGENT_PKG/.ui.MainActivity" >/dev/null || die "start agent"
   local t=0
   until adb_sh pidof "$AGENT_PKG" >/dev/null; do [ "$t" -ge 30 ] && die "agent not running"; sleep 1; t=$((t + 1)); done
-  ok "agent started; give it ~30s to register"
-  timeout 60 bash -c "until '$ADB' logcat -d -s HeadwindMDM:V | grep -q -i 'config\|device id\|server'; do sleep 1; done" || true
+  ok "agent started"
+  # the agent logs (tag HeadwindMDM) "Configuration updated" once the server
+  # answered, "Failed to update config: server error" (unknown number, bad
+  # signature) or "...: network error" (server unreachable; it retries)
+  say "waiting for the agent's first contact with $MDM_BASE_URL (up to 120 s)"
+  local res=""
+  t=0
+  while [ "$t" -lt 120 ]; do
+    res=$(agent_config_result) || res=""
+    case "$res" in updated|"server error") break ;; esac
+    sleep 1; t=$((t + 1))
+  done
   adb_sh rm -f /sdcard/Download/hmdm_init.json
+  case "$res" in
+    updated) ok "agent got its configuration from the server (device $MDM_DEVICE_ID)" ;;
+    "server error") die "server refused the agent (device number '$MDM_DEVICE_ID' unknown on the server, or request signature mismatch)" ;;
+    "network error") die "agent cannot reach $MDM_BASE_URL (network error; it keeps retrying: phone online? server up?). Rerun: verify" ;;
+    *) die "no configuration result from the agent within 120 s (screen shows its own dialog? take a screenshot)" ;;
+  esac
+}
+
+# last config outcome in the agent log since $LOG_SINCE (default: whole
+# buffer): updated | server error | network error | ""
+LOG_SINCE=""
+agent_config_result() {
+  local since=(); [ -n "$LOG_SINCE" ] && since=(-T "$LOG_SINCE")
+  "$ADB" logcat -d "${since[@]}" -s HeadwindMDM:V </dev/null | tr -d '\r' \
+    | sed -n 's/.*\(Configuration updated\).*/updated/p; s/.*Failed to update config: \(server error\|network error\).*/\1/p' \
+    | tail -n1
 }
 
 phase_verify() {
@@ -192,6 +240,17 @@ phase_verify() {
   echo "    $owners"
   echo "$owners" | grep -q "$AGENT_PKG" || die "agent is not device owner"
   if adb_sh pidof "$AGENT_PKG" >/dev/null; then ok "agent running"; else warn "agent not running"; fi
+  local res; res=$(agent_config_result) || res=""
+  case "$res" in
+    updated) ok "agent's last server contact: configuration updated" ;;
+    "") warn "no config result in the (rotating) log buffer: check the device on the server" ;;
+    "network error") warn "agent's last server contact: network error (offline? it retries; check the device on the server)" ;;
+    *) die "agent's last server contact: $res (see log lines below / server)" ;;
+  esac
+  # the agent must not take over the home screen (GrapheneOS launcher stays)
+  local home; home=$(adb_sh cmd package resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN | tail -n1)
+  echo "    home screen app: $home"
+  case "$home" in "$AGENT_PKG"/*) warn "the agent is the home screen app (server configuration runs it as launcher)";; esac
   echo "    last agent log lines:"
   "$ADB" logcat -d -s HeadwindMDM:V | tail -n 15 | sed 's/^/      /' || true
   ok "device owner = $AGENT_COMPONENT; check the device on the server (online, number $MDM_DEVICE_ID)"
