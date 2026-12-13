@@ -8,8 +8,8 @@
 #     follows upstream's releases, ../infra-space/inputs-bump/pins.json).
 #     Its network is pasta: every packet the container sends to the world
 #     leaves from a socket of uid `webtor` on this host.
-#   - Egress: uid `webtor` is Mullvad-tunneled (../mullvad-egress: uid
-#     rules, kill switch on the uplink), so torrent peers, trackers, DHT
+#   - Egress: uid `webtor` is Mullvad-tunneled on the crawler tunnel
+#     (../mullvad-egress `crawler`: uid rules, kill switch on the uplink), so torrent peers, trackers, DHT
 #     and HTTP fetches leave from Mullvad's exit or not at all. Off the
 #     tunnel the `webtor-egress` nftables table below refuses the uid
 #     everything (LAN, meshes, this host's loopback, which pasta maps as
@@ -52,6 +52,9 @@
 }:
 let
   cfg = config.hyper.webtor;
+  egress = config.hyper.mullvadEgress;
+  # The crawler tunnel's interface (wg-mullvad until a machine sets one).
+  tunnelIface = egress.tunnels.${egress.crawler}.interface;
   user = "webtor";
   uid = 1227; # ../vault-ids.nix ladder
   # Container uids 1..65535 (postgres, nginx, ... inside) on the host;
@@ -378,12 +381,16 @@ in
       '';
     };
 
-    # Egress: Mullvad only (uid rules + kill switch), the tunnel's DNS,
-    # restarted on an exit change (torrent peers learned the old one).
+    # Egress: Mullvad only (uid rules + kill switch) on the crawler tunnel
+    # (hyper.mullvadEgress.crawler, like bitmagnet and tribler: its packet
+    # rate must not get the default tunnel's key refused), the tunnels'
+    # DNS, restarted on an exit change (torrent peers learned the old one).
     hyper.mullvadEgress = {
-      users = [ user ];
+      tunnels.${egress.crawler} = {
+        users = [ user ];
+        restartOnExitChange = [ unit ];
+      };
       dns.services = [ unit ];
-      restartOnExitChange = [ unit ];
     };
     # Off the tunnel, uid webtor (pasta's sockets: everything the
     # container sends) gets nothing but the tunnel's resolver and the
@@ -396,7 +403,7 @@ in
           meta skuid ${toString uid} jump webtor
         }
         chain webtor {
-          oifname "wg-mullvad" accept
+          oifname "${tunnelIface}" accept
           ct state established,related accept
           ip daddr 127.0.0.153 meta l4proto { tcp, udp } th dport 53 accept
           meta l4proto tcp reject with tcp reset

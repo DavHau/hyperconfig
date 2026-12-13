@@ -43,8 +43,12 @@ jq -e '.ipv4_address and .ipv6_address' <<<"$device" >/dev/null
 # Storing failed: give the slot back rather than leave an unknown device.
 trap 'curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null || true' ERR
 export CLAN_NO_COMMIT=1
-printf '%s' "$key" | clan vars set "$machine" "$gen/privateKey"
+# The public value first: it lands in this repo, not in the secrets store.
+# A clan wrapper that syncs the store before each run (infra-space's)
+# refuses to run on a store left dirty by an uncommitted earlier set.
 jq -c '{id, name, pubkey, ipv4_address, ipv6_address}' <<<"$device" |
   clan vars set "$machine" "$gen/device"
+printf '%s' "$key" | clan vars set "$machine" "$gen/privateKey"
 trap - ERR
 echo "registered Mullvad device '$(jq -r .name <<<"$device")' for $machine ($gen)"
+echo "commit (and push) the secrets store's new $gen/privateKey, and this repo's vars/per-machine/$machine/$gen" >&2

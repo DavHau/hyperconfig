@@ -213,6 +213,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - luks-tang: modules/nixos/luks-unlock/default.nix
 - maker-1: machines/edi/reverse-proxy-maker.nix
 - mullvad-egress: modules/nixos/mullvad-egress/default.nix
+- mullvad-egress-crawler: modules/nixos/mullvad-egress/default.nix
 - nextcloud-admin: machines/bam/nextcloud.nix
 - nix-cache-${instanceName}: modules/clan/nix-cache/default.nix
 - nix-ssh-client: modules/nixos/nix-ssh-client.nix
