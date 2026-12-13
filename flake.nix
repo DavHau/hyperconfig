@@ -306,6 +306,11 @@
           comet-native = import ./modules/nixos/comet/native-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som's Thai subtitle add-on: stub OpenSubtitles + LLM, list within
+          # 2 s, partial then complete .srt, cache, front and egress rules.
+          subtitle-ai = import ./modules/nixos/subtitle-ai/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Tribler front: read/search allowlist, server-side API key.
           tribler = import ./modules/nixos/tribler/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

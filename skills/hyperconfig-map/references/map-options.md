@@ -26,7 +26,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
+- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -97,6 +97,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.spaces: modules/nixos/spaces/default.nix, modules/nixos/spaces/usb-ports.nix
 - hyper.spacesClient: modules/nixos/spaces/client.nix
 - hyper.spacesHomeDataset: modules/nixos/spaces/default.nix
+- hyper.subtitleAi: modules/nixos/subtitle-ai/default.nix
 - hyper.tangClient: modules/nixos/tang-client.nix
 - hyper.tangServer: modules/nixos/tang-server.nix
 - hyper.teamclaudeGateway.clientKeys: modules/nixos/teamclaude-gateway/default.nix
@@ -140,7 +141,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/webtor/native-test.nix
+- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/native-test.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
@@ -238,6 +239,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - router-playa-isp: modules/nixos/router-playa-isp.nix
 - sbox-age: modules/nixos/sbox-age.nix
 - storagebox: modules/nixos/storagebox.nix
+- subtitle-ai-addon: modules/nixos/subtitle-ai/default.nix
 - tang: modules/nixos/tang-server.nix
 - teamclaude-api-key: modules/nixos/provider-keys.nix
 - tribler-api: modules/nixos/tribler/default.nix

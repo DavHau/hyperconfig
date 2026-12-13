@@ -15,7 +15,13 @@ settings mode.
 Catalogs/metadata: Nuvio's default Cinemeta add-on (browse, search,
 posters). Subtitles: Nuvio's default OpenSubtitles v3 add-on; the
 player's Subtitles button lists them per language; preferred subtitle
-language is set to German (Settings > Playback).
+language is set to German (Settings > Playback). Thai subtitles: the
+`AI Subtitles (Thai)` add-on (`modules/nixos/subtitle-ai`), installed from
+`https://subtitles.davhau.com/token/<token>/manifest.json` (token: `clan
+vars get som subtitle-ai-addon/token`); its `Thai (AI)` entry is
+translated from the English OpenSubtitles file when playback starts
+(about a minute for a whole film). If it shows "re-select this
+subtitle", pick another track and then `Thai (AI)` again.
 
 ## The two add-ons
 

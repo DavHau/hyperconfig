@@ -8,6 +8,7 @@
 {
   bitmagnet = "bitmagnet.davhau.com";
   headwind-mdm = "mdm.davhau.com";
+  subtitle-ai = "subtitles.davhau.com";
   tribler = "tribler.davhau.com";
   webtor = "webtor.davhau.com";
 }

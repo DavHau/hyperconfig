@@ -4,14 +4,18 @@
 # library (/pgdata, /storage) is backed up, the download cache is not.
 # Comet (../../modules/nixos/comet): the same bitmagnet as a LAN add-on
 # answering torrent streams the TV's own engine plays (docs/nuvio-tv.md).
+# subtitle-ai (../../modules/nixos/subtitle-ai): Thai subtitles for both,
+# translated on the fly from the English OpenSubtitles file.
 { config, ... }:
 {
   imports = [
     ../../modules/nixos/webtor
     ../../modules/nixos/comet
+    ../../modules/nixos/subtitle-ai
   ];
 
   hyper.comet.enable = true;
+  hyper.subtitleAi.enable = true;
 
   hyper.webtor = {
     enable = true;

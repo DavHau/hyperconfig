@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subtitle-ai"
+version = "1.0.0"
+description = "Stremio subtitles add-on: Thai subtitles translated on the fly by an LLM"
+requires-python = ">=3.11"
+dependencies = ["aiohttp", "pythainlp"]
+
+[project.scripts]
+subtitle-ai = "subtitle_ai.server:main"
+subtitle-ai-translate = "subtitle_ai.cli:main"
+
+[tool.setuptools]
+packages = ["subtitle_ai"]

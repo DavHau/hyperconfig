@@ -124,7 +124,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/opengl.nix — Enables hardware.graphics and installs OpenCL tools (ocl-icd, clinfo). <- m/dave.nix
 - modules/nixos/packages.nix — Dave's desktop package set (./dave.nix): <- m/dave.nix
 - modules/nixos/pi-agent.nix — The `pi` agent, split out of the former pi.nix when the patched-omp wrappers were dropped in favour of afk (./afk.nix). <- m/dave.nix
-- modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix
+- modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix, m/subtitle-ai/default.nix
 - modules/nixos/pinentry.nix — Curses pinentry (pinentry-curses). <- m/bitwarden.nix
 - modules/nixos/powersave-panel-refresh.nix — Drop the built-in laptop panel (eDP-*) to its lowest refresh rate at the current resolution while power-profiles-daemon… <- amy
 - modules/nixos/printing.nix — CUPS printing, with debug logging. <- m/dave.nix
@@ -317,10 +317,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/security-jobs/collect.sh — sec-collect: read-only collectors of the security nights (../security-jobs.nix), a plain helper the infra agent runs it… <- m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/security-jobs/cve_feeds.py — !/usr/bin/env python3 <- m/infra-space/security-jobs.nix
 - modules/nixos/ipv4-forward-slots-test/default.nix — ../ipv4-forward.nix with a container slot behind it (hyperhermes' nixosModules.container-slots), set up as on som: <- flake.nix
-- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/comet/native-test.nix, m/headwind-mdm/default.nix, m/tribler/default.nix, m/webtor/default.nix, m/webtor/native-test.nix
+- modules/nixos/lan-front/default.nix — LAN fronts for som's self-hosted web services (bitmagnet, tribler, ...): <- m/bitmagnet/default.nix, m/comet/default.nix, m/comet/native-test.nix, m/headwind-mdm/default.nix, m/subtitle-ai/default.nix, m/subtitle-ai/test.nix, m/tribler/default.nix, m/webtor/default.nix, +1
 - modules/nixos/lan-front/public-hosts.nix — The public names of hyper.lanFront sites (./default.nix), as plain data because two evaluations need it: <- modules/flake-parts/nixosConfigurations.nix, m/lan-front/default.nix
-- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
-- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/test-stubs.nix — Stubs for the lan-front container tests (../bitmagnet/test.nix, ../tribler/test.nix): <- m/bitmagnet/test.nix, m/headwind-mdm/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- modules/nixos/lan-front/vhosts.nix — The nginx side of a lan-front site (./default.nix), as a plain function so the tests (../bitmagnet/test.nix, ../tribler… <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/headwind-mdm/test.nix, m/lan-front/default.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1
 - modules/nixos/luks-unlock/agent.sh — Answer systemd-cryptsetup's passphrase request with the key from Tang. <- m/luks-unlock/default.nix
 - modules/nixos/luks-unlock/default.nix — Encrypted LUKS root, key held by clan, unlockable three ways: <- vit
 - modules/nixos/luks-unlock/unlock.sh — Answer systemd-cryptsetup's pending passphrase request with stdin. <- m/luks-unlock/default.nix
@@ -465,6 +465,18 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix
 - modules/nixos/spaces/forge-prs-skill/SKILL.md — > <- m/spaces/forges.nix
 - modules/nixos/spaces/publish-skill/SKILL.md — >
+- modules/nixos/subtitle-ai/default.nix — subtitle-ai: a Stremio/Nuvio subtitles add-on that makes Thai subtitles on the fly by translating the English OpenSubti… <- machines/som/webtor.nix, m/subtitle-ai/test.nix
+- modules/nixos/subtitle-ai/front.nix — nginx locations of the subtitle-ai add-on for ../lan-front (a plain function, so ./test.nix renders exactly what som se… <- m/subtitle-ai/default.nix
+- modules/nixos/subtitle-ai/package.nix — The add-on's Python package (./app) and PyThaiNLP, which nixpkgs lacks (5.4.1 from PyPI, Apache-2.0; <- m/subtitle-ai/default.nix
+- modules/nixos/subtitle-ai/test.nix — subtitle-ai (./default.nix) in a VM (checks.x86_64-linux.subtitle-ai): <- flake.nix, m/subtitle-ai/default.nix
+- modules/nixos/subtitle-ai/app/subtitle_ai/__init__.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/cli.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/jobs.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/server.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/sources.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/srt.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/thai.py — -
+- modules/nixos/subtitle-ai/app/subtitle_ai/translate.py — -
 - modules/nixos/teamclaude-gateway/default.nix — TeamClaude: pooled Claude subscription gateway at https://teamclaude.davhau.com/, after project-zero's pubproxy01 setup… <- som
 - modules/nixos/teamclaude-gateway/metrics.nix — Pushes TeamClaude usage to Mimir for the "TeamClaude usage" dashboard (../monitoring-teamclaude on the monitoring serve… <- m/teamclaude-gateway/default.nix
 - modules/nixos/telegram-send/default.nix — edi's side of infra-space's morning brief (../infra-space/decisions.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/decisions.nix, m/infra-space/default.nix
@@ -606,7 +618,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
-- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/comet/native-test.nix, m/comet/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…
