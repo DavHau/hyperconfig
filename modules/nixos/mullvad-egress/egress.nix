@@ -42,7 +42,13 @@
 # kernel and has networkd reconfigure the link if one is missing.
 #
 # Failover (./failover.sh, every 2 min, per tunnel): no handshake for 5 min
-# moves the peer to the next relay. Once that relay answers it restarts,
+# moves the peer on, trying the other relays 15 s each in one run: those
+# not recently dead for this tunnel's key first (Mullvad refuses a key
+# per relay), the one another tunnel is on last. The relay last seen
+# answering is saved (/var/lib/mullvad-egress[-<name>]-failover/relay)
+# and put back after every networkd start (failover-restore), which
+# would otherwise reset the peer to the .netdev's relays[0] at every
+# deploy. Once a new relay answers it restarts,
 # on the tunnel that carries it, the tunnel's resolver (unbound keeps the
 # dead path's upstream marked down for minutes) and the units in
 # `restartOnExitChange`: software that learned its network from the old
@@ -161,6 +167,8 @@ let
       pkgs.coreutils
       pkgs.wireguard-tools
       pkgs.gawk
+      pkgs.gnugrep
+      pkgs.util-linux
       config.systemd.package
     ];
     text = builtins.readFile ./failover.sh;
@@ -202,7 +210,7 @@ let
     };
     relays = lib.mkOption {
       type = lib.types.nonEmptyListOf relayType;
-      description = "Relays in failover order; the first is used at boot.";
+      description = "Relays in failover order; the first is the .netdev's, used until the failover has seen one answer (then the saved one, put back after every networkd start).";
     };
     sources = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -283,6 +291,30 @@ let
       restartUnits =
         lib.optional (name == "default" && config.systemd.services ? mullvad-egress-dns) "mullvad-egress-dns"
         ++ t.restartOnExitChange;
+
+      # ./failover.sh's two modes share the state directory: the relay
+      # last seen answering and the relays recently dead for this key.
+      failoverCmd =
+        mode:
+        lib.escapeShellArgs (
+          [
+            (lib.getExe failover)
+            mode
+            iface
+            (lib.concatMapStringsSep " " (u: "${u}.service") restartUnits)
+            # the other tunnels' current relays are tried last (F5: two
+            # tunnels on one relay only if nothing else answers)
+            (lib.concatStringsSep " " (lib.remove iface cfg.interfaces))
+          ]
+          ++ lib.concatMap (r: [
+            r.publicKey
+            r.endpoint
+          ]) t.relays
+        );
+      failoverService = {
+        Type = "oneshot";
+        StateDirectory = unit "failover";
+      };
     in
     {
         assertions = [
@@ -476,24 +508,26 @@ let
         ${unit "failover"} = {
           description = "Switch the Mullvad tunnel ${iface} to the next relay when the current one is dead";
           after = [ "systemd-networkd.service" ];
-          serviceConfig = {
-            Type = "oneshot";
+          serviceConfig = failoverService // {
             # its restart marker (./failover.sh), kept between runs
             RuntimeDirectory = unit "failover";
             RuntimeDirectoryPreserve = "yes";
-            # up to 60 s waiting for the new relay, then the restarts
+            # up to 15 s per relay, then the restarts
             TimeoutStartSec = "5min";
-            ExecStart = lib.escapeShellArgs (
-              [
-                (lib.getExe failover)
-                iface
-                (lib.concatMapStringsSep " " (u: "${u}.service") restartUnits)
-              ]
-              ++ lib.concatMap (r: [
-                r.publicKey
-                r.endpoint
-              ]) t.relays
-            );
+            ExecStart = failoverCmd "check";
+          };
+        };
+        # networkd puts the .netdev's peer (relays[0]) back at every start
+        # (boot, deploys); this puts back the relay the failover last saw
+        # answer (./failover.sh restore), as rules-check runs after it.
+        ${unit "failover-restore"} = {
+          description = "Put the Mullvad tunnel ${iface} back on its last live relay after networkd starts";
+          after = [ "systemd-networkd.service" ];
+          wantedBy = [ "systemd-networkd.service" ];
+          serviceConfig = failoverService // {
+            # 10 s for networkd's peer, after a check run holding the lock
+            TimeoutStartSec = "3min";
+            ExecStart = failoverCmd "restore";
           };
         };
         };

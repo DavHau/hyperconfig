@@ -38,10 +38,19 @@ device=$(jq -n --arg k "$(wg pubkey <<<"$key")" '{pubkey: $k, hijack_dns: false}
   curl_api -H @<(auth) -d @- "$api/accounts/v1/devices") ||
   { echo "registration failed (all five device slots used?): $device" >&2; exit 1; }
 device_id=$(jq -er .id <<<"$device")
+# From here on any failure or interruption gives the slot back and drops
+# the device var a partial run wrote, rather than leave an unknown device
+# (and a var that makes the next run refuse).
+cleanup() {
+  trap - ERR INT TERM
+  echo "registration incomplete: revoking the new device" >&2
+  curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null || true
+  rm -f "vars/per-machine/$machine/$gen/device/value"
+  rmdir "vars/per-machine/$machine/$gen/device" "vars/per-machine/$machine/$gen" 2>/dev/null || true
+}
+trap 'cleanup; exit 1' ERR INT TERM
 jq -e '.ipv4_address and .ipv6_address' <<<"$device" >/dev/null
 
-# Storing failed: give the slot back rather than leave an unknown device.
-trap 'curl_api -X DELETE -H @<(auth) "$api/accounts/v1/devices/$device_id" >/dev/null || true' ERR
 export CLAN_NO_COMMIT=1
 # The public value first: it lands in this repo, not in the secrets store.
 # A clan wrapper that syncs the store before each run (infra-space's)
@@ -49,6 +58,6 @@ export CLAN_NO_COMMIT=1
 jq -c '{id, name, pubkey, ipv4_address, ipv6_address}' <<<"$device" |
   clan vars set "$machine" "$gen/device"
 printf '%s' "$key" | clan vars set "$machine" "$gen/privateKey"
-trap - ERR
+trap - ERR INT TERM
 echo "registered Mullvad device '$(jq -r .name <<<"$device")' for $machine ($gen)"
 echo "commit (and push) the secrets store's new $gen/privateKey, and this repo's vars/per-machine/$machine/$gen" >&2

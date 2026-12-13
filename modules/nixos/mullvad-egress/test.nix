@@ -364,10 +364,10 @@ pkgs.testers.runNixOSTest {
             raise AssertionError(f"{user} {url}: curl exited {rc}: {out}")
         return out.strip()
 
-    def refused(user, url):
+    def refused(user, url, opts=""):
         # 7 = could not connect; 28 would be a timeout, i.e. packets sent somewhere.
-        rc = client.execute(f"runuser -u {user} -- curl -sS --max-time 5 '{url}'")[0]
-        assert rc == 7, f"{user} {url}: curl exited {rc}, expected an immediate refusal"
+        rc, out = client.execute(f"runuser -u {user} -- curl -sS --max-time 5 {opts} '{url}' 2>&1")
+        assert rc == 7, f"{user} {opts} {url}: curl exited {rc}, expected an immediate refusal: {out}"
 
     public = ["http://203.0.113.10/", "http://[2001:db8:ff::10]/"]
 
@@ -469,6 +469,10 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds("nsenter -t $(systemctl show -p MainPID --value crawler.service) -m -S 1214 -G 100 -- getent ahostsv4 ${marker} | grep -q '^203.0.113.53 '", timeout=30)
         refused_dig = client.execute("runuser -u crawler -- dig +short +time=3 +tries=1 @127.0.0.53 ${marker} 2>&1")
         assert refused_dig[0] != 0 and "198.51.100.53" not in refused_dig[1], refused_dig
+        # a socket bound to the other tunnel's interface is refused, both ways
+        for url in public:
+            refused("crawler", url, "--interface wg-mullvad")
+            refused("tunneled", url, "--interface wg-mv-crawler")
 
     with subtest("kill switch per tunnel: the crawler tunnel down cuts only its uid"):
         client.succeed("ip link set wg-mv-crawler down")
@@ -672,9 +676,19 @@ pkgs.testers.runNixOSTest {
         assert status == "0" and "missing" not in log, f"{status}: {log}"
         after = client.succeed("ip rule; ip -6 rule")
         assert sorted(after.splitlines()) == sorted(expected.splitlines()), f"{expected}\n->\n{after}"
-        # (a networkd restart, unlike a reconfigure, re-applies the .netdev:
-        # relays[0] again until the failover timer moves on; logged only)
-        print(client.succeed("wg show wg-mullvad endpoints"))
+        # A networkd restart, unlike a reconfigure, re-applies the .netdev
+        # (relays[0]); mullvad-egress-*-failover-restore puts back the
+        # relay each tunnel's failover last saw answer.
+        crawler_live = "${relayPub}\t192.0.2.2:51820"
+        try:
+            client.wait_until_succeeds(f"test \"$(wg show wg-mullvad endpoints)\" = '{live}'", timeout=30)
+            client.wait_until_succeeds(f"test \"$(wg show wg-mv-crawler endpoints)\" = '{crawler_live}'", timeout=30)
+        except Exception:
+            print(client.execute("wg show; cat /var/lib/mullvad-egress-failover/relay /var/lib/mullvad-egress-crawler-failover/relay; journalctl -u mullvad-egress-failover-restore -u mullvad-egress-crawler-failover-restore --no-pager")[1])
+            raise
+        rlog = client.succeed("journalctl -u mullvad-egress-failover-restore --no-pager -o cat")
+        print(rlog)
+        client.wait_until_succeeds("runuser -u tunneled -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.2", timeout=30)
 
     with subtest("rules check: a rule networkd does not restore fails the unit"):
         # The same unit (hardening included), pointed at a rule networkd
@@ -714,8 +728,8 @@ pkgs.testers.runNixOSTest {
         client.fail("ip -6 rule | grep -q 'iif ve-guest'")
         for url in public:
             refused("tunneled", url)
-        # the crawler tunnel is still up: its uid keeps its own exit (the
-        # networkd restart above put it back on relays[0], the dead one)
+        # the crawler tunnel is still up: its uid keeps its own exit (on the
+        # relay the restore put back after the networkd restart above)
         client.succeed("systemctl start mullvad-egress-crawler-failover.service")
         client.wait_until_succeeds("runuser -u crawler -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.64.0.3", timeout=60)
         assert curl("direct", public[0]) == "192.168.1.1"
