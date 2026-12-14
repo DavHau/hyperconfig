@@ -74,9 +74,18 @@ front refuses (Fetch Metadata gate): use Nuvio or the Android app.
 
 ## Browser fallback
 
-https://webtor.davhau.com/ after the pocket-id login: paste a magnet link, a
-bare 40-character infohash (or `urn:btih:<hash>`) into the box on the front
-page, or drop a .torrent file. A URL of the form
+https://webtor.davhau.com/ opens Discover (films and series from the
+catalogs of the add-ons in Webtor's profile) after the pocket-id login: a
+plain visit of `/` or a language root (`/de/`) is redirected to `/discover`
+by the front (`modules/nixos/webtor/front.nix`) before the login, so the
+login also comes back to Discover. The old front page, with the big magnet
+box, the .torrent drop zone and "Continue Watching", stays at
+`https://webtor.davhau.com/?home`, linked from Discover's header ("Add
+torrent · Continue Watching", `web-ui-landing.patch`); the loupe in the top
+bar of every other page (Discover included) has the same magnet field and
+upload. Paste a magnet
+link, a bare 40-character infohash (or `urn:btih:<hash>`) into the box, or
+drop a .torrent file. A URL of the form
 `https://webtor.davhau.com/magnet:?xt=urn:btih:<hash>` opens it directly.
 
 `https://webtor.davhau.com/<hash>` alone is not an "add" route: it only

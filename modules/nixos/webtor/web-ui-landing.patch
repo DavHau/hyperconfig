@@ -1,0 +1,14 @@
+--- a/templates/views/discover/index.html
++++ b/templates/views/discover/index.html
+@@ -20,6 +20,11 @@
+ 
+     <h1 class="text-[clamp(2rem,4vw,2.8rem)] font-extrabold tracking-tight leading-tight mb-4">{{ t $.Lang "discover.title" }}</h1>
+     <p class="hidden sm:block text-[1.05rem] text-w-sub leading-relaxed mb-8">{{ t $.Lang "discover.subtitle" }}</p>
++    {{/* hyperconfig (modules/nixos/webtor/web-ui-landing.patch): Discover is
++         the landing page (../front.nix redirects a plain GET of / here); the
++         old front page (magnet/infohash field, .torrent upload, Continue
++         Watching) stays at /?home. */}}
++    <p class="mb-8"><a id="hyper-old-front" href="{{ langPath $.Lang "/" }}?home" class="btn btn-ghost btn-sm px-3 border border-w-line text-w-sub hover:border-w-pink hover:text-base-content normal-case">Add torrent · {{ t $.Lang "library.continueWatching" }}</a></p>
+ 
+     <!-- Preact mounts here -->
+     <div id="discover-mount"></div>

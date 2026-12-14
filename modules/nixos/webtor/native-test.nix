@@ -15,8 +15,12 @@
 # account routes are 403 (with language/token prefixes, case and slash
 # tricks), the LAN port serves no UI (403), encoded traversal never reaches
 # the app, the add-on rate limit answers 429 (./test.nix's front checks,
-# here against the real app); the front page through the gate has no
-# open-instance banner (WEBTOR_EXTERNAL_AUTH); an episode request through
+# here against the real app); / lands on Discover (302 before the gate,
+# the login's way back is /discover, signed in it ends on the real Discover
+# page with ./web-ui-landing.patch's link to /?home, /de/ on /de/discover);
+# the old front page at /?home has the magnet field, the .torrent upload
+# and no open-instance banner (WEBTOR_EXTERNAL_AUTH), a magnet POSTed to /
+# reaches the app, Discover's nav has the magnet/upload forms; an episode request through
 # the add-on, against a Torznab stub answering with neighbour episodes, a
 # season pack and another season, lists only that episode and the pack
 # (links carrying s/e for the file pick), the query sending season+ep;
@@ -417,20 +421,54 @@ pkgs.testers.runNixOSTest {
             assert catalog(ct) == {"metas": []}, ct
 
     with subtest("front: app gated, account routes refused, no UI on the LAN port"):
-        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/'")
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/discover'")
         assert out.startswith("307 https://${host}/oauth2/start"), out
-        assert code(f"{ph} {ok} '{pub}/'") == "200"
+        assert code(f"{ph} {ok} '{pub}/discover'") == "200"
         assert code(f"-X POST {ph} {ok} '{pub}/profile/password'") == "403"
         assert code(f"{ph} {ok} '{pub}/profile/export'") == "403"
         assert code(f"{lh} {lan}/") == "403"
+        assert code(f"{lh} {lan}/de/") == "403"
 
-    with subtest("front page: no open-instance banner (WEBTOR_EXTERNAL_AUTH)"):
-        # no admin password on purpose (pocket-id is the login); upstream
+    with subtest("landing: / is Discover, signed in or after the login"):
+        # not signed in: / -> /discover -> the login, back to /discover
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/'")
+        assert out == "302 http://127.0.0.1:${toString publicPort}/discover", out
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/discover'")
+        assert out == "307 https://${host}/oauth2/start?rd=https://${host}/discover", out
+        # signed in: following the redirect ends on the real Discover page
+        out = som.succeed(f"curl -sfL -w '\\n%{{url_effective}}' {ph} {ok} '{pub}/'")
+        body, url = out.rsplit("\n", 1)
+        assert url == f"{pub}/discover", url
+        assert "<title>Discover | Webtor.io</title>" in body and 'id="discover-mount"' in body, body[:300]
+        # ./web-ui-landing.patch: the old front page, linked from Discover
+        assert 'id="hyper-old-front" href="/?home"' in body, "no link to the old front page"
+        out = som.succeed(f"curl -sfL -w '\\n%{{url_effective}}' {ph} {ok} '{pub}/de/'")
+        body, url = out.rsplit("\n", 1)
+        assert url == f"{pub}/de/discover" and 'href="/de/?home"' in body, url
+
+    with subtest("old front page at /?home: magnet field, .torrent upload, the form posts to /"):
+        # no open-instance banner there either (WEBTOR_EXTERNAL_AUTH): no
+        # admin password on purpose (pocket-id is the login); upstream
         # would show "set an administrator password" on every page
-        body = som.succeed(f"curl -sf {ph} {ok} '{pub}/'")
+        body = som.succeed(f"curl -sf {ph} {ok} '{pub}/?home'")
         assert "<html" in body.lower(), body[:300]
         assert "open-instance-banner" not in body, "open-instance banner rendered"
         assert "WEBTOR_EXTERNAL_AUTH=true" in env("webtor-web-ui").splitlines()
+        assert 'name="resource"' in body and 'type="file"' in body and 'action="/"' in body, body[:300]
+        # pasted text there: POST / reaches the app, not the landing
+        # redirect (without the page's CSRF token the app refuses it
+        # itself: its answer, not nginx's)
+        out = som.succeed(f"curl -s -m 60 -D - -X POST {ph} {ok} -F 'resource=not a magnet' '{pub}/' || true")
+        status = out.split("\r\n", 1)[0]
+        assert " 302" not in status and " 307" not in status and "<center>nginx" not in out, out[:500]
+        assert "location: /discover" not in out.lower(), out[:500]
+        # Discover's header search (the nav's magnet field and upload) posts to / too
+        body = som.succeed(f"curl -sf {ph} {ok} '{pub}/discover'")
+        assert 'action="/"' in body and 'id="nav-dropzone-input"' in body, "no magnet/upload form on Discover"
+
+    with subtest("front page: no open-instance banner on Discover (WEBTOR_EXTERNAL_AUTH)"):
+        body = som.succeed(f"curl -sfL {ph} {ok} '{pub}/'")
+        assert "open-instance-banner" not in body, "open-instance banner rendered"
 
     with subtest("front: encoded traversal and path tricks never reach the app"):
         for p in [

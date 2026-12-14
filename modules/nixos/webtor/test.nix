@@ -5,6 +5,9 @@
 # (../lan-front/test-stubs.nix).
 # Covered: public vhost: the app behind the gate (307 without a session,
 # backend with one, cookie `session` passed, the gate's stripped), the
+# landing (a plain GET/HEAD of / and of a language root is a relative 302
+# to Discover before the gate, followed with a session it ends on Discover;
+# POSTs to /, /?home and /?status=... still reach the app), the
 # account routes refused; the Stremio add-on paths (/token/<uuid>/stremio/
 # manifest/catalog/stream/meta/resolve) and /torrent-http-proxy/ reach the
 # backend WITHOUT a session, other /token/ paths, other /stremio/ paths
@@ -73,6 +76,9 @@ pkgs.testers.runNixOSTest {
     systemd.services = stubs.services {
       inherit backendPort;
       pages."/token/${manifestTok}/stremio/manifest.json" = manifest;
+      # Discover's title as upstream renders it (the real page:
+      # ./native-test.nix)
+      pages."/discover" = pkgs.writeText "discover.html" "<html><head><title>Discover | Webtor.io</title></head><body id=\"discover-page\"></body></html>";
     };
     environment.systemPackages = [
       pkgs.curl
@@ -81,6 +87,7 @@ pkgs.testers.runNixOSTest {
     environment.etc."webtor-web-ui".source = "${webUi}/bin/web-ui";
   };
   testScript = ''
+    import json
     som.wait_for_unit("nginx.service")
     som.wait_for_unit("stub.service")
     som.wait_for_open_port(${toString port})
@@ -108,9 +115,34 @@ pkgs.testers.runNixOSTest {
     ]
 
     with subtest("public: the app is behind pocket-id"):
-        for p in ["/", "/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2", "/profile", "/stremio/manifest.json", "/api/v1/library", f"/token/{tok}/api/v1/library"]:
+        for p in ["/discover", "/?home", "/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2", "/profile", "/stremio/manifest.json", "/api/v1/library", f"/token/{tok}/api/v1/library"]:
             out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}{p}'")
             assert out.startswith("307 https://webtor.example/oauth2/start"), (p, out)
+
+    with subtest("landing: a plain visit of / (and a language root) goes to Discover"):
+        # before the gate: without a session / -> /discover -> the login,
+        # which comes back to /discover
+        for p, want in [("/", "/discover"), ("/de/", "/de/discover"), ("/de", "/de/discover")]:
+            for args in [ph, f"{ph} {ok}", f"-I {ph}"]:
+                out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{header_json}}' {args} '{pub}{p}'")
+                c, hdrs = out.split(" ", 1)
+                assert c == "302" and json.loads(hdrs)["location"] == [want], (p, args, out)
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/discover'")
+        assert out == "307 https://webtor.example/oauth2/start?rd=https://webtor.example/discover", out
+        # signed in, following the redirect: Discover's page
+        out = som.succeed(f"curl -sfL {ph} {ok} '{pub}/'")
+        assert "<title>Discover | Webtor.io</title>" in out, out
+        out = som.succeed(f"curl -sfL -o /dev/null -w '%{{url_effective}}' {ph} {ok} '{pub}/'")
+        assert out == f"{pub}/discover", out
+
+    with subtest("landing: the home page's own requests still reach the app"):
+        # the magnet/upload forms POST to / (and /de/); a failed one comes
+        # back as /?status=error...; the old front page is /?home
+        for m, p in [("POST", "/"), ("POST", "/de/"), ("GET", "/?home"), ("GET", "/?status=error&err=x"), ("GET", "/de/?home"), ("GET", "/de/x")]:
+            out = som.succeed(f"curl -sf -X {m} {ph} {ok} '{pub}{p}'")
+            assert out.startswith(f"upstream {m} {p} cookie=session=abc "), (m, p, out)
+        out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' {ph} {ok} '{pub}/discover'")
+        assert out == "200", out
 
     with subtest("public: a session reaches the app, Webtor's cookie only"):
         out = som.succeed(f"curl -sf {ph} {ok} {pub}/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2")

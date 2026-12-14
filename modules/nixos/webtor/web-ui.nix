@@ -28,7 +28,9 @@
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
-# "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md);
+# "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
+# and ./web-ui-landing.patch, Discover's link to the old front page
+# (`/?home`: ./front.nix sends a plain visit of / to Discover);
 # templates only, so the binary above stays as tested. Every template is
 # parsed in the build (text/template/parse), so a broken patch fails here.
 # ./default.nix mounts this binary over the image's /app/web-ui/web-ui. Drop
@@ -74,7 +76,9 @@ buildGoModule (finalAttrs: {
         cp -r $src/templates templates
         chmod -R u+w templates
         patch -p1 < ${./web-ui-dub.patch}
+        patch -p1 < ${./web-ui-landing.patch}
         grep -q 'action="/dub/new"' templates/partials/file.html
+        grep -q 'id="hyper-old-front"' templates/views/discover/index.html
         export HOME=$TMPDIR GOCACHE=$TMPDIR/go GOFLAGS=-mod=mod GO111MODULE=off
         cat > check.go <<'EOF'
         package main
