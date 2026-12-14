@@ -13,13 +13,13 @@ a{color:#a8f}h1{font-size:1.3rem}.job{background:#151a2a;border:1px solid #2a315
 .st{display:flex;gap:.3rem;flex-wrap:wrap;font-size:.8rem}.st span{padding:.1rem .4rem;border-radius:4px;background:#2a3150}
 .st .done{background:#2d5a3a}.st .cur{background:#7a4fd0}button,select,input{background:#2a3150;color:#dde;border:1px solid #445;border-radius:6px;padding:.3rem .6rem;font:inherit}
 pre{font-size:.75rem;max-height:10rem;overflow:auto;background:#0004;padding:.5rem}video{width:100%;max-height:60vh;background:#000;margin-top:.5rem}
-.muted{color:#889}.err{color:#f88}
+.muted{color:#889}.err{color:#f88}.warn{color:#db8}
 """
 
 DASHBOARD = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI dubs</title><style>{_STYLE}</style></head><body>
 <h1>AI dubs <span class="muted" id="gpu"></span></h1>
-<p class="muted">Start a dub from a film's page in <a href="/">Webtor</a> ("Dub (AI)"). Nuvio/Stremio add-on: <a id="addon" href="#">copy manifest URL</a></p>
+<p class="muted">Start a dub from a film's page in <a href="/">Webtor</a> ("Dub (AI)"); it shows up in Nuvio by itself. Nuvio/Stremio add-on: <a id="addon" href="#">copy manifest URL</a></p>
 <div id="player" hidden><div><b id="ptitle"></b> <button id="pclose">close</button>
 <label>Audio <select id="ptrack"></select></label> <span class="muted" id="pnote"></span></div><video id="video" controls playsinline></video></div>
 <div id="jobs"></div>
@@ -30,7 +30,6 @@ NEW = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name=
 <title>New AI dub</title><style>{_STYLE}</style></head><body>
 <h1>Dub (AI)</h1><div class="job"><p id="what"></p>
 <label>Language <select id="lang"></select></label>
-<label>IMDb id (for Nuvio, optional) <input id="vid" size="14" placeholder="tt0000000"></label>
 <p><button id="go">Start dubbing</button> <a href="./">dashboard</a></p><p id="msg" class="err"></p></div>
 <script src="static/app.js"></script></body></html>
 """
@@ -51,10 +50,9 @@ async function newPage() {
   const sel = $('#lang');
   for (const [k, v] of Object.entries(d.languages)) sel.append(el('option', {value: k}, v));
   sel.value = q.get('lang') || 'th';
-  $('#vid').value = q.get('video_id') || '';
   $('#what').textContent = (q.get('title') || q.get('infohash') || '') + (q.get('content') ? ` (file ${q.get('content')})` : '');
   $('#go').addEventListener('click', async () => {
-    const res = await post('api/jobs', {infohash: q.get('infohash'), content: q.get('content'), title: q.get('title') || '', lang: sel.value, video_id: $('#vid').value.trim()});
+    const res = await post('api/jobs', {infohash: q.get('infohash'), content: q.get('content'), title: q.get('title') || '', lang: sel.value, video_id: q.get('video_id') || '', series_id: q.get('series_id') || '', movie_path: q.get('movie_path') || '', torrent: q.get('torrent') || ''});
     const b = await res.json().catch(() => null);
     if (res.ok && b) location.href = './#job-' + b.id; else $('#msg').textContent = 'Refused: ' + res.status + ' ' + (await res.text().catch(() => ''));
   });
@@ -67,7 +65,7 @@ function play(job, sample) {
   if (hls) { hls.destroy(); hls = null; }
   const src = sample != null ? `hls/${job.id}/sample/${sample}.m3u8` : `hls/${job.id}/master.m3u8`;
   playing = {id: job.id, sample};
-  $('#ptitle').textContent = `${job.title || job.infohash} - ${job.language}` + (sample != null ? ` - sample (chunk ${sample + 1})` : '');
+  $('#ptitle').textContent = `${job.display_title || job.title || job.infohash} - ${job.language}` + (sample != null ? ` - sample (chunk ${sample + 1})` : '');
   $('#pnote').textContent = sample != null ? 'dubbed audio of the newest finished chunk' : (job.state === 'done' ? '' : `playable up to ${fmt(job.dubbed_until)} (grows while dubbing)`);
   const ts = $('#ptrack'); ts.innerHTML = ''; ts.parentElement.hidden = sample != null;
   if (!window.Hls || !Hls.isSupported()) { v.src = src; v.play(); return; }
@@ -83,13 +81,19 @@ function stages(j) {
   const i = j.stages.indexOf(j.stage);
   return el('div', {class: 'st'}, ...j.stages.slice(1).map((s, k) => el('span', {class: k + 1 < i || j.stage === 'done' ? 'done' : (k + 1 === i ? 'cur' : '')}, s + (k + 1 === i && j.stage !== 'done' ? ` ${Math.round(j.stage_progress * 100)}%` : ''))));
 }
+function linkNote(j) {
+  const l = j.link || {};
+  if (j.video_id) return el('span', {class: 'muted', title: `Stremio id ${j.video_id} (from ${l.source || '?'})`}, ' · in Nuvio');
+  if (l.state === 'unlinked') return el('span', {class: 'warn', title: l.note || ''}, ' · not linked to Nuvio');
+  return el('span', {class: 'muted'}, ' · finding it for Nuvio…');
+}
 function jobCard(j) {
   const act = (verb, body) => async () => { await post(`api/jobs/${j.id}/${verb}`, body); refresh(); };
   const playable = (j.stage === 'voice' && j.dubbed_until > 0) || j.stage === 'done';
   const prio = el('select', {onchange: (e) => act('priority', {priority: +e.target.value})()}, ...[-5, 0, 5].map((p) => el('option', {value: p}, `priority ${p}`)));
   prio.value = j.priority;
   const card = el('div', {class: 'job', id: `job-${j.id}`},
-    el('div', {}, el('b', {}, `${j.title || j.infohash} `), el('span', {class: 'muted'}, `→ ${j.language} · ${j.state}` + (j.eta_seconds ? ` · ETA ${fmt(j.eta_seconds)}` : ''))),
+    el('div', {}, el('b', {title: j.title || ''}, `${j.display_title || j.title || j.infohash} `), el('span', {class: 'muted'}, `→ ${j.language} · ${j.state}` + (j.eta_seconds ? ` · ETA ${fmt(j.eta_seconds)}` : '')), linkNote(j)),
     stages(j),
     el('div', {class: 'bar', title: 'dubbed'}, el('i', {style: `width:${j.percent}%`})),
     el('div', {class: 'muted'}, `dubbed ${fmt(j.dubbed_until)} of ${fmt(j.duration)} (${j.percent}%)` + (j.stage === 'fetch' && j.fetch_total ? ` · download ${Math.round(j.fetch_bytes / 1048576)} of ${Math.round(j.fetch_total / 1048576)} MiB` : '') + ` · ${j.chunks.filter((c) => c.state === 'mixed').length}/${j.chunks.length} chunks`),

@@ -19,6 +19,14 @@
 #     (vit's yggdrasil address) only; every request carries the bearer
 #     token of the shared generator dubbing-worker (also declared by
 #     ./worker.nix on vit).
+#   - Nuvio link: dubd works out each job's Stremio video id itself
+#     (../../../pkgs/dubbing/dubbing/resolve.py): Webtor's IMDb match sent
+#     by the button, else bitmagnet's classification of the infohash
+#     (`bitmagnetUrl`, its GraphQL on the LAN front), else the file name
+#     looked up in Cinemeta (`cinemetaUrl`, Stremio's catalogue). The
+#     Cinemeta lookup leaves through the default Mullvad tunnel (`tunnel`,
+#     ../mullvad-egress, tunnelOnly: off it only Webtor's and bitmagnet's
+#     loopback listeners, the tunnel's DNS and the worker peers).
 #   - Storage: `dataset` (nobackup, `quota`) at /var/lib/dubbing: per job
 #     the HLS output and, until it finishes, the stems; dubd waits for
 #     `minFree` before a download and deletes the stems when a job is
@@ -42,6 +50,13 @@ let
   front = import ./front.nix { inherit lib; } { socket = uiSocket; };
   addr = a: if lib.hasInfix ":" a then "ip6 saddr ${a}" else "ip saddr ${a}";
   port = lib.toInt (lib.last (lib.splitString ":" cfg.workerListen));
+  # host:port of a loopback URL (the tunnelOnly listeners)
+  hostPort =
+    u:
+    let
+      m = builtins.match "https?://(127\\.[0-9.]+:[0-9]+)(/.*)?" u;
+    in
+    lib.optional (m != null) (lib.head m);
 in
 {
   options.hyper.dubbing = {
@@ -89,6 +104,26 @@ in
       default = "http://127.0.0.1:${toString config.hyper.webtor.port}";
       defaultText = lib.literalExpression ''"http://127.0.0.1:''${hyper.webtor.port}"'';
       description = "Webtor's local front (/api/ with the agents' key, /torrent-http-proxy/).";
+    };
+    bitmagnetUrl = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "http://127\\.0\\.0\\.1:[0-9]+/graphql");
+      default =
+        if config.hyper.bitmagnet.enable or false then
+          "http://127.0.0.1:${toString config.hyper.bitmagnet.port}/graphql"
+        else
+          null;
+      defaultText = lib.literalExpression ''"http://127.0.0.1:''${hyper.bitmagnet.port}/graphql" when bitmagnet is enabled'';
+      description = "bitmagnet's GraphQL on this host's loopback: a torrent's IMDb id and episodes for linking a dub to Nuvio (null: not asked).";
+    };
+    cinemetaUrl = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "https://v3-cinemeta.strem.io";
+      description = "Cinemeta (Stremio's catalogue) for looking up a file name's IMDb id (null: not asked).";
+    };
+    tunnel = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "dubd's internet egress (the Cinemeta lookup) through ../mullvad-egress' default tunnel; false: loopback and the worker peers only.";
     };
     chunkSeconds = lib.mkOption {
       type = lib.types.ints.positive;
@@ -220,7 +255,9 @@ in
         DUB_MIN_FREE = cfg.minFree;
         DUB_CHUNK_SECONDS = toString cfg.chunkSeconds;
         DUB_FIRST_CHUNK_SECONDS = toString cfg.firstChunkSeconds;
-      };
+      }
+      // lib.optionalAttrs (cfg.bitmagnetUrl != null) { DUB_BITMAGNET_URL = cfg.bitmagnetUrl; }
+      // lib.optionalAttrs (cfg.cinemetaUrl != null) { DUB_CINEMETA_URL = cfg.cinemetaUrl; };
       serviceConfig = {
         ExecStart = lib.getExe dubbing;
         Sockets = [
@@ -243,10 +280,12 @@ in
         IOSchedulingPriority = 7;
         CPUWeight = 20;
         MemoryMax = "4G";
-        # localhost: Webtor's front; the peers: the worker's connections
-        # (the listening socket's own allowlist is on dubd-worker.socket)
-        IPAddressDeny = "any";
-        IPAddressAllow = [ "localhost" ] ++ cfg.workerPeers;
+        # the peers: the worker's connections (the listening socket's own
+        # allowlist is on dubd-worker.socket); loopback: Webtor's front and
+        # bitmagnet. With `tunnel` the rest of the internet is the tunnel's
+        # (tunnelOnly below narrows loopback to those two listeners).
+        IPAddressDeny = lib.mkIf (!cfg.tunnel) "any";
+        IPAddressAllow = lib.optional (!cfg.tunnel) "localhost" ++ cfg.workerPeers;
         NoNewPrivileges = true;
         PrivateTmp = true;
         PrivateDevices = true;
@@ -279,6 +318,21 @@ in
           "~@privileged"
         ];
       };
+    };
+
+    assertions = [
+      {
+        assertion = !cfg.tunnel || (hostPort cfg.webtorUrl != [ ] && (cfg.bitmagnetUrl == null || hostPort cfg.bitmagnetUrl != [ ]));
+        message = "hyper.dubbing: with `tunnel`, webtorUrl and bitmagnetUrl must be http://127.x.y.z:<port> (tunnelOnly's loopback allowlist).";
+      }
+    ];
+    # The tunnelOnly cgroup filter covers every process dubd starts
+    # (ffmpeg included); uid dubd runs nothing outside the unit, so no
+    # per-uid egress table like comet's (whose pasta runs outside it).
+    hyper.mullvadEgress = lib.mkIf cfg.tunnel {
+      users = [ user ];
+      dns.services = [ "dubd" ];
+      tunnelOnly.dubd = hostPort cfg.webtorUrl ++ lib.optionals (cfg.bitmagnetUrl != null) (hostPort cfg.bitmagnetUrl);
     };
 
     networking.firewall.extraInputRules = lib.concatMapStrings (a: ''

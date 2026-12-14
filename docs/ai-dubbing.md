@@ -40,8 +40,32 @@ playlists are EVENT playlists cut at the dubbed position and get
 `#EXT-X-ENDLIST` when the job is done. "Sample" = the newest finished chunk
 (`hls/<job>/sample/<chunk>.m3u8`). Nuvio/Stremio: add-on
 `/dub/addon/<token>/manifest.json`, a stream "Thai dub (AI) – 37% done"
-per job with an IMDb id (from Webtor's metadata or typed on `/dub/new`),
-pointing at a dub-only master (video + dub audio, one rendition).
+per job linked to a Stremio video, pointing at a dub-only master (video +
+dub audio, one rendition).
+
+## Linking a dub to Nuvio (no typing)
+
+Dave never enters an id. dubd finds the job's Stremio video id itself
+(`pkgs/dubbing/dubbing/resolve.py`) when the job is created, and at every
+start for jobs still without one (backfill): `tt<imdb>` for a film,
+`tt<imdb>:<season>:<episode>` for an episode (what Stremio/Nuvio ask the
+add-on for). Sources, first hit wins:
+
+1. Webtor's own match: the button sends the IMDb id Webtor's enrichment
+   gave the torrent (film `video_id`, series `series_id`; the episode
+   from the file name) and the torrent's name.
+2. bitmagnet (GraphQL on som's loopback, `hyper.dubbing.bitmagnetUrl`):
+   its TMDB classification of the infohash with the IMDb id, and the
+   episodes the torrent holds.
+3. The file/torrent name (guessit: title, year, SxxEyy) searched in
+   Cinemeta (`hyper.dubbing.cinemetaUrl`, Stremio's own catalogue), exact
+   title of the right type only, by year when the name has one. dubd
+   reaches it through the default Mullvad tunnel.
+
+The dashboard shows the display title ("Nathan for You S1E1") and "in
+Nuvio", or "not linked to Nuvio" (the reason in the job's log); the dub
+runs either way. Agents can still set an id over the API
+(`POST /dub/api/jobs/<id>/video-id`, empty = resolve again).
 
 ## Stage API (what the model work must implement on vit)
 

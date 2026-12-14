@@ -7,7 +7,9 @@
 # the test network, the clan vars made by their generator scripts (the
 # shared worker token copied to vit, as clan's shared var).
 # Covered: a job created the way the Webtor button does (GET /dub/new,
-# then the same-origin POST); fetch, prepare (video copied into HLS),
+# which has no IMDb field, then the same-origin POST without an id) gets
+# its Stremio video id by itself (bitmagnet asked first, then the file
+# name in a stub Cinemeta: an episode id tt..:S:E) and the add-on lists it; fetch, prepare (video copied into HLS),
 # the whole-film tasks and the voice chunks through the worker; the dub
 # playlist grows chunk by chunk (EVENT, no ENDLIST) and the master's
 # video/original playlists stop at the dubbed position; ENDLIST once done;
@@ -20,7 +22,9 @@
 # with a wrong token; som's own address cannot reach the worker port
 # (IPAddressAllow), another uid cannot open dubd's unix socket;
 # intermediates deleted after completion, job deletion removes its files.
-# Not covered: real models and GPU (stub stage, no NVIDIA), Webtor itself
+# Not covered: dubd's Mullvad egress (`tunnel` off here; its tunnelOnly
+# allowlist, Webtor's and bitmagnet's loopback ports, is checked by eval
+# only), real models and GPU (stub stage, no NVIDIA), Webtor itself
 # (../webtor/native-test.nix), the "Dub (AI)" form's rendering in the real
 # web-ui (its template is parse-checked in ../webtor/web-ui.nix), yggdrasil,
 # ZFS (a plain directory), Nuvio's player.
@@ -37,6 +41,8 @@ let
           -c:v libx264 -preset ultrafast -g 50 -c:a aac -metadata:s:a:0 language=eng $out
       '';
   ih = "0123456789abcdef0123456789abcdef01234567";
+  # the file name of Dave's example (Webtor without metadata for it)
+  nathan = "Nathan.For.You.S01E01.720p.HDTV.x264-LMAO.mkv";
   # what the clan module provides (the subset ./default.nix and ./worker.nix use)
   stubOptions =
     { lib, ... }:
@@ -71,6 +77,11 @@ let
           );
         };
         hyper.lanFront.sites = lib.mkOption { type = lib.types.anything; };
+        # ../mullvad-egress (dubd's tunnel; off in the test)
+        hyper.mullvadEgress = lib.mkOption {
+          type = lib.types.anything;
+          default = { };
+        };
         hyper.webtor.port = lib.mkOption { default = 3340; };
         hyper.webtor.publicHost = lib.mkOption { default = host; };
         boot.zfs.package = lib.mkOption { default = pkgs.coreutils; };
@@ -152,6 +163,11 @@ pkgs.testers.runNixOSTest {
         workerInterface = "eth1";
         chunkSeconds = 30;
         firstChunkSeconds = 20;
+        # the stub Webtor also answers bitmagnet's and Cinemeta's lookups;
+        # no Mullvad tunnel in the test (loopback only)
+        bitmagnetUrl = "http://127.0.0.1:3340/graphql";
+        cinemetaUrl = "http://127.0.0.1:3340";
+        tunnel = false;
       };
       systemd.services.test-vars = testVars config.clan.core.vars.generators [
         "dubd.service"
@@ -258,12 +274,24 @@ pkgs.testers.runNixOSTest {
         som.fail(f"curl -s -m 5 -o /dev/null http://{somip}:3370/worker/v1/lease")
         som.fail("runuser -u probe -- curl -s -m 5 --unix-socket /run/dubd/ui.sock http://x/dub/api/jobs")
 
-    with subtest("a job from the Webtor button: /dub/new, then the same-origin POST"):
-        assert code(f"{ok} '{pub}/dub/new?infohash=${ih}&content=0&lang=th&title=Test+Film'") == "200"
-        r = json.loads(som.succeed(f"curl -sf {dub} -H 'Sec-Fetch-Site: same-origin' -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"th\",\"title\":\"Test Film\",\"video_id\":\"tt0000001\"}}'"))
+    with subtest("a job from the Webtor button: /dub/new (no id field), then the same-origin POST"):
+        page = som.succeed(f"curl -sf {ok} '{pub}/dub/new?infohash=${ih}&content=0&lang=th&title=${nathan}'")
+        assert "IMDb" not in page and 'id="vid"' not in page, page
+        js = som.succeed(f"curl -sf {ok} {pub}/dub/static/app.js")
+        assert "'#vid'" not in js and "IMDb" not in js
+        # what the button's form carries for a file Webtor has no metadata for
+        r = json.loads(som.succeed(f"curl -sf {dub} -H 'Sec-Fetch-Site: same-origin' -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"th\",\"title\":\"${nathan}\",\"torrent\":\"Nathan.For.You.S01.720p.HDTV\",\"video_id\":\"\",\"series_id\":\"\"}}'"))
         assert r["id"] == 1 and r["created"], r
-        # the same again is the same job
-        assert json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"th\"}}'"))["created"] is False
+
+    with subtest("dubd links the job to Nuvio by itself: bitmagnet, then the name in Cinemeta"):
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.video_id == \"tt2297757:1:1\"'", timeout=60)
+        j = api("jobs/1")
+        assert j["display_title"] == "Nathan for You S1E1" and j["link"] == {"state": "linked", "source": "cinemeta"}, j
+        som.succeed("journalctl -u stub-webtor -o cat | grep -q 'bitmagnet asked for.*${ih}'")
+        som.succeed("journalctl -u stub-webtor -o cat | grep -q 'cinemeta asked for Nathan For You'")
+        # the same again is the same job; a malformed hint is dropped, not stored
+        assert json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"th\",\"series_id\":\"tt1;x\",\"video_id\":\"tt9999999<b>\"}}'"))["created"] is False
+        assert api("jobs/1")["video_id"] == "tt2297757:1:1"
 
     with subtest("the dub grows chunk by chunk; the video stops at the dubbed position"):
         som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.stage == \"voice\"'", timeout=600)
@@ -290,11 +318,13 @@ pkgs.testers.runNixOSTest {
         j = api("jobs/1")
         assert j["sample_chunk"] is not None
         som.succeed(f"curl -sf {ok} {pub}/dub/hls/1/sample/{j['sample_chunk']}.m3u8 | grep -q ENDLIST")
-        s = json.loads(som.succeed(f"curl -sf {ph} {pub}/dub/addon/{atok}/stream/movie/tt0000001.json"))
+        # Stremio sends series ids percent-encoded (tt..%3AS%3AE)
+        s = json.loads(som.succeed(f"curl -sf {ph} {pub}/dub/addon/{atok}/stream/series/tt2297757%3A1%3A1.json"))
         assert s["streams"] and "dub (AI)" in s["streams"][0]["name"], s
+        assert "Nathan for You S1E1" in s["streams"][0]["title"], s
         assert s["streams"][0]["url"].endswith("/dub-only/master.m3u8")
-        # series ids arrive percent-encoded (tt..%3AS%3AE): answered, empty here
-        s = json.loads(som.succeed(f"curl -sf {ph} {pub}/dub/addon/{atok}/stream/series/tt0000002%3A1%3A2.json"))
+        # another episode: answered, empty
+        s = json.loads(som.succeed(f"curl -sf {ph} {pub}/dub/addon/{atok}/stream/series/tt2297757%3A1%3A2.json"))
         assert s == {"streams": []}, s
 
     with subtest("GPU politeness: a busy GPU stops the stage, the task goes back"):
@@ -342,5 +372,10 @@ pkgs.testers.runNixOSTest {
         vit.wait_until_succeeds(f"journalctl -u dub-worker --after-cursor='{cursor}' -o cat | grep -q 'withdrawn'", timeout=60)
         vit.wait_until_succeeds("[ -z \"$(ls -A /var/lib/dub-worker/tasks)\" ]", timeout=60)
         som.fail("test -e /var/lib/dubbing/jobs/2")
+
+    with subtest("Webtor's film id holds only for the file it matched (movie_path)"):
+        r = json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"1\",\"lang\":\"es\",\"title\":\"CD2.mkv\",\"video_id\":\"tt0209144\",\"movie_path\":\"Film (2000)/Film.2000.mkv\"}}'"))
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/{r['id']} | jq -e '.link.state == \"unlinked\" and .video_id == null'", timeout=60)
+        assert code(f"{dub} -X DELETE {pub}/dub/api/jobs/{r['id']}") == "204"
   '';
 }

@@ -1,10 +1,12 @@
 # The AI-dubbing service (docs/ai-dubbing.md): `dubd` (orchestrator on
 # som), `dub-worker` (the GPU side on vit) and `dub-stub-stage` (a CPU
 # stand-in for the models, the stage API's reference), one Python package
-# on the standard library only; hls.js (Apache-2.0, the dashboard's
-# player) from its npm tarball. checkPhase runs ./tests (chunk planning,
-# HLS append with continuous timestamps, playlists, untrusted-file
-# arguments, the job store's lease order).
+# on the standard library plus guessit (release-name parsing for linking a
+# dub to its Stremio video, ./dubbing/resolve.py); hls.js (Apache-2.0, the
+# dashboard's player) from its npm tarball. checkPhase runs ./tests (chunk
+# planning, HLS append with continuous timestamps, playlists,
+# untrusted-file arguments, the job store's lease order, the video-id
+# resolver with stubbed lookups).
 {
   lib,
   python3,
@@ -18,6 +20,7 @@ let
     url = "https://registry.npmjs.org/hls.js/-/hls.js-1.7.5.tgz";
     hash = "sha256-q83cdohRxF1wr7Ptremz5aIwfi2DgCMkRrDVEHPhoU4=";
   };
+  python = python3.withPackages (ps: [ ps.guessit ]);
 in
 stdenvNoCC.mkDerivation {
   pname = "dubbing";
@@ -31,7 +34,7 @@ stdenvNoCC.mkDerivation {
   };
   nativeBuildInputs = [ makeWrapper ];
   nativeCheckInputs = [
-    python3
+    python
     ffmpeg-headless
   ];
   doCheck = true;
@@ -39,7 +42,7 @@ stdenvNoCC.mkDerivation {
   dontBuild = true;
   checkPhase = ''
     runHook preCheck
-    python3 -m unittest discover -s tests -v
+    python -m unittest discover -s tests -v
     runHook postCheck
   '';
   installPhase = ''
@@ -50,7 +53,7 @@ stdenvNoCC.mkDerivation {
     tar -xzf ${hlsJs} -C $TMPDIR package/dist/hls.min.js
     cp $TMPDIR/package/dist/hls.min.js $out/share/dubbing/hls.min.js
     for p in dubd:dubd dub-worker:worker dub-stub-stage:stub_stage; do
-      makeWrapper ${lib.getExe python3} $out/bin/''${p%%:*} \
+      makeWrapper ${lib.getExe python} $out/bin/''${p%%:*} \
         --add-flags "-m dubbing.''${p#*:}" \
         --set PYTHONPATH $lib \
         --set-default DUB_FFMPEG ${lib.getExe' ffmpeg-headless "ffmpeg"} \

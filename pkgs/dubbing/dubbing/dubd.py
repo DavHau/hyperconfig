@@ -28,7 +28,7 @@ import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 
-from . import media, store, ui
+from . import media, resolve, store, ui
 
 log = logging.getLogger("dubd")
 
@@ -36,7 +36,7 @@ HEX40 = re.compile(r"^[0-9a-f]{40}$")
 CONTENT = re.compile(r"^[0-9a-zA-Z_-]{1,64}$")
 LANGS = {"th": "Thai", "de": "German", "en": "English", "zh": "Chinese", "ja": "Japanese", "es": "Spanish", "fr": "French"}
 FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}$")
-VIDEO_ID = re.compile(r"^tt\d{5,10}(:\d{1,4}:\d{1,4})?$")
+VIDEO_ID = resolve.VIDEO_ID
 TASK_INPUTS = {
     "separate": ["audio.flac"],
     "transcribe": ["vocals.flac"],
@@ -72,6 +72,15 @@ def parse_size(s):
     return int(float(s[:-1]) * mult[s[-1]]) if s and s[-1] in mult else int(s)
 
 
+def film_file_matches(movie_path, file_name):
+    """Webtor's film id is for the file it matched the film to (its
+    movie_path); another file of the torrent (a sample, a second cut) is
+    not that film. No path: Webtor did not say, the resolver's own
+    checks decide."""
+    mpath = str(movie_path or "").rstrip("/")
+    return not mpath or mpath.rsplit("/", 1)[-1] == str(file_name or "")
+
+
 def validate_script(d):
     """A worker's script/translation: {"segments": [{start, end, ...}]}
     with finite, ordered times and short strings (dubd plans chunks and
@@ -104,6 +113,11 @@ class Dubd:
         self.min_free = parse_size(os.environ.get("DUB_MIN_FREE", "20G"))
         self.chunk_target = float(os.environ.get("DUB_CHUNK_SECONDS", "180"))
         self.first_chunk = float(os.environ.get("DUB_FIRST_CHUNK_SECONDS", "60"))
+        # where a job's Stremio video id comes from (./resolve.py); empty: skipped
+        self.bitmagnet_url = os.environ.get("DUB_BITMAGNET_URL", "")
+        self.cinemeta_url = os.environ.get("DUB_CINEMETA_URL", "").rstrip("/")
+        self.link_queue, self.link_queue_lock = set(), threading.Lock()
+        self.link_slots = threading.Semaphore(2)   # lookups at once (the start-up backfill)
         self.worker_seen = 0.0
         self.worker_state = {}
         self.wake = threading.Event()
@@ -216,6 +230,7 @@ class Dubd:
         url, name, size = self.export_url(j)
         if name and not j["title"]:
             self.db.set(jid, title=name[:200])
+            self.link_later(jid)   # a job from the API without a name
         self.db.set(jid, fetch_total=size)
         while shutil.disk_usage(self.state).free < (size or 0) * 1.5 + self.min_free:
             self.db.set(jid, error="waiting for disk space")
@@ -384,6 +399,89 @@ class Dubd:
         self.db.set(jid, stage="done", state="done", stage_progress=1.0, dubbed_until=j["duration"])
         self.jlog(jid, "done; intermediates deleted")
 
+    # -- the Stremio video id (./resolve.py) ---------------------------------
+    def bitmagnet(self, infohash):
+        """bitmagnet's classification of a torrent (GraphQL, its LAN front)."""
+        q = ("query($h:[Hash20!]){ torrentContent { search(input:{infoHashes:$h, limit:1}) { items { "
+             "contentType episodes { seasons { season episodes } } content { title releaseYear "
+             "attributes { source key value } } torrent { name } } } } }")
+        body = json.dumps({"query": q, "variables": {"h": [infohash]}}).encode()
+        req = urllib.request.Request(self.bitmagnet_url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read(2_000_000))
+        items = (((d.get("data") or {}).get("torrentContent") or {}).get("search") or {}).get("items") or []
+        if not items:
+            return None
+        it = items[0]
+        c = it.get("content") or {}
+        imdb = next((a.get("value") for a in c.get("attributes") or []
+                     if a.get("source") == "imdb" and a.get("key") == "id"), None)
+        eps = [(s["season"], e) for s in ((it.get("episodes") or {}).get("seasons") or [])
+               for e in (s.get("episodes") or [])]
+        kind = {"movie": "movie", "tv_show": "series"}.get(it.get("contentType"))
+        return {"kind": kind, "imdb": imdb, "title": c.get("title"), "year": c.get("releaseYear"),
+                "episodes": eps, "torrent_name": (it.get("torrent") or {}).get("name")}
+
+    def cinemeta(self, kind, query):
+        """Stremio's own catalogue search (IMDb ids)."""
+        u = f"{self.cinemeta_url}/catalog/{kind}/top/search={urllib.parse.quote(query, safe='')}.json"
+        req = urllib.request.Request(u, headers={"User-Agent": "dubd"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read(2_000_000)).get("metas") or []
+
+    def link(self, jid):
+        """Find the job's Stremio video id and display title; stores them in
+        the job's meta (link: linked/unlinked + source or reason)."""
+        # one lookup per job at a time: link_later's queue
+        j = self.db.job(jid)
+        if j is None:
+            return
+        m = json.loads(j["meta"])
+        if m.get("video_id"):
+            return
+        r = resolve.resolve(
+            file_name=j["title"], torrent_name=m.get("torrent", ""), infohash=j["infohash"],
+            hint_video=m.get("hint_video"), hint_series=m.get("hint_series"),
+            bitmagnet=self.bitmagnet if self.bitmagnet_url else None,
+            cinemeta=self.cinemeta if self.cinemeta_url else None,
+            log=lambda msg: self.jlog(jid, msg))
+        # the store's lock (every write takes it): a manual id set
+        # meanwhile wins
+        with self.db.lock:
+            cur = self.db.job(jid)
+            if cur is None or json.loads(cur["meta"]).get("video_id"):
+                return
+            if r["video_id"]:
+                self.db.set_meta(jid, video_id=r["video_id"], display_title=r["display_title"],
+                                 link={"state": "linked", "source": r["source"]})
+            else:
+                self.db.set_meta(jid, display_title=r["display_title"] or m.get("display_title"),
+                                 link={"state": "unlinked", "note": r["note"]})
+        if r["video_id"]:
+            self.jlog(jid, f"linked to Nuvio as {r['video_id']} ({r['display_title']}, from {r['source']})")
+        else:
+            self.jlog(jid, f"not linked to Nuvio: {r['note']}")
+            log.warning("job %s: no Stremio video id: %s", jid, r["note"])
+
+    def link_later(self, jid):
+        with self.link_queue_lock:
+            if jid in self.link_queue:   # already queued: one lookup per job at a time
+                return
+            self.link_queue.add(jid)
+
+        def run():
+            try:
+                with self.link_slots:
+                    self.link(jid)
+            except Exception as e:
+                log.error("job %s: link: %s", jid, traceback.format_exc())
+                if self.db.job(jid) is not None:
+                    self.db.set_meta(jid, link={"state": "unlinked", "note": f"resolver error: {str(e)[:200]}"})
+            finally:
+                with self.link_queue_lock:
+                    self.link_queue.discard(jid)
+        threading.Thread(target=run, daemon=True).start()
+
     # -- views -----------------------------------------------------------------
     def job_view(self, j):
         jid = j["id"]
@@ -400,6 +498,7 @@ class Dubd:
                 rate = done_s / max(1.0, time.time() - j["stage_started"])
                 eta = (dur - j["dubbed_until"]) / rate if rate > 0 else None
         last = self.db.one("SELECT MAX(chunk) AS c FROM segments WHERE job=?", jid)["c"]
+        meta = json.loads(j["meta"])
         return {
             "id": jid, "infohash": j["infohash"], "content": j["content"], "lang": j["lang"],
             "language": LANGS.get(j["lang"], j["lang"]), "title": j["title"], "stage": j["stage"],
@@ -408,7 +507,8 @@ class Dubd:
             "percent": round(pct, 1), "eta_seconds": round(eta) if eta else None,
             "fetch_bytes": j["fetch_bytes"], "fetch_total": j["fetch_total"],
             "chunks": [{"idx": c["idx"], "start": c["start"], "end": c["end"], "state": c["state"]} for c in chunks],
-            "tasks": tasks, "sample_chunk": last, "video_id": json.loads(j["meta"]).get("video_id"),
+            "tasks": tasks, "sample_chunk": last, "video_id": meta.get("video_id"),
+            "display_title": meta.get("display_title"), "link": meta.get("link") or {"state": "resolving"},
             "log": self.logs.get(jid, [])[-40:],
         }
 
@@ -684,12 +784,20 @@ def ui_route(app, h, path):
         if not HEX40.match(ih) or not CONTENT.match(content) or lang not in LANGS:
             raise ValueError("infohash (40 hex), content (file id or index) and lang (" + ",".join(LANGS) + ") required")
         title = re.sub(r"[\x00-\x1f]", "", str(req.get("title", "")))[:200]
-        vid = str(req.get("video_id") or "")
-        if vid and not VIDEO_ID.match(vid):
-            raise ValueError("video_id: an IMDb id (tt123, tt123:1:2)")
+        # hints from Webtor's page (the button): its IMDb match and the
+        # torrent's name; dubd works out the Stremio id from them (./resolve.py)
+        hints = {"hint_video": str(req.get("video_id") or ""), "hint_series": str(req.get("series_id") or ""),
+                 "torrent": re.sub(r"[\x00-\x1f]", "", str(req.get("torrent") or ""))[:300]}
+        # Webtor's film id holds for the file it matched the film to only
+        # (not a sample or featurette next to it)
+        if not VIDEO_ID.match(hints["hint_video"]) or not film_file_matches(req.get("movie_path"), title):
+            hints["hint_video"] = ""
+        if not resolve.IMDB.match(hints["hint_series"]):
+            hints["hint_series"] = ""
         jid, new = app.db.create_job(ih, content, lang, title)
-        if vid:
-            app.db.set_meta(jid, video_id=vid)
+        if new or not app.db.meta(jid).get("video_id"):
+            app.db.set_meta(jid, **{k: v for k, v in hints.items() if v})
+            app.link_later(jid)
         if new:
             app.jlog(jid, f"created: {title or ih} -> {lang}")
         app.wake.set()
@@ -734,7 +842,9 @@ def ui_route(app, h, path):
             vid = str(req.get("video_id") or "")
             if vid and not VIDEO_ID.match(vid):
                 raise ValueError("video_id: an IMDb id")
-            app.db.set_meta(jid, video_id=vid or None)
+            app.db.set_meta(jid, video_id=vid or None, link={"state": "linked", "source": "manual"} if vid else None)
+            if not vid:
+                app.link_later(jid)   # cleared: work it out again
             return h.send(204)
     if len(p) >= 3 and p[0] == "hls" and p[1].isdigit():
         return serve_hls(app, h, int(p[1]), p[2:], f"{app.public_url}/hls/{p[1]}")
@@ -760,7 +870,7 @@ def addon_route(app, h, p, base):
             v = app.job_view(j)
             lang = v["language"]
             status = "" if j["state"] == "done" else f" - {v['percent']:.0f}% done"
-            streams.append({"name": f"{lang} dub (AI)", "title": f"{lang} dub (AI){status}\n{j['title']}",
+            streams.append({"name": f"{lang} dub (AI)", "title": f"{lang} dub (AI){status}\n{v['display_title'] or j['title']}",
                             "url": f"{base}/hls/{j['id']}/dub-only/master.m3u8",
                             "behaviorHints": {"notWebReady": False, "bingeGroup": f"dubd-{j['lang']}"}})
         return h.send(200, json.dumps({"streams": streams}), "application/json", cors)
@@ -828,6 +938,10 @@ def main():
                 shutil.rmtree(os.path.join(jobs_dir, n), ignore_errors=True)
     # a download or prepare that was running restarts (the download resumes)
     app.db.q("UPDATE jobs SET stage='queued' WHERE state='active' AND stage IN ('fetch', 'prepare')")
+    # jobs from before automatic linking, or whose lookup failed: try again
+    for j in app.db.jobs():
+        if not json.loads(j["meta"]).get("video_id"):
+            app.link_later(j["id"])
     socks = listeners()
     threads = []
     for name, kind in (("ui", "ui"), ("worker", "worker")):

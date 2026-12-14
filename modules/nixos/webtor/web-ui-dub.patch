@@ -2,7 +2,7 @@ diff --git a/templates/partials/file.html b/templates/partials/file.html
 index fe12c48..88daac0 100644
 --- a/templates/partials/file.html
 +++ b/templates/partials/file.html
-@@ -54,6 +54,32 @@
+@@ -54,6 +54,41 @@
          {{ if $fileInfo }}
          {{ template "button" withContext $ (makeFileInfo $ .) }}
          {{ end }}
@@ -16,8 +16,17 @@ index fe12c48..88daac0 100644
 +            <input type="hidden" name="infohash" value="{{ .Resource.ID }}">
 +            <input type="hidden" name="content" value="{{ .Item.ID }}">
 +            <input type="hidden" name="title" value="{{ .Item.Name }}">
-+            {{- if has . "Movie" }}{{ with .Movie }}{{ with .MovieMetadata }}{{ with .VideoMetadata }}
++            <input type="hidden" name="torrent" value="{{ .Resource.Name }}">
++            {{- /* the IMDb id Webtor matched (its add-on's ids) and the file it
++                 matched the film to: dubd links the dub to Nuvio by it (only
++                 for that file), a series' episode from the name */}}
++            {{- if has . "Movie" }}{{ with .Movie }}{{ with .Path }}
++            <input type="hidden" name="movie_path" value="{{ . }}">
++            {{- end }}{{ with .MovieMetadata }}{{ with .VideoMetadata }}
 +            <input type="hidden" name="video_id" value="{{ .VideoID }}">
++            {{- end }}{{ end }}{{ end }}{{ end }}
++            {{- if has . "Series" }}{{ with .Series }}{{ with .SeriesMetadata }}{{ with .VideoMetadata }}
++            <input type="hidden" name="series_id" value="{{ .VideoID }}">
 +            {{- end }}{{ end }}{{ end }}{{ end }}
 +            <select name="lang" class="select select-sm w-auto" aria-label="Dub language">
 +                <option value="th" selected>Thai</option>
