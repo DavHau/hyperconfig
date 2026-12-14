@@ -6,7 +6,7 @@ Spec: `docs/superpowers/specs/2026-07-25-bam-inference-vm-design.md`
 ## What runs where
 
 - **Host (bam):** thin NixOS host. Keeps CPUs 0,16 (`system.slice`/`user.slice`
-  AllowedCPUs), nextcloud + vikunja (:8083) + jackett (:9117), overlays.
+  AllowedCPUs), nextcloud + vikunja (:8083), overlays.
   108× 1G hugepages reserved for the VM; GPU (01:00.0/.1) and 1TB NVMe
   (0a:00.0) vfio-bound from initrd; root NVMe 02:00.0 stays on `nvme`.
 - **VM `inference`:** libvirt/KVM domain (NixVirt-declared, autostarts),
@@ -474,7 +474,7 @@ AIME25 91.67 vs BF16 85.75/86.36/92.50 — within noise. The planned
   Overlay names (`bam.d`) were never affected.
 - Full-stack reboot test passed 2026-07-25: host reboots → VM autostarts →
   vLLM serving in ~2min total; zero failed units on host and guest;
-  nextcloud/vikunja/jackett healthy.
+  nextcloud/vikunja healthy.
 
 ## Operations crib
 

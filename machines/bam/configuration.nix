@@ -37,16 +37,8 @@
 
   users.users.dave.openssh.authorizedKeys.keys = config.users.users.root.openssh.authorizedKeys.keys;
 
-  # Jackett (torrent indexer proxy, own login) for clients at home and on
-  # the mesh only: openFirewall admitted 9117 on every interface, the
-  # global IPv6 on br0 included (D33).
-  services.jackett.enable = true;
-  networking.firewall.interfaces = lib.genAttrs [ "ygg" "ztxwywyczu" "zt44xbwxfb" ] (_: {
-    allowedTCPPorts = [ config.services.jackett.port ];
-  });
-  networking.firewall.extraCommands = ''
-    iptables -A nixos-fw -i br0 -s 192.168.8.0/24 -p tcp --dport ${toString config.services.jackett.port} -j nixos-fw-accept
-  '';
+  # Jackett moved to som (modules/nixos/jackett: searches through the
+  # torrent VPN, UI at jackett.davhau.com, Torznab on som.lan:9117).
 
   # Firmware this box loads (../../modules/nixos/firmware-only.nix), from
   # its kernel log, PCI/USB ids and the drivers' firmware names: the
