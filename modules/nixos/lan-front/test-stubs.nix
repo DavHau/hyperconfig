@@ -2,7 +2,8 @@
 # ../tribler/test.nix): a backend on 127.0.0.1:<backendPort> answering
 # 200 "upstream <method> <path> cookie=<Cookie header> key=<X-Api-Key>",
 # and an oauth2-proxy stand-in on a unix socket: /oauth2/auth is 202 for
-# the cookie `_stub_session=ok`, else 401; /oauth2/start is a 302 to a
+# the cookie `_stub_session=ok` (plus `_stub_user=<name>`: that account
+# in X-Auth-Request-Preferred-Username), else 401; /oauth2/start is a 302 to a
 # fake issuer. `public` gives vhosts.nix's `public` argument for it, on a
 # plain-HTTP port (som's is TLS). `services { pages = { "<path>" = <file>; }; }`
 # makes the backend answer those exact paths with the file as text/html
@@ -42,8 +43,14 @@ let
             return "unix"
         def do_GET(self):
             if self.path.startswith("/oauth2/auth"):
-                ok = "_stub_session=ok" in (self.headers.get("Cookie") or "")
+                cookie = self.headers.get("Cookie") or ""
+                ok = "_stub_session=ok" in cookie
                 self.send_response(202 if ok else 401)
+                # `_stub_user=<name>` next to it: the account name, as
+                # lan-front's oauth2-proxy (set-xauthrequest) sends it
+                user = [c.split("=", 1)[1] for c in cookie.replace(" ", "").split(";") if c.startswith("_stub_user=")]
+                if ok and user:
+                    self.send_header("X-Auth-Request-Preferred-Username", user[0])
             elif self.path.startswith("/oauth2/start"):
                 self.send_response(302)
                 self.send_header("Location", "https://id.example/authorize?client_id=lan-front")

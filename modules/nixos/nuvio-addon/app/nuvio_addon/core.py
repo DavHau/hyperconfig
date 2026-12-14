@@ -1,0 +1,255 @@
+"""The pure parts of the add-on (no I/O; ../tests/test_unit.py):
+
+  - per-person codes: 12 characters from a 31-letter alphabet without
+    look-alikes (no i, l, o, 0, 1), derived as HMAC(key, account, nonce),
+    so the state file holds no code and a reset (new nonce) gives a new one;
+  - file blobs: the internal Webtor file link (its path carries Webtor's
+    own api-key and a signed token, usable at webtor's public
+    /torrent-http-proxy/ by anyone) sealed with AES-GCM together with the
+    account and its nonce, so a player gets only /<code>/f/<blob>/<name>
+    and a revoked person's blobs stop at the next request;
+  - rewriting the URLs our backends answer (they carry the backends'
+    shared tokens) into per-person paths under the short host, and
+    dropping anything that still carries a shared token;
+  - merging and ordering the backends' answers; request validation.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+CODE_LEN = 12
+CODE_RE = re.compile(f"[{ALPHABET}]{{{CODE_LEN}}}")
+ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+TYPE_RE = re.compile(r"movie|series")
+# Stremio ids we route: IMDb (episodes tt..:S:E), Webtor's vault ids
+# (wtv:<infohash>[:S:E]) and library ids (wt-...)
+ID_RE = re.compile(
+    r"tt\d{1,10}(?::\d{1,4}:\d{1,5})?"
+    r"|wtv:[0-9a-f]{40}(?::\d{1,4}:\d{1,5})?"
+    r"|wt-[A-Za-z0-9-]{1,64}(?::\d{1,4}:\d{1,5})?"
+)
+# the extra path segment (search=..&skip=.., videoHash=..&filename=..):
+# one segment, still percent-encoded; never an encoded slash/backslash
+EXTRA_RE = re.compile(r"[A-Za-z0-9%=&._~+!*'(),:@-]{1,1024}")
+JWT_RE = re.compile(r"[A-Za-z0-9_-]{1,1200}\.[A-Za-z0-9_-]{1,2400}\.[A-Za-z0-9_-]{1,200}")
+BLOB_RE = re.compile(r"[A-Za-z0-9_-]{40,4096}")
+
+
+def derive(master: bytes, label: str) -> bytes:
+    return hmac.new(master, b"nuvio-addon/" + label.encode(), hashlib.sha256).digest()
+
+
+def make_code(code_key: bytes, account: str, nonce: str) -> str:
+    d = hmac.new(code_key, f"{account}\0{nonce}".encode(), hashlib.sha256).digest()
+    n = int.from_bytes(d, "big")
+    out = []
+    for _ in range(CODE_LEN):
+        n, r = divmod(n, len(ALPHABET))
+        out.append(ALPHABET[r])
+    return "".join(out)
+
+
+def valid_extra(extra: str) -> bool:
+    if not EXTRA_RE.fullmatch(extra):
+        return False
+    low = extra.lower()
+    return "%2f" not in low and "%5c" not in low and "%00" not in low
+
+
+def valid_id(i: str) -> bool:
+    return bool(ID_RE.fullmatch(i))
+
+
+# --- sealed file links ---------------------------------------------------
+
+
+def seal(blob_key: bytes, account: str, nonce: str, upstream_dir: str, query: str, ttl: int, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    body = json.dumps({"a": account, "n": nonce, "d": upstream_dir, "q": query, "e": int(now + ttl)}, separators=(",", ":")).encode()
+    iv = os.urandom(12)
+    ct = AESGCM(blob_key).encrypt(iv, body, b"nuvio-file")
+    return base64.urlsafe_b64encode(iv + ct).rstrip(b"=").decode()
+
+
+def unseal(blob_key: bytes, blob: str, now: float | None = None) -> dict | None:
+    """The sealed fields, or None when forged, damaged or expired."""
+    if not BLOB_RE.fullmatch(blob):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4))
+        body = AESGCM(blob_key).decrypt(raw[:12], raw[12:], b"nuvio-file")
+        d = json.loads(body)
+    except Exception:
+        return None
+    now = time.time() if now is None else now
+    if not isinstance(d, dict) or d.get("e", 0) < now:
+        return None
+    return d
+
+
+def split_file_link(location: str, webtor_host: str) -> tuple[str, str, str] | None:
+    """Webtor's /resolve answer (a /torrent-http-proxy/ link, absolute on
+    its public host or relative) -> (directory, file name, query); None for
+    anything else (a paywall clip, another host)."""
+    m = re.fullmatch(r"(?:https?://([^/?#]+))?(/torrent-http-proxy/[^?#]+)(?:\?([^#]*))?", location)
+    if not m:
+        return None
+    host, path, query = m.group(1), m.group(2), m.group(3) or ""
+    if host is not None and host.lower() != webtor_host.lower():
+        return None
+    if "/../" in path or "/./" in path or path.endswith("/..") or "//" in path[1:]:
+        return None
+    # torrent file names are anyone's content: no encoded dot, slash,
+    # backslash or NUL either (the path is passed upstream as it is)
+    low = path.lower()
+    if any(x in low for x in ("%2e", "%2f", "%5c", "%00")):
+        return None
+    d, _, name = path.rpartition("/")
+    if not name or not d.startswith("/torrent-http-proxy"):
+        return None
+    return d, name, query
+
+
+# --- rewriting -------------------------------------------------------------
+
+
+class Rewriter:
+    """Per request: the person's base (https://<short host>/<code>) and the
+    backends' shared tokens."""
+
+    def __init__(self, base: str, webtor_token: str, subs_token: str, dub_token: str):
+        self.base = base.rstrip("/")
+        self.secrets = [t for t in (webtor_token, subs_token, dub_token) if t]
+        # Webtor's raw file links carry its own api-key and file token:
+        # never passed on, whatever field they turn up in
+        self.markers = ("torrent-http-proxy", "api-key=")
+        self.play = re.compile(
+            r"https?://[^/\s\"]+/token/" + re.escape(webtor_token) + r"/stremio/resolve/(" + JWT_RE.pattern + r")"
+        )
+        self.dub = re.compile(r"https?://[^/\s\"]+/dub/addon/" + re.escape(dub_token) + r"/hls/(\d{1,9})/dub-only/")
+        self.sub = re.compile(
+            r"https?://[^/\s\"]+/token/" + re.escape(subs_token) + r"/sub/([0-9a-f]{32})\.(tha|eng)\.srt"
+        )
+
+    def tainted(self, obj) -> bool:
+        s = obj if isinstance(obj, str) else json.dumps(obj)
+        low = s.lower()
+        return any(t in s for t in self.secrets) or any(m in low for m in self.markers)
+
+    def webtor_stream(self, s: dict) -> dict | None:
+        url = s.get("url")
+        if isinstance(url, str):
+            m = self.play.fullmatch(url)
+            if m:
+                s = dict(s, url=f"{self.base}/play/{m.group(1)}")
+        return None if self.tainted(s) else s
+
+    def dub_stream(self, s: dict) -> dict | None:
+        url = s.get("url")
+        if isinstance(url, str):
+            m = re.fullmatch(self.dub.pattern + r"master\.m3u8", url)
+            if m:
+                s = dict(s, url=f"{self.base}/d/{m.group(1)}/master.m3u8")
+        return None if self.tainted(s) else s
+
+    def subtitle(self, s: dict) -> dict | None:
+        url = s.get("url")
+        if isinstance(url, str):
+            m = self.sub.fullmatch(url)
+            if m:
+                s = dict(s, url=f"{self.base}/sub/{m.group(1)}.{m.group(2)}.srt")
+        return None if self.tainted(s) else s
+
+    def playlist(self, text: str) -> str | None:
+        """A dub HLS playlist: its absolute URLs onto the person's path."""
+        out = self.dub.sub(lambda m: f"{self.base}/d/{m.group(1)}/", text)
+        return None if self.tainted(out) else out
+
+    def clean(self, items: list) -> list:
+        return [i for i in items if isinstance(i, dict) and not self.tainted(i)]
+
+
+# --- merging ---------------------------------------------------------------
+
+
+def merge_streams(webtor: list | None, dubs: list | None) -> list:
+    """Webtor's list as it orders it (vault first, then [WT] results),
+    then the AI dubs."""
+    return list(webtor or []) + list(dubs or [])
+
+
+def _is_lang(s: dict, *codes: str) -> bool:
+    return str(s.get("lang", "")).lower() in codes
+
+
+def merge_subtitles(ours: list | None, opensubs: list | None) -> list:
+    """Thai (ours: the AI one, then OpenSubtitles' human ones), then
+    English (ours, then OpenSubtitles'), then the rest in OpenSubtitles'
+    order; no duplicate urls."""
+    ours, opensubs = list(ours or []), list(opensubs or [])
+    first = [s for s in ours if _is_lang(s, "tha", "th")] + [s for s in opensubs if _is_lang(s, "tha", "th")]
+    eng = [s for s in ours if _is_lang(s, "eng", "en")] + [s for s in opensubs if _is_lang(s, "eng", "en")]
+    rest = [s for s in ours if s not in first and s not in eng] + [s for s in opensubs if not _is_lang(s, "eng", "en", "tha", "th")]
+    seen, out = set(), []
+    for s in first + eng + rest:
+        u = s.get("url")
+        if u in seen:
+            continue
+        seen.add(u)
+        out.append(s)
+    return out
+
+
+CINEMETA_CATALOGS = ("top", "year", "imdbRating")
+CINEMETA_PREFIX = "cinemeta."
+VAULT_ID = "webtor-vault"
+VAULT_NAME = "Webtor vault"
+
+# Cinemeta's catalogs as its manifest names them, for when it cannot be
+# asked (the manifest must still list rows and search)
+CINEMETA_FALLBACK = [
+    {"type": t, "id": "top", "name": "Popular", "extra": [{"name": "search"}, {"name": "skip"}]} for t in ("movie", "series")
+]
+
+
+def manifest(name: str, cinemeta_catalogs: list | None) -> dict:
+    cm = [c for c in (cinemeta_catalogs or []) if isinstance(c, dict) and c.get("id") in CINEMETA_CATALOGS and c.get("type") in ("movie", "series")]
+    if not cm:
+        cm = CINEMETA_FALLBACK
+    catalogs = [
+        {"type": "movie", "id": VAULT_ID, "name": VAULT_NAME},
+        {"type": "series", "id": VAULT_ID, "name": VAULT_NAME},
+    ]
+    for c in cm:
+        e = {k: c[k] for k in ("type", "name", "extra", "extraSupported", "extraRequired", "genres") if k in c}
+        e["id"] = CINEMETA_PREFIX + c["id"]
+        e.setdefault("name", c["id"])
+        catalogs.append(e)
+    ids = ["tt", "wtv:", "wt-"]
+    return {
+        "id": "com.davhau.nuvio",
+        "version": "1.0.0",
+        "name": name,
+        "description": "Films and series from Dave's Webtor (vault and search), Thai AI and OpenSubtitles subtitles, AI dubs, and Cinemeta's catalogue: one add-on per person.",
+        "types": ["movie", "series"],
+        "idPrefixes": ids,
+        "catalogs": catalogs,
+        "resources": [
+            {"name": "catalog", "types": ["movie", "series"]},
+            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ids},
+            {"name": "stream", "types": ["movie", "series"], "idPrefixes": ids},
+            {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt"]},
+        ],
+        "behaviorHints": {"configurable": False, "configurationRequired": False},
+    }

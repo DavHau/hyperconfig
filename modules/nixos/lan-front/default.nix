@@ -108,6 +108,10 @@ let
     insecure-oidc-allow-unverified-email = "true";
     code-challenge-method = "S256";
     skip-provider-button = "true";
+    # X-Auth-Request-Preferred-Username on the auth answer: a location
+    # that needs the account takes it with auth_request_set
+    # (../nuvio-addon/front.nix); nothing passes it otherwise
+    set-xauthrequest = "true";
   };
   site =
     { name, ... }:

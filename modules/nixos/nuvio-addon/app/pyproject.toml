@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nuvio-addon"
+version = "1.0.0"
+description = "One Stremio/Nuvio add-on per person: Webtor, AI subtitles, AI dubs, OpenSubtitles and Cinemeta behind one short link"
+requires-python = ">=3.11"
+dependencies = ["aiohttp", "cryptography", "segno"]
+
+[project.scripts]
+nuvio-addon = "nuvio_addon.server:main"
+
+[tool.setuptools]
+packages = ["nuvio_addon"]

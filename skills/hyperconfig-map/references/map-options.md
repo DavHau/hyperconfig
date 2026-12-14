@@ -26,7 +26,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- files: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -76,6 +76,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.mullvadEgress.dns.services: modules/nixos/mullvad-egress/dns.nix
 - hyper.mullvadEgress.dns.upstream: modules/nixos/mullvad-egress/dns.nix
 - hyper.nixBuildEgress: modules/nixos/zt-eu-lan-guard/nix-build-egress.nix
+- hyper.nuvioAddon: modules/nixos/nuvio-addon/default.nix
 - hyper.oidc: modules/clan/oidc/default.nix
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
@@ -146,7 +147,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- path: modules/nixos/atproto-pds/test.nix, modules/nixos/comet/native-test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix
@@ -236,6 +237,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - nextcloud-admin: machines/bam/nextcloud.nix
 - nix-cache-${instanceName}: modules/clan/nix-cache/default.nix
 - nix-ssh-client: modules/nixos/nix-ssh-client.nix
+- nuvio-addon-key: modules/nixos/nuvio-addon/default.nix
 - openrouter-api-key: modules/nixos/pi-chat-openrouter.nix
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix

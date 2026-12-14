@@ -8,6 +8,8 @@
 # translated on the fly from the English OpenSubtitles file.
 # AI dubbing (../../modules/nixos/dubbing, docs/ai-dubbing.md): the "Dub
 # (AI)" button and https://webtor.davhau.com/dub/, the GPU stages on vit.
+# One add-on per person (../../modules/nixos/nuvio-addon): the short link
+# https://tv.davhau.com/<code> and the setup page webtor.davhau.com/setup/.
 { config, ... }:
 {
   imports = [
@@ -15,9 +17,11 @@
     ../../modules/nixos/comet
     ../../modules/nixos/subtitle-ai
     ../../modules/nixos/dubbing
+    ../../modules/nixos/nuvio-addon
   ];
 
   hyper.dubbing.enable = true;
+  hyper.nuvioAddon.enable = true;
 
   hyper.comet.enable = true;
   hyper.subtitleAi.enable = true;

@@ -11,7 +11,12 @@ the torrent clients' VPN tunnel); entries are named after the site that found th
 
 - **Browser:** every pocket-id user. pocket-id is the only login; Webtor's
   own password is off, so there is no second sign-in after pocket-id.
-- **Add-on:** whoever holds the add-on URL. It carries a secret token
+- **Add-on, per person (use this):** every pocket-id account gets its
+  own address on https://webtor.davhau.com/setup/, which also brings the
+  AI subtitles, the AI dubs, OpenSubtitles and Cinemeta (one add-on
+  instead of three; `docs/nuvio-tv.md`, `modules/nixos/nuvio-addon`).
+  Dave revokes one person there without touching anyone else.
+- **Add-on, shared (old):** whoever holds the add-on URL. It carries a secret token
   (clan var `webtor-stremio/token`, scope `stremio:read`), so it needs no
   login, which media apps cannot do. Treat the URL like a password; a new
   token = regenerating that var plus a som deploy (every installed copy
@@ -31,7 +36,9 @@ page is switched off: the token is declarative.
 
 ## Install in Nuvio (Android/iOS, open source)
 
-Nuvio (github.com/tapframe/NuvioMobile) installs Stremio add-ons by URL:
+For people: the setup page above (their own address). The shared URL
+below is for Dave's devices until they move to their own address.
+Nuvio (github.com/NuvioMedia/NuvioMobile) installs Stremio add-ons by URL:
 
 1. Settings -> Content & Discovery -> Addons.
 2. Paste the add-on URL into "Addon URL", tap "Install Addon" (Nuvio

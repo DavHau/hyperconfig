@@ -113,7 +113,8 @@
 # port forwarder, mullvad-egress/; not a vault principal). 1232 dubd (uid
 # and gid; som's AI-dubbing orchestrator, dubbing/; not a vault principal).
 # 1233 dub-worker (uid and gid; vit's AI-dubbing GPU worker,
-# dubbing/worker.nix; not a vault principal).
+# dubbing/worker.nix; not a vault principal). 1234 nuvio-addon (uid and
+# gid; som's per-person Nuvio add-on, nuvio-addon/; not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,

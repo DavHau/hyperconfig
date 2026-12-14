@@ -316,6 +316,11 @@
           dubbing = import ./modules/nixos/dubbing/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # One Nuvio add-on per person (som): setup page behind pocket-id,
+          # short links, merged answers, per-person playback, revocation.
+          nuvio-addon = import ./modules/nixos/nuvio-addon/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
           # front with the token prefix.
           # som's Jackett: the real service, key from its var, loopback
