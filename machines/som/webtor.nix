@@ -26,9 +26,10 @@
     enable = true;
     publicHost = "webtor.davhau.com";
     stateDataset = "zroot/root/webtor";
-    # the vault's stored films live here (13 of 6-7 GB filled 100G on
-    # 2026-12-14); raised live the same day
-    stateQuota = "150G";
+    # the vault's stored films and its multipart temp (.sgwtmp) live
+    # here: 13 films of 6-7 GB plus 46G temp filled 100G, then 150G, on
+    # 2026-12-14; raised live to 200G the same day
+    stateQuota = "200G";
     dataDataset = "zroot/root/nobackup/webtor-data";
     # the database apart from /storage: a full vault can't stop it
     pgDataset = "zroot/root/webtor-pg";
