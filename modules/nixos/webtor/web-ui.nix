@@ -13,6 +13,11 @@
 #     other 4) instead of 30 by seeders (1080p pushed every UHD release
 #     out), the stream name carries HDR/DV, and the default resolution
 #     preferences keep 4k (the add-on's players decode HEVC/HDR);
+#   - an episode request keeps only results naming that episode (S01E02,
+#     1x02, "Season 1 Episode 2", ranges like S01E01-E03) or none (packs:
+#     the link carries s/e, /resolve picks the episode's file): indexers
+#     taking season/ep do not all honour ep (Jackett's aggregate feed
+#     answered every episode of the season), upstream filters seasons only;
 #   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
@@ -106,8 +111,9 @@ buildGoModule (finalAttrs: {
 
   # The patched packages' tests, the regression tests among them (unknown
   # torrent stored before its listing, store outlives a cancelled request,
-  # UHD kept, no open-instance banner with WEBTOR_EXTERNAL_AUTH, upstream's
-  # own auth tests); upstream's other packages are not ours to gate.
+  # UHD kept, other episodes dropped, no open-instance banner with
+  # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
+  # packages are not ours to gate.
   checkPhase = ''
     runHook preCheck
     go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore \

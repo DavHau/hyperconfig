@@ -16,7 +16,11 @@
 # tricks), the LAN port serves no UI (403), encoded traversal never reaches
 # the app, the add-on rate limit answers 429 (./test.nix's front checks,
 # here against the real app); the front page through the gate has no
-# open-instance banner (WEBTOR_EXTERNAL_AUTH); /resolve accepts links signed with the
+# open-instance banner (WEBTOR_EXTERNAL_AUTH); an episode request through
+# the add-on, against a Torznab stub answering with neighbour episodes, a
+# season pack and another season, lists only that episode and the pack
+# (links carrying s/e for the file pick), the query sending season+ep;
+# /resolve accepts links signed with the
 # webtor-session clan var's SESSION_SECRET and refuses others (401), and
 # a held link still verifies after a web-ui restart (the podman image's
 # generated secret broke them on every recreate); the unit runs
@@ -39,6 +43,34 @@ let
   # the podman path's web-ui (./web-ui.nix: ./web-ui-resolve.patch, its
   # regression tests in checkPhase); the native app must wrap exactly it
   webUiBin = pkgs.callPackage ./web-ui.nix { };
+  # Torznab stub on bitmagnet's port: logs each query's parameters to
+  # /tmp/torznab-queries, answers with E01, E02, E05, the season pack and
+  # S02E02 (single-episode torrents of one season, as Jackett's sites
+  # return them for an episode request)
+  torznabStub = pkgs.writeText "torznab-stub.py" ''
+    import http.server, urllib.parse
+    ITEMS = [("S01E01", "1"), ("S01E05", "5"), ("S01E02", "2"), ("Season 1", "f"), ("S02E02", "c")]
+    def feed():
+        out = ['<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>']
+        for n, (tag, h) in enumerate(ITEMS):
+            out.append(f'<item><title>Nathan for You {tag} 1080p WEB-DL</title><size>1500000000</size>'
+                       f'<torznab:attr name="seeders" value="{200 - n}"/>'
+                       f'<torznab:attr name="infohash" value="{h * 40}"/></item>')
+        out.append("</channel></rss>")
+        return "".join(out).encode()
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            q = urllib.parse.urlparse(self.path).query
+            with open("/tmp/torznab-queries", "a") as f:
+                f.write(q + "\n")
+            b = feed()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/rss+xml")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    http.server.ThreadingHTTPServer(("127.0.0.1", 3333), H).serve_forever()
+  '';
   # minimal stand-ins for options ./default.nix sets on other modules
   stubOptions =
     { lib, ... }:
@@ -251,6 +283,13 @@ pkgs.testers.runNixOSTest {
         inherit (vhosts) virtualHosts;
       };
       systemd.services.stub-oauth2 = (stubs.services { backendPort = 1; }).stub-oauth2;
+      # bitmagnet's Torznab row: a stub answering every search with the
+      # shape a title search of Jackett's aggregate feed returns for one
+      # episode (neighbour episodes, the season pack, another season)
+      systemd.services.stub-torznab = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${torznabStub}";
+      };
       users.users.probe = {
         isNormalUser = true;
         uid = 1500;
@@ -408,6 +447,21 @@ pkgs.testers.runNixOSTest {
                     assert p.startswith("/torrent-http-proxy/") and "<center>nginx" not in body, (base, p, body)
         assert code(f"{lh} {lan}/profile") == "403"
         assert code(f"{lh} {lan}/ea69e4ca8642766ba3bfa2b0267e2cc53777afb2") == "403"
+
+    with subtest("episode request: other episodes' results dropped, the pack kept"):
+        # the stub answers every search with E01, E05, E02, the season pack
+        # and S02E02; only E02 and the pack may be offered for 1:2, the
+        # pack's link carrying the episode so /resolve picks its file
+        out = som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/stream/series/tt2297757:1:2.json'")
+        streams = json.loads(out)["streams"]
+        titles = sorted(s["title"].split("\n")[0] for s in streams)
+        assert len(titles) == 2 and "S01E02" in titles[0] + titles[1] and any("Season 1" in t for t in titles), titles
+        for s in streams:
+            payload = s["url"].rsplit("/", 1)[1].split(".")[1]
+            c = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            assert c.get("s") == 1 and c.get("e") == 2 and "idx" not in c, (s["title"], c)
+        q = som.succeed("cat /tmp/torznab-queries")
+        assert "season=1" in q and "ep=2" in q, q
 
     with subtest("resolve: links signed with the clan var's SESSION_SECRET"):
         assert code(f"{ph} '{pub}{held}'") == "400"

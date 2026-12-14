@@ -443,7 +443,7 @@ index fc2d8a0..99def83 100644
  // (see stremio.StreamItem.FileIdxUnknown), the two things that do not depend
  // on which file it is: whether this user gets a Webtor-served link at all,
 diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
-index dedc6fd..140b27a 100644
+index dedc6fd..0b119a0 100644
 --- a/services/stremio/torznab_stream.go
 +++ b/services/stremio/torznab_stream.go
 @@ -4,6 +4,7 @@ import (
@@ -454,12 +454,19 @@ index dedc6fd..140b27a 100644
  	"strconv"
  	"strings"
  	"sync"
-@@ -155,9 +156,56 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -154,10 +155,63 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 			return &StreamsResponse{Streams: []StreamItem{}}, nil
  		}
  	}
- 
-+	results = capPerResolution(results)
++	if isSeriesQuery(contentType, season, episode) {
++		results = filterByEpisode(results, *season, *episode, s.indexer.GetName())
++		if len(results) == 0 {
++			return &StreamsResponse{Streams: []StreamItem{}}, nil
++		}
++	}
 +
++	results = capPerResolution(results)
+ 
  	return &StreamsResponse{Streams: s.toStreamItems(ctx, results)}, nil
  }
  
@@ -511,7 +518,7 @@ index dedc6fd..140b27a 100644
  // learnTrackerName records the name a feed gives itself, so the profile row,
  // the Discover chip and the stream label all read "RuTracker.org" rather than
  // the "rutracker" slug the feed URL happens to carry.
-@@ -375,8 +423,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+@@ -375,8 +429,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
  	if t := strings.TrimSpace(r.Tracker); t != "" {
  		name = t
  	}
@@ -604,6 +611,293 @@ index 1e29009..8eb6f83 100644
 +	// decode HEVC/HDR), first.
 +	if p := models.GetDefaultStremioSettings().PreferredResolutions; p[0].Resolution != "4k" || !p[0].Enabled {
 +		t.Errorf("default resolutions = %+v, want 4k enabled first", p)
++	}
++}
+diff --git a/services/stremio/episode_filter.go b/services/stremio/episode_filter.go
+new file mode 100644
+index 0000000..076ad1c
+--- /dev/null
++++ b/services/stremio/episode_filter.go
+@@ -0,0 +1,139 @@
++package stremio
++
++import (
++	"regexp"
++	"strings"
++
++	tn "github.com/webtor-io/web-ui/services/torznab"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// episodeReading is one season+episode marker read from a release title:
++// the closed interval from (season, from) to (toSeason, to) it names
++// ("S01E01-E03", "S01E05-S02E03").
++type episodeReading struct {
++	season, from, toSeason, to int
++}
++
++// covers reports whether the reading holds this episode, comparing
++// (season, episode) pairs, so a range crossing seasons holds the tail of
++// its first season and the head of its last.
++func (r episodeReading) covers(season, episode int) bool {
++	after := season > r.season || (season == r.season && episode >= r.from)
++	before := season < r.toSeason || (season == r.toSeason && episode <= r.to)
++	return after && before
++}
++
++// episodePatterns are the spellings of a season+episode marker. Groups: 1
++// the season, 2 the first episode, then one or more optional (end season,
++// end episode) pairs of a range (an empty end season = the same season).
++//
++// The range separator takes spaces, dashes of any kind and a tilde
++// ("S01E01 - S01E10", "1x01–1x10"); the end is E/x-prefixed or a bare
++// number ("S01E01-03", "S01E01 - 03"). A bare trailing number, a year or a
++// "1080" without its p, is read as a range end too: a wider range only
++// keeps more (fail-open). A trailing \b keeps a resolution from being read
++// as a range end ("S01E01-720p") without consuming the separator, so
++// "S01E01.S01E02" reads both markers; episodesIn turns '_', a word
++// character for \b, into a space first. A version suffix ("E03v2") is
++// skipped.
++var episodePatterns = []*regexp.Regexp{
++	// S01E02, S1E2, S01.E02, S01E01-E03, S01E01E02, S01E01-S01E03,
++	// S01E01 - E10, S01E01-03, S01E02v2
++	regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})[\s._-]?e(\d{1,4})(?:v\d)?(?:(?:\s*[-–—−~]\s*|-?)(?:s(\d{1,2})[\s._-]?)?e(\d{1,4})|\s*[-–—−~]\s*()(\d{1,4}))?(?:v\d)?\b`),
++	// 1x02, Show.1x02, 1x01-03, 1x01 - 1x03; a dot after a digit is an
++	// audio tag glued to the codec ("DD5.1x264"), not a marker
++	regexp.MustCompile(`(?i)(?:^|[^a-z0-9.]|[a-z]\.)(\d{1,2})x(\d{1,3})(?:v\d)?(?:\s*[-–—−~]\s*(?:(\d{1,2})x)?(\d{1,3}))?(?:v\d)?\b`),
++	// Season 1 Episode 2, Season 1 Ep 2, Season 1, Episodes 1-3
++	regexp.MustCompile(`(?i)season[\s._:-]*(\d{1,2})[\s._,:-]*(?:episodes?|ep)[\s._:-]*(\d{1,4})(?:()\s*[-–—−~]\s*(\d{1,4}))?(?:[^0-9a-z]|$)`),
++}
++
++// codecNumbers are never read as an episode: "Show.2x264" is a codec tag
++// (x264/x265) glued to a number, and read as episode 264 it would drop the
++// release.
++var codecNumbers = map[int]bool{264: true, 265: true}
++
++// episodesIn returns every season+episode marker of a title.
++func episodesIn(title string) []episodeReading {
++	title = strings.ReplaceAll(title, "_", " ")
++	var out []episodeReading
++	for _, re := range episodePatterns {
++		for _, m := range re.FindAllStringSubmatch(title, -1) {
++			s, from := atoiPositive(m[1]), atoiPositive(m[2])
++			if s <= 0 || from <= 0 || codecNumbers[from] {
++				continue
++			}
++			r := episodeReading{s, from, s, from}
++			// pattern 1 has two (end season, end episode) pairs: the
++			// E-form range and the bare-number one; take the one set
++			for i := 3; i+1 < len(m); i += 2 {
++				ts, te := atoiPositive(m[i]), atoiPositive(m[i+1])
++				if te <= 0 {
++					continue
++				}
++				if ts <= 0 {
++					ts = s
++				}
++				if ts > s || (ts == s && te > from) {
++					r.toSeason, r.to = ts, te
++				} else if te != from || ts != s {
++					// not after the start ("S01E03 - S01E02"): a
++					// second marker of its own, not a range end
++					out = append(out, episodeReading{ts, te, ts, te})
++				}
++			}
++			out = append(out, r)
++		}
++	}
++	return out
++}
++
++// matchesRequestedEpisode reports whether a release title can hold the
++// requested episode. A title naming episodes (S01E05, 1x05, "Season 1
++// Episode 5", ranges S01E01-E03) must name this one; a title naming none is
++// a pack or unparsable and is kept: the season filter has judged its
++// season, and /stremio/resolve picks the episode's file inside it (the
++// playback token carries s/e, see generateRedirectURL).
++//
++// Indexers that take season/ep in their caps do not necessarily honour ep:
++// Jackett's aggregate feed passes it to sites that search by text and
++// return every episode of the season, which the stream list then offered
++// for the one episode asked, each playing the wrong episode.
++func matchesRequestedEpisode(title string, season, episode int) bool {
++	if season <= 0 || episode <= 0 {
++		return true
++	}
++	readings := episodesIn(title)
++	if len(readings) == 0 {
++		return true
++	}
++	for _, r := range readings {
++		if r.covers(season, episode) {
++			return true
++		}
++	}
++	return false
++}
++
++// filterByEpisode drops results that name episodes other than the one
++// asked for (see matchesRequestedEpisode).
++func filterByEpisode(results []tn.Result, season, episode int, indexer string) []tn.Result {
++	out := results[:0:0]
++	dropped := 0
++	for _, r := range results {
++		if matchesRequestedEpisode(r.Title, season, episode) {
++			out = append(out, r)
++			continue
++		}
++		dropped++
++	}
++	if dropped > 0 {
++		log.WithField("indexer", indexer).
++			WithField("season", season).
++			WithField("episode", episode).
++			WithField("dropped", dropped).
++			Debug("dropped torznab results naming another episode")
++	}
++	return out
++}
+diff --git a/services/stremio/episode_filter_test.go b/services/stremio/episode_filter_test.go
+new file mode 100644
+index 0000000..1cabd32
+--- /dev/null
++++ b/services/stremio/episode_filter_test.go
+@@ -0,0 +1,136 @@
++package stremio
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/webtor-io/web-ui/models"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++func TestMatchesRequestedEpisode(t *testing.T) {
++	cases := []struct {
++		title string
++		want  bool
++	}{
++		{"Nathan for You S01E02 REPACK 1080p AMZN WEB-DL DDP2 0 H 264-Kitsune", true},
++		{"Nathan for You S01E01 REPACK 1080p AMZN WEB-DL DDP2 0 H 264-Kitsune", false},
++		{"Nathan for You S01E05 REPACK 1080p AMZN WEB-DL", false},
++		{"Nathan for You S01E20 1080p", false},
++		{"[ www.Torrenting.com ] - Nathan.For.You.S01E02.720p.HDTV.x264-LMAO", true},
++		{"Nathan.For.You.s1e2.720p", true},
++		{"Nathan.For.You.S01.E02.720p", true},
++		{"Nathan For You 1x02 720p", true},
++		{"Nathan For You 1x03 720p", false},
++		{"Nathan For You Season 1 Episode 2 720p", true},
++		{"Nathan For You Season 1 Episode 3 720p", false},
++		{"Nathan For You S01E01-E03 1080p", true},
++		{"Nathan For You S01E01E02 1080p", true},
++		{"Nathan For You S01E01-03 1080p", true},
++		{"Nathan For You S01E03-E05 1080p", false},
++		{"Nathan For You S01E01-720p", false},
++		{"Nathan For You S01E01-S01E03 1080p", true},
++		{"Nathan For You (S01E01-S01E10)", true},
++		{"Nathan For You S01E03-S01E10", false},
++		{"Nathan For You 1x01-1x03", true},
++		{"Nathan.For.You.S01E01.S01E02.720p", true},
++		{"Nathan_For_You_S01E02_720p", true},
++		{"Nathan_For_You_S01E03_720p", false},
++		{"Nathan.For.You.1x02.720p", true},
++		{"Nathan For You S01E002 1080p", true},
++		{"Nathan For You - 02 [1080p] DD5.1x264", true},
++		{"Nathan.For.You.2x264", true},
++		{"Nathan For You 1080p AAC2.0x264", true},
++		{"Nathan For You S01E01 - S01E10 1080p", true},
++		{"Nathan For You S01E01 - E10", true},
++		{"Nathan For You 1x01 - 1x10", true},
++		{"Nathan For You S01E01–E10", true},
++		{"Nathan For You S01E01 ~ E10", true},
++		{"Nathan For You S01E01 - 1080p", false},
++		{"Nathan For You S01E03 - S01E10", false},
++		{"Nathan For You S01E01-E03v2", true},
++		{"Nathan For You S01E01-03v2", true},
++		{"Nathan For You S01E02v2 1080p", true},
++		{"Nathan For You S01E03v2 1080p", false},
++		{"Nathan For You S00E01-S01E03", true},
++		{"Nathan For You S01E01-S02E03", true},
++		{"Nathan For You S01E03-S02E03", false},
++		{"Nathan For You 2x02 x264", false},
++		{"Nathan For You Season 1 Episodes 1-3", true},
++		{"Nathan For You S01E02 - 720p", true},
++		{"Nathan.For.You.S01E02 - E03 Group", true},
++		{"Nathan For You S01E01 — E03", true},
++		{"Nathan For You S01E01 − E03", true},
++		{"Nathan For You S01E03 - S01E02", true},
++		// no episode marker: a pack (season, complete series) or unparsable
++		{"Nathan For You Season 1 [720p]", true},
++		{"Nathan For You S01 1080p WEB-DL", true},
++		{"Nathan For You S01-S04 Complete 1080p", true},
++		{"Nathan For You Complete Series 1080p", true},
++		{"Nathan For You 1920x1080 x264", true},
++		{"Укрытие / Silo / Сезон: 1 / Серии: 1-10 из 10 [2023 WEB-DL 1080p]", true},
++	}
++	for _, c := range cases {
++		if got := matchesRequestedEpisode(c.title, 1, 2); got != c.want {
++			t.Errorf("matchesRequestedEpisode(%q, 1, 2) = %v, want %v (readings %v)", c.title, got, c.want, episodesIn(c.title))
++		}
++	}
++	// a range crossing seasons holds its first season's tail and its last
++	// season's head
++	if !matchesRequestedEpisode("Show S01E01-S02E03", 1, 5) || !matchesRequestedEpisode("Show S01E01-S02E03", 2, 1) ||
++		matchesRequestedEpisode("Show S01E01-S02E03", 2, 4) {
++		t.Errorf("cross-season range read wrong: %v", episodesIn("Show S01E01-S02E03"))
++	}
++	if !matchesRequestedEpisode("Show S01E01", 0, 0) {
++		t.Errorf("no episode requested: every title must pass")
++	}
++}
++
++// TestTorznabStreamDropsOtherEpisodes: Jackett's aggregate feed takes
++// season/ep, but its sites search by text and answer an episode request
++// with every episode of the season. Only the asked episode and packs stay.
++func TestTorznabStreamDropsOtherEpisodes(t *testing.T) {
++	feed := `<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
++	  <item><title>Nathan for You S01E01 1080p WEB-DL</title>
++	    <link>magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223331</link>
++	    <torznab:attr name="seeders" value="200"/></item>
++	  <item><title>Nathan for You S01E05 1080p WEB-DL</title>
++	    <link>magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223335</link>
++	    <torznab:attr name="seeders" value="190"/></item>
++	  <item><title>Nathan for You S01E02 1080p WEB-DL</title>
++	    <link>magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223332</link>
++	    <torznab:attr name="seeders" value="180"/></item>
++	  <item><title>Nathan For You Season 1 [720p]</title>
++	    <link>magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff000011112222333f</link>
++	    <torznab:attr name="seeders" value="60"/></item>
++	  <item><title>Nathan for You S02E02 1080p WEB-DL</title>
++	    <link>magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff0000111122223322</link>
++	    <torznab:attr name="seeders" value="50"/></item>
++	</channel></rss>`
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++
++	caps := &models.TorznabCaps{TVParams: []string{"q", "season", "ep"}}
++	s := newTestStream(t, srv.URL, caps, &fakeTitles{title: &tn.Title{Name: "Nathan for You"}})
++	resp, err := s.GetStreams(context.Background(), "series", "tt2297757:1:2")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	var titles []string
++	for _, st := range resp.Streams {
++		titles = append(titles, strings.Split(st.Title, "\n")[0])
++	}
++	if len(titles) != 2 {
++		t.Fatalf("got %d streams %q, want 2: S01E02 and the season pack", len(titles), titles)
++	}
++	for _, tl := range titles {
++		if !strings.Contains(tl, "S01E02") && !strings.Contains(tl, "Season 1") {
++			t.Errorf("unexpected stream %q for S01E02", tl)
++		}
 +	}
 +}
 diff --git a/services/auth/auth.go b/services/auth/auth.go
