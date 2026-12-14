@@ -18,6 +18,23 @@ from aiohttp.test_utils import TestClient, TestServer
 import bridge as b
 import device as d
 
+
+class LevelVad:
+    """Stand-in for Silero in these tests (their mic signals are constants
+    and noise, not voices): P(speech) = 1 for a window over 0.005 rms (every
+    test "voice", soft and room talk included: the listener's own logic
+    decides about those, not the VAD). The
+    real model is benched with recorded speech (tools/voice-bench, audio)."""
+
+    level = 0.005
+
+    def __call__(self, window: bytes) -> float:
+        x = np.frombuffer(window, "<i2").astype(np.float32) / 32768
+        return 1.0 if float(np.sqrt((x * x).mean())) > self.level else 0.0
+
+
+d.silero = LevelVad
+
 # How va_client.cpp finds a phase: substring match, no JSON parser.
 NEEDLES = {p: '"value":"%s"' % p for p in ("listening", "thinking", "replying", "idle")}
 DEV_FRAME = 512  # the device's mic frame: 256 samples = 16 ms at 16 kHz
@@ -798,7 +815,7 @@ def test_nothing_detected_in_the_onset_window():
 def test_tuning_file(tmp_path, caplog):
     f = tmp_path / "tuning.json"
     assert d.read_tuning(str(f)) == {}
-    f.write_text(json.dumps({"bargeK": 2.5, "bargeMs": 350, "bogus": 1, "bargeRms": "x", "gateK": True}))
+    f.write_text(json.dumps({"bargeK": 2.5, "bargeMs": 350, "bogus": 1, "bargeRms": "x", "gateP": True}))
     with caplog.at_level(logging.WARNING):
         assert d.read_tuning(str(f)) == {"bargeK": 2.5, "bargeMs": 350.0}
     assert any("ignored keys" in r.message for r in caplog.records)
@@ -814,43 +831,41 @@ def test_tuning_file(tmp_path, caplog):
     assert dev.barge_k == d.BARGE_K
 
 
+class NoSpeech:
+    """A VAD that hears no speech in noise (what Silero does with room noise)."""
+
+    def __call__(self, window):
+        return 0.0
+
+
 def test_noise_gate_brings_the_room_down_and_passes_speech():
-    g = d.NoiseGate()
+    g = d.NoiseGate(vad=LevelVad())
+    g.vad.level = 0.05
     room = b"".join(frames(0.018, 200, 1))  # an AGC'd room above Sophon's 0.01 floor
     out = np.frombuffer(g.process(room[: len(room) // 640 * 640]), "<i2").astype(np.float32) / 32768
-    tail = out[-16000:]  # after the floor is learned
+    tail = out[-16000:]
     assert float(np.sqrt((tail ** 2).mean())) < 0.006
     speech = b"".join(frames(0.15, 60, 2))
     out = np.frombuffer(g.process(speech[: len(speech) // 640 * 640]), "<i2").astype(np.float32) / 32768
-    assert float(np.sqrt((out[640:] ** 2).mean())) > 0.13  # speech passes (the gate opens at once)
+    assert float(np.sqrt((out[1280:] ** 2).mean())) > 0.13  # speech passes (from the model's first window)
     quiet = b"".join(frames(0.002, 100, 3))
     out = g.process(quiet[: len(quiet) // 640 * 640])
     assert out == g.process(b"") + out  # length kept; a quiet room is not touched further
 
 
-def test_noise_gate_never_cuts_soft_speech():
-    """The gate is relative to the room: speech 6 dB over a 0.018 rms room
-    (a soft talker across the room, -20 dB under a normal one) passes at
-    full level, with no fixed threshold to reach; the room alone is still
-    brought down."""
-    rng = np.random.default_rng(4)
-    for room, speech in ((0.018, 0.036), (0.009, 0.016), (0.004, 0.008)):
-        g = d.NoiseGate()
-        noise = (rng.normal(0, room, 16000 * 5) * 32768).astype("<i2").tobytes()
-        g.process(noise)
-        t = np.arange(16000) / 16000
-        # a syllable rhythm: 4 Hz on/off over the room noise
-        sp = speech * np.sqrt(2) * np.sin(2 * np.pi * 200 * t) * (np.sin(2 * np.pi * 4 * t) > 0)
-        x = sp + rng.normal(0, room, t.size)
-        pcm = (x * 32768).astype("<i2").tobytes()
-        out = np.frombuffer(g.process(pcm), "<i2").astype(np.float32) / 32768
-        on = np.sin(2 * np.pi * 4 * t) > 0
-        assert float(np.sqrt((out[on] ** 2).mean())) > 0.9 * float(np.sqrt((x[on] ** 2).mean())), (room, speech)
-        if room > 2 * d.GATE_TARGET:
-            g2 = d.NoiseGate()
-            g2.process(noise)
-            tail = np.frombuffer(g2.process(noise[-32000:]), "<i2").astype(np.float32) / 32768
-            assert float(np.sqrt((tail ** 2).mean())) < 0.5 * room  # the room alone still goes down
+def test_noise_gate_holds_a_bursty_room_under_the_engine_floor():
+    """2026-12-14 11:30: an aircon (floor 0.018 rms, bursts 2-3x) opened the
+    old level gate on every burst; Sophon's engine saw 'speech' between
+    words and never took the turn. Room noise that is no speech, however
+    bursty, goes up under 0.01 (the engine's floor) in every frame."""
+    rng = np.random.default_rng(5)
+    env = 0.018 * np.exp(rng.normal(0, 0.35, 500))
+    env[rng.random(500) < 0.08] *= 2.5  # bursts stay under the stand-in's speech level
+    x = np.concatenate([rng.normal(0, e, 320) for e in env])
+    g = d.NoiseGate(vad=NoSpeech())
+    out = np.frombuffer(g.process((x * 32768).astype("<i2").tobytes()), "<i2").astype(np.float32) / 32768
+    fr = np.sqrt((out[8000:].reshape(-1, 320) ** 2).mean(1))  # after the gate's first close (0.5 s)
+    assert float(fr.max()) < 0.01, float(fr.max())
 
 
 def test_false_barge_in_ends_the_turn_instead_of_streaming_the_room(tmp_path):
@@ -1317,5 +1332,41 @@ def test_short_thai_reply_to_room_talk_is_not_played(tmp_path):
         await dev.until(lambda e: len(fake.seen["utterances"]) == 2, 4)
         await asyncio.sleep(0.6)
         assert dev.pcm == pcm
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_unanswered_follow_ups_keep_the_conversation_open(tmp_path):
+    """2026-12-14 11:30: after an answer, the user spoke three times (at
+    the waker's level) and Sophon answered none; the silence clock armed
+    after the answer ran on and ended the conversation 0.5 s into the
+    user's fourth try. Now speech for us, answered or not, starts the
+    clock again at its end, and the conversation never ends while such
+    speech is under way."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Done."},
+            {"kind": "silent"}, {"kind": "silent"},
+            {"kind": "direct", "say": "Cooling now."},
+        ], cfg_extra={"conversationIdle": 1.5})
+        dev = await connect(c, flush=False)
+        await dev.wake()
+        await dev.say(0.3)
+        j = await dev.until(lambda e: e[1] == "idle", 4)
+        t_reply = dev.events[j][0]
+        start = len(dev.events)
+        # two unanswered utterances, then a long one that runs past the
+        # deadline the answer alone would have set (1.5 s + delays)
+        await asyncio.sleep(0.6)
+        await dev.say(0.3)
+        await asyncio.sleep(0.8)
+        await dev.say(0.3)
+        await asyncio.sleep(0.8)
+        await dev.say(2.5)
+        assert not any(over(e) for e in dev.events[start:]), [(round(t, 2), k) for t, k, _ in dev.events[start:]]
+        assert dev.now() - t_reply > 1.5 + 0.1 + 1.0 + 0.5  # past the old deadline
+        await dev.until(lambda e: e[1] == "replying", 4, start)  # the fourth was answered
+        i = await dev.until(over, 8, start)  # and it still ends by itself afterwards
+        assert dev.events[i][0] > dev.events[j][0]
         await teardown(c, rest, dev)
     run(t())

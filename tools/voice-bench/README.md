@@ -15,9 +15,47 @@ touches a real device: Home Assistant is `mock_ha.py`.
 | `test_bench.py` | the deterministic part (no model): flake check `voice-bench`. |
 | `default.nix` | the check and the app `nix run .#voice-bench`. |
 
-Audio level through Sophon: `modules/nixos/voice-sophon/device_bench.py`
-with `bench-audio.sh` here (TTS WAVs with room noise, soft speech,
-multi-turn), the bridge's ask socket pointed at a gateway on the mock HA.
+Speech gate (`gate_bench.py`, real Silero, recorded speech EN/DE/TH at
+normal and soft levels in a bursty aircon-like room 0.008/0.018 rms, then
+Sophon's engine turn rule): every turn must end and the gate may cut at
+most 3 % of the speech's voiced frames (1 at least). Before the reset 8/24 (no turn ended
+in the 0.018 room: 2026-12-14 11:30), now 24/24.
+
+    nix shell nixpkgs#python3Packages.{numpy,aiohttp,pysilero-vad} -c \
+      python3 tools/voice-bench/gate_bench.py modules/nixos/voice-sophon <wav dir>
+
+(WAVs: TTS clips en-n0/de-n0/th-n0/tomorrow-n0, 16 kHz mono, rendered on
+vit with `POST :10201/preview`; the set used is in som:/root/vbench.)
+
+Audio level through Sophon (`bench-audio.sh`, on som as root, no
+speaker): `mix_room.py` puts TTS speech (normal and soft) into a bursty
+aircon room; `device_bench.py` plays it as the Voice PE to a transient
+listener on 127.0.0.1:8791 (the code under test, the real Sophon), whose
+`ask_hermes` goes to `mock_gateway.py` (the real brain + the mock HA).
+11 cases EN/DE/TH incl. a correction, "it's so hot" -> yes, follow-ups,
+soft speech. Scored on the mock's end state and every turn answered.
+
+## Results (2026-12-14, voice reset)
+
+Text (56-57 cases x3, `heiko-5.5` on p0):
+
+| | overall | must-never-fail | EN | DE | TH | through heat |
+|---|---|---|---|---|---|---|
+| before: fast path + 16 kB agent | 35/56 = 62.5 % | 12/32 | | | | 11 runs |
+| after: voice brain | 170/171 = 99.4 % | 99/99 | 100 % | 100 % | 97.6 % | 0 |
+
+(the one miss: a degenerate Thai weather reply, not a must case; p50/p90
+0.69/0.92 s per turn, median 2 model calls.)
+
+Audio through Sophon (11 cases, 15 turns, 0.018 rms aircon room):
+
+| listener | cases | turns answered | first audio p50 / max |
+|---|---|---|---|
+| before (level gate, old bridge prompt), new brain | 8/11 | 15/15 | 1.24 / 10.4 s |
+| after (speech gate + look-ahead, verbatim ask_hermes) | 10/11 | 15/15 | 1.21 / 7.4 s |
+
+The miss left (soft Thai "ไม่ใช่ โหมดเย็น") is Sophon's Thai speech
+recognition (heard "ไมใช่หมดยัง"): no listener or brain fix.
 
 ## Gate
 

@@ -74,8 +74,9 @@ let
   python = pkgs.python3.withPackages (ps: [
     ps.aiohttp
     ps.numpy
+    ps.pysilero-vad # the listener's speech gate (device.py NoiseGate)
   ]);
-  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.numpy ps.pytest ])) ]; } ''
+  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.numpy ps.pysilero-vad ps.pytest ])) ]; } ''
     mkdir -p $out/bin $out/lib
     cp ${./bridge.py} $out/lib/bridge.py
     cp ${./device.py} $out/lib/device.py
@@ -86,7 +87,9 @@ let
     cp ${./device.py} device.py
     cp ${./test_bridge.py} test_bridge.py
     cp ${./test_device.py} test_device.py
-    python -m pytest -q -p no:cacheprovider test_bridge.py test_device.py
+    cp ${./test_gate.py} test_gate.py
+    cp -r ${./testdata} testdata
+    python -m pytest -q -p no:cacheprovider test_bridge.py test_device.py test_gate.py
     cat > $out/bin/voice-sophon-bridge <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bridge.py "\$@"
@@ -227,9 +230,10 @@ in
           bargeEnvMs = 300;
           bargePct = 95;
           bargeWait = 4.0;
+          # speech gate (device.py NoiseGate): Silero P(speech) that opens it,
+          # what is not speech goes up at gateTarget rms at most
+          gateP = 0.3;
           gateTarget = 0.003;
-          gateK = 2.0;
-          gateRatio = 4.0;
           # near field: speech this many dB under the waker's level is room talk
           nearDb = 16;
         };

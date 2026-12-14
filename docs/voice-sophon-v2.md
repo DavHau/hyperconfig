@@ -1,13 +1,16 @@
 # Voice v2: fast Hermes voice agent + Sophon-Realtime v2 front
 
-Status (2026-12-11): **built, benchmarked, not cut over.** The production
-path is unchanged (Voice PE -> HA pipeline "Local (vit)" -> STT on vit ->
-`voice-gateway` on som -> hermes `voice` agent -> TTS on vit), but faster:
-the gateway answers the common commands itself (fast path) and the agent
-runs with a slim tool set. Sophon-Realtime v2 on the inference box is wired
-to the same untrusted path through a bridge on som; it is reachable from
-the test page and bench clients only. The Voice PE firmware switch is the
-remaining step (below).
+Status (2026-12-14, voice reset): the Sophon realtime path is THE voice
+path (Voice PE -> device listener -> Sophon -> `ask_hermes` -> gateway).
+Behind `ask_hermes` (`/v1/ask`) the regex fast path and the 16 kB agent
+prompt are gone: a small **voice brain** (`voice-gateway/brain.py`) answers
+with a short prompt and HA's Assist tools (MCP, the voice agent's non-admin
+token) plus the exposed script `aircon_set` (on = cool; HA's own
+`climate.turn_on` and HassTurnOn pick HEAT on the Haier units); web
+questions go on to the hermes `voice` agent. Gate: `tools/voice-bench`
+(text: 56 cases EN/DE/TH against a mock HA, must-never-fail 100 %, overall
+>= 95 %; audio: the Sophon path end to end with recorded speech in an
+aircon room, mock HA, no speaker). Numbers: `tools/voice-bench/README.md`.
 
 Earlier evaluation of the 4B on vit: `voice-realtime-sophon.md`.
 
@@ -18,22 +21,21 @@ Voice PE -> HA (STT vit) -> POST /v1/converse ------------------+
                                                                 v
 browser / CLI / (later Voice PE) --ws+token--> voice-sophon   voice-gateway (som)
    bridge (som, unix socket) --ssh -L (unix socket)--> Sophon   |  trusted? -> infra agent (unchanged)
-   Live gateway (inference :30013, no auth)                     |  fastpath.py: regex EN/DE/TH -> HA MCP
+   Live gateway (inference :30013, no auth)                     |  brain.py: short prompt, HA Assist + aircon_set
    one tool ask_hermes(task) --unix socket /v1/ask-----------> |     (voice-agent HA user) | weather cache
                                                                 |  else -> hermes `voice` agent api_server
                                                                        (Qwen4 on p0, thinking off)
 ```
 
-- **Fast path** (`modules/nixos/voice-gateway/fastpath.py`): aircon set /
-  warmer / cooler / on / off, TV on / off / volume / louder / quieter /
-  mute / pause / app / HDMI input, lights by name, reads (indoor
-  temperature, aircon setting, TV on?), weather (home from cache, other
-  places live). English, German, Thai (incl. Thai number words). Calls go
-  through HA's MCP server with the **voice agent's own non-admin token**:
-  same rights, same exposed entities. Anything it does not match, any
-  comparison or combined command, an unknown name or a transport error
-  goes to the agent as before. Setting a temperature never switches the
-  aircon on (HA keeps the mode; the reply says when it is off).
+- **Voice brain** (`modules/nixos/voice-gateway/brain.py`): one model loop
+  (p0 `qwen`, thinking off, key via `hyper.providerKeys.p0`), prompt under
+  1 kB, tools = HA's Assist API (minus broadcast/timers/media) + script
+  `aircon_set` (`voice-gateway/ha-aircon.nix`: mode + set point in one
+  `climate.set_temperature`, a temperature alone keeps the mode, no
+  arguments = cool) + weather + `ask_agent` (the hermes `voice` agent, for
+  the web). Thai number words are normalised before the model (ยี่สิบหก ->
+  26). The aircons are "Living room aircon" (aliases aircon, แอร์,
+  Klimaanlage) and "Bedroom aircon" in HA.
 - **Weather**: Open-Meteo (no key), home = HA's coordinates, refreshed
   every 10 min in the gateway; also an MCP tool `weather` on the gateway's
   MCP server, so the agent answers weather without a web search.
@@ -83,6 +85,12 @@ one-time approval" after a ~3 s adb timeout).
 
 ### Brain: request -> reply text (seconds)
 
+2026-12-14 (voice reset, `tools/voice-bench`, mock HA, 56 cases x3):
+voice brain 168/168 (must-never-fail 96/96, EN/DE/TH 100 %, no run
+through heat, p50 0.94 s / p90 1.21 s); the fast path + agent it replaced
+35/56 = 62.5 % (12/32 must, 11 runs switched the aircon to HEAT). The
+table below is the 2026-12-11 history of the fast path (removed).
+
 | command class | before (agent, full tools) | after: fast path | after: agent (slim), when not matched |
 |---|---|---|---|
 | aircon set temp EN/DE | 0.9-4.1 (2-5 tool calls; once switched the AC on) | **0.11** (HA state change at 0.5: IR/ESP) | - |
@@ -98,7 +106,7 @@ one-time approval" after a ~3 s adb timeout).
 | prompt tokens per model call | ~32k | 0 | ~10.6k |
 
 Matching: 43/43 test phrasings (EN/DE/TH incl. STT slips like "air can")
-and 13/13 must-not-match cases in `test_fastpath.py`.
+and 13/13 must-not-match cases in `test_fastpath.py` (removed 2026-12-14).
 
 ### Sophon-Realtime v2 end to end (bridge on som, Sophon on inference)
 
@@ -142,7 +150,7 @@ answer audio; the HA action itself happens at ~1.5 s.
 
 ## Running it
 
-- Units on som: `voice-gateway` (fast path, ask socket), `voice-sophon`
+- Units on som: `voice-gateway` (voice brain, ask socket), `voice-sophon`
   (bridge), `voice-sophon-forward` (ssh -L to the inference guest).
 - Test page: `ssh -L 8654:/run/voice-sophon/bridge.sock som.d`, open
   `http://127.0.0.1:8654/`, paste the token
@@ -314,7 +322,20 @@ answer audio; the HA action itself happens at ~1.5 s.
   at `gateTarget`, anything 3-5 dB above the room passes at full level,
   with no fixed level a talker must reach. Same bench after: every turn
   answered at 0, -10, -15 and -20 dB (first audio 1.0-2.1 s), barge-in at
-  -10 dB still cut. The remaining floor is in Sophon's Live gateway on
+  -10 dB still cut.
+  2026-12-14: a level gate fails in a NON-stationary room. With the
+  aircon on (floor 0.008 -> 0.018 rms, fan/compressor bursts at 2-3x)
+  every burst opened the expander's hang, ~80 % of the frames between
+  words reached Sophon over 0.01, its engine (turn after 2 s below
+  max(0.01, 4 x noise)) never took the turn: three of Dave's turns at
+  11:30 got no answer. The gate now asks a speech model (Silero via
+  pysilero-vad, the VAD HA's own pipeline uses) what is speech; speech
+  passes at any level, everything else goes up at `gateTarget`, closing at
+  once (`gateP` 0.3). `tools/voice-bench/gate_bench.py`: old 8/24 (no turn
+  ended in the 0.018 room), new 24/24. Same day: the silence clock is
+  re-armed by speech for us, answered or not (it was re-armed only by
+  answers, so unanswered turns let the conversation end mid-sentence).
+  The remaining floor is in Sophon's Live gateway on
   the guest (`SOPHON_LIVE_VAD_RMS`, default 0.015, a fixed level: at -20
   dB its speech_started/stopped often don't fire while the engine still
   answers, so the listener logs no speech-end timings for that turn).
@@ -425,7 +446,14 @@ the agent's toolsets (the tv-remote guide).
 
 ## Open points
 
-- Thai numbers through Sophon (misheard and mis-spoken).
+- Thai numbers through Sophon (misheard and mis-spoken); the brain
+  normalises Thai number words, the bridge passes the task verbatim.
+  Sophon's Thai recognition of soft short phrases stays the weakest spot
+  (audio bench: "ไม่ใช่ โหมดเย็น" heard as "ไมใช่หมดยัง").
+- HA satellite route (the stock pipeline, /v1/converse): the brain never
+  asks to keep listening ([listen]), so its own question ("shall I switch
+  the aircon on?") needs the wake word again there. The Sophon path keeps
+  the conversation open and is unaffected.
 - TV: adb pairing (`systemctl start tv-remote-pair` on cm-pi with Dave at
   the TV); until then every TV script waits ~3 s for adb.
 - SearXNG latency (1.5-4 s via Mullvad) bounds web answers.

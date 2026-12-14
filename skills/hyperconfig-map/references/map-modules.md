@@ -500,12 +500,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tribler/test.nix — ./web.nix in ../lan-front's vhosts against a stub Tribler (checks.x86_64-linux.tribler), as som serves it, in a NixOS c… <- flake.nix
 - modules/nixos/tribler/web.nix — Tribler's HTTP exposure, shared by ./default.nix and ./test.nix (checks.x86_64-linux.tribler), so the test exercises th… <- m/tribler/default.nix, m/tribler/test.nix
 - modules/nixos/tribler/skill/SKILL.md — Search torrent metadata on this host's Tribler (P2P-gossiped index) and compare its discovery rate with bitmagnet. Use w <- m/tribler/default.nix
-- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/voice.nix
+- modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/ha-aircon.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
 - modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
-- modules/nixos/tv-remote/voice.nix — som's part of ./default.nix: <- machines/som/hermes-agents.nix, m/tv-remote/default.nix
-- modules/nixos/tv-remote/skill/SKILL.md — "Control the living-room TV (Fernseher): on/off, open or close apps (Netflix, YouTube, Kodi...), switch input/source (HD <- m/tv-remote/voice.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
 - modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, machines/vit/agent-root-key.nix, m/agent-user.nix
@@ -524,7 +522,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-gateway/desk.py — - <- m/voice-gateway/desk.nix, m/voice-gateway/test-desk.nix
 - modules/nixos/voice-gateway/edi.nix — edi's part of ./default.nix: <- edi, m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/gateway.py — - <- m/voice-gateway/default.nix
-- modules/nixos/voice-gateway/ha-aircon.nix — cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Aircon"): <- m/voice-gateway/cm-pi.nix
+- modules/nixos/voice-gateway/ha-aircon.nix — cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Voice brain"): <- m/voice-gateway/cm-pi.nix
 - modules/nixos/voice-gateway/shared-vars.nix — Clan vars shared between som (./default.nix, the router) and its peers: <- m/voice-gateway/cm-pi.nix, m/voice-gateway/default.nix, m/voice-gateway/edi.nix
 - modules/nixos/voice-gateway/test-desk-poller.py — - <- m/voice-gateway/test-desk.nix
 - modules/nixos/voice-gateway/test-desk.nix — Behaviour tests for the desk half of the voice unlock (./desk.nix): <- flake.nix, m/voice-gateway/desk.nix
@@ -548,6 +546,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-sophon/device_bench.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_bridge.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_device.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/test_gate.py — - <- m/voice-sophon/default.nix
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix
@@ -757,6 +756,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - tools/slot-onboard/default.nix — - <- modules/flake-parts/slot-onboard.nix
 - tools/slot-onboard/slot-onboard.sh — slot-onboard <machine> <slot> <- tools/slot-onboard/default.nix
 ### tools/voice-bench
+- tools/voice-bench/bench-audio.sh — !/usr/bin/env bash Audio bench of the Sophon path, silent (no speaker):
 - tools/voice-bench/default.nix — The voice bench (./README.md) as Nix outputs: <- flake.nix, modules/flake-parts/apps.voice-bench.nix
 ### tools/wakeword
 - tools/wakeword/download.sh — !/usr/bin/env bash Download the negative feature sets (pre-computed microWakeWord spectrograms) and the raw augmentatio…

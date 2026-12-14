@@ -215,8 +215,16 @@ def test_brain_aircon_interlock_needs_a_request():
     for t in ("Schalte die Klimaanlage ein.", "Turn on the aircon.", "เปิดแอร์ยี่สิบหกองศา", "Yes, please.", "Nein, Kühlen.",
               "Yep", "Go ahead", "Genau", "ครับ", "ยี่สิบหก", "No, the bedroom one."):
         assert brain._REQUEST_WORDS.search(brain.normalize(t)), t
-    for t in ("It's so hot in here.", "Puh, ist das heiß hier.", "ร้อนจังเลย"):
-        assert not brain._REQUEST_WORDS.search(t), t
+    for t in ("Ja, im Schlafzimmer.", "ห้องนอนครับ", "Living room", "Klimaanlage an", "Mach sie an!",
+              "ja", "Ja bitte", "ใช่ครับ", "เอาครับ", "ไม่ใช่ โหมดเย็น", "Turn it on", "Put the aircon on"):
+        assert brain._REQUEST_WORDS.search(brain.normalize(t)), t
+    # remarks: particles and room names inside a sentence are no request
+    for t in ("It's so hot in here.", "Puh, ist das heiß hier.", "ร้อนจังเลย", "ร้อนจังเลยครับ", "ร้อนมากค่ะ",
+              "ห้องนอนร้อนมาก", "The bedroom is so hot", "Mir ist warm im Wohnzimmer",
+              "Im Schlafzimmer ist es so heiß", "It's an oven in here", "Come on, it's hot",
+              "ร้อนจนนอนไม่ได้", "ไม่เย็นเลย", "ไม่เอาครับ", "ไม่ใช่", "Das ist ja heiß hier",
+              "Hold on, it's hot", "What's going on in here", "I'm on fire"):
+        assert not brain._REQUEST_WORDS.search(brain.normalize(t)), t
 
 
 def test_brain_refuses_area_only_turn_on():

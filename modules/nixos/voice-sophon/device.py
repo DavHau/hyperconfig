@@ -47,8 +47,9 @@ started, say nothing to others, keep their language).
 
 It ends when
   - nobody speaks TO it for conversationIdle after the last answer has
-    played (the follow-up window, "quiet"): only a reply to the waker
-    starts that clock again, room talk never does; the device's own window
+    played or after the user last spoke to it, answered or not (the
+    follow-up window, "quiet"): speech for us holds and restarts that clock,
+    room talk never does; the device's own window
     (follow_up_ms, flush) ends it the same way;
   - the user says goodbye: Sophon is told (CONVERSATION_NOTE) to answer
     with a short goodbye, matched in its short reply (REPLY_BYE_RE: only
@@ -90,12 +91,13 @@ and a pending ask_hermes result goes up as STALE_RESULT.
 Mic audio goes up at 16 kHz (no resampling) in whole 20 ms frames (the
 Live gateway's speech detector reads only whole 20 ms frames), after
 PRIME_MS of silence at the session's start (its noise floor), through
-NoiseGate: Sophon's engine takes the turn with its own energy detector
+NoiseGate (a speech model decides what passes): Sophon's engine takes the turn with its own energy detector
 (threshold max(0.01, 4 x a noise estimate learned only between
 utterances, and pulled to zero by the Live gateway's silence feed while
 we hold the mic during replies); a room above 0.01 rms (the XMOS AGC
 channel, an aircon) never ended an utterance there, so Sophon never
-answered. The gate brings the room between words down to gateTarget.
+answered; nor did a non-stationary room (an aircon) through a level gate.
+The gate brings everything that is not speech down to gateTarget.
 Each turn logs Sophon's events and the mic floor. The session
 opens in a task of its own, bounded by CONNECT_TIMEOUT (the ssh forward
 accepts even when the guest is gone): interrupts and wakes are handled
@@ -175,11 +177,9 @@ MAX_MSG = 64 * 1024  # the device's largest message: a trigger_audio snippet, ~6
 MAX_CONNS = 2  # connections per source address (a reconnect overlapping the old one)
 WAKES_PER_MIN = 20  # per source address; more are ignored
 # Noise gate (NoiseGate) on the mic audio that goes to Sophon.
-GATE_K = 2.0  # a frame this many times above the room's floor holds the gate open for GATE_HANG_MS
-GATE_TARGET = 0.003  # the room between words is brought down to this rms (Sophon's VAD floor is 0.01)
-GATE_RATIO = 4.0  # expander slope over the floor: unity from (floor / target)^(1/(ratio-1)) x the floor
-GATE_HANG_MS = 300.0  # the gate stays open this long after the last loud frame (word tails)
-GATE_FLOOR_MAX = 0.03  # the floor estimate is capped here (a long utterance must not become "the room")
+GATE_P = 0.3  # Silero's speech probability that opens the gate (calibrated: tools/voice-bench/gate_bench.py)
+GATE_TARGET = 0.003  # what is not speech goes up at this rms at most (Sophon's engine floor is 0.01)
+GATE_HANG_MS = 300.0  # the gate stays open this long after the last speech window (word tails)
 TUNING_FILE = "/var/lib/voice-sophon/tuning.json"
 LEADIN_RE = re.compile(r"^\W*(let me (check|see|look)|one moment|hold on|just a (moment|sec)|我查一下|让我)\W*\w{0,12}\W*$",
                        re.I)
@@ -243,13 +243,13 @@ OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "bargeOnsetIgnore": BARGE_ONSET_IGNORE, "bargeMs": BARGE_MS, "bargeRms": BARGE_RMS, "bargeK": BARGE_K,
     "bargeEnvMs": BARGE_ENV_MS, "bargePct": BARGE_PCT, "bargeWait": BARGE_WAIT,
     "stopAfterBarge": STOP_AFTER_BARGE,
-    "gateK": GATE_K, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS, "gateRatio": GATE_RATIO,
+    "gateP": GATE_P, "gateTarget": GATE_TARGET, "gateHangMs": GATE_HANG_MS,
     "followUpOpenDelay": 1.5,  # the firmware's default delay before its window opens
     "nearDb": NEAR_DB,
 }
 # What TUNING_FILE may override (numbers only; the rest is fixed per deploy).
 TUNABLE = ("playLatency", "echoTail", "bargeOnsetIgnore", "bargeMs", "bargeRms", "bargeK", "bargeEnvMs",
-           "bargePct", "bargeWait", "stopAfterBarge", "gateK", "gateTarget", "gateHangMs", "gateRatio", "nearDb")
+           "bargePct", "bargeWait", "stopAfterBarge", "gateP", "gateTarget", "gateHangMs", "nearDb")
 
 
 def compact(ev: dict) -> str:
@@ -322,66 +322,94 @@ def is_echo(heard: str, said: list[str]) -> bool:
 class NoiseGate:
     """Sophon's engine ends a turn by an energy detector whose threshold is
     max(0.01, 4 x its noise estimate), and that estimate learns only from
-    frames below the threshold: a room whose floor is above ~0.01 rms
-    (aircon, fan) makes every frame "speech" from the first one on, the
-    turn never ends and Sophon never answers. So the room between words is
-    brought down to `target` rms before it goes up.
+    frames below the threshold: a room above ~0.01 rms (the XMOS AGC
+    channel, an aircon) makes every frame "speech", the turn never ends and
+    Sophon never answers. So everything that is not speech goes up at
+    `target` rms at most.
 
-    Relative, not a fixed level: a downward expander around the room's
-    floor (the 10th percentile of the last 5 s of 20 ms frames). A frame
-    at the floor comes out at `target`; above it the output rises with
-    the `ratio`-th power of (level / floor) until it meets the input, from
-    there on (about 1.4-1.8 x the floor, i.e. 3-5 dB over the room) it
-    passes unchanged. So speech that stands out from the room at all is
-    never cut, however soft, and the room keeps no fixed threshold that a
-    quiet talker must reach (a hard gate at k x the floor ate soft speech:
-    at -15 dB in a 0.018 room most of its frames). After a frame over k x
-    the floor the gain stays at 1 for `hang_ms` (word tails)."""
+    What is speech is decided by a speech model (Silero VAD, the one HA's
+    own voice pipeline uses, pysilero-vad: 32 ms windows), not by level: a
+    level gate (until 2026-12-14 a downward expander around the room's
+    floor, k x floor opening a hang) let a NON-stationary room through. An
+    aircon's fan and compressor (floor 0.008 -> 0.018 rms, bursts at 2-3 x)
+    opened it on every burst, 80 % of the frames between words reached
+    Sophon over 0.01, and three of Dave's turns at 11:30 never ended. The
+    speech model opens on voice at any level (soft speech 15-20 dB under a
+    normal talker passes in a 0.018 room) and the room between words comes
+    out at `target`. After the last window it calls speech the gain stays
+    at 1 for `hang_ms` (word tails, short pauses). The audio waits 80 ms in
+    a delay line (LOOKAHEAD) so that a speech onset, which the model
+    recognises 1-3 windows late, passes whole: soft speech is not cut."""
 
     FRAME = 320  # 20 ms at 16 kHz
+    WINDOW = 512  # Silero's 32 ms window
+    LOOKAHEAD = 4  # frames (80 ms) the audio waits for the model's verdict
 
-    def __init__(self, k: float = GATE_K, target: float = GATE_TARGET, hang_ms: float = GATE_HANG_MS,
-                 ratio: float = GATE_RATIO):
-        self.k, self.target, self.hang, self.ratio = k, target, hang_ms, ratio
-        self.hist: deque = deque(maxlen=250)
+    def __init__(self, p: float = GATE_P, target: float = GATE_TARGET, hang_ms: float = GATE_HANG_MS, vad=None):
+        self.p_open, self.target, self.hang = p, target, hang_ms
+        self.vad = vad if vad is not None else silero()
+        self.buf = b""
+        self.p = 0.0
+        self.hist: deque = deque(maxlen=250)  # rms per frame, last 5 s (the room's floor, logged)
         self.gain = 1.0
         self.open_ms = 0.0  # hang time left
         self.attenuated = 0  # frames brought down (logged per turn)
         self.frames = 0
         self.trace: list[tuple[float, float]] = []  # the last process() call: (rms in, gain) per frame
+        # the delay line: frames wait LOOKAHEAD frames, so the gain a frame
+        # gets is decided by what the model heard up to 80 ms after it (a
+        # speech onset passes whole; the model needs 1-3 windows to fire)
+        self.delay: deque = deque()
 
     def floor(self) -> float:
-        return min(GATE_FLOOR_MAX, float(np.percentile(self.hist, 10))) if self.hist else 0.0
+        return float(np.percentile(self.hist, 10)) if self.hist else 0.0
 
     def process(self, pcm: bytes) -> bytes:
-        """Whole frames of PCM16 in, the same length out."""
+        """Whole frames of PCM16 in, the same length out (delayed by
+        LOOKAHEAD frames: the first call's output starts with silence)."""
         x = np.frombuffer(pcm, "<i2").astype(np.float32)
         out = np.empty_like(x)
         n = self.FRAME
         self.trace = []
         for i in range(0, x.size, n):
             f = x[i:i + n]
-            rms = float(np.sqrt((f * f).mean())) / 32768 if f.size else 0.0
-            self.hist.append(rms)
-            fl = self.floor()
+            self.buf += pcm[2 * i:2 * (i + f.size)]
+            while len(self.buf) >= 2 * self.WINDOW:
+                self.p = float(self.vad(self.buf[:2 * self.WINDOW]))
+                self.buf = self.buf[2 * self.WINDOW:]
+            if self.p >= self.p_open:
+                # speech now: open for the frames waiting in the line too
+                self.open_ms = self.hang + self.LOOKAHEAD * n / IN_RATE * 1000
+            rms_in = float(np.sqrt((f * f).mean())) / 32768 if f.size else 0.0
+            self.hist.append(rms_in)
+            self.delay.append(f)
+            if len(self.delay) <= self.LOOKAHEAD:
+                out[i:i + n] = 0.0
+                self.trace.append((0.0, 1.0))  # the line filling: silence went out
+                continue
+            g = self.delay.popleft()
+            rms = float(np.sqrt((g * g).mean())) / 32768 if g.size else 0.0
             self.frames += 1
-            if rms > self.k * fl:
-                self.open_ms = self.hang
-            elif self.open_ms > 0:
+            want = 1.0 if self.open_ms > 0 or rms <= self.target else self.target / rms
+            if self.open_ms > 0:
                 self.open_ms -= f.size / IN_RATE * 1000
-            if self.open_ms > 0 or fl <= self.target or rms <= 0:
-                want = 1.0
-            else:
-                # expander: target x (rms / floor)^ratio, never above the input
-                want = min(1.0, self.target / fl * (max(rms, fl) / fl) ** self.ratio * fl / rms)
             if want < 1.0:
                 self.attenuated += 1
             g0 = self.gain
-            # open at once (speech onsets), close smoothly (no clicks)
-            self.gain = want if want > g0 else g0 + 0.5 * (want - g0)
-            out[i:i + n] = f * np.linspace(g0, self.gain, f.size, dtype=np.float32)
-            self.trace.append((rms, min(g0, self.gain)))
+            self.gain = want
+            # opening ramps up over the frame; closing is at once: a room
+            # burst eased down over frames reached Sophon over its 0.01
+            # floor (the hang already holds word tails at full level)
+            out[i:i + n] = g * (np.linspace(g0, want, g.size, dtype=np.float32) if want > g0 else want)
+            self.trace.append((rms, min(g0, want)))
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
+
+
+def silero():
+    """Silero VAD (pysilero-vad, ggml): chunk of 512 PCM16 samples -> P(speech).
+    The tests replace this module function with a stand-in."""
+    from pysilero_vad import SileroVoiceActivityDetector
+    return SileroVoiceActivityDetector()
 
 
 class Device:
@@ -422,7 +450,7 @@ class Device:
         self.echo_hist: deque = deque(maxlen=int(ECHO_HIST_S * 1000 / 16))
         self.env: deque = deque(maxlen=max(1, int(self.barge_env_ms // 16)))
         self.stretch: Optional[dict] = None  # this stretch's echo stats (echo_report)
-        self.gate = NoiseGate()
+        self.gate: Optional[NoiseGate] = None  # one per conversation (start_conversation)
         # (sent_ms, rms before the gate, the gate's gain) per 20 ms frame
         # sent to Sophon: each utterance's level is logged (speech_level)
         self.mic_trace: deque = deque(maxlen=int(LISTEN_MAX * 50) + 100)
@@ -464,10 +492,9 @@ class Device:
         self.barge_wait = float(o["bargeWait"])
         self.stop_after_barge = float(o["stopAfterBarge"])
         self.window_delay = float(o["followUpOpenDelay"])
-        self.gate_k = float(o["gateK"])
+        self.gate_p = float(o["gateP"])
         self.gate_target = float(o["gateTarget"])
         self.gate_hang = float(o["gateHangMs"])
-        self.gate_ratio = float(o["gateRatio"])
         self.near_db = float(o["nearDb"])
         env = getattr(self, "env", None)
         if env is not None and env.maxlen != max(1, int(self.barge_env_ms // 16)):
@@ -661,7 +688,7 @@ class Device:
     # --- the conversation ---------------------------------------------------
     async def start_conversation(self) -> None:
         self.load_tuning()
-        self.gate = NoiseGate(self.gate_k, self.gate_target, self.gate_hang, self.gate_ratio)
+        self.gate = NoiseGate(self.gate_p, self.gate_target, self.gate_hang)
         self.conv_open = True
         self.mic_open = True  # held in micbuf until the session is open
         self.ending = False
@@ -805,16 +832,24 @@ class Device:
 
     def arm_quiet(self) -> None:
         """The conversation ends conversationIdle after the last reply has
-        played (plus the device's window delay) unless the user speaks to us
-        again: the silence clock only speech for us resets (reply_over)."""
+        played (plus the device's window delay) or after the user last spoke
+        to us, whichever is later: speech for us holds the clock while it
+        lasts (quiet_over) and starts it again when it ends, answered or
+        not (2026-12-14 11:30: three unanswered follow-ups, then the clock
+        armed after the last answer ended the conversation 0.5 s into the
+        fourth). Room talk never re-arms it; an utterance with a loud onset
+        that turns out to be room talk can only delay the end by its own
+        length (listenMax at most), while quiet_over holds."""
         delay = max(0.0, self.play_end - time.monotonic()) + self.window_delay + self.conv_idle + 1.0
         self.timer("quiet", delay, self.quiet_over)
 
     async def quiet_over(self) -> None:
         if not self.conv_open:
             return
-        talking = self.in_speech and self.classify(self.sent_ms - 1500, self.sent_ms, "", learn=False,
-                                                   loudest=True)
+        # Speech Sophon reported that we took for a turn (begin_speech: not
+        # overheard) holds the end while it lasts, however short it is so
+        # far: the old 1.5 s level look missed a sentence 0.5 s old.
+        talking = self.in_speech and not self.overheard
         if talking or self.barge_pending or self.turn_waiting() or (
                 (self.busy() or self.replying) and not self.resp_suppressed) or self.play_end > time.monotonic():
             self.timer("quiet", 1.0, self.quiet_over)  # the user talks to us / their answer is under way
@@ -874,10 +909,12 @@ class Device:
         db = lambda v: 20 * np.log10(max(v, 1e-6))
         log.info("%s utterance level: p50 %.4f, p90 %.4f (%.0f dBFS), peak %.4f; room floor %.4f; "
                  "gate cut %d of %d voiced frames", self.peer, float(np.median(lv)), p90, db(p90),
-                 float(lv.max()), self.gate.floor(), cut, len(voiced))
+                 float(lv.max()), self.gate.floor() if self.gate else 0.0, cut, len(voiced))
 
     def log_turn_events(self) -> None:
         g = self.gate
+        if g is None:
+            return
         p90 = float(np.percentile(g.hist, 90)) if g.hist else 0.0
         log.info("%s turn %d events from Sophon: %s; mic floor %.4f, p90 %.4f, gate attenuated %d of %d frames",
                  self.peer, self.n_turn, " ".join(f"{k}={v}" for k, v in sorted(self.ev_counts.items())) or "none",
@@ -1204,6 +1241,7 @@ class Device:
                 self.speech_level(self.speech_start_ms, float(end_ms))
             if not self.replying:
                 await self.send_text(phase("thinking"))
+            self.arm_quiet()  # the silence clock starts again at the end of speech for us
             if not self.busy():
                 self.timer("idle", self.answer_wait, self.reply_over)  # Sophon must answer: no hang
         elif t == "response.created":
@@ -1481,6 +1519,8 @@ class Device:
         if n == 0:
             return
         out, self.micbuf = self.micbuf[:n], self.micbuf[n:]
+        if self.gate is None:  # audio before start_conversation made one
+            self.gate = NoiseGate(self.gate_p, self.gate_target, self.gate_hang)
         out = self.gate.process(out)
         ms = self.sent_ms
         for rms, gain in self.gate.trace:
