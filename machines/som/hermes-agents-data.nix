@@ -32,9 +32,8 @@
 # Exceptions (Dave's decisions):
 #   - dave-hermes (trusted) keeps the LAN.
 #   - thaigersprint (trusted): no vault, and so no asof token.
-#   - voice (untrusted) keeps vault and its GPU account on vit; its one
-#     LAN destination is Home Assistant on cm-pi
-#     (../../modules/nixos/voice-gateway).
+#   - voice (untrusted) keeps vault and its GPU account on vit; no LAN
+#     (Home Assistant is the voice gateway's, ../../modules/nixos/voice-gateway).
 #   - joe, roman, daniel-meli: no profile (their entries say what they get).
 #
 # Outside the profiles every agent gets the web tools, its dashboard
@@ -49,7 +48,7 @@
 # ../../modules/nixos/hermes-agents-gpu-host.nix) except what it needs:
 # its slot, p0, vit's ssh/captcha/OCR, the asof API, sshd forwarding to
 # som's loopback only (Hermes Desktop's SSH mode), and the per-agent
-# allows declared next to their use (voice's HA, roman's sites, stefan's
+# allows declared next to their use (roman's sites, stefan's
 # login to the stefan-pq slot). On som's (and vit's) own addresses only
 # their own listeners, DNS and the allowlisted local services
 # (./hermes-agents.nix, noLan.localPorts/localPortsFor): another

@@ -23,6 +23,7 @@ aircon_set, whatever the prompt says.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -39,11 +40,14 @@ markdown, in the language of the latest request (English, German or Thai).
 
 Act only on a clear request addressed to you. If it is unclear, chatter,
 or someone talking about something else, do nothing: say briefly that you
-didn't catch it, or for a remark like "it's so hot" ask whether you should
-switch the aircon on. Never claim you did something a tool did not
-confirm.
+didn't catch it. A remark about the heat ("it's so hot", "ist das heiß",
+"ร้อนจัง") is no request: call no tool, ask whether you should switch the
+aircon on. Never claim you did something a tool did not confirm.
 
-Aircon: always the script aircon_set, never HassTurnOn/HassTurnOff.
+Aircon: always the script aircon_set, never HassTurnOn/HassTurnOff, and
+only when Dave asks for it (on, off, cool, a temperature): that it is hot
+is no request, then only ask. Thai: "เปิดแอร์ 26 องศา" (เปิด = on) ->
+hvac_mode cool, temperature 26; "ร้อนจังเลย" -> no tool, ask "ให้เปิดแอร์ไหมครับ".
 "Turn on" means hvac_mode cool unless Dave names another mode; only a
 temperature means hvac_mode keep (it stays off if it is off). The living
 room aircon is meant unless he names the bedroom. A correction ("no,
@@ -79,6 +83,40 @@ ASK_TOOL = {
     "inputSchema": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
 }
 
+MAX_TURNS = 6  # user turns of history a session keeps
+# The aircon interlock: aircon_set runs only for an utterance with a request
+# word (or a number) in it. "It's so hot" / "ร้อนจังเลย" has none: the model
+# gets an error and asks instead. A false refusal costs a question, never a
+# wrong switch (the model alone switched on for "ร้อนจังเลย" in ~1 of 15).
+_REQUEST_ANYWHERE = re.compile(
+    r"\d"
+    r"|(?<!come )(?<!hold )(?<!going )\bon\b(?! fire)|\ban[\s.!]*$|^\W*ja\b"
+    r"|\b(off|turn|switch|set|put|make|start|stop|cool|cooling|heat|heating|dry|fan|auto|warmer|cooler"
+    r"|degrees?|yes|yeah|yep|yup|please|do it|do that|go ahead|ok|okay|sure"
+    r"|aus|ein|bitte|gerne?|grad|klar|genau)\b"
+    r"|\b(mach|schalt|stell|dreh|kühl|heiz|trocken|wärmer|kälter|einschalt|anmach|ausmach|ausschalt)"
+    r"|เปิด|ปิด|ปรับ|ตั้ง|โหมด|องศา|(?<!ไม่)เย็น|(?<!ไม่)ใช่|(?<!ไม่)เอา|(?<!ไม่)ได้|โอเค|หน่อย|ด้วย|ขอ|ลด|เพิ่ม",
+    re.I)
+# Polite particles and room names count only as the WHOLE answer ("ครับ",
+# "No, the bedroom one."): inside a sentence they end most Thai remarks
+# ("ร้อนจังเลยครับ") and name rooms in remarks ("the bedroom is so hot").
+_SEP = r"[\s,.!?]*"
+_REQUEST_ALONE = re.compile(
+    rf"^{_SEP}(?:(?:no|nein|ไม่ใช่|the|das|im|in the){_SEP})*"
+    r"(?:bedroom|living room|schlafzimmer|wohnzimmer|ห้องนอน|ห้องนั่งเล่น|ครับ|ค่ะ|คะ|จ้ะ|จ้า)"
+    rf"(?:{_SEP}(?:one|ครับ|ค่ะ|คะ|จ้ะ|จ้า))*{_SEP}$",
+    re.I)
+
+
+class _RequestWords:
+    """`search(said)`: does the turn's (normalized) text ask for a change?"""
+
+    @staticmethod
+    def search(said: str):
+        return _REQUEST_ANYWHERE.search(said) or _REQUEST_ALONE.search(said)
+
+
+_REQUEST_WORDS = _RequestWords()
 _AIRCON_WORDS = re.compile(r"air ?con|klima|แอร์|\bac\b|climate|heat pump", re.I)
 
 # ------------------------------------------------------------ normalizer
@@ -90,6 +128,8 @@ _TH_NUMBER = f"(?:(?:(ยี่|สอง|สาม|สี่|ห้า|หก|�
 # the number words stay.
 _TH_NUM_CTX = re.compile(f"(เป็น|ที่|ไว้ที่|ไปที่|แอร์|เสียง|ไฟ|ลง|ขึ้น)\\s*{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์|%)|\\s|$)")
 _TH_NUM_UNIT = re.compile(f"{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์))")
+# A bare number as the whole answer ("ยี่สิบหก" to "which temperature?").
+_TH_NUM_ALONE = re.compile(f"^\\s*{_TH_NUMBER}(?=\\s*(?:ครับ|ค่ะ|คะ|จ้ะ|จ้า)?\\s*$)")
 
 
 def _th_value(tens_w: Optional[str], unit_w: Optional[str], single: Optional[str]) -> int:
@@ -104,6 +144,7 @@ def th_numbers(t: str) -> str:
     model read it as 20)."""
     t = _TH_NUM_CTX.sub(lambda m: f"{m.group(1)} {_th_value(m.group(2), m.group(3), m.group(4))} ", t)
     t = _TH_NUM_UNIT.sub(lambda m: f" {_th_value(m.group(1), m.group(2), m.group(3))} ", t)
+    t = _TH_NUM_ALONE.sub(lambda m: f"{_th_value(m.group(1), m.group(2), m.group(3))} ", t)
     return re.sub(r"[ ]{2,}", " ", t).strip()
 
 
@@ -118,6 +159,11 @@ def normalize(text: str) -> str:
 class Session:
     messages: list = field(default_factory=list)
     last: float = 0.0
+    said: str = ""  # the current turn's words (the aircon interlock)
+    # one turn at a time: a turn that outlives the gateway's reply timeout
+    # runs on, and the next must not interleave with its tool calls (the
+    # next waits for it, within its own reply timeout)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -132,7 +178,7 @@ class Brain:
     ask_agent: Optional[Callable[[str], Awaitable[str]]] = None
     clock: Callable[[], float] = time.time
     idle: float = 600.0
-    max_steps: int = 5
+    max_steps: int = 6  # the last one without tools (the model reports)
     sessions: dict = field(default_factory=dict)
     trace: Optional[Callable[[dict], None]] = None  # the bench's per-call log
 
@@ -150,7 +196,9 @@ class Brain:
                                                   "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}}
                 for t in out]
 
-    async def run_tool(self, name: str, args: dict) -> str:
+    async def run_tool(self, name: str, args: dict, said: Optional[str] = None) -> str:
+        """One tool call; `said` = the turn's words (the aircon interlock;
+        None = no interlock, for direct calls)."""
         if name == "weather" and self.weather:
             return await self.weather(args.get("place"), args.get("day"), args.get("language"))
         if name == "ask_agent" and self.ask_agent:
@@ -158,8 +206,16 @@ class Brain:
         if name in ("intent__HassTurnOn", "intent__HassTurnOff"):
             doms = args.get("domain") or []
             doms = [doms] if isinstance(doms, str) else doms
-            if "climate" in doms or _AIRCON_WORDS.search(str(args.get("name") or "")):
+            dev = str(args.get("name") or "")
+            if "climate" in doms or (_AIRCON_WORDS.search(dev) and "display" not in dev.lower()):
                 return "error: for the aircon use the script aircon_set (hvac_mode cool to switch it on, off to switch it off)"
+            if not dev and (not doms or "climate" in doms):
+                # an area/floor alone matches the aircon too, and HA's turn_on heats
+                return ("error: name the device, or pass domain (light, switch, ...); "
+                        "the aircon only via the script aircon_set")
+        if name == "script__aircon_set" and said is not None and not _REQUEST_WORDS.search(said):
+            return ("error: Dave did not ask to change the aircon in this turn. Do not call it; "
+                    "ask him whether you should (e.g. switch it on).")
         err, text = await self.ha_call(name, args)
         return ("error: " if err else "") + text
 
@@ -174,7 +230,7 @@ class Brain:
     async def turn(self, text: str, key: str = "voice", lang: Optional[str] = None,
                    time_line: Optional[str] = None) -> str:
         s = self.session(key)
-        content = normalize(text)
+        content = said = normalize(text)
         notes = []
         if lang:
             notes.append(f"Dave spoke {lang}. Reply in {lang} only.")
@@ -182,10 +238,27 @@ class Brain:
             notes.append(time_line)
         if notes:
             content += "\n(" + " ".join(notes) + ")"
+        async with s.lock:
+            n0 = len(s.messages)
+            s.said = said
+            try:
+                return await self._turn(s, content)
+            except BaseException:  # a failed turn leaves no half (tool calls without results)
+                del s.messages[n0:]
+                raise
+            finally:
+                # history bounded: the last MAX_TURNS user turns
+                users = [i for i, m in enumerate(s.messages) if m.get("role") == "user"]
+                if len(users) > MAX_TURNS:
+                    del s.messages[:users[-MAX_TURNS]]
+
+    async def _turn(self, s: Session, content: str) -> str:
         s.messages.append({"role": "user", "content": content})
         tools = await self.tools()
-        for _ in range(self.max_steps):
-            m = await self.llm([{"role": "system", "content": PROMPT}] + s.messages, tools)
+        for step in range(self.max_steps):
+            # the last step has no tools: the model reports what the tools did
+            m = await self.llm([{"role": "system", "content": PROMPT}] + s.messages,
+                               tools if step < self.max_steps - 1 else [])
             calls = m.get("tool_calls") or []
             s.messages.append({k: v for k, v in m.items() if k in ("role", "content", "tool_calls") and v is not None})
             if not calls:
@@ -198,7 +271,7 @@ class Brain:
                 except ValueError:
                     a = {}
                 try:
-                    out = await self.run_tool(fn, a)
+                    out = await self.run_tool(fn, a, s.said)
                 except Exception as e:  # transport trouble: the model says so
                     out = f"error: {type(e).__name__}: {e}"
                 if self.trace:
@@ -210,7 +283,11 @@ class Brain:
 
 
 def strip_think(text: str) -> str:
-    return re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    """The spoken text: no reasoning, and no tool call the model wrote out
+    as text (it does so when the last step offers no tools)."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    text = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", text, flags=re.S).strip()
+    return text or "Sorry, that didn't work."
 
 
 def openai_llm(http, base: str, key: Callable[[], str], model: str, temperature: float = 0.3,
@@ -220,8 +297,10 @@ def openai_llm(http, base: str, key: Callable[[], str], model: str, temperature:
     import asyncio
 
     async def call(messages: list, tools: list) -> dict:
-        body = {"model": model, "messages": messages, "tools": tools, "temperature": temperature,
+        body = {"model": model, "messages": messages, "temperature": temperature,
                 "max_tokens": 400, "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}
+        if tools:  # an empty list is rejected by some servers
+            body["tools"] = tools
         last: Any = None
         for attempt in range(retries + 1):
             try:

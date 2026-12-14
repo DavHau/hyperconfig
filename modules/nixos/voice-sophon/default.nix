@@ -1,8 +1,8 @@
 /*
   voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for
   the voice setup, with ONE tool, ask_hermes, answered by the voice
-  gateway's untrusted path (../voice-gateway: its fast path, else the
-  hermes `voice` agent). Architecture, numbers and how to put a Voice PE
+  gateway's untrusted path (../voice-gateway: its voice brain, which asks the
+  hermes `voice` agent for web questions). Architecture, numbers and how to put a Voice PE
   on it: ../../../docs/voice-sophon-v2.md.
 
     client --ws /v1/realtime, bearer token--> ./bridge.py

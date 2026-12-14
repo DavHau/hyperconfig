@@ -108,8 +108,6 @@ in
     ./asof-api.nix
     # Dave's location (OwnTracks via cm-pi's HA) for infra and dave-hermes.
     ../../modules/nixos/owntracks/agents.nix
-    # The voice agent's TV skill (scripts in cm-pi's HA).
-    ../../modules/nixos/tv-remote/voice.nix
     inputs.hyperhermes.nixosModules.browser
     ../../modules/nixos/searxng-canary
     # The agents' opt-in residential proxy (Evomi, via Mullvad), and
@@ -390,19 +388,18 @@ in
         # reason (p0 enables it for every other agent: ./hermes-inference.nix).
         settings.agent.reasoning_effort = "none";
         settings.providers.p0.extra_body.chat_template_kwargs.enable_thinking = false;
-        # Speed (../../docs/voice-sophon-v2.md): the api_server turn gets
-        # only what a spoken household request needs: web (SearXNG),
-        # memory, skills (the tv-remote guide), HA's MCP and the gateway's
-        # (lock, weather). Everything
-        # else (browser, terminal, files, code, delegation, cron, ...)
-        # made every call ~32k prompt tokens and let Qwen wander
-        # (terminal/execute_code for an aircon command). No tool_search
-        # either: with this few tools it only added round trips.
+        # Speed and safety (../../docs/voice-sophon-v2.md): household turns
+        # are answered by the voice gateway's brain
+        # (../../modules/nixos/voice-gateway/brain.py: short prompt, HA tools
+        # + the aircon_set script); this agent's api_server only answers the
+        # brain's ask_agent questions (web, knowledge): web (SearXNG) and the
+        # gateway's MCP (weather, lock). No Home Assistant here (a second HA
+        # path is how 'turn on the aircon' kept switching to heat), no
+        # memory or skills (its self-written HA skills and memory rules were
+        # stale and contradicted its tools), no terminal/files/code. No
+        # tool_search either: with this few tools it only added round trips.
         settings.platform_toolsets.api_server = [
           "web"
-          "memory"
-          "skills"
-          "home-assistant"
           "voice-gateway"
         ];
         settings.agent.disabled_toolsets = [

@@ -127,15 +127,13 @@ let
       }
       ''
         mkdir -p $out/bin $out/lib
-        cp ${./gateway.py} $out/lib/gateway.py
-        cp ${./fastpath.py} $out/lib/fastpath.py
-        cp ${./unlock.py} $out/lib/unlock.py
+        for f in gateway.py brain.py weather.py unlock.py; do
+          cp ${./.}/$f $out/lib/$f
+          cp ${./.}/$f $f
+        done
         cp ${./test_gateway.py} test_gateway.py
-        cp ${./test_fastpath.py} test_fastpath.py
-        cp ${./gateway.py} gateway.py
-        cp ${./fastpath.py} fastpath.py
-        cp ${./unlock.py} unlock.py
-        python -m pytest -q -p no:cacheprovider test_gateway.py test_fastpath.py
+        cp ${./test_weather.py} test_weather.py
+        python -m pytest -q -p no:cacheprovider test_gateway.py test_weather.py
         cat > $out/bin/voice-gateway <<EOF
         #!${pkgs.runtimeShell}
         exec ${python}/bin/python3 $out/lib/gateway.py "\$@"
@@ -233,18 +231,17 @@ let
     };
     haSecretFile = cred "ha-secret";
     deskSecretFile = cred "desk-token";
-    # ./fastpath.py: common commands and the weather without the agent, as
-    # the voice agent's HA user (its token, the same MCP tools).
-    fastPath = {
+    # ./brain.py: the untrusted turns (Sophon's ask_hermes, the HA route):
+    # a short voice prompt, HA's Assist tools as the voice agent's HA user
+    # (its token, the same MCP tools and exposed entities incl. the
+    # aircon_set script, ./ha-aircon.nix), the weather cache, the hermes
+    # `voice` agent for web/knowledge questions. Gated by tools/voice-bench.
+    brain = {
       haUrl = "http://cm-pi.d:8123";
-      tokenFile = cred "ha-mcp-token";
-      inherit (cfg.fastPath)
-        entities
-        acName
-        acArea
-        tvName
-        ;
-      apps = lib.concatLists (lib.attrValues config.hyper.tvRemote.apps);
+      haTokenFile = cred "ha-mcp-token";
+      baseUrl = "https://inference.p0.contact/v1";
+      keyFile = config.hyper.providerKeys.p0.userKeyPath user;
+      inherit (cfg.brain) model temperature;
     };
     # /v1/ask for ../voice-sophon: its own runtime directory, socket 0660
     # group voice-ask (the bridge's user is the only other member).
@@ -301,8 +298,6 @@ in
   imports = [
     ./shared-vars.nix
     ./desk-token.nix
-    # hyper.tvRemote.apps: the TV apps the fast path opens by name.
-    ../tv-remote/default.nix
   ];
 
   options.hyper.voiceGateway = {
@@ -360,29 +355,16 @@ in
       readOnly = true;
       description = "POST /v1/ask (the untrusted path) for ../voice-sophon; 0660 group voice-ask.";
     };
-    fastPath = {
-      entities = lib.mkOption {
-        type = lib.types.attrsOf lib.types.str;
-        default = {
-          ac = "climate.aircon_living_room_aircon_living_room";
-          indoorTemperature = "sensor.apollo_air_1_89f118_sen55_temperature";
-          indoorHumidity = "sensor.apollo_air_1_89f118_sen55_humidity";
-          tv = "switch.tv";
-        };
-        description = "HA entities the fast path reads (the aircon, the indoor climate, the TV's power).";
-      };
-      acName = lib.mkOption {
+    brain = {
+      model = lib.mkOption {
         type = lib.types.str;
-        default = "Aircon";
+        # The voice agent's model on p0 (machines/som/hermes-agents.nix), thinking off.
+        default = "heiko-5.5";
+        description = "Model of the voice brain (./brain.py) on p0; change only with a green tools/voice-bench run.";
       };
-      acArea = lib.mkOption {
-        type = lib.types.str;
-        default = "Living Room";
-        description = "Area that disambiguates acName (the bedroom has an Aircon too).";
-      };
-      tvName = lib.mkOption {
-        type = lib.types.str;
-        default = "TV";
+      temperature = lib.mkOption {
+        type = lib.types.float;
+        default = 0.3;
       };
     };
     haPort = lib.mkOption {
@@ -432,12 +414,9 @@ in
         prompts.token = {
           type = "hidden";
           persist = true;
-          description = "HA long-lived token of the non-admin HA user voice-agent (cm-pi), for the voice agent's MCP";
+          description = "HA long-lived token of the non-admin HA user voice-agent (cm-pi), for the voice brain's MCP (voice-gateway)";
         };
-        files.token.restartUnits = [
-          "hermes-agent-voice.service"
-          "voice-gateway.service"
-        ];
+        files.token.restartUnits = [ "voice-gateway.service" ];
       };
       voice-gateway-ha.files.secret.restartUnits = [ "voice-gateway.service" ];
       voice-ntfy.files.publisher-token.restartUnits = [ "voice-gateway.service" ];
@@ -451,6 +430,8 @@ in
     };
     users.groups.${user}.gid = uid;
     users.groups.voice-ask = { };
+    # The voice brain's model key (p0), a private copy for this user.
+    hyper.providerKeys.p0.users = [ user ];
 
     # Voice Unlock (./android) next to the Hermes phone apps: signed with
     # the same clan key, https://hermes.davhau.com/apps/ (Obtainium).
@@ -460,8 +441,8 @@ in
     systemd.services.voice-gateway = {
       description = "Voice PE -> hermes router (trusted mode, unlock)";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" "inference-api-key-${user}.service" ];
+      wants = [ "network-online.target" "inference-api-key-${user}.service" ];
       serviceConfig = {
         ExecStart = "${gateway}/bin/voice-gateway ${pkgs.writeText "voice-gateway.json" (builtins.toJSON settings)}";
         User = user;
@@ -519,15 +500,8 @@ in
       backendBase = apiBackendBase;
       enabledFor = u: u == "voice";
     };
-    # Home Assistant's MCP server is the voice agent's one LAN destination
-    # (its uid is a noLan user: machines/som/hermes-agents-data.nix):
-    # cm-pi.d, HA's port only.
-    hyper.ztEuLanGuard.noLan.allow.voice = [
-      {
-        address = cmPiYgg;
-        ports = [ 8123 ];
-      }
-    ];
+    # The voice agent has no Home Assistant (the gateway's voice brain does,
+    # with its own copy of the voice-agent HA token): no LAN destination.
     services.hyperhermes.agents.voice = {
       # The gateway's MCP server on loopback (settings.mcp_servers below).
       localEndpoints.voice-gateway-mcp = {
@@ -542,34 +516,11 @@ in
       secretEnv = {
         API_SERVER_KEY = vars.voice-api-key.files.key.path;
         VOICE_MCP_TOKEN = vars.voice-mcp-voice.files.key.path;
-        HA_TOKEN = vars.voice-ha-mcp-token.files.token.path;
       };
       settings.mcp_servers = {
         voice-gateway = {
           url = "http://127.0.0.1:${toString cfg.mcpPort}/mcp";
           headers.Authorization = "Bearer \${VOICE_MCP_TOKEN}";
-        };
-        # Home Assistant's MCP server (Assist API: exposed entities only) as
-        # the non-admin HA user voice-agent, as roman's agent does
-        # (../../../machines/som/roman-home-assistant.nix).
-        home-assistant = {
-          url = "http://cm-pi.d:8123/api/mcp";
-          headers.Authorization = "Bearer \${HA_TOKEN}";
-          # Not for the voice agent: announcements on every speaker, the
-          # satellite's own media player (the TV has its scripts), timers.
-          # Fewer tools = a shorter prompt and fewer wrong picks.
-          tools.exclude = [
-            "assist_satellite__HassBroadcast"
-            "intent__HassCancelAllTimers"
-            "media_player__HassMediaUnpause"
-            "media_player__HassMediaPause"
-            "media_player__HassMediaNext"
-            "media_player__HassMediaPrevious"
-            "media_player__HassSetVolume"
-            "media_player__HassSetVolumeRelative"
-            "media_player__HassMediaPlayerMute"
-            "media_player__HassMediaPlayerUnmute"
-          ];
         };
       };
     };
