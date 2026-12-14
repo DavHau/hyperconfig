@@ -28,8 +28,11 @@
     stateDataset = "zroot/root/webtor";
     # the vault's stored films and its multipart temp (.sgwtmp) live
     # here: 13 films of 6-7 GB plus 46G temp filled 100G, then 150G, on
-    # 2026-12-14; raised live to 200G the same day
-    stateQuota = "200G";
+    # 2026-12-14; raised live to 200G, 240G and 270G the same day (one 4K
+    # remux's upload temp alone passed 100G). Never below the dataset's
+    # live use: the storage unit's `zfs set quota` fails then and Webtor
+    # does not start.
+    stateQuota = "270G";
     dataDataset = "zroot/root/nobackup/webtor-data";
     # the database apart from /storage: a full vault can't stop it
     pgDataset = "zroot/root/webtor-pg";
