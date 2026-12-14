@@ -6,6 +6,8 @@
     ../../modules/nixos/common.nix
     ../../modules/nixos/common-tools.nix
     ../../modules/nixos/ipv4-forward.nix
+    # The fleet's login at this VPS's provider (reverse DNS); nothing on sgp.
+    ../../modules/nixos/ultahost-account.nix
   ];
 
   # Public IPv4 lent to som (../../modules/nixos/ipv4-forward.nix): all

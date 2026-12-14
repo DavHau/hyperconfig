@@ -19,7 +19,7 @@ Status of the agents' mail (hyperhermes `modules/mail`, configured in
 | Domain list, per-agent addresses, reserved local parts; davhau.com accepted | landed |
 | Sending from `<agent>@agents.davhau.com` (submission, DKIM, caps, Sent, owner page, egress via sgp) | this change |
 | DKIM key var `mailgate-dkim-agents-davhau-com` generated, DNS published | after landing (parent) |
-| PTR 38.89.142.76 -> mail.agents.davhau.com | waits on the owner (sgp's provider) |
+| PTR 38.89.142.76 -> mail.agents.davhau.com | waits on the owner inviting the fleet's UltaHost sub-user (`docs/ultahost.md`) |
 | Deliverability check | after the PTR (steps below) |
 | davhau.com as primary (MX moved to som, owner's forwards kept) | planned, steps below |
 | Per-agent address names (e.g. dave-hermes) | waits on the owner's choice |
@@ -29,7 +29,8 @@ Status of the agents' mail (hyperhermes `modules/mail`, configured in
 - 38.89.142.76 (sgp, the address the MX and the outgoing mail use) has no
   PTR. Without one, Gmail, mail.com and Porkbun's own forwarders refuse or
   defer mail from it ("cannot find your reverse hostname"). The PTR is
-  set at sgp's provider: a request from the account owner.
+  set at sgp's provider, in its client area's RDNS form, by the fleet's
+  own sub-user there (`docs/ultahost.md`).
 - sgp may open 25/tcp out (checked to Gmail, Yahoo, Outlook).
 - davhau.com today: MX fwd1/fwd2.porkbun.com (Porkbun email forwarding),
   SPF `v=spf1 mx include:_spf.google.com include:_spf.porkbun.com ~all`,

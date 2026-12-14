@@ -169,6 +169,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
 - modules/nixos/udev.nix — udev rules for Dave's USB devices: <- m/dave.nix
 - modules/nixos/udiskie.nix — udiskie automount daemon with tray icon, as a graphical-session user service. <- m/dave.nix
+- modules/nixos/ultahost-account.nix — The fleet's own login at sgp's provider (UltaHost, a WHMCS client area at bill.ultahost.com), so reverse DNS and simila… <- sgp
 - modules/nixos/unlock-target.nix — Where and how clan-unlock (../../tools/clan-unlock) reaches this machine's initrd, so `clan-unlock <machine>` needs not… <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/user-dave.nix — Home-manager profile and nix trust for the `dave` user on Dave's desktops (amy, som, vit via ./dave.nix); <- amy, som, vit
 - modules/nixos/user-grmpf.nix — The `grmpf` user: Dave's desktop account on amy (uid 1000 there; dave is 1001), with dave's password and home-manager p… <- amy
