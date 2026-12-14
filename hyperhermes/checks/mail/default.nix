@@ -23,6 +23,8 @@ let
   inherit (pkgs) lib;
   hlib = self.lib;
   domain = "agents.test";
+  # A second receiving domain (an old primary), and bob's own address.
+  newDomain = "new.test";
   dashHost = "hermes.test";
   ownerHost = "mailgate.${dashHost}";
   # The agents' own site; the mail domain doubles as the dashboards' old
@@ -627,6 +629,7 @@ pkgs.testers.runNixOSTest {
         bob = {
           uid = 1002;
           mail.passwordFile = "/etc/mailtest/imap-bob";
+          mail.addresses = [ "robert" ];
         };
       };
       systemd.services.hermes-agent-alice.enable = false;
@@ -670,6 +673,8 @@ pkgs.testers.runNixOSTest {
         mail = {
           enable = true;
           inherit domain limits;
+          aliasDomains = [ newDomain ];
+          reservedLocalParts = [ "info" ];
           smtpInterfaces = [ "eth1" ];
           mxAddresses = [ "192.168.1.1" ];
           secrets = lib.genAttrs [ "master" "hook" "lmtp" "csrf" ] (n: "/etc/mailtest/${n}");
@@ -832,6 +837,29 @@ pkgs.testers.runNixOSTest {
         assert "RCPT 550" in send("--mail-from boss@trusted.test --to nobody@${domain}", expect=3)
         assert "RCPT 550" in send("--mail-from boss@trusted.test --to alice+nosuchtag@${domain}", expect=3)
         assert "RCPT 550" in send("--mail-from boss@trusted.test --to someone@elsewhere.test", expect=3)
+
+    with subtest("every address of a mailbox on every domain lands in the same INBOX; others get 550"):
+        for to in ("nobody@${newDomain}", "info@${newDomain}", "info@${domain}", "robert+nosuchtag@${newDomain}"):
+            assert "RCPT 550" in send(f"--mail-from boss@trusted.test --to {to}", expect=3), to
+        rc, st = mailgate("bob", "status")
+        assert rc == 0 and st["address"] == "robert@${domain}", st
+        assert {"bob@${domain}", "robert@${newDomain}", "bob@${newDomain}"} <= set(st["also_receives"]), st
+        rc, r = mailgate("bob", "alias create --tag shop")
+        assert rc == 0 and r["address"] == "robert+shop@${domain}", r
+        server.succeed("mailgate-admin allow bob boss@trusted.test")
+        for i, to in enumerate(("bob@${domain}", "robert@${domain}", "robert@${newDomain}", "bob@${newDomain}",
+                                "robert+shop@${newDomain}", "bob+shop@${domain}")):
+            send(f"--mail-from boss@trusted.test --dkim trusted.test --to {to} --subject multi{i}")
+        for i in range(6):
+            wait_inbox("bob", f"multi{i}")
+        rc, lst = mailgate("bob", "inbox")
+        assert len([m for m in lst if m["subject"].startswith("multi")]) == 6, lst
+        assert "multi" not in json.dumps(inbox("alice"))
+        # A tag revoked in one form is gone in every form.
+        assert mailgate("bob", "alias revoke bob+shop@${newDomain}")[0] == 0
+        for to in ("robert+shop@${domain}", "bob+shop@${newDomain}"):
+            assert "RCPT 550" in send(f"--mail-from boss@trusted.test --to {to}", expect=3), to
+        server.succeed("mailgate-admin remove bob boss@trusted.test")
 
     with subtest("allowlisted + DKIM-signed lands sanitized in the INBOX; hidden text dropped (F6)"):
         send("--mail-from boss@trusted.test --dkim trusted.test --to alice@${domain} --kind html --subject Numbers")

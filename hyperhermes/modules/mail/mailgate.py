@@ -66,9 +66,24 @@ log = logging.getLogger("mailgate")
 
 with open(os.environ["MAILGATE_CONFIG"], encoding="utf-8") as config_file:
     CFG = json.load(config_file)
+# The primary domain (what agents are told and send from) and every domain
+# that receives: the primary first, then aliases (old domains kept so
+# addresses handed out earlier keep working). A mailbox has one or more
+# local parts (`addresses`, the first is its primary); every one of them
+# receives on every domain, +tags included.
 DOMAIN = CFG["domain"]
+DOMAINS: list[str] = CFG.get("domains") or [DOMAIN]
 HOSTNAME = CFG["hostname"]
 AGENTS: dict[str, dict] = CFG["agents"]
+ADDRESSES: dict[str, list[str]] = {a: c.get("addresses") or [a] for a, c in AGENTS.items()}
+# The agent's own name always receives too (addresses handed out before
+# `addresses` existed), after its listed addresses.
+LOCAL_TO_AGENT: dict[str, str] = {a: a for a in AGENTS} | {
+    local: a for a, locals_ in ADDRESSES.items() for local in locals_
+}
+# Local parts that belong to someone else on these domains (the owner's own
+# addresses): never handed out as a random alias.
+RESERVED: set[str] = set(CFG.get("reserved", []))
 STATE = CFG["stateDir"]
 LIMITS = CFG["limits"]
 # Stalwart adds its trace and Authentication-Results headers after its own
@@ -155,6 +170,14 @@ DB.executescript(
       reasons TEXT NOT NULL, at INTEGER NOT NULL);
     """
 )
+# Aliases are keyed by their local part (`<agent>+<tag>` or the random
+# part), so one alias receives on every mail domain; `address` keeps the
+# form it was handed out in.
+if "local" not in {r[1] for r in DB.execute("PRAGMA table_info(aliases)")}:
+    DB.execute("ALTER TABLE aliases ADD COLUMN local TEXT")
+DB.execute("UPDATE aliases SET local = substr(address, 1, instr(address, '@') - 1) WHERE local IS NULL")
+DB.execute("DROP INDEX IF EXISTS aliases_local")
+DB.execute("CREATE UNIQUE INDEX IF NOT EXISTS aliases_local_unique ON aliases (local)")
 
 
 def q(sql: str, *args):
@@ -217,19 +240,64 @@ RECIPIENT_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 def recipient_lock(address: str) -> asyncio.Lock:
     # Holders and waiters keep this alive; idle aliases consume no locks.
-    return RECIPIENT_LOCKS.setdefault(address.strip().strip("<>").lower(), asyncio.Lock())
+    # One lock per alias, whichever domain or base address it was written
+    # with, so a revocation waits for every delivery to it.
+    key = alias_key(address)
+    return RECIPIENT_LOCKS.setdefault(key[1] if key else address.strip().strip("<>").lower(), asyncio.Lock())
+
+
+def split_address(address: str) -> tuple[str, str]:
+    local, _, dom = address.strip().strip("<>").lower().rpartition("@")
+    return local, dom
+
+
+def alias_key(address: str) -> tuple[str | None, str] | None:
+    """(agent or None, alias key) of an address on one of our domains that
+    is no mailbox address itself: `<agent>+<tag>` for a tag on any of the
+    agent's addresses (agent known), else the local part (a random alias)."""
+    local, dom = split_address(address)
+    if dom not in DOMAINS or not local or local in LOCAL_TO_AGENT:
+        return None
+    base, plus, tag = local.partition("+")
+    if plus and base in LOCAL_TO_AGENT:
+        agent = LOCAL_TO_AGENT[base]
+        return agent, f"{agent}+{tag}"
+    return None, local
+
+
+def primary_address(agent: str) -> str:
+    return f"{ADDRESSES[agent][0]}@{DOMAIN}"
+
+
+def also_receives(agent: str) -> list[str]:
+    """Every other address of the mailbox (the agent's name, its other
+    addresses, on every domain); +tags work on each of them."""
+    locals_ = list(dict.fromkeys(ADDRESSES[agent] + [agent]))
+    out = [f"{l}@{d}" for d in DOMAINS for l in locals_]
+    return [a for a in out if a != primary_address(agent)]
+
+
+def shown_alias(row) -> str:
+    """How an alias is shown now: on the primary domain, a tag on the
+    mailbox's primary address. It receives in every other form too."""
+    if row["kind"] == "tag" and row["agent"] in AGENTS:
+        return f"{ADDRESSES[row['agent']][0]}+{row['local'].partition('+')[2]}@{DOMAIN}"
+    return f"{row['local']}@{DOMAIN}"
 
 
 def resolve(address: str):
     """(agent, alias row or None) for a deliverable address, else None."""
-    addr = address.strip().strip("<>").lower()
-    local, _, dom = addr.rpartition("@")
-    if dom != DOMAIN or not local:
+    local, dom = split_address(address)
+    if dom not in DOMAINS or not local:
         return None
-    if local in AGENTS:
-        return local, None
-    row = one("SELECT * FROM aliases WHERE address = ? AND revoked_at IS NULL", addr)
-    if row and row["agent"] in AGENTS:
+    if local in LOCAL_TO_AGENT:
+        return LOCAL_TO_AGENT[local], None
+    key = alias_key(address)
+    if key is None:
+        return None
+    agent, local = key
+    row = one("SELECT * FROM aliases WHERE local = ? AND revoked_at IS NULL", local)
+    if row and row["agent"] in AGENTS and agent in (None, row["agent"]):
         return row["agent"], row
     return None
 
@@ -259,7 +327,9 @@ def under(domain: str | None, parent: str) -> bool:
 
 
 def trusted_alias_domains(agent: str) -> dict[str, str]:
-    return AGENTS[agent].get("trustedAliasDomains", {})
+    """Alias key (`<agent>+<tag>`) -> the one From domain trusted on it,
+    whatever mail domain the alias was written with."""
+    return {split_address(k)[0]: v for k, v in AGENTS[agent].get("trustedAliasDomains", {}).items()}
 
 
 def decide(agent: str, alias, v: dict) -> list[str]:
@@ -273,7 +343,7 @@ def decide(agent: str, alias, v: dict) -> list[str]:
         # DMARC also passes on SPF alone (every tenant of an ESP the domain
         # includes) and on a subdomain's signature; neither is the domain.
         reasons.append("no-dkim-for-from-domain")
-    trusted = trusted_alias_domains(agent).get(alias["address"]) if alias is not None else None
+    trusted = trusted_alias_domains(agent).get(alias["local"]) if alias is not None else None
     exact_match = trusted is not None and v["from_domain"] == trusted
     if v["from"] and not (exact_match or allowed(agent, v["from"])):
         reasons.append("not-allowlisted")
@@ -604,9 +674,14 @@ async def release(agent: str, rcpt: str | None = None) -> int:
     (after an allowlist confirmation, or for one declared alias at startup)."""
     moved = 0
     sql = "SELECT * FROM messages WHERE agent = ? AND folder = 'quarantine'"
-    rows = q(sql, agent) if rcpt is None else q(
-        sql + " AND rcpt = ? AND received_at >= ?", agent, rcpt, now() - LIMITS["quarantineDays"] * DAY
-    )
+    if rcpt is None:
+        rows = q(sql, agent)
+    else:
+        # `rcpt`: an alias key; its mail may have come to any mail domain.
+        rows = [
+            r for r in q(sql + " AND received_at >= ?", agent, now() - LIMITS["quarantineDays"] * DAY)
+            if (alias_key(r["rcpt"]) or (None, None))[1] == rcpt
+        ]
     for row in rows:
         if row["id"] in RELEASING:
             continue  # the owner is releasing it right now
@@ -1011,16 +1086,17 @@ def alias_create(agent: str, tag: str | None, random: bool, domain: str | None, 
         tag = tag.strip().lower()
         if not TAG_RE.fullmatch(tag):
             raise ApiError("tag: 1-32 of a-z 0-9 . _ - starting with a letter or digit")
-        address = f"{agent}+{tag}@{DOMAIN}"
-        old = one("SELECT * FROM aliases WHERE address = ?", address)
+        local = f"{agent}+{tag}"
+        address = f"{ADDRESSES[agent][0]}+{tag}@{DOMAIN}"
+        old = one("SELECT * FROM aliases WHERE local = ?", local)
         if old is not None:
             if old["revoked_at"] is None:
                 raise ApiError(f"{address} already exists")
             if actor == "agent":
                 raise ApiError(f"{address} was revoked; only the owner can restore it")
             DB.execute(
-                "UPDATE aliases SET revoked_at = NULL, revoked_by = NULL, bound_domain = ?, note = ? WHERE address = ?",
-                (bound, note, address),
+                "UPDATE aliases SET revoked_at = NULL, revoked_by = NULL, bound_domain = ?, note = ? WHERE local = ?",
+                (bound, note, local),
             )
             return {"address": address, "bound_domain": bound, "restored": True}
         kind = "tag"
@@ -1029,39 +1105,45 @@ def alias_create(agent: str, tag: str | None, random: bool, domain: str | None, 
         while True:
             local = "".join(secrets.choice(alphabet) for _ in range(12))
             address = f"{local}@{DOMAIN}"
-            if local not in AGENTS and one("SELECT 1 FROM aliases WHERE address = ?", address) is None:
+            if (local not in LOCAL_TO_AGENT and local not in RESERVED
+                    and one("SELECT 1 FROM aliases WHERE local = ?", local) is None):
                 break
         kind = "random"
-    DB.execute(
-        "INSERT INTO aliases (address, agent, kind, bound_domain, note, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
-        (address, agent, kind, bound, note, actor, now()),
-    )
+    try:
+        DB.execute(
+            "INSERT INTO aliases (address, local, agent, kind, bound_domain, note, created_by, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (address, local, agent, kind, bound, note, actor, now()),
+        )
+    except sqlite3.IntegrityError:
+        raise ApiError(f"{address} is taken (an older alias holds it)") from None
     log.info("%s: alias %s created by %s", agent, address, actor)
     return {"address": address, "bound_domain": bound}
 
 
 async def alias_revoke(agents: list[str] | None, address: str, actor: str) -> dict:
     address = (address or "").strip().lower()
-    row = one("SELECT * FROM aliases WHERE address = ?", address)
-    if row is None or (agents is not None and row["agent"] not in agents):
+    key = alias_key(address)
+    row = one("SELECT * FROM aliases WHERE local = ?", key[1]) if key else None
+    if row is None or (agents is not None and row["agent"] not in agents) or key[0] not in (None, row["agent"]):
         raise ApiError("no such alias")
     async with recipient_lock(address):
         changed = DB.execute(
-            "UPDATE aliases SET revoked_at = ?, revoked_by = ? WHERE address = ? AND revoked_at IS NULL",
-            (now(), actor, address),
+            "UPDATE aliases SET revoked_at = ?, revoked_by = ? WHERE local = ? AND revoked_at IS NULL",
+            (now(), actor, row["local"]),
         ).rowcount
         if changed:
-            log.info("%s: alias %s revoked by %s", row["agent"], address, actor)
+            log.info("%s: alias %s revoked by %s", row["agent"], row["local"], actor)
     return {"address": address, "revoked": True}
 
 
 def aliases(agent: str) -> list[dict]:
     return [
         {
-            "address": r["address"],
+            "address": shown_alias(r),
             "kind": r["kind"],
             "bound_domain": r["bound_domain"],
-            "trusted_exact_domain": trusted_alias_domains(agent).get(r["address"]),
+            "trusted_exact_domain": trusted_alias_domains(agent).get(r["local"]),
             "note": r["note"],
             "created_by": r["created_by"],
             "revoked": r["revoked_at"] is not None,
@@ -1372,7 +1454,8 @@ async def agent_op(agent: str, req: dict):
         pending = requests_of([agent])
         return {
             "agent": agent,
-            "address": f"{agent}@{DOMAIN}",
+            "address": primary_address(agent),
+            "also_receives": also_receives(agent),
             "inbox": one("SELECT count(*) c FROM messages WHERE agent = ? AND folder = 'inbox'", agent)["c"],
             "read_inbox": "mailgate inbox, then mailgate read <id>",
             "quarantined": one(
@@ -1563,7 +1646,9 @@ async def owner_page(request: web.Request) -> web.Response:
         "<code>user@domain</code>. Allowlist addresses at domains whose other users you would trust as well.</p>",
     ]
     for agent in agents:
-        out.append(f"<h2>{e(agent)} &lt;{e(agent)}@{e(DOMAIN)}&gt;</h2><h3>Pending allowlist requests</h3><table>")
+        out.append(f"<h2>{e(agent)} &lt;{e(primary_address(agent))}&gt;</h2>"
+                   f"<p>Also receives at: {e(', '.join(also_receives(agent)) or 'nothing else')}</p>"
+                   "<h3>Pending allowlist requests</h3><table>")
         pending = requests_of([agent])
         confirmable = []
         for r in pending:

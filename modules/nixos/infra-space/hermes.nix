@@ -13,7 +13,7 @@
       ./agent-tools-guest.nix), each served by som's own hyperhermes
       feature ON THE HOST and dialled over the veth, so none runs in here
       next to infra's fleet-root keys:
-        - mail: a receive-only mailbox infra@agents.davhau.com in som's
+        - mail: a receive-only mailbox infra@agents.davhau.com (and @davhau.com) in som's
           mailgate (`mailgate`, `himalaya`, the mailgate skill); only
           senders Dave allowlists on the owner page (mailgate.hermes.
           davhau.com) reach the INBOX, one address at a time (no

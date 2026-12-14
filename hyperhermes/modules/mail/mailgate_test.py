@@ -254,3 +254,98 @@ class TrustedAlias(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await gate.admin_op({"op": "deny", "id": 34}))["state"], "denied")
         self.assertTrue(await self.deliver(self.alias))
         self.assertFalse(await self.deliver(self.base))
+
+
+class Addresses(unittest.IsolatedAsyncioTestCase):
+    """Several domains and per-mailbox addresses: one mailbox, whatever form."""
+
+    def setUp(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (state / "raw").mkdir()
+        config = state / "config.json"
+        config.write_text(json.dumps({
+            "domain": "new.test", "domains": ["new.test", "agents.test"], "hostname": AUTHSERV,
+            "stateDir": str(state), "ownerOrigin": "https://owner.agents.test", "reserved": ["info"],
+            "agents": {
+                "alice-bot": {"owners": ["dave"], "addresses": ["alice", "al", "alice-bot"]},
+                "bob": {"owners": ["dave"], "addresses": ["bob"]},
+            },
+            "limits": {
+                "messageBytes": 1048576, "quarantineKeepBytes": 1048576,
+                "quarantineMessages": 50, "quarantineBytes": 1048576,
+                "quarantineSourceMessages": 50, "quarantineSourceBytes": 1048576,
+                "quarantineDays": 14, "activeAliases": 20, "aliasesPerDay": 20, "summaryQueue": 10,
+                "workerMemoryBytes": 671088640, "workerSeconds": 10, "attachmentBytes": 1048576,
+            },
+        }))
+        spec = importlib.util.spec_from_file_location("mailgate", Path(__file__).with_name("mailgate.py"))
+        assert spec is not None and spec.loader is not None
+        self.gate = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, MAILGATE_CONFIG=str(config)):
+            spec.loader.exec_module(self.gate)
+        self.addCleanup(self.gate.DB.close)
+
+    def test_every_address_on_every_domain_is_the_same_mailbox(self):
+        g = self.gate
+        for local in ("alice", "al", "alice-bot"):
+            for dom in ("new.test", "agents.test", "NEW.TEST"):
+                self.assertEqual(g.resolve(f"{local}@{dom}"), ("alice-bot", None))
+        for addr in ("info@new.test", "nobody@agents.test", "alice@other.test", "carol@new.test"):
+            self.assertIsNone(g.resolve(addr))
+        self.assertEqual(g.primary_address("alice-bot"), "alice@new.test")
+
+    def test_tags_work_on_every_address_and_domain(self):
+        g = self.gate
+        a = g.alias_create("alice-bot", "shop", False, None, "", "agent")
+        self.assertEqual(a["address"], "alice+shop@new.test")
+        for addr in ("alice+shop@new.test", "al+shop@agents.test", "alice-bot+shop@new.test", "ALICE+SHOP@agents.test"):
+            agent, row = g.resolve(addr)
+            self.assertEqual((agent, row["local"]), ("alice-bot", "alice-bot+shop"))
+        # Another mailbox's base never reaches this alias.
+        self.assertIsNone(g.resolve("bob+shop@new.test"))
+        with self.assertRaisesRegex(g.ApiError, "already exists"):
+            g.alias_create("alice-bot", "shop", False, None, "", "agent")
+        self.assertEqual([x["address"] for x in g.aliases("alice-bot")], ["alice+shop@new.test"])
+
+    async def test_revoke_in_any_form_revokes_everywhere(self):
+        g = self.gate
+        g.alias_create("alice-bot", "news", False, None, "", "agent")
+        with self.assertRaises(g.ApiError):
+            await g.alias_revoke(["bob"], "alice+news@new.test", "agent")
+        with self.assertRaises(g.ApiError):
+            await g.alias_revoke(["bob"], "bob+news@new.test", "agent")
+        await g.alias_revoke(["alice-bot"], "al+news@agents.test", "agent")
+        for addr in ("alice+news@new.test", "alice-bot+news@agents.test"):
+            self.assertIsNone(g.resolve(addr))
+
+    def test_random_alias_receives_on_every_domain(self):
+        g = self.gate
+        a = g.alias_create("bob", None, True, None, "", "agent")
+        local = a["address"].split("@")[0]
+        self.assertTrue(a["address"].endswith("@new.test"))
+        self.assertEqual(g.resolve(f"{local}@agents.test")[0], "bob")
+        self.assertIsNone(g.resolve(f"{local}+x@agents.test"))
+
+    def test_legacy_rows_keep_working(self):
+        """A database from before `local` existed: the migration keys its rows."""
+        import sqlite3
+        g = self.gate
+        path = os.path.join(g.STATE, "old.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE aliases (address TEXT PRIMARY KEY, agent TEXT NOT NULL, kind TEXT NOT NULL,"
+                   " bound_domain TEXT, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL,"
+                   " created_at INTEGER NOT NULL, revoked_at INTEGER, revoked_by TEXT)")
+        db.execute("INSERT INTO aliases VALUES ('alice-bot+old@agents.test', 'alice-bot', 'tag', NULL, '', 'agent', 0,"
+                   " NULL, NULL)")
+        db.commit()
+        db.close()
+        g.DB.close()
+        os.replace(path, os.path.join(g.STATE, "mailgate.db"))
+        spec = importlib.util.spec_from_file_location("mailgate2", Path(__file__).with_name("mailgate.py"))
+        assert spec is not None and spec.loader is not None
+        g2 = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, MAILGATE_CONFIG=os.path.join(g.STATE, "config.json")):
+            spec.loader.exec_module(g2)
+        self.addCleanup(g2.DB.close)
+        self.assertEqual(g2.resolve("alice+old@new.test")[0], "alice-bot")
+        self.assertEqual([a["address"] for a in g2.aliases("alice-bot")], ["alice+old@new.test"])

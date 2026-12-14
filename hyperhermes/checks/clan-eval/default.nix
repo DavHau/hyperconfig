@@ -184,6 +184,52 @@ let
     )
   ];
 
+  # The same with addresses that collide: bob's mailbox claims alice's
+  # address, and alice one the owner reserved.
+  mailCollision = evalWith [
+    self.nixosModules.default
+    agents
+    (
+      { config, ... }:
+      {
+        services.hyperhermes = {
+          exposure = {
+            enable = true;
+            mode = "public";
+            domain = "agents.example.org";
+            acme = {
+              dnsProvider = "exec";
+              email = "hostmaster@example.com";
+            };
+          };
+          sso = {
+            enable = true;
+            issuer = "https://id.example.com";
+            accounts = {
+              alice = "alice";
+              bob = "bob";
+            };
+            frontDoor.host = "hermes.example.com";
+            clients = lib.mapAttrs (id: _: {
+              secretFile = "/run/secrets/${id}";
+            }) config.services.hyperhermes.sso.oidcClients;
+          };
+          mail = {
+            enable = true;
+            domain = "example.com";
+            aliasDomains = [ "mail.example.com" ];
+            reservedLocalParts = [ "info" ];
+          };
+          agents.alice.mail.addresses = [
+            "assistant"
+            "info"
+          ];
+          agents.bob.mail.addresses = [ "alice" ];
+        };
+      }
+    )
+  ];
+
   # nixosModules.default already imports core.
   coreTwice = evalWith [
     self.nixosModules.default
@@ -292,6 +338,9 @@ let
       && (hyper mail).mail.ownerPage.cookieSecretFile
         == (gens mail).mailgate-oauth2-proxy.files.cookie_secret.path;
 
+    mail-address-collisions-refused = lib.any (
+      m: lib.hasInfix "claimed by two mailboxes" m && lib.hasInfix "alice, info" m
+    ) (failedAssertions mailCollision);
     core-imported-twice-evaluates = evaluates coreTwice && failedAssertions coreTwice == [ ];
   };
 

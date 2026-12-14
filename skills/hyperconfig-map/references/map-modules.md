@@ -706,7 +706,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/mail/python.nix — The Python that runs sanitize.py: <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/sanitize.py — - <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/sanitize_test.py — -
-- hyperhermes/modules/mail/skill/SKILL.md — Your own receive-only email address <user>@@DOMAIN@ - reading the inbox, one-time codes and sign-up links from unknown s <- hyperhermes/modules/mail/default.nix
+- hyperhermes/modules/mail/skill/SKILL.md — Your own receive-only email address <you>@@DOMAIN@ - reading the inbox, one-time codes and sign-up links from unknown se <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/publish/default.nix — Web pages the agents serve, each port on a host of its own below the agent's name:
 - hyperhermes/modules/publish/skill/SKILL.md — How to publish anything you serve over HTTP (web app, preview, file server, API, dev server, notebook, report) so a pers <- hyperhermes/modules/publish/default.nix
 - hyperhermes/modules/rea/default.nix — REA ("Reverse Engineer Anything", rea-agents, github.com/morluto/rea) for the agents that opt in (services.hyperhermes.…

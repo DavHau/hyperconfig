@@ -42,7 +42,7 @@ let
   himalayaConfig = (pkgs.formats.toml { }).generate "himalaya-infra.toml" {
     accounts.${user} = {
       default = true;
-      email = "${user}@${cfg.mailDomain}";
+      email = "${cfg.mailAddress}";
       imap = {
         server = "imap://${cfg.vethHost}:${toString cfg.imapPort}";
         starttls = false;
@@ -86,7 +86,10 @@ in
     mailPort = lib.mkOption { type = lib.types.port; };
     imapPort = lib.mkOption { type = lib.types.port; };
     browserPort = lib.mkOption { type = lib.types.port; };
-    mailDomain = lib.mkOption { type = lib.types.str; };
+    mailAddress = lib.mkOption {
+      type = lib.types.str;
+      description = "The mailbox's primary address.";
+    };
     mailgate = lib.mkOption { type = lib.types.package; };
     himalaya = lib.mkOption { type = lib.types.package; };
     mailSkill = lib.mkOption { type = lib.types.package; };

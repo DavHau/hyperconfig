@@ -49,7 +49,7 @@
   );
 
   # Receive-only mail for every agent in ./hermes-agents.nix at
-  # <agent>@agents.davhau.com (hyperhermes' mail module, which lists the DNS
+  # <agent>@agents.davhau.com, later <address>@davhau.com (hyperhermes' mail module, which lists the DNS
   # records the davhau.com zone holds for it: mail.agents.davhau.com A
   # 38.89.142.76, MX, SPF, DMARC, empty DKIM). Inbound SMTP arrives only as
   # IPv4 forwarded from sgp, on the tunnel interface of
@@ -62,7 +62,21 @@
 
   services.hyperhermes.mail = {
     enable = true;
+    # Stays primary until davhau.com's MX points here (it is Porkbun's
+    # forwarding today); davhau.com is accepted already, and the owner's own
+    # addresses there (Porkbun forwards) are no mailbox's. Here they get a
+    # 550: before the MX moves, their forwarding must exist on this host.
     domain = "agents.davhau.com";
+    aliasDomains = [ "davhau.com" ];
+    reservedLocalParts = [
+      "info"
+      "need-more-ram"
+      "bot"
+      "ai-subs"
+      "postmaster"
+      "abuse"
+      "dave"
+    ];
     smtpInterfaces = [ "wg-v4fwd" ];
     # sgp's address, forwarded here: agents must not reach the MX through
     # it as internet senders.

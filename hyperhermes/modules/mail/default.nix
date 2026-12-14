@@ -1,10 +1,18 @@
 # Receive-only email for the agents (services.hyperhermes.agents):
-# <agent>@<mail.domain>, Stalwart as MX, mailgate as sanitizer, quarantine,
+# <address>@<mail.domain>, Stalwart as MX, mailgate as sanitizer, quarantine,
 # allowlist and alias registry. Public deployments only (asserted): the MX
 # takes mail from the internet, and the owner page (./owner-page.nix) sits
 # behind the sso front door. Secrets are runtime paths; nixosModules.clan
 # fills them from the generators `mailgate`, `mailgate-imap-<agent>` and
 # `mailgate-oauth2-proxy`.
+#
+# Addresses: a mailbox's local parts are agents.<a>.mail.addresses (the
+# first is its primary, the one the agent is told about), plus the agent's
+# name, which always receives. Each receives on `domain` and on every
+# `aliasDomains` entry (e.g. a former primary domain), with +tags and the
+# random aliases: one mailbox, one allowlist, whatever form was used.
+# `reservedLocalParts` are the owner's own addresses on those domains; no
+# mailbox may claim one (asserted, as is a local part claimed twice).
 #
 # Mail path:
 #
@@ -50,9 +58,10 @@
 #
 # DNS: the mail domain is usually not exposure.domain (agent-controlled),
 # and these records are not in exposure.dnsRecords; the deployment's zone
-# holds them. Nothing is ever sent from the domain, so SPF and DMARC say so:
+# holds them. For a domain nothing is sent from, SPF and DMARC say so (not
+# for a domain someone else also sends from, such as the owner's own):
 #   <hostname>             A     <public IPv4 of the MX>   (no AAAA)
-#   <domain>               MX    10 <hostname>
+#   <domain>               MX    10 <hostname>   (each of the domains)
 #   <domain>               TXT   "v=spf1 -all"
 #   <hostname>             TXT   "v=spf1 -all"
 #   _dmarc.<domain>        TXT   "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"
@@ -83,6 +92,29 @@ let
     )
     // cfg.remoteMailboxes;
   inStore = path: lib.hasPrefix builtins.storeDir (toString path);
+  domains = [ cfg.domain ] ++ cfg.aliasDomains;
+  addressesType = lib.types.listOf (lib.types.strMatching "[a-z0-9]+([._-][a-z0-9]+)*");
+  domainType = lib.types.strMatching "[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+";
+  addressesDescription = ''
+    Local parts of this mailbox, the first being its primary address (what
+    the agent is told and sends From); empty: the agent's name. Every one
+    receives on `domain` and every `aliasDomains` entry, +tags included; the
+    agent's name always receives as well.
+  '';
+  # Mailbox -> its local parts: the listed ones (primary first), then the
+  # name itself.
+  localsOf = name: m: lib.unique (m.addresses ++ [ name ]);
+  primaryLocal = name: m: lib.head (localsOf name m);
+  primaryAddress = name: m: "${primaryLocal name m}@${cfg.domain}";
+  allLocals = lib.concatLists (lib.mapAttrsToList localsOf mailboxes);
+  # Local parts claimed twice (by two mailboxes, or by one and the owner).
+  duplicateLocals = lib.attrNames (
+    lib.filterAttrs (_: n: n > 1) (
+      lib.foldl' (acc: l: acc // { ${l} = (acc.${l} or 0) + 1; }) { } (
+        allLocals ++ cfg.reservedLocalParts
+      )
+    )
+  );
   lmtpPort = 24;
   hookPort = 226;
   imapPort = 143;
@@ -128,7 +160,7 @@ let
     toml.generate "himalaya-${name}.toml" {
       accounts.${name} = {
         default = true;
-        email = "${name}@${cfg.domain}";
+        email = primaryAddress name mailboxes.${name};
         # Plain IMAP on loopback, as Stalwart listens.
         imap = {
           server = "imap://127.0.0.1:${toString imapPort}";
@@ -162,6 +194,8 @@ let
   configFile = pkgs.writeText "mailgate.json" (
     builtins.toJSON {
       inherit (cfg) domain hostname limits;
+      inherit domains;
+      reserved = cfg.reservedLocalParts;
       stateDir = "/var/lib/mailgate";
       imap = {
         host = "127.0.0.1";
@@ -170,7 +204,8 @@ let
       };
       lmtpUser = "stalwart";
       hookUser = "stalwart";
-      agents = lib.mapAttrs (_: a: {
+      agents = lib.mapAttrs (name: a: {
+        addresses = localsOf name a;
         owners = lib.unique (lib.toList a.owner);
         allowlist = map lib.toLower a.allowlist;
         allowDomains = a.allowDomains or true;
@@ -264,9 +299,30 @@ in
       enable = mkEnableOption "receive-only mailboxes for the agents (public exposure only)";
 
       domain = mkOption {
-        type = types.str;
-        example = "agents.example.com";
-        description = "Mail domain: every agent with a mailbox receives at <agent>@<domain>.";
+        type = domainType;
+        example = "example.com";
+        description = "Primary mail domain: every mailbox receives at <address>@<domain>, and this is the address agents are told about.";
+      };
+      aliasDomains = mkOption {
+        type = types.listOf domainType;
+        default = [ ];
+        example = [ "agents.example.com" ];
+        description = ''
+          Further domains that receive into the same mailboxes, with the same
+          addresses, aliases, +tags and allowlists (e.g. a former primary
+          domain, so addresses handed out earlier keep working). Their MX must
+          point at `hostname` too.
+        '';
+      };
+      reservedLocalParts = mkOption {
+        type = types.listOf (types.strMatching "[a-z0-9][a-z0-9._-]*");
+        default = [ ];
+        example = [ "info" "postmaster" ];
+        description = ''
+          Local parts on these domains that belong to someone else (the
+          owner's own addresses): no mailbox address may take one (asserted),
+          and no random alias is made from one.
+        '';
       };
       hostname = mkOption {
         type = types.str;
@@ -368,6 +424,11 @@ in
               owner = mkOption {
                 type = ownerType;
                 description = "Login account (or list of accounts, any of them) that confirms this mailbox's allowlist requests on the owner page.";
+              };
+              addresses = mkOption {
+                type = addressesType;
+                default = [ ];
+                description = addressesDescription;
               };
               allowlist = mkOption {
                 type = types.listOf types.str;
@@ -494,6 +555,12 @@ in
                 defaultText = literalExpression "services.hyperhermes.mail.enable";
                 description = "A mailbox <agent>@<mail.domain>: the `mailgate` and `himalaya` CLIs and the mailgate skill.";
               };
+              addresses = mkOption {
+                type = addressesType;
+                default = [ ];
+                example = [ "assistant" ];
+                description = addressesDescription;
+              };
               owner = mkOption {
                 type = ownerType;
                 default = if sso == null then name else sso.accounts.${name} or name;
@@ -546,18 +613,21 @@ in
                 name: m:
                 let
                   prefix = "${name}+";
-                  suffix = "@${cfg.domain}";
                 in
                 lib.all (
                   addr:
+                  let
+                    dom = lib.last (lib.splitString "@" addr);
+                    suffix = "@${dom}";
+                  in
                   lib.hasPrefix prefix addr
-                  && lib.hasSuffix suffix addr
+                  && lib.elem dom domains
                   && builtins.match "[a-z0-9][a-z0-9._-]{0,31}" (lib.removePrefix prefix (lib.removeSuffix suffix addr)) != null
                   && builtins.stringLength m.trustedAliasDomains.${addr} <= 253
                 ) (lib.attrNames m.trustedAliasDomains)
               ) cfg.remoteMailboxes
             );
-            message = "services.hyperhermes.mail.remoteMailboxes.*.trustedAliasDomains must key a tagged alias of that mailbox on mail.domain and use a From domain of at most 253 characters.";
+            message = "services.hyperhermes.mail.remoteMailboxes.*.trustedAliasDomains must key a tagged alias <name>+<tag> of that mailbox on one of the mail domains and use a From domain of at most 253 characters.";
           }
           {
             assertion = exposure.enable && exposure.mode == "public";
@@ -589,6 +659,16 @@ in
                 )
               );
             message = "services.hyperhermes.mail: secret files must be runtime paths outside the Nix store; the store is world-readable.";
+          }
+        ]
+        ++ [
+          {
+            assertion = duplicateLocals == [ ];
+            message = "services.hyperhermes.mail: these local parts are claimed by two mailboxes, or by a mailbox and reservedLocalParts: ${lib.concatStringsSep ", " duplicateLocals}.";
+          }
+          {
+            assertion = lib.allUnique domains && !lib.elem cfg.domain cfg.aliasDomains;
+            message = "services.hyperhermes.mail: domain and aliasDomains must be distinct.";
           }
         ]
         ++ lib.mapAttrsToList (name: m: {
@@ -697,11 +777,11 @@ in
             storage.directory = "agents";
             directory.agents = {
               type = "memory";
-              principals = lib.mapAttrsToList (name: _: {
+              principals = lib.mapAttrsToList (name: m: {
                 class = "individual";
                 inherit name;
                 secret = "%{file:${credDir}/imap-${name}}%";
-                email = [ "${name}@${cfg.domain}" ];
+                email = lib.concatMap (d: map (l: "${l}@${d}") (localsOf name m)) domains;
               }) mailboxes;
             };
             authentication.master = {
@@ -718,7 +798,7 @@ in
               directory = false;
               relay = [
                 {
-                  "if" = "rcpt_domain == '${cfg.domain}'";
+                  "if" = lib.concatMapStringsSep " || " (d: "rcpt_domain == '${d}'") domains;
                   "then" = true;
                 }
                 { "else" = false; }

@@ -20,7 +20,7 @@
 # |------------|---------|-------|-----------|--------------------------------------------------|
 # | teamclaude | on      | on    | on        | Claude through som's TeamClaude, own client key  |
 # | openrouter | on      | on    | off       | the shared OpenRouter key                        |
-# | mail       | on      | on    | off       | <agent>@agents.davhau.com, receive-only          |
+# | mail       | on      | on    | off       | <agent>@agents.davhau.com (+davhau.com), receive |
 # | wallet     | on      | on    | off       | the shared Lightning wallet                      |
 # | rea        | on      | on    | off       | REA reverse engineering (MCP, `rea`, Ghidra)     |
 # | vault      | on      | off   | off       | /vault/parquet read-only (vault-ro), asof token  |

@@ -201,7 +201,7 @@ in
       services.hyperhermes.mail.remoteMailboxes.${mailUser} = {
         owner = "dave";
         allowDomains = false;
-        trustedAliasDomains = lib.optionalAttrs (mail.domain == "agents.davhau.com") {
+        trustedAliasDomains = lib.optionalAttrs (lib.elem "agents.davhau.com" ([ mail.domain ] ++ mail.aliasDomains)) {
           "infra+claude-proton@agents.davhau.com" = "mail.anthropic.com";
         };
       };
@@ -228,7 +228,7 @@ in
               imapPort
               browserPort
               ;
-            mailDomain = mail.domain;
+            mailAddress = "${lib.head (mail.remoteMailboxes.${mailUser}.addresses ++ [ mailUser ])}@${mail.domain}";
             mailgate = mail.package;
             inherit (mail.clientPackages) himalaya;
             mailSkill = mail.clientPackages.skill;
