@@ -267,9 +267,27 @@ answer audio; the HA action itself happens at ~1.5 s.
   see the message from your sister" at -15 dB was answered as if Dave
   asked it). Level and language can't tell it from Dave; it still never
   keeps the conversation open past one answer plus the window.
-- Barge-in: the firmware runs with `barge_in: true` (mic open while it
-  speaks). The XMOS AEC lets about a tenth of the speaker through, and
-  upstream's feedback loops came from forwarding that to the model. So
+- Barge-in (since 2026-12-14, Dave: "the root cause of the issue is our
+  custom interruption hack ... give everything to sophon and filter out
+  sophon's own voice properly"): full duplex. The listener forwards the
+  mic to Sophon also while a reply plays, with Sophon's own voice taken
+  out (`modules/nixos/voice-sophon/aec.py`: spectral suppression against
+  the reply audio we sent, laid out on the playback schedule; it needs no
+  exact delay, which the device's queue and the network move). Sophon's
+  own turn-taking decides interruptions; its `speech_started` over a reply
+  cuts it (cancel + "listening", the firmware flushes its queue: log line
+  `barge-in by Sophon: reply cut`). While a reply plays, speech far under
+  the waker (TV, people across the room, `nearDb`) is kept from Sophon by
+  the gate. Bench (`tools/voice-bench/aec_bench.py`, README there):
+  without removal every reply interrupts itself; with it 5/150 noisy
+  replies (door/dishes at a loud echo); Dave's interruption reaches Sophon
+  after p50 0.18 s at echo p95 0.05 (20/20 within 0.4 s), 0.36 s at 0.2
+  (9/20 within 0.4 s, 15/20 at all), 0.9 s at 0.45 (4/20 within 0.4 s,
+  10/20 at all: a very loud echo masks him). `echoMode = 0` (deviceListener.tuning or
+  tuning.json, no deploy) brings back the old way below as the fallback.
+  Before (and with echoMode 0): the XMOS AEC lets about a tenth of the
+  speaker through, and upstream's feedback loops came from forwarding
+  that to the model. So
   the listener never forwards mic audio while a reply plays (playback
   estimated from the audio sent + 0.6 s tail); there it only looks for
   speech well above the echo (`bargeMs` voiced within 1.6x that window

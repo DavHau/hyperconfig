@@ -56,7 +56,11 @@
   without a wake word, barge-in) with the person who woke it: speech far
   under their level is room talk and never answered, and the conversation
   ends conversationIdle after the last answer: ./device.py's header.
-  deviceListener.tuning: the barge-in detector's and noise gate's values;
+  Interruptions: Sophon's own turn-taking (full duplex). The mic goes to
+  it while it speaks, with its own voice removed (./aec.py, against the
+  reply audio we sent); echoMode 0 brings back the local barge-in
+  detector as a fallback.
+  deviceListener.tuning: the echo remover's, barge-in fallback's and noise gate's values;
   /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
   overrides them at each conversation start, so they can be calibrated on
   the live device without a deploy; bake the result in here.
@@ -80,16 +84,19 @@ let
     mkdir -p $out/bin $out/lib
     cp ${./bridge.py} $out/lib/bridge.py
     cp ${./device.py} $out/lib/device.py
+    cp ${./aec.py} $out/lib/aec.py
     cp ${./test_page.html} $out/lib/test_page.html
     cp ${./bench_client.py} $out/lib/bench_client.py
     cp ${./device_bench.py} $out/lib/device_bench.py
     cp ${./bridge.py} bridge.py
     cp ${./device.py} device.py
+    cp ${./aec.py} aec.py
+    cp ${./test_aec.py} test_aec.py
     cp ${./test_bridge.py} test_bridge.py
     cp ${./test_device.py} test_device.py
     cp ${./test_gate.py} test_gate.py
     cp -r ${./testdata} testdata
-    python -m pytest -q -p no:cacheprovider test_bridge.py test_device.py test_gate.py
+    python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py
     cat > $out/bin/voice-sophon-bridge <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bridge.py "\$@"
@@ -236,8 +243,13 @@ in
           gateTarget = 0.003;
           # near field: speech this many dB under the waker's level is room talk
           nearDb = 16;
+          # full duplex: the mic goes to Sophon while it speaks, its own
+          # voice taken out (./aec.py), Sophon decides interruptions;
+          # 0 = the local barge-in detector above (fallback)
+          echoMode = 1;
+          echoLate = 0.25;
         };
-        description = "Barge-in detector, noise gate and near-field (nearDb) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
+        description = "Echo remover (echoMode, echoLate), barge-in fallback, noise gate and near-field (nearDb) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
       };
       acceptBridgeToken = lib.mkOption {
         type = lib.types.bool;

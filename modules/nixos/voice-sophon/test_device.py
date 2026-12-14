@@ -42,7 +42,7 @@ SPEECH, ECHO = 6000, 800  # sample values: rms 0.18 (the user) / 0.024 (the spea
 AUTH = {"Authorization": "Bearer t0k"}
 WAKE = json.dumps({"type": "wake", "v": 2, "turn": "x", "src": "wake_word"})
 FAST = {"idleGrace": 0.2, "leadinWait": 1.0, "answerWait": 1.0, "conversationIdle": 1.0,
-        "followUpOpenDelay": 0.1, "playLatency": 0.0, "echoTail": 0.2, "bargeOnsetIgnore": 0.2, "tuningFile": "/nonexistent/tuning.json"}
+        "followUpOpenDelay": 0.1, "playLatency": 0.0, "echoLate": 0.05, "echoTail": 0.2, "bargeOnsetIgnore": 0.2, "tuningFile": "/nonexistent/tuning.json"}
 
 
 def run(coro):
@@ -54,6 +54,16 @@ def fw_phase(msg: str):
         if n in msg:
             return p
     return None
+
+
+_RNG = np.random.default_rng(11)
+
+
+def noise(n: int, level: float) -> bytes:
+    """n samples of white noise at rms `level` (sample units): the test
+    voices and echo. Not a constant: the echo remover works on spectra, and
+    a constant (DC) is the same spectrum for the user and the echo."""
+    return np.clip(_RNG.normal(0, level, n), -32768, 32767).astype("<i2").tobytes() if level else bytes(2 * n)
 
 
 def rms(raw: bytes) -> float:
@@ -88,11 +98,11 @@ class FakeSophon:
             await ws.send_json({"type": "response.created"})
             if audio_first:  # the real engine: audio may come before the words
                 await ws.send_json({"type": "response.output_audio.delta",
-                                    "delta": base64.b64encode(b"\x01\x00" * n).decode()})
+                                    "delta": base64.b64encode(noise(n, 3000)).decode()})
             await ws.send_json({"type": "response.output_audio_transcript.delta", "delta": text})
             if not audio_first:
                 await ws.send_json({"type": "response.output_audio.delta",
-                                    "delta": base64.b64encode(b"\x01\x00" * n).decode()})
+                                    "delta": base64.b64encode(noise(n, 3000)).decode()})
             await ws.send_json({"type": "response.output_audio_transcript.done", "transcript": text})
             await ws.send_json({"type": "response.done"})
 
@@ -125,7 +135,7 @@ class FakeSophon:
                     if self.cancelled:
                         late -= 1
                     await ws.send_json({"type": "response.output_audio.delta",
-                                        "delta": base64.b64encode(b"\x01\x00" * 2400).decode()})
+                                        "delta": base64.b64encode(noise(2400, 3000)).decode()})
                     await asyncio.sleep(0.05)
                 if not ws.closed:
                     await ws.send_json({"type": "response.done"})
@@ -198,7 +208,7 @@ class Dev:
         while not self.ws.closed:
             if self.mic:
                 lvl = max(self.level, ECHO if self.loop.time() < self.play_until else 0)
-                await self.ws.send_bytes(np.full(DEV_FRAME // 2, lvl, "<i2").tobytes())
+                await self.ws.send_bytes(noise(DEV_FRAME // 2, lvl))
                 if self.deadline is not None and self.loop.time() > self.deadline:
                     self.deadline = None
                     self.mic = False
@@ -489,7 +499,11 @@ def test_conversation_keeps_one_session_across_turns(tmp_path):
     run(t())
 
 
-def test_barge_in_cuts_the_reply(tmp_path):
+def test_barge_in_cuts_the_reply(tmp_path, caplog):
+    """echoMode 1 (the default): the mic goes to Sophon during the reply,
+    echo removed; Sophon's speech_started over it cuts the reply."""
+    caplog.set_level(logging.INFO, logger="voice-sophon.device")
+
     async def t():
         c, fake, rest = await setup(tmp_path, [
             {"kind": "long", "say": "Here is a very long story about the weather.", "heard": "Tell me a story."},
@@ -515,6 +529,9 @@ def test_barge_in_cuts_the_reply(tmp_path):
         assert fake.seen["sessions"] == 1 and not any(over(e) for e in dev.events[:k + 1])
         await teardown(c, rest, dev)
     run(t())
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("barge-in by Sophon: reply cut" in m for m in msgs)  # Sophon cut it, not the local detector
+    assert not any("barge-in: reply cut" in m for m in msgs)
 
 
 def test_echo_transcript_is_not_answered(tmp_path):
@@ -874,7 +891,7 @@ def test_false_barge_in_ends_the_turn_instead_of_streaming_the_room(tmp_path):
     mic is not streamed on and on."""
     async def t():
         c, fake, rest = await setup(tmp_path, [{"kind": "long", "say": "A long story.", "heard": "Story!"}],
-                                    cfg_extra={"bargeWait": 0.6})
+                                    cfg_extra={"bargeWait": 0.6, "echoMode": 0})  # the local detector (fallback)
         dev = await connect(c)
         await dev.wake()
         await dev.say()
@@ -1265,7 +1282,7 @@ def test_room_talk_while_the_user_waits_is_not_answered(tmp_path):
             {"kind": "direct", "say": "It is sunny today."},
             {"kind": "tool", "task": "slow weather today"},
             {"kind": "direct", "say": "อ่อ ขอโทษครับ ผมถามชื่อโรงอาหารน่ะครับ บอกมาได้เลยครับ", "audio_first": True},
-        ], cfg_extra={"answerWait": 3.0})
+        ], cfg_extra={"answerWait": 3.0, "echoMode": 0})  # room talk over the lead-in reaches Sophon only without the echo remover
         dev = await connect(c)
         await dev.wake()
         await dev.say(0.3)
@@ -1294,7 +1311,7 @@ def test_room_tool_call_while_the_user_waits_keeps_the_users_answer(tmp_path):
             {"kind": "direct", "say": "It is sunny today."},
             {"kind": "tool", "task": "slow weather today"},
             {"kind": "tool", "task": "find the canteen"},
-        ], cfg_extra={"answerWait": 3.0})
+        ], cfg_extra={"answerWait": 3.0, "echoMode": 0})  # room talk over the lead-in reaches Sophon only without the echo remover
         dev = await connect(c)
         await dev.wake()
         await dev.say(0.3)

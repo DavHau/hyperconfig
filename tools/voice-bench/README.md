@@ -27,6 +27,26 @@ in the 0.018 room: 2026-12-14 11:30), now 24/24.
 (WAVs: TTS clips en-n0/de-n0/th-n0/tomorrow-n0, 16 kHz mono, rendered on
 vit with `POST :10201/preview`; the set used is in som:/root/vbench.)
 
+Echo removal / full duplex (`aec_bench.py`, real Silero, the listener's
+own aec.py + NoiseGate + Sophon's engine turn rule): 10 recorded Sophon
+replies played through a simulated device (unknown delay 0.24-0.38 s,
+underruns shifting it 40-120 ms, room reverb, speaker non-linearity, AGC
+wobble), residual echo p95 0.05 / 0.2 / 0.45 at the mic (live: 0.035-0.45),
+with room noise events during the reply (aircon, door slam, dishes, far TV
+dialogue 20 dB under the waker) and Dave talking over it near the device.
+Counts Sophon turns started by its own voice or the noise, and how soon
+Dave's interruption reaches Sophon. 2026-12-14: without removal 150/150
+replies self-interrupt (2135 false turns); with it 5/150 (6 false turns,
+all door/dishes at echo p95 >= 0.2), 0 before Dave's interruptions; Dave
+reaches Sophon within 400 ms in 20/20 at echo 0.05 (p50 0.18 s), 9/20 at
+0.2 (15/20 at all, p50 0.36 s), 4/20 at 0.45 (10/20 at all, p50 0.9 s). A linear canceller (speexdsp MDF) removed 12-24
+dB at a fixed delay but 1-5 dB once the delay moved: not used.
+
+    python3 tools/voice-bench/aec_bench.py modules/nixos/voice-sophon <wav dir> [--quick]
+
+(WAV dir: som:/root/vbench as copied: */*-reply.wav, en-n0 de-n0 th-n0
+tomorrow-n0 barge-q0, room/*.wav for the TV.)
+
 Audio level through Sophon (`bench-audio.sh`, on som as root, no
 speaker): `mix_room.py` puts TTS speech (normal and soft) into a bursty
 aircon room; `device_bench.py` plays it as the Voice PE to a transient
