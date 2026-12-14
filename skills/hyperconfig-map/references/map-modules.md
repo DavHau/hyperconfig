@@ -124,7 +124,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/opengl.nix — Enables hardware.graphics and installs OpenCL tools (ocl-icd, clinfo). <- m/dave.nix
 - modules/nixos/packages.nix — Dave's desktop package set (./dave.nix): <- m/dave.nix
 - modules/nixos/pi-agent.nix — The `pi` agent, split out of the former pi.nix when the patched-omp wrappers were dropped in favour of afk (./afk.nix). <- m/dave.nix
-- modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix, m/subtitle-ai/default.nix
+- modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix, m/dubbing/worker.nix, m/subtitle-ai/default.nix
 - modules/nixos/pinentry.nix — Curses pinentry (pinentry-curses). <- m/bitwarden.nix
 - modules/nixos/powersave-panel-refresh.nix — Drop the built-in laptop panel (eDP-*) to its lowest refresh rate at the current resolution while power-profiles-daemon… <- amy
 - modules/nixos/printing.nix — CUPS printing, with debug logging. <- m/dave.nix
@@ -447,7 +447,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/space-gui/test.nix — space-gui (./default.nix) on one machine: <- flake.nix, m/space-gui/default.nix
 - modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/afk-worktree-age-out/default.nix, m/spaces/instance.nix
 - modules/nixos/spaces/agave-host.nix — The agave-host space: Dave's self-hosted Agave (docs/agave-self-hosted.md, H5-H8), agave's server (`services.agave`, th… <- m/agave-tunnel.nix, m/infra-space/default.nix, m/spaces/default.nix
-- modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/spaces/default.nix
+- modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/dubbing/worker.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/herdr-omp-resume/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
 - modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin bu… <- amy, som, m/spaces/agave-host.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, m/spaces/host.nix, +4
 - modules/nixos/spaces/forge-check.sh — Post-deploy check of tea's forge logins (./forge-cli.nix), run as their user: <- m/hermes-agent-forges.nix, m/spaces/forge-cli.nix, m/spaces/forges.nix

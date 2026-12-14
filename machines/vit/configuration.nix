@@ -48,7 +48,7 @@
     "/home/dave-hermes/omd2-jobs/target" "/home/agent/.cache" "/var/lib/voice-realtime"
   ];
 
-  hyper.dubWorker.enable = true; # docs/ai-dubbing.md (stub stage until the models land)
+  hyper.dubWorker = { enable = true; models.enable = true; }; # docs/ai-dubbing.md
   # Local STT/TTS for Home Assistant on cm-pi (iGPU + CPU, never the NVIDIA card).
   hyper.wyomingLocalSpeech.enable = true;
   # No soundbar output (Dave, 2026-12-01): vit's Bluetooth link kept

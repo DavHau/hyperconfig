@@ -12,6 +12,7 @@ to back so the finished part can be watched. Models: chosen separately
 | `dubd` | som, `modules/nixos/dubbing/default.nix` (uid 1232) | job queue (sqlite), CPU stages, HLS, dashboard, add-on |
 | `dub-worker` | vit, `modules/nixos/dubbing/worker.nix` (uid 1233) | leases GPU tasks, runs the stage program, GPU politeness |
 | package | `pkgs/dubbing` (Python stdlib + ffmpeg, hls.js) | `dubd`, `dub-worker`, `dub-stub-stage`; unit tests in checkPhase |
+| models | `pkgs/dub-stages` (`hyper.dubWorker.models.enable`, on for vit) | `dub-stage`: the real stage program (below) |
 | button | `modules/nixos/webtor/web-ui-dub.patch` | "Dub (AI)" + language on a video's file card → `/dub/new` |
 | front | `modules/nixos/dubbing/front.nix` in Webtor's lan-front site | `/dub/` gated by pocket-id, `/dub/addon/<token>/` ungated |
 | test | `checks.dubbing` (`modules/nixos/dubbing/test.nix`) | two VMs, stub stage |
@@ -99,6 +100,38 @@ keep per-job reference voices there. Extra env: `hyper.dubWorker.environment`.
 A real stage replaces the default `dub-stub-stage` (pitch-shifted
 original), e.g. `hyper.dubWorker.stageCommand = "${pkg}/bin/dub-stage"`.
 
+## The models (`pkgs/dub-stages`)
+
+Recipe H of the A/B on vit (Memento scene, Thai CER 8.9 %, speaker
+similarity at the actor's own level, slot fit 0.92; German CER 4 %):
+
+| kind | what |
+|---|---|
+| `separate` | BandIt v2 (DnR v3 English checkpoint, Zenodo): vocals = speech stem, background = mix − speech; 60 s blocks cached |
+| `transcribe` | Nemotron-3 diarization per 5 min window → utterances → Qwen3-ASR-1.7B + Qwen3-ForcedAligner (split at pauses ≥ 0.7 s) → WavLM-ECAPA embedding per line, whole-film agglomerative clustering → LLM cast step (clusters → characters + gender; merges an actor split into calm/shouting clusters) |
+| `translate` | Claude Sonnet (OpenRouter) in batches of 120 lines with 15 lines of context, a syllable budget per line (Thai 4.5 syl/s via PyThaiNLP, German 5), cast/gender/register, one refit pass per batch |
+| `voice` | per line 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the actor's own line (≥ 3 s with neighbours) as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
+
+Two Python environments over nixpkgs (torch-bin = the official CUDA 13.2
+wheel with sm_120): "front" (transformers 5.27.1, orchestrator, separation,
+ASR, QA) and "tts" (5.22.2, OmniVoice + VoxCPM2); each GPU step is a child
+process, one model on the card at a time. Weights: pinned revisions
+(`dub_stages/models.py`) in `/var/lib/dub-worker/cache/huggingface`,
+downloaded on first use (16 GB). Per-job work (takes, scores, blocks)
+lives in `/var/lib/dub-worker/cache/dub-stages/job-<id>` (the task dir is
+wiped per task), so a SIGTERM (GPU yield) exits 75 and the next lease
+resumes; job caches idle 7 days are pruned. The worker unit then reaches
+the internet (OpenRouter, Hugging Face, Zenodo) but no LAN or overlay
+besides dubd; the OpenRouter key is the shared `openrouter-api-key` var,
+passed as a systemd credential.
+
+Source audio must be English (ASR, aligner and the BandIt checkpoint are
+English). A step that runs out of GPU memory yields (another GPU user);
+three times in a row it fails instead. Cost/time: ~28 min per 5.5 min of
+film in the A/B (≈ 8–10 h per film); the packaged smoke on vit took 4 min
+for the voice stage of a 60 s chunk (21 lines, 3 shortening rounds, peak
+6.7 GB).
+
 ## Security
 
 - Dashboard/API/HLS only through pocket-id (lan-front gate); dubd listens
@@ -136,7 +169,6 @@ models per task (or unload on SIGTERM) so the card is free between chunks.
 
 ## Open
 
-- Real models (the A/B agent's choice) as the stage program.
 - NuvioTV's ExoPlayer with an EVENT playlist and fMP4 audio is unverified
   on the device; the add-on serves the dub-only rendition to keep it simple.
 - Songs left undubbed, accent leakage: model-side.
