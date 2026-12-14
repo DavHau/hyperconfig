@@ -329,6 +329,9 @@ in {
                   # TODO(wiwo's email): unknown, none set; add here.
                   wiwo = { displayName = "Wiwo"; groups = [ "hermes" ]; };
                   nico = { displayName = "Nico"; groups = [ "apps" ]; };
+                  # Torrent services only (webtor, bitmagnet, tribler, jackett,
+                  # subtitles: the lan-front group every account gets); no `hermes`.
+                  philon = { displayName = "Philon"; };
                   # The coding agent's account for end-to-end login tests
                   # (`pocket-id-enroll agent` on edi gives it a one-time
                   # session, no passkey needed). In `hermes` on purpose: it
