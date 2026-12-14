@@ -75,8 +75,8 @@ without root), so there is no silent pre-seeding.
 
 - A: Memento (tt0209144) > Play > `Webtor.io` entry plays
   (`dumpsys media_session`: com.nuvio.tv PLAYING). Verified 2026-12-13.
-- Webtor's manifest needs catalog names for Nuvio (nginx adds them,
-  `modules/nixos/webtor/front.nix`): after a Webtor image update check
+- Webtor's manifest needs catalog names for Nuvio (named in
+  `modules/nixos/webtor/web-ui-vault-catalog.patch`): after a Webtor image update check
   `curl -s https://webtor.davhau.com/token/<t>/stremio/manifest.json | jq '.catalogs[].name'`
   is not null, else Nuvio refuses the add-on.
 - B: on som, `curl -s http://127.0.0.1:3344/s/<token>/stream/movie/tt0209144.json -H 'Host: som.lan' | jq '.streams[0].infoHash'`;

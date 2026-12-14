@@ -83,6 +83,16 @@
 #     anyway); pasta forwards the container's 127.0.0.1:<p> to the
 #     host's for each of `torznab.loopbackPorts`, and the webtor-egress
 #     table allows uid webtor exactly those ports on lo.
+#   - Vault in Stremio/Nuvio (./web-ui-vault-catalog.patch): the add-on's
+#     first two catalogs (movie, series; id webtor-vault, "Webtor vault")
+#     list what was saved to Vault, as IMDb-id items with Cinemeta's
+#     name and poster (bitmagnet's match of the infohash via
+#     `vaultCatalog.bitmagnetUrl`, else the torrent name in Cinemeta
+#     `vaultCatalog.cinemetaUrl`), so Nuvio shows them as a Home row and
+#     in Discover; the vault torrents lead each item's stream list.
+#     Upstream's own catalogs list Webtor's Library (enriched items only:
+#     without TMDB/OMDB keys it stays empty). Nuvio's "Library" page is the
+#     app's own list (local or Trakt/Simkl), which no add-on can fill.
 #   - Resources: --cgroups=disabled keeps the container's processes in the
 #     unit's cgroup, so its CPU/memory/IO limits and low priority apply.
 #   - web-ui: ./web-ui.nix (the image's web-ui commit with the add-on's
@@ -161,6 +171,12 @@ let
   torznabEnv =
     lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
     // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; };
+  # The add-on's vault catalogs' lookups (./web-ui-vault-catalog.patch), for
+  # both variants (./native.nix too).
+  vaultCatalogEnv = {
+    STREMIO_VAULT_BITMAGNET_URL = toString cfg.vaultCatalog.bitmagnetUrl;
+    STREMIO_VAULT_CINEMETA_URL = toString cfg.vaultCatalog.cinemetaUrl;
+  };
   # indexers with a key: credential torznab-<name> of webtor-provision
   keyedIndexers = lib.filterAttrs (_: i: i.apiKeyFile != null) cfg.torznab.indexers;
   credVar = name: "tz_" + lib.replaceStrings [ "-" "." ] [ "_" "_" ] name;
@@ -423,6 +439,19 @@ in
         description = "Host loopback TCP ports the container reaches at its own 127.0.0.1 (pasta -T) and uid webtor may connect to on lo: the indexers' listeners.";
       };
     };
+    vaultCatalog = {
+      bitmagnetUrl = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "http://127\\.0\\.0\\.1:[0-9]+/graphql");
+        default = null;
+        example = "http://127.0.0.1:3333/graphql";
+        description = "bitmagnet's GraphQL on this host's loopback (its port must be in `torznab.loopbackPorts`): the IMDb id of a vault torrent for the add-on's \"Webtor vault\" catalogs. Null: not asked (the torrent name is looked up in Cinemeta only).";
+      };
+      cinemetaUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "https://v3-cinemeta.strem.io";
+        description = "Cinemeta (Stremio's catalogue): names, posters and the title search for the vault catalogs. Null: not asked (items keep their torrent's name and a wtv: id).";
+      };
+    };
     trackers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       # ngosang/trackerslist trackers_best (2026-12) plus the image's
@@ -489,6 +518,12 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion =
+          cfg.vaultCatalog.bitmagnetUrl == null
+          || lib.elem (lib.toInt (lib.elemAt (builtins.match "http://127\\.0\\.0\\.1:([0-9]+)/graphql" cfg.vaultCatalog.bitmagnetUrl) 0)) cfg.torznab.loopbackPorts;
+        message = "hyper.webtor.vaultCatalog.bitmagnetUrl: its port must be in hyper.webtor.torznab.loopbackPorts (the container and uid webtor reach only those on loopback).";
+      }
       {
         assertion = cfg.publicHost != null;
         message = "hyper.webtor.publicHost: DOMAIN is the public https name (a plain-http DOMAIN would put the session cookie on http).";
@@ -638,7 +673,8 @@ in
         DEFAULT_TRACKERS = lib.concatStringsSep "," cfg.trackers;
       }
       // cfg.seederEnv
-      // torznabEnv;
+      // torznabEnv
+      // vaultCatalogEnv;
       extraOptions = [
         # the container's processes stay in the unit's cgroup (limits below)
         "--cgroups=disabled"

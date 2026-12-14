@@ -1,0 +1,1382 @@
+diff --git a/handlers/stremio/handler.go b/handlers/stremio/handler.go
+index 6708405f..76e8e074 100644
+--- a/handlers/stremio/handler.go
++++ b/handlers/stremio/handler.go
+@@ -5,6 +5,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/gin-contrib/cors"
+ 	"github.com/gin-gonic/gin"
+@@ -130,6 +131,29 @@ func (s *Handler) manifest(c *gin.Context) {
+ func (s *Handler) catalog(c *gin.Context) {
+ 	ct := c.Param("type")
+ 	user := auth.GetUserFromContext(c)
++	// /catalog/<type>/webtor-vault.json (or .../webtor-vault/skip=N.json:
++	// the vault fits one page, later pages are empty)
++	cid := strings.SplitN(s.cleanResourceID(c.Param("id")), "/", 2)
++	if cid[0] == stremio.VaultCatalogID {
++		if len(cid) > 1 && strings.HasPrefix(cid[1], "skip=") && cid[1] != "skip=0" {
++			c.JSON(http.StatusOK, &stremio.MetasResponse{Metas: []stremio.MetaItem{}})
++			return
++		}
++		vs, err := s.b.BuildVaultService(user, api.GetClaimsFromContext(c))
++		if err != nil {
++			_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to build vault service"))
++			return
++		}
++		ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
++		defer cancel()
++		resp, err := vs.GetCatalog(ctx, ct)
++		if err != nil {
++			_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to get vault catalog"))
++			return
++		}
++		c.JSON(http.StatusOK, resp)
++		return
++	}
+ 	cas, err := s.b.BuildCatalogService(user)
+ 	if err != nil {
+ 		_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to build catalog service"))
+@@ -147,6 +171,18 @@ func (s *Handler) meta(c *gin.Context) {
+ 	ct := c.Param("type")
+ 	id := s.cleanResourceID(c.Param("id"))
+ 	user := auth.GetUserFromContext(c)
++	// the vault's items first (wtv: ids, and vault films/series by IMDb id)
++	if vs, err := s.b.BuildVaultService(user, api.GetClaimsFromContext(c)); err == nil {
++		ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
++		resp, err := vs.GetMeta(ctx, ct, id)
++		cancel()
++		if err != nil {
++			log.WithError(err).Warn("vault meta failed")
++		} else if resp != nil {
++			c.JSON(http.StatusOK, resp)
++			return
++		}
++	}
+ 	mes, err := s.b.BuildMetaService(user)
+ 	if err != nil {
+ 		_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to build meta service"))
+diff --git a/services/stremio/builder.go b/services/stremio/builder.go
+index b6a43f6f..04abc8ab 100644
+--- a/services/stremio/builder.go
++++ b/services/stremio/builder.go
+@@ -30,6 +30,7 @@ type Builder struct {
+ 	tn               *tn.Client
+ 	titles           tn.TitleResolver
+ 	tnCache          *lazymap.LazyMap[*StreamsResponse]
++	vault            *VaultLookup
+ }
+ 
+ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, requestURLMapper *rum.RequestURLMapper, tnClient *tn.Client, titles tn.TitleResolver) *Builder {
+@@ -47,6 +48,8 @@ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, reque
+ 		requestURLMapper: requestURLMapper,
+ 		tn:               tnClient,
+ 		titles:           titles,
++		vault: NewVaultLookup(c.String(StremioVaultBitmagnetURLFlag), c.String(StremioVaultCinemetaURLFlag),
++			&http.Client{Timeout: 15 * time.Second}),
+ 		// Indexers get their own map. lazymap serialises work per map with
+ 		// a default concurrency of 10, and a Torznab fetch occupies its
+ 		// slot for up to 12s against an addon's 5s — sharing one map lets
+@@ -64,6 +67,25 @@ func (s *Builder) BuildManifestService(u *auth.User, hasToken bool) (ManifestSer
+ 	return NewManifest(s.domain, u, hasToken), nil
+ }
+ 
++// files is rest-api's listing for the vault, a nil interface without one
++// (a nil *api.Api inside the interface would get past Vault's nil check).
++func (s *Builder) files() torrentFileLister {
++	if s.rapi == nil {
++		return nil
++	}
++	return s.rapi
++}
++
++// BuildVaultService answers the vault catalogs, their metas and streams
++// (vault_catalog.go).
++func (s *Builder) BuildVaultService(u *auth.User, apiClaims *api.Claims) (*Vault, error) {
++	db := s.pg.Get()
++	if db == nil {
++		return nil, errors.New("database not initialized")
++	}
++	return NewVault(VaultEntriesFromDB(db, u.ID), s.vault, s.files(), apiClaims), nil
++}
++
+ func (s *Builder) BuildCatalogService(u *auth.User) (CatalogService, error) {
+ 	db := s.pg.Get()
+ 	if db == nil {
+@@ -163,7 +185,14 @@ func (s *Builder) BuildStreamsService(ctx context.Context, u *auth.User, lr *lr.
+ 		return nil, err
+ 	}
+ 
+-	services := []StreamsService{NewLibrary(s.domain, db, u, s.rapi, apiClaims)}
++	// Library, then the vault, ahead of addons and indexers: DedupStream
++	// keeps the first stream per infohash, so a torrent in both keeps the
++	// Library's richer stream (file index, size), and one an indexer also
++	// finds stays the vault's. Both are pinned on top (isLibraryStream).
++	services := []StreamsService{
++		NewLibrary(s.domain, db, u, s.rapi, apiClaims),
++		NewVault(VaultEntriesFromDB(db, u.ID), s.vault, s.files(), apiClaims),
++	}
+ 
+ 	if !settings.DiscoverOnly {
+ 		acs, err := NewAddonCompositeStreamsByUserID(ctx, db, s.cl, u.ID, s.cache, s.userAgent, s.requestURLMapper)
+diff --git a/services/stremio/flags.go b/services/stremio/flags.go
+index 09ac0e33..d790f459 100644
+--- a/services/stremio/flags.go
++++ b/services/stremio/flags.go
+@@ -11,6 +11,11 @@ const (
+ 	// self-hoster may legitimately run an addon on their LAN, but on a
+ 	// shared deployment a user-supplied addon URL pointing inward is SSRF.
+ 	StremioAllowPrivateNetworkFlag = "stremio-addon-allow-private-network"
++
++	// The vault catalogs' lookups (vault_catalog.go): bitmagnet's GraphQL
++	// (operator-set, may be loopback; empty: not asked) and Cinemeta.
++	StremioVaultBitmagnetURLFlag = "stremio-vault-bitmagnet-url"
++	StremioVaultCinemetaURLFlag  = "stremio-vault-cinemeta-url"
+ )
+ 
+ func RegisterClientFlags(f []cli.Flag) []cli.Flag {
+@@ -30,5 +35,16 @@ func RegisterClientFlags(f []cli.Flag) []cli.Flag {
+ 			Usage:  "allow stremio addon URLs that resolve to private or loopback addresses (self-hosted only)",
+ 			EnvVar: "STREMIO_ADDON_ALLOW_PRIVATE_NETWORK",
+ 		},
++		cli.StringFlag{
++			Name:   StremioVaultBitmagnetURLFlag,
++			Usage:  "bitmagnet GraphQL URL identifying vault torrents for the vault catalogs (empty: not asked)",
++			EnvVar: "STREMIO_VAULT_BITMAGNET_URL",
++		},
++		cli.StringFlag{
++			Name:   StremioVaultCinemetaURLFlag,
++			Usage:  "Cinemeta base URL for the vault catalogs' names, posters and title search (empty: not asked)",
++			Value:  "https://v3-cinemeta.strem.io",
++			EnvVar: "STREMIO_VAULT_CINEMETA_URL",
++		},
+ 	)
+ }
+diff --git a/services/stremio/manifest.go b/services/stremio/manifest.go
+index 50067ee5..8697003f 100644
+--- a/services/stremio/manifest.go
++++ b/services/stremio/manifest.go
+@@ -12,7 +12,7 @@ const catalogID = "Webtor.io"
+ // manifestVersion goes up whenever what the manifest says changes: Stremio
+ // keeps the manifest it installed, and a new version is what makes clients
+ // and addon catalogues pick up the new text.
+-const manifestVersion = "0.1.0"
++const manifestVersion = "0.2.0"
+ 
+ // manifestDescription says what the addon is without promising speed: how
+ // fast a stream starts depends on the swarm. It quotes no free-plan cap
+@@ -46,9 +46,14 @@ func (s *Manifest) GetManifest(c context.Context) (*ManifestResponse, error) {
+ 		Name:        "Webtor.io",
+ 		Description: manifestDescription,
+ 		Types:       []string{"movie", "series"},
++		// The vault's rows first: they are what Home shows on top. Every
++		// catalog is named (the manifest spec requires it; Nuvio refuses
++		// a manifest without).
+ 		Catalogs: []CatalogItem{
+-			{"movie", catalogID},
+-			{"series", catalogID},
++			{Type: "movie", Id: VaultCatalogID, Name: VaultCatalogName},
++			{Type: "series", Id: VaultCatalogID, Name: VaultCatalogName},
++			{Type: "movie", Id: catalogID, Name: "Webtor"},
++			{Type: "series", Id: catalogID, Name: "Webtor"},
+ 		},
+ 		Resources:    []string{"stream", "catalog", "meta"},
+ 		Logo:         fmt.Sprintf("%v/assets/night/android-chrome-256x256.png", s.domain),
+diff --git a/services/stremio/manifest_test.go b/services/stremio/manifest_test.go
+index a651b25e..ccd0764c 100644
+--- a/services/stremio/manifest_test.go
++++ b/services/stremio/manifest_test.go
+@@ -40,8 +40,8 @@ func TestManifest_GetManifest(t *testing.T) {
+ 		t.Errorf("Expected ID 'org.stremio.webtor.io', got '%s'", response.Id)
+ 	}
+ 
+-	if response.Version != "0.1.0" {
+-		t.Errorf("Expected Version '0.1.0', got '%s'", response.Version)
++	if response.Version != "0.2.0" {
++		t.Errorf("Expected Version '0.2.0', got '%s'", response.Version)
+ 	}
+ 
+ 	if response.Name != "Webtor.io" {
+@@ -65,8 +65,10 @@ func TestManifest_GetManifest(t *testing.T) {
+ 
+ 	// Test catalogs
+ 	expectedCatalogs := []CatalogItem{
+-		{"movie", catalogID},
+-		{"series", catalogID},
++		{Type: "movie", Id: VaultCatalogID, Name: VaultCatalogName},
++		{Type: "series", Id: VaultCatalogID, Name: VaultCatalogName},
++		{Type: "movie", Id: catalogID, Name: "Webtor"},
++		{Type: "series", Id: catalogID, Name: "Webtor"},
+ 	}
+ 	if len(response.Catalogs) != len(expectedCatalogs) {
+ 		t.Errorf("Expected %d catalogs, got %d", len(expectedCatalogs), len(response.Catalogs))
+@@ -161,9 +163,10 @@ func TestManifest_CatalogIDConstant(t *testing.T) {
+ 		t.Fatalf("GetManifest failed: %v", err)
+ 	}
+ 
+-	// Verify all catalogs use the catalogID constant
++	// Verify the library catalogs use the catalogID constant (the vault's
++	// use VaultCatalogID)
+ 	for i, catalog := range response.Catalogs {
+-		if catalog.Id != catalogID {
++		if catalog.Id != catalogID && catalog.Id != VaultCatalogID {
+ 			t.Errorf("Catalog[%d] should use catalogID constant '%s', got '%s'", i, catalogID, catalog.Id)
+ 		}
+ 	}
+diff --git a/services/stremio/types.go b/services/stremio/types.go
+index 0c13d063..21872aee 100644
+--- a/services/stremio/types.go
++++ b/services/stremio/types.go
+@@ -1,5 +1,7 @@
+ package stremio
+ 
++import "encoding/json"
++
+ // StreamBehaviorHints represents behavior hints specific to stream items
+ type StreamBehaviorHints struct {
+ 	BingeGroup string `json:"bingeGroup,omitempty"`
+@@ -68,11 +70,26 @@ type MetasResponse struct {
+ 
+ type MetaResponse struct {
+ 	Meta MetaItem `json:"meta"`
++	// Raw, when set, is sent as the meta instead of Meta: another
++	// catalogue's full meta passed through (the vault's Cinemeta metas).
++	Raw json.RawMessage `json:"-"`
++}
++
++func (r MetaResponse) MarshalJSON() ([]byte, error) {
++	if len(r.Raw) > 0 {
++		return json.Marshal(struct {
++			Meta json.RawMessage `json:"meta"`
++		}{r.Raw})
++	}
++	return json.Marshal(struct {
++		Meta MetaItem `json:"meta"`
++	}{r.Meta})
+ }
+ 
+ type CatalogItem struct {
+ 	Type string `json:"type"`
+ 	Id   string `json:"id"`
++	Name string `json:"name,omitempty"`
+ }
+ 
+ type ManifestResponse struct {
+diff --git a/services/stremio/vault_catalog.go b/services/stremio/vault_catalog.go
+new file mode 100644
+index 00000000..bf24f826
+--- /dev/null
++++ b/services/stremio/vault_catalog.go
+@@ -0,0 +1,795 @@
++package stremio
++
++// The "Webtor vault" catalogs: what the add-on token's user saved to Vault
++// (vault.pledge), shown in Stremio/Nuvio as one movie row and one series row
++// with Stremio's own ids, so the clients render proper posters and their
++// detail pages, and the vault torrent is the first stream of each item.
++//
++// A vault entry is only an infohash and the torrent's name. Its IMDb id is
++// looked up without asking anyone, in this order:
++//  1. bitmagnet's classification of the infohash (GraphQL: content type and
++//     the IMDb id attribute of its TMDB match), when a bitmagnet URL is set;
++//  2. the torrent name (parse_torrent_name: title, year, season) searched
++//     in Cinemeta (Stremio's catalogue), taking only an exact title match
++//     of the right type, by year (+-1) when the name has one.
++//
++// Name, poster and year then come from Cinemeta's meta of that id. Torrents
++// of the same film or series collapse into one item; their streams are all
++// listed under it. An entry nothing identifies keeps a "wtv:<infohash>" id
++// (meta and streams answered here: a movie plays the main file, a series
++// lists the episodes its file names carry). A wrong id is worse than none
++// (the torrent would show under another film), hence exact matches only.
++//
++// Identifications are cached for a day; misses (nothing identifies it yet,
++// e.g. bitmagnet has not classified a fresh torrent) and failures for five
++// minutes, so a stream list for a title asks nothing remote once the
++// catalog was shown and a late classification still shows up.
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++	"unicode"
++
++	"github.com/go-pg/pg/v10"
++	"github.com/pkg/errors"
++	uuid "github.com/satori/go.uuid"
++	"github.com/webtor-io/lazymap"
++	ra "github.com/webtor-io/rest-api/services"
++	"github.com/webtor-io/web-ui/services/api"
++	ptn "github.com/webtor-io/web-ui/services/parse_torrent_name"
++)
++
++const (
++	VaultCatalogID   = "webtor-vault"
++	VaultCatalogName = "Webtor vault"
++	vaultIDPrefix    = "wtv:"
++	vaultStreamName  = "Webtor vault"
++	vaultBodyLimit   = 4 << 20
++	vaultLookupLimit = 6
++)
++
++// VaultEntry is one pledge: the torrent saved and when.
++type VaultEntry struct {
++	Hash  string
++	Name  string
++	Added time.Time
++}
++
++// VaultIdent is what a vault torrent is in Stremio's terms.
++type VaultIdent struct {
++	Type        string // movie | series
++	ID          string // tt... or wtv:<infohash>
++	Name        string
++	Poster      string
++	ReleaseInfo string
++}
++
++// VaultLookup identifies vault torrents (see the file comment).
++type VaultLookup struct {
++	bitmagnetURL string
++	cinemetaURL  string
++	cl           *http.Client
++	idents       *lazymap.LazyMap[*VaultIdent]
++	metas        *lazymap.LazyMap[json.RawMessage]
++}
++
++func NewVaultLookup(bitmagnetURL, cinemetaURL string, cl *http.Client) *VaultLookup {
++	if cl == nil {
++		cl = &http.Client{Timeout: 15 * time.Second}
++	}
++	return &VaultLookup{
++		bitmagnetURL: strings.TrimSpace(bitmagnetURL),
++		cinemetaURL:  strings.TrimRight(strings.TrimSpace(cinemetaURL), "/"),
++		cl:           cl,
++		idents: lazymap.New[*VaultIdent](&lazymap.Config{
++			Concurrency: vaultLookupLimit,
++			Expire:      24 * time.Hour,
++			StoreErrors: true,
++			ErrorExpire: 5 * time.Minute,
++		}),
++		metas: lazymap.New[json.RawMessage](&lazymap.Config{
++			Concurrency: vaultLookupLimit,
++			Expire:      6 * time.Hour,
++			StoreErrors: true,
++			ErrorExpire: 5 * time.Minute,
++		}),
++	}
++}
++
++// Identify never fails: an entry nothing identifies gets its wtv: id.
++// The lookup runs detached from the request (a client giving up must not
++// poison the cache with a cancelled fetch).
++func (s *VaultLookup) Identify(e VaultEntry) *VaultIdent {
++	id, err := s.idents.Get(strings.ToLower(e.Hash), func() (*VaultIdent, error) {
++		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
++		defer cancel()
++		return s.identify(ctx, e)
++	})
++	if err != nil || id == nil {
++		return fallbackIdent(e)
++	}
++	return id
++}
++
++// Known returns the cached identification without looking anything up.
++func (s *VaultLookup) Known(e VaultEntry) (*VaultIdent, bool) {
++	st, ok := s.idents.Status(strings.ToLower(e.Hash))
++	if !ok || (st != lazymap.Done && st != lazymap.Failed) {
++		return nil, false
++	}
++	return s.Identify(e), true
++}
++
++// errVaultMiss: nothing identified the torrent (cached as a failure: briefly).
++var errVaultMiss = errors.New("vault torrent not identified")
++
++func (s *VaultLookup) identify(ctx context.Context, e VaultEntry) (*VaultIdent, error) {
++	p := parseVaultName(e.Name)
++	// 1. bitmagnet
++	if s.bitmagnetURL != "" && e.Hash != "" {
++		kind, imdb, err := s.bitmagnet(ctx, e.Hash)
++		if err == nil && imdb != "" && kind != "" {
++			// bitmagnet's TMDB match is its own guess: kept only when
++			// Cinemeta names that id like the torrent (and, given a year in
++			// the name, within a year), else the name search below decides
++			id := &VaultIdent{Type: kind, ID: imdb, Name: p.title}
++			if s.decorate(ctx, id) && sameTitle(id, p) {
++				return id, nil
++			}
++		}
++		if err != nil && (p.title == "" || s.cinemetaURL == "") {
++			return nil, err
++		}
++	}
++	// 2. the name in Cinemeta (a film without a year in its name is too
++	// loose to match: a short title's search lists one namesake that is
++	// another film)
++	if s.cinemetaURL != "" && p.title != "" && !(p.kind == "movie" && p.year == 0) {
++		metas, err := s.search(ctx, p.kind, p.title)
++		if err != nil {
++			return nil, err
++		}
++		if m := pickCinemeta(metas, p.title, p.year); m != nil {
++			// warm the full meta (detail page, episodes) with the lookup
++			_, _ = s.rawMeta(ctx, p.kind, m.id())
++			return &VaultIdent{
++				Type:        p.kind,
++				ID:          m.id(),
++				Name:        firstNonEmpty(m.Name, p.title),
++				Poster:      m.Poster,
++				ReleaseInfo: m.ReleaseInfo,
++			}, nil
++		}
++	}
++	return nil, errVaultMiss
++}
++
++func sameTitle(id *VaultIdent, p vaultName) bool {
++	if p.title == "" || normTitle(id.Name) != normTitle(p.title) {
++		return false
++	}
++	if p.year > 0 {
++		y := yearOf(id.ReleaseInfo)
++		if y == 0 || y-p.year > 1 || p.year-y > 1 {
++			return false
++		}
++	}
++	return true
++}
++
++func fallbackIdent(e VaultEntry) *VaultIdent {
++	p := parseVaultName(e.Name)
++	name := e.Name
++	if p.title != "" {
++		name = p.title
++	}
++	id := &VaultIdent{Type: p.kind, ID: vaultIDPrefix + strings.ToLower(e.Hash), Name: name}
++	if p.year > 0 {
++		id.ReleaseInfo = strconv.Itoa(p.year)
++	}
++	return id
++}
++
++// decorate fills name, poster and year from Cinemeta's meta of the id;
++// false when Cinemeta has none.
++func (s *VaultLookup) decorate(ctx context.Context, id *VaultIdent) bool {
++	raw, err := s.rawMeta(ctx, id.Type, id.ID)
++	if err != nil {
++		return false
++	}
++	var m cinemetaMeta
++	if json.Unmarshal(raw, &m) != nil || strings.TrimSpace(m.Name) == "" {
++		return false
++	}
++	id.Name = m.Name
++	id.Poster = m.Poster
++	id.ReleaseInfo = m.ReleaseInfo
++	return true
++}
++
++// RawMeta is Cinemeta's full meta of an IMDb id (cached). The fetch runs
++// detached (it lands in the cache); the caller waits until ctx is done.
++func (s *VaultLookup) RawMeta(ctx context.Context, ct, imdb string) (json.RawMessage, error) {
++	type res struct {
++		raw json.RawMessage
++		err error
++	}
++	ch := make(chan res, 1)
++	go func() {
++		dctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++		defer cancel()
++		raw, err := s.rawMeta(dctx, ct, imdb)
++		ch <- res{raw, err}
++	}()
++	select {
++	case r := <-ch:
++		return r.raw, r.err
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func (s *VaultLookup) rawMeta(ctx context.Context, ct, imdb string) (json.RawMessage, error) {
++	if s.cinemetaURL == "" {
++		return nil, errors.New("no cinemeta configured")
++	}
++	return s.metas.Get(ct+"/"+imdb, func() (json.RawMessage, error) {
++		var out struct {
++			Meta json.RawMessage `json:"meta"`
++		}
++		u := fmt.Sprintf("%s/meta/%s/%s.json", s.cinemetaURL, url.PathEscape(ct), url.PathEscape(imdb))
++		if err := s.getJSON(ctx, u, &out); err != nil {
++			return nil, err
++		}
++		if len(out.Meta) == 0 || string(out.Meta) == "null" {
++			return nil, errors.New("cinemeta has no meta for this id")
++		}
++		return out.Meta, nil
++	})
++}
++
++type cinemetaMeta struct {
++	ID          string `json:"id"`
++	ImdbID      string `json:"imdb_id"`
++	Name        string `json:"name"`
++	Poster      string `json:"poster"`
++	ReleaseInfo string `json:"releaseInfo"`
++}
++
++func (m *cinemetaMeta) id() string {
++	if imdbRe.MatchString(m.ImdbID) {
++		return m.ImdbID
++	}
++	return m.ID
++}
++
++var imdbRe = regexp.MustCompile(`^tt\d{5,10}$`)
++
++func (s *VaultLookup) search(ctx context.Context, kind, title string) ([]cinemetaMeta, error) {
++	var out struct {
++		Metas []cinemetaMeta `json:"metas"`
++	}
++	u := fmt.Sprintf("%s/catalog/%s/top/search=%s.json", s.cinemetaURL, kind, url.PathEscape(title))
++	if err := s.getJSON(ctx, u, &out); err != nil {
++		return nil, err
++	}
++	return out.Metas, nil
++}
++
++func (s *VaultLookup) getJSON(ctx context.Context, u string, v any) error {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Accept", "application/json")
++	return s.do(req, v)
++}
++
++func (s *VaultLookup) do(req *http.Request, v any) error {
++	resp, err := s.cl.Do(req)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return errors.Errorf("%s answered HTTP %d", req.URL.Host, resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, vaultBodyLimit))
++	if err != nil {
++		return err
++	}
++	return json.Unmarshal(body, v)
++}
++
++const bitmagnetQuery = `query($h:[Hash20!]){ torrentContent { search(input:{infoHashes:$h, limit:1}) { items { contentType content { attributes { source key value } } } } } }`
++
++// bitmagnet returns the Stremio type and IMDb id bitmagnet matched to the
++// infohash ("", "" when it has none).
++func (s *VaultLookup) bitmagnet(ctx context.Context, hash string) (string, string, error) {
++	body, _ := json.Marshal(map[string]any{"query": bitmagnetQuery, "variables": map[string]any{"h": []string{strings.ToLower(hash)}}})
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.bitmagnetURL, bytes.NewReader(body))
++	if err != nil {
++		return "", "", err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	var out struct {
++		Data struct {
++			TorrentContent struct {
++				Search struct {
++					Items []struct {
++						ContentType string `json:"contentType"`
++						Content     *struct {
++							Attributes []struct {
++								Source string `json:"source"`
++								Key    string `json:"key"`
++								Value  string `json:"value"`
++							} `json:"attributes"`
++						} `json:"content"`
++					} `json:"items"`
++				} `json:"search"`
++			} `json:"torrentContent"`
++		} `json:"data"`
++	}
++	if err := s.do(req, &out); err != nil {
++		return "", "", err
++	}
++	items := out.Data.TorrentContent.Search.Items
++	if len(items) == 0 || items[0].Content == nil {
++		return "", "", nil
++	}
++	kind := map[string]string{"movie": "movie", "tv_show": "series"}[items[0].ContentType]
++	for _, a := range items[0].Content.Attributes {
++		if a.Source == "imdb" && a.Key == "id" && imdbRe.MatchString(a.Value) {
++			return kind, a.Value, nil
++		}
++	}
++	return kind, "", nil
++}
++
++// -- names ----------------------------------------------------------------
++
++type vaultName struct {
++	kind  string
++	title string
++	year  int
++}
++
++var (
++	seriesMarkRe = regexp.MustCompile(`(?i)\b(s\d{1,2}(e\d{1,3})?|seasons|complete series|\d{1,2}x\d{1,3})\b`)
++	// "Season N" marks a series only in a name without a year: with one it
++	// is as often a film's title ("Open Season 2 (2008)")
++	seasonWordRe = regexp.MustCompile(`(?i)\bseason[ ._-]*\d{1,2}\b`)
++	seriesCutRe  = regexp.MustCompile(`(?i)\s*\b(s\d{1,2}(\s*-\s*s?\d{1,2})?(e\d{1,3})?|season[ ._-]*\d.*|seasons\b.*|complete\b.*|\d{1,2}x\d{1,3})\s*$`)
++)
++
++func parseVaultName(name string) vaultName {
++	out := vaultName{kind: "movie"}
++	name = strings.TrimSpace(name)
++	if name == "" {
++		return out
++	}
++	ti, err := ptn.Parse(&ptn.TorrentInfo{}, name)
++	title := ""
++	if err == nil && ti != nil {
++		title = strings.TrimSpace(ti.Title)
++		out.year = ti.Year
++		if ti.Season > 0 || ti.Episode > 0 {
++			out.kind = "series"
++		}
++	}
++	if seriesMarkRe.MatchString(name) || (out.year == 0 && seasonWordRe.MatchString(name)) {
++		out.kind = "series"
++	}
++	if out.kind == "series" {
++		title = strings.TrimSpace(seriesCutRe.ReplaceAllString(title, ""))
++	}
++	out.title = title
++	return out
++}
++
++func normTitle(s string) string {
++	s = strings.ToLower(strings.ReplaceAll(s, "&", " and "))
++	var b strings.Builder
++	for _, r := range s {
++		if unicode.IsLetter(r) || unicode.IsDigit(r) {
++			b.WriteRune(r)
++		} else {
++			b.WriteRune(' ')
++		}
++	}
++	t := strings.Join(strings.Fields(b.String()), " ")
++	for _, a := range []string{"the ", "a ", "an "} {
++		t = strings.TrimPrefix(t, a)
++	}
++	return t
++}
++
++var yearOfRe = regexp.MustCompile(`\d{4}`)
++
++func yearOf(s string) int {
++	y, _ := strconv.Atoi(yearOfRe.FindString(s))
++	return y
++}
++
++// pickCinemeta returns the search result that is this title: the same
++// normalised name and, when the name has a year, within one year of it;
++// without a year only an unambiguous name counts.
++func pickCinemeta(metas []cinemetaMeta, title string, year int) *cinemetaMeta {
++	want := normTitle(title)
++	if want == "" {
++		return nil
++	}
++	var same []cinemetaMeta
++	for _, m := range metas {
++		if imdbRe.MatchString(m.id()) && normTitle(m.Name) == want {
++			same = append(same, m)
++		}
++	}
++	if year > 0 {
++		best, bestD := -1, 2
++		for i, m := range same {
++			y := yearOf(m.ReleaseInfo)
++			if y == 0 {
++				continue
++			}
++			d := y - year
++			if d < 0 {
++				d = -d
++			}
++			if d < bestD {
++				best, bestD = i, d
++			}
++		}
++		if best < 0 {
++			return nil
++		}
++		return &same[best]
++	}
++	if len(same) == 1 {
++		return &same[0]
++	}
++	return nil
++}
++
++func firstNonEmpty(v ...string) string {
++	for _, s := range v {
++		if strings.TrimSpace(s) != "" {
++			return s
++		}
++	}
++	return ""
++}
++
++// -- the service ------------------------------------------------------------
++
++// VaultEntries lists a user's vault, newest first.
++type VaultEntries func(ctx context.Context) ([]VaultEntry, error)
++
++// VaultEntriesFromDB reads vault.pledge (+ the resource's torrent name).
++func VaultEntriesFromDB(db *pg.DB, uid uuid.UUID) VaultEntries {
++	return func(ctx context.Context) ([]VaultEntry, error) {
++		if db == nil {
++			return nil, errors.New("database not initialized")
++		}
++		var rows []struct {
++			ResourceID string    `pg:"resource_id"`
++			Name       string    `pg:"name"`
++			CreatedAt  time.Time `pg:"created_at"`
++		}
++		_, err := db.WithContext(ctx).Query(&rows, `SELECT p.resource_id, coalesce(r.name, '') AS name, p.created_at
++			FROM vault.pledge p LEFT JOIN vault.resource r ON r.resource_id = p.resource_id
++			WHERE p.user_id = ? ORDER BY p.created_at DESC`, uid)
++		if err != nil {
++			return nil, errors.Wrap(err, "failed to list vault pledges")
++		}
++		out := make([]VaultEntry, 0, len(rows))
++		for _, r := range rows {
++			out = append(out, VaultEntry{Hash: strings.ToLower(r.ResourceID), Name: r.Name, Added: r.CreatedAt})
++		}
++		return out, nil
++	}
++}
++
++type torrentFileLister interface {
++	ListResourceContentCached(ctx context.Context, c *api.Claims, infohash string, args *api.ListResourceContentArgs) (*ra.ListResponse, error)
++}
++
++// Vault answers the vault catalogs, metas of wtv: ids and of vault items,
++// and the vault's streams.
++type Vault struct {
++	entries VaultEntries
++	look    *VaultLookup
++	files   torrentFileLister
++	cla     *api.Claims
++}
++
++func NewVault(entries VaultEntries, look *VaultLookup, files torrentFileLister, cla *api.Claims) *Vault {
++	return &Vault{entries: entries, look: look, files: files, cla: cla}
++}
++
++func (s *Vault) GetName() string { return "Vault" }
++
++type identified struct {
++	VaultEntry
++	*VaultIdent
++}
++
++func (s *Vault) identifyAll(ctx context.Context) ([]identified, error) {
++	es, err := s.entries(ctx)
++	if err != nil {
++		return nil, err
++	}
++	// Lookups run detached (and land in the cache); the caller gets what is
++	// known by its deadline, the rest as wtv: items this once.
++	type res struct {
++		i  int
++		id *VaultIdent
++	}
++	ch := make(chan res, len(es))
++	jobs := make(chan int, len(es))
++	for i := range es {
++		jobs <- i
++	}
++	close(jobs)
++	for w := 0; w < min(vaultLookupLimit, len(es)); w++ {
++		go func() {
++			for i := range jobs {
++				if ctx.Err() != nil {
++					return // started lookups still land in the cache
++				}
++				ch <- res{i, s.look.Identify(es[i])}
++			}
++		}()
++	}
++	ids := make([]*VaultIdent, len(es))
++	for n := 0; n < len(es); n++ {
++		select {
++		case r := <-ch:
++			ids[r.i] = r.id
++		case <-ctx.Done():
++			n = len(es)
++		}
++	}
++	out := make([]identified, len(es))
++	for i, e := range es {
++		id := ids[i]
++		if id == nil {
++			id = fallbackIdent(e)
++		}
++		out[i] = identified{e, id}
++	}
++	return out, nil
++}
++
++// GetCatalog lists the vault's items of one type, newest first, one item per
++// film/series however many torrents of it are saved. Never null.
++func (s *Vault) GetCatalog(ctx context.Context, ct string) (*MetasResponse, error) {
++	all, err := s.identifyAll(ctx)
++	if err != nil {
++		return nil, err
++	}
++	metas := []MetaItem{}
++	seen := map[string]bool{}
++	for _, it := range all {
++		if it.Type != ct || seen[it.ID] {
++			continue
++		}
++		seen[it.ID] = true
++		metas = append(metas, MetaItem{
++			ID:          it.ID,
++			Type:        it.Type,
++			Name:        it.VaultIdent.Name,
++			Poster:      it.Poster,
++			ReleaseInfo: it.ReleaseInfo,
++			PosterShape: "poster",
++		})
++	}
++	return &MetasResponse{Metas: metas}, nil
++}
++
++// GetMeta answers wtv: ids, and vault items' IMDb ids with Cinemeta's meta
++// (episodes included); nil for anything else.
++func (s *Vault) GetMeta(ctx context.Context, ct, id string) (*MetaResponse, error) {
++	if strings.HasPrefix(id, vaultIDPrefix) {
++		hash := strings.SplitN(strings.TrimPrefix(id, vaultIDPrefix), ":", 2)[0]
++		es, err := s.entries(ctx)
++		if err != nil {
++			return nil, err
++		}
++		for _, e := range es {
++			if e.Hash != hash {
++				continue
++			}
++			v, ok := s.look.Known(e)
++			if !ok {
++				v = fallbackIdent(e)
++			}
++			meta := MetaItem{ID: vaultIDPrefix + hash, Type: ct, Name: v.Name, Poster: v.Poster, ReleaseInfo: v.ReleaseInfo, PosterShape: "poster"}
++			if ct == "series" {
++				meta.Videos = s.episodes(ctx, hash, vaultIDPrefix+hash)
++			}
++			return &MetaResponse{Meta: meta}, nil
++		}
++		return nil, nil
++	}
++	if !imdbRe.MatchString(id) {
++		return nil, nil
++	}
++	// Clients ask every add-on for the meta of any title: answer from the
++	// identifications already made (the catalog makes them), never wait.
++	es, err := s.entries(ctx)
++	if err != nil {
++		return nil, err
++	}
++	for _, e := range es {
++		v, ok := s.look.Known(e)
++		if !ok {
++			continue
++		}
++		it := identified{e, v}
++		if it.ID == id && it.Type == ct {
++			raw, err := s.look.RawMeta(ctx, ct, id)
++			if err != nil {
++				return &MetaResponse{Meta: MetaItem{ID: id, Type: ct, Name: it.VaultIdent.Name, Poster: it.Poster, ReleaseInfo: it.ReleaseInfo, PosterShape: "poster"}}, nil
++			}
++			return &MetaResponse{Raw: raw}, nil
++		}
++	}
++	return nil, nil
++}
++
++type vaultFile struct {
++	idx, season, episode int
++	name                 string
++}
++
++func (s *Vault) videoFiles(ctx context.Context, hash string) []vaultFile {
++	if s.files == nil {
++		return nil
++	}
++	var out []vaultFile
++	var offset uint
++	for {
++		resp, err := s.files.ListResourceContentCached(ctx, s.cla, hash, &api.ListResourceContentArgs{Limit: 100, Offset: offset})
++		if err != nil || resp == nil {
++			return out
++		}
++		for _, it := range resp.Items {
++			if it.Type != ra.ListTypeFile || it.MediaFormat != ra.Video {
++				continue
++			}
++			ti, err := ptn.Parse(&ptn.TorrentInfo{}, it.Name)
++			if err != nil || ti.Sample {
++				continue
++			}
++			out = append(out, vaultFile{idx: it.Index, season: ti.Season, episode: ti.Episode, name: it.Name})
++		}
++		if len(resp.Items) == 0 || resp.Count-int(offset) <= len(resp.Items) {
++			return out
++		}
++		offset += uint(len(resp.Items))
++	}
++}
++
++func (s *Vault) episodes(ctx context.Context, hash, id string) []VideoItem {
++	var vis []VideoItem
++	seen := map[string]bool{}
++	for _, f := range s.videoFiles(ctx, hash) {
++		if f.episode <= 0 {
++			continue
++		}
++		season := f.season
++		if season <= 0 {
++			season = 1
++		}
++		vid := fmt.Sprintf("%s:%d:%d", id, season, f.episode)
++		if seen[vid] {
++			continue
++		}
++		seen[vid] = true
++		vis = append(vis, VideoItem{Name: fmt.Sprintf("Episode %d", f.episode), ID: vid, Season: season, Episode: f.episode})
++	}
++	sort.Slice(vis, func(a, b int) bool {
++		if vis[a].Season != vis[b].Season {
++			return vis[a].Season < vis[b].Season
++		}
++		return vis[a].Episode < vis[b].Episode
++	})
++	return vis
++}
++
++// GetStreams lists the vault torrents of the requested film or episode. They
++// carry the library's binge group, so the stream pipeline pins them on top
++// and marks them like library entries.
++func (s *Vault) GetStreams(ctx context.Context, ct, contentID string) (*StreamsResponse, error) {
++	args := parseLibraryID(ct, contentID)
++	streams := []StreamItem{}
++	if strings.HasPrefix(args.ID, vaultIDPrefix) {
++		hash := strings.TrimPrefix(args.ID, vaultIDPrefix)
++		es, err := s.entries(ctx)
++		if err != nil {
++			return nil, err
++		}
++		for _, e := range es {
++			if e.Hash != hash {
++				continue
++			}
++			st := s.stream(e)
++			if ct == "series" && args.Episode > 0 {
++				idx, ok := -1, false
++				for _, f := range s.videoFiles(ctx, hash) {
++					season := f.season
++					if season <= 0 {
++						season = 1
++					}
++					if season == args.Season && f.episode == args.Episode {
++						idx, ok = f.idx, true
++						break
++					}
++				}
++				if !ok {
++					break
++				}
++				st.FileIdx, st.FileIdxUnknown = idx, false
++			}
++			streams = append(streams, st)
++		}
++		return &StreamsResponse{Streams: streams}, nil
++	}
++	if !imdbRe.MatchString(args.ID) {
++		return &StreamsResponse{Streams: streams}, nil
++	}
++	all, err := s.identifyAll(ctx)
++	if err != nil {
++		return nil, err
++	}
++	for _, it := range all {
++		if it.ID != args.ID || it.Type != ct {
++			continue
++		}
++		if ct == "series" && args.Season > 0 && args.Episode > 0 {
++			// torrent names are often dotted ("Show.Season.1"): the
++			// filters read words
++			title := strings.NewReplacer(".", " ", "_", " ").Replace(it.VaultEntry.Name)
++			if !matchesRequestedSeason(title, args.Season) ||
++				!matchesRequestedEpisode(title, args.Season, args.Episode) {
++				continue
++			}
++		}
++		streams = append(streams, s.stream(it.VaultEntry))
++	}
++	return &StreamsResponse{Streams: streams}, nil
++}
++
++// stream: no file index (the resolve link picks the main file, or the
++// episode's from the content id's season/episode).
++func (s *Vault) stream(e VaultEntry) StreamItem {
++	name := vaultStreamName
++	if ti, err := ptn.Parse(&ptn.TorrentInfo{}, e.Name); err == nil && ti.Resolution != "" {
++		name += "\n" + ti.Resolution
++	}
++	return StreamItem{
++		Name:           name,
++		Title:          firstNonEmpty(e.Name, e.Hash) + "\n⚙️ Vault",
++		InfoHash:       e.Hash,
++		FileIdxUnknown: true,
++		BehaviorHints: &StreamBehaviorHints{
++			BingeGroup: libraryBingeGroupPrefix + e.Hash,
++			Filename:   "",
++		},
++	}
++}
++
++var _ StreamsService = (*Vault)(nil)
++var _ CatalogService = (*Vault)(nil)
++var _ MetaService = (*Vault)(nil)
+diff --git a/services/stremio/vault_catalog_test.go b/services/stremio/vault_catalog_test.go
+new file mode 100644
+index 00000000..9e8774e1
+--- /dev/null
++++ b/services/stremio/vault_catalog_test.go
+@@ -0,0 +1,308 @@
++package stremio
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	ra "github.com/webtor-io/rest-api/services"
++	"github.com/webtor-io/web-ui/services/api"
++)
++
++const (
++	hMatrix  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
++	hMatrix2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
++	hNathan  = "cccccccccccccccccccccccccccccccccccccccc"
++	hNathanE = "dddddddddddddddddddddddddddddddddddddddd"
++	hUnknown = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
++	hShowX   = "ffffffffffffffffffffffffffffffffffffffff"
++	hWrongBM = "1111111111111111111111111111111111111111"
++	hNoYear  = "2222222222222222222222222222222222222222"
++)
++
++// stubs: bitmagnet knows the first Matrix torrent; Cinemeta knows The
++// Matrix (and a 2021 namesake) and Nathan for You.
++func vaultStubs(t *testing.T, bmCalls, cmCalls *int32) (bm, cm *httptest.Server) {
++	bm = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		atomic.AddInt32(bmCalls, 1)
++		var q struct {
++			Variables struct{ H []string } `json:"variables"`
++		}
++		_ = json.NewDecoder(r.Body).Decode(&q)
++		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
++			http.Error(w, "bad", 415)
++			return
++		}
++		items := "[]"
++		if len(q.Variables.H) == 1 && (q.Variables.H[0] == hMatrix || q.Variables.H[0] == hWrongBM) {
++			items = `[{"contentType":"movie","content":{"attributes":[{"source":"tmdb","key":"id","value":"603"},{"source":"imdb","key":"id","value":"tt0133093"}]}}]`
++		}
++		_, _ = w.Write([]byte(`{"data":{"torrentContent":{"search":{"items":` + items + `}}}}`))
++	}))
++	cm = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		atomic.AddInt32(cmCalls, 1)
++		p := r.URL.Path
++		switch {
++		case p == "/meta/movie/tt0133093.json":
++			_, _ = w.Write([]byte(`{"meta":{"id":"tt0133093","type":"movie","name":"The Matrix","poster":"https://img/matrix.jpg","releaseInfo":"1999","description":"x"}}`))
++		case p == "/meta/series/tt2297757.json":
++			_, _ = w.Write([]byte(`{"meta":{"id":"tt2297757","type":"series","name":"Nathan for You","poster":"https://img/nathan.jpg","releaseInfo":"2013-2017","videos":[{"id":"tt2297757:1:2","season":1,"episode":2}]}}`))
++		case strings.HasPrefix(p, "/catalog/movie/top/search="):
++			_, _ = w.Write([]byte(`{"metas":[{"id":"tt0133093","imdb_id":"tt0133093","name":"The Matrix","poster":"https://img/matrix.jpg","releaseInfo":"1999"},{"id":"tt9999991","name":"The Matrix","releaseInfo":"2021"}]}`))
++		case strings.HasPrefix(p, "/catalog/series/top/search=Nathan"):
++			_, _ = w.Write([]byte(`{"metas":[{"id":"tt2297757","imdb_id":"tt2297757","name":"Nathan for You","poster":"https://img/nathan.jpg","releaseInfo":"2013-2017"}]}`))
++		case strings.HasPrefix(p, "/catalog/series/top/search="):
++			// two shows of the same name, no year: ambiguous
++			_, _ = w.Write([]byte(`{"metas":[{"id":"tt1000001","name":"Show X"},{"id":"tt1000002","name":"Show X"}]}`))
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(bm.Close)
++	t.Cleanup(cm.Close)
++	return
++}
++
++type fakeFiles map[string][]ra.ListItem
++
++func (f fakeFiles) ListResourceContentCached(_ context.Context, _ *api.Claims, hash string, _ *api.ListResourceContentArgs) (*ra.ListResponse, error) {
++	items := f[hash]
++	return &ra.ListResponse{Items: items, Count: len(items)}, nil
++}
++
++func vid(idx int, name string) ra.ListItem {
++	return ra.ListItem{Name: name, PathStr: "/" + name, Type: ra.ListTypeFile, MediaFormat: ra.Video, Index: idx}
++}
++
++func testVault(t *testing.T, entries []VaultEntry) (*Vault, *int32, *int32) {
++	var bmCalls, cmCalls int32
++	bm, cm := vaultStubs(t, &bmCalls, &cmCalls)
++	look := NewVaultLookup(bm.URL+"/graphql", cm.URL, nil)
++	files := fakeFiles{
++		hNathan:  {vid(0, "Nathan.for.You.S01E01.1080p.mkv"), vid(1, "Nathan.for.You.S01E02.1080p.mkv"), vid(2, "sample.mkv")},
++		hUnknown: {vid(0, "Qwzx.Home.Video.Part.S01E03.mkv"), vid(4, "Qwzx.Home.Video.Part.S01E01.mkv")},
++	}
++	v := NewVault(func(context.Context) ([]VaultEntry, error) { return entries, nil }, look, files, nil)
++	return v, &bmCalls, &cmCalls
++}
++
++var sampleVault = []VaultEntry{
++	{Hash: hMatrix, Name: "The.Matrix.1999.2160p.UHD.BluRay.x265", Added: time.Unix(6, 0)},
++	{Hash: hNathan, Name: "Nathan.for.You.Season.1.1080p.WEB-DL", Added: time.Unix(5, 0)},
++	{Hash: hMatrix2, Name: "The Matrix (1999) 1080p BluRay", Added: time.Unix(4, 0)},
++	{Hash: hNathanE, Name: "Nathan for You S01E05 720p", Added: time.Unix(3, 0)},
++	{Hash: hUnknown, Name: "Qwzx Home Video Part S01", Added: time.Unix(2, 0)},
++	{Hash: hShowX, Name: "Show X S02 1080p", Added: time.Unix(1, 0)},
++	// bitmagnet claims The Matrix for another film's torrent: refused
++	{Hash: hWrongBM, Name: "Some.Other.Film.2005.1080p", Added: time.Unix(0, 0)},
++	// a film without a year: never matched by name
++	{Hash: hNoYear, Name: "The.Matrix.1080p.WEB", Added: time.Unix(-1, 0)},
++}
++
++func TestVaultCatalogMoviesAndSeries(t *testing.T) {
++	v, _, _ := testVault(t, sampleVault)
++	ctx := context.Background()
++
++	movies, err := v.GetCatalog(ctx, "movie")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// two Matrix torrents (one by bitmagnet, one by name) are one item
++	mids := []string{}
++	for _, m := range movies.Metas {
++		mids = append(mids, m.ID)
++	}
++	if strings.Join(mids, ",") != "tt0133093,wtv:"+hWrongBM+",wtv:"+hNoYear {
++		t.Fatalf("movies = %v", mids)
++	}
++	m := movies.Metas[0]
++	if m.ID != "tt0133093" || m.Type != "movie" || m.Name != "The Matrix" || m.Poster != "https://img/matrix.jpg" || m.ReleaseInfo != "1999" {
++		t.Errorf("movie meta = %+v", m)
++	}
++
++	series, err := v.GetCatalog(ctx, "series")
++	if err != nil {
++		t.Fatal(err)
++	}
++	ids := []string{}
++	for _, s := range series.Metas {
++		ids = append(ids, s.ID)
++		if s.Type != "series" {
++			t.Errorf("type of %s = %s", s.ID, s.Type)
++		}
++	}
++	// the pack and the single episode are one series; the unknown and the
++	// ambiguous name keep their wtv: ids; newest first
++	want := []string{"tt2297757", "wtv:" + hUnknown, "wtv:" + hShowX}
++	if strings.Join(ids, ",") != strings.Join(want, ",") {
++		t.Errorf("series ids = %v, want %v", ids, want)
++	}
++	if series.Metas[0].Name != "Nathan for You" || series.Metas[0].Poster != "https://img/nathan.jpg" {
++		t.Errorf("series meta = %+v", series.Metas[0])
++	}
++	if series.Metas[1].Name != "Qwzx Home Video Part" {
++		t.Errorf("unknown's name = %q", series.Metas[1].Name)
++	}
++}
++
++func TestVaultCatalogEmptyIsEmptyList(t *testing.T) {
++	v, bm, cm := testVault(t, nil)
++	for _, ct := range []string{"movie", "series"} {
++		r, err := v.GetCatalog(context.Background(), ct)
++		if err != nil {
++			t.Fatal(err)
++		}
++		b, _ := json.Marshal(r)
++		if string(b) != `{"metas":[]}` {
++			t.Errorf("%s: %s", ct, b)
++		}
++	}
++	if atomic.LoadInt32(bm)+atomic.LoadInt32(cm) != 0 {
++		t.Errorf("lookups for an empty vault")
++	}
++}
++
++func TestVaultLookupsAreCached(t *testing.T) {
++	v, bm, cm := testVault(t, sampleVault)
++	ctx := context.Background()
++	_, _ = v.GetCatalog(ctx, "movie")
++	b1, c1 := atomic.LoadInt32(bm), atomic.LoadInt32(cm)
++	_, _ = v.GetCatalog(ctx, "series")
++	_, _ = v.GetStreams(ctx, "movie", "tt0133093")
++	if atomic.LoadInt32(bm) != b1 || atomic.LoadInt32(cm) != c1 {
++		t.Errorf("lookups repeated: bitmagnet %d->%d cinemeta %d->%d", b1, atomic.LoadInt32(bm), c1, atomic.LoadInt32(cm))
++	}
++}
++
++func TestVaultStreams(t *testing.T) {
++	v, _, _ := testVault(t, sampleVault)
++	ctx := context.Background()
++
++	r, _ := v.GetStreams(ctx, "movie", "tt0133093")
++	if len(r.Streams) != 2 || r.Streams[0].InfoHash != hMatrix || r.Streams[1].InfoHash != hMatrix2 {
++		t.Fatalf("movie streams = %+v", r.Streams)
++	}
++	for _, s := range r.Streams {
++		if !isLibraryStream(&s) || !s.FileIdxUnknown {
++			t.Errorf("stream not pinned as a library stream / names a file: %+v", s)
++		}
++	}
++	if !strings.Contains(r.Streams[0].Name, "2160p") {
++		t.Errorf("stream name = %q", r.Streams[0].Name)
++	}
++
++	// S01E05: the season pack and the E05 torrent
++	r, _ = v.GetStreams(ctx, "series", "tt2297757:1:5")
++	got := []string{}
++	for _, s := range r.Streams {
++		got = append(got, s.InfoHash)
++	}
++	if strings.Join(got, ",") != hNathan+","+hNathanE {
++		t.Errorf("S01E05 streams = %v", got)
++	}
++	// S01E02: only the pack (the E05 torrent names another episode)
++	r, _ = v.GetStreams(ctx, "series", "tt2297757:1:2")
++	if len(r.Streams) != 1 || r.Streams[0].InfoHash != hNathan {
++		t.Errorf("S01E02 streams = %+v", r.Streams)
++	}
++	// S02E01: nothing (the pack is season 1)
++	r, _ = v.GetStreams(ctx, "series", "tt2297757:2:1")
++	if len(r.Streams) != 0 {
++		t.Errorf("S02E01 streams = %+v", r.Streams)
++	}
++	// other titles and ids: none
++	for _, id := range []string{"tt0000001", "kp123", "wtv:" + strings.Repeat("0", 40)} {
++		r, _ = v.GetStreams(ctx, "movie", id)
++		if len(r.Streams) != 0 {
++			t.Errorf("%s streams = %+v", id, r.Streams)
++		}
++	}
++	// an unidentified series: the episode's file by index
++	r, _ = v.GetStreams(ctx, "series", "wtv:"+hUnknown+":1:1")
++	if len(r.Streams) != 1 || r.Streams[0].FileIdx != 4 || r.Streams[0].FileIdxUnknown {
++		t.Errorf("wtv episode stream = %+v", r.Streams)
++	}
++	r, _ = v.GetStreams(ctx, "series", "wtv:"+hUnknown+":1:9")
++	if len(r.Streams) != 0 {
++		t.Errorf("missing wtv episode = %+v", r.Streams)
++	}
++}
++
++func TestVaultMeta(t *testing.T) {
++	v, _, cm := testVault(t, sampleVault)
++	ctx := context.Background()
++
++	// before any catalog: a title's meta is not waited for
++	if r, _ := v.GetMeta(ctx, "series", "tt2297757"); r != nil || atomic.LoadInt32(cm) != 0 {
++		t.Fatalf("cold meta looked up / answered: %+v", r)
++	}
++	_, _ = v.GetCatalog(ctx, "series")
++	_, _ = v.GetCatalog(ctx, "movie")
++
++	r, err := v.GetMeta(ctx, "series", "tt2297757")
++	if err != nil || r == nil {
++		t.Fatalf("meta = %v %v", r, err)
++	}
++	b, _ := json.Marshal(r)
++	if !strings.Contains(string(b), `"videos":[{"id":"tt2297757:1:2"`) || !strings.HasPrefix(string(b), `{"meta":{"id":"tt2297757"`) {
++		t.Errorf("cinemeta meta not passed through: %s", b)
++	}
++
++	r, _ = v.GetMeta(ctx, "series", "wtv:"+hUnknown)
++	if r == nil || len(r.Meta.Videos) != 2 || r.Meta.Videos[0].ID != "wtv:"+hUnknown+":1:1" || r.Meta.Videos[1].ID != "wtv:"+hUnknown+":1:3" {
++		t.Fatalf("wtv meta = %+v", r)
++	}
++	b, _ = json.Marshal(r)
++	if !strings.HasPrefix(string(b), `{"meta":{"id":"wtv:`) {
++		t.Errorf("wtv meta json = %s", b)
++	}
++
++	for _, id := range []string{"tt0000001", "wtv:" + strings.Repeat("0", 40), "kp1"} {
++		if r, _ := v.GetMeta(ctx, "movie", id); r != nil {
++			t.Errorf("%s: meta for a title not in the vault: %+v", id, r)
++		}
++	}
++}
++
++func TestPickCinemeta(t *testing.T) {
++	ms := []cinemetaMeta{
++		{ID: "tt0000101", Name: "The Thing", ReleaseInfo: "1982"},
++		{ID: "tt0000102", Name: "The Thing", ReleaseInfo: "2011"},
++		{ID: "tt0000103", Name: "Thing Two", ReleaseInfo: "2011"},
++	}
++	if m := pickCinemeta(ms, "Thing", 1982); m == nil || m.ID != "tt0000101" {
++		t.Errorf("by year: %+v", m)
++	}
++	if m := pickCinemeta(ms, "The Thing", 2012); m == nil || m.ID != "tt0000102" {
++		t.Errorf("year +-1: %+v", m)
++	}
++	if m := pickCinemeta(ms, "The Thing", 0); m != nil {
++		t.Errorf("ambiguous without a year: %+v", m)
++	}
++	if m := pickCinemeta(ms, "Thing Two", 0); m == nil || m.ID != "tt0000103" {
++		t.Errorf("unique: %+v", m)
++	}
++	if m := pickCinemeta(ms, "The Thing", 1995); m != nil {
++		t.Errorf("wrong year: %+v", m)
++	}
++}
++
++func TestParseVaultName(t *testing.T) {
++	for name, want := range map[string]vaultName{
++		"The.Matrix.1999.2160p.UHD":            {"movie", "The Matrix", 1999},
++		"Nathan.for.You.Season.1.1080p.WEB-DL": {"series", "Nathan for You", 0},
++		"Nathan for You S01E05 720p":           {"series", "Nathan for You", 0},
++		"Breaking Bad S01-S05 Complete":        {"series", "Breaking Bad", 0},
++		"Open.Season.2006.1080p.BluRay":        {"movie", "Open Season", 2006},
++		"Open Season 2 (2008) 1080p":           {"movie", "Open Season 2", 2008},
++	} {
++		if got := parseVaultName(name); got != want {
++			t.Errorf("%q: %+v, want %+v", name, got, want)
++		}
++	}
++}

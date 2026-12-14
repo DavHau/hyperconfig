@@ -36,9 +36,30 @@ Nuvio (github.com/tapframe/NuvioMobile) installs Stremio add-ons by URL:
 1. Settings -> Content & Discovery -> Addons.
 2. Paste the add-on URL into "Addon URL", tap "Install Addon" (Nuvio
    checks the manifest first, then shows "Addon Installed").
-3. Open a movie or episode (Nuvio's own catalogs work; Webtor adds a
-   "library" catalog with what is already in Webtor): the stream list shows
-   Webtor's entries, found through bitmagnet. Tap one to play.
+3. Open a movie or episode (Nuvio's own catalogs work): the stream list
+   shows Webtor's entries, found through bitmagnet. Tap one to play.
+
+## Your Vault in Nuvio
+
+What you save to Vault on webtor.davhau.com shows up in Nuvio as two
+**Home rows** (and Discover catalogs) named **"Webtor vault"** (films,
+series), newest first, with the film's poster and Nuvio's normal detail
+page; the vault torrent is the first (⭐) stream of that film or episode.
+Webtor finds each torrent's IMDb id itself (bitmagnet's match of the
+infohash, else the torrent name in Cinemeta); a torrent nothing identifies
+is listed under its own name without a poster and still plays. (The
+lookups send the vault torrents' names to Stremio's public Cinemeta,
+`hyper.webtor.vaultCatalog.cinemetaUrl`; null turns that off.)
+
+Nuvio's **Library** page is not this: it is the app's own list (titles you
+"Add to library" in Nuvio, or synced from Trakt/Simkl). Add-ons cannot
+fill it, so Webtor's vault never appears there.
+
+If the rows are missing after the add-on was installed before this
+feature: Settings -> Content & Discovery -> Addons, reinstall (or refresh)
+Webtor so Nuvio reads the new manifest; then check the rows are enabled
+under the Home catalog settings (Settings -> Content & Discovery ->
+Catalogs / Home layout). An empty vault shows no row.
 
 A `stremio://webtor.davhau.com/token/...` link works too (Nuvio rewrites it
 to https).

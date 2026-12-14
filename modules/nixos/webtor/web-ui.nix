@@ -18,6 +18,12 @@
 #     the link carries s/e, /resolve picks the episode's file): indexers
 #     taking season/ep do not all honour ep (Jackett's aggregate feed
 #     answered every episode of the season), upstream filters seasons only;
+#   - ./web-ui-vault-catalog.patch: "Webtor vault" catalogs (movie, series)
+#     of the user's Vault pledges with Stremio ids (bitmagnet by infohash,
+#     else the name in Cinemeta; Cinemeta's name/poster; unidentified ones
+#     as wtv:<infohash> with their own meta), the vault torrents first in
+#     every matching stream list, every catalog named (manifest 0.2.0);
+#     env STREMIO_VAULT_BITMAGNET_URL / STREMIO_VAULT_CINEMETA_URL;
 #   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
@@ -49,7 +55,10 @@ buildGoModule (finalAttrs: {
     hash = "sha256-x52QmjKbpiTcDYsPDOar2mV2yHAJSgy2eav71LpzFPw=";
   };
 
-  patches = [ ./web-ui-resolve.patch ];
+  patches = [
+    ./web-ui-resolve.patch
+    ./web-ui-vault-catalog.patch
+  ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
 
@@ -109,7 +118,8 @@ buildGoModule (finalAttrs: {
   ];
   subPackages = [ "." ];
 
-  # The patched packages' tests, the regression tests among them (unknown
+  # The patched packages' tests, the regression tests among them (vault
+  # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
   # torrent stored before its listing, store outlives a cancelled request,
   # UHD kept, other episodes dropped, no open-instance banner with
   # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other

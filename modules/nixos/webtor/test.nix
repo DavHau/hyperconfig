@@ -8,7 +8,8 @@
 # account routes refused; the Stremio add-on paths (/token/<uuid>/stremio/
 # manifest/catalog/stream/meta/resolve) and /torrent-http-proxy/ reach the
 # backend WITHOUT a session, other /token/ paths, other /stremio/ paths
-# and malformed tokens do not; the manifest's catalogs get their `name`;
+# and malformed tokens do not; the manifest passes unchanged (its catalogs
+# are named by ./web-ui-vault-catalog.patch);
 # encoded traversal is refused; the add-on
 # rate limit answers 429. LAN port: only /api/, the file links and the
 # add-on; the UI is 403. The add-on's resolve for a torrent Webtor has not
@@ -32,9 +33,10 @@ let
   stubs = import ../lan-front/test-stubs.nix { inherit pkgs; };
   # what ./default.nix mounts over the image's web-ui
   webUi = pkgs.callPackage ./web-ui.nix { };
-  # Webtor 2.2.3's manifest shape (catalogs without `name`).
+  # the patched web-ui's manifest shape (named catalogs); the front only
+  # passes it through (the real manifest: ./native-test.nix)
   manifestTok = "11111111-2222-4333-8444-555555555555";
-  manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.1.0","catalogs":[{"type":"movie","id":"Webtor.io"},{"type":"series","id":"Webtor.io"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
+  manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.2.0","catalogs":[{"type":"movie","id":"webtor-vault","name":"Webtor vault"},{"type":"series","id":"webtor-vault","name":"Webtor vault"},{"type":"movie","id":"Webtor.io","name":"Webtor"},{"type":"series","id":"Webtor.io","name":"Webtor"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
   vhosts = import ../lan-front/vhosts.nix { inherit lib; } {
     name = "webtor";
     inherit port;
@@ -130,11 +132,11 @@ pkgs.testers.runNixOSTest {
                 out = som.succeed(f"curl -sf {hh} '{base}{p}'")
                 assert out.startswith(f"upstream GET {p} cookie=None"), (base, p, out)
 
-    with subtest("manifest: catalogs get a name (Nuvio requires it)"):
+    with subtest("manifest: passed through, catalogs named (Nuvio requires it)"):
         import json
         for base, hh in [(pub, ph), (lan, lh)]:
             m = json.loads(som.succeed(f"curl -sf {hh} '{base}/token/${manifestTok}/stremio/manifest.json'"))
-            assert [c.get("name") for c in m["catalogs"]] == ["Webtor", "Webtor"], m
+            assert [c.get("name") for c in m["catalogs"]] == ["Webtor vault", "Webtor vault", "Webtor", "Webtor"], m
             assert m["name"] == "Webtor.io" and m["id"] == "org.stremio.webtor.io", m
 
     with subtest("not the add-on: other token routes, bad tokens, traversal"):

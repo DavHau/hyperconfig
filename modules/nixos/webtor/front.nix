@@ -15,9 +15,8 @@
 #     token and its scope stremio:read in Webtor; manifest.json is static
 #     and answers any well-formed uuid) and
 #     /torrent-http-proxy/ (file links signed by Webtor, 403 without),
-#     each rate-limited per client address. The manifest gets the
-#     catalogs' missing `name` added (sub_filter), which the Stremio spec
-#     and Nuvio's parser require. Encoded dots/slashes and
+#     each rate-limited per client address (the manifest names its
+#     catalogs itself: ./web-ui-vault-catalog.patch). Encoded dots/slashes and
 #     dot segments are refused there (400), so a raw URI passed upstream
 #     can never name another route than the one nginx matched.
 { lib }:
@@ -41,17 +40,9 @@ let
     limit_req_status 429;
   '';
   ungated = {
-    # Webtor's manifest names none of its catalogs; the Stremio manifest
-    # spec requires `name` and Nuvio refuses the add-on without it
-    # ("Required value 'name' missing at $.catalogs[1]"), so nginx adds it.
     "~ \"^/token/${uuidRe}/stremio/manifest\\.json$\"" = {
       proxyPass = "http://${backend}";
-      extraConfig = noTraversal + addonLimit + ''
-        proxy_set_header Accept-Encoding "";
-        sub_filter_types application/json;
-        sub_filter_once off;
-        sub_filter '"id":"Webtor.io"}' '"id":"Webtor.io","name":"Webtor"}';
-      '';
+      extraConfig = noTraversal + addonLimit;
     };
     "~ \"^/token/${uuidRe}/stremio/(catalog|stream|meta|resolve)/\"" = {
       proxyPass = "http://${backend}";

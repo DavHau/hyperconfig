@@ -11,7 +11,7 @@
 # jackett with its key file and caps snapshot; TORZNAB_TIMEOUT); the API
 # answers the agents' key through the LAN port and refuses a wrong one;
 # the add-on manifest answers through the public vhost without a login
-# and gets the catalogs' name; the app is behind the gate (307), the
+# with the catalogs named; the app is behind the gate (307), the
 # account routes are 403 (with language/token prefixes, case and slash
 # tricks), the LAN port serves no UI (403), encoded traversal never reaches
 # the app, the add-on rate limit answers 429 (./test.nix's front checks,
@@ -32,6 +32,12 @@
 # another uid cannot dial the internal ports (redis, NATS, S3, rest-api,
 # torrent-http-proxy, web-ui) nor the backend port; the egress table lets
 # uid webtor reach its own services and nothing else on loopback.
+# The add-on's "Webtor vault" catalogs (./web-ui-vault-catalog.patch),
+# against bitmagnet/Cinemeta stubs: empty vault = empty lists; pledged
+# torrents become IMDb-id items with Cinemeta's name and poster (by
+# bitmagnet's match, else the name), two torrents of a film and a pack plus
+# an episode of a series one item each, an unknown one a wtv: item with its
+# own meta; the vault torrents lead the stream lists (⭐).
 # Not covered (live only): the Mullvad tunnel, real torrents, playback.
 { pkgs }:
 let
@@ -58,8 +64,47 @@ let
                        f'<torznab:attr name="infohash" value="{h * 40}"/></item>')
         out.append("</channel></rss>")
         return "".join(out).encode()
+    import json
+    # bitmagnet's GraphQL (POST /graphql) and Cinemeta (/cinemeta/...) for
+    # the vault catalogs: bitmagnet knows the first Matrix torrent,
+    # Cinemeta The Matrix and Nathan for You
+    MATRIX = {"id": "tt0133093", "imdb_id": "tt0133093", "type": "movie", "name": "The Matrix",
+              "poster": "http://img.example/matrix.jpg", "releaseInfo": "1999"}
+    NATHAN = {"id": "tt2297757", "imdb_id": "tt2297757", "type": "series", "name": "Nathan for You",
+              "poster": "http://img.example/nathan.jpg", "releaseInfo": "2013-2017",
+              "videos": [{"id": "tt2297757:1:2", "season": 1, "episode": 2}]}
+    def cinemeta(path):
+        if path == "/cinemeta/meta/movie/tt0133093.json":
+            return {"meta": MATRIX}
+        if path == "/cinemeta/meta/series/tt2297757.json":
+            return {"meta": NATHAN}
+        if path.startswith("/cinemeta/catalog/movie/top/search=The%20Matrix"):
+            return {"metas": [MATRIX]}
+        if path.startswith("/cinemeta/catalog/series/top/search=Nathan%20for%20You"):
+            return {"metas": [NATHAN]}
+        if path.startswith("/cinemeta/catalog/"):
+            return {"metas": []}
+        return None
     class H(http.server.BaseHTTPRequestHandler):
+        def reply(self, obj, code=200):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with open("/tmp/bitmagnet-queries", "a") as f:
+                f.write(json.dumps(body["variables"]) + "\n")
+            items = []
+            if body["variables"]["h"] == ["a" * 40]:
+                items = [{"contentType": "movie", "content": {"attributes": [{"source": "imdb", "key": "id", "value": "tt0133093"}]}}]
+            self.reply({"data": {"torrentContent": {"search": {"items": items}}}})
         def do_GET(self):
+            if self.path.startswith("/cinemeta/"):
+                r = cinemeta(self.path)
+                return self.reply(r) if r is not None else self.reply({"err": "not found"}, 404)
             q = urllib.parse.urlparse(self.path).query
             with open("/tmp/torznab-queries", "a") as f:
                 f.write(q + "\n")
@@ -152,6 +197,11 @@ pkgs.testers.runNixOSTest {
           timeout = "8s";
           loopbackPorts = [ 3333 ];
         };
+        # the stubs above (no internet in the VM)
+        vaultCatalog = {
+          bitmagnetUrl = "http://127.0.0.1:3333/graphql";
+          cinemetaUrl = "http://127.0.0.1:3333/cinemeta";
+        };
       };
       # ZFS stand-in: the storage units only check the mountpoint
       systemd.services.webtor-storage-data = lib.mkForce {
@@ -238,7 +288,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
-    import json
+    import json, base64
     som.wait_for_unit("test-vars.service")
     som.wait_for_unit("nginx.service")
     for u in ["webtor-redis", "webtor-nats", "webtor-s3", "webtor-db", "webtor-torrent-store",
@@ -300,7 +350,71 @@ pkgs.testers.runNixOSTest {
     with subtest("add-on manifest: ungated on both vhosts, catalogs named"):
         for base, hh in [(pub, ph), (lan, lh)]:
             m = json.loads(som.succeed(f"curl -sf {hh} '{base}/token/{tok}/stremio/manifest.json'"))
-            assert all(c.get("name") == "Webtor" for c in m["catalogs"]), m
+            assert [(c["type"], c["id"], c.get("name")) for c in m["catalogs"]] == [
+                ("movie", "webtor-vault", "Webtor vault"), ("series", "webtor-vault", "Webtor vault"),
+                ("movie", "Webtor.io", "Webtor"), ("series", "Webtor.io", "Webtor")], m
+
+    def catalog(ct):
+        return json.loads(som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/catalog/{ct}/webtor-vault.json'"))
+
+    with subtest("vault catalogs: an empty vault is an empty list"):
+        e = som.succeed("tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value webtor-web-ui.service)/environ")
+        assert "STREMIO_VAULT_BITMAGNET_URL=http://127.0.0.1:3333/graphql" in e.splitlines(), "bitmagnet url"
+        for ct in ["movie", "series"]:
+            assert catalog(ct) == {"metas": []}, ct
+
+    with subtest("vault catalogs: vault items with IMDb ids and posters, series grouped"):
+        # five pledges of the one account: two torrents of one film (one
+        # known to bitmagnet, one by name in Cinemeta), a season pack and a
+        # single episode of one series, a torrent nothing identifies
+        # (hash, torrent name, age in minutes: "a" is the newest)
+        pledges = [("a" * 40, "The.Matrix.1999.2160p.UHD.BluRay.x265", 1),
+                   ("b" * 40, "The Matrix (1999) 1080p BluRay", 2),
+                   ("c" * 40, "Nathan.for.You.Season.1.1080p.WEB-DL", 3),
+                   ("d" * 40, "Nathan for You S01E05 720p", 4),
+                   ("e" * 40, "Qwzx Home Video 2003", 5)]
+        usertab = chr(34) + "user" + chr(34)
+        sql = "".join(
+            f"INSERT INTO vault.resource (resource_id, required_vp, name) VALUES ('{h}', 1, '{n}'); "
+            f"INSERT INTO vault.pledge (resource_id, user_id, amount, created_at) "
+            f"SELECT '{h}', user_id, 1, now() - interval '{age} minutes' FROM {usertab} WHERE email = 'admin'; "
+            for h, n, age in pledges)
+        b = base64.b64encode(sql.encode()).decode()
+        som.succeed(f"echo {b} | base64 -d | runuser -u webtor -- psql -h /run/postgresql -d webtor -v ON_ERROR_STOP=1 -q")
+        movies = catalog("movie")["metas"]
+        assert [(m["id"], m["type"], m["name"], m["poster"], m.get("releaseInfo")) for m in movies] == [
+            ("tt0133093", "movie", "The Matrix", "http://img.example/matrix.jpg", "1999"),
+            ("wtv:" + "e" * 40, "movie", "Qwzx Home Video", "", "2003")], movies
+        series = catalog("series")["metas"]
+        assert [(m["id"], m["name"], m["poster"]) for m in series] == [
+            ("tt2297757", "Nathan for You", "http://img.example/nathan.jpg")], series
+        assert '"h": ["' + "a" * 40 + '"]' in som.succeed("cat /tmp/bitmagnet-queries")
+        # later pages of the one-page catalog are empty
+        out = json.loads(som.succeed(f"curl -sf {ph} '{pub}/token/{tok}/stremio/catalog/movie/webtor-vault/skip=100.json'"))
+        assert out == {"metas": []}, out
+
+    with subtest("vault: metas (Cinemeta's for vault titles, own for wtv: ids)"):
+        m = json.loads(som.succeed(f"curl -sf {ph} '{pub}/token/{tok}/stremio/meta/series/tt2297757.json'"))["meta"]
+        assert m["name"] == "Nathan for You" and m["videos"][0]["id"] == "tt2297757:1:2", m
+        m = json.loads(som.succeed(f"curl -sf {ph} '{pub}/token/{tok}/stremio/meta/movie/wtv:{'e' * 40}.json'"))["meta"]
+        assert m["id"] == "wtv:" + "e" * 40 and m["name"] == "Qwzx Home Video", m
+
+    with subtest("vault: its torrents lead the film's and the episode's stream lists"):
+        def hashes(ct, cid):
+            st = json.loads(som.succeed(f"curl -sf -m 60 {ph} '{pub}/token/{tok}/stremio/stream/{ct}/{cid}.json'"))["streams"]
+            return [s.get("infoHash") or s["url"] for s in st], st
+        hs, st = hashes("movie", "tt0133093")
+        assert hs[:2] == ["a" * 40, "b" * 40], st
+        assert all(s["name"].startswith("⭐") for s in st[:2]), st
+        hs, st = hashes("series", "tt2297757:1:5")
+        assert hs[:2] == ["c" * 40, "d" * 40], st
+        hs, st = hashes("series", "tt2297757:1:2")
+        assert hs[0] == "c" * 40 and "d" * 40 not in hs, st
+        # the vault empty again for the subtests below (the Torznab stub's
+        # hashes overlap these)
+        som.succeed("echo 'DELETE FROM vault.pledge; DELETE FROM vault.resource' | runuser -u webtor -- psql -h /run/postgresql -d webtor -v ON_ERROR_STOP=1 -q")
+        for ct in ["movie", "series"]:
+            assert catalog(ct) == {"metas": []}, ct
 
     with subtest("front: app gated, account routes refused, no UI on the LAN port"):
         out = som.succeed(f"curl -s -o /dev/null -w '%{{http_code}} %{{redirect_url}}' {ph} '{pub}/'")

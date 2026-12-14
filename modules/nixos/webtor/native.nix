@@ -116,6 +116,11 @@ let
     }
     // lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
     // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; }
+    // {
+      # ./web-ui-vault-catalog.patch (as ./default.nix's vaultCatalogEnv)
+      STREMIO_VAULT_BITMAGNET_URL = toString cfg.vaultCatalog.bitmagnetUrl;
+      STREMIO_VAULT_CINEMETA_URL = toString cfg.vaultCatalog.cinemetaUrl;
+    }
     // host "TORRENT_STORE" p.torrent-store
     // host "MAGNET2TORRENT" p.magnet2torrent
     // host "EXTERNAL_PROXY" p.external-proxy
