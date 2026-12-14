@@ -534,6 +534,13 @@ in
             # one-shot runs (decisions-curate, no delegation toolset) are
             # not affected; the security nights use it like the bump.
             delegation.oneshot_max_children = 0;
+            # Subagents run on Opus 5.5 at medium effort whatever model the
+            # launching session uses (Dave, 2026-12-14, until he says
+            # otherwise): without the pin a child inherits its parent's
+            # model and effort.
+            delegation.model = "claude-opus-5-5";
+            delegation.provider = "anthropic";
+            delegation.reasoning_effort = "medium";
           };
         };
       };
