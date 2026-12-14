@@ -8,8 +8,10 @@ Usage: ha_seed.py <config dir> <entities.json>
    appended when it has no top-level `homeassistant:` key; with one that
    lacks `packages:` it is left alone and a warning printed.
 2. core.entity_registry: each entity of entities.json ({"entity_id",
-   "platform", "unique_id", "name", "area_id", "aliases", "expose"}) gets
-   its area, aliases and Assist exposure (options.conversation.should_expose).
+   "platform", "unique_id", "name", "area_id", "aliases", "expose", and
+   optionally "rename" (the user-set entity name) and "create": false (an
+   integration's entity: never created here, only updated)}) gets
+   its area, aliases, name and Assist exposure (options.conversation.should_expose).
    A missing entry is created from the field set of an existing one, so
    the scripts are exposed on HA's first start with them. HA is not
    running yet, so the offline edit cannot race its own writes.
@@ -75,6 +77,10 @@ def seed_registry(config_dir, specs):
     changed = []
     for spec in specs:
         entry = by_id.get(spec["entity_id"])
+        if entry is None and spec.get("create", True) is False:
+            # An integration's entity (ESPHome): only HA creates it.
+            print(f"tv-remote seed: {spec['entity_id']} not in the registry yet; left for the next start")
+            continue
         if entry is None:
             if template is None:
                 print(f"tv-remote seed: no template entry; {spec['entity_id']} not created")
@@ -94,12 +100,14 @@ def seed_registry(config_dir, specs):
         aliases_v2 = [None, *spec["aliases"]]
         options = dict(entry.get("options") or {})
         conv = dict(options.get("conversation") or {})
-        want = (spec["area_id"], spec["aliases"], aliases_v2, spec["expose"])
-        have = (entry.get("area_id"), entry.get("aliases"), entry.get("aliases_v2"), conv.get("should_expose"))
+        want = (spec["area_id"], spec["aliases"], aliases_v2, spec["expose"], spec.get("rename", entry.get("name")))
+        have = (entry.get("area_id"), entry.get("aliases"), entry.get("aliases_v2"), conv.get("should_expose"), entry.get("name"))
         if want != have:
             conv["should_expose"] = spec["expose"]
             options["conversation"] = conv
             entry.update(area_id=spec["area_id"], aliases=spec["aliases"], aliases_v2=aliases_v2, options=options, modified_at=now)
+            if "rename" in spec:
+                entry["name"] = spec["rename"]  # the user-set name (Settings -> entity -> Name)
             changed.append(f"{spec['entity_id']} updated")
     if changed:
         write_atomic(path, json.dumps(store, indent=4), os.stat(path).st_mode & 0o777)

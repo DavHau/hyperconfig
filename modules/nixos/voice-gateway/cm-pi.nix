@@ -21,7 +21,11 @@ let
   };
 in
 {
-  imports = [ ./shared-vars.nix ];
+  imports = [
+    ./shared-vars.nix
+    # Distinct aircon names + the exposed script aircon_set (cool = on).
+    ./ha-aircon.nix
+  ];
 
   clan.core.vars.generators.voice-gateway-ha.files.secret = {
     owner = "hass";
