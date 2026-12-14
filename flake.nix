@@ -295,6 +295,11 @@
               webtor = pkgs.callPackage ./pkgs/webtor { };
             in
             pkgs.linkFarm "webtor-packages" (nixpkgs.lib.filterAttrs (_: nixpkgs.lib.isDerivation) webtor);
+          # The podman Webtor in a VM: the database in its own dataset, a
+          # restart stops postgres cleanly and answers 200 within 60 s.
+          webtor-restart = import ./modules/nixos/webtor/restart-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # The native Webtor (hyper.webtor.native) in a VM: every service
           # from source, provision, API/add-on through the front, loopback gate.
           webtor-native = import ./modules/nixos/webtor/native-test.nix {

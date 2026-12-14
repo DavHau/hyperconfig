@@ -26,7 +26,12 @@
     enable = true;
     publicHost = "webtor.davhau.com";
     stateDataset = "zroot/root/webtor";
+    # the vault's stored films live here (13 of 6-7 GB filled 100G on
+    # 2026-12-14); raised live the same day
+    stateQuota = "150G";
     dataDataset = "zroot/root/nobackup/webtor-data";
+    # the database apart from /storage: a full vault can't stop it
+    pgDataset = "zroot/root/webtor-pg";
     dataQuota = "200G";
     # bitmagnet's and Jackett's Torznab (their LAN fronts on this host's
     # loopback) as the add-on's and Discover's search

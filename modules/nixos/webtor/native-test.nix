@@ -71,74 +71,7 @@ let
             self.wfile.write(b)
     http.server.ThreadingHTTPServer(("127.0.0.1", 3333), H).serve_forever()
   '';
-  # minimal stand-ins for options ./default.nix sets on other modules
-  stubOptions =
-    { lib, ... }:
-    {
-      options = {
-        clan.core.vars.generators = lib.mkOption {
-          type = lib.types.attrsOf (
-            lib.types.submodule (
-              { name, ... }:
-              let
-                generator = name;
-              in
-              {
-                freeformType = lib.types.attrsOf lib.types.anything;
-                options.files = lib.mkOption {
-                  default = { };
-                  type = lib.types.attrsOf (
-                    lib.types.submodule (
-                      { name, ... }:
-                      {
-                        freeformType = lib.types.attrsOf lib.types.anything;
-                        options.path = lib.mkOption {
-                          type = lib.types.str;
-                          default = "/run/test-vars/${generator}/${name}";
-                        };
-                        options.restartUnits = lib.mkOption {
-                          type = lib.types.listOf lib.types.str;
-                          default = [ ];
-                        };
-                      }
-                    )
-                  );
-                };
-              }
-            )
-          );
-        };
-        clan.core.state = lib.mkOption { type = lib.types.anything; };
-        hyper.mullvadEgress = {
-          crawler = lib.mkOption { default = "crawler"; };
-          torrent = lib.mkOption { default = "crawler"; };
-          tunnels = lib.mkOption {
-            type = lib.types.attrsOf (
-              lib.types.submodule {
-                options = {
-                  interface = lib.mkOption { default = "wg-mv-crawler"; };
-                  dnsAddress = lib.mkOption { default = "127.0.0.153"; };
-                  addresses = lib.mkOption { default = [ ]; };
-                  portForward = lib.mkOption { type = lib.types.anything; default = { enable = false; }; };
-                  users = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
-                  restartOnExitChange = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
-                };
-              }
-            );
-            default = { };
-          };
-          dns.services = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
-        };
-        hyper.infraSpace = {
-          hermes = lib.mkOption { default = false; };
-          guestModules = lib.mkOption { type = lib.types.anything; };
-        };
-        services.hyperhermes.skillDirs = lib.mkOption { type = lib.types.anything; };
-        services.hyperhermes.agents = lib.mkOption { type = lib.types.anything; };
-        hyper.lanFront.sites = lib.mkOption { type = lib.types.anything; };
-        boot.zfs.package = lib.mkOption { default = pkgs.coreutils; };
-      };
-    };
+  stubOptions = import ./test-stub-options.nix { inherit pkgs; };
 in
 assert webtor.web-ui.unwrapped.drvPath == webUiBin.drvPath;
 assert lib.elem ./web-ui-resolve.patch webUiBin.patches;

@@ -33,7 +33,19 @@
 #     with a pg_dumpall taken before each backup, and `stateQuota`: every
 #     agent can write there (vault pledges, torrent uploads), so it must
 #     not fill the pool or bloat the backup. Both quotas are set at create
-#     and re-applied on every start of the storage units.
+#     and re-applied on every start of the storage units. With `pgDataset`
+#     /pgdata has its own dataset and quota (also clan state `webtor`): a
+#     full /storage stopped the database twice on som (PANIC on the quota,
+#     then the image's start script, which chowns /pgdata, failed until
+#     space came back: Webtor answered 502 for minutes).
+#   - Restarts: podman-webtor's stop first stops web-ui and vault in the
+#     container, then postgres with pg_ctl's fast shutdown (s6 alone left
+#     postgres to its final kill round), then podman's stop; it orders
+#     after user-runtime-dir@<uid> so a switch never unmounts podman's
+#     state first. stopIfChanged=false: a changed container is restarted
+#     at the end of the switch instead of being down for all of it.
+#     ./restart-test.nix restarts it in a VM: clean shutdown, 200 within
+#     seconds.
 #   - HTTP: the container publishes 8080 on 127.0.0.1:`backendPort` only;
 #     ../lan-front serves it at `publicHost` behind pocket-id (any
 #     pocket-id user) and on `port` to the LAN, infra-space and every
@@ -170,10 +182,64 @@ let
   webUi = pkgs.callPackage ./web-ui.nix { };
   dataDir = "${cfg.home}/data";
   stateDir = "${cfg.home}/state";
+  # the container's /pgdata: a directory in `pgDataset` (its mountpoint is
+  # webtor's 0700; the image chowns /pgdata to its postgres), else the old
+  # place in the state dataset
+  pgSplit = cfg.pgDataset != null && !cfg.native;
+  pgMount = "${cfg.home}/pg";
+  pgDir = if pgSplit then "${pgMount}/data" else "${stateDir}/pgdata";
+  # Once, in the unit's start (the old container is gone by then): the
+  # cluster from its old place in the state dataset, as uid webtor in
+  # podman's user namespace (the files belong to the container's postgres
+  # subuid; never root in webtor's directories). The old copy stays as
+  # pgdata.moved (delete it by hand once the new place is proven).
+  migratePg = pkgs.writeShellScript "webtor-pg-migrate" ''
+    set -eu
+    # inside the namespace: the cluster's dirs are 0700 of that subuid
+    exec ${lib.getExe podman} unshare ${pkgs.bash}/bin/bash -euc '
+      PATH=${pkgs.coreutils}/bin
+      if [ ! -e ${pgDir}/PG_VERSION ] && [ -e ${stateDir}/pgdata/PG_VERSION ]; then
+        echo "webtor: moving the database cluster from ${stateDir}/pgdata to ${pgDir}"
+        rm -rf ${pgDir}.new
+        cp -a ${stateDir}/pgdata ${pgDir}.new
+        sync -f ${pgDir}.new
+        # an empty placeholder only; anything else stops the start
+        if [ -e ${pgDir} ] && ! rmdir ${pgDir}; then
+          echo "webtor: ${pgDir} holds files but no PG_VERSION; not moving the cluster over it" >&2
+          exit 1
+        fi
+        mv ${pgDir}.new ${pgDir}
+        mv ${stateDir}/pgdata ${stateDir}/pgdata.moved \
+          || echo "webtor: could not rename the old cluster (full dataset?); it is unused now" >&2
+      fi
+      [ -d ${pgDir} ] || install -d -m 0700 ${pgDir}
+    '
+  '';
+  # Before podman stops the container (SIGTERM to s6, 10 s, SIGKILL): the
+  # database's users first, then postgres with a fast shutdown and a
+  # checkpoint, each marked "once" so s6 does not start it again. s6 alone
+  # signals each service's run shell and leaves postgres to the final kill
+  # round; a slow checkpoint then ended as "not properly shut down".
+  stopInside = pkgs.writeShellScript "webtor-stop-inside" ''
+    set -u
+    cid=$(cat /run/webtor/ctr-id 2>/dev/null || true)
+    [ -n "$cid" ] || exit 0
+    ${lib.getExe podman} container exists "$cid" || exit 0
+    timeout 100 ${lib.getExe podman} exec "$cid" sh -c '
+      for s in web-ui vault; do /command/s6-svc -O /run/service/$s; done
+      pkill -TERM -x web-ui; pkill -TERM -x vault
+      for _ in $(seq 1 20); do pgrep -x web-ui >/dev/null || pgrep -x vault >/dev/null || break; sleep 0.5; done
+      /command/s6-svc -O /run/service/postgres
+      if su -s /bin/sh postgres -c "pg_ctl -D /pgdata status" >/dev/null; then
+        su -s /bin/sh postgres -c "pg_ctl -D /pgdata stop -m fast -t 90"
+      fi
+    ' || echo "webtor: stopping postgres in the container failed; podman stop follows" >&2
+  '';
   storageUnit =
     name: ds: dir: quota:
     {
       description = "Webtor's ZFS dataset ${name}";
+      stopIfChanged = false;
       after = [ "zfs-mount.service" ];
       path = [
         config.boot.zfs.package
@@ -284,6 +350,17 @@ in
       type = lib.types.strMatching "[0-9]+[KMGT]";
       default = "100G";
       description = "ZFS quota of `stateDataset` (every agent writes there; it is backed up).";
+    };
+    pgDataset = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "zroot/root/webtor-pg";
+      description = "ZFS dataset for the container's /pgdata (snapshotted and backed up with the state), apart from `stateDataset`: a full /storage (vault pledges, uploads) then cannot stop the database (som 2026-12-14: postgres PANICked on the state quota and the image's start script, which chowns /pgdata, failed until space came back). The cluster moves there once from `stateDataset` at the next container start (the old copy stays as stateDir/pgdata.moved). Null: /pgdata stays in `stateDataset`; after a move, setting it back to null needs pgdata.moved renamed to pgdata by hand first, or the image initialises an empty cluster. Container only.";
+    };
+    pgQuota = lib.mkOption {
+      type = lib.types.strMatching "[0-9]+[KMGT]";
+      default = "20G";
+      description = "ZFS quota of `pgDataset`.";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -507,12 +584,16 @@ in
       '';
     };
 
+    # A changed storage unit restarts at the end of a switch (and the
+    # container with it, Requires=), not stopped for the whole switch.
     systemd.services.webtor-storage-data = storageUnit "data" cfg.dataDataset dataDir cfg.dataQuota;
     systemd.services.webtor-storage-state = (storageUnit "state" cfg.stateDataset stateDir cfg.stateQuota) // {
       postStart = ''
-        install -d -o ${user} -g ${user} -m 0700 ${stateDir}/pgdata ${stateDir}/storage ${stateDir}/dump
+        install -d -o ${user} -g ${user} -m 0700 ${stateDir}/storage ${stateDir}/dump
+        ${lib.optionalString (!pgSplit) "install -d -o ${user} -g ${user} -m 0700 ${stateDir}/pgdata"}
       '';
     };
+    systemd.services.webtor-storage-pg = lib.mkIf pgSplit (storageUnit "pg" cfg.pgDataset pgMount cfg.pgQuota);
 
     virtualisation.podman.enable = lib.mkIf (!cfg.native) true;
     virtualisation.oci-containers.containers.webtor = lib.mkIf (!cfg.native) {
@@ -522,7 +603,7 @@ in
       ports = [ "${backend}:8080" ];
       volumes = [
         "${dataDir}:/data"
-        "${stateDir}/pgdata:/pgdata"
+        "${pgDir}:/pgdata"
         "${stateDir}/storage:/storage"
         # the add-on's resolve fix (./web-ui.nix), over the image's binary
         "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
@@ -569,6 +650,9 @@ in
           lib.concatMapStrings (p: ",-T,${toString p}") cfg.torznab.loopbackPorts
         }"
         "--dns=169.254.1.1"
+        # podman stop's grace after stopInside (TimeoutStopSec 180 covers
+        # both): a slow checkpoint is not cut short at 10 s
+        "--stop-timeout=60"
       ];
     };
 
@@ -576,12 +660,28 @@ in
       requires = [
         "webtor-storage-data.service"
         "webtor-storage-state.service"
-      ];
+        # podman's runtime dir: its ExecStop umounts /run/user/<uid>, so
+        # without this order a switch that stops it first left `podman
+        # stop` without its state (som 2026-12-13: 3 min timeout, SIGKILL,
+        # "database system was not properly shut down")
+        "user-runtime-dir@${toString uid}.service"
+      ]
+      ++ lib.optional pgSplit "webtor-storage-pg.service";
       after = [
         "webtor-storage-data.service"
         "webtor-storage-state.service"
+        "user-runtime-dir@${toString uid}.service"
+        # stopped before the user manager (podman's pause process lives there)
+        "user@${toString uid}.service"
       ]
+      ++ lib.optional pgSplit "webtor-storage-pg.service"
       ++ lib.optional forwardPort "mullvad-egress-${cfg.tunnel}-portforward.service";
+      # A changed container is restarted at the end of the switch, not
+      # stopped at its start: Webtor is down for the restart (~5-10 s),
+      # not for the whole switch.
+      stopIfChanged = false;
+      # the database's users and postgres stop cleanly before podman's stop
+      preStop = lib.mkBefore "${stopInside}";
       # the forwarded port's pasta option and the seeder's env (above); the
       # port forwarder's first round first, if the tunnel is up
       environment = lib.mkIf forwardPort { CONTAINERS_CONF_OVERRIDE = forwardConf; };
@@ -589,8 +689,10 @@ in
       serviceConfig = {
         # before podman's own pre-start; /run/webtor is the unit's
         # RuntimeDirectory (oci-containers)
-        ExecStartPre = lib.mkIf forwardPort (lib.mkBefore [ "${writeForward}" ]);
-        # the s6 tree inside answers SIGTERM slowly (postgres shutdown)
+        ExecStartPre = lib.mkBefore (
+          lib.optional pgSplit "${migratePg}" ++ lib.optional forwardPort "${writeForward}"
+        );
+        # stopInside (postgres' checkpoint, up to 100 s), then podman stop
         TimeoutStopSec = lib.mkForce 180;
         RestartSec = 15;
         # Low priority; som is busy. Transcoding (ffmpeg) yields CPU by weight;
@@ -679,7 +781,8 @@ in
           ) cfg.torznab.indexers
         )}"
         # web-ui migrates the schema at its first start: wait for the tables.
-        for _ in $(seq 1 120); do
+        end=$((SECONDS + 600))
+        while [ "$SECONDS" -lt "$end" ]; do
           if echo 'SELECT 1 FROM access_token, torznab_indexer LIMIT 0' | ${appPsql} -v ON_ERROR_STOP=1 -qtA >/dev/null 2>&1; then
             if printf '%s\n' "$sql" | ${appPsql} -v VERBOSITY=terse -v ON_ERROR_STOP=1 -q >/dev/null 2>&1; then
               exit 0
@@ -687,7 +790,7 @@ in
             echo "webtor-provision: writing the rows failed (psql output suppressed)" >&2
             exit 1
           fi
-          sleep 5
+          sleep 1
         done
         echo "webtor-provision: no access_token table after 10 min" >&2
         exit 1
@@ -697,7 +800,7 @@ in
     # Backup: the state dataset (borg, clan state), with a consistent
     # database dump next to the live files.
     clan.core.state.webtor = {
-      folders = [ stateDir ];
+      folders = [ stateDir ] ++ lib.optional pgSplit pgMount;
       preBackupScript = "${config.systemd.package}/bin/systemctl start webtor-pgdump.service";
     };
     systemd.services.webtor-pgdump = {
