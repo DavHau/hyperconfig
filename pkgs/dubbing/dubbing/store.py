@@ -183,6 +183,19 @@ class DB:
     def segments(self, jid):
         return [(r["dur"], r["uri"], r["map"]) for r in self.q("SELECT * FROM segments WHERE job=? ORDER BY seq", jid)]
 
+    def chunk_segments(self, jid, chunk):
+        return [(r["dur"], r["uri"], r["map"]) for r in
+                self.q("SELECT * FROM segments WHERE job=? AND chunk=? ORDER BY seq", jid, chunk)]
+
+    def replace_chunk_segments(self, jid, chunk, entries):
+        """New (duration, uri, map) for a chunk's segments, same count and order."""
+        with self.tx():
+            seqs = [r["seq"] for r in self.q("SELECT seq FROM segments WHERE job=? AND chunk=? ORDER BY seq", jid, chunk)]
+            if len(seqs) != len(entries):
+                raise ValueError(f"job {jid} chunk {chunk}: {len(seqs)} segments, {len(entries)} given")
+            for seq, (d, uri, mp) in zip(seqs, entries):
+                self.q("UPDATE segments SET dur=?, uri=?, map=? WHERE job=? AND seq=?", d, uri, mp, jid, seq)
+
 
 class _Tx:
     def __init__(self, db):

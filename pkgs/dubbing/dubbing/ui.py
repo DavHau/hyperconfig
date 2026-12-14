@@ -59,20 +59,34 @@ async function newPage() {
 }
 
 let hls = null, playing = null;
+// The sample is the newest dubbed chunk on the full player (picture +
+// dub): start at its first second, pause at its last. One timeline for
+// every track (dub fragments carry film time), so seeking and switching
+// Thai/Original keep the position.
 function play(job, sample) {
   $('#player').hidden = false;
   const v = $('#video');
   if (hls) { hls.destroy(); hls = null; }
-  const src = sample != null ? `hls/${job.id}/sample/${sample}.m3u8` : `hls/${job.id}/master.m3u8`;
-  playing = {id: job.id, sample};
-  $('#ptitle').textContent = `${job.display_title || job.title || job.infohash} - ${job.language}` + (sample != null ? ` - sample (chunk ${sample + 1})` : '');
-  $('#pnote').textContent = sample != null ? 'dubbed audio of the newest finished chunk' : (job.state === 'done' ? '' : `playable up to ${fmt(job.dubbed_until)} (grows while dubbing)`);
-  const ts = $('#ptrack'); ts.innerHTML = ''; ts.parentElement.hidden = sample != null;
-  if (!window.Hls || !Hls.isSupported()) { v.src = src; v.play(); return; }
-  hls = new Hls({liveDurationInfinity: false, startPosition: sample != null ? -1 : 0});
+  const chunk = sample != null ? job.chunks.find((c) => c.idx === sample) : null;
+  const src = `hls/${job.id}/master.m3u8`;
+  playing = {id: job.id, sample, start: chunk ? chunk.start : 0, end: chunk ? chunk.end : null};
+  $('#ptitle').textContent = `${job.display_title || job.title || job.infohash} - ${job.language}` + (chunk ? ` - sample (chunk ${sample + 1}, ${fmt(chunk.start)}-${fmt(chunk.end)})` : '');
+  $('#pnote').textContent = chunk ? 'the newest dubbed minutes; stops at their end' : (job.state === 'done' ? '' : `playable up to ${fmt(job.dubbed_until)} (grows while dubbing)`);
+  const ts = $('#ptrack'); ts.innerHTML = '';
+  v.ontimeupdate = () => { if (playing && playing.end != null && v.currentTime >= playing.end - 0.25) { v.pause(); playing.end = null; } };
+  if (!window.Hls || !Hls.isSupported()) {
+    v.src = src;
+    v.addEventListener('loadedmetadata', () => { v.currentTime = playing.start; v.play().catch(() => {}); }, {once: true});
+    return;
+  }
+  hls = new Hls({liveDurationInfinity: false, startPosition: playing.start});
   hls.loadSource(src); hls.attachMedia(v);
   hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => { ts.innerHTML = ''; hls.audioTracks.forEach((t, i) => ts.append(el('option', {value: i}, t.name))); ts.value = hls.audioTrack; });
-  ts.onchange = () => { hls.audioTrack = +ts.value; };
+  // Switch, then seek to where the player is: hls.js 1.7.5's audio
+  // controller otherwise loads the new track from a stale position (the
+  // furthest point reached before a backward seek: switching at 8:35 after
+  // a seek back from 18:40 loaded 18:40 and stalled)
+  ts.onchange = () => { const t = v.currentTime; hls.audioTrack = +ts.value; if (v.readyState > 0) v.currentTime = t; };
   hls.on(Hls.Events.MANIFEST_PARSED, () => v.play().catch(() => {}));
 }
 $('#pclose') && $('#pclose').addEventListener('click', () => { if (hls) hls.destroy(); hls = null; $('#video').removeAttribute('src'); $('#player').hidden = true; playing = null; });

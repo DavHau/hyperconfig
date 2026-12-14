@@ -100,20 +100,109 @@ class Untrusted(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which(media.FFMPEG), "no ffmpeg")
 class Encode(unittest.TestCase):
-    def test_chunks_continue_timestamps(self):
+    BOUNDS = [(0.0, 13.0), (13.0, 20.5), (20.5, 33.25), (33.25, 41.0)]
+
+    def sine(self, d, idx, dur):
+        wav = os.path.join(d, f"{idx}.wav")
+        subprocess.run([media.FFMPEG, "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=f={300 + 50 * idx}:d={dur}",
+                        "-ar", "48000", "-ac", "2", wav], check=True)
+        return wav
+
+    def assert_film_timeline(self, d, entries, chunk_of):
+        """One init; tfdt rises and equals the playlist's running time at
+        every segment (within an AAC frame), chunk boundaries included."""
+        self.assertEqual({mp for _, _, mp in entries}, {media.DUB_INIT})
+        with open(os.path.join(d, media.DUB_INIT), "rb") as f:
+            init = f.read()
+        self.assertNotIn(b"elst", init)
+        scale = media.mp4_timescale(init)
+        t, last = 0.0, -1
+        for (dur, uri, _), c in zip(entries, chunk_of):
+            with open(os.path.join(d, uri), "rb") as f:
+                (tf,) = media.fragment_times(f.read())
+            self.assertGreater(tf, last, uri)
+            self.assertAlmostEqual(tf / scale, t, delta=1024 / 48000 + 1e-3, msg=uri)
+            last, t = tf, t + dur
+        s = 0.0
+        for i, (st, en) in enumerate(self.BOUNDS):
+            s += sum(x[0] for x, c in zip(entries, chunk_of) if c == i)
+            self.assertAlmostEqual(s, en, delta=1e-3, msg=f"chunk {i} ends at the film time")
+        # the playlist renders with exactly one EXT-X-MAP and plays from the init
+        pl = media.render_media_playlist(entries, "/x", True)
+        self.assertEqual(pl.count("#EXT-X-MAP"), 1)
+
+    def test_chunks_on_film_timeline(self):
         d = tempfile.mkdtemp()
         try:
-            entries = []
-            for idx, (s, e) in enumerate([(0.0, 13.0), (13.0, 20.0)]):
-                wav = os.path.join(d, f"{idx}.wav")
-                subprocess.run([media.FFMPEG, "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"sine=f=440:d={e - s}",
-                                "-ar", "48000", "-ac", "2", wav], check=True)
-                entries += media.encode_chunk_audio(wav, d, idx, s)
-            self.assertAlmostEqual(sum(x[0] for x in entries), 20.0, delta=0.2)
-            # the second chunk's first segment starts at 13 s in film time
-            out = subprocess.run([media.FFPROBE, "-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
-                                  os.path.join(d, "c0001.m3u8")], capture_output=True, text=True, check=True).stdout.split()
-            self.assertAlmostEqual(float(out[0]), 13.0, delta=0.1)
+            entries, chunk_of = [], []
+            for idx, (s, e) in enumerate(self.BOUNDS):
+                got = media.encode_chunk_audio(self.sine(d, idx, e - s), d, idx, s, e - s)
+                entries += got
+                chunk_of += [idx] * len(got)
+            self.assert_film_timeline(d, entries, chunk_of)
+            # ffmpeg's own files are gone; only the shared init and the fragments stay
+            left = sorted(n for n in os.listdir(d) if not n.endswith(".wav"))
+            self.assertEqual(left, sorted([media.DUB_INIT] + [u for _, u, _ in entries]))
+            # a demuxer reading init + fragments of chunk 2 sees film time
+            cat = os.path.join(d, "cat.mp4")
+            with open(cat, "wb") as out:
+                for n in [media.DUB_INIT] + [u for (_, u, _), c in zip(entries, chunk_of) if c == 2]:
+                    with open(os.path.join(d, n), "rb") as f:
+                        out.write(f.read())
+            out = subprocess.run([media.FFPROBE, "-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0", cat],
+                                 capture_output=True, text=True, check=True).stdout.split()
+            self.assertAlmostEqual(float(out[0]), 20.5, delta=0.03)
+        finally:
+            shutil.rmtree(d)
+
+    def test_migrate_old_layout(self):
+        """Jobs mixed before the fix (tfdt from 0 per chunk, offset in a
+        per-chunk init's edit list) are moved onto the film's timeline in
+        place, idempotently."""
+        d = tempfile.mkdtemp()
+        try:
+            app = dubd.Dubd.__new__(dubd.Dubd)
+            app.state, app.logs = d, {}
+            app.db = store.DB(os.path.join(d, "s.sqlite"))
+            jid, _ = app.db.create_job("e" * 40, "0", "th", "E")
+            app.db.set_chunks(jid, self.BOUNDS)
+            hd = app.jdir(jid, "hls", "dub")
+            os.makedirs(hd)
+            for idx, (s, e) in enumerate(self.BOUNDS):
+                name = f"c{idx:04d}"
+                # the old encoder, argument for argument
+                media.run([media.FFMPEG, "-nostdin", "-loglevel", "error", "-y", "-i", self.sine(d, idx, e - s),
+                           "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"]
+                          + (["-output_ts_offset", f"{s:.3f}"] if s > 0 else [])
+                          + media.hls_args(os.path.join(hd, name + "-"), name + "-init.mp4", os.path.join(hd, name + ".m3u8")))
+                with open(os.path.join(hd, name + ".m3u8")) as f:
+                    old = media.parse_media_playlist(f.read())
+                with open(os.path.join(hd, old[0][1]), "rb") as f:
+                    self.assertEqual(media.fragment_times(f.read()), [0], "the bug: every chunk from 0")
+                app.db.append_segments(jid, idx, old, e)
+            self.assertEqual(app.migrate_dub_timeline(jid), len(self.BOUNDS))
+            entries = app.db.segments(jid)
+            chunk_of = [r["chunk"] for r in app.db.q("SELECT chunk FROM segments WHERE job=? ORDER BY seq", jid)]
+            self.assert_film_timeline(hd, entries, chunk_of)
+            self.assertFalse([n for n in os.listdir(hd) if n.startswith("c")])
+            self.assertEqual(app.migrate_dub_timeline(jid), 0, "idempotent")
+            self.assertEqual(app.db.segments(jid), entries)
+        finally:
+            shutil.rmtree(d)
+
+    def test_shift_and_strip_are_size_stable(self):
+        d = tempfile.mkdtemp()
+        try:
+            media.encode_chunk_audio(self.sine(d, 0, 7.0), d, 0, 0.0)
+            with open(os.path.join(d, "f0000-001.m4s"), "rb") as f:
+                frag = f.read()
+            moved = media.shift_fragment(frag, 48000 * 3600 * 5)
+            self.assertEqual(len(moved), len(frag))
+            self.assertEqual(media.fragment_times(moved)[0] - media.fragment_times(frag)[0], 48000 * 3600 * 5)
+            with self.assertRaises(ValueError):
+                media.shift_fragment(frag, -10 ** 9)
+            with self.assertRaises(ValueError):
+                media.shift_fragment(b"\x00\x00\x00\x08moof", 1)
         finally:
             shutil.rmtree(d)
 

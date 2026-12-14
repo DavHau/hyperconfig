@@ -194,23 +194,175 @@ def render_master(audio_tracks, video_uri, bandwidth, codecs=None):
     return "\n".join(lines) + "\n"
 
 
-def hls_args(seg_prefix, init_name, playlist, ts_offset=None):
+def hls_args(seg_prefix, init_name, playlist):
     """ffmpeg output arguments for fMP4 HLS (one VOD playlist per call)."""
-    a = []
-    if ts_offset and ts_offset > 0:
-        a += ["-output_ts_offset", f"{ts_offset:.3f}"]
-    return a + ["-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4", "-hls_playlist_type", "vod",
-                "-hls_fmp4_init_filename", init_name, "-hls_segment_filename", seg_prefix + "%03d.m4s",
-                "-hls_flags", "independent_segments", playlist]
+    return ["-f", "hls", "-hls_time", "6", "-hls_segment_type", "fmp4", "-hls_playlist_type", "vod",
+            "-hls_fmp4_init_filename", init_name, "-hls_segment_filename", seg_prefix + "%03d.m4s",
+            "-hls_flags", "independent_segments", playlist]
 
 
-def encode_chunk_audio(wav, outdir, idx, start):
-    """Encode one mixed chunk as AAC fMP4 segments whose timestamps continue
-    the film's (decode time = chunk start). Returns parsed entries."""
+# ---- fMP4 timestamps -----------------------------------------------------------
+#
+# The dub track is encoded chunk by chunk, but players place a fragment by
+# its decode time (tfdt), not by the playlist: every chunk's fragments must
+# carry film time. ffmpeg's -output_ts_offset does NOT do that for fMP4 HLS:
+# it keeps tfdt from 0 and writes the offset as an empty edit (elst) into the
+# chunk's init segment, which hls.js and MSE ignore, so each chunk played
+# from 0 again (seeking and A/V sync broke after the first chunk). Instead
+# the fragments' tfdt (and sidx) are shifted here, and the edit lists are
+# dropped from the init, so every chunk shares one init (DUB_INIT).
+
+DUB_INIT = "dub-init.mp4"
+
+
+def mp4_boxes(b, off=0, end=None):
+    """(type, offset, header length, size) of the boxes in b[off:end]."""
+    end = len(b) if end is None else end
+    while off + 8 <= end:
+        size = int.from_bytes(b[off:off + 4], "big")
+        typ = b[off + 4:off + 8].decode("latin1")
+        hdr = 8
+        if size == 1:
+            size, hdr = int.from_bytes(b[off + 8:off + 16], "big"), 16
+        elif size == 0:
+            size = end - off
+        if size < hdr or off + size > end:
+            raise ValueError(f"bad mp4 box {typ!r} at {off}")
+        yield typ, off, hdr, size
+        off += size
+
+
+def _find(b, path, off=0, end=None):
+    """Payload (start, end) of every box at `path` (a list of types)."""
+    for typ, o, hdr, size in mp4_boxes(b, off, end):
+        if typ == path[0]:
+            if len(path) == 1:
+                yield o + hdr, o + size
+            else:
+                yield from _find(b, path[1:], o + hdr, o + size)
+
+
+def mp4_timescale(init):
+    """The (first) track's media timescale of an init segment."""
+    for s, _ in _find(init, ["moov", "trak", "mdia", "mdhd"]):
+        return int.from_bytes(init[s + 20:s + 24] if init[s] == 1 else init[s + 12:s + 16], "big")
+    raise ValueError("no mdhd in init segment")
+
+
+def fragment_times(frag):
+    """The tfdt (decode time, track timescale) of every traf in a fragment."""
+    return [int.from_bytes(frag[s + 4:s + 12] if frag[s] == 1 else frag[s + 4:s + 8], "big")
+            for s, _ in _find(frag, ["moof", "traf", "tfdt"])]
+
+
+def shift_fragment(frag, ticks, timescale=None):
+    """The fragment with `ticks` added to every tfdt and to the sidx's
+    earliest presentation time (same size: the fields are patched in place;
+    a sidx in another timescale than `timescale` is refused)."""
+    b = bytearray(frag)
+
+    def add(pos, width):
+        v = int.from_bytes(b[pos:pos + width], "big") + ticks
+        if not 0 <= v < 1 << (8 * width):
+            raise ValueError("timestamp out of range")
+        b[pos:pos + width] = v.to_bytes(width, "big")
+
+    n = 0
+    for s, _ in _find(b, ["moof", "traf", "tfdt"]):
+        add(s + 4, 8 if b[s] == 1 else 4)
+        n += 1
+    if not n:
+        raise ValueError("fragment without tfdt")
+    for s, _ in _find(b, ["sidx"]):
+        if timescale is not None and int.from_bytes(b[s + 8:s + 12], "big") != timescale:
+            raise ValueError("sidx timescale differs from the track's")
+        add(s + 12, 8 if b[s] == 1 else 4)
+    return bytes(b)
+
+
+def strip_edit_lists(init):
+    """The init segment without its edts boxes (moov/trak sizes adjusted):
+    decode time = presentation time, the way hls.js reads it anyway."""
+    def rebuild(b, off, end):
+        out = bytearray()
+        for typ, o, hdr, size in mp4_boxes(b, off, end):
+            if typ == "edts":
+                continue
+            if typ in ("moov", "trak") and hdr == 8:
+                body = rebuild(b, o + 8, o + size)
+                out += (len(body) + 8).to_bytes(4, "big") + typ.encode("latin1") + body
+            else:
+                out += b[o:o + size]
+        return bytes(out)
+    return rebuild(init, 0, len(init))
+
+
+def write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    d = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def film_timeline(outdir, idx, entries, start, init_path, prefix="f", duration=None):
+    """Move one encoded chunk onto the film's timeline: every fragment of
+    `entries` (parsed from the chunk's ffmpeg playlist, files in outdir)
+    is rewritten as `<prefix><idx>-NNN.m4s`, shifted so the first one's
+    tfdt is `start` (seconds; whatever it was before, so a chunk that is
+    already on the timeline stays put); the init (edit lists dropped) becomes the shared
+    DUB_INIT when equal to it (the first chunk writes it), else its own
+    `<prefix><idx>-init.mp4`. With `duration` (the chunk's length), the
+    last EXTINF absorbs the encoder's priming, so the playlist's running
+    time equals the decode time at every chunk boundary. Returns the
+    entries under their new names; the old files are left to the caller."""
+    with open(init_path, "rb") as f:
+        init = strip_edit_lists(f.read())
+    if not entries:
+        return []
+    with open(os.path.join(outdir, entries[0][1]), "rb") as f:
+        first = fragment_times(f.read())[0]
+    scale = mp4_timescale(init)
+    ticks = round(max(0.0, start) * scale) - first
+    shared = os.path.join(outdir, DUB_INIT)
+    if not os.path.exists(shared):
+        write_atomic(shared, init)
+    with open(shared, "rb") as f:
+        map_name = DUB_INIT if f.read() == init else f"{prefix}{idx:04d}-init.mp4"
+    if map_name != DUB_INIT:
+        write_atomic(os.path.join(outdir, map_name), init)
+    out = []
+    for n, (d, uri, _) in enumerate(entries):
+        new = f"{prefix}{idx:04d}-{n:03d}.m4s"
+        with open(os.path.join(outdir, uri), "rb") as f:
+            write_atomic(os.path.join(outdir, new), shift_fragment(f.read(), ticks, scale))
+        out.append((d, new, map_name))
+    if duration is not None and out:
+        last = duration - sum(d for d, _, _ in out[:-1])
+        if 0 < last and abs(last - out[-1][0]) < 0.2:
+            out[-1] = (round(last, 6), out[-1][1], out[-1][2])
+    return out
+
+
+def encode_chunk_audio(wav, outdir, idx, start, duration=None):
+    """Encode one mixed chunk as AAC fMP4 segments on the film's timeline
+    (decode time = `start` seconds, ./film_timeline). Returns parsed entries."""
     name = f"c{idx:04d}"
     run([FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", "file:" + os.path.abspath(wav),
          "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"]
-        + hls_args(os.path.join(outdir, name + "-"), name + "-init.mp4", os.path.join(outdir, name + ".m3u8"), ts_offset=start),
+        + hls_args(os.path.join(outdir, name + "-"), name + "-init.mp4", os.path.join(outdir, name + ".m3u8")),
         timeout=1800)
     with open(os.path.join(outdir, name + ".m3u8")) as f:
-        return parse_media_playlist(f.read())
+        raw = parse_media_playlist(f.read())
+    out = film_timeline(outdir, idx, raw, start, os.path.join(outdir, name + "-init.mp4"), duration=duration)
+    for _, uri, _ in raw:
+        os.unlink(os.path.join(outdir, uri))
+    for n in (name + "-init.mp4", name + ".m3u8"):
+        os.unlink(os.path.join(outdir, n))
+    return out

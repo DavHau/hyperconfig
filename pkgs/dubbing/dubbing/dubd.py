@@ -383,7 +383,7 @@ class Dubd:
                    f"[1:a]aresample=48000,apad[v];[0:a][v]amix=inputs=2:duration=first:normalize=0,atrim=0:{dur:.3f}[m]",
                    "-map", "[m]", "-ac", "2", "-ar", "48000", wav], timeout=900)
         off = self.db.meta(jid).get("av_offset", 0.0)
-        entries = media.encode_chunk_audio(wav, self.jdir(jid, "hls", "dub"), c["idx"], c["start"] + off)
+        entries = media.encode_chunk_audio(wav, self.jdir(jid, "hls", "dub"), c["idx"], c["start"] + off, c["end"] - c["start"])
         self.db.append_segments(jid, c["idx"], entries, c["end"])
         shutil.rmtree(d, ignore_errors=True)
         self.jlog(jid, f"chunk {c['idx']} mixed: dubbed up to {c['end']:.0f}s")
@@ -542,6 +542,47 @@ class Dubd:
         segs = [(r["dur"], r["uri"], r["map"]) for r in
                 self.db.q("SELECT * FROM segments WHERE job=? AND chunk=? ORDER BY seq", jid, chunk)]
         return media.render_media_playlist(segs, prefix, True) if segs else None
+
+    def migrate_dub_timeline(self, jid):
+        """Dub fragments mixed before the film-timeline fix (each chunk's
+        tfdt from 0, its offset only in an edit list of its own init): put
+        them on the film's timeline in place (./media.film_timeline), so
+        finished jobs seek without a re-dub. Chunk by chunk: new files
+        first, then the rows, then the old files; a crash in between
+        re-runs the chunk from its old files. Returns the chunks moved."""
+        d = self.jdir(jid, "hls", "dub")
+        off = self.db.meta(jid).get("av_offset", 0.0)
+        moved = 0
+        for c in self.db.chunks(jid):
+            segs = self.db.chunk_segments(jid, c["idx"])
+            if not segs or all(mp == media.DUB_INIT or (mp or "").startswith("f") for _, _, mp in segs):
+                continue
+            old_init = segs[0][2]
+            if old_init is None or any(mp != old_init for _, _, mp in segs):
+                raise RuntimeError(f"chunk {c['idx']}: unexpected init segments")
+            new = media.film_timeline(d, c["idx"], segs, c["start"] + off, os.path.join(d, old_init),
+                                      duration=c["end"] - c["start"])
+            self.db.replace_chunk_segments(jid, c["idx"], new)
+            for _, uri, _ in segs:
+                os.unlink(os.path.join(d, uri))
+            os.unlink(os.path.join(d, old_init))
+            try:   # the playlist ffmpeg left next to the old fragments (never served)
+                os.unlink(os.path.join(d, f"c{c['idx']:04d}.m3u8"))
+            except FileNotFoundError:
+                pass
+            moved += 1
+        return moved
+
+    def migrate(self):
+        for j in self.db.jobs():
+            if not os.path.isdir(self.jdir(j["id"], "hls", "dub")):
+                continue
+            try:
+                n = self.migrate_dub_timeline(j["id"])
+                if n:
+                    self.jlog(j["id"], f"dub track moved onto the film's timeline ({n} chunks)")
+            except Exception as e:   # the job stays as it was; it plays as before
+                log.error("job %s: dub timeline migration failed: %s", j["id"], e)
 
 
 def make_handler(app, kind):
@@ -938,6 +979,8 @@ def main():
                 shutil.rmtree(os.path.join(jobs_dir, n), ignore_errors=True)
     # a download or prepare that was running restarts (the download resumes)
     app.db.q("UPDATE jobs SET stage='queued' WHERE state='active' AND stage IN ('fetch', 'prepare')")
+    # dub tracks mixed before the film-timeline fix: fixed in place, once
+    app.migrate()
     # jobs from before automatic linking, or whose lookup failed: try again
     for j in app.db.jobs():
         if not json.loads(j["meta"]).get("video_id"):

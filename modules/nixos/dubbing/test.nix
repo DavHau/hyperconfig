@@ -13,7 +13,11 @@
 # the whole-film tasks and the voice chunks through the worker; the dub
 # playlist grows chunk by chunk (EVENT, no ENDLIST) and the master's
 # video/original playlists stop at the dubbed position; ENDLIST once done;
-# segments and the sample playlist play (ffprobe through nginx); the
+# segments and the sample playlist play (ffprobe through nginx); the dub
+# track on the film's timeline (one init, tfdt = running time, dashboard
+# and add-on playlists); the dashboard player in headless Chromium while
+# dubbing and once done (seeks across chunks, track switch keeps the
+# position, the sample shows picture + dub and stops at the chunk's end); the
 # Stremio stream entry; the GPU politeness (a yield unit going active
 # stops the stage, the task goes back, the job finishes after it stops);
 # auth: no session -> 307 for the dashboard, API and HLS; POST without
@@ -41,6 +45,19 @@ let
           -c:v libx264 -preset ultrafast -g 50 -c:a aac -metadata:s:a:0 language=eng $out
       '';
   ih = "0123456789abcdef0123456789abcdef01234567";
+  # the dashboard in a headless Chromium (../../../pkgs/dubbing/tests/browser_check.py):
+  # the page's https URLs are served from the plain-HTTP test vhost
+  # through the DevTools pipe, with the stub session's cookie
+  dubTests = ../../../pkgs/dubbing/tests;
+  dubbingPkg = pkgs.callPackage ../../../pkgs/dubbing { };
+  reach = "--map https://${host}=http://127.0.0.1:${toString publicPort} --header 'Host: ${host}' --header 'Cookie: _stub_session=ok'";
+  browserCheck = pkgs.writeShellScript "dub-browser-check" ''
+    exec ${lib.getExe pkgs.python3} ${dubTests}/browser_check.py --chromium ${lib.getExe pkgs.chromium} \
+      --url https://${host}/dub/ ${reach} "$@"
+  '';
+  timelineCheck = pkgs.writeShellScript "dub-timeline-check" ''
+    PYTHONPATH=${dubbingPkg}/lib/dubbing exec ${lib.getExe pkgs.python3} ${dubTests}/timeline_check.py "$1" ${reach}
+  '';
   # the file name of Dave's example (Webtor without metadata for it)
   nathan = "Nathan.For.You.S01E01.720p.HDTV.x264-LMAO.mkv";
   # what the clan module provides (the subset ./default.nix and ./worker.nix use)
@@ -144,7 +161,7 @@ pkgs.testers.runNixOSTest {
         ../../../hyperhermes/modules/exposure.nix
       ];
       virtualisation = {
-        memorySize = 2048;
+        memorySize = 3072;
         diskSize = 4096;
         cores = 2;
       };
@@ -336,6 +353,10 @@ pkgs.testers.runNixOSTest {
         assert api("jobs/1")["state"] != "done"
         # at most the chunk that was already uploaded gets mixed
         print("while yielding:", n1, n2)
+
+    with subtest("browser, while dubbing: seek inside the dubbed range, the sample plays"):
+        # the GPU is held, so the dubbed range stands still while the browser looks
+        som.succeed("${browserCheck} --job 1 --sample >&2")
         vit.succeed("systemctl stop gpu-hog.service")
 
     with subtest("done: ENDLIST, every track complete, intermediates gone"):
@@ -356,6 +377,13 @@ pkgs.testers.runNixOSTest {
         files = som.succeed("ls /var/lib/dubbing/jobs/1")
         assert "audio.flac" not in files and "vocals.flac" not in files and "chunks" not in files, files
         assert "hls" in files
+
+    with subtest("dub track on the film's timeline: one init, tfdt = running time (dashboard and add-on)"):
+        som.succeed("${timelineCheck} https://${host}/dub/hls/1/dub.m3u8 >&2")
+        som.succeed(f"${timelineCheck} https://${host}/dub/addon/{atok}/hls/1/dub-only/dub.m3u8 >&2")
+
+    with subtest("browser, done: seeks across the film (chunk 3+), track switch, sample"):
+        som.succeed("${browserCheck} --job 1 --sample >&2")
 
     with subtest("delete from the dashboard removes the files"):
         assert code(f"{dub} -X DELETE {pub}/dub/api/jobs/1") == "204"

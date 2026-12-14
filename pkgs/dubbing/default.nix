@@ -4,9 +4,11 @@
 # on the standard library plus guessit (release-name parsing for linking a
 # dub to its Stremio video, ./dubbing/resolve.py); hls.js (Apache-2.0, the
 # dashboard's player) from its npm tarball. checkPhase runs ./tests (chunk
-# planning, HLS append with continuous timestamps, playlists,
+# planning, the dub track on the film's timeline (tfdt per fragment, one
+# init) and the migration of old jobs, playlists,
 # untrusted-file arguments, the job store's lease order, the video-id
-# resolver with stubbed lookups).
+# resolver with stubbed lookups); ./tests/browser_check.py and
+# timeline_check.py are no unit tests: checks.dubbing runs them.
 {
   lib,
   python3,

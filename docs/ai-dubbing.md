@@ -31,14 +31,25 @@ Native systemd units, no containers. Dashboard: https://webtor.davhau.com/dub/
    ~3 min (2–6 min bounds).
 5. `voice` (vit), front to back, the worker kept two chunks ahead; each
    finished chunk is mixed with the background stem on som, encoded as
-   AAC fMP4 segments with film timestamps (`-output_ts_offset`), appended
+   AAC fMP4 segments and put on the film's timeline: each fragment's
+   decode time (tfdt) is shifted to the chunk's film time and all chunks
+   share one init segment (`dub-init.mp4`, one `EXT-X-MAP`), so players
+   seek and stay in sync across chunks. (ffmpeg's `-output_ts_offset`
+   only writes an edit list into a per-chunk init, which hls.js and MSE
+   ignore: every chunk played from 0. Jobs mixed that way are moved onto
+   the timeline in place at dubd's start, `Dubd.migrate`.) Appended
    to the dub track. Intermediates are deleted when the job is done.
 
 Playback while dubbing: `hls/<job>/master.m3u8` (video + `EXT-X-MEDIA
 TYPE=AUDIO` "<Lang> (AI dub)" default and "Original"). All three media
 playlists are EVENT playlists cut at the dubbed position and get
-`#EXT-X-ENDLIST` when the job is done. "Sample" = the newest finished chunk
-(`hls/<job>/sample/<chunk>.m3u8`). Nuvio/Stremio: add-on
+`#EXT-X-ENDLIST` when the job is done. "Sample" on the dashboard = the
+newest finished chunk on the full player (picture + dub), from its first
+second to its last (`hls/<job>/sample/<chunk>.m3u8`, audio only, stays
+for other clients). Tested in a headless Chromium
+(`pkgs/dubbing/tests/browser_check.py`, in `checks.dubbing`: seeks across
+chunks, track switch, sample); post-deploy, the same script runs against
+som through an ssh tunnel to `ui.sock` (see its docstring). Nuvio/Stremio: add-on
 `/dub/addon/<token>/manifest.json`, a stream "Thai dub (AI) – 37% done"
 per job linked to a Stremio video, pointing at a dub-only master (video +
 dub audio, one rendition).
