@@ -349,3 +349,93 @@ class Addresses(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(g2.DB.close)
         self.assertEqual(g2.resolve("alice+old@new.test")[0], "alice-bot")
         self.assertEqual([a["address"] for a in g2.aliases("alice-bot")], ["alice+old@new.test"])
+
+
+class Sending(unittest.IsolatedAsyncioTestCase):  # noqa: D101
+    """The send policy, with the submission and IMAP calls stubbed."""
+
+    def setUp(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (state / "raw").mkdir()
+        config = state / "config.json"
+        config.write_text(json.dumps({
+            "domain": "new.test", "domains": ["new.test", "agents.test"], "sendDomains": ["new.test"],
+            "hostname": AUTHSERV, "stateDir": str(state), "ownerOrigin": "https://owner.agents.test",
+            "submission": {"host": "127.0.0.1", "port": 587}, "imap": {"master": "mailgate"},
+            "agents": {"alice": {"owners": ["dave"], "addresses": ["al"], "allowlist": ["boss@known.test"]},
+                       "bob": {"owners": ["dave"]}},
+            "limits": {
+                "messageBytes": 1048576, "quarantineKeepBytes": 1048576,
+                "quarantineMessages": 50, "quarantineBytes": 1048576,
+                "quarantineSourceMessages": 50, "quarantineSourceBytes": 1048576,
+                "quarantineDays": 14, "activeAliases": 20, "aliasesPerDay": 20, "summaryQueue": 10,
+                "workerMemoryBytes": 671088640, "workerSeconds": 10, "attachmentBytes": 1048576,
+                "sendPerAgentDay": 4, "sendNewRecipientsPerAgentDay": 2, "sendRecipientsPerMessage": 3,
+                "sendTotalDay": 5, "sendBodyChars": 1000,
+            },
+        }))
+        spec = importlib.util.spec_from_file_location("mailgate", Path(__file__).with_name("mailgate.py"))
+        assert spec is not None and spec.loader is not None
+        self.gate = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, MAILGATE_CONFIG=str(config)):
+            spec.loader.exec_module(self.gate)
+        self.addCleanup(self.gate.DB.close)
+        self.submit = self.enterContext(mock.patch.object(self.gate, "submit", return_value=[]))
+        self.enterContext(mock.patch.object(self.gate, "imap_append_sent"))
+
+    async def send(self, agent="alice", **req):
+        req.setdefault("subject", "hi")
+        req.setdefault("body", "hello")
+        return await self.gate.send_mail(agent, req)
+
+    async def test_from_only_own_addresses_and_envelope_is_primary(self):
+        g = self.gate
+        r = await self.send(to=["boss@known.test"])
+        self.assertEqual(r["from"], "al@new.test")
+        envelope, rcpts, data, agent = self.submit.call_args.args
+        self.assertEqual((envelope, rcpts, agent), ("al@new.test", ["boss@known.test"], "alice"))
+        g.alias_create("alice", "shop", False, None, "", "agent")
+        for frm in ("al+shop@new.test", "alice+shop@new.test", "alice@new.test"):
+            await self.send(to=["boss@known.test"], **{"from": frm})
+            self.assertEqual(self.submit.call_args.args[0], "al@new.test")
+            self.assertIn(f"From: {frm}".encode(), self.submit.call_args.args[2])
+        for bad in ("bob@new.test", "al@agents.test", "boss@known.test", "al+other@new.test"):
+            with self.assertRaisesRegex(g.ApiError, "own addresses"):
+                await self.send(to=["boss@known.test"], **{"from": bad})
+
+    async def test_no_header_injection(self):
+        g = self.gate
+        for to in ("a@x.test\nBcc: v@x.test", "a@x.test, v@x.test", "<a@x.test>", "a b@x.test"):
+            with self.assertRaisesRegex(g.ApiError, "plain email address"):
+                await self.send(to=[to])
+        await self.send(to=["boss@known.test"], subject="Order\r\nBcc: victim@x.test")
+        data = self.submit.call_args.args[2]
+        head = data.split(b"\r\n\r\n", 1)[0]
+        self.assertNotIn(b"\r\nBcc:", head)
+        self.assertEqual(self.submit.call_args.args[1], ["boss@known.test"])
+
+    async def test_caps(self):
+        g = self.gate
+        await self.send(to=["n1@x.test"])
+        await self.send(to=["n2@x.test"])
+        with self.assertRaisesRegex(g.ApiError, "new recipients"):
+            await self.send(to=["n3@x.test"])
+        with self.assertRaisesRegex(g.ApiError, "recipients per message"):
+            await self.send(to=["n1@x.test", "n2@x.test", "boss@known.test"], cc=["a@x.test"])
+        await self.send(to=["n1@x.test"])  # known now
+        await self.send(to=["boss@known.test"])
+        with self.assertRaisesRegex(g.ApiError, "daily limit"):
+            await self.send(to=["boss@known.test"])
+        await self.send("bob", to=["n1@x.test"])
+        with self.assertRaisesRegex(g.ApiError, "host's daily"):
+            await self.send("bob", to=["n1@x.test"])
+        self.assertEqual(self.submit.call_count, 5)
+
+    async def test_no_mail_to_local_mailboxes(self):
+        with self.assertRaisesRegex(self.gate.ApiError, "mailbox on this host"):
+            await self.send(to=["bob@agents.test"])
+
+    async def test_off_without_send_domains(self):
+        self.gate.CFG["sendDomains"] = []
+        with self.assertRaisesRegex(self.gate.ApiError, "only receives"):
+            await self.send(to=["boss@known.test"])

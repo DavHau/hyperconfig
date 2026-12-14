@@ -1,4 +1,5 @@
-# Receive-only email for the agents (services.hyperhermes.agents):
+# Email for the agents (services.hyperhermes.agents), receive-only unless
+# `sending` is on:
 # <address>@<mail.domain>, Stalwart as MX, mailgate as sanitizer, quarantine,
 # allowlist and alias registry. Public deployments only (asserted): the MX
 # takes mail from the internet, and the owner page (./owner-page.nix) sits
@@ -51,10 +52,22 @@
 # only Stalwart and root dial LMTP and the hook, only root dials the MX from
 # this host (local users cannot inject mail; agents cannot reach it through
 # the forwarded public address either, `mxAddresses`), only the agents,
-# mailgate and root dial IMAP, and nobody but root reaches 587 (submission,
-# which nothing serves; should anything ever listen there, agents still
-# cannot send through it). Stalwart may open no connection off this host
-# except DNS; mailgate only DNS and the summariser's port.
+# mailgate and root dial IMAP, and only mailgate and root reach 587
+# (submission; served only with `sending`). No mailbox uid may open any
+# 25/tcp connection off the host. Stalwart may open no connection off this
+# host except DNS, and with `sending` 25/tcp over IPv4; mailgate only DNS
+# and the summariser's port.
+#
+# Sending (`sending.enable`): `mailgate send` / `mailgate reply <id>` on
+# the agent socket. mailgate builds a plain-text message (From one of the
+# agent's own addresses or tag aliases, threading headers for replies, no
+# header the agent writes verbatim), applies the recipient policy and caps
+# (mailgate.py, "sending"), submits it on 127.0.0.1:587 logged in as that
+# mailbox with the master secret (Stalwart again requires the envelope
+# sender to be one of the mailbox's addresses), copies it to the agent's
+# Sent folder and lists it on the owner page. Stalwart signs it with the
+# sending domain's DKIM key and delivers it to the recipient's MX itself:
+# the only route off the host, for mail from the submission listener only.
 #
 # DNS: the mail domain is usually not exposure.domain (agent-controlled),
 # and these records are not in exposure.dnsRecords; the deployment's zone
@@ -66,8 +79,9 @@
 #   <hostname>             TXT   "v=spf1 -all"
 #   _dmarc.<domain>        TXT   "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s"
 #   *._domainkey.<domain>  TXT   "v=DKIM1; p="   (no key is valid)
-# and a PTR for the address to <hostname> if its provider allows one
-# (senders may score a missing or mismatching PTR).
+# A sending domain publishes `sending.dnsRecords` instead (its SPF, DKIM
+# key and DMARC), and the sending address needs a PTR naming
+# `sending.ehloHostname`: the big receivers refuse mail without one.
 {
   config,
   lib,
@@ -118,8 +132,13 @@ let
   lmtpPort = 24;
   hookPort = 226;
   imapPort = 143;
-  # Submission. Nothing listens and the firewall refuses everyone but root.
+  # Submission, on loopback for mailgate alone (the gate admits mailgate
+  # and root): agents send through mailgate's socket, never through SMTP.
   closedSmtpPort = 587;
+  send = cfg.sending;
+  sendDomains = if send.enable then send.domains else [ ];
+  # A Stalwart config id (no dots: they separate its keys).
+  dkimKey = d: "dkim-${lib.replaceStrings [ "." ] [ "-" ] d}";
   stalwartUser = config.services.stalwart.user;
   credDir = "/run/credentials/stalwart.service";
   # Each agent's own copy of its IMAP password (mailgate-imap-passwords).
@@ -196,6 +215,11 @@ let
       inherit (cfg) domain hostname limits;
       inherit domains;
       reserved = cfg.reservedLocalParts;
+      inherit sendDomains;
+      submission = {
+        host = "127.0.0.1";
+        port = closedSmtpPort;
+      };
       stateDir = "/var/lib/mailgate";
       imap = {
         host = "127.0.0.1";
@@ -269,13 +293,26 @@ let
     gate ${toString lmtpPort} ${stalwartUser}
     gate ${toString hookPort} ${stalwartUser}
     gate 25
-    gate ${toString closedSmtpPort}
+    gate ${toString closedSmtpPort}${lib.optionalString send.enable " mailgate"}
     gate ${toString imapPort} mailgate ${lib.concatStringsSep " " (lib.attrNames mailboxes)}
   '';
 
   # When the MX's public address belongs to another host that forwards it
   # here, this host's own traffic to it leaves over the uplink and comes
   # back like any internet sender's, past the loopback gate on 25.
+  # Agents never speak SMTP to anyone (their mail goes through mailgate):
+  # 25/tcp out is refused for every mailbox uid, any address. With a
+  # sending source address (a tunnel another host masquerades), only
+  # Stalwart may send to 25 from it.
+  noAgentSmtp =
+    lib.concatMapStrings (agent: ''
+      for ipt in iptables ip6tables; do
+        $ipt -w -A mailgate-smtp-out -p tcp -m owner --uid-owner ${agent} -j REJECT --reject-with tcp-reset
+      done
+    '') (lib.attrNames mailboxes)
+    + lib.optionalString (send.enable && send.sourceAddress != null) ''
+      iptables -w -A mailgate-smtp-out -p tcp -s ${send.sourceAddress} -m owner ! --uid-owner ${stalwartUser} -j REJECT --reject-with tcp-reset
+    '';
   mxHairpin = lib.concatMapStrings (
     addr:
     lib.concatMapStrings (agent: ''
@@ -286,7 +323,34 @@ let
   skill = import ../../lib/agent-skill.nix pkgs {
     name = "mailgate";
     src = pkgs.writeTextDir "SKILL.md" (
-      builtins.replaceStrings [ "@DOMAIN@" "@INBOX_DAYS@" ] [ cfg.domain (toString cfg.limits.inboxDays) ]
+      builtins.replaceStrings
+        [
+          "@SEND_SECTION@"
+          "@SEND_DESC@"
+          "@SEND_INTRO@"
+          "@SEND_HOW@"
+          "@DOMAIN@"
+          "@INBOX_DAYS@"
+          "@SEND_PER_DAY@"
+          "@SEND_NEW_PER_DAY@"
+          "@SEND_PER_MESSAGE@"
+        ]
+        [
+          (if send.enable then builtins.readFile ./skill/sending.md else "")
+          (if send.enable then "sending and replying (`mailgate send`, `mailgate reply`), " else "receive-only: ")
+          (
+            if send.enable then
+              "You can also send and reply (`mailgate send`, `mailgate reply`, below)."
+            else
+              "It only **receives**. Nothing can be sent from it, and there is no other way to send mail."
+          )
+          (if send.enable then "send with `mailgate send` / `mailgate reply`" else "your address has no outgoing server")
+          cfg.domain
+          (toString cfg.limits.inboxDays)
+          (toString cfg.limits.sendPerAgentDay)
+          (toString cfg.limits.sendNewRecipientsPerAgentDay)
+          (toString cfg.limits.sendRecipientsPerMessage)
+        ]
         (builtins.readFile ./skill/SKILL.md)
     );
   };
@@ -478,6 +542,64 @@ in
         '';
       };
 
+      sending = {
+        enable = mkEnableOption ''
+          sending for the agents: `mailgate send` / `mailgate reply` From the
+          agent's own address, DKIM-signed by Stalwart and delivered by it
+          straight to the recipients' MX (25/tcp, IPv4), within the limits
+          `send*`. Needs a PTR for the sending address and SPF/DKIM/DMARC
+          records (`dnsRecords`)
+        '';
+        domains = mkOption {
+          type = types.listOf domainType;
+          default = [ cfg.domain ];
+          defaultText = literalExpression "[ mail.domain ]";
+          description = "Domains agents send From (each needs its DKIM key in `dkimKeyFiles` and the records in `dnsRecords`).";
+        };
+        dkimSelector = mkOption {
+          type = types.strMatching "[a-z0-9-]+";
+          default = "mailgate";
+          description = "DKIM selector of the signing keys.";
+        };
+        dkimKeyFiles = mkOption {
+          type = types.attrsOf types.str;
+          default = { };
+          description = "Domain -> runtime path of its RSA private key (PEM); nixosModules.clan fills it from the generator `mailgate-dkim-<domain>`.";
+        };
+        dkimPublicKeys = mkOption {
+          type = types.attrsOf types.str;
+          default = { };
+          description = "Domain -> the base64 DER public key published under <selector>._domainkey.<domain> (`dnsRecords`).";
+        };
+        sourceAddress = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "10.99.0.2";
+          description = ''
+            Local IPv4 address Stalwart sends from (e.g. a tunnel address whose
+            traffic another host masquerades as its public address). Null:
+            the host's own route.
+          '';
+        };
+        ehloHostname = mkOption {
+          type = types.str;
+          default = cfg.hostname;
+          defaultText = literalExpression "mail.hostname";
+          description = "EHLO name of outgoing connections; the PTR of the public sending address should name it.";
+        };
+        spf = mkOption {
+          type = types.str;
+          default = "v=spf1 ip4:${lib.concatStringsSep " ip4:" cfg.mxAddresses} -all";
+          defaultText = literalExpression ''"v=spf1 ip4:<mxAddresses> -all"'';
+          description = "SPF record of each sending domain (`dnsRecords`); a domain that others send for too keeps its own record by hand.";
+        };
+        dnsRecords = mkOption {
+          type = types.attrsOf (types.attrsOf types.str);
+          readOnly = true;
+          description = "The SPF, DKIM and DMARC records the sending domains need: name -> type -> value.";
+        };
+      };
+
       mxAddresses = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -524,6 +646,11 @@ in
           aliasesPerDay = limit 20 "Per agent: aliases created per day.";
           summariesPerAgentDay = limit 50 "Per agent: summaries per day.";
           summariesPerDay = limit 300 "Summaries per day in total (not counting on-demand ones).";
+          sendPerAgentDay = limit 30 "Per agent: messages sent per 24 hours.";
+          sendNewRecipientsPerAgentDay = limit 5 "Per agent: recipients per 24 hours that are on neither its allowlist, nor senders of its INBOX mail, nor written to before.";
+          sendRecipientsPerMessage = limit 5 "Recipients (To and Cc) per sent message.";
+          sendTotalDay = limit 200 "Messages sent per 24 hours by all agents together.";
+          sendBodyChars = limit 50000 "Characters of a sent message's text.";
         };
 
       package = mkOption {
@@ -600,6 +727,27 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
+        # What the sending domains publish: SPF (the sending address), the
+        # DKIM key, and DMARC (strict alignment: our mail is signed by
+        # exactly the From domain and sent with it as envelope sender); and
+        # SPF for the EHLO name.
+        services.hyperhermes.mail.sending.dnsRecords = lib.optionalAttrs send.enable (
+          lib.foldl' lib.recursiveUpdate { ${send.ehloHostname}.TXT = send.spf; } (
+            map (
+              d:
+              {
+                ${d}.TXT = send.spf;
+                "_dmarc.${d}".TXT = "v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s";
+              }
+              # Only once the key exists: an empty p= would revoke it.
+              // lib.optionalAttrs ((send.dkimPublicKeys.${d} or "") != "") {
+                "${send.dkimSelector}._domainkey.${d}".TXT = "v=DKIM1; k=rsa; p=${send.dkimPublicKeys.${d}}";
+              }
+            ) sendDomains
+          )
+        );
+      }
+      {
         assertions = [
           {
             assertion = lib.all (m: m.allowDomains || !lib.any (lib.hasPrefix "@") m.allowlist) (
@@ -665,6 +813,11 @@ in
           {
             assertion = duplicateLocals == [ ];
             message = "services.hyperhermes.mail: these local parts are claimed by two mailboxes, or by a mailbox and reservedLocalParts: ${lib.concatStringsSep ", " duplicateLocals}.";
+          }
+          {
+            assertion =
+              send.enable -> send.domains != [ ] && lib.all (d: lib.elem d domains && send.dkimKeyFiles ? ${d}) send.domains;
+            message = "services.hyperhermes.mail.sending: every sending domain must be a mail domain and have dkimKeyFiles.<domain> (nixosModules.clan sets it).";
           }
           {
             assertion = lib.allUnique domains && !lib.elem cfg.domain cfg.aliasDomains;
@@ -740,6 +893,9 @@ in
             lmtp = cfg.secrets.lmtp;
           }
           // lib.mapAttrs' (name: m: lib.nameValuePair "imap-${name}" m.passwordFile) mailboxes
+          // lib.mapAttrs' (d: f: lib.nameValuePair (dkimKey d) f) (
+            lib.filterAttrs (d: _: lib.elem d sendDomains) send.dkimKeyFiles
+          )
           // lib.optionalAttrs (cfg.tls != null) {
             tls-cert = cfg.tls.certFile;
             tls-key = cfg.tls.keyFile;
@@ -747,8 +903,8 @@ in
           settings = {
             server.hostname = cfg.hostname;
             # IPv4 only (the public address is a router's, forwarded); IMAP on
-            # loopback. No submission and no HTTP listener: no relay for
-            # anyone and no management API or JMAP at all.
+            # loopback; submission (sending on) on loopback for mailgate only.
+            # No HTTP listener: no management API or JMAP at all.
             server.listener = {
               smtp = {
                 bind = [ "0.0.0.0:25" ];
@@ -757,6 +913,14 @@ in
               imap = {
                 bind = [ "127.0.0.1:${toString imapPort}" ];
                 protocol = "imap";
+              };
+            }
+            // lib.optionalAttrs send.enable {
+              # mailgate's alone (the loopback gate), logged in as one mailbox
+              # with the master secret.
+              submission = {
+                bind = [ "127.0.0.1:${toString closedSmtpPort}" ];
+                protocol = "smtp";
               };
             };
             server.tls = lib.mkIf (cfg.tls != null) {
@@ -801,16 +965,53 @@ in
                   "if" = lib.concatMapStringsSep " || " (d: "rcpt_domain == '${d}'") domains;
                   "then" = true;
                 }
-                { "else" = false; }
-              ];
+              ]
+              ++ lib.optional send.enable {
+                "if" = "listener == 'submission' && !is_empty(authenticated_as)";
+                "then" = true;
+              }
+              ++ [ { "else" = false; } ];
               max-recipients = cfg.limits.maxRecipients;
             };
             # MAIL: the hook also refuses MAIL FROM and EHLO values outside a
             # dot-atom/hostname grammar. Stalwart copies both verbatim into
             # its Authentication-Results (smtp.mailfrom=, smtp.helo=, the SPF
             # comment), which mailgate then reads.
+            # Authentication only on the submission listener (the master
+            # login); the MX offers none. The envelope sender must be one of
+            # the mailbox's own addresses (Stalwart's default, stated).
+            session.auth = {
+              mechanisms = [
+                {
+                  "if" = if send.enable then "listener == 'submission'" else "false";
+                  "then" = "[plain]";
+                }
+                { "else" = false; }
+              ];
+              directory = [
+                {
+                  "if" = if send.enable then "listener == 'submission'" else "false";
+                  "then" = "'agents'";
+                }
+                { "else" = false; }
+              ];
+              require = [
+                {
+                  "if" = "listener == 'submission'";
+                  "then" = true;
+                }
+                { "else" = false; }
+              ];
+              must-match-sender = true;
+            };
             session.hook.mailgate = {
-              enable = true;
+              enable = [
+                {
+                  "if" = "listener == 'smtp'";
+                  "then" = true;
+                }
+                { "else" = false; }
+              ];
               url = "http://127.0.0.1:${toString hookPort}/hook";
               stages = [
                 "mail"
@@ -828,8 +1029,23 @@ in
               spam-filter = false;
               # mailgate trusts only this header (the first one, carrying
               # this host's authserv-id); Stalwart's default, stated here so
-              # no default change can drop it.
-              add-headers.auth-results = true;
+              # no default change can drop it. Not on our own outgoing mail
+              # (submission): nothing is verified there, and receivers need
+              # no "none" from us.
+              add-headers.auth-results = [
+                {
+                  "if" = "listener == 'submission'";
+                  "then" = false;
+                }
+                { "else" = true; }
+              ];
+              add-headers.received = [
+                {
+                  "if" = "listener == 'submission'";
+                  "then" = false;
+                }
+                { "else" = true; }
+              ];
             };
             # Anyone on the internet can send here; these keep one sender
             # from filling Stalwart's queue and mailgate's disk. Every key
@@ -879,12 +1095,62 @@ in
             # Mail whose sender's domain asks for p=reject and fails DMARC is
             # refused during the SMTP session; any other failure still lands
             # in quarantine (mailgate requires dmarc=pass for the INBOX).
-            auth.dmarc.verify = "strict";
+            # On the submission listener (mailgate, our own outgoing mail,
+            # signed only after this check) nothing is verified.
+            auth.dmarc.verify = [
+              {
+                "if" = "listener == 'submission'";
+                "then" = "disable";
+              }
+              { "else" = "strict"; }
+            ];
+            auth.dkim.verify = [
+              {
+                "if" = "listener == 'submission'";
+                "then" = "disable";
+              }
+              { "else" = "relaxed"; }
+            ];
 
-            # Every message, DSNs and reports included, goes to mailgate:
-            # there is no route off this host.
-            queue.strategy.route = "'mailgate'";
-            queue.strategy.tls = "'local'";
+            # Every message goes to mailgate, DSNs and reports included,
+            # except an agent's own mail from the submission listener to an
+            # outside recipient (sending on): that one goes to the
+            # recipient's MX. Nothing else has a route off this host.
+            queue.strategy.route =
+              if send.enable then
+                [
+                  {
+                    "if" = lib.concatMapStringsSep " || " (d: "rcpt_domain == '${d}'") domains;
+                    "then" = "'mailgate'";
+                  }
+                  {
+                    # mailgate's submissions only: authenticated and From a
+                    # sending domain (not any other locally made mail).
+                    "if" =
+                      "source == 'authenticated' && ("
+                      + lib.concatMapStringsSep " || " (d: "sender_domain == '${d}'") sendDomains
+                      + ")";
+                    "then" = "'mx'";
+                  }
+                  { "else" = "'mailgate'"; }
+                ]
+              else
+                "'mailgate'";
+            queue.strategy.tls =
+              if send.enable then
+                [
+                  {
+                    "if" = lib.concatMapStringsSep " || " (d: "rcpt_domain == '${d}'") domains;
+                    "then" = "'local'";
+                  }
+                  {
+                    "if" = "source == 'authenticated'";
+                    "then" = "'remote'";
+                  }
+                  { "else" = "'local'"; }
+                ]
+              else
+                "'local'";
             queue.route.mailgate = {
               type = "relay";
               # A name, not an IP literal: Stalwart passes the relay address
@@ -900,6 +1166,78 @@ in
                 secret = "%{file:${credDir}/lmtp}%";
               };
             };
+            # To the internet: STARTTLS when offered (most MX certificates
+            # do not match their names, so no hard requirement); no MTA-STS
+            # or DANE lookups (Stalwart may reach DNS and 25 only).
+            queue.tls.remote = lib.mkIf send.enable {
+              dane = "disable";
+              mta-sts = "disable";
+              starttls = "optional";
+              allow-invalid-certs = true;
+            };
+            queue.route.mx = lib.mkIf send.enable {
+              type = "mx";
+              ip-lookup = "ipv4_only";
+              limits.mx = 5;
+              limits.multihomed = 2;
+            };
+            queue.strategy.connection = lib.mkIf send.enable [
+              {
+                "if" =
+                  "source == 'authenticated' && !("
+                  + lib.concatMapStringsSep " || " (d: "rcpt_domain == '${d}'") domains
+                  + ")";
+                "then" = "'out'";
+              }
+              { "else" = "'default'"; }
+            ];
+            queue.connection.out = lib.mkIf send.enable (
+              {
+                ehlo-hostname = send.ehloHostname;
+                timeout.connect = "1m";
+              }
+              // lib.optionalAttrs (send.sourceAddress != null) {
+                source-ips = [ send.sourceAddress ];
+              }
+            );
+            # The agents' own mail: per sender domain one key, signed for that
+            # domain only; nothing else is signed.
+            auth.dkim.sign =
+              if send.enable then
+                map (d: {
+                  "if" = "listener == 'submission' && sender_domain == '${d}'";
+                  "then" = "['${dkimKey d}']";
+                }) sendDomains
+                ++ [ { "else" = false; } ]
+              else
+                false;
+            signature = lib.mkIf send.enable (
+              lib.listToAttrs (
+                map (
+                  d:
+                  lib.nameValuePair (dkimKey d) {
+                    algorithm = "rsa-sha256";
+                    domain = d;
+                    selector = send.dkimSelector;
+                    private-key = "%{file:${credDir}/${dkimKey d}}%";
+                    headers = [
+                      "From"
+                      "To"
+                      "Cc"
+                      "Subject"
+                      "Date"
+                      "Message-ID"
+                      "In-Reply-To"
+                      "References"
+                      "MIME-Version"
+                      "Content-Type"
+                      "Content-Transfer-Encoding"
+                    ];
+                    canonicalization = "relaxed/relaxed";
+                  }
+                ) sendDomains
+              )
+            );
             queue.tls.local = {
               dane = "disable";
               mta-sts = "disable";
@@ -1035,6 +1373,11 @@ in
             done
             iptables -w -N mailgate-mx 2>/dev/null || true
             iptables -w -F mailgate-mx
+            for ipt in iptables ip6tables; do
+              $ipt -w -N mailgate-smtp-out 2>/dev/null || true
+              $ipt -w -F mailgate-smtp-out
+            done
+            ${noAgentSmtp}
             ${gates}
             ${mxHairpin}
             for ipt in iptables ip6tables; do
@@ -1044,10 +1387,18 @@ in
             iptables -w -C OUTPUT -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-mx 2>/dev/null \
               || iptables -w -I OUTPUT -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-mx
             for ipt in iptables ip6tables; do
+              $ipt -w -C OUTPUT ! -o lo -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-smtp-out 2>/dev/null \
+                || $ipt -w -I OUTPUT ! -o lo -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-smtp-out
+            done
+            for ipt in iptables ip6tables; do
               $ipt -w -A mailgate-egress -o lo -j RETURN
               $ipt -w -A mailgate-egress -p udp --dport 53 -j RETURN
               $ipt -w -A mailgate-egress -p tcp --dport 53 -j RETURN
               $ipt -w -A mailgate-egress -m owner --uid-owner mailgate -p tcp --dport ${toString cfg.summarizer.egressPort} -j RETURN
+              ${lib.optionalString send.enable ''
+                # Sending on: Stalwart to the recipients' MX (25/tcp), IPv4 only.
+                [ "$ipt" = iptables ] && $ipt -w -A mailgate-egress -m owner --uid-owner ${stalwartUser} -p tcp --dport 25 -j RETURN
+              ''}
               $ipt -w -A mailgate-egress -j REJECT
               for u in ${stalwartUser} mailgate; do
                 $ipt -w -C OUTPUT -m owner --uid-owner $u -m conntrack --ctstate NEW -j mailgate-egress 2>/dev/null \
@@ -1056,6 +1407,11 @@ in
             done
           '';
           preStop = ''
+            for ipt in iptables ip6tables; do
+              $ipt -w -D OUTPUT ! -o lo -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-smtp-out 2>/dev/null || true
+              $ipt -w -F mailgate-smtp-out 2>/dev/null || true
+              $ipt -w -X mailgate-smtp-out 2>/dev/null || true
+            done
             iptables -w -D OUTPUT -p tcp --dport 25 -m conntrack --ctstate NEW -j mailgate-mx 2>/dev/null || true
             iptables -w -F mailgate-mx 2>/dev/null || true
             iptables -w -X mailgate-mx 2>/dev/null || true

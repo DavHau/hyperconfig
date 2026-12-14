@@ -46,6 +46,7 @@
   services.hyperhermes.publish.legacyFrontDoorPorts = true;
   hyper.porkbunRecords.records = lib.mkMerge (
     map (r: { ${r.name}.${r.type} = r.value; }) config.services.hyperhermes.exposure.dnsRecords
+    ++ [ config.services.hyperhermes.mail.sending.dnsRecords ]
   );
 
   # Receive-only mail for every agent in ./hermes-agents.nix at
@@ -78,6 +79,16 @@
       "dave"
     ];
     smtpInterfaces = [ "wg-v4fwd" ];
+    # Agents send and reply from their primary address. Stalwart delivers
+    # from the tunnel address, which sgp masquerades as 38.89.142.76 for
+    # 25/tcp only (../../modules/nixos/ipv4-forward.nix, outboundTcpPorts):
+    # som's own uplink is a residential address no receiver accepts mail
+    # from. Big receivers also want a PTR 38.89.142.76 -> mail.agents.davhau.com
+    # (set at sgp's provider).
+    sending = {
+      enable = true;
+      sourceAddress = config.hyper.ipv4Forward.backendAddress;
+    };
     # sgp's address, forwarded here: agents must not reach the MX through
     # it as internet senders.
     mxAddresses = [ "38.89.142.76" ];

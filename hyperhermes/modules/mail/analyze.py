@@ -9,6 +9,7 @@ on stdin, then the raw message until EOF; one JSON answer on stdout.
   {"op": "attachment", "index": n}                   -> {name, type, data(b64)}
   {"op": "read"}                                     -> sanitize.reading()
   {"op": "owner-read"}                               -> sanitize.owner_reading()
+  {"op": "reply-meta"}                               -> sanitize.reply_meta()
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ def main() -> None:
         out = sanitize.reading(msg)
     elif req["op"] == "owner-read":
         out = sanitize.owner_reading(msg)
+    elif req["op"] == "reply-meta":
+        out = sanitize.reply_meta(msg)
     else:
         raise SystemExit(f"unknown op {req['op']!r}")
     sys.stdout.write(json.dumps(out, ensure_ascii=False))

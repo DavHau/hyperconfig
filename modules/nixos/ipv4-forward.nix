@@ -23,6 +23,11 @@
 #   container's MSS (from a 1500 veth) is clamped to the tunnel on the way
 #   out, as the gateway does for its side. ./ipv4-forward-slots-test checks
 #   that return path (checks.ipv4-forward-slots).
+# outbound (`outboundTcpPorts`): connections the backend opens from its
+#   tunnel address (a service binding it, e.g. a mail server delivering on
+#   25/tcp) leave through the tunnel (the source rule above) and the gateway
+#   masquerades them as its public address, for those destination ports
+#   only. The backend decides which of its users may use that source.
 {
   config,
   lib,
@@ -82,6 +87,12 @@ in
       readOnly = true;
       default = returnMarkInt;
       description = "fwmark bit the backend gives forwarded connections' return traffic (other mark users check against it).";
+    };
+    outboundTcpPorts = lib.mkOption {
+      type = lib.types.listOf lib.types.port;
+      default = [ ];
+      example = [ 25 ];
+      description = "Gateway: destination ports the backend may reach from its tunnel address, masqueraded as the public IPv4.";
     };
     backendAddress = lib.mkOption {
       type = lib.types.str;
@@ -160,6 +171,21 @@ in
             type filter hook forward priority mangle; policy accept;
             oifname "${interface}" tcp flags syn tcp option maxseg size set rt mtu
             iifname "${interface}" tcp flags syn tcp option maxseg size set rt mtu
+          }
+        ''
+        + lib.optionalString (cfg.outboundTcpPorts != [ ]) ''
+
+          # The backend's own outbound connections on these ports, as the
+          # public address; everything else it sends into the tunnel from
+          # its address is dropped here.
+          chain outbound-filter {
+            type filter hook forward priority filter; policy accept;
+            iifname "${interface}" ip saddr ${backendAddress} ct state new tcp dport { ${lib.concatMapStringsSep ", " toString cfg.outboundTcpPorts} } accept
+            iifname "${interface}" ip saddr ${backendAddress} ct state { new, invalid } drop
+          }
+          chain outbound-nat {
+            type nat hook postrouting priority srcnat; policy accept;
+            iifname "${interface}" ip saddr ${backendAddress} oifname != "${interface}" tcp dport { ${lib.concatMapStringsSep ", " toString cfg.outboundTcpPorts} } snat to ${publicIPv4}
           }
         '';
       };

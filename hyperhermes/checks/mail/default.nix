@@ -45,6 +45,9 @@ let
     quarantineBytes = 16777216;
     quarantineSourceMessages = 8;
     quarantineSourceBytes = 6291456;
+    sendPerAgentDay = 6;
+    sendNewRecipientsPerAgentDay = 2;
+    sendRecipientsPerMessage = 3;
   };
 
   cert = pkgs.runCommand "mx-cert" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -489,6 +492,113 @@ let
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
   '';
 
+  # The recipients' MX for the agents' outgoing mail: an SMTP sink that
+  # keeps every message with its envelope (one file each, JSON).
+  smtpSink = pkgs.writeText "smtp-sink.py" ''
+    import asyncio, json, os, sys
+    out = sys.argv[1]
+    os.makedirs(out, exist_ok=True)
+    n = 0
+
+    async def session(r, w):
+        global n
+        def say(line):
+            w.write(line.encode() + b"\r\n")
+        say("220 mx.outside.test ESMTP sink")
+        frm, rcpts, peer = None, [], w.get_extra_info("peername")[0]
+        while True:
+            line = await r.readline()
+            if not line:
+                break
+            cmd = line.decode("utf-8", "replace").strip()
+            up = cmd.upper()
+            if up.startswith(("EHLO", "HELO")):
+                say("250-mx.outside.test")
+                say("250 8BITMIME")
+                helo = cmd[5:]
+            elif up.startswith("MAIL FROM:"):
+                frm, rcpts = cmd[10:].split()[0].strip("<>"), []
+                say("250 OK")
+            elif up.startswith("RCPT TO:"):
+                rcpts.append(cmd[8:].split()[0].strip("<>"))
+                say("250 OK")
+            elif up == "DATA":
+                say("354 go")
+                await w.drain()
+                data = b""
+                while True:
+                    l = await r.readline()
+                    if l in (b".\r\n", b".\n") or not l:
+                        break
+                    data += l[1:] if l.startswith(b".") else l
+                n += 1
+                with open(f"{out}/{n:04d}.json", "w") as f:
+                    json.dump({"from": frm, "rcpts": rcpts, "peer": peer, "helo": helo,
+                               "data": data.decode("utf-8", "replace")}, f)
+                say("250 queued")
+            elif up == "QUIT":
+                say("221 bye")
+                await w.drain()
+                break
+            else:
+                say("250 OK")
+            await w.drain()
+        w.close()
+
+    async def main():
+        srv = await asyncio.start_server(session, "0.0.0.0", 25)
+        await srv.serve_forever()
+
+    asyncio.run(main())
+  '';
+  # Checks a delivered message's DKIM signature against the key published
+  # for it (the test's DNS, given as a file): exit 0 iff it verifies.
+  dkimVerify = pkgs.writeText "dkim-verify.py" ''
+    import dkim, json, sys
+    msg = json.load(open(sys.argv[1]))["data"].encode()
+    pub = open(sys.argv[2]).read().strip()
+    def dns(name, timeout=5):
+        return ("v=DKIM1; k=rsa; p=" + pub).encode()
+    sys.exit(0 if dkim.verify(msg, dnsfunc=dns) else 1)
+  '';
+
+  # The sink's messages as one JSON list.
+  sinkDump = pkgs.writeText "sink-dump.py" ''
+    import glob, json
+    print(json.dumps([json.load(open(f)) for f in sorted(glob.glob("/tmp/sink/*.json"))]))
+  '';
+  # Subjects per IMAP folder of an agent's mailbox (its own password).
+  imapFolders = pkgs.writeText "imap-folders.py" ''
+    import email, imaplib, json, re, sys
+    user = sys.argv[1]
+    im = imaplib.IMAP4("127.0.0.1", 143)
+    im.login(user, open(f"/run/mailgate-imap/{user}/password").read().strip())
+    out = {}
+    for line in im.list()[1]:
+        name = re.match(rb'\((?:[^)]*)\) "[^"]*" (.+)$', line).group(1).decode().strip('"')
+        im.select('"' + name + '"', readonly=True)
+        ids = im.search(None, "ALL")[1][0].split()
+        out[name] = [str(email.message_from_bytes(im.fetch(i, "(RFC822.HEADER)")[1][0][1])["Subject"]) for i in ids]
+    print(json.dumps(out))
+  '';
+  # SMTP on the submission port, as root: [code of each step].
+  smtpProbe = pkgs.writeText "smtp-probe.py" ''
+    import json, smtplib, sys
+    user, mail_from = sys.argv[1], sys.argv[2]
+    s = smtplib.SMTP("127.0.0.1", 587, timeout=30)
+    s.ehlo("probe")
+    out = []
+    if user != "-":
+        try:
+            s.login(user, open(f"/etc/mailtest/imap-{user}").read().strip())
+            out.append(235)
+        except smtplib.SMTPException as e:
+            out.append(getattr(e, "smtp_code", 0))
+    out.append(s.mail(mail_from)[0])
+    out.append(s.rcpt("x@outside.test")[0])
+    print(json.dumps(out))
+  '';
+
   secret = name: value: {
     "mailtest/${name}" = {
       text = value;
@@ -538,7 +648,14 @@ pkgs.testers.runNixOSTest {
         no-resolv = true;
         local = [ "/test/" ];
         bogus-priv = true;
-        address = [ "/mail.${domain}/192.168.1.2" ];
+        address = [
+          "/mail.${domain}/192.168.1.2"
+          "/mx.outside.test/192.168.1.1"
+        ];
+        mx-host = [
+          "outside.test,mx.outside.test,10"
+          "trusted.test,mx.outside.test,10"
+        ];
         conf-file = "/run/dkim/dnsmasq.conf";
         txt-record = [
           ''trusted.test,"v=spf1 ip4:192.168.1.1 -all"''
@@ -557,9 +674,10 @@ pkgs.testers.runNixOSTest {
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 2525";
     };
     # Stands in for the MX's forwarded public address (F9).
+    # (also the recipients' MX for the agents' outgoing mail)
     systemd.services.fake-mx = {
       wantedBy = [ "multi-user.target" ];
-      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 -m http.server 25";
+      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${smtpSink} /tmp/sink";
     };
     systemd.services.stub-openai = {
       wantedBy = [ "multi-user.target" ];
@@ -684,6 +802,10 @@ pkgs.testers.runNixOSTest {
             certFile = "${cert}/cert.pem";
             keyFile = "${cert}/key.pem";
           };
+          sending = {
+            enable = true;
+            dkimKeyFiles.${domain} = "/run/mailtest-dkim/key.pem";
+          };
           summarizer = {
             enable = true;
             url = "http://192.168.1.1:8080/v1";
@@ -713,6 +835,25 @@ pkgs.testers.runNixOSTest {
       # alice's dashboard backend. The forward takes only a backend alice
       # runs.
       systemd.services.echo-dashboard = echoService "alice" aliceDashBackend;
+      # The sending domain's DKIM key, made at boot (a clan var on a real host).
+      systemd.services.mailtest-dkim = {
+        wantedBy = [ "multi-user.target" ];
+        before = [ "stalwart.service" ];
+        requiredBy = [ "stalwart.service" ];
+        path = [
+          pkgs.openssl
+          pkgs.coreutils
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          install -d -m 0700 /run/mailtest-dkim
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /run/mailtest-dkim/key.pem 2>/dev/null
+          openssl pkey -in /run/mailtest-dkim/key.pem -pubout -outform DER | base64 -w0 > /run/mailtest-dkim/pub
+        '';
+      };
 
       environment.systemPackages = [
         pkgs.curl
@@ -722,7 +863,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
-    import json, re, time
+    import email, json, re, time
 
     start_all()
     client.wait_for_unit("dnsmasq.service")
@@ -830,7 +971,9 @@ pkgs.testers.runNixOSTest {
         print(listen)
         assert "0.0.0.0:25" in listen and "127.0.0.1:143" in listen, listen
         assert not any(l.endswith(":25") and l.startswith("[") for l in listen), listen
-        assert not any(l.endswith(p) for l in listen for p in (":587", ":465", ":993", ":8080")), listen
+        assert not any(l.endswith(p) for l in listen for p in (":465", ":993", ":8080")), listen
+        # Submission (sending) on loopback only.
+        assert not any(l.endswith(":587") and not l.startswith("127.0.0.1") for l in listen), listen
         assert not any(l.endswith(":143") and not l.startswith("127.0.0.1") for l in listen), listen
 
     with subtest("unknown local parts are rejected at RCPT"):
@@ -1233,6 +1376,119 @@ pkgs.testers.runNixOSTest {
         server.fail("runuser -u stalwart -- python3 ${connect} 192.168.1.1 8080")
         server.fail("runuser -u mailgate -- python3 ${connect} 192.168.1.1 2525")
         server.succeed("runuser -u mailgate -- python3 ${connect} 192.168.1.1 8080")
+
+    def sink():
+        return json.loads(client.succeed("python3 ${sinkDump}"))
+
+    def wait_sink(n, timeout=120):
+        client.wait_until_succeeds(f"test $(find /tmp/sink -name '*.json' | wc -l) -ge {n}", timeout=timeout)
+        return sorted(sink(), key=lambda m: m["data"])
+
+    def sink_count():
+        return int(client.succeed("mkdir -p /tmp/sink; find /tmp/sink -name '*.json' | wc -l").strip())
+
+    with subtest("sending: a reply is threaded, From the agent's address, DKIM-signed, delivered by Stalwart"):
+        rc, st = mailgate("alice", "status")
+        assert rc == 0 and st["sending"]["from"] == "alice@${domain}", st
+        orig = server.succeed("grep -l '^Subject: Numbers' /var/lib/mailgate/raw/*.eml | head -1").strip()
+        orig_id = server.succeed(f"python3 -c 'import email,sys; print(email.message_from_binary_file(open(sys.argv[1],\"rb\"))[\"Message-ID\"])' {orig}").strip()
+        assert re.fullmatch(r"<[^<> ]+>", orig_id), orig_id
+        before = sink_count()
+        rc, r = mailgate("alice", f"reply {alice_mid} --body 'Thanks, received the numbers.'")
+        assert rc == 0, r
+        assert r["to"] == ["boss@trusted.test"] and r["from"] == "alice@${domain}" and r["subject"] == "Re: Numbers", r
+        client.wait_until_succeeds(f"test $(find /tmp/sink -name '*.json' | wc -l) -gt {before}", timeout=120)
+        m = [x for x in sink() if "Thanks, received the numbers." in x["data"]][0]
+        print(m["data"])
+        assert m["from"] == "alice@${domain}" and m["rcpts"] == ["boss@trusted.test"], m
+        assert m["peer"] == "192.168.1.2" and m["helo"] == "mail.${domain}", m
+        head = m["data"].split("\r\n\r\n", 1)[0]
+        hdr = email.message_from_string(m["data"])
+        unfold = lambda v: " ".join(str(v).split())
+        assert unfold(hdr["In-Reply-To"]) == orig_id and unfold(hdr["References"]) == orig_id, head
+        assert hdr["Subject"] == "Re: Numbers" and hdr["From"] == "alice@${domain}", head
+        dk = unfold(hdr["DKIM-Signature"])
+        assert "d=${domain};" in dk and "s=mailgate;" in dk, head
+        assert "Authentication-Results" not in hdr and "Received" not in hdr, head
+        # A local verifier, against the published key.
+        pub = server.succeed("cat /run/mailtest-dkim/pub").strip()
+        client.succeed(f"echo {pub} > /tmp/dkim.pub")
+        path = client.succeed("grep -l 'received the numbers' /tmp/sink/*.json").strip()
+        client.succeed(f"python3 ${dkimVerify} {path} /tmp/dkim.pub")
+        client.fail(f"echo AAAA > /tmp/bad.pub; python3 ${dkimVerify} {path} /tmp/bad.pub")
+        # The agent's Sent folder holds it, and the owner page lists it.
+        folders = json.loads(server.succeed("runuser -u alice -- python3 ${imapFolders} alice"))
+        print(folders)
+        assert any("Re: Numbers" in v for k, v in folders.items() if k != "INBOX"), folders
+        code, page = owner("alice-owner")
+        assert code == "200" and "<h3>Sent</h3>" in page and "Re: Numbers" in page and "boss@trusted.test" in page, page
+        rc, lst = mailgate("alice", "sent")
+        assert rc == 0 and lst[0]["subject"] == "Re: Numbers" and lst[0]["in_reply_to"] == alice_mid, lst
+
+    with subtest("sending: From only the agent's own addresses; no header injection; not to local mailboxes"):
+        rc, r = mailgate("alice", "send --to boss@trusted.test --subject x --body y --from bob@${domain}")
+        assert rc != 0 and "own addresses" in str(r), r
+        rc, r = mailgate("bob", "send --to boss@trusted.test --subject x --body y --from alice@${domain}")
+        assert rc != 0 and "own addresses" in str(r), r
+        rc, r = mailgate("alice", "send --to boss@trusted.test --subject x --body y --from boss@trusted.test")
+        assert rc != 0, r
+        rc, r = mailgate("alice", "send --to bob@${domain} --subject x --body y")
+        assert rc != 0 and "mailbox on this host" in str(r), r
+        rc, r = mailgate("alice", "send --to 'boss@trusted.test\nBcc: victim@outside.test' --subject x --body y")
+        assert rc != 0 and "plain email address" in str(r), r
+        before = sink_count()
+        # A tag alias of her own may be From; a smuggled header stays in the subject line.
+        rc, r = mailgate("alice", "send --to boss@trusted.test --from alice+shop@${domain} "
+                                  "--subject $'Order\\r\\nBcc: victim@outside.test' --body 'about my order'")
+        assert rc == 0 and r["from"] == "alice+shop@${domain}", r
+        client.wait_until_succeeds(f"test $(find /tmp/sink -name '*.json' | wc -l) -gt {before}", timeout=120)
+        m = [x for x in sink() if "about my order" in x["data"]][0]
+        head = m["data"].split("\r\n\r\n", 1)[0]
+        print(head)
+        assert m["from"] == "alice@${domain}" and m["rcpts"] == ["boss@trusted.test"], m
+        assert "From: alice+shop@${domain}" in head and "\r\nBcc:" not in head, head
+        assert "victim" not in json.dumps(m["rcpts"]), m
+
+    with subtest("sending: caps on new recipients, recipients per message and messages per day"):
+        # Sent so far: 2 (both to a known address).
+        rc, r = mailgate("alice", "send --to new1@outside.test --subject a --body b")
+        assert rc == 0 and r["new_recipients"] == ["new1@outside.test"], r
+        rc, r = mailgate("alice", "send --to boss@trusted.test --to new2@outside.test --to new3@outside.test --subject a --body b")
+        assert rc != 0 and "new recipients" in str(r), r
+        rc, r = mailgate("alice", "send --to boss@trusted.test --to a@outside.test --to b@outside.test --cc c@outside.test --subject a --body b")
+        assert rc != 0 and "recipients per message" in str(r), r
+        rc, r = mailgate("alice", "send --to new2@outside.test --subject a --body b")
+        assert rc == 0, r
+        # Written to before: no longer new.
+        rc, r = mailgate("alice", "send --to new1@outside.test --subject again --body b")
+        assert rc == 0 and r["new_recipients"] == [], r
+        rc, r = mailgate("alice", "send --to boss@trusted.test --subject six --body b")
+        assert rc == 0, r
+        rc, r = mailgate("alice", "send --to boss@trusted.test --subject seven --body b")
+        assert rc != 0 and "daily limit" in str(r), r
+        # bob's own budget is untouched.
+        rc, r = mailgate("bob", "send --to friend@trusted.test --subject hi --body b")
+        assert rc == 0 and r["from"] == "robert@${domain}", r
+        wait_sink(7)
+        assert not any("seven" in m["data"] for m in sink())
+        server.succeed("journalctl -u mailgate --no-pager | grep -q 'alice: sent .* to new1@outside.test (new: new1@outside.test)'")
+
+    with subtest("sending: no raw SMTP for agents, no relay for anyone else"):
+        # Agents: neither submission nor any 25 off the host (the sink is the MX).
+        for port in (587, 25):
+            server.fail(f"runuser -u alice -- python3 ${connect} 127.0.0.1 {port}")
+        server.fail("runuser -u alice -- python3 ${connect} 192.168.1.1 25")
+        server.fail("runuser -u bob -- python3 ${connect} 192.168.1.1 25")
+        # Root on submission without logging in: nothing is accepted.
+        codes = json.loads(server.succeed("python3 ${smtpProbe} - alice@${domain}"))
+        assert codes[0] != 250 or codes[1] != 250, codes
+        # A login may not use another mailbox's address as envelope sender.
+        codes = json.loads(server.succeed("python3 ${smtpProbe} alice bob@${domain}"))
+        assert codes[0] == 235 and codes[1] == 501, codes
+        codes = json.loads(server.succeed("python3 ${smtpProbe} alice someone@outside.test"))
+        assert codes[1] == 501, codes
+        # The MX still relays nothing to the outside.
+        assert "RCPT 550" in send("--mail-from boss@trusted.test --to someone@outside.test", expect=3)
 
     with subtest("allowlist: the agent requests, only the owner confirms"):
         rc, r = mailgate("bob", "allowlist request friend@trusted.test --reason 'my friend'")

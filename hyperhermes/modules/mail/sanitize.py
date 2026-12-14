@@ -1376,6 +1376,32 @@ def reading(msg) -> dict:
     }
 
 
+# A Message-ID as replies quote it: printable ASCII without angle brackets
+# or spaces, so nothing in it can end a header or start another one.
+MSGID_RE = re.compile(r"<[!-;=?-~]{1,250}>")
+
+
+def reply_meta(msg) -> dict:
+    """What a reply to this message needs: its Message-ID and References
+    (only well-formed ids, the last 20), its subject, and its Reply-To
+    addresses (plain addresses only; the caller decides whether to use them)."""
+    def ids(value: str) -> list[str]:
+        return MSGID_RE.findall(value or "")
+    own = ids(_header(msg, "Message-ID"))[:1]
+    refs = ids(_header(msg, "References")) or ids(_header(msg, "In-Reply-To"))[:1]
+    reply_to = []
+    for _, addr in email.utils.getaddresses([_header(msg, "Reply-To")]):
+        addr = addr.strip().lower()
+        if re.fullmatch(r"[a-z0-9._%+-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+", addr):
+            reply_to.append(addr)
+    return {
+        "message_id": own[0] if own else None,
+        "references": (refs + own)[-20:],
+        "subject": clean_line(_header(msg, "Subject"), 200),
+        "reply_to": reply_to[:5],
+    }
+
+
 def owner_reading(msg) -> dict:
     """A message as its owner's page shows it (mailgate's /m/<id>): the
     reading an agent gets, plus the headers a mail client shows and the

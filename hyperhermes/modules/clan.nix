@@ -74,6 +74,8 @@ let
   mailOn = hasMail && cfg.mail.enable;
   mailboxes = lib.filterAttrs (_: a: a.mail.enable) cfg.agents // cfg.mail.remoteMailboxes;
   random = len: ''openssl rand -hex ${toString len} | tr -d '\n' '';
+  # mailgate-dkim-<domain with dashes>: the clan var name scheme has no dots.
+  dkimGenerator = d: "mailgate-dkim-${lib.replaceStrings [ "." ] [ "-" ] d}";
   hasSlots = options ? services.hyperhermes.slots;
   walletOn = hasWallet && cfg.wallet.enable;
   inherit (import ../lib/clan.nix) agentSshGenerator teamclaudeGenerator;
@@ -302,6 +304,28 @@ in
           ownerPage.cookieSecretFile = lib.mkIf (cfg.mail.ownerPage.host != null) (
             lib.mkDefault generators.mailgate-oauth2-proxy.files.cookie_secret.path
           );
+          # One DKIM key per sending domain; the public half is a public var
+          # (it goes into DNS), read only once it exists.
+          sending.dkimKeyFiles = lib.mkIf cfg.mail.sending.enable (
+            lib.genAttrs cfg.mail.sending.domains (
+              d: lib.mkDefault generators.${dkimGenerator d}.files.key.path
+            )
+          );
+          # The public half: read from the vars directory by path once it
+          # exists (the generator's `value` would make the DNS records
+          # depend on the generator set, a cycle on hosts whose record
+          # syncing adds generators).
+          sending.dkimPublicKeys = lib.mkIf (cfg.mail.sending.enable && options ? clan.core.settings.directory) (
+            lib.genAttrs cfg.mail.sending.domains (
+              d:
+              let
+                file =
+                  config.clan.core.settings.directory
+                  + "/vars/per-machine/${config.clan.core.settings.machine.name}/${dkimGenerator d}/key.pub/value";
+              in
+              lib.mkDefault (if builtins.pathExists file then lib.trim (builtins.readFile file) else "")
+            )
+          );
         };
 
         clan.core.vars.generators = lib.mkIf mailOn (
@@ -341,6 +365,23 @@ in
               '';
             };
           }
+          // lib.listToAttrs (
+              map (
+                d:
+                lib.nameValuePair (dkimGenerator d) (lib.mkIf cfg.mail.sending.enable {
+                  files.key.restartUnits = [ "stalwart.service" ];
+                  files."key.pub".secret = false;
+                  runtimeInputs = [
+                    pkgs.openssl
+                    pkgs.coreutils
+                  ];
+                  script = ''
+                    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$out/key" 2>/dev/null
+                    openssl pkey -in "$out/key" -pubout -outform DER | base64 -w0 > "$out/key.pub"
+                  '';
+                })
+              ) cfg.mail.sending.domains
+            )
           // lib.mapAttrs' (
             name: _:
             lib.nameValuePair "mailgate-imap-${name}" {

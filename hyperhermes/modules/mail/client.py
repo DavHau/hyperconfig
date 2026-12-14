@@ -41,10 +41,25 @@ def show(result) -> None:
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+def body_args(p) -> None:
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--body", help="the text")
+    g.add_argument("--body-file", help="read the text from this file ('-' = stdin)")
+
+
+def read_body(a) -> str:
+    if a.body is not None:
+        return a.body
+    if a.body_file == "-":
+        return sys.stdin.read()
+    with open(a.body_file, encoding="utf-8") as f:
+        return f.read()
+
+
 def agent_main(argv: list[str]) -> None:
     p = argparse.ArgumentParser(
         prog="mailgate",
-        description="Your mailbox: read the INBOX, the quarantine, the allowlist, aliases and attachments.",
+        description="Your mailbox: read the INBOX, the quarantine, the allowlist, aliases and attachments; send and reply.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="address, INBOX and quarantine counts, pending requests")
@@ -68,6 +83,21 @@ def agent_main(argv: list[str]) -> None:
     al.add_argument("--random", action="store_true")
     al.add_argument("--domain", help="only mail DMARC-aligned to this domain reaches the INBOX")
     al.add_argument("--note", default="")
+    sp = sub.add_parser("send", help="send a plain-text mail from your own address")
+    sp.add_argument("--to", action="append", required=True, help="recipient (repeatable)")
+    sp.add_argument("--cc", action="append", default=[])
+    sp.add_argument("--subject", required=True)
+    body_args(sp)
+    sp.add_argument("--from", dest="sender", help="one of your own addresses or tag aliases (default: your address)")
+    rp2 = sub.add_parser("reply", help="reply to an INBOX message, threaded, to its sender")
+    rp2.add_argument("id", help="the id from `mailgate inbox`")
+    rp2.add_argument("--to", action="append", default=[], help="instead of the sender (repeatable)")
+    rp2.add_argument("--cc", action="append", default=[])
+    rp2.add_argument("--subject", help="default: Re: <its subject>")
+    body_args(rp2)
+    rp2.add_argument("--from", dest="sender", help="default: the address the mail was sent to")
+    sl = sub.add_parser("sent", help="list what you sent, newest first")
+    sl.add_argument("--limit", type=int, default=20)
     at = sub.add_parser("attachments", help="list the attachments of an INBOX message")
     at.add_argument("id")
     af = sub.add_parser("attachment", help="save one attachment of an INBOX message")
@@ -104,6 +134,13 @@ def agent_main(argv: list[str]) -> None:
             if not a.address:
                 p.error("alias revoke needs the address")
             show(call(AGENT_SOCK, {"op": "alias.revoke", "address": a.address}))
+    elif a.cmd in ("send", "reply"):
+        req = {"op": a.cmd, "to": a.to, "cc": a.cc, "subject": a.subject, "body": read_body(a), "from": a.sender}
+        if a.cmd == "reply":
+            req["id"] = a.id
+        show(call(AGENT_SOCK, req))
+    elif a.cmd == "sent":
+        show(call(AGENT_SOCK, {"op": "sent.list", "limit": a.limit}))
     elif a.cmd == "attachments":
         show(call(AGENT_SOCK, {"op": "attachments", "id": a.id}))
     elif a.cmd == "attachment":

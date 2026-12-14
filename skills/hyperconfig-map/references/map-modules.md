@@ -699,14 +699,14 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/local-container/guest.nix — Inside the local container (./default.nix): <- hyperhermes/modules/local-container/default.nix
 - hyperhermes/modules/mail/analyze.py — - <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/client.py — - <- hyperhermes/modules/mail/default.nix
-- hyperhermes/modules/mail/default.nix — Receive-only email for the agents (services.hyperhermes.agents):
+- hyperhermes/modules/mail/default.nix — Email for the agents (services.hyperhermes.agents), receive-only unless `sending` is on:
 - hyperhermes/modules/mail/mailgate.py — - <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/mailgate_test.py — -
 - hyperhermes/modules/mail/owner-page.nix — The owner page, https://<ownerPage.host>/: <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/python.nix — The Python that runs sanitize.py: <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/sanitize.py — - <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/mail/sanitize_test.py — -
-- hyperhermes/modules/mail/skill/SKILL.md — Your own receive-only email address <you>@@DOMAIN@ - reading the inbox, one-time codes and sign-up links from unknown se <- hyperhermes/modules/mail/default.nix
+- hyperhermes/modules/mail/skill/SKILL.md — Your own email address <you>@@DOMAIN@ - @SEND_DESC@reading the inbox, one-time codes and sign-up links from unknown send <- hyperhermes/modules/mail/default.nix
 - hyperhermes/modules/publish/default.nix — Web pages the agents serve, each port on a host of its own below the agent's name:
 - hyperhermes/modules/publish/skill/SKILL.md — How to publish anything you serve over HTTP (web app, preview, file server, API, dev server, notebook, report) so a pers <- hyperhermes/modules/publish/default.nix
 - hyperhermes/modules/rea/default.nix — REA ("Reverse Engineer Anything", rea-agents, github.com/morluto/rea) for the agents that opt in (services.hyperhermes.…

@@ -12,6 +12,8 @@
   # inbound IPv4 goes through the tunnel to som, 22/tcp included; sgp's own
   # SSH on the public address is port 21.
   hyper.ipv4Forward.role = "gateway";
+  # som's mail server delivers on 25/tcp as this address (agents' sending).
+  hyper.ipv4Forward.outboundTcpPorts = [ 25 ];
 
   clan.core.networking.targetHost = "root@38.89.142.76:21";
 
