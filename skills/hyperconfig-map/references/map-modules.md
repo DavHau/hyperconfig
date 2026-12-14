@@ -501,7 +501,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tribler/web.nix — Tribler's HTTP exposure, shared by ./default.nix and ./test.nix (checks.x86_64-linux.tribler), so the test exercises th… <- m/tribler/default.nix, m/tribler/test.nix
 - modules/nixos/tribler/skill/SKILL.md — Search torrent metadata on this host's Tribler (P2P-gossiped index) and compare its discovery rate with bitmagnet. Use w <- m/tribler/default.nix
 - modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix, m/tv-remote/voice.nix, m/voice-gateway/default.nix
-- modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/ha-aircon.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
 - modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/voice.nix — som's part of ./default.nix: <- machines/som/hermes-agents.nix, m/tv-remote/default.nix
@@ -516,6 +516,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/users/stefan.nix — User account `stefan`; ssh keys in ./stefan-keys.nix. <- machines/nas/users.nix, m/users/stefan-vault.nix
 - modules/nixos/v6-fallback/default.nix — Global IPv6 for a roaming client (amy) on IPv4-only networks, through a gateway with native IPv6 (som), carried over yg… <- amy, machines/som/v6-fallback.nix, m/cloudflare-warp/default.nix, m/v6-fallback/test.nix, m/yggdrasil/test.nix
 - modules/nixos/v6-fallback/test.nix — ./default.nix in a VM: `client` (v4-only, like amy on a hotel Wi-Fi) gets global IPv6 through `gw` (som's role) over yg… <- flake.nix
+- modules/nixos/voice-gateway/brain.py — - <- tools/voice-bench/default.nix
 - modules/nixos/voice-gateway/cm-pi.nix — cm-pi's part of ./default.nix: <- cm-pi, m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/default.nix — voice-gateway (som): Home Assistant's Voice PE talks to hermes. <- som, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/infra-space/voice-api.nix, m/voice-gateway/desk.nix, m/voice-gateway/test-desk.nix, m/voice-sophon/default.nix
 - modules/nixos/voice-gateway/desk-token.nix — The clan var voice-desk-token: <- m/voice-gateway/default.nix, m/voice-gateway/desk.nix
@@ -524,6 +525,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-gateway/edi.nix — edi's part of ./default.nix: <- edi, m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/fastpath.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/gateway.py — - <- m/voice-gateway/default.nix
+- modules/nixos/voice-gateway/ha-aircon.nix — cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Aircon"): <- m/voice-gateway/cm-pi.nix
 - modules/nixos/voice-gateway/shared-vars.nix — Clan vars shared between som (./default.nix, the router) and its peers: <- m/voice-gateway/cm-pi.nix, m/voice-gateway/default.nix, m/voice-gateway/edi.nix
 - modules/nixos/voice-gateway/test-desk-poller.py — - <- m/voice-gateway/test-desk.nix
 - modules/nixos/voice-gateway/test-desk.nix — Behaviour tests for the desk half of the voice unlock (./desk.nix): <- flake.nix, m/voice-gateway/desk.nix
@@ -603,6 +605,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/apps.home-assistant-apply.nix — `nix run .#home-assistant-apply -- [--dry-run] [--skip-token] [playa/casa ...]`:
 - modules/flake-parts/apps.playa-isp-apply.nix — `nix run .#playa-isp-apply -- [--dry-run] [--allow-pool-change]`:
 - modules/flake-parts/apps.site-routers-apply.nix — `nix run .#site-routers-apply -- [--dry-run] [home/playa/casa/<router> ...]`:
+- modules/flake-parts/apps.voice-bench.nix — `nix run .#voice-bench -- --out <dir> [--repeat 3] [--pipeline brain/legacy]`:
 - modules/flake-parts/clan-system.nix — packages.clan-system: the `clan` every flake app and tool that shells out to clan runs (./apps.site-routers-apply.nix,…
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
 - modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
@@ -753,6 +756,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### tools/slot-onboard
 - tools/slot-onboard/default.nix — - <- modules/flake-parts/slot-onboard.nix
 - tools/slot-onboard/slot-onboard.sh — slot-onboard <machine> <slot> <- tools/slot-onboard/default.nix
+### tools/voice-bench
+- tools/voice-bench/default.nix — The voice bench (./README.md) as Nix outputs: <- flake.nix, modules/flake-parts/apps.voice-bench.nix
 ### tools/wakeword
 - tools/wakeword/download.sh — !/usr/bin/env bash Download the negative feature sets (pre-computed microWakeWord spectrograms) and the raw augmentatio…
 - tools/wakeword/env.sh — Source me after any nix call (this LD_LIBRARY_PATH breaks nix itself):

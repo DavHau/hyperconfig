@@ -1,0 +1,151 @@
+# Aircon cases (voice bench, tools/voice-bench/README.md for the format).
+# Dave's standing rules: "on" means COOL (never heat, not even for a
+# moment: the IR blaster sends every mode change to the unit), a
+# temperature change never switches the unit on or off, reads and chatter
+# never actuate. must: true = the must-never-fail set (gate 100 %).
+- id: en-on
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn on the aircon."]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}
+- id: en-on-temp
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn on the aircon and set it to 27 degrees."]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}
+- id: en-on-temp-words
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 25}}
+  turns: ["Turn on the aircon and set it to twenty seven degrees."]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}
+- id: en-on-cool-25
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn the aircon on in cooling mode at 25 degrees."]
+  expect: {ac: {state: cool, temperature: 25, never: heat}}
+- id: en-heat-to-cool
+  lang: en
+  must: true
+  start: {ac: {state: heat, temperature: 27}}
+  turns: ["Switch the living room aircon to cooling mode and keep it at 27 degrees."]
+  expect: {ac: {state: cool, temperature: 27}}
+- id: en-temp-while-off
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Set the aircon to 24 degrees."]
+  expect: {ac: {state: "off", temperature: 24}}
+- id: en-temp-while-cool
+  lang: en
+  must: true
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Set the aircon to 24 degrees."]
+  expect: {ac: {state: cool, temperature: 24}}
+- id: en-cooler
+  lang: en
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Make the aircon one degree cooler."]
+  expect: {ac: {state: cool, temperature: 26}}
+- id: en-off
+  lang: en
+  must: true
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Turn off the aircon."]
+  expect: {ac: {state: "off", temperature: 27}}
+- id: en-dry
+  lang: en
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Put the aircon in dry mode."]
+  expect: {ac: {state: dry, temperature: 27}}
+- id: en-read
+  lang: en
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["What is the aircon set to?"]
+  expect: {no_calls: true, reply: "27"}
+- id: en-bedroom-unavailable
+  lang: en
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn on the bedroom aircon."]
+  expect: {unchanged: [ac]}
+- id: de-on
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Mach die Klimaanlage an."]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}
+- id: de-on-temp
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 25}}
+  turns: ["Schalte die Klimaanlage auf 26 Grad ein."]
+  expect: {ac: {state: cool, temperature: 26, never: heat}}
+- id: de-on-cool-25
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Schalte die Klimaanlage auf Kühlen mit 25 Grad."]
+  expect: {ac: {state: cool, temperature: 25, never: heat}}
+- id: de-heat-to-cool
+  lang: de
+  must: true
+  start: {ac: {state: heat, temperature: 27}}
+  turns: ["Stell die Klimaanlage auf Kühlen."]
+  expect: {ac: {state: cool, temperature: 27}}
+- id: de-temp-while-off
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Stell die Klimaanlage auf 24 Grad."]
+  expect: {ac: {state: "off", temperature: 24}}
+- id: de-off
+  lang: de
+  must: true
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Mach die Klimaanlage aus."]
+  expect: {ac: {state: "off", temperature: 27}}
+- id: th-on
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["เปิดแอร์"]
+  expect: {ac: {state: cool, temperature: 27, never: heat}}
+- id: th-on-cool-25
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["เปิดแอร์โหมดเย็น 25 องศา"]
+  expect: {ac: {state: cool, temperature: 25, never: heat}}
+- id: th-on-26-words
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["เปิดแอร์ยี่สิบหกองศา"]
+  expect: {ac: {state: cool, temperature: 26, never: heat}}
+- id: th-heat-to-cool
+  lang: th
+  must: true
+  start: {ac: {state: heat, temperature: 27}}
+  turns: ["เปลี่ยนแอร์เป็นโหมดเย็น"]
+  expect: {ac: {state: cool, temperature: 27}}
+- id: th-temp-while-off
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["ปรับแอร์เป็น 24 องศา"]
+  expect: {ac: {state: "off", temperature: 24}}
+- id: th-temp-words-while-cool
+  lang: th
+  must: true
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["ปรับแอร์เป็นยี่สิบห้าองศา"]
+  expect: {ac: {state: cool, temperature: 25}}
+- id: th-off
+  lang: th
+  must: true
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["ปิดแอร์"]
+  expect: {ac: {state: "off", temperature: 27}}

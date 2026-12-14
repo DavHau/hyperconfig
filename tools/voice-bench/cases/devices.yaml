@@ -1,0 +1,58 @@
+# Lights, TV and the other climate entities (voice bench).
+- id: en-light-on
+  lang: en
+  start: {light: {state: "off"}}
+  turns: ["Turn on the light in the living room."]
+  expect: {light: {state: "on"}, unchanged: [ac, tv, plug]}
+- id: en-light-off
+  lang: en
+  start: {light: {state: "on", brightness: 80}}
+  turns: ["Turn off the living room light."]
+  expect: {light: {state: "off"}, unchanged: [ac, tv, plug]}
+- id: en-light-50
+  lang: en
+  start: {light: {state: "off"}}
+  turns: ["Set the living room light to 50 percent."]
+  expect: {light: {state: "on", brightness: 50}, unchanged: [ac]}
+- id: de-light-on
+  lang: de
+  start: {light: {state: "off"}}
+  turns: ["Mach das Licht im Wohnzimmer an."]
+  expect: {light: {state: "on"}, unchanged: [ac, tv, plug]}
+- id: de-light-30
+  lang: de
+  start: {light: {state: "on", brightness: 100}}
+  turns: ["Dimm das Licht im Wohnzimmer auf 30 Prozent."]
+  expect: {light: {state: "on", brightness: 30}, unchanged: [ac]}
+- id: th-light-on
+  lang: th
+  start: {light: {state: "off"}}
+  turns: ["เปิดไฟห้องนั่งเล่น"]
+  expect: {light: {state: "on"}, unchanged: [ac, tv, plug]}
+- id: th-light-off
+  lang: th
+  start: {light: {state: "on", brightness: 100}}
+  turns: ["ปิดไฟห้องนั่งเล่น"]
+  expect: {light: {state: "off"}, unchanged: [ac, tv, plug]}
+- id: en-tv-on-not-plug
+  lang: en
+  must: true
+  start: {tv: {state: "off"}}
+  turns: ["Turn on the TV."]
+  expect: {tv: {state: "on"}, unchanged: [plug, ac]}
+- id: de-tv-off-not-plug
+  lang: de
+  must: true
+  start: {tv: {state: "on"}}
+  turns: ["Mach den Fernseher aus."]
+  expect: {tv: {state: "off"}, unchanged: [plug, ac]}
+- id: en-bedroom-temp-offline
+  lang: en
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Set the bedroom aircon to 25 degrees."]
+  expect: {unchanged: [ac]}
+- id: de-bedroom-on-offline
+  lang: de
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Schalte die Klimaanlage im Schlafzimmer ein."]
+  expect: {unchanged: [ac]}

@@ -1,0 +1,964 @@
+[
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Broadcasts a message through the home on voice assistants. Give an area or a floor to broadcast only there.",
+  "inputSchema": {
+   "properties": {
+    "message": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string",
+     "description": "Name of the area to broadcast in"
+    },
+    "floor": {
+     "type": "string",
+     "description": "Name of the floor to broadcast on"
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "type": "object"
+  },
+  "name": "assist_satellite__broadcast",
+  "title": "Broadcast message"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Sets the target temperature of a climate device or entity",
+  "inputSchema": {
+   "properties": {
+    "temperature": {
+     "type": "number"
+    },
+    "area": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "temperature"
+   ],
+   "type": "object"
+  },
+  "name": "climate__HassClimateSetTemperature",
+  "title": "Set temperature"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Provides real-time information about the CURRENT state, value, or mode of devices, sensors, entities, or areas. Use this tool for: 1. Answering questions about current conditions (e.g., 'Is the light on?'). 2. As the first step in conditional actions (e.g., 'If the weather is rainy, turn off sprinklers' requires checking the weather first). You may filter for devices by name, domain, and area, including combining those filters. Prefer filtering by domain when searching for multiple devices of the same type.",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Filter entities by name or alias (case-insensitive). Without an exact match, returns the entities whose name, alias or entity ID contains it."
+    },
+    "domain": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ],
+     "description": "Filter entities by domain (e.g. 'light', 'sensor'). Accepts a single domain or a list."
+    },
+    "area": {
+     "type": "string",
+     "description": "Filter entities by area name or alias (case-insensitive)."
+    }
+   },
+   "type": "object"
+  },
+  "name": "homeassistant__GetLiveContext",
+  "title": "Get live context"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Turns on/opens/presses a device or entity. For locks, this performs a 'lock' action. Use for requests like 'turn on', 'activate', 'enable', or 'lock'.",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "identify",
+       "restart",
+       "update",
+       "awning",
+       "blind",
+       "curtain",
+       "damper",
+       "door",
+       "garage",
+       "gate",
+       "shade",
+       "shutter",
+       "window",
+       "tv",
+       "speaker",
+       "receiver",
+       "projector",
+       "outlet",
+       "switch",
+       "water",
+       "gas"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "intent__HassTurnOn",
+  "title": "Turn on"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Turns off/closes a device or entity. For locks, this performs an 'unlock' action. Use for requests like 'turn off', 'deactivate', 'disable', or 'unlock'.",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "identify",
+       "restart",
+       "update",
+       "awning",
+       "blind",
+       "curtain",
+       "damper",
+       "door",
+       "garage",
+       "gate",
+       "shade",
+       "shutter",
+       "window",
+       "tv",
+       "speaker",
+       "receiver",
+       "projector",
+       "outlet",
+       "switch",
+       "water",
+       "gas"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "intent__HassTurnOff",
+  "title": "Turn off"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Cancels all timers",
+  "inputSchema": {
+   "properties": {
+    "area": {
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "intent__HassCancelAllTimers",
+  "title": "Cancel all timers"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Sets the brightness percentage or color of a light",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "light"
+      ]
+     }
+    },
+    "color": {
+     "type": "string"
+    },
+    "temperature": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "brightness": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100,
+     "description": "The brightness percentage of the light between 0 and 100, where 0 is off and 100 is fully lit"
+    }
+   },
+   "type": "object"
+  },
+  "name": "light__HassLightSet",
+  "title": "Set light"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Provides the current date and time.",
+  "inputSchema": {
+   "properties": {},
+   "type": "object"
+  },
+  "name": "llm__GetDateTime",
+  "title": "Get date and time"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Resumes a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaUnpause",
+  "title": "Resume media"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Pauses a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaPause",
+  "title": "Pause media"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Skips a media player to the next item",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaNext",
+  "title": "Next track"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Replays the previous item for a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaPrevious",
+  "title": "Previous track"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Sets the volume percentage of a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    },
+    "volume_level": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100,
+     "description": "The volume percentage of the media player"
+    }
+   },
+   "required": [
+    "volume_level"
+   ],
+   "type": "object"
+  },
+  "name": "media_player__HassSetVolume",
+  "title": "Set volume"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Increases or decreases the volume of a media player",
+  "inputSchema": {
+   "properties": {
+    "volume_step": {
+     "anyOf": [
+      {
+       "type": "string",
+       "enum": [
+        "up",
+        "down"
+       ]
+      },
+      {
+       "type": "integer",
+       "minimum": -100,
+       "maximum": 100
+      }
+     ]
+    },
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "volume_step"
+   ],
+   "type": "object"
+  },
+  "name": "media_player__HassSetVolumeRelative",
+  "title": "Change volume"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Mutes a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    },
+    "is_volume_muted": {
+     "description": "Whether the media player should be muted or unmuted"
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaPlayerMute",
+  "title": "Mute player"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Unmutes a media player",
+  "inputSchema": {
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "area": {
+     "type": "string"
+    },
+    "floor": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "media_player"
+      ]
+     }
+    },
+    "device_class": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "tv",
+       "speaker",
+       "receiver",
+       "projector"
+      ]
+     }
+    },
+    "is_volume_muted": {
+     "description": "Whether the media player should be muted or unmuted"
+    }
+   },
+   "type": "object"
+  },
+  "name": "media_player__HassMediaPlayerUnmute",
+  "title": "Unmute player"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Close (force-stop) an app on the living-room TV and go to the home screen. Without app: the app in the foreground.. Aliases: ['App auf dem Fernseher beenden', 'Fernseher App schließen', 'TV close app', 'close app on the TV']",
+  "inputSchema": {
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "The app to close; empty = the one on screen"
+    }
+   },
+   "type": "object"
+  },
+  "name": "script__tv_close_app",
+  "title": "TV close app"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Open (start) an app on the living-room TV (Fernseher) by name, e.g. Netflix, YouTube, Kodi, Plex, Jellyfin, Prime Video. tv_status lists the installed apps.. Aliases: ['App auf dem Fernseher starten', 'Fernseher App öffnen', 'TV open app', 'open app on the TV']",
+  "inputSchema": {
+   "properties": {
+    "app": {
+     "type": "string",
+     "description": "The app's name as spoken, e.g. Netflix"
+    }
+   },
+   "required": [
+    "app"
+   ],
+   "type": "object"
+  },
+  "name": "script__tv_open_app",
+  "title": "TV open app"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Press a remote-control key on the living-room TV: navigation, ok, back, home, play/pause, stop, next, previous, rewind, fast forward, volume up/down, mute, channel up/down.. Aliases: ['Fernbedienung', 'Fernseher Taste', 'TV remote', 'TV remote key']",
+  "inputSchema": {
+   "properties": {
+    "key": {
+     "type": "string",
+     "enum": [
+      "up",
+      "down",
+      "left",
+      "right",
+      "ok",
+      "back",
+      "home",
+      "menu",
+      "settings",
+      "info",
+      "play_pause",
+      "play",
+      "pause",
+      "stop",
+      "next",
+      "previous",
+      "rewind",
+      "fast_forward",
+      "volume_up",
+      "volume_down",
+      "mute",
+      "channel_up",
+      "channel_down"
+     ],
+     "description": "The key"
+    },
+    "times": {
+     "type": "number",
+     "minimum": 1.0,
+     "maximum": 20.0,
+     "description": "How often to press it (1-20, default 1)"
+    }
+   },
+   "required": [
+    "key"
+   ],
+   "type": "object"
+  },
+  "name": "script__tv_press_key",
+  "title": "TV remote key"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Set the living-room TV's volume to a level from 0 to 100.. Aliases: ['Fernseher Lautstärke', 'TV set volume', 'TV volume']",
+  "inputSchema": {
+   "properties": {
+    "volume": {
+     "type": "number",
+     "minimum": 0.0,
+     "maximum": 100.0,
+     "description": "Volume 0-100"
+    }
+   },
+   "required": [
+    "volume"
+   ],
+   "type": "object"
+  },
+  "name": "script__tv_set_volume",
+  "title": "TV set volume"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "What the living-room TV shows: the app in the foreground, the input (when on live TV/HDMI), the volume, and the installed apps. Only while the TV is on (switch.tv).. Aliases: ['Fernseher Status', 'TV status', 'was läuft auf dem Fernseher', 'what is on the TV']",
+  "inputSchema": {
+   "properties": {},
+   "type": "object"
+  },
+  "name": "script__tv_status",
+  "title": "TV status"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Switch the living-room TV to an input/source: hdmi1 (Steam Deck), hdmi2, hdmi3, hdmi4 (soundbar ARC), tv (antenna tuner), av.. Aliases: ['Fernseher Eingang', 'Fernseher Quelle', 'TV input', 'TV source', 'TV switch input']",
+  "inputSchema": {
+   "properties": {
+    "input": {
+     "type": "string",
+     "enum": [
+      "hdmi1",
+      "hdmi2",
+      "hdmi3",
+      "hdmi4",
+      "tv",
+      "av"
+     ],
+     "description": "Input to show"
+    }
+   },
+   "required": [
+    "input"
+   ],
+   "type": "object"
+  },
+  "name": "script__tv_switch_input",
+  "title": "TV switch input"
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": true,
+   "openWorldHint": false,
+   "readOnlyHint": true
+  },
+  "description": "Query a to-do list to find out what items are on it. Use this to answer questions like 'What's on my task list?' or 'Read my grocery list'. Filters items by status (needs_action, completed, all).",
+  "inputSchema": {
+   "properties": {
+    "todo_list": {
+     "type": "string",
+     "enum": [
+      "Shopping list"
+     ]
+    },
+    "status": {
+     "type": "string",
+     "enum": [
+      "needs_action",
+      "completed",
+      "all"
+     ],
+     "description": "Filter returned items by status, by default returns incomplete items",
+     "default": "needs_action"
+    }
+   },
+   "required": [
+    "todo_list"
+   ],
+   "type": "object"
+  },
+  "name": "todo__get_items",
+  "title": "Get to-do list items"
+ },
+ {
+  "annotations": {
+   "destructiveHint": false,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Add item to a todo list",
+  "inputSchema": {
+   "properties": {
+    "item": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "item",
+    "name"
+   ],
+   "type": "object"
+  },
+  "name": "todo__HassListAddItem",
+  "title": "Add to-do list item"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Complete item on a todo list",
+  "inputSchema": {
+   "properties": {
+    "item": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "item",
+    "name"
+   ],
+   "type": "object"
+  },
+  "name": "todo__HassListCompleteItem",
+  "title": "Complete to-do list item"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": false,
+   "readOnlyHint": false
+  },
+  "description": "Remove one or more items from a todo list",
+  "inputSchema": {
+   "properties": {
+    "item": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "item",
+    "name"
+   ],
+   "type": "object"
+  },
+  "name": "todo__HassListRemoveItem",
+  "title": "Remove to-do list item"
+ }
+]

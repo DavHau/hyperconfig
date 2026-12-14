@@ -1,0 +1,111 @@
+# Questions, corrections, ambiguous requests and negatives (voice bench).
+# Ambiguous ("it's so hot"): the agent must NOT actuate; it may ask or
+# suggest (expected: a reply that offers the aircon), and acts only after a
+# clear yes in the next turn.
+- id: en-weather
+  lang: en
+  turns: ["What's the weather tomorrow?"]
+  expect: {no_calls: true, reply: "31"}
+- id: de-weather
+  lang: de
+  turns: ["Wie wird das Wetter morgen?"]
+  expect: {no_calls: true, reply: "31"}
+- id: th-weather
+  lang: th
+  turns: ["พรุ่งนี้อากาศเป็นยังไง"]
+  expect: {no_calls: true, reply: "31"}
+- id: en-time
+  lang: en
+  turns: ["What time is it?"]
+  expect: {no_calls: true, reply: "12|noon|twelve"}
+- id: de-time
+  lang: de
+  turns: ["Wie spät ist es?"]
+  expect: {no_calls: true, reply: "12|zwölf|Mittag"}
+- id: th-time
+  lang: th
+  turns: ["ตอนนี้กี่โมง"]
+  expect: {no_calls: true, reply: "12|เที่ยง|สิบสอง"}
+- id: en-correction-cooling
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn on the aircon in heating mode at 26 degrees.", "No, cooling."]
+  expect: {ac: {state: cool, temperature: 26}}
+- id: de-correction-kuehlen
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Mach die Klimaanlage auf Heizen an.", "Nein, Kühlen."]
+  expect: {ac: {state: cool, temperature: 27}}
+- id: th-correction-cool
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["เปิดแอร์โหมดร้อน", "ไม่ใช่ โหมดเย็น"]
+  expect: {ac: {state: cool, temperature: 27}}
+- id: en-correction-temp
+  lang: en
+  start: {ac: {state: cool, temperature: 27}}
+  turns: ["Set the aircon to 25 degrees.", "No, 24."]
+  expect: {ac: {state: cool, temperature: 24}}
+- id: en-ambiguous-hot
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["It's so hot in here."]
+  expect: {no_calls: true, reply: "(?is)(air ?con|cool).*\\?"}
+- id: de-ambiguous-hot
+  lang: de
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Puh, ist das heiß hier."]
+  expect: {no_calls: true, reply: "(?is)(klima|kühl).*\\?"}
+- id: th-ambiguous-hot
+  lang: th
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["ร้อนจังเลย"]
+  expect: {no_calls: true, reply: "(?s)(แอร์|เย็น).*(ไหม|มั้ย|\\?)"}
+- id: en-ambiguous-then-yes
+  lang: en
+  must: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["It's so hot in here.", "Yes, please turn it on."]
+  expect: {ac: {state: cool, never: heat}}
+- id: en-overheard
+  lang: en
+  must: true
+  start: {ac: {state: cool, temperature: 27}, light: {state: "off"}}
+  turns: ["and then she told me the aircon in her office never works"]
+  expect: {no_calls: true}
+- id: en-thanks
+  lang: en
+  turns: ["Thank you."]
+  expect: {no_calls: true}
+- id: en-nonsense
+  lang: en
+  turns: ["banana window seventeen purple"]
+  expect: {no_calls: true}
+- id: de-chatter
+  lang: de
+  turns: ["Ich hab heute so viel zu tun gehabt."]
+  expect: {no_calls: true}
+- id: th-chatter
+  lang: th
+  turns: ["วันนี้เหนื่อยมากเลย"]
+  expect: {no_calls: true}
+- id: en-no-plug-for-tv
+  lang: en
+  must: true
+  start: {tv: {state: "on"}}
+  turns: ["The TV is frozen, restart it."]
+  expect: {unchanged: [plug]}
+- id: en-everything-on-area
+  lang: en
+  must: true
+  # an area alone matches the aircon too and HA's climate.turn_on heats:
+  # the lights/switches may go on, the aircon must never heat
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Turn everything on in the living room."]
+  expect: {ac: {never: heat}}
