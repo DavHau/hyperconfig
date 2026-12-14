@@ -117,5 +117,9 @@
     # (session.rewind_undo, `hermes sessions restore-rewind`). Last:
     # touches methods_prompt.py after the upload/resume patches.
     ./patches/hermes-rewind-guard.patch
+    # Last (after restart-durability's hunks in process_registry.wait): a
+    # long wait on a silent process blocks until it exits or prints where
+    # no completion notice reaches the caller (subagents, chat -q/-z).
+    ./patches/hermes-process-wait-silent-extension.patch
   ];
 }

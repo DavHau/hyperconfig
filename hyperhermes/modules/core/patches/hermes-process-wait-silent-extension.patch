@@ -1,0 +1,303 @@
+hermes: a long process_manage wait on a silent process blocks until the
+process exits or prints, where no completion notice reaches the caller.
+
+Symptom (tool-health 2026-12-15): delegated subagents, which never get a
+completion notice for their own background jobs, waited on silent jobs
+(build watchers, units logging to a file) in TERMINAL_TIMEOUT-sized
+chunks: 6,095 wait timeouts in one week on one profile, 1,108 distinct
+processes, ~5.5 waits each. Every timeout is a full model round that
+re-reads the whole cached context (~270k tokens, ~$0.09 a round).
+
+Fix: when the caller cannot receive a completion (the same predicate the
+auto-notify wait policy uses: delegated child, finite chat -q/-z turn,
+notifications off) and the wait asked for at least 100 s, a wait that
+reaches its window with no new output keeps blocking until the process
+exits, prints, a steer/interrupt releases it, or
+HERMES_PROCESS_WAIT_SILENT_MAX (default 1800 s) elapses. The tool's
+deadline_floor declares the longer window so the executor does not cut
+it. Short waits, processes that print progress, and callers that are
+notified keep the old window. Subagent liveness is unaffected: the tool
+activity heartbeat ticks every 30 s while a tool runs.
+
+diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
+index 6d9acc4e..cd080112 100644
+--- a/terminal_backends/process_registry.py
++++ b/terminal_backends/process_registry.py
+@@ -43,7 +43,7 @@ from terminal_backends.process_registry_results import load_completed_results, o
+ from terminal_backends.process_registry_env_log import (
+     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
+ from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
+-from terminal_backends.process_registry_wait import max_wait_timeout
++from terminal_backends.process_registry_wait import max_wait_timeout, silent_extension
+ from tools.process_registry_stdin import send_pty_eof, write_pty
+ 
+ logger = logging.getLogger(__name__)
+@@ -1668,8 +1668,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         session = self.get(session_id)
+         if session is None:
+             return _not_found(session_id)
+-        deadline = time.monotonic() + effective_timeout
+-        while time.monotonic() < deadline:
++        started = time.monotonic()
++        deadline = started + effective_timeout
++        # hyperhermes: a silent process keeps a caller no completion notice reaches blocked past
++        # the window (process_registry_wait.silent_extension); new output ends it at the window.
++        silent_until = silent_extension(timeout)
++        silent_until = None if silent_until is None else started + silent_until
++        chars_at_start = session.total_output_chars
++        extended = False
++        while True:
++            if time.monotonic() >= deadline:
++                if (silent_until is None or session.total_output_chars != chars_at_start
++                        or time.monotonic() >= silent_until):
++                    break
++                deadline, extended = silent_until, True
++                continue
+             session = self._refresh_detached_session(session)
+             if session is None:
+                 return _not_found(session_id)
+@@ -1705,8 +1718,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+                 return result
+             remaining = deadline - time.monotonic()
+             if remaining <= 0:
+-                break
++                continue
++            if extended and session.total_output_chars != chars_at_start:
++                break  # past the requested window: new output returns it now
+             session._completion_event.wait(timeout=min(1.0, remaining))
++        if extended:
++            effective_timeout = int(time.monotonic() - started)
++            timeout_note = None  # the clamp no longer describes how long this wait blocked
+         result = {
+             "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
+             # Not a failure — models re-issued identical waits after misreading this as an error.
+diff --git a/terminal_backends/process_registry_wait.py b/terminal_backends/process_registry_wait.py
+index 70bf77ae..871f839a 100644
+--- a/terminal_backends/process_registry_wait.py
++++ b/terminal_backends/process_registry_wait.py
+@@ -3,26 +3,70 @@
+ Shared by :meth:`ProcessRegistry.wait`, which enforces the window, and by the tool's
+ ``deadline_floor`` declaration, which lets the generic tool deadline clear that same window
+ instead of cutting the wait short (see ``ToolEntry.deadline_floor``).
++
++hyperhermes: where no completion notice can reach the caller (a delegated subagent, a finite
++``chat -q``/``-z`` turn, notifications off), a wait is the only way to learn that a process
++ended. Models there re-issued 2-3 minute waits on silent jobs (watchers, builds logging to a
++file) hundreds of times a day, each a full model round re-reading the whole context. A wait of
++at least ``SILENT_EXTEND_MIN_REQUEST`` seconds on such a caller therefore keeps blocking past
++its window while the process prints nothing, until it exits, prints, or
++``HERMES_PROCESS_WAIT_SILENT_MAX`` (default 1800 s) elapses. Short waits (letting a server
++start) and processes that print progress keep the requested window.
+ """
+ 
+ import os
+ 
++SILENT_EXTEND_MIN_REQUEST = 100
++_SILENT_MAX_DEFAULT = 1800
++
++
++def _env_int(name: str, default: int) -> int:
++    try:
++        return int(os.getenv(name, str(default)))
++    except (ValueError, TypeError):
++        return default
++
+ 
+ def max_wait_timeout() -> int:
+     """``TERMINAL_TIMEOUT``: the default wait, and the cap on a requested one."""
++    return _env_int("TERMINAL_TIMEOUT", 180)
++
++
++def completion_unreachable() -> bool:
++    """True when no process completion notice is delivered to this caller."""
+     try:
+-        return int(os.getenv("TERMINAL_TIMEOUT", "180"))
+-    except (ValueError, TypeError):
+-        return 180
++        from tools.process_registry_wait_policy import _can_deliver_completion
++        return not _can_deliver_completion()
++    except Exception:
++        return False
++
++
++def silent_extension(requested) -> int | None:
++    """Total seconds a silent wait may block for this caller, or ``None`` for no extension."""
++    try:
++        requested = float(requested) if requested is not None else None
++    except (TypeError, ValueError):
++        requested = None
++    window = min(requested, max_wait_timeout()) if requested else max_wait_timeout()
++    if window < SILENT_EXTEND_MIN_REQUEST:
++        return None
++    cap = _env_int("HERMES_PROCESS_WAIT_SILENT_MAX", _SILENT_MAX_DEFAULT)
++    if cap <= window or not completion_unreachable():
++        return None
++    return cap
+ 
+ 
+ def process_deadline_floor(args: dict) -> float | None:
+     """Only ``wait`` blocks; it mirrors :meth:`ProcessRegistry.wait` — the requested window
+-    clamped by ``TERMINAL_TIMEOUT``, or that default when none was requested."""
++    clamped by ``TERMINAL_TIMEOUT``, or that default when none was requested, or the silent
++    extension where it applies."""
+     if args.get("action") != "wait":
+         return None
+     max_timeout = float(max_wait_timeout())
+     requested = args.get("timeout")
++    extension = silent_extension(requested)
++    if extension is not None:
++        return float(extension)
+     if requested is None:
+         return max_timeout
+     try:
+diff --git a/tests/tools/test_process_wait_silent_extension.py b/tests/tools/test_process_wait_silent_extension.py
+new file mode 100644
+index 00000000..0cc4e682
+--- /dev/null
++++ b/tests/tools/test_process_wait_silent_extension.py
+@@ -0,0 +1,130 @@
++"""A long wait on a silent process blocks past its window where no completion notice reaches the
++caller (hyperhermes): one call instead of a model round every TERMINAL_TIMEOUT seconds."""
++
++import threading
++import time
++
++import pytest
++
++import terminal_backends.process_registry_wait as prw
++from terminal_backends.process_registry import ProcessRegistry
++
++
++@pytest.fixture
++def registry(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
++    # Scale the windows down: a 2 s window counts as long (>= the scaled minimum), 5 s cap.
++    monkeypatch.setenv("TERMINAL_TIMEOUT", "2")
++    monkeypatch.setenv("HERMES_PROCESS_WAIT_SILENT_MAX", "5")
++    monkeypatch.setattr(prw, "SILENT_EXTEND_MIN_REQUEST", 2)
++    return ProcessRegistry()
++
++
++def _unreachable(monkeypatch, value):
++    monkeypatch.setattr(prw, "completion_unreachable", lambda: value)
++
++
++def _spawn(registry, cmd):
++    s = registry.spawn_local(cmd, cwd="/tmp", task_id="t-silent")
++    s.notify_on_complete = False
++    return s
++
++
++def test_silent_process_waits_past_window_until_exit(registry, monkeypatch):
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 3.5")
++    t0 = time.monotonic()
++    r = registry.wait(s.id, timeout=2)
++    assert r["status"] == "exited", r
++    assert 3 <= time.monotonic() - t0 < 5
++
++
++def test_silent_wait_ends_at_cap_with_running_semantics(registry, monkeypatch):
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 30")
++    try:
++        t0 = time.monotonic()
++        r = registry.wait(s.id, timeout=2)
++        took = time.monotonic() - t0
++        assert r["status"] == "timeout" and r["process_running"] is True
++        assert 4.5 <= took < 7
++        assert "Wait window of 5s elapsed" in r["timeout_note"] or "Wait window of 4s elapsed" in r["timeout_note"]
++    finally:
++        registry.kill_process(s.id)
++
++
++def test_output_returns_at_the_requested_window(registry, monkeypatch):
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 1; echo progress; sleep 30")
++    try:
++        t0 = time.monotonic()
++        r = registry.wait(s.id, timeout=2)
++        assert r["status"] == "timeout"
++        assert time.monotonic() - t0 < 3.5
++    finally:
++        registry.kill_process(s.id)
++
++
++def test_output_after_window_returns_promptly(registry, monkeypatch):
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 3; echo progress; sleep 30")
++    try:
++        t0 = time.monotonic()
++        r = registry.wait(s.id, timeout=2)
++        took = time.monotonic() - t0
++        assert r["status"] == "timeout" and "progress" in r["output"]
++        assert 2.8 <= took < 5.5
++    finally:
++        registry.kill_process(s.id)
++
++
++def test_notified_caller_keeps_the_plain_window(registry, monkeypatch):
++    _unreachable(monkeypatch, False)
++    s = _spawn(registry, "sleep 30")
++    try:
++        t0 = time.monotonic()
++        r = registry.wait(s.id, timeout=2)
++        assert r["status"] == "timeout"
++        assert time.monotonic() - t0 < 3
++    finally:
++        registry.kill_process(s.id)
++
++
++def test_short_wait_is_never_extended(registry, monkeypatch):
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 30")
++    try:
++        t0 = time.monotonic()
++        r = registry.wait(s.id, timeout=1)
++        assert r["status"] == "timeout"
++        assert time.monotonic() - t0 < 2
++    finally:
++        registry.kill_process(s.id)
++
++
++def test_deadline_floor_clears_the_extension(monkeypatch):
++    monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
++    monkeypatch.delenv("HERMES_PROCESS_WAIT_SILENT_MAX", raising=False)
++    _unreachable(monkeypatch, True)
++    assert prw.process_deadline_floor({"action": "wait", "timeout": 115}) == 1800
++    assert prw.process_deadline_floor({"action": "wait", "timeout": 30}) == 30
++    _unreachable(monkeypatch, False)
++    assert prw.process_deadline_floor({"action": "wait", "timeout": 115}) == 115
++
++
++def test_yield_still_releases_an_extended_wait(registry, monkeypatch):
++    from tools.context import request_yield
++
++    _unreachable(monkeypatch, True)
++    s = _spawn(registry, "sleep 30")
++    try:
++        out = {}
++        t = threading.Thread(target=lambda: out.setdefault("r", registry.wait(s.id, timeout=2)))
++        t.start()
++        time.sleep(2.5)  # inside the extension
++        request_yield(t.ident)
++        t.join(3)
++        assert not t.is_alive()
++        assert out["r"]["status"] == "interrupted"
++    finally:
++        registry.kill_process(s.id)
+diff --git a/tools/process_manage_tool.py b/tools/process_manage_tool.py
+index 26e95545..8bc3e057 100644
+--- a/tools/process_manage_tool.py
++++ b/tools/process_manage_tool.py
+@@ -17,7 +17,9 @@ PROCESS_SCHEMA = {
+         "Completed results remain retrievable by session_id when resuming their owning conversation "
+         "(up to 7 days, newest 64 results per profile; rolling output tail). "
+         "poll: status + new output. log: full output, paged. wait: block "
+-        "until exit or timeout (partial output on timeout). write vs "
++        "until exit or timeout (partial output on timeout; where no completion notice reaches you, e.g. "
++        "as a subagent, a wait of 100 s or more on a silent process keeps blocking until it exits or "
++        "prints, up to 30 min). write vs "
+         "submit: submit appends Enter — use it to answer prompts; write "
+         "sends raw bytes, no newline. close: EOF stdin. kill: terminate. "
+         "handoff (subagents only): transfer a running process you started to your parent agent, which then "

@@ -274,6 +274,9 @@
         # Offline: a restore cuts only the chosen row, a deep cut asks with
         # its numbers, one cut undoes as history (hermes-rewind-guard.patch).
         rewind-guard = import ./checks/rewind-guard { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a long wait on a silent process blocks until exit/output
+        # where no completion notice reaches the caller (subagents).
+        process-wait-silent = import ./checks/process-wait-silent { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: restart durability (restart-safe background jobs, subagent
