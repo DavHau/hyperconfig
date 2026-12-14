@@ -101,6 +101,12 @@
     # (agent.restart_auto_continue), and a one-shot client whose turn the
     # gateway dropped exits 75.
     ./patches/hermes-restart-durability-v1.patch
+    # After it (uses its restart_drop.py; config default next to
+    # restart_auto_continue): a one-shot run follows its turn across a
+    # gateway restart (agent.oneshot_restart_wait_seconds), the drain's
+    # socket cut no longer stops a one-shot's turn, and a submit refused
+    # storage_unavailable is retried with the same id.
+    ./patches/hermes-oneshot-restart-durable.patch
     # After every patch that extends tui_gateway/agent_notify.py: root's
     # hermes-notify --new starts a fresh, titled chat session
     # (./agent-notify.nix).

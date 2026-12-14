@@ -11,7 +11,13 @@
 #  (c) a running background job survives the restart and its output is
 #      delivered when it ends;
 #  (d) after a SIGKILL mid-turn the turn continues and a follow-up message
-#      is answered (upstream: the session waits for /discard).
+#      is answered (upstream: the session waits for /discard);
+#  (e) a one-shot `hermes chat -Q --query-file` whose turn runs tools keeps
+#      its turn through the restart's drain (the drain's socket cut is not
+#      taken for the client's death) and exits 0 with the turn's reply;
+#  (f) a one-shot whose turn outlives the drain waits for the gateway,
+#      continues the turn once and exits 0
+#      (patches/hermes-oneshot-restart-durable.patch).
 # The unit's drain is shortened to 10 s (deployed: 90 s).
 { pkgs, self }:
 let
@@ -197,5 +203,57 @@ pkgs.testers.runNixOSTest {
         wait_reply("pong: hello again", timeout=120)
         print("\n".join(r[:120] for r in replies()[n0:]))
         assert llm_count("RESUMED-TURN") == 2, llm_count("RESUMED-TURN")
+
+    def oneshot(name, query):
+        """Start `hermes chat -Q --query-file` as the agent's user (a unit, as headless runs are)."""
+        machine.succeed(f"echo '{query}' > /tmp/{name}.q && chmod 644 /tmp/{name}.q")
+        machine.succeed(
+            f"systemd-run --unit={name} --uid=${user} -p WorkingDirectory=/tmp "
+            f"/run/current-system/sw/bin/sh -c '/run/current-system/sw/bin/hermes chat -Q --yolo "
+            f"--query-file /tmp/{name}.q > /tmp/{name}.out 2>&1 < /dev/null; "
+            f"echo exit=$? >> /tmp/{name}.out'")
+
+    def oneshot_done(name, timeout=300):
+        machine.wait_until_succeeds(f"grep -q '^exit=' /tmp/{name}.out", timeout=timeout)
+        out = machine.succeed(f"cat /tmp/{name}.out")
+        print(out)
+        return out
+
+    def turns_started():
+        return int(machine.succeed("grep -c TURN-SLOW ${llmDir}/started.log || true").strip() or 0)
+
+    with subtest("(e) one-shot running tools: its turn survives the drain, exit 0"):
+        machine.succeed("rm -f ${llmDir}/release-turn ${llmDir}/ticks")
+        gone0 = int(machine.succeed("grep -c 'client_gone.*action=interrupt' ${hermesHome}/logs/agent.log || true").strip() or 0)
+        oneshot("os-e", "TOOL-LOOP please")
+        machine.wait_until_succeeds("test \"$(grep -c tick ${llmDir}/ticks 2>/dev/null)\" -ge 2", timeout=120)
+        sigterms = machine.succeed("grep -c 'Received SIGTERM' ${hermesHome}/logs/agent.log || true").strip()
+        machine.succeed(f"systemctl restart --no-block {unit}")
+        machine.wait_until_succeeds(
+            f"test $(grep -c 'Received SIGTERM' ${hermesHome}/logs/agent.log) -gt {sigterms}", timeout=30)
+        machine.succeed("touch ${llmDir}/release-turn")
+        out = oneshot_done("os-e")
+        # Normally the turn ends inside the 10 s drain ("turn done"); on a slow runner it may outlive
+        # it and be continued ("RESUMED-TURN"). Either way: exit 0 and no client_gone interrupt.
+        assert "exit=0" in out and ("turn done" in out or "RESUMED-TURN" in out), out
+        gone = int(machine.succeed("grep -c 'client_gone.*action=interrupt' ${hermesHome}/logs/agent.log || true").strip() or 0)
+        assert gone == gone0, "the drain's socket cut stopped the one-shot's turn"
+        # The stopped gateway exits 1 (upstream: a signal stop asks the supervisor to revive it), so
+        # the unit passes through "failed" within this --no-block restart: poll, as (d) does.
+        machine.wait_until_succeeds(f"systemctl is-active {unit}", timeout=120)
+        subscribed()
+
+    with subtest("(f) one-shot whose turn outlives the drain: continued once after the restart, exit 0"):
+        machine.succeed("rm -f ${llmDir}/release-turn")
+        n0 = turns_started()
+        resumed0 = llm_count("RESUMED-TURN")
+        oneshot("os-f", "TURN-SLOW one-shot")
+        machine.wait_until_succeeds(f"test $(grep -c TURN-SLOW ${llmDir}/started.log) -gt {n0}", timeout=120)
+        machine.succeed(f"systemctl restart {unit}")  # returns once the old gateway is gone
+        machine.succeed("touch ${llmDir}/release-turn")
+        out = oneshot_done("os-f")
+        assert "exit=0" in out and "RESUMED-TURN" in out, out
+        assert "Continuing the interrupted turn after the gateway restart (1/3)" in out, out
+        assert llm_count("RESUMED-TURN") == resumed0 + 1, (resumed0, llm_count("RESUMED-TURN"))
   '';
 }

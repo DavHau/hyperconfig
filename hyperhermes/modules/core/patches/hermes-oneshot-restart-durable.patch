@@ -1,0 +1,1036 @@
+hermes v1.0.2: a one-shot run (`hermes chat -q/-Q`) survives a restart of
+its gateway, and a transient storage refusal of a submit is retried.
+
+Symptom (som, infra-space, 2026-12-14 18:41): a deploy restarted the infra
+agent's gateway while eight headless `hermes chat -Q --query-file` runs
+(systemd-run user units) were mid-turn. Each printed "Gateway disconnected;
+turn outcome is unknown" and exited 75; nothing continued the turns, and
+they were resumed by hand 17 minutes later. At 19:14 a run whose first
+prompt.submit met a held state.db writer printed "Error:
+storage_unavailable" and exited 1 without a retry.
+
+Cause, two sides:
+- Gateway (gateway/session_controls.py _stop_orphaned_oneshot): during a
+  drain the owner cuts every socket opened before it (gateway/run_api.py
+  receive_admitted: websocket.disconnect 1013, "its client reconnects to
+  the next owner"). The socket close then took the one-shot client for
+  dead (its only subscriber gone) and interrupted the running turn as the
+  client's Ctrl+C would ("Turn ended: reason=interrupted_by_user"), so
+  even a turn the 90 s drain would have let finish was killed. A turn
+  still running at the drain's end is interrupted by the stop; its
+  session's resume marker is not acted on for local sessions (the startup
+  auto-resume covers messaging platforms).
+- Client (hermes_cli/gateway_agent.py GatewayAgent.run_conversation, the
+  `chat -q/-Q` path): the first transport loss ended the turn as failed
+  (failure_reason gateway_connection -> exit 75 with
+  hermes-restart-durability-v1.patch); nothing waited for the gateway to
+  come back. A prompt.submit answered `storage_unavailable` (the gateway's
+  own comment: "Clients retry on storage_unavailable") was not retried.
+hermes-restart-durability-v1.patch covers subagents, background jobs and
+messaging-platform chat turns, and for one-shots only changed the exit
+code (75 instead of 1) on purpose; nothing covered the one-shot's turn.
+
+Fix:
+1. Gateway: _stop_orphaned_oneshot does nothing while its owner drains or
+   retires: the owner cut the socket, the client is alive. A one-shot
+   client that really died (SIGKILL, crash) still stops its turn.
+2. Client (hermes_cli/oneshot_restart_wait.py), for finite turns only,
+   with agent.oneshot_restart_wait_seconds > 0 (upstream default 0 = old
+   behaviour; hyperhermes sets 600): on a lost connection, or a
+   completion the gateway's own stop interrupted, the client waits up to
+   that long per interruption for the gateway, re-attaches and follows its
+   own admission: still queued/running -> keep reading it; settled
+   completed/failed -> that receipt is the result (never re-run);
+   interrupted by the restart, or `unknown` after a crash (resolved like
+   /discard) -> ONE continue turn with upstream's restart recovery note
+   (build_resume_recovery_note: a tool call with no recorded result has an
+   unknown effect, inspect state before retrying), at most 3 per run.
+   Every resend reuses its submission id (the admission store is
+   idempotent on it), continues have deterministic ids, so a lost answer
+   never makes a second turn; a continue waits until the session runs
+   nothing. A submit not sent because the gateway is down is sent to the
+   next one. A run that cannot continue (gateway not back in time,
+   session gone, continues used up, the connection lost more than 6
+   times, an unexpected error) fails with exit 75 and a line naming the
+   session; a user's Ctrl-C is never continued.
+3. Every turn (interactive too, and the -z/stream-json view): a
+   prompt.submit refused `storage_unavailable` is sent again with the
+   same submission id, backing off 0.5..8 s, for up to 60 s (Ctrl-C ends
+   the wait). A one-shot still refused after that exits 75 (transient),
+   not 1.
+
+Tests: tests/hermes_cli/test_oneshot_restart_durable.py (scripted gateway
+lives and the server guard; on plain v1.0.2 + the other patches every
+test of the new behaviour fails, the ones that pass there check that the
+switch-off, interactive and dead-client paths keep upstream's behaviour);
+the restart-durability VM check's subtests (e) and (f) run a real
+`hermes chat -Q` unit through a gateway unit restart. Live (isolated HERMES_HOME, fake LLM, real gateway SIGTERMed
+mid-turn): before, the turn ends interrupted_by_user and the client exits
+75; after, the turn finishes in the drain or is continued once after the
+restart, exit 0.
+
+Apply after hermes-restart-durability-v1.patch (uses its restart_drop.py;
+its config default sits next to agent.restart_auto_continue); otherwise
+order-free.
+diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index c6169367..e4b4fcf4 100644
+--- a/gateway/session_controls.py
++++ b/gateway/session_controls.py
+@@ -1219,6 +1219,15 @@ class AuthorityConnection:
+             if live is None or set(live.subscribers) != {subscription}:
+                 return
+             handle = self.authority._handle(ref)
++            # hyperhermes: the owner's own drain or retirement closed this socket (run_api's 1013 on
++            # every pre-drain socket), not the client: it is alive and re-attaches to the next owner.
++            # Its turn runs on through the drain like any other; one still running past it is
++            # interrupted by the stop and continued by the client (hermes_cli/oneshot_restart_wait.py).
++            if handle.execution_state == 'running' and (
++                    getattr(self.authority, 'retiring', False)
++                    or getattr(getattr(self.authority, 'runner', None), '_draining', False)):
++                logger.info('client_gone session=%s source=oneshot action=keep (owner draining)', ref.session_id)
++                return
+             if handle.execution_state == 'running':
+                 await self.interrupt(ref, {'execution_generation': handle.execution_generation})
+                 logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index a226172b..40531e65 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -116,6 +116,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         # effect: inspect state before retrying). Off = upstream: "send your message again", and a
+         # lost turn pauses its session until /discard (gateway/restart_auto_continue.py).
+         "restart_auto_continue": False,
++        # hyperhermes: a one-shot run (`hermes chat -q/-Q`) whose gateway restarts mid-turn waits up to
++        # this many seconds per interruption for it to come back, re-attaches, and follows its turn
++        # (continuing a turn the restart cut short, at most 3 times). 0 = upstream: the client gives
++        # up at once ("turn outcome is unknown"). hermes_cli/oneshot_restart_wait.py.
++        "oneshot_restart_wait_seconds": 0,
+         # Max seconds a submitted prompt waits for the deferred agent build (MCP discovery, model
+         # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
+         # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
+diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
+index 0475baaf..f117a0fb 100644
+--- a/hermes_cli/gateway_agent.py
++++ b/hermes_cli/gateway_agent.py
+@@ -103,6 +103,11 @@ class _Turn:
+         self.reasoned = False
+ 
+ 
++def _orw_storage_refusals():
++    from hermes_cli.oneshot_restart_wait import STORAGE_REFUSALS
++    return STORAGE_REFUSALS
++
++
+ class GatewayAgent:
+     """Gateway-backed stand-in for ``run_agent.AIAgent`` (constructed at the same call site)."""
+ 
+@@ -819,6 +824,7 @@ class GatewayAgent:
+         else:
+             self._drain_stale()
+             self._taken_turn_route = None
++            params = None
+             try:
+                 # Inside the try: staging an image is a gateway call, and its failure is a failed turn.
+                 # Building the params consumes a ``/model --once`` pick (``_take_turn_route``).
+@@ -829,14 +835,28 @@ class GatewayAgent:
+                 if self._stop(turn)():
+                     raise CallStopped("prompt.submit")
+                 self._state().mark_own(params["submission_id"])
+-                receipt = self.connection.call("prompt.submit", **{**params, "session_id": turn.session_id})
++                # hyperhermes: a transient storage refusal is retried with the same submission id
++                # (idempotent), and a finite run follows its turn across a gateway restart.
++                from hermes_cli import oneshot_restart_wait as _orw
++                params = {**params, "session_id": turn.session_id}
++                _owned = self._stop(turn)
++                receipt = _orw.submit_with_retry(lambda: self.connection.call("prompt.submit", **params),
++                                                 stop=lambda: _owned() or self._interrupt_requested)
+             except CallStopped:  # main moved on (a later turn, /new, Ctrl-C's bound) before the submit
+                 self._give_back_turn_route()  # nothing was sent: the pick is still owed
+                 return self._failed(history, user_message, "Stopped before the prompt was sent; nothing was sent.")
+             except GatewayRPCError as exc:
++                follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
++                    if str(exc) in ("runtime_draining", "runtime_retired") and params is not None else None
++                if follower is not None:  # hyperhermes: the owner is restarting; resend to the next one
++                    return follower.run(pending_submit=params)
+                 # The owner answered and refused: not a lost connection. Only its own site code
+                 # (session_busy: send again) is a verdict; any other refusal stays unclassified.
+                 busy = str(exc) == "session_busy"
++                if str(exc) in _orw_storage_refusals() and getattr(self, "_finite", False):
++                    # hyperhermes: still refused after the retries: a transient store failure, not the
++                    # model's; an unattended wrapper retries (exit 75) instead of booking a failed job.
++                    return self._failed(history, user_message, str(exc), failure_reason="gateway_connection")
+                 if busy:
+                     # Nothing was admitted: the resend carries the pick (the CLI keeps its restore).
+                     self._give_back_turn_route()
+@@ -844,7 +864,15 @@ class GatewayAgent:
+                                     failure_reason="session_busy" if busy else None, retryable=busy)
+             except GatewayClientError as exc:
+                 if str(exc) == NOT_SENT:
++                    follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
++                        if params is not None else None
++                    if follower is not None:  # hyperhermes: the gateway is restarting; nothing was sent yet
++                        return follower.run(pending_submit=params)
+                     return self._unadmitted(history, user_message, str(exc))
++                follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
++                    if params is not None else None
++                if follower is not None:  # hyperhermes: maybe admitted; the resend is the same admission
++                    return follower.run(pending_submit=params)
+                 return self._failed(history, user_message, str(exc), failure_reason="gateway_connection")
+             if (receipt or {}).get("voice_stopped") is True:
+                 return self._voice_stopped(history)
+@@ -860,15 +888,37 @@ class GatewayAgent:
+             if self._owns(turn):
+                 self._generation_done()
+         if isinstance(outcome, Exception) and self._owns(turn):
++            follower = self._restart_follower(turn, history, user_message, params if adopted is None else None,
++                                              stream_callback)
++            if follower is not None:  # hyperhermes: wait for the gateway, then follow or continue the turn
++                return follower.run()
+             return self._failed(history, user_message, str(outcome) or DISCONNECTED,
+                                 failure_reason="gateway_connection")
+         result = self._result(history, user_message, outcome, turn) if self._owns(turn) else None
++        if result is not None and self._owns(turn):
++            from hermes_cli.oneshot_restart_wait import restart_interrupted
++            follower = self._restart_follower(turn, history, user_message, params if adopted is None else None,
++                                              stream_callback) if restart_interrupted(self, result, outcome) else None
++            if follower is not None:  # hyperhermes: the gateway's stop interrupted it: continue it there
++                return follower.run()
+         if not self._owns(turn):  # a later turn or a session switch took over: it reads and paints nothing
+             return self._failed(history, user_message, "A later turn took over this terminal.")
+         if turn.gapped:
+             self._paint_owed(turn, result, outcome, stream_callback)
+         return result
+ 
++    def _restart_follower(self, turn, history, user_message, params, stream_callback):
++        """hyperhermes: the follower of a finite turn across a gateway restart, or None (an interactive
++        turn, ``agent.oneshot_restart_wait_seconds: 0``, or a turn main moved past)."""
++        if not getattr(self, "_finite", False) or not self._owns(turn) or self._interrupt_requested:
++            return None
++        from hermes_cli import oneshot_restart_wait as orw
++        wait = orw.wait_seconds()
++        if wait <= 0:
++            return None
++        return orw.RestartFollower(self, turn, history, user_message, base_params=params or {}, wait=wait,
++                                   stream_callback=stream_callback)
++
+     def _drain_stale(self):
+         """Frames left from an earlier turn of this viewer (a late settlement) are not this turn's. A
+         ``/queue`` admission's start among them is remembered: that turn is painted after this one."""
+diff --git a/hermes_cli/gateway_chat_view.py b/hermes_cli/gateway_chat_view.py
+index ada33697..c056181f 100644
+--- a/hermes_cli/gateway_chat_view.py
++++ b/hermes_cli/gateway_chat_view.py
+@@ -358,7 +358,7 @@ class GatewayChatView:
+     async def submit(self, text):
+         self.mutations.retire(self.session_id)
+         sid, gaps = self.session_id, self.gaps
+-        receipt = await self.client.rpc("prompt.submit", session_id=self.session_id,
++        receipt = await _submit_retrying(self.client, session_id=self.session_id,
+                                         input_id=uuid.uuid4().hex, text=text,
+                                         **({"finite": True} if self.finite else {}),
+                                         **({"unattended": True} if self.finite and self.unattended else {}),
+@@ -704,6 +704,23 @@ class GatewayChatView:
+                 self._close_resume_store()
+ 
+ 
++async def _submit_retrying(client, **params):
++    """hyperhermes: ``prompt.submit``, sent again with the same input id while the owner answers the
++    transient ``storage_unavailable`` (a held state.db writer), backing off up to 60 s in total."""
++    from hermes_cli.gateway_client import GatewayRPCError
++    from hermes_cli.oneshot_restart_wait import STORAGE_REFUSALS, SUBMIT_RETRY_SECONDS
++    loop = asyncio.get_running_loop()
++    deadline, delay = loop.time() + SUBMIT_RETRY_SECONDS, 0.5
++    while True:
++        try:
++            return await client.rpc("prompt.submit", **params)
++        except GatewayRPCError as exc:
++            if str(exc) not in STORAGE_REFUSALS or loop.time() + delay > deadline:
++                raise
++        await asyncio.sleep(delay)
++        delay = min(delay * 2, 8.0)
++
++
+ def _quit_on_ctrl_d():
+     """Ctrl+D deletes forward, and on an empty line quits like /quit. prompt_toolkit's own binding raises
+     EOFError, which then could not tell the user's quit from the input going away."""
+diff --git a/hermes_cli/oneshot_restart_wait.py b/hermes_cli/oneshot_restart_wait.py
+new file mode 100644
+index 00000000..6176d4cb
+--- /dev/null
++++ b/hermes_cli/oneshot_restart_wait.py
+@@ -0,0 +1,355 @@
++"""hyperhermes: a one-shot turn (``hermes chat -q/-Q``) survives a restart of its gateway.
++
++A finite run is a client of the profile's gateway: the gateway runs the turn, the client only waits
++for its completion. When the gateway restarts mid-turn (every deploy restarts it), v1.0.2 gave up:
++the turn's socket closed, the client printed "turn outcome is unknown" and exited (75 with
++hermes-restart-durability-v1.patch), and nothing continued the turn. Nobody resumes a one-shot by
++hand when no person is watching it.
++
++With ``agent.oneshot_restart_wait_seconds`` > 0 (0 = upstream: give up at once) the client instead
++waits for the gateway to come back (bounded per interruption), re-attaches to its session and
++follows its own admission:
++
++* still queued or running (the drain let it finish, or it was never cut): keep reading it;
++* settled completed or failed: that is the run's result (read from its receipt, never re-run);
++* settled interrupted by the gateway's stop, or left ``unknown`` by a crash (resolved like
++  ``/discard``): ONE continue turn with upstream's recovery note (a tool call whose result is not
++  in the history has an unknown effect: inspect state first, never blindly re-run it), at most
++  ``MAX_CONTINUES`` per run. Each continue has a deterministic submission id, so a resend after a
++  lost answer is the same admission, never a second turn;
++* the gateway does not come back in time, the session is gone, or the continues are used up: the
++  run fails (exit 75) with a line naming the session, never a silent success.
++
++``prompt.submit`` refusals the owner documents as transient (``storage_unavailable``: the state.db
++writer was held past its patience) are retried with the SAME submission id (the admission store is
++idempotent on it), with backoff, for every turn (``submit_with_retry``).
++"""
++from __future__ import annotations
++
++import logging
++import sys
++import time
++
++from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
++
++logger = logging.getLogger(__name__)
++
++MAX_CONTINUES = 3
++# Connection losses one run waits out (each gets the full wait): a gateway that keeps accepting and
++# dropping the socket ends the run instead of holding it forever.
++MAX_LOSSES = MAX_CONTINUES + 3
++# How long a submit retries a transient storage refusal before the turn fails.
++SUBMIT_RETRY_SECONDS = 60.0
++STORAGE_REFUSALS = frozenset({"storage_unavailable"})
++# While following a turn across a restart: the old owner refuses new work while it drains.
++RESTART_REFUSALS = STORAGE_REFUSALS | {"runtime_draining", "runtime_retired"}
++STOP_REASONS = ("Gateway shutting down", "Gateway restarting")
++TOOK_OVER = "A later turn took over this terminal."
++
++
++def wait_seconds() -> float:
++    """``agent.oneshot_restart_wait_seconds`` (0 when unset or unreadable: upstream behaviour)."""
++    try:
++        from hermes_cli.config import load_config_readonly
++        agent = (load_config_readonly() or {}).get("agent") or {}
++        value = agent.get("oneshot_restart_wait_seconds", 0)
++        if isinstance(value, bool) or value is None:
++            return 0.0
++        return max(0.0, float(value))
++    except Exception:  # health: allow BLE001 -- an unreadable config keeps upstream's behaviour
++        return 0.0
++
++
++def _pause(seconds, stop=None) -> None:
++    """Sleep in short steps; ``stop()`` true ends the wait with ``CallStopped``."""
++    from hermes_cli.gateway_connection import CallStopped
++    end = time.monotonic() + seconds
++    while True:
++        if stop is not None and stop():
++            raise CallStopped("prompt.submit")
++        left = end - time.monotonic()
++        if left <= 0:
++            return
++        time.sleep(min(0.2, left))
++
++
++def submit_with_retry(send, *, stop=None, budget=None, reasons=STORAGE_REFUSALS):
++    """``send()`` (one ``prompt.submit`` with a fixed submission id), again while the owner refuses it
++    with one of ``reasons``, backing off 0.5 s .. 8 s, for at most ``budget`` seconds. The last
++    refusal is raised past the budget; any other error at once."""
++    deadline = time.monotonic() + (SUBMIT_RETRY_SECONDS if budget is None else budget)
++    delay = 0.5
++    while True:
++        try:
++            return send()
++        except GatewayRPCError as exc:
++            if str(exc) not in reasons or time.monotonic() + delay > deadline:
++                raise
++            logger.info("prompt.submit refused (%s); sending the same submission again in %.1fs", exc, delay)
++        _pause(delay, stop)
++        delay = min(delay * 2, 8.0)
++
++
++def restart_interrupted(agent, result, complete) -> bool:
++    """The gateway's own stop or restart ended this turn (not this client's Ctrl-C, not the model)."""
++    if getattr(agent, "_interrupt_requested", False):
++        return False
++    result = result if isinstance(result, dict) else {}
++    if not result.get("interrupted"):
++        return False
++    if result.get("failure_reason") == "gateway_restart":
++        return True
++    message = result.get("interrupt_message")
++    if isinstance(message, str) and message.startswith(STOP_REASONS):
++        return True
++    from hermes_cli.restart_drop import interrupted_by_gateway_stop
++    return interrupted_by_gateway_stop(complete)
++
++
++def recovery_note() -> str:
++    """Upstream's auto-resume note for a turn a restart cut short, as for a platform with no person."""
++    try:
++        from gateway.run import build_resume_recovery_note
++        return build_resume_recovery_note("restart_timeout", "", interactive=False)
++    except Exception:  # health: allow BLE001 -- the gateway package is optional on a thin client
++        return ("[System note: The previous turn was interrupted by a gateway restart; the gateway is now back "
++                "online. No user is present: review the conversation history and CONTINUE the interrupted task "
++                "to completion. Do NOT re-run tool calls whose results already appear in the history. A tool "
++                "call with no recorded result has an UNKNOWN effect: inspect current state before retrying it; "
++                "if it cannot be verified and retrying could duplicate an external or irreversible action, do not "
++                "retry it and report that step as unverified.]")
++
++
++def _say(text) -> None:
++    print(text, file=sys.stderr, flush=True)
++
++
++class _GiveUp(Exception):
++    pass
++
++
++class _Lost(Exception):
++    """The connection went away again: wait for the next gateway."""
++
++
++class _TookOver(Exception):
++    """Main gave the terminal to a later turn."""
++
++
++class _UserStopped(Exception):
++    """The user pressed Ctrl-C while the run waited for the gateway."""
++
++
++class RestartFollower:
++    """Follows one finite turn of ``agent`` (a ``GatewayAgent``) across gateway restarts."""
++
++    def __init__(self, agent, turn, history, user_message, *, base_params, wait, stream_callback=None):
++        self.agent, self.turn = agent, turn
++        self.history, self.user_message = history, user_message
++        self.stream_callback = stream_callback
++        self.base_params = dict(base_params or {})
++        self.base_id = self.base_params.get("submission_id") or turn.admission or "oneshot"
++        self.wait = wait
++        self.continues = 0
++        self.losses = 0
++        self._arm()
++
++    # -- helpers -------------------------------------------------------------------------
++    def _arm(self):
++        """Each interruption gets the full wait (a second restart hours later is not out of time)."""
++        self.deadline = time.monotonic() + self.wait
++
++    def _left(self):
++        return self.deadline - time.monotonic()
++
++    def _stop(self):
++        """Ends every wait: main moved past the turn, or the user pressed Ctrl-C."""
++        owned_stop = self.agent._stop(self.turn)
++        return lambda: owned_stop() or bool(getattr(self.agent, "_interrupt_requested", False))
++
++    def _attach(self):
++        """Dial (again) and re-attach the session; the snapshot. ``_GiveUp`` past the deadline or when
++        the session is gone."""
++        from hermes_cli.gateway_connection import RESUME_GONE, CallStopped
++        delay = 1.0
++        while True:
++            if self._left() <= 0:
++                raise _GiveUp(f"the gateway did not come back within {self.wait:.0f}s")
++            try:
++                self.agent.connection.start(timeout=max(1.0, min(60.0, self._left())))
++                snapshot = self.agent.connection.reattach(self.turn.session_id, abandon=self._stop())
++                self.agent._epoch = getattr(self.agent.connection, "epoch", None)
++                return snapshot
++            except CallStopped:
++                raise
++            except GatewayRPCError as exc:
++                if str(exc) in RESUME_GONE:
++                    raise _GiveUp(f"the session can no longer be resumed ({exc})") from exc
++                logger.info("one-shot re-attach refused (%s); retrying", exc)
++            except GatewayClientError as exc:
++                logger.info("one-shot re-attach failed (%s); retrying", exc)
++            _pause(min(delay, max(0.0, self._left())), self._stop())
++            delay = min(delay * 2, 5.0)
++
++    def _call(self, method, **params):
++        """One request; a transport loss is ``_Lost``, a refusal stays ``GatewayRPCError``."""
++        from hermes_cli.gateway_connection import CallStopped
++        try:
++            return self.agent.connection.call(method, abandon=self._stop(), **params)
++        except (CallStopped, GatewayRPCError):
++            raise
++        except GatewayClientError as exc:
++            raise _Lost(str(exc)) from exc
++
++    def _submit(self, params):
++        """Send ``params`` until the owner admits them (the same submission id every time),
++        re-attaching after a lost connection; the receipt."""
++        while True:
++            if self._left() <= 0:
++                raise _GiveUp(f"the gateway did not accept the turn within {self.wait:.0f}s")
++            try:
++                return submit_with_retry(lambda: self._call("prompt.submit", **params), stop=self._stop(),
++                                         budget=max(0.0, self._left()), reasons=RESTART_REFUSALS)
++            except GatewayRPCError as exc:
++                raise _GiveUp(f"the gateway refused the turn ({exc})") from exc
++            except _Lost:
++                self._attach()  # maybe admitted before the loss: the resend is the same admission
++
++    def _adopt(self, receipt):
++        admission = (receipt or {}).get("admission_id")
++        if not admission:
++            raise _GiveUp("the gateway admitted nothing")
++        self.turn.admission = self.agent._admission = admission
++        if receipt.get("execution_generation") is not None:
++            self.agent._generation = receipt["execution_generation"]
++
++    def _wait_idle(self):
++        """Before a continue: let a turn another surface (or the gateway itself) runs in the session
++        end first, so the continue never runs beside it."""
++        snapshot = self._attach()
++        while snapshot.get("running") or self._own_row(snapshot):
++            if self._left() <= 0:
++                raise _GiveUp("the session stayed busy with another turn")
++            _pause(1.0, self._stop())
++            snapshot = self._attach()
++
++    def _continue(self):
++        """Submit the next continue turn (the recovery note) and adopt it."""
++        if self.continues >= MAX_CONTINUES:
++            raise _GiveUp(f"the turn was cut short by {self.continues + 1} gateway restarts")
++        self._wait_idle()
++        if getattr(self.agent, "_interrupt_requested", False):  # the user's Ctrl-C: never continued
++            raise _UserStopped()
++        self.continues += 1
++        params = {k: v for k, v in self.base_params.items()
++                  if k not in ("attachments", "api_text", "model_override", "voice_turn", "display_kind")}
++        params.update(session_id=self.turn.session_id, text=recovery_note(),
++                      submission_id=f"{self.base_id}:restart-continue:{self.continues}")
++        self.agent._state().mark_own(params["submission_id"])
++        _say(f"Continuing the interrupted turn after the gateway restart ({self.continues}/{MAX_CONTINUES}).")
++        self._adopt(self._submit(params))
++
++    def _own_row(self, snapshot):
++        return next((row for row in snapshot.get("pending") or []
++                     if row.get("admission_id") == self.turn.admission), None)
++
++    def _settle(self, complete):
++        """A completion of our admission: the result, or None when the restart interrupted it."""
++        result = self.agent._result(self.history, self.user_message, complete, self.turn)
++        if restart_interrupted(self.agent, result, complete):
++            return None
++        return result
++
++    def _pump(self):
++        """Read our admission to its completion: the result, None (restart-interrupted) or ``_Lost``."""
++        outcome = self.agent._pump(self.stream_callback, {}, self.turn)
++        if outcome is None:
++            raise _TookOver()
++        if isinstance(outcome, Exception):
++            raise _Lost(str(outcome))
++        return self._settle(outcome)
++
++    def _step(self):
++        """One look at our admission after a (re)attach: the result, or None to continue it."""
++        snapshot = self._attach()
++        row = self._own_row(snapshot) or {}
++        status = row.get("status")
++        if status == "unknown":
++            # A crash left it unconfirmed: settle it as /discard does, then continue it once.
++            self._call("prompt.resolve_unknown", session_id=self.turn.session_id,
++                       admission_id=self.turn.admission, execution_generation=row.get("execution_generation"))
++            return None
++        if status in ("queued", "started"):
++            return self._pump()
++        receipt = self._call("prompt.receipt", session_id=self.turn.session_id,
++                             admission_id=self.turn.admission, include_result=True) or {}
++        if receipt.get("status") in ("queued", "started"):
++            return self._pump()
++        if receipt.get("status") == "unknown":
++            self._call("prompt.resolve_unknown", session_id=self.turn.session_id,
++                       admission_id=self.turn.admission, execution_generation=receipt.get("execution_generation"))
++            return None
++        if receipt.get("status") != "terminal":
++            raise _GiveUp(f"the turn's receipt is unreadable ({receipt.get('status')!r})")
++        return self._settle({"_receipt": receipt})
++
++    # -- the follow loop -----------------------------------------------------------------
++    def run(self, pending_submit=None):
++        """The turn's final result dict. ``pending_submit``: params of a submit whose answer was lost
++        or refused while the gateway restarted (resent with the same submission id first)."""
++        from hermes_cli.gateway_connection import CallStopped
++        _say(f"The gateway went away mid-turn (restart?); waiting up to {self.wait:.0f}s for it "
++             f"(session {self.turn.session_id}).")
++        try:
++            if pending_submit is not None:
++                while True:
++                    try:
++                        self._attach()
++                        self._adopt(self._submit(dict(pending_submit)))
++                        break
++                    except _Lost:
++                        self._lost()
++            need_continue = False
++            while True:
++                try:
++                    if need_continue:
++                        # Our admission settled interrupted by the restart: one continue turn.
++                        need_continue = False
++                        self._arm()
++                        self._continue()
++                        result = self._pump()
++                    else:
++                        result = self._step()
++                    if result is not None:
++                        return result
++                    need_continue = True
++                except _Lost:
++                    # Lost again (another restart): re-attach and look at the current admission.
++                    self._lost()
++        except _TookOver:
++            return self.agent._failed(self.history, self.user_message, TOOK_OVER)
++        except (CallStopped, _UserStopped):
++            if getattr(self.agent, "_interrupt_requested", False):
++                return {**self.agent._failed(self.history, self.user_message, "Interrupted while waiting for the gateway."),
++                        "interrupted": True}
++            return self.agent._failed(self.history, self.user_message, "Stopped while waiting for the gateway.")
++        except GatewayRPCError as exc:
++            return self._give_up(f"the gateway refused to continue it ({exc})")
++        except _GiveUp as exc:
++            return self._give_up(str(exc))
++        except Exception as exc:  # health: allow BLE001 -- an odd frame or snapshot is a failed run, never a crash or a success
++            logger.warning("one-shot restart follow failed", exc_info=True)
++            return self._give_up(f"unexpected error while following it ({type(exc).__name__})")
++
++    def _lost(self):
++        self.losses += 1
++        if self.losses > MAX_LOSSES:
++            raise _GiveUp(f"the gateway connection was lost {self.losses} times")
++        self._arm()
++
++    def _give_up(self, why):
++        message = (f"One-shot turn not finished: {why}. Its outcome is unknown; resume session "
++                   f"{self.turn.session_id} to check it, do not resend the work.")
++        _say(message)
++        return self.agent._failed(self.history, self.user_message, message, failure_reason="gateway_connection")
++
+diff --git a/tests/hermes_cli/test_oneshot_restart_durable.py b/tests/hermes_cli/test_oneshot_restart_durable.py
+new file mode 100644
+index 00000000..73464eee
+--- /dev/null
++++ b/tests/hermes_cli/test_oneshot_restart_durable.py
+@@ -0,0 +1,414 @@
++"""hyperhermes: a one-shot turn (`hermes chat -q/-Q`) survives a restart of its gateway, and a transient
++storage refusal of its submit is retried (hermes-oneshot-restart-durable.patch).
++
++v1.0.2 (with hermes-restart-durability-v1.patch) gave up on the first lost connection: the run
++failed "turn outcome is unknown" (exit 75) and nothing continued the turn. A first ``prompt.submit``
++the owner refused with ``storage_unavailable`` (a held state.db writer) failed the run (exit 1).
++
++Scripted gateway lives (no real gateway): each dial reaches the next life.
++"""
++import asyncio
++import threading
++from contextlib import asynccontextmanager
++
++import pytest
++
++from hermes_cli.gateway_agent import GatewayAgent
++from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
++from hermes_cli.gateway_connection import GatewayConnection
++from hermes_cli import oneshot_restart_wait as orw
++
++SID = "local-abc"
++
++
++def frame(kind, payload, admission):
++    return {"jsonrpc": "2.0", "method": "event", "params": {
++        "type": kind, "session_id": SID, "admission_id": admission, "execution_generation": 7, "payload": payload}}
++
++
++class World:
++    """What the owner(s) know across lives: admissions by submission id, their state and results."""
++
++    def __init__(self):
++        self.admissions = {}  # submission_id -> admission id
++        self.status = {}  # admission -> queued|started|unknown|terminal
++        self.outcome = {}
++        self.results = {}
++        self.submits = []  # every prompt.submit seen (submission ids), resends included
++        self.resolved = []
++        self.lives = []
++        self.storage_refusals = 0  # the next prompt.submit calls refused storage_unavailable
++        self.down = 0  # the next dials fail (gateway still restarting)
++        self.plan = []  # per life: what happens to the first admission it runs
++
++
++class Life:
++    def __init__(self, world, number):
++        self.world, self.number = world, number
++        self.events = asyncio.Queue()
++        self.calls = []
++
++    def _admit(self, sid):
++        w = self.world
++        if sid not in w.admissions:
++            adm = f"adm-{len(w.admissions) + 1}"
++            w.admissions[sid] = adm
++            w.status[adm] = "started"
++        return w.admissions[sid]
++
++    async def rpc(self, method, *, _timeout=None, **params):
++        w = self.world
++        self.calls.append((method, params))
++        if method == "session.resume":
++            pending = [{"admission_id": a, "status": s, "execution_generation": 7}
++                       for a, s in w.status.items() if s != "terminal"]
++            return {"stored_session_id": SID, "subscription_id": f"sub-{self.number}", "revision": 1,
++                    "execution_generation": 7, "messages": [], "pending": pending,
++                    "running": any(s == "started" for s in w.status.values())}
++        if method == "prompt.submit":
++            w.submits.append(params["submission_id"])
++            if w.storage_refusals:
++                w.storage_refusals -= 1
++                raise GatewayRPCError("storage_unavailable", 5001)
++            fresh = params["submission_id"] not in w.admissions
++            adm = self._admit(params["submission_id"])
++            if fresh:
++                action = w.plan.pop(0) if w.plan else "complete"
++                asyncio.get_running_loop().call_soon(lambda: asyncio.ensure_future(self._play(adm, action, params)))
++            return {"admission_id": adm, "status": "queued", "execution_generation": 7}
++        if method == "prompt.receipt":
++            adm = params["admission_id"]
++            out = {"admission_id": adm, "status": w.status.get(adm, "terminal"), "outcome": w.outcome.get(adm),
++                   "execution_generation": 7}
++            if w.status.get(adm) == "terminal":
++                out["result"] = w.results.get(adm, {})
++            return out
++        if method == "prompt.resolve_unknown":
++            w.resolved.append(params["admission_id"])
++            w.status[params["admission_id"]] = "terminal"
++            w.outcome[params["admission_id"]] = "interrupted"
++            w.results[params["admission_id"]] = {"interrupted": True, "interrupt_message": "Gateway restarting"}
++            return {"status": "terminal"}
++        return {"status": "ok"}
++
++    async def _play(self, adm, action, params):
++        w = self.world
++        if action == "complete":
++            w.status[adm], w.outcome[adm] = "terminal", "completed"
++            text = "continued reply" if ":restart-continue:" in params["submission_id"] else "first reply"
++            w.results[adm] = {"final_response": text, "completed": True}
++            await self.events.put(frame("message.complete", {"text": text, "status": "complete"}, adm))
++        elif action == "restart":  # the gateway stops past its drain: settled interrupted, then hangs up
++            w.status[adm], w.outcome[adm] = "terminal", "interrupted"
++            w.results[adm] = {"interrupted": True, "interrupt_message": "Gateway shutting down",
++                              "final_response": "Operation interrupted"}
++            await self.events.put(GatewayClientError("Gateway disconnected"))
++        elif action == "finish-during-restart":  # the drain lets it finish while the client is cut off
++            await self.events.put(GatewayClientError("Gateway disconnected"))
++            w.status[adm], w.outcome[adm] = "terminal", "completed"
++            w.results[adm] = {"final_response": "finished in the drain", "completed": True}
++        elif action == "crash":  # SIGKILL: the row stays unknown
++            w.status[adm] = "unknown"
++            await self.events.put(GatewayClientError("Gateway disconnected"))
++        elif action == "drop-before-answer":  # the submit reached the owner, the answer did not
++            w.status[adm], w.outcome[adm] = "terminal", "completed"
++            w.results[adm] = {"final_response": "first reply", "completed": True}
++            await self.events.put(GatewayClientError("Gateway disconnected"))
++
++
++@pytest.fixture
++def world():
++    return World()
++
++
++def make_agent(world, *, monkeypatch, wait=30.0, finite=True):
++    @asynccontextmanager
++    async def dial():
++        if world.down:
++            world.down -= 1
++            raise GatewayClientError("Gateway starting: not ready")
++        life = Life(world, len(world.lives) + 1)
++        world.lives.append(life)
++        yield life
++
++    conn = GatewayConnection(connect=dial)
++    conn.start(5)
++    conn.state(SID).adopt_snapshot(conn.call("session.resume", session_id=SID))
++    agent = GatewayAgent(connection=conn, session_id=SID, quiet_mode=True)
++    agent._finite = finite
++    monkeypatch.setattr(orw, "wait_seconds", lambda: wait)
++    monkeypatch.setattr(orw, "_pause", lambda seconds, stop=None: None)
++    return agent, conn
++
++
++def run(agent):
++    out = {}
++    thread = threading.Thread(target=lambda: out.update(agent.run_conversation("do the job", conversation_history=[])))
++    thread.start()
++    thread.join(20)
++    assert not thread.is_alive(), "the run hung"
++    return out
++
++
++def test_turn_interrupted_by_a_restart_is_continued_once_and_succeeds(world, monkeypatch):
++    world.plan = ["restart", "complete"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("final_response") == "continued reply", result
++    assert not result.get("failed") and not result.get("failure_reason"), result
++    continues = [s for s in world.submits if ":restart-continue:" in s]
++    assert len(continues) == 1, world.submits
++    assert len(world.admissions) == 2  # the original turn and one continue: no tool call runs twice
++
++
++def test_turn_the_drain_finished_is_read_from_its_receipt_not_rerun(world, monkeypatch):
++    world.plan = ["finish-during-restart"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("final_response") == "finished in the drain", result
++    assert not result.get("failed"), result
++    assert len(world.submits) == 1, world.submits  # nothing sent again
++
++
++def test_turn_a_crash_left_unknown_is_resolved_then_continued(world, monkeypatch):
++    world.plan = ["crash", "complete"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert world.resolved == ["adm-1"]
++    assert result.get("final_response") == "continued reply", result
++    assert len([s for s in world.submits if ":restart-continue:" in s]) == 1
++
++
++def test_a_lost_submit_answer_is_resent_with_the_same_id_and_never_doubles(world, monkeypatch):
++    world.plan = ["drop-before-answer"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("final_response") == "first reply", result
++    assert len(set(world.submits)) == 1 and len(world.admissions) == 1, world.submits
++
++
++def test_gateway_that_stays_down_fails_the_run_with_75_and_a_clear_line(world, monkeypatch, capsys):
++    world.plan = ["restart"]
++    agent, conn = make_agent(world, wait=0.5, monkeypatch=monkeypatch)
++    world.down = 10**6
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    from hermes_cli.turn_exit import turn_exit_code
++    assert result.get("failed") and result.get("failure_reason") == "gateway_connection", result
++    assert turn_exit_code(result, kanban_worker=False) == 75
++    assert "One-shot turn not finished" in capsys.readouterr().err
++
++
++def test_continues_are_bounded(world, monkeypatch):
++    world.plan = ["restart"] * 10
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failed") and result.get("failure_reason") == "gateway_connection", result
++    assert len([s for s in world.submits if ":restart-continue:" in s]) == orw.MAX_CONTINUES
++
++
++def test_a_gateway_that_keeps_dropping_the_socket_ends_the_run(world, monkeypatch):
++    world.plan = ["finish-during-restart"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    real_step = orw.RestartFollower._step
++
++    def always_lost(self):
++        raise orw._Lost("dropped again")
++    monkeypatch.setattr(orw.RestartFollower, "_step", always_lost)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failed") and result.get("failure_reason") == "gateway_connection", result
++    assert "lost" in result.get("error", ""), result
++    assert real_step is not None
++
++
++def test_an_unexpected_error_while_following_is_a_failed_run_not_a_crash(world, monkeypatch):
++    world.plan = ["restart"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++
++    def broken(self):
++        raise TypeError("odd snapshot")
++    monkeypatch.setattr(orw.RestartFollower, "_step", broken)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failed") and result.get("failure_reason") == "gateway_connection", result
++
++
++def test_ctrl_c_while_waiting_is_never_continued(world, monkeypatch):
++    world.plan = ["restart", "complete"]
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    real_wait_idle = orw.RestartFollower._wait_idle
++
++    def press_ctrl_c(self):
++        real_wait_idle(self)
++        agent._interrupt_requested = True
++    monkeypatch.setattr(orw.RestartFollower, "_wait_idle", press_ctrl_c)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("interrupted"), result
++    assert not [s for s in world.submits if ":restart-continue:" in s], world.submits
++
++
++def test_a_submit_not_sent_because_the_gateway_is_down_is_sent_to_the_next_one(world, monkeypatch):
++    from hermes_cli.gateway_client import NOT_SENT
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    real_call, failed = conn.call, []
++
++    def call(method, **params):
++        if method == "prompt.submit" and not failed:
++            failed.append(params["submission_id"])
++            raise GatewayClientError(NOT_SENT)
++        return real_call(method, **params)
++    monkeypatch.setattr(conn, "call", call)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("final_response") == "first reply", result
++    assert world.submits == failed  # the same submission id, admitted once
++
++
++def test_wait_zero_keeps_upstream_behaviour(world, monkeypatch):
++    world.plan = ["restart", "complete"]
++    agent, conn = make_agent(world, wait=0, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failure_reason") == "gateway_connection", result
++    assert len(world.submits) == 1
++
++
++def test_interactive_turn_keeps_upstream_behaviour(world, monkeypatch):
++    world.plan = ["restart", "complete"]
++    agent, conn = make_agent(world, finite=False, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failure_reason") == "gateway_connection", result
++    assert len(world.submits) == 1
++
++
++def test_storage_unavailable_on_submit_is_retried_with_the_same_id(world, monkeypatch):
++    world.storage_refusals = 2
++    agent, conn = make_agent(world, finite=False, monkeypatch=monkeypatch)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("final_response") == "first reply", result
++    assert len(world.submits) == 3 and len(set(world.submits)) == 1, world.submits
++    assert len(world.admissions) == 1
++
++
++@pytest.mark.parametrize("finite", [False, True])
++def test_storage_unavailable_past_the_budget_still_fails(world, monkeypatch, finite):
++    world.storage_refusals = 10**6
++    agent, conn = make_agent(world, finite=finite, monkeypatch=monkeypatch)
++    monkeypatch.setattr(orw, "SUBMIT_RETRY_SECONDS", 0.0)
++    try:
++        result = run(agent)
++    finally:
++        conn.close()
++    assert result.get("failed") and result.get("error") == "storage_unavailable", result
++    from hermes_cli.turn_exit import turn_exit_code
++    # A one-shot reports it as transient (75: retry), never as the model's failure.
++    assert turn_exit_code(result, kanban_worker=False) == (75 if finite else 1)
++
++
++def test_users_ctrl_c_is_never_continued(world, monkeypatch):
++    agent, _ = make_agent(world, monkeypatch=monkeypatch)
++    agent._interrupt_requested = True
++    assert not orw.restart_interrupted(agent, {"interrupted": True, "interrupt_message": "Gateway shutting down"}, {})
++    agent._interrupt_requested = False
++    assert orw.restart_interrupted(agent, {"interrupted": True, "interrupt_message": "Gateway shutting down"}, {})
++    assert not orw.restart_interrupted(agent, {"interrupted": True, "interrupt_message": "explicit stop requested"}, {})
++
++
++def test_chat_view_submit_retries_storage_unavailable():
++    from hermes_cli.gateway_chat_view import _submit_retrying
++
++    class Client:
++        def __init__(self):
++            self.calls = []
++
++        async def rpc(self, method, **params):
++            self.calls.append(params["input_id"])
++            if len(self.calls) < 3:
++                raise GatewayRPCError("storage_unavailable", 5001)
++            return {"admission_id": "adm-1"}
++
++    client = Client()
++    import hermes_cli.gateway_chat_view as view
++    real_sleep = asyncio.sleep
++
++    async def fast(_delay):
++        await real_sleep(0)
++
++    view.asyncio.sleep, saved = fast, view.asyncio.sleep
++    try:
++        receipt = asyncio.run(_submit_retrying(client, session_id=SID, input_id="i-1", text="x"))
++    finally:
++        view.asyncio.sleep = saved
++    assert receipt == {"admission_id": "adm-1"} and client.calls == ["i-1"] * 3
++
++
++def _orphan_conn(draining, retiring=False):
++    """An AuthorityConnection whose one-shot session lost its only subscriber, on an owner that is
++    (or is not) draining."""
++    import types
++    from gateway.config import Platform
++    from gateway.session_controls import AuthorityConnection
++    interrupted = []
++    live = types.SimpleNamespace(source=types.SimpleNamespace(platform=Platform.LOCAL), subscribers={"sub-1": None})
++    receipt = types.SimpleNamespace(policy={"source": "oneshot"})
++    authority = types.SimpleNamespace(
++        retiring=retiring, runner=types.SimpleNamespace(_draining=draining), sessions={SID: live},
++        persistence=types.SimpleNamespace(bindings=types.SimpleNamespace(receipt=lambda sid: receipt)),
++        _handle=lambda ref: types.SimpleNamespace(execution_state="running", execution_generation=7))
++    conn = AuthorityConnection.__new__(AuthorityConnection)
++    conn.authority = authority
++
++    async def interrupt(ref, params):
++        interrupted.append(params)
++    conn.interrupt = interrupt
++    return conn, interrupted
++
++
++@pytest.mark.parametrize("draining,retiring", [(True, False), (False, True)])
++def test_owner_drain_cutting_the_socket_does_not_stop_the_oneshot_turn(draining, retiring):
++    from gateway.session_contract import SessionRef
++    conn, interrupted = _orphan_conn(draining, retiring)
++    asyncio.run(conn._stop_orphaned_oneshot(SessionRef("default", SID), "sub-1"))
++    assert interrupted == []
++
++
++def test_a_oneshot_client_that_really_died_still_stops_its_turn():
++    from gateway.session_contract import SessionRef
++    conn, interrupted = _orphan_conn(False)
++    asyncio.run(conn._stop_orphaned_oneshot(SessionRef("default", SID), "sub-1"))
++    assert interrupted == [{"execution_generation": 7}]

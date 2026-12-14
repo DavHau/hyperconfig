@@ -679,9 +679,18 @@ in
         # (patches/hermes-restart-durability-v1.patch,
         # restart_auto_continue; upstream: "send your message again", and
         # after a crash the session waits for /discard).
+        # A one-shot run (`hermes chat -q/-Q`, headless agents started as
+        # units) whose gateway restarts mid-turn waits up to 10 min per
+        # restart for it, re-attaches and follows its turn: one the drain
+        # let finish is read, one the restart cut short is continued once
+        # with the same recovery note (at most 3 times per run); a run that
+        # cannot continue exits 75 naming its session. A submit refused for
+        # a held state.db writer is retried (upstream: the client gives up
+        # at once; patches/hermes-oneshot-restart-durable.patch).
         agent = {
           restart_drain_timeout = lib.mkDefault 90;
           restart_auto_continue = lib.mkDefault true;
+          oneshot_restart_wait_seconds = lib.mkDefault 600;
         };
         # hermes 1.0 relays dashboard/`hermes serve` chats into the profile's
         # gateway unless dashboard.sessions is `legacy` (upstream #163897;

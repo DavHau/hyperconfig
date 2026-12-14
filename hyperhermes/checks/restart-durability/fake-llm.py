@@ -5,6 +5,9 @@ Last user message triggers (first matching wins):
   DELEGATE-SLOW  -> delegate_task(background) whose child goal contains CHILD-SLOW
   CHILD-SLOW     -> (child) answers only after $SMOKE/release exists (poll 1 s), then "child done"
   TURN-SLOW      -> answers only after $SMOKE/release-turn exists (start noted in $SMOKE/started.log)
+  TOOL-LOOP      -> runs a 2 s terminal tool per step (each step noted in $SMOKE/ticks) until
+                    $SMOKE/release-turn exists, then "turn done" ("RESUMED-TURN: loop done" when
+                    the history holds a restart recovery note)
   BG-JOB         -> terminal(background): sleep 150; echo BGOUT-42
   PUSH <dir>     -> terminal: git push in <dir> (push to main of a local bare repo)
   anything else  -> "pong: <text>"
@@ -35,6 +38,13 @@ def decide(body):
     allu = " ".join(users)
     if not tools:
         return {"content": "title"}
+    if "TOOL-LOOP" in allu and last.get("role") == "tool" or "TOOL-LOOP" in u or ("TOOL-LOOP" in allu and "interrupted" in u):
+        # a turn that keeps running tools until $SMOKE/release-turn exists; each tool appends a tick
+        if os.path.exists(os.path.join(SMOKE, "release-turn")):
+            return {"content": "RESUMED-TURN: loop done" if "interrupted" in allu else "turn done"}
+        with open(os.path.join(SMOKE, "ticks"), "a") as f:  # the agent's user cannot write here
+            f.write("tick\n")
+        return {"tool": ("terminal", {"command": "sleep 2; echo ok"})}
     if last.get("role") == "tool":
         return {"content": "ok after tool: " + text_of(last)[:300]}
     if "BGOUT-42" in u:
