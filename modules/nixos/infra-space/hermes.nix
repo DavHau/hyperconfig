@@ -447,12 +447,9 @@ in
 
       services.hyperhermes = {
         hardening.enable = true;
-        # No MemoryHigh: the admin agents run whole-fleet evals and deploys
-        # in their own units (GBs); the container is their bound.
-        memoryHigh = {
-          gateway = null;
-          dashboard = null;
-        };
+        # No shedding budget of ours: the admin agents run whole-fleet evals
+        # and deploys in their own units (GBs); hermes' "auto" applies.
+        memoryBudget = null;
 
         # p0, as on som (machines/som/hermes-inference.nix): the provider
         # entry, Qwen with thinking as the model, titles from it too.

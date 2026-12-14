@@ -203,7 +203,8 @@ let
         RestartSec = 5;
         MemoryMax = "${toString lim.memoryMaxMB}M";
         TasksMax = 1024;
-        CPUQuota = "200%";
+        # By weight, never a quota: idle cores stay usable.
+        CPUWeight = 50;
         # Holds the Xvfb socket: other uids cannot reach the display.
         # Also where the server keeps downloads (os.tmpdir(), for
         # hermes' browser_downloads): the last 20 per tab, deleted

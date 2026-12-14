@@ -427,9 +427,16 @@ in
       description = "Webtor's services";
       # the container's limits, for all services together
       sliceConfig = {
-        MemoryHigh = "6G";
         MemoryMax = "8G";
-        CPUQuota = "400%";
+        # A runaway guard with a fair share of swap (never 0: the host must
+        # be able to swap it under its own pressure); stuck reclaiming at
+        # the guard, oomd ends it and Restart= brings it back.
+        MemorySwapMax = "2G";
+        ManagedOOMMemoryPressure = "kill";
+        ManagedOOMMemoryPressureLimit = "50%";
+        ManagedOOMMemoryPressureDurationSec = "20s";
+        # its working set (~0.9G at rest) stays in RAM under host pressure
+        MemoryLow = "1G";
         CPUWeight = 20;
         IOWeight = 20;
         TasksMax = 4096;

@@ -593,10 +593,19 @@ in
         # the s6 tree inside answers SIGTERM slowly (postgres shutdown)
         TimeoutStopSec = lib.mkForce 180;
         RestartSec = 15;
-        # Low priority; som is busy. Transcoding (ffmpeg) is capped by these.
-        MemoryHigh = "6G";
+        # Low priority; som is busy. Transcoding (ffmpeg) yields CPU by weight;
+        # MemoryMax is a runaway guard (no MemoryHigh: it would swap the
+        # stream's working set with the host's RAM free).
         MemoryMax = "8G";
-        CPUQuota = "400%";
+        # A runaway guard with a fair share of swap (never 0: the host must
+        # be able to swap it under its own pressure); stuck reclaiming at
+        # the guard, oomd ends it and Restart= brings it back.
+        MemorySwapMax = "2G";
+        ManagedOOMMemoryPressure = "kill";
+        ManagedOOMMemoryPressureLimit = "50%";
+        ManagedOOMMemoryPressureDurationSec = "20s";
+        # its working set (~0.9G at rest) stays in RAM under host pressure
+        MemoryLow = "1G";
         CPUWeight = 20;
         IOWeight = 20;
         Nice = 10;

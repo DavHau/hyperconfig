@@ -238,6 +238,10 @@
         slots = import ./checks/slots { inherit pkgs self; };
         slots-local = import ./checks/slots/local.nix { inherit pkgs self; };
         container-slots-storage = import ./checks/container-slots-storage { inherit pkgs self; };
+        # Memory limits never stall the host: a slot's hog at a soft cap
+        # (stall), at a guard (no swap), at a hard cap with and without
+        # swap, and oomd's pressure kill; prints the measured latencies.
+        container-slots-memory = import ./checks/container-slots-memory { inherit pkgs self; };
         # Offline: every main model gets a working image path on the
         # patched package (native for vision-capable ones, p0's Qwen as
         # the describer for text-only ones).

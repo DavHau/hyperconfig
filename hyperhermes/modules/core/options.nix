@@ -74,6 +74,11 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule [ "services" "hyperhermes" "memoryHigh" "gateway" ] [ "services" "hyperhermes" "memoryBudget" ])
+    (lib.mkRemovedOptionModule [ "services" "hyperhermes" "memoryHigh" "dashboard" ]
+      "No MemoryHigh on the dashboards any more (container-slots.nix header, Memory limits never stall the host).")
+  ];
   options.services.hyperhermes =
     with lib;
     {
@@ -251,37 +256,33 @@ in
         '';
       };
 
-      memoryHigh = {
-        gateway = mkOption {
-          type = types.nullOr types.ints.positive;
-          default = 768;
-          description = ''
-            MemoryHigh= in MiB of every agent's hermes-agent-<name> unit
-            (agents.<name>.memoryHigh.gateway overrides it), null for none.
-            Above it the kernel reclaims the unit's pages first (idle heap
-            goes to swap early) and slows its allocations; nothing is
-            killed (no MemoryMax). The default sits above a gateway's start
-            (~650 MiB peak, ~250 MiB anonymous at rest). It also sets the
-            agent's agent.agent_cache.memory_high_mb to 65 % of it, the
-            budget at which the gateway sheds cached session transcripts
-            (hermes' "auto" derives the same from the cgroup but ignores
-            any budget under 512 MiB). The unit's tool commands count
-            against both: a build in the gateway's cgroup runs slower above
-            MemoryHigh, and past the budget idle sessions' transcripts are
-            dropped (reloaded from disk, prompt cache re-paid, next turn).
-            Give an agent whose tools need more its own value.
-          '';
-        };
-        dashboard = mkOption {
-          type = types.nullOr types.ints.positive;
-          default = 500;
-          description = ''
-            MemoryHigh= in MiB of every agent's hermes-dashboard-<name> unit
-            (agents.<name>.memoryHigh.dashboard overrides it), null for none.
-            Same effect as memoryHigh.gateway; the dashboard runs the
-            desktop apps' and web chat's turns and their tools.
-          '';
-        };
+      memoryBudget = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = 768;
+        description = ''
+          Transcript-shedding budget in MiB of every agent's gateway
+          (agents.<name>.memoryBudget overrides it), null for hermes' own
+          "auto": the agent's agent.agent_cache.memory_high_mb is set to
+          65 % of it, and past it the gateway drops idle sessions' cached
+          transcripts (reloaded from disk, prompt cache re-paid on their
+          next turn). It is compared with the whole unit's anonymous memory,
+          tool processes included. No MemoryHigh= on the units: a cgroup at
+          its MemoryHigh reclaims and swaps its own pages in a loop even
+          with the host's RAM free, which stalls turns and burns kernel CPU
+          (container-slots.nix header, Memory limits never stall the host).
+        '';
+      };
+
+      memoryLow = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        example = 256;
+        description = ''
+          MemoryLow= in MiB of every agent's gateway unit: memory the kernel
+          reclaims from it only after unprotected cgroups, so a host under
+          pressure swaps batch work before the gateways' working set. Holds
+          only as far as every ancestor slice (system.slice) reserves too.
+        '';
       };
 
       homeEnvironment = mkOption {
@@ -545,19 +546,11 @@ in
                 defaultText = literalExpression "config.services.hyperhermes.dashboardIdleExit";
                 description = "This agent's services.hyperhermes.dashboardIdleExit: seconds, or null for an always-on dashboard.";
               };
-              memoryHigh = {
-                gateway = mkOption {
-                  type = types.nullOr types.ints.positive;
-                  default = cfg.memoryHigh.gateway;
-                  defaultText = literalExpression "config.services.hyperhermes.memoryHigh.gateway";
-                  description = "MemoryHigh= in MiB of this agent's gateway unit (services.hyperhermes.memoryHigh.gateway).";
-                };
-                dashboard = mkOption {
-                  type = types.nullOr types.ints.positive;
-                  default = cfg.memoryHigh.dashboard;
-                  defaultText = literalExpression "config.services.hyperhermes.memoryHigh.dashboard";
-                  description = "MemoryHigh= in MiB of this agent's dashboard unit (services.hyperhermes.memoryHigh.dashboard).";
-                };
+              memoryBudget = mkOption {
+                type = types.nullOr types.ints.positive;
+                default = cfg.memoryBudget;
+                defaultText = literalExpression "config.services.hyperhermes.memoryBudget";
+                description = "This agent's transcript-shedding budget in MiB (services.hyperhermes.memoryBudget).";
               };
             };
           }

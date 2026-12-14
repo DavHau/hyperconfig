@@ -143,7 +143,7 @@
 # appends it): a backend trusts only that hop, never earlier entries,
 # which the client writes itself.
 #
-# Resources: memoryMax/cpuQuota per slot (defaults below), and all slots
+# Resources: memoryMax per slot (a runaway guard, default below), and all slots
 # together in agent-slots.slice (`limits`): a host with many slots at 4G
 # each must not give all of them that much at once. reset-hard also drops
 # the slot's gc roots and profiles, which the guest can write through its
@@ -763,7 +763,11 @@ let
   };
 in
 {
-  imports = [ ../container-slots.nix ];
+  imports = [
+    ../container-slots.nix
+    (lib.mkRemovedOptionModule [ "services" "hyperhermes" "slots" "limits" "memoryHigh" ]
+      "No MemoryHigh on agent-slots.slice (container-slots.nix header, Memory limits never stall the host).")
+  ];
 
   options.services.hyperhermes = {
     slots = {
@@ -823,15 +827,10 @@ in
         description = "Whether the slots' IPv6 addresses are public (routed from the internet). Off: `slot info` and the agents' skill call them private and drop the reach-from-anywhere lines.";
       };
       limits = {
-        memoryHigh = mkOption {
-          type = types.str;
-          default = "10G";
-          description = "MemoryHigh= of agent-slots.slice: all slots together get throttled and reclaimed above this.";
-        };
         memoryMax = mkOption {
           type = types.str;
           default = "12G";
-          description = "MemoryMax= of agent-slots.slice: all slots together.";
+          description = "MemoryMax= of agent-slots.slice: all slots together; a runaway guard, no MemoryHigh (container-slots header, Memory limits never stall the host).";
         };
         tasksMax = mkOption {
           type = types.ints.positive;
@@ -893,11 +892,6 @@ in
                 default = "4G";
                 description = "MemoryMax= of the slot (its processes; not its nix builds).";
               };
-              cpuQuota = mkOption {
-                type = types.str;
-                default = "400%";
-                description = "CPUQuota= of the slot.";
-              };
               extraHostnames = mkOption {
                 type = types.listOf types.str;
                 default = [ ];
@@ -957,7 +951,7 @@ in
         ];
 
         services.container-slots.slots = lib.mapAttrs' (_: a: lib.nameValuePair a.slot.name {
-          inherit (a.slot) id memoryMax cpuQuota;
+          inherit (a.slot) id memoryMax;
           mode = "isolated";
           autoStart = false;
           deployKeys = lib.optional (a.slot.deployKey != null) a.slot.deployKey;
@@ -970,12 +964,17 @@ in
           description = "Agent container slots";
           sliceConfig = {
             MemoryAccounting = true;
-            MemoryHigh = cfg.limits.memoryHigh;
             MemoryMax = cfg.limits.memoryMax;
             TasksAccounting = true;
             TasksMax = cfg.limits.tasksMax;
             CPUWeight = cfg.limits.cpuWeight;
             IOWeight = cfg.limits.ioWeight;
+            # All slots together stalled on memory: oomd kills the leaf
+            # cgroup reclaiming most instead of letting reclaim spin
+            # (container-slots header, Memory limits never stall the host).
+            ManagedOOMMemoryPressure = "kill";
+            ManagedOOMMemoryPressureLimit = slotsCfg.pressureKill.limit;
+            ManagedOOMMemoryPressureDurationSec = slotsCfg.pressureKill.duration;
           };
         };
 

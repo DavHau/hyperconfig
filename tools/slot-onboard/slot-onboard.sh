@@ -34,7 +34,7 @@ let
 in
 if !cs.enable || s == null then { exists = false; } else {
   exists = true;
-  inherit (s) id mode memoryMax cpuQuota;
+  inherit (s) id mode memoryMax;
   inherit (cs) ipv6Prefix;
   keys = map comment s.deployKeys;
   shares = builtins.attrValues (builtins.mapAttrs (p: v: p + (if v.readOnly or false then " (read-only)" else "")) s.shares);
@@ -65,7 +65,7 @@ ipv4=10.43.$id.2
 mac=$(printf '02:43:51:07:00:%02x' "$id")
 keys=$(jq -r '.keys | join(", ")' <<<"$facts")
 memory=$(jq -r '.memoryMax // empty' <<<"$facts")
-cpu=$(jq -r '.cpuQuota // empty' <<<"$facts")
+cpu="shared by weight, no cap"
 mapfile -t shares < <(jq -r '.shares[]' <<<"$facts")
 storage=$(jq -r 'if .storage == null then "" else "on" end' <<<"$facts")
 
@@ -163,7 +163,7 @@ can be empty for a while (its source down); it fills in without a restart.
 EOF
 fi
 
-if [ -n "$memory$cpu" ]; then
+if [ -n "$memory" ]; then
   echo
   echo "## Limits"
   echo

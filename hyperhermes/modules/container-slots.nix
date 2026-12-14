@@ -130,8 +130,30 @@
 # base + n), so its root is an unprivileged uid here and an untrusted user of
 # this host's nix-daemon (sandboxed builds, cache substitution; no unsigned
 # imports, no settings). It still reads the whole host /nix/store and shares
-# the host kernel; its builds run in nix-daemon's cgroup, outside memoryMax
-# and cpuQuota.
+# the host kernel; its builds run in nix-daemon's cgroup, outside memoryMax.
+#
+# Memory limits never stall the host. A cgroup at its MemoryHigh= is
+# throttled: its own tasks reclaim (swap, zswap compression) in a loop for
+# as long as it keeps allocating, even with the host's RAM free; with idle
+# cores no CPU weight bounds that reclaim, and none helps with the shared
+# LRU/zswap locks (a slot's job slice at its MemoryHigh burned 25 of 32
+# cores in system time and stalled the host).
+# So: no MemoryHigh (no option for it); memoryMax is only a runaway guard
+# well above the normal peak; systemd-oomd kills the most reclaiming leaf
+# cgroup of a slot stalled on memory (pressureKill, default 50 % for 20 s:
+# a job at its memoryMax with swap allowed reclaims as long as swap takes
+# pages, as stuck as at a MemoryHigh, so the kill carries both);
+# CPU is shared by weight (cpuWeight, default 50, below the 100 of the
+# other containers in machine.slice), never
+# capped, so idle cores stay usable. oomd cannot see a guest's
+# ManagedOOMPreference (the guest's cgroups are owned by its uid): a guest
+# keeps its essentials out of the pick with MemoryLow= (reclaim, and so
+# oomd's ranking, skips protected memory) and its job slice's MemoryMax
+# well below the slot's memoryMax. Inside a slot the same holds for the
+# project's own slices: no MemoryHigh, MemoryMax as a cap, swap allowed,
+# OOMPolicy=kill on job units, ManagedOOMMemoryPressure=kill on the job
+# slice. MemorySwapMax is a fair share, never 0: 0 also stops the host's
+# own reclaim from swapping the cgroup, pinning its idle pages in RAM.
 #
 # Shares: `shares.<path in slot> = { source; user; }` serves a host directory
 # into the slot through bindfs running as host account `user`. Every
@@ -717,7 +739,7 @@ let
     };
   };
 
-  slotOptions = {
+  slotOptions = slotArgs: {
     options = {
       id = mkOption {
         type = types.ints.between 1 254;
@@ -738,15 +760,10 @@ let
         type = types.nullOr types.str;
         default = null;
         example = "4G";
-        description = "MemoryMax= of container@<slot> (the slot's processes; not its nix builds).";
-      };
-      memoryHigh = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        example = "3G";
         description = ''
-          MemoryHigh= of container@<slot>: above it the kernel throttles the
-          slot and reclaims (swaps) its memory, before memoryMax kills.
+          MemoryMax= of container@<slot> (the slot's processes; not its nix
+          builds): a runaway guard well above the slot's normal peak, never
+          a working limit (header: Memory limits never stall the host).
         '';
       };
       memorySwapMax = mkOption {
@@ -793,11 +810,44 @@ let
           MemoryLow= of its own (systemd.slices.machine).
         '';
       };
-      cpuQuota = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        example = "200%";
-        description = "CPUQuota= of container@<slot>.";
+      cpuWeight = mkOption {
+        type = types.nullOr (types.either (types.ints.between 1 10000) (types.enum [ "idle" ]));
+        default = cfg.cpuWeight;
+        defaultText = lib.literalExpression "config.services.container-slots.cpuWeight";
+        example = "idle";
+        description = ''
+          CPUWeight= of container@<slot> among its sibling slots; "idle"
+          (cpu.idle) for a slot of pure batch work: it gets every idle core
+          and yields at once when anything else wants one. Null keeps
+          systemd's 100.
+        '';
+      };
+      pressureKill = {
+        enable = mkOption {
+          type = types.bool;
+          default = slotArgs.config.memoryMax != null;
+          defaultText = lib.literalExpression "memoryMax != null";
+          description = ''
+            systemd-oomd watches container@<slot> (ManagedOOMMemoryPressure=
+            kill): when the slot spends `limit` of its time stalled on memory
+            for `duration`, oomd kills the leaf cgroup inside it that
+            reclaims most (a job pressing on its limit), instead of letting
+            reclaim burn the host's CPU for as long as the job lives. On by
+            default for every slot with a memoryMax.
+          '';
+        };
+        limit = mkOption {
+          type = types.str;
+          default = cfg.pressureKill.limit;
+          defaultText = lib.literalExpression "config.services.container-slots.pressureKill.limit";
+          description = "ManagedOOMMemoryPressureLimit= (memory.pressure full avg10).";
+        };
+        duration = mkOption {
+          type = types.str;
+          default = cfg.pressureKill.duration;
+          defaultText = lib.literalExpression "config.services.container-slots.pressureKill.duration";
+          description = "ManagedOOMMemoryPressureDurationSec=.";
+        };
       };
       deployKeys = mkOption {
         type = types.listOf types.str;
@@ -989,6 +1039,34 @@ in
 
   options.services.container-slots = {
     enable = lib.mkEnableOption "container slots (bridges the uplink)";
+    cpuWeight = mkOption {
+      type = types.nullOr (types.either (types.ints.between 1 10000) (types.enum [ "idle" ]));
+      default = 50;
+      description = ''
+        Default CPUWeight= of every slot (slots.<name>.cpuWeight): below
+        the 100 of its siblings that are not slots (other containers in
+        machine.slice), so it loses under contention there. With idle
+        cores a weight bounds nothing, reclaim included; no CPUQuota:
+        free CPU stays usable.
+      '';
+    };
+    pressureKill = {
+      limit = mkOption {
+        type = types.str;
+        default = "50%";
+        description = ''
+          Default slots.<name>.pressureKill.limit: a slot whose tasks are
+          all stalled on memory half the time for `duration` is thrashing,
+          not working (seen: 93 %; a test hog at its memoryMax with swap
+          stayed under 80 % and was never killed at that limit).
+        '';
+      };
+      duration = mkOption {
+        type = types.str;
+        default = "20s";
+        description = "Default slots.<name>.pressureKill.duration.";
+      };
+    };
     uplink = mkOption {
       type = types.str;
       example = "enp6s0";
@@ -1428,14 +1506,18 @@ in
             ];
           }
           // lib.optionalAttrs (slot.memoryMax != null) { MemoryMax = slot.memoryMax; }
-          // lib.optionalAttrs (slot.memoryHigh != null) { MemoryHigh = slot.memoryHigh; }
           // lib.optionalAttrs (slot.memorySwapMax != null) { MemorySwapMax = slot.memorySwapMax; }
           // lib.optionalAttrs (slot.oomScoreAdjust != null) { OOMScoreAdjust = slot.oomScoreAdjust; }
           // lib.optionalAttrs (slot.managedOOMPreference != null) {
             ManagedOOMPreference = slot.managedOOMPreference;
           }
           // lib.optionalAttrs (slot.memoryLow != null) { MemoryLow = slot.memoryLow; }
-          // lib.optionalAttrs (slot.cpuQuota != null) { CPUQuota = slot.cpuQuota; };
+          // lib.optionalAttrs (slot.cpuWeight != null) { CPUWeight = toString slot.cpuWeight; }
+          // lib.optionalAttrs slot.pressureKill.enable {
+            ManagedOOMMemoryPressure = "kill";
+            ManagedOOMMemoryPressureLimit = slot.pressureKill.limit;
+            ManagedOOMMemoryPressureDurationSec = slot.pressureKill.duration;
+          };
           # The veth's host side is the slot's v6 gateway, not an address
           # this host should speak from: the kernel prefers a source on the
           # outgoing interface, so every connection from here to the /128

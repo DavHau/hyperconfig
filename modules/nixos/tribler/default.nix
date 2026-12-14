@@ -379,9 +379,14 @@ in
         SystemCallErrorNumber = "EPERM";
         UMask = "0077";
         # Low priority.
-        MemoryHigh = "2G";
         MemoryMax = "4G";
-        CPUQuota = "200%";
+        # A runaway guard with a fair share of swap (never 0: the host must
+        # be able to swap it under its own pressure); stuck reclaiming at
+        # the guard, oomd ends it and Restart= brings it back.
+        MemorySwapMax = "1G";
+        ManagedOOMMemoryPressure = "kill";
+        ManagedOOMMemoryPressureLimit = "50%";
+        ManagedOOMMemoryPressureDurationSec = "20s";
         CPUWeight = 20;
         IOWeight = 20;
         Nice = 10;

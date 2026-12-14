@@ -24,9 +24,10 @@
 # with a spaced value; alice's `remote` CLI lists her targets; one
 # config merge covers the home's and the profiles' config.yaml, drops an
 # MCP server whose store command is gone and keeps the owner's own, and
-# the unit's start timeout fits a fleet-wide restart; the units get their
-# MemoryHigh (host default, per-agent override, none) and config.yaml the
-# matching transcript-shedding budget and the malloc arena cap.
+# the unit's start timeout fits a fleet-wide restart; the units get no
+# MemoryHigh/MemoryMax, the gateways the host's MemoryLow, and config.yaml
+# the transcript-shedding budget (host default, per-agent override) and
+# the malloc arena cap.
 # On demand (dashboardIdleExit, carol, a scripted model: ../resume's
 # fake-llm.py and client.py): her dashboard does not run at boot (nor
 # its boot starter, with no work pending); the first connection through
@@ -72,6 +73,7 @@ pkgs.testers.runNixOSTest {
       # The agents' pip venv without the default data-science set: the
       # test needs the unit, not torch.
       pythonPackages = _: [ ];
+      memoryLow = 128;
       agents.alice = {
         uid = 1001;
         secretEnv.HH_TEST_TOKEN = secret;
@@ -110,8 +112,7 @@ pkgs.testers.runNixOSTest {
       };
       agents.bob = {
         uid = 1002;
-        memoryHigh.gateway = 800;
-        memoryHigh.dashboard = null;
+        memoryBudget = 800;
         settings.agent.agent_cache = {
           memory_high_mb = 300;
           max_size = 64;
@@ -374,18 +375,17 @@ pkgs.testers.runNixOSTest {
         assert "says hello" in out, out
         machine.fail(f"PATH={unit_path('bob')} command -v remote")
 
-    with subtest("memoryHigh: unit caps, the shedding budget and the arena cap"):
+    with subtest("memory: no soft caps, the gateways' reservation, the shedding budget and the arena cap"):
         def prop(unit, p):
             return machine.succeed(f"systemctl show -p {p} --value {unit}").strip()
-        assert prop("hermes-agent-alice", "MemoryHigh") == str(768 * 1024 * 1024)
-        assert prop("hermes-dashboard-alice", "MemoryHigh") == str(500 * 1024 * 1024)
-        assert prop("hermes-agent-bob", "MemoryHigh") == str(800 * 1024 * 1024)
-        assert prop("hermes-dashboard-bob", "MemoryHigh") == "infinity"
         for unit in ("hermes-agent-alice", "hermes-dashboard-alice", "hermes-agent-bob", "hermes-dashboard-bob"):
+            assert prop(unit, "MemoryHigh") == "infinity", unit
             assert prop(unit, "MemoryMax") == "infinity", unit
+        assert prop("hermes-agent-alice", "MemoryLow") == str(128 * 1024 * 1024)
+        assert prop("hermes-dashboard-alice", "MemoryLow") == "0"
         # (The container test's cgroup has no memory controller delegated, so
         # memory.high itself is not there to read.)
-        # bob's own memory_high_mb wins over the one from his MemoryHigh.
+        # bob's own memory_high_mb wins over the one from his memoryBudget.
         for conf_file, budget in (("${confOf "alice"}", 499), ("${confOf "bob"}", 300)):
             conf = machine.succeed(f"cat {conf_file}")
             assert "malloc_arena_max: 2" in conf, conf

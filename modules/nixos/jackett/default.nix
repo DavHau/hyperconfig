@@ -108,8 +108,14 @@ in
       path = [ pkgs.jq ];
       serviceConfig = {
         LoadCredential = [ "key:${keyPath}" ];
-        MemoryHigh = "600M";
         MemoryMax = "1G";
+        # A runaway guard with a fair share of swap (never 0: the host must
+        # be able to swap it under its own pressure); stuck reclaiming at
+        # the guard, oomd ends it and Restart= brings it back.
+        MemorySwapMax = "256M";
+        ManagedOOMMemoryPressure = "kill";
+        ManagedOOMMemoryPressureLimit = "50%";
+        ManagedOOMMemoryPressureDurationSec = "20s";
         Nice = 10;
       };
       preStart = ''

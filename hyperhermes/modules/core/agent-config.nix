@@ -43,7 +43,7 @@ rec {
         };
       };
   # Also under both: the memory settings of the gateway and dashboard
-  # processes (options.nix, memoryHigh).
+  # processes (options.nix, memoryBudget).
   # - runtime.malloc_arena_max 2 (hermes' default 4): hermes applies it
   #   in-process to its server processes only (mallopt before the first
   #   thread, hermes_cli/resource_limits.py), so tool commands and MCP
@@ -53,9 +53,9 @@ rec {
   #   arenas, each keeping its own free pages. No trim threshold: hermes
   #   already malloc_trim(0)s at idle boundaries (context.memory_trim).
   # - agent.agent_cache.memory_high_mb: the gateway's transcript-shedding
-  #   budget, 65 % of its unit's MemoryHigh like hermes' "auto" (which
-  #   reads the cgroup but drops budgets under 512 MiB, i.e. every
-  #   MemoryHigh under ~790M). It is compared with the whole unit's
+  #   budget, 65 % of memoryBudget like hermes' "auto" does of a cgroup
+  #   limit (the units have none; "auto" also drops budgets under 512
+  #   MiB). It is compared with the whole unit's
   #   anonymous memory, tool processes included. Only the gateway reads it;
   #   a host or agent setting of it wins.
   memoryDefaults =
@@ -63,8 +63,8 @@ rec {
     {
       runtime.malloc_arena_max = 2;
     }
-    // lib.optionalAttrs (acfg.memoryHigh.gateway != null) {
-      agent.agent_cache.memory_high_mb = acfg.memoryHigh.gateway * 65 / 100;
+    // lib.optionalAttrs (acfg.memoryBudget != null) {
+      agent.agent_cache.memory_high_mb = acfg.memoryBudget * 65 / 100;
     }
     # The on-demand dashboard's idle exit (options.nix, dashboardIdleExit).
     // lib.optionalAttrs (acfg.dashboardIdleExit != null) {

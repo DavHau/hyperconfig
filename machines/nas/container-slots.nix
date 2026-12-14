@@ -92,8 +92,8 @@ in
           # ha-playa-agave-token (above): without it nixpkgs' template
           # default (off, no autoStart) makes the switch skip the restart
           restartIfChanged = true;
-          memoryHigh = "6G";
-          memoryMax = "8G";
+          # a runaway guard; no MemoryHigh (container-slots header)
+          memoryMax = "10G";
           storage = {
             enable = true;
             rootQuota = "2T";

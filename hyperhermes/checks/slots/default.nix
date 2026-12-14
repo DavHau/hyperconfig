@@ -779,8 +779,8 @@ checked (pkgs.testers.runNixOSTest {
 
     with subtest("the slots run in agent-slots.slice, under its limits"):
         assert server.succeed("systemctl show container@alice.service -p Slice --value").strip() == "agent-slots.slice"
-        props = server.succeed("systemctl show agent-slots.slice -p MemoryMax -p MemoryHigh -p TasksMax -p IOWeight -p CPUWeight")
-        for want in ["MemoryMax=12884901888", "MemoryHigh=10737418240", "TasksMax=8192", "IOWeight=20", "CPUWeight=20"]:
+        props = server.succeed("systemctl show agent-slots.slice -p MemoryMax -p MemoryHigh -p TasksMax -p IOWeight -p CPUWeight -p ManagedOOMMemoryPressure")
+        for want in ["MemoryMax=12884901888", "MemoryHigh=infinity", "ManagedOOMMemoryPressure=kill", "TasksMax=8192", "IOWeight=20", "CPUWeight=20"]:
             assert want in props, props
         assert server.succeed("systemctl show container@alice.service -p TasksMax --value").strip() == "2048"
         server.succeed("machinectl status alice >/dev/null")

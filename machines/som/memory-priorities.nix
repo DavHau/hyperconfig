@@ -34,9 +34,19 @@
        namespace, so nothing inside can go below the container's value
        (the gateways' own -100 is ignored there); at +700 the infra
        gateway would be killed right after the evals.
-    Caps (`capped` below, runtime too): infra-space and nix-daemon, the two
-       uncapped units whose agents' evals/builds reach tens of GB, get
-       MemoryHigh/Max/SwapMax, so their runaway dies in its own cgroup.
+    Guards (`capped` below, runtime too): infra-space and nix-daemon, the
+       two units whose agents' evals/builds reach tens of GB, get
+       MemoryMax/SwapMax, so a runaway dies in its own cgroup.
+    No MemoryHigh anywhere: a cgroup at its MemoryHigh reclaims and swaps
+       its own pages in a loop even with the host's RAM free, in kernel
+       time no CPU weight bounds while cores are idle (2026-12-14: a
+       slot's job slice at its MemoryHigh burned 25 of 32 cores and
+       stalled som). Memory limits
+       are MemoryMax runaway guards well above normal peaks, paired with
+       systemd-oomd's pressure kill and a CPUWeight, never a CPUQuota
+       (hyperhermes container-slots.nix header, Memory limits never stall
+       the host). Reservations (MemoryLow) keep the important services'
+       working sets in RAM when the host itself runs short.
 
   T0 is applied at runtime by one oneshot (no restart of the units:
   restarting the mesh daemons mid-deploy cuts the deploy's own ssh), which
@@ -50,14 +60,21 @@
       else; -900/-1000 would make them immune. Not sshd, which sets -1000
       itself and hands its saved value to sessions; not nix-daemon, whose
       cgroup holds the builds;
-    - ManagedOOMPreference=avoid: a guard only; oomd monitors no cgroup
-      above them (system.slice is not monitored, so oomd never kills there);
+    - ManagedOOMPreference=avoid: oomd's host-wide swap kill (-.slice,
+      below) takes them last; nothing in system.slice is watched by
+      pressure except services that declare it for themselves;
     - alloy also MemoryLow 512M and CPU/IO weight 1000,
-      so its sends don't stall under pressure. system.slice gets a
-      MemoryLow of its own: protection holds only as far as every
-      ancestor has it.
-  oomd acts only on hermes-camofox.slice below (ManagedOOMMemoryPressure /
-  ManagedOOMSwap = kill); it never looks at system.slice or the slots.
+      so its sends don't stall under pressure; nginx and postgresql
+      MemoryLow (`reserved`), webtor 1G (its module), the gateways 256M
+      each (hyperhermes memoryLow). system.slice gets a MemoryLow covering them:
+      protection holds only as far as every ancestor has it.
+  oomd kills under memory pressure in hermes-camofox.slice (also by
+  swap), agent-slots.slice and every container slot with a memoryMax
+  (container-slots pressureKill: the leaf cgroup reclaiming most, after
+  50 % full stall for 20 s); host-wide, the biggest swap user once RAM
+  and swap are both 90 % full (ManagedOOMSwap on -.slice; the T0 units
+  are `avoid`). In system.slice it kills by pressure only the services
+  that declare it for themselves (the guarded media services).
 
   Verify: `systemctl show <u> -p ManagedOOMPreference -p MemoryLow`,
   `cat /proc/$(systemctl show <u> -p MainPID --value)/oom_score_adj`,
@@ -87,8 +104,8 @@ let
     "systemd-logind.service" = [ ];
     "nscd.service" = [ ];
   };
-  # Caps on the big uncapped consumers, so a runaway is throttled and
-  # OOM-killed inside its own cgroup (the biggest process at the highest
+  # Guards on the big consumers, so a runaway is OOM-killed inside its own
+  # cgroup (the biggest process at the highest
   # oom_score_adj there) instead of thrashing the host. Set at runtime
   # like the rest (also on inactive units, so a later start picks them
   # up): declared in serviceConfig they would restart the unit at the
@@ -96,8 +113,8 @@ let
   #   infra-space: its agents' nix evals of som (6-12G each, eight at
   #     once) pushed it to ~60G (RAM + zram) and the host into a 30 min
   #     thrash on 2026-12-06; single gate scripts peak at 23G, its own
-  #     services need < 5G. One big job fits; two or more at once are
-  #     throttled (MemoryHigh), a pile-up is killed (MemoryMax).
+  #     services need < 5G. A pile-up of evals is killed (MemoryMax; the
+  #     heavy nix runs at +700, so an eval goes first).
   #   nix-daemon: builds peaked at 30.7G RAM + 19.4G swap in 5 days, the
   #     swap mostly pushed out by the host-wide thrash; that peak fits.
   # The caps are drop-ins in /run (kept across restarts of the unit, gone
@@ -106,14 +123,21 @@ let
   # host; several busy units at once are what the thrash alert is for.
   # Applying a cap below a unit's current use OOM-kills inside it at once.
   # Both units run with OOMPolicy=continue: a kill inside stops nothing.
+  # MemoryHigh=infinity removes the soft caps an earlier version set at
+  # runtime (the drop-ins in /run stay until reboot otherwise).
+  # No pressure kill on these two: oomd picks a leaf cgroup, which in
+  # infra-space can be an admin gateway and in nix-daemon is the daemon
+  # itself (one cgroup for daemon and builds). Only the host-wide swap
+  # kill (-.slice, RAM and swap both 90 % full, when the kernel OOM killer
+  # is next anyway) can reach them.
   capped = {
     "container@infra-space.service" = [
-      "MemoryHigh=30G"
+      "MemoryHigh=infinity"
       "MemoryMax=34G"
       "MemorySwapMax=8G"
     ];
     "nix-daemon.service" = [
-      "MemoryHigh=32G"
+      "MemoryHigh=infinity"
       "MemoryMax=36G"
       "MemorySwapMax=16G"
     ];
@@ -124,6 +148,13 @@ let
     "nix-daemon.service"
   ];
   units = lib.attrNames essential;
+  # Reservations (MemoryLow) of the important services (header), at
+  # runtime like `capped`: declared they would restart the unit.
+  reserved = {
+    "nginx.service" = [ "MemoryLow=256M" ];
+    "postgresql.service" = [ "MemoryLow=1G" ];
+    # webtor reserves its own (modules/nixos/webtor, both variants).
+  };
 
   apply = pkgs.writeShellScript "memory-priorities" ''
     PATH=${lib.makeBinPath [ pkgs.systemd pkgs.coreutils pkgs.findutils ]}
@@ -145,7 +176,7 @@ let
     ${lib.concatStrings (lib.mapAttrsToList (u: props: ''
       systemctl set-property --runtime ${u} ${lib.escapeShellArgs props} \
         || echo "memory-priorities: set-property ${u} failed" >&2
-    '') capped)}
+    '') (capped // reserved))}
     exit 0
   '';
 in
@@ -163,11 +194,16 @@ in
     };
   };
 
-  systemd.slices.system.sliceConfig.MemoryLow = "1G";
+  # alloy 0.5G + nginx/postgresql/webtor 2.25G + the gateways' 256M each
+  # (~25 agents: 6.4G), rounded up.
+  systemd.slices.system.sliceConfig.MemoryLow = "10G";
+  services.hyperhermes.memoryLow = 256;
 
   # T2: oomd kills one browser server (a root-owned leaf unit) in this
   # slice under sustained pressure (default 60 % for 30 s) or when swap is
   # 90 % full, the biggest offender first.
+  # Host-wide safety net: RAM and swap both nearly full.
+  systemd.slices."-".sliceConfig.ManagedOOMSwap = "kill";
   systemd.slices.hermes-camofox.sliceConfig = {
     ManagedOOMMemoryPressure = "kill";
     ManagedOOMSwap = "kill";
@@ -182,33 +218,37 @@ in
 
   # fpv's own work (its CI, headless Chromiums, liftoff services) runs in
   # its user manager, not in the gateway's unit: cap it there so a
-  # fan-out is throttled and OOM-killed inside fpv, not som-wide. Peak
-  # seen 2026-12-03: 7.4-10 GB with up to 18 Chromiums at once.
+  # fan-out is OOM-killed inside fpv, not som-wide. Peak seen 2026-12-03:
+  # 7.4-10 GB with up to 18 Chromiums at once; a guard, no MemoryHigh.
   systemd.slices."user-1120".sliceConfig = {
-    MemoryHigh = "6G";
-    MemoryMax = "8G";
+    MemoryMax = "12G";
     MemorySwapMax = "2G";
   };
   # fpv is paused (Dave, 2026-12-04): hyperhermes' agents.<name>.paused
   # (hyperhermes/modules/core/paused.nix). Resume: delete this and deploy.
   services.hyperhermes.agents.fpv.paused = true;
 
-  # The slots (memoryMax/memoryHigh/memorySwapMax of each go into
+  # The slots (memoryMax/memorySwapMax of each go into
   # ./container-slots.nix once their budgets are settled). asof: its
   # essentials (T1) inherit -100; its batch jobs raise themselves (+500).
-  # asof-agents: all T2 (+500). No oomd kill on slots (agent-slots.slice,
-  # machine.slice) or user.slice: oomd descends to leaf cgroups unless
-  # memory.oom.group is set, so it would pick a slot's init.scope or
-  # journald (owned by the slot's uid, so no preference applies) or root's
-  # ssh session (a deploy). The kernel's per-process choice and the slots'
-  # own limits handle those.
+  # asof-agents: all T2 (+500). oomd's pressure kill watches each slot
+  # (container-slots pressureKill, on with memoryMax): it kills the leaf
+  # cgroup with the highest reclaim (pgscan) rate, which in a slot stalled
+  # at a limit is the job pressing on it; a slot's init.scope or journald
+  # (owned by the slot's uid, so no preference applies) reclaims little
+  # and comes after it. oomd cannot see a guest's ManagedOOMPreference
+  # (its cgroups are owned by the slot's uid): a guest keeps its essentials
+  # out of the pick with MemoryLow= (reclaim, and so oomd's pgscan
+  # ranking, skips protected memory) and its job slice's MemoryMax well
+  # below the slot's memoryMax. No pressure kill on user.slice (root's ssh
+  # session: a deploy); the -.slice swap kill reaches it only with RAM and
+  # swap both full.
   services.container-slots.slots.asof = {
     oomScoreAdjust = -100;
-    # Budgets (2026-12-03, from 5 days of cgroup/journal peaks): essentials
-    # (asofd, trader-live, -sleeves, -runs-export) peak ~15G, batch is
-    # capped inside (asof-jobs.slice); past peak 22.7G. ~25G real worst case.
-    memoryHigh = "18G";
-    memoryMax = "22G";
+    # Guard (2026-12-03, from 5 days of cgroup/journal peaks): essentials
+    # peak ~15G, batch is capped inside (its job slice, 10G); past peak
+    # 22.7G, ~25G real worst case.
+    memoryMax = "28G";
     memorySwapMax = "10G";
   };
   services.container-slots.slots.asof-agents = {
@@ -216,7 +256,6 @@ in
     # nmm's swarm: RAM p99 20.6G since 11-22; every peak above 24G was one
     # runaway process. nmm knows (kb/procedures/the-agents-container-has-a-
     # 24g-memory-limit-on-som.md) and sizes its inner limits below these.
-    memoryHigh = "20G";
     memoryMax = "24G";
     memorySwapMax = "4G";
   };

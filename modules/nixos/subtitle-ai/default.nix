@@ -201,9 +201,14 @@ in
         StateDirectoryMode = "0700";
         Restart = "on-failure";
         RestartSec = 5;
-        MemoryHigh = "400M";
         MemoryMax = "768M";
-        CPUQuota = "100%";
+        # A runaway guard with a fair share of swap (never 0: the host must
+        # be able to swap it under its own pressure); stuck reclaiming at
+        # the guard, oomd ends it and Restart= brings it back.
+        MemorySwapMax = "256M";
+        ManagedOOMMemoryPressure = "kill";
+        ManagedOOMMemoryPressureLimit = "50%";
+        ManagedOOMMemoryPressureDurationSec = "20s";
         CPUWeight = 50;
         Nice = 5;
         UMask = "0077";
