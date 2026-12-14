@@ -42,4 +42,8 @@
 
   # localai models (manually specified via CLI args)
   "/home/*/.local/share/localai/"
+
+  # Webtor vault: re-downloadable films (6-80 GB each); its storage moves to
+  # bam's /vault (docs/webtor-vault-storage.md), never into the backup
+  "/var/lib/webtor/state/storage/vault"
 ]
