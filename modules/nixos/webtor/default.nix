@@ -332,6 +332,7 @@ in
   imports = [
     ../lan-front
     ./native.nix
+    ./vault-remote.nix
   ];
 
   options.hyper.webtor = {
@@ -529,6 +530,14 @@ in
         message = "hyper.webtor.publicHost: DOMAIN is the public https name (a plain-http DOMAIN would put the session cookie on http).";
       }
       {
+        assertion = !(cfg.vaultRemote.enable && cfg.native);
+        message = "hyper.webtor.vaultRemote: container only (the native store's bucket path is ./native.nix's storageDir).";
+      }
+      {
+        assertion = !(cfg.vaultRemote.enable && lib.hasPrefix "${stateDir}/" "${cfg.vaultRemote.mountPoint}/");
+        message = "hyper.webtor.vaultRemote.mountPoint: outside the state dataset (it is snapshotted and backed up).";
+      }
+      {
         assertion = cfg.native || lib.hasSuffix "@${webUi.forImage}" cfg.image;
         message = "hyper.webtor.image moved: ./web-ui.nix rebuilds web-ui from the old image's commit and is mounted over the new image's. Move its rev, hashes and forImage to the web-ui commit the new image carries, or drop it if upstream's resolve stores the magnet before the file pick.";
       }
@@ -645,6 +654,9 @@ in
         # upstream's templates with the "Dub (AI)" form (./web-ui-dub.patch)
         "${webUi.templates}:/app/web-ui/templates:ro"
       ]
+      # the vault's bucket on the NFS share (./vault-remote.nix), over the
+      # state dataset's storage/vault
+      ++ lib.optional cfg.vaultRemote.enable "${cfg.vaultRemote.mountPoint}:/storage/vault:rslave"
       ++ lib.optional forwardPort
         # the same commit's seeder plus TORRENT_CLIENT_LISTEN_PORT
         "${seederStatic}/bin/torrent-web-seeder:/app/torrent-web-seeder:ro";
@@ -674,7 +686,10 @@ in
       }
       // cfg.seederEnv
       // torznabEnv
-      // vaultCatalogEnv;
+      // vaultCatalogEnv
+      // lib.optionalAttrs cfg.vaultRemote.enable {
+        AWS_UPLOAD_PART_SIZE = toString cfg.vaultRemote.partSize;
+      };
       extraOptions = [
         # the container's processes stay in the unit's cgroup (limits below)
         "--cgroups=disabled"
@@ -702,7 +717,8 @@ in
         # "database system was not properly shut down")
         "user-runtime-dir@${toString uid}.service"
       ]
-      ++ lib.optional pgSplit "webtor-storage-pg.service";
+      ++ lib.optional pgSplit "webtor-storage-pg.service"
+      ++ lib.optional cfg.vaultRemote.enable "webtor-vault-mountpoint.service";
       after = [
         "webtor-storage-data.service"
         "webtor-storage-state.service"
@@ -711,6 +727,12 @@ in
         "user@${toString uid}.service"
       ]
       ++ lib.optional pgSplit "webtor-storage-pg.service"
+      # the share if it comes up; Webtor starts without it (non-vault
+      # torrents play, the vault's stores fail until it is back)
+      ++ lib.optionals cfg.vaultRemote.enable [
+        cfg.vaultRemote.unit
+        "webtor-vault-mountpoint.service"
+      ]
       ++ lib.optional forwardPort "mullvad-egress-${cfg.tunnel}-portforward.service";
       # A changed container is restarted at the end of the switch, not
       # stopped at its start: Webtor is down for the restart (~5-10 s),

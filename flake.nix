@@ -300,6 +300,12 @@
           webtor-restart = import ./modules/nixos/webtor/restart-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # The vault's bucket on bam's NFS share (hyper.webtor.vaultRemote,
+          # hyper.webtorVaultServer): 2 GB multipart through the mount as a
+          # block clone on the server, unmounted/dead-server behaviour, sweep.
+          webtor-vault-remote = import ./modules/nixos/webtor/vault-remote-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # The native Webtor (hyper.webtor.native) in a VM: every service
           # from source, provision, API/add-on through the front, loopback gate.
           webtor-native = import ./modules/nixos/webtor/native-test.nix {

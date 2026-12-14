@@ -551,7 +551,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix
-- modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix, m/webtor/native-test.nix, m/webtor/restart-test.nix
+- modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix, m/webtor/native-test.nix, m/webtor/restart-test.nix, m/webtor/vault-remote.nix
 - modules/nixos/webtor/front.nix — Webtor's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves): <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/webtor/native-names.nix — Names and loopback ports of the native Webtor services (./native.nix), shared with ./default.nix (egress table, provisi… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/native.nix
 - modules/nixos/webtor/native-test.nix — The native Webtor (./native.nix, `hyper.webtor.native`) in a VM (checks.x86_64-linux.webtor-native): <- flake.nix
@@ -559,6 +559,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/restart-test.nix — The podman Webtor (./default.nix, container mode, som's shape) in a VM (checks.x86_64-linux.webtor-restart): <- flake.nix
 - modules/nixos/webtor/test-stub-options.nix — Minimal stand-ins for the options ./default.nix sets on other modules (clan vars at /run/test-vars/<generator>/<file>,… <- m/webtor/native-test.nix, m/webtor/restart-test.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
+- modules/nixos/webtor/vault-remote-test.nix — The vault's object storage on an NFS share (checks.x86_64-linux.webtor-vault-remote): <- flake.nix
+- modules/nixos/webtor/vault-remote.nix — The vault's object storage on another host (bam's `vault` pool, Dave 2026-12-14: <- m/webtor/default.nix, m/webtor/vault-remote-test.nix
+- modules/nixos/webtor/vault-server.nix — The vault's object storage for som's Webtor (./vault-remote.nix), the server's side: <- bam, m/webtor/vault-remote-test.nix, m/webtor/vault-remote.nix
 - modules/nixos/webtor/web-ui.nix — Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted), built from the commit the pinned image carries, w… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix
 - modules/nixos/wyoming-local-speech/bt-speaker.nix — Bluetooth speaker output for speech-tts (./tts.py --bt-*): <- m/wyoming-local-speech/default.nix

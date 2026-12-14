@@ -14,6 +14,9 @@
     # var and the host-key pin), so it is the only line needed here.
     ../../modules/nixos/storagebox-sync.nix
     ../../modules/nixos/vault-nfs-server.nix
+    # som's Webtor vault on vault/webtor (off until the cutover,
+    # docs/webtor-vault-storage.md)
+    ../../modules/nixos/webtor/vault-server.nix
     ./printer.nix
     # RAM LEDs off (dramMode defaults to off).
     ../../modules/nixos/rgb-off.nix
