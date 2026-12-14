@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in for the voice gateway's /v1/ask on a unix socket, answered by
-the real voice brain (modules/nixos/voice-gateway/brain.py) against the
+the voice brain baseline (./brain.py) against the
 mock Home Assistant (./mock_ha.py): the Sophon path's audio bench points a
 transient listener's askSocket here, so a spoken "turn on the aircon"
 reaches the brain and changes only the mock. Every ask and the mock's
@@ -27,7 +27,7 @@ sys.path.insert(0, str(HERE))
 import run  # noqa: E402
 from mock_ha import MockHA, ToolError, tool_list  # noqa: E402
 
-run.load_module("brain", run.GW / "brain.py")
+run.load_module("brain", HERE / "brain.py")
 import brain as br  # noqa: E402
 
 

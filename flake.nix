@@ -513,7 +513,7 @@
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
           # The voice bench's deterministic part (cases, Thai numbers, mock
-          # HA + aircon script, the voice brain's loop); the model suite is
+          # HA + aircon script, the voice guards, the brain baseline's loop); the model suite is
           # the app voice-bench (tools/voice-bench).
           voice-bench = (import ./tools/voice-bench {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

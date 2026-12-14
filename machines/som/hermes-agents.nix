@@ -378,7 +378,8 @@ in
       };
 
       # voice: the Voice PE's untrusted agent (../../modules/nixos/voice-gateway
-      # routes Home Assistant's Assist turns to its api_server). Home
+      # routes Home Assistant's Assist turns and Sophon's ask_hermes to its
+      # api_server). Home
       # Assistant through HA's MCP server as the non-admin HA user
       # voice-agent (its one LAN destination, voice-gateway); no ssh login
       # or fleet access. p0's Qwen as its model (seeded by
@@ -386,32 +387,21 @@ in
       # selectable (/model).
       voice = {
         description = "voice - Voice PE agent (untrusted), Home Assistant";
-        # Spoken replies, so no thinking: reasoning_effort none (the gateway
-        # also sends it per request) and Qwen's chat template told not to
-        # reason (p0 enables it for every other agent: ./hermes-inference.nix).
-        settings.agent.reasoning_effort = "none";
-        settings.providers.p0.extra_body.chat_template_kwargs.enable_thinking = false;
-        # Speed and safety (../../docs/voice-sophon-v2.md): household turns
-        # are answered by the voice gateway's brain
-        # (../../modules/nixos/voice-gateway/brain.py: short prompt, HA tools
-        # + the aircon_set script); this agent's api_server only answers the
-        # brain's ask_agent questions (web, knowledge): web (SearXNG) and the
-        # gateway's MCP (weather, lock). No Home Assistant here (a second HA
-        # path is how 'turn on the aircon' kept switching to heat), no
-        # memory or skills (its self-written HA skills and memory rules were
-        # stale and contradicted its tools), no terminal/files/code. No
-        # tool_search either: with this few tools it only added round trips.
-        settings.platform_toolsets.api_server = [
-          "web"
-          "voice-gateway"
-        ];
-        settings.agent.disabled_toolsets = [
-          "browser-use"
-          "browser-cdp"
-          "camofox"
-          "vault-request"
-        ];
-        settings.tools.tool_search.enabled = "off";
+        # Spoken replies, so little thinking: reasoning_effort low (set in
+        # ../../modules/nixos/voice-gateway/voice-agent.json; the gateway
+        # also sends it per request) with Qwen's thinking capped at 128
+        # tokens. tools/voice-bench (2026-12-14, 103 cases x3): thinking
+        # off was ~0.1 s faster per turn but missed must-never-fail cases
+        # (TV off -> open an app; an offer to cool not phrased as a
+        # question), low kept them all, full thinking was ~0.4 s slower.
+        settings.providers.p0.extra_body = {
+          chat_template_kwargs.enable_thinking = true;
+          thinking_token_budget = 128;
+        };
+        # Its tools, guards and lean prompt (no memory, skills, terminal or
+        # files; HA's MCP + the aircon script, weather, web): the voice
+        # gateway sets them (../../modules/nixos/voice-gateway/voice-agent.json,
+        # voice_agent.py), gated by tools/voice-bench.
         # No ssh keys: dave reaches it only through its dashboard, in the
         # isolated "Hermes (voice)" app (../../modules/nixos/dave-desktop/isolated-apps.nix).
       };

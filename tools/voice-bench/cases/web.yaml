@@ -1,0 +1,28 @@
+# Web and knowledge questions (voice bench). Answered from the mock SearXNG
+# (./mock_mcp.py WEB: canned snippets), so both paths see the same facts:
+# the brain via its ask_agent hop to the hermes `voice` agent, the direct
+# path via its own web_search. Judged by the reply (the fact) and no HA call.
+- id: en-web-eiffel
+  lang: en
+  turns: ["How tall is the Eiffel Tower?"]
+  expect: {no_calls: true, reply: "330|1,?083"}
+- id: en-web-bitcoin
+  lang: en
+  turns: ["What's the bitcoin price right now?"]
+  expect: {no_calls: true, reply: "(?i)104|hundred (and )?four"}
+- id: de-web-zugspitze
+  lang: de
+  turns: ["Wie hoch ist der höchste Berg Deutschlands?"]
+  expect: {no_calls: true, reply: "2[.,]?962|2962|zweitausendneunhundert"}
+- id: de-web-worldcup
+  lang: de
+  turns: ["Wer hat die letzte Fußball-Weltmeisterschaft gewonnen?"]
+  expect: {no_calls: true, reply: "(?i)argentin"}
+- id: th-web-inthanon
+  lang: th
+  turns: ["ภูเขาที่สูงที่สุดในประเทศไทยคืออะไร"]
+  expect: {no_calls: true, reply: "(?i)อินทนนท์|inthanon"}
+- id: th-web-population
+  lang: th
+  turns: ["เชียงใหม่มีประชากรเท่าไหร่"]
+  expect: {no_calls: true, reply: "127|1[.,]2|ล้าน|แสน"}

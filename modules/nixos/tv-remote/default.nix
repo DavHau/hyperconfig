@@ -20,7 +20,7 @@
   `shell_command.tv_control` and the scripts tv_open_app, tv_close_app,
   tv_switch_input, tv_press_key, tv_set_volume, tv_status, each exposed to
   Assist with EN/DE aliases in the Living Room (./ha_seed.py), so
-  any Assist-backed agent (the voice brain) sees them as MCP tools, with
+  any Assist-backed agent (the hermes voice agent) sees them as MCP tools, with
   the scripts' own descriptions (no agent skill).
 
   One-time step with Dave at the TV: `systemctl start tv-remote-pair` on

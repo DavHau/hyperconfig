@@ -1,7 +1,7 @@
-# cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Voice brain"):
+# cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Architecture"):
 # the aircons get names a voice can tell apart, and one exposed HA script,
 # aircon_set, sets mode and target in one call, so ANY Assist-backed agent
-# (HA's own LLM agent, the voice brain ./brain.py behind Sophon) can switch
+# (HA's own LLM agent, the hermes voice agent behind Sophon) can switch
 # the aircon on in COOL.
 #
 # Why a script: HA's Assist/MCP API has no tool for the HVAC mode (only

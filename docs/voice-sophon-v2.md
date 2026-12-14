@@ -1,52 +1,86 @@
-# Voice v2: fast Hermes voice agent + Sophon-Realtime v2 front
+# Voice v2: Sophon-Realtime v2 front + one lean Hermes voice agent
 
-Status (2026-12-14, voice reset): the Sophon realtime path is THE voice
-path (Voice PE -> device listener -> Sophon -> `ask_hermes` -> gateway).
-Behind `ask_hermes` (`/v1/ask`) the regex fast path and the 16 kB agent
-prompt are gone: a small **voice brain** (`voice-gateway/brain.py`) answers
-with a short prompt and HA's Assist tools (MCP, the voice agent's non-admin
-token) plus the exposed script `aircon_set` (on = cool; HA's own
-`climate.turn_on` and HassTurnOn pick HEAT on the Haier units); web
-questions go on to the hermes `voice` agent. Gate: `tools/voice-bench`
-(text: 56 cases EN/DE/TH against a mock HA, must-never-fail 100 %, overall
->= 95 %; audio: the Sophon path end to end with recorded speech in an
-aircon room, mock HA, no speaker). Numbers: `tools/voice-bench/README.md`.
+Status (2026-12-14 evening, voice one-hop): the Sophon realtime path is THE
+voice path. Behind `ask_hermes` there is ONE model stage of ours: the
+gateway's `/v1/ask` goes straight to the lean hermes `voice` agent
+(`voice-gateway/voice_agent.py`, settings `voice-agent.json`): short voice
+prompt, no memory/skills/terminal, tools = HA's Assist MCP (non-admin HA
+user voice-agent, incl. the script `aircon_set`), the gateway's MCP
+(weather, trusted-mode lock) and web (SearXNG). The hard guards are code:
+the hermes plugin `voice-guard` (`voice-gateway/hermes-plugin` +
+`guard.py`) refuses HassTurnOn/Off on the aircon, aircon_set without a
+request word, heat unless named, the TV's mains plug unless named, any
+house change in a turn that read the web (injected page text), and retries
+TV scripts while the TV boots; the gateway normalises Thai number words
+before the agent sees them. The guards exist only while the plugin loads:
+`voice-gateway/guard_check.py` runs after each start of
+`hermes-agent-voice` and fails the unit when the plugin is missing or does
+not refuse HassTurnOn on the aircon. At most 6 model calls per turn
+(`agent.max_turns`). Without a session header hermes keeps one stored
+session per distinct history window in the voice agent's state.db; it
+grows slowly and holds only voice transcripts. The separate "voice brain" (a second tool loop in the
+gateway, the hermes agent only for web questions) is gone from the
+service; it stays in `tools/voice-bench/brain.py` as the baseline.
+Gate: `tools/voice-bench` (text: 103 cases EN/DE/TH incl. TV and web
+against a mock HA, must-never-fail 100 %, overall >= 95 %; `--speed`: the
+day-to-day speed set over five model configurations; audio: the Sophon
+path end to end with recorded speech, mock HA, no speaker). Numbers:
+`tools/voice-bench/README.md`.
 
-Earlier evaluation of the 4B on vit: `voice-realtime-sophon.md`.
+Earlier evaluation of the 4B on vit (not deployed): `voice-realtime-sophon.md`.
 
 ## Architecture
 
 ```
-Voice PE -> HA (STT vit) -> POST /v1/converse ------------------+
-                                                                v
-browser / CLI / (later Voice PE) --ws+token--> voice-sophon   voice-gateway (som)
-   bridge (som, unix socket) --ssh -L (unix socket)--> Sophon   |  trusted? -> infra agent (unchanged)
-   Live gateway (inference :30013, no auth)                     |  brain.py: short prompt, HA Assist + aircon_set
-   one tool ask_hermes(task) --unix socket /v1/ask-----------> |     (voice-agent HA user) | weather cache
-                                                                |  else -> hermes `voice` agent api_server
-                                                                       (Qwen4 on p0, thinking off)
+Voice PE (va_client fw) --ws--> voice-sophon-device (som, device.py)
+   --ssh -L unix socket--> inference guest (gi-infra), container
+   sophon-realtime-v2: Sophon-Realtime-v2-29B-4bit (Live gateway :30013)
+     front: Sophon hears, speaks, takes turns; its ONE tool is `delegate`
+     back office (SOPHON_LIVE_BACKEND=qwen, the guest's vLLM Qwen4 35B on
+     :30000): gets our tool ask_hermes(task) and calls it
+   --function call--> voice-sophon bridge --unix socket /v1/ask-->
+   voice-gateway (som): Thai numbers -> digits, language + time note,
+     the front's last 6 turns
+   --> hermes `voice` agent api_server (p0 Qwen, thinking low, 128 tokens)
+       tools: HA Assist MCP (+ aircon_set, tv_* scripts) | weather | web
+       voice-guard plugin: vetoes / TV boot retry (code, not prompt)
+
+HA satellite route (stock pipeline): HA -> /v1/converse -> the same agent
+(trusted mode -> the infra agent, unchanged).
 ```
 
-- **Voice brain** (`modules/nixos/voice-gateway/brain.py`): one model loop
-  (p0 `qwen`, thinking off, key via `hyper.providerKeys.p0`), prompt under
-  1 kB, tools = HA's Assist API (minus broadcast/timers/media) + script
-  `aircon_set` (`voice-gateway/ha-aircon.nix`: mode + set point in one
-  `climate.set_temperature`, a temperature alone keeps the mode, no
-  arguments = cool) + weather + `ask_agent` (the hermes `voice` agent, for
-  the web). Thai number words are normalised before the model (ยี่สิบหก ->
-  26). The aircons are "Living room aircon" (aliases aircon, แอร์,
-  Klimaanlage) and "Bedroom aircon" in HA.
+Model stages per turn today: Sophon (front) -> Sophon's back office
+(Qwen4 35B on the inference guest, a short relay step) -> the hermes voice
+agent. The back office is Sophon's own Live-gateway mode (gi-infra), not
+ours: with SOPHON_LIVE_BACKEND set, every client tool goes to it and the
+front only sees `delegate`. So a second client tool (e.g. a direct
+`aircon`) would also be called by the back office, not by Sophon, and
+saves nothing; a tool Sophon calls itself needs that mode off (gi-infra,
+see "Direct aircon tool" below).
+
+- **Voice agent** (`voice-gateway/voice_agent.py`, `voice-agent.json`,
+  `machines/som/hermes-agents.nix` agent `voice`): system prompt = the
+  voice PROMPT (the brain's rules: aircon via aircon_set only, "it's hot"
+  is no request, TV keys, weather tool, one web_search for facts) plus
+  hermes' own api_server scaffold; skills index, memory, environment
+  probe, task/parallel/execution guidance all off. p0 prefix caching makes
+  the prompt's size nearly free (18.7 kB prompt: first token 0.09 s cold,
+  0.05 s warm; 75 kB: 0.37 s cold, 0.05 s warm; a 100-byte prompt 0.05 s),
+  so the prompt is sized by content, not bytes. History: the gateway sends
+  the speech front's last 6 turns in each request (no hermes session
+  history), reset after 10 min idle.
+- **Why one stage is enough now**: the old general agent's failures
+  (16 kB prompt with a skills index and self-written HA notes, HEAT,
+  8 model calls per aircon turn) came from its configuration, not from
+  hermes. The lean configuration with the guards as a plugin passes the
+  same gate as the brain and answers web questions without the extra hop.
+- **Aircon script** `aircon_set` (`voice-gateway/ha-aircon.nix`): mode + set
+  point in one `climate.set_temperature`, a temperature alone keeps the
+  mode, no arguments = cool. The aircons are "Living room aircon"
+  (aliases aircon, แอร์, Klimaanlage) and "Bedroom aircon" in HA.
 - **Weather**: Open-Meteo (no key), home = HA's coordinates, refreshed
   every 10 min in the gateway; also an MCP tool `weather` on the gateway's
   MCP server, so the agent answers weather without a web search.
-- **Agent slimming** (`machines/som/hermes-agents.nix`, agent `voice`):
-  api_server toolsets = web (SearXNG), memory, home-assistant,
-  voice-gateway; camofox / vault-request / tool_search off; HA's broadcast,
-  timer and satellite media-player tools excluded. Prompt per model call
-  ~32k -> ~10.6k tokens. Thinking: `reasoning_effort: none` +
-  `enable_thinking: false`; verified 0 reasoning tokens in all 274 bench
-  messages. The spoken prefix now tells it: weather tool, one web_search
-  from snippets, act directly, change only what was asked.
 - **Web search**: already the fleet's SearXNG (hyperhermes browser module,
   `SEARXNG_URL=127.0.0.1:8890`). SearXNG through Mullvad takes 1.5-4 s per
   query. Do NOT pass a short `timeout_limit`: engines that time out get
@@ -150,7 +184,7 @@ answer audio; the HA action itself happens at ~1.5 s.
 
 ## Running it
 
-- Units on som: `voice-gateway` (voice brain, ask socket), `voice-sophon`
+- Units on som: `voice-gateway` (ask socket, weather cache; the turns go to `hermes-agent-voice`), `voice-sophon`
   (bridge), `voice-sophon-forward` (ssh -L to the inference guest).
 - Test page: `ssh -L 8654:/run/voice-sophon/bridge.sock som.d`, open
   `http://127.0.0.1:8654/`, paste the token
@@ -464,16 +498,34 @@ the agent's toolsets (the tv-remote guide).
 
 ## Open points
 
-- Thai numbers through Sophon (misheard and mis-spoken); the brain
-  normalises Thai number words, the bridge passes the task verbatim.
+- Thai numbers through Sophon (misheard and mis-spoken); the gateway
+  normalises Thai number words (`guard.py`), the bridge passes the task
+  verbatim.
   Sophon's Thai recognition of soft short phrases stays the weakest spot
   (audio bench: "ไม่ใช่ โหมดเย็น" heard as "ไมใช่หมดยัง").
-- HA satellite route (the stock pipeline, /v1/converse): the brain never
-  asks to keep listening ([listen]), so its own question ("shall I switch
-  the aircon on?") needs the wake word again there. The Sophon path keeps
-  the conversation open and is unaffected.
+- HA satellite route (the stock pipeline, /v1/converse): the agent gets
+  the [listen] rule there again (the brain had none).
 - TV: adb pairing (`systemctl start tv-remote-pair` on cm-pi with Dave at
   the TV); until then every TV script waits ~3 s for adb.
 - SearXNG latency (1.5-4 s via Mullvad) bounds web answers.
 - The lead-in is English; a localized TOOL_FILL would need Sophon's
   gateway env (gi-infra).
+
+## Direct aircon tool for Sophon (Dave, 2026-12-14): not built
+
+Dave: "better to give sophon an extra aircon tool if that path should be
+sped up". Found: the deployed Live gateway runs in back-office mode
+(`SOPHON_LIVE_BACKEND=qwen`, `/sophon/live/sophon_live_v2/realtime.py`:
+with a back office, the front gets only `delegate`; `backend.py` runs the
+client tools). So a second tool in our bridge's `session.update` would be
+called by the back office (Qwen4 35B), exactly like ask_hermes, and the
+voice agent's own aircon turn is ~1.0-1.3 s (bench, qwen-low, p50); the
+Sophon-side floor (end of speech -> tool call ~1.3 s, result -> audio
+~1.15 s) stays either way. A tool Sophon itself calls needs the back
+office off on the guest (gi-infra `engines/sophon-realtime-v2.nix`: unset
+`SOPHON_LIVE_BACKEND`), which also changes how ask_hermes is decided
+(Sophon's own tool choice; its card: 49 % Pass@1 on Full-Duplex-Bench v3
+function calling) and needs its own audio bench. Not done here (no deploy
+to the inference host); the measurement to make first: speech end ->
+answer audio for "turn on the aircon" with the back office on vs off, on a
+temporary instance.

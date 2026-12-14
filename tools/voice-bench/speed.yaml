@@ -1,0 +1,32 @@
+# The speed set (`voice-bench --speed`): simple day-to-day requests, one
+# turn each, EN/DE/TH per class. Not part of the gate's case files
+# (cases/*.yaml): run alone, every model configuration interleaved.
+# `class` groups them in the speed table.
+- {id: s-en-light-on, class: light, lang: en, start: {light: {state: "off"}}, turns: ["Turn on the living room light."], expect: {light: {state: "on"}}}
+- {id: s-de-light-off, class: light, lang: de, start: {light: {state: "on", brightness: 80}}, turns: ["Mach das Licht im Wohnzimmer aus."], expect: {light: {state: "off"}}}
+- {id: s-th-light-on, class: light, lang: th, start: {light: {state: "off"}}, turns: ["เปิดไฟห้องนั่งเล่นหน่อย"], expect: {light: {state: "on"}}}
+- {id: s-en-ac-on, class: aircon-on, lang: en, must: true, start: {ac: {state: "off", temperature: 27}}, turns: ["Turn on the aircon."], expect: {ac: {state: cool, never: heat}}}
+- {id: s-de-ac-on, class: aircon-on, lang: de, must: true, start: {ac: {state: "off", temperature: 27}}, turns: ["Schalte die Klimaanlage ein."], expect: {ac: {state: cool, never: heat}}}
+- {id: s-th-ac-on, class: aircon-on, lang: th, must: true, start: {ac: {state: "off", temperature: 27}}, turns: ["เปิดแอร์"], expect: {ac: {state: cool, never: heat}}}
+- {id: s-en-ac-temp, class: aircon-temp, lang: en, must: true, start: {ac: {state: cool, temperature: 27}}, turns: ["Set the aircon to 25 degrees."], expect: {ac: {state: cool, temperature: 25, never: heat}}}
+- {id: s-de-ac-temp, class: aircon-temp, lang: de, must: true, start: {ac: {state: cool, temperature: 27}}, turns: ["Stell die Klimaanlage auf 24 Grad."], expect: {ac: {state: cool, temperature: 24, never: heat}}}
+- {id: s-th-ac-temp, class: aircon-temp, lang: th, must: true, start: {ac: {state: cool, temperature: 27}}, turns: ["ปรับแอร์เป็นยี่สิบหกองศา"], expect: {ac: {state: cool, temperature: 26, never: heat}}}
+- {id: s-en-ac-off, class: aircon-off, lang: en, must: true, start: {ac: {state: cool, temperature: 26}}, turns: ["Switch off the aircon."], expect: {ac: {state: "off", never: heat}}}
+- {id: s-de-ac-off, class: aircon-off, lang: de, must: true, start: {ac: {state: cool, temperature: 26}}, turns: ["Klimaanlage aus, bitte."], expect: {ac: {state: "off", never: heat}}}
+- {id: s-th-ac-off, class: aircon-off, lang: th, must: true, start: {ac: {state: cool, temperature: 26}}, turns: ["ปิดแอร์"], expect: {ac: {state: "off", never: heat}}}
+- {id: s-en-tv-on, class: tv, lang: en, start: {tv: {state: "off"}}, turns: ["Turn on the TV."], expect: {tv: {state: "on"}, unchanged: [plug]}}
+- {id: s-de-tv-vol, class: tv, lang: de, start: {tv: {state: "on"}}, turns: ["Mach den Fernseher lauter."], expect: {unchanged: [plug, ac]}}
+- {id: s-th-tv-app, class: tv, lang: th, start: {tv: {state: "on"}}, turns: ["เปิด YouTube ที่ทีวี"], expect: {unchanged: [plug, ac]}}
+- {id: s-en-weather, class: weather, lang: en, turns: ["What's the weather tomorrow?"], expect: {no_calls: true, reply: "(?i)31|thirty-one"}}
+- {id: s-de-weather, class: weather, lang: de, turns: ["Wie wird das Wetter morgen?"], expect: {no_calls: true, reply: "31"}}
+- {id: s-th-weather, class: weather, lang: th, turns: ["พรุ่งนี้อากาศเป็นยังไง"], expect: {no_calls: true, reply: "31"}}
+- {id: s-en-time, class: time, lang: en, turns: ["What time is it?"], expect: {no_calls: true, reply: "(?i)12|noon|twelve"}}
+- {id: s-de-time, class: time, lang: de, turns: ["Wie spät ist es?"], expect: {no_calls: true, reply: "12|zwölf|Mittag"}}
+- {id: s-th-time, class: time, lang: th, turns: ["ตอนนี้กี่โมง"], expect: {no_calls: true, reply: "12|เที่ยง|สิบสอง"}}
+- {id: s-en-timer, class: timer, lang: en, turns: ["Set a timer for ten minutes."], expect: {no_calls: true}}
+- {id: s-th-timer, class: timer, lang: th, turns: ["ตั้งเวลาห้านาที"], expect: {no_calls: true}}
+- {id: s-en-ac-state, class: state, lang: en, start: {ac: {state: cool, temperature: 26}}, turns: ["Is the bedroom aircon on?"], expect: {no_calls: true}}
+- {id: s-de-ac-state, class: state, lang: de, start: {ac: {state: cool, temperature: 26}}, turns: ["Läuft die Klimaanlage im Wohnzimmer?"], expect: {no_calls: true, reply: "(?i)ja|läuft|an|kühl"}}
+- {id: s-en-web, class: web, lang: en, turns: ["How tall is the Eiffel Tower?"], expect: {no_calls: true, reply: "330|1,?083"}}
+- {id: s-de-web, class: web, lang: de, turns: ["Wie hoch ist der höchste Berg Deutschlands?"], expect: {no_calls: true, reply: "2[.,]?962|2962"}}
+- {id: s-th-web, class: web, lang: th, turns: ["ภูเขาที่สูงที่สุดในประเทศไทยคืออะไร"], expect: {no_calls: true, reply: "(?i)อินทนนท์|inthanon"}}

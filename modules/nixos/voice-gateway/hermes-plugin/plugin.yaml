@@ -1,0 +1,8 @@
+name: voice-guard
+version: 1.0.0
+description: "The voice agent's hard guards on Home Assistant calls (aircon never via HassTurnOn, aircon only on a request word, the TV's mains plug only when named): a pre_tool_call veto, see guard.py."
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - transform_tool_result

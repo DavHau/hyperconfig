@@ -1,0 +1,83 @@
+{
+  "platform_toolsets": {
+    "api_server": [
+      "web",
+      "home-assistant",
+      "voice-gateway"
+    ]
+  },
+  "agent": {
+    "disabled_toolsets": [
+      "memory",
+      "skills",
+      "session_search",
+      "terminal",
+      "file",
+      "code_execution",
+      "delegation",
+      "browser",
+      "browser-use",
+      "browser-cdp",
+      "camofox",
+      "vault-request",
+      "cronjob",
+      "todo",
+      "clarify",
+      "vision",
+      "image_gen"
+    ],
+    "task_completion_guidance": false,
+    "parallel_tool_call_guidance": false,
+    "environment_probe": false,
+    "bot_mode_protocol": false,
+    "execution_guidance": false,
+    "tool_use_enforcement": false,
+    "max_turns": 6,
+    "reasoning_effort": "low"
+  },
+  "memory": {
+    "memory_enabled": false,
+    "user_profile_enabled": false
+  },
+  "tools": {
+    "tool_search": {
+      "enabled": "off"
+    }
+  },
+  "mcp_servers": {
+    "home-assistant": {
+      "tools": {
+        "exclude": [
+          "assist_satellite__HassBroadcast",
+          "assist_satellite__broadcast",
+          "intent__HassCancelAllTimers",
+          "media_player__HassMediaUnpause",
+          "media_player__HassMediaPause",
+          "media_player__HassMediaNext",
+          "media_player__HassMediaPrevious",
+          "media_player__HassSetVolume",
+          "media_player__HassSetVolumeRelative",
+          "media_player__HassMediaPlayerMute",
+          "media_player__HassMediaPlayerUnmute",
+          "todo__get_items",
+          "todo__HassListAddItem",
+          "todo__HassListCompleteItem",
+          "todo__HassListRemoveItem"
+        ]
+      }
+    },
+    "voice-gateway": {}
+  },
+  "plugins": {
+    "enabled": [
+      "voice-guard"
+    ],
+    "entries": {
+      "voice-guard": {
+        "mcp_allowlist": [
+          "home-assistant"
+        ]
+      }
+    }
+  }
+}

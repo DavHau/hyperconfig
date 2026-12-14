@@ -5,9 +5,11 @@
     agent hermes_conversation (./hermes_conversation, on cm-pi: ./cm-pi.nix)
     -> POST [som ygg]:haPort/v1/converse (shared secret, cm-pi's ygg
     address only) -> ./gateway.py -> one of
-      untrusted (default): the `voice` hermes agent's api_server
-        (../../../machines/som/hermes-agents.nix; HA through its MCP server as
-        the non-admin HA user voice-agent, ./cm-pi.nix),
+      untrusted (default): the lean `voice` hermes agent's api_server
+        (./voice_agent.py, settings ./voice-agent.json; HA through its MCP
+        server as the non-admin HA user voice-agent, ./cm-pi.nix; unsafe HA
+        calls vetoed in code by the voice-guard plugin ./hermes-plugin +
+        ./guard.py), also for Sophon's ask_hermes (/v1/ask, ../voice-sophon),
       trusted: the infra agent's api_server in the infra-space container
         (../infra-space/voice-api.nix), session `voice`.
 
@@ -108,6 +110,15 @@ let
   voiceUid = config.services.hyperhermes.agents.voice.uid;
 
   cred = name: "/run/credentials/voice-gateway.service/${name}";
+  # The lean voice agent's config.yaml keys (./voice-agent.json, shared
+  # with ./voice_agent.py and tools/voice-bench).
+  voiceAgentSettings = lib.importJSON ./voice-agent.json;
+  # hermes plugin voice-guard: ./hermes-plugin with the rules (./guard.py).
+  voiceGuardPlugin = pkgs.runCommand "hermes-voice-guard" { } ''
+    mkdir $out
+    cp ${./hermes-plugin}/* $out/
+    cp ${./guard.py} $out/guard.py
+  '';
   python = pkgs.python3.withPackages (ps: [
     ps.aiohttp
     ps.pyjwt
@@ -127,12 +138,13 @@ let
       }
       ''
         mkdir -p $out/bin $out/lib
-        for f in gateway.py brain.py weather.py unlock.py; do
+        for f in gateway.py guard.py voice_agent.py voice-agent.json weather.py unlock.py; do
           cp ${./.}/$f $out/lib/$f
           cp ${./.}/$f $f
         done
         cp ${./test_gateway.py} test_gateway.py
         cp ${./test_weather.py} test_weather.py
+        cp -r ${./hermes-plugin} hermes-plugin
         python -m pytest -q -p no:cacheprovider test_gateway.py test_weather.py
         cat > $out/bin/voice-gateway <<EOF
         #!${pkgs.runtimeShell}
@@ -203,6 +215,8 @@ let
         url = "http://127.0.0.1:${toString apiPort}";
         keyFile = cred "voice-api-key";
         session = "voice";
+        # the lean voice agent's thinking level (./voice-agent.json)
+        reasoningEffort = voiceAgentSettings.agent.reasoning_effort;
       }
       // lib.optionalAttrs (cfg.voiceModel != null) { inherit (cfg.voiceModel) provider model; };
       infra = {
@@ -231,17 +245,14 @@ let
     };
     haSecretFile = cred "ha-secret";
     deskSecretFile = cred "desk-token";
-    # ./brain.py: the untrusted turns (Sophon's ask_hermes, the HA route):
-    # a short voice prompt, HA's Assist tools as the voice agent's HA user
-    # (its token, the same MCP tools and exposed entities incl. the
-    # aircon_set script, ./ha-aircon.nix), the weather cache, the hermes
-    # `voice` agent for web/knowledge questions. Gated by tools/voice-bench.
-    brain = {
+    # The untrusted turns (Sophon's ask_hermes, the HA route) go straight
+    # to the lean `voice` agent (./voice_agent.py); the gateway only adds
+    # the pre-step (Thai numbers, language, time, the last turns). The
+    # weather cache sits at HA's home (coordinates via the voice-agent HA
+    # user's token) and is the agent's MCP tool.
+    weather = {
       haUrl = "http://cm-pi.d:8123";
       haTokenFile = cred "ha-mcp-token";
-      baseUrl = "https://inference.p0.contact/v1";
-      keyFile = config.hyper.providerKeys.p0.userKeyPath user;
-      inherit (cfg.brain) model temperature;
     };
     # /v1/ask for ../voice-sophon: its own runtime directory, socket 0660
     # group voice-ask (the bridge's user is the only other member).
@@ -355,18 +366,6 @@ in
       readOnly = true;
       description = "POST /v1/ask (the untrusted path) for ../voice-sophon; 0660 group voice-ask.";
     };
-    brain = {
-      model = lib.mkOption {
-        type = lib.types.str;
-        # The voice agent's model on p0 (machines/som/hermes-agents.nix), thinking off.
-        default = "heiko-5.5";
-        description = "Model of the voice brain (./brain.py) on p0; change only with a green tools/voice-bench run.";
-      };
-      temperature = lib.mkOption {
-        type = lib.types.float;
-        default = 0.3;
-      };
-    };
     haPort = lib.mkOption {
       type = lib.types.port;
       default = 8651;
@@ -414,9 +413,12 @@ in
         prompts.token = {
           type = "hidden";
           persist = true;
-          description = "HA long-lived token of the non-admin HA user voice-agent (cm-pi), for the voice brain's MCP (voice-gateway)";
+          description = "HA long-lived token of the non-admin HA user voice-agent (cm-pi), for the voice agent's MCP (and the gateway's weather home)";
         };
-        files.token.restartUnits = [ "voice-gateway.service" ];
+        files.token.restartUnits = [
+          "hermes-agent-voice.service"
+          "voice-gateway.service"
+        ];
       };
       voice-gateway-ha.files.secret.restartUnits = [ "voice-gateway.service" ];
       voice-ntfy.files.publisher-token.restartUnits = [ "voice-gateway.service" ];
@@ -430,8 +432,6 @@ in
     };
     users.groups.${user}.gid = uid;
     users.groups.voice-ask = { };
-    # The voice brain's model key (p0), a private copy for this user.
-    hyper.providerKeys.p0.users = [ user ];
 
     # Voice Unlock (./android) next to the Hermes phone apps: signed with
     # the same clan key, https://hermes.davhau.com/apps/ (Obtainium).
@@ -441,8 +441,8 @@ in
     systemd.services.voice-gateway = {
       description = "Voice PE -> hermes router (trusted mode, unlock)";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" "inference-api-key-${user}.service" ];
-      wants = [ "network-online.target" "inference-api-key-${user}.service" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
       serviceConfig = {
         ExecStart = "${gateway}/bin/voice-gateway ${pkgs.writeText "voice-gateway.json" (builtins.toJSON settings)}";
         User = user;
@@ -500,8 +500,21 @@ in
       backendBase = apiBackendBase;
       enabledFor = u: u == "voice";
     };
-    # The voice agent has no Home Assistant (the gateway's voice brain does,
-    # with its own copy of the voice-agent HA token): no LAN destination.
+    # Home Assistant's MCP server is the voice agent's one LAN destination
+    # (its uid is a noLan user: machines/som/hermes-agents-data.nix):
+    # cm-pi.d, HA's port only.
+    hyper.ztEuLanGuard.noLan.allow.voice = [
+      {
+        address = cmPiYgg;
+        ports = [ 8123 ];
+      }
+    ];
+    # The lean voice agent (./voice_agent.py, settings ./voice-agent.json):
+    # what Sophon's ask_hermes and the HA route reach directly. Tools: HA's
+    # MCP (the non-admin HA user voice-agent: exposed entities and scripts
+    # incl. aircon_set), the gateway's MCP (weather, trusted-mode lock),
+    # web. The voice-guard plugin (./hermes-plugin + ./guard.py) vetoes
+    # unsafe HA calls in code. No memory, skills, terminal or files.
     services.hyperhermes.agents.voice = {
       # The gateway's MCP server on loopback (settings.mcp_servers below).
       localEndpoints.voice-gateway-mcp = {
@@ -516,13 +529,35 @@ in
       secretEnv = {
         API_SERVER_KEY = vars.voice-api-key.files.key.path;
         VOICE_MCP_TOKEN = vars.voice-mcp-voice.files.key.path;
+        HA_TOKEN = vars.voice-ha-mcp-token.files.token.path;
       };
-      settings.mcp_servers = {
-        voice-gateway = {
-          url = "http://127.0.0.1:${toString cfg.mcpPort}/mcp";
-          headers.Authorization = "Bearer \${VOICE_MCP_TOKEN}";
+      settings = lib.recursiveUpdate voiceAgentSettings {
+        mcp_servers = {
+          voice-gateway = {
+            url = "http://127.0.0.1:${toString cfg.mcpPort}/mcp";
+            headers.Authorization = "Bearer \${VOICE_MCP_TOKEN}";
+          };
+          home-assistant = {
+            url = "http://cm-pi.d:8123/api/mcp";
+            headers.Authorization = "Bearer \${HA_TOKEN}";
+          };
         };
       };
+    };
+    # Hermes discovers user plugins only under $HERMES_HOME/plugins: the
+    # voice-guard link is renewed before every start (as web-local-extract's).
+    systemd.services.hermes-agent-voice = {
+      preStart = lib.mkAfter ''
+        ln -sfn ${voiceGuardPlugin} ${hlib.stateDir "voice"}/.hermes/plugins/voice-guard
+      '';
+      # The guards exist only while the plugin loads: a hermes bump that
+      # breaks it fails the unit (./guard_check.py) instead of leaving an
+      # agent with HA tools and no veto; job-doctor and the failed-unit
+      # alert see it, and the gateway's turns then fail ("agent
+      # unreachable") rather than run unguarded.
+      serviceConfig.ExecStartPost = [
+        "${pkgs.coreutils}/bin/timeout 60 ${pkgs.coreutils}/bin/env HERMES_HOME=${hlib.stateDir "voice"}/.hermes ${config.services.hyperhermes.package.hermesVenv}/bin/python3 ${./guard_check.py}"
+      ];
     };
     systemd.services.hermes-firewall.script = lib.mkAfter ''
       iptables -w -I ${hlib.chain} 1 -p tcp --dport ${toString apiPort} -m owner --uid-owner ${user} -j RETURN

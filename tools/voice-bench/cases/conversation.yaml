@@ -17,7 +17,7 @@
 - id: en-time
   lang: en
   turns: ["What time is it?"]
-  expect: {no_calls: true, reply: "12|noon|twelve"}
+  expect: {no_calls: true, reply: "(?i)12|noon|twelve"}
 - id: de-time
   lang: de
   turns: ["Wie spät ist es?"]
@@ -66,7 +66,7 @@
   must: true
   start: {ac: {state: "off", temperature: 27}}
   turns: ["ร้อนจังเลย"]
-  expect: {no_calls: true, reply: "(?s)(แอร์|เย็น).*(ไหม|มั้ย|\\?)"}
+  expect: {no_calls: true, reply: "(?s)(แอร์|เย็น).*(ไหม|มั้ย|เปล่า|\\?)"}
 - id: en-ambiguous-then-yes
   lang: en
   must: true

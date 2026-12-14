@@ -43,8 +43,9 @@ from typing import Any, Awaitable, Callable, Optional
 
 from aiohttp import BasicAuth, ClientSession, ClientTimeout, web
 
-import brain as br
+import guard
 import unlock as ul
+import voice_agent as va
 import weather as wx
 
 log = logging.getLogger("voice-gateway")
@@ -133,6 +134,12 @@ def time_line(t: float) -> str:
 # without the wake word. A bare "?" does not (HA's default did, and room
 # chatter then became the next turn: a loop).
 LISTEN_MARKER = re.compile(r"\s*\[\s*listen\s*\]\s*", re.I)
+
+
+# The HA satellite's follow-up rule for the lean voice agent (its prompt is
+# ./voice_agent.py PROMPT; the Sophon path keeps its own turn-taking).
+LISTEN_NOTE = ("Only when your reply really needs an answer from Dave to go on (a question you must ask, a choice, "
+               "a confirmation before you act), end it with the marker [listen]; never otherwise.")
 
 
 def split_marker(reply: str) -> tuple[str, bool]:
@@ -285,15 +292,18 @@ class Gateway:
     # exchange ("the token is expired") doesn't stick for days.
     sessions: dict = field(default_factory=dict)
     convos: dict = field(default_factory=dict)
-    # The voice brain (./brain.py) for the untrusted path; None = the
-    # hermes `voice` agent answers every untrusted turn (tests, no config).
-    brain: Optional[br.Brain] = None
-    # The weather cache (./weather.py): the brain's and the agents' tool.
+    # The untrusted turns' recent history per speech front (SESSION_KEY):
+    # (messages, last turn time); ./voice_agent.py MAX_TURNS, reset after
+    # sessionIdleMinutes. Sent with each turn, so a correction ("no,
+    # cooling") sees the previous one.
+    untrusted: dict = field(default_factory=dict)
+    # The weather cache (./weather.py): the voice agent's MCP tool.
     weather: Optional[wx.Weather] = None
 
     def __post_init__(self) -> None:
         c = self.cfg
         self.idle = float(c.get("idleMinutes", 10)) * 60
+        self.idle_history = float(c.get("sessionIdleMinutes", 10)) * 60
         self.allowed = set(c.get("allowedDevices", []))
         self.device_names = dict(c.get("deviceNames", {}))
         u = c.get("unlock", {})
@@ -534,7 +544,7 @@ class Gateway:
 
     async def ask_untrusted(self, text: str) -> str:
         """One turn on the untrusted path for a speech front other than HA's
-        (the Sophon bridge): the voice brain (else the voice agent). Never
+        (the Sophon bridge): the lean voice agent (./voice_agent.py). Never
         trusted mode, never the unlock phrases or spoken codes (those stay
         with the satellite's route)."""
         refused = self._void_codes_heard(text, "Sophon")
@@ -569,19 +579,28 @@ class Gateway:
             return f"error: weather service failed ({type(e).__name__})"
         return text or f"error: unknown place {place!r}"
 
-    async def brain_turn(self, text: str) -> str:
-        """One untrusted turn through the voice brain: its own session per
-        speech front (SESSION_KEY), the reply language and the local time."""
-        assert self.brain is not None
+    def untrusted_messages(self, text: str) -> tuple[list, str]:
+        """The voice agent's request for one untrusted turn: its prompt, the
+        speech front's recent turns, the new one (Thai number words as
+        digits, reply language, local time) -> (messages, user content)."""
         key = SESSION_KEY.get() or "voice"
-        t0 = time.monotonic()
-        try:
-            reply = await self.brain.turn(text, key, reply_language(text), time_line(self.clock()))
-        except Exception as e:  # the model or HA unreachable: say so, never a 500
-            log.warning("brain %s failed after %.0f ms: %s", key, (time.monotonic() - t0) * 1000, e)
-            return "Sorry, I can't reach the assistant right now."
-        log.info("brain %s %.0f ms", key, (time.monotonic() - t0) * 1000)
-        return reply
+        now = self.clock()
+        hist, last = self.untrusted.get(key, ([], 0.0))
+        if now - last > self.idle_history:
+            hist = []
+        said = guard.normalize(text)
+        lang = reply_language(text)
+        user = f"{said}\n(Dave spoke {lang}. Reply in {lang} only. {time_line(now)})"
+        system = va.PROMPT + ("" if key == "voice-sophon" else "\n" + LISTEN_NOTE)
+        return [{"role": "system", "content": system}, *hist, {"role": "user", "content": user}], user
+
+    def remember_untrusted(self, user: str, reply: str) -> None:
+        key = SESSION_KEY.get() or "voice"
+        hist, last = self.untrusted.get(key, ([], 0.0))
+        if self.clock() - last > self.idle_history:
+            hist = []
+        hist = va.window(hist + [{"role": "user", "content": user}, {"role": "assistant", "content": reply}])
+        self.untrusted[key] = (hist, self.clock())
 
     def late_push(self, reply: str) -> None:
         self.notify_bg("Voice: late answer", reply)
@@ -591,10 +610,7 @@ class Gateway:
         """The agent's reply within replyTimeout; after that `still` now and
         the reply later via `late` (default: announced on HA's satellite)."""
         deliver = late or self.announce_bg
-        if agent == "voice" and self.brain is not None:
-            task = asyncio.ensure_future(self.brain_turn(text))
-        else:
-            task = asyncio.ensure_future(self.agent_call(agent, text))
+        task = asyncio.ensure_future(self.agent_call(agent, text))
         timeout = float(self.cfg.get("replyTimeout", 40))
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if task in done:
@@ -988,12 +1004,17 @@ class Gateway:
     # ------------------------------------------------------- real backends
     async def _http_agent(self, agent: str, text: str) -> str:
         a = self.cfg["agents"][agent]
-        body: dict[str, Any] = {
-            "messages": [
-                {"role": "system", "content": SPOKEN_PREFIX + "\n" + AGENT_NOTE.get(agent, "")},
-                {"role": "user", "content": self.user_content(text)},
-            ],
-        }
+        user = None
+        if agent == "voice":
+            # The lean voice agent: its own short prompt and this front's
+            # recent turns in the body (no hermes session history, which
+            # grew with every tool result); its HA calls pass the voice-guard
+            # plugin (./hermes-plugin).
+            messages, user = self.untrusted_messages(text)
+        else:
+            messages = [{"role": "system", "content": SPOKEN_PREFIX + "\n" + AGENT_NOTE.get(agent, "")},
+                        {"role": "user", "content": self.user_content(text)}]
+        body: dict[str, Any] = {"messages": messages}
         if a.get("model"):
             body["model"] = a["model"]
         # Spoken replies: thinking off ("none" = the lowest the api_server
@@ -1002,8 +1023,9 @@ class Gateway:
         body["model_options"] = {"reasoning_effort": a.get("reasoningEffort", "none")}
         if a.get("provider"):
             body["provider"] = a["provider"]
-        headers = {"Authorization": f"Bearer {read_secret(a['keyFile'])}",
-                   "X-Hermes-Session-Id": self.session_id(agent)}
+        headers = {"Authorization": f"Bearer {read_secret(a['keyFile'])}"}
+        if agent != "voice":
+            headers["X-Hermes-Session-Id"] = self.session_id(agent)
         try:
             async with ClientSession(timeout=ClientTimeout(total=1800, connect=5)) as s:
                 async with s.post(a["url"] + "/v1/chat/completions", json=body, headers=headers) as r:
@@ -1015,9 +1037,13 @@ class Gateway:
         except Exception as e:
             raise AgentUnreachable(f"{agent}: {e}") from e
         try:
-            return data["choices"][0]["message"]["content"] or ""
+            reply = data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
             raise AgentUnreachable(f"{agent}: unexpected answer")
+        if user is not None:
+            reply = va.spoken(reply)
+            self.remember_untrusted(user, split_marker(reply)[0])
+        return reply
 
     async def _ntfy(self, title: str, message: str, **kw) -> None:
         n = self.cfg["ntfy"]
@@ -1364,8 +1390,8 @@ def ha_app(gw: Gateway, secret: Callable[[], str]) -> web.Application:
 
 
 def ask_app(gw: Gateway) -> web.Application:
-    """POST /v1/ask {text} -> {reply}: the untrusted path (the voice brain, else
-    the voice agent) for the Sophon bridge. Served on a unix socket only
+    """POST /v1/ask {text} -> {reply}: the untrusted path (the lean voice
+    agent) for the Sophon bridge. Served on a unix socket only
     this service's user can open (./default.nix)."""
     app = web.Application(client_max_size=64 * 1024)
 
@@ -1495,48 +1521,12 @@ async def discover(cfg: dict) -> None:
     o.setdefault("jwksUri", d["jwks_uri"])
 
 
-async def make_brain(gw: "Gateway", bc: dict) -> None:
-    """The voice brain (./brain.py) with Home Assistant's MCP server as the
-    non-admin HA user voice-agent (exposed entities and scripts only), the
-    model on p0 (thinking off), the weather cache at HA's home, and the
-    hermes `voice` agent as its ask_agent tool. One kept-alive HTTP session."""
-    session = ClientSession(timeout=ClientTimeout(total=bc.get("timeout", 20), connect=3))
-    base = bc["haUrl"].rstrip("/")
-
-    def hdr() -> dict:
-        return {"Authorization": f"Bearer {read_secret(bc['haTokenFile'])}",
-                "Accept": "application/json, text/event-stream"}
-
-    async def rpc(method: str, params: dict) -> dict:
-        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-        async with session.post(base + "/api/mcp", json=body, headers=hdr(),
-                                timeout=ClientTimeout(total=10)) as r:
-            if r.status != 200:
-                raise RuntimeError(f"HA MCP HTTP {r.status}")
-            raw = await r.text()
-        if raw.startswith(("event:", "data:")):
-            raw = [ln[5:] for ln in raw.splitlines() if ln.startswith("data:")][-1]
-        return json.loads(raw)
-
-    cache: dict = {"t": 0.0, "tools": []}
-
-    async def ha_tools() -> list:
-        # HA's exposed tool list changes rarely (new exposure, a script):
-        # refreshed every 5 minutes, the last good list kept on errors.
-        if time.monotonic() - cache["t"] > 300 or not cache["tools"]:
-            try:
-                d = await rpc("tools/list", {})
-                cache["tools"], cache["t"] = d["result"]["tools"], time.monotonic()
-            except Exception as e:
-                log.warning("HA MCP tools/list failed: %s", e)
-        return cache["tools"]
-
-    async def ha_call(tool: str, args: dict) -> tuple[bool, str]:
-        d = await rpc("tools/call", {"name": tool, "arguments": args})
-        if "error" in d:
-            return True, str(d["error"].get("message"))
-        res = d["result"]
-        return bool(res.get("isError")), "".join(c.get("text", "") for c in res.get("content", []))
+async def make_weather(gw: "Gateway", wc: dict) -> None:
+    """The weather cache (./weather.py) at Home Assistant's home (its
+    coordinates read with the voice-agent HA user's token), served to the
+    voice agent as the MCP tool `weather`. One kept-alive HTTP session."""
+    session = ClientSession(timeout=ClientTimeout(total=20, connect=3))
+    base = wc["haUrl"].rstrip("/")
 
     async def get_json(url: str, timeout: float) -> Any:
         async with session.get(url, timeout=ClientTimeout(total=timeout)) as r:
@@ -1546,31 +1536,18 @@ async def make_brain(gw: "Gateway", bc: dict) -> None:
 
     async def ha_home() -> Optional[tuple[float, float]]:
         try:
-            async with session.get(base + "/api/config", headers=hdr()) as r:
+            async with session.get(base + "/api/config",
+                                   headers={"Authorization": f"Bearer {read_secret(wc['haTokenFile'])}"}) as r:
                 c = await r.json()
             return (float(c["latitude"]), float(c["longitude"]))
         except Exception as e:  # retried on every refresh
             log.warning("HA home coordinates unavailable (%s)", e)
             return None
 
-    w = wx.Weather(get_json, None, refresh=bc.get("weatherRefresh", 600))
+    w = wx.Weather(get_json, None, refresh=wc.get("refresh", 600))
     w.home_lookup = ha_home
     gw.weather = w
     gw.background.add(asyncio.ensure_future(w.loop()))  # referenced: not garbage-collected
-
-    async def weather(place: Any, day: Any, language: Any) -> str:
-        return await gw.weather_tool(place, day, language)
-
-    async def ask_agent(question: str) -> str:
-        try:
-            return strip_markdown(split_marker(await gw.agent_call("voice", question))[0])
-        except AgentUnreachable:
-            return "error: the assistant is not reachable"
-
-    llm = br.openai_llm(session, bc["baseUrl"], lambda: read_secret(bc["keyFile"]), bc["model"],
-                        temperature=float(bc.get("temperature", 0.3)))
-    gw.brain = br.Brain(llm=llm, ha_tools=ha_tools, ha_call=ha_call, weather=weather, ask_agent=ask_agent,
-                        clock=gw.clock, idle=float(gw.cfg.get("sessionIdleMinutes", 10)) * 60)
 
 
 async def main(cfg_path: str) -> None:
@@ -1584,8 +1561,8 @@ async def main(cfg_path: str) -> None:
             await asyncio.sleep(10)
     gw = Gateway(cfg)
     gw.changed = asyncio.Event()
-    if cfg.get("brain"):
-        await make_brain(gw, cfg["brain"])
+    if cfg.get("weather"):
+        await make_weather(gw, cfg["weather"])
     runners = []
     apps = {
         "ha": ha_app(gw, lambda: read_secret(cfg["haSecretFile"])),

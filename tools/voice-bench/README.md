@@ -1,8 +1,9 @@
 # voice-bench
 
 Benchmark and landing gate for the voice path (Voice PE -> Sophon ->
-ask_hermes -> the voice gateway's brain -> Home Assistant). Nothing here
-touches a real device: Home Assistant is `mock_ha.py`.
+ask_hermes -> the voice gateway -> the lean hermes `voice` agent -> Home
+Assistant). Nothing here touches a real device: Home Assistant is
+`mock_ha.py`.
 
 ## Parts
 
@@ -11,7 +12,9 @@ touches a real device: Home Assistant is `mock_ha.py`.
 | `mock_ha.py` | Dave's entities (names, areas, aliases, hvac modes copied from cm-pi), HA 2026.12 semantics that matter (`climate.turn_on` = HEAT on the Haier), HA's MCP tools, the `aircon_set` script (`modules/nixos/voice-gateway/ha-aircon.nix`, same contract). `naming="before"` = the registry before the reset (both aircons "Aircon", no script). |
 | `ha_tools.json` | HA's MCP `tools/list` as cm-pi served it (2026-12-14). |
 | `cases/*.yaml` | the cases (format below): aircon, devices (lights, TV on/off, other climate), tv (apps, input, volume, pause, status, TV off, the plug), conversation (weather, time, corrections, ambiguous, overheard, chatter). EN/DE/TH. |
-| `run.py` | the text suite: runs `modules/nixos/voice-gateway/brain.py` (the code the gateway runs) or the pre-reset path (`--pipeline legacy`) against the mock; writes `results.jsonl`, `scores.json`, `scores.md`; exit 1 when the gate fails. |
+| `run.py` | the text suite. `--pipeline hermes` (default): the real hermes agent (AIAgent) with the deployed voice configuration (`modules/nixos/voice-gateway/voice_agent.py`, `voice-agent.json`, the voice-guard plugin) in worker processes (`hermes_worker.py`, `hermes_pipeline.py`), HA / the gateway's MCP / SearXNG mocked (`mock_mcp.py`); `--configs qwen-off,qwen-low,...` runs model configurations interleaved. `--pipeline brain`: the two-stage baseline (`brain.py`; `--brain-agent` makes its ask_agent hop real). `--pipeline legacy`: the pre-reset path. Writes `results.jsonl`, `scores.json`, `scores.md` (incl. a per-class speed table); exit 1 when the gate fails. |
+| `speed.yaml` | `--speed`: 28 day-to-day requests (lights, aircon on/temperature/off, TV, weather, time, timer, a state question, a web fact; EN/DE/TH) on five configurations (Qwen off/low/on on p0, Claude Haiku/Sonnet 5.5 via TeamClaude), interleaved. |
+| `cases/web.yaml` | web/knowledge questions answered from the mock SearXNG's canned snippets. |
 | `test_bench.py` | the deterministic part (no model): flake check `voice-bench`. |
 | `default.nix` | the check and the app `nix run .#voice-bench`. |
 
@@ -51,7 +54,8 @@ Audio level through Sophon (`bench-audio.sh`, on som as root, no
 speaker): `mix_room.py` puts TTS speech (normal and soft) into a bursty
 aircon room; `device_bench.py` plays it as the Voice PE to a transient
 listener on 127.0.0.1:8791 (the code under test, the real Sophon), whose
-`ask_hermes` goes to `mock_gateway.py` (the real brain + the mock HA).
+`ask_hermes` goes to `mock_gateway.py` (the brain baseline + the mock HA;
+the audio bench measures Sophon and the listener, not the agent).
 11 cases EN/DE/TH incl. a correction, "it's so hot" -> yes, follow-ups,
 soft speech. Scored on the mock's end state and every turn answered.
 
@@ -77,16 +81,57 @@ Audio through Sophon (11 cases, 15 turns, 0.018 rms aircon room):
 The miss left (soft Thai "ไม่ใช่ โหมดเย็น") is Sophon's Thai speech
 recognition (heard "ไมใช่หมดยัง"): no listener or brain fix.
 
+## Results (2026-12-14 evening, voice one-hop)
+
+Text, 103 cases x3 (incl. TV and 6 web cases), mock HA, p0 model
+`heiko-5.5`, the two paths run side by side:
+
+| | overall | must-never-fail | through heat | household p50 / p90 s | web p50 / p90 s | model calls per turn (household / web) |
+|---|---|---|---|---|---|---|
+| A: brain + ask_agent hop | 308/309 = 99.7 % | 153/153 | 0 | 0.90 / 1.35 | 2.82 / 4.16 | 2 / 3 (brain 2 + agent 1-2) |
+| B: hermes direct, thinking low (deployed) | 307/309 = 99.4 % | 153/153 | 0 | 1.16 / 2.14 | 1.31 / 2.39 | 2 / 2 |
+| B: hermes direct, thinking off | 303/309 = 98.1 % | 151/153 | 0 | 0.92 / 1.41 | 0.86 / 1.32 | 2 / 2 |
+| B: final as landed (thinking low; guards: mode allowlist, web taint, turn keys; HA breaker kept open) | 307/309 = 99.4 % | 153/153 | 0 | 0.79 / 1.39 | 0.98 / 2.91 | 2 / 2 |
+
+(B misses: Qwen mixes scripts in the Thai Doi Inthanon answer ("doiอินทะ논"). Thinking off
+missed must cases: TV off -> open Netflix once, an offer to cool not
+phrased as a question once. Household p50 varies run to run by ~0.2 s with
+p0's load: in the run before, A 1.20 s vs B-low 1.02 s.)
+
+Speed set (`--speed`, 28 requests x3, five configurations interleaved;
+per turn, seconds; p0 load during the run: 5 requests running on average,
+max 18, a queue only in short bursts):
+
+| config | pass | must | TTFT p50 / p90 | answer p50 / p90 |
+|---|---|---|---|---|
+| Qwen thinking off | 82/84 | 27/27 | 0.83 / 1.16 | 1.08 / 1.80 |
+| Qwen thinking low (128 tokens) | 84/84 | 27/27 | 0.92 / 1.24 | 1.18 / 1.57 |
+| Qwen thinking on | 84/84 | 27/27 | 1.19 / 1.84 | 1.45 / 2.15 |
+| Claude Haiku 5.5 | 84/84 | 27/27 | 3.02 / 5.61 | 3.72 / 7.56 |
+| Claude Sonnet 5.5 | 84/84 | 27/27 | 3.67 / 6.67 | 4.27 / 7.72 |
+
+Per class (Qwen low, answer p50): aircon on/temperature/off 1.1-1.3 s,
+TV 0.9, weather 1.2, time 0.5, timer (none: says so) 0.9, state 1.3, web
+1.3. Prompt caching on p0 is on: an 18.7 kB prompt costs 0.09 s to the
+first token cold and 0.05 s warm (75 kB: 0.37 / 0.05), so prompt size is
+not the lever; content is.
+
 ## Gate
 
 Must-never-fail set (`must: true`) 100 %, overall >= 95 %, over 3 repeats
 (the model is stochastic). Run before landing any change to the voice
 gateway, its prompt, the HA aircon script/names or the voice model:
 
-    nix run .#voice-bench -- --repeat 3 --out $TMPDIR/vb
+    VB_HERMES_PYTHON=<hermes-agent-env>/bin/python3 nix run .#voice-bench -- \
+      --configs qwen-low --repeat 3 --out $TMPDIR/vb
+    VB_HERMES_PYTHON=... nix run .#voice-bench -- --speed --repeat 3 --out $TMPDIR/vs
 
 Needs a model endpoint: `VB_BASE` (default p0), `VB_MODEL` (default
-`heiko-5.5`, the voice model), `VB_KEY_CMD` (default `p0-api-key`).
+`heiko-5.5`, the voice model), `VB_KEY_CMD` (default `p0-api-key`);
+`VB_HERMES_PYTHON` = the voice agent's hermes Python (som: the
+`hermes-agent-env` of `hermes-agent-voice`'s ExecStart), the workers run
+the real hermes code. Claude configurations need `ANTHROPIC_TOKEN` and
+`ANTHROPIC_BASE_URL` (an agent's TeamClaude key) in the environment.
 
 ## Case format
 

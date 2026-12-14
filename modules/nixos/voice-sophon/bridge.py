@@ -1,6 +1,6 @@
 """voice-sophon bridge: Sophon-Realtime v2 (ears, mouth, turn-taking) with
 ONE tool, ask_hermes, answered by the voice gateway's untrusted path
-(the voice brain: HA tools + the aircon script). See ./default.nix.
+(the lean hermes `voice` agent: HA tools + the aircon script, web). See ./default.nix.
 
     client (browser test page, CLI) --ws + token-->
     this bridge (unix socket) --ws over the forward's unix socket-->

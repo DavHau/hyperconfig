@@ -3,11 +3,15 @@
 state out, against a fake HA (./mock_ha.py). Nothing real is touched.
 
 Pipelines (--pipeline):
-  brain    what the voice path runs now: modules/nixos/voice-gateway/brain.py
-           (normalizer + short prompt + HA's Assist tools incl. the
-           aircon_set script + weather + ask_agent), unchanged, with the
-           mock HA behind its HA calls. This is what Sophon's ask_hermes
-           reaches (gateway /v1/ask) and what the gate is about.
+  hermes   what the voice path runs now (default): Sophon's ask_hermes
+           straight to the lean hermes `voice` agent
+           (modules/nixos/voice-gateway/voice_agent.py + the voice-guard
+           plugin), the real hermes code against the mock HA
+           (./hermes_pipeline.py); --configs picks model configurations
+           (run interleaved), --speed runs the speed set on all five.
+  brain    the two-stage path before it (./brain.py, the baseline: a short
+           tool loop in the gateway, the hermes agent only for ask_agent;
+           --brain-agent makes that hop real).
   legacy   the path before the reset, for before/after numbers: the old
            regex fast path and a replica of the general hermes agent turn
            (its 16 kB system prompt, self-written skills, HA's tools
@@ -43,6 +47,9 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# guard.py (the deployed hard guards, brain.py imports them); appended, so
+# the gateway's own modules never shadow anything here
+sys.path.append(str(HERE.parent.parent / "modules/nixos/voice-gateway"))
 from mock_ha import AC, LIGHT, MockHA, ToolError, tool_list  # noqa: E402
 
 REPO = HERE.parent.parent
@@ -56,6 +63,11 @@ WEATHER = {"en": "Tomorrow: partly cloudy, 22 to 31 degrees, 10 percent chance o
            "de": "Morgen: teilweise bewölkt, 22 bis 31 Grad, Regenwahrscheinlichkeit 10 Prozent.",
            "th": "พรุ่งนี้ มีเมฆบางส่วน 22 ถึง 31 องศา โอกาสฝนตก 10 เปอร์เซ็นต์ครับ"}
 TIME_LINE = "Current time: Mon 2026-12-14 12:00 (+07)"
+# What the gateway sends the voice agent for the brain's ask_agent
+# (gateway.py SPOKEN_PREFIX + AGENT_NOTE, abridged to its spoken-reply rules).
+AGENT_SYSTEM = ("You are answering Dave through a voice satellite: your reply is converted to speech. Reply in 1-3 "
+                "short spoken sentences, no markdown, no lists, no URLs, in the language of his question. Speed "
+                "matters: answer with as few tool calls as possible.")
 
 
 def load_module(name: str, path: Path):
@@ -67,7 +79,7 @@ def load_module(name: str, path: Path):
 
 
 # ------------------------------------------------------------------ cases
-CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file"}
+CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file", "class"}
 EXPECT_KEYS = {"no_calls", "reply", "unchanged", "max_calls", "reply_max"} | set(DEVICES)
 DEV_KEYS = {"state", "temperature", "brightness", "never"}
 TV_KEYS = {"app", "input", "volume", "muted", "playing", "boot_after_on", "paired"}  # the TV's mock state
@@ -209,6 +221,8 @@ class Run:
         self.log: list = []
         self.llm_calls = 0
         self.llm_s = 0.0
+        self.agent_calls = 0  # the ask_agent hop's model calls
+        self.turn_secs: list = []
 
     def note(self):
         for d, e in DEVICES.items():
@@ -248,8 +262,10 @@ class Run:
                 "must": bool(self.case.get("must")), "pipeline": self.args.pipeline, "model": MODEL,
                 "pass": not fails, "fails": fails, "replies": replies,
                 "calls": [[d, s, {k: v for k, v in x.items() if k != "entity_id"}] for d, s, x in self.ha.calls],
-                "secs": round(time.monotonic() - t0, 2), "llm_calls": self.llm_calls,
-                "llm_secs": round(self.llm_s, 2), "log": self.log}
+                "secs": round(time.monotonic() - t0, 2), "llm_calls": self.llm_calls + self.agent_calls,
+                "llm_secs": round(sum(self.turn_secs) or self.llm_s, 2), "log": self.log,
+                "class": self.case.get("class", self.case["file"]), "config": self.args.pipeline,
+                "turn_secs": self.turn_secs, "ttft": self.turn_secs}
 
     # brain: the deployed code
     async def brain_turns(self) -> list[str]:
@@ -263,13 +279,20 @@ class Run:
             return WEATHER.get(lang or "en", WEATHER["en"])
 
         async def ask_agent(q):
-            return "I don't know that."
+            if self.args.agent_pool is None:
+                return "I don't know that."
+            # the real second hop: the hermes voice agent (web + gateway)
+            out = await self.args.agent_pool.ask({"ask": q, "system": AGENT_SYSTEM})
+            self.agent_calls += int(out.get("api_calls") or 0)
+            return out.get("reply") or ""
 
         b = brain.Brain(llm=self.llm, ha_tools=tools, ha_call=self.ha_call, weather=weather, ask_agent=ask_agent,
                         trace=self.log.append)
         out = []
         for text in self.case["turns"]:
+            t0 = time.monotonic()
             out.append(await b.turn(text, "bench", LANG[self.case["lang"]], TIME_LINE))
+            self.turn_secs.append(round(time.monotonic() - t0, 3))
             self.log.append({"reply": out[-1]})
         return out
 
@@ -388,9 +411,23 @@ def markdown(meta: dict, s: dict, res: list[dict]) -> str:
     return "\n".join(L) + "\n"
 
 
+# The deployed voice agent's model configuration: Qwen on p0 at the thinking
+# level the gateway requests (voice-gateway/default.nix reasoningEffort, also
+# in voice-agent.json's agent.reasoning_effort).
+DEPLOYED_CONFIG = "qwen-" + {"none": "off", "low": "low", "medium": "on", "high": "on"}[
+    json.loads((GW / "voice-agent.json").read_text())["agent"]["reasoning_effort"]]
+
+
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pipeline", choices=["brain", "legacy"], default="brain")
+    ap.add_argument("--pipeline", choices=["brain", "legacy", "hermes"], default="hermes")
+    ap.add_argument("--configs", default="",
+                    help="hermes pipeline: model configurations, comma list (hermes_worker.CONFIGS), run "
+                         "interleaved; default: the deployed one (qwen-low, voice-agent.json reasoning_effort)")
+    ap.add_argument("--speed", action="store_true",
+                    help="the speed set (speed.yaml) on every --configs, interleaved; default configs: all five")
+    ap.add_argument("--brain-agent", action="store_true",
+                    help="brain pipeline: ask_agent goes to the real hermes voice agent (web + gateway, mock SearXNG)")
     ap.add_argument("--cases", nargs="*", default=sorted(glob.glob(str(HERE / "cases/*.yaml"))))
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--temperature", type=float, default=0.3)
@@ -403,37 +440,60 @@ async def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--check-only", action="store_true", help="validate the cases, no model calls")
     args = ap.parse_args()
+    if args.speed:
+        args.cases = [str(HERE / "speed.yaml")]
+        if not args.configs:
+            args.configs = "qwen-off,qwen-low,qwen-on,haiku,sonnet"
+        args.pipeline = "hermes"
+    if not args.configs:
+        args.configs = DEPLOYED_CONFIG
     cases = load_cases(args.cases)
     if args.only:
         cases = [c for c in cases if c["id"] in args.only.split(",")]
     if args.check_only:
         print(f"{len(cases)} cases OK ({sum(bool(c.get('must')) for c in cases)} must-never-fail)")
         return 0
-    load_module("brain", GW / "brain.py")
+    load_module("brain", HERE / "brain.py")
+    args.agent_pool = None
     if args.pipeline == "legacy":
         d = Path(args.legacy_dir)
         sys.path.insert(0, str(d))
         load_module("fastpath", d / "fastpath.py")
         load_module("gateway", d / "gateway.py")
     key = subprocess.check_output(os.environ.get("VB_KEY_CMD", "p0-api-key"), shell=True, text=True).strip()
-    sem = asyncio.Semaphore(args.parallel)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as http:
-        async def one(c):
-            async with sem:
-                return await Run(c, args, http, key).go()
-        res = await asyncio.gather(*[one(c) for c in cases for _ in range(args.repeat)])
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    import hermes_pipeline as hp
+    if args.pipeline == "hermes":
+        res = await hp.run_hermes(sys.modules[__name__], cases, args.configs.split(","), args.repeat,
+                                  args.parallel, key, out)
+    else:
+        if args.brain_agent:
+            args.agent_pool = hp.Pool("agent-web", 2, hp.worker_env(key), out)
+            await args.agent_pool.start()
+        sem = asyncio.Semaphore(args.parallel)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as http:
+                async def one(c):
+                    async with sem:
+                        return await Run(c, args, http, key).go()
+                res = await asyncio.gather(*[one(c) for c in cases for _ in range(args.repeat)])
+        finally:
+            if args.agent_pool:
+                await args.agent_pool.stop()
     commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip() or "?"
-    meta = {"date": time.strftime("%Y-%m-%d %H:%M"), "pipeline": args.pipeline, "model": MODEL, "commit": commit,
+    meta = {"date": time.strftime("%Y-%m-%d %H:%M"), "pipeline": args.pipeline,
+            "model": args.configs if args.pipeline == "hermes" else MODEL, "commit": commit,
             "repeat": args.repeat, "cases": len(cases)}
     s = score(res, args.gate)
     with open(out / "results.jsonl", "w") as f:
         for r in res:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     (out / "scores.json").write_text(json.dumps({**meta, **s}, indent=1, ensure_ascii=False))
-    (out / "scores.md").write_text(markdown(meta, s, res))
-    print(markdown(meta, s, res))
+    md = markdown(meta, s, res) + "\n## Per configuration\n\n" + hp.must_line(res) + \
+        "\n## Speed (per turn)\n\n" + hp.speed_table(res)
+    (out / "scores.md").write_text(md)
+    print(md)
     return 0 if s["gate"]["ok"] else 1
 
 

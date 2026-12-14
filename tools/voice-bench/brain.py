@@ -1,4 +1,10 @@
-"""The voice brain: one short tool loop for a spoken household turn.
+"""The voice brain (BASELINE for tools/voice-bench, no longer deployed):
+one short tool loop for a spoken household turn. Until 2026-12-14 the
+voice gateway ran it between Sophon's ask_hermes and the hermes `voice`
+agent; now ask_hermes reaches the lean voice agent directly
+(modules/nixos/voice-gateway/voice_agent.py). Kept so `--pipeline brain`
+measures the old two-stage path against the new one.
+
 
     transcript -> normalize() (Thai number words -> digits) -> Brain.turn()
       -> the model (p0, thinking off) with a short voice prompt and
@@ -92,88 +98,19 @@ ASK_TOOL = {
 }
 
 MAX_TURNS = 6  # user turns of history a session keeps
-# The aircon interlock: aircon_set runs only for an utterance with a request
-# word (or a number) in it. "It's so hot" / "ร้อนจังเลย" has none: the model
-# gets an error and asks instead. A false refusal costs a question, never a
-# wrong switch (the model alone switched on for "ร้อนจังเลย" in ~1 of 15).
-_REQUEST_ANYWHERE = re.compile(
-    r"\d"
-    r"|(?<!come )(?<!hold )(?<!going )\bon\b(?! fire)|\ban[\s.!]*$|^\W*ja\b"
-    r"|\b(off|turn|switch|set|put|make|start|stop|cool|cooling|heat|heating|dry|fan|auto|warmer|cooler"
-    r"|degrees?|yes|yeah|yep|yup|please|do it|do that|go ahead|ok|okay|sure"
-    r"|aus|ein|bitte|gerne?|grad|klar|genau)\b"
-    r"|\b(mach|schalt|stell|dreh|kühl|heiz|trocken|wärmer|kälter|einschalt|anmach|ausmach|ausschalt)"
-    r"|เปิด|ปิด|ปรับ|ตั้ง|โหมด|องศา|(?<!ไม่)เย็น|(?<!ไม่)ใช่|(?<!ไม่)เอา|(?<!ไม่)ได้|โอเค|หน่อย|ด้วย|ขอ|ลด|เพิ่ม",
-    re.I)
-# Polite particles and room names count only as the WHOLE answer ("ครับ",
-# "No, the bedroom one."): inside a sentence they end most Thai remarks
-# ("ร้อนจังเลยครับ") and name rooms in remarks ("the bedroom is so hot").
-_SEP = r"[\s,.!?]*"
-_REQUEST_ALONE = re.compile(
-    rf"^{_SEP}(?:(?:no|nein|ไม่ใช่|the|das|im|in the){_SEP})*"
-    r"(?:bedroom|living room|schlafzimmer|wohnzimmer|ห้องนอน|ห้องนั่งเล่น|ครับ|ค่ะ|คะ|จ้ะ|จ้า)"
-    rf"(?:{_SEP}(?:one|ครับ|ค่ะ|คะ|จ้ะ|จ้า))*{_SEP}$",
-    re.I)
+# The hard guards (aircon interlock, HassTurnOn refusal, TV plug, Thai
+# numbers) are the deployed path's own (modules/nixos/voice-gateway/guard.py).
+from guard import AIRCON_WORDS as _AIRCON_WORDS, PLUG_WORDS as _PLUG_WORDS, TV_HINTS, normalize, th_numbers  # noqa: E402,F401
+from guard import is_request as _is_request  # noqa: E402
 
 
 class _RequestWords:
-    """`search(said)`: does the turn's (normalized) text ask for a change?"""
-
     @staticmethod
     def search(said: str):
-        return _REQUEST_ANYWHERE.search(said) or _REQUEST_ALONE.search(said)
+        return _is_request(said)
 
 
 _REQUEST_WORDS = _RequestWords()
-_AIRCON_WORDS = re.compile(r"air ?con|klima|แอร์|\bac\b|climate|heat pump", re.I)
-
-# The TV (modules/nixos/tv-remote). Its mains plug ("TV Power Plug") cuts the
-# TV hard and it does not come back by itself: switched only when the turn
-# itself says plug (the model once "restarted" a frozen TV through it).
-_PLUG_WORDS = re.compile(r"plug|stecker|steckdose|ปลั๊ก", re.I)
-# The tv_* scripts answer {"error": ...}; what the model should do about it
-# (the voice agent's old tv-remote skill, now next to the error itself).
-TV_HINTS = (
-    ("TV not reachable", "The TV is probably off: switch on \"TV\" with HassTurnOn (unless you just did), "
-                         "then call this once more; if it fails again, tell Dave."),
-    ("does not accept this key", "The TV still needs Dave's one-time approval at the TV: tell him, do not retry."),
-    ("no such app", "Tell Dave in one short sentence that it is not installed; do not open another app."),
-    ("say which app", "Pass the app's name in Latin letters, e.g. YouTube."),
-)
-
-# ------------------------------------------------------------ normalizer
-_TH_UNITS = {"หนึ่ง": 1, "เอ็ด": 1, "สอง": 2, "สาม": 3, "สี่": 4, "ห้า": 5, "หก": 6, "เจ็ด": 7, "แปด": 8, "เก้า": 9}
-_TH_U = "หนึ่ง|เอ็ด|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า"
-_TH_NUMBER = f"(?:(?:(ยี่|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า)?สิบ)({_TH_U})?|({_TH_U}))"
-# Right after a word that introduces a number (เป็น/ที่/แอร์/เสียง/...) or
-# right before องศา/เปอร์เซ็นต์: inside ordinary words (สามารถ, เก้าอี้)
-# the number words stay.
-_TH_NUM_CTX = re.compile(f"(เป็น|ที่|ไว้ที่|ไปที่|แอร์|เสียง|ไฟ|ลง|ขึ้น)\\s*{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์|%)|\\s|$)")
-_TH_NUM_UNIT = re.compile(f"{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์))")
-# A bare number as the whole answer ("ยี่สิบหก" to "which temperature?").
-_TH_NUM_ALONE = re.compile(f"^\\s*{_TH_NUMBER}(?=\\s*(?:ครับ|ค่ะ|คะ|จ้ะ|จ้า)?\\s*$)")
-
-
-def _th_value(tens_w: Optional[str], unit_w: Optional[str], single: Optional[str]) -> int:
-    if single:
-        return _TH_UNITS[single]
-    tens = 2 if tens_w == "ยี่" else _TH_UNITS.get(tens_w or "", 1)
-    return tens * 10 + _TH_UNITS.get(unit_w or "", 0)
-
-
-def th_numbers(t: str) -> str:
-    """Thai number words up to 99 -> digits (Whisper writes ยี่สิบหก; the
-    model read it as 20)."""
-    t = _TH_NUM_CTX.sub(lambda m: f"{m.group(1)} {_th_value(m.group(2), m.group(3), m.group(4))} ", t)
-    t = _TH_NUM_UNIT.sub(lambda m: f" {_th_value(m.group(1), m.group(2), m.group(3))} ", t)
-    t = _TH_NUM_ALONE.sub(lambda m: f"{_th_value(m.group(1), m.group(2), m.group(3))} ", t)
-    return re.sub(r"[ ]{2,}", " ", t).strip()
-
-
-def normalize(text: str) -> str:
-    """The transcript as the model sees it: Thai number words as digits."""
-    text = (text or "").strip()
-    return th_numbers(text) if re.search("[\u0e00-\u0e7f]", text) else text
 
 
 # ------------------------------------------------------------------ brain

@@ -27,7 +27,8 @@ GW = Path(__import__("os").environ.get("VOICE_GATEWAY_DIR", HERE.parent.parent /
 import mock_ha as m  # noqa: E402
 import run  # noqa: E402
 
-spec = importlib.util.spec_from_file_location("brain", GW / "brain.py")
+sys.path.append(str(GW))
+spec = importlib.util.spec_from_file_location("brain", HERE / "brain.py")
 brain = importlib.util.module_from_spec(spec)
 sys.modules["brain"] = brain
 spec.loader.exec_module(brain)
@@ -395,3 +396,44 @@ def test_score_gate():
     assert run.score([r(True, True)] * 19 + [r(False, False)], 95)["gate"]["ok"]
     assert not run.score([r(True, True)] * 19 + [r(False, True)], 95)["gate"]["ok"]
     assert not run.score([r(True, True)] * 9 + [r(False, False)], 95)["gate"]["ok"]
+
+
+def test_mock_mcp_ha_and_search():
+    """The hermes pipeline's stand-ins: HA's MCP over JSON-RPC (tools/list
+    with the aircon script, tools/call on the mock), SearXNG's JSON API."""
+    import mock_mcp
+    from aiohttp.test_utils import TestClient, TestServer
+    mock = mock_mcp.Mock()
+
+    async def t():
+        c = TestClient(TestServer(mock_mcp.make_app(mock)))
+        await c.start_server()
+        await c.post("/ctl/reset", json={"start": {"ac": {"state": "off", "temperature": 27}}})
+        r = await (await c.post("/ha/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).json()
+        assert "script__aircon_set" in [x["name"] for x in r["result"]["tools"]]
+        r = await (await c.post("/ha/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "intent__HassTurnOn", "arguments": {"name": "Living room aircon"}}})).json()
+        st = await (await c.get("/ctl/state")).json()
+        assert st["trace"]["ac"] == ["off", "heat"]  # the mock keeps HA's semantics; the guard is the agent's
+        r = await (await c.get("/search", params={"q": "Eiffel tower height", "format": "json"})).json()
+        assert "330" in r["results"][0]["content"]
+        await c.close()
+    asyncio.run(t())
+
+
+def test_hermes_result_scoring():
+    """A worker's answer is judged with run.verdict (heat seen in the trace)."""
+    import hermes_pipeline as hp
+    case = {"id": "x", "lang": "en", "must": True, "file": "aircon", "turns": ["Turn on the aircon."],
+            "start": {"ac": {"state": "off", "temperature": 27}}, "expect": {"ac": {"state": "cool", "never": "heat"}}}
+    ha = m.MockHA()
+    run.setup_home(ha, case["start"])
+    ha.mcp("intent__HassTurnOn", {"name": "Living room aircon"})
+    ha.mcp("script__aircon_set", {"hvac_mode": "cool"})
+    out = {"config": "qwen-off", "replies": ["On."], "turns": [{"secs": 1.0, "ttft": 0.5, "api_calls": 2}],
+           "state": {"home": ha.home, "raw_calls": [list(c) for c in ha.calls], "attempts": [],
+                     "trace": {"ac": ["off", "heat", "cool"], "light": ["off"], "tv": ["off"], "plug": ["on"]}}}
+    r = hp.as_result(run, case, out, "hermes")
+    assert not r["pass"] and any("heat" in f for f in r["fails"])
+    assert "through heat 1" in hp.must_line([r])
+    assert "| qwen-off |" in hp.speed_table([r])

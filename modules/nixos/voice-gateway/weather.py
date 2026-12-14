@@ -1,12 +1,12 @@
 """The weather cache of the voice gateway: home's current conditions and
 3-day forecast from Open-Meteo (no key), refreshed in the background, so a
 weather question costs no network round trip; other places are geocoded
-(cached) and fetched live. Served to the voice brain (./brain.py) as its
-tool `weather` and on the gateway's MCP server for the agents.
+(cached) and fetched live. Served on the gateway's MCP server as the tool `weather` (the voice
+agent's, ./voice_agent.py).
 
 (The regex fast path that used to live here, fastpath.py, is gone: its
-"aircon on" switched the aircon to HEAT and it duplicated what the brain
-does with HA's tools; tools/voice-bench measures the brain instead.)
+"aircon on" switched the aircon to HEAT and it duplicated what the agent
+does with HA's tools; tools/voice-bench measures the agent instead.)
 """
 
 from __future__ import annotations
