@@ -443,7 +443,7 @@ index fc2d8a0..99def83 100644
  // (see stremio.StreamItem.FileIdxUnknown), the two things that do not depend
  // on which file it is: whether this user gets a Webtor-served link at all,
 diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
-index dedc6fd..0b119a0 100644
+index dedc6fd..37b8c62 100644
 --- a/services/stremio/torznab_stream.go
 +++ b/services/stremio/torznab_stream.go
 @@ -4,6 +4,7 @@ import (
@@ -454,7 +454,44 @@ index dedc6fd..0b119a0 100644
  	"strconv"
  	"strings"
  	"sync"
-@@ -154,10 +155,63 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -129,14 +130,23 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 		results = r
+ 	}
+ 
++	// byTitle: the results came from the title query, so they are only as
++	// good as the site's text search and go through the title check;
++	// results found by IMDb id do not.
++	var byTitle *titleWork
+ 	if len(results) == 0 {
+ 		if q := s.buildTitleQuery(ctx, contentType, imdbID, season, episode); q != nil {
+ 			q.Cats = cats
++			// the other names of the work load while the site searches
++			aliases := s.aliasesAsync(ctx, imdbID)
+ 			r, err := s.cl.Search(ctx, ep, *q)
+ 			if err != nil {
+ 				lastErr = err
+ 			}
+ 			results = r
++			if len(results) > 0 {
++				byTitle = s.titleWork(ctx, contentType, imdbID, season, <-aliases)
++			}
+ 		}
+ 	}
+ 	if len(results) == 0 {
+@@ -148,16 +158,76 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 
+ 	s.learnTrackerName(ctx, results)
+ 
++	if byTitle != nil {
++		results = filterByTitle(results, byTitle, s.indexer.GetName())
++		if len(results) == 0 {
++			return &StreamsResponse{Streams: []StreamItem{}}, nil
++		}
++	}
++
+ 	if season != nil {
+ 		results = filterBySeason(results, *season, s.indexer.GetName())
+ 		if len(results) == 0 {
  			return &StreamsResponse{Streams: []StreamItem{}}, nil
  		}
  	}
@@ -518,7 +555,71 @@ index dedc6fd..0b119a0 100644
  // learnTrackerName records the name a feed gives itself, so the profile row,
  // the Discover chip and the stream label all read "RuTracker.org" rather than
  // the "rutracker" slug the feed URL happens to carry.
-@@ -375,8 +429,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+@@ -303,6 +373,63 @@ func (s *TorznabStream) buildTitleQuery(ctx context.Context, contentType, imdbID
+ 	return &tn.Query{Type: searchType, Q: q}
+ }
+ 
++// aliasesTimeout bounds the other-names lookup (a Wikidata search, then
++// names and dates in parallel; cached a day per IMDb id, failures a minute).
++var aliasesTimeout = 4 * time.Second
++
++// aliasesAsync starts the lookup of the work's other names (Wikidata via
++// the title resolver, when it offers one) and delivers nil on any failure.
++func (s *TorznabStream) aliasesAsync(ctx context.Context, imdbID string) <-chan *tn.Aliases {
++	ch := make(chan *tn.Aliases, 1)
++	ar, ok := s.titles.(tn.AliasResolver)
++	if !ok {
++		ch <- nil
++		return ch
++	}
++	go func() {
++		// runs beside the site search; a slow Wikidata must not hold the
++		// stream list (the check falls back to the main name). The
++		// lookup itself is shared and cached, so this caller stops
++		// waiting at its own deadline rather than cancelling it.
++		actx, cancel := context.WithTimeout(ctx, aliasesTimeout)
++		defer cancel()
++		type res struct {
++			a   *tn.Aliases
++			err error
++		}
++		done := make(chan res, 1)
++		go func() {
++			a, err := ar.Aliases(actx, imdbID)
++			done <- res{a, err}
++		}()
++		var r res
++		select {
++		case r = <-done:
++		case <-actx.Done():
++			r.err = actx.Err()
++		}
++		if r.err != nil {
++			// debug: during an outage this repeats for every title query
++			log.WithError(r.err).
++				WithField("content_id", imdbID).
++				Debug("failed to load the other names of a title; checking torznab results against its main name only")
++			r.a = nil
++		}
++		ch <- r.a
++	}()
++	return ch
++}
++
++// titleWork is what the title check compares release names with, or nil
++// (no check) when the title cannot be resolved.
++func (s *TorznabStream) titleWork(ctx context.Context, contentType, imdbID string, season *int, aliases *tn.Aliases) *titleWork {
++	title, err := s.titles.Resolve(ctx, contentType, imdbID)
++	if err != nil || title == nil {
++		return nil
++	}
++	return newTitleWork(title, aliases, contentType == "series" || season != nil, season)
++}
++
+ func isSeriesQuery(contentType string, season, episode *int) bool {
+ 	return contentType == "series" && season != nil && episode != nil
+ }
+@@ -375,8 +502,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
  	if t := strings.TrimSpace(r.Tracker); t != "" {
  		name = t
  	}
@@ -900,6 +1001,1460 @@ index 0000000..1cabd32
 +		}
 +	}
 +}
+diff --git a/services/stremio/title_filter.go b/services/stremio/title_filter.go
+new file mode 100644
+index 0000000..2fe044a
+--- /dev/null
++++ b/services/stremio/title_filter.go
+@@ -0,0 +1,570 @@
++package stremio
++
++import (
++	"regexp"
++	"strconv"
++	"strings"
++	"unicode"
++
++	tn "github.com/webtor-io/web-ui/services/torznab"
++	"golang.org/x/text/unicode/norm"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// The title check: indexers searched by TITLE (Jackett's sites ignore IMDb
++// ids) answer with anything sharing a word, so "Master Eder and His
++// Pumuckl" listed "Master of the House" and "Master of None". A result of a
++// title query is kept only when its release name starts with a known name
++// of the requested work, followed by the end of the name or by a tag
++// (season/episode marker, year, quality, language, ...), or when it cannot
++// be compared at all. Known names: Cinemeta's (Webtor's title source) and
++// Wikidata's labels and aliases of the IMDb id in every language, so the
++// original title ("Meister Eder und sein Pumuckl"), romaji names of anime
++// and short forms ("Pumuckl") pass. A film's release year, when there is
++// one, must lie within 1 of a known release year of the film; a series'
++// year right after its name (scene names disambiguate remakes that way:
++// "Doctor Who 2005" vs "Doctor Who 2023") within 1 of its start year.
++
++// titleWork is what a release name is compared with.
++type titleWork struct {
++	names     [][]string // each known name, normalised to tokens
++	years     []int      // known release years (films) or the start year (series)
++	series    bool
++	endYear   int             // a series' last year: only for whole-run packs ("Lost 2010 Complete Series")
++	nameYears map[string]bool // year-like tokens of known names ("2049")
++	scripts   map[*unicode.RangeTable]bool
++	country   map[string]bool // country codes that may follow the name ("The Office US")
++}
++
++var foldReplacer = strings.NewReplacer(
++	"&", " and ", "ß", "ss", "æ", "ae", "Æ", "ae", "ø", "o", "Ø", "o", "œ", "oe", "Œ", "oe",
++	"ł", "l", "Ł", "l", "đ", "d", "Đ", "d", "þ", "th", "Þ", "th", "ı", "i",
++	"'", "", "’", "", "‘", "", "`", "", "´", "",
++	"½", " 1 2 ",
++)
++
++// normTokens folds case and diacritics and splits on everything that is not a
++// letter or digit ("Shōgun" -> shogun, "Journey's" -> journeys, "&" -> and).
++func normTokens(s string) []string {
++	s = foldReplacer.Replace(s)
++	s = norm.NFD.String(s)
++	var b strings.Builder
++	for _, r := range s {
++		switch {
++		case unicode.Is(unicode.Mn, r):
++		case unicode.IsLetter(r) || unicode.IsDigit(r):
++			b.WriteRune(unicode.ToLower(r))
++		default:
++			b.WriteByte(' ')
++		}
++	}
++	return strings.Fields(b.String())
++}
++
++// leadingArticles may be left out of a release name ("Lion King 2019" for
++// "The Lion King"), but one the work's name lacks is part of another name:
++// "The Dark" is not "Dark".
++var leadingArticles = map[string]bool{
++	"the": true, "a": true, "an": true,
++	"der": true, "die": true, "das": true, "le": true, "la": true, "les": true, "el": true, "il": true, "lo": true,
++}
++
++// studioPrefixes are dropped from the start of release names ("Disney
++// Pixars Up").
++var studioPrefixes = map[string]bool{
++	"disney": true, "disneys": true, "pixar": true, "pixars": true, "marvel": true, "marvels": true, "dreamworks": true,
++	"fx": true, "fxs": true, "hbo": true, "hbos": true, "netflix": true, "netflixs": true, "amazon": true, "amazons": true,
++	"apple": true, "apples": true, "nbc": true, "nbcs": true, "bbc": true, "bbcs": true,
++}
++
++func trimLeading(t []string) []string {
++	for len(t) > 1 && studioPrefixes[t[0]] {
++		t = t[1:]
++	}
++	return t
++}
++
++var countryCodes = map[string][]string{
++	"united states": {"us", "usa"}, "united kingdom": {"uk", "gb"}, "australia": {"au", "aus"},
++	"canada": {"ca", "can"}, "new zealand": {"nz"}, "ireland": {"irl", "ie"}, "germany": {"de", "ger"},
++	"france": {"fr"}, "spain": {"es"}, "italy": {"it"}, "japan": {"jp"}, "south korea": {"kr"},
++	"india": {"in"}, "thailand": {"th"},
++}
++
++// stopWords may follow a name; anything else means the release names
++// another work ("Master" + "of the House").
++var stopWords = map[string]bool{}
++
++func init() {
++	for _, w := range strings.Fields(`
++		action thriller drama horror comedy
++		doublage francais truefrench vf vo subfrench subita nlsub
++		edition anniversary openmatte
++		season seasons series temporada temporadas staffel saison stagione seizoen sezon sezonul complete completa
++		collection trilogy duology saga chapter episode episodes ep eps
++		2160p 1080p 1080i 720p 576p 480p 4k uhd fhd hd sd 8k
++		webdl webrip hdtv hdrip bluray bdrip brrip bdremux remux dvdrip dvd dvd5 dvd9 dvdscr hdcam cam ts hdts tc
++		x264 x265 h264 h265 hevc avc xvid divx av1 vp9 10bit 8bit hdr hdr10 dv sdr 3d imax halfsbs sbs hsbs halfou ou hou
++		remaster remastered
++		aac ac3 eac3 dts ddp ddp5 dd5 truehd atmos flac opus mp3
++		amzn nf netflix dsnp hulu atvp hmax pcok hbo bbc
++		repack proper internal limited extended unrated uncut directors theatrical criterion enhanced hybrid restored
++		multi dual dubbed dub sub subs subbed msubs esub esubs vostfr
++		eng english ita italian ger german deu french fre fra vff rus russian spa spanish esp castellano latino
++		hindi tamil telugu jap japanese jpn kor korean chi chinese tha thai portuguese pol polish tur turkish
++		czech cze cz hun hungarian ukr ukrainian swe swedish dutch nl dan danish nor norwegian fin finnish
++		gre greek heb hebrew ara arabic vie vietnamese ind indonesian malayalam kannada bengali marathi pl ru
++		nordic swesub
++		mkv mp4 avi`) {
++		stopWords[w] = true
++	}
++}
++
++var umlautReplacer = strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "Ä", "Ae", "Ö", "Oe", "Ü", "Ue")
++
++var collectionWords = map[string]bool{"collection": true, "trilogy": true, "duology": true, "saga": true}
++
++// seriesSuffixes may follow a series' name: anime and later seasons are
++// named "2nd Season", "Final Season", "Part 2", "Cour 2", "III"; packs and
++// episodes in other languages "Folge 13", "Komplette Serie", "T4 Cap 01",
++// "L'Intégrale", "Säsong 5".
++var seriesSuffixes = map[string]bool{
++	"part": true, "cour": true, "final": true,
++	"ii": true, "iii": true, "iv": true, "v": true, "vi": true, "vii": true, "viii": true, "ix": true, "x": true,
++	"folge": true, "folgen": true, "komplett": true, "komplette": true, "serie": true, "gesamtbox": true,
++	"integrale": true, "lintegrale": true, "sasong": true, "saeson": true, "sesong": true, "kausi": true,
++	"sezona": true, "evad": true, "cap": true, "capitulo": true, "capitulos": true, "episodio": true, "episodios": true,
++	"aflevering": true, "odcinek": true, "serija": true,
++}
++
++var seasonShortToken = regexp.MustCompile(`^t\d{1,2}$`)
++
++var ordinalToken = regexp.MustCompile(`^\d{1,2}(st|nd|rd|th)$`)
++
++var (
++	markerToken   = regexp.MustCompile(`^(s\d{1,3}(e\d{1,4})*|e\d{1,4}|ep\d{1,4}|\d{1,2}x\d{1,4}|s\d{1,3}e\d{1,4}e?\d*|v\d)$`)
++	yearToken     = regexp.MustCompile(`^(19|20)\d\d$`)
++	resToken      = regexp.MustCompile(`^\d{3,4}[pi]$`)
++	digitsToken   = regexp.MustCompile(`^\d{1,4}$`)
++	hasLetter     = regexp.MustCompile(`\pL`)
++	trailingParen = regexp.MustCompile(`\s*\([^()]*\)\s*$`)
++	spacedDash    = regexp.MustCompile(`\s[-–—]\s`)
++	tagWithDigit  = regexp.MustCompile(`^(ddp?|dd|aac|dts|ac3|ddp5|h|x)\d`)
++)
++
++func isYear(t string) (int, bool) {
++	if !yearToken.MatchString(t) {
++		return 0, false
++	}
++	y, _ := strconv.Atoi(t)
++	return y, true
++}
++
++// stopAt reports whether the tokens from i on may follow a name: the end,
++// a marker, a year, a tag; also two tokens joined ("U.S." -> "u s",
++// "WEB-DL" -> "web dl", "H.264" -> "h 264").
++func (w *titleWork) stopAt(t []string, i int) bool {
++	if i >= len(t) {
++		return true
++	}
++	one := func(s string) bool {
++		if stopWords[s] || w.country[s] || markerToken.MatchString(s) || resToken.MatchString(s) || tagWithDigit.MatchString(s) {
++			return true
++		}
++		// a bare number after a series' name is an episode ("One Piece
++		// 1071"); after a film's it is a sequel ("The Lion King 2")
++		if w.series && (digitsToken.MatchString(s) || seriesSuffixes[s] || ordinalToken.MatchString(s) || seasonShortToken.MatchString(s)) {
++			return true
++		}
++		_, y := isYear(s)
++		return y
++	}
++	if one(t[i]) {
++		return true
++	}
++	// "Shingeki no Kyojin The Final Season", "Breaking Bad The Complete
++	// Series"
++	if w.series && t[i] == "the" && i+1 < len(t) && (t[i+1] == "final" || t[i+1] == "complete") {
++		return true
++	}
++	// "The Lion King 2 Movies Collection"
++	if digitsToken.MatchString(t[i]) && i+1 < len(t) && (t[i+1] == "movies" || t[i+1] == "films") {
++		return true
++	}
++	// "WEB" before a tag ("Heat WEB 1080p"), or ending a film's name ("Up
++	// WEB"); not in "Dark Web"
++	if t[i] == "web" && (i+1 == len(t) && !w.series || i+1 < len(t) && one(t[i+1]) && !markerToken.MatchString(t[i+1])) {
++		return true
++	}
++	// the name again in another script ("Old Boy 올드보이 2003",
++	// "Pee Mak Phrakanong พี่มากพระโขนง"); a name ending in a number
++	// ("Station 19") is no script change
++	if i > 0 && scriptOf(t[i]) != nil && scriptOf(t[i-1]) != nil && scriptOf(t[i]) != scriptOf(t[i-1]) {
++		return true
++	}
++	// another known name of the work follows ("Severance Scissione
++	// S02E01", "Attack on Titan Shingeki no Kyojin S04E17")
++	for _, n := range w.names {
++		if end, ok := matchAt(t[i:], n); ok && hasLetter.MatchString(strings.Join(n, "")) {
++			if i+end == len(t) || one(t[i+end]) {
++				return true
++			}
++		}
++	}
++	return i+1 < len(t) && one(t[i]+t[i+1])
++}
++
++// matchAt reports whether a known name starts the tokens, comparing with
++// spaces squeezed out ("Ong-Bak" = "Ongbak", "Journey s" = "Journeys") but
++// ending on a token boundary. It returns the index after the name.
++func matchAt(t, name []string) (int, bool) {
++	want := strings.Join(name, "")
++	got := ""
++	for i, tok := range t {
++		got += tok
++		if len(got) == len(want) {
++			return i + 1, got == want
++		}
++		if len(got) > len(want) || !strings.HasPrefix(want, got) {
++			return 0, false
++		}
++	}
++	return 0, false
++}
++
++var (
++	leadingBrackets = regexp.MustCompile(`^\s*(\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】)\s*[-–—:]*\s*`)
++	leadingSite     = regexp.MustCompile(`(?i)^\s*(www\.)?[a-z0-9-]+\.(com|org|net|to|ru|cc|me|io|tv|in|xyz|info)\s*[-–—:]+\s*`)
++	segmentSplit    = regexp.MustCompile(`(?i)\s+/\s*|\s*/\s+|\s+\|\s+|\s+aka\s+|[\[\](){}【】]`)
++)
++
++// candidates are the readings of a release name that may start with the
++// work's name: the whole name, and each part between separators (" / "
++// between a Russian and an English title, " - " before an anime episode,
++// brackets around an original title).
++func candidates(title string) [][]string {
++	title = strings.ReplaceAll(title, "_", " ")
++	// unstripped too: "(500) Days of Summer (2009)"
++	whole := trimLeading(normTokens(title))
++	for {
++		s := leadingSite.ReplaceAllString(leadingBrackets.ReplaceAllString(title, ""), "")
++		if s == title {
++			break
++		}
++		title = s
++	}
++	out := [][]string{trimLeading(normTokens(title)), whole}
++	// the part before a spaced dash: "Game of Thrones - Il Trono di
++	// Spade", "Gorączka - Heat 1995"
++	// and each part after one: "Gorączka - Heat 1995". Not in the
++	// "Russian / English / episodes" form, whose parts are the " / "
++	// segments and whose dashes are inside a title ("Ты — воплощение
++	// порока / You're the Worst" is not "Ты", You).
++	parts := spacedDash.Split(title, -1)
++	if strings.Contains(title, " / ") {
++		parts = nil
++	}
++	for _, part := range parts {
++		if t := trimLeading(normTokens(part)); len(t) > 0 {
++			out = append(out, t)
++		}
++	}
++	for _, seg := range segmentSplit.Split(title, -1) {
++		if t := trimLeading(normTokens(seg)); len(t) > 0 {
++			out = append(out, t)
++		}
++	}
++	// a leading year ("2021 Dune Part One", "1995 - Heat") is dropped too
++	for _, c := range out[:len(out):len(out)] {
++		if len(c) > 1 {
++			if _, ok := isYear(c[0]); ok {
++				out = append(out, trimLeading(c[1:]))
++			}
++		}
++	}
++	return out
++}
++
++var scriptTables = []*unicode.RangeTable{
++	unicode.Latin, unicode.Cyrillic, unicode.Greek, unicode.Han, unicode.Hiragana, unicode.Katakana,
++	unicode.Hangul, unicode.Thai, unicode.Arabic, unicode.Hebrew, unicode.Devanagari, unicode.Georgian, unicode.Armenian,
++}
++
++// scriptOf is the script of a token's first letter.
++func scriptOf(tok string) *unicode.RangeTable {
++	for _, r := range tok {
++		if !unicode.IsLetter(r) {
++			continue
++		}
++		for _, tbl := range scriptTables {
++			if unicode.Is(tbl, r) {
++				return tbl
++			}
++		}
++		return nil
++	}
++	return nil
++}
++
++func scriptsOf(s string, into map[*unicode.RangeTable]bool) {
++	for _, r := range s {
++		if !unicode.IsLetter(r) {
++			continue
++		}
++		for _, tbl := range scriptTables {
++			if unicode.Is(tbl, r) {
++				into[tbl] = true
++				break
++			}
++		}
++	}
++}
++
++func newTitleWork(title *tn.Title, aliases *tn.Aliases, series bool, season *int) *titleWork {
++	w := &titleWork{series: series, scripts: map[*unicode.RangeTable]bool{}, country: map[string]bool{}, nameYears: map[string]bool{}}
++	seen := map[string]bool{}
++	addTokens := func(t []string) {
++		k := strings.Join(t, " ")
++		if len(t) == 0 || seen[k] {
++			return
++		}
++		seen[k] = true
++		w.names = append(w.names, t)
++		for _, tok := range t {
++			if _, ok := isYear(tok); ok {
++				w.nameYears[tok] = true
++			}
++		}
++	}
++	add := func(n string) {
++		// Wikidata's disambiguators: "It (film, 2017)", "Dark (TV series)"
++		n = trailingParen.ReplaceAllString(n, "")
++		scriptsOf(n, w.scripts)
++		t := normTokens(n)
++		addTokens(t)
++		// without a leading article or studio ("Marvel's Daredevil")
++		for len(t) > 1 && (leadingArticles[t[0]] || studioPrefixes[t[0]]) {
++			t = t[1:]
++			addTokens(t)
++		}
++		// as sites that drop non-ASCII letters spell it ("Shgun")
++		var b strings.Builder
++		dropped := 0
++		for _, r := range n {
++			if r < 0x80 {
++				b.WriteRune(r)
++			} else if unicode.IsLetter(r) {
++				dropped++
++			}
++		}
++		if dropped > 0 && dropped <= 2 {
++			addTokens(normTokens(b.String()))
++		}
++		// German scene spelling ("Der.Koenig.der.Loewen")
++		if strings.ContainsAny(n, "äöüÄÖÜ") {
++			addTokens(normTokens(umlautReplacer.Replace(n)))
++		}
++	}
++	add(title.Name)
++	if y, err := strconv.Atoi(title.Year); err == nil {
++		w.years = append(w.years, y)
++	}
++	for _, c := range strings.Split(strings.ToLower(title.Country), ",") {
++		for _, code := range countryCodes[strings.TrimSpace(c)] {
++			w.country[code] = true
++		}
++	}
++	if series {
++		// a year after a series' name: its start, a year the requested
++		// season aired, its end ("Lost 2010 Complete Series"), or (season
++		// unknown) any year of the run
++		if season != nil {
++			if r, ok := title.SeasonYears[*season]; ok {
++				for y := r[0]; y <= r[1]; y++ {
++					w.years = append(w.years, y)
++				}
++			} else if len(w.years) == 1 && title.EndYear > w.years[0] {
++				// Cinemeta lists no episodes of this season: any year of the run
++				for y := w.years[0] + 1; y <= title.EndYear; y++ {
++					w.years = append(w.years, y)
++				}
++			}
++			w.endYear = title.EndYear
++		} else if len(w.years) == 1 && title.EndYear > w.years[0] {
++			for y := w.years[0] + 1; y <= title.EndYear; y++ {
++				w.years = append(w.years, y)
++			}
++		}
++	}
++	if aliases != nil {
++		for _, n := range aliases.Names {
++			add(n)
++		}
++	}
++	if !series {
++		if aliases != nil && len(aliases.Years) > 0 {
++			w.years = append(w.years, aliases.Years...)
++		} else {
++			// without Wikidata's release dates Cinemeta's single year is
++			// often the US release, not the original: no film year check
++			w.years = nil
++		}
++	}
++	if len(w.scripts) == 0 || !hasLetter.MatchString(title.Name) {
++		// Cinemeta's names are English: a digit-only name ("300") is
++		// judged against Latin releases
++		w.scripts[unicode.Latin] = true
++	}
++	return w
++}
++
++func (w *titleWork) yearFits(y int) bool {
++	if len(w.years) == 0 {
++		return true
++	}
++	for _, k := range w.years {
++		if y >= k-1 && y <= k+1 {
++			return true
++		}
++	}
++	return false
++}
++
++var wholeRunWords = map[string]bool{"complete": true, "completa": true, "komplette": true, "komplett": true,
++	"gesamtbox": true, "integrale": true, "lintegrale": true}
++
++// seriesYearFits: the year c[end] after a series' name fits its start or
++// the requested season, or is exactly its last year on a whole-run pack
++// ("Lost 2010 Complete Series"); not "Doctor Who 2023" for a run ending
++// 2022.
++func (w *titleWork) seriesYearFits(c []string, end int) bool {
++	y, _ := isYear(c[end])
++	if w.yearFits(y) {
++		return true
++	}
++	if y != w.endYear || w.endYear == 0 {
++		return false
++	}
++	for _, t := range c[end+1:] {
++		if wholeRunWords[t] {
++			return true
++		}
++	}
++	return false
++}
++
++// yearAfter is the first year token after the matched name (end) in a
++// candidate that is not part of a known name: "Blade Runner 2049 (2017)"
++// -> 2017, also in "Бегущий по лезвию 2049 / Blade Runner 2049 (2017)";
++// "2001 A Space Odyssey 1968" -> 1968.
++func (w *titleWork) yearAfter(c []string, end int) (int, bool) {
++	for _, t := range c[end:] {
++		if y, ok := isYear(t); ok && !w.nameYears[t] {
++			return y, true
++		}
++	}
++	return 0, false
++}
++
++// judge returns "" when the release may be the work, else why not.
++func (w *titleWork) judge(title string) string {
++	if w == nil || len(w.names) == 0 {
++		return ""
++	}
++	cands := candidates(title)
++	if len(cands[0]) == 0 {
++		return "" // nothing but brackets: cannot compare
++	}
++	if w.series {
++		// a year right after the name tells same-named shows apart
++		// ("Doctor Who 2023", "One Piece (2023)" for the 1999 anime)
++		for _, n := range w.names {
++			if end, ok := matchAt(cands[0], n); ok && end < len(cands[0]) {
++				if y, isY := isYear(cands[0][end]); isY && !w.seriesYearFits(cands[0], end) {
++					return "year " + strconv.Itoa(y) + " is another show's"
++				}
++			}
++		}
++	}
++	matched := false
++	filmYear, hasFilmYear := 0, false
++	for _, c := range cands {
++		for _, n := range w.names {
++			end, ok := matchAt(c, n)
++			if !ok && len(c) > 1 && leadingArticles[c[0]] {
++				// "The It Collection": an article before a name only
++				// with a collection after it
++				if e, ok2 := matchAt(c[1:], n); ok2 && e+1 < len(c) && collectionWords[c[e+1]] {
++					end, ok = e+1, true
++				}
++			}
++			if !ok || !w.stopAt(c, end) {
++				continue
++			}
++			if !hasLetter.MatchString(strings.Join(n, "")) && end == len(c) {
++				// "1917", "300": a bare number is a name only with a
++				// tag or year after it
++				continue
++			}
++			if w.series && end < len(c) {
++				// a year right after a series' name tells remakes apart
++				if _, isY := isYear(c[end]); isY && !w.seriesYearFits(c, end) {
++					continue
++				}
++			}
++			matched = true
++			filmYear, hasFilmYear = w.yearAfter(c, end)
++			break
++		}
++		if matched {
++			break
++		}
++	}
++	if !matched {
++		// a name in a script none of the known names uses (a Thai
++		// release, no Thai alias known) cannot be judged: keep it
++		rs := map[*unicode.RangeTable]bool{}
++		for i, tok := range cands[0] {
++			if !w.stopAt(cands[0], i) {
++				scriptsOf(tok, rs)
++			}
++		}
++		shared := false
++		for s := range rs {
++			if w.scripts[s] {
++				shared = true
++			}
++		}
++		if !shared {
++			return ""
++		}
++		return "names another work"
++	}
++	if !w.series && hasFilmYear && !w.yearFits(filmYear) {
++		return "year " + strconv.Itoa(filmYear) + " is another film's"
++	}
++	return ""
++}
++
++// filterByTitle drops results of a title query whose release name names
++// another work (see titleWork). Results found by IMDb id never come here.
++func filterByTitle(results []tn.Result, w *titleWork, indexer string) []tn.Result {
++	if w == nil {
++		return results
++	}
++	out := results[:0:0]
++	for _, r := range results {
++		why := w.judge(r.Title)
++		if why == "" {
++			out = append(out, r)
++			continue
++		}
++		log.WithField("indexer", indexer).
++			WithField("tracker", r.Tracker).
++			WithField("title", r.Title).
++			WithField("reason", why).
++			Debug("dropped torznab result of another work")
++	}
++	return out
++}
+diff --git a/services/stremio/title_filter_test.go b/services/stremio/title_filter_test.go
+new file mode 100644
+index 0000000..e1659b6
+--- /dev/null
++++ b/services/stremio/title_filter_test.go
+@@ -0,0 +1,412 @@
++package stremio
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/webtor-io/web-ui/models"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++// feedOf renders a Torznab page with these titles, best seeded first.
++func feedOf(titles ...string) string {
++	var b strings.Builder
++	b.WriteString(`<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`)
++	for i, t := range titles {
++		fmt.Fprintf(&b, `<item><title>%s</title><link>magnet:?xt=urn:btih:%040x</link><torznab:attr name="seeders" value="%d"/></item>`,
++			strings.NewReplacer("&", "&amp;", "<", "&lt;").Replace(t), i+1, 1000-i)
++	}
++	b.WriteString(`</channel></rss>`)
++	return b.String()
++}
++
++func streamTitles(resp *StreamsResponse) []string {
++	var out []string
++	for _, st := range resp.Streams {
++		out = append(out, strings.Split(st.Title, "\n")[0])
++	}
++	return out
++}
++
++// aliasTitles is a title resolver that also knows a work's other names.
++type aliasTitles struct {
++	fakeTitles
++	aliases *tn.Aliases
++	err     error
++	calls   atomic.Int32
++}
++
++func (a *aliasTitles) Aliases(context.Context, string) (*tn.Aliases, error) {
++	a.calls.Add(1)
++	return a.aliases, a.err
++}
++
++var pumuckl = &tn.Title{Name: "Master Eder and His Pumuckl", Year: "1982", Country: "West Germany, Hungary, Austria"}
++
++// Dave's report: Discover listed four TorrentGalaxy results for "Master Eder
++// and His Pumuckl" S1E13, none of them the show. Jackett's sites search by
++// text and answer with anything sharing a word.
++func TestTorznabStreamDropsOtherShows(t *testing.T) {
++	feed := feedOf(
++		"Master of the Monsterverse: Complete Omnibus (1-6) - Jamie Hawk",
++		"Master of the House S01 DUAL 1080p WEBRip x265 KONTRAST",
++		"Master of the House S01 DUAL 720p WEBRip x265 PROTON",
++		"Master Of The House S01 720p x264 English Thai Msubs MoviesMod",
++	)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{TVParams: []string{"q", "season", "ep"}}
++	s := newTestStream(t, srv.URL, caps, &fakeTitles{title: pumuckl})
++	resp, err := s.GetStreams(context.Background(), "series", "tt0082732:1:13")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	if got := streamTitles(resp); len(got) != 0 {
++		t.Errorf("got %d streams of other works for Master Eder and His Pumuckl S1E13: %q", len(got), got)
++	}
++}
++
++// The original title and short names come from the alias source: releases
++// named "Meister Eder und sein Pumuckl" or "Pumuckl" stay, the other shows
++// go, and the aliases are looked up once per request.
++func TestTorznabStreamKeepsOtherNamesOfTheWork(t *testing.T) {
++	feed := feedOf(
++		"Meister Eder und sein Pumuckl S01E13 Das Spielzeugauto German 720p",
++		"Pumuckl S01 German DVDRip x264",
++		"Master Eder and His Pumuckl S01E13 1080p",
++		"Master of the House S01 DUAL 1080p WEBRip x265 KONTRAST",
++		"Master of None S01E13 1080p",
++	)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	titles := &aliasTitles{fakeTitles: fakeTitles{title: pumuckl}, aliases: &tn.Aliases{Names: []string{"Meister Eder und sein Pumuckl", "Pumuckl", "Pumukli kalandjai"}}}
++	s := newTestStream(t, srv.URL, &models.TorznabCaps{TVParams: []string{"q", "season", "ep"}}, titles)
++	resp, err := s.GetStreams(context.Background(), "series", "tt0082732:1:13")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	got := streamTitles(resp)
++	if len(got) != 3 || strings.Contains(strings.Join(got, "|"), "House") || strings.Contains(strings.Join(got, "|"), "None") {
++		t.Errorf("streams = %q, want the three Pumuckl releases", got)
++	}
++	if n := titles.calls.Load(); n != 1 {
++		t.Errorf("aliases looked up %d times, want 1", n)
++	}
++}
++
++// A hanging alias source holds the list at most aliasesTimeout; the check
++// then uses the main name.
++func TestTorznabStreamAliasTimeout(t *testing.T) {
++	feed := feedOf("Master Eder and His Pumuckl S01E13 1080p", "Master of the House S01 1080p")
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	old := aliasesTimeout
++	aliasesTimeout = 200 * time.Millisecond
++	defer func() { aliasesTimeout = old }()
++	titles := &blockingAliases{fakeTitles: fakeTitles{title: pumuckl}}
++	s := newTestStream(t, srv.URL, &models.TorznabCaps{TVParams: []string{"q", "season", "ep"}}, titles)
++	start := time.Now()
++	resp, err := s.GetStreams(context.Background(), "series", "tt0082732:1:13")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	if d := time.Since(start); d > 2*time.Second {
++		t.Errorf("GetStreams() took %v with a hanging alias source, want about the alias timeout", d)
++	}
++	if got := streamTitles(resp); len(got) != 1 || !strings.HasPrefix(got[0], "Master Eder") {
++		t.Errorf("streams = %q, want only the Master Eder release", got)
++	}
++}
++
++// blockingAliases hangs until the lookup's context ends.
++type blockingAliases struct{ fakeTitles }
++
++func (b *blockingAliases) Aliases(ctx context.Context, _ string) (*tn.Aliases, error) {
++	<-ctx.Done()
++	return nil, ctx.Err()
++}
++
++// A failing alias source must not empty the list: the check falls back to
++// the main name.
++func TestTorznabStreamAliasFailureFallsBack(t *testing.T) {
++	feed := feedOf("Master Eder and His Pumuckl S01E13 1080p", "Master of the House S01 1080p")
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	titles := &aliasTitles{fakeTitles: fakeTitles{title: pumuckl}, err: fmt.Errorf("wikidata down")}
++	s := newTestStream(t, srv.URL, &models.TorznabCaps{TVParams: []string{"q", "season", "ep"}}, titles)
++	resp, err := s.GetStreams(context.Background(), "series", "tt0082732:1:13")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	if got := streamTitles(resp); len(got) != 1 || !strings.HasPrefix(got[0], "Master Eder") {
++		t.Errorf("streams = %q, want only the Master Eder release", got)
++	}
++}
++
++// Results found by IMDb id are the indexer's own match and are not
++// title-checked, whatever they are called.
++func TestTorznabStreamIDResultsNotTitleChecked(t *testing.T) {
++	feed := feedOf("Der.Pumuckl.Folge.13.German.1080p", "Some Unrelated Name 1982 1080p")
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{MovieParams: []string{"q", "imdbid"}, Categories: []int{2000}}
++	titles := &fakeTitles{title: pumuckl}
++	s := newTestStream(t, srv.URL, caps, titles)
++	resp, err := s.GetStreams(context.Background(), "movie", "tt0082732")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	if got := streamTitles(resp); len(got) != 2 {
++		t.Errorf("streams = %q, want both id-matched results", got)
++	}
++}
++
++func TestTitleJudge(t *testing.T) {
++	type c struct {
++		title string
++		keep  bool
++	}
++	cases := []struct {
++		name    string
++		title   *tn.Title
++		aliases *tn.Aliases
++		series  bool
++		cases   []c
++	}{
++		{"pumuckl", pumuckl, &tn.Aliases{Names: []string{"Meister Eder und sein Pumuckl", "Pumuckl"}}, true, []c{
++			{"Master of the Monsterverse: Complete Omnibus (1-6) - Jamie Hawk", false},
++			{"Master of the House S01 DUAL 1080p WEBRip x265 KONTRAST", false},
++			{"Master Of The House S01 720p x264 English Thai Msubs MoviesMod", false},
++			{"Meister.Eder.und.sein.Pumuckl.S01E13.GERMAN.720p", true},
++			{"Pumuckl S01 German", true},
++			{"Pumuckl", true},
++			{"[ www.Torrenting.com ] - Master.Eder.and.His.Pumuckl.S01E13.720p", true},
++			{"Мастер Эдер и его Пумукль S01", true}, // a script no known name uses: can't tell
++			{"[Group] 1080p", true},
++		}},
++		{"nathan", &tn.Title{Name: "Nathan for You", Year: "2013", Country: "United States"}, nil, true, []c{
++			{"Nathan For You S01E02 720p", true},
++			{"Nathan for You (2013) S01E02", true},
++			{"Nathan.For.You.2013.S01E02", true},
++			{"Nathan Fielder Show S01E02", false},
++		}},
++		{"office", &tn.Title{Name: "The Office", Year: "2005", Country: "United States"}, nil, true, []c{
++			{"The Office US S02E01 1080p", true},
++			{"The Office (US) S02E01", true},
++			{"The.Office.S02E01.720p", true},
++			{"Office S02E01", true},
++			{"The Office Movers S02E01", false},
++			{"The Office AU S01E01 1080p", false},
++		}},
++		{"dark", &tn.Title{Name: "Dark", Year: "2017", Country: "Germany, United States"}, &tn.Aliases{Names: []string{"Dark", "Dark (TV series)"}}, true, []c{
++			{"Dark S01E01 Secrets 1080p NF WEB-DL", true},
++			{"Тьма / Dark / S1E1-10 of 10", true},
++			{"The Dark S01E01 1080p", false},
++			{"Dark Matter 2024 S01E01", false},
++			{"Dark Web S01E01", false},
++			{"Тёмная сеть / Dark/Web / S1E1-8", false},
++		}},
++		{"doctor who", &tn.Title{Name: "Doctor Who", Year: "2005"}, nil, true, []c{
++			{"Doctor Who 2005 S01E01 Rose 1080p", true},
++			{"Doctor Who S01E01 1080p", true},
++			{"Doctor Who 2023 S01E01 1080p", false},
++			{"Doctor Who Unleashed S01E01", false},
++		}},
++		{"one piece", &tn.Title{Name: "One Piece", Year: "1999"}, nil, true, []c{
++			{"One Piece 1071 1080p", true},
++			{"[SubsPlease] One Piece - 1071 (1080p)", true},
++			{"One Piece (2023) S01E01-E08", false},
++			{"LEGO One Piece S01E01", false},
++		}},
++		{"shogun", &tn.Title{Name: "Shogun", Year: "2024"}, &tn.Aliases{Names: []string{"Shōgun"}}, true, []c{
++			{"Shōgun 2024 S01E05 2160p", true},
++			{"Shgun S01E01 Anjin 1080p", true},
++			{"Shogun.2024.S01E01.1080p", true},
++			{"Shogun 1980 S01E01", false},
++		}},
++		{"frieren", &tn.Title{Name: "Frieren: Beyond Journey's End", Year: "2023"}, &tn.Aliases{Names: []string{"Sousou no Frieren", "Frieren"}}, true, []c{
++			{"Frieren - Beyond Journey's End S01E01", true},
++			{"Frieren Beyond Journey s End S01E01", true},
++			{"[SubsPlease] Sousou no Frieren - 01 (1080p)", true},
++			{"Frieren S01E01", true},
++		}},
++		{"it", &tn.Title{Name: "It", Year: "2017"}, &tn.Aliases{Names: []string{"It", "Es", "It (film, 2017)", "It: Chapter One", "Ça", "U"}, Years: []int{2017}}, false, []c{
++			{"It 2017 1080p BluRay", true},
++			{"IT (2017) [2160p]", true},
++			{"It Chapter One 2017", true},
++			{"The It Collection (2017-2019) BDRip 1080p", true},
++			{"IT Chapter 1 And 2 2017-2019 720p", true},
++			{"It Comes at Night (2017) 1080p", false},
++			{"Es por tu bien (2017) 720p", false},
++			{"It 1990 1080p", false},
++			{"Ça 2017 MULTi 1080p", true},
++		}},
++		{"lion king", &tn.Title{Name: "The Lion King", Year: "2019"}, &tn.Aliases{Years: []int{2019}}, false, []c{
++			{"The Lion King 2019 2160p", true},
++			{"Lion King 2019 1080p", true},
++			{"The Lion King 1994 1080p", false},
++			{"The Lion King 2 Simbas Pride 1998", false},
++			{"The Lion King 2 Movies Collection 2019 2024 1080p", true},
++			{"Disney's The Lion King 2019", true},
++		}},
++		{"up", &tn.Title{Name: "Up", Year: "2009"}, nil, false, []c{
++			{"Up 2009 1080p BluRay", true},
++			{"Disney Pixars Up 2009", true},
++			{"Up in the Air (2009) 1080p", false},
++			{"Fired Up! (2009)", false},
++		}},
++		{"lives of others", &tn.Title{Name: "The Lives of Others", Year: "2007"}, &tn.Aliases{Names: []string{"Das Leben der Anderen"}, Years: []int{2006}}, false, []c{
++			{"The Lives of Others (2006) 1080p", true},
++			{"Das Leben der Anderen aka The Lives of Others (2006)", true},
++			{"Das.Leben.der.Anderen.2006.German.1080p", true},
++			{"The Lives of Others 2003", false},
++		}},
++		{"heat", &tn.Title{Name: "Heat", Year: "1995"}, &tn.Aliases{Names: []string{"Gorączka"}, Years: []int{1995}}, false, []c{
++			{"Heat 1995 1080p", true},
++			{"Heat-1995-1080p Bluray", true},
++			{"Heat[1995]DvDrip[Eng]", true},
++			{"Gorączka - Heat 1995 [1080p]", true},
++			{"Heat. Action/Thriller. 1995. AVI", true},
++			{"Body Heat 1981", false},
++			{"Whisper of the Heart (1995)", false},
++			{"Heat 2013 1080p", false},
++		}},
++		{"pee mak", &tn.Title{Name: "Pee Mak", Year: "2013", Country: "Thailand"}, &tn.Aliases{Names: []string{"Pee Mak Phrakanong"}}, false, []c{
++			{"Pee Mak Phrakanong 2013 1080p", true},
++			{"Pee Mak Phrakanong พี่มากพระโขนง (2013) DVD5", true},
++			{"พี่มากพระโขนง 2013", true}, // Thai script only: no Thai name known, can't tell
++			{"Pee Chai Dai Ka 2015", false},
++		}},
++		{"spirited away", &tn.Title{Name: "Spirited Away", Year: "2003"}, &tn.Aliases{Years: []int{2001, 2002, 2003}}, false, []c{
++			{"Spirited Away 2001 1080p BluRay", true},
++			{"[DragsterPS] Spirited Away [1080p] [Multi-Audio]", true},
++			{"Spirited 2023 1080p", false},
++		}},
++		{"oldboy", &tn.Title{Name: "Oldboy", Year: "2003", Country: "South Korea"}, &tn.Aliases{Names: []string{"Oldeuboi", "올드보이"}, Years: []int{2003}}, false, []c{
++			{"Oldboy 2003 1080p", true},
++			{"Old Boy 올드보이 2003 1080p", true}, // spaces don't count: "Old Boy" = "Oldboy"
++			{"Oldboy (Oldeuboi) 2003", true},
++			{"Oldboy 2013 1080p", false},
++		}},
++	}
++	for _, tc := range cases {
++		w := newTitleWork(tc.title, tc.aliases, tc.series, nil)
++		for _, x := range tc.cases {
++			why := w.judge(x.title)
++			if (why == "") != x.keep {
++				t.Errorf("%s: judge(%q) = %q, want keep=%v", tc.name, x.title, why, x.keep)
++			}
++		}
++	}
++}
++
++// Review cases: naming styles beyond the live measurement's S1 requests.
++func TestTitleJudgeMore(t *testing.T) {
++	s := func(n int) *int { return &n }
++	bear := &tn.Title{Name: "The Bear", Year: "2022", Country: "United States", SeasonYears: map[int][2]int{1: {2022, 2022}, 2: {2023, 2023}, 3: {2024, 2024}}, EndYear: 2026}
++	onePiece := &tn.Title{Name: "One Piece", Year: "1999", SeasonYears: map[int][2]int{1: {1999, 2000}, 21: {2023, 2024}}, EndYear: 2026}
++	mha := &tn.Title{Name: "My Hero Academia", Year: "2016"}
++	mhaAliases := &tn.Aliases{Names: []string{"Boku no Hero Academia"}}
++	aot := &tn.Title{Name: "Attack on Titan", Year: "2013"}
++	aotAliases := &tn.Aliases{Names: []string{"Shingeki no Kyojin"}}
++	cases := []struct {
++		title   *tn.Title
++		aliases *tn.Aliases
++		series  bool
++		season  *int
++		release string
++		keep    bool
++	}{
++		// a later season named with its own air year
++		{bear, nil, true, s(3), "The Bear (2024) Season 3 1080p", true},
++		{bear, nil, true, s(3), "The Bear 2024 S03 Complete", true},
++		{bear, nil, true, s(3), "The Bear 2019 S03", false},
++		{bear, nil, true, nil, "The Bear 2024 S03", true}, // season unknown: any year of the run
++		{onePiece, nil, true, s(1), "One Piece (2023) S01E01-E08", false},
++		// RuTracker double years
++		{&tn.Title{Name: "Blade Runner 2049", Year: "2017"}, &tn.Aliases{Names: []string{"Бегущий по лезвию 2049"}, Years: []int{2017}}, false, nil,
++			"Бегущий по лезвию 2049 / Blade Runner 2049 (2017) BDRip", true},
++		{&tn.Title{Name: "Blade Runner 2049", Year: "2017"}, &tn.Aliases{Years: []int{2017}}, false, nil,
++			"Бегущий по лезвию 2049 / Blade Runner 2049 (2017) BDRip", true},
++		{&tn.Title{Name: "Wonder Woman 1984", Year: "2020"}, &tn.Aliases{Years: []int{2020}}, false, nil,
++			"Чудо-женщина: 1984 / Wonder Woman 1984 (2020) BDRip 1080p", true},
++		{&tn.Title{Name: "2001: A Space Odyssey", Year: "1968"}, &tn.Aliases{Years: []int{1968}}, false, nil,
++			"2001 год: Космическая одиссея / 2001: A Space Odyssey [1968, BDRip]", true},
++		{&tn.Title{Name: "2001: A Space Odyssey", Year: "1968"}, &tn.Aliases{Years: []int{1968}}, false, nil,
++			"2001 A Space Odyssey 1968 1080p", true},
++		// Wikidata down: no film year check on Cinemeta's (US) year alone
++		{&tn.Title{Name: "Spirited Away", Year: "2003"}, nil, false, nil, "Spirited Away 2001 1080p BluRay", true},
++		// studio prefix in the work's own name
++		{&tn.Title{Name: "Marvel's Daredevil", Year: "2015"}, nil, true, s(1), "Marvels.Daredevil.S01E01.1080p", true},
++		{&tn.Title{Name: "Marvel's Daredevil", Year: "2015"}, nil, true, s(1), "Daredevil.S01E01.1080p", true},
++		{&tn.Title{Name: "Marvel's Daredevil", Year: "2015"}, nil, true, s(1), "Marvel's Daredevil S01E01", true},
++		// anime season naming
++		{mha, mhaAliases, true, s(6), "[Erai-raws] Boku no Hero Academia 6th Season - 01", true},
++		{mha, mhaAliases, true, s(6), "My.Hero.Academia.Part.2.S06E14", true},
++		{aot, aotAliases, true, s(4), "Attack on Titan Final Season Part 2 S04E17", true},
++		{aot, aotAliases, true, s(4), "Shingeki no Kyojin The Final Season - 01", true},
++		{aot, aotAliases, true, s(4), "Attack on Titan Junior High S01E01", false},
++		// languages and tags
++		{&tn.Title{Name: "Up", Year: "2009"}, nil, false, nil, "Up.SUBFRENCH.1080p", true},
++		{&tn.Title{Name: "Up", Year: "2009"}, nil, false, nil, "Up.Czech.1080p", true},
++		{&tn.Title{Name: "Up", Year: "2009"}, nil, false, nil, "Up Open Matte 1080p", true},
++		{&tn.Title{Name: "Up", Year: "2009"}, nil, false, nil, "Up 2009 WEB", true},
++		// a name ending in a number is not a script change
++		{&tn.Title{Name: "Station 19", Year: "2018"}, nil, true, s(1), "Station 19 Unrelated S01E01", false},
++		{&tn.Title{Name: "Station 19", Year: "2018"}, nil, true, s(1), "Station 19 S01E01", true},
++		{&tn.Title{Name: "Mob Psycho 100", Year: "2016"}, nil, true, s(3), "Mob Psycho 100 III - 01", true},
++		// leading parenthesis that is part of the name
++		{&tn.Title{Name: "(500) Days of Summer", Year: "2009"}, &tn.Aliases{Years: []int{2009}}, false, nil, "(500) Days of Summer (2009) 1080p", true},
++		// all-digit names
++		{&tn.Title{Name: "1917", Year: "2019"}, &tn.Aliases{Years: []int{2019}}, false, nil, "1917 2019 1080p BluRay", true},
++		{&tn.Title{Name: "1917", Year: "2019"}, &tn.Aliases{Years: []int{2019}}, false, nil, "Unrelated Film 2019 1080p", false},
++		{&tn.Title{Name: "300", Year: "2006"}, &tn.Aliases{Years: []int{2006, 2007}}, false, nil, "300 2006 1080p", true},
++		// second review: pack/episode words in other languages
++		{pumuckl, &tn.Aliases{Names: []string{"Meister Eder und sein Pumuckl", "Pumuckl"}}, true, s(1), "Pumuckl Folge 13 German DVDRip", true},
++		{pumuckl, &tn.Aliases{Names: []string{"Meister Eder und sein Pumuckl"}}, true, s(1), "Meister Eder und sein Pumuckl Komplette Serie German", true},
++		{pumuckl, &tn.Aliases{Names: []string{"Meister Eder und sein Pumuckl"}}, true, s(1), "Meister Eder und sein Pumuckl Gesamtbox", true},
++		{&tn.Title{Name: "Lost", Year: "2004", EndYear: 2010}, nil, true, s(4), "Lost T4 Cap 01 Castellano", true},
++		{&tn.Title{Name: "Breaking Bad", Year: "2008"}, nil, true, s(5), "Breaking Bad Intégrale FRENCH 1080p", true},
++		{&tn.Title{Name: "Breaking Bad", Year: "2008"}, nil, true, s(5), "Breaking Bad L'Intégrale", true},
++		{&tn.Title{Name: "Breaking Bad", Year: "2008"}, nil, true, s(5), "Breaking Bad Säsong 5 SWEDISH", true},
++		{&tn.Title{Name: "Breaking Bad", Year: "2008"}, nil, true, s(5), "Breaking Bad The Complete Series 1080p", true},
++		{&tn.Title{Name: "Dark", Year: "2017"}, nil, true, s(2), "Dark Sæson 2", true},
++		{&tn.Title{Name: "Dark", Year: "2017"}, nil, true, s(2), "Dark Kausi 2", true},
++		// a season airing over several years; a pack named by the end year
++		{aot, aotAliases, true, s(4), "Attack on Titan (2022) S04E17", false},
++		{&tn.Title{Name: "Attack on Titan", Year: "2013", SeasonYears: map[int][2]int{4: {2020, 2023}}, EndYear: 2023}, aotAliases, true, s(4), "Attack on Titan (2022) S04E17", true},
++		{&tn.Title{Name: "Attack on Titan", Year: "2013", SeasonYears: map[int][2]int{4: {2020, 2023}}, EndYear: 2023}, aotAliases, true, s(4), "Attack on Titan 2023 S04E30 The Final Chapters", true},
++		{&tn.Title{Name: "Lost", Year: "2004", SeasonYears: map[int][2]int{4: {2008, 2008}}, EndYear: 2010}, nil, true, s(4), "Lost 2010 Complete Series S01-S06 1080p", true},
++		{&tn.Title{Name: "The Bear", Year: "2022", SeasonYears: map[int][2]int{1: {2022, 2022}}, EndYear: 2026}, nil, true, s(3), "The Bear (2024) Season 3", true},
++		{&tn.Title{Name: "Shogun", Year: "2024"}, nil, true, s(1), "FX's Shogun S01E01 1080p", true},
++		{&tn.Title{Name: "Doctor Who", Year: "2005", SeasonYears: map[int][2]int{1: {2005, 2005}}, EndYear: 2022}, nil, true, s(1), "Doctor Who 2023 S01E01 Space Babies 1080p", false},
++		// Wikidata knows the film but no release date: no year check
++		{&tn.Title{Name: "Spirited Away", Year: "2003"}, &tn.Aliases{Names: []string{"Sen to Chihiro"}}, false, nil, "Spirited Away 2001 1080p BluRay", true},
++		// a digit-only name with only a Cyrillic alias still judges Latin names
++		{&tn.Title{Name: "300", Year: "2006"}, &tn.Aliases{Names: []string{"300 спартанцев"}, Years: []int{2006}}, false, nil, "300 Rise of an Empire 2014", false},
++		// German scene spelling of umlauts
++		{&tn.Title{Name: "The Lion King", Year: "2019"}, &tn.Aliases{Names: []string{"Der König der Löwen"}, Years: []int{2019}}, false, nil, "Der.Koenig.der.Loewen.2019.German.DL.1080p", true},
++	}
++	for _, x := range cases {
++		w := newTitleWork(x.title, x.aliases, x.series, x.season)
++		if why := w.judge(x.release); (why == "") != x.keep {
++			t.Errorf("%s: judge(%q) = %q, want keep=%v", x.title.Name, x.release, why, x.keep)
++		}
++	}
++}
+diff --git a/services/torznab/aliases.go b/services/torznab/aliases.go
+new file mode 100644
+index 0000000..1acce62
+--- /dev/null
++++ b/services/torznab/aliases.go
+@@ -0,0 +1,221 @@
++package torznab
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/pkg/errors"
++	log "github.com/sirupsen/logrus"
++	"github.com/webtor-io/lazymap"
++)
++
++// WikidataAPIURL is where the other names of a work come from: Wikidata's
++// item for an IMDb id (property P345) carries its labels and aliases in
++// every language (the original title, "Meister Eder und sein Pumuckl" for
++// "Master Eder and His Pumuckl", romaji names of anime, translations) and
++// its publication dates (P577), free and without a key. Empty disables.
++var WikidataAPIURL = "https://www.wikidata.org/w/api.php"
++
++// wikidataUA names the client: Wikimedia rate-limits generic agents.
++const wikidataUA = "webtor-web-ui/1.0 (self-hosted Stremio add-on title check; https://github.com/webtor-io/web-ui)"
++
++// Aliases are the other known names and the publication years of a work.
++type Aliases struct {
++	Names []string
++	Years []int
++}
++
++// AliasResolver is optionally implemented by a TitleResolver: the stream
++// layer uses it to recognise releases named by another title of the same
++// work.
++type AliasResolver interface {
++	Aliases(ctx context.Context, imdbID string) (*Aliases, error)
++}
++
++// WikidataAliases looks the names up once per IMDb id and day.
++type WikidataAliases struct {
++	cl    *http.Client
++	cache *lazymap.LazyMap[*Aliases]
++}
++
++func NewWikidataAliases(cl *http.Client) *WikidataAliases {
++	return &WikidataAliases{
++		cl: cl,
++		cache: lazymap.New[*Aliases](&lazymap.Config{
++			Expire:      24 * time.Hour,
++			ErrorExpire: 1 * time.Minute,
++			// a failed or timed-out lookup is not retried for a minute,
++			// so an outage costs one wait per id, not one per request
++			StoreErrors: true,
++		}),
++	}
++}
++
++var (
++	imdbIDRe = regexp.MustCompile(`^tt\d{1,10}$`)
++	qidRe    = regexp.MustCompile(`^Q\d+$`)
++)
++
++func (s *WikidataAliases) Aliases(ctx context.Context, imdbID string) (*Aliases, error) {
++	if WikidataAPIURL == "" {
++		return nil, errors.New("wikidata disabled")
++	}
++	if !imdbIDRe.MatchString(imdbID) {
++		return nil, errors.New("not an imdb id")
++	}
++	return s.cache.Get(imdbID, func() (*Aliases, error) {
++		// its own budget, not the first caller's: a caller near its
++		// deadline must not cache a timeout for everyone
++		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
++		defer cancel()
++		a, err := s.fetch(fctx, imdbID)
++		if err != nil {
++			// once per id and minute (the error is cached)
++			log.WithError(err).WithField("content_id", imdbID).
++				Warn("failed to load a title's other names from wikidata")
++		}
++		return a, err
++	})
++}
++
++// fetchTimeout bounds one lookup (a search, then names and dates in
++// parallel); callers wait less (their own deadline).
++const fetchTimeout = 4 * time.Second
++
++func (s *WikidataAliases) get(ctx context.Context, params url.Values, out any) error {
++	params.Set("format", "json")
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, WikidataAPIURL+"?"+params.Encode(), nil)
++	if err != nil {
++		return errors.Wrap(err, "failed to create request")
++	}
++	req.Header.Set("Accept", "application/json")
++	req.Header.Set("User-Agent", wikidataUA)
++	resp, err := s.cl.Do(req)
++	if err != nil {
++		return errors.Wrap(err, "failed to reach wikidata")
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return errors.Errorf("wikidata returned HTTP %d", resp.StatusCode)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
++	if err != nil {
++		return errors.Wrap(err, "failed to read wikidata response")
++	}
++	return errors.Wrap(json.Unmarshal(body, out), "failed to decode wikidata response")
++}
++
++func (s *WikidataAliases) fetch(ctx context.Context, imdbID string) (*Aliases, error) {
++	var search struct {
++		Query struct {
++			Search []struct {
++				Title string `json:"title"`
++			} `json:"search"`
++		} `json:"query"`
++	}
++	if err := s.get(ctx, url.Values{
++		"action":   {"query"},
++		"list":     {"search"},
++		"srlimit":  {"1"},
++		"srsearch": {"haswbstatement:P345=" + imdbID},
++	}, &search); err != nil {
++		return nil, err
++	}
++	out := &Aliases{}
++	if len(search.Query.Search) == 0 {
++		// no item: nothing to add. An error, so it is cached for a
++		// minute only (a transient search miss must not stick a day)
++		return nil, errors.Errorf("no wikidata item for %s", imdbID)
++	}
++	qid := search.Query.Search[0].Title
++	if !qidRe.MatchString(qid) {
++		return nil, errors.Errorf("unexpected wikidata item %q", qid)
++	}
++	type text struct {
++		Value string `json:"value"`
++	}
++	var ents struct {
++		Entities map[string]struct {
++			Labels  map[string]text   `json:"labels"`
++			Aliases map[string][]text `json:"aliases"`
++		} `json:"entities"`
++	}
++	var claims struct {
++		Claims map[string][]struct {
++			Mainsnak struct {
++				Datavalue struct {
++					Value struct {
++						Time string `json:"time"`
++					} `json:"value"`
++				} `json:"datavalue"`
++			} `json:"mainsnak"`
++		} `json:"claims"`
++	}
++	// names and dates in parallel: the lookup sits beside the site search
++	// within a few seconds
++	claimsErr := make(chan error, 1)
++	go func() {
++		claimsErr <- s.get(ctx, url.Values{
++			"action":   {"wbgetclaims"},
++			"entity":   {qid},
++			"property": {"P577"},
++		}, &claims)
++	}()
++	err := s.get(ctx, url.Values{
++		"action": {"wbgetentities"},
++		"ids":    {qid},
++		"props":  {"labels|aliases"},
++	}, &ents)
++	if cerr := <-claimsErr; err == nil {
++		err = cerr
++	}
++	if err != nil {
++		return nil, err
++	}
++	seen := map[string]bool{}
++	add := func(n string) {
++		n = strings.TrimSpace(n)
++		if n != "" && !seen[n] {
++			seen[n] = true
++			out.Names = append(out.Names, n)
++		}
++	}
++	for _, e := range ents.Entities {
++		for _, l := range e.Labels {
++			add(l.Value)
++		}
++		for _, al := range e.Aliases {
++			for _, a := range al {
++				add(a.Value)
++			}
++		}
++	}
++	years := map[int]bool{}
++	for _, c := range claims.Claims["P577"] {
++		// "+2001-07-20T00:00:00Z"
++		t := strings.TrimPrefix(c.Mainsnak.Datavalue.Value.Time, "+")
++		if len(t) >= 4 {
++			if y, err := strconv.Atoi(t[:4]); err == nil && !years[y] {
++				years[y] = true
++				out.Years = append(out.Years, y)
++			}
++		}
++	}
++	return out, nil
++}
++
++// String is for debug logs.
++func (a *Aliases) String() string {
++	if a == nil {
++		return "<nil>"
++	}
++	return fmt.Sprintf("%d names, years %v", len(a.Names), a.Years)
++}
+diff --git a/services/torznab/aliases_test.go b/services/torznab/aliases_test.go
+new file mode 100644
+index 0000000..1d4aa19
+--- /dev/null
++++ b/services/torznab/aliases_test.go
+@@ -0,0 +1,118 @@
++package torznab
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sort"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// The other names of a work come from Wikidata: the item with the IMDb id
++// (haswbstatement:P345), its labels and aliases in every language, its
++// publication years; cached per id.
++func TestWikidataAliases(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		if ua := r.Header.Get("User-Agent"); !strings.Contains(ua, "webtor") {
++			t.Errorf("user agent %q does not name the client", ua)
++		}
++		q := r.URL.Query()
++		switch q.Get("action") {
++		case "query":
++			if q.Get("srsearch") != "haswbstatement:P345=tt0082732" {
++				t.Errorf("search %q", q.Get("srsearch"))
++			}
++			_, _ = w.Write([]byte(`{"query":{"search":[{"title":"Q1914990"}]}}`))
++		case "wbgetentities":
++			if q.Get("props") != "labels|aliases" {
++				t.Errorf("props %q", q.Get("props"))
++			}
++			_, _ = w.Write([]byte(`{"entities":{"Q1914990":{"labels":{"de":{"value":"Meister Eder und sein Pumuckl"},"en":{"value":"Meister Eder und sein Pumuckl"}},"aliases":{"de":[{"value":"Pumuckl"}]}}}}`))
++		case "wbgetclaims":
++			_, _ = w.Write([]byte(`{"claims":{"P577":[{"mainsnak":{"datavalue":{"value":{"time":"+1982-10-05T00:00:00Z"}}}}]}}`))
++		default:
++			http.Error(w, "unexpected", 400)
++		}
++	}))
++	defer srv.Close()
++	old := WikidataAPIURL
++	WikidataAPIURL = srv.URL
++	defer func() { WikidataAPIURL = old }()
++
++	s := NewWikidataAliases(srv.Client())
++	a, err := s.Aliases(context.Background(), "tt0082732")
++	if err != nil {
++		t.Fatalf("Aliases() error = %v", err)
++	}
++	sort.Strings(a.Names)
++	if strings.Join(a.Names, "|") != "Meister Eder und sein Pumuckl|Pumuckl" || len(a.Years) != 1 || a.Years[0] != 1982 {
++		t.Errorf("Aliases() = %+v", a)
++	}
++	if _, err := s.Aliases(context.Background(), "tt0082732"); err != nil || calls.Load() != 3 {
++		t.Errorf("second lookup: err %v, %d requests in all, want 3 (cached)", err, calls.Load())
++	}
++	if _, err := s.Aliases(context.Background(), "tt1 OR haswbstatement:P31=Q5"); err == nil {
++		t.Errorf("a malformed id reached the search")
++	}
++}
++
++func TestEndYear(t *testing.T) {
++	for in, want := range map[string]int{"2008–2013": 2013, "2016–": 2026, "2017": 2017, "": 0, "2023- ": 2026} {
++		if got := endYear(in, 2026); got != want {
++			t.Errorf("endYear(%q) = %d, want %d", in, got, want)
++		}
++	}
++}
++
++// No Wikidata item for the id: an error (cached a minute, not a day), so
++// the check uses the main name and skips the film year.
++func TestWikidataAliasesUnknownID(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		_, _ = w.Write([]byte(`{"query":{"search":[]}}`))
++	}))
++	defer srv.Close()
++	old := WikidataAPIURL
++	WikidataAPIURL = srv.URL
++	defer func() { WikidataAPIURL = old }()
++	s := NewWikidataAliases(srv.Client())
++	if a, err := s.Aliases(context.Background(), "tt0000001"); err == nil {
++		t.Errorf("Aliases() = %+v, nil; want an error", a)
++	}
++	if _, err := s.Aliases(context.Background(), "tt0000001"); err == nil || calls.Load() != 1 {
++		t.Errorf("second lookup: err %v, %d requests, want the cached error and 1 request", err, calls.Load())
++	}
++}
++
++// The shared lookup runs on its own budget: a caller whose deadline has
++// nearly passed does not cache a timeout for everyone else.
++func TestWikidataAliasesOwnBudget(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		time.Sleep(50 * time.Millisecond)
++		switch r.URL.Query().Get("action") {
++		case "query":
++			_, _ = w.Write([]byte(`{"query":{"search":[{"title":"Q1"}]}}`))
++		case "wbgetentities":
++			_, _ = w.Write([]byte(`{"entities":{"Q1":{"labels":{"en":{"value":"X"}}}}}`))
++		default:
++			_, _ = w.Write([]byte(`{"claims":{}}`))
++		}
++	}))
++	defer srv.Close()
++	old := WikidataAPIURL
++	WikidataAPIURL = srv.URL
++	defer func() { WikidataAPIURL = old }()
++	s := NewWikidataAliases(srv.Client())
++	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
++	defer cancel()
++	a, err := s.Aliases(ctx, "tt0000002")
++	if err != nil || len(a.Names) != 1 {
++		t.Errorf("Aliases() with a nearly expired caller = %+v, %v; want the names", a, err)
++	}
++}
+diff --git a/services/torznab/title.go b/services/torznab/title.go
+index b1dfe0e..4fb44d9 100644
+--- a/services/torznab/title.go
++++ b/services/torznab/title.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+@@ -24,6 +25,17 @@ const CinemetaBaseURL = "https://v3-cinemeta.strem.io"
+ type Title struct {
+ 	Name string
+ 	Year string
++	// Country is Cinemeta's production countries ("United States,
++	// United Kingdom"): a release may carry the country after the name
++	// ("The Office US").
++	Country string
++	// SeasonYears is the first and last air year of each season
++	// (Cinemeta's videos): a release may carry its season's year ("The
++	// Bear (2024) S03", "Attack on Titan (2022) S04E17").
++	SeasonYears map[int][2]int
++	// EndYear is the last year of a series' run (Cinemeta's releaseInfo
++	// "2008-2013"; the current year for "2016-"), 0 for films.
++	EndYear int
+ }
+ 
+ // TitleResolver maps an IMDb id to a searchable title. Torznab indexers that
+@@ -41,6 +53,7 @@ type CinemetaTitles struct {
+ 	cl    *http.Client
+ 	ua    string
+ 	cache *lazymap.LazyMap[*Title]
++	*WikidataAliases
+ }
+ 
+ func NewCinemetaTitles(cl *http.Client, ua string) *CinemetaTitles {
+@@ -51,6 +64,7 @@ func NewCinemetaTitles(cl *http.Client, ua string) *CinemetaTitles {
+ 			Expire:      24 * time.Hour,
+ 			ErrorExpire: 1 * time.Minute,
+ 		}),
++		WikidataAliases: NewWikidataAliases(cl),
+ 	}
+ }
+ 
+@@ -90,6 +104,11 @@ func (s *CinemetaTitles) fetch(ctx context.Context, contentType, imdbID string)
+ 			Name        string `json:"name"`
+ 			ReleaseInfo string `json:"releaseInfo"`
+ 			Year        string `json:"year"`
++			Country     string `json:"country"`
++			Videos      []struct {
++				Season   int    `json:"season"`
++				Released string `json:"released"`
++			} `json:"videos"`
+ 		} `json:"meta"`
+ 	}
+ 	if err := json.Unmarshal(body, &parsed); err != nil {
+@@ -99,10 +118,46 @@ func (s *CinemetaTitles) fetch(ctx context.Context, contentType, imdbID string)
+ 	if name == "" {
+ 		return nil, errors.New("cinemeta has no title for this id")
+ 	}
+-	return &Title{
+-		Name: name,
+-		Year: firstYear(parsed.Meta.ReleaseInfo, parsed.Meta.Year),
+-	}, nil
++	t := &Title{
++		Name:    name,
++		Year:    firstYear(parsed.Meta.ReleaseInfo, parsed.Meta.Year),
++		Country: strings.TrimSpace(parsed.Meta.Country),
++	}
++	for _, v := range parsed.Meta.Videos {
++		if len(v.Released) < 4 || v.Season <= 0 {
++			continue
++		}
++		if y, err := strconv.Atoi(v.Released[:4]); err == nil {
++			if t.SeasonYears == nil {
++				t.SeasonYears = map[int][2]int{}
++			}
++			r, ok := t.SeasonYears[v.Season]
++			if !ok {
++				r = [2]int{y, y}
++			}
++			r[0], r[1] = min(r[0], y), max(r[1], y)
++			t.SeasonYears[v.Season] = r
++		}
++	}
++	if contentType == "series" {
++		t.EndYear = endYear(parsed.Meta.ReleaseInfo, time.Now().Year())
++	}
++	return t, nil
++}
++
++// endYear is the last year of a run in Cinemeta's releaseInfo: "2008–2013"
++// -> 2013, "2016–" (running) -> now, "2017" -> 2017.
++func endYear(releaseInfo string, now int) int {
++	ri := strings.TrimSpace(releaseInfo)
++	ys := yearRe.FindAllString(ri, -1)
++	if len(ys) == 0 {
++		return 0
++	}
++	if !strings.HasSuffix(ri, ys[len(ys)-1]) {
++		return now
++	}
++	y, _ := strconv.Atoi(ys[len(ys)-1])
++	return y
+ }
+ 
+ var yearRe = regexp.MustCompile(`\d{4}`)
 diff --git a/services/auth/auth.go b/services/auth/auth.go
 index 1f6d9d8..5d49143 100644
 --- a/services/auth/auth.go

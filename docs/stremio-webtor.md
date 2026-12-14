@@ -119,3 +119,32 @@ Use the paste box or the `/magnet:?...` form for a new torrent.
   up, so a second tap finds it. Indexer results are kept per resolution
   (4K 8, 1080p 8, 720p 4, other 4, best seeded first); the stream name
   shows the resolution and HDR10+/HDR/DV.
+- Jackett's sites search by title, so their answers hold anything
+  sharing a word ("Master of the House" for "Master Eder and His
+  Pumuckl"). A stream list keeps a title-searched result only when its
+  name starts with a known name of the work: Cinemeta's, or one of
+  Wikidata's labels and aliases for the IMDb id in any language (the
+  original title, romaji anime names, short forms like "Pumuckl"; looked
+  up beside the search, cached a day, a failure for a minute, at most
+  4 s), followed by nothing or a tag (episode marker, year, quality,
+  language, country of the work like "The Office US", "2nd Season",
+  "Folge 13", "Komplette Serie", another known name). A film's year must
+  be within 1 of one of its Wikidata release dates; a year right after a
+  series' name must be within 1 of its start or of a year the requested
+  season aired, or be its last year on a whole-run pack ("Doctor Who
+  2023" is not the 2005 series, "The Bear (2024) S03" is The Bear).
+  Wikidata down, or no item or release date there: main name only and
+  no film year check. Names in a
+  script none of the known names uses (Thai with no Thai alias) can't be
+  compared and stay; so do results found by IMDb id (bitmagnet's own
+  match). Measured on 41 live requests (generic names like Lost, You,
+  It, Up, Dark; remakes; later seasons; German, Thai, Korean, anime): of
+  1829 wrong results today's filters kept, 1 stays ("IT - Stephen King
+  1990 Remake 2017", the 2017 film per its year and labelled wrong only
+  by the strict label rule); 7 of 1863 right ones go (names Wikidata
+  doesn't list: "Shvatka Heat", "IT A Coisa", "Oldboy Hämnden", and the
+  re-upload "Attack On Titan US"). Without Wikidata names: 40 wrong
+  kept, 88 right dropped. Dropped results are logged at debug level
+  with the reason.
+- An episode's list keeps only results naming that episode, a range or
+  season pack holding it (the player picks the file), or none.

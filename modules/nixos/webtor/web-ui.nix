@@ -18,6 +18,11 @@
 #     the link carries s/e, /resolve picks the episode's file): indexers
 #     taking season/ep do not all honour ep (Jackett's aggregate feed
 #     answered every episode of the season), upstream filters seasons only;
+#   - a title-searched result is kept only when its name starts with a
+#     known name of the work (Cinemeta's, Wikidata's labels and aliases of
+#     the IMDb id) followed by a tag, a film's year within 1 of its own:
+#     Jackett's sites answer anything sharing a word ("Master of the
+#     House" for "Master Eder and His Pumuckl"); id matches are not checked;
 #   - ./web-ui-vault-catalog.patch: "Webtor vault" catalogs (movie, series)
 #     of the user's Vault pledges with Stremio ids (bitmagnet by infohash,
 #     else the name in Cinemeta; Cinemeta's name/poster; unidentified ones
@@ -125,7 +130,7 @@ buildGoModule (finalAttrs: {
   # The patched packages' tests, the regression tests among them (vault
   # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
   # torrent stored before its listing, store outlives a cancelled request,
-  # UHD kept, other episodes dropped, no open-instance banner with
+  # UHD kept, other episodes and other works dropped, Wikidata names, no open-instance banner with
   # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
   # packages are not ours to gate.
   checkPhase = ''
@@ -133,6 +138,7 @@ buildGoModule (finalAttrs: {
     go test -ldflags=-X=google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=ignore \
       github.com/webtor-io/web-ui/services/link_resolver/... \
       github.com/webtor-io/web-ui/services/stremio \
+      github.com/webtor-io/web-ui/services/torznab \
       github.com/webtor-io/web-ui/services/auth \
       github.com/webtor-io/web-ui/handlers/stremio \
       github.com/webtor-io/web-ui/models
