@@ -1,0 +1,1276 @@
+What upstream lacks (hermes-agent, apps/desktop): "Restore Checkpoint" cuts
+at the row the user clicked. The bubble hands planRestore its runtime
+ordinal (threadUserOrdinal over the thread's rendered list); when the
+renderer id is gone (a history re-read renames every hydrated id),
+planRestore falls back to that ordinal applied to the STORE list, which
+can hold far more turns than the rendered window: the same number names a
+turn hours older. Restore then pre-sends confirm_deep_truncate=true, so the
+gateway never asks.
+
+This patch (Nix): the bubble reads its durable row id (metadata.custom.rowId)
+at click time and passes it through the confirm; planRestore finds the row
+by that id (then by renderer id, only if that row has no other row id) and
+never by ordinal, sending it as `truncate_target_row_id` so the gateway
+refuses a cut at any other row. Restore no longer pre-confirms: when the
+gateway refuses a cut deeper than one turn (4033), every rewind (restore,
+edit, regenerate) asks with the gateway's own numbers (messages, prompts,
+messages typed during a turn, agent turns, time span) and resends with the
+refusal's token; declining changes nothing. After a restore, a toast
+"Restored to <time>. Undo" calls session.rewind_undo with the cut's
+receipt (rows come back as history, not model context). An older gateway
+that rejects the new fields at admission gets the old request.
+Gateway side: hermes-rewind-guard.patch (wheel).
+Test: src/app/session/hooks/use-prompt-actions/restore-target.test.tsx.
+
+diff --git a/apps/desktop/src/api/canonical-protocol.ts b/apps/desktop/src/api/canonical-protocol.ts
+index a2aebca8..b1f77891 100644
+--- a/apps/desktop/src/api/canonical-protocol.ts
++++ b/apps/desktop/src/api/canonical-protocol.ts
+@@ -159,8 +159,11 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
+ // keys: the cut is a revision-fenced `rewind` mutation on the user row, then a plain submit. The
+ // deep-cut confirm (#133716) guards the legacy sidecar's implicit cut; the owner's rewind names its
+ // row explicitly and the user already confirmed before Desktop sent it, so it is dropped here too.
++// hyperhermes rewind guard: the clicked-row identity and the deep-cut token are legacy-sidecar fields too;
++// the owner's rewind is addressed by `truncate_before_row_id`, which planRestore set to the clicked row.
+ const TRUNCATE_KEYS = ['confirm_truncate', 'confirm_empty_truncate', 'confirm_deep_truncate', 'truncate_before_row_id',
+-  'truncate_before_message_id', 'truncate_before_user_ordinal', 'rebind_survivor_row_ids']
++  'truncate_before_message_id', 'truncate_before_user_ordinal', 'rebind_survivor_row_ids', 'truncate_target_row_id',
++  'truncate_target_timestamp', 'confirm_deep_truncate_token']
+ 
+ export function splitRewindSubmit(params: Record<string, unknown>): { rewind: Record<string, unknown> | null; submit: Record<string, unknown> } | null {
+   if (!TRUNCATE_KEYS.some(key => key in params)) { return null }
+diff --git a/apps/desktop/src/app/chat/session-tile-actions.test.ts b/apps/desktop/src/app/chat/session-tile-actions.test.ts
+index baab4b60..560eae01 100644
+--- a/apps/desktop/src/app/chat/session-tile-actions.test.ts
++++ b/apps/desktop/src/app/chat/session-tile-actions.test.ts
+@@ -376,9 +376,10 @@ describe('useSessionTileActions reloadFromMessage failed-submit rollback (#95745
+     expect(resumeTile).toHaveBeenCalledWith(STORED_SESSION_ID, { refreshTranscript: true })
+     expect(submitAttempts).toBe(2)
+     expect(submitCalls[1]?.params).toMatchObject({
+-      confirm_deep_truncate: true,
++      // hyperhermes rewind guard: restore no longer pre-confirms a deep cut
+       truncate_before_row_id: 501
+     })
++    expect(submitCalls[1]?.params).not.toHaveProperty('confirm_deep_truncate')
+   })
+ 
+   it('drops a deep regenerate whose transcript changed while the confirm was open', async () => {
+diff --git a/apps/desktop/src/app/chat/session-tile-actions.ts b/apps/desktop/src/app/chat/session-tile-actions.ts
+index 70122d1d..7ff22e2d 100644
+--- a/apps/desktop/src/app/chat/session-tile-actions.ts
++++ b/apps/desktop/src/app/chat/session-tile-actions.ts
+@@ -52,12 +52,15 @@ import {
+   applyReloadOptimistic,
+   applyRewindOptimistic,
+   deepCutConfirmRequest,
++  deepCutDetailsRequest,
+   durableRowIdsForRebind,
++  isRewindDeclined,
+   planConfirmedEdit,
+   planConfirmedReload,
+   planRestore,
+   rebindSurvivorRowIds,
+   revalidateEditPlan,
++  type RewindGuard,
+   runRewindSubmit,
+   sealAcceptedCorrection,
+   type SurvivorUserRowIds
+@@ -555,9 +558,12 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+       rebindRowIds?: readonly number[],
+       confirmDeepTruncate?: boolean,
+       submissionId?: string,
+-      attachmentRefs?: readonly string[]
+-    ) =>
+-      runRewindSubmit(
++      attachmentRefs?: readonly string[],
++      guard?: RewindGuard
++    ) => {
++      const runtimeId = runtimeIdRef.current
++
++      return runRewindSubmit(
+         requestSessionGateway,
+         runtimeIdRef.current,
+         text,
+@@ -573,9 +579,15 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+         rebindRowIds,
+         confirmDeepTruncate,
+         submissionId,
+-        attachmentRefs
+-      ),
+-    [bindRecoveredRuntime, requestSessionGateway]
++        attachmentRefs,
++        guard,
++        undefined,
++        // A cut deeper than one turn is asked with the server's numbers (hyperhermes rewind guard).
++        async refusal =>
++          (await confirm(deepCutDetailsRequest(t.assistant.thread, refusal))) && runtimeIdRef.current === runtimeId
++      )
++    },
++    [bindRecoveredRuntime, requestSessionGateway, t]
+   )
+ 
+   // After a durable rewind the surviving bubbles' cached rowIds are stale (the
+@@ -636,7 +648,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             durableRowIdsForRebind(messages),
+             plan.confirmDeepTruncate,
+             plan.submissionId,
+-            plan.attachmentRefs
++            plan.attachmentRefs,
++            plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
+           )
+         )
+       } catch (err) {
+@@ -651,7 +664,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+           messages
+         }))
+ 
+-        if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
++        if (isRewindDeclined(err)) {
++          // Declined at the server's numbers: nothing was cut.
++        } else if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
+           notifyError(err, copy.regenerateFailed)
+         } else if ((await confirmDeep()) && runtimeIdRef.current === runtimeId) {
+           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
+@@ -668,7 +683,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+   const reloadFromMessage = useCallback((parentId: string | null) => runReload(parentId), [runReload])
+ 
+   const restoreToMessage = useCallback(
+-    async (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => {
++    async (messageId: string, target?: { text?: string; userOrdinal?: number | null; rowId?: number }) => {
+       const sessionId = runtimeIdRef.current
+       const messages = readMessages()
+       const plan = planRestore(messages, messageId, target)
+@@ -694,7 +709,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             plan.truncateRowId,
+             plan.sourceText,
+             durableRowIdsForRebind(messages),
+-            true
++            false,
++            undefined,
++            undefined,
++            plan.guard
+           )
+         )
+       } catch (err) {
+@@ -715,10 +733,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+ 
+             const freshMessages = readMessages()
+ 
+-            const retryPlan = planRestore(freshMessages, messageId, {
+-              text: target?.text ?? plan.sourceText,
+-              userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
+-            })
++            // Renumbered rows: a unique exact text match, never an ordinal (see planRestore).
++            const retryPlan = planRestore(freshMessages, messageId, { text: target?.text ?? plan.sourceText })
+ 
+             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+               applySurvivorRowIds(
+@@ -730,7 +746,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+                   retryPlan.truncateRowId,
+                   retryPlan.sourceText,
+                   durableRowIdsForRebind(freshMessages),
+-                  true
++                  false,
++                  undefined,
++                  undefined,
++                  retryPlan.guard
+                 )
+               )
+ 
+@@ -750,6 +769,11 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+           turnStartedAt: null,
+           messages
+         }))
++
++        if (isRewindDeclined(err)) {
++          return
++        }
++
+         throw err
+       }
+     },
+@@ -804,7 +828,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+             plan.truncateRowId,
+             plan.sourceText,
+             durableRowIdsForRebind(messages),
+-            plan.confirmDeepTruncate
++            plan.confirmDeepTruncate,
++            undefined,
++            undefined,
++            plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
+           )
+         )
+       } catch (err) {
+@@ -817,7 +844,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
+           messages
+         }))
+ 
+-        if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
++        if (isRewindDeclined(err)) {
++          // Declined at the server's numbers: nothing was cut.
++        } else if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
+           notifyError(err, copy.editFailed)
+         } else if ((await confirmDeep()) && runtimeIdRef.current === sessionId) {
+           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
+index 043d64b0..f00b42fe 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
+@@ -3212,8 +3212,8 @@ describe('usePromptActions restoreToMessage', () => {
+         text: 'first prompt',
+         confirm_truncate: true,
+         truncate_before_message_id: 'u1',
+-        confirm_empty_truncate: true,
+-        confirm_deep_truncate: true
++        confirm_empty_truncate: true
++        // hyperhermes rewind guard: restore no longer pre-confirms a deep cut
+       },
+       1_800_000
+     )
+@@ -3282,8 +3282,8 @@ describe('usePromptActions restoreToMessage', () => {
+         text: 'first prompt',
+         confirm_truncate: true,
+         truncate_before_message_id: 'u1',
+-        confirm_empty_truncate: true,
+-        confirm_deep_truncate: true
++        confirm_empty_truncate: true
++        // hyperhermes rewind guard: restore no longer pre-confirms a deep cut
+       },
+       1_800_000
+     )
+@@ -3303,7 +3303,10 @@ describe('usePromptActions restoreToMessage', () => {
+     expect(requestGateway).not.toHaveBeenCalled()
+   })
+ 
+-  it('uses the clicked runtime user ordinal when the rendered message id is stale', async () => {
++  // hyperhermes rewind guard: the runtime ordinal is no longer a fallback (it counts a windowed
++  // list, and named a turn hours older in the store list). A stale id with a unique exact text
++  // match still restores that prompt; without one, nothing is sent.
++  it('finds a stale-id restore by its unique text, never by the runtime ordinal', async () => {
+     const requestGateway = vi.fn(async () => ({}) as never)
+ 
+     let lastState: Record<string, unknown> = {}
+@@ -3320,7 +3323,7 @@ describe('usePromptActions restoreToMessage', () => {
+ 
+     await handle!.restoreToMessage('runtime-user-id-not-in-store', {
+       text: 'first prompt',
+-      userOrdinal: 0
++      userOrdinal: 7
+     })
+ 
+     expect(requestGateway).toHaveBeenCalledWith(
+@@ -3330,12 +3333,17 @@ describe('usePromptActions restoreToMessage', () => {
+         text: 'first prompt',
+         confirm_truncate: true,
+         truncate_before_message_id: 'u1',
+-        confirm_empty_truncate: true,
+-        confirm_deep_truncate: true
++        confirm_empty_truncate: true
+       },
+       1_800_000
+     )
+     expect((lastState.messages as { id: string }[]).map(m => m.id)).toEqual(['u1'])
++
++    requestGateway.mockClear()
++    await expect(
++      handle!.restoreToMessage('runtime-user-id-not-in-store', { text: 'no such prompt', userOrdinal: 0 })
++    ).rejects.toThrow('Could not find the message to restore.')
++    expect(requestGateway).not.toHaveBeenCalledWith('prompt.submit', expect.anything(), expect.anything())
+   })
+ 
+   it('resumes and retries once when restore hits a stale durable target', async () => {
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+index 0add9041..71305ddd 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.ts
+@@ -66,15 +66,19 @@ import {
+   applyReloadOptimistic,
+   applyRewindOptimistic,
+   deepCutConfirmRequest,
++  deepCutDetailsRequest,
+   durableRowIdsForRebind,
+   type EditPlan,
+   finalizeStoppedMessages,
++  isRewindDeclined,
+   planConfirmedReload,
+   planEdit,
+   planEditAfterConfirm,
+   planRestore,
+   rebindSurvivorRowIds,
+   retryKeepsDeepConfirm,
++  type RewindGuard,
++  type RewindReceipt,
+   runRewindSubmit,
+   sealAcceptedCorrection,
+   type SurvivorUserRowIds
+@@ -302,6 +306,7 @@ interface PromptActionsOptions {
+ interface RestoreMessageTarget {
+   text?: string
+   userOrdinal?: number | null
++  rowId?: number
+ }
+ 
+ const currentMessages = (sessionId: string) => $sessionStates.get()[sessionId]?.messages ?? $messages.get()
+@@ -1115,7 +1120,9 @@ export function usePromptActions({
+       rebindRowIds?: readonly number[],
+       confirmDeepTruncate?: boolean,
+       submissionId?: string,
+-      attachmentRefs?: readonly string[]
++      attachmentRefs?: readonly string[],
++      guard?: RewindGuard,
++      onRewindReceipt?: (receipt: RewindReceipt) => void
+     ) => {
+       noteDesktopChatSession(sessionId)
+ 
+@@ -1139,10 +1146,45 @@ export function usePromptActions({
+         rebindRowIds,
+         confirmDeepTruncate,
+         submissionId,
+-        attachmentRefs
++        attachmentRefs,
++        guard,
++        onRewindReceipt,
++        // Every rewind (restore, edit, regenerate) that the server finds deeper than one turn asks with
++        // its numbers; a session switch during the dialog drops the answer.
++        async refusal =>
++          (await confirm(deepCutDetailsRequest(t.assistant.thread, refusal))) && activeSessionIdRef.current === sessionId
+       )
+     },
+-    [activeSessionIdRef, requestGateway, selectedStoredSessionIdRef]
++    [activeSessionIdRef, requestGateway, selectedStoredSessionIdRef, t]
++  )
++
++  // "Restored to <time>. Undo": brings the rows the restore set aside back as history.
++  const offerRewindUndo = useCallback(
++    (sessionId: string, receipt: RewindReceipt) => {
++      const when = receipt.firstTimestamp ? new Date(receipt.firstTimestamp * 1000).toLocaleTimeString() : null
++
++      notify({
++        kind: 'success',
++        message: when ? `Restored to ${when}.` : 'Restored.',
++        detail: `${receipt.archivedMessages} later messages were set aside.`,
++        durationMs: 20_000,
++        action: {
++          label: 'Undo',
++          onClick: () => {
++            void requestGateway<{ restored?: number }>('session.rewind_undo', { session_id: sessionId, receipt: receipt.id })
++              .then(result =>
++                notify({
++                  kind: 'success',
++                  message: `Brought back ${result?.restored ?? 0} messages as history.`,
++                  detail: 'They are shown and searchable again; the agent continues from the current conversation.'
++                })
++              )
++              .catch((error: unknown) => notifyError(error, 'Undo failed'))
++          }
++        }
++      })
++    },
++    [requestGateway]
+   )
+ 
+   // answeredFor is internal (the 4033 re-run); assistant-ui calls onReload(parentId, config).
+@@ -1198,7 +1240,8 @@ export function usePromptActions({
+           durableRowIdsForRebind(messages),
+           plan.confirmDeepTruncate,
+           plan.submissionId,
+-          plan.attachmentRefs
++          plan.attachmentRefs,
++          plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
+         )
+ 
+         applySurvivorRowIds(sessionId, survivorRowIds)
+@@ -1215,7 +1258,9 @@ export function usePromptActions({
+           messages
+         }))
+ 
+-        if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
++        if (isRewindDeclined(err)) {
++          // The user said no to the server's numbers: nothing was cut.
++        } else if (!isDeepTruncateRefusal(err) || plan.confirmDeepTruncate) {
+           notifyError(err, copy.regenerateFailed)
+         } else if ((await confirmDeep()) && activeSessionIdRef.current === sessionId) {
+           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
+@@ -1293,7 +1338,12 @@ export function usePromptActions({
+           plan.truncateRowId,
+           plan.sourceText,
+           durableRowIdsForRebind(messages),
+-          true
++          // Never pre-confirmed: a cut deeper than this turn is asked with the server's numbers.
++          false,
++          undefined,
++          undefined,
++          plan.guard,
++          receipt => offerRewindUndo(sessionId, receipt)
+         )
+ 
+         applySurvivorRowIds(sessionId, survivorRowIds)
+@@ -1315,10 +1365,9 @@ export function usePromptActions({
+ 
+             const refreshed = $messages.get()
+ 
+-            const retryPlan = planRestore(refreshed, messageId, {
+-              text: target?.text ?? plan.sourceText,
+-              userOrdinal: target?.userOrdinal ?? plan.truncateOrdinal
+-            })
++            // The refresh renumbered the rows (session.branch remap): find the clicked prompt by a unique
++            // exact text match, never by ordinal; the gateway still asks before any deeper cut.
++            const retryPlan = planRestore(refreshed, messageId, { text: target?.text ?? plan.sourceText })
+ 
+             if (retryPlan.truncateMessageId || retryPlan.truncateRowId !== undefined) {
+               const survivorRowIds = await submitRewindPrompt(
+@@ -1330,7 +1379,11 @@ export function usePromptActions({
+                 retryPlan.truncateRowId,
+                 retryPlan.sourceText,
+                 durableRowIdsForRebind(refreshed),
+-                true
++                false,
++                undefined,
++                undefined,
++                retryPlan.guard,
++                receipt => offerRewindUndo(sessionId, receipt)
+               )
+ 
+               applySurvivorRowIds(sessionId, survivorRowIds)
+@@ -1357,6 +1410,11 @@ export function usePromptActions({
+           turnStartedAt: null,
+           messages
+         }))
++
++        if (isRewindDeclined(surfaced)) {
++          return
++        }
++
+         throw surfaced
+       }
+     },
+@@ -1364,6 +1422,7 @@ export function usePromptActions({
+       activeSessionIdRef,
+       applySurvivorRowIds,
+       busyRef,
++      offerRewindUndo,
+       resumeStoredSession,
+       selectedStoredSessionIdRef,
+       submitRewindPrompt,
+@@ -1472,7 +1531,10 @@ export function usePromptActions({
+           retryPlan.truncateRowId,
+           retryPlan.sourceText,
+           durableRowIdsForRebind(target),
+-          surfacedConfirmed
++          surfacedConfirmed,
++          undefined,
++          undefined,
++          retryPlan.truncateRowId === undefined ? undefined : { targetRowId: retryPlan.truncateRowId }
+         )
+ 
+         applySurvivorRowIds(sessionId, survivorRowIds)
+@@ -1563,7 +1625,10 @@ export function usePromptActions({
+           plan.truncateRowId,
+           plan.sourceText,
+           durableRowIdsForRebind(messages),
+-          plan.confirmDeepTruncate
++          plan.confirmDeepTruncate,
++          undefined,
++          undefined,
++          plan.truncateRowId === undefined ? undefined : { targetRowId: plan.truncateRowId }
+         )
+ 
+         applySurvivorRowIds(sessionId, survivorRowIds)
+@@ -1594,7 +1659,9 @@ export function usePromptActions({
+ 
+         rollBackEdit(sessionId, messages)
+ 
+-        if (!isDeepTruncateRefusal(surfaced) || surfacedConfirmed) {
++        if (isRewindDeclined(surfaced)) {
++          // Declined at the server's numbers: rolled back above, nothing was cut.
++        } else if (!isDeepTruncateRefusal(surfaced) || surfacedConfirmed) {
+           notifyError(surfaced, unavailable ? copy.editTurnUnavailable : copy.editFailed)
+         } else if ((await confirmDeep()) && activeSessionIdRef.current === sessionId) {
+           // Re-run from the top: the session is re-read and re-validated after this wait. The answer
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/restore-target.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/restore-target.test.tsx
+new file mode 100644
+index 00000000..e3e6c21e
+--- /dev/null
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/restore-target.test.tsx
+@@ -0,0 +1,337 @@
++// @vitest-environment jsdom
++import { JsonRpcGatewayError } from '@hermes/shared'
++import { cleanup } from '@testing-library/react'
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import { type ChatMessage, textPart } from '@/lib/chat-messages'
++import { createClientSessionState } from '@/lib/chat-runtime'
++import { $confirmRequest, settleConfirm } from '@/store/confirm'
++import { clearNotifications } from '@/store/notifications'
++import { $busy, setActiveSessionId, setMessages } from '@/store/session'
++import { dropSessionState, publishSessionState } from '@/store/session-states'
++
++import { threadUserOrdinal } from '@/components/assistant-ui/thread/thread-message-index'
++
++import { actRender, Harness, type HarnessHandle, RUNTIME_SESSION_ID } from './prompt-actions-harness'
++import { planRestore } from './rewind'
++
++// Restore Checkpoint on the newest message must rewind exactly to THAT message. Synthetic shape of
++// the reported incident: a long session, a windowed runtime list (the thread shows only the tail),
++// steer rows typed mid-turn, agent notices (async/process completions) stored as system rows, an
++// interrupted last turn, and a history re-read between the click and the confirm that renames every
++// hydrated id. The click-time ordinal counts the RUNTIME window; the old fallback applied it to the
++// whole STORE list and cut ~two hours back.
++
++vi.mock('@/hermes', () => ({
++  getLatestSessionMessages: vi.fn(async () => ({ messages: [], session_id: 'session' })),
++  getProfiles: vi.fn(async () => ({ profiles: [] })),
++  getSession: vi.fn(),
++  PROMPT_SUBMIT_REQUEST_TIMEOUT_MS: 1_800_000,
++  setApiRequestProfile: vi.fn(),
++  transcribeAudio: vi.fn()
++}))
++
++const T0 = 1_800_000_000 // seconds
++
++interface Built {
++  /** The store list after the re-read (ids renamed). */
++  store: ChatMessage[]
++  /** The runtime window the thread rendered at click time (old ids). */
++  runtime: ChatMessage[]
++  clickedId: string
++  clickedRowId: number
++  clickedText: string
++  /** The row the old fallback resolved to. */
++  wrongRowId: number
++}
++
++/** 12 older user turns, then the window: 13 user bubbles (plain + steer) with agent notices between,
++ *  the last plain turn interrupted, the newest bubble a steer typed into it. */
++function build(): Built {
++  const rows: (ChatMessage & { key: string })[] = []
++  let rowId = 1000
++  let ts = T0
++  const push = (role: ChatMessage['role'], text: string, extra: Partial<ChatMessage> = {}) => {
++    rowId += 1
++    ts += 60
++    rows.push({ key: `k${rowId}`, id: `old-${rowId}`, role, parts: [textPart(text)], rowId, timestamp: ts, ...extra })
++
++    return rowId
++  }
++
++  for (let i = 0; i < 12; i++) {
++    push('user', `older prompt ${i}`)
++    push('assistant', `older reply ${i}`)
++  }
++
++  const firstWindowIndex = rows.length
++  const wrongRowId = push('user', 'window prompt 0')
++  push('assistant', 'reply')
++
++  for (let i = 1; i < 11; i++) {
++    push('user', i % 3 === 0 ? `steer ${i}` : `window prompt ${i}`)
++    push('assistant', 'reply')
++
++    if (i % 4 === 0) {
++      push('system', 'Background task finished', { asyncResult: 'result body' })
++    }
++
++    if (i % 5 === 0) {
++      push('system', 'Process finished', { asyncResult: 'exit 0', asyncResultKind: 'process' })
++    }
++  }
++
++  push('user', 'last plain prompt')
++  push('assistant', 'partial answer before Escape')
++  const clickedRowId = push('user', 'the steer Dave clicked')
++  push('assistant', 'stopped', { interrupted: true })
++
++  const runtime = rows.slice(firstWindowIndex).map(({ key: _key, ...m }) => m)
++  // History re-read after the interrupt: every hydrated id is `${timestamp}-${index}-${role}`.
++  const store = rows.map(({ key: _key, ...m }, index) => ({ ...m, id: `${m.timestamp}-${index}-${m.role}` }))
++  const clicked = runtime.find(m => m.rowId === clickedRowId)!
++
++  return { store, runtime, clickedId: clicked.id, clickedRowId, clickedText: 'the steer Dave clicked', wrongRowId }
++}
++
++describe('restore checkpoint aims at the clicked row', () => {
++  afterEach(() => {
++    cleanup()
++    clearNotifications()
++    setMessages([])
++    $busy.set(false)
++    dropSessionState(RUNTIME_SESSION_ID)
++  })
++
++  it('the click-time ordinal is relative to the runtime window, not the store list', () => {
++    const { runtime, store, clickedId, wrongRowId } = build()
++    const ordinal = threadUserOrdinal(runtime as never, clickedId)
++
++    expect(ordinal).toBe(12)
++    // The same number names a row two hours older in the store list.
++    expect(store.filter(m => m.role === 'user')[12].rowId).toBe(wrongRowId)
++  })
++
++  it('planRestore resolves the clicked row by its durable row id after the ids were renamed', () => {
++    const { runtime, store, clickedId, clickedRowId, clickedText } = build()
++    const userOrdinal = threadUserOrdinal(runtime as never, clickedId)
++
++    const plan = planRestore(store, clickedId, { rowId: clickedRowId, text: clickedText, userOrdinal } as never)
++
++    expect(plan.truncateRowId).toBe(clickedRowId)
++    expect(plan.text).toBe(clickedText)
++  })
++
++  it('planRestore never applies a runtime ordinal to the store list', () => {
++    const { runtime, store, clickedId } = build()
++    const userOrdinal = threadUserOrdinal(runtime as never, clickedId)
++
++    // No row id known for the click (an optimistic bubble) and its id is gone: the old code cut at
++    // store ordinal 12. A row that cannot be identified must not be guessed.
++    let plan: ReturnType<typeof planRestore> | null = null
++
++    try {
++      plan = planRestore(store, clickedId, { text: 'a text that matches nothing', userOrdinal })
++    } catch {
++      plan = null
++    }
++
++    expect(plan?.truncateRowId).toBeUndefined()
++  })
++
++  it('a restore that would archive later turns asks with the server numbers and sends the click identity', async () => {
++    const { runtime, store, clickedId, clickedRowId, clickedText, wrongRowId } = build()
++    const userOrdinal = threadUserOrdinal(runtime as never, clickedId)
++    const submits: Record<string, unknown>[] = []
++    const confirms: string[] = []
++
++    setActiveSessionId(RUNTIME_SESSION_ID)
++    publishSessionState(RUNTIME_SESSION_ID, createClientSessionState(null, store as never))
++    setMessages(store as never)
++
++    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
++      if (method === 'prompt.submit') {
++        submits.push(params ?? {})
++        // The server: a cut whose target does not match the clicked row is refused.
++        if (params?.truncate_target_row_id !== undefined && params.truncate_target_row_id !== params.truncate_before_row_id) {
++          throw new JsonRpcGatewayError('restore target mismatch', { code: 4034 })
++        }
++
++        if (params?.truncate_before_row_id === wrongRowId && params.confirm_deep_truncate_token !== 'tok') {
++          throw new JsonRpcGatewayError('truncation would archive later user turns', {
++            code: 4033,
++            data: { archived_messages: 60, archived_user_turns: 13, confirm_token: 'tok' }
++          })
++        }
++      }
++
++      return {} as never
++    }) as never
++
++    let handle: HarnessHandle | undefined
++    await actRender(
++      <Harness
++        onReady={h => (handle = h)}
++        onUpdateState={(_id, _stored, next) => publishSessionState(RUNTIME_SESSION_ID, next as never)}
++        refreshSessions={async () => undefined}
++        requestGateway={requestGateway}
++        seedMessages={store}
++        storedSessionId={null}
++      />
++    )
++
++    const stop = $confirmRequest.listen(request => {
++      if (request) {
++        confirms.push(String(request.description ?? ''))
++        settleConfirm(false)
++      }
++    })
++
++    try {
++      await handle!.restoreToMessage(clickedId, { rowId: clickedRowId, text: clickedText, userOrdinal } as never)
++    } catch {
++      // A refused restore surfaces to the caller; the assertions below are what matter.
++    }
++
++    stop()
++
++    // Whatever was sent targets the clicked row and carries its identity...
++    for (const params of submits) {
++      expect(params.truncate_before_row_id).toBe(clickedRowId)
++      expect(params.truncate_target_row_id).toBe(clickedRowId)
++      // ...and never pre-confirms a deep cut on the user's behalf.
++      expect(params.confirm_deep_truncate_token).toBeUndefined()
++    }
++
++    expect(submits.length).toBe(1)
++    expect(confirms).toEqual([])
++  })
++})
++
++describe('the canonical owner wire asks on the client', () => {
++  it('a deep restore over the owner wire asks before sending anything; declining sends nothing', async () => {
++    const { runRewindSubmit } = await import('./rewind')
++    const composerQueue = await import('@/store/composer-queue')
++    const spy = vi.spyOn(composerQueue, 'serverOwnsComposerQueue').mockReturnValue(true)
++    const { store, wrongRowId } = build()
++    const index = store.findIndex(m => m.rowId === wrongRowId)
++    const { clientCutSummary } = await import('./rewind')
++    const asked: number[] = []
++    const requestGateway = vi.fn(async () => ({}) as never) as never
++
++    try {
++      await expect(
++        runRewindSubmit(requestGateway, 'rt', 'window prompt 0', undefined, undefined, true, undefined, wrongRowId,
++          undefined, undefined, false, undefined, undefined,
++          { targetRowId: wrongRowId, clientSummary: clientCutSummary(store, index) }, undefined,
++          async refusal => {
++            asked.push(refusal.prompts)
++
++            return false
++          })
++      ).rejects.toThrow('Restore cancelled')
++    } finally {
++      spy.mockRestore()
++    }
++
++    expect(asked).toEqual([13]) // every user bubble from the cut on (the client cannot tell a steer apart)
++    expect((requestGateway as unknown as { mock: { calls: unknown[] } }).mock.calls).toHaveLength(0)
++  })
++})
++
++describe('a deep restore asks with the server numbers', () => {
++  afterEach(() => {
++    cleanup()
++    clearNotifications()
++    setMessages([])
++    $busy.set(false)
++    dropSessionState(RUNTIME_SESSION_ID)
++  })
++
++  const run = async (answer: boolean) => {
++    const { store, wrongRowId } = build()
++    const target = store.find(m => m.rowId === wrongRowId)!
++    const submits: Record<string, unknown>[] = []
++    const confirms: { description: string; details: string }[] = []
++
++    setActiveSessionId(RUNTIME_SESSION_ID)
++    publishSessionState(RUNTIME_SESSION_ID, createClientSessionState(null, store as never))
++    setMessages(store as never)
++
++    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
++      if (method === 'prompt.submit') {
++        submits.push(params ?? {})
++
++        if (params?.confirm_deep_truncate_token !== 'tok-1') {
++          throw new JsonRpcGatewayError('truncation would archive later user turns', {
++            code: 4033,
++            data: {
++              archived_messages: 30, archived_user_turns: 13, archived_prompts: 9, archived_steers: 2,
++              archived_agent_turns: 2, first_timestamp: T0, span_seconds: 7200, confirm_token: 'tok-1'
++            }
++          })
++        }
++
++        return { rewind_receipt: { id: 'r1', archived_messages: 30, first_timestamp: T0 } } as never
++      }
++
++      return {} as never
++    }) as never
++
++    let handle: HarnessHandle | undefined
++    await actRender(
++      <Harness
++        onReady={h => (handle = h)}
++        onUpdateState={(_id, _stored, next) => publishSessionState(RUNTIME_SESSION_ID, next as never)}
++        refreshSessions={async () => undefined}
++        requestGateway={requestGateway}
++        seedMessages={store}
++        storedSessionId={null}
++      />
++    )
++
++    const stop = $confirmRequest.listen(request => {
++      if (request) {
++        confirms.push({
++          description: String(request.description ?? ''),
++          details: (request.details ?? []).map(d => `${d.label}=${d.value}`).join(';')
++        })
++        settleConfirm(answer)
++      }
++    })
++
++    try {
++      await handle!.restoreToMessage(target.id, { rowId: wrongRowId, text: 'window prompt 0', userOrdinal: 12 } as never)
++    } catch {
++      // asserted below
++    }
++
++    stop()
++
++    return { submits, confirms, wrongRowId }
++  }
++
++  it('confirming resends the same cut with the server token and offers an undo', async () => {
++    const { submits, confirms, wrongRowId } = await run(true)
++
++    expect(confirms).toHaveLength(1)
++    expect(confirms[0].description).toContain('30 messages')
++    expect(confirms[0].description).toContain('2 hours')
++    expect(confirms[0].details).toContain('Your prompts=9')
++    expect(confirms[0].details).toContain('Agent turns (task results)=2')
++    expect(submits).toHaveLength(2)
++    expect(submits[0].confirm_deep_truncate).toBeUndefined()
++    expect(submits[1]).toMatchObject({ truncate_before_row_id: wrongRowId, truncate_target_row_id: wrongRowId, confirm_deep_truncate_token: 'tok-1' })
++    const { $notifications } = await import('@/store/notifications')
++    expect($notifications.get().some(n => n.action?.label === 'Undo')).toBe(true)
++  })
++
++  it('declining sends nothing more and leaves no error', async () => {
++    const { submits, confirms } = await run(false)
++    const { $notifications } = await import('@/store/notifications')
++
++    expect(confirms).toHaveLength(1)
++    expect(submits).toHaveLength(1)
++    expect($notifications.get().some(n => n.kind === 'error')).toBe(false)
++  })
++})
+diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
+index f968a6ea..46fe5235 100644
+--- a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
++++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
+@@ -39,7 +39,6 @@ import {
+   isSessionNotFoundError,
+   isVisibleUserMessage,
+   readImageForRemoteAttach,
+-  visibleUserIndexAtOrdinal,
+   visibleUserMessageIndices,
+   visibleUserOrdinal,
+   withSessionBusyRetry,
+@@ -180,11 +179,23 @@ export function isSyntheticRendererId(messageId: string | undefined): boolean {
+  * user turns (restore/edit an older turn, confirmed deep regenerate) also
+  * needs `confirm_deep_truncate` (#133716).
+  */
++export interface RewindGuard {
++  /** The clicked row (`messages.id`) and its stored timestamp: the server refuses a cut at any other row (4034). */
++  targetRowId?: number
++  targetTimestamp?: number
++  /** The 4033 refusal's token for exactly that cut, sent only after the user confirmed its numbers. */
++  confirmToken?: string
++  /** What the cut removes by the client's own count. The canonical owner's rewind has no server-side
++   *  depth gate (and the guard fields are stripped on that wire), so there the client asks with these. */
++  clientSummary?: DeepCutRefusal
++}
++
+ export function truncateSubmitParams(
+   truncateOrdinal: number | undefined,
+   truncateMessageId?: string,
+   truncateRowId?: number,
+-  confirmDeepTruncate = false
++  confirmDeepTruncate = false,
++  guard?: RewindGuard
+ ): Record<string, unknown> {
+   const hasOrdinal = typeof truncateOrdinal === 'number' && Number.isInteger(truncateOrdinal) && truncateOrdinal >= 0
+   const hasRowId = typeof truncateRowId === 'number' && Number.isInteger(truncateRowId)
+@@ -202,7 +213,12 @@ export function truncateSubmitParams(
+     ...(hasMessageId ? { truncate_before_message_id: truncateMessageId } : {}),
+     ...(hasRowId ? { truncate_before_row_id: truncateRowId } : {}),
+     ...(truncateOrdinal === 0 ? { confirm_empty_truncate: true } : {}),
+-    ...(confirmDeepTruncate ? { confirm_deep_truncate: true } : {})
++    ...(confirmDeepTruncate ? { confirm_deep_truncate: true } : {}),
++    ...(guard?.targetRowId !== undefined ? { truncate_target_row_id: guard.targetRowId } : {}),
++    ...(guard?.targetRowId !== undefined && guard.targetTimestamp !== undefined
++      ? { truncate_target_timestamp: guard.targetTimestamp }
++      : {}),
++    ...(guard?.confirmToken ? { confirm_deep_truncate_token: guard.confirmToken } : {})
+   }
+ }
+ 
+@@ -388,7 +404,7 @@ async function stageLegacyImage(requestGateway: RequestGateway, sessionId: strin
+ function rejectedPreAdmissionField(
+   error: unknown,
+   params: Record<string, unknown>
+-): 'attachments' | 'confirm_deep_truncate' | 'submission_id' | null {
++): 'attachments' | 'confirm_deep_truncate' | 'rewind_guard' | 'submission_id' | null {
+   if (!(error instanceof JsonRpcGatewayError) || error.code !== 4000) {
+     return null
+   }
+@@ -408,6 +424,15 @@ function rejectedPreAdmissionField(
+     return 'confirm_deep_truncate'
+   }
+ 
++  if (
++    ['truncate_target_row_id', 'truncate_target_timestamp', 'confirm_deep_truncate_token'].some(key => key in params) &&
++    /^invalid params for prompt\.submit: (truncate_target_row_id|truncate_target_timestamp|confirm_deep_truncate_token):/.test(
++      error.message
++    )
++  ) {
++    return 'rewind_guard'
++  }
++
+   return null
+ }
+ 
+@@ -436,7 +461,12 @@ export async function runRewindSubmit(
+   // confirmed deep regenerate pass true; tail regenerate passes false (#133716).
+   confirmDeepTruncate?: boolean,
+   submissionId?: string,
+-  attachmentRefs?: readonly string[]
++  attachmentRefs?: readonly string[],
++  guard?: RewindGuard,
++  onRewindReceipt?: (receipt: RewindReceipt) => void,
++  // Asked when the server refuses a deep cut (4033) with a token: shows the user what the cut
++  // removes, as the server counted it; true resends with that token. Absent: the 4033 surfaces.
++  askDeepCut?: (refusal: DeepCutRefusal) => Promise<boolean>
+ ): Promise<SurvivorUserRowIds | undefined> {
+   // Recovery may rebind the live id mid-flight; interrupt/submit must both
+   // follow it rather than pinning the dead one.
+@@ -525,6 +555,21 @@ export async function runRewindSubmit(
+     resolvedMessageId = undefined
+   }
+ 
++  // Canonical owner wire: no server gate will ask, so a cut deeper than one turn asks here, before any
++  // request (an interrupt included) is sent.
++  const clientSummary = guard?.clientSummary
++
++  if (
++    !legacyWire &&
++    askDeepCut &&
++    resolvedRowId !== undefined &&
++    clientSummary &&
++    clientSummary.prompts + clientSummary.steers + clientSummary.agentTurns > 1 &&
++    !(await askDeepCut(clientSummary))
++  ) {
++    throw new RewindDeclinedError()
++  }
++
+   const interrupt = async () => {
+     try {
+       await requestGateway('session.interrupt', { session_id: liveSessionId })
+@@ -536,6 +581,11 @@ export async function runRewindSubmit(
+   // Set once a backend rejected confirm_deep_truncate: the later sends of this submit (busy retries,
+   // a resumed runtime) leave it out instead of paying a rejected round trip each.
+   let deepConfirmUnsupported = false
++  // An older backend without the rewind guard rejects its fields at admission: it never takes a
++  // token, so a deep cut there falls back to its own (warn-only or bool) behaviour.
++  let guardUnsupported = false
++  let deepCutToken: string | undefined
++  let deepCutAsks = 0
+   // A legacy peer refuses `submission_id` at contract admission (4000, handler
+   // never ran). The retry drops it — and the canonical image fields with it.
+   let submissionIdUnsupported = false
+@@ -556,7 +606,8 @@ export async function runRewindSubmit(
+           resolvedOrdinal,
+           resolvedMessageId,
+           resolvedRowId,
+-          confirmDeepTruncate && !deepConfirmUnsupported
++          confirmDeepTruncate && !deepConfirmUnsupported,
++          guardUnsupported ? undefined : { ...guard, ...(deepCutToken ? { confirmToken: deepCutToken } : {}) }
+         ),
+         // A first-turn rewind resolves to an empty transcript, which the
+         // gateway additionally gates behind confirm_empty_truncate. In
+@@ -594,6 +645,26 @@ export async function runRewindSubmit(
+           continue
+         }
+ 
++        if (rejected === 'rewind_guard') {
++          guardUnsupported = true
++          continue
++        }
++
++        const refusal = askDeepCut && !guardUnsupported ? deepCutRefusalFrom(error) : null
++
++        // A second refusal means the transcript moved under the dialog: ask once more with the new
++        // numbers, never more (the token binds the exact rows).
++        if (refusal?.confirmToken && deepCutAsks < 2) {
++          deepCutAsks += 1
++
++          if (!(await askDeepCut!(refusal))) {
++            throw new RewindDeclinedError()
++          }
++
++          deepCutToken = refusal.confirmToken
++          continue
++        }
++
+         throw error
+       }
+     }
+@@ -614,6 +685,11 @@ export async function runRewindSubmit(
+     )
+ 
+     liveSessionId = usedId
++    const receipt = rewindReceiptFrom(result)
++
++    if (receipt) {
++      onRewindReceipt?.(receipt)
++    }
+ 
+     return survivorRowIdsFrom(result)
+   }
+@@ -848,6 +924,111 @@ export const deepCutConfirmRequest = (copy: {
+   title: copy.restoreTitle
+ })
+ 
++/** The client's own count of what a cut at *index* removes (the canonical wire has no server count). */
++export function clientCutSummary(messages: readonly ChatMessage[], index: number): DeepCutRefusal {
++  const dropped = messages.slice(index)
++  const stamps = dropped.flatMap(m => (typeof m.timestamp === 'number' && m.timestamp > 0 ? [m.timestamp] : []))
++
++  return {
++    archivedMessages: dropped.length,
++    prompts: dropped.filter(m => isVisibleUserMessage(m)).length,
++    steers: 0,
++    agentTurns: dropped.filter(m => m.role === 'system' && m.asyncResult !== undefined).length,
++    ...(stamps.length ? { firstTimestamp: Math.min(...stamps), spanSeconds: Math.max(...stamps) - Math.min(...stamps) } : {})
++  }
++}
++
++/** What a refused deep cut would remove, as the server counted it (4033 data). */
++export interface DeepCutRefusal {
++  archivedMessages: number
++  prompts: number
++  steers: number
++  agentTurns: number
++  firstTimestamp?: number
++  spanSeconds?: number
++  confirmToken?: string
++}
++
++export function deepCutRefusalFrom(error: unknown): DeepCutRefusal | null {
++  if (!(error instanceof JsonRpcGatewayError) || error.code !== 4033) {
++    return null
++  }
++
++  const data = (error.data ?? {}) as Record<string, unknown>
++  const num = (key: string) => (typeof data[key] === 'number' && Number.isFinite(data[key]) ? (data[key] as number) : undefined)
++
++  return {
++    archivedMessages: num('archived_messages') ?? 0,
++    prompts: num('archived_prompts') ?? num('archived_user_turns') ?? 0,
++    steers: num('archived_steers') ?? 0,
++    agentTurns: num('archived_agent_turns') ?? 0,
++    firstTimestamp: num('first_timestamp'),
++    spanSeconds: num('span_seconds'),
++    confirmToken: typeof data.confirm_token === 'string' && data.confirm_token ? data.confirm_token : undefined
++  }
++}
++
++function spanText(seconds: number | undefined): string {
++  if (seconds === undefined) {
++    return ''
++  }
++
++  const minutes = Math.round(seconds / 60)
++
++  return minutes >= 120 ? `${Math.round(minutes / 6) / 10} hours` : minutes >= 1 ? `${minutes} minutes` : 'under a minute'
++}
++
++/** The confirm a restore/edit/regenerate asks when the cut removes more than the one turn: it says
++ *  how many messages and turns, and how much time, from the server's own count of that cut. */
++export function deepCutDetailsRequest(
++  copy: { restoreBody: string; restoreConfirm: string; restoreTitle: string },
++  refusal: DeepCutRefusal
++): ConfirmRequest {
++  const since = refusal.firstTimestamp ? new Date(refusal.firstTimestamp * 1000).toLocaleString() : undefined
++
++  return {
++    ...deepCutConfirmRequest(copy),
++    description: `This removes ${refusal.archivedMessages} messages${spanText(refusal.spanSeconds) ? ` covering ${spanText(refusal.spanSeconds)}` : ''} from the conversation, not just this turn.`,
++    details: [
++      { label: 'Your prompts', value: String(refusal.prompts) },
++      ...(refusal.steers ? [{ label: 'Messages typed during a turn', value: String(refusal.steers) }] : []),
++      ...(refusal.agentTurns ? [{ label: 'Agent turns (task results)', value: String(refusal.agentTurns) }] : []),
++      ...(since ? [{ label: 'Back to', value: since }] : [])
++    ]
++  }
++}
++
++/** The user declined a deep cut: nothing was cut; callers roll back silently. */
++export class RewindDeclinedError extends Error {
++  constructor() {
++    super('Restore cancelled; nothing was changed.')
++    this.name = 'RewindDeclinedError'
++  }
++}
++
++export const isRewindDeclined = (error: unknown): boolean => error instanceof RewindDeclinedError
++
++/** The undo handle of a truncating submit (`rewind_receipt`). */
++export interface RewindReceipt {
++  id: string
++  archivedMessages: number
++  firstTimestamp?: number
++}
++
++export function rewindReceiptFrom(result: unknown): RewindReceipt | undefined {
++  const raw = (result as { rewind_receipt?: Record<string, unknown> } | undefined)?.rewind_receipt
++
++  if (!raw || typeof raw.id !== 'string' || !raw.id) {
++    return undefined
++  }
++
++  return {
++    id: raw.id,
++    archivedMessages: typeof raw.archived_messages === 'number' ? raw.archived_messages : 0,
++    firstTimestamp: typeof raw.first_timestamp === 'number' ? raw.first_timestamp : undefined
++  }
++}
++
+ /**
+  * Regenerate's target comes from the bound message scope, which can go stale
+  * and name a turn hours back — the planner trusted it and the submit silently
+@@ -929,6 +1110,8 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
+ export interface RestoreTarget {
+   text?: string
+   userOrdinal?: null | number
++  /** The clicked row's durable id, captured at click time. */
++  rowId?: number
+ }
+ 
+ export interface RestorePlan {
+@@ -939,18 +1122,33 @@ export interface RestorePlan {
+   truncateOrdinal: number | undefined
+   truncateMessageId?: string
+   truncateRowId?: number
++  /** Sent beside the cut: the server refuses a cut at any other row (hyperhermes rewind guard). */
++  guard?: RewindGuard
+ }
+ 
+-/** Resolve the user turn to rewind to; throws with a user-facing reason. */
++/** Resolve the user turn to rewind to; throws with a user-facing reason.
++ *
++ *  The clicked row is found by its durable row id first, then by its renderer id, then (only when
++ *  the click carried no row id: an unsaved bubble, or the stale-target retry after a branch remap
++ *  renumbered every row) by a UNIQUE exact text match. The click-time ordinal is never a fallback:
++ *  it counts the runtime list the thread rendered, which can be a window of a long transcript, so
++ *  the same number names a turn hours older in the store list. No match: refuse, never guess. */
+ export function planRestore(messages: ChatMessage[], messageId: string, target?: RestoreTarget): RestorePlan {
++  const clickedRowId = typeof target?.rowId === 'number' && Number.isInteger(target.rowId) ? target.rowId : undefined
++  const byRowId = clickedRowId === undefined ? -1 : messages.findIndex(m => m.role === 'user' && m.rowId === clickedRowId)
+   const idIndex = messages.findIndex(m => m.id === messageId && m.role === 'user')
++  // A renderer-id hit that carries ANOTHER durable row id is not the clicked row.
++  const idHitIsOtherRow = clickedRowId !== undefined && idIndex >= 0 && (messages[idIndex].rowId ?? clickedRowId) !== clickedRowId
++  const wantedText = target?.text?.trim()
+ 
+-  const fallbackIndex =
+-    target?.userOrdinal === null || target?.userOrdinal === undefined
+-      ? -1
+-      : visibleUserIndexAtOrdinal(messages, target.userOrdinal)
++  const textMatches =
++    clickedRowId === undefined && idIndex < 0 && wantedText
++      ? messages.flatMap((m, i) => (isVisibleUserMessage(m) && chatMessageText(m).trim() === wantedText ? [i] : []))
++      : []
++
++  const sourceIndex =
++    byRowId >= 0 ? byRowId : idHitIsOtherRow ? -1 : idIndex >= 0 ? idIndex : textMatches.length === 1 ? textMatches[0] : -1
+ 
+-  const sourceIndex = idIndex >= 0 ? idIndex : fallbackIndex
+   const source = messages[sourceIndex]
+ 
+   if (!source || source.role !== 'user') {
+@@ -968,10 +1166,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+   // truncation address would mis-aim (#86573/#86623) — resubmit plainly.
+   const isFailedTurn = isFailedUserTurn(messages, sourceIndex)
+ 
+-  const truncateOrdinal =
+-    target?.userOrdinal === null || target?.userOrdinal === undefined
+-      ? visibleUserOrdinal(messages, sourceIndex)
+-      : target.userOrdinal
++  // The ordinal of the FOUND row in THIS list (never the click-time runtime ordinal).
++  const truncateOrdinal = visibleUserOrdinal(messages, sourceIndex)
++  const targetRowId = clickedRowId ?? source.rowId
+ 
+   return {
+     sourceIndex,
+@@ -979,7 +1176,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+     text,
+     truncateOrdinal: isFailedTurn ? undefined : truncateOrdinal,
+     truncateMessageId: isFailedTurn ? undefined : source.id,
+-    truncateRowId: isFailedTurn ? undefined : source.rowId
++    truncateRowId: isFailedTurn ? undefined : source.rowId,
++    // The row id alone: AUTOINCREMENT, one physical row, never reused. The bubble's timestamp is not
++    // sent, since a live-sent bubble carries the local clock and would refuse a correct restore.
++    ...(isFailedTurn || targetRowId === undefined
++      ? {}
++      : { guard: { targetRowId, clientSummary: clientCutSummary(messages, sourceIndex) } })
+   }
+ }
+ 
+diff --git a/apps/desktop/src/components/assistant-ui/thread/index.tsx b/apps/desktop/src/components/assistant-ui/thread/index.tsx
+index 79dbacb0..ac2ba0f0 100644
+--- a/apps/desktop/src/components/assistant-ui/thread/index.tsx
++++ b/apps/desktop/src/components/assistant-ui/thread/index.tsx
+@@ -108,10 +108,10 @@ export const Thread = memo(function Thread({
+       throw new Error('Restore is unavailable for this message.')
+     }
+ 
+-    const { messageId, text, userOrdinal } = restoreConfirmTarget
++    const { messageId, rowId, text, userOrdinal } = restoreConfirmTarget
+ 
+     closeRestoreConfirm()
+-    void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
++    void Promise.resolve(onRestoreToMessage(messageId, { rowId, text, userOrdinal })).catch((error: unknown) => {
+       notifyError(error, 'Restore failed')
+     })
+   }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget])
+diff --git a/apps/desktop/src/components/assistant-ui/thread/types.ts b/apps/desktop/src/components/assistant-ui/thread/types.ts
+index 0add8b5f..b7cb4645 100644
+--- a/apps/desktop/src/components/assistant-ui/thread/types.ts
++++ b/apps/desktop/src/components/assistant-ui/thread/types.ts
+@@ -1,4 +1,7 @@
+ export interface RestoreMessageTarget {
+   text: string
+   userOrdinal: number | null
++  /** The clicked bubble's durable `messages.id`, read at click time (hyperhermes rewind guard): the
++   *  ordinal above counts the RUNTIME list, which can be a window of the stored transcript. */
++  rowId?: number
+ }
+diff --git a/apps/desktop/src/components/assistant-ui/thread/user-message.tsx b/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
+index 37c72d9c..76fd644d 100644
+--- a/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
++++ b/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
+@@ -276,6 +276,7 @@ interface UserBubbleActionsProps {
+   onCancel?: () => Promise<void> | void
+   onRequestRestoreConfirm?: (messageId: string, target: RestoreMessageTarget) => void
+   runtimeUserOrdinal: RestoreMessageTarget['userOrdinal']
++  rowId?: number
+   showRestore: boolean
+   showStop: boolean
+   touch: boolean
+@@ -290,6 +291,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
+   onCancel,
+   onRequestRestoreConfirm,
+   runtimeUserOrdinal,
++  rowId,
+   showRestore,
+   showStop,
+   touch
+@@ -335,7 +337,8 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
+               triggerHaptic('selection')
+               onRequestRestoreConfirm?.(messageId, {
+                 text: fullText,
+-                userOrdinal: runtimeUserOrdinal
++                userOrdinal: runtimeUserOrdinal,
++                ...(rowId !== undefined ? { rowId } : {})
+               })
+             }}
+             onPointerDown={event => {
+@@ -603,6 +606,14 @@ export const UserMessage: FC<{
+ 
+   const runtimeUserOrdinal = useAuiState(s => threadUserOrdinal(s.thread.messages, s.message.id))
+ 
++  // The clicked row's durable identity rides metadata.custom (toRuntimeMessage): captured at click
++  // time so a re-read that renames ids, or a windowed list, cannot re-aim the restore.
++  const rowId = useAuiState(s => {
++    const value = (s.message.metadata?.custom as { rowId?: unknown } | undefined)?.rowId
++
++    return typeof value === 'number' && Number.isInteger(value) ? value : undefined
++  })
++
+   const attachmentRefs = useAuiState(s => {
+     const custom = (s.message.metadata?.custom ?? {}) as { attachmentRefs?: unknown }
+ 
+@@ -817,6 +828,7 @@ export const UserMessage: FC<{
+                   messageId={messageId}
+                   onCancel={onCancel}
+                   onRequestRestoreConfirm={onRequestRestoreConfirm}
++                  rowId={rowId}
+                   runtimeUserOrdinal={runtimeUserOrdinal}
+                   showRestore={showRestore}
+                   showStop={showStop}

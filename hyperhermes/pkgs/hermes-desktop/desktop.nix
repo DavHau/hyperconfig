@@ -128,6 +128,11 @@ let
         install -m644 ${hermesSrc}/apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx \
           apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx
       done
+      # ./patches/desktop-rewind-target.patch updates upstream's restore tests.
+      install -m644 ${hermesSrc}/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx \
+        apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
+      install -m644 ${hermesSrc}/apps/desktop/src/app/chat/session-tile-actions.test.ts \
+        apps/desktop/src/app/chat/session-tile-actions.test.ts
     '';
 
     # `hermes-desktop hermes://session/<id>` opens that chat, and a second
@@ -151,6 +156,10 @@ let
       # Streaming costs ~1/3 of the CPU it did: 10 commits/s, no infinite
       # glow, decorative loops sleep while unfocused.
       ./patches/desktop-streaming-heat.patch
+      # Restore cuts at the clicked row (its durable id, never a runtime
+      # ordinal); a deeper cut asks with the gateway's numbers; Undo toast.
+      # Gateway half: ../../modules/core/patches/hermes-rewind-guard.patch.
+      ./patches/desktop-rewind-target.patch
     ];
 
     buildPhase = ''
@@ -216,6 +225,13 @@ let
         # when the scope has no local recents, collapse sticks.
         node node_modules/vitest/vitest.mjs run --project ui \
           src/app/chat/sidebar/messaging-auto-open.test.tsx
+        # ./patches/desktop-rewind-target.patch: Restore cuts at the clicked
+        # row (durable id; a windowed list and renamed ids do not re-aim
+        # it), never pre-confirms, asks with the gateway's numbers, Undo.
+        node node_modules/vitest/vitest.mjs run --project ui \
+          src/app/session/hooks/use-prompt-actions/restore-target.test.tsx \
+          src/app/session/hooks/use-prompt-actions/index.test.tsx \
+          src/app/chat/session-tile-actions.test.ts
         # ./patches/desktop-streaming-heat.patch: unfocused windows pause
         # decorative loops; the flush floor and its adaptive gap; deltas
         # still flush with rAF parked.

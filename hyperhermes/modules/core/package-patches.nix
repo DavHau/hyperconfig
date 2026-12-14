@@ -105,5 +105,11 @@
     # hermes-notify --new starts a fresh, titled chat session
     # (./agent-notify.nix).
     ./patches/hermes-agent-notify-new-session.patch
+    # A restore/edit/regenerate cut must be the row the user chose
+    # (truncate_target_row_id), a deeper cut needs the token its refusal
+    # gave, and one cut can be undone by its receipt as history
+    # (session.rewind_undo, `hermes sessions restore-rewind`). Last:
+    # touches methods_prompt.py after the upload/resume patches.
+    ./patches/hermes-rewind-guard.patch
   ];
 }

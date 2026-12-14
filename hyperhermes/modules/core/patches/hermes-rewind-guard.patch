@@ -1,0 +1,1368 @@
+hermes v1.0.2: Restore/edit/regenerate cut only what the user chose (rewind guard).
+
+Upstream: Desktop's "Restore Checkpoint" sends `confirm_deep_truncate=true`
+on every restore (apps/desktop .../use-prompt-actions/index.ts and
+app/chat/session-tile-actions.ts pass a literal `true`), and the gateway
+takes that bool as consent for a cut of any depth (warn-only rollout,
+DEEP_TRUNCATE_ENFORCED = False; tui_gateway/methods_prompt.py). When the
+client resolved the clicked row to an older one (desktop patch
+desktop-rewind-target.patch), the gateway archived every later turn,
+hours of a session, without a question. Nothing undoes such a cut: the
+archived rows are active=0 compacted=0 like every deliberate rewind.
+
+This patch:
+- prompt.submit takes `truncate_target_row_id` (the row the user clicked,
+  `messages.id`: AUTOINCREMENT, one physical row, never reused; a
+  message_uid is shared by a row's rewritten copies) and refuses (4034,
+  nothing archived) when the cut row is not that row.
+- A cut that archives more than one turn (user prompts, steer rows and
+  agent-started turns: async delegation / process completions) is refused
+  (4033) unless `confirm_deep_truncate_token` carries the token the refusal
+  handed out for exactly that cut (session, cut row, the dropped live rows).
+  The refusal data says what the cut removes: messages, prompts, steers,
+  agent turns, first/last timestamp, span. A bare bool no longer passes.
+- Every submit-path cut records a receipt (state_meta `rewind_receipt:<id>`,
+  written in the archiving transaction) of exactly the rows it archived;
+  the result returns it as `rewind_receipt`.
+- Undo of ONE cut through the store's own write path:
+  `messages.restore_rewound_rows` (by receipt, or by session + first/last
+  row id for cuts made before receipts), RPC `session.rewind_undo`, CLI
+  `hermes sessions restore-rewind`. Restored rows become compacted=1
+  (displayed and searchable in their place, never the model's live
+  context, since the session went on after the cut), tagged
+  display_metadata.rewind_restored, transcript_revision bumped. A range
+  must be one archived run of that session (no live row inside, not
+  overlapping a recorded receipt); superseded originals (a displayed twin
+  with the same message_uid) are skipped; --expect/--dry-run.
+Tests: tests/tui_gateway/test_rewind_guard.py,
+tests/persistence_sqlite/conversation_store/test_rewind_undo.py.
+
+diff --git a/hermes_cli/sessions_cmd.py b/hermes_cli/sessions_cmd.py
+index 857cb94a..782f45e1 100644
+--- a/hermes_cli/sessions_cmd.py
++++ b/hermes_cli/sessions_cmd.py
+@@ -1449,6 +1449,11 @@ def _cmd_discard(args):
+     return cmd_discard(args)
+ 
+ 
++def _cmd_restore_rewind(args, *, persistence):
++    from hermes_cli.sessions_restore_rewind import cmd_restore_rewind
++    return cmd_restore_rewind(args, persistence=persistence)
++
++
+ def _cmd_adopt(args):
+     from hermes_cli.sessions_adopt import cmd_adopt
+     return cmd_adopt(args)
+@@ -1469,7 +1474,7 @@ _DB_HANDLERS = {
+     "retitle-skills": _cmd_retitle_skills, "browse": _cmd_browse, "optimize": _cmd_optimize,
+     "clean-markers": _cmd_clean_markers, "optimize-storage": _cmd_optimize_storage,
+     "repair-routing": _cmd_repair_routing, "repair-prompts": _cmd_repair_prompts, "stats": _cmd_stats,
+-    "refresh-prompts": _cmd_refresh_prompts,
++    "refresh-prompts": _cmd_refresh_prompts, "restore-rewind": _cmd_restore_rewind,
+ }
+ 
+ 
+diff --git a/hermes_cli/sessions_restore_rewind.py b/hermes_cli/sessions_restore_rewind.py
+new file mode 100644
+index 00000000..5cc4b7b2
+--- /dev/null
++++ b/hermes_cli/sessions_restore_rewind.py
+@@ -0,0 +1,67 @@
++"""``hermes sessions restore-rewind``: undo ONE restore/edit/regenerate cut (hyperhermes rewind guard).
++
++The archived rows come back as displayed, searchable history (``compacted = 1``), never into the model's
++live context: the session went on after the cut, and replaying them would put old turns after newer ones.
++Name the cut by the receipt ``prompt.submit`` returned, or, for a cut made before receipts existed, by the
++session plus the first and last row id it archived. ``--dry-run`` counts without writing; ``--expect N``
++refuses unless exactly N rows would come back. The write goes through the store's own connection (its
++triggers and registered functions), never a raw UPDATE."""
++
++from __future__ import annotations
++
++from datetime import datetime
++
++
++def _when(ts) -> str:
++    return "-" if ts is None else datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
++
++
++def cmd_restore_rewind(args, *, persistence) -> int:
++    from persistence.sqlite.conversation._store.rewind_undo import RewindUndoRefused
++    receipt = getattr(args, "receipt", None) or None
++    first, last = getattr(args, "first_row", None), getattr(args, "last_row", None)
++    if receipt is None and (first is None or last is None):
++        print("Name the cut: --receipt ID, or --first-row and --last-row.")
++        return 2
++    try:
++        outcome = persistence.messages.restore_rewound_rows(
++            args.session_id, receipt=receipt, first_id=first, last_id=last,
++            expected_count=getattr(args, "expect", None), dry_run=bool(getattr(args, "dry_run", False)))
++    except RewindUndoRefused as exc:
++        print(f"Refused, nothing changed: {exc}")
++        return 1
++    except Exception as exc:
++        # The transcript write guards: a running turn or compaction (try again later), or a session that
++        # compression closed (its rows now live on in the continuation: never retry, report).
++        from persistence.sqlite._state.errors import (
++            CompressionSessionBusyError, CompressionSessionClosedError, SessionActiveWriteGuardError,
++            SessionTurnLeaseLostError,
++        )
++        if isinstance(exc, CompressionSessionClosedError):
++            print(f"Refused, nothing changed: session {args.session_id} was closed by compression; "
++                  "its continuation holds the transcript now.")
++            return 1
++        if isinstance(exc, (CompressionSessionBusyError, SessionTurnLeaseLostError, SessionActiveWriteGuardError)):
++            print(f"Not now, nothing changed: {exc}. Try again when the session is idle.")
++            return 1
++        raise
++    verb = "Would restore" if outcome.dry_run else "Restored"
++    print(f"{verb} {len(outcome.restored_ids)} message(s) of session {args.session_id} as history "
++          f"({_when(outcome.first_timestamp)} .. {_when(outcome.last_timestamp)}); "
++          f"skipped {len(outcome.skipped_ids)} (already shown, superseded by a rewritten copy, or live).")
++    if outcome.restored_ids:
++        print(f"Rows {outcome.restored_ids[0]}..{outcome.restored_ids[-1]}. They are visible and searchable, "
++              "and not part of the model's context.")
++    return 0
++
++
++def add_restore_rewind_parser(sessions_subparsers) -> None:
++    parser = sessions_subparsers.add_parser(
++        "restore-rewind", help="Undo one Restore / edit / regenerate cut (rows come back as history)",
++        description=__doc__.split("\n\n", 1)[1] if __doc__ else None)
++    parser.add_argument("session_id", help="Session the cut archived rows of")
++    parser.add_argument("--receipt", help="The rewind receipt id prompt.submit returned")
++    parser.add_argument("--first-row", dest="first_row", type=int, help="First row id the cut archived")
++    parser.add_argument("--last-row", dest="last_row", type=int, help="Last row id the cut archived")
++    parser.add_argument("--expect", type=int, help="Refuse unless exactly this many rows come back")
++    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Only count")
+diff --git a/hermes_cli/subcommands/sessions.py b/hermes_cli/subcommands/sessions.py
+index 91e939d9..56344abe 100644
+--- a/hermes_cli/subcommands/sessions.py
++++ b/hermes_cli/subcommands/sessions.py
+@@ -28,6 +28,8 @@ def _add_rename_and_discard(sessions_subparsers) -> None:
+     add_discard_parser(sessions_subparsers)
+     from hermes_cli.sessions_adopt import add_adopt_parser
+     add_adopt_parser(sessions_subparsers)
++    from hermes_cli.sessions_restore_rewind import add_restore_rewind_parser
++    add_restore_rewind_parser(sessions_subparsers)
+ 
+ 
+ def _add_refresh_prompts(sessions_subparsers) -> None:
+diff --git a/persistence/conversation/messages.py b/persistence/conversation/messages.py
+index 36784819..11539ef8 100644
+--- a/persistence/conversation/messages.py
++++ b/persistence/conversation/messages.py
+@@ -434,6 +434,8 @@ class ReplaceResult:
+     """Result of ``replace_transcript``: one ``RowStamp`` per replacement row in replacement order (an ``ARCHIVE_DROPPED`` kept prefix keeps its stored ids)."""
+ 
+     rows: tuple[RowStamp, ...]
++    # The live rows an ``ARCHIVE_DROPPED`` replace archived (hyperhermes rewind guard); empty otherwise.
++    archived_ids: tuple[MessageId, ...] = ()
+ 
+     @property
+     def survivor_ids(self) -> tuple[MessageId, ...]:
+@@ -1192,8 +1194,12 @@ class MessageRepository(Protocol):
+         """Record an unviewed completion's note once as a ``user`` row, keyed by ``admission_id`` (stored as ``metadata.completion_admission``) over the compression lineage, with the guards of ``append_delegation_delivery``."""
+         ...
+ 
+-    def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *, reject_active_turn_lease: bool = False) -> ReplaceResult:
+-        """Replace the live transcript with ``messages`` per ``mode`` in one transaction, counters reset to the replacement. With ``reject_active_turn_lease`` a live compression lock (``CompressionInProgress``) or live turn lease (``TurnLeaseLost``) refuses and a stale one is removed; a session ended by compression raises ``CompressionClosed``."""
++    def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *, reject_active_turn_lease: bool = False, rewind_receipt: Optional[str] = None) -> ReplaceResult:
++        """Replace the live transcript with ``messages`` per ``mode`` in one transaction, counters reset to the replacement. With ``rewind_receipt`` (``ARCHIVE_DROPPED`` only) the archived rows are recorded under that receipt in the same transaction, so ``restore_rewound_rows`` can undo exactly this rewind. With ``reject_active_turn_lease`` a live compression lock (``CompressionInProgress``) or live turn lease (``TurnLeaseLost``) refuses and a stale one is removed; a session ended by compression raises ``CompressionClosed``."""
++        ...
++
++    def restore_rewound_rows(self, session_id: SessionId, *, receipt: Optional[str] = None, first_id: Optional[int] = None, last_id: Optional[int] = None, expected_count: Optional[int] = None, dry_run: bool = False) -> Any:
++        """Undo ONE rewind: its archived rows (named by ``receipt``, or by ``first_id``..``last_id`` for a rewind without one) become displayed, searchable history (``compacted = 1``), never live model context; refuses with nothing written when the range is not one archived run of this session or ``expected_count`` does not match."""
+         ...
+ 
+     def clear_transcript(self, session_id: SessionId) -> None:
+diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
+index 980abb96..d8b81026 100644
+--- a/persistence/sqlite/conversation/_store/messages.py
++++ b/persistence/sqlite/conversation/_store/messages.py
+@@ -656,7 +656,8 @@ def _drop_shadowed_checkpoint_rows(holder: StoreHolder, conn, session_id: str, c
+ 
+ 
+ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
+-    archive_dropped: bool = False, reject_active_turn_lease: bool = False) -> None:
++    archive_dropped: bool = False, reject_active_turn_lease: bool = False,
++    rewind_receipt: Optional[str] = None) -> tuple[int, ...]:
+     """Atomically replace a session's messages (/retry, /undo, /compress). DESTRUCTIVE by default (rows
+     DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction).
+     ``archive_dropped`` SOFT-archives live rows rewind-style: what rewind/edit/regenerate must use, since
+@@ -676,10 +677,10 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
+     of the dropped turns differs.
+     """
+     def _do(conn):
+-        replace_messages_in_transaction(holder,
++        return replace_messages_in_transaction(holder,
+             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
+-            reject_active_turn_lease=reject_active_turn_lease)
+-    _execute_transcript_write(holder, _do, messages)
++            reject_active_turn_lease=reject_active_turn_lease, rewind_receipt=rewind_receipt)
++    return tuple(_execute_transcript_write(holder, _do, messages) or ())
+ 
+ 
+ def clear_messages(holder: StoreHolder, session_id: str) -> None:
+@@ -693,10 +694,13 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
+ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
+                                     active_only: bool = False, archive_dropped: bool = False,
+                                     reject_active_turn_lease: bool = False,
+-                                    expected_active_ids: Optional[list[int]] = None) -> None:
++                                    expected_active_ids: Optional[list[int]] = None,
++                                    rewind_receipt: Optional[str] = None) -> list[int]:
+     """:meth:`replace_messages` inside the caller's write transaction (the gateway ``/retry``
+     rewrite commits in its re-send's own admission). ``expected_active_ids`` pins the active set
+-    the replacement was computed from: a row committed since refuses (``RuntimeError``)."""
++    the replacement was computed from: a row committed since refuses (``RuntimeError``). Returns the ids an
++    ``archive_dropped`` write archived; with ``rewind_receipt`` they are recorded under that receipt in the
++    same transaction (``rewind_undo``)."""
+     from persistence.sqlite._state.errors import CompressionSessionClosedError
+     if reject_active_turn_lease:
+         _check_transcript_write_guards(holder,
+@@ -707,6 +711,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
+             int(row[0]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,))] != expected_active_ids:
+         raise RuntimeError("active transcript changed before the rewrite could be persisted")
+     kept = kept_tool_calls = 0
++    archived_ids: list[int] = []
+     if archive_dropped:
+         # Only the first len(messages)+1 live rows matter: the prefix to match plus the row whose
+         # id anchors the archive UPDATE (which itself covers every later row via `id >= ?`).
+@@ -715,13 +720,20 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
+         kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
+         if kept < len(live):
+             # FTS triggers don't fire on `active`: replaced turns stay searchable (include_inactive=True).
++            archived_ids = [int(row[0]) for row in conn.execute(
++                "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id >= ? ORDER BY id",
++                (session_id, live[kept][0]))]
+             conn.execute("UPDATE messages SET active = 0 WHERE session_id = ? AND active = 1 AND id >= ?",
+                          (session_id, live[kept][0]))
++            if rewind_receipt:
++                from persistence.sqlite.conversation._store.rewind_undo import record_rewind_receipt
++                record_rewind_receipt(conn, session_id, rewind_receipt, archived_ids, cut_row_id=live[kept][0])
+     else:
+         conn.execute(f"DELETE FROM messages WHERE session_id = ?{' AND active = 1' if active_only else ''}", (session_id,))
+     inserted, inserted_tool_calls = _insert_message_rows(holder, conn, session_id, messages[kept:])
+     conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
+                  (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
++    return archived_ids
+ 
+ 
+ def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -> tuple:
+diff --git a/persistence/sqlite/conversation/_store/rewind_undo.py b/persistence/sqlite/conversation/_store/rewind_undo.py
+new file mode 100644
+index 00000000..6edc50af
+--- /dev/null
++++ b/persistence/sqlite/conversation/_store/rewind_undo.py
+@@ -0,0 +1,220 @@
++"""Rewind receipts and their undo (hyperhermes hermes-rewind-guard.patch).
++
++A submit-path rewind (Desktop restore / edit / regenerate: ``prompt.submit`` with a truncation) soft-archives
++the dropped live rows (``active = 0, compacted = 0``). Its receipt, written in the SAME transaction, records
++exactly which rows that one rewind archived, so the rewind can be undone without guessing: the session's
++older, deliberate rewinds hold rows in the very same state and must stay archived.
++
++Undo semantics: the session went on after the cut (the resubmitted prompt and everything after it), so the
++archived rows cannot become the model's live context again without replaying them out of order. They come
++back as history instead: ``compacted = 1`` (the state compaction gives the turns it summarized), which every
++display read and the search index show in their original place, and which no model-context read loads.
++Each restored row is tagged ``display_metadata.rewind_restored``; the session's ``transcript_revision`` moves
++so open viewers re-read.
++"""
++
++from __future__ import annotations
++
++import json
++import time
++import uuid
++from dataclasses import dataclass, field
++from typing import Any, Optional, Sequence
++
++from persistence.sqlite._holder import StoreHolder
++
++RECEIPT_KEY_PREFIX = "rewind_receipt:"
++RESTORED_METADATA_KEY = "rewind_restored"
++
++
++class RewindUndoRefused(ValueError):
++    """The undo does not name exactly one rewind's rows; nothing was written."""
++
++
++@dataclass(frozen=True)
++class RewindUndoOutcome:
++    session_id: str
++    receipt: Optional[str]
++    restored_ids: tuple[int, ...] = ()
++    skipped_ids: tuple[int, ...] = ()
++    first_timestamp: Optional[float] = None
++    last_timestamp: Optional[float] = None
++    dry_run: bool = False
++    notes: tuple[str, ...] = field(default_factory=tuple)
++
++
++def new_receipt_id() -> str:
++    return uuid.uuid4().hex[:16]
++
++
++def record_rewind_receipt(conn, session_id: str, receipt: str, archived_ids: Sequence[int], *,
++                          cut_row_id: Optional[int] = None) -> None:
++    """Inside the archiving write transaction: remember which rows this rewind archived."""
++    if not archived_ids:
++        return
++    conn.execute(
++        "INSERT INTO state_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
++        (RECEIPT_KEY_PREFIX + receipt, json.dumps({
++            "session_id": session_id, "ids": sorted(int(i) for i in archived_ids), "at": time.time(),
++            **({"cut_row_id": int(cut_row_id)} if cut_row_id is not None else {})})))
++
++
++def _receipts(conn) -> dict[str, dict[str, Any]]:
++    out = {}
++    for key, value in conn.execute(
++            "SELECT key, value FROM state_meta WHERE substr(key, 1, ?) = ?",
++            (len(RECEIPT_KEY_PREFIX), RECEIPT_KEY_PREFIX)):
++        try:
++            out[key[len(RECEIPT_KEY_PREFIX):]] = json.loads(value)
++        except (TypeError, ValueError):
++            continue
++    return out
++
++
++# A row whose message_uid lives on in another, displayed row of the session: a rewritten copy superseded it, so
++# its content is shown already (or deliberately replaced) and restoring it would show the message twice.
++_SUPERSEDED_SQL = (
++    "SELECT 1 FROM messages twin WHERE twin.session_id = m.session_id AND m.message_uid IS NOT NULL "
++    "AND m.message_uid <> '' AND twin.message_uid = m.message_uid AND twin.id <> m.id "
++    "AND (twin.active = 1 OR twin.compacted = 1)")
++
++
++def _second_cut_sign(conn, session_id: str, first_id: int, last_id: int) -> Optional[str]:
++    """A detectable sign that a range holds rows of more than one rewind, or None. A pre-receipt range carries
++    no record of which cut archived each row, so this is best effort: an edit/regenerate re-sends a prompt
++    (the same user text twice), rewrites a row (the same message_uid twice), or leaves rows that are older
++    than rows before them (timestamps going backwards in id order). Receipt undos need none of this."""
++    rows = conn.execute(
++        "SELECT id, role, display_kind, content, message_uid, timestamp FROM messages "
++        "WHERE session_id = ? AND id BETWEEN ? AND ? ORDER BY id", (session_id, first_id, last_id)).fetchall()
++    prompts: dict[Any, int] = {}
++    uids: dict[str, int] = {}
++    last_ts = None
++    for row in rows:
++        if row["role"] == "user" and not row["display_kind"] and row["content"] is not None:
++            if row["content"] in prompts:
++                return f"the prompt of row {prompts[row['content']]} is sent again in row {row['id']}"
++            prompts[row["content"]] = row["id"]
++        uid = row["message_uid"]
++        if uid:
++            if uid in uids:
++                return f"rows {uids[uid]} and {row['id']} are copies of one message"
++            uids[uid] = row["id"]
++        ts = row["timestamp"]
++        if ts is not None:
++            if last_ts is not None and ts + 1.0 < last_ts:
++                return f"row {row['id']} is older than the rows before it"
++            last_ts = ts if last_ts is None else max(last_ts, ts)
++    return None
++
++
++def _plan(conn, session_id: str, receipt: Optional[str], first_id: Optional[int], last_id: Optional[int],
++          expected_count: Optional[int] = None):
++    receipts = _receipts(conn)
++    if receipt is not None:
++        record = receipts.get(receipt)
++        if record is None or record.get("session_id") != session_id:
++            raise RewindUndoRefused(f"no rewind receipt {receipt!r} for session {session_id}")
++        wanted = [int(i) for i in record.get("ids") or ()]
++    else:
++        if not (isinstance(first_id, int) and isinstance(last_id, int) and 0 < first_id <= last_id):
++            raise RewindUndoRefused("name the rewind by its receipt, or by its first and last row id")
++        rows = conn.execute(
++            "SELECT id, active, compacted FROM messages WHERE session_id = ? AND id BETWEEN ? AND ? ORDER BY id",
++            (session_id, first_id, last_id)).fetchall()
++        if not rows or rows[0]["id"] != first_id or rows[-1]["id"] != last_id:
++            raise RewindUndoRefused(
++                f"rows {first_id} and {last_id} must both be rows of session {session_id}")
++        live = [r["id"] for r in rows if r["active"]]
++        if live:
++            # One rewind archives a contiguous run of the session's rows; a live row inside the range means
++            # the range spans more than one rewind (or none).
++            raise RewindUndoRefused(
++                f"{len(live)} live row(s) inside {first_id}..{last_id} (first {live[0]}): not one rewind's range")
++        wanted = [r["id"] for r in rows]
++        if expected_count is None:
++            # A range is a claim about rows nobody recorded: the caller must state how many it expects
++            # (from a dry run) so a typo in an id cannot widen it.
++            raise RewindUndoRefused("a range undo needs expected_count (run it with dry_run first)")
++        if (sign := _second_cut_sign(conn, session_id, first_id, last_id)) is not None:
++            raise RewindUndoRefused(
++                f"{first_id}..{last_id} looks like more than one rewind ({sign}); an earlier, deliberate "
++                "edit or regenerate inside it would come back too. Narrow the range")
++        owned = {rid: name for name, rec in receipts.items() if rec.get("session_id") == session_id
++                 for rid in rec.get("ids") or ()}
++        names = {owned[i] for i in wanted if i in owned}
++        if names:
++            raise RewindUndoRefused(
++                "the range holds rows of recorded rewind(s) " + ", ".join(sorted(names)) + ": undo those by receipt")
++    if not wanted:
++        return [], [], None
++    marks = ",".join("?" for _ in wanted)
++    rows = conn.execute(
++        f"SELECT m.id, m.active, m.compacted, m.timestamp, m.display_metadata, EXISTS ({_SUPERSEDED_SQL}) AS superseded "
++        f"FROM messages m WHERE m.session_id = ? AND m.id IN ({marks}) ORDER BY m.id",
++        (session_id, *wanted)).fetchall()
++    restore, skipped = [], []
++    for row in rows:
++        if row["active"] or row["compacted"] or row["superseded"]:
++            skipped.append(row)
++        else:
++            restore.append(row)
++    return restore, skipped, receipts.get(receipt) if receipt else None
++
++
++def restore_rewound_rows(holder: StoreHolder, session_id: str, *, receipt: Optional[str] = None,
++                         first_id: Optional[int] = None, last_id: Optional[int] = None,
++                         expected_count: Optional[int] = None, dry_run: bool = False) -> RewindUndoOutcome:
++    """Bring back the rows ONE rewind archived, as displayed and searchable history (never model context).
++    Name the rewind by its ``receipt`` (exact: the rows were recorded when the cut archived them), or by the
++    session plus its first and last row id for a rewind from before receipts existed. A range is best
++    effort: it refuses (``RewindUndoRefused``, nothing written) unless ``expected_count`` is given, when it
++    holds a live row, overlaps a recorded rewind, or shows a sign of a second cut inside it (a re-sent
++    prompt, a rewritten copy, timestamps going backwards); an earlier deliberate cut that left none of those
++    signs would come back too, so check a dry run first. Rows already restored, compacted, live again or
++    superseded by a displayed copy are skipped. Idempotent."""
++    from persistence.sqlite.conversation._store.messages import _decode_display_metadata, _encode_display_metadata
++
++    def _outcome(restore, skipped, dry):
++        stamps = [float(r["timestamp"]) for r in restore if r["timestamp"] is not None]
++        return RewindUndoOutcome(
++            session_id=session_id, receipt=receipt, restored_ids=tuple(int(r["id"]) for r in restore),
++            skipped_ids=tuple(int(r["id"]) for r in skipped), first_timestamp=min(stamps) if stamps else None,
++            last_timestamp=max(stamps) if stamps else None, dry_run=dry)
++
++    def _check(restore):
++        if expected_count is not None and len(restore) != expected_count:
++            raise RewindUndoRefused(f"{len(restore)} row(s) to restore, expected {expected_count}")
++
++    if dry_run:
++        with holder._read_ctx() as conn:
++            restore, skipped, _record = _plan(conn, session_id, receipt, first_id, last_id,
++                                              expected_count if expected_count is not None else -1)
++        _check(restore)
++        return _outcome(restore, skipped, True)
++
++    def _do(conn):
++        # Not under a running turn or compaction: the same write guards a transcript rewrite takes.
++        from persistence.sqlite.conversation._store.messages import _check_transcript_write_guards
++        _check_transcript_write_guards(holder, conn, session_id, None,
++                                       reject_active_turn_lease=True, reject_active_compression_lock=True)
++        restore, skipped, record = _plan(conn, session_id, receipt, first_id, last_id, expected_count)
++        _check(restore)
++        now = time.time()
++        for row in restore:
++            meta = _decode_display_metadata(row["display_metadata"]) or {}
++            meta[RESTORED_METADATA_KEY] = {"at": now, **({"receipt": receipt} if receipt else {})}
++            conn.execute(
++                "UPDATE messages SET compacted = 1, display_metadata = ? "
++                "WHERE id = ? AND session_id = ? AND active = 0 AND compacted = 0",
++                (_encode_display_metadata(meta), row["id"], session_id))
++        if restore:
++            # (The display_metadata write already bumps transcript_revision by trigger; this is explicit.)
++            conn.execute("UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = ?",
++                         (session_id,))
++            if record is not None:
++                conn.execute("UPDATE state_meta SET value = ? WHERE key = ?",
++                             (json.dumps({**record, "restored_at": now}), RECEIPT_KEY_PREFIX + receipt))
++        return _outcome(restore, skipped, False)
++
++    return holder._execute_write(_do)
+diff --git a/persistence/sqlite/conversation/messages.py b/persistence/sqlite/conversation/messages.py
+index 817fb80d..7f454a6e 100644
+--- a/persistence/sqlite/conversation/messages.py
++++ b/persistence/sqlite/conversation/messages.py
+@@ -368,19 +368,29 @@ class SQLiteMessageRepository:
+                                                        dict(metadata)))
+ 
+     def replace_transcript(self, session_id: SessionId, messages: Sequence[NewMessage], mode: ReplaceMode, *,
+-                           reject_active_turn_lease: bool = False) -> ReplaceResult:
++                           reject_active_turn_lease: bool = False,
++                           rewind_receipt: Optional[str] = None) -> ReplaceResult:
+         holder = self._store.holder()
+         dicts = [_message_dict(m) for m in messages]
+         for msg in dicts:  # a replace stamps no ownership version on a row it keeps
+             msg.pop(DB_ROW_SNAPSHOT, None)
+         with _refusals(holder, session_id):
+-            replace_messages(holder,
++            archived = replace_messages(holder,
+                 session_id, dicts, active_only=mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE,
+                 archive_dropped=mode is ReplaceMode.ARCHIVE_DROPPED,
+-                reject_active_turn_lease=reject_active_turn_lease)
++                reject_active_turn_lease=reject_active_turn_lease,
++                rewind_receipt=rewind_receipt if mode is ReplaceMode.ARCHIVE_DROPPED else None)
+             kept = any(m.get("timestamp") is None or not m.get("message_uid") for m in dicts)
+             stored = {int(r["id"]): r for r in get_messages(holder, session_id)} if kept else {}
+-        return ReplaceResult(rows=tuple(_stamp(m, stored) for m in dicts))
++        return ReplaceResult(rows=tuple(_stamp(m, stored) for m in dicts),
++                             archived_ids=tuple(MessageId(i) for i in archived or ()))
++
++    def restore_rewound_rows(self, session_id: SessionId, *, receipt: Optional[str] = None,
++                             first_id: Optional[int] = None, last_id: Optional[int] = None,
++                             expected_count: Optional[int] = None, dry_run: bool = False):
++        from ._store.rewind_undo import restore_rewound_rows
++        return restore_rewound_rows(self._store.holder(), session_id, receipt=receipt, first_id=first_id,
++                                    last_id=last_id, expected_count=expected_count, dry_run=dry_run)
+ 
+     def clear_transcript(self, session_id: SessionId) -> None:
+         holder = self._store.holder()
+diff --git a/tests/persistence_sqlite/conversation_store/test_rewind_undo.py b/tests/persistence_sqlite/conversation_store/test_rewind_undo.py
+new file mode 100644
+index 00000000..d7784318
+--- /dev/null
++++ b/tests/persistence_sqlite/conversation_store/test_rewind_undo.py
+@@ -0,0 +1,198 @@
++"""Undo of one rewind (hyperhermes hermes-rewind-guard.patch), on a synthetic session shaped like the
++reported incident: an older deliberate rewind, compaction-archived rows, steers, async / process
++completions, an interrupted last turn, a row with NULL display_order, a superseded original (same
++message_uid as a live row), rows of ANOTHER session with ids inside the range, and live rows written after
++the cut. Restored rows become displayed, searchable history and never the model's live context."""
++
++import json
++
++import pytest
++
++from persistence.sqlite._holder import StoreHolder
++from persistence.sqlite.conversation._store.messages import (
++    append_message, get_messages, get_messages_as_conversation, replace_messages,
++)
++from persistence.sqlite.conversation._store.rewind_undo import RewindUndoRefused, restore_rewound_rows
++from persistence.sqlite.conversation._store.search import search_messages
++from persistence.sqlite.conversation._store.sessions import create_session, get_session
++
++T0 = 1_800_000_000.0
++SID, OTHER = "undo-shape", "undo-other"
++
++
++def _flags(db, sid):
++    return {m["id"]: (m["active"], m["compacted"]) for m in get_messages(db, sid, include_inactive=True)}
++
++
++@pytest.fixture
++def shaped(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    create_session(db, SID, "desktop")
++    create_session(db, OTHER, "cli")
++    clock = iter(T0 + 60 * i for i in range(10_000))
++
++    def add(sid, role, content, **kw):
++        return append_message(db, sid, role, content, timestamp=next(clock), **kw)
++
++    # An older, DELIBERATE rewind: these rows must stay archived whatever the undo does.
++    for i in range(2):
++        add(SID, "user", f"kept {i}")
++        add(SID, "assistant", f"kept reply {i}")
++    live = [dict(m) for m in get_messages(db, SID)]
++    add(SID, "user", "deliberately undone prompt")
++    add(SID, "assistant", "deliberately undone reply")
++    replace_messages(db, SID, live, archive_dropped=True)
++    deliberate = [i for i, (a, c) in _flags(db, SID).items() if not a and not c]
++
++    # Compaction-archived rows (active=0, compacted=1) before the cut.
++    add(SID, "user", "compacted prompt")
++    add(SID, "assistant", "compacted reply")
++    # (fixture setup only: the store's own compaction writes this state)
++    db._execute_write(lambda c: c.execute(
++        "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ? AND content IN (?, ?)",
++        (SID, "compacted prompt", "compacted reply")))
++    compacted = [i for i, (a, c) in _flags(db, SID).items() if not a and c]
++
++    add(SID, "user", "prompt before the cut")
++    add(SID, "assistant", "reply before the cut")
++    before_cut = [dict(m) for m in get_messages(db, SID)]
++
++    # The window the mis-aimed cut removed.
++    cut_first = add(SID, "user", "window prompt")
++    add(OTHER, "user", "another session's row inside the id range")
++    add(SID, "assistant", "reply")
++    add(SID, "user", "steer typed mid-turn", display_kind="steer")
++    add(SID, "user", "[delegation finished]", display_kind="async_delegation_complete")
++    add(OTHER, "assistant", "another session's reply inside the id range")
++    add(SID, "assistant", "reply to completion")
++    add(SID, "user", "[process exited]", display_kind="process_complete")
++    add(SID, "assistant", "reply to process")
++    add(SID, "user", "interrupted prompt")
++    add(SID, "assistant", "partial reply")
++    cut_last = add(SID, "user", "steer into the interrupted turn", display_kind="steer")
++
++    archived = replace_messages(db, SID, before_cut, archive_dropped=True)
++    assert archived and archived[0] == cut_first and archived[-1] == cut_last
++
++    # A row inside the range whose display slot was never assigned (NULL display_order), and a
++    # superseded original: a later live row carries the same message_uid.
++    null_order = archived[3]
++    db._execute_write(lambda c: c.execute("UPDATE messages SET display_order = NULL WHERE id = ?", (null_order,)))
++    superseded = archived[1]
++    uid = db._read_one("SELECT message_uid FROM messages WHERE id = ?", (superseded,))[0]
++
++    # The session went on after the cut.
++    add(SID, "user", "resubmitted prompt")
++    add(SID, "assistant", "new reply")
++    db._execute_write(lambda c: c.execute(
++        "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'assistant', ?, ?, ?)",
++        (SID, "rewritten copy of the superseded row", T0 + 999_999, uid)))
++    return dict(db=db, deliberate=deliberate, compacted=compacted, archived=archived, superseded=superseded,
++                null_order=null_order, first=cut_first, last=cut_last)
++
++
++def test_range_undo_restores_exactly_the_cut_as_history(shaped):
++    db = shaped["db"]
++    context_before = get_messages_as_conversation(db, SID)
++    revision_before = get_session(db, SID)["transcript_revision"]
++    other_before = _flags(db, OTHER)
++
++    dry = restore_rewound_rows(db, SID, first_id=shaped["first"], last_id=shaped["last"], dry_run=True)
++    assert _flags(db, SID)[shaped["first"]] == (0, 0)  # a dry run writes nothing
++    expected = [i for i in shaped["archived"] if i != shaped["superseded"]]
++    assert list(dry.restored_ids) == expected and dry.skipped_ids == (shaped["superseded"],)
++
++    with pytest.raises(RewindUndoRefused):
++        restore_rewound_rows(db, SID, first_id=shaped["first"], last_id=shaped["last"],
++                             expected_count=len(expected) + 1)
++    assert _flags(db, SID)[shaped["first"]] == (0, 0)
++
++    out = restore_rewound_rows(db, SID, first_id=shaped["first"], last_id=shaped["last"],
++                               expected_count=len(expected))
++    assert list(out.restored_ids) == expected
++    flags = _flags(db, SID)
++    assert all(flags[i] == (0, 1) for i in expected)
++    assert flags[shaped["superseded"]] == (0, 0)
++    assert all(flags[i] == (0, 0) for i in shaped["deliberate"])  # older deliberate rewind untouched
++    assert all(flags[i] == (0, 1) for i in shaped["compacted"])
++    assert _flags(db, OTHER) == other_before
++    # Model context unchanged; display and search show the rows again; viewers see a new revision.
++    assert get_messages_as_conversation(db, SID) == context_before
++    shown = {m["id"] for m in get_messages(db, SID, include_compacted=True)}
++    assert set(expected) <= shown and shaped["null_order"] in shown
++    assert any(r["session_id"] == SID for r in search_messages(db, "interrupted"))
++    assert get_session(db, SID)["transcript_revision"] > revision_before
++    meta = db._read_one("SELECT display_metadata FROM messages WHERE id = ?", (shaped["first"],))[0]
++    assert "rewind_restored" in json.loads(meta)
++    # Idempotent.
++    assert restore_rewound_rows(db, SID, first_id=shaped["first"], last_id=shaped["last"],
++                                expected_count=0).restored_ids == ()
++    # A range without a count is refused.
++    with pytest.raises(RewindUndoRefused):
++        restore_rewound_rows(db, SID, first_id=shaped["first"], last_id=shaped["last"])
++
++
++def test_range_undo_refuses_ranges_that_are_not_one_cut(shaped):
++    db = shaped["db"]
++    before = _flags(db, SID)
++    live_row = max(i for i, (a, _c) in before.items() if a)
++    for first, last in ((shaped["deliberate"][0], shaped["last"]),     # spans live rows
++                        (shaped["first"], live_row),                    # runs into live rows
++                        (shaped["first"] + 1, shaped["last"]),          # starts on the other session's row
++                        (shaped["last"], shaped["first"])):             # reversed
++        with pytest.raises(RewindUndoRefused):
++            restore_rewound_rows(db, SID, first_id=first, last_id=last, expected_count=1)
++    with pytest.raises(RewindUndoRefused):
++        restore_rewound_rows(db, SID)  # "everything inactive" is not a request
++    assert _flags(db, SID) == before
++
++
++def test_receipt_undo_and_receipt_owned_ranges(tmp_path):
++    db = StoreHolder(tmp_path / "state.db")
++    create_session(db, SID, "desktop")
++    for i in range(3):
++        append_message(db, SID, "user", f"p{i}", timestamp=T0 + 2 * i)
++        append_message(db, SID, "assistant", f"r{i}", timestamp=T0 + 2 * i + 1)
++    keep = [dict(m) for m in get_messages(db, SID)][:2]
++    archived = replace_messages(db, SID, keep, archive_dropped=True, rewind_receipt="rcpt1")
++    assert len(archived) == 4
++    # A range over a recorded rewind must use its receipt (no double bookkeeping).
++    with pytest.raises(RewindUndoRefused):
++        restore_rewound_rows(db, SID, first_id=archived[0], last_id=archived[-1], expected_count=len(archived))
++    with pytest.raises(RewindUndoRefused):
++        restore_rewound_rows(db, "another-session", receipt="rcpt1")
++    out = restore_rewound_rows(db, SID, receipt="rcpt1")
++    assert list(out.restored_ids) == list(archived)
++    assert [m["content"] for m in get_messages_as_conversation(db, SID)] == ["p0", "r0"]
++    assert restore_rewound_rows(db, SID, receipt="rcpt1").restored_ids == ()
++
++
++@pytest.mark.parametrize("second_cut", ["resent_prompt", "rewritten_copy", "older_row"])
++def test_range_with_a_second_cut_inside_is_refused(tmp_path, second_cut):
++    """Two cuts in a row archive one contiguous inactive run: an edit re-sends a prompt, a rewrite copies a
++    row under its uid, a re-insert carries an older timestamp. A range undo must not restore the earlier,
++    deliberate cut's rows with the mis-aimed one's."""
++    db = StoreHolder(tmp_path / "state.db")
++    create_session(db, SID, "desktop")
++    clock = iter(T0 + 60 * i for i in range(100))
++    append_message(db, SID, "user", "kept", timestamp=next(clock))
++    append_message(db, SID, "assistant", "kept reply", timestamp=next(clock))
++    keep = [dict(m) for m in get_messages(db, SID)]
++    first = append_message(db, SID, "user", "prompt A", timestamp=next(clock))
++    append_message(db, SID, "assistant", "reply A", timestamp=next(clock))
++    replace_messages(db, SID, keep, archive_dropped=True)  # deliberate edit of prompt A
++    if second_cut == "resent_prompt":
++        append_message(db, SID, "user", "prompt A", timestamp=next(clock))
++    elif second_cut == "rewritten_copy":
++        uid = db._read_one("SELECT message_uid FROM messages WHERE id = ?", (first,))[0]
++        db._execute_write(lambda c: c.execute(
++            "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'user', ?, ?, ?)",
++            (SID, "prompt A, rewritten", next(clock), uid)))
++    else:
++        append_message(db, SID, "user", "prompt B", timestamp=T0 - 3600)
++    last = append_message(db, SID, "assistant", "reply", timestamp=next(clock))
++    replace_messages(db, SID, keep, archive_dropped=True)  # the mis-aimed cut
++    before = _flags(db, SID)
++    with pytest.raises(RewindUndoRefused, match="more than one rewind"):
++        restore_rewound_rows(db, SID, first_id=first, last_id=last, expected_count=4)
++    assert _flags(db, SID) == before
+diff --git a/tests/tui_gateway/test_rewind_guard.py b/tests/tui_gateway/test_rewind_guard.py
+new file mode 100644
+index 00000000..2c7b5aa0
+--- /dev/null
++++ b/tests/tui_gateway/test_rewind_guard.py
+@@ -0,0 +1,228 @@
++"""Restore/rewind guard (hyperhermes hermes-rewind-guard.patch): a desktop "Restore Checkpoint" on the
++newest message cut a long session back by ~2 hours. The client resolved the clicked row to an older
++one and pre-confirmed the deep cut; the server archived 13 user turns without asking. Synthetic
++fixtures only.
++
++- a cut aimed at another row than the one the user clicked (``truncate_target_row_id``) is refused
++  and nothing is archived;
++- a cut archiving more than the clicked turn needs the confirm token the server's 4033 refusal
++  hands out for exactly that cut; a bare ``confirm_deep_truncate`` no longer passes;
++- the refusal counts steer rows and agent-started turns (async / process completions);
++- every rewind stamps its archived rows with a receipt, and ``restore_rewound_rows`` brings back
++  exactly one rewind's rows for display and search, never into the model context.
++"""
++
++import contextlib
++import json
++import sqlite3
++import threading
++import types
++
++import pytest
++
++from tests.fixtures.storage_seed import seed_messages, seed_session
++from tests.fixtures.storage_read import conversation, session_row
++from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
++from tests.tui_gateway import test_tui_gateway_server as _base
++from tui_gateway import server
++
++_session = _base._session
++T0 = 1_800_000_000.0
++
++
++def _rows(db_path, session_id):
++    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
++    conn.row_factory = sqlite3.Row
++    try:
++        return [dict(r) for r in conn.execute(
++            "SELECT id, session_id, role, active, compacted, display_kind, display_order, display_metadata,"
++            " message_uid, timestamp FROM messages WHERE session_id = ? ORDER BY id", (session_id,))]
++    finally:
++        conn.close()
++
++
++def _shape():
++    """A long session: 3 older turns, then the part the user sees: plain prompts, a steer typed
++    mid-turn, an async delegation completion and a process completion (agent-started turns), and
++    an interrupted last turn with a steer typed into it (the row the user clicks)."""
++    ts = iter(T0 + 60 * i for i in range(1000))
++    msgs = []
++
++    def add(role, content, **extra):
++        msgs.append({"role": role, "content": content, "timestamp": next(ts), **extra})
++        return len(msgs) - 1
++
++    for i in range(3):
++        add("user", f"older {i}")
++        add("assistant", f"older reply {i}")
++    first_visible = add("user", "window prompt 0")
++    add("assistant", "reply 0")
++    add("user", "steer typed mid-turn", display_kind="steer")
++    add("assistant", "reply after steer")
++    add("user", "[async delegation finished]", display_kind="async_delegation_complete")
++    add("assistant", "reply to completion")
++    add("user", "[process exited 0]", display_kind="process_complete")
++    add("assistant", "reply to process")
++    add("user", "window prompt 1")
++    add("assistant", "partial reply (interrupted)")
++    clicked = add("user", "steer typed into the interrupted turn", display_kind="steer")
++    add("assistant", "stopped")
++    return msgs, first_visible, clicked
++
++
++@pytest.fixture
++def live(monkeypatch, tmp_path):
++    db = storage_handle(tmp_path / "home")
++    key = "rewind-guard-session"
++    seed_session(db, key, "desktop")
++    msgs, first_visible, clicked = _shape()
++    ids = seed_messages(db, key, *msgs)
++    for message, row_id in zip(msgs, ids):
++        message["_row_id"] = row_id
++    sess = _session(history=[dict(m) for m in msgs], session_key=key)
++    sid = "rewind-guard-sid"
++    server._sessions[sid] = sess
++    monkeypatch.setattr(server, "_get_db", lambda: db)
++    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
++    monkeypatch.setattr(server, "_start_inflight_turn", lambda *a, **k: None)
++    monkeypatch.setattr(server.threading, "Thread", lambda *a, **k: types.SimpleNamespace(start=lambda: None))
++    yield types.SimpleNamespace(db=db, key=key, sid=sid, sess=sess, msgs=msgs, ids=ids, monkeypatch=monkeypatch,
++                                first_visible=ids[first_visible], clicked=ids[clicked],
++                                db_path=tmp_path / "home" / "state.db")
++    server._sessions.pop(sid, None)
++
++
++def _submit(live, **params):
++    return server.handle_request({"id": "1", "method": "prompt.submit", "params": {
++        "session_id": live.sid, "text": "resend", "confirm_truncate": True, **params}})
++
++
++def _active_ids(live):
++    return [r["id"] for r in _rows(live.db_path, live.key) if r["active"]]
++
++
++def test_cut_at_another_row_than_the_clicked_one_is_refused_and_archives_nothing(live):
++    before = _active_ids(live)
++    resp = _submit(live, truncate_before_row_id=live.first_visible, truncate_target_row_id=live.clicked,
++                   confirm_deep_truncate=True)
++    assert resp.get("error", {}).get("code") == 4034, resp
++    assert _active_ids(live) == before
++    assert [m.get("_row_id") for m in live.sess["history"]] == live.ids
++
++
++def test_bare_deep_confirm_no_longer_passes_and_the_refusal_counts_every_kind(live):
++    before = _active_ids(live)
++    resp = _submit(live, truncate_before_row_id=live.first_visible, confirm_deep_truncate=True)
++    assert resp.get("error", {}).get("code") == 4033, resp
++    data = resp["error"]["data"]
++    assert _active_ids(live) == before
++    # window prompt 0, window prompt 1 (plain), two steers, two agent-started turns.
++    assert data["archived_user_turns"] == 4
++    assert data["archived_steers"] == 2
++    assert data["archived_agent_turns"] == 2
++    assert data["archived_messages"] == 12
++    assert data["first_timestamp"] == live.msgs[6]["timestamp"]
++    assert data["span_seconds"] == 11 * 60
++    assert isinstance(data["confirm_token"], str) and data["confirm_token"]
++
++
++def test_the_token_confirms_exactly_the_cut_it_was_issued_for(live):
++    refused = _submit(live, truncate_before_row_id=live.first_visible)
++    token = refused["error"]["data"]["confirm_token"]
++    # A token for one cut does not confirm another.
++    other = _submit(live, truncate_before_row_id=live.ids[2], confirm_deep_truncate_token=token)
++    assert other.get("error", {}).get("code") == 4033
++    ok = _submit(live, truncate_before_row_id=live.first_visible, confirm_deep_truncate_token=token)
++    assert ok.get("error") is None, ok
++    assert ok["result"]["rewind_receipt"]["archived_messages"] == 12
++
++
++def test_a_tail_restore_of_the_clicked_row_needs_no_confirm(live):
++    resp = _submit(live, truncate_before_row_id=live.clicked, truncate_target_row_id=live.clicked)
++    assert resp.get("error") is None, resp
++    archived = [r["id"] for r in _rows(live.db_path, live.key) if not r["active"] and not r["compacted"]]
++    assert archived == live.ids[-2:]
++
++
++def test_undo_restores_one_rewind_for_display_not_into_the_model_context(live):
++    refused = _submit(live, truncate_before_row_id=live.first_visible)
++    ok = _submit(live, truncate_before_row_id=live.first_visible,
++                 confirm_deep_truncate_token=refused["error"]["data"]["confirm_token"])
++    receipt = ok["result"]["rewind_receipt"]
++    archived = [r["id"] for r in _rows(live.db_path, live.key) if not r["active"] and not r["compacted"]]
++    assert archived == live.ids[6:]
++    context_before = conversation(live.db, live.key)
++    revision_before = session_row(live.db, live.key)["transcript_revision"]
++
++    outcome = live.db.messages.restore_rewound_rows(live.key, receipt=receipt["id"])
++    assert outcome.restored_ids == tuple(archived)
++    rows = {r["id"]: r for r in _rows(live.db_path, live.key)}
++    assert all(rows[i]["active"] == 0 and rows[i]["compacted"] == 1 for i in archived)
++    assert conversation(live.db, live.key) == context_before
++    assert session_row(live.db, live.key)["transcript_revision"] > revision_before
++    # Idempotent: a second undo finds nothing left to restore.
++    assert live.db.messages.restore_rewound_rows(live.key, receipt=receipt["id"]).restored_ids == ()
++
++
++def test_one_prompt_plus_an_agent_turn_after_it_is_a_deep_cut(live):
++    # Cut at "window prompt 0"'s successor run: the steer, then the async completion turn.
++    steer_row = live.ids[8]
++    resp = _submit(live, truncate_before_row_id=steer_row, truncate_target_row_id=steer_row)
++    assert resp.get("error", {}).get("code") == 4033, resp
++    assert resp["error"]["data"]["archived_agent_turns"] == 2
++
++
++def test_refused_requests_leave_the_session_untouched(live):
++    before_rows = _rows(live.db_path, live.key)
++    before_history = [dict(m) for m in live.sess["history"]]
++    for params in ({"truncate_before_row_id": live.first_visible},
++                   {"truncate_before_row_id": live.first_visible, "confirm_deep_truncate_token": "forged"},
++                   {"truncate_before_row_id": live.first_visible, "truncate_target_row_id": live.clicked},
++                   {"truncate_before_row_id": live.clicked, "truncate_target_row_id": live.clicked,
++                    "truncate_target_timestamp": live.msgs[-2]["timestamp"] + 120}):
++        assert _submit(live, **params).get("error") is not None, params
++    assert _rows(live.db_path, live.key) == before_rows
++    assert live.sess["history"] == before_history
++
++
++def _unstamp_and_diverge(live):
++    """The #82959 shape: no row ids in the live list, and a live-only tail message (a turn's provider-format
++    copy not yet flushed), so the lists differ in length, the stamps are not healed and the cut row stays
++    unstamped."""
++    from tui_gateway import methods_prompt
++    for message in live.sess["history"]:
++        message.pop("_row_id", None)
++    live.sess["history"].append({"role": "assistant", "content": "live-only tail, not yet stored"})
++    seen = []
++    original = server._target_identity_error if hasattr(server, "_target_identity_error") else \
++        methods_prompt._target_identity_error
++
++    def spy(rid, sid, session, params, history, cut_index):
++        seen.append(methods_prompt._message_row_id(history[cut_index]))
++        return original(rid, sid, session, params, history, cut_index)
++
++    # register() rebinds the handlers onto the server namespace: patch where they look it up.
++    for module in (server, methods_prompt):
++        if hasattr(module, "_target_identity_error"):
++            live.monkeypatch.setattr(module, "_target_identity_error", spy)
++    live.seen_cut_ids = seen
++
++
++def test_clicked_row_on_an_unstamped_live_history_restores(live):
++    """#82959 shape: a turn rewrote the live history without row ids. The durable read resolves the
++    explicit row id; the clicked-row check must accept it, and still refuse any other row."""
++    _unstamp_and_diverge(live)
++    resp = _submit(live, truncate_before_row_id=live.clicked, truncate_target_row_id=live.clicked)
++    assert resp.get("error") is None, resp
++    archived = [r["id"] for r in _rows(live.db_path, live.key) if not r["active"] and not r["compacted"]]
++    assert archived == live.ids[-2:]
++    assert live.seen_cut_ids == [None]  # the unstamped branch ran
++
++
++def test_unstamped_history_still_refuses_another_row(live):
++    _unstamp_and_diverge(live)
++    before = _active_ids(live)
++    resp = _submit(live, truncate_before_row_id=live.ids[-4], truncate_target_row_id=live.clicked)
++    assert resp.get("error", {}).get("code") == 4034, resp
++    assert _active_ids(live) == before
++    assert live.seen_cut_ids == [None]
+diff --git a/tests/tui_gateway/test_session_profile_db.py b/tests/tui_gateway/test_session_profile_db.py
+index 2f4fbb6d..9f7db8c1 100644
+--- a/tests/tui_gateway/test_session_profile_db.py
++++ b/tests/tui_gateway/test_session_profile_db.py
+@@ -224,6 +224,9 @@ def _stop_after_truncate(server, monkeypatch):
+ 
+ def test_truncation_persists_to_the_profile_db(server, launch_db, profile_db, monkeypatch):
+     """An edit/resend must truncate the profile's transcript, not the launch one."""
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     profile_home, pdb = profile_db
+     user_row_ids: list = []
+     history = _seed(pdb, _capture_user_row_ids=user_row_ids)
+@@ -267,6 +270,9 @@ def test_truncation_does_not_copy_rows_into_the_launch_profile(
+     check, so the truncated transcript is inserted into a profile the session
+     does not belong to.
+     """
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     profile_home, pdb = profile_db
+     user_row_ids: list = []
+     history = _seed(pdb, _capture_user_row_ids=user_row_ids)
+@@ -304,6 +310,9 @@ def test_truncation_surfaces_the_profile_dbs_live_row_ids(
+     come from the db that did the rewrite. Since #82956 the kept prefix keeps its
+     rows (only the dropped suffix is archived), so those ids are the ORIGINAL ones.
+     """
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     profile_home, pdb = profile_db
+     user_row_ids: list = []
+     history = _seed(pdb, _capture_user_row_ids=user_row_ids)
+@@ -335,6 +344,9 @@ def test_truncation_surfaces_the_profile_dbs_live_row_ids(
+ 
+ 
+ def test_truncation_without_a_profile_uses_the_shared_handle(server, launch_db, monkeypatch):
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     user_row_ids: list = []
+     history = _seed(launch_db, _capture_user_row_ids=user_row_ids)
+     _register(server, history)
+diff --git a/tests/tui_gateway/test_tui_gateway_server_deep_truncate.py b/tests/tui_gateway/test_tui_gateway_server_deep_truncate.py
+index 33fd1ab4..c6a9dfe7 100644
+--- a/tests/tui_gateway/test_tui_gateway_server_deep_truncate.py
++++ b/tests/tui_gateway/test_tui_gateway_server_deep_truncate.py
+@@ -60,10 +60,15 @@ def test_prompt_submit_refuses_deep_truncation_without_confirm(monkeypatch):
+     try:
+         refused = _submit()
+         assert refused["error"]["code"] == 4033
+-        assert refused["error"]["data"] == {"archived_messages": 4, "archived_user_turns": 2}
++        data = refused["error"]["data"]
++        assert {k: data[k] for k in ("archived_messages", "archived_user_turns")} == {
++            "archived_messages": 4, "archived_user_turns": 2}
+         assert sess["history"] == history and replaced == []
+ 
+-        assert _submit(confirm_deep_truncate=True).get("error") is None
++        # hyperhermes rewind guard: the bare bool is no longer consent; the refusal's token is.
++        assert _submit(confirm_deep_truncate=True)["error"]["code"] == 4033
++        assert sess["history"] == history and replaced == []
++        assert _submit(confirm_deep_truncate_token=data["confirm_token"]).get("error") is None
+         assert replaced == [[server._new_message(m) for m in history[:2]]]
+ 
+         # Durable-carrier cut: the target (150) was absorbed into a repaired live carrier;
+@@ -76,7 +81,8 @@ def test_prompt_submit_refuses_deep_truncation_without_confirm(monkeypatch):
+         sess["history"] = [{"_row_id": 100, "_absorbed_row_ids": [150], "role": "user",
+                             "content": "u0\n\nu0b"}, *history[1:]]
+         carrier = _submit(truncate_before_row_id=150)
+-        assert carrier["error"]["data"] == {"archived_messages": 6, "archived_user_turns": 3}
++        assert {k: carrier["error"]["data"][k] for k in ("archived_messages", "archived_user_turns")} == {
++            "archived_messages": 6, "archived_user_turns": 3}
+     finally:
+         server._sessions.pop("deep-trunc-sid", None)
+ 
+@@ -119,6 +125,9 @@ def test_deep_truncate_counts_every_durable_row_a_merged_carrier_holds(monkeypat
+ 
+ def test_prompt_submit_empty_truncation_allowed_with_confirm(monkeypatch):
+     """Intentional restore/regenerate of the first user turn may wipe history."""
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+ 
+     seen = {}
+     replaced = []
+@@ -213,6 +222,9 @@ def test_archived_user_turns_counts_a_carrier_without_its_own_row_id():
+ def test_unconfirmed_deep_truncation_is_warn_only_this_release(monkeypatch, caplog):
+     """Rollout (G15-B): an older client without confirm_deep_truncate keeps working for one release;
+     the cut runs and the would-be refusal is logged."""
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     import logging
+ 
+     replaced = []
+diff --git a/tests/tui_gateway/test_tui_gateway_server_history_guards.py b/tests/tui_gateway/test_tui_gateway_server_history_guards.py
+index 208a2571..67f2cb65 100644
+--- a/tests/tui_gateway/test_tui_gateway_server_history_guards.py
++++ b/tests/tui_gateway/test_tui_gateway_server_history_guards.py
+@@ -707,6 +707,9 @@ def test_prompt_submit_truncate_ordinal_skips_display_kind_rows(monkeypatch):
+     filter, a trailing marker shifts the ordinal so the wrong message is
+     targeted for truncation.
+     """
++    # hyperhermes rewind guard: the trailing completion row is an agent-started turn the cut also
++    # removes (a deep cut that asks); this test is about the ordinal, so it runs the pre-guard path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+ 
+     seen = {}
+ 
+diff --git a/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py b/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
+index 9450f031..ec71c497 100644
+--- a/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
++++ b/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
+@@ -193,6 +193,9 @@ def test_prompt_submit_row_id_real_sessiondb_resolve_without_memory_stamps(
+     No hand-seeded ids and no MagicMock state manager — the contract that
+     #82766 review said unit fixtures must exercise.
+     """
++    # hyperhermes rewind guard: a bare confirm_deep_truncate is no longer consent; this test is about
++    # something else, so it runs the pre-guard (bool) path.
++    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
+     db = storage_handle(tmp_path / "rowid-trunc")
+     session_key = "real-db-row-trunc"
+     seed_session(db, session_key, "cli")
+diff --git a/tui_gateway/contracts/billing_delegation_pets.py b/tui_gateway/contracts/billing_delegation_pets.py
+index b1a23688..b7c9a469 100644
+--- a/tui_gateway/contracts/billing_delegation_pets.py
++++ b/tui_gateway/contracts/billing_delegation_pets.py
+@@ -506,6 +506,29 @@ method("message.react", params=MessageReactParams, result=MessageReactResult,
+        doc="Set/clear one author's emoji reaction on a message; returns the row's full reaction list.")
+ 
+ 
++# ── session.rewind_undo (hyperhermes rewind guard) ───────────────────────────────────────────
++
++
++class SessionRewindUndoParams(SessionParams):
++    """``receipt`` is the ``rewind_receipt.id`` a truncating ``prompt.submit`` returned."""
++
++    receipt: str = ""
++    dry_run: bool | None = None
++
++
++class SessionRewindUndoResult(Result):
++    session_key: str
++    restored: int
++    skipped: int
++    first_timestamp: float | None = None
++    last_timestamp: float | None = None
++    dry_run: bool | None = None
++
++
++method("session.rewind_undo", params=SessionRewindUndoParams, result=SessionRewindUndoResult,
++       doc="Bring back the rows one restore/edit/regenerate cut archived, as history (not model context).")
++
++
+ # ── pets: generate / hatch / cancel / status ──────────────────────────────────────────────────
+ 
+ 
+diff --git a/tui_gateway/contracts/prompt_voice.py b/tui_gateway/contracts/prompt_voice.py
+index bcad1392..bf6a39c0 100644
+--- a/tui_gateway/contracts/prompt_voice.py
++++ b/tui_gateway/contracts/prompt_voice.py
+@@ -43,7 +43,12 @@ class PromptSubmitParams(SessionParams):
+     truncate_before_message_id: str | None = None
+     confirm_truncate: bool | None = None
+     confirm_empty_truncate: bool | None = None
+-    confirm_deep_truncate: bool | None = None  # send when the cut archives >1 user turn (enforced next release)
++    confirm_deep_truncate: bool | None = None  # legacy; enforced hyperhermes needs confirm_deep_truncate_token
++    # hyperhermes rewind guard: the 4033 refusal's token for exactly that cut (the user saw its numbers),
++    # and the row the user clicked (``messages.id`` + stored timestamp); a cut at another row is refused (4034).
++    confirm_deep_truncate_token: str | None = None
++    truncate_target_row_id: int | None = None
++    truncate_target_timestamp: float | None = None
+     rebind_survivor_row_ids: list[int] | None = None
+     # In-process only: injected by the hosted-room / bot-relay handlers, never accepted from a
+     # client (a client dict for ``_turn_author`` answers 4124). Excluded from the rendered wire.
+@@ -73,6 +78,8 @@ class PromptSubmitResult(Result):
+     user_row_id: int | None = None
+     survivor_user_row_ids: list[int | None] | None = None
+     survivor_row_id_map: dict[str, int | None] | None = None
++    # hyperhermes rewind guard: what this truncation archived, and the id session.rewind_undo takes.
++    rewind_receipt: JsonValue | None = None
+     turn_isolation: bool | None = None
+     # RT-37: the gateway's durable ledger held work for this session, so the prompt was admitted into
+     # the OWNER's FIFO (``status: queued``) and runs there after the current turn; nothing runs here.
+diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
+index 93b7ae4d..af959e73 100644
+--- a/tui_gateway/methods_prompt.py
++++ b/tui_gateway/methods_prompt.py
+@@ -6,6 +6,8 @@ method_ctx.bind_module), so they reference server.py globals bare.
+ 
+ from typing import Any
+ import contextlib
++import json
++import os
+ 
+ from tui_gateway import user_device_sidecar
+ 
+@@ -455,7 +457,108 @@ def _row_ids_of(messages) -> set:
+ # Rollout (#133716, maintainer decision G15-B): one release warn-only, so an older Desktop or a
+ # third-party client that predates confirm_deep_truncate keeps working while upgraded clients ask
+ # before a deep cut on their own. The next release flips this to refuse with 4033.
+-DEEP_TRUNCATE_ENFORCED = False
++# hyperhermes (hermes-rewind-guard.patch): enforced, and a bare ``confirm_deep_truncate`` is no longer
++# consent: Desktop's restore pre-sent it for every cut, so a mis-resolved target archived two hours
++# of a session without a question. A deep cut needs ``confirm_deep_truncate_token``, which the 4033
++# refusal hands out for exactly that cut (the session's live rows and the cut point): the user saw
++# its numbers, and a token for another cut, or the same cut after the transcript moved, is refused.
++DEEP_TRUNCATE_ENFORCED = True
++
++# Agent-started user-role rows: a completion note the agent answers, a turn no person typed.
++_AGENT_TURN_KINDS = frozenset({"async_delegation_complete", "process_complete", "auto_continue",
++                               "internal_notification"})
++
++
++def _takes_rewind_receipt(messages) -> bool:
++    """Whether this store's ``replace_transcript`` records receipts (the SQLite one does). Another
++    implementation of the protocol simply gives no receipt: its cuts stay undoable by row range."""
++    import inspect
++    try:
++        return "rewind_receipt" in inspect.signature(messages.replace_transcript).parameters
++    except (TypeError, ValueError, AttributeError):
++        return False
++
++
++# Per-process key: a confirm token is only ever minted by this gateway's own 4033 refusal (a client cannot
++# compute one), and a restart simply makes the client ask again.
++_DEEP_CUT_KEY = os.urandom(32)
++
++
++def _deep_cut_token(sid, history, cut_index) -> str:
++    """Consent to ONE deep cut, minted only by its 4033 refusal: an HMAC over the session, the cut row, the
++    exact live rows it drops (row id, role, content digest: an unstamped row still binds by content) and the
++    history length. A token for another cut, or after the transcript moved, does not match."""
++    import hashlib
++    import hmac
++    dropped = [[_message_row_id(m), m.get("role"),
++                hashlib.sha256(json.dumps(m.get("content"), default=str, sort_keys=True).encode()).hexdigest()[:16]]
++               for m in history[cut_index:]]
++    raw = json.dumps([str(sid), _message_row_id(history[cut_index]) if cut_index < len(history) else None,
++                      dropped, len(history)], default=str)
++    return hmac.new(_DEEP_CUT_KEY, raw.encode(), hashlib.sha256).hexdigest()[:32]
++
++
++def _deep_cut_summary(history, cut_index) -> dict:
++    """What a cut at *cut_index* removes from the live transcript, for the confirm dialog."""
++    dropped = history[cut_index:]
++    users = steers = agent = 0
++    for message in dropped:
++        if message.get("role") != "user":
++            continue
++        kind = message.get("display_kind")
++        if kind == "steer":
++            steers += 1
++        elif kind in _AGENT_TURN_KINDS:
++            agent += 1
++        elif not kind or kind == "hidden":
++            users += 0 if kind == "hidden" else 1
++    stamps = [float(m["timestamp"]) for m in dropped
++              if isinstance(m.get("timestamp"), (int, float)) and not isinstance(m.get("timestamp"), bool)]
++    return {"archived_prompts": users, "archived_steers": steers, "archived_agent_turns": agent,
++            **({"first_timestamp": min(stamps), "last_timestamp": max(stamps),
++                "span_seconds": max(stamps) - min(stamps)} if stamps else {})}
++
++
++def _target_identity_error(rid, sid, session, params, history, cut_index):
++    """``truncate_target_row_id`` (+ optional ``truncate_target_timestamp``): the row the user clicked,
++    sent beside the cut point. The cut row must BE that row: a client that resolved the click to another
++    row (a paged list, renamed ids, a steer the ordinal space does not count) is refused with nothing
++    archived. ``messages.id`` is the identity: AUTOINCREMENT, one physical row, never reused (a
++    ``message_uid`` is shared by a row's rewritten copies; renderer ids change on every re-read)."""
++    raw = params.get("truncate_target_row_id")
++    if raw is None:
++        return None
++    target, err = _coerce_truncate_int(rid, raw, "truncate_target_row_id")
++    if err is not None:
++        return err
++    cut = history[cut_index] if 0 <= cut_index < len(history) else None
++    cut_ids = set()
++    if cut is not None:
++        cut_ids = {_message_row_id(cut), *(i for i in (cut.get("_absorbed_row_ids") or ()) if isinstance(i, int))}
++    explicit = params.get("truncate_before_row_id")
++    explicit_id = _coerce_truncate_int(rid, explicit)[0] if explicit is not None else None
++    # The cut row's own id, or one of the rows a repaired carrier absorbed; when the cut is addressed by
++    # row id that address must itself be the clicked row (an absorbed sibling keeps a different half).
++    # A live history a turn rewrote carries no row ids (#82959): the cut row then has none and the address
++    # is the explicit row id the durable read resolved, which must be the clicked row.
++    unstamped = cut is not None and _message_row_id(cut) is None
++    matches = ((target in cut_ids or (unstamped and explicit_id == target))
++               and (explicit_id is None or explicit_id == target))
++    stamp = params.get("truncate_target_timestamp")
++    if (matches and stamp is not None and cut is not None and _message_row_id(cut) == target
++            and isinstance(cut.get("timestamp"), (int, float))):
++        try:
++            matches = abs(float(stamp) - float(cut["timestamp"])) < 1.0
++        except (TypeError, ValueError):
++            matches = False
++    if matches:
++        return None
++    logger.warning(
++        "prompt.submit: REFUSED truncation of session %s: cut row %s is not the clicked row %s",
++        sid, _message_row_id(cut) if cut is not None else None, target)
++    return _err(rid, 4034, "the restore point does not match the message you chose; nothing was changed. "
++                           "Reload the chat and try again",
++                data={"cut_row_id": _message_row_id(cut) if cut is not None else None, "target_row_id": target})
+ 
+ 
+ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
+@@ -496,6 +599,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+     if err is not None:
+         return err, {}
+     durable_prefix = resolved[3] if len(resolved) > 3 else None
++    if (err := _target_identity_error(rid, sid, session, params, history, cut_index)) is not None:
++        return err, {}
+     from session_rules.turns import history_before_user_originated_turn
+     if durable_prefix is not None:
+         # Durable-boundary cut: the target row is physically present but merged into
+@@ -518,10 +623,15 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+     # Depth gate: a valid anchor can still name a stale row; tail regenerate / edit-last
+     # drop exactly one user turn, deeper cuts need confirm_deep_truncate.
+     archived_user_turns = _archived_user_turns(session, sid, history, cut_index, _row_ids_of(truncated))
+-    if archived_user_turns > 1 and not is_truthy_value(params.get("confirm_deep_truncate")):
+-        # A durable-carrier cut's ``truncated`` is physical rows: count the live cut instead.
+-        archived_messages = len(history) - (
+-            cut_index if durable_prefix is not None else len(truncated))
++    # A durable-carrier cut's ``truncated`` is physical rows: count the live cut instead.
++    archived_messages = len(history) - (
++        cut_index if durable_prefix is not None else len(truncated))
++    # An agent-started turn (a completion the agent answered) is a turn of its own the cut removes too.
++    archived_turns = archived_user_turns + _deep_cut_summary(history, cut_index)["archived_agent_turns"]
++    token = _deep_cut_token(sid, history, cut_index)
++    confirmed = (params.get("confirm_deep_truncate_token") == token if DEEP_TRUNCATE_ENFORCED
++                 else is_truthy_value(params.get("confirm_deep_truncate")))
++    if archived_turns > 1 and not confirmed:
+         logger.warning(
+             "prompt.submit: %s unconfirmed deep truncation of session %s (%d messages / %d user "
+             "turns; ordinal=%d).",
+@@ -530,10 +640,11 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+         if DEEP_TRUNCATE_ENFORCED:
+             return _err(
+                 rid, 4033,
+-                "truncation would archive later user turns; resubmit with "
+-                "confirm_deep_truncate=true if this is intended",
++                "truncation would archive later user turns; ask the user, then resubmit with "
++                "confirm_deep_truncate_token from this refusal",
+                 data={"archived_messages": archived_messages,
+-                      "archived_user_turns": archived_user_turns}), {}
++                      "archived_user_turns": archived_user_turns,
++                      **_deep_cut_summary(history, cut_index), "confirm_token": token}), {}
+     log_fn = logger.warning if not truncated else logger.info
+     log_fn(
+         "prompt.submit: truncating session %s history %d -> %d messages (ordinal=%d)",
+@@ -543,6 +654,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+     # Writes through _session_db (profile sessions own their state.db).
+     fields: dict[str, Any] = {}
+     from persistence.conversation.messages import ReplaceMode
++    from persistence.sqlite.conversation._store.rewind_undo import new_receipt_id
++    receipt = new_receipt_id()
+     with _session_db(session) as db, _persistence_for(db) as persistence:
+         if persistence is not None:
+             try:
+@@ -574,7 +687,14 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+                 # rows) on every edit.  Archived, not deleted: a mis-aimed cut stays recoverable.
+                 replaced = persistence.messages.replace_transcript(
+                     truncation_key, [_new_message(message) for message in truncated], ReplaceMode.ARCHIVE_DROPPED,
+-                    reject_active_turn_lease=True)
++                    reject_active_turn_lease=True,
++                    **({"rewind_receipt": receipt} if _takes_rewind_receipt(persistence.messages) else {}))
++                if archived_ids := tuple(getattr(replaced, "archived_ids", ()) or ()):
++                    # The undo handle: exactly the rows THIS rewind archived (session.rewind_undo).
++                    fields["rewind_receipt"] = {
++                        "id": receipt, "session_id": truncation_key, "archived_messages": len(archived_ids),
++                        "first_row_id": int(min(archived_ids)), "last_row_id": int(max(archived_ids)),
++                        **_deep_cut_summary(history, cut_index)}
+                 # The row state the write gave each message: a kept row only its id and uid, an inserted row
+                 # its stored timestamp, ownership version and tool-call uids as well.
+                 for message, row in zip(truncated, replaced.rows):
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index b5a50cf5..b00cec9c 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -1241,6 +1241,33 @@ def _(rid, params: dict, session: dict) -> dict:
+         {"emoji": r.emoji, "author": r.author, "at": r.at, **({"seen": True} if r.seen else {})} for r in reactions]})
+ 
+ 
++@_session_method("session.rewind_undo")
++def _(rid, params: dict, session: dict) -> dict:
++    """Undo ONE restore/edit/regenerate cut by the ``receipt`` its ``prompt.submit`` returned
++    (hyperhermes hermes-rewind-guard.patch). The rows come back as displayed, searchable history, never
++    into the model's live context (the session went on after the cut). ``dry_run`` only counts."""
++    receipt = _str_param(params, "receipt")
++    if not receipt:
++        return _err(rid, 4023, "receipt required")
++    if session.get("running"):
++        return _err(rid, 4009, "a turn is running; undo after it finished")
++    from persistence.sqlite.conversation._store.rewind_undo import RewindUndoRefused
++    with _session_db(session) as db, _persistence_for(db) as persistence:
++        if persistence is None:
++            return _db_unavailable_error(rid, code=5007)
++        # The key the cut wrote under (``_truncate_history_for_submit``): this session only.
++        key = str(session.get("session_key") or params.get("session_id") or "")
++        try:
++            outcome = persistence.messages.restore_rewound_rows(key, receipt=receipt, dry_run=_flag(params, "dry_run"))
++        except RewindUndoRefused as e:
++            return _err(rid, 4041, str(e))
++        except Exception as e:
++            return _err(rid, 5007, str(e))
++    return _ok(rid, {"session_key": key, "restored": len(outcome.restored_ids), "skipped": len(outcome.skipped_ids),
++                     "first_timestamp": outcome.first_timestamp, "last_timestamp": outcome.last_timestamp,
++                     "dry_run": outcome.dry_run})
++
++
+ @method("llm.oneshot")
+ @_profile_scoped
+ def _(rid, params: dict) -> dict:

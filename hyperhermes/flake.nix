@@ -271,6 +271,9 @@
         memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage hermes-agent; };
         # Offline: the history page revalidates (ETag, 304 when unchanged).
         messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a restore cuts only the chosen row, a deep cut asks with
+        # its numbers, one cut undoes as history (hermes-rewind-guard.patch).
+        rewind-guard = import ./checks/rewind-guard { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: restart durability (restart-safe background jobs, subagent
