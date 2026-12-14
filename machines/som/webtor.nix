@@ -32,7 +32,9 @@
     # remux's upload temp alone passed 100G). Never below the dataset's
     # live use: the storage unit's `zfs set quota` fails then and Webtor
     # does not start.
-    stateQuota = "270G";
+    # 300G live on 2026-12-14 evening (hotfix so the vault can finish a
+    # 62 GB film; the vault moves to bam, docs/webtor-vault-storage.md)
+    stateQuota = "300G";
     dataDataset = "zroot/root/nobackup/webtor-data";
     # the database apart from /storage: a full vault can't stop it
     pgDataset = "zroot/root/webtor-pg";
