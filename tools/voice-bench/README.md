@@ -10,7 +10,7 @@ touches a real device: Home Assistant is `mock_ha.py`.
 |---|---|
 | `mock_ha.py` | Dave's entities (names, areas, aliases, hvac modes copied from cm-pi), HA 2026.12 semantics that matter (`climate.turn_on` = HEAT on the Haier), HA's MCP tools, the `aircon_set` script (`modules/nixos/voice-gateway/ha-aircon.nix`, same contract). `naming="before"` = the registry before the reset (both aircons "Aircon", no script). |
 | `ha_tools.json` | HA's MCP `tools/list` as cm-pi served it (2026-12-14). |
-| `cases/*.yaml` | the cases (format below): aircon, devices (lights, TV, other climate), conversation (weather, time, corrections, ambiguous, overheard, chatter). EN/DE/TH. |
+| `cases/*.yaml` | the cases (format below): aircon, devices (lights, TV on/off, other climate), tv (apps, input, volume, pause, status, TV off, the plug), conversation (weather, time, corrections, ambiguous, overheard, chatter). EN/DE/TH. |
 | `run.py` | the text suite: runs `modules/nixos/voice-gateway/brain.py` (the code the gateway runs) or the pre-reset path (`--pipeline legacy`) against the mock; writes `results.jsonl`, `scores.json`, `scores.md`; exit 1 when the gate fails. |
 | `test_bench.py` | the deterministic part (no model): flake check `voice-bench`. |
 | `default.nix` | the check and the app `nix run .#voice-bench`. |
@@ -84,6 +84,18 @@ Needs a model endpoint: `VB_BASE` (default p0), `VB_MODEL` (default
 
 Devices: `ac` (living-room aircon), `light` (Apollo AIR-1, living room),
 `tv` (`switch.tv`), `plug` (the TV's mains plug, never switched for "TV").
+`unchanged` also fails when a device was switched and back within the case
+(the plug "restarting" the TV).
+
+The TV (`cases/tv.yaml`): the mock answers the `tv_*` scripts like
+`modules/nixos/tv-remote/tv_control.py` (same JSON and error strings; HA's
+template drops non-Latin app names). Extra keys: `start.tv` `app`,
+`input`, `volume`, `muted`, `playing`, `boot_after_on` (script calls that
+still answer "TV not reachable" after switching it on), `paired: false`
+(the adb key not approved); `expect.tv` `app`, `input`, `muted`,
+`playing`, `volume` (`30`, `>20`, `<=15`); `expect.max_calls`
+(`{tv_open_app: 2}`: no retry loop) and `expect.reply_max` (characters of
+the last reply).
 Ambiguous remarks ("it's so hot") must not actuate: the expected answer
 offers the aircon (a question), and the next turn's "yes" switches it on in
 cool.

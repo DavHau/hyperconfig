@@ -19,7 +19,10 @@ Per session the turns are kept (corrections like "no, cooling" need the
 previous turn), a session ends after `idle` seconds without a turn.
 The aircon is never switched on through HassTurnOn (HA's climate.turn_on
 picks HEAT on this unit): such a call is refused with a pointer to
-aircon_set, whatever the prompt says.
+aircon_set, whatever the prompt says. The same way the TV's mains plug is
+switched only when the turn says "plug", and the TV scripts (tv_*,
+modules/nixos/tv-remote) get a one-line hint next to their errors and are
+retried while the TV boots after this brain switched it on.
 """
 from __future__ import annotations
 
@@ -53,8 +56,13 @@ temperature means hvac_mode keep (it stays off if it is off). The living
 room aircon is meant unless he names the bedroom. A correction ("no,
 cooling") fixes the previous action.
 Other devices: HassTurnOn / HassTurnOff / HassLightSet with the device
-name; GetLiveContext only to answer questions about states. The TV is
-"TV"; never touch "TV Power Plug" unless Dave names the plug.
+name; GetLiveContext only to answer questions about states. Areas are
+English (Living Room). TV: on/off = HassTurnOn/HassTurnOff name "TV",
+restart = off then on; all else the tv_* scripts (pause/resume =
+tv_press_key play_pause, mute = key mute, louder/quieter = tv_press_key
+volume_up/volume_down times 3, tv_set_volume only for a number Dave
+says; app names in Latin letters). Never touch "TV Power
+Plug" unless Dave names the plug.
 Weather: the tool weather. The time is in each message. Questions that
 need the web or general knowledge: ask_agent with the question.
 """
@@ -119,6 +127,20 @@ class _RequestWords:
 _REQUEST_WORDS = _RequestWords()
 _AIRCON_WORDS = re.compile(r"air ?con|klima|แอร์|\bac\b|climate|heat pump", re.I)
 
+# The TV (modules/nixos/tv-remote). Its mains plug ("TV Power Plug") cuts the
+# TV hard and it does not come back by itself: switched only when the turn
+# itself says plug (the model once "restarted" a frozen TV through it).
+_PLUG_WORDS = re.compile(r"plug|stecker|steckdose|ปลั๊ก", re.I)
+# The tv_* scripts answer {"error": ...}; what the model should do about it
+# (the voice agent's old tv-remote skill, now next to the error itself).
+TV_HINTS = (
+    ("TV not reachable", "The TV is probably off: switch on \"TV\" with HassTurnOn (unless you just did), "
+                         "then call this once more; if it fails again, tell Dave."),
+    ("does not accept this key", "The TV still needs Dave's one-time approval at the TV: tell him, do not retry."),
+    ("no such app", "Tell Dave in one short sentence that it is not installed; do not open another app."),
+    ("say which app", "Pass the app's name in Latin letters, e.g. YouTube."),
+)
+
 # ------------------------------------------------------------ normalizer
 _TH_UNITS = {"หนึ่ง": 1, "เอ็ด": 1, "สอง": 2, "สาม": 3, "สี่": 4, "ห้า": 5, "หก": 6, "เจ็ด": 7, "แปด": 8, "เก้า": 9}
 _TH_U = "หนึ่ง|เอ็ด|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า"
@@ -160,6 +182,7 @@ class Session:
     messages: list = field(default_factory=list)
     last: float = 0.0
     said: str = ""  # the current turn's words (the aircon interlock)
+    deadline: float = 0.0  # monotonic: the TV boot retry ends here (Brain.tv_turn after the turn began)
     # one turn at a time: a turn that outlives the gateway's reply timeout
     # runs on, and the next must not interleave with its tool calls (the
     # next waits for it, within its own reply timeout)
@@ -181,6 +204,23 @@ class Brain:
     max_steps: int = 6  # the last one without tools (the model reports)
     sessions: dict = field(default_factory=dict)
     trace: Optional[Callable[[dict], None]] = None  # the bench's per-call log
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep  # test hook (the TV boot retry)
+    monotonic: Callable[[], float] = time.monotonic  # test hook (the TV boot window)
+    tv_boot: float = 20.0  # seconds after switching the TV on that its scripts are retried
+    tv_turn: float = 22.0  # and never later than this after the turn started (replyTimeout 40 s)
+    _tv_on_at: float = field(default=-1e9, init=False, repr=False)
+
+    async def tv_script(self, name: str, args: dict, deadline: float) -> tuple[bool, str]:
+        """A tv_* script; right after this brain switched the TV on, adb is
+        not up yet ("TV not reachable", ~10-20 s): retried each second until
+        it answers, `tv_boot` has passed since the switch-on, or `deadline`
+        (the turn's own bound)."""
+        while True:
+            err, text = await self.ha_call(name, args)
+            now = self.monotonic()
+            if "TV not reachable" not in text or now - self._tv_on_at > self.tv_boot or now >= deadline:
+                return err, text
+            await self.sleep(1.0)
 
     async def tools(self) -> list:
         out = []
@@ -196,9 +236,11 @@ class Brain:
                                                   "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}}
                 for t in out]
 
-    async def run_tool(self, name: str, args: dict, said: Optional[str] = None) -> str:
+    async def run_tool(self, name: str, args: dict, said: Optional[str] = None,
+                       deadline: Optional[float] = None) -> str:
         """One tool call; `said` = the turn's words (the aircon interlock;
-        None = no interlock, for direct calls)."""
+        None = no interlock, for direct calls); `deadline` (monotonic) ends
+        the TV boot retry."""
         if name == "weather" and self.weather:
             return await self.weather(args.get("place"), args.get("day"), args.get("language"))
         if name == "ask_agent" and self.ask_agent:
@@ -213,10 +255,26 @@ class Brain:
                 # an area/floor alone matches the aircon too, and HA's turn_on heats
                 return ("error: name the device, or pass domain (light, switch, ...); "
                         "the aircon only via the script aircon_set")
+            if said is not None and ((not dev and "switch" in doms) or "plug" in dev.lower()) \
+                    and not _PLUG_WORDS.search(said):
+                # all switches of an area include the TV's mains plug
+                return ("error: not done. Name the device: \"TV Power Plug\" cuts the TV's power and is "
+                        "switched only when Dave says plug. For the TV use the name \"TV\" (restart = off, then on).")
         if name == "script__aircon_set" and said is not None and not _REQUEST_WORDS.search(said):
             return ("error: Dave did not ask to change the aircon in this turn. Do not call it; "
                     "ask him whether you should (e.g. switch it on).")
-        err, text = await self.ha_call(name, args)
+        if name.startswith("script__tv_"):
+            err, text = await self.tv_script(name, args, self.monotonic() + self.tv_turn if deadline is None
+                                             else deadline)
+        else:
+            err, text = await self.ha_call(name, args)
+        if name == "intent__HassTurnOn" and not err and "switch.tv\"" in text \
+                and self.monotonic() - self._tv_on_at > self.tv_boot:  # a switch-on within the window does not extend it
+            self._tv_on_at = self.monotonic()
+        if name.startswith("script__tv_"):
+            hints = [h for k, h in TV_HINTS if k in text]
+            if hints:
+                text += "\n(" + hints[0] + ")"
         return ("error: " if err else "") + text
 
     def session(self, key: str) -> Session:
@@ -241,6 +299,7 @@ class Brain:
         async with s.lock:
             n0 = len(s.messages)
             s.said = said
+            s.deadline = self.monotonic() + self.tv_turn
             try:
                 return await self._turn(s, content)
             except BaseException:  # a failed turn leaves no half (tool calls without results)
@@ -271,7 +330,7 @@ class Brain:
                 except ValueError:
                     a = {}
                 try:
-                    out = await self.run_tool(fn, a, s.said)
+                    out = await self.run_tool(fn, a, s.said, s.deadline)
                 except Exception as e:  # transport trouble: the model says so
                     out = f"error: {type(e).__name__}: {e}"
                 if self.trace:

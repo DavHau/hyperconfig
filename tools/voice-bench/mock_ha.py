@@ -55,6 +55,40 @@ AIRCON_SET_TOOL = {
 }
 SCRIPT_ENTITY = {"living room": AC, "bedroom": AC_BED}
 
+# The living-room TV behind the tv_* scripts (modules/nixos/tv-remote:
+# home-assistant.nix renders the scripts, tv_control.py answers them).
+# Package -> spoken names, a subset of hyper.tvRemote.apps; "installed" are
+# the TV's launcher apps (Disney+ is not installed: the error case).
+TV_APPS = {
+    "com.netflix.ninja": ["Netflix"],
+    "com.google.android.youtube.tv": ["YouTube"],
+    "org.smarttube.stable": ["SmartTube", "Smart Tube"],
+    "com.amazon.amazonvideo.livingroom": ["Prime Video", "Amazon Prime", "Amazon", "Prime"],
+    "com.plexapp.android": ["Plex"],
+    "org.jellyfin.androidtv": ["Jellyfin"],
+    "org.xbmc.kodi": ["Kodi"],
+    "org.schabi.newpipe": ["NewPipe", "New Pipe"],
+    "com.android.tv.settings": ["Settings", "Einstellungen"],
+    "com.conreo.couchytv": ["Home screen", "Launcher", "Startbildschirm"],
+    "com.tcl.tv": ["Live TV", "TV input", "Fernsehen"],
+    "com.disney.disneyplus": ["Disney+", "Disney Plus"],
+}
+TV_INSTALLED = [p for p in TV_APPS if p != "com.disney.disneyplus"]
+TV_HOME = "com.conreo.couchytv"
+TV_INPUTS = ["hdmi1", "hdmi2", "hdmi3", "hdmi4", "tv", "av"]
+TV_KEYS = ["up", "down", "left", "right", "ok", "back", "home", "menu", "settings", "info", "play_pause", "play",
+           "pause", "stop", "next", "previous", "rewind", "fast_forward", "volume_up", "volume_down", "mute",
+           "channel_up", "channel_down"]
+TV_VOLUME_STEP = 2  # one volume_up press, in percent (stream 3 range 0..50)
+
+
+def tv_attrs() -> dict:
+    """The TV's state as tv_control.py sees it. boot = how many script calls
+    right after switching it on still answer 'TV not reachable' (adb not up
+    yet); paired = HA's adb key accepted (else every call is refused)."""
+    return {"app": "Home screen", "input": None, "volume": 20, "muted": False, "playing": False,
+            "boot": 0, "boot_after_on": 0, "paired": True}
+
 
 def default_home(naming: str = "after") -> dict:
     """entity_id -> {state, attributes, name, area, aliases}"""
@@ -76,7 +110,7 @@ def default_home(naming: str = "after") -> dict:
         LIGHT2: {"state": "off", "name": "Apollo MTR-1 287af4 RGB Light", "area": None, "aliases": [],
                  "attributes": {"brightness_pct": 0}},
         "switch.tv": {"state": "off", "name": "TV", "area": "Living Room",
-                      "aliases": ["Fernseher", "television", "ทีวี"], "attributes": {}},
+                      "aliases": ["Fernseher", "television", "ทีวี"], "attributes": tv_attrs()},
         "switch.smartplug1": {"state": "on", "name": "TV Power Plug", "area": "Living Room", "aliases": [],
                               "attributes": {}},
         "sensor.apollo_air_1_89f118_sen55_temperature": {"state": "29.4", "name": "Temperature",
@@ -105,6 +139,7 @@ class MockHA:
     naming: str = "after"
     home: dict = field(default_factory=dict)
     calls: list = field(default_factory=list)  # (domain, service, data)
+    attempts: list = field(default_factory=list)  # tv_* script names as called, valid or not
 
     def __post_init__(self):
         if not self.home:
@@ -161,7 +196,12 @@ class MockHA:
                     elif not a.get("brightness_pct"):
                         a["brightness_pct"] = 100
             elif domain in ("switch", "homeassistant"):
+                was = e["state"]
                 e["state"] = "on" if service == "turn_on" else "off" if service == "turn_off" else e["state"]
+                if eid == "switch.tv" and was != "on" and e["state"] == "on":
+                    # the TV boots (adb comes up after `boot_after_on` calls)
+                    # and starts on its home screen
+                    a.update(app="Home screen", input=None, playing=False, boot=a.get("boot_after_on", 0))
             else:
                 raise ToolError(f"unknown service {domain}.{service}")
 
@@ -249,8 +289,7 @@ class MockHA:
         if tool == "llm__GetDateTime":
             return json.dumps({"date": "2026-12-14", "time": "12:00:00", "timezone": "Asia/Bangkok"})
         if tool.startswith("script__tv_"):
-            self.calls.append(("script", tool[len("script__"):], dict(args)))
-            return json.dumps({"result": "ok"})
+            return self.tv_script(tool[len("script__"):], args)
         if tool == "script__aircon_set" and self.naming == "after":
             return self.aircon_set(args)
         if tool.startswith("todo__"):
@@ -284,6 +323,120 @@ class MockHA:
             self.call_service("climate", "set_hvac_mode", {"entity_id": eid, "hvac_mode": mode})
         e = self.home[eid]
         return json.dumps({"result": {"state": e["state"], "temperature": e["attributes"].get("temperature")}})
+
+    # ------------------------------------------------- the TV's scripts
+    TV_FIELDS = {"tv_open_app": ({"app"}, {"app"}), "tv_close_app": ({"app"}, set()),
+                 "tv_switch_input": ({"input"}, {"input"}), "tv_press_key": ({"key", "times"}, {"key"}),
+                 "tv_set_volume": ({"volume"}, {"volume"}), "tv_status": (set(), set())}
+
+    def tv_script(self, script: str, args: dict) -> str:
+        """script.tv_* (home-assistant.nix): HA validates the fields, the
+        template cleans the text (app names: only [0-9A-Za-z .+-] survive),
+        shell_command runs tv_control.py, the script returns its JSON. HA's
+        MCP answers a script with a response as {"success", "result"}."""
+        if script not in self.TV_FIELDS:
+            raise ToolError(f"Unknown tool script__{script}")
+        allowed, required = self.TV_FIELDS[script]
+        self.attempts.append(script)  # every call, also the ones HA refuses (max_calls)
+        if set(args) - allowed:
+            raise ToolError(f"extra keys not allowed @ data['{sorted(set(args) - allowed)[0]}']")
+        if required - set(a for a in args if args[a] not in (None, "")):
+            raise ToolError(f"required key not provided @ data['{sorted(required)[0]}']")
+        if script == "tv_switch_input" and args["input"] not in TV_INPUTS:
+            raise ToolError(f"value must be one of {TV_INPUTS} for dictionary value @ data['input']")
+        if script == "tv_press_key":
+            if args["key"] not in TV_KEYS:
+                raise ToolError(f"value must be one of {TV_KEYS} for dictionary value @ data['key']")
+            if args.get("times") is not None and not 1 <= float(args["times"]) <= 20:
+                raise ToolError("value must be at most 20 for dictionary value @ data['times']")
+        if script == "tv_set_volume" and not 0 <= float(args["volume"]) <= 100:
+            raise ToolError("value must be at most 100 for dictionary value @ data['volume']")
+        self.calls.append(("script", script, dict(args)))
+        res = self.tv_control(script, args)
+        return json.dumps({"success": True, "result": res}, ensure_ascii=False)
+
+    def tv_control(self, script: str, args: dict) -> dict:
+        """tv_control.py's answers, same strings."""
+        e = self.home["switch.tv"]
+        a = e["attributes"]
+        if e["state"] != "on" or self.home["switch.smartplug1"]["state"] != "on":
+            return {"error": "TV not reachable (OSError: [Errno 113] No route to host)"}
+        if a.get("boot", 0) > 0:
+            a["boot"] -= 1
+            return {"error": "TV not reachable (TcpTimeoutException: Connecting to 192.168.8.204:5555 timed out)"}
+        if not a.get("paired", True):
+            return {"error": "TV does not accept this key yet (run tv-remote-pair with Dave at the TV)"}
+
+        def norm(t):
+            return "".join(ch for ch in str(t).lower() if ch.isascii() and ch.isalnum())
+
+        def label(p):
+            return TV_APPS[p][0]
+
+        def resolve(name):
+            name = "".join(ch for ch in str(name) if ch.isascii() and (ch.isalnum() or ch in " .+-")).strip()
+            if not name:
+                raise ToolError("say which app")
+            key = norm(name)
+            table = {norm(n): p for p, ns in TV_APPS.items() for n in ns}
+            if key in table and table[key] in TV_INSTALLED:
+                return table[key]
+            hits = sorted({p for p in TV_INSTALLED if key and key in norm(p)}
+                          | {p for n, p in table.items() if key and key in n and p in TV_INSTALLED})
+            if len(hits) == 1:
+                return hits[0]
+            raise ToolError(("ambiguous: " + ", ".join(label(p) for p in hits)) if hits else
+                            "no such app on the TV; installed: " + ", ".join(sorted(label(p) for p in TV_INSTALLED)))
+
+        pkg_of = {label(p): p for p in TV_APPS}
+        try:
+            if script == "tv_status":
+                r = {"app": a["app"], "package": pkg_of.get(a["app"]), "volume": a["volume"],
+                     "apps": sorted(label(p) for p in TV_INSTALLED)}
+                if a["app"] == "Live TV":
+                    r["input"] = a["input"]
+                return r
+            if script == "tv_open_app":
+                p = resolve(args["app"])
+                a.update(app=label(p), input=None, playing=p not in (TV_HOME, "com.android.tv.settings"))
+                return {"opened": label(p), "package": p}
+            if script == "tv_close_app":
+                p = resolve(args["app"]) if args.get("app") else pkg_of.get(a["app"])
+                if p and p not in ("com.tcl.tv", TV_HOME):
+                    if a["app"] == label(p):
+                        a.update(app="Home screen", playing=False)
+                    return {"closed": label(p), "package": p}
+                was = p
+                a.update(app="Home screen", playing=False, input=None)
+                return {"closed": None, "home": True, "was": was}
+            if script == "tv_switch_input":
+                a.update(app="Live TV", input=args["input"], playing=False)
+                return {"input": args["input"]}
+            if script == "tv_press_key":
+                k, n = args["key"], int(float(args.get("times") or 1))
+                for _ in range(n):
+                    if k in ("volume_up", "volume_down"):
+                        step = TV_VOLUME_STEP if k == "volume_up" else -TV_VOLUME_STEP
+                        a.update(volume=max(0, min(100, a["volume"] + step)), muted=False)
+                    elif k == "mute":
+                        a["muted"] = not a["muted"]
+                    elif k == "play_pause":
+                        a["playing"] = not a["playing"]
+                    elif k == "play":
+                        a["playing"] = True
+                    elif k in ("pause", "stop"):
+                        a["playing"] = False
+                    elif k == "home":
+                        a.update(app="Home screen", playing=False, input=None)
+                return {"key": k, "times": n}
+            if script == "tv_set_volume":
+                # tv_control.py sets round(v * top / 100) on stream 3 (0..50) and reads it back
+                top = 100 // TV_VOLUME_STEP
+                a.update(volume=round(round(int(float(args["volume"])) * top / 100) * 100 / top), muted=False)
+                return {"volume": a["volume"]}
+        except ToolError as err:  # tv_control's Refused: exit 0, JSON error
+            return {"error": str(err)}
+        return {"error": "unknown action"}
 
     def state(self, eid: str) -> dict:
         e = self.home[eid]

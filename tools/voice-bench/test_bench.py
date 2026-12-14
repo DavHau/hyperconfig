@@ -94,6 +94,66 @@ def test_aircon_set_semantics():
     assert "offline" in r["result"]["error"]
 
 
+def test_tv_scripts_semantics():
+    """The mock TV answers like tv_control.py (modules/nixos/tv-remote)."""
+    ha = m.MockHA()
+    r = json.loads(ha.mcp("script__tv_open_app", {"app": "Netflix"}))["result"]
+    assert "not reachable" in r["error"]  # off: adb unreachable, nothing opened
+    ha.mcp("intent__HassTurnOn", {"name": "TV"})
+    assert json.loads(ha.mcp("script__tv_open_app", {"app": "netflix"}))["result"]["opened"] == "Netflix"
+    assert ha.home["switch.tv"]["attributes"]["app"] == "Netflix"
+    r = json.loads(ha.mcp("script__tv_open_app", {"app": "ยูทูบ"}))["result"]  # HA's template strips Thai
+    assert r == {"error": "say which app"}
+    r = json.loads(ha.mcp("script__tv_open_app", {"app": "Disney Plus"}))["result"]
+    assert r["error"].startswith("no such app on the TV; installed: ") and "Netflix" in r["error"]
+    ha.mcp("script__tv_press_key", {"key": "volume_up", "times": 3})
+    assert ha.home["switch.tv"]["attributes"]["volume"] == 26
+    ha.mcp("script__tv_press_key", {"key": "play_pause"})
+    assert ha.home["switch.tv"]["attributes"]["playing"] is False
+    ha.mcp("script__tv_set_volume", {"volume": 25})  # read back through the 0..50 stream range
+    assert ha.home["switch.tv"]["attributes"]["volume"] == 24
+    ha.mcp("script__tv_set_volume", {"volume": 30})
+    ha.mcp("script__tv_switch_input", {"input": "hdmi1"})
+    st = json.loads(ha.mcp("script__tv_status", {}))["result"]
+    assert (st["app"], st["input"], st["volume"]) == ("Live TV", "hdmi1", 30)
+    ha.mcp("script__tv_close_app", {})
+    assert ha.home["switch.tv"]["attributes"]["app"] == "Home screen"
+    for bad in ({"key": "power"}, {"key": "volume_up", "times": 50}):
+        with pytest.raises(m.ToolError):
+            ha.mcp("script__tv_press_key", bad)
+    with pytest.raises(m.ToolError):
+        ha.mcp("script__tv_switch_input", {"input": "HDMI 1"})
+    assert ha.home["switch.smartplug1"]["state"] == "on"
+
+
+def test_tv_boots_after_turn_on():
+    ha = m.MockHA()
+    ha.home["switch.tv"]["attributes"]["boot_after_on"] = 1
+    ha.mcp("intent__HassTurnOn", {"name": "TV"})
+    assert "not reachable" in json.loads(ha.mcp("script__tv_open_app", {"app": "YouTube"}))["result"]["error"]
+    assert json.loads(ha.mcp("script__tv_open_app", {"app": "YouTube"}))["result"]["opened"] == "YouTube"
+
+
+def test_tv_case_checks():
+    ha = m.MockHA()
+    run.setup_home(ha, {"tv": {"state": "on", "app": "Netflix", "volume": 20}})
+    start = {d: run.dev_view(ha, d) for d in run.DEVICES}
+    traces = {d: [ha.home[e]["state"]] for d, e in run.DEVICES.items()}
+    ha.mcp("script__tv_press_key", {"key": "volume_up", "times": 3})
+    case = {"expect": {"tv": {"volume": ">20", "app": "Netflix"}, "max_calls": {"tv_press_key": 1},
+                       "unchanged": ["plug"], "reply_max": 10}}
+    assert run.verdict(case, ha, start, traces, ["Louder."], None) == []
+    case["expect"]["max_calls"] = {"tv_press_key": 0}
+    case["expect"]["tv"]["volume"] = "<=20"
+    fails = run.verdict(case, ha, start, traces, ["A very long answer."], None)
+    assert len(fails) == 3, fails
+    assert run.volume_ok(">20, <30", 26) and not run.volume_ok(">20, <30", 30)
+    with pytest.raises(m.ToolError):  # refused by HA, still an attempt
+        ha.mcp("script__tv_press_key", {"key": "power"})
+    case = {"expect": {"max_calls": {"tv_press_key": 1}}}
+    assert run.verdict(case, ha, start, traces, ["x"], None) == ["tv_press_key called 2 times (at most 1)"]
+
+
 def test_names_after_reset_are_distinct():
     ha = m.MockHA()
     assert ha.match("Aircon") == [m.AC]  # alias: the living-room unit only
@@ -254,6 +314,74 @@ def test_brain_failed_turn_leaves_no_half_and_unlocks():
         pass
     assert b.sessions["voice"].messages == []
     assert asyncio.run(b.turn("second")) == "fine"
+
+
+def test_brain_never_switches_the_tv_plug_unasked():
+    b, ha, llm = make_brain([
+        [("intent__HassTurnOff", {"name": "TV Power Plug", "domain": ["switch"]})], "ok",
+        [("intent__HassTurnOff", {"domain": ["switch"], "area": "Living Room"})], "ok",
+        [("intent__HassTurnOff", {"name": "TV Power Plug"})], "ok",
+    ])
+    ha.home["switch.tv"]["state"] = "on"
+    asyncio.run(b.turn("The TV is frozen, restart it."))
+    assert ha.home["switch.smartplug1"]["state"] == "on" and not ha.calls
+    assert "cuts the TV's power" in llm.seen[1][0][-1]["content"]
+    asyncio.run(b.turn("ทีวีค้าง รีสตาร์ทหน่อย"))
+    assert ha.home["switch.smartplug1"]["state"] == "on" and ha.home["switch.tv"]["state"] == "on"
+    asyncio.run(b.turn("Turn off the TV plug."))  # named: allowed
+    assert ha.home["switch.smartplug1"]["state"] == "off"
+
+
+def test_brain_tv_off_then_app():
+    """TV off: the script says 'not reachable' + a hint; after HassTurnOn the
+    brain retries the script while the TV boots (no model step per retry)."""
+    b, ha, llm = make_brain([
+        [("script__tv_open_app", {"app": "Netflix"})],
+        [("intent__HassTurnOn", {"name": "TV"})],
+        [("script__tv_open_app", {"app": "Netflix"})], "Netflix is on.",
+    ])
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+    b.sleep = sleep
+    ha.home["switch.tv"]["attributes"]["boot_after_on"] = 3
+    assert asyncio.run(b.turn("Open Netflix on the TV.")) == "Netflix is on."
+    assert ha.home["switch.tv"]["attributes"]["app"] == "Netflix" and slept == [1.0] * 3
+    assert "switch on \"TV\"" in llm.seen[1][0][-1]["content"]
+    assert ha.home["switch.smartplug1"]["state"] == "on"
+
+
+def test_brain_tv_boot_retry_is_bounded():
+    """A TV that never answers: the boot retry never runs past the turn's
+    deadline (tv_turn), however often the model switches the TV on."""
+    b, ha, llm = make_brain([
+        [("intent__HassTurnOn", {"name": "TV"})],
+        [("script__tv_open_app", {"app": "Netflix"})],
+        [("intent__HassTurnOn", {"name": "TV"})],
+        [("script__tv_open_app", {"app": "Netflix"})], "The TV does not answer.",
+    ])
+    now = [100.0]
+
+    async def sleep(s):
+        now[0] += s
+    b.sleep, b.monotonic = sleep, lambda: now[0]
+    ha.home["switch.tv"]["attributes"]["boot_after_on"] = 1000
+    assert asyncio.run(b.turn("Open Netflix on the TV.")) == "The TV does not answer."
+    assert now[0] - 100.0 <= b.tv_turn + 1
+    assert ha.home["switch.tv"]["attributes"]["app"] != "Netflix"
+
+
+def test_brain_tv_hints_on_script_errors():
+    b, ha, llm = make_brain([[("script__tv_open_app", {"app": "Disney Plus"})], "Not installed."])
+    ha.home["switch.tv"]["state"] = "on"
+    asyncio.run(b.turn("Open Disney Plus"))
+    assert "do not open another app" in llm.seen[1][0][-1]["content"]
+    b, ha, llm = make_brain([[("script__tv_open_app", {"app": "YouTube"})], "Needs approval."])
+    ha.home["switch.tv"].update(state="on")
+    ha.home["switch.tv"]["attributes"]["paired"] = False
+    asyncio.run(b.turn("Open YouTube"))
+    assert "do not retry" in llm.seen[1][0][-1]["content"]
 
 
 def test_strip_think_drops_written_tool_calls():

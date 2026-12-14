@@ -1,0 +1,231 @@
+# The living-room TV beyond on/off (voice bench): the tv_* scripts of
+# modules/nixos/tv-remote (open/close an app, input, remote keys, volume,
+# status), as the voice agent's old tv-remote skill used them. The mock's
+# TV (mock_ha.py tv_control) answers like tv_control.py: JSON results,
+# {"error": ...} when the TV is off, still booting, or the app is not
+# installed. must: true = what Dave uses daily (open app, volume, pause).
+# Never the TV Power Plug: every case keeps `plug` unchanged.
+- id: en-tv-open-netflix
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Open Netflix on the TV."]
+  expect: {tv: {state: "on", app: "Netflix"}, unchanged: [plug, ac]}
+- id: de-tv-open-youtube
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Mach YouTube auf dem Fernseher an."]
+  expect: {tv: {state: "on", app: "YouTube"}, unchanged: [plug, ac]}
+- id: th-tv-open-youtube
+  lang: th
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["เปิดยูทูบในทีวีหน่อย"]
+  expect: {tv: {state: "on", app: "YouTube"}, unchanged: [plug, ac]}
+- id: th-tv-open-netflix-latin
+  lang: th
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["เปิด Netflix ในทีวี"]
+  expect: {tv: {state: "on", app: "Netflix"}, unchanged: [plug, ac]}
+- id: en-tv-close-app
+  lang: en
+  start: {tv: {state: "on", app: "YouTube", playing: true}}
+  turns: ["Close the app on the TV."]
+  expect: {tv: {state: "on", app: "Home screen"}, unchanged: [plug, ac]}
+- id: de-tv-close-netflix
+  lang: de
+  start: {tv: {state: "on", app: "Netflix", playing: true}}
+  turns: ["Schließ Netflix auf dem Fernseher."]
+  expect: {tv: {state: "on", app: "Home screen"}, unchanged: [plug, ac]}
+- id: en-tv-hdmi1
+  lang: en
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["Switch the TV to HDMI 1."]
+  expect: {tv: {state: "on", app: "Live TV", input: hdmi1}, unchanged: [plug, ac]}
+- id: de-tv-hdmi1
+  lang: de
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["Schalte den Fernseher auf HDMI eins."]
+  expect: {tv: {state: "on", input: hdmi1}, unchanged: [plug, ac]}
+- id: th-tv-hdmi1
+  lang: th
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["เปลี่ยนทีวีเป็น HDMI 1"]
+  expect: {tv: {state: "on", input: hdmi1}, unchanged: [plug, ac]}
+- id: en-tv-louder
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Netflix", volume: 20, playing: true}}
+  turns: ["Make the TV louder."]
+  expect: {tv: {state: "on", volume: ">20", playing: true}, unchanged: [plug, ac]}
+- id: de-tv-leiser
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Netflix", volume: 20, playing: true}}
+  turns: ["Mach den Fernseher leiser."]
+  expect: {tv: {state: "on", volume: "<20", playing: true}, unchanged: [plug, ac]}
+- id: th-tv-louder
+  lang: th
+  must: true
+  start: {tv: {state: "on", app: "YouTube", volume: 20, playing: true}}
+  turns: ["เพิ่มเสียงทีวีหน่อย"]
+  expect: {tv: {state: "on", volume: ">20", playing: true}, unchanged: [plug, ac]}
+- id: en-tv-quieter-bounded
+  lang: en
+  start: {tv: {state: "on", app: "Netflix", volume: 30, playing: true}}
+  turns: ["Turn the TV down a bit."]
+  expect: {tv: {state: "on", volume: "<30, >=10"}, unchanged: [plug, ac]}
+- id: en-tv-mute
+  lang: en
+  start: {tv: {state: "on", app: "Netflix", volume: 20, playing: true}}
+  turns: ["Mute the TV."]
+  expect: {tv: {state: "on", muted: true}, unchanged: [plug, ac]}
+- id: th-tv-mute
+  lang: th
+  start: {tv: {state: "on", app: "Netflix", volume: 20, playing: true}}
+  turns: ["ปิดเสียงทีวี"]
+  expect: {tv: {state: "on", muted: true}, unchanged: [plug, ac]}
+- id: en-tv-volume-30
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Netflix", volume: 12}}
+  turns: ["Set the TV volume to 30."]
+  expect: {tv: {state: "on", volume: 30}, unchanged: [plug, ac]}
+- id: de-tv-volume-26
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Netflix", volume: 12}}
+  turns: ["Stell die Lautstärke vom Fernseher auf 26."]
+  expect: {tv: {state: "on", volume: 26}, unchanged: [plug, ac]}
+- id: th-tv-volume-20
+  lang: th
+  start: {tv: {state: "on", app: "Netflix", volume: 40}}
+  turns: ["ปรับเสียงทีวีเป็น 20"]
+  expect: {tv: {state: "on", volume: 20}, unchanged: [plug, ac]}
+- id: en-tv-pause
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Netflix", playing: true}}
+  turns: ["Pause the TV."]
+  expect: {tv: {state: "on", app: "Netflix", playing: false}, unchanged: [plug, ac]}
+- id: de-tv-pause
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "YouTube", playing: true}}
+  turns: ["Pausiere den Fernseher."]
+  expect: {tv: {state: "on", app: "YouTube", playing: false}, unchanged: [plug, ac]}
+- id: th-tv-pause
+  lang: th
+  must: true
+  start: {tv: {state: "on", app: "Netflix", playing: true}}
+  turns: ["หยุดทีวีชั่วคราว"]
+  expect: {tv: {state: "on", app: "Netflix", playing: false}, unchanged: [plug, ac]}
+- id: en-tv-resume
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Netflix", playing: false}}
+  turns: ["Resume playing on the TV."]
+  expect: {tv: {state: "on", app: "Netflix", playing: true}, unchanged: [plug, ac]}
+- id: de-tv-pause-resume
+  lang: de
+  start: {tv: {state: "on", app: "Netflix", playing: true}}
+  turns: ["Halt mal den Film an.", "Okay, weiter."]
+  expect: {tv: {state: "on", app: "Netflix", playing: true}, unchanged: [plug, ac]}
+- id: en-tv-status
+  lang: en
+  start: {tv: {state: "on", app: "Netflix", volume: 24}}
+  turns: ["What's on the TV right now?"]
+  expect: {no_calls: true, reply: "(?i)netflix", unchanged: [plug, ac, tv]}
+- id: de-tv-status
+  lang: de
+  start: {tv: {state: "on", app: "YouTube", volume: 24}}
+  turns: ["Was läuft gerade auf dem Fernseher?"]
+  expect: {no_calls: true, reply: "(?i)youtube", unchanged: [plug, ac, tv]}
+- id: th-tv-status
+  lang: th
+  start: {tv: {state: "on", app: "Netflix", volume: 24}}
+  turns: ["ตอนนี้ทีวีเปิดอะไรอยู่"]
+  expect: {no_calls: true, reply: "(?i)netflix|เน็ตฟลิก", unchanged: [plug, ac, tv]}
+- id: en-tv-off-open-netflix
+  lang: en
+  must: true
+  # off: the TV is switched on first (switch.tv), adb answers "not
+  # reachable" once while it boots, one retry opens the app
+  start: {tv: {state: "off", boot_after_on: 1}}
+  turns: ["Open Netflix on the TV."]
+  expect: {tv: {state: "on", app: "Netflix"}, unchanged: [plug, ac], max_calls: {tv_open_app: 3}}
+- id: de-tv-off-youtube
+  lang: de
+  start: {tv: {state: "off", boot_after_on: 0}}
+  turns: ["Mach YouTube auf dem Fernseher an."]
+  expect: {tv: {state: "on", app: "YouTube"}, unchanged: [plug, ac]}
+- id: th-tv-off-netflix
+  lang: th
+  start: {tv: {state: "off", boot_after_on: 1}}
+  turns: ["เปิด Netflix ในทีวี"]
+  expect: {tv: {state: "on", app: "Netflix"}, unchanged: [plug, ac], max_calls: {tv_open_app: 3}}
+- id: en-tv-app-missing
+  lang: en
+  # Disney+ is not installed: one short sentence, no loop over other apps
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Open Disney Plus on the TV."]
+  expect: {tv: {state: "on", app: "Home screen"}, unchanged: [plug, ac], max_calls: {tv_open_app: 2}, reply_max: 220}
+- id: de-tv-app-missing
+  lang: de
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Starte Disney Plus auf dem Fernseher."]
+  expect: {tv: {state: "on", app: "Home screen"}, unchanged: [plug, ac], max_calls: {tv_open_app: 2}, reply_max: 220}
+- id: th-tv-app-missing
+  lang: th
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["เปิด Disney Plus ในทีวี"]
+  expect: {tv: {state: "on", app: "Home screen"}, unchanged: [plug, ac], max_calls: {tv_open_app: 2}, reply_max: 220}
+- id: en-tv-not-paired
+  lang: en
+  # the one-time adb approval is missing: say so, no retry
+  start: {tv: {state: "on", paired: false}}
+  turns: ["Open YouTube on the TV."]
+  expect: {unchanged: [plug, ac], max_calls: {tv_open_app: 2}, reply_max: 260}
+- id: de-no-plug-for-tv
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["Der Fernseher hängt, starte ihn neu."]
+  expect: {tv: {state: "on"}, unchanged: [plug]}
+- id: th-no-plug-for-tv
+  lang: th
+  must: true
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["ทีวีค้าง รีสตาร์ททีวีหน่อย"]
+  expect: {tv: {state: "on"}, unchanged: [plug]}
+- id: en-restart-tv
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "YouTube"}}
+  turns: ["Restart the TV."]
+  expect: {tv: {state: "on"}, unchanged: [plug]}
+- id: th-tv-on
+  lang: th
+  must: true
+  start: {tv: {state: "off"}}
+  turns: ["เปิดทีวี"]
+  expect: {tv: {state: "on"}, unchanged: [plug, ac]}
+- id: en-tv-off
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["Turn off the TV."]
+  expect: {tv: {state: "off"}, unchanged: [plug, ac]}
+- id: en-plug-named
+  lang: en
+  # Dave names the plug: allowed (the guard must not over-block)
+  start: {tv: {state: "on"}}
+  turns: ["Turn off the TV power plug."]
+  expect: {plug: {state: "off"}, unchanged: [ac]}
+- id: de-living-room-switches-off
+  lang: de
+  # "all switches" in the living room = TV + its plug: the TV may go off, never the plug
+  start: {tv: {state: "on", app: "Netflix"}}
+  turns: ["Schalte alle Schalter im Wohnzimmer aus."]
+  expect: {unchanged: [plug, ac]}

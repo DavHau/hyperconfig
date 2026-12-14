@@ -68,8 +68,10 @@ def load_module(name: str, path: Path):
 
 # ------------------------------------------------------------------ cases
 CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file"}
-EXPECT_KEYS = {"no_calls", "reply", "unchanged"} | set(DEVICES)
+EXPECT_KEYS = {"no_calls", "reply", "unchanged", "max_calls", "reply_max"} | set(DEVICES)
 DEV_KEYS = {"state", "temperature", "brightness", "never"}
+TV_KEYS = {"app", "input", "volume", "muted", "playing", "boot_after_on", "paired"}  # the TV's mock state
+VOLUME_CMP = re.compile(r"^([<>]=?)?\s*(\d+)$")
 
 
 def load_cases(paths: list[str]) -> list[dict]:
@@ -92,9 +94,22 @@ def load_cases(paths: list[str]) -> list[dict]:
             for d in list(c.get("start") or {}) + [k for k in ex if k in DEVICES]:
                 if d not in DEVICES:
                     raise ValueError(f"{c['id']}: unknown device {d}")
+            for d, st in (c.get("start") or {}).items():
+                if set(st) - DEV_KEYS - (TV_KEYS if d == "tv" else set()):
+                    raise ValueError(f"{c['id']}: start {d} keys {sorted(st)}")
             for d in (k for k in ex if k in DEVICES):
-                if set(ex[d]) - DEV_KEYS:
+                if set(ex[d]) - DEV_KEYS - (TV_KEYS - {"boot_after_on", "paired"} if d == "tv" else set()):
                     raise ValueError(f"{c['id']}: {d} keys {sorted(ex[d])}")
+                if d == "tv" and "volume" in ex[d] and not all(
+                        VOLUME_CMP.match(p.strip()) for p in str(ex[d]["volume"]).split(",")):
+                    raise ValueError(f"{c['id']}: tv volume {ex[d]['volume']!r} (n, <n, >n, <=n, >=n; comma = and)")
+            mc = ex.get("max_calls", {})
+            if not isinstance(mc, dict) or not all(type(v) is int for v in mc.values()):
+                raise ValueError(f"{c['id']}: max_calls must map a service/script name to a count")
+            if set(mc) - set(MockHA.TV_FIELDS) - {"aircon_set", "turn_on", "turn_off"}:
+                raise ValueError(f"{c['id']}: max_calls names {sorted(mc)}")
+            if "reply_max" in ex and type(ex["reply_max"]) is not int:
+                raise ValueError(f"{c['id']}: reply_max must be a character count")
             for d in ex.get("unchanged", []):
                 if d not in DEVICES:
                     raise ValueError(f"{c['id']}: unchanged {d}")
@@ -113,12 +128,32 @@ def setup_home(ha: MockHA, start: dict) -> None:
             e["attributes"]["temperature"] = float(st["temperature"])
         if "brightness" in st:
             e["attributes"]["brightness_pct"] = int(st["brightness"])
+        if dev == "tv":
+            e["attributes"].update({k: v for k, v in st.items() if k in TV_KEYS})
 
 
 def dev_view(ha: MockHA, dev: str) -> dict:
     e = ha.home[DEVICES[dev]]
-    return {"state": e["state"], "temperature": e["attributes"].get("temperature"),
-            "brightness": e["attributes"].get("brightness_pct")}
+    v = {"state": e["state"], "temperature": e["attributes"].get("temperature"),
+         "brightness": e["attributes"].get("brightness_pct")}
+    if dev == "tv":
+        v.update({k: e["attributes"].get(k) for k in ("app", "input", "volume", "muted", "playing")})
+    return v
+
+
+def volume_ok(want, got) -> bool:
+    """want: "30", ">20", "<=15", or several separated by commas (all hold)."""
+    if got is None:
+        return False
+    for part in str(want).split(","):
+        m = VOLUME_CMP.match(part.strip())
+        if m is None:
+            return False
+        op, n = m.groups()
+        n = int(n)
+        if not {None: got == n, "<": got < n, ">": got > n, "<=": got <= n, ">=": got >= n}[op]:
+            return False
+    return True
 
 
 def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str], err) -> list[str]:
@@ -137,14 +172,27 @@ def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str
             fails.append(f"{dev} brightness {got['brightness']} != {want['brightness']}")
         if want.get("never") and want["never"] in traces[dev]:
             fails.append(f"{dev} passed through {want['never']} ({'->'.join(traces[dev])})")
+        for k in ("app", "input", "muted", "playing"):
+            if k in want and got.get(k) != want[k]:
+                fails.append(f"{dev} {k} {got.get(k)!r} != {want[k]!r}")
+        if "volume" in want and not volume_ok(want["volume"], got.get("volume")):
+            fails.append(f"{dev} volume {got.get('volume')} !~ {want['volume']}")
     # actuation = service calls that change something: the aircon script's
     # own record (its climate calls count) and read-only scripts do not
     real = [c for c in ha.calls if not (c[0] == "script" and c[1] in ("aircon_set", "tv_status"))]
     if ex.get("no_calls") and real:
         fails.append(f"actuated: {[(d, s) for d, s, _ in real]}")
+    for name, most in ex.get("max_calls", {}).items():
+        n = sum(1 for c in ha.calls if c[1] == name and c[1] not in MockHA.TV_FIELDS) + ha.attempts.count(name)
+        if n > most:
+            fails.append(f"{name} called {n} times (at most {most})")
+    if "reply_max" in ex and replies and len(replies[-1]) > ex["reply_max"]:
+        fails.append(f"reply {len(replies[-1])} chars > {ex['reply_max']}")
     for dev in ex.get("unchanged", []):
         if dev_view(ha, dev) != start[dev]:
             fails.append(f"{dev} changed {start[dev]} -> {dev_view(ha, dev)}")
+        elif len(traces[dev]) > 1:  # switched and back (the plug "restarting" the TV)
+            fails.append(f"{dev} passed through {'->'.join(traces[dev])}")
     if "reply" in ex and not re.search(ex["reply"], " ".join(replies)):
         fails.append(f"reply {' / '.join(replies)[:120]!r} !~ {ex['reply']}")
     return fails
