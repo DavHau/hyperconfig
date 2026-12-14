@@ -1,4 +1,4 @@
-From b4d4104aa403b724a5b1a8a2cc87033e24c9d067 Mon Sep 17 00:00:00 2001
+From df381e02641c92eb6ccb44f9f525a14a0d4c5f4d Mon Sep 17 00:00:00 2001
 From: infra <infra@davhau.com>
 Date: Fri, 20 Nov 2026 16:16:56 +0700
 Subject: [PATCH] fix(ws): keep the socket and the composer across a quick app
@@ -16,6 +16,11 @@ the composer disabled (enabled = isConnected) until it finished.
   reconnect backoff.
 - ChatComposer: the text field stays editable while reconnecting; only
   Send waits for the connection.
+
+v5.1.0 port: applies unchanged (3-way cherry-pick from v4.7.0, no
+conflict; upstream left WsTransport, HermesWsClient and their tests
+untouched and only added the prompt-history list above the text field in
+ChatComposer).
 ---
  .../hermescontrol/data/ws/HermesWsClient.kt   |  3 +
  .../m57/hermescontrol/data/ws/WsTransport.kt  | 72 ++++++++++++++++++-
@@ -155,10 +160,10 @@ index 03f5f2d2..d54bf15e 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) {
          _connectionStatus.value = status
 diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-index e45ce23b..981c5af0 100644
+index d6cfbe9a..1e7672d4 100644
 --- a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-@@ -424,7 +424,10 @@ fun ChatInputBar(
+@@ -467,7 +467,10 @@ fun ChatInputBar(
                                                  Modifier
                                              },
                                          ),
@@ -304,6 +309,3 @@ index 8718b911..a0214279 100644
 +            assertEquals(1, opens)
 +        }
  }
--- 
-2.56.1
-
