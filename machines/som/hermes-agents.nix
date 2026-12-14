@@ -213,6 +213,9 @@ in
 
       adam = {
         description = "adam - hermes agent, read-only vault consumer";
+        # adam's own Conduit push plugin (installed by him in his home's
+        # plugins/), enabled on his request (2026-12-14) for the phone app
+        settings.plugins.enabled = [ "conduit_push" ];
         sshKeys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICwDM+8310VQgkMpUu1Oz+ihDBBfCZ/akKMmUIPLgevR adambartnik@Adams-MacBook-Pro-2"
         ];
