@@ -44,7 +44,7 @@ echo "no login:    $(code -X PROPFIND "$url")  (want 401)"
 echo "wrong login: $(code -X PROPFIND -u "$acct:wrongwrongwrongwrong" "$url")  (want 401)"
 echo "plain http:  $(code -X PROPFIND "${url/https/http}")  (want 400)"
 curl -s "${auth[@]}" -X PROPFIND -H 'Depth: 1' -o "$tmp/root" -w 'PROPFIND /webdav/: %{http_code}\n' "$url"
-mapfile -t dirs < <(grep -o '<href>[^<]*</href>' "$tmp/root" | sed 's/<[^>]*>//g' | tail -n +2)
+mapfile -t dirs < <(grep -o -E '<(\w+:)?href[^>]*>[^<]*<' "$tmp/root" | sed -E 's/<[^>]*>//; s/<$//' | tail -n +2)
 echo "films (folders): ${#dirs[@]}"
 [ "${#dirs[@]}" -gt 0 ] || { echo "FAIL: empty vault listing"; exit 1; }
 # the biggest file of the first folder that has one
@@ -55,9 +55,9 @@ for d in "${dirs[@]}"; do
 import re, sys
 x = open(sys.argv[1]).read()
 r = []
-for m in re.finditer(r"<response>(.*?)</response>", x, re.S):
-    h = re.search(r"<href>([^<]*)</href>", m.group(1)).group(1)
-    n = re.search(r"<getcontentlength>(\d+)</getcontentlength>", m.group(1))
+for m in re.finditer(r"<(?:\w+:)?response\b[^>]*>(.*?)</(?:\w+:)?response>", x, re.S):
+    h = re.search(r"<(?:\w+:)?href\b[^>]*>([^<]*)<", m.group(1)).group(1)
+    n = re.search(r"<(?:\w+:)?getcontentlength\b[^>]*>(\d+)<", m.group(1))
     if n:
         r.append((int(n.group(1)), h))
 if r:
@@ -75,7 +75,7 @@ curl -s "${auth[@]}" -r "$mid-$((mid + 1048575))" -o /dev/null -w 'Range middle:
 echo "PUT:         $(code "${auth[@]}" -X PUT --data x "${url}x.txt")  (want 403)"
 echo "DELETE:      $(code "${auth[@]}" -X DELETE "https://tv.davhau.com$href")  (want 403)"
 if command -v nix >/dev/null; then
-  rclone=$(nix build --no-link --print-out-paths nixpkgs#rclone)/bin/rclone
+  rclone=$(nix build --no-link --print-out-paths nixpkgs#rclone.out)/bin/rclone
   # the password through the environment, never on a command line
   RCLONE_WEBDAV_PASS=$("$rclone" obscure - < "$tmp/pw")
   export RCLONE_WEBDAV_PASS RCLONE_WEBDAV_URL=$url RCLONE_WEBDAV_USER=$acct
