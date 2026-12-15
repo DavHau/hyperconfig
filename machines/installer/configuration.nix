@@ -66,9 +66,26 @@
     })
   ];
 
-  image.modules.kexecTarball = {config, ...}: {
+  image.modules.kexecTarball = {config, pkgs, ...}: {
     imports = [ inputs.nixos-images.nixosModules.kexec-installer ];
     system.build.image = lib.mkForce config.system.build.kexecInstallerTarball;
+
+    # nixpkgs (5845f988..72a34294) gave make-initrd-ng.nix a `symlinks ? { }` argument,
+    # but makeInitrdNG is a bare callPackage, so callers that don't pass it
+    # (netboot.nix's netbootRamdisk) get pkgs.symlinks, the package, and
+    # make-initrd-ng rejects the JSON. Same ramdisk as netboot.nix, with the
+    # argument given; drop once nixpkgs passes it there itself.
+    system.build.netbootRamdisk = lib.mkForce (pkgs.makeInitrdNG {
+      inherit (config.boot.initrd) compressor compressorArgs;
+      prepend = [ "${config.system.build.initialRamdisk}/initrd" ];
+      contents = [
+        {
+          source = config.system.build.squashfsStore;
+          target = "/nix-store.squashfs";
+        }
+      ];
+      symlinks = { };
+    });
 
     # needed to prevent conflict in module eval
     systemd.network.networks."99-ethernet-default-dhcp".networkConfig.MulticastDNS = true;
