@@ -633,6 +633,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/clan-system.nix — packages.clan-system: the `clan` every flake app and tool that shells out to clan runs (./apps.site-routers-apply.nix,…
 - modules/flake-parts/clan-tests.nix — Clan service tests, exposed as checks.<system>.<name> via clan-core's test harness (container tests;
 - modules/flake-parts/clan-unlock.nix — packages.clan-unlock (../../tools/clan-unlock):
+- modules/flake-parts/dub-bench.nix — `nix run .#dub-bench -- <run/adopt/audit/accent-cal/validate/compare-markers> ...`:
 - modules/flake-parts/fleet-ssh.nix — packages.fleet-ssh: the `ssh` the flake apps that log in to non-clan devices put on PATH (./apps.site-routers-apply.nix…
 - modules/flake-parts/headwind-mdm.nix — packages.headwind-mdm-agent-apk:
 - modules/flake-parts/hermes-onboard.nix — -
@@ -765,6 +766,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### tools/clan-unlock
 - tools/clan-unlock/clan-unlock.sh — - <- tools/clan-unlock/default.nix
 - tools/clan-unlock/default.nix — clan-unlock <machine>: feed a machine waiting for its disk passphrase, over ssh into its initrd. Where it is, which pas… <- modules/flake-parts/clan-unlock.nix
+### tools/dub-bench
+- tools/dub-bench/default.nix — dub-bench (./README.md): the real dubbing stages on a reference section outside dubd, and the per-line audit of the res… <- modules/flake-parts/dub-bench.nix
 ### tools/hermes-onboard
 - tools/hermes-onboard/default.nix — - <- modules/flake-parts/hermes-onboard.nix
 - tools/hermes-onboard/hermes-onboard.sh — hermes-onboard <machine> <agent> [account] <- tools/hermes-onboard/default.nix
