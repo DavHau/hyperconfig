@@ -146,22 +146,146 @@ def error_rate(ref, hyp, lang):
     return _edit(r, h) / max(1, len(r))
 
 
+# ---- voice anchors (recipe A) ---------------------------------------------------
+# One clean reference per character for every line of that character (the
+# line's own clip changes per line and carries its English prosody into the
+# take: accent and tone jumped from line to line). Picked once per job from
+# the character's longest, least noisy lines at their usual loudness
+# (shouted or whispered lines make a skewed voice), 8-15 s together.
+ANCHOR_MIN_S, ANCHOR_TARGET_S, ANCHOR_MAX_S = 8.0, 11.0, 15.0
+ANCHOR_SEG_MIN, ANCHOR_SEG_MAX = 1.2, 12.0
+
+# A neutral sentence per target language, spoken once per character with the
+# English anchor as reference; the take with the least English accent becomes
+# the reference of all later lines (two-step anchor: the accent is removed
+# at the source, not line by line).
+ANCHOR_TEXT = {
+    "de": "Ich habe heute lange darüber nachgedacht, und am Ende ist die Antwort ganz einfach. "
+          "Wir machen es Schritt für Schritt, in aller Ruhe.",
+    "th": "เรื่องนี้คิดมาทั้งวันแล้ว และคำตอบก็ง่ายกว่าที่คิดไว้มาก ค่อย ๆ ทำไปทีละขั้นก็พอ",
+}
+ACCENT_BAD = 0.5   # P(source language) of a take at or above which it counts as accented
+
+
+def anchor_score(c, median_db):
+    """Quality of an anchor candidate {dur, rms_db, floor_db}: long enough
+    to carry the voice, clean (stem noise floor far below the speech:
+    little music or effects left in the vocals stem), at the character's
+    median loudness (neutral energy). Higher is better."""
+    snr = c["rms_db"] - c["floor_db"]
+    return (2.0 * min(c["dur"], 5.0) / 5.0 + min(max(snr, 0.0), 40.0) / 20.0
+            - abs(c["rms_db"] - median_db) / 4.0 - (0.5 if c.get("central", 1.0) < 0.5 else 0.0))
+
+
+def anchor_pick(cands, target=ANCHOR_TARGET_S, cap=ANCHOR_MAX_S):
+    """Candidates [{key, dur, rms_db, floor_db, ...}] of one character ->
+    the chosen ones (best first until `target` s, never beyond `cap`).
+    Segments outside [ANCHOR_SEG_MIN, ANCHOR_SEG_MAX] s are skipped; a
+    character with only shorter lines gets its longest few."""
+    if not cands:
+        return []
+    # longer lines are never cut: the clip's transcript must match it (VoxCPM2
+    # continues the reference audio after its text)
+    ok = [c for c in cands if ANCHOR_SEG_MIN <= c["dur"] <= ANCHOR_SEG_MAX] or \
+        sorted((c for c in cands if c["dur"] <= ANCHOR_SEG_MAX), key=lambda c: -c["dur"])[:4]
+    if not ok:
+        return []
+    dbs = sorted(c["rms_db"] for c in ok)
+    med = dbs[len(dbs) // 2]
+    out, tot = [], 0.0
+    for c in sorted(ok, key=lambda c: -anchor_score(c, med)):
+        if tot >= target:
+            break
+        d = min(c["dur"], ANCHOR_SEG_MAX)
+        if tot + d > cap and out:
+            continue
+        out.append(c)
+        tot += d
+    return out
+
+
+def anchor_total(chosen):
+    return sum(min(c["dur"], ANCHOR_SEG_MAX) for c in chosen)
+
+
+def anchor_take_key(t):
+    """Sort key of a candidate German/Thai anchor take {cer, sim, p_src}:
+    intelligible, then without source-language accent, then like the actor."""
+    p = t.get("p_src")
+    return (min(3, int(t["cer"] / CER_BUCKET)), 0 if p is None else round(p, 1), -t["sim"])
+
+
+def model_choice(per_model, min_lines=4):
+    """{model: [line scores (line_score) of that model's best take per
+    line]} of one character -> the model to use for all its lines, or None
+    (both models not yet heard on `min_lines` lines). Lower mean wins."""
+    n = min((len(v) for v in per_model.values()), default=0)
+    if len(per_model) < 2 or n < min_lines:
+        return None
+    return min(sorted(per_model), key=lambda m: sum(per_model[m]) / max(1, len(per_model[m])))
+
+
+def line_score(t):
+    """Score of a model's best take on one line (lower is better): CER
+    bucket first, accent (P(source)), voice similarity."""
+    if t is None:
+        return 3.0
+    return min(3, int(t["cer"] / CER_BUCKET)) + 1.5 * (t.get("p_src") or 0.0) - (t.get("sim") or 0.0)
+
+
+def gain_target(orig_rms, speaker_median_rms, floor_db=10.0):
+    """RMS the dubbed line is matched to: the original line's, but never
+    more than `floor_db` below the character's median (a line the
+    separation left weak in the vocals stem was dubbed inaudibly quiet)."""
+    return max(orig_rms, speaker_median_rms * 10 ** (-floor_db / 20))
+
+
+def min_duration(n_syllables):
+    """Shortest duration (s) worth asking OmniVoice for: a slot of 0.2 s
+    gave empty takes for "Hi." and the line went missing. ~0.16 s per
+    syllable (the fastest the rubberband fit can make of 5 syl/s) + 0.15."""
+    return 0.15 + 0.16 * max(1, n_syllables)
+
+
 def tempo(raw_s, target_s):
     """Rubberband tempo factor that fits a take into its slot, clamped."""
     f = raw_s / max(0.2, target_s)
     return min(TEMPO_MAX, max(TEMPO_MIN, f))
 
 
-def take_key(t, target_s):
-    """Sort key of a scored take {cer, sim, raw_s}: lower is better."""
+def take_key(t, target_s, accent=False):
+    """Sort key of a scored take {cer, sim, raw_s[, p_src]}: lower is
+    better. With `accent`, a take that sounds like the source language
+    (P(source) >= ACCENT_BAD) loses to one that doesn't within the same
+    error bucket and fit."""
     over = 1 if t["raw_s"] / max(0.2, target_s) > OVERRUN_PICK else 0
-    return (min(3, int(t["cer"] / CER_BUCKET)), over, -t["sim"])
+    if not accent:
+        return (min(3, int(t["cer"] / CER_BUCKET)), over, -t["sim"])
+    p = t.get("p_src")
+    bad = 1 if p is not None and p >= ACCENT_BAD else 0
+    sim = t["sim"] if t.get("sim_anchor") is None else 0.5 * (t["sim"] + t["sim_anchor"])
+    return (min(3, int(t["cer"] / CER_BUCKET)), over, bad, -(sim - 0.3 * (p or 0.0)))
 
 
-def pick(takes, target_s):
-    """The best scored take of a line, or None."""
+def pick(takes, target_s, accent=False, model=None):
+    """The best scored take of a line, or None. `model`: the character's
+    model; its takes win unless none of them is intelligible (CER bucket
+    0-1) while another model's is."""
     ok = [t for t in takes if t.get("cer") is not None]
-    return min(ok, key=lambda t: take_key(t, target_s)) if ok else None
+    if not ok:
+        return None
+    if model:
+        mine = [t for t in ok if t.get("model") == model]
+        good = [t for t in mine if t["cer"] < 2 * CER_BUCKET]
+        if good or (mine and not any(t["cer"] < 2 * CER_BUCKET for t in ok)):
+            ok = mine
+    return min(ok, key=lambda t: take_key(t, target_s, accent))
+
+
+def needs_retry(best):
+    """A line without an intelligible take (none at all, or CER >= 45 %):
+    worth one extra round of takes before it is given up."""
+    return best is None or best["cer"] >= 3 * CER_BUCKET
 
 
 def shrink_request(line, best, round_no):

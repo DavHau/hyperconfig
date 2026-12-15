@@ -302,11 +302,48 @@ def transcribe(vocals, cache, out):
 
 # ---- qa -------------------------------------------------------------------------
 
+def lid_scorer(am, ap, torch):
+    """P(source language) of a clip from Qwen3-ASR's own language token
+    (the model writes `language <NAME><asr_text>` when not forced): the
+    teacher-forced log-likelihood of each candidate header, softmaxed over
+    the candidates. An accent proxy with the model already on the card."""
+    tok = ap.tokenizer
+    cache = {}
+
+    def ids(name):
+        if name not in cache:
+            cache[name] = tok(f"language {name}<asr_text>", add_special_tokens=False, return_tensors="pt").input_ids
+        return cache[name]
+
+    def p_first(a16, names):
+        xx = ap.apply_transcription_request(audio=a16, language=None).to("cuda", torch.bfloat16)
+        base = xx["input_ids"]
+        lls = []
+        for n in names:
+            c = ids(n).to(base.device)
+            inp = dict(xx)
+            inp["input_ids"] = torch.cat([base, c], 1)
+            if "attention_mask" in xx:
+                inp["attention_mask"] = torch.cat([xx["attention_mask"], torch.ones_like(c)], 1)
+            with torch.inference_mode():
+                lo = am(**inp).logits[0, base.shape[1] - 1:-1].float().log_softmax(-1)
+            lls.append(float(lo.gather(1, c[0][:, None]).sum()))
+        m = max(lls)
+        ex = [np.exp(x - m) for x in lls]
+        return ex[0] / sum(ex)
+    return p_first
+
+
 def qa(jobs_path):
     """Score voice takes: trim, fit to the slot (rubberband, tempo clamped
     0.8-1.25), back-transcribe in the target language (Qwen3-ASR), error
     rate against the text, WavLM-ECAPA similarity to the actor's original
-    line. jobs: {lang, vocals, takes: [{take, fit, score, text, start, end}]}."""
+    line. jobs: {lang, vocals, [lid: [source, target]], takes: [{take, fit,
+    score, text, start, end, [sim_ref], [meta]}]}: `lid` adds p_src (the
+    take's probability of sounding like the source language: accent),
+    `sim_ref` a second similarity (sim_anchor) to that clip (the
+    character's anchor; a take without start/end is scored against it
+    only), `meta` is copied into the score."""
     torch = torch_setup()
     from transformers import AutoModelForMultimodalLM, AutoProcessor
     J = jload(jobs_path)
@@ -319,18 +356,25 @@ def qa(jobs_path):
     E = embedder()
     lang = J["lang"]
     lname = plan.LANG_NAMES.get(lang, lang)
-    sp, ssr = audio.read_mono(J["vocals"])
-    orig = {}
+    lid = J.get("lid")
+    p_src = lid_scorer(am, ap, torch) if lid else None
+    sp, ssr = audio.read_mono(J["vocals"]) if J.get("vocals") else (None, None)
+    orig, refs = {}, {}
     for n, t in enumerate(todo):
-        key = (t["start"], t["end"])
-        if key not in orig:
+        key = (t.get("start"), t.get("end"))
+        if key not in orig and key[0] is not None and sp is not None:
             orig[key] = embed(E, audio.resample(sp[int(t["start"] * ssr):int(t["end"] * ssr)], ssr, 16000))
+        sr_path = t.get("sim_ref")
+        if sr_path and sr_path not in refs:
+            w, wsr = audio.read_mono(sr_path)
+            refs[sr_path] = embed(E, audio.resample(w, wsr, 16000))
         a, sr = sf.read(t["take"], dtype="float32", always_2d=True)
         a = audio.trim(a.mean(1), sr)
-        rec = dict(raw_s=round(len(a) / sr, 3), cer=None, sim=None, text=t["text"])
+        rec = dict(raw_s=round(len(a) / sr, 3), cer=None, sim=None, text=t["text"], **(t.get("meta") or {}))
         if len(a) >= 0.1 * sr:
             a48 = audio.resample(a, sr, 48000)
-            f = plan.tempo(len(a48) / 48000, t["end"] - t["start"])
+            slot = (t["end"] - t["start"]) if key[0] is not None else len(a48) / 48000
+            f = plan.tempo(len(a48) / 48000, slot)
             fit = audio.stretch(a48, 48000, f)
             audio.write_atomic(t["fit"], fit, 48000, subtype="PCM_24")
             a16 = audio.resample(fit, 48000, 16000)
@@ -338,9 +382,16 @@ def qa(jobs_path):
             with torch.inference_mode():
                 o = am.generate(**xx, max_new_tokens=256, do_sample=False)
             hyp = ap.decode(o[:, xx["input_ids"].shape[1]:], return_format="transcription_only")[0].strip()
+            e = embed(E, a16)
+            sa = round(float(np.dot(e, refs[sr_path])), 4) if sr_path else None
             rec.update(tempo=round(f, 3), fit_s=round(len(fit) / 48000, 3), hyp=hyp,
                        cer=round(plan.error_rate(t["text"], hyp, lang), 4),
-                       sim=round(float(np.dot(embed(E, a16), orig[key])), 4))
+                       sim=round(float(np.dot(e, orig[key])), 4) if key in orig else sa)
+            if sr_path:
+                rec["sim_anchor"] = sa
+            if p_src:
+                names = [plan.LANG_NAMES.get(x, x) for x in lid]
+                rec["p_src"] = round(float(p_src(a16, names)), 4)
         jsave(t["score"], rec)
         if n % 10 == 9 or n == len(todo) - 1:
             progress((n + 1) / len(todo), f"checked {n + 1}/{len(todo)} takes")

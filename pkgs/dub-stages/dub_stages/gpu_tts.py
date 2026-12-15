@@ -5,7 +5,9 @@ stem is the clone reference (./plan.py ref_lines). One model per process
 (the card holds one at a time); every finished take is a file, so a
 stopped run resumes.
 Usage: python -m dub_stages.gpu_tts <omni|vox> <jobs.json>
-jobs: {lang, takes: [{out, text, ref, ref_text, duration, seed}]}"""
+jobs: {lang, takes: [{out, text, ref, ref_text, duration, seed[, mode,
+timbre]}]} (duration null: the model's own estimate; mode: VoxCPM2 "cont"
+(default) or "ref", timbre: VoxCPM2's isolated reference, see vox())"""
 import json
 import os
 import sys
@@ -52,11 +54,24 @@ def vox(lang):
     v = VoxCPM.from_pretrained(models.snapshot("voxcpm"), load_denoiser=False, optimize=False, **kw)
     tm = v.tts_model
     cfg = 2.5 if lang == "th" else 2.0
+    cache = {}
 
     def synth(t):
-        # "ultimate cloning": the line's own clip as prompt continuation + reference
-        pc = tm.build_prompt_cache(prompt_text=t["ref_text"], prompt_wav_path=t["ref"], reference_wav_path=t["ref"])
-        r = tm._generate_with_prompt_cache(target_text=t["text"], prompt_cache=pc, min_len=2, max_len=4096,
+        # "ultimate cloning": the reference as prompt continuation + reference
+        # (mode "cont", recipe H and the target-language anchors), or as an
+        # isolated reference only (mode "ref": its language and prosody are
+        # not continued)
+        key = (t["ref"], t.get("mode", "cont"), t.get("timbre"))
+        if key not in cache:
+            cache.clear()
+            if key[1] == "ref":
+                cache[key] = tm.build_prompt_cache(reference_wav_path=t.get("timbre") or t["ref"])
+            else:
+                # timbre: a separate isolated reference (the character's
+                # English anchor) next to a target-language prompt
+                cache[key] = tm.build_prompt_cache(prompt_text=t["ref_text"], prompt_wav_path=t["ref"],
+                                                   reference_wav_path=t.get("timbre") or t["ref"])
+        r = tm._generate_with_prompt_cache(target_text=t["text"], prompt_cache=cache[key], min_len=2, max_len=4096,
                                            inference_timesteps=10, cfg_value=cfg, retry_badcase=True,
                                            retry_badcase_max_times=3, retry_badcase_ratio_threshold=6.0,
                                            streaming=False)

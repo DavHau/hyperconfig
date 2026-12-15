@@ -12,11 +12,15 @@ Recipe (the A/B winner on vit):
   translate   Claude via OpenRouter in batches, a syllable budget per
               line, cast/gender/register, one refit pass per batch
   voice       per chunk: 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2
-              takes (+ the Thai LoRA for Thai) per line, the actor's own
-              line as reference; each take fitted to its slot
-              (rubberband) and back-transcribed: pick by error rate bucket
-              > fits the slot > speaker similarity; up to two rounds of LLM
-              shortening for lines that still overrun; no voice conversion
+              takes (+ the Thai LoRA for Thai) per line; each take fitted
+              to its slot (rubberband) and back-transcribed: pick by error
+              rate bucket > fits the slot > speaker similarity; up to two
+              rounds of LLM shortening for lines that still overrun; no
+              voice conversion. Recipe A (default) clones every line of a
+              character from one voice anchor (first spoken once in the
+              target language), scores accent, keeps one model per
+              character and retries lost lines; recipe H (each line from
+              its own clip) stays selectable (RECIPES below)
 Models load in child processes, one at a time (two transformers versions:
 the "front" and "tts" environments, $DUB_FRONT_PY / $DUB_TTS_PY).
 Work is cached per job under $XDG_CACHE_HOME/dub-stages (the worker wipes
@@ -147,6 +151,23 @@ def k_separate(t, d, cache):
     shutil.rmtree(os.path.join(cache, "separate"), ignore_errors=True)
 
 
+def film_anchors(lines, vocals_path, tc, cache):
+    """Per-character English anchors from the whole film (./anchors.py),
+    preferring lines close to the character's voice centroid (the WavLM
+    embeddings of the clustering; far lines are often mis-attributed)."""
+    import numpy as np
+    from . import anchors
+    cent = None
+    z = os.path.join(tc, "emb.npz")
+    if os.path.exists(z):
+        X = np.load(z)["X"]
+        idx = [i for i, l in enumerate(lines) if l["end"] - l["start"] >= 1.0]
+        if len(idx) == len(X):
+            cent = anchors.centrality(lines, X, idx)
+    idx = anchors.build(lines, anchors.reader(vocals_path), os.path.join(cache, "anchors"), cent, src="film")
+    log(f"anchors: {len(idx)} characters, " + ", ".join(f"{k} {v['dur']}s" for k, v in list(idx.items())[:8]))
+
+
 def k_transcribe(t, d, cache):
     tc = os.path.join(cache, "transcribe")
     os.makedirs(tc, exist_ok=True)
@@ -167,6 +188,10 @@ def k_transcribe(t, d, cache):
             log(f"cast step failed, keeping cluster labels: {e}")
             cast = {"clusters": {}, "characters": {}}
     plan.apply_cast(lines, cast["clusters"], cast["characters"])
+    try:
+        film_anchors(lines, os.path.join(d, "vocals.flac"), tc, cache)
+    except Exception as e:  # the voice stage builds them per chunk instead
+        log(f"anchors from the film failed ({type(e).__name__}: {e}); the voice stage builds them per chunk")
     segs = [{"id": i, "start": round(l["start"], 3), "end": round(l["end"], 3), "speaker": l["speaker"],
              "gender": l["gender"], "cluster": l["cluster"], "text": l["text"]} for i, l in enumerate(lines)]
     jsave(os.path.join(d, "script.json"), {"segments": segs, "language": "en", "cast": cast["characters"]})
@@ -212,6 +237,63 @@ def k_translate(t, d, cache):
     jsave(os.path.join(d, "translation.json"), {"segments": out, "language": lang, "cast": characters})
 
 
+# ---- voice ----------------------------------------------------------------------
+# Recipes of the voice stage. H = the A/B winner as first shipped: every line
+# cloned from its own English clip, the best of 3 OmniVoice + 3 VoxCPM2
+# takes per line. A (default) = H plus what fixed the accent/tone jumps and
+# the missing lines Dave heard (docs/ai-dubbing.md, "Voice consistency"):
+#   ref      anchor2: one reference per character for all its lines, the
+#            English anchor first spoken once in the target language and
+#            that take (least English accent) used from then on; anchor =
+#            the English anchor itself; line = recipe H's own clip
+#   models   which TTS models make takes
+#   vox_mode VoxCPM2 conditioning: "cont" continues the reference audio
+#   timbre   VoxCPM2 continues the target-language anchor but takes the
+#            English anchor as its isolated voice reference
+#   accent   take scoring adds P(source language) (Qwen3-ASR language id)
+#   per_char one TTS model per character, chosen on its first lines
+#   retry    one more round of takes for lines without an intelligible take
+#   gain_floor_db  loudness floor under the character's median (0 = off)
+#   min_dur  OmniVoice is never asked for less than the text needs
+# DUB_VOICE_RECIPE picks a recipe, DUB_VOICE_<KNOB> overrides one knob (the
+# bench's variants). A chunk keeps the recipe it was started with (its
+# state.json), so a job that was half done continues coherently.
+RECIPES = {
+    "H": dict(ref="line", models="omni,vox", vox_mode="cont", accent=0, per_char=0, retry=0, gain_floor_db=0,
+              min_dur=0, timbre=0),
+    "A": dict(ref="anchor2", models="omni,vox", vox_mode="cont", accent=1, per_char=1, retry=1, gain_floor_db=10,
+              min_dur=1, timbre=1),
+}
+
+
+def recipe():
+    name = os.environ.get("DUB_VOICE_RECIPE", "A").strip() or "A"
+    r = dict(RECIPES.get(name, RECIPES["A"]), name=name if name in RECIPES else "A")
+    for k, v in list(r.items()):
+        e = os.environ.get(f"DUB_VOICE_{k.upper()}")
+        if e is not None and k != "name":
+            r[k] = type(v)(e) if not isinstance(v, str) else e
+            r["name"] += f"+{k}={e}"
+    return r
+
+
+def job_recipe(cache, lang):
+    """The recipe of a job's voice stage, pinned at its first voice chunk
+    (<job cache>/voice-recipe-<lang>.json): a job that has chunks voiced
+    before recipes existed keeps H to its end, so a character's voice
+    doesn't change in the middle of a film; new jobs take recipe()."""
+    p = os.path.join(cache, f"voice-recipe-{lang}.json")
+    r = jload(p)
+    if r is None:
+        vd = os.path.join(cache, "voice")
+        old = os.path.isdir(vd) and any(
+            os.path.exists(os.path.join(vd, c, "voice.flac")) and not os.path.exists(os.path.join(vd, c, "picks.json"))
+            for c in os.listdir(vd))
+        r = dict(RECIPES["H"], name="H") if old else recipe()
+        jsave(p, r)
+    return r
+
+
 def build_refs(lines, vocals, sr, rdir):
     """Reference clip (actor's own line, extended to >= 3 s with the
     nearest lines of the same speaker in this chunk) per line."""
@@ -235,6 +317,93 @@ def build_refs(lines, vocals, sr, rdir):
     return out
 
 
+def chunk_anchors(lines, vocals, sr, cache):
+    """English anchors of the speakers in this chunk: built in `transcribe`
+    from the whole film; for jobs transcribed before anchors existed, from
+    the first chunk with >= 3 s of the speaker (a speaker with less keeps
+    per-line references until then)."""
+    from . import anchors
+    adir = os.path.join(cache, "anchors")
+    idx = anchors.jload(os.path.join(adir, "index.json"), {})
+    need = {l["speaker"] for l in lines} - set(idx)
+    if need:
+        idx = anchors.build(lines, anchors.array_reader(vocals, sr), adir, only=need, src="chunk", min_total=3.0)
+    return adir, idx
+
+
+def target_anchors(adir, idx, speakers, lang, r, models, vc, lo, hi):
+    """Two-step anchors: per speaker without one, ANCHOR_TEXT spoken with
+    the English anchor as reference (4 takes per model), scored (CER,
+    P(English), similarity to the English anchor), the best kept as
+    <n>.<lang>.wav. Returns {speaker: (path, text)}."""
+    import shutil as _sh
+    text = plan.ANCHOR_TEXT.get(lang)
+    out = {}
+    if not text:
+        return out
+    todo = []
+    for s in sorted(speakers):
+        a = idx.get(s)
+        if not a:
+            continue
+        p = os.path.join(adir, f"{a['n']}.{lang}.wav")
+        if os.path.exists(p):
+            out[s] = (p, text)
+        elif not (a.get(f"target_{lang}") or {}).get("failed"):
+            todo.append((s, a))
+    if not todo:
+        return out
+    ad = os.path.join(vc, "anchor-takes")
+    os.makedirs(ad, exist_ok=True)
+    jobs = {"omni": [], "vox": []}
+    qa_jobs = []
+    for s, a in todo:
+        eref = os.path.join(adir, f"{a['n']}.wav")
+        for be in models:
+            for k in range(4):
+                stem = os.path.join(ad, f"{a['n']}-{be}{k}")
+                jobs[be].append(dict(out=stem + ".wav", text=text, ref=eref, ref_text=a["text"], duration=None,
+                                     mode=r["vox_mode"], seed=int(plan.text_key(f"anchor/{a['n']}/{be}/{k}"), 16) % (1 << 31)))
+                qa_jobs.append(dict(take=stem + ".wav", fit=stem + ".fit.wav", score=stem + ".json", text=text,
+                                    sim_ref=eref, meta=dict(model=be, speaker_n=a["n"])))
+    span = hi - lo
+    for n, be in enumerate(b for b in ("omni", "vox") if jobs.get(b)):
+        jsave(os.path.join(ad, f"{be}.json"), {"lang": lang, "takes": jobs[be]})
+        step(TTS, "dub_stages.gpu_tts", [be, os.path.join(ad, f"{be}.json")], lo + span * 0.3 * n, lo + span * 0.3 * (n + 1))
+    jsave(os.path.join(ad, "qa.json"), {"lang": lang, "lid": ["en", lang], "takes": qa_jobs})
+    step(FRONT, "dub_stages.gpu_front", ["qa", os.path.join(ad, "qa.json")], lo + span * 0.6, hi)
+    for s, a in todo:
+        sc = []
+        for f in os.listdir(ad):
+            if f.startswith(f"{a['n']}-") and f.endswith(".json"):
+                x = jload(os.path.join(ad, f))
+                if x and x.get("cer") is not None:
+                    sc.append(dict(x, fit=os.path.join(ad, f[:-5] + ".fit.wav"), take=os.path.join(ad, f[:-5] + ".wav")))
+        ok = [x for x in sc if x["cer"] < 2 * plan.CER_BUCKET and (x.get("p_src") or 0) < plan.ACCENT_BAD]
+        b = min(ok, key=plan.anchor_take_key) if ok else None
+        if b is None:
+            b = min(sc, key=plan.anchor_take_key) if sc else None
+            # recorded, so later chunks don't spend the same takes again
+            log(f"anchor of {s}: no clean {lang} take (best CER/P(en) {b and (b['cer'], b.get('p_src'))}), "
+                "English anchor kept")
+            meta = jload(os.path.join(adir, "index.json"), {})
+            if s in meta:
+                meta[s][f"target_{lang}"] = {"failed": True}
+                jsave(os.path.join(adir, "index.json"), meta)
+            continue
+        p = os.path.join(adir, f"{a['n']}.{lang}.wav")
+        _sh.copyfile(b["take"], p + ".part.wav")
+        os.replace(p + ".part.wav", p)
+        meta = jload(os.path.join(adir, "index.json"), {})
+        if s in meta:
+            meta[s][f"target_{lang}"] = dict(model=b.get("model"), cer=b["cer"], p_src=b.get("p_src"),
+                                             sim=b.get("sim_anchor"))
+            jsave(os.path.join(adir, "index.json"), meta)
+        log(f"anchor of {s} in {lang}: {b.get('model')} CER {b['cer']} P(en) {b.get('p_src')} sim {b.get('sim_anchor')}")
+        out[s] = (p, text)
+    return out
+
+
 def k_voice(t, d, cache):
     import numpy as np
     import soundfile as sf
@@ -252,56 +421,200 @@ def k_voice(t, d, cache):
     vocals, sr = audio.read_mono(os.path.join(d, "vocals.flac"))
     n_out = int(round(float(L["duration"]) * 48000))
     # ids: the line's index in this chunk (file names never come from input)
-    lines = [dict(l, id=str(i), start=float(l["start"]), end=float(l["end"]), text=str(l["text"]))
+    lines = [dict(l, id=str(i), start=float(l["start"]), end=float(l["end"]), text=str(l["text"]),
+                  speaker=str(l.get("speaker") or "?"))
              for i, l in enumerate(L["lines"])
              if str(l.get("text", "")).strip() and float(l["end"]) > float(l["start"])]
+    skipped = len(L["lines"]) - len(lines)
+    if skipped:
+        log(f"{skipped} lines without text or length: not voiced")
     state_p = os.path.join(vc, "state.json")
-    state = jload(state_p) or {"text": {l["id"]: l["text"] for l in lines}, "round": 0}
-    refs = build_refs(lines, vocals, sr, os.path.join(vc, "refs"))
+    state = jload(state_p)
+    if state is None:
+        state = {"text": {l["id"]: l["text"] for l in lines}, "round": 0, "recipe": job_recipe(cache, lang)}
+        jsave(state_p, state)
+    # a chunk begun before recipes existed continues as H
+    r = state.get("recipe") or dict(RECIPES["H"], name="H")
+    models = [m for m in r["models"].split(",") if m in ("omni", "vox")] or ["omni", "vox"]
+    th = thai_syllables() if lang == "th" else None
+    # references: per line (H) or per character (anchors)
+    refs = {}
+    line_refs = None
+    anchor_of = {}
+    if r["ref"] in ("anchor", "anchor2"):
+        adir, idx = chunk_anchors(lines, vocals, sr, cache)
+        tgt = {}
+        if r["ref"] == "anchor2":
+            tgt = target_anchors(adir, idx, {l["speaker"] for l in lines if l["speaker"] in idx}, lang, r, models,
+                                 vc, 0, 0.1)
+        for l in lines:
+            s = l["speaker"]
+            if s in tgt:
+                refs[l["id"]] = tgt[s]
+                anchor_of[l["id"]] = os.path.join(adir, f"{idx[s]['n']}.wav")
+            elif s in idx:
+                refs[l["id"]] = (os.path.join(adir, f"{idx[s]['n']}.wav"), idx[s]["text"])
+                anchor_of[l["id"]] = refs[l["id"]][0]
+    missing_ref = [l for l in lines if l["id"] not in refs]
+    if missing_ref:
+        line_refs = build_refs(lines, vocals, sr, os.path.join(vc, "refs"))
+        for l in missing_ref:
+            refs[l["id"]] = line_refs[l["id"]]
+    # one model per character (persisted per job and language)
+    mc_p = os.path.join(cache, f"voice-models-{lang}.json")
+    char_model = jload(mc_p, {}) if r["per_char"] else {}
     characters = jload(os.path.join(cache, f"cast-{lang}.json"), {})
     rounds = 1 + SHORTEN_ROUNDS
-    best = {}
-    while True:
-        r = state["round"]
-        lo, hi = r / rounds, (r + 1) / rounds
-        texts = state["text"]
-        omni_jobs, vox_jobs, qa_jobs = [], [], []
+    base = 0.1 if r["ref"] == "anchor2" else 0.0
+
+    def gen_round(texts, lo, hi, extra=None):
+        """Takes for every line (or `extra` {id: attempt} retry lines with
+        new seeds), then QA. Takes already on disk are reused."""
+        jobs = {m: [] for m in models}
+        qa_jobs = []
         for l in lines:
+            if extra is not None and l["id"] not in extra:
+                continue
             txt = texts[l["id"]]
             key = plan.text_key(txt)
             ref, rtext = refs[l["id"]]
-            for be, jobs in (("omni", omni_jobs), ("vox", vox_jobs)):
+            slot = l["end"] - l["start"]
+            dur = slot + 0.1
+            if r["min_dur"]:
+                dur = max(dur, plan.min_duration(plan.syllables(txt, lang, th)))
+            cm = char_model.get(l["speaker"])
+            use = models if (cm is None or extra is not None) else [cm]
+            for be in use:
                 for k in range(TAKES):
-                    stem = os.path.join(tk, f"{l['id']}-{key}-{be}{k}")
-                    jobs.append(dict(out=stem + ".wav", text=txt, ref=ref, ref_text=rtext,
-                                     duration=round(l["end"] - l["start"] + 0.1, 2),
-                                     seed=int(plan.text_key(f"{l['id']}/{be}/{k}"), 16) % (1 << 31)))
+                    if r["ref"] == "line" and not extra:
+                        # recipe H's names and seeds: a chunk H began resumes on its takes
+                        stem = os.path.join(tk, f"{l['id']}-{key}-{be}{k}")
+                        seed = f"{l['id']}/{be}/{k}"
+                    else:
+                        a = (extra or {}).get(l["id"], 0)
+                        rk = plan.text_key(ref + ("" if be != "vox" else ("/ref" if r["vox_mode"] != "cont" else "")
+                                                  + ("/timbre" if r.get("timbre") else "")))[:6]
+                        stem = os.path.join(tk, f"{l['id']}-{key}-{rk}-{be}{k}" + (f"r{a}" if a else ""))
+                        seed = f"{l['id']}/{be}/{k}" + (f"/retry{a}" if a else "")
+                    jobs[be].append(dict(out=stem + ".wav", text=txt, ref=ref, ref_text=rtext,
+                                         duration=round(dur, 2), mode=r["vox_mode"],
+                                         timbre=anchor_of.get(l["id"]) if r.get("timbre") and be == "vox" else None,
+                                         seed=int(plan.text_key(seed), 16) % (1 << 31)))
                     qa_jobs.append(dict(take=stem + ".wav", fit=stem + ".fit.wav", score=stem + ".json", text=txt,
-                                        start=l["start"], end=l["end"]))
+                                        start=l["start"], end=l["end"], sim_ref=anchor_of.get(l["id"]),
+                                        meta=dict(model=be, ref=os.path.relpath(ref, cache),
+                                                  **({"vox_mode": r["vox_mode"], "timbre": int(bool(r.get("timbre")))}
+                                                     if be == "vox" else {}))))
         span = hi - lo
-        jsave(os.path.join(vc, "omni.json"), {"lang": lang, "takes": omni_jobs})
-        step(TTS, "dub_stages.gpu_tts", ["omni", os.path.join(vc, "omni.json")], lo, lo + span * 0.3)
-        jsave(os.path.join(vc, "vox.json"), {"lang": lang, "takes": vox_jobs})
-        step(TTS, "dub_stages.gpu_tts", ["vox", os.path.join(vc, "vox.json")], lo + span * 0.3, lo + span * 0.7)
-        jsave(os.path.join(vc, "qa.json"), {"lang": lang, "vocals": os.path.join(d, "vocals.flac"), "takes": qa_jobs})
+        used = [m for m in ("omni", "vox") if jobs.get(m)]
+        for n, be in enumerate(used):
+            jsave(os.path.join(vc, f"{be}.json"), {"lang": lang, "takes": jobs[be]})
+            step(TTS, "dub_stages.gpu_tts", [be, os.path.join(vc, f"{be}.json")],
+                 lo + span * 0.7 * n / len(used), lo + span * 0.7 * (n + 1) / len(used))
+        q = {"lang": lang, "vocals": os.path.join(d, "vocals.flac"), "takes": qa_jobs}
+        if r["accent"]:
+            q["lid"] = ["en", lang]
+        jsave(os.path.join(vc, "qa.json"), q)
         step(FRONT, "dub_stages.gpu_front", ["qa", os.path.join(vc, "qa.json")], lo + span * 0.7, hi)
-        # every scored take of the line (earlier texts included)
-        best, requests = {}, []
+
+    cur_refs = {l["id"]: os.path.relpath(refs[l["id"]][0], cache) for l in lines}
+
+    def scored(l):
+        """Scored takes of the line from this recipe's models and reference
+        (takes of another recipe in the same cache are not candidates)."""
+        out = []
+        for f in os.listdir(tk):
+            if f.startswith(l["id"] + "-") and f.endswith(".json"):
+                s = jload(os.path.join(tk, f))
+                if s and s.get("cer") is not None:
+                    if "model" not in s:
+                        s["model"] = f[:-5].rsplit("-", 1)[1].rstrip("0123456789r")[:4]
+                    if s["model"] not in models:
+                        continue
+                    # a score without "ref" is a recipe-H take (own clip)
+                    if s.get("ref") != cur_refs[l["id"]] and not (r["ref"] == "line" and "ref" not in s):
+                        continue
+                    if r["ref"] != "line" and s.get("vox_mode", "cont") != r["vox_mode"] and s["model"] == "vox":
+                        continue
+                    if r["ref"] != "line" and bool(s.get("timbre")) != bool(r.get("timbre")) and s["model"] == "vox":
+                        continue
+                    out.append(dict(s, fit=os.path.join(tk, f[:-5] + ".fit.wav"), name=f[:-5]))
+        return out
+
+    def choose(texts):
+        best = {}
         for l in lines:
-            scored = []
-            for f in os.listdir(tk):
-                if f.startswith(l["id"] + "-") and f.endswith(".json"):
-                    s = jload(os.path.join(tk, f))
-                    if s and s.get("cer") is not None:
-                        scored.append(dict(s, fit=os.path.join(tk, f[:-5] + ".fit.wav")))
-            b = plan.pick(scored, l["end"] - l["start"])
-            best[l["id"]] = b
+            # every scored take of the line (earlier texts included)
+            best[l["id"]] = plan.pick(scored(l), l["end"] - l["start"], accent=bool(r["accent"]),
+                                      model=char_model.get(l["speaker"]))
+        return best
+
+    ms_p = os.path.join(cache, f"voice-model-scores-{lang}.json")
+
+    def decide_models(texts):
+        """Characters without a model yet: compare the models on their
+        lines (both models made takes for them), the line scores summed
+        over the chunks so far (a minor character with a few lines per
+        chunk is decided once it has 4)."""
+        changed = False
+        H = jload(ms_p, {}) or {}
+        hist = H.get("speakers", {})
+        by = {}
+        for l in lines:
+            if l["speaker"] in char_model:
+                continue
+            sc = [s for s in scored(l) if s["text"] == texts[l["id"]]]
+            for m in models:
+                mine = [s for s in sc if s.get("model") == m]
+                b = plan.pick(mine, l["end"] - l["start"], accent=bool(r["accent"])) if mine else None
+                by.setdefault(l["speaker"], {}).setdefault(m, []).append(plan.line_score(b))
+        cn = int(L["chunk"])
+        if cn not in H.get("chunks", []):
+            # this chunk's scores join the history once, in the same write
+            # as its chunk number (a resumed chunk never adds them twice)
+            for spk, per in by.items():
+                h = hist.setdefault(spk, {})
+                for m_, v in per.items():
+                    h[m_] = h.get(m_, []) + v
+            jsave(ms_p, {"chunks": H.get("chunks", []) + [cn], "speakers": hist})
+        for spk in by:
+            per = hist.get(spk) or by[spk]
+            m = plan.model_choice(per)
+            if m:
+                char_model[spk] = m
+                changed = True
+                log(f"voice model of {spk}: {m} ({', '.join(f'{k} {sum(v) / len(v):.2f}' for k, v in per.items())})")
+        if changed:
+            jsave(mc_p, char_model)
+
+    best, retried = {}, state.get("retried", {})
+    while True:
+        rn = state["round"]
+        lo, hi = base + (1 - base) * rn / rounds, base + (1 - base) * (rn + 1) / rounds
+        texts = state["text"]
+        gen_round(texts, lo, lo + (hi - lo) * 0.85)
+        if r["per_char"] and len(models) > 1:
+            decide_models(texts)
+        best = choose(texts)
+        if r["retry"]:
+            again = {l["id"]: retried.get(l["id"], 0) + 1 for l in lines
+                     if plan.needs_retry(best[l["id"]]) and retried.get(l["id"], 0) < 1}
+            if again:
+                log(f"round {rn}: {len(again)} lines without an intelligible take, one more try")
+                gen_round(texts, lo + (hi - lo) * 0.85, hi, extra=again)
+                retried.update(again)
+                state["retried"] = retried
+                jsave(state_p, state)
+                best = choose(texts)
+        requests = []
+        for l in lines:
+            b = best[l["id"]]
             if b is not None and b["text"] == texts[l["id"]]:
-                q = plan.shrink_request(dict(l, source=l.get("source", "")), b, r + 1)
+                q = plan.shrink_request(dict(l, source=l.get("source", "")), b, rn + 1)
                 if q:
                     requests.append(q)
-        log(f"round {r}: {len(requests)} lines overrun their slot")
-        if r + 1 >= rounds or not requests:
+        log(f"round {rn}: {len(requests)} lines overrun their slot")
+        if rn + 1 >= rounds or not requests:
             break
         from . import llm
         try:
@@ -312,21 +625,31 @@ def k_voice(t, d, cache):
         for k, v in new.items():
             if str(k) in texts:
                 texts[str(k)] = v
-        state["round"] = r + 1
+        state["round"] = rn + 1
         jsave(state_p, state)
     # assemble: each chosen (fitted) take at its line's start, loudness
-    # matched to the actor's original line
+    # matched to the actor's original line (with a floor under the
+    # character's median, recipe A)
     out = np.zeros(n_out, np.float32)
-    miss = 0
+    orms = {l["id"]: audio.rms(vocals[int(l["start"] * sr):int(l["end"] * sr)]) for l in lines}
+    med = {}
+    for l in lines:
+        med.setdefault(l["speaker"], []).append(orms[l["id"]])
+    med = {k: float(np.median(v)) for k, v in med.items()}
+    miss, picks = 0, {}
     for l in lines:
         b = best.get(l["id"])
         if b is None or not os.path.exists(b["fit"]):
             miss += 1
+            log(f"line {l['id']} ({l['start']:.1f}s, {l['speaker']}): no usable take")
+            picks[l["id"]] = None
             continue
         a, asr_ = sf.read(b["fit"], dtype="float32")
         a = audio.resample(a if a.ndim == 1 else a.mean(1), asr_, 48000)
-        o = vocals[int(l["start"] * sr):int(l["end"] * sr)]
-        g = min(8.0, audio.rms(o) / max(1e-5, audio.rms(a)))
+        tgt = orms[l["id"]]
+        if r["gain_floor_db"]:
+            tgt = plan.gain_target(tgt, med[l["speaker"]], r["gain_floor_db"])
+        g = min(8.0, tgt / max(1e-5, audio.rms(a)))
         a = a * g
         f = min(len(a) // 2, int(0.01 * 48000))
         if f:
@@ -336,6 +659,10 @@ def k_voice(t, d, cache):
         en = min(n_out, st + len(a))
         if en > st:
             out[st:en] += a[:en - st]
+        picks[l["id"]] = {k: b.get(k) for k in ("name", "model", "ref", "cer", "sim", "sim_anchor", "p_src", "raw_s",
+                                                  "tempo", "text", "hyp")}
+        picks[l["id"]].update(start=l["start"], end=l["end"], speaker=l["speaker"], gain=round(float(g), 3),
+                              retried=retried.get(l["id"], 0))
     if miss and (miss == len(lines) or miss > max(2, len(lines) // 5)):
         # not cached: a broken model run must not become a silent chunk
         raise RuntimeError(f"{miss}/{len(lines)} lines got no usable take")
@@ -343,11 +670,16 @@ def k_voice(t, d, cache):
     if pk > 0.99:
         out *= 0.99 / pk
     stereo = np.stack([out, out], 1)
+    # provenance per line (which model, reference, scores): stays with the
+    # chunk when the takes are deleted
+    jsave(os.path.join(vc, "picks.json"), {"recipe": r, "lines": picks, "models": char_model})
     audio.write_atomic(final, stereo, 48000, subtype="PCM_24")
     shutil.copyfile(final, os.path.join(d, "voice.flac"))
-    shutil.rmtree(tk, ignore_errors=True)
-    shutil.rmtree(os.path.join(vc, "refs"), ignore_errors=True)
-    progress(1, f"{len(lines) - miss}/{len(lines)} lines voiced")
+    if not os.environ.get("DUB_KEEP_TAKES"):
+        shutil.rmtree(tk, ignore_errors=True)
+        shutil.rmtree(os.path.join(vc, "refs"), ignore_errors=True)
+        shutil.rmtree(os.path.join(vc, "anchor-takes"), ignore_errors=True)
+    progress(1, f"{len(lines) - miss}/{len(lines)} lines voiced ({r['name']})")
 
 
 KINDS = {"separate": k_separate, "transcribe": k_transcribe, "translate": k_translate, "voice": k_voice}

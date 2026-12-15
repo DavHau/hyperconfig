@@ -149,6 +149,107 @@ class Cast(unittest.TestCase):
             plan.extract_json("no json")
 
 
+class Consistency(unittest.TestCase):
+    """Recipe A: anchors, accent-aware picking, one model per character,
+    retries, loudness floor."""
+
+    def cand(self, key, dur, rms, floor, central=1.0, start=None):
+        return dict(key=key, dur=dur, rms_db=rms, floor_db=floor, central=central, start=start or key, end=(start or key) + dur,
+                    text=str(key))
+
+    def test_anchor_prefers_clean_neutral_long(self):
+        cs = [self.cand(0, 4.0, -20, -60), self.cand(1, 4.0, -8, -60),  # 1 shouted
+              self.cand(2, 4.0, -21, -25),                              # 2 music under it
+              self.cand(3, 4.0, -22, -62), self.cand(4, 0.6, -20, -60),  # 4 too short
+              self.cand(5, 4.0, -20, -61, central=0.1)]                  # 5 likely another speaker
+        keys = [c["key"] for c in plan.anchor_pick(cs)]
+        self.assertEqual(keys[:2], [0, 3])
+        self.assertNotIn(4, keys)
+        self.assertLessEqual(plan.anchor_total(plan.anchor_pick(cs)), plan.ANCHOR_MAX_S)
+        self.assertGreaterEqual(plan.anchor_total(plan.anchor_pick(cs)), plan.ANCHOR_TARGET_S)
+
+    def test_anchor_never_cuts_long_lines(self):
+        self.assertEqual(plan.anchor_pick([self.cand(0, 14.0, -20, -60), self.cand(1, 20.0, -20, -60)]), [])
+
+    def test_anchor_short_speaker_still_gets_one(self):
+        cs = [self.cand(0, 0.8, -20, -60), self.cand(1, 1.0, -20, -60)]
+        self.assertEqual(len(plan.anchor_pick(cs)), 2)
+        self.assertEqual(plan.anchor_pick([]), [])
+
+    def test_accent_loses_within_bucket(self):
+        takes = [dict(cer=0.0, sim=0.6, raw_s=1.0, p_src=0.9), dict(cer=0.05, sim=0.4, raw_s=1.0, p_src=0.1)]
+        self.assertIs(plan.pick(takes, 1.0), takes[0], "recipe H ignores accent")
+        self.assertIs(plan.pick(takes, 1.0, accent=True), takes[1])
+
+    def test_accent_never_beats_intelligibility(self):
+        takes = [dict(cer=0.0, sim=0.6, raw_s=1.0, p_src=0.9), dict(cer=0.5, sim=0.4, raw_s=1.0, p_src=0.0)]
+        self.assertIs(plan.pick(takes, 1.0, accent=True), takes[0])
+
+    def test_character_model(self):
+        takes = [dict(cer=0.0, sim=0.6, raw_s=1.0, model="omni"), dict(cer=0.0, sim=0.4, raw_s=1.0, model="vox")]
+        self.assertIs(plan.pick(takes, 1.0, model="vox"), takes[1])
+        bad_vox = [takes[0], dict(cer=0.6, sim=0.4, raw_s=1.0, model="vox")]
+        self.assertIs(plan.pick(bad_vox, 1.0, model="vox"), bad_vox[0], "an unintelligible line falls back")
+
+    def test_model_choice(self):
+        good = dict(cer=0.0, sim=0.5, p_src=0.1)
+        accented = dict(cer=0.0, sim=0.55, p_src=0.9)
+        self.assertEqual(plan.model_choice({"omni": [plan.line_score(accented)] * 5,
+                                            "vox": [plan.line_score(good)] * 5}), "vox")
+        self.assertIsNone(plan.model_choice({"omni": [0.0] * 2, "vox": [1.0] * 2}), "too few lines")
+        self.assertEqual(plan.line_score(None), 3.0)
+
+    def test_retry(self):
+        self.assertTrue(plan.needs_retry(None))
+        self.assertTrue(plan.needs_retry(dict(cer=0.6)))
+        self.assertFalse(plan.needs_retry(dict(cer=0.1)))
+
+    def test_gain_floor(self):
+        self.assertAlmostEqual(plan.gain_target(0.1, 0.1), 0.1)
+        self.assertAlmostEqual(plan.gain_target(0.001, 0.1, 10.0), 0.1 * 10 ** -0.5)
+
+    def test_min_duration(self):
+        self.assertGreater(plan.min_duration(plan.syllables("Hallo, du.", "de")), 0.5)
+        self.assertLess(plan.min_duration(1), 0.4)
+
+
+class Recipes(unittest.TestCase):
+    def test_default_and_overrides(self):
+        from dub_stages import stage
+        old = dict(os.environ)
+        try:
+            for k in list(os.environ):
+                if k.startswith("DUB_VOICE_"):
+                    del os.environ[k]
+            self.assertEqual(stage.recipe()["name"], "A")
+            self.assertEqual(stage.recipe()["ref"], "anchor2")
+            os.environ["DUB_VOICE_RECIPE"] = "H"
+            self.assertEqual(stage.recipe()["ref"], "line")
+            os.environ["DUB_VOICE_ACCENT"] = "1"
+            r = stage.recipe()
+            self.assertEqual(r["accent"], 1)
+            self.assertEqual(r["name"], "H+accent=1")
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_job_pin(self):
+        from dub_stages import stage
+        with tempfile.TemporaryDirectory() as c:
+            os.makedirs(os.path.join(c, "voice", "chunk-00000"))
+            open(os.path.join(c, "voice", "chunk-00000", "voice.flac"), "w").close()
+            self.assertEqual(stage.job_recipe(c, "th")["name"], "H", "a job voiced before recipes keeps H")
+            os.environ.pop("DUB_VOICE_RECIPE", None)
+            self.assertEqual(stage.job_recipe(c, "th")["name"], "H", "pinned")
+        with tempfile.TemporaryDirectory() as c:
+            old = os.environ.pop("DUB_VOICE_RECIPE", None)
+            try:
+                self.assertEqual(stage.job_recipe(c, "de")["name"], "A", "a new job takes the default")
+            finally:
+                if old is not None:
+                    os.environ["DUB_VOICE_RECIPE"] = old
+
+
 class StageYield(unittest.TestCase):
     """The stage program: SIGTERM while a GPU step runs -> exit 75 (the
     worker hands the task back unspent); a failing step -> other exit."""

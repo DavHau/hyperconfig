@@ -183,7 +183,35 @@ similarity at the actor's own level, slot fit 0.92; German CER 4 %):
 | `separate` | BandIt v2 (DnR v3 English checkpoint, Zenodo): vocals = speech stem, background = mix − speech; 60 s blocks cached |
 | `transcribe` | Nemotron-3 diarization per 5 min window → utterances → Qwen3-ASR-1.7B + Qwen3-ForcedAligner (split at pauses ≥ 0.7 s) → WavLM-ECAPA embedding per line, whole-film agglomerative clustering → LLM cast step (clusters → characters + gender; merges an actor split into calm/shouting clusters) |
 | `translate` | Claude Sonnet (OpenRouter) in batches of 120 lines with 15 lines of context, a syllable budget per line (Thai 4.5 syl/s via PyThaiNLP, German 5), cast/gender/register, one refit pass per batch |
-| `voice` | per line 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the actor's own line (≥ 3 s with neighbours) as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
+| `voice` | recipe A (default, below): per line 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the character's voice anchor as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity and accent; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > not accented > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
+
+### Voice consistency (recipe A, default since Dec 2026)
+
+Dave heard three faults in recipe H (each line cloned from its own English
+clip, the best of six takes per line): a character's accent jumping from
+line to line (plain German / English accent), the tone jumping as if
+another person spoke, and lines missing. Causes and fixes, all in
+`pkgs/dub-stages` (`stage.py` `RECIPES`, `anchors.py`, `plan.py`):
+
+| knob (`DUB_VOICE_<KNOB>`) | A | H | why |
+|---|---|---|---|
+| `REF` | `anchor2` | `line` | H's reference changed every line and carried that line's English prosody. A: one anchor per character (8–15 s of its cleanest, neutral-loudness lines near its voice centroid, built in `transcribe` from the whole film, `<job cache>/anchors/`; jobs transcribed earlier build it from the first chunk with ≥ 3 s of the character), then spoken once as a neutral target-language sentence (`plan.ANCHOR_TEXT`), and the take with the least English accent becomes the reference of all later lines (`anchor` = the English anchor itself) |
+| `ACCENT` | 1 | 0 | QA adds P(source language) per take from Qwen3-ASR's own language header (no extra model); an accented take loses inside its error bucket |
+| `PER_CHAR` | 1 | 0 | the winning model alternated between OmniVoice and VoxCPM2 line by line (two different voices); A compares both on a character's first ≥ 4 lines (summed over chunks, `voice-model-scores-<lang>.json`) and uses the better one from then on (`<job cache>/voice-models-<lang>.json`), falling back to the other only for a line it can't say |
+| `RETRY` | 1 | 0 | a line without an intelligible take gets one more round with new seeds |
+| `MIN_DUR` | 1 | 0 | OmniVoice was asked for 0.2–0.4 s for "Hey."/"Hallo." and produced nothing usable: the line went silent |
+| `GAIN_FLOOR_DB` | 10 | 0 | the loudness match copied lines the separation left weak in the vocals stem, burying the dub under the background; floor = 10 dB under the character's median line in the chunk |
+| `TIMBRE` | 1 | 0 | VoxCPM2 continues the target-language anchor (accent) but takes the English anchor as its isolated voice reference: closer to the actor, steadier |
+| `VOX_MODE` | `cont` | `cont` | `ref` = VoxCPM2 reference-only cloning (no continuation of the reference audio) |
+| `MODELS` | `omni,vox` | `omni,vox` | |
+
+`DUB_VOICE_RECIPE=H|A` picks a recipe, any knob overrides it (the bench's
+variants). A job's recipe is pinned at its first voice chunk
+(`voice-recipe-<lang>.json`): a job with chunks voiced before recipes
+existed finishes as H, so voices don't change mid-film; a chunk resumes
+with its own recipe (`state.json`). Each voiced chunk keeps `picks.json`
+(per line: model, reference, CER, similarity, P(source), gain), which
+survives the deletion of the takes.
 
 Two Python environments over nixpkgs (torch-bin = the official CUDA 13.2
 wheel with sm_120): "front" (transformers 5.27.1, orchestrator, separation,
@@ -244,6 +272,6 @@ models per task (or unload on SIGTERM) so the card is free between chunks.
 
 - NuvioTV's ExoPlayer with an EVENT playlist and fMP4 audio is unverified
   on the device; the add-on serves the dub-only rendition to keep it simple.
-- Songs left undubbed, accent leakage: model-side.
+- Songs left undubbed: model-side.
 - The issue detector that reproduces the listener's markers (next step of
   the listening-test plan above).

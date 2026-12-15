@@ -18,7 +18,8 @@
 # their upstream repos at pinned commits. PyThaiNLP is the one subtitle-ai
 # packages. Model weights are not in the store: fetched at pinned
 # revisions into $HF_HOME on first use (./dub_stages/models.py).
-# checkPhase runs ./tests (decision logic, SIGTERM -> exit 75).
+# checkPhase runs ./tests (decision logic, SIGTERM -> exit 75, the voice
+# stage end to end with fake GPU steps).
 {
   lib,
   python3,
@@ -208,13 +209,15 @@ stdenvNoCC.mkDerivation {
     ];
   };
   nativeBuildInputs = [ makeWrapper ];
-  nativeCheckInputs = [ python3 ];
+  # the front environment (a runtime dependency anyway): the voice-stage
+  # test needs numpy/soundfile/librosa
+  nativeCheckInputs = [ frontEnv ];
   doCheck = true;
   dontConfigure = true;
   dontBuild = true;
   checkPhase = ''
     runHook preCheck
-    PYTHONPATH=$PWD python3 -m unittest discover -s tests -v
+    HOME=$TMPDIR NUMBA_CACHE_DIR=$TMPDIR PYTHONPATH=$PWD ${frontEnv}/bin/python3 -m unittest discover -s tests -v
     runHook postCheck
   '';
   installPhase = ''
