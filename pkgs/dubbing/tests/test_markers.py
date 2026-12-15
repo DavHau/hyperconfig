@@ -124,6 +124,36 @@ class Markers(unittest.TestCase):
         self.assertEqual(m["player_t"], 80.5)
 
 
+class DashboardMarkup(unittest.TestCase):
+    """The marker UI's static contract (the browser check drives it)."""
+
+    def test_hidden_wins_over_element_display(self):
+        # #mform once had its own `display:flex`, which beat the browser's
+        # [hidden] rule: the form sat open under the video on every page and
+        # its save did nothing without Mark (Dave's phone, 16 Dec)
+        from dubbing import ui
+        self.assertIn("[hidden]{display:none!important}", ui._STYLE)
+
+    def test_ids_the_script_uses_exist(self):
+        import re
+        from dubbing import ui
+        used = set(re.findall(r"\$\('#([\w-]+)", ui.APP_JS))
+        have = set(re.findall(r'id="([\w-]+)"', ui.DASHBOARD + ui.NEW))
+        self.assertFalse(used - have, "app.js looks up ids the pages lack")
+        for i in ("mark", "quick", "mform", "mtypes", "mcomment", "msave", "mcancel", "mlist", "mnote"):
+            self.assertIn(f'id="{i}"', ui.DASHBOARD)
+        self.assertRegex(ui.DASHBOARD, r'<form id="mform" hidden')
+        self.assertIn('id="msave">Save<', ui.DASHBOARD)
+        self.assertIn('id="mcancel">Cancel<', ui.DASHBOARD)
+
+    def test_types_match_the_store(self):
+        import re
+        from dubbing import ui
+        js = re.search(r"const MTYPES = \[([^\]]*)\]", ui.APP_JS)
+        assert js, "MTYPES in app.js"
+        self.assertEqual(re.findall(r"'([^']*)'", js.group(1)), store.MARKER_TYPES)
+
+
 class Clip(unittest.TestCase):
     def test_parse(self):
         self.assertIsNone(dubd.parse_clip(None))

@@ -14,9 +14,16 @@ a{color:#a8f}h1{font-size:1.3rem}.job{background:#151a2a;border:1px solid #2a315
 .st .done{background:#2d5a3a}.st .cur{background:#7a4fd0}button,select,input{background:#2a3150;color:#dde;border:1px solid #445;border-radius:6px;padding:.3rem .6rem;font:inherit}
 pre{font-size:.75rem;max-height:10rem;overflow:auto;background:#0004;padding:.5rem}video{width:100%;max-height:60vh;background:#000;margin-top:.5rem}
 .muted{color:#889}.err{color:#f88}.warn{color:#db8}
-#mform{display:flex;gap:.4rem;flex-wrap:wrap;align-items:center;background:#1d2440;border:1px solid #7a4fd0;border-radius:8px;padding:.5rem;margin:.4rem 0}
-#mform input[type=text]{flex:1;min-width:14rem}#mlist{width:100%;border-collapse:collapse;font-size:.9rem;margin-top:.4rem}
-#mlist td{padding:.2rem .4rem;border-top:1px solid #2a3150}#mlist tr.mk{cursor:pointer}#mlist tr.mk:hover{background:#1d2440}
+[hidden]{display:none!important}
+#markbar{margin:.4rem 0}#mark{display:block;width:100%;min-height:3.2rem;font-size:1.15rem;font-weight:600;background:#7a4fd0;border-color:#a8f}
+.chips{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0}.chip{min-height:3rem;padding:.4rem .8rem;border-radius:1.4rem}
+.chip[aria-pressed=true]{background:#7a4fd0;border-color:#cbf}#quick .chip{min-height:2.75rem;font-size:.9rem}
+#mform{background:#1d2440;border:1px solid #7a4fd0;border-radius:8px;padding:.6rem;margin:.4rem 0}
+#mform input[type=text]{display:block;box-sizing:border-box;width:100%;min-height:3rem;margin:.3rem 0}
+.row{display:flex;gap:.5rem}.row button{flex:1;min-height:3rem;font-size:1.05rem}#msave{background:#2d5a3a;border-color:#4a8}
+#mlist{list-style:none;padding:0;margin:.4rem 0}#mlist li{display:flex;gap:.4rem;align-items:stretch;margin:.3rem 0}
+#mlist .seek{flex:1;text-align:left;min-height:3rem}#mlist .del{min-width:5.5rem;min-height:3rem}#mlist .del.sure{background:#7a2a2a}
+.kbd{color:#cbf;font-weight:400;font-size:.85rem}@media (hover:none),(pointer:coarse){.kbd{display:none}}
 """
 
 DASHBOARD = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,9 +31,13 @@ DASHBOARD = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta
 <h1>AI dubs <span class="muted" id="gpu"></span></h1>
 <p class="muted">Start a dub from a film's page in <a href="/">Webtor</a> ("Dub (AI)"); it shows up in Nuvio by itself. Nuvio/Stremio add-on: <a id="addon" href="#">copy manifest URL</a></p>
 <div id="player" hidden><div><b id="ptitle"></b> <button id="pclose">close</button>
-<label>Audio <select id="ptrack"></select></label> <button id="mark" title="Mark an issue at this moment (key M)">Mark (M)</button> <span class="muted" id="pnote"></span></div><video id="video" controls playsinline></video>
-<form id="mform" hidden autocomplete="off"><b id="mtime"></b><select id="mtype"></select><input type="text" id="mcomment" maxlength="2000" placeholder="what do you hear? (Enter saves, Esc cancels)"><button type="submit">save</button><button type="button" id="mcancel">cancel</button></form>
-<div id="markers" hidden><b>Markers</b> <span class="muted" id="mcount"></span> <a id="mjson" target="_blank">JSON</a><table id="mlist"></table></div></div>
+<label>Audio <select id="ptrack"></select></label> <span class="muted" id="pnote"></span></div><video id="video" controls playsinline></video>
+<div id="markbar"><button type="button" id="mark" title="Mark an issue at this moment (key M)">⚑ Mark an issue <span class="kbd">(M)</span></button>
+<div class="chips" id="quick"><span class="muted">one tap, no comment:</span></div><div class="muted" id="mnote" role="status"></div></div>
+<form id="mform" hidden autocomplete="off"><b id="mtime"></b> <span class="muted">what do you hear?</span><div class="chips" id="mtypes" role="group"></div>
+<input type="text" id="mcomment" maxlength="2000" enterkeyhint="done" placeholder="comment (optional)"><div class="err" id="merr"></div>
+<div class="row"><button type="submit" id="msave">Save</button><button type="button" id="mcancel">Cancel</button></div></form>
+<div id="markers" hidden><b>Markers</b> <span class="muted" id="mcount"></span> <a id="mjson" target="_blank">JSON</a><ul id="mlist"></ul></div></div>
 <div id="jobs"></div>
 <script src="static/hls.js"></script><script src="static/app.js"></script></body></html>
 """
@@ -66,20 +77,47 @@ async function newPage() {
 let hls = null, playing = null;
 const MTYPES = ['missing voice', 'accent', 'tone', 'timing', 'translation', 'other'];
 const hms = (s) => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = (s % 60).toFixed(1).padStart(4, '0'); return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + x; };
-// Markers: Dave pauses (M or the button), picks what he hears, types a
-// note; Enter saves at the paused moment, Esc cancels, playback goes on.
-// Times are stored in film seconds (a clip job's player starts at its
-// section's start: `clipOff`).
-let marking = null;
+// Markers, phone first: a big Mark button under the video (key M on a
+// desktop) pauses and opens the form at that moment: issue chips, an
+// optional comment, Save (resumes playback) / Cancel (stays paused);
+// Enter / Esc on a keyboard. The chips above the form save at once,
+// without pausing or a comment. Times are stored in film seconds (a clip
+// job's player starts at its section's start: `clipOff`). The form is
+// hidden with [hidden], which the stylesheet enforces (an element's own
+// `display` would beat it: the form then sat open under the video and its
+// save did nothing without Mark).
+let marking = null, mtype = MTYPES[0], saving = false;
+const coarse = () => window.matchMedia && matchMedia('(pointer: coarse)').matches;
 function clipOff() { return playing && playing.clip ? playing.clip.start : 0; }
+function pickType(t) {
+  mtype = t;
+  for (const b of $('#mtypes').children) b.setAttribute('aria-pressed', String(b.dataset.type === t));
+  // a mouse click focuses the chip: keep typing and Enter in the comment
+  if (marking && !coarse()) $('#mcomment').focus();
+}
+function leaveFullscreen() {
+  // the form lives under the video: a fullscreen video would hide it.
+  // Resolves once out of fullscreen (or right away).
+  const v = $('#video');
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) return Promise.resolve(document.exitFullscreen()).catch(() => {});
+    if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen();
+    else if (v.webkitDisplayingFullscreen && v.webkitExitFullscreen) v.webkitExitFullscreen();
+  } catch (_) { /* not in fullscreen after all */ }
+  return Promise.resolve();
+}
 function openMark() {
   if (!playing || marking) return;
   const v = $('#video'); const wasPlaying = !v.paused; v.pause();
-  marking = {pt: v.currentTime, wasPlaying};
+  // the job and its clip offset at this moment: a save that returns after
+  // another job started playing still lands on this one
+  marking = {pt: v.currentTime, wasPlaying, id: playing.id, off: clipOff()};
+  $('#mtime').textContent = hms(marking.pt + marking.off) + (marking.off ? ` (film; ${hms(marking.pt)} here)` : '');
+  pickType(mtype); $('#mcomment').value = ''; $('#merr').textContent = '';
   const f = $('#mform'); f.hidden = false;
-  $('#mtime').textContent = hms(marking.pt + clipOff()) + (clipOff() ? ` (film; ${hms(marking.pt)} here)` : '');
-  const ty = $('#mtype'); if (!ty.options.length) MTYPES.forEach((t) => ty.append(el('option', {value: t}, t)));
-  $('#mcomment').value = ''; $('#mcomment').focus();
+  // a phone's keyboard would cover the chips: focus the comment on a desktop only
+  if (!coarse()) $('#mcomment').focus();
+  leaveFullscreen().then(() => requestAnimationFrame(() => { if (!f.hidden) f.scrollIntoView({block: 'nearest'}); }));
 }
 function closeMark(resume) {
   const m = marking; marking = null;
@@ -88,12 +126,36 @@ function closeMark(resume) {
   $('#mform').hidden = true;
   if (m && resume && m.wasPlaying) $('#video').play().catch(() => {});
 }
+async function postMarker(id, body) {
+  const r = await post(`api/jobs/${id}/markers`, body).catch((e) => ({ok: false, status: 0, text: async () => String(e)}));
+  return r.ok ? null : `not saved: ${r.status} ${(await r.text().catch(() => '')).trim()}`;
+}
+const filmT = (pt, off) => Math.round((pt + off) * 1000) / 1000;
 async function saveMark() {
-  if (!marking) return;
-  const body = {t: Math.round((marking.pt + clipOff()) * 1000) / 1000, type: $('#mtype').value, comment: $('#mcomment').value};
-  const r = await post(`api/jobs/${playing.id}/markers`, body);
-  if (!r.ok) { $('#pnote').textContent = 'marker not saved: ' + r.status + ' ' + (await r.text().catch(() => '')); return; }
-  closeMark(true); loadMarkers();
+  const m = marking;
+  if (!m) { $('#merr').textContent = 'tap Mark first'; return; }
+  if (saving) return;
+  saving = true; $('#msave').disabled = true;
+  try {
+    const type = mtype;
+    const err = await postMarker(m.id, {t: filmT(m.pt, m.off), type, comment: $('#mcomment').value});
+    // the form may have been closed meanwhile (Cancel, close, another job)
+    if (err) { if (marking === m) $('#merr').textContent = err; else $('#mnote').textContent = err; return; }
+    $('#mnote').textContent = `saved: ${type} at ${hms(m.pt + m.off)}`;
+    if (marking === m) closeMark(true);
+    loadMarkers();
+  } finally { saving = false; $('#msave').disabled = false; }
+}
+const quickBusy = new Set();
+async function quickMark(t, btn) {
+  if (!playing || quickBusy.has(t)) return;   // a double tap stores one marker
+  quickBusy.add(t); btn.disabled = true;
+  const id = playing.id, off = clipOff(), pt = $('#video').currentTime;
+  try {
+    const err = await postMarker(id, {t: filmT(pt, off), type: t, comment: ''});
+    $('#mnote').textContent = err ? `${t}: ${err}` : `saved: ${t} at ${hms(pt + off)}`;
+    if (!err) loadMarkers();
+  } finally { quickBusy.delete(t); btn.disabled = false; }
 }
 async function loadMarkers() {
   if (!playing) return;
@@ -102,11 +164,26 @@ async function loadMarkers() {
   const d = await r.json();
   $('#markers').hidden = false; $('#mjson').href = `api/jobs/${id}/markers`;
   $('#mcount').textContent = `${d.markers.length} for this dub` + (d.clip ? ` · film times (section ${hms(d.clip.start)}-${hms(d.clip.end)})` : '');
-  $('#mlist').replaceChildren(...d.markers.map((m) => el('tr', {class: 'mk', 'data-id': m.id, onclick: () => { const v = $('#video'); v.currentTime = m.player_t; v.play().catch(() => {}); }},
-    el('td', {}, hms(m.t)), el('td', {}, m.type), el('td', {}, m.comment),
-    el('td', {}, el('button', {title: 'delete this marker', onclick: async (e) => { e.stopPropagation(); await fetch(`api/jobs/${id}/markers/${m.id}`, {method: 'DELETE', headers: H, credentials: 'same-origin'}); loadMarkers(); }}, 'delete')))));
+  $('#mlist').replaceChildren(...d.markers.map((m) => {
+    // delete asks for a second tap (a thumb on a phone list misses easily)
+    const del = el('button', {type: 'button', class: 'del', title: 'delete this marker', onclick: async () => {
+      if (!del.classList.contains('sure')) { del.classList.add('sure'); del.textContent = 'sure?'; setTimeout(() => { del.classList.remove('sure'); del.textContent = 'delete'; }, 4000); return; }
+      del.disabled = true;   // a third tap would send a second DELETE
+      const r = await fetch(`api/jobs/${id}/markers/${m.id}`, {method: 'DELETE', headers: H, credentials: 'same-origin'}).catch(() => null);
+      if (!r || !r.ok) $('#mnote').textContent = `not deleted: ${r ? r.status : 'network error'}`;
+      loadMarkers();
+    }}, 'delete');
+    return el('li', {class: 'mk', 'data-id': m.id},
+      el('button', {type: 'button', class: 'seek', title: 'play from here', onclick: () => { const v = $('#video'); v.currentTime = m.player_t; v.play().catch(() => {}); }},
+        el('b', {}, hms(m.t)), ` · ${m.type}` + (m.comment ? ` · ${m.comment}` : '')),
+      del);
+  }));
 }
 if ($('#mform')) {
+  for (const t of MTYPES) {
+    $('#mtypes').append(el('button', {type: 'button', class: 'chip', 'data-type': t, 'aria-pressed': 'false', onclick: () => pickType(t)}, t));
+    $('#quick').append(el('button', {type: 'button', class: 'chip', 'data-type': t, title: `save "${t}" at this moment`, onclick: (e) => quickMark(t, e.currentTarget)}, '+ ' + t));
+  }
   $('#mform').addEventListener('submit', (e) => { e.preventDefault(); saveMark(); });
   $('#mcancel').addEventListener('click', () => closeMark(false));
   $('#mark').addEventListener('click', openMark);

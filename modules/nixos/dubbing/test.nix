@@ -26,7 +26,8 @@
 # with a wrong token; som's own address cannot reach the worker port
 # (IPAddressAllow), another uid cannot open dubd's unix socket;
 # intermediates deleted after completion, job deletion removes its files;
-# listener markers in the browser (M, Enter/Esc, reload, list, seek, delete)
+# listener markers in the browser (M, Enter/Esc, reload, list, seek, delete;
+# on an emulated phone: taps on Mark, a type, Save/Cancel, a one-tap chip)
 # and their API behind the gate (no session 307, no header 403, cross-site
 # 403); a clip job (a section only, cut from Webtor's link with Range
 # requests) with the file's German track as reference rendition, kept out
@@ -390,6 +391,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("browser, done: seeks across the film (chunk 3+), track switch, sample, markers"):
         som.succeed("${browserCheck} --job 1 --sample --markers >&2")
+
+    with subtest("browser, phone: Mark button, form with Save/Cancel, one-tap chips, list (touch, portrait)"):
+        som.succeed("${browserCheck} --job 1 --mobile >&2")
 
     with subtest("markers API: the gate, the request header, agents read JSON"):
         mk = f"{pub}/dub/api/jobs/1/markers"

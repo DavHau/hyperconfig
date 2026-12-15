@@ -9,6 +9,12 @@ With --markers: the marker tool the way Dave uses it (key M pauses and
 opens the form at the film time, type + comment, Enter saves and playback
 resumes, Esc cancels), the marker survives a reload, is listed, a click
 on its row seeks there, its delete button removes it (API checked too).
+With --mobile instead: the marker tool on a phone (portrait viewport,
+touch emulation, real tap gestures, no keys): the Mark button is under
+the video and full width, the form stays off screen until Mark; tap Mark
+(pauses), Cancel; Mark, an issue chip, a comment, Save (resumes); the
+one-tap chip saves at once without a comment; after a reload both are
+listed, a tap on a row seeks, delete takes two taps.
 
 Requests the page makes can be mapped to another origin (--map
 https://webtor.example=http://127.0.0.1:8443, with extra --header
@@ -19,7 +25,7 @@ test vhost, a local dubd, or an ssh tunnel to som's ui.sock.
 
 Usage: browser_check.py --chromium BIN --url URL/dub/ --job ID
        [--map FROM=TO] [--header 'K: V'] [--positions 30,250,...]
-       [--sample] [--markers] [--expect-fail]
+       [--sample] [--markers] [--mobile] [--expect-fail]
 Exit 0: every check passed (with --expect-fail: at least one failed).
 """
 import argparse
@@ -214,6 +220,12 @@ class Check:
           Object.defineProperty(window, 'Hls', {configurable: true, get() { return undefined; }, set(v) {
             const W = class extends v { constructor(...a) { super(...a); window.dubHls = this; } };
             Object.defineProperty(window, 'Hls', {value: W, writable: true, configurable: true}); }});"""})
+        if self.a.mobile:   # a phone in portrait (Pixel-sized), touch only
+            c.send("Emulation.setDeviceMetricsOverride", {"width": 393, "height": 851, "deviceScaleFactor": 2.75, "mobile": True,
+                                                          "screenOrientation": {"type": "portraitPrimary", "angle": 0}})
+            c.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+            c.send("Emulation.setEmitTouchEventsForMouse", {"enabled": True, "configuration": "mobile"})
+            c.send("Emulation.setUserAgentOverride", {"userAgent": "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"})
         c.send("Page.navigate", {"url": self.a.url})
         c.until(f"!!document.querySelector('#job-{self.a.job} button')", 60, "the job's card on the dashboard")
 
@@ -268,19 +280,25 @@ class Check:
     def markers_api(self):
         return self.cdp.js(f"fetch('api/jobs/{self.a.job}/markers', {{credentials: 'same-origin'}}).then((r) => r.json())")
 
+    def shown(self, sel):
+        return self.cdp.js(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); return !!e && getComputedStyle(e).display !== 'none' && e.getClientRects().length > 0; }})()")
+
     def run_markers(self, pos):
         c = self.cdp
         s = self.seek(pos, f"seek to {pos:.1f} before marking")
         if not s:
             return
         before = len(self.markers_api()["markers"])
+        # the form is not on screen before M (its own CSS display once beat [hidden])
+        self.ok(not self.shown("#mform"), "marker form not shown before M")
         # Esc cancels: nothing saved
         c.js("document.activeElement && document.activeElement.blur()")
         self.key("m", "KeyM")
         c.until("!document.querySelector('#mform').hidden && document.querySelector('#video').paused", 10, "M opens the form, video paused")
+        self.ok(self.shown("#mform"), "M shows the form")
         self.key("Escape")
         c.until("document.querySelector('#mform').hidden", 10, "Esc closes the form")
-        self.ok(len(self.markers_api()["markers"]) == before, "Esc saved nothing")
+        self.ok(not self.shown("#mform") and len(self.markers_api()["markers"]) == before, "Esc hides the form and saved nothing")
         c.js("document.querySelector('#video').play()")
         c.until("!document.querySelector('#video').paused", 10, "playing again")
         self.key("M", "KeyM")
@@ -288,7 +306,9 @@ class Check:
             return {ok: !f.hidden && v.paused && document.activeElement === document.querySelector('#mcomment'), t: v.currentTime}; })()""",
                      10, "M opens the form with the comment focused")
         t_mark = st["t"]
-        c.js("(() => { const s = document.querySelector('#mtype'); s.value = 'accent'; s.dispatchEvent(new Event('change')); })()")
+        # a real mouse click on the chip; the comment keeps the keyboard
+        self.mouse_click("#mtypes [data-type=\"accent\"]")
+        self.ok(c.js("document.activeElement === document.querySelector('#mcomment')"), "after a click on a type the comment has the focus")
         c.send("Input.insertText", {"text": "accent jumps to English"})
         self.key("Enter", "Enter", "\r")
         try:
@@ -307,7 +327,7 @@ class Check:
         c.send("Page.reload", {"ignoreCache": True})
         c.until(f"!!document.querySelector('#job-{self.a.job} button')", 60, "the dashboard after the reload")
         self.click("▶ play")
-        row = f"document.querySelector('#mlist tr[data-id=\"{mid}\"]')"
+        row = f"document.querySelector('#mlist li[data-id=\"{mid}\"]')"
         try:
             c.until(f"!!{row} && {row}.textContent.includes('accent jumps to English')", 20, "the marker listed after the reload")
             self.ok(True, "marker listed under the player after a reload")
@@ -315,15 +335,126 @@ class Check:
             self.ok(False, str(e))
             return
         self.settle_at(0.0, "player after the reload")
-        c.js(f"{row}.click()")
+        c.js(f"{row}.querySelector('.seek').click()")
         self.settle_at(new[0]["player_t"], f"click on the marker row seeks to {new[0]['player_t']:.1f}", tol=1.0)
-        c.js(f"{row}.querySelector('button').click()")
+        c.js(f"{row}.querySelector('.del').click()")
+        self.ok(c.js(f"!!{row} && {row}.querySelector('.del').textContent === 'sure?'"), "delete asks for a second click")
+        c.js(f"{row}.querySelector('.del').click()")
         try:
             c.until(f"!{row}", 15, "the marker's row gone after delete")
             self.ok(True, "delete removes the row")
         except AssertionError as e:
             self.ok(False, str(e))
         self.ok(all(m["id"] != mid for m in self.markers_api()["markers"]), "delete removed it on the server")
+
+    def mouse_click(self, sel):
+        r = self.cdp.js(f"""(() => {{ const b = document.querySelector({json.dumps(sel)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }})()""")
+        for t in ("mousePressed", "mouseReleased"):
+            self.cdp.send("Input.dispatchMouseEvent", {"type": t, "x": r[0], "y": r[1], "button": "left", "clickCount": 1})
+        self.cdp.pump(0.1)
+
+    # --- phone: a portrait viewport with touch, real tap gestures, no keys
+    def tap(self, sel, what):
+        """A finger tap at the element's centre (scrolled into view); the
+        element must be what is under the finger (not covered, on screen)."""
+        r = self.cdp.js(f"""(() => {{ const e = document.querySelector({json.dumps(sel)}); if (!e) return null;
+            e.scrollIntoView({{block: 'center'}}); const b = e.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            return {{x, y, w: b.width, h: b.height, right: b.right, hit: !!hit && (hit === e || e.contains(hit))}}; }})()""")
+        if not r or not r["hit"]:
+            raise AssertionError(f"tap {what}: {sel} not under the finger ({r})")
+        # touchStart/touchEnd: the browser's gesture detector turns it into a
+        # tap (pointer, touch, click events); headless ignores synthesizeTapGesture's click
+        p = [{"x": r["x"], "y": r["y"], "radiusX": 4, "radiusY": 4, "force": 1}]
+        self.cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": p})
+        self.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        self.cdp.pump(0.2)
+        return r
+
+    def run_mobile(self, pos):
+        c = self.cdp
+        api = lambda: self.markers_api()["markers"]
+        before = {m["id"] for m in api()}
+        lay = c.js("""(() => { const v = document.querySelector('#video').getBoundingClientRect(), b = document.querySelector('#mark').getBoundingClientRect();
+            return {vw: innerWidth, sw: document.documentElement.scrollWidth, coarse: matchMedia('(pointer: coarse)').matches,
+                    vbottom: v.bottom, btop: b.top, bw: b.width, bh: b.height, bright: b.right}; })()""")
+        self.log(f"phone layout: {lay}")
+        self.ok(lay["coarse"], "touch emulation: pointer is coarse")
+        self.ok(lay["sw"] <= lay["vw"] + 1, f"no sideways scrolling in portrait ({lay['sw']} <= {lay['vw']})")
+        self.ok(lay["btop"] >= lay["vbottom"] - 1 and lay["bright"] <= lay["vw"] and lay["bw"] >= 0.8 * lay["vw"] and lay["bh"] >= 44,
+                f"Mark button under the video, full width, >= 44 px tall ({lay['bw']:.0f}x{lay['bh']:.0f} at {lay['btop']:.0f}, video ends {lay['vbottom']:.0f})")
+        self.ok(not self.shown("#mform"), "marker form not shown before Mark")
+        small = c.js("""[...document.querySelectorAll('#mark, #quick .chip')].filter((b) => b.getBoundingClientRect().height < 40).map((b) => b.textContent)""")
+        self.ok(not small, f"tap targets >= 40 px tall (too small: {small})")
+        # Mark, then Cancel: paused, nothing saved
+        self.tap("#mark", "Mark")
+        st = c.until("(() => { const v = document.querySelector('#video'); return {ok: !document.querySelector('#mform').hidden && v.paused, t: v.currentTime, focus: document.activeElement.id}; })()",
+                     10, "tap on Mark opens the form, video paused")
+        self.ok(self.shown("#mform") and st["focus"] != "mcomment", f"form shown, no keyboard popped up (focus: {st['focus']!r})")
+        small = c.js("""[...document.querySelectorAll('#mtypes .chip, #msave, #mcancel, #mcomment')].filter((b) => b.getBoundingClientRect().height < 44).map((b) => b.id || b.textContent)""")
+        self.ok(not small, f"form tap targets >= 44 px tall (too small: {small})")
+        self.tap("#mcancel", "Cancel")
+        c.until("document.querySelector('#mform').hidden", 10, "Cancel closes the form")
+        self.ok({m["id"] for m in api()} == before, "Cancel saved nothing")
+        c.js("document.querySelector('#video').play()")
+        if not self.seek(pos, f"phone: seek to {pos:.1f} before marking"):
+            return
+        # Mark, a type, a comment, Save: playback resumes
+        self.tap("#mark", "Mark")
+        t_mark = c.until("(() => { const v = document.querySelector('#video'); return {ok: !document.querySelector('#mform').hidden && v.paused, t: v.currentTime}; })()",
+                         10, "tap on Mark opens the form")["t"]
+        self.tap("#mtypes [data-type=\"timing\"]", "the timing chip")
+        self.ok(c.js("document.querySelector('#mtypes [data-type=\"timing\"]').getAttribute('aria-pressed') === 'true'"), "timing chip selected")
+        self.tap("#mcomment", "the comment")
+        c.send("Input.insertText", {"text": "lips move, no voice yet"})
+        self.tap("#msave", "Save")
+        try:
+            c.until("document.querySelector('#mform').hidden && !document.querySelector('#video').paused", 15, "Save closes the form, playback resumes")
+            self.ok(True, "Save saved and playback resumed")
+        except AssertionError as e:
+            self.ok(False, str(e))
+        new = [m for m in api() if m["id"] not in before]
+        self.ok(len(new) == 1 and new[0]["type"] == "timing" and new[0]["comment"] == "lips move, no voice yet" and abs(new[0]["player_t"] - t_mark) < 0.05,
+                f"marker stored at the paused time {t_mark:.2f}: {new}")
+        if len(new) != 1:
+            return
+        saved = new[0]
+        # one tap on an issue chip: saved at once, no comment, playback goes on
+        t0 = c.js("document.querySelector('#video').currentTime")
+        self.tap("#quick [data-type=\"missing voice\"]", "the one-tap chip")
+        try:
+            c.until(f"fetch('api/jobs/{self.a.job}/markers').then((r) => r.json()).then((d) => d.markers.length === {len(before) + 2})", 10, "one-tap marker saved")
+        except AssertionError as e:
+            self.ok(False, str(e))
+        quick = [m for m in api() if m["id"] not in before and m["id"] != saved["id"]]
+        t1 = c.js("document.querySelector('#video').currentTime")
+        self.ok(len(quick) == 1 and quick[0]["type"] == "missing voice" and quick[0]["comment"] == "" and t0 - 0.1 <= quick[0]["player_t"] <= t1 + 0.1,
+                f"one-tap chip saved 'missing voice' at {t0:.2f}..{t1:.2f}: {quick}")
+        self.ok(not c.js("document.querySelector('#video').paused") and not self.shown("#mform"), "one-tap chip: no form, still playing")
+        self.ok("saved: missing voice" in c.js("document.querySelector('#mnote').textContent"), "one-tap chip confirms on screen")
+        # reload, the list, tap a row to seek, delete with two taps
+        c.send("Page.reload", {"ignoreCache": True})
+        c.until(f"!!document.querySelector('#job-{self.a.job} button')", 60, "the dashboard after the reload")
+        self.click("▶ play")
+        row = lambda m: f"#mlist li[data-id=\"{m['id']}\"]"
+        try:
+            c.until(f"!!document.querySelector('{row(saved)}') && !!document.querySelector('{row(quick[0]) if quick else row(saved)}')", 20, "both markers listed after the reload")
+            self.ok(True, "markers listed under the player after a reload")
+        except AssertionError as e:
+            self.ok(False, str(e))
+            return
+        self.settle_at(0.0, "phone player after the reload")
+        self.tap(row(saved) + " .seek", "the marker row")
+        self.settle_at(saved["player_t"], f"tap on the marker row seeks to {saved['player_t']:.1f}", tol=1.0)
+        for m in [saved] + quick:
+            self.tap(row(m) + " .del", "delete")
+            self.ok(c.js(f"document.querySelector('{row(m)} .del').textContent") == "sure?", f"first tap on delete asks (marker {m['id']})")
+            self.tap(row(m) + " .del", "delete, sure")
+            try:
+                c.until(f"!document.querySelector('{row(m)}')", 15, "row gone after delete")
+            except AssertionError as e:
+                self.ok(False, str(e))
+        self.ok({m["id"] for m in api()} == before, "tap delete removed them on the server")
 
     def run(self):
         self.open()
@@ -340,6 +471,11 @@ class Check:
             if len(chunks) > 2:
                 positions.append(round(chunks[2]["start"] + 1.0, 1))
         positions = [p for p in positions if p < until - 6]
+        if self.a.mobile:
+            self.click("▶ play")
+            if self.settle_at(0.0, "phone: start of the full player") and positions:
+                self.run_mobile(positions[min(1, len(positions) - 1)])
+            return self.final()
         # full player
         self.click("▶ play")
         s = self.settle_at(0.0, "start of the full player")
@@ -379,6 +515,9 @@ class Check:
                     self.ok(st["t"] <= end + 1.0, f"sample stopped at {st['t']:.2f} (chunk end {end:.2f})")
                 except AssertionError as e:
                     self.ok(False, str(e))
+        self.final()
+
+    def final(self):
         st = self.state()
         fatal = [e for e in st["errors"] if e.startswith("FATAL")]
         self.ok(not fatal, f"no fatal hls.js error (seen: {sorted(set(st['errors']))})")
@@ -397,6 +536,7 @@ def main():
     ap.add_argument("--positions", default="")
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--markers", action="store_true")
+    ap.add_argument("--mobile", action="store_true")
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args()
     c = Check(a)

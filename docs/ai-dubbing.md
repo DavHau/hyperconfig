@@ -59,12 +59,16 @@ dub audio, one rendition).
 
 Dave's plan for judging dubs: he watches a short reference dub once and
 marks every problem he hears; an automatic detector is tuned until it finds
-the same spots, then runs on more samples. On the dashboard's player:
-**Mark (M)** (button or key M) pauses and opens a small form at the current
-moment: issue type (`missing voice`, `accent`, `tone`, `timing`,
-`translation`, `other`) and a comment; Enter saves and playback resumes,
-Esc cancels. The markers are listed under the player (time, type,
-comment): a click seeks there, `delete` removes one.
+the same spots, then runs on more samples. On the dashboard's player, phone
+first: the big **Mark an issue** button under the video (key M on a
+keyboard) pauses (leaving fullscreen) and opens a form at that moment:
+issue chips (`missing voice`, `accent`, `tone`, `timing`, `translation`,
+`other`), an optional comment, **Save** (playback resumes; Enter) and
+**Cancel** (stays paused; Esc). The one-tap chips under the Mark button
+save a marker of that type at the current moment at once, without a
+comment and without pausing. The markers are listed under the player
+(time, type, comment): a tap on one seeks there, `delete` (tap twice)
+removes one.
 
 Stored in dubd's sqlite (`markers`: id, job, t, type, comment, created;
 deleted with the job). `t` is always **film seconds**, also for a clip job
