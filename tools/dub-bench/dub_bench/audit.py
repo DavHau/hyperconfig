@@ -141,8 +141,11 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
     k = max(1, len(chars))
     vlab = dict(zip(ids, cluster_track(ids, who_emb, k)))
     conf, mapping = A.map_clusters([by_id[i]["speaker"] for i in ids], [vlab[i] for i in ids])
-    wrong_spk = {i: (o, e) for i, o, e in A.speaker_flags(ids, [by_id[i]["speaker"] for i in ids],
-                                                          [vlab[i] for i in ids], mapping)}
+    # a line given to the wrong character: its voice sits closer to another character's centroid
+    # than to its own, in the original AND in the reference (two independent actors agreeing; the
+    # cluster mapping above merges similar voices, e.g. two deep male voices, and is shown only)
+    margins = {t: A.tone_metrics(lines, e) for t, e in (("orig", eo), ("ref", er)) if e}
+    wrong_spk = A.wrong_character(ids, {i: by_id[i]["speaker"] for i in ids}, margins)
 
     # ---- tone: ours grouped by our characters; calibration = the reference
     # grouped by its own voice clusters (same actor), else the original
@@ -197,6 +200,11 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
         ours_span = A.total(ours_iv)
         orig_sp = A.total(orig_iv)
         spill = A.total(A.subtract(A.clip(ours_iv, l["end"] + 0.2, max(hi, ext)), A.dilate(orig_iv, 0.2)))
+        # the official dub at the same line: German runs long, an overrun it has as well is no fault
+        ref_spill = None
+        if fr:
+            ref_iv = A.speech_in(fr["speech"], lo, max(hi, ext))
+            ref_spill = A.total(A.subtract(A.clip(ref_iv, l["end"] + 0.2, max(hi, ext)), A.dilate(orig_iv, 0.2)))
         ref_span = (r["last"] - r["first"]) if r.get("first") is not None else None
         bgl = bg.get(i)
         buried = bgl is not None and u.get("speech_s", 0) > 0.3 and u["level_db"] < bgl - 12
@@ -223,7 +231,9 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
         if i in wrong_spk:
             o_, e_ = wrong_spk[i]
             flags.append(dict(issue=A.SPEAKER, line=i, start=lo, end=hi, speaker=l["speaker"], model=w.get("model"),
-                              score=1.0, why=f"{who_src} voice cluster v{vlab[i]} is {e_}'s, the pipeline says {o_}"))
+                              score=1.0, why=f"the line's voice is closer to {e_} than to {o_} in the original"
+                              + (" and in the official dub" if len(margins) > 1 else "")
+                              + f" (voice cluster v{vlab[i]})"))
         if buried:
             flags.append(dict(issue=A.MISSING, line=i, start=lo, end=hi, speaker=l["speaker"], model=w.get("model"),
                               score=round(-(l["dub_vs_bg_db"] or 0) / 12, 2), stage="mix (buried)",
@@ -236,10 +246,14 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
             row["ref_vs_slot"] = None if ref_ratio is None else round(ref_ratio, 2)
             # overrun: >= 0.5 s of our speech after the line where the original is silent; rushed:
             # under half the original's speech time (a dropped part of the line is `missing`)
-            if spill >= 0.5 or ratio < 0.5:
+            over = spill - (ref_spill or 0.0)
+            row["ref_spill_s"] = None if ref_spill is None else round(ref_spill, 2)
+            if over >= 0.5 or ratio < 0.5:
                 flags.append(dict(issue=A.TIMING, line=i, start=lo, end=max(hi, l["end"] + spill), speaker=l["speaker"],
-                                  model=w.get("model"), score=round(max(spill, abs(math.log(max(ratio, 1e-3)))), 2),
-                                  why=(f"{spill:.2f}s of ours after the original stopped" if spill >= 0.5 else
+                                  model=w.get("model"), score=round(max(over, abs(math.log(max(ratio, 1e-3)))), 2),
+                                  why=(f"{spill:.2f}s of ours after the original stopped"
+                                       + (f" ({ref_spill:.2f}s in the official dub)" if ref_spill is not None else "")
+                                       if over >= 0.5 else
                                        f"{ours_span:.2f}s of speech for the original's {orig_sp:.2f}s")
                                       + (f" (official dub {ref_span:.2f}s)" if ref_span else "")
                                       + (f", tempo {w.get('tempo')}" if w.get("tempo") else "")))
@@ -279,7 +293,7 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
     jsave(os.path.join(out, "calibration.json"), calib)
     keys = list(rows[0].keys()) if rows else []
     with open(os.path.join(out, "lines.tsv"), "w", newline="") as f:
-        w = csv.DictWriter(f, keys + [k for k in ("ours_vs_orig_speech", "spill_s", "ref_vs_slot") if k not in keys], delimiter="\t",
+        w = csv.DictWriter(f, keys + [k for k in ("ours_vs_orig_speech", "spill_s", "ref_spill_s", "ref_vs_slot") if k not in keys], delimiter="\t",
                            extrasaction="ignore")
         w.writeheader()
         for r in rows:

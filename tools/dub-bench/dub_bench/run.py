@@ -237,6 +237,8 @@ def provenance(out, chunks, segs, lang, stage=None):
                                                          ("model", "cer", "sim", "raw_s", "fit_s", "tempo", "text",
                                                           "hyp", "take", "fit", "ref", "sim_anchor", "p_src", "gain")
                                                          if b.get(k) is not None}
+                if row["final_text"] is None and b is not None:
+                    row["final_text"] = b.get("text")
                 refs = P.ref_lines(v, voiced)
                 row["ref"] = dict(path=os.path.join(vc, "refs", f"{lid}.wav"),
                                   lines=[f"{ci}.{r['id']}" for r in refs],

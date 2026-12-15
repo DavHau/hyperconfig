@@ -187,13 +187,23 @@ def trace_missing(run, lines_by_id, line_ids, diar, chunks):
     w = l.get("winner")
     if l.get("voiced") is False or (l.get("winner_known") and not w):
         return "all takes rejected", f"{l.get('n_scored', '?')} scored takes, none picked"
+    slots = [(lines_by_id[i]["start"], lines_by_id[i]["end"]) for i in line_ids]
+    if overlap(slots, run["start"], run["end"]) < 0.5 * run["len"]:
+        return "not transcribed", (f"{run['len'] - overlap(slots, run['start'], run['end']):.2f}s of the original's "
+                                   f"speech lie outside every script line (ASR/aligner timing at line {l['id']})")
     for cs, ce in chunks or []:
         if l["start"] < ce <= run["start"] + 1e-6 or (cs < l["end"] and l["start"] < cs and run["start"] >= cs):
             return "chunk boundary", f"line {l['id']} crosses the chunk boundary at {ce if l['start'] < ce else cs:.2f}s"
     if w and run["start"] >= l["start"] + float(w.get("fit_s") or 0) - 0.05 and not run["whole"]:
         return "take too short", f"winning {w.get('model')} take is {w.get('fit_s')}s for a {l['end'] - l['start']:.2f}s slot"
+    if w and w.get("fit_s") and float(w["fit_s"]) < 0.75 * (l["end"] - l["start"]) and not run["whole"]:
+        return "take too short", (f"winning {w.get('model')} take is {w.get('fit_s')}s (tempo {w.get('tempo')}) "
+                                  f"for a {l['end'] - l['start']:.2f}s slot: pauses or words of the original not spoken")
     if l.get("buried"):
         return "mix (buried)", f"dub {l.get('dub_vs_bg_db')} dB under the background"
+    if w and w.get("fit_s") and not run["whole"]:
+        return "pause inside the take", (f"the {w.get('model')} take ({w.get('fit_s')}s for a "
+                                         f"{l['end'] - l['start']:.2f}s slot) is silent where the original speaks")
     return "mix", "a take was picked but the dialogue stem is silent there"
 
 
@@ -367,14 +377,23 @@ def map_clusters(our_labels, ref_labels):
     return conf, m
 
 
-def speaker_flags(ids, our_labels, ref_labels, mapping):
-    """Lines whose reference voice maps to another of our characters than
-    the one the pipeline gave them: [(id, ours, expected)]."""
-    out = []
-    for i, o, r in zip(ids, our_labels, ref_labels):
-        exp = mapping.get(r)
-        if exp is not None and exp != o:
-            out.append((i, o, exp))
+SPEAKER_MARGIN = 0.05  # closer to another character's centroid than to its own, by this much
+
+
+def wrong_character(ids, speakers, margins_by_track, margin=SPEAKER_MARGIN):
+    """Lines given to the wrong character: in EVERY track (the English
+    original, the official dub; each one actor per character, independent
+    of our TTS) the line's voice is closer to the same other character's
+    centroid than to its own by > margin. margins_by_track: {track: {id:
+    tone_metrics row}}. Returns {id: (ours, other)}. (Clustering the
+    reference and mapping clusters by overlap merges similar voices, e.g.
+    two deep male actors; that mapping is shown as a confusion matrix only.)"""
+    out = {}
+    for i in ids:
+        ms = [m.get(i, {}) for m in margins_by_track.values()]
+        if ms and all(x.get("margin") is not None and x["margin"] > margin for x in ms) and \
+                len({x.get("other") for x in ms}) == 1:
+            out[i] = (speakers[i], ms[0]["other"])
     return out
 
 

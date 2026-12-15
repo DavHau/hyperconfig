@@ -81,6 +81,20 @@ class Missing(unittest.TestCase):
         r = A.trace_missing(dict(start=8.5, end=9, len=0.5, whole=False), lines, ["0.2"], None, [])
         self.assertEqual(r[0], "take too short")
         self.assertEqual(A.trace_missing(dict(start=8, end=9, len=1, whole=True), lines, ["0.2"], None, [])[0], "mix")
+        # speech mostly outside the line's slot: the script's timing, not the voice stage
+        self.assertEqual(A.trace_missing(dict(start=9.0, end=10.0, len=1.0, whole=False), lines, ["0.2"], None, [])[0],
+                         "not transcribed")
+        # ... unless the line has no take at all: that is the more actionable cause
+        self.assertEqual(A.trace_missing(dict(start=2.5, end=4.0, len=1.5, whole=True), lines, ["0.0"], None, [])[0],
+                         "all takes rejected")
+        full = {"0.3": dict(id="0.3", start=10, end=14, text="lang", winner=dict(model="vox1", fit_s=2.5, tempo=1.2),
+                            winner_known=True),
+                "0.4": dict(id="0.4", start=20, end=24, text="lang", winner=dict(model="omni0", fit_s=3.9),
+                            winner_known=True)}
+        self.assertEqual(A.trace_missing(dict(start=12.6, end=13.4, len=0.8, whole=False), full, ["0.3"], None,
+                                         [])[0], "take too short")
+        self.assertEqual(A.trace_missing(dict(start=21.0, end=21.8, len=0.8, whole=False), full, ["0.4"], None,
+                                         [])[0], "pause inside the take")
 
     def test_runs_lines(self):
         ls = [dict(id="a", start=0, end=2), dict(id="b", start=1.5, end=4)]
@@ -165,9 +179,19 @@ class Speakers(unittest.TestCase):
         self.assertEqual(len(set(lab)), 3)
         ours = ["Ann"] * 6 + ["Bob"] * 5 + ["Cid"] * 3 + ["Bob"]   # last line given to the wrong character
         conf, m = A.map_clusters(ours, lab)
-        wrong = A.speaker_flags(list(range(15)), ours, lab, m)
-        self.assertEqual(wrong, [(14, "Bob", "Cid")])
         self.assertEqual(conf["Bob"][lab[14]], 1)
+        self.assertEqual(m[lab[0]], "Ann")
+        # the flag: in both independent tracks the line sounds like Cid
+        lines = [dict(id=str(i), start=float(i), speaker=s) for i, s in enumerate(ours)]
+        orig = {str(i): x for i, x in enumerate(X)}
+        ref = {str(i): x + 0.05 * rand_unit(rng) for i, x in enumerate(X)}
+        tracks = {"orig": A.tone_metrics(lines, orig), "ref": A.tone_metrics(lines, ref)}
+        spk = {l["id"]: l["speaker"] for l in lines}
+        self.assertEqual(A.wrong_character(list(spk), spk, tracks), {"14": ("Bob", "Cid")})
+        # one track disagreeing (the official actor sounds like Bob there) -> no flag
+        ref["14"] = cb + 0.1 * rand_unit(rng)
+        tracks["ref"] = A.tone_metrics(lines, ref)
+        self.assertEqual(A.wrong_character(list(spk), spk, tracks), {})
 
 
 class Inject(unittest.TestCase):
