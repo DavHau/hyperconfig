@@ -70,6 +70,8 @@ let
   # Bundled agents that run on the parent session's own model (Dave), not
   # modelRoles.smol: `*` = the session's active model (omp-agent-override-
   # session-model patch). Distro layer, so a user's config.yml still wins.
+  # omp 18.20.3 bundles no `librarian`: its entry applies to a user or
+  # plugin agent of that name only.
   sessionModelAgents = [
     "scout"
     "sonic"

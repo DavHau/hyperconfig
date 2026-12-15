@@ -19,7 +19,17 @@ What must survive a rebase:
   `:level` appended if it has one. No level: the agent's frontmatter
   thinking level applies as before (executor.ts effectiveThinkingLevel),
   unless the active pattern itself carries a `:level`.
-  role stays undefined (no role routing captured).
+  role stays undefined (no role routing captured): the child's retry
+  fallback chain is no longer keyed to the `default` role, matching how a
+  frontmatter `*` already behaves.
+- A bare `default` override used to be a literal model pattern; it is a
+  sentinel now (same as in frontmatter).
+- With no active model, a level on both the default role and the override
+  yields `<role-model>:<role-level>:<override-level>` (as upstream's
+  `@default:high` does); afk sets no override level.
+- Not patched: prompts/tools/task.md and eval-agents.md still say every
+  agentModelOverrides entry conflicts with a per-call `model`; only matters
+  with task.perCallModel on (off in afk).
 - structured-subagent.ts: a sentinel override is not a pin, so a per-call
   `model` is not refused ("conflicts with task.agentModelOverrides").
 - test/task/agent-override-session-model.test.ts (run in afk.nix's build).
