@@ -217,6 +217,22 @@ with its own recipe (`state.json`). Each voiced chunk keeps `picks.json`
 (per line: model, reference, CER, similarity, P(source), gain), which
 survives the deletion of the takes.
 
+### Measuring accent (dub-bench accent judge)
+
+Language ID (the `ACCENT` knob's P(source) from Qwen3-ASR, and the bench's
+earlier VoxLingua/Whisper score) answers "which language is this", not
+"does this German sound native": German words said with English sounds
+are still German to it (job 7 scored 0.000-0.002 on lines Dave hears as
+plainly English-accented). The bench's accent judge
+(`tools/dub-bench/dub_bench/accent.py`, README there) scores pronunciation
+of the line's known text instead: forced alignment on an IPA phoneme
+recogniser, the German phones an English speaker replaces (r, ich/ach,
+umlauts, long vowels, -er, a, l, st/sp) against their English substitutes,
+goodness of pronunciation; a logistic trained on Common Voice German
+speakers who mark an American/British/Canadian accent vs native speakers,
+checked on an unseen learner corpus (LeaP). Its import path and cost for
+take selection are in that README ("Pipeline API").
+
 Two Python environments over nixpkgs (torch-bin = the official CUDA 13.2
 wheel with sm_120): "front" (transformers 5.27.1, orchestrator, separation,
 ASR, QA) and "tts" (5.22.2, OmniVoice + VoxCPM2); each GPU step is a child

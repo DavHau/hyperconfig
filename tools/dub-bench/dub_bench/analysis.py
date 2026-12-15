@@ -16,10 +16,12 @@ import numpy as np
 
 # issue types (also the marker types compare-markers maps onto)
 MISSING, TONE, ACCENT, SPEAKER, WRONG_VOICE, TIMING = "missing", "tone", "accent", "speaker", "wrong-voice", "timing"
-ISSUES = (MISSING, TONE, ACCENT, SPEAKER, WRONG_VOICE, TIMING)
+WRONG_LANG = "wrong-language"
+ISSUES = (MISSING, TONE, ACCENT, SPEAKER, WRONG_VOICE, TIMING, WRONG_LANG)
 
 MIN_MISSING = 0.5     # a silence this long where the original speaks
 MIN_EMBED_S = 1.0     # speech needed for a speaker embedding / language ID
+MIN_ACCENT_S = 1.5    # speech needed for an accent flag (shorter lines: a word or two, no verdict)
 DUR_BINS = (0.0, 2.0, 4.0, math.inf)
 
 
@@ -287,7 +289,8 @@ def threshold(cal, key, speech_s):
 
 def flag_line(row, cal, accent_thr=None, margin_thr=None, min_s=MIN_EMBED_S):
     """Flags of one line of a dub track: [(issue, score, why)].
-    row: {speech_s, dist, jump, margin, other, p_en, accent_jump}."""
+    row: {speech_s, dist, jump, margin, other, accent (the accent judge's
+    severity, ./accent.py)}."""
     out = []
     s = row.get("speech_s") or 0.0
     if s < min_s:
@@ -300,24 +303,84 @@ def flag_line(row, cal, accent_thr=None, margin_thr=None, min_s=MIN_EMBED_S):
     if margin_thr is not None and row.get("margin") is not None and row["margin"] > margin_thr:
         out.append((WRONG_VOICE, row["margin"] - margin_thr,
                     f"closer to {row.get('other')} than to own voice (margin {row['margin']:.2f} > {margin_thr:.2f})"))
-    if accent_thr is not None and row.get("p_en") is not None and row["p_en"] > accent_thr:
-        out.append((ACCENT, row["p_en"] - accent_thr, f"P(en) {row['p_en']:.2f} > {accent_thr:.2f}"))
+    if accent_thr is not None and row.get("accent") is not None and s >= MIN_ACCENT_S and accent_flagged(
+            row["accent"], row.get("accent_ref"), accent_thr, row.get("accent_floor", accent_thr)):
+        ref = row.get("accent_ref")
+        out.append((ACCENT, row["accent"] - row.get("accent_floor", accent_thr),
+                    f"accent severity {row['accent']:.2f}"
+                    + (f" (official dub {ref:.2f} on this line)" if ref is not None else "")
+                    + (f" ({row['accent_phones']})" if row.get("accent_phones") else "")))
     return out
 
 
-def accent_threshold(ref_scores, accented_scores=None, q=95.0, fallback=0.5, min_n=8):
-    """The P(en) above which a German line counts as English-accented:
-    the official dub's p95; with deliberately accented lines, halfway to
-    their median when that lies above (a less trigger-happy cut). Without
-    a reference: `fallback`. Returns (threshold, how)."""
+ACCENT_MARGIN = 0.3   # above the official dub's own severity on the same line
+
+
+def accent_flagged(sev, ref_sev, hi, floor, margin=ACCENT_MARGIN):
+    """A line sounds English-accented: above the official dub's p97.5 (`hi`)
+    outright, or above the judge's own threshold (`floor`) AND `margin`
+    above the official dub's severity on the same line (the judge also
+    reacts to short, shouted or mumbled lines, which the native actor's
+    line shares). Without an official line: the floor alone."""
+    if sev is None:
+        return False
+    if sev > hi and (ref_sev is None or ref_sev <= hi or sev - ref_sev >= margin):
+        return True   # beyond anything native, unless the native actor's own line is as extreme
+    return sev >= floor and (ref_sev is None or sev - ref_sev >= margin)
+
+
+def accent_characters(rows, floor, margin=0.2, min_lines=3, ref_floor=0.5):
+    """Per character: median severity of ours and of the official dub on
+    the same lines. A character is accented as a whole when its median is
+    `margin` above the official actor's and at least `ref_floor` (speaker
+    means: every native LeaP speaker < 0.42), or, without an official dub,
+    at least the judge's line threshold `floor` (official actors' own
+    medians reach 0.65: short, shouted lines). The judge separates speakers
+    far better than single lines (held-out speaker AUC 0.98).
+    rows: [{speaker, accent, accent_ref}] of lines with >= 1 s of speech.
+    Returns {speaker: {n, median, ref_median, accented}}."""
+    by = {}
+    for r in rows:
+        if r.get("accent") is not None:
+            by.setdefault(r["speaker"], []).append(r)
+    out = {}
+    for s, v in by.items():
+        if len(v) < min_lines:
+            continue
+        paired = [r for r in v if r.get("accent_ref") is not None]
+        if len(paired) >= min_lines:      # the same lines on both sides
+            med = float(np.median([r["accent"] for r in paired]))
+            rmed = float(np.median([r["accent_ref"] for r in paired]))
+        else:
+            med, rmed = float(np.median([r["accent"] for r in v])), None
+        out[s] = dict(n=len(paired) if rmed is not None else len(v), median=round(med, 3), ref_median=None if rmed is None else round(rmed, 3),
+                      accented=(med >= ref_floor and med - rmed >= margin) if rmed is not None else med >= floor)
+    return out
+
+
+def accent_threshold(ref_scores, fallback=0.5, q=97.5, min_n=8):
+    """The accent severity above which a German line counts as English-
+    accented: the official dub's (native studio actors on the same lines,
+    same separation) q-th percentile, never below the judge's own
+    threshold (`fallback`, the native p95 of its training speakers).
+    Returns (threshold, how)."""
     r = p95_threshold(ref_scores, q, min_n)
     if r is None:
-        return fallback, f"fixed {fallback} (no calibration track)"
-    if accented_scores:
-        a = float(np.median([x for x in accented_scores if x is not None]))
-        if a > r:
-            return (r + a) / 2, f"midway ref p95 {r:.3f} / accented median {a:.3f}"
-    return r, f"ref p95 {r:.3f}"
+        return fallback, f"the judge's own {fallback:.3f} (no official dub)"
+    if r < fallback:
+        return fallback, f"the judge's own {fallback:.3f} (official dub p{q:g} {r:.3f} lies below)"
+    return r, f"official dub p{q:g} {r:.3f}"
+
+
+def wrong_language(text_iss, take_iss, lid=None, speech_s=0.0, lid_bad=0.8, min_s=1.5):
+    """Wrong-language reasons of one line: the translated text's own checks
+    (./langcheck.py: script, english, empty), the take's (cer, lang:xx) and
+    language ID of our audio (P(en) >= lid_bad on >= min_s s of speech;
+    shorter lines are mostly loan words: "Hey.", "Okay.")."""
+    why = [f"text: {x}" for x in text_iss] + [f"take: {x}" for x in take_iss]
+    if lid is not None and speech_s >= min_s and lid >= lid_bad:
+        why.append(f"audio P(en) {lid:.2f}")
+    return why
 
 
 def auc(neg, pos):

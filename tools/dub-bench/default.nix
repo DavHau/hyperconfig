@@ -6,7 +6,8 @@
 # The audit's Python is the dubbing stage's own "front" environment
 # (../../pkgs/dub-stages: torch-bin with sm_120, transformers 5.27.1) plus
 # SpeechBrain and Silero VAD; Piper (English/German voices) for the accent
-# calibration and the accent faults. `run` calls the packaged `dub-stage`
+# faults; espeak-ng (German phonemes of a line's text) for the accent judge
+# (./dub_bench/accent.py, model ./dub_bench/accent_model.json). `run` calls the packaged `dub-stage`
 # (or --stage). checkPhase runs ./tests (synthetic audio, no model).
 {
   lib,
@@ -15,6 +16,7 @@
   makeWrapper,
   ffmpeg-headless,
   piper-tts,
+  espeak-ng,
   util-linux,
   dejavu_fonts,
 }:
@@ -44,7 +46,7 @@ let
       transformers
     ]
   );
-  # the unit tests need numpy + soundfile only
+  # the unit tests need numpy + soundfile (+ espeak-ng for the accent judge's phonemiser)
   testPy = pkgs.python3.withPackages (ps: [
     ps.numpy
     ps.soundfile
@@ -61,13 +63,16 @@ stdenvNoCC.mkDerivation {
     ];
   };
   nativeBuildInputs = [ makeWrapper ];
-  nativeCheckInputs = [ testPy ];
+  nativeCheckInputs = [
+    testPy
+    espeak-ng
+  ];
   doCheck = true;
   dontConfigure = true;
   dontBuild = true;
   checkPhase = ''
     runHook preCheck
-    PYTHONPATH=$PWD python3 -m unittest discover -s tests -v
+    DUB_BENCH_ESPEAK=${lib.getExe espeak-ng} PYTHONPATH=$PWD python3 -m unittest discover -s tests -v
     runHook postCheck
   '';
   installPhase = ''
@@ -80,6 +85,7 @@ stdenvNoCC.mkDerivation {
       --set-default DUB_BENCH_STAGE ${dubStages}/bin/dub-stage \
       --set-default DUB_FFMPEG ${lib.getExe' ffmpeg-headless "ffmpeg"} \
       --set-default DUB_BENCH_PIPER ${lib.getExe piper-tts} \
+      --set-default DUB_BENCH_ESPEAK ${lib.getExe espeak-ng} \
       --set-default DUB_BENCH_FONT ${dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf \
       --set-default TRITON_LIBCUDA_PATH /run/opengl-driver/lib \
       --set USE_HUB_KERNELS 0 \

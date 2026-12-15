@@ -153,13 +153,36 @@ class Tone(unittest.TestCase):
 
 class Accent(unittest.TestCase):
     def test_threshold(self):
-        ref = [0.01 * i for i in range(20)]
-        t, how = A.accent_threshold(ref)
-        self.assertAlmostEqual(t, float(np.percentile(ref, 95)))
-        t2, _ = A.accent_threshold(ref, [0.9, 0.8, 0.95])
-        self.assertGreater(t2, t)
+        ref = [0.01 * i for i in range(20)] + [0.9]
+        t, how = A.accent_threshold(ref, fallback=0.1)
+        self.assertAlmostEqual(t, float(np.percentile(ref, 97.5)))
+        # never below the judge's own threshold
+        self.assertEqual(A.accent_threshold([0.01 * i for i in range(20)], fallback=0.5)[0], 0.5)
         self.assertEqual(A.accent_threshold([0.1])[0], 0.5)
-        self.assertEqual(A.flag_line(dict(speech_s=2, p_en=0.4), {}, 0.3)[0][0], A.ACCENT)
+        self.assertEqual(A.flag_line(dict(speech_s=2, accent=0.4), {}, 0.3)[0][0], A.ACCENT)
+        self.assertEqual(A.flag_line(dict(speech_s=0.5, accent=0.9), {}, 0.3), [])
+
+    def test_accent_against_the_official_line(self):
+        # above the floor but the native actor's line scores as high: not flagged
+        self.assertFalse(A.accent_flagged(0.8, 0.7, hi=0.95, floor=0.7))
+        self.assertTrue(A.accent_flagged(0.8, 0.4, hi=0.95, floor=0.7))
+        self.assertTrue(A.accent_flagged(0.97, 0.9, hi=0.95, floor=0.7))      # beyond anything native
+        self.assertTrue(A.accent_flagged(0.75, None, hi=0.95, floor=0.7))     # no official line
+        self.assertFalse(A.accent_flagged(0.6, None, hi=0.95, floor=0.7))
+        # official p97.5 below the floor (hi == floor): the same-line guard still holds
+        self.assertFalse(A.accent_flagged(0.80, 0.85, hi=0.74, floor=0.74))
+        self.assertTrue(A.accent_flagged(0.80, 0.40, hi=0.74, floor=0.74))
+        self.assertEqual(A.flag_line(dict(speech_s=2, accent=0.8, accent_ref=0.75, accent_floor=0.7), {}, 0.95), [])
+        rows = [dict(speaker="B", accent=0.9, accent_ref=0.4)] * 4 + [dict(speaker="G", accent=0.5, accent_ref=0.4)] * 4
+        rows += [dict(speaker="B", accent=0.1, accent_ref=None)] * 6   # unpaired lines do not enter the comparison
+        ch = A.accent_characters(rows, floor=0.7)
+        self.assertTrue(ch["B"]["accented"])
+        self.assertFalse(ch["G"]["accented"])
+
+    def test_wrong_language(self):
+        self.assertEqual(A.wrong_language([], [], 0.95, 3.0), ["audio P(en) 0.95"])
+        self.assertEqual(A.wrong_language([], [], 0.95, 0.6), [])     # "Hey." is a loan word
+        self.assertEqual(A.wrong_language(["script"], ["cer"]), ["text: script", "take: cer"])
 
     def test_auc(self):
         self.assertEqual(A.auc([0.1, 0.2], [0.8, 0.9]), 1.0)

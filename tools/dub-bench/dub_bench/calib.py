@@ -97,8 +97,17 @@ def validate(run_dir, out, clean=None, n_per=4, seed=1, donor=None, accent_cal=N
         print(f"no Piper voice, accent faults skipped: {e!r}")
     fd = os.path.join(out, "faulty")
     truth = inject(clean, lines, fc["rows"], fc["speech"], fd, n_per=n_per, seed=seed, piper_en=piper_en, donor=donor)
+    # the faulty track speaks the clean track's words (its Whisper text, from the clean audit's reference
+    # features), except the re-synthesised accent lines, which say our translation
+    with open(os.path.join(run_dir, "features", f"ref-{tag}.json")) as f:
+        ref_rows = json.load(f)["rows"]
+    spoken = {i: (ref_rows.get(i) or {}).get("asr_text") or "" for i in ref_rows}
+    by_id = {l["id"]: l for l in lines}
+    for t in truth:
+        if t["fault"] == "accent":
+            spoken[t["line"]] = by_id[t["line"]].get("final_text") or by_id[t["line"]].get("text") or ""
     a1 = AU.audit(run_dir, os.path.join(out, "faults"), reference=clean, as_ours=os.path.join(fd, "faulty.flac"),
-                  reel=False, accent_cal=accent_cal, label="clean track with injected faults (b)")
+                  reel=False, accent_cal=accent_cal, label="clean track with injected faults (b)", text_override=spoken)
     base = {(f.get("line"), f["issue"]) for f in a0["flags"]}
     new = [f for f in a1["flags"] if (f.get("line"), f["issue"]) not in base]
     rec, extra = recall(truth, new)

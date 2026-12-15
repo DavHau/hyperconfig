@@ -137,6 +137,14 @@ class Whisper:
         d = dict(zip(self.names, p.tolist()))
         return {"en": d.get("en", 0.0), "de": d.get("de", 0.0)}
 
+    def transcribe(self, a, lang="de"):
+        """The German text of a line (the official dub's, for the accent
+        judge, which scores the pronunciation of a known text)."""
+        f = self.p(a[:30 * SR], sampling_rate=SR, return_tensors="pt").input_features.to(self.m.device, self.m.dtype)
+        with self.torch.inference_mode():
+            g = self.m.generate(input_features=f, language=lang, task="transcribe", max_new_tokens=160)
+        return self.p.tokenizer.batch_decode(g, skip_special_tokens=True)[0].strip()
+
 
 def track_features(path, windows, cache_path, models=("speaker", "lid", "whisper"), min_s=1.0, log=print):
     """VAD over the whole track, then per window (line) the speech inside
@@ -159,11 +167,16 @@ def track_features(path, windows, cache_path, models=("speaker", "lid", "whisper
         rows[lid] = dict(speech_s=round(A.total(iv), 3), level_db=round(A.rms_db(seg), 1) if len(seg) else -120.0,
                          first=iv[0][0] if iv else None, last=iv[-1][1] if iv else None)
     for name in models:
-        M = {"speaker": Speaker, "lid": Lid, "whisper": Whisper}[name]()
+        if name == "accent":  # the accent judge runs on its own (accent.track_scores), with the line texts
+            continue
+        M = {"speaker": Speaker, "lid": Lid, "whisper": Whisper, "asr": Whisper}[name]()
         for lid, (lo, hi) in windows.items():
             if rows[lid]["speech_s"] < min_s:
                 continue
             seg = gather(x, A.speech_in(speech, lo, hi))
+            if name == "asr":
+                rows[lid]["asr_text"] = M.transcribe(seg)
+                continue
             v = M(seg)
             if name == "speaker":
                 rows[lid]["emb"] = [round(float(z), 5) for z in v]

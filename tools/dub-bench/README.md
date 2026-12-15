@@ -25,11 +25,46 @@ cut), optional `video.mp4`, `section.json` (`{start, end, title, lang}`;
 ```
 dub-bench run <section> --out <run> [--variant name] [--env K=V ...] [--stage /nix/store/...-dub-stages/bin/dub-stage]
 dub-bench audit <run> --out <audit> [--reference de-vocals.flac] [--ours other-dialogue.flac] [--accent-cal cal.json]
-dub-bench accent-cal <run> --out <run>/accent-cal.json
+dub-bench accent-cal <run> --out <run>/accent-cal.json   # obsolete (language-ID era); audit ignores it
 dub-bench validate <run> --out <dir>            # (a) clean vs itself, (b) injected faults
 dub-bench adopt --out <run> --lines lines.json --orig vocals.flac --ours voice.flac [--background ..] [--video ..]
 dub-bench compare-markers <audit> markers.json  # precision/recall per issue, ±1.5 s
+dub-bench accent-train items.json --work <dir>  # (re)train the accent judge on labelled clips
+dub-bench accent-score take1.wav take2.wav --text "German line"   # takes of one line, worst first
 ```
+
+## Pipeline API (accent judge, for take selection)
+
+```python
+from dub_bench.accent import AccentJudge          # PYTHONPATH: <.#dub-bench>/lib/dub-bench
+j = AccentJudge(device="cuda")                    # once per process
+r = j.score(wav_16k_mono_float32, "Ich kenne Falcone gar nicht.",
+            source="I don't even know Carmine Falcone.")   # source optional
+r["severity"]   # 0..1, P(English-accented); r["accented"] = severity >= the model's threshold
+r["phones"]     # the English-sounding phones: [{text, de, en, cls, llr, t}]
+```
+
+Needs espeak-ng (`$DUB_BENCH_ESPEAK`, set by the package wrapper, else
+PATH) and the phoneme model's weights in `$DUB_BENCH_HF/hub` (default
+`/var/lib/dub-bench/hf/hub`; `facebook/wav2vec2-xlsr-53-espeak-cv-ft` at a
+pinned revision, 1.2 GB, downloaded on first use). fp32, ~1.3 GB on the
+card; numpy for the rest. Rank the takes of one line by severity: the
+ranking is the robust part; the absolute cut is calibrated per section on
+the official dub by `audit`. `source` (the English line) keeps shared names
+and loan words ("Harrison", "Freakshow") from counting against a take;
+words espeak itself reads as English ("cool") never count either.
+
+How it was trained and checked (ground truth, numbers, blind spots):
+`accent-train` on Common Voice 17 German (CC0): clips whose speakers mark
+their accent "Amerikanisches/Britisches/Kanadisches Deutsch" against
+"Deutschland Deutsch" speakers, cross-validated with speakers kept apart,
+then tested on an unseen learner corpus (LeaP: English-L1 learners vs
+natives). Training clips are whole recordings, the audit scores
+VAD-gathered speech of a line window: a small domain shift. The judge
+separates speakers (a character's lines together) much better than single
+lines, and it also reacts to short, shouted or mumbled lines; hence the
+audit compares each line with the official dub's same line and reports a
+per-character verdict.
 
 `run` = dubd's steps for one job: `dub-stage separate|transcribe|translate`
 on the section, dubd's own chunk planning (`dubbing.media.plan_chunks`,
@@ -54,7 +89,8 @@ line):
 | tone | SpeechBrain ECAPA (VoxCeleb; not the WavLM-ECAPA the pipeline selects with) per line; leave-one-out distance to the character's centroid and the jump from the character's previous line, both above p95 | p95 per duration bin of the official dub's same-actor lines (its own voice clusters) |
 | wrong-voice | the line is closer to another character's centroid than to its own (margin above the reference's p95) | same |
 | speaker | a line given to the wrong character: its voice is closer to the same other character's centroid than to its own (by > 0.05, `SPEAKER_MARGIN`) in the English original AND in the official dub (two independent actors agree). The official dub's lines clustered by voice and mapped to our characters give the confusion matrix in summary.md (display only: similar voices merge) | - |
-| accent | P(English) of the German line: mean of VoxLingua107 ECAPA LID and Whisper large-v3 LID (`--accent-score`); jump from the character's previous line reported | p95 of the official dub; `accent-cal` adds German text spoken by an English Piper voice (AUC printed) |
+| accent | the accent judge (`dub_bench/accent.py`): the line's known German text is phonemised (espeak-ng) and force-aligned on a multilingual IPA phoneme recogniser (wav2vec2 XLSR-53 espeak, `facebook/wav2vec2-xlsr-53-espeak-cv-ft`); per German phone an English reader typically replaces (r→ɹ, ç→ʃ, x→k, umlauts, eː/oː→eɪ/oʊ, a→æ, l→ɫ, ʃt→st, -er→ɚ) the English substitute's likelihood against the German one, plus goodness of pronunciation, the CTC likelihood of the English-ised vs the German phone string, English-only phone mass and phone error rate; a logistic over these (`accent_model.json`, trained by `accent-train` on human speech: Common Voice German speakers marking their accent American/British/Canadian German vs native speakers) gives the severity P(English-accented); the English-sounding phones are listed per line. Language ID is NOT the accent score any more: it says "German" for German words spoken with English phonetics | a line is flagged above the official dub's p97.5 (its lines judged the same way, their text from Whisper large-v3), or above the judge's own threshold (native p95 of its training speakers) and 0.3 above the official dub's severity on the same line; lines under 1.5 s of speech never; per character: median severity vs the official actor's (summary.md) |
+| wrong-language | the translated text in another script (`丢你！`) or with no letters at all (an empty or "..." translation of a grunt), English left untranslated (English function words, or the text equal to the English source), a take whose back-transcription misses the text (CER >= 0.5), language ID P(en) >= 0.8 on >= 1.5 s of our speech (`dub_bench/langcheck.py`) | - |
 | timing | >= 0.5 s more of our speech after the line (where the original is already silent) than the official dub has there (window extended to the next line, at most 3 s), or under half the original's speech time; the official dub's span alongside | - |
 
 Caveat: tone thresholds come from the official dub grouped by its own voice clusters, which are tight by

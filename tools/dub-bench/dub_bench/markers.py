@@ -18,6 +18,8 @@ TOLERANCE = 1.5
 
 ALIASES = [
     (A.MISSING, r"miss|silen|no[ -]?voice|gone|drop|absent|stumm|fehlt"),
+    # before accent: "English left untranslated" is a wrong-language line; the marker tool's "translation" too
+    (A.WRONG_LANG, r"wrong[ -]?lang|language|sprache|untranslat|übersetz|translat|\bscript|chines"),
     (A.ACCENT, r"accent|akzent|english|englisch|pronunc"),
     (A.WRONG_VOICE, r"wrong[ -]?voice|other[ -]?voice|swap"),
     (A.SPEAKER, r"speaker|character|who|sprecher|figur"),

@@ -7,6 +7,8 @@ the result per line (README.md next to this package).
   dub-bench accent-cal <run dir> --out accent-cal.json [--n 12]
   dub-bench validate <run dir> --out <dir> [--clean ref-vocals.flac] [--n 4]
   dub-bench compare-markers <audit dir> <markers.json> [--tolerance 1.5] [--offset S]
+  dub-bench accent-train <items.json> --work <dir> [--layer 16] [--with-embedding]
+  dub-bench accent-score <take.wav> ... --text "the line's German text"
 
 GPU commands take the GPU lock (--gpu-lock, default /var/lib/dub-bench/gpu.lock)."""
 import argparse
@@ -60,9 +62,9 @@ def main(argv=None):
     u.add_argument("--out", required=True)
     u.add_argument("--reference", help="official dub vocals (default: <run>/ref-vocals.flac if present)")
     u.add_argument("--ours", help="audit this dialogue stem instead of <run>/dialogue.flac (variants, faults)")
-    u.add_argument("--accent-cal", help="accent-cal.json (native vs English-accented German scores)")
+    u.add_argument("--accent-cal", help="ignored (the accent judge replaced language ID; kept for old scripts)")
     u.add_argument("--accent-score", default="mean", choices=["mean", "p_en", "w_en"],
-                   help="VoxLingua107 P(en), Whisper P(en) or their mean")
+                   help="language ID for the wrong-language check: VoxLingua107 P(en), Whisper P(en) or their mean")
     u.add_argument("--no-reel", action="store_true")
     u.add_argument("--label")
 
@@ -86,6 +88,16 @@ def main(argv=None):
     m.add_argument("--tolerance", type=float, default=1.5)
     m.add_argument("--offset", type=float, help="subtract from marker times (default: the section's start)")
     m.add_argument("--out", help="write <out>.json and <out>.md")
+
+    t = sub.add_parser("accent-train", help="extract, cross-validate and fit the accent judge on labelled clips")
+    t.add_argument("items", help="[{id, path, text, label 1/0, group, [start, end]}] json")
+    t.add_argument("--work", required=True, help="feature cache + eval.json + model.json")
+    t.add_argument("--layer", type=int, default=16)
+    t.add_argument("--with-embedding", action="store_true", help="ship the pooled-state part too (channel-sensitive)")
+
+    s = sub.add_parser("accent-score", help="the accent judge on clips: one json line per clip, worst first")
+    s.add_argument("clips", nargs="+", help="audio files: takes of ONE line")
+    s.add_argument("--text", required=True, help="the line's German text")
 
     x = ap.parse_args(argv)
     lock = x.gpu_lock or None
@@ -125,6 +137,23 @@ def main(argv=None):
     elif x.cmd == "compare-markers":
         from . import markers
         markers.main(x.audit_dir, x.markers, x.out, x.tolerance, x.offset)
+    elif x.cmd == "accent-train":
+        from . import accent_train
+        from .run import GpuLock
+        with GpuLock(lock):
+            accent_train.main(x.items, x.work, layer=x.layer, use_emb=x.with_embedding)
+    elif x.cmd == "accent-score":
+        from . import accent
+        from .run import GpuLock
+        with GpuLock(lock):
+            j = accent.AccentJudge()
+            res = []
+            for path in x.clips:
+                r = j.score_file(path, x.text or "")
+                r.pop("features", None)
+                res.append(dict(clip=path, **r))
+        for r in sorted(res, key=lambda r: -(r["severity"] or 0)):
+            print(json.dumps(r, ensure_ascii=False))
     return 0
 
 

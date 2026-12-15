@@ -98,7 +98,10 @@ def two_fold(rows, metric):
 
 
 def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel=True, as_ours=None,
-          models=("speaker", "lid", "whisper"), min_missing=A.MIN_MISSING, label=None):
+          models=("speaker", "lid", "whisper", "accent"), min_missing=A.MIN_MISSING, label=None, text_override=None):
+    """text_override: {line id: the German text actually spoken} where it
+    differs from the run's translation (validate's injected faults); when
+    ours IS the reference, the official dub's own Whisper text is used."""
     from . import features as F
     run_dir, out = os.path.abspath(run_dir), os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
@@ -120,11 +123,14 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
     log(f"features: orig")
     fo = F.track_features(orig_p, win, os.path.join(fc, "orig.json"), models=("speaker",), log=log)
     log(f"features: ours ({tag(ours_p)})")
-    fu = F.track_features(ours_p, win, os.path.join(fc, f"ours-{tag(ours_p)}.json"), models=models, log=log)
+    feat_models = tuple(m for m in models if m != "accent")
+    fu = F.track_features(ours_p, win, os.path.join(fc, f"ours-{tag(ours_p)}.json"), models=feat_models, log=log)
     fr = None
     if ref_p:
         log("features: reference")
-        fr = F.track_features(ref_p, win, os.path.join(fc, f"ref-{tag(ref_p)}.json"), models=models, log=log)
+        # + "asr": the official dub's own German text, which the accent judge scores the pronunciation of
+        fr = F.track_features(ref_p, win, os.path.join(fc, f"ref-{tag(ref_p)}.json"),
+                              models=feat_models + (("asr",) if "accent" in models else ()), log=log)
     bg_p = os.path.join(run_dir, "background.flac")
     bg = window_levels(bg_p, win) if os.path.exists(bg_p) else {}
 
@@ -161,20 +167,46 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
     margin_thr = (cal.get("margin") or {}).get("all")
     margin_thr = max(0.0, margin_thr) if margin_thr is not None else 0.0
 
-    # ---- accent
-    sc_u = {i: accent_score(U[i], accent_how) for i in U}
-    sc_r = {i: accent_score(Rr[i], accent_how) for i in Rr} if Rr else {}
-    acc_ext = jload(accent_cal) if accent_cal else None
+    # ---- accent: the accent judge (./accent.py: how the line's known German text is pronounced, by a
+    # phoneme recogniser; trained on human English-accented vs native German speech); thresholds from the
+    # official dub judged the same way (its own text by Whisper, features.py "asr"). German targets only.
+    from . import accent as AC
+    from . import langcheck as LC
+    lang = R.get("lang") or "de"
+    use_judge = "accent" in models and lang == "de"
+    ref_txt = lambda i: ((Rr or {}).get(i) or {}).get("asr_text") or ""  # noqa: E731
+    same_as_ref = bool(ref_p) and os.path.abspath(ours_p) == os.path.abspath(ref_p)
+    texts_u = {}
+    for l in lines:
+        t = l.get("final_text") or l.get("text") or ""
+        if same_as_ref:
+            t = ref_txt(l["id"])     # the official dub judged as ours: its actors speak their own words
+        elif text_override and l["id"] in text_override:
+            t = text_override[l["id"]]
+        # a text in another script is a wrong-language line, not an accent: no German reading to score
+        # (untranslated English likewise: one wrong-language flag, no accent verdict on English words)
+        texts_u[l["id"]] = "" if set(LC.text_issues(t, l.get("source"), lang)) & {"script", "empty", "english"} else t
+    src_u = {l["id"]: l.get("source") for l in lines}
+    acc_u = AC.track_scores(ours_p, win, texts_u, fu["speech"], os.path.join(fc, f"accent-ours-{tag(ours_p)}.json"),
+                            log=log, sources=src_u) if use_judge else {}
+    acc_r = {}
+    if fr and use_judge:
+        # Whisper hears 30 s at most: a longer official line has no full text, so no reference score
+        texts_r = {i: ref_txt(i) if (win[i][1] - win[i][0]) <= 30.0 else "" for i in win}
+        acc_r = AC.track_scores(ref_p, win, texts_r, fr["speech"], os.path.join(fc, f"accent-ref-{tag(ref_p)}.json"),
+                                log=log, sources=src_u)
+    sc_u = {i: v["severity"] for i, v in acc_u.items() if v.get("severity") is not None}
+    sc_r = {i: v["severity"] for i, v in acc_r.items() if v.get("severity") is not None}
+    judge_thr = (AC.load_model_json() or {}).get("threshold", 0.5)
     acc_thr, acc_how = A.accent_threshold([v for i, v in sc_r.items() if (Rr[i]["speech_s"] or 0) >= A.MIN_EMBED_S],
-                                          (acc_ext or {}).get("accented", {}).get(accent_how))
-    if not sc_r and acc_ext and acc_ext.get("native", {}).get(accent_how):
-        acc_thr, acc_how = A.accent_threshold(acc_ext["native"][accent_how], acc_ext["accented"].get(accent_how))
-        acc_how += " (accent-cal native/accented sets)"
+                                          fallback=judge_thr)
     jump_u = char_jumps(lines, sc_u)
     ref_jump_thr = None
     if sc_r:
         jr = char_jumps([dict(l, speaker=f"v{vlab.get(l['id'], -1)}") for l in lines], sc_r)
         ref_jump_thr = A.p95_threshold([abs(v) for v in jr.values()])
+    # language ID stays, for the wrong-language check only
+    lid_u = {i: accent_score(U[i], accent_how) for i in U}
 
     # ---- missing voices
     runs = A.missing_runs(fo["speech"], fu["speech"], dur, fr["speech"] if fr else None, min_len=min_missing)
@@ -182,7 +214,7 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
     diar = jload(os.path.join(run_dir, "diar.json"))
     diar_iv = [(g["start"], g["end"]) for g in diar] if diar else None
 
-    flags, rows = [], []
+    flags, rows, acc_rows = [], [], []
     order = sorted(lines, key=lambda l: l["start"])
     nxt_start = {a["id"]: b["start"] for a, b in zip(order, order[1:])}
     for l in sorted(lines, key=lambda l: l["start"]):
@@ -218,16 +250,31 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
                    ours_span_s=round(ours_span, 2), ref_span_s=None if ref_span is None else round(ref_span, 2),
                    dub_vs_bg_db=l["dub_vs_bg_db"],
                    tone_dist=t.get("dist"), tone_jump=t.get("jump"), nearest_other=t.get("other"), margin=t.get("margin"),
-                   p_en=u.get("p_en"), w_en=u.get("w_en"), accent=sc_u.get(i), accent_jump=jump_u.get(i),
-                   ref_p_en=r.get("p_en") if r else None, ref_w_en=r.get("w_en") if r else None, ref_accent=sc_r.get(i))
+                   p_en=u.get("p_en"), w_en=u.get("w_en"), lid_en=lid_u.get(i), accent=sc_u.get(i),
+                   accent_jump=jump_u.get(i),
+                   accent_parts=" ".join(f"{k}={v}" for k, v in ((acc_u.get(i) or {}).get("parts") or {}).items()),
+                   accent_phones=" ".join(f"{p.get('text')}:{p['de']}>{p['en']}" for p in
+                                          ((acc_u.get(i) or {}).get("phones") or [])[:4]),
+                   ref_p_en=r.get("p_en") if r else None, ref_w_en=r.get("w_en") if r else None, ref_accent=sc_r.get(i),
+                   ref_text=r.get("asr_text") if r else None)
         row["flags"] = ""
         frow = dict(speech_s=u.get("speech_s") or 0.0, dist=t.get("dist"), jump=t.get("jump"), margin=t.get("margin"),
-                    other=t.get("other"), p_en=sc_u.get(i))
+                    other=t.get("other"), accent=sc_u.get(i), accent_phones=row["accent_phones"],
+                    accent_ref=sc_r.get(i) if (r.get("speech_s") or 0) >= A.MIN_EMBED_S else None,
+                    accent_floor=judge_thr)
+        acc_rows.append(dict(speaker=l["speaker"], accent=sc_u.get(i) if frow["speech_s"] >= A.MIN_EMBED_S else None,
+                             accent_ref=frow["accent_ref"]))
         for issue, score, why in A.flag_line(frow, cal, acc_thr, margin_thr):
             if issue == A.ACCENT and ref_jump_thr is not None and jump_u.get(i) is not None and abs(jump_u[i]) > ref_jump_thr:
                 why += f"; jump {jump_u[i]:+.2f} from the character's previous line (ref p95 {ref_jump_thr:.2f})"
             flags.append(dict(issue=issue, line=i, start=lo, end=hi, speaker=l["speaker"], model=w.get("model"),
                               score=round(score, 3), why=why))
+        wl = A.wrong_language(LC.text_issues(row["text"], l.get("source"), R.get("lang") or "de"),
+                              LC.take_issues(row["text"], w.get("hyp"), w.get("cer")),
+                              lid_u.get(i), u.get("speech_s") or 0.0)
+        if wl:
+            flags.append(dict(issue=A.WRONG_LANG, line=i, start=lo, end=hi, speaker=l["speaker"], model=w.get("model"),
+                              score=float(len(wl)), why="; ".join(wl) + f" (text {row['text']!r})"))
         if i in wrong_spk:
             o_, e_ = wrong_spk[i]
             flags.append(dict(issue=A.SPEAKER, line=i, start=lo, end=hi, speaker=l["speaker"], model=w.get("model"),
@@ -274,6 +321,7 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
         else:
             f["issue"] = "missing-minor"
             flags.append(f)
+    acc_chars = A.accent_characters(acc_rows, judge_thr)
     for r in rows:
         r["flags"] = ",".join(sorted({f["issue"] for f in flags if f.get("line") == r["line"]}))
     flags.sort(key=lambda f: f["start"])
@@ -287,7 +335,9 @@ def audit(run_dir, out, reference=None, accent_cal=None, accent_how="mean", reel
         ref_runs = A.missing_runs(fo["speech"], fr["speech"], dur, None, min_len=min_missing)
         ref_self["missing runs vs original"] = (len([x for x in ref_runs if A.missing_is_issue(x)]), len(lines))
     calib = dict(source=cal_src, thresholds=cal, margin_thr=margin_thr, accent_thr=acc_thr, accent_how=acc_how,
-                 accent_score=accent_how, accent_jump_thr=ref_jump_thr, who_source=who_src,
+                 accent_score="accent judge severity (accent.py); language ID only for wrong-language",
+                 accent_model=(AC.load_model_json() or {}).get("trained_on"), accent_floor=judge_thr,
+                 accent_margin=A.ACCENT_MARGIN, accent_characters=acc_chars, accent_jump_thr=ref_jump_thr, who_source=who_src,
                  mapping={f"v{k_}": v for k_, v in mapping.items()},
                  confusion={o: {f"v{k_}": n for k_, n in d.items()} for o, d in conf.items()}, reference_self=ref_self)
     jsave(os.path.join(out, "calibration.json"), calib)
@@ -319,8 +369,9 @@ def summarize(rows, flags, calib, run_dir, ours, ref, dur, label=None):
     voiced = [r for r in rows if (r.get("ours_speech_s") or 0) >= A.MIN_EMBED_S]
     out = [f"# dub audit{': ' + label if label else ''}", "",
            f"- run: `{run_dir}`", f"- ours: `{ours}`", f"- reference: `{ref or 'none (calibrated on the English original)'}`",
-           f"- {n} lines, {dur:.1f} s; calibration: {calib['source']}; accent threshold {calib['accent_thr']:.3f} "
-           f"({calib['accent_how']}, score {calib['accent_score']})", "",
+           f"- {n} lines, {dur:.1f} s; calibration: {calib['source']}; accent: severity > {calib['accent_thr']:.3f} "
+           f"({calib['accent_how']}), or >= {calib.get('accent_floor', calib['accent_thr']):.3f} and "
+           f"{calib.get('accent_margin', 0):.2f} above the official dub's line; score {calib['accent_score']}", "",
            "| issue | lines flagged | rate per line |", "|---|---|---|"]
     for k, (c, r) in rt.items():
         out.append(f"| {k} | {c} | {r:.1%} |")
@@ -340,6 +391,11 @@ def summarize(rows, flags, calib, run_dir, ours, ref, dur, label=None):
     if ac:
         out.append(f"accent score ours median {np.median(ac):.3f} p90 {np.percentile(ac, 90):.3f}"
                    + (f" | official median {np.median(ra):.3f} p90 {np.percentile(ra, 90):.3f}" if ra else ""))
+    if calib.get("accent_characters"):
+        out.append("accent per character (median severity ours / official dub on the same lines): " + ", ".join(
+            f"{k} {v['median']:.2f}/{'-' if v['ref_median'] is None else format(v['ref_median'], '.2f')}"
+            + (" ACCENTED" if v["accented"] else "")
+            for k, v in sorted(calib["accent_characters"].items(), key=lambda kv: -kv[1]["median"])))
     td = [r["tone_dist"] for r in voiced if r.get("tone_dist") is not None]
     if td:
         out.append(f"tone distance to own centroid ours median {np.median(td):.3f} p90 {np.percentile(td, 90):.3f}; "
