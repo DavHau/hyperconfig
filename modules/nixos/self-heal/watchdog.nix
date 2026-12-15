@@ -22,7 +22,8 @@
 # no `selfheal hold`, the tang peer (vit <-> som: intent published first,
 # never while the peer just booted or reboots, the lower name first when
 # both want to; a DOWN peer is overridden after peerOverrideHours, vit 1 h
-# later than som), and on machines with a seat a 5 min warning a person at
+# later than som, and only if it was seen up within peerSeenWindowMinutes
+# before our outage began: peer-seen.json, D19), and on machines with a seat a 5 min warning a person at
 # the seat can cancel once (`selfheal cancel`, or the notification's
 # Cancel action).
 # Modes: report (roaming laptops: probes and metrics only), repair (restart
@@ -211,7 +212,23 @@ in
     peerOverrideHours = lib.mkOption {
       type = lib.types.numbers.positive;
       default = 6;
-      description = "Reboot regardless of the peer once cut off this long (an unknown peer counts as down).";
+      description = "Reboot regardless of the peer once cut off this long (an unknown peer counts as down), only if the peer was seen up within peerSeenWindowMinutes before our outage began.";
+    };
+    peerSeenWindowMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 60;
+      description = ''
+        The peer-down override (peerOverrideHours) applies only if the peer
+        answered peer-info at most this long before our outage began, or
+        during it (decision D19). A peer already gone before that, or never
+        seen (no record in /var/lib/selfheal/watchdog/peer-seen.json), is
+        never overridden.
+      '';
+    };
+    peerSeenRefreshMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 5;
+      description = "How often a tick without a reboot intent asks the peer, to keep peer-seen.json fresh. At most half of peerSeenWindowMinutes (an assertion).";
     };
     peerStaggerMinutes = lib.mkOption {
       type = lib.types.ints.unsigned;
@@ -329,8 +346,14 @@ in
           peerRecent = wcfg.peerRecentMinutes * 60;
           peerOverride = builtins.floor (wcfg.peerOverrideHours * 3600);
           peerStagger = wcfg.peerStaggerMinutes * 60;
+          peerSeenWindow = wcfg.peerSeenWindowMinutes * 60;
+          peerSeenRefresh = wcfg.peerSeenRefreshMinutes * 60;
         };
         assertions = [
+          {
+            assertion = wcfg.tangPeer == null || wcfg.peerSeenRefreshMinutes * 2 <= wcfg.peerSeenWindowMinutes;
+            message = "hyper.selfHeal.watchdog.peerSeenRefreshMinutes must be at most half of peerSeenWindowMinutes, or a single wedged machine may find no peer sighting inside the window.";
+          }
           {
             assertion = wcfg.tangPeer == null || wcfg.peerStaggerMinutes > wcfg.peerRecentMinutes + 10;
             message = "hyper.selfHeal.watchdog.peerStaggerMinutes must exceed peerRecentMinutes + a boot (10 min), or both tang peers can reboot in one window.";

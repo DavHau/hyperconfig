@@ -10,7 +10,7 @@
 # to the watchdog's uptime and wall clock) moves time forward, so 30 min or
 # 7 h cost nothing and the script never sleeps. Thresholds: the defaults,
 # but rebootAfter 10 min and meshRebootAfter 15 min (no jitter).
-# Nodes: wd (subtests a h b f g c), peera + peerb (j: no default route; d i: mutual tang peers;
+# Nodes: wd (subtests a h b f g c), peera + peerb (j: no default route; d i k: mutual tang peers;
 # their "reboot" is testRebootCommand, so both can be ticked at once),
 # laptop (e, roaming = report only).
 {
@@ -25,6 +25,7 @@
     "c"
     "d"
     "i"
+    "k"
     "e"
   ],
 }:
@@ -670,6 +671,50 @@ pkgs.testers.runNixOSTest {
               first.succeed("systemctl start sshd.service")
               for m in [peera, peerb]:
                   heal(m)
+
+      if "k" in SUBTESTS:
+          with subtest("(k) D19: a peer gone since before our outage, or never seen, is never overridden"):
+              T3 = 400000
+              for m in [peera, peerb]:
+                  reset(m)
+              # peera sees peerb up (idle tick records it), then peerb goes
+              # away 2 h before peera's own outage begins
+              at(peera, T3)
+              assert json.loads(peera.succeed("cat /var/lib/selfheal/watchdog/peer-seen.json"))["peerBootId"] == boot_id(peerb)
+              peerb.succeed("systemctl stop sshd.service")
+              at(peera, T3 + 3600)
+              at(peera, T3 + 2 * 3600)
+              cut_anchor(peera)
+              T4 = T3 + 2 * 3600 + 60
+              for t in (T4, T4 + 60, T4 + 700, T4 + 1000, T4 + 1100):
+                  at(peera, t)
+              for h in (6, 7, 8, 24):
+                  s = at(peera, T4 + h * 3600 + 120)
+                  assert s.get("lastBlock") == "peer-unseen" and not rebooted(peera), (h, s)
+              assert any(e.get("gate") == "peer-unseen" for e in events(peera, "watchdog-reboot-blocked"))
+              metric(peera, 'selfheal_watchdog_reboot_blocked{gate="peer-unseen"} 1')
+              # no history (state wiped, the peer never answered): never either
+              heal(peera)
+              reset(peera)
+              cut_anchor(peera)
+              T5 = 600000
+              for t in (T5, T5 + 60, T5 + 700, T5 + 1000, T5 + 1100, T5 + 8 * 3600):
+                  s = at(peera, t)
+              assert s.get("lastBlock") == "peer-unseen" and not rebooted(peera), s
+              # the peer answers during the outage (it says it is rebooting,
+              # so this tick is refused by peer-rebooting but records the
+              # sighting), then is gone: the override applies (cut off > 6 h)
+              peerb.succeed("echo '{\"rebootPending\": true, \"intentAt\": 1, \"rebooting\": true}' > /run/selfheal/watchdog-peer.json")
+              peerb.succeed("systemctl start sshd.service")
+              s = at(peera, T5 + 8 * 3600 + 60)
+              assert s.get("lastBlock") == "peer-rebooting" and not rebooted(peera), s
+              peerb.succeed("systemctl stop sshd.service", "rm -f /run/selfheal/watchdog-peer.json")
+              at(peera, T5 + 8 * 3600 + 120)
+              assert rebooted(peera), st(peera)
+              peerb.succeed("systemctl start sshd.service")
+              for m in [peera, peerb]:
+                  heal(m)
+                  reset(m)
 
       if "e" in SUBTESTS:
           with subtest("(e) laptop (roaming): report only"):

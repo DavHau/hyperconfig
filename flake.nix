@@ -452,6 +452,17 @@
           self-heal-net-watchdog = import ./modules/nixos/self-heal/watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # Unit tests of the watchdog's tang peer override gate (D19).
+          self-heal-peer-gate =
+            let
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            in
+            pkgs.runCommand "self-heal-peer-gate" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+              cp ${./modules/nixos/self-heal/selfheal.py} selfheal.py
+              cp ${./modules/nixos/self-heal/selfheal_test.py} selfheal_test.py
+              python3 -W ignore -m unittest -v selfheal_test
+              touch $out
+            '';
           # A hung PID 1 gets the VM reset by its (virtual) hardware watchdog.
           self-heal-hardware-watchdog = import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

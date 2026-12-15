@@ -516,6 +516,40 @@ reboot in the same window.
    waits `peerStaggerMinutes` (60 min, must exceed peerRecent + a boot)
    longer, so after a shared outage som goes at 6 h, vit sees som down or
    just booted and can only go at 7 h, after som is back.
+5. The override needs a recent sighting (decision D19, gate
+   `peer-unseen`): it applies only if the peer answered peer-info at most
+   `peerSeenWindowMinutes` (60 min) before our outage began, or during
+   it. "Our outage began" = our last tick classed ok or degraded
+   (`lastReachable` in `/var/lib/selfheal/watchdog/state.json`, kept
+   across reboots), so neither a reboot mid-outage (the override's own,
+   a hardware watchdog reset, a power cut) nor a one-tick flap to
+   noroute/upstream moves it later and locks a wedged machine out. A
+   tick back in ok/degraded after a bad state asks the peer at once. A peer already gone before that, or never seen (first boot, no
+   key yet), is never overridden: reboots cannot help when the peer was
+   already unreachable before we were cut off, while a single wedged
+   machine still self-heals because its peer was up. Every peer-info answer is
+   written to `/var/lib/selfheal/watchdog/peer-seen.json` (wall clock,
+   our boot id and uptime; survives our reboot); a tick without a reboot
+   intent asks the peer every `peerSeenRefreshMinutes` (5 min, at most
+   half the window: an assertion) to keep it fresh. Two stamps from one
+   boot are compared on that boot's uptime clock (immune to NTP steps);
+   otherwise each one's age (uptime clock for this boot, wall clock for
+   an earlier one); a sighting > 5 min in the future (bad RTC) counts as
+   never. `selfheal watchdog status` shows the last answer; metric
+   `selfheal_watchdog_peer_last_seen_timestamp_seconds` (0 = never) and
+   alert `selfheal-watchdog-peer-unseen` (no sighting for 2 h while the
+   machine is ok: a missing peer key, a rotated host key, the peer down)
+   surface a silently disabled override before an outage needs it.
+   Residual: a wedged machine that recovers briefly (one ok tick) while
+   its peer probe fails, then is cut off again for good, moves its outage
+   start past the last sighting and is never overridden (a person must
+   look; the blocked-reboot alert fires).
+   Limit: the rule tells a shared outage apart only when the peer was
+   gone more than the window before ours began (a LAN that fails in
+   steps, a peer down for maintenance, no record at all). A LAN outage
+   that cuts both at the same moment looks to each like a single wedged
+   machine (the peer answered minutes before), so the trade-off below
+   still holds for that case.
 
 How we learn the peer's state: ssh to the peer as root with a dedicated
 key (clan var `selfheal-peer-ssh`, shared by vit and som) whose
@@ -533,14 +567,17 @@ Rejected: an unauthenticated endpoint (anyone on the LAN could fake "peer
 just booted" and hold our reboot off) and "tang answers" (says up, not
 since when).
 
-Trade-offs (Dave's rule; open question filed by the lead): if WE are cut
+Trade-offs (Dave's rule; D19 narrowed it, rule 5): if WE are cut
 off we probably can't reach the peer either, so we wait the 6 h override
 (vit 7 h). A peer-down override reboot needs the other's tang to unlock:
-if the LAN itself is what's broken (both see each other down for > 7 h),
-som reboots at 6 h and waits in its initrd for vit's tang, vit reboots at
-7 h and waits for som's: both then need `clan-unlock` by hand. Before
-part 4 both simply came back when the LAN did. The 30 min/1 h stagger
-only prevents the same window, not this.
+if the LAN itself is what's broken (both see each other down for > 7 h)
+and it cut both at the same moment (each saw the other within the
+window), som reboots at 6 h and waits in its initrd for vit's tang, vit
+reboots at 7 h and waits for som's: both then need `clan-unlock` by hand.
+Before part 4 both simply came back when the LAN did. The 30 min/1 h
+stagger only prevents the same window, not this. Rule 5 removes it when
+the peer was already unreachable more than an hour before our own outage
+began.
 
 ### Seat warning (vit, som)
 
@@ -801,4 +838,12 @@ The peers query each other over their eth1 link-local addresses with
 `from="fe80::*"`, the path vit and som use.
 (i) both peers cut off at once and ticked concurrently: never both
 "rebooted" in any round, exactly one goes, the other waits for the peer-down
-override (+60 min for the later name). (e) roaming laptop: report only.
+override (+60 min for the later name). (k) D19: the peer seen, then gone 2 h
+before peera's outage: `peer-unseen` at 6/7/8/24 h, never a reboot; no
+history (first boot): the same; the peer answering during the outage and
+gone again: the reboot. Unit tests of the gate (check
+`self-heal-peer-gate`, `modules/nixos/self-heal/selfheal_test.py`): window
+edges, one-boot uptime vs cross-boot wall clock, NTP steps, a future
+stamp, no record, the record across our reboot, a reboot and a one-tick
+flap mid-outage (no lockout), the refresh rate.
+(e) roaming laptop: report only.

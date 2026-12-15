@@ -1868,13 +1868,110 @@ def query_peer():
     return None
 
 
-def peer_decide(incident, intent_age, intent_at):
+def stamp_now():
+    """{at, bootId, uptime}: a moment on both our clocks."""
+    return {"at": wd_now(), "bootId": boot_id(), "uptime": wd_uptime()}
+
+
+def peer_seen_path():
+    return wd_path("peer-seen.json")
+
+
+def peer_seen_record(info):
+    """Persist that the peer answered peer-info now (wall clock + our boot
+    and uptime), in /var/lib so it survives our reboot (D19)."""
+    try:
+        with Lock():
+            os.makedirs(wd_dir(), mode=0o700, exist_ok=True)
+            write_json(peer_seen_path(), dict(stamp_now(), peerBootId=info.get("bootId")))
+    except OSError as e:
+        log(f"cannot record the peer as seen: {e}")
+
+
+def peer_query_and_record():
+    info = query_peer()
+    if info is not None:
+        peer_seen_record(info)
+    return info
+
+
+def peer_refresh():
+    """Ask the peer every peerSeenRefresh s (answer or not) while we tick
+    without a reboot intent, so peer-seen.json knows when it last
+    answered. Only the tick calls this (one oneshot unit, no overlap)."""
+    w = wd()
+    if not w.get("tangPeer"):
+        return
+    up = wd_uptime()
+    last = read_json(wd_path("peer-probe.json")) or {}
+    if last.get("bootId") == boot_id() and 0 <= up - last.get("uptime", -1e18) < w["peerSeenRefresh"]:
+        return
+    try:
+        os.makedirs(wd_dir(), mode=0o700, exist_ok=True)
+        write_json(wd_path("peer-probe.json"), {"bootId": boot_id(), "uptime": up})
+    except OSError as e:
+        log(f"cannot stamp the peer probe: {e}")
+    peer_query_and_record()
+
+
+def _age(s, up, wall_now, boot):
+    """Seconds since stamp s: our uptime clock if s is from this boot,
+    else the wall clock."""
+    if s.get("bootId") == boot and isinstance(s.get("uptime"), (int, float)):
+        return up - s["uptime"]
+    return wall_now - s["at"]
+
+
+def peer_override_allowed(seen, began, up, wall_now, boot, window):
+    """D19: the peer-down override is allowed only if the peer answered
+    within `window` s before our outage began (a later answer, during
+    the outage, counts too). Pure (unit-tested in ./selfheal_test.py).
+    seen: peer-seen.json, began: the stamp of our last reachable tick
+    (st["lastReachable"], kept across reboots, so a reboot or a one-tick
+    flap mid-outage doesn't move the start); both {at, bootId, uptime}.
+    up, wall_now, boot: our clocks now.
+    Both stamps from one boot: their uptimes are compared (immune to wall
+    clock jumps, this boot or an earlier one). Else each one's age, on the
+    uptime clock if from this boot, else on the wall clock; a stamp > 300 s
+    in the future (a bad RTC) counts as unknown. No sighting = never.
+    Returns (allowed, reason)."""
+    if not seen or not isinstance(seen.get("at"), (int, float)):
+        return False, "never seen up (no record)"
+    same_boot = seen.get("bootId") == began.get("bootId")
+    if _age(seen, up, wall_now, boot) < -300 and (seen.get("bootId") == boot or not same_boot):
+        # (two stamps of one earlier boot are judged by its uptimes alone:
+        # our wall clock may be behind after the reboot)
+        return False, "seen-up record lies in the future"
+    if same_boot and isinstance(seen.get("uptime"), (int, float)) and isinstance(began.get("uptime"), (int, float)):
+        before = began["uptime"] - seen["uptime"]
+    else:
+        before = _age(seen, up, wall_now, boot) - _age(began, up, wall_now, boot)
+    if before <= window:
+        when = f"{int(before)} s before the outage began" if before >= 0 else f"{int(-before)} s into the outage"
+        return True, f"last seen up {when}"
+    return False, f"last seen up {int(before)} s before the outage began (> {int(window)} s)"
+
+
+def outage_began(st, incident, up):
+    """Stamp of our last reachable tick, else (never reachable on record)
+    the start of this boot's incident."""
+    lr = st.get("lastReachable")
+    if isinstance(lr, dict) and isinstance(lr.get("at"), (int, float)):
+        return lr
+    start = up - incident
+    return {"at": wd_now() - incident, "bootId": boot_id(), "uptime": start}
+
+
+def peer_decide(incident, intent_age, intent_at, began=None):
     """None = we may reboot, else (gate, detail). Called with our intent
     already published (B2). Dave's rule: vit and som never reboot in the
     same window.
     - peer down/unknown: refuse until cut off > peerOverride (the lower
       name; the higher name waits peerStagger longer, > peerRecent + a
-      boot). The only gate the override lifts.
+      boot). The only gate the override lifts, and only if the peer
+      answered within peerSeenWindow before our outage began (D19,
+      peer_override_allowed): a peer already gone before that, or never
+      seen, is never overridden (gate peer-unseen).
     - peer booted < peerRecent ago, or committed to its reboot: refuse,
       never overridden (both are bounded).
     - our intent younger than one tick: refuse (the peer gets a tick to
@@ -1888,13 +1985,20 @@ def peer_decide(incident, intent_age, intent_at):
     if not w.get("tangPeer"):
         return None
     me, peer = host(), w["tangPeer"]
-    info = query_peer()
+    info = peer_query_and_record()
     if info is None:
+        up = wd_uptime()
+        if began is None:
+            began = outage_began(wd_state(), incident, up)
+        ok, why = peer_override_allowed(read_json(peer_seen_path()), began, up, wd_now(), boot_id(),
+                                        w["peerSeenWindow"])
+        if not ok:
+            return "peer-unseen", f"{peer} unreachable and {why}: never overridden (a shared outage)"
         override = w["peerOverride"] + (w["peerStagger"] if me > peer else 0)
         if incident >= override:
-            log(f"peer {peer} unreachable, but cut off for {int(incident)} s >= {override} s: overriding")
+            log(f"peer {peer} unreachable ({why}), cut off for {int(incident)} s >= {override} s: overriding")
             return None
-        return "peer-down", f"{peer} unreachable (counts as down), override after {override} s cut off"
+        return "peer-down", f"{peer} unreachable ({why}), override after {override} s cut off"
     if info.get("uptime", 0) < w["peerRecent"]:
         return "peer-recent", f"{peer} booted {int(info['uptime'])} s ago"
     if info.get("rebooting"):
@@ -1905,7 +2009,7 @@ def peer_decide(incident, intent_age, intent_at):
         theirs = int(info.get("intentAt") or 0)
         if (theirs, peer) < (int(intent_at), me):
             return "peer-rebooting", f"{peer} wants to reboot too and goes first"
-        again = query_peer()
+        again = peer_query_and_record()
         if again is None or again.get("rebooting") or again.get("uptime", 0) < w["peerRecent"]:
             return "peer-rebooting", f"{peer} changed state, re-checking next tick"
     return None
@@ -2166,6 +2270,12 @@ def wd_metrics(st):
         blk = st.get("lastBlock")
         lines.append("# TYPE selfheal_watchdog_reboot_blocked gauge")
         lines.append(f'selfheal_watchdog_reboot_blocked{{gate="{blk}"}} 1' if blk else "selfheal_watchdog_reboot_blocked 0")
+        if wd().get("tangPeer"):
+            # D19: 0 = never seen, so the peer-down override is off
+            seen = read_json(peer_seen_path()) or {}
+            at = seen.get("at") if isinstance(seen.get("at"), (int, float)) else 0
+            lines += ["# TYPE selfheal_watchdog_peer_last_seen_timestamp_seconds gauge",
+                      f"selfheal_watchdog_peer_last_seen_timestamp_seconds {int(at)}"]
         os.makedirs(CFG["metricsDir"], exist_ok=True)
         write_atomic(os.path.join(CFG["metricsDir"], "watchdog.prom"), "\n".join(lines) + "\n")
     except Exception as e:  # noqa: BLE001 -- metrics never break an action
@@ -2298,6 +2408,16 @@ def cmd_wd_tick(args):
             st.pop("switchHung", None)
         if cls != prev:
             event("watchdog-state", state=cls, was=prev, mode=mode, failing=failing_txt)
+        if cls in ("ok", "degraded"):
+            # D19: when our outage began, across reboots and class flaps
+            st["lastReachable"] = stamp_now()
+            if prev not in ("ok", "degraded"):
+                # back from a bad state: ask the peer this tick, so a brief
+                # recovery leaves a sighting next to the new outage start
+                try:
+                    os.unlink(wd_path("peer-probe.json"))
+                except OSError:
+                    pass
         if cls not in WD_BAD:
             if cls in ("upstream", "anchors_down"):
                 log(f"{cls}: nothing to repair here (no action, ever)")
@@ -2338,6 +2458,7 @@ def cmd_wd_tick(args):
     if steps:
         wd_run_repairs(steps, o)
     if not want:
+        peer_refresh()
         return 0
     pg = peer_decide(incident, intent_age, intent_at)
     act = None
@@ -2395,11 +2516,14 @@ def cmd_wd_tick(args):
 def cmd_wd_status(args):
     st = wd_state()
     lr = read_json(wd_path("last-reboot.json"))
+    seen = read_json(peer_seen_path()) if wd().get("tangPeer") else None
     if args.json:
-        print(json.dumps({"mode": wd()["mode"], "state": st, "lastReboot": lr}, indent=1))
+        print(json.dumps({"mode": wd()["mode"], "state": st, "lastReboot": lr, "peerSeen": seen}, indent=1))
         return 0
     print(f"{host()}: runtime watchdog, mode {wd()['mode']}")
     print(f"  state: {st.get('state', 'unknown')} (checked {st.get('checked', 'never')})")
+    if wd().get("tangPeer"):
+        print(f"  tang peer {wd()['tangPeer']} last answered: {iso(seen['at']) if seen and isinstance(seen.get('at'), (int, float)) else 'never'}")
     if st.get("incidentStart") is not None:
         print(f"  cut off for {int(wd_uptime() - st['incidentStart'])} s (reboot after {wd()['rebootAfter']} s)")
     if st.get("repairsHeld"):

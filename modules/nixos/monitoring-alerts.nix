@@ -406,6 +406,18 @@ in
                 severity = "warning";
                 summary = "a mesh daemon on {{ .Labels.instance }} stays down although the machine is reachable; the runtime watchdog keeps restarting it but never reboots for it (`selfheal watchdog status`)";
               })
+              # D19: the tang peer's peer-down override needs a recent
+              # sighting; a peer not seen for 2 h while we are fine (a
+              # missing key, a rotated host key, the peer down) silently
+              # turns the override off: look before an outage needs it.
+              (rule {
+                uid = "selfheal-watchdog-peer-unseen";
+                title = "Tang peer not seen by the watchdog";
+                expr = ''max by (instance) ((time() - selfheal_watchdog_peer_last_seen_timestamp_seconds > 7200) and on (instance) selfheal_watchdog_state{state="ok"} == 1)'';
+                for = "30m";
+                severity = "warning";
+                summary = "{{ .Labels.instance }}'s runtime watchdog has not reached its tang peer for over 2 h (peer key, host key or the peer itself): its peer-down reboot override is off until it does (`selfheal watchdog status`, docs/self-heal.md)";
+              })
               # Cut off but a gate holds the reboot (the tang peer, a hold,
               # the daily cap): a person must look. Seat gates are excluded
               # (a cancel blocks for exactly 30 min by design); 35 min rides

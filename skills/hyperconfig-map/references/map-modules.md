@@ -442,7 +442,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/emergency.nix — Self-heal part 6: emergency/rescue mode on a running or booting machine (docs/self-heal.md). A failing mount (local-fs.… <- m/self-heal/default.nix
 - modules/nixos/self-heal/hardware-watchdog-test.nix — VM test of ./hardware-watchdog.nix (check self-heal-hardware-watchdog): <- flake.nix
 - modules/nixos/self-heal/hardware-watchdog.nix — Self-heal part 2: the hardware watchdog (docs/self-heal.md). systemd (PID 1) pings /dev/watchdog from its main loop eve… <- m/self-heal/default.nix
-- modules/nixos/self-heal/selfheal.py — - <- m/self-heal/default.nix
+- modules/nixos/self-heal/selfheal.py — - <- flake.nix, m/self-heal/default.nix
+- modules/nixos/self-heal/selfheal_test.py — - <- flake.nix
 - modules/nixos/self-heal/test.nix — VM test of ./deploy-guard.nix (check self-heal-deploy-guard): <- flake.nix
 - modules/nixos/self-heal/watchdog-test.nix — VM test of ./watchdog.nix (check self-heal-net-watchdog). <- flake.nix
 - modules/nixos/self-heal/watchdog.nix — Self-heal part 4: the runtime watchdog (docs/self-heal.md). Every minute `selfheal watchdog tick` (./selfheal.py, secti… <- m/self-heal/default.nix
