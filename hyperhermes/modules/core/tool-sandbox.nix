@@ -102,7 +102,7 @@ in
         check = pkgs.writeShellScript "hermes-tool-sandbox-check-${user}" ''
           set -u
           sh=$(command -v bash)
-          case "$sh" in */hermes-tool-bash-${user}/bin/bash) ;; *)
+          case "$sh" in /nix/store/*-hermes-tool-bash-${user}/bin/bash) ;; *)
             echo "tool sandbox check FAILED: bash on PATH is $sh, not the sandbox wrapper" >&2; exit 1 ;;
           esac
           if ! [ -r ${lib.escapeShellArg "${hermesHome}/.env"} ]; then
