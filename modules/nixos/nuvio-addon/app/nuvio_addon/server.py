@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ import time
 from urllib.parse import parse_qs, quote, unquote
 
 import aiohttp
+import aiohttp.abc
+import aiohttp.resolver
 from aiohttp import web
 
 from . import core, page
@@ -73,6 +76,46 @@ def jresp(obj, cache: str = "no-store") -> web.Response:
     return web.json_response(obj, headers=h)
 
 
+def public_address(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        # IPv4 embedded in IPv6 (mapped, compatible, NAT64, 6to4): judge the IPv4
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.sixtofour is not None:
+            ip = ip.sixtofour
+        elif any(ip in n for n in _EMBEDDED_V4_NETS):
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip.is_global and not ip.is_multicast
+
+
+_EMBEDDED_V4_NETS = tuple(ipaddress.IPv6Network(n) for n in ("::/96", "64:ff9b::/96", "64:ff9b:1::/48"))
+
+
+class PublicResolver(aiohttp.abc.AbstractResolver):
+    """aiohttp's resolver, keeping only public addresses: a name of an
+    internet add-on (or of a redirect, core.redirect_target) that resolves
+    to loopback, the LAN or the tunnel's own net is not dialled. IP
+    literals skip resolvers in aiohttp: redirect_target refuses them."""
+
+    def __init__(self) -> None:
+        self.inner = aiohttp.resolver.DefaultResolver()
+
+    async def resolve(self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET):
+        out = [r for r in await self.inner.resolve(host, port, family) if public_address(r["host"])]
+        if not out:
+            # a host name is no secret (the URLs' tokens never reach here)
+            log.warning("internet backend: %s resolves to no public address, not dialled", host)
+            raise OSError(f"no public address for {host}")
+        return out
+
+    async def close(self) -> None:
+        await self.inner.close()
+
+
 class App:
     def __init__(self, cfg: dict, cred: str):
         self.cfg = cfg
@@ -94,6 +137,7 @@ class App:
         self.webtor_host = cfg["webtorHost"]
         self.t = cfg["timeouts"]
         self.http: aiohttp.ClientSession | None = None
+        self.net: aiohttp.ClientSession | None = None
         self.resolved: dict[str, tuple[float, tuple[str, str, str]]] = {}
         self.cinemeta_catalogs: tuple[float, list | None] = (0.0, None)
         self.misses = 0
@@ -103,6 +147,14 @@ class App:
             headers={"User-Agent": "nuvio-addon/1.0"},
             connector=aiohttp.TCPConnector(limit=64, ttl_dns_cache=300),
         )
+        # Cinemeta and OpenSubtitles only: names resolve to public
+        # addresses only, no cookies (redirects are followed by hand in
+        # fetch(), see core.redirect_target)
+        self.net = aiohttp.ClientSession(
+            headers={"User-Agent": "nuvio-addon/1.0"},
+            connector=aiohttp.TCPConnector(limit=32, ttl_dns_cache=300, resolver=PublicResolver()),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
         self.bg = asyncio.create_task(self.housekeeping())
 
     async def stop(self, _app) -> None:
@@ -110,6 +162,8 @@ class App:
         self.state.flush()
         if self.http:
             await self.http.close()
+        if self.net:
+            await self.net.close()
 
     async def housekeeping(self) -> None:
         while True:
@@ -126,17 +180,34 @@ class App:
 
     # --- backends -------------------------------------------------------
 
-    async def fetch(self, name: str, url: str, timeout: float, kind: str = "json"):
-        """GET a backend; None (logged) on any failure."""
+    async def fetch(self, name: str, url: str, timeout: float, kind: str = "json", internet: bool = False):
+        """GET a backend; None (logged) on any failure. The loopback
+        backends (`internet` false) never follow a redirect: Webtor's are
+        signed file links, handled in play(). Cinemeta and OpenSubtitles
+        (`internet`) follow up to core.MAX_REDIRECTS that pass
+        core.redirect_target, through the public-only session."""
+        session = self.net if internet else self.http
         try:
-            async with self.http.get(url, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=False) as r:
-                if r.status != 200:
-                    log.warning("backend %s: HTTP %d", name, r.status)
-                    return None
-                if kind == "text":
-                    return await r.text()
-                return await r.json(content_type=None)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(timeout):
+                for hop in range(core.MAX_REDIRECTS + 1):
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=False) as r:
+                        if internet and r.status in core.REDIRECT_STATUS:
+                            nxt = core.redirect_target(r.headers.get("Location", ""), url, self.cfg.get("redirectDomains", []))
+                            if nxt is None:
+                                log.warning("backend %s: HTTP %d to a refused location", name, r.status)
+                                return None
+                            if hop == core.MAX_REDIRECTS:
+                                log.warning("backend %s: more than %d redirects", name, core.MAX_REDIRECTS)
+                                return None
+                            url = nxt[0]
+                            continue
+                        if r.status != 200:
+                            log.warning("backend %s: HTTP %d", name, r.status)
+                            return None
+                        if kind == "text":
+                            return await r.text()
+                        return await r.json(content_type=None)
+        except TimeoutError:
             log.warning("backend %s: no answer within %.0f s", name, timeout)
         except Exception as e:  # noqa: BLE001 - one failing backend never fails the answer
             log.warning("backend %s: %s", name, type(e).__name__)
@@ -149,7 +220,7 @@ class App:
         exp, cats = self.cinemeta_catalogs
         if time.time() < exp:
             return cats
-        m = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/manifest.json", self.t["internet"])
+        m = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/manifest.json", self.t["internet"], internet=True)
         cats = m.get("catalogs") if isinstance(m, dict) and isinstance(m.get("catalogs"), list) else None
         # an hour when it answered, a minute when it did not
         self.cinemeta_catalogs = (time.time() + (3600 if cats else 60), cats)
@@ -221,7 +292,7 @@ class App:
             d = await self.fetch("webtor", self.webtor_url(f"catalog/{type_}/{core.VAULT_ID}{ext}.json"), self.t["webtor"])
         elif id_.startswith(core.CINEMETA_PREFIX) and id_[len(core.CINEMETA_PREFIX):] in core.CINEMETA_CATALOGS:
             cid = id_[len(core.CINEMETA_PREFIX):]
-            d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/catalog/{type_}/{cid}{ext}.json", self.t["internet"])
+            d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/catalog/{type_}/{cid}{ext}.json", self.t["internet"], internet=True)
         else:
             return not_found()
         metas = rw.clean(d.get("metas", [])) if isinstance(d, dict) and isinstance(d.get("metas"), list) else []
@@ -229,7 +300,7 @@ class App:
 
     async def meta(self, rw, type_, id_) -> web.Response:
         if id_.startswith("tt"):
-            d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/meta/{type_}/{quote(id_, safe=':')}.json", self.t["internet"])
+            d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/meta/{type_}/{quote(id_, safe=':')}.json", self.t["internet"], internet=True)
         else:
             d = await self.fetch("webtor", self.webtor_url(f"meta/{type_}/{quote(id_, safe=':')}.json"), self.t["webtor"])
         meta = d.get("meta") if isinstance(d, dict) else None
@@ -261,7 +332,7 @@ class App:
         qid = quote(id_, safe=":")
         ours, os_ = await asyncio.gather(
             self.fetch("subtitle-ai", f"{self.gw}/subs/token/{self.tok_subs}/subtitles/{type_}/{qid}{ext}.json", self.t["subs"]),
-            self.fetch("opensubtitles", f"{self.cfg['opensubtitlesUrl']}/subtitles/{type_}/{qid}{ext}.json", self.t["internet"]),
+            self.fetch("opensubtitles", f"{self.cfg['opensubtitlesUrl']}/subtitles/{type_}/{qid}{ext}.json", self.t["internet"], internet=True),
         )
         mine = []
         if isinstance(ours, dict) and isinstance(ours.get("subtitles"), list):

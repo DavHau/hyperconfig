@@ -14,7 +14,10 @@
 #     nginx answers: the backends' own loopback gates admit nginx), and
 #     Cinemeta and OpenSubtitles v3 through the default Mullvad tunnel
 #     (tunnelOnly: off it only the gateway and the tunnel's DNS). All at
-#     once, each with its own timeout; one that fails is left out.
+#     once, each with its own timeout; one that fails is left out. Only
+#     the internet two follow redirects (Cinemeta's catalogs 307 to
+#     cinemeta-catalogs.strem.io): https, `redirectDomains`, public
+#     addresses only, at most 3; the loopback backends never.
 #   - Per person: every URL the app receives is under the person's code:
 #     /<code>/play/<id> (Webtor's file, sealed with AES-GCM into
 #     /<code>/f/<blob>/<name>, streamed by nginx with Range after asking
@@ -71,6 +74,7 @@ let
         admins
         cinemetaUrl
         opensubtitlesUrl
+        redirectDomains
         addonName
         ;
       fileTtl = 43200;
@@ -166,6 +170,17 @@ in
       type = lib.types.str;
       default = "https://opensubtitles-v3.strem.io";
       description = "The public OpenSubtitles v3 add-on.";
+    };
+    redirectDomains = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "strem.io" ];
+      description = ''
+        Domains (and their subdomains) a redirect of Cinemeta or OpenSubtitles
+        may lead to (Cinemeta's catalogs answer 307 to cinemeta-catalogs.strem.io):
+        https only, at most 3, names resolving to public addresses only; a
+        redirect on the configured base's own origin is followed too. The
+        loopback backends never follow one.
+      '';
     };
     tvApkUrl = lib.mkOption {
       type = lib.types.str;

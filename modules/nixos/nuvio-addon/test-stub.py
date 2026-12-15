@@ -156,6 +156,21 @@ class Internet(H):
         if down(n):
             return self.send(500, "down")
         p = self.path
+        # Cinemeta's catalogs answer 307 elsewhere (cinemeta-catalogs.strem.io);
+        # here: one redirect on the same origin is served, the others refused
+        redirects = {
+            "/cinemeta/catalog/movie/year/genre=Drama.json": "/cinemeta-catalogs/year/catalog/movie/year/genre=Drama.json",
+            "/cinemeta/catalog/movie/year/genre=Loopback.json": "http://127.0.0.1:3341/stub-ssrf/loopback",
+            "/cinemeta/catalog/movie/year/genre=Literal.json": "https://127.0.0.1:3341/stub-ssrf/literal",
+            "/cinemeta/catalog/movie/year/genre=Foreign.json": "https://cinemeta.evil.example/stub-ssrf/foreign",
+            "/cinemeta/catalog/movie/year/genre=Private.json": "https://cinemeta-catalogs.private.example/stub-ssrf/private",
+            "/cinemeta/catalog/movie/year/genre=Plain.json": "http://cinemeta-catalogs.private.example/stub-ssrf/plain",
+            "/cinemeta/catalog/movie/year/genre=Loop.json": "/cinemeta/catalog/movie/year/genre=Loop.json",
+        }
+        if p in redirects:
+            return self.send(307, "", "text/plain", {"Location": redirects[p]})
+        if p == "/cinemeta-catalogs/year/catalog/movie/year/genre=Drama.json":
+            return self.send(200, {"metas": [{"id": "tt0000002", "type": "movie", "name": "Redirected Film"}]})
         if p == "/cinemeta/manifest.json":
             return self.send(200, {"catalogs": [
                 {"type": "movie", "id": "top", "name": "Popular", "extra": [{"name": "genre"}, {"name": "search"}, {"name": "skip"}]},

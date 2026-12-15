@@ -227,3 +227,67 @@ def test_page_contents():
     assert "<script" in html and "src=" not in html.split("<script", 1)[1].split(">", 1)[0]
     evil = page.render(cfg, "<b>x", None, "c", None)
     assert "<b>x" not in evil
+
+
+# --- redirects of Cinemeta and OpenSubtitles
+
+
+def test_redirect_target():
+    cur = "https://v3-cinemeta.strem.io/catalog/movie/top.json"
+    dom = ["strem.io"]
+    assert core.redirect_target("https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json", cur, dom) == (
+        "https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json", False)
+    assert core.redirect_target("https://Cinemeta-Catalogs.strem.io:443/top/catalog/movie/top/skip=100.json?x=1#f", cur, dom) == (
+        "https://cinemeta-catalogs.strem.io/top/catalog/movie/top/skip=100.json?x=1", False)
+    assert core.redirect_target("HTTPS://cinemeta-catalogs.strem.io/x.json", cur, dom) == ("https://cinemeta-catalogs.strem.io/x.json", False)
+    # relative and same origin: as trusted as the base
+    assert core.redirect_target("/x/y.json", cur, dom) == ("https://v3-cinemeta.strem.io/x/y.json", True)
+    assert core.redirect_target("/x.json", "http://127.0.0.1:3380/cinemeta/a.json", []) == ("http://127.0.0.1:3380/x.json", True)
+    for bad in [
+        "http://cinemeta-catalogs.strem.io/top.json",  # not https
+        "https://127.0.0.1/x", "https://[::1]/x", "https://2130706433/x", "https://10.0.0.1/x",
+        "https://evil.example/x", "https://strem.io.evil.example/x", "https://evilstrem.io/x",
+        "https://user@cinemeta-catalogs.strem.io/x", "https://cinemeta-catalogs.strem.io:8443/x",
+        "https://cinemeta-catalogs.strem.io\\@evil.example/x", "//evil.example/x", "https://a.strem.io/../x",
+        "https://a.strem.io/x y", "ftp://a.strem.io/x", "", "https://a.strem.io/x?a=<b>",
+        "http://127.0.0.1:3341/x",
+    ]:
+        assert core.redirect_target(bad, cur, dom) is None, bad
+    # the stub's base: another loopback port is another origin, refused
+    assert core.redirect_target("http://127.0.0.1:3341/x", "http://127.0.0.1:3380/cinemeta/a.json", ["strem.io"]) is None
+    assert core.redirect_target("https://a.strem.io/x", cur, []) is None
+
+
+def test_public_address():
+    from nuvio_addon.server import public_address
+    assert public_address("1.1.1.1") and public_address("2606:4700::1111")
+    for a in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "100.64.0.1", "169.254.169.254", "::1", "fd00::1", "fe80::1%eth0",
+              "::ffff:127.0.0.1", "0.0.0.0", "224.0.0.1", "nonsense", "::7f00:1", "64:ff9b::7f00:1", "64:ff9b::a00:1",
+              "2002:7f00:1::1", "::"]:
+        assert not public_address(a), a
+
+
+def test_public_resolver_drops_private_answers():
+    import asyncio
+
+    import pytest
+    from nuvio_addon.server import PublicResolver
+
+    class Fake:
+        def __init__(self, addrs):
+            self.addrs = addrs
+
+        async def resolve(self, host, port=0, family=0):
+            return [{"hostname": host, "host": a, "port": port, "family": family, "proto": 0, "flags": 0} for a in self.addrs]
+
+        async def close(self):
+            pass
+
+    async def run(addrs):
+        r = PublicResolver.__new__(PublicResolver)
+        r.inner = Fake(addrs)
+        return [x["host"] for x in await r.resolve("cinemeta-catalogs.strem.io", 443)]
+
+    assert asyncio.run(run(["127.0.0.1", "1.1.1.1", "10.0.0.1"])) == ["1.1.1.1"]
+    with pytest.raises(OSError):
+        asyncio.run(run(["127.0.0.1", "::1", "192.168.1.5"]))

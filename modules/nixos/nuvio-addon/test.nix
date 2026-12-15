@@ -8,7 +8,10 @@
 # Covered: the setup page behind the gate (signed out -> login; per account
 # its own link and QR; admin list; reset, revoke, restore; CSRF, Origin and
 # non-admin refusals; not on the LAN port); the short link gives one
-# manifest with catalogs, meta, streams and subtitles; streams in order
+# manifest with catalogs, meta, streams and subtitles; Cinemeta's redirects
+# (a catalog served after one on its origin; to loopback, an IP literal, a
+# host off `redirectDomains` or one resolving to loopback refused, at most
+# three); streams in order
 # (vault, [WT], dub), entries still naming a shared token or not
 # rewritable dropped; playback through the person's path (302, Range 206,
 # the right bytes); dub playlists rewritten and segments served; subtitles
@@ -126,7 +129,13 @@ pkgs.testers.runNixOSTest {
         tunnel = false;
         cinemetaUrl = "http://127.0.0.1:3380/cinemeta";
         opensubtitlesUrl = "http://127.0.0.1:3380/os";
+        # a name under an allowed domain that resolves to loopback: refused
+        redirectDomains = [
+          "strem.io"
+          "private.example"
+        ];
       };
+      networking.hosts."127.0.0.1" = [ "cinemeta-catalogs.private.example" ];
       systemd.services.test-vars = {
         wantedBy = [ "multi-user.target" ];
         before = [
@@ -289,6 +298,18 @@ pkgs.testers.runNixOSTest {
         assert json.loads(b)["meta"]["name"] == "Vault only"
         assert req(f"{local(A)}/catalog/movie/../../x.json")[0] in (400, 404)
         assert req(f"{local(A)}/catalog/movie/%2e%2e.json")[0] == 400
+
+    with subtest("Cinemeta's redirects: followed on its origin and allowed hosts only"):
+        st, _, b = req(f"{local(A)}/catalog/movie/cinemeta.year/genre=Drama.json")
+        assert st == 200 and [x["name"] for x in json.loads(b)["metas"]] == ["Redirected Film"], (st, b[:300])
+        for g in ["Loopback", "Literal", "Foreign", "Private", "Plain", "Loop"]:
+            st, _, b = req(f"{local(A)}/catalog/movie/cinemeta.year/genre={g}.json")
+            assert st == 200 and json.loads(b)["metas"] == [], (g, st, b[:300])
+        reqs = som.succeed("cat /run/stub-requests")
+        assert "stub-ssrf" not in reqs, reqs[-2000:]
+        assert reqs.count("/cinemeta/catalog/movie/year/genre=Loop.json") == 4, "three redirects at most"
+        som.succeed("journalctl -u nuvio-addon -o cat | grep -q 'backend cinemeta: HTTP 307 to a refused location'")
+        som.succeed("journalctl -u nuvio-addon -o cat | grep -q 'cinemeta-catalogs.private.example resolves to no public address'")
 
     with subtest("streams: merged, per person, no shared token"):
         st, _, b = req(f"{local(A)}/stream/movie/tt0000001.json")

@@ -121,6 +121,59 @@ def split_file_link(location: str, webtor_host: str) -> tuple[str, str, str] | N
     return d, name, query
 
 
+# --- redirects of the internet add-ons ---------------------------------------
+
+REDIRECT_STATUS = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 3
+_HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)+")
+_PATH_RE = re.compile(r"/[A-Za-z0-9%=&._~+!*'(),:@/-]{0,2048}")
+_QUERY_RE = re.compile(r"[A-Za-z0-9%=&._~+!*'(),:@/-]{0,2048}")
+
+
+def _origin(url: str) -> str | None:
+    m = re.fullmatch(r"(https?://[^/?#]+)(?:[/?#].*)?", url)
+    return m.group(1).lower() if m else None
+
+
+def redirect_target(location: str, current: str, domains: list[str] | tuple[str, ...]) -> tuple[str, bool] | None:
+    """A redirect of Cinemeta or OpenSubtitles (Cinemeta's catalogs answer
+    307 to cinemeta-catalogs.strem.io) -> (URL to follow, same origin), or
+    None when it must not be followed:
+      - on the origin of `current` (relative, or the same scheme, host and
+        port): as trusted as the configured base itself;
+      - else only an absolute https URL on the default port to a host name
+        under one of `domains` (never an IP literal, credentials, a port
+        or odd characters), rebuilt from its checked parts so that aiohttp
+        connects to the host we checked. The address that name resolves to
+        is checked as well (server.PublicResolver: public addresses only),
+        so no redirect reaches loopback or the LAN."""
+    if not isinstance(location, str) or not location or len(location) > 4096:
+        return None
+    origin = _origin(current)
+    if location.startswith("/") and not location.startswith("//"):
+        location = f"{origin}{location}" if origin else location
+    m = re.fullmatch(r"(https?)://([^/?#]+)(/[^?#]*)?(?:\?([^#]*))?(?:#.*)?", location, re.I)
+    if not m:
+        return None
+    scheme, host, path, query = m.group(1).lower(), m.group(2).lower(), m.group(3) or "/", m.group(4)
+    if not _PATH_RE.fullmatch(path) or "/../" in path + "/" or "/./" in path + "/":
+        return None
+    if query is not None and not _QUERY_RE.fullmatch(query):
+        return None
+    tail = path + (f"?{query}" if query else "")
+    if origin is not None and f"{scheme}://{host}" == origin:
+        return f"{origin}{tail}", True
+    if scheme != "https":
+        return None
+    if host.endswith(":443"):
+        host = host[:-4]
+    if not _HOST_RE.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
+        return None
+    if not any(host == d or host.endswith("." + d) for d in (x.lower().strip(".") for x in domains) if d):
+        return None
+    return f"https://{host}{tail}", False
+
+
 # --- rewriting -------------------------------------------------------------
 
 
