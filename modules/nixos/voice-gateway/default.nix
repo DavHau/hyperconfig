@@ -118,7 +118,21 @@ let
     mkdir $out
     cp ${./hermes-plugin}/* $out/
     cp ${./guard.py} $out/guard.py
+    cp ${./policy.py} $out/policy.py
   '';
+  # The voice agent's own skills (read-only, Nix): the curator's procedure.
+  voiceSkills = pkgs.runCommand "hermes-voice-skills" { } ''
+    mkdir -p $out/share
+    cp -r ${./skills} $out/share/skills
+  '';
+  # The nightly curation pass (./skills/voice-curator): a cron job of the
+  # voice agent pinned to Claude Opus (the voice turns stay on p0's Qwen).
+  # Model id from hermes' catalog (hermes_cli/models_catalog_static.py).
+  curatorModel = {
+    provider = "anthropic";
+    model = "claude-opus-5-5";
+    reasoningEffort = "medium";
+  };
   python = pkgs.python3.withPackages (ps: [
     ps.aiohttp
     ps.pyjwt
@@ -138,7 +152,7 @@ let
       }
       ''
         mkdir -p $out/bin $out/lib
-        for f in gateway.py guard.py voice_agent.py voice-agent.json weather.py unlock.py; do
+        for f in gateway.py guard.py policy.py voice_agent.py voice-agent.json weather.py unlock.py; do
           cp ${./.}/$f $out/lib/$f
           cp ${./.}/$f $f
         done
@@ -210,6 +224,15 @@ let
       ];
     };
     inherit (cfg) replyTimeout;
+    # Sophon's ask_hermes: after this long the gateway answers "I'm on it"
+    # (Sophon speaks it at once) and the agent's answer goes to Dave's phone
+    # when it is done (research, terminal work); household turns take ~1 s.
+    askStillSeconds = 15;
+    # The voice agent's own pushes (cron reminders through the ntfy relay).
+    pushRate = [
+      20
+      3600
+    ];
     agents = {
       voice = {
         url = "http://127.0.0.1:${toString apiPort}";
@@ -509,12 +532,14 @@ in
         ports = [ 8123 ];
       }
     ];
-    # The lean voice agent (./voice_agent.py, settings ./voice-agent.json):
-    # what Sophon's ask_hermes and the HA route reach directly. Tools: HA's
-    # MCP (the non-admin HA user voice-agent: exposed entities and scripts
-    # incl. aircon_set), the gateway's MCP (weather, trusted-mode lock),
-    # web. The voice-guard plugin (./hermes-plugin + ./guard.py) vetoes
-    # unsafe HA calls in code. No memory, skills, terminal or files.
+    # The voice agent (./voice_agent.py, settings ./voice-agent.json): what
+    # Sophon's ask_hermes and the HA route reach directly. A full hermes:
+    # HA's MCP (the non-admin HA user voice-agent: exposed entities and
+    # scripts incl. aircon_set), the gateway's MCP (weather, trusted-mode
+    # lock), web, memory, session_search, cron (to Dave's phone), skills
+    # (read; written only by the nightly curator on Claude Opus), a
+    # sandboxed terminal and files, todo. The voice-guard plugin
+    # (./hermes-plugin, ./guard.py, ./policy.py) vetoes unsafe calls in code.
     services.hyperhermes.agents.voice = {
       # The gateway's MCP server on loopback (settings.mcp_servers below).
       localEndpoints.voice-gateway-mcp = {
@@ -525,11 +550,37 @@ in
         API_SERVER_HOST = "127.0.0.1";
         API_SERVER_PORT = toString (apiBackendBase + voiceUid);
         API_SERVER_MODEL_NAME = "voice";
+        # Cron delivery (reminders, scheduled answers): hermes' ntfy platform
+        # sends to the gateway's relay on the MCP listener (/ntfy/<topic>),
+        # which pushes to Dave's phone with its own ntfy token, fixed title
+        # and a rate limit. The Voice PE on Sophon has no announce path.
+        NTFY_SERVER_URL = "http://127.0.0.1:${toString cfg.mcpPort}/ntfy";
+        NTFY_TOPIC = "voice";
       };
       secretEnv = {
         API_SERVER_KEY = vars.voice-api-key.files.key.path;
         VOICE_MCP_TOKEN = vars.voice-mcp-voice.files.key.path;
         HA_TOKEN = vars.voice-ha-mcp-token.files.token.path;
+        # hermes' ntfy sender authenticates to the gateway's relay with the
+        # agent's MCP token (the relay pushes to Dave's phone).
+        NTFY_TOKEN = vars.voice-mcp-voice.files.key.path;
+      };
+      # Its terminal and every tool shell run confined (hyperhermes
+      # toolSandbox): no state dir (.env, state.db, memories, skills),
+      # no credentials, no unix sockets, TCP only to 53/80/443 (so not
+      # HA's 8123 nor the gateway's MCP port), the secrets unset.
+      toolSandbox.enable = true;
+      skillDirs = [ "${voiceSkills}/share/skills" ];
+      cronJobs.voice-curator = {
+        prompt = "Run the voice-curator skill: curate the voice agent's memory and skills from the last day's voice sessions.";
+        schedule = "30 3 * * *";
+        inherit (curatorModel) provider model reasoningEffort;
+        skills = [ "voice-curator" ];
+        toolsets = [
+          "memory"
+          "skills"
+          "session_search"
+        ];
       };
       settings = lib.recursiveUpdate voiceAgentSettings {
         mcp_servers = {

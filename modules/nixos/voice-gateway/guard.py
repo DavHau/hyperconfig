@@ -32,6 +32,15 @@ _TH_NUMBER = f"(?:(?:(ยี่|สอง|สาม|สี่|ห้า|หก|�
 # the number words stay.
 _TH_NUM_CTX = re.compile(f"(เป็น|ที่|ไว้ที่|ไปที่|แอร์|เสียง|ไฟ|ลง|ขึ้น)\\s*{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์|%)|\\s|$)")
 _TH_NUM_UNIT = re.compile(f"{_TH_NUMBER}(?=\\s*(?:องศา|เปอร์เซ็นต์))")
+# A temperature change needs a number or a relative cue in Dave's words
+# (Thai number words are digits after normalize); "switch to cooling" keeps
+# the set point (bench de-heat-to-cool: 27 became 25 unasked).
+TEMP_WORDS = re.compile(
+    r"\d|degree|\bgrad\b|องศา|cooler|warmer|colder|hotter|\b(bit|little|up|down|etwas|hoch|runter)\b"
+    r"|kühler|kälter|wärmer|höher|niedriger|เย็นลง|อุ่นขึ้น|ลด|เพิ่ม|นิด"
+    r"|\b(sixteen|seventeen|eighteen|nineteen|twenty|thirty)\b|zwanzig|dreißig|dreissig|sechzehn|siebzehn"
+    r"|achtzehn|neunzehn", re.I)
+
 # A bare number as the whole answer ("ยี่สิบหก" to "which temperature?").
 _TH_NUM_ALONE = re.compile(f"^\\s*{_TH_NUMBER}(?=\\s*(?:ครับ|ค่ะ|คะ|จ้ะ|จ้า)?\\s*$)")
 
@@ -153,6 +162,10 @@ def check(tool: str, args: dict, said: Optional[str]) -> Optional[str]:
         return ("error: Dave did not ask to change the aircon in this turn. Do not call it; "
                 "ask him whether you should (e.g. switch it on).")
     if name == "script__aircon_set":
+        t = args.get("temperature")
+        if t not in (None, "", "keep") and said is not None and not TEMP_WORDS.search(said):
+            return ("error: Dave named no temperature in this turn. Call aircon_set again without "
+                    "temperature (it keeps the current set point).")
         mode = args.get("hvac_mode")
         mode = mode.strip().lower() if isinstance(mode, str) else (None if mode is None else "?")
         words = said or ""

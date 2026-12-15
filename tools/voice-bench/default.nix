@@ -22,6 +22,8 @@ let
     fileset = pkgs.lib.fileset.unions [
       ./.
       ../../modules/nixos/voice-gateway/guard.py
+      ../../modules/nixos/voice-gateway/policy.py
+      ../../modules/nixos/voice-gateway/skills
       ../../modules/nixos/voice-gateway/voice_agent.py
       ../../modules/nixos/voice-gateway/voice-agent.json
       ../../modules/nixos/voice-gateway/hermes-plugin

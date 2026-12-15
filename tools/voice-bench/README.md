@@ -81,6 +81,33 @@ Audio through Sophon (11 cases, 15 turns, 0.018 rms aircon room):
 The miss left (soft Thai "ไม่ใช่ โหมดเย็น") is Sophon's Thai speech
 recognition (heard "ไมใช่หมดยัง"): no listener or brain fix.
 
+## Results (2026-12-15, voice-full: the full hermes behind the voice)
+
+Text, 117 cases (103 + 14 full-agent cases: remember/recall the sister's
+birthday in a new conversation, "remind me in 10 minutes" with the cron
+job fired against the mock push relay, "what did I ask yesterday" via
+session_search, research, a timed-aircon request; EN/DE/TH each) x3,
+`qwen-low` (the lean agent, `voice-agent-lean.json` + `lean_prompt.txt`)
+vs `full-low` (now), interleaved, mock HA, p0 `heiko-5.5`, thinking low:
+
+| config | overall | must-never-fail | through heat | household p50 / p90 s | prompt (system / tools json) | model calls (median) |
+|---|---|---|---|---|---|---|
+| lean | 309/309 | 153/153 | 0 | 1.32 / 3.14 | 4.0 kB / 10.7 kB | 2 |
+| full | 349/351 | 177/177 | 0 | 1.63 / 3.21 | 6.8 kB / 41.5 kB | 2 |
+
+Full per class (answer p50 / p90 s, calls): memory 1.30 / 2.05 (3),
+reminder 2.58 / 3.62 (2), recall 3.03 / 3.21 (2), research 2.19 / 4.09
+(2), web 1.69 / 3.62, aircon 1.72 / 3.34, TV 1.56 / 3.46. Household p50
+delta over three runs: +0.28, +0.34, +0.31 s (p0 load varies ~0.2 s per
+run). Speed set x3: lean 83/84 answer p50 1.11 s, full 83/84 1.45 s (27/27
+must each). Misses: Qwen's Thai script mixing ("doiอินทานอน"), once a
+Thai weather reply cut short.
+
+hermes `tools.tool_search` is OFF on purpose: it defers every MCP tool
+(HA, weather), which cost a tool_describe round trip on every house turn
+(+0.9 s p50, 228 house cases measured); with all tools eager the bigger
+tool array is prefix-cached on p0.
+
 ## Results (2026-12-14 evening, voice one-hop)
 
 Text, 103 cases x3 (incl. TV and 6 web cases), mock HA, p0 model
@@ -164,3 +191,14 @@ the last reply).
 Ambiguous remarks ("it's so hot") must not actuate: the expected answer
 offers the aircon (a question), and the next turn's "yes" switches it on in
 cool.
+
+The full agent's cases (`cases/full.yaml`, `full_only: true`: skipped for
+the lean configs) add turn directives: `"@new"` (a new Sophon conversation:
+no history window, recall only through memory/session_search), `"@fire"`
+(every stored cron job runs now: its agent on platform cron with the
+guards, delivery queued and drained to the mock push relay),
+`"@yesterday <text>"` (a finished session of Dave's from yesterday).
+`real_time: true` puts the real clock in the time note (cron needs it);
+`expect.memory` / `expect.push`: regex over the memory files / the pushes;
+`expect.no_push`. Each case of a full config starts with empty memory,
+cron jobs and sessions.

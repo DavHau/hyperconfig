@@ -3,16 +3,29 @@
     "api_server": [
       "web",
       "home-assistant",
-      "voice-gateway"
+      "voice-gateway",
+      "memory",
+      "session_search",
+      "cronjob",
+      "skills",
+      "terminal",
+      "file",
+      "todo"
+    ],
+    "cron": [
+      "web",
+      "home-assistant",
+      "voice-gateway",
+      "memory",
+      "session_search",
+      "skills",
+      "terminal",
+      "file",
+      "todo"
     ]
   },
   "agent": {
     "disabled_toolsets": [
-      "memory",
-      "skills",
-      "session_search",
-      "terminal",
-      "file",
       "code_execution",
       "delegation",
       "browser",
@@ -20,11 +33,20 @@
       "browser-cdp",
       "camofox",
       "vault-request",
-      "cronjob",
-      "todo",
       "clarify",
       "vision",
-      "image_gen"
+      "video",
+      "image_gen",
+      "video_gen",
+      "tts",
+      "computer_use",
+      "kanban",
+      "desktop_ui",
+      "project",
+      "catalog",
+      "connections",
+      "onboarding",
+      "x_search"
     ],
     "task_completion_guidance": false,
     "parallel_tool_call_guidance": false,
@@ -32,12 +54,30 @@
     "bot_mode_protocol": false,
     "execution_guidance": false,
     "tool_use_enforcement": false,
-    "max_turns": 6,
+    "max_turns": 12,
     "reasoning_effort": "low"
   },
   "memory": {
-    "memory_enabled": false,
-    "user_profile_enabled": false
+    "memory_enabled": true,
+    "user_profile_enabled": true,
+    "nudge_interval": 0,
+    "write_approval": false,
+    "background_consolidation": "stage"
+  },
+  "skills": {
+    "creation_nudge_interval": 0
+  },
+  "auxiliary": {
+    "background_review": {
+      "enabled": false
+    }
+  },
+  "curator": {
+    "enabled": false
+  },
+  "cron": {
+    "wrap_response": false,
+    "allow_agent_scheduling": false
   },
   "tools": {
     "tool_search": {

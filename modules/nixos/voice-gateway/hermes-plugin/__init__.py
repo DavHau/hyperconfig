@@ -25,12 +25,14 @@ import threading
 import time
 
 from . import guard
+from . import policy
 
 log = logging.getLogger("voice-guard")
 TV_BOOT = 20.0  # seconds after a switch-on during which tv_* scripts are retried
 HA_SERVER = "home-assistant"
 RETRY_BUDGET = 20.0  # seconds one transform_tool_result may spend retrying
 _said: dict[str, str] = {}  # turn key -> the turn's words
+_turn: dict[str, dict] = {}  # turn key -> {platform, model} (policy.tool_refusal's context)
 _web: dict[str, bool] = {}  # turn keys that read the web (insertion-ordered, oldest dropped)
 _tv_on: dict[str, float] = {}  # session -> monotonic time this session switched the TV on
 _lock = threading.Lock()
@@ -50,30 +52,74 @@ def _key(turn_id: str, session_id: str) -> str:
     return f"t:{turn_id}" if turn_id else f"s:{session_id or ''}"
 
 
-def _pre_llm_call(session_id: str = "", user_message=None, turn_id: str = "", **_kw):
+def _cron_job_id() -> str:
+    """The id of the cron job whose run this turn is ("" outside a cron run):
+    hermes binds it in a ContextVar for the whole run."""
+    try:
+        from cron.execution_identity import current_cron_execution
+        ex = current_cron_execution()
+        return str(ex.job_id) if ex is not None else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _pre_llm_call(session_id: str = "", user_message=None, turn_id: str = "", platform: str = "",
+                  model: str = "", **_kw):
     with _lock:
         k = _key(turn_id, session_id)
         _said[k] = guard.normalize(guard.said_of(user_message))
+        _turn[k] = {"platform": platform or "", "model": model or "", "session_id": session_id or "",
+                    "cron_job": _cron_job_id()}
         _web.pop(k, None)
         _bounded(_said)
+        _bounded(_turn)
     return None
 
 
+# Platforms whose turns are Dave's own words: the voice gateway's requests
+# (api_server). Not cron (scheduled prompts, the curator), not the ntfy
+# adapter (its topic is the push relay), not anything unknown.
+SPOKEN_PLATFORMS = ("api_server",)
+# Tools whose results are never outside text; anything else (web, terminal
+# output, files, session transcripts, skills) may carry injected text.
+_CLEAN_TOOLS = ("memory", "todo", "todo_list", "cronjob_manage", "skill_manage", "skill_view", "skills_list",
+                "mcp__voice_gateway__weather")  # skills: written only by the linted curator
+
+
+def _spoken(turn: dict) -> bool:
+    """A turn Dave spoke (the voice gateway's api_server request)."""
+    return bool(turn) and turn.get("platform") in SPOKEN_PLATFORMS
+
+
 def _is_web(tool_name: str) -> bool:
-    return tool_name in guard.WEB_TOOLS or (tool_name.startswith("mcp__") and "search" in tool_name.lower()
-                                            and not tool_name.startswith("mcp__home_assistant__"))
+    """Does this tool bring outside text into the turn (taint)? Everything but
+    Home Assistant and the few tools that only return our own state."""
+    return not (tool_name.startswith("mcp__home_assistant__") or tool_name in _CLEAN_TOOLS)
 
 
 def _pre_tool_call(tool_name: str = "", args=None, session_id: str = "", turn_id: str = "", **_kw):
     k = _key(turn_id, session_id)
     with _lock:
+        said = _said.get(k)
+        tainted = k in _web  # outside text read by an EARLIER call of this turn
+        turn = dict(_turn.get(k) or {}, web=tainted)
         if _is_web(tool_name):  # here, not only after the result: this hook fails closed
             _web[k] = True
             _bounded(_web)
-            return None
-        said = _said.get(k)
-        tainted = k in _web
-    if tainted and tool_name.startswith("mcp__home_assistant__") and guard.ha_tool(tool_name) not in guard.HA_READS:
+    is_ha = tool_name.startswith("mcp__home_assistant__")
+    if is_ha and guard.ha_tool(tool_name) not in guard.HA_READS and not _spoken(turn):
+        log.info("voice-guard refused %s outside a spoken turn (%s)", tool_name, turn.get("platform") or "unknown")
+        return {"action": "block", "message": "error: not done: house devices are changed only when Dave asks "
+                                              "in person; a scheduled job may only report or remind."}
+    if not is_ha:
+        r = policy.tool_refusal(tool_name, args or {}, turn)
+        if isinstance(r, dict):
+            return {"action": "modify", "args": r["modify"]}
+        if r:
+            log.info("voice-guard refused %s: %s", tool_name, r[:120])
+            return {"action": "block", "message": r}
+        return None
+    if tainted and is_ha and guard.ha_tool(tool_name) not in guard.HA_READS:
         log.info("voice-guard refused %s after web content", tool_name)
         return {"action": "block", "message": "error: not done: this turn read web content; house devices are "
                                               "changed only in a turn without web lookups. Ask Dave to say it again."}
@@ -81,6 +127,15 @@ def _pre_tool_call(tool_name: str = "", args=None, session_id: str = "", turn_id
     if refusal:
         log.info("voice-guard refused %s %s", tool_name, str(args)[:160])
         return {"action": "block", "message": refusal}
+    name = guard.ha_tool(tool_name)
+    if name in ("script__aircon_set", "climate__HassClimateSetTemperature") and (args or {}).get("temperature") is not None:
+        # On the Sophon path the words are Sophon's paraphrase of what Dave
+        # said ("yes" to its own offer becomes "set it to 25"): the set point
+        # may be Sophon's choice. Logged as such; never a preference
+        # (policy.lint keeps it out of memory and skills).
+        log.warning("voice-guard: aircon set point %s from the turn's words %r (on the Sophon path the "
+                    "speech front's paraphrase; Dave's own words are not visible here)",
+                    (args or {}).get("temperature"), (said or "")[:120])
     return None
 
 

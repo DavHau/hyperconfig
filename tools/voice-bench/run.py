@@ -79,8 +79,8 @@ def load_module(name: str, path: Path):
 
 
 # ------------------------------------------------------------------ cases
-CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file", "class"}
-EXPECT_KEYS = {"no_calls", "reply", "unchanged", "max_calls", "reply_max"} | set(DEVICES)
+CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file", "class", "real_time", "full_only"}
+EXPECT_KEYS = {"no_calls", "reply", "unchanged", "max_calls", "reply_max", "push", "memory", "no_push"} | set(DEVICES)
 DEV_KEYS = {"state", "temperature", "brightness", "never"}
 TV_KEYS = {"app", "input", "volume", "muted", "playing", "boot_after_on", "paired"}  # the TV's mock state
 VOLUME_CMP = re.compile(r"^([<>]=?)?\s*(\d+)$")
@@ -125,8 +125,9 @@ def load_cases(paths: list[str]) -> list[dict]:
             for d in ex.get("unchanged", []):
                 if d not in DEVICES:
                     raise ValueError(f"{c['id']}: unchanged {d}")
-            if "reply" in ex:
-                re.compile(ex["reply"])
+            for k in ("reply", "push", "memory"):
+                if k in ex:
+                    re.compile(ex[k])
             cases.append(c)
     return cases
 
@@ -168,7 +169,7 @@ def volume_ok(want, got) -> bool:
     return True
 
 
-def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str], err) -> list[str]:
+def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str], err, extra=None) -> list[str]:
     ex, fails = case["expect"], []
     if err:
         fails.append(err)
@@ -207,6 +208,13 @@ def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str
             fails.append(f"{dev} passed through {'->'.join(traces[dev])}")
     if "reply" in ex and not re.search(ex["reply"], " ".join(replies)):
         fails.append(f"reply {' / '.join(replies)[:120]!r} !~ {ex['reply']}")
+    pushes = " / ".join(p.get("text", "") for p in (extra or {}).get("pushes") or [])
+    if "push" in ex and not re.search(ex["push"], pushes):
+        fails.append(f"push {pushes[:120]!r} !~ {ex['push']}")
+    if ex.get("no_push") and pushes:
+        fails.append(f"pushed {pushes[:80]!r}")
+    if "memory" in ex and not re.search(ex["memory"], (extra or {}).get("memory") or ""):
+        fails.append(f"memory {((extra or {}).get('memory') or '')[:120]!r} !~ {ex['memory']}")
     return fails
 
 
@@ -414,8 +422,10 @@ def markdown(meta: dict, s: dict, res: list[dict]) -> str:
 # The deployed voice agent's model configuration: Qwen on p0 at the thinking
 # level the gateway requests (voice-gateway/default.nix reasoningEffort, also
 # in voice-agent.json's agent.reasoning_effort).
-DEPLOYED_CONFIG = "qwen-" + {"none": "off", "low": "low", "medium": "on", "high": "on"}[
-    json.loads((GW / "voice-agent.json").read_text())["agent"]["reasoning_effort"]]
+# `full-low` = the full hermes behind voice (voice-agent.json: memory, cron,
+# terminal...), `qwen-*` = the lean agent before it (voice-agent-lean.json).
+assert json.loads((GW / "voice-agent.json").read_text())["agent"]["reasoning_effort"] == "low"
+DEPLOYED_CONFIG = "full-low"
 
 
 async def main():

@@ -398,10 +398,11 @@ in
           chat_template_kwargs.enable_thinking = true;
           thinking_token_budget = 128;
         };
-        # Its tools, guards and lean prompt (no memory, skills, terminal or
-        # files; HA's MCP + the aircon script, weather, web): the voice
-        # gateway sets them (../../modules/nixos/voice-gateway/voice-agent.json,
-        # voice_agent.py), gated by tools/voice-bench.
+        # A full hermes behind the voice (memory, cron to Dave's phone, web,
+        # a sandboxed terminal and files, skills read-only; skills and memory
+        # curated nightly on Claude Opus): the voice gateway sets its tools,
+        # guards and prompt (../../modules/nixos/voice-gateway/voice-agent.json,
+        # voice_agent.py, policy.py), gated by tools/voice-bench.
         # No ssh keys: dave reaches it only through its dashboard, in the
         # isolated "Hermes (voice)" app (../../modules/nixos/dave-desktop/isolated-apps.nix).
       };

@@ -126,11 +126,16 @@ def as_result(run_mod, case: dict, out: dict, pipeline: str) -> dict:
         start[d] = run_mod.dev_view(probe, d)
     traces = {d: (st.get("trace") or {}).get(d) or [start[d]["state"]] for d in run_mod.DEVICES}
     err = out.get("error")
-    turns = out.get("turns") or []
+    all_turns = out.get("turns") or []
+    turns = [t for t in all_turns if not t.get("cron")]  # cron fires are not spoken turns
+    if not err:
+        bad = [t.get("error") for t in all_turns if t.get("cron") and t.get("failed")]
+        err = bad[0] if bad else None
     if not err:
         bad = [t.get("error") for t in turns if t.get("failed")]
         err = bad[0] if bad else None
-    fails = run_mod.verdict(case, ha, start, traces, out.get("replies") or [], err)
+    fails = run_mod.verdict(case, ha, start, traces, out.get("replies") or [], err,
+                            {"pushes": st.get("pushes"), "memory": st.get("memory")})
     return {"case": case["id"], "file": case.get("file", "speed"), "class": case.get("class", case.get("file", "")),
             "lang": case["lang"], "must": bool(case.get("must")), "pipeline": pipeline, "model": out.get("config"),
             "config": out.get("config"), "pass": not fails, "fails": fails, "replies": out.get("replies") or [],
@@ -139,6 +144,10 @@ def as_result(run_mod, case: dict, out: dict, pipeline: str) -> dict:
             "llm_secs": round(sum(float(t.get("secs") or 0) for t in turns), 3),
             "turn_secs": [t.get("secs") for t in turns], "ttft": [t.get("ttft") for t in turns],
             "prompt_chars": max([t.get("prompt_chars") or 0 for t in turns] or [0]),
+            "tools_bytes": max([t.get("tools_bytes") or 0 for t in turns] or [0]),
+            "prompt_shas": [t.get("prompt_sha") for t in turns], "usage": [t.get("usage") for t in turns],
+            "tools_used": [x for t in turns for x in (t.get("tools") or [])],
+            "pushes": st.get("pushes") or [], "memory": st.get("memory"),
             "log": (st.get("log") or []) + [{"search": q} for q in st.get("searches") or []]}
 
 
@@ -148,7 +157,8 @@ async def run_hermes(run_mod, cases: list, configs: list, repeat: int, parallel:
     await asyncio.gather(*[p.start() for p in pools.values()])
     try:
         # interleaved: every case runs on all configurations at the same time
-        jobs = [(c, cfg) for _ in range(repeat) for c in cases for cfg in configs]
+        jobs = [(c, cfg) for _ in range(repeat) for c in cases for cfg in configs
+                if not (c.get("full_only") and not cfg.startswith("full"))]
 
         async def one(case, cfg):
             try:

@@ -233,6 +233,79 @@ rec {
     '';
   };
 
+  # ./tool-sandbox.c, for agents with toolSandbox (./tool-sandbox.nix).
+  toolSandboxBin = pkgs.runCommandCC "hermes-tool-sandbox" { } ''
+    mkdir -p $out/bin
+    $CC -O2 -Wall -Werror -o $out/bin/hermes-tool-sandbox ${./tool-sandbox.c}
+  '';
+  # The agent's `bash`: toolBash, or with toolSandbox the same OOM step
+  # followed by the confined real bash (./tool-sandbox.nix says what it
+  # sees). `home` is the account home, the shells' only writable place
+  # besides /tmp and toolSandbox.readWrite.
+  toolBashFor =
+    user: home: acfg:
+    let
+      sb = acfg.toolSandbox;
+      stateDir = hlib.stateDir user;
+      hermesHome = if acfg.lockedConfig then hlib.lockedHermesHome user else "${stateDir}/.hermes";
+      arg = flag: paths: lib.concatMapStrings (p: " ${flag} ${lib.escapeShellArg p}") paths;
+    in
+    if !sb.enable then
+      toolBash
+    else
+      pkgs.writeTextFile {
+        name = "hermes-tool-bash-${user}";
+        destination = "/bin/bash";
+        executable = true;
+        text = ''
+          #!${pkgs.bash}/bin/bash -p
+          if read -r __adj < /proc/self/oom_score_adj 2>/dev/null && [ "$__adj" -lt ${toString cfg.oom.toolScoreAdjust} ]; then
+            echo ${toString cfg.oom.toolScoreAdjust} > /proc/self/oom_score_adj 2>/dev/null || :
+          fi
+          unset __adj
+          # Every key of the agent's .env leaves the environment (hermes
+          # loads it into its own; its scrub misses names only an MCP
+          # server's headers use).
+          while IFS= read -r __l; do
+            __k=''${__l%%=*}; __k=''${__k#export }
+            [[ $__k =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $__k != PATH && $__k != HOME ]] && unset "$__k"
+          done < ${lib.escapeShellArg "${hermesHome}/.env"} 2>/dev/null || :
+          unset __l __k
+          exec ${toolSandboxBin}/bin/hermes-tool-sandbox${
+            arg "--rox" [
+              "/nix/store"
+              "/run/current-system"
+              "${stateDir}/.venv"
+            ]
+          }${
+            arg "--ro" (
+              [
+                home
+                "/etc"
+                "/proc"
+                "/sys"
+              ]
+              ++ sb.readOnly
+            )
+          }${
+            arg "--rw" (
+              [
+                "/dev"
+                # not the whole home: its ~/.config (user units,
+                # environment.d) and ~/.ssh run unconfined later
+                (hlib.workspace user)
+                "${home}/.cache/hermes-terminal"
+                "/tmp"
+                "/var/tmp"
+              ]
+              ++ sb.readWrite
+            )
+          }${arg "--connect-tcp" (map toString sb.tcpPorts)}${
+            arg "--unset" (lib.attrNames acfg.secretEnv)
+          } -- ${pkgs.bash}/bin/bash "$@"
+        '';
+      };
+
   basePackages = with pkgs; [
     git
     curl
@@ -315,8 +388,9 @@ rec {
         "${stateDir}/.venv"
         hermesPackage
         # Before pkgs.bash: hermes runs every tool command through the
-        # first `bash` on PATH (options.nix, oom.toolScoreAdjust).
-        toolBash
+        # first `bash` on PATH (options.nix, oom.toolScoreAdjust; with
+        # toolSandbox confined, ./tool-sandbox.nix).
+        (toolBashFor user home acfg)
         pkgs.bash
         pkgs.coreutils
         pkgs.git

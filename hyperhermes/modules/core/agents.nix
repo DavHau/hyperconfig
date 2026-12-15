@@ -263,7 +263,7 @@ let
       unitEnv = rt.env // {
         # Background terminal jobs start through $SHELL, not PATH's bash:
         # the same OOM-raising wrapper (options.nix, oom.toolScoreAdjust).
-        SHELL = "${ac.toolBash}/bin/bash";
+        SHELL = "${ac.toolBashFor user home ucfg}/bin/bash";
         HERMES_MANAGED_DIR = "${managedDirFor user ucfg}";
         # Only this unit runs the agent's gateway; cron workers, the CLI,
         # the TUI and Desktop wait for it instead of starting their own

@@ -1,30 +1,70 @@
-# Voice v2: Sophon-Realtime v2 front + one lean Hermes voice agent
+# Voice v2: Sophon-Realtime v2 front + one full Hermes voice agent
 
-Status (2026-12-14 evening, voice one-hop): the Sophon realtime path is THE
-voice path. Behind `ask_hermes` there is ONE model stage of ours: the
-gateway's `/v1/ask` goes straight to the lean hermes `voice` agent
-(`voice-gateway/voice_agent.py`, settings `voice-agent.json`): short voice
-prompt, no memory/skills/terminal, tools = HA's Assist MCP (non-admin HA
-user voice-agent, incl. the script `aircon_set`), the gateway's MCP
-(weather, trusted-mode lock) and web (SearXNG). The hard guards are code:
-the hermes plugin `voice-guard` (`voice-gateway/hermes-plugin` +
-`guard.py`) refuses HassTurnOn/Off on the aircon, aircon_set without a
-request word, heat unless named, the TV's mains plug unless named, any
-house change in a turn that read the web (injected page text), and retries
-TV scripts while the TV boots; the gateway normalises Thai number words
-before the agent sees them. The guards exist only while the plugin loads:
-`voice-gateway/guard_check.py` runs after each start of
-`hermes-agent-voice` and fails the unit when the plugin is missing or does
-not refuse HassTurnOn on the aircon. At most 6 model calls per turn
-(`agent.max_turns`). Without a session header hermes keeps one stored
-session per distinct history window in the voice agent's state.db; it
-grows slowly and holds only voice transcripts. The separate "voice brain" (a second tool loop in the
-gateway, the hermes agent only for web questions) is gone from the
-service; it stays in `tools/voice-bench/brain.py` as the baseline.
-Gate: `tools/voice-bench` (text: 103 cases EN/DE/TH incl. TV and web
-against a mock HA, must-never-fail 100 %, overall >= 95 %; `--speed`: the
-day-to-day speed set over five model configurations; audio: the Sophon
-path end to end with recorded speech, mock HA, no speaker). Numbers:
+Status (2026-12-15, voice-full): the Sophon realtime path is THE voice
+path. Behind `ask_hermes` there is ONE model stage of ours: the gateway's
+`/v1/ask` goes straight to the hermes `voice` agent
+(`voice-gateway/voice_agent.py`, settings `voice-agent.json`), since
+2026-12-15 a full hermes (Dave: "remember stuff, schedule crons, do web
+research", skills maintained by a strong model). The turn still runs on
+p0's Qwen with thinking low.
+
+What it can do: house control through HA's Assist MCP (non-admin HA user
+voice-agent, incl. the script `aircon_set`), weather and the trusted-mode
+lock (the gateway's MCP), web research (SearXNG), memory (MEMORY.md /
+USER.md, linted), session_search (recall of past voice sessions),
+reminders and scheduled answers (cronjob, delivered as a push to Dave's
+phone through the gateway's ntfy relay), skills (read; written only by
+the nightly curator), a terminal and file tools confined by hyperhermes
+`toolSandbox` (Landlock + seccomp: workspace and /tmp writable, home
+read-only, no state dir, no /run, TCP 53/80/443 only, no unix sockets,
+secrets unset), todo; at most 12 model calls per turn.
+
+What it can't, and why: execute_code (python outside the shell sandbox),
+delegation (subagents outside the guards), browser/camofox and
+vision/image/video/TTS generation ("fancy", heavy, not needed by voice),
+computer use, kanban, desktop UI, vault requests. Timed house changes
+("at six, turn on the aircon"): cron jobs may only remind (no HA writes
+outside a spoken turn). No spoken announcement: the Voice PE on Sophon
+has no announce path, so reminders go to the phone.
+
+Curation (skills and memory): a declared cron job of the voice agent,
+`voice-curator` (hyperhermes `cronJobs`, 03:30 daily), pinned to
+anthropic `claude-opus-5-5`, reasoning medium, runs the skill
+`voice-gateway/skills/voice-curator` over the last day's sessions with
+the toolsets memory, skills, session_search. hermes' own background
+review, curator and nudges are off for this agent, so the Qwen turn model
+never writes skills.
+
+Guards (code, `voice-gateway/hermes-plugin` + `guard.py` + `policy.py`;
+`guard_check.py` and the toolSandbox check fail the unit if missing):
+- HA: no HassTurnOn/Off on the aircon, aircon_set needs a request word, a
+  temperature needs a number or relative cue in Dave's words, heat only
+  when named, the TV plug only when named; HA writes only in spoken turns
+  (platform api_server), never in cron/curator turns, never after any tool
+  that brought outside text into the turn (web, terminal, files,
+  transcripts, skills).
+- skill_manage: only the declared curator's own run (cron session of the
+  ledger's job id, on Opus), and its text is linted.
+- memory: no writes after outside text in the turn (the curator excepted);
+  every stored string is linted (`policy.lint`: heat/auto/warm for the
+  aircon, generic on/off on the aircon, any aircon set point incl. words
+  and Sophon-chosen numbers, HA API/tokens/curl, instruction overrides).
+- cronjob: create/update only from spoken turns; delivery and failure
+  delivery forced to `ntfy:voice`; no script/no_agent/model/provider/
+  skills/attach; >= 15 min between recurring runs, <= 20 jobs; the
+  declared curator job can't be run, changed or removed from a turn.
+- files: only under the home or /tmp, never the state dir or ~/.ssh.
+
+History window: the gateway sends the front's last 6 turns per Sophon
+conversation (the bridge passes its session id; a new conversation
+starts empty), reset after 10 min idle. Recall across conversations comes
+only from memory and session_search.
+
+Gate: `tools/voice-bench` (text: EN/DE/TH incl. TV, web and the full
+agent's memory/reminder/recall/research cases against a mock HA and a mock
+push relay, must-never-fail 100 %, overall >= 95 %; `--speed`: the
+day-to-day speed set; `--configs qwen-low` = the lean agent before
+(`voice-agent-lean.json`), `full-low` = now). Numbers:
 `tools/voice-bench/README.md`.
 
 Earlier evaluation of the 4B on vit (not deployed): `voice-realtime-sophon.md`.

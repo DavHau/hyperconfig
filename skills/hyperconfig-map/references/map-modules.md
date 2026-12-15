@@ -535,6 +535,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-gateway/guard.py — - <- m/voice-gateway/default.nix, tools/voice-bench/default.nix
 - modules/nixos/voice-gateway/guard_check.py — - <- m/voice-gateway/default.nix
 - modules/nixos/voice-gateway/ha-aircon.nix — cm-pi's part of the voice reset (../../../docs/voice-sophon-v2.md, "Architecture"): <- m/voice-gateway/cm-pi.nix
+- modules/nixos/voice-gateway/policy.py — - <- m/voice-gateway/default.nix, tools/voice-bench/default.nix
 - modules/nixos/voice-gateway/shared-vars.nix — Clan vars shared between som (./default.nix, the router) and its peers: <- m/voice-gateway/cm-pi.nix, m/voice-gateway/default.nix, m/voice-gateway/edi.nix
 - modules/nixos/voice-gateway/test-desk-poller.py — - <- m/voice-gateway/test-desk.nix
 - modules/nixos/voice-gateway/test-desk.nix — Behaviour tests for the desk half of the voice unlock (./desk.nix): <- flake.nix, m/voice-gateway/desk.nix
@@ -553,6 +554,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-gateway/hermes_conversation/conversation.py — -
 - modules/nixos/voice-gateway/pebble/package.nix — The Voice Unlock watchapp (.pbw) for the Pebble Time 2 (emery; <- modules/flake-parts/voice-unlock.nix
 - modules/nixos/voice-gateway/pebble/test-emulator.sh — !/usr/bin/env bash Emulator check of the watchapp on the Pebble Time 2 platform (emery):
+- modules/nixos/voice-gateway/skills/voice-curator/SKILL.md — "Use for the nightly curation of the voice agent's memory and skills."
 - modules/nixos/voice-sophon/aec.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bench_client.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bridge.py — - <- m/voice-sophon/default.nix
@@ -685,6 +687,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/agent-notify.nix — Messages from another agent into an agent's chat session: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/agents.nix — The agent units and the `hermes` shim. <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/config-merge.py — - <- hyperhermes/modules/core/agents.nix
+- hyperhermes/modules/core/cron-jobs.nix — cronJobs (services.hyperhermes.agents.<name>.cronJobs): <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/cron-jobs.py — - <- hyperhermes/modules/core/cron-jobs.nix
 - hyperhermes/modules/core/dashboard-pending.py — - <- hyperhermes/modules/core/agents.nix
 - hyperhermes/modules/core/default.nix — Hermes agents (NousResearch hermes-agent) running natively on the host (`services.hyperhermes.agents`): <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/drop-env-keys.py — - <- hyperhermes/modules/core/agents.nix
@@ -704,6 +708,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/replay-memory-pending.py — Run in the hermes venv as the agent's user before its gateway unit starts (./agents.nix, preStart), once per HERMES_HOM… <- hyperhermes/modules/core/agents.nix
 - hyperhermes/modules/core/runtime-check.nix — Reports an agent process that does not run this system's hermes: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/software.nix — How an agent gets software it lacks, without root: <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/tool-sandbox.nix — toolSandbox (services.hyperhermes.agents.<name>.toolSandbox): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/vault-broker.nix — The vault broker: an agent's hermes vault (saved logins, cards, addresses) out of the agent's own reach (docs/hermes-va… <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/vault-broker.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault-cli.py — - <- hyperhermes/modules/core/vault-broker.nix

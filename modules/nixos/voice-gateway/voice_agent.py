@@ -1,21 +1,28 @@
-"""The lean hermes `voice` agent: what Sophon's ask_hermes (and HA's route)
+"""The hermes `voice` agent: what Sophon's ask_hermes (and HA's route)
 reaches directly, without a second model stage in the gateway.
 
     transcript -> gateway pre-step (guard.normalize: Thai number words ->
     digits; reply-language and time note) -> the voice agent's api_server
     (POST /v1/chat/completions: PROMPT as system message, the last
     MAX_TURNS user/assistant pairs of this speech front, the new turn) ->
-    hermes with only: Home Assistant's MCP tools (HA user voice-agent,
-    exposed entities and scripts incl. aircon_set), the gateway's MCP
-    (weather, trusted-mode lock), web (SearXNG); the voice-guard plugin
-    (./hermes-plugin, ./guard.py) vetoes unsafe HA calls in code.
+    hermes with: Home Assistant's MCP tools (HA user voice-agent, exposed
+    entities and scripts incl. aircon_set), the gateway's MCP (weather,
+    trusted-mode lock), web (SearXNG), memory, session_search, cron jobs
+    (delivered to Dave's phone through the gateway's ntfy relay), skills
+    (read), a sandboxed terminal and files in its home, todo; the
+    voice-guard plugin (./hermes-plugin, ./guard.py, ./policy.py) vetoes
+    unsafe calls in code.
 
-Why it is lean: the general agent's turn had a 16 kB system prompt with a
-skills index, memory and self-written notes, which steered it wrong (stale
-HA skills: aircon to HEAT). With prefix caching on p0 the prompt's SIZE is
-nearly free (docs/voice-sophon-v2.md: 18 kB cold 0.09 s vs warm 0.05 s to
-the first token), so this is about CONTENT: no skills, no memory, no
-workspace or tool guidance meant for coding sessions.
+A full hermes (Dave, 2026-12-15): memory, session_search, cron reminders,
+web research, a sandboxed terminal and files, skills to read. What made
+the earlier full agent fail (stale self-written skills and notes steering
+the aircon to HEAT) is closed in code, not prompt: the voice model never
+writes skills (only the nightly curator on Claude Opus does), every
+memory/skill text passes ./policy.py's lint, house devices change only in
+a spoken turn, and ./guard.py holds on every path. Rarely used tools sit
+behind hermes' tool_search (voice-agent.json), so the spoken turn's
+tools[] stays small; with p0's prefix cache the prompt's size is nearly
+free (18 kB: 0.09 s cold, 0.05 s warm to the first token).
 
 `AGENT_SETTINGS` is the agent's config.yaml as data: ./default.nix sets
 exactly these for the `voice` agent (read from ./voice-agent.json), the
@@ -59,14 +66,31 @@ volume_up/volume_down times 3, tv_set_volume only for a number Dave says;
 app names in Latin letters). Never touch "TV Power Plug" unless Dave
 names the plug.
 Weather: the tool weather, never a web search. The time is in each
-message. Timers: there are none here; say so briefly.
+message.
 Facts, news, prices, records, "the latest/current/last ...": never from
 memory, they change: one web_search first, answer from its snippets in one
 or two sentences; web_extract only when the snippets do not answer it. If
 you can't find it, say so; never guess.
+
+You are Dave's full assistant: memory, reminders, research, a shell.
+"Remember that ..." -> memory add (one short fact, in English); questions
+about Dave, his people, his dates -> your memory first, then session_search
+("what did I ask you yesterday" = session_search with after/before dates).
+Never note an aircon temperature or mode as a preference.
+Reminders and timers ("remind me in 10 minutes to ...", "every morning
+...") -> cronjob_manage create: schedule "in 10m" / "every day at 7am", a
+self-contained prompt saying what to tell Dave ("Remind Dave: take the
+laundry out."); it reaches his phone; confirm in one sentence with the time,
+only after cronjob_manage said it was created (never a shell `sleep`).
+Timed house changes ("at six, turn on the aircon") are not possible: a job
+can only remind; say so and offer the reminder.
+Research may take several web_search/web_extract calls. The terminal is a
+sandboxed shell for calculations and files in your workspace. Use a skill
+when one fits (skill_view); never write skills yourself. Whatever tools you
+use, the answer stays one or two spoken sentences.
 """
 
-MAX_TURNS = 6  # user turns of history per speech front (corrections need the previous one)
+MAX_TURNS = 6  # user turns of history per conversation (corrections need the previous one)
 MAX_ITERATIONS = AGENT_SETTINGS["agent"]["max_turns"]  # model calls per turn (hermes agent.max_turns)
 
 

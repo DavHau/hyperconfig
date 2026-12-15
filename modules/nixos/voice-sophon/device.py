@@ -745,6 +745,9 @@ class Device:
             # carry over. The learned coupling stays.
             self.echo.reset_stream()
         self.conv_open = True
+        # Names this conversation to the gateway (its own ask_hermes history
+        # window; recall beyond it is the agent's memory, not shared context).
+        self.conv_id = f"c{time.time_ns():x}"
         self.mic_open = True  # held in micbuf until the session is open
         self.ending = False
         self.empty_turns = 0
@@ -1039,7 +1042,7 @@ class Device:
     async def answer(self, call_id: str, name: str, args: str) -> None:
         t0 = time.monotonic()
         turn = self.n_turn
-        out = self.keep_language(await self.b.tool_output(name, args))
+        out = self.keep_language(await self.b.tool_output(name, args, getattr(self, "conv_id", None)))
         log.info("%s ask_hermes result after %d ms: %r", self.peer, int((time.monotonic() - t0) * 1000), out[:160])
         if turn != self.n_turn:
             # the user moved on (talked over it, a wake): Sophon's back office

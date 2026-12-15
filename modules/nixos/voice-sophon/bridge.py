@@ -124,12 +124,12 @@ class Bridge:
     def token(self) -> str:
         return read_token(self.cfg["tokenFile"])
 
-    async def ask(self, task: str) -> str:
+    async def ask(self, task: str, conversation: Optional[str] = None) -> str:
         t0 = time.monotonic()
         try:
             async with ClientSession(connector=UnixConnector(path=self.ask_socket),
                                      timeout=ClientTimeout(total=self.timeout)) as s:
-                async with s.post("http://gateway/v1/ask", json={"text": task}) as r:
+                async with s.post("http://gateway/v1/ask", json={"text": task, **({"conversation": conversation} if conversation else {})}) as r:
                     d = await r.json()
             reply = str(d.get("reply") or "")
             if d.get("language"):
@@ -142,7 +142,7 @@ class Bridge:
         log.info("ask_hermes %.0f ms: %r -> %r", (time.monotonic() - t0) * 1000, task[:120], reply[:120])
         return reply
 
-    async def tool_output(self, name: str, args: str) -> str:
+    async def tool_output(self, name: str, args: str, conversation: Optional[str] = None) -> str:
         """The output of one tool call: ask_hermes's reply, or an error."""
         if name != ASK_TOOL["name"]:
             return f"Error: there is no tool {name!r}; the only tool is ask_hermes."
@@ -150,7 +150,7 @@ class Bridge:
             task = str((json.loads(args or "{}") or {}).get("task") or "").strip()
         except (ValueError, AttributeError):
             task = str(args or "").strip()
-        return await self.ask(task) if task else "Error: empty task; ask the user to repeat."
+        return await self.ask(task, conversation) if task else "Error: empty task; ask the user to repeat."
 
     def session_update(self, client: Optional[dict] = None) -> dict:
         s = {k: v for k, v in (client or {}).items() if k in CLIENT_SESSION_KEYS}
@@ -178,7 +178,8 @@ class Bridge:
             pending: set[asyncio.Task] = set()
 
             async def answer(call_id: str, name: str, args: str) -> None:
-                out = await self.tool_output(name, args)
+                # this session's id: the gateway keeps one history window per conversation
+                out = await self.tool_output(name, args, sid)
                 await ws.send_json({"type": "bridge.ask_hermes.result", "call_id": call_id, "output": out})
                 await up.send_json({"type": "conversation.item.create",
                                     "item": {"type": "function_call_output", "call_id": call_id, "output": out}})

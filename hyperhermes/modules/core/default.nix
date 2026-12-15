@@ -58,5 +58,7 @@ in
     ./paused.nix
     ./runtime-check.nix
     ./software.nix
+    ./tool-sandbox.nix
+    ./cron-jobs.nix
   ];
 }

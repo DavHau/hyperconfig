@@ -6,6 +6,7 @@ One aiohttp server per bench worker, backed by mock_ha.MockHA:
                       ha_tools.json + the aircon script, tools/call -> MockHA)
   POST /gw/mcp        the voice gateway's MCP server (weather, canned)
   GET  /search        SearXNG's JSON API with canned results (web cases)
+  POST /ntfy/<topic>  the voice gateway's push relay (cron deliveries)
   POST /ctl/reset     {start} -> a fresh MockHA for the next case
   GET  /ctl/state     devices, traces, service calls
 
@@ -65,6 +66,7 @@ class Mock:
         self.trace = {d: [self.ha.home[e]["state"]] for d, e in DEVICES.items()}
         self.log: list = []
         self.searches: list = []
+        self.pushes: list = []  # the voice gateway's ntfy relay: cron deliveries to Dave's phone
 
     def note(self):
         for d, e in DEVICES.items():
@@ -77,7 +79,7 @@ class Mock:
                                 "temperature": self.ha.home[e]["attributes"].get("temperature"),
                                 "brightness": self.ha.home[e]["attributes"].get("brightness_pct")}
                             for d, e in DEVICES.items()},
-                "trace": self.trace, "log": self.log, "searches": self.searches,
+                "trace": self.trace, "log": self.log, "searches": self.searches, "pushes": self.pushes,
                 "home": self.ha.home, "raw_calls": [list(c) for c in self.ha.calls], "attempts": list(self.ha.attempts),
                 "calls": [[d, s, {k: v for k, v in x.items() if k != "entity_id"}] for d, s, x in self.ha.calls]}
 
@@ -143,6 +145,12 @@ def make_app(m: Mock) -> web.Application:
         hits += [{"url": "https://example.org/noise", "title": f"{q} - forum", "content": f"People discuss {q}.", "engine": "mock"}]
         return web.json_response({"query": q, "results": hits, "number_of_results": len(hits)})
 
+    async def push(req):
+        """The gateway's /ntfy/<topic> relay (hermes' ntfy cron sender)."""
+        m.pushes.append({"topic": req.match_info["topic"], "auth": req.headers.get("Authorization", ""),
+                         "text": await req.text()})
+        return web.json_response({"id": f"p{len(m.pushes)}"})
+
     async def reset(req):
         m.reset((await req.json()).get("start") or {})
         return web.json_response({"ok": True})
@@ -158,6 +166,7 @@ def make_app(m: Mock) -> web.Application:
     app.router.add_post("/gw/mcp", rpc_app(m, lambda: [WEATHER_TOOL], gw_call))
     app.router.add_get("/gw/mcp", other)
     app.router.add_get("/search", search)
+    app.router.add_post("/ntfy/{topic}", push)
     app.router.add_post("/ctl/reset", reset)
     app.router.add_get("/ctl/state", state)
     return app

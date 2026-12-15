@@ -280,6 +280,7 @@ async def setup(tmp_path, script=(), cfg_extra=None):
     async def fake_ask(req):
         body = await req.json()
         fake.seen["ask"].append(body["text"])
+        fake.seen.setdefault("conversation", []).append(body.get("conversation"))
         reply = {"weather today": "Sunny, 31 degrees.", "and tomorrow?": "Tomorrow rain, 27 degrees."}
         if body["text"].startswith("slow "):
             await asyncio.sleep(1.5)  # the user waits; room talk comes in between
@@ -478,6 +479,9 @@ def test_conversation_keeps_one_session_across_turns(tmp_path):
             await asyncio.sleep(0.3)  # the reply plays out
         assert fake.seen["sessions"] == 1 and fake.seen["open"] == 1
         assert fake.seen["ask"] == ["weather today", "and tomorrow?"]
+        # one conversation id for both asks: the gateway's history window per conversation
+        conv = fake.seen["conversation"]
+        assert len(conv) == 2 and conv[0] and conv[0] == conv[1] and conv[0].isalnum()
         assert len(fake.seen["utterances"]) == 3  # the replies' echo never reached Sophon
         ups = [e for e in fake.seen["up"] if e["type"] == "session.update"]
         assert len(ups) == 1 and ups[0]["session"]["instructions"] == b.INSTRUCTIONS + d.CONVERSATION_NOTE
@@ -730,11 +734,11 @@ def test_barge_in_while_ask_hermes_runs(tmp_path):
         slow = asyncio.Event()
         real = b.Bridge.tool_output
 
-        async def tool_output(self, name, args):
+        async def tool_output(self, name, args, conversation=None):
             if "slow" in args:
                 await asyncio.sleep(1.2)
                 slow.set()
-            return await real(self, name, args)
+            return await real(self, name, args, conversation)
         b.Bridge.tool_output = tool_output
         try:
             dev = await connect(c)

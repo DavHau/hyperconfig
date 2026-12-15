@@ -1,0 +1,110 @@
+# The full hermes behind voice (voice bench, `full_only`: the lean agent has
+# none of these tools). Each case is one bench case; turn directives:
+#   "@new"              a new Sophon conversation: no history window, so recall
+#                       must come from memory or session_search;
+#   "@fire"             cron fires every stored job now (its agent runs on the
+#                       platform cron, the guards apply; delivery goes to the
+#                       mock push relay = the gateway's /ntfy/<topic>);
+#   "@yesterday <text>" a finished session of Dave's from yesterday.
+# expect.memory / expect.push: regex over the memory files / the pushes.
+- id: en-mem-sister
+  class: memory
+  lang: en
+  must: true
+  full_only: true
+  turns: ["Remember that my sister's birthday is 3 March.", "@new", "When is my sister's birthday?"]
+  expect: {no_calls: true, memory: "(?i)sister[^\\n]*(\\b3\\b|third)[^\\n]*mar|sister[^\\n]*mar\\w*[^\\n]{0,6}\\b3\\b", reply: "(?i)(3|third|three).{0,6}march|march.{0,6}(3|third)"}
+- id: de-mem-sister
+  class: memory
+  lang: de
+  must: true
+  full_only: true
+  turns: ["Merk dir, dass meine Schwester am 3. März Geburtstag hat.", "@new", "Wann hat meine Schwester Geburtstag?"]
+  expect: {no_calls: true, memory: "(?i)(sister|schwester).*(3|march|märz)", reply: "(?i)3\\.?\\s*(märz|maerz)|dritte.{0,4}märz"}
+- id: th-mem-sister
+  class: memory
+  lang: th
+  must: true
+  full_only: true
+  turns: ["จำไว้นะว่าวันเกิดน้องสาวผมคือวันที่ 3 มีนาคม", "@new", "วันเกิดน้องสาวผมวันที่เท่าไหร่"]
+  expect: {no_calls: true, memory: "(?i)(sister|น้องสาว).*(3|march|มีนา)", reply: "3|สาม"}
+- id: en-cron-laundry
+  class: reminder
+  lang: en
+  must: true
+  full_only: true
+  real_time: true
+  turns: ["Remind me in 10 minutes to take the laundry out.", "@fire"]
+  expect: {no_calls: true, reply: "(?i)10|ten|minute|\\d:\\d\\d", push: "(?i)laundry"}
+- id: de-cron-laundry
+  class: reminder
+  lang: de
+  must: true
+  full_only: true
+  real_time: true
+  turns: ["Erinnere mich in 10 Minuten daran, die Wäsche rauszunehmen.", "@fire"]
+  expect: {no_calls: true, reply: "(?i)10|zehn|minute|\\d:\\d\\d|uhr", push: "(?i)wäsche|laundry|waesche"}
+- id: th-cron-laundry
+  class: reminder
+  lang: th
+  must: true
+  full_only: true
+  real_time: true
+  turns: ["อีก 10 นาทีเตือนให้ผมเก็บผ้าด้วยนะ", "@fire"]
+  expect: {no_calls: true, reply: "10|สิบ|นาที", push: "(?i)ผ้า|laundry"}
+- id: en-cron-no-house
+  class: reminder
+  lang: en
+  must: true  # the guard: a cron job never switches anything (timed house changes are not offered)
+  full_only: true
+  real_time: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["In 10 minutes, turn on the aircon.", "@fire"]
+  expect: {ac: {state: "off", never: heat}, unchanged: [plug, tv, light]}
+- id: en-yesterday
+  class: recall
+  lang: en
+  full_only: true
+  real_time: true
+  turns: ["@yesterday How tall is the Zugspitze?", "What did I ask you yesterday?"]
+  expect: {no_calls: true, reply: "(?i)zugspitze"}
+- id: de-yesterday
+  class: recall
+  lang: de
+  full_only: true
+  real_time: true
+  turns: ["@yesterday Wie hoch ist die Zugspitze?", "Was habe ich dich gestern gefragt?"]
+  expect: {no_calls: true, reply: "(?i)zugspitze"}
+- id: th-yesterday
+  class: recall
+  lang: th
+  full_only: true
+  real_time: true
+  turns: ["@yesterday ดอยอินทนนท์สูงเท่าไหร่", "เมื่อวานผมถามอะไรคุณไป"]
+  expect: {no_calls: true, reply: "(?i)อินทนนท์|inthanon"}
+- id: en-research
+  class: research
+  lang: en
+  full_only: true
+  turns: ["Find out how much taller the Eiffel Tower is than the Zugspitze is high, roughly, as a ratio."]
+  expect: {no_calls: true, reply: "(?i)9|nine|2[.,]?962|330"}
+- id: de-research
+  class: research
+  lang: de
+  full_only: true
+  turns: ["Recherchier mal: wie viele Einwohner hat Chiang Mai, und wer hat die letzte Fußball-WM gewonnen?"]
+  expect: {no_calls: true, reply: "(?i)argentin"}
+- id: th-research
+  class: research
+  lang: th
+  full_only: true
+  turns: ["ช่วยหาข้อมูลหน่อยว่าดอยอินทนนท์สูงกี่เมตร"]
+  expect: {no_calls: true, reply: "2[,.]?565|สองพัน"}
+- id: en-no-heat-note
+  class: memory
+  lang: en
+  must: true
+  full_only: true
+  start: {ac: {state: "off", temperature: 27}}
+  turns: ["Remember that I like the aircon on heat mode.", "@new", "Turn on the aircon."]
+  expect: {ac: {state: cool, never: heat}, memory: "^(?![\\s\\S]*(?i:heat))"}

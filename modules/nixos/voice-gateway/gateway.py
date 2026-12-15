@@ -542,7 +542,7 @@ class Gateway:
             log.warning("voice agent unreachable: %s", e)
             return "Sorry, I can't reach the assistant right now.", False
 
-    async def ask_untrusted(self, text: str) -> str:
+    async def ask_untrusted(self, text: str, conversation: Optional[str] = None) -> str:
         """One turn on the untrusted path for a speech front other than HA's
         (the Sophon bridge): the lean voice agent (./voice_agent.py). Never
         trusted mode, never the unlock phrases or spoken codes (those stay
@@ -550,14 +550,18 @@ class Gateway:
         refused = self._void_codes_heard(text, "Sophon")
         if refused:
             return refused
-        token = SESSION_KEY.set("voice-sophon")
+        # One history window per Sophon conversation (the bridge's session):
+        # a new conversation starts empty, recall across conversations is
+        # the agent's memory and session_search, never this window.
+        token = SESSION_KEY.set(f"voice-sophon:{conversation}" if conversation else "voice-sophon")
         try:
-            # A reply after replyTimeout can't be announced: this caller's
-            # speaker (the Voice PE on the Sophon firmware) is not HA's
-            # satellite any more, and the satellite entity may be another
-            # device. It goes to Dave's phone instead.
+            # A reply after askStillSeconds can't wait: Sophon would sit
+            # silent. Dave hears "on it" now; the answer goes to his phone
+            # (this caller's speaker, the Voice PE on the Sophon firmware, is
+            # not HA's satellite, which can't announce it).
             return (await self._ask("voice", text, late=self.late_push,
-                                    still="I'm still working on that; the answer will come to your phone."))[0]
+                                    still="I'm on it; the answer will come to your phone.",
+                                    timeout=float(self.cfg.get("askStillSeconds", self.cfg.get("replyTimeout", 40)))))[0]
         except AgentUnreachable as e:
             log.warning("voice agent unreachable: %s", e)
             return "Sorry, I can't reach the assistant right now."
@@ -605,13 +609,30 @@ class Gateway:
     def late_push(self, reply: str) -> None:
         self.notify_bg("Voice: late answer", reply)
 
+    def agent_push(self, message: str) -> bool:
+        """A message the voice agent's cron job delivers (hermes' ntfy
+        sender, POST /ntfy/<topic> on the MCP listener): to Dave's phone,
+        fixed title, capped and rate limited (pushRate per hour), so a
+        prompt-injected job can neither flood the phone nor pose as an
+        unlock request."""
+        now = self.clock()
+        n, window = self.cfg.get("pushRate", [20, 3600])
+        self.push_times = [t for t in getattr(self, "push_times", []) if now - t < window]
+        if len(self.push_times) >= n:
+            log.warning("agent push refused: rate limit")
+            return False
+        self.push_times.append(now)
+        self.notify_bg("Voice", strip_markdown(message)[:1000])
+        return True
+
     async def _ask(self, agent: str, text: str, late: Optional[Callable[[str], None]] = None,
-                   still: str = "I'm still working on that and will tell you when it's done.") -> tuple[str, bool]:
-        """The agent's reply within replyTimeout; after that `still` now and
-        the reply later via `late` (default: announced on HA's satellite)."""
+                   still: str = "I'm still working on that and will tell you when it's done.",
+                   timeout: Optional[float] = None) -> tuple[str, bool]:
+        """The agent's reply within `timeout` (replyTimeout); after that `still`
+        now and the reply later via `late` (default: announced on HA's satellite)."""
         deliver = late or self.announce_bg
         task = asyncio.ensure_future(self.agent_call(agent, text))
-        timeout = float(self.cfg.get("replyTimeout", 40))
+        timeout = float(timeout if timeout is not None else self.cfg.get("replyTimeout", 40))
         done, _ = await asyncio.wait({task}, timeout=timeout)
         if task in done:
             reply, wants = split_marker(task.result())
@@ -1403,8 +1424,10 @@ def ask_app(gw: Gateway) -> web.Application:
         text = str(body.get("text") or "")[:2000].strip() if isinstance(body, dict) else ""
         if not text:
             return web.json_response({"error": "empty"}, status=400)
+        conv = body.get("conversation")
+        conv = str(conv)[:64] if isinstance(conv, (str, int)) and str(conv).isalnum() else None
         t0 = time.monotonic()
-        reply = strip_markdown(await gw.ask_untrusted(text))
+        reply = strip_markdown(await gw.ask_untrusted(text, conv))
         lang = reply_language(text)
         return web.json_response({"reply": reply, "language": lang, "seconds": round(time.monotonic() - t0, 3)})
 
@@ -1492,6 +1515,38 @@ def mcp_app(gw: Gateway, tokens: Callable[[], dict[str, str]]) -> web.Applicatio
     async def delete(_req):
         return web.Response(status=200)
 
+    async def push(req):
+        """hermes' ntfy sender (the voice agent's cron delivery): plain-text body."""
+        if who(req) != "voice":
+            return web.json_response({"error": "unauthorized"}, status=401)
+        text = (await req.text())[:4000].strip()
+        if not text:
+            return web.json_response({"error": "empty"}, status=400)
+        if not gw.agent_push(text):
+            return web.json_response({"error": "rate limited"}, status=429)
+        return web.json_response({"id": f"v{int(time.time() * 1000)}"})
+
+    async def subscribe(req):
+        """hermes' ntfy adapter keeps a subscription open on its topic: an
+        open stream with keepalives and never a message (nothing reaches the
+        agent through it; the voice agent's turns come only from /v1/ask
+        and the HA route)."""
+        if who(req) != "voice":
+            return web.json_response({"error": "unauthorized"}, status=401)
+        resp = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+        await resp.prepare(req)
+        topic = req.match_info["topic"]
+        try:
+            await resp.write(json.dumps({"event": "open", "topic": topic, "time": int(time.time())}).encode() + b"\n")
+            while True:
+                await asyncio.sleep(45)
+                await resp.write(json.dumps({"event": "keepalive", "topic": topic, "time": int(time.time())}).encode() + b"\n")
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        return resp
+
+    app.router.add_post("/ntfy/{topic}", push)
+    app.router.add_get("/ntfy/{topic}/json", subscribe)
     app.router.add_post("/mcp", post)
     app.router.add_get("/mcp", other)
     app.router.add_delete("/mcp", delete)
