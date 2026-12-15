@@ -27,6 +27,9 @@
   # lan-dns-down alert (cm-beryl, home-networks/sites.nix).
   hyper.monitoringLanDns.servers = [ "192.168.8.1" ];
 
+  # som's Webtor vault lives here (docs/webtor-vault-storage.md)
+  hyper.webtorVaultServer.enable = true;
+
   nixpkgs.hostPlatform = "x86_64-linux";
 
   boot.binfmt.emulatedSystems = ["aarch64-linux"];
