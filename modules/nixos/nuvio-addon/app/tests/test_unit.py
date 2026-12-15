@@ -229,6 +229,40 @@ def test_page_contents():
     assert "<b>x" not in evil
 
 
+def test_page_stremio_section():
+    cfg = {"releases": {}}
+    html = page.render(cfg, "philon", "https://tv.example/abcdefghjkmn", "c" * 64, None)
+    assert "Stremio (Samsung, LG, Hisense or any TV with Stremio)" in html
+    assert '<div class=link id=stremiolink>https://tv.example/abcdefghjkmn/manifest.json</div>' in html
+    assert "data-copy=stremiolink>Copy address<" in html and ">Install in Stremio<" in html
+    assert "https://web.stremio.com/#/addons?addon=https%3A%2F%2Ftv.example%2Fabcdefghjkmn%2Fmanifest.json" in html
+    assert "same Stremio account" in html and "Thai (AI)" in html
+    # no address (revoked): no Stremio section either
+    assert "id=stremiolink" not in page.render(cfg, "philon", None, "c", None)
+    assert "/manifest.json" in page.open_page("https://tv.example/abcdefghjkmn")
+
+
+# --- codes typed on a TV (capitals)
+
+
+def test_route_folds_case_without_widening_the_code_space():
+    from nuvio_addon.server import ADDON_ROUTE
+    with tempfile.TemporaryDirectory() as d:
+        s = State(os.path.join(d, "state.json"), KEY)
+        c = s.code_for("philon")
+        for typed in (c.upper(), c[:6].upper() + c[6:], c):
+            m = ADDON_ROUTE.match(f"/{typed}/manifest.json")
+            assert m and s.resolve(m.group("code").lower())[0] == "philon"
+        # the state itself stays strict: only the server folds
+        assert s.resolve(c.upper()) is None
+    # every character that folds into the alphabet is the alphabet's own
+    # letter in either case: no other typed character maps onto a code
+    folded = {ch for ch in map(chr, range(0x110000)) if ch.lower() in core.ALPHABET and ADDON_ROUTE.match(f"/{ch}")}
+    assert folded == set(core.ALPHABET) | {x.upper() for x in core.ALPHABET if x.isalpha()}
+    for bad in "IiLlOo01":
+        assert not core.CODE_RE.fullmatch((bad + "abcdefghjkm").lower())
+
+
 # --- redirects of Cinemeta and OpenSubtitles
 
 

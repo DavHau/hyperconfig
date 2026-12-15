@@ -11,13 +11,14 @@ import base64
 import hashlib
 import html
 import time
+from urllib.parse import quote
 
 import segno
 
 COPY_JS = (
-    "document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){"
+    "document.querySelectorAll('[data-copy]').forEach(function(b){var l=b.textContent;b.addEventListener('click',function(){"
     "var t=document.getElementById(b.getAttribute('data-copy')).textContent.trim();"
-    "function ok(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},2000)}"
+    "function ok(){b.textContent='Copied';setTimeout(function(){b.textContent=l},2000)}"
     "if(navigator.clipboard){navigator.clipboard.writeText(t).then(ok,function(){})}"
     "else{var r=document.createRange();r.selectNodeContents(document.getElementById(b.getAttribute('data-copy')));"
     "var s=getSelection();s.removeAllRanges();s.addRange(r);document.execCommand('copy');ok()}})});"
@@ -49,6 +50,7 @@ a{color:#9ecbff}
 .qr{background:#fff;display:inline-block;padding:10px;border-radius:8px;line-height:0}
 .qr svg{width:220px;height:220px}
 button,.btn{font:inherit;background:#2f81f7;color:#fff;border:0;border-radius:8px;padding:.55rem 1.1rem;margin:.2rem .4rem .2rem 0;text-decoration:none;display:inline-block;cursor:pointer}
+.btn.big{font-size:1.25rem;padding:.8rem 1.4rem}
 button.quiet{background:#30363d}
 button.danger{background:#b62324}
 ol,ul{padding-left:1.3rem}
@@ -119,6 +121,9 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
     else:
         parts.append("<div class=box><p>Your address is switched off. Ask Dave if you think this is a mistake.</p></div>")
 
+    if link:
+        parts.append(stremio_section(link))
+
     parts.append(
         "<h2>3. Settings that matter</h2><div class=box><ul>"
         "<li>Settings, Playback: <b>Subtitle language</b> Thai (or English). <b>Audio language</b> English.</li>"
@@ -183,6 +188,40 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
     return "".join(parts)
 
 
+def stremio_section(link: str) -> str:
+    """For TVs without Android (Samsung, LG, Hisense VIDAA, ...) that run
+    the standard Stremio app. Stremio needs the address WITH
+    /manifest.json (it builds every other URL by replacing that ending),
+    and a TV keeps its add-ons in the Stremio account: install once on
+    another device signed in with the same account."""
+    e = html.escape
+    manifest = link + "/manifest.json"
+    tap = "stremio://" + manifest.split("://", 1)[1]
+    web = "https://web.stremio.com/#/addons?addon=" + quote(manifest, safe="")
+    return (
+        "<h2>Stremio (Samsung, LG, Hisense or any TV with Stremio)</h2><div class=box>"
+        "<p>No Android on the TV, but it has the <b>Stremio</b> app? Your address works there too. "
+        "For Stremio it ends in <code>/manifest.json</code>:</p>"
+        f'<div class=link id=stremiolink>{e(manifest)}</div>'
+        f'<a class="btn big" href="{e(tap)}">Install in Stremio</a>'
+        '<button type=button data-copy=stremiolink>Copy address</button>'
+        f'<a class=btn rel="noreferrer noopener" href="{e(web)}">Install on web.stremio.com</a>'
+        "<ol>"
+        "<li>On a computer or phone, open <b>web.stremio.com</b> (or the Stremio app) and sign in with the "
+        "<b>same Stremio account</b> as on the TV.</li>"
+        "<li>Press <b>Install in Stremio</b> (or <b>Install on web.stremio.com</b>) above. Or open Add-ons, "
+        "paste the address into the add-on search box at the top, and press <b>Install</b>.</li>"
+        "<li>On the TV, close Stremio and start it again. Add-ons travel with the account, so it is there now.</li>"
+        "</ol>"
+        "<p class=muted>Typing it on the TV itself also works: capital letters are fine, but keep "
+        "<code>https://</code> in front and <code>/manifest.json</code> at the end. "
+        "Thai (AI) subtitles and the <b>Webtor vault</b> rows show up in Stremio as in Nuvio. "
+        "Dubbed audio (AI) needs a player that plays HLS: not tested on TVs. "
+        "Stremio keeps your address in your Stremio account: if that account is shared, "
+        "so is the address.</p></div>"
+    )
+
+
 def open_page(link: str) -> str:
     """What a browser sees at the short link itself (a scanned QR code)."""
     e = html.escape
@@ -193,7 +232,8 @@ def open_page(link: str) -> str:
         f"<meta name=referrer content=no-referrer><meta name=robots content=noindex><title>Nuvio</title><style>{STYLE}</style></head>"
         "<body><main><h1>Your Nuvio address</h1>"
         f'<div class=box><div class=link>{e(link)}</div><a class=btn href="{e(tap)}">Open in Nuvio</a>'
-        "<p>Nuvio must be installed first. In Nuvio: Settings, Content &amp; Discovery, Addons: paste this address.</p></div>"
+        "<p>Nuvio must be installed first. In Nuvio: Settings, Content &amp; Discovery, Addons: paste this address.</p>"
+        f"<p>In Stremio, add <code>/manifest.json</code> at the end: <b>{e(link)}/manifest.json</b></p></div>"
         "</main></body></html>"
     )
 

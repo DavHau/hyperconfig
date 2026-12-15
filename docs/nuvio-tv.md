@@ -106,6 +106,26 @@ playback starts (about a minute for a whole film). If one shows
 Settings for Dave's use: Settings > Playback, subtitle language Thai
 (secondary English), audio language English.
 
+## The standard Stremio app (TVs without Android)
+
+Samsung, LG and Hisense (VIDAA) TVs run Stremio but not Nuvio. The same
+personal address works there, with two differences: Stremio needs the
+address with `/manifest.json` (stremio-core builds every resource URL by
+replacing that ending, a bare base fails), and a TV's add-ons come from
+the Stremio account. So the setup page's "Stremio" section shows the
+`.../manifest.json` address, a `stremio://` button, a
+`web.stremio.com/#/addons?addon=<url>` button and a copy button: install
+once on web.stremio.com or a phone/desktop Stremio signed in with the
+TV's account, then restart Stremio on the TV. Codes typed on a TV
+keyboard often come in capitals: the add-on folds the code to lower case
+(the code space stays the same: I, L, O, 0 and 1 are still not in it).
+Stremio fetches add-ons with plain GETs and no custom headers (no CORS
+preflight); `Access-Control-Allow-Origin: *` on the answers is enough,
+OPTIONS stays refused. Thai (AI) subtitles and the vault rows show up;
+dubs are HLS and untested on TV Stremio. Stremio stores the address (with
+the code) in the account's add-on collection on Stremio's servers; a
+reset on the setup page is still the remedy for a leaked one.
+
 ## Installing an add-on on the TV
 
 Nuvio installs an add-on from a `stremio://<host>/<path>/manifest.json`

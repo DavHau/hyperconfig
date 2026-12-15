@@ -18,7 +18,9 @@
 # ordered (Thai AI, English, rest) and the AI file served; no shared token,
 # no Webtor file key in any body or header; revoking A stops A's manifest
 # and A's playback link while B's still plays; unknown and revoked codes
-# answer the same; the rate limit; each backend down, the others answer;
+# answer the same (also typed in capitals); the standard Stremio app's
+# requests (code in capitals, trailing slash, CORS on a simple GET,
+# OPTIONS refused) and the page's Stremio section; the rate limit; each backend down, the others answer;
 # no code or token in nginx's log or the journal; the gateway only for root
 # and the service; state.json 0600 without codes.
 # Not covered: real Webtor, subtitle-ai and dubd (their own tests), TLS
@@ -287,6 +289,30 @@ pkgs.testers.runNixOSTest {
         st, h, b = req(local(A))
         assert st == 200 and b"stremio://${host}/" in b
 
+    with subtest("standard Stremio: capitals, trailing slash, CORS, setup section"):
+        code = A.rsplit("/", 1)[1]
+        up = f"{short}/{code.upper()}"
+        st, h, b = req(f"{up}/manifest.json")
+        assert st == 200 and json.loads(b)["id"] and h["access-control-allow-origin"] == "*", (st, h)
+        st, _, b = req(f"{up}/catalog/movie/webtor-vault.json")
+        assert st == 200 and json.loads(b)["metas"], st
+        # URLs handed out stay on the lower-case code
+        st, _, b = req(f"{up}/stream/movie/tt0000001.json")
+        assert st == 200 and code.upper().encode() not in b, b[:200]
+        assert json.loads(b)["streams"] and all(x["url"].startswith(A + "/") for x in json.loads(b)["streams"]), b[:300]
+        assert req(f"{local(A)}/manifest.json/")[0] == 200
+        # web.stremio.com fetches add-ons as simple GETs (no preflight):
+        # the Origin gets the wildcard, OPTIONS stays refused
+        st, h, _ = req(f"{local(A)}/manifest.json", "-H 'Origin: https://web.stremio.com'")
+        assert st == 200 and h["access-control-allow-origin"] == "*"
+        assert req(f"{local(A)}/manifest.json", "-X OPTIONS -H 'Origin: https://web.stremio.com' -H 'Access-Control-Request-Method: GET'")[0] == 403
+        # an unknown code in capitals: the same 404 as before
+        assert req(f"{short}/ABCDEFGHJKMN/manifest.json")[0] == 404
+        assert req(f"{short}/{code.upper().replace(code[0].upper(), 'O', 1)}/manifest.json")[0] == 404
+        t = a_page
+        assert "Stremio (Samsung, LG, Hisense or any TV with Stremio)" in t
+        assert f"{A}/manifest.json" in t and "Install in Stremio" in t and "Copy address" in t
+
     with subtest("catalogs and meta"):
         st, _, b = req(f"{local(A)}/catalog/movie/webtor-vault.json")
         assert st == 200 and json.loads(b)["metas"][0]["id"] == "tt0000001"
@@ -333,6 +359,9 @@ pkgs.testers.runNixOSTest {
         st, _, b = req(f"{local(B)}/stream/movie/tt0000001.json")
         st, h, _ = req(local(json.loads(b)["streams"][0]["url"]))
         file_b = local(h["location"])
+        # the streamed paths keep the lower-case code (nginx codeRe, /auth)
+        up_a = A.rsplit("/", 1)[1]
+        assert req(file_a.replace("/" + up_a + "/", "/" + up_a.upper() + "/", 1))[0] == 404
         # A's sealed link under B's code: refused
         assert req(file_a.replace(local(A), local(B)))[0] == 404
         # a forged blob: refused

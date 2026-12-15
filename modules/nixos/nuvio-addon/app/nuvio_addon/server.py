@@ -49,8 +49,13 @@ log = logging.getLogger("nuvio-addon")
 NOT_FOUND = "not found\n"
 JSON_HEADERS = {"Access-Control-Allow-Origin": "*", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
 
+# a code typed on a TV remote may come in capitals (TV keyboards start
+# there): the add-on routes fold it to lower case before the lookup, so the
+# accepted codes stay exactly ALPHABET^CODE_LEN (capital I, L, O and the
+# digits 0 and 1 fold to characters outside the alphabet: 404 as before).
+# nginx's streamed paths (f/, d/<job>/<track>/) and /auth stay lower case.
 ADDON_ROUTE = re.compile(
-    r"^/(?P<code>[a-z0-9]{1,32})(?:/(?P<rest>.*))?$"
+    r"^/(?P<code>[A-Za-z0-9]{1,32})(?:/(?P<rest>.*))?$"
 )
 RESOURCE = re.compile(
     r"(?P<res>catalog|meta|stream|subtitles)/(?P<type>[a-z]{1,10})/(?P<id>[^/]{1,200})(?:/(?P<extra>[^/]{1,1024}))?\.json"
@@ -243,14 +248,18 @@ class App:
         m = ADDON_ROUTE.match(raw)
         if not m:
             return not_found()
-        who = self.lookup(m.group("code"))
+        code = m.group("code").lower()
+        who = self.lookup(code)
         if who is None:
             return not_found()
         account, nonce = who
         self.state.touch(account)
-        base = f"{self.short}/{m.group('code')}"
+        base = f"{self.short}/{code}"
         rw = core.Rewriter(base, self.tok_webtor, self.tok_subs, self.tok_dub)
         rest = m.group("rest")
+        # Stremio clients and people add a trailing slash now and then
+        if rest is not None and rest.endswith(".json/"):
+            rest = rest[:-1]
         if rest in (None, ""):
             h = {"Cache-Control": "no-store", "Content-Security-Policy": page.OPEN_CSP, "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
             return web.Response(text=page.open_page(base), content_type="text/html", headers=h)
@@ -421,7 +430,7 @@ class App:
         deny = web.Response(status=403, headers={"Cache-Control": "no-store"})
         uri = request.headers.get("X-Original-URI", "").split("?", 1)[0]
         m = ADDON_ROUTE.match(uri)
-        if not m or not m.group("rest"):
+        if not m or not m.group("rest") or m.group("code") != m.group("code").lower():
             return deny
         who = self.lookup(m.group("code"))
         if who is None:
