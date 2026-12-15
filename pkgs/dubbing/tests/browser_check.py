@@ -5,6 +5,10 @@ the full player, seeks to several positions across the dubbed range
 video buffered and decoding at that position, that switching the audio
 track (dub / Original) keeps the position, and that the sample button
 plays picture plus dub from the newest chunk's start and stops at its end.
+With --markers: the marker tool the way Dave uses it (key M pauses and
+opens the form at the film time, type + comment, Enter saves and playback
+resumes, Esc cancels), the marker survives a reload, is listed, a click
+on its row seeks there, its delete button removes it (API checked too).
 
 Requests the page makes can be mapped to another origin (--map
 https://webtor.example=http://127.0.0.1:8443, with extra --header
@@ -15,7 +19,7 @@ test vhost, a local dubd, or an ssh tunnel to som's ui.sock.
 
 Usage: browser_check.py --chromium BIN --url URL/dub/ --job ID
        [--map FROM=TO] [--header 'K: V'] [--positions 30,250,...]
-       [--sample] [--expect-fail]
+       [--sample] [--markers] [--expect-fail]
 Exit 0: every check passed (with --expect-fail: at least one failed).
 """
 import argparse
@@ -254,6 +258,73 @@ class Check:
         self.cdp.js(f"document.querySelector('#video').currentTime = {pos}")
         return self.settle_at(pos, what)
 
+    def key(self, key, code=None, text=None):
+        """A real key press (DevTools Input), to whatever has the focus."""
+        c = self.cdp
+        p = {"key": key, "code": code or key, "windowsVirtualKeyCode": {"Enter": 13, "Escape": 27}.get(key, ord(key.upper()[0]))}
+        c.send("Input.dispatchKeyEvent", dict(p, type="keyDown", **({"text": text} if text else {})))
+        c.send("Input.dispatchKeyEvent", dict(p, type="keyUp"))
+
+    def markers_api(self):
+        return self.cdp.js(f"fetch('api/jobs/{self.a.job}/markers', {{credentials: 'same-origin'}}).then((r) => r.json())")
+
+    def run_markers(self, pos):
+        c = self.cdp
+        s = self.seek(pos, f"seek to {pos:.1f} before marking")
+        if not s:
+            return
+        before = len(self.markers_api()["markers"])
+        # Esc cancels: nothing saved
+        c.js("document.activeElement && document.activeElement.blur()")
+        self.key("m", "KeyM")
+        c.until("!document.querySelector('#mform').hidden && document.querySelector('#video').paused", 10, "M opens the form, video paused")
+        self.key("Escape")
+        c.until("document.querySelector('#mform').hidden", 10, "Esc closes the form")
+        self.ok(len(self.markers_api()["markers"]) == before, "Esc saved nothing")
+        c.js("document.querySelector('#video').play()")
+        c.until("!document.querySelector('#video').paused", 10, "playing again")
+        self.key("M", "KeyM")
+        st = c.until("""(() => { const f = document.querySelector('#mform'), v = document.querySelector('#video');
+            return {ok: !f.hidden && v.paused && document.activeElement === document.querySelector('#mcomment'), t: v.currentTime}; })()""",
+                     10, "M opens the form with the comment focused")
+        t_mark = st["t"]
+        c.js("(() => { const s = document.querySelector('#mtype'); s.value = 'accent'; s.dispatchEvent(new Event('change')); })()")
+        c.send("Input.insertText", {"text": "accent jumps to English"})
+        self.key("Enter", "Enter", "\r")
+        try:
+            c.until("document.querySelector('#mform').hidden && !document.querySelector('#video').paused", 15, "Enter saves, playback resumes")
+            self.ok(True, "Enter saved the marker and playback resumed")
+        except AssertionError as e:
+            self.ok(False, str(e))
+        ms = self.markers_api()["markers"]
+        new = [m for m in ms if m["comment"] == "accent jumps to English"]
+        self.ok(len(ms) == before + 1 and len(new) == 1 and new[0]["type"] == "accent" and abs(new[0]["player_t"] - t_mark) < 0.05,
+                f"marker stored at the paused time {t_mark:.2f}: {new}")
+        if not new:
+            return
+        mid = new[0]["id"]
+        # reload: the list comes from the server
+        c.send("Page.reload", {"ignoreCache": True})
+        c.until(f"!!document.querySelector('#job-{self.a.job} button')", 60, "the dashboard after the reload")
+        self.click("▶ play")
+        row = f"document.querySelector('#mlist tr[data-id=\"{mid}\"]')"
+        try:
+            c.until(f"!!{row} && {row}.textContent.includes('accent jumps to English')", 20, "the marker listed after the reload")
+            self.ok(True, "marker listed under the player after a reload")
+        except AssertionError as e:
+            self.ok(False, str(e))
+            return
+        self.settle_at(0.0, "player after the reload")
+        c.js(f"{row}.click()")
+        self.settle_at(new[0]["player_t"], f"click on the marker row seeks to {new[0]['player_t']:.1f}", tol=1.0)
+        c.js(f"{row}.querySelector('button').click()")
+        try:
+            c.until(f"!{row}", 15, "the marker's row gone after delete")
+            self.ok(True, "delete removes the row")
+        except AssertionError as e:
+            self.ok(False, str(e))
+        self.ok(all(m["id"] != mid for m in self.markers_api()["markers"]), "delete removed it on the server")
+
     def run(self):
         self.open()
         j = self.job()
@@ -273,7 +344,8 @@ class Check:
         self.click("▶ play")
         s = self.settle_at(0.0, "start of the full player")
         if s:
-            self.ok(len(s["tracks"]) == 2 and s["track"] == 0, f"audio tracks {s['tracks']}, dub selected first")
+            self.ok(len(s["tracks"]) in (2, 3) and s["track"] == 0 and "Original" in s["tracks"],
+                    f"audio tracks {s['tracks']}, dub selected first")
         for p in positions:
             self.seek(p, f"seek to {p:.1f}")
         # the audio track switch keeps the position
@@ -289,6 +361,8 @@ class Check:
                     s2 = self.settle_at(t0, f"switch to {name} at {t0:.1f}", tol=3.0)
                     if s2:
                         self.ok(s2["track"] == track, f"{name} track active")
+        if self.a.markers and positions:
+            self.run_markers(positions[min(1, len(positions) - 1)])
         # sample: the newest chunk on the full player
         if self.a.sample and j.get("sample_chunk") is not None:
             sc = next(c for c in j["chunks"] if c["idx"] == j["sample_chunk"])
@@ -322,6 +396,7 @@ def main():
     ap.add_argument("--header", action="append", default=[])
     ap.add_argument("--positions", default="")
     ap.add_argument("--sample", action="store_true")
+    ap.add_argument("--markers", action="store_true")
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args()
     c = Check(a)

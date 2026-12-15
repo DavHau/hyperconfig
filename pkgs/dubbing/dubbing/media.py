@@ -57,13 +57,18 @@ def probe(path):
     return {"duration": duration, "video": video, "audio": audios, "start": start}
 
 
-def pick_audio(audios, prefer=("eng", "en")):
-    """The original-language track: an English one if tagged, else the default, else the first."""
+def pick_audio(audios, prefer=("eng", "en"), strict=False):
+    """The original-language track: an English one if tagged, else the
+    default, else the first. `strict`: a stream tagged `prefer` or None (a
+    reference track; commentary tracks are skipped by their title)."""
     if not audios:
         return None
-    for s in audios:
-        if (s.get("tags", {}).get("language") or "").lower() in prefer:
-            return s
+    tagged = [s for s in audios if (s.get("tags", {}).get("language") or "").lower() in prefer]
+    plain = [s for s in tagged if "comment" not in (s.get("tags", {}).get("title") or "").lower()]
+    if plain or tagged:
+        return (plain or tagged)[0]
+    if strict:
+        return None
     for s in audios:
         if s.get("disposition", {}).get("default"):
             return s
@@ -79,6 +84,76 @@ def codec_string(video):
     if prof is None or not isinstance(level, int) or level <= 0:
         return None
     return "avc1.%02X00%02X" % (prof, level)
+
+
+# ---- clip jobs ---------------------------------------------------------------
+
+CLIP_MARGIN = 10.0   # seconds read around a section (the cut is frame-exact later)
+CLIP_CODECS = "avc1.64002A"   # what video_encode_args writes: High, level 4.2
+HDR_TRANSFERS = ("smpte2084", "arib-std-b67")
+
+
+def cut_remote(url, start, length, dst, progress=None, errlog=None, timeout=4 * 3600):
+    """Read [start, start+length) of the film at `url` (Webtor's link on its
+    local front: http only, container demuxers only) into `dst` (Matroska,
+    stream copy, every stream but data/attachments, the film's timestamps
+    kept with -copyts). The seek is by the container's index, so only the
+    byte ranges around the section are requested. `progress(fraction)`
+    returning False stops ffmpeg (the job was paused or deleted): returns
+    False then, True when the section is complete. ffmpeg's messages go to
+    `errlog` (a file: a pipe nobody reads could fill and stall it)."""
+    tmp = dst + ".part.mkv"
+    argv = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "http,tcp", "-format_whitelist", SAFE_FORMATS,
+            "-rw_timeout", "600000000", "-reconnect", "1", "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "30", "-ss", f"{max(0.0, start):.3f}", "-i", url, "-copyts",
+            # with -copyts an output -t counts from the film's 0: -to is absolute
+            "-to", f"{max(0.0, start) + length:.3f}", "-map", "0:v:0", "-map", "0:a", "-c", "copy",
+            # the streams' language tags pick the original and the reference
+            "-map_metadata:g", "-1",
+            "-progress", "pipe:1", "-f", "matroska", "file:" + os.path.abspath(tmp)]
+    errlog = errlog or os.devnull
+    with open(errlog, "wb") as ef:
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=ef)
+        try:
+            for line in p.stdout:
+                k, _, v = line.decode(errors="replace").strip().partition("=")
+                if k == "out_time_us" and v.isdigit() and progress:
+                    # with -copyts out_time counts from the film's 0
+                    if progress(min(1.0, max(0.0, (int(v) / 1e6 - start) / length))) is False:
+                        p.kill()
+                        p.wait()
+                        return False
+            rc = p.wait(timeout)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    if rc != 0:
+        err = ""
+        if errlog != os.devnull:
+            with open(errlog, "rb") as f:
+                err = f.read()[-2000:].decode(errors="replace")
+        raise RuntimeError(f"ffmpeg exited {rc}: {err}")
+    os.replace(tmp, dst)
+    return True
+
+
+def video_encode_args(video):
+    """Encoder arguments for a clip's video: H.264 High, SDR, at most 1080
+    lines, a key frame every 6 s (the HLS segment length): plays in every
+    browser and on the TV whatever the release (AV1, HEVC, HDR) was."""
+    vf = []
+    if (video.get("color_transfer") or "") in HDR_TRANSFERS:
+        vf += ["zscale=t=linear:npl=100", "format=gbrpf32le", "zscale=p=bt709",
+               "tonemap=tonemap=hable:desat=0", "zscale=t=bt709:m=bt709:r=tv"]
+    if int(video.get("height") or 0) > 1080 or int(video.get("width") or 0) > 1920:
+        # inside 1920x1080 whatever the aspect (scope 3840x1600 -> 1920x800)
+        vf.append("scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2")
+    vf.append("format=yuv420p")
+    return ["-vf", ",".join(vf), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-profile:v", "high",
+            "-level:v", "4.2", "-maxrate", "12M", "-bufsize", "24M", "-force_key_frames", "expr:gte(t,n_forced*6)",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
 
 
 # ---- chunk planning --------------------------------------------------------

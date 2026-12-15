@@ -55,6 +55,79 @@ som through an ssh tunnel to `ui.sock` (see its docstring). Nuvio/Stremio: add-o
 per job linked to a Stremio video, pointing at a dub-only master (video +
 dub audio, one rendition).
 
+## Markers (listening tests)
+
+Dave's plan for judging dubs: he watches a short reference dub once and
+marks every problem he hears; an automatic detector is tuned until it finds
+the same spots, then runs on more samples. On the dashboard's player:
+**Mark (M)** (button or key M) pauses and opens a small form at the current
+moment: issue type (`missing voice`, `accent`, `tone`, `timing`,
+`translation`, `other`) and a comment; Enter saves and playback resumes,
+Esc cancels. The markers are listed under the player (time, type,
+comment): a click seeks there, `delete` removes one.
+
+Stored in dubd's sqlite (`markers`: id, job, t, type, comment, created;
+deleted with the job). `t` is always **film seconds**, also for a clip job
+(below), whose player starts at the section's start; `player_t` is the
+position on the job's own player. Deleting a job deletes its markers (the
+delete confirm says how many): save the JSON first if they are still
+needed. For agents (as uid nginx on som):
+
+    GET  /dub/api/jobs/<id>/markers           -> {job, title, lang, clip, types, markers: [{id, t, player_t, type, comment, created}]}
+    POST /dub/api/jobs/<id>/markers           {t, type, comment}   (X-Dub-Request: 1)
+    DELETE /dub/api/jobs/<id>/markers/<mid>                         (X-Dub-Request: 1)
+
+Same gate as the rest of the dashboard (pocket-id, `X-Dub-Request`, Fetch
+Metadata); never on the add-on's ungated path.
+
+## Clip jobs and a reference track
+
+`POST /dub/api/jobs` takes two optional keys (API only, no button):
+
+- `clip: {start, end}` (film seconds, at most 3 h): only that section is
+  dubbed. `fetch` reads the section plus 10 s margins from Webtor's link
+  with ffmpeg (Range requests: Webtor fetches only those pieces, not the
+  whole file; film timestamps kept), `prepare` cuts it frame-exact and
+  re-encodes the video to H.264 SDR <= 1080p (tone-mapped from HDR), so an
+  AV1/HEVC/4K release plays in every browser. The job's timeline starts at
+  the section's start. A clip is its own job (`variant`) next to a dub of
+  the whole film, and is not listed in the Nuvio add-on.
+- `reference: {lang, name}`: one more audio stream of the **same file**,
+  picked by its language tag (commentaries skipped), e.g. a release's
+  official German dub; offered as an extra rendition `name` (default
+  "German (official)") in the dashboard's player (not in the add-on's
+  dub-only master), so a listener switches AI dub / official dub /
+  original while marking. Only a language and a label come from the
+  request, never a path or URL. A second request for the same file,
+  language and section returns the existing job (its reference unchanged).
+
+The first dubd start with this version rebuilds the `jobs` table once (new
+`variant` column in its unique key; ids, rows and references kept, in one
+transaction) and leaves a copy of the old store as `dubd.sqlite.pre-variant`
+next to it. Restarting dubd with a job running is safe as before: a
+running download/prepare is queued again, the worker's leases survive.
+
+### The reference scene (Knives Out, English -> German)
+
+Release: `Knives.Out.2019.2160p.BluRay.AV1.Opus.Multi.en.de.mkv` (infohash
+`518ff88d894257ba6655029e3e8d718c9f634876`, file id
+`2b45f5a0d07cd2573057a375918726f38cdfbf2f`, 13.2 GB; audio #1 English 5.1,
+#2 German 5.1), the only release with both tracks in bitmagnet and Jackett.
+Section: the will reading, film 4118-4362 s (1:08:38-1:12:42, 4 min 4 s):
+Alan Stevens reads Harlan's statement (calm), the will leaves everything to
+Marta, the family (Linda, Walt, Joni, Richard, Meg, Donna, Ransom) shouts
+over each other, Blanc, Elliott and Wagner in between, then they chase
+Marta (quiet lines) to her car; about 12 speakers, men and women, overlap,
+raised and quiet voices. The swarm serves this release slowly (10-120 KB/s
+from som's tunnel): the section's ~450 MB of clusters take hours. Expected
+GPU time once fetched: ~28 min per 5.5 min of film, so ~20-25 min.
+Creating the job (as uid nginx on som, after the deploy):
+
+    curl -s --unix-socket /run/dubd/ui.sock -H 'X-Dub-Request: 1' -H 'Sec-Fetch-Site: same-origin' \
+      -H 'Content-Type: application/json' http://x/dub/api/jobs -d '{"infohash":"518ff88d894257ba6655029e3e8d718c9f634876",
+      "content":"2b45f5a0d07cd2573057a375918726f38cdfbf2f","lang":"de","title":"Knives.Out.2019.2160p.BluRay.AV1.Opus.Multi.en.de.mkv",
+      "video_id":"tt8946378","clip":{"start":4118,"end":4362},"reference":{"lang":"de","name":"German (official)"}}'
+
 ## Linking a dub to Nuvio (no typing)
 
 Dave never enters an id. dubd finds the job's Stremio video id itself
@@ -172,3 +245,5 @@ models per task (or unload on SIGTERM) so the card is free between chunks.
 - NuvioTV's ExoPlayer with an EVENT playlist and fMP4 audio is unverified
   on the device; the add-on serves the dub-only rendition to keep it simple.
 - Songs left undubbed, accent leakage: model-side.
+- The issue detector that reproduces the listener's markers (next step of
+  the listening-test plan above).

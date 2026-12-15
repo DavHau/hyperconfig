@@ -7,7 +7,9 @@
 # planning, the dub track on the film's timeline (tfdt per fragment, one
 # init) and the migration of old jobs, playlists,
 # untrusted-file arguments, the job store's lease order, the video-id
-# resolver with stubbed lookups); ./tests/browser_check.py and
+# resolver with stubbed lookups, listener markers and their API gate, clip
+# jobs with a reference track, the jobs-table migration);
+# ./tests/browser_check.py and
 # timeline_check.py are no unit tests: checks.dubbing runs them.
 {
   lib,

@@ -8,8 +8,13 @@ tasks:    GPU work for the worker on vit: whole-film kinds first, then one
 chunks:   the voice plan (start, end) and each chunk's state.
 segments: the HLS segments of the dub track in order (appended chunk by
           chunk; the playlist is rendered from here on every request).
+markers:  issues a listener marked on a job's player (time on the job's
+          timeline, type, comment); docs/ai-dubbing.md, "Markers".
+A job's `variant` tells jobs of the same file and language apart: '' for
+the whole film, 'clip:<start>-<end>' for a section (meta `clip`).
 """
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -22,6 +27,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused: HLS URLs are cached
   infohash TEXT NOT NULL, content TEXT NOT NULL, lang TEXT NOT NULL,
   title TEXT NOT NULL DEFAULT '',
+  variant TEXT NOT NULL DEFAULT '',
   stage TEXT NOT NULL DEFAULT 'queued',
   state TEXT NOT NULL DEFAULT 'active',      -- active | paused | failed | done
   priority INTEGER NOT NULL DEFAULT 0,
@@ -31,7 +37,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   stage_progress REAL NOT NULL DEFAULT 0, stage_started REAL,
   meta TEXT NOT NULL DEFAULT '{}',
   created REAL NOT NULL, updated REAL NOT NULL,
-  UNIQUE (infohash, content, lang)
+  UNIQUE (infohash, content, lang, variant)
 );
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused: a stale worker cannot act on a new task
@@ -54,19 +60,68 @@ CREATE TABLE IF NOT EXISTS segments (
   dur REAL NOT NULL, uri TEXT NOT NULL, map TEXT,
   PRIMARY KEY (job, seq)
 );
+CREATE TABLE IF NOT EXISTS markers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  t REAL NOT NULL, type TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '',
+  created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS markers_job ON markers (job, t);
 """
+
+MARKER_TYPES = ["missing voice", "accent", "tone", "timing", "translation", "other"]
+MAX_MARKERS = 5000   # per job
 
 MAX_ATTEMPTS = 3
 
 
 class DB:
     def __init__(self, path):
+        self.path = path
         self.lock = threading.RLock()
         self.c = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
+        self.migrate_variant()
         self.c.execute("PRAGMA foreign_keys=ON")
         self.c.executescript(SCHEMA)
+
+    def migrate_variant(self):
+        """Stores from before clip jobs: jobs gets the `variant` column and
+        the uniqueness over it. SQLite cannot change a table's UNIQUE in
+        place, so the table is rebuilt (its documented 12-step way, foreign
+        keys off) in one transaction; ids and the AUTOINCREMENT high-water
+        mark are kept (job ids are never reused: HLS URLs are cached)."""
+        cols = [r[1] for r in self.c.execute("PRAGMA table_info(jobs)")]
+        if not cols or "variant" in cols:
+            return
+        # a copy of the store as it was, next to it (cheap: a few MB)
+        backup = self.path + ".pre-variant"
+        if not os.path.exists(backup):
+            self.c.execute("VACUUM INTO ?", (backup,))
+
+        def orphans():   # rows pointing at no job (only new ones fail the migration)
+            return {tuple(r) for r in self.c.execute("PRAGMA foreign_key_check") if r[2] == "jobs"}
+        before = orphans()
+        self.c.execute("PRAGMA foreign_keys=OFF")
+        self.c.execute("BEGIN IMMEDIATE")
+        try:
+            seq = self.c.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs'").fetchone()
+            new = SCHEMA.split("CREATE TABLE IF NOT EXISTS jobs (", 1)[1].split(");", 1)[0]
+            self.c.execute("CREATE TABLE jobs_new (" + new + ")")
+            keep = ", ".join(cols)
+            self.c.execute(f"INSERT INTO jobs_new ({keep}) SELECT {keep} FROM jobs")
+            self.c.execute("DROP TABLE jobs")
+            self.c.execute("ALTER TABLE jobs_new RENAME TO jobs")
+            if seq:
+                self.c.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='jobs'", (seq[0],))
+            bad = sorted(orphans() - before)
+            if bad:
+                raise RuntimeError(f"foreign keys broken by the jobs migration: {bad[:3]}")
+            self.c.execute("COMMIT")
+        except BaseException:
+            self.c.execute("ROLLBACK")
+            raise
 
     def q(self, sql, *args):
         with self.lock:
@@ -80,14 +135,15 @@ class DB:
         return _Tx(self)
 
     # -- jobs
-    def create_job(self, infohash, content, lang, title):
+    def create_job(self, infohash, content, lang, title, variant="", meta=None):
         now = time.time()
         with self.tx():
-            r = self.one("SELECT id FROM jobs WHERE infohash=? AND content=? AND lang=?", infohash, content, lang)
+            r = self.one("SELECT id FROM jobs WHERE infohash=? AND content=? AND lang=? AND variant=?",
+                         infohash, content, lang, variant)
             if r:
                 return r["id"], False
-            self.q("INSERT INTO jobs (infohash, content, lang, title, created, updated) VALUES (?,?,?,?,?,?)",
-                   infohash, content, lang, title, now, now)
+            self.q("INSERT INTO jobs (infohash, content, lang, title, variant, meta, created, updated) VALUES (?,?,?,?,?,?,?,?)",
+                   infohash, content, lang, title, variant, json.dumps(meta or {}), now, now)
             return self.one("SELECT last_insert_rowid() AS id")["id"], True
 
     def job(self, jid):
@@ -195,6 +251,24 @@ class DB:
                 raise ValueError(f"job {jid} chunk {chunk}: {len(seqs)} segments, {len(entries)} given")
             for seq, (d, uri, mp) in zip(seqs, entries):
                 self.q("UPDATE segments SET dur=?, uri=?, map=? WHERE job=? AND seq=?", d, uri, mp, jid, seq)
+
+
+    # -- markers
+    def add_marker(self, jid, t, typ, comment):
+        with self.tx():
+            if self.one("SELECT COUNT(*) AS n FROM markers WHERE job=?", jid)["n"] >= MAX_MARKERS:
+                raise ValueError(f"at most {MAX_MARKERS} markers per job")
+            self.q("INSERT INTO markers (job, t, type, comment, created) VALUES (?,?,?,?,?)", jid, t, typ, comment, time.time())
+            return self.one("SELECT * FROM markers WHERE id=last_insert_rowid()")
+
+    def markers(self, jid):
+        return self.q("SELECT * FROM markers WHERE job=? ORDER BY t, id", jid)
+
+    def delete_marker(self, jid, mid):
+        with self.tx():
+            n = self.one("SELECT COUNT(*) AS n FROM markers WHERE id=? AND job=?", mid, jid)["n"]
+            self.q("DELETE FROM markers WHERE id=? AND job=?", mid, jid)
+            return n > 0
 
 
 class _Tx:

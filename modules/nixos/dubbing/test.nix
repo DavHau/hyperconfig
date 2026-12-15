@@ -25,7 +25,12 @@
 # only with its token; dot segments refused; the worker API 401 without or
 # with a wrong token; som's own address cannot reach the worker port
 # (IPAddressAllow), another uid cannot open dubd's unix socket;
-# intermediates deleted after completion, job deletion removes its files.
+# intermediates deleted after completion, job deletion removes its files;
+# listener markers in the browser (M, Enter/Esc, reload, list, seek, delete)
+# and their API behind the gate (no session 307, no header 403, cross-site
+# 403); a clip job (a section only, cut from Webtor's link with Range
+# requests) with the file's German track as reference rendition, kept out
+# of the add-on.
 # Not covered: dubd's Mullvad egress (`tunnel` off here; its tunnelOnly
 # allowlist, Webtor's and bitmagnet's loopback ports, is checked by eval
 # only), real models and GPU (stub stage, no NVIDIA), Webtor itself
@@ -42,7 +47,8 @@ let
     pkgs.runCommand "dub-test-film.mkv" { nativeBuildInputs = [ pkgs.ffmpeg-headless ]; }
       ''
         ffmpeg -loglevel error -f lavfi -i testsrc2=size=320x240:rate=25:d=150 -f lavfi -i "sine=f=300:d=150" \
-          -c:v libx264 -preset ultrafast -g 50 -c:a aac -metadata:s:a:0 language=eng $out
+          -f lavfi -i "sine=f=500:d=150" -map 0 -map 1 -map 2 \
+          -c:v libx264 -preset ultrafast -g 50 -c:a aac -metadata:s:a:0 language=eng -metadata:s:a:1 language=ger -f matroska $out
       '';
   ih = "0123456789abcdef0123456789abcdef01234567";
   # the dashboard in a headless Chromium (../../../pkgs/dubbing/tests/browser_check.py):
@@ -382,8 +388,23 @@ pkgs.testers.runNixOSTest {
         som.succeed("${timelineCheck} https://${host}/dub/hls/1/dub.m3u8 >&2")
         som.succeed(f"${timelineCheck} https://${host}/dub/addon/{atok}/hls/1/dub-only/dub.m3u8 >&2")
 
-    with subtest("browser, done: seeks across the film (chunk 3+), track switch, sample"):
-        som.succeed("${browserCheck} --job 1 --sample >&2")
+    with subtest("browser, done: seeks across the film (chunk 3+), track switch, sample, markers"):
+        som.succeed("${browserCheck} --job 1 --sample --markers >&2")
+
+    with subtest("markers API: the gate, the request header, agents read JSON"):
+        mk = f"{pub}/dub/api/jobs/1/markers"
+        assert code(f"{ph} {mk}") == "307"
+        assert code(f"{ph} -X POST -d '{{}}' {mk}") == "307"
+        assert code(f"{ok} -X POST -d '{{\"t\":5,\"type\":\"tone\"}}' {mk}") == "403"
+        assert code(f"{dub} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: cors' -X POST -d '{{\"t\":5,\"type\":\"tone\"}}' {mk}") == "403"
+        assert code(f"{dub} -X POST -d '{{\"t\":5,\"type\":\"bogus\"}}' {mk}") == "400"
+        m = json.loads(som.succeed(f"curl -sf {dub} -H 'Sec-Fetch-Site: same-origin' -X POST -d '{{\"t\":5.5,\"type\":\"missing voice\",\"comment\":\"x\"}}' {mk}"))
+        assert m["t"] == 5.5 and m["type"] == "missing voice", m
+        assert code(f"{ok} -X DELETE {mk}/{m['id']}") == "403"
+        assert [x["id"] for x in api("jobs/1/markers")["markers"]] == [m["id"]]
+        # the add-on's ungated path never reaches the API
+        c = code(f"{ph} {pub}/dub/addon/{atok}/api/jobs/1/markers")
+        assert c == "404", c
 
     with subtest("delete from the dashboard removes the files"):
         assert code(f"{dub} -X DELETE {pub}/dub/api/jobs/1") == "204"
@@ -400,6 +421,42 @@ pkgs.testers.runNixOSTest {
         vit.wait_until_succeeds(f"journalctl -u dub-worker --after-cursor='{cursor}' -o cat | grep -q 'withdrawn'", timeout=60)
         vit.wait_until_succeeds("[ -z \"$(ls -A /var/lib/dub-worker/tasks)\" ]", timeout=60)
         som.fail("test -e /var/lib/dubbing/jobs/2")
+
+    with subtest("a clip job: one section, the file's German track as reference"):
+        body = json.dumps({"infohash": "${ih}", "content": "0", "lang": "de", "title": "Test Film (2026).mkv",
+                           "clip": {"start": 40, "end": 75}, "reference": {"lang": "de", "name": "German (official)"}})
+        r = json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs -d '{body}'"))
+        assert r["created"], r
+        cj = r["id"]
+        # the whole film in the same language is another job
+        assert code(f"{dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"de\",\"clip\":{{\"start\":1,\"end\":0.5}}}}'") == "400"
+        assert code(f"{dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"0\",\"lang\":\"de\",\"reference\":{{\"lang\":\"de\",\"name\":\"a;b\"}}}}'") == "400"
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/{cj} | jq -e '.state == \"done\"'", timeout=600)
+        j = api(f"jobs/{cj}")
+        assert abs(j["duration"] - 35) < 0.5 and j["clip"] == {"start": 40, "end": 75} and j["reference"] == "German (official)", j
+        m = som.succeed(f"curl -sf {ok} {pub}/dub/hls/{cj}/master.m3u8")
+        assert 'NAME="German (official)",LANGUAGE="de"' in m and "ref.m3u8" in m, m
+        for t in ["video", "orig", "dub", "ref"]:
+            pl = som.succeed(f"curl -sf {ok} {pub}/dub/hls/{cj}/{t}.m3u8")
+            total = sum(float(l[8:].split(",")[0]) for l in pl.splitlines() if l.startswith("#EXTINF:"))
+            assert abs(total - 35) < 1.5, (t, total)
+        pl = som.succeed(f"curl -sf {ok} {pub}/dub/hls/{cj}/ref.m3u8")
+        init = pl.split('URI="')[1].split('"')[0].split("${host}")[1]
+        seg = [l.split("${host}")[1] for l in pl.splitlines() if l.startswith("https://")][0]
+        som.succeed(f"curl -sf {ok} {pub}{init} > /tmp/r.mp4 && curl -sf {ok} {pub}{seg} >> /tmp/r.mp4")
+        assert som.succeed("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 /tmp/r.mp4").strip() == "aac"
+        # the video was re-encoded to H.264 and starts at the section's start
+        v = som.succeed(f"curl -sf {ok} {pub}/dub/hls/{cj}/video.m3u8")
+        assert "v-000.m4s" in v
+        # the add-on's dub-only master has no reference, and a clip is no film stream
+        assert code(f"{ph} {pub}/dub/addon/{atok}/hls/{cj}/dub-only/ref.m3u8") == "404"
+        s = json.loads(som.succeed(f"curl -sf {ph} {pub}/dub/addon/{atok}/stream/series/tt2297757%3A1%3A1.json"))
+        assert all(f"/hls/{cj}/" not in x["url"] for x in s["streams"]), s
+        # markers on a clip: film time in, player time out
+        mm = json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs/{cj}/markers -d '{{\"t\":50,\"type\":\"accent\"}}'"))
+        assert mm["player_t"] == 10, mm
+        som.succeed("${browserCheck} --job " + str(cj) + " --positions 12,24 --markers >&2")
+        assert code(f"{dub} -X DELETE {pub}/dub/api/jobs/{cj}") == "204"
 
     with subtest("Webtor's film id holds only for the file it matched (movie_path)"):
         r = json.loads(som.succeed(f"curl -sf {dub} -X POST {pub}/dub/api/jobs -d '{{\"infohash\":\"${ih}\",\"content\":\"1\",\"lang\":\"es\",\"title\":\"CD2.mkv\",\"video_id\":\"tt0209144\",\"movie_path\":\"Film (2000)/Film.2000.mkv\"}}'"))

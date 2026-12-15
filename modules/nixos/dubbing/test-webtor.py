@@ -56,16 +56,22 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/torrent-http-proxy/abc/"):
             data = open(video, "rb").read()
-            start = 0
+            start, end = 0, len(data) - 1
             rng = self.headers.get("Range")
             if rng and rng.startswith("bytes="):
-                start = int(rng[6:].split("-")[0])
+                a, _, b = rng[6:].partition("-")
+                start, end = int(a), min(end, int(b)) if b else end
                 self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
             else:
                 self.send_response(200)
-            self.send_header("Content-Length", str(len(data) - start))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end + 1 - start))
             self.end_headers()
-            self.wfile.write(data[start:])
+            try:
+                self.wfile.write(data[start:end + 1])
+            except (BrokenPipeError, ConnectionResetError):   # ffmpeg seeks away
+                pass
             return
         self.send_response(404)
         self.end_headers()
