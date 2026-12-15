@@ -80,14 +80,21 @@ in
   # The nightly deploy (../infra-space/auto-deploy.nix).
   auto-deploy = infraSpace // {
     unit = "auto-deploy.service";
-    runSlo = h 26;
+    # Ordered after the bump and cve-watch (below), so the bump's 16 h
+    # timeout delays it too: a day plus that, plus a 4 h margin for
+    # cve-watch and its own run (a rare slow cve-watch can still exceed it).
+    runSlo = h 24 + h 16 + h 4;
   };
 
   # The security nights (../infra-space/security-jobs.nix): daily CVE
   # watch, weekly hygiene report and security audit.
   cve-watch = infraSpace // {
     unit = "cve-watch.service";
-    runSlo = h 26;
+    # Its 02:30 start waits After= the 01:30 bump, which may run up to its
+    # 16 h timeout (2026-12-16: the bump ran 01:43-05:43, so cve-watch
+    # started 05:43, 27.1 h after the previous success, both healthy): a
+    # day plus that wait, plus 2 h for its own run.
+    runSlo = h 24 + h 16 + h 2;
   };
   hygiene-report = infraSpace // {
     unit = "hygiene-report.service";
