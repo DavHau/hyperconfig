@@ -1,13 +1,16 @@
 """The voice-take generators, run in the "tts" environment (transformers
-5.22.2): OmniVoice (k2-fsa, duration-targeted) and VoxCPM2 (openbmb; plus
-the SiangTTS Thai LoRA for Thai). The actor's own line from the vocals
-stem is the clone reference (./plan.py ref_lines). One model per process
-(the card holds one at a time); every finished take is a file, so a
-stopped run resumes.
-Usage: python -m dub_stages.gpu_tts <omni|vox> <jobs.json>
+5.22.2): OmniVoice (k2-fsa, duration-targeted), VoxCPM2 (openbmb; plus
+the SiangTTS Thai LoRA for Thai) and Confucius4-TTS (netease-youdao,
+./c4tts.py: speaker-encoder cloning, no accent carried over from the
+reference). The actor's own line from the vocals stem is the clone
+reference (./plan.py ref_lines) or, in recipes A/N, the character's anchor.
+One model per process (the card holds one at a time); every finished take
+is a file, so a stopped run resumes.
+Usage: python -m dub_stages.gpu_tts <omni|vox|conf> <jobs.json>
 jobs: {lang, takes: [{out, text, ref, ref_text, duration, seed[, mode,
-timbre]}]} (duration null: the model's own estimate; mode: VoxCPM2 "cont"
-(default) or "ref", timbre: VoxCPM2's isolated reference, see vox())"""
+timbre, prompt]}]} (duration null: the model's own estimate; mode: VoxCPM2
+"cont" (default) or "ref", timbre: VoxCPM2's isolated reference, see vox();
+prompt: Confucius4's prosody clip, see conf())"""
 import json
 import os
 import sys
@@ -81,6 +84,29 @@ def vox(lang):
     return synth
 
 
+def conf(lang):
+    """Confucius4-TTS (./c4tts.py): the voice from `ref` (the character's
+    anchor), prosody and energy from `prompt` (the line's own clip)."""
+    from . import c4tts
+    if lang not in c4tts.LANGS:
+        raise RuntimeError(f"Confucius4-TTS has no language {lang!r}")
+    m = c4tts.C4()
+    voices, sems = {}, {}
+
+    def synth(t):
+        if t["ref"] not in voices:
+            if len(voices) > 32:
+                voices.clear()
+            voices[t["ref"]] = m.voice(t["ref"])
+        p = t.get("prompt") or t["ref"]
+        if p not in sems:
+            if len(sems) > 64:
+                sems.clear()
+            sems[p] = m.semantic(p)
+        return m.synth(t["text"], lang, sems[p], voices[t["ref"]], t.get("duration")), m.sample_rate
+    return synth
+
+
 def main():
     backend, jobs_path = sys.argv[1], sys.argv[2]
     with open(jobs_path) as f:
@@ -90,7 +116,7 @@ def main():
         return
     import torch
     try:
-        synth = {"omni": omni, "vox": vox}[backend](J["lang"])
+        synth = {"omni": omni, "vox": vox, "conf": conf}[backend](J["lang"])
         t0 = time.time()
         failed = 0
         for n, t in enumerate(todo):

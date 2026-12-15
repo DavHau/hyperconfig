@@ -111,6 +111,7 @@ class VoiceStage(unittest.TestCase):
         self.assertEqual(self.picks(6, 2)["recipe"]["name"], "H", "the job stays H to its end")
 
     def test_fresh_job_runs_a(self):
+        os.environ["DUB_VOICE_RECIPE"] = "A"
         self.stage.run("voice", self.job(7, 12, ["Ann", "Bob", "Tiny"], short=("Tiny",)))
         p = self.picks(7, 0)
         self.assertEqual(p["recipe"]["name"], "A")
@@ -120,6 +121,42 @@ class VoiceStage(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.cache(7), "anchors", f"{idx['Ann']['n']}.de.wav")))
         self.assertTrue(any(v["ref"].endswith(".de.wav") for v in p["lines"].values()))
         self.assertEqual(sorted(p["models"]), ["Ann", "Bob", "Tiny"], "one model per character with >= 4 lines")
+
+    def test_fresh_german_job_runs_n(self):
+        self.jobs = []
+        old = self.fake_step
+
+        def spy(py, module, args, lo, hi):
+            if module == "dub_stages.gpu_tts":
+                J = jread(args[1])
+                for t in J["takes"]:
+                    self.assertTrue(t["prompt"] and os.path.exists(t["prompt"]), "every take has a delivery prompt")
+                self.jobs.append((args[0], J))
+            return old(py, module, args, lo, hi)
+        self.stage.step = spy
+        self.stage.run("voice", self.job(10, 8, ["Ann", "Bob", "Tiny"], short=("Tiny",)))
+        p = self.picks(10, 0)
+        self.assertEqual(p["recipe"]["name"], "N")
+        self.assertEqual([k for k, v in p["lines"].items() if v is None], [], "no line lost")
+        self.assertEqual({b for b, _ in self.jobs}, {"conf"}, "only Confucius4 takes")
+        takes = [t for _, j in self.jobs for t in j["takes"]]
+        idx = jread(os.path.join(self.cache(10), "anchors", "index.json"))
+        ann = [t for t in takes if t["ref"].endswith(f"anchors/{idx['Ann']['n']}.wav")]
+        self.assertTrue(ann, "the voice is the character's English anchor (no target-language anchor)")
+        self.assertEqual(len({t["prompt"] for t in ann}), len({t["text"] for t in ann}), "a prompt per line")
+        self.assertTrue(all(t["prompt"].endswith(".own.wav") for t in ann), "2 s lines: their own clip")
+        tiny = [t for t in takes if "Zeile 2" in t["text"]]
+        self.assertTrue(tiny and not tiny[0]["prompt"].endswith(".own.wav"), "0.3 s line: the extended clip")
+        self.assertFalse(os.path.exists(os.path.join(self.cache(10), "anchors", f"{idx['Ann']['n']}.de.wav")))
+
+    def test_conf_length_compression(self):
+        from dub_stages import c4tts
+        sr, hop = 22050, 256
+        # 100 tokens = 172 frames ~ 2.0 s
+        self.assertEqual(c4tts.target_frames(100, None, sr, hop, 0.75), 172, "no slot: natural")
+        self.assertEqual(c4tts.target_frames(100, 3.0, sr, hop, 0.75), 172, "fits: never stretched")
+        self.assertEqual(c4tts.target_frames(100, 1.8, sr, hop, 0.75), int(1.8 * sr / hop), "slightly long: to the slot")
+        self.assertEqual(c4tts.target_frames(100, 0.5, sr, hop, 0.75), 129, "far too long: at most to 75 %")
 
     def test_only_long_lines_keep_line_refs(self):
         d = self.job(9, 4, ["Long"])

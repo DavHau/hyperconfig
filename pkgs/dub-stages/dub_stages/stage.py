@@ -231,7 +231,8 @@ def k_translate(t, d, cache):
         progress((n + 1) / len(bs), f"translated {sum(len(x) for x in bs[:n + 1])}/{len(items)} lines")
     out = []
     for i, s in enumerate(segs):
-        text = tr.get(i, "").strip()
+        # a cached batch from before the script check is cleaned here too
+        text = plan.strip_foreign(tr.get(i, "").strip(), lang)
         out.append(dict(s, id=s.get("id", i), source=s["text"], text=text, syllables=syl(text),
                         budget=items[i]["budget"]))
     jsave(os.path.join(d, "translation.json"), {"segments": out, "language": lang, "cast": characters})
@@ -240,40 +241,65 @@ def k_translate(t, d, cache):
 # ---- voice ----------------------------------------------------------------------
 # Recipes of the voice stage. H = the A/B winner as first shipped: every line
 # cloned from its own English clip, the best of 3 OmniVoice + 3 VoxCPM2
-# takes per line. A (default) = H plus what fixed the accent/tone jumps and
-# the missing lines Dave heard (docs/ai-dubbing.md, "Voice consistency"):
+# takes per line. A = H plus what fixed the tone jumps and the missing lines
+# Dave heard (docs/ai-dubbing.md, "Voice consistency"). N (the default for
+# German; other languages keep A until measured) = what
+# fixed the English accent A still had ("Accent"): Confucius4-TTS, which
+# clones from a speaker encoder and never continues the reference audio,
+# the voice from the character's English anchor and the delivery (energy,
+# emotion, shouting) from the line's own clip:
 #   ref      anchor2: one reference per character for all its lines, the
 #            English anchor first spoken once in the target language and
-#            that take (least English accent) used from then on; anchor =
-#            the English anchor itself; line = recipe H's own clip
-#   models   which TTS models make takes
+#            that take used from then on; anchor = the English anchor
+#            itself; line = recipe H's own clip
+#   models   which TTS models make takes (omni, vox, conf)
 #   vox_mode VoxCPM2 conditioning: "cont" continues the reference audio
 #   timbre   VoxCPM2 continues the target-language anchor but takes the
 #            English anchor as its isolated voice reference
-#   accent   take scoring adds P(source language) (Qwen3-ASR language id)
+#   accent   take scoring adds P(source language) (Qwen3-ASR language id;
+#            blind to an accent, kept for A only)
 #   per_char one TTS model per character, chosen on its first lines
 #   retry    one more round of takes for lines without an intelligible take
 #   gain_floor_db  loudness floor under the character's median (0 = off)
 #   min_dur  OmniVoice is never asked for less than the text needs
+#   prompt   line: Confucius4's prosody prompt is the line's own clip
 # DUB_VOICE_RECIPE picks a recipe, DUB_VOICE_<KNOB> overrides one knob (the
 # bench's variants). A chunk keeps the recipe it was started with (its
 # state.json), so a job that was half done continues coherently.
 RECIPES = {
     "H": dict(ref="line", models="omni,vox", vox_mode="cont", accent=0, per_char=0, retry=0, gain_floor_db=0,
-              min_dur=0, timbre=0),
+              min_dur=0, timbre=0, prompt=""),
     "A": dict(ref="anchor2", models="omni,vox", vox_mode="cont", accent=1, per_char=1, retry=1, gain_floor_db=10,
-              min_dur=1, timbre=1),
+              min_dur=1, timbre=1, prompt=""),
+    "N": dict(ref="anchor", models="conf", vox_mode="cont", accent=0, per_char=0, retry=1, gain_floor_db=10,
+              min_dur=0, timbre=0, prompt="line"),
 }
+# N is measured on German only (Batman reference scene, docs/ai-dubbing.md
+# "Accent"); other target languages keep A until they are checked
+DEFAULT = {"de": "N"}
+DEFAULT_OTHER = "A"
 
 
-def recipe():
-    name = os.environ.get("DUB_VOICE_RECIPE", "A").strip() or "A"
-    r = dict(RECIPES.get(name, RECIPES["A"]), name=name if name in RECIPES else "A")
+# languages Confucius4-TTS speaks (c4tts.LANGS; kept here so the front
+# environment needs no import of the model code)
+CONF_LANGS = {"zh", "en", "ja", "ko", "de", "fr", "es", "id", "it", "th", "pt", "ru", "ms", "vi"}
+
+
+def recipe(lang=None):
+    dflt = DEFAULT.get(lang or "", DEFAULT_OTHER)
+    name = os.environ.get("DUB_VOICE_RECIPE", "").strip() or dflt
+    if name not in RECIPES:
+        log(f"DUB_VOICE_RECIPE={name!r} is no recipe ({', '.join(RECIPES)}): {dflt}")
+    base = name if name in RECIPES else dflt
+    r = dict(RECIPES[base], name=base)
     for k, v in list(r.items()):
         e = os.environ.get(f"DUB_VOICE_{k.upper()}")
         if e is not None and k != "name":
             r[k] = type(v)(e) if not isinstance(v, str) else e
             r["name"] += f"+{k}={e}"
+    if lang and lang not in CONF_LANGS and "conf" in str(r["models"]).split(","):
+        log(f"recipe {r['name']}: Confucius4-TTS has no {lang}, using {dflt}")
+        r = dict(RECIPES[dflt], name=dflt)
     return r
 
 
@@ -289,7 +315,7 @@ def job_recipe(cache, lang):
         old = os.path.isdir(vd) and any(
             os.path.exists(os.path.join(vd, c, "voice.flac")) and not os.path.exists(os.path.join(vd, c, "picks.json"))
             for c in os.listdir(vd))
-        r = dict(RECIPES["H"], name="H") if old else recipe()
+        r = dict(RECIPES["H"], name="H") if old else recipe(lang)
         jsave(p, r)
     return r
 
@@ -314,6 +340,34 @@ def build_refs(lines, vocals, sr, rdir):
             a = a / max(1e-4, float(np.abs(a).max())) * 0.9
             audio.write_atomic(p, a, sr)
         out[l["id"]] = (p, txt)
+    return out
+
+
+PROMPT_MIN_S = 1.0
+
+
+def prompt_clips(lines, vocals, sr, rdir, line_refs):
+    """Per line the clip Confucius4 takes its delivery from: the line's own
+    audio (shouted stays shouted), or for a line under PROMPT_MIN_S the
+    extended reference clip of build_refs (too little audio to carry it)."""
+    from . import audio
+    out = {}
+    for l in lines:
+        if l["end"] - l["start"] < PROMPT_MIN_S:
+            out[l["id"]] = line_refs[l["id"]][0]
+            continue
+        p = os.path.join(rdir, f"{l['id']}.own.wav")
+        if not os.path.exists(p):
+            a = vocals[int(max(0.0, l["start"] - 0.08) * sr):int((l["end"] + 0.12) * sr)]
+            if a.size == 0:  # a line at the very edge of the chunk
+                out[l["id"]] = line_refs[l["id"]][0]
+                continue
+            # peak-normalised like the references: the prompt's level is its
+            # energy relative to the line's own peak, the mix restores loudness
+            import numpy as np
+            a = a / max(1e-4, float(np.abs(a).max())) * 0.9
+            audio.write_atomic(p, a.astype(np.float32), sr)
+        out[l["id"]] = p
     return out
 
 
@@ -420,11 +474,12 @@ def k_voice(t, d, cache):
     os.makedirs(tk, exist_ok=True)
     vocals, sr = audio.read_mono(os.path.join(d, "vocals.flac"))
     n_out = int(round(float(L["duration"]) * 48000))
-    # ids: the line's index in this chunk (file names never come from input)
-    lines = [dict(l, id=str(i), start=float(l["start"]), end=float(l["end"]), text=str(l["text"]),
-                  speaker=str(l.get("speaker") or "?"))
+    # ids: the line's index in this chunk (file names never come from input);
+    # letters outside the target language's script are never voiced
+    lines = [dict(l, id=str(i), start=float(l["start"]), end=float(l["end"]),
+                  text=plan.strip_foreign(str(l["text"]), lang), speaker=str(l.get("speaker") or "?"))
              for i, l in enumerate(L["lines"])
-             if str(l.get("text", "")).strip() and float(l["end"]) > float(l["start"])]
+             if plan.strip_foreign(str(l.get("text", "")), lang).strip() and float(l["end"]) > float(l["start"])]
     skipped = len(L["lines"]) - len(lines)
     if skipped:
         log(f"{skipped} lines without text or length: not voiced")
@@ -435,7 +490,7 @@ def k_voice(t, d, cache):
         jsave(state_p, state)
     # a chunk begun before recipes existed continues as H
     r = state.get("recipe") or dict(RECIPES["H"], name="H")
-    models = [m for m in r["models"].split(",") if m in ("omni", "vox")] or ["omni", "vox"]
+    models = [m for m in r["models"].split(",") if m in ("omni", "vox", "conf")] or ["omni", "vox"]
     th = thai_syllables() if lang == "th" else None
     # references: per line (H) or per character (anchors)
     refs = {}
@@ -456,10 +511,15 @@ def k_voice(t, d, cache):
                 refs[l["id"]] = (os.path.join(adir, f"{idx[s]['n']}.wav"), idx[s]["text"])
                 anchor_of[l["id"]] = refs[l["id"]][0]
     missing_ref = [l for l in lines if l["id"] not in refs]
-    if missing_ref:
+    if missing_ref or r.get("prompt") == "line":
         line_refs = build_refs(lines, vocals, sr, os.path.join(vc, "refs"))
         for l in missing_ref:
             refs[l["id"]] = line_refs[l["id"]]
+    # Confucius4's prosody prompt: the line's own clip (its energy, emotion,
+    # shouting), the extended clip of build_refs when the line is too short
+    prompts = {}
+    if r.get("prompt") == "line":
+        prompts = prompt_clips(lines, vocals, sr, os.path.join(vc, "refs"), line_refs)
     # one model per character (persisted per job and language)
     mc_p = os.path.join(cache, f"voice-models-{lang}.json")
     char_model = jload(mc_p, {}) if r["per_char"] else {}
@@ -493,12 +553,15 @@ def k_voice(t, d, cache):
                     else:
                         a = (extra or {}).get(l["id"], 0)
                         rk = plan.text_key(ref + ("" if be != "vox" else ("/ref" if r["vox_mode"] != "cont" else "")
-                                                  + ("/timbre" if r.get("timbre") else "")))[:6]
+                                                  + ("/timbre" if r.get("timbre") else ""))
+                                           + ("/prompt" if be == "conf" and prompts else "")
+                                           + ("/fit75" if be == "conf" else ""))[:6]
                         stem = os.path.join(tk, f"{l['id']}-{key}-{rk}-{be}{k}" + (f"r{a}" if a else ""))
                         seed = f"{l['id']}/{be}/{k}" + (f"/retry{a}" if a else "")
                     jobs[be].append(dict(out=stem + ".wav", text=txt, ref=ref, ref_text=rtext,
                                          duration=round(dur, 2), mode=r["vox_mode"],
                                          timbre=anchor_of.get(l["id"]) if r.get("timbre") and be == "vox" else None,
+                                         prompt=prompts.get(l["id"]) if be == "conf" else None,
                                          seed=int(plan.text_key(seed), 16) % (1 << 31)))
                     qa_jobs.append(dict(take=stem + ".wav", fit=stem + ".fit.wav", score=stem + ".json", text=txt,
                                         start=l["start"], end=l["end"], sim_ref=anchor_of.get(l["id"]),
@@ -506,7 +569,7 @@ def k_voice(t, d, cache):
                                                   **({"vox_mode": r["vox_mode"], "timbre": int(bool(r.get("timbre")))}
                                                      if be == "vox" else {}))))
         span = hi - lo
-        used = [m for m in ("omni", "vox") if jobs.get(m)]
+        used = [m for m in ("omni", "vox", "conf") if jobs.get(m)]
         for n, be in enumerate(used):
             jsave(os.path.join(vc, f"{be}.json"), {"lang": lang, "takes": jobs[be]})
             step(TTS, "dub_stages.gpu_tts", [be, os.path.join(vc, f"{be}.json")],

@@ -106,6 +106,45 @@ def syllables(text, lang, thai_tokenize=None):
     return len(_VOWELS.findall(text))
 
 
+# Scripts a line of the target language may be written in (letters only;
+# digits, punctuation and symbols always pass). A translation in another
+# script ("丢你!" copied from a Cantonese curse the ASR wrote in Chinese)
+# is sent back to the LLM once, then stripped of the foreign letters.
+SCRIPTS = {"de": ("LATIN",), "en": ("LATIN",), "fr": ("LATIN",), "es": ("LATIN",), "th": ("THAI", "LATIN"),
+           "ja": ("CJK", "HIRAGANA", "KATAKANA", "HALFWIDTH KATAKANA", "LATIN", "FULLWIDTH LATIN"),
+           "zh": ("CJK", "LATIN", "FULLWIDTH LATIN")}
+# letters every script may carry: modifier letters (ʼ, 々), unit and
+# ordinal signs (µ, º, ª)
+NEUTRAL = set("µºª")
+
+
+def foreign_letters(text, lang):
+    """Letters of `text` outside the target language's scripts (empty for
+    a language without a script rule)."""
+    ok = SCRIPTS.get(lang)
+    if not ok or not text:
+        return ""
+    bad = []
+    for ch in text:
+        if unicodedata.category(ch) not in ("Lu", "Ll", "Lt", "Lo") or ch in NEUTRAL:
+            continue
+        name = unicodedata.name(ch, "")
+        if not any(name.startswith(s) for s in ok):
+            bad.append(ch)
+    return "".join(bad)
+
+
+def strip_foreign(text, lang):
+    """`text` without letters outside the target scripts (spacing tidied)."""
+    bad = set(foreign_letters(text, lang))
+    if not bad:
+        return text
+    t = "".join(ch for ch in text if ch not in bad)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"[,;:]\s*([!?.])", r"\1", t)
+    return "" if not any(unicodedata.category(c)[0] in "LN" for c in t) else t
+
+
 def budget(duration, lang):
     return max(1, round(duration * RATE.get(lang, DEFAULT_RATE)))
 

@@ -18,6 +18,13 @@ PINS = {
     "omnivoice": {"repo": "k2-fsa/OmniVoice", "revision": "3fc979d1cd72492cd679c5ac2611e0d7ac047ba1"},
     "voxcpm": {"repo": "openbmb/VoxCPM2", "revision": "7936080b41163874f38610f46f438e2c0757f9fd"},
     "voxcpm-th": {"repo": "dubbing-ai/SiangTTS-VoxCPM2-Thai-LoRA", "revision": "7629a2421954ade454b9b46853aeddadbabec711"},
+    # Confucius4-TTS (recipe N): the model, its semantic encoder, style encoder and vocoder
+    "c4": {"repo": "netease-youdao/Confucius4-TTS", "revision": "36b10dd6ff5026e333123bda5f6366de27c8b7a1"},
+    "w2vbert": {"repo": "facebook/w2v-bert-2.0", "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b"},
+    "bigvgan": {"repo": "nvidia/bigvgan_v2_22khz_80band_256x", "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513"},
+    "campplus": {"repo": "funasr/campplus", "revision": "e4b6ede7ce16997aff4ae69fbca1f0175e2afede",
+                 "file": "campplus_cn_common.bin",
+                 "sha256": "3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8"},
 }
 BANDIT = {
     "url": "https://zenodo.org/records/12701995/files/checkpoint-eng.ckpt?download=1",

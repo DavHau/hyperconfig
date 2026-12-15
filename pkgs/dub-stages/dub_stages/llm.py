@@ -25,7 +25,9 @@ STYLE = {
            "where the English is abusive). Write numbers as Thai words. No English words unless a name; "
            "transliterate names consistently."),
     "de": ("Natural spoken German as in a professional German cinema dub (Synchronfassung), not subtitle German. "
-           "du/Sie by relationship, consistent per pair of characters. German runs long: condense."),
+           "du/Sie by relationship, consistent per pair of characters. German runs long: condense. "
+           "Write numbers, years and times as German words, as spoken (\"neunzehnhundertvierundachtzig\", "
+           "\"halb acht\"), never as digits."),
 }
 
 
@@ -133,7 +135,9 @@ def system_prompt(title, lang, characters):
             f"{STYLE.get(lang, f'Natural spoken {lname} as in a professional cinema dub, not subtitles.')}\n"
             f"Each line must be speakable in its duration: aim for the syllable budget (+-15 %), the number of "
             f"{lname} syllables a dub actor says in that time. Preserve meaning, intent, emotion and register over "
-            "literal wording; shorten or paraphrase to fit. Keep interjections short. Return ONLY a JSON array of "
+            "literal wording; shorten or paraphrase to fit. Keep interjections short. A source line in another "
+            f"language (a curse, a foreign phrase) is rendered in {lname} by its meaning, never copied or "
+            "transliterated. Return ONLY a JSON array of "
             "objects {\"id\":..,\"text\":..} in the same order, nothing else.")
 
 
@@ -150,18 +154,33 @@ def translate_batch(sysmsg, items, context, lang, syl):
     bad = []
     for it in items:
         n = syl(tr.get(it["id"], ""))
-        if it["id"] not in tr or plan.off_budget(n, it["budget"]):
+        foreign = plan.foreign_letters(tr.get(it["id"], ""), lang)
+        if it["id"] not in tr or plan.off_budget(n, it["budget"]) or foreign:
             bad.append(dict(id=it["id"], en=it["en"], dur=it["dur"], budget=it["budget"],
-                            current=tr.get(it["id"], ""), current_syllables=n))
+                            current=tr.get(it["id"], ""), current_syllables=n,
+                            **({"problem": f"contains letters that are not {plan.LANG_NAMES.get(lang, lang)} "
+                                           f"script ({foreign}): write it in {plan.LANG_NAMES.get(lang, lang)}, "
+                                           "translating a foreign-language source (e.g. a curse) by its meaning"}
+                               if foreign else {})))
     if bad:
         res2 = ask_json([{"role": "system", "content": sysmsg},
                          {"role": "user", "content": user},
                          {"role": "assistant", "content": json.dumps([{"id": k, "text": v} for k, v in tr.items()],
                                                                      ensure_ascii=False)},
                          {"role": "user", "content": "These lines miss their syllable budget (measured with a "
-                          "syllable counter) or are missing. Rewrite only these to hit the budget, same meaning "
-                          "and register. JSON array {id,text} only:\n" + json.dumps(bad, ensure_ascii=False)}])
+                          "syllable counter), are missing, or have the problem named. Rewrite only these to hit the "
+                          "budget, same meaning and register. JSON array {id,text} only:\n"
+                          + json.dumps(bad, ensure_ascii=False)}])
         tr.update(id_texts(res2, allowed))
+    # never voice another script: what is still foreign is dropped
+    for k in list(tr):
+        t = plan.strip_foreign(tr[k], lang)
+        if t != tr[k]:
+            print(f"line {k}: letters of another script dropped: {tr[k]!r} -> {t!r}", file=sys.stderr, flush=True)
+        if t:
+            tr[k] = t
+        else:
+            del tr[k]
     return tr
 
 
@@ -172,8 +191,10 @@ def shorten(title, lang, characters, requests):
     msg = ("Each line below was voiced and runs too long for the actor's mouth time. Rewrite each in natural spoken "
            f"{lname} so it is about must_shrink_to_pct percent of the current length (in syllables), keeping "
            "meaning, speaker register, pronouns/particles and emotion. Drop filler, keep the core. A one-syllable "
-           "reply is fine for very short slots. Return ONLY a JSON array [{\"id\":..,\"text\":..}].\n"
+           "reply is fine for very short slots. Numbers stay written as words. "
+           "Return ONLY a JSON array [{\"id\":..,\"text\":..}].\n"
            + json.dumps(requests, ensure_ascii=False))
     sysmsg = f"{FICTION} Film: {title or ''}. Characters: {json.dumps(characters, ensure_ascii=False)}."
     res = ask_json([{"role": "system", "content": sysmsg}, {"role": "user", "content": msg}])
-    return id_texts(res, {int(q["id"]) for q in requests})
+    out = id_texts(res, {int(q["id"]) for q in requests})
+    return {k: t for k, t in ((k, plan.strip_foreign(v, lang)) for k, v in out.items()) if t}

@@ -187,9 +187,86 @@ similarity at the actor's own level, slot fit 0.92; German CER 4 %):
 | `separate` | BandIt v2 (DnR v3 English checkpoint, Zenodo): vocals = speech stem, background = mix − speech; 60 s blocks cached |
 | `transcribe` | Nemotron-3 diarization per 5 min window → utterances → Qwen3-ASR-1.7B + Qwen3-ForcedAligner (split at pauses ≥ 0.7 s) → WavLM-ECAPA embedding per line, whole-film agglomerative clustering → LLM cast step (clusters → characters + gender; merges an actor split into calm/shouting clusters) |
 | `translate` | Claude Sonnet (OpenRouter) in batches of 120 lines with 15 lines of context, a syllable budget per line (Thai 4.5 syl/s via PyThaiNLP, German 5), cast/gender/register, one refit pass per batch |
-| `voice` | recipe A (default, below): per line 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the character's voice anchor as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity and accent; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > not accented > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
+| `voice` | recipe N for German (default, "Accent" below): per line 3 Confucius4-TTS takes, the voice from the character's English anchor, the delivery (energy, emotion, shouting) from the line's own clip; other languages recipe A: 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the character's voice anchor as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > (A: not accented by language ID) > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
 
-### Voice consistency (recipe A, default since Dec 2026)
+### Accent (recipe N, German default since Dec 2026)
+
+Dave heard job 7 (Batman reference scene, recipe A) still speak German
+with a strong English accent. Causes, measured on that scene
+(`$TMPDIR/dub-cause-report.md` of the run, judge below):
+
+1. **The voice models continue English audio.** VoxCPM2's "ultimate
+   cloning" (`vox_mode=cont`) and every in-context mode (Qwen3-TTS ICL,
+   OmniVoice's prompt) carry the reference recording's pronunciation into
+   the German line; OmniVoice's `language=` only adds a language token, and
+   VoxCPM2 has none. Same German lines, English reference: phone error
+   against canonical German 0.32 (VoxCPM2 cont) / 0.21 (OmniVoice), native
+   German reference 0.13–0.16.
+2. **Recipe A's German anchor is itself English-accented.** It is made by
+   exactly those models from the English anchor, then copied into every
+   line of the character. Job 7's anchor of the voice the cast step named
+   "Bullock" (Gordon's voice in this scene) carried English r and -er;
+   all 6 accent-flagged lines of 58 (accent judge of `tools/dub-bench`) were that
+   character, voiced by VoxCPM2.
+3. **The accent check was blind.** A picked anchors and takes by Qwen3-ASR
+   language ID P(English), which is ~0 for every German take including the
+   accented ones (it tells the language, not the nativeness). The overnight
+   "accent 0 flags" used the same kind of metric.
+4. Separation bleed (English left in the background) is not a cause:
+   Whisper hears 4 % of the English words in the background stem.
+
+N's fix: **Confucius4-TTS** (netease-youdao, Apache-2.0, 14 languages incl.
+German; `dub_stages/c4tts.py`), which clones from a speaker encoder
+(CAMPPlus style vector + reference mel) and a semantic prompt (w2v-BERT
+features) and never continues the reference speech (its text-to-token
+stage takes only semantic features as a prompt; the mel stage uses the
+anchor's mel for timbre only). Split conditioning:
+the **voice** from the character's English anchor (`anchors/<n>.wav`, no
+two-step anchor), the **delivery** from the line's own clip (lines under
+1 s: the extended clip of recipe H), so a shouted line is generated
+shouted. Model comparison on 20 lines of 4 characters, 2 seeds each
+(EN-leak = a judge trained on the same lines continued from English vs from
+native German speech in the same German actor's voice, leave-one-character-
+out AUC 0.99; arousal r = Spearman of the take's arousal (audeering
+wav2vec2 MSP-dim) with the original line's; official German dub 0.02 / 0.59):
+
+| variant | EN-leak | phone err. | CER | like the actor | arousal r |
+|---|---|---|---|---|---|
+| A in production (VoxCPM2 / OmniVoice from the German anchor) | 0.61 / 0.53 | 0.14 / 0.13 | 0.06 / 0.04 | 0.52 / 0.51 | 0.57 / 0.63 |
+| VoxCPM2 continuing English (H) | 0.47 | 0.32 | 0.14 | 0.60 | 0.66 |
+| VoxCPM2 reference-only, English anchor | 0.26 | 0.16 | 0.08 | 0.45 | 0.62 |
+| Qwen3-TTS 1.7B x-vector only (language=German) | 0.75–0.84 | 0.13 | 0.05 | 0.40 | 0.84 |
+| Confucius4, English anchor | 0.17 | 0.12 | 0.06 | 0.55 | 0.49 |
+| **Confucius4 split (N)** | **0.19** | **0.12** | 0.07 | 0.52 | **0.82** |
+
+Rejected: Qwen3-TTS (accented by the judge even from a native voice; needs
+transformers 4.57), IndexTTS2 (no German), Higgs/Fish/F5-German (in-context
+continuation, licences), forcing Confucius4's length to the slot (CER 0.15).
+Not tried: ZONOS3-Mini embedding mode, CosyVoice 3 cross-lingual mode, the
+LAION MOSS voice-acting fine-tune (instruction-controlled emotion).
+
+Confucius4 has no duration target; its second stage (semantic tokens to
+mel) is compressed toward the line's slot, at most to 0.75 of its natural
+length (takes 1.19x -> 1.0x the slot, accent/CER/arousal unchanged; forcing
+the slot outright doubled CER), then the rubberband fit (<= 1.25x) and the
+LLM shortening rounds as for the other models. Weights (pinned in
+`models.py`): Confucius4-TTS 3.1 GB, w2v-BERT 2.0 (model.safetensors
+2.3 GB), BigVGAN v2 22 kHz (generator 0.45 GB), CAMPPlus 27 MB; peak 6.2 GB
+on the card. Confucius4's own text normaliser
+spells digits in English for every language but Chinese/Japanese:
+`c4tts.normalize` spells them in the target language (num2words), and the
+German translation prompt asks for numbers as words. The translation now
+refuses letters of another script (job 7's line 11 was the Cantonese curse the ASR wrote as
+"丢你！", copied by the LLM): one retry naming the problem, then the
+foreign letters are dropped (`plan.foreign_letters`).
+
+`DUB_VOICE_RECIPE=A` or `H` selects the older recipes; a job keeps the
+recipe it started with. To re-voice an existing German job with N, delete
+the job (dubd) and create it again; deleting only its pin
+(`voice-recipe-de.json`) gives a mixed film, because chunks already voiced
+keep their A takes.
+
+### Voice consistency (recipe A, default for non-German targets)
 
 Dave heard three faults in recipe H (each line cloned from its own English
 clip, the best of six takes per line): a character's accent jumping from
@@ -197,20 +274,22 @@ line to line (plain German / English accent), the tone jumping as if
 another person spoke, and lines missing. Causes and fixes, all in
 `pkgs/dub-stages` (`stage.py` `RECIPES`, `anchors.py`, `plan.py`):
 
-| knob (`DUB_VOICE_<KNOB>`) | A | H | why |
-|---|---|---|---|
-| `REF` | `anchor2` | `line` | H's reference changed every line and carried that line's English prosody. A: one anchor per character (8–15 s of its cleanest, neutral-loudness lines near its voice centroid, built in `transcribe` from the whole film, `<job cache>/anchors/`; jobs transcribed earlier build it from the first chunk with ≥ 3 s of the character), then spoken once as a neutral target-language sentence (`plan.ANCHOR_TEXT`), and the take with the least English accent becomes the reference of all later lines (`anchor` = the English anchor itself) |
-| `ACCENT` | 1 | 0 | QA adds P(source language) per take from Qwen3-ASR's own language header (no extra model); an accented take loses inside its error bucket |
-| `PER_CHAR` | 1 | 0 | the winning model alternated between OmniVoice and VoxCPM2 line by line (two different voices); A compares both on a character's first ≥ 4 lines (summed over chunks, `voice-model-scores-<lang>.json`) and uses the better one from then on (`<job cache>/voice-models-<lang>.json`), falling back to the other only for a line it can't say |
-| `RETRY` | 1 | 0 | a line without an intelligible take gets one more round with new seeds |
-| `MIN_DUR` | 1 | 0 | OmniVoice was asked for 0.2–0.4 s for "Hey."/"Hallo." and produced nothing usable: the line went silent |
-| `GAIN_FLOOR_DB` | 10 | 0 | the loudness match copied lines the separation left weak in the vocals stem, burying the dub under the background; floor = 10 dB under the character's median line in the chunk |
-| `TIMBRE` | 1 | 0 | VoxCPM2 continues the target-language anchor (accent) but takes the English anchor as its isolated voice reference: closer to the actor, steadier |
-| `VOX_MODE` | `cont` | `cont` | `ref` = VoxCPM2 reference-only cloning (no continuation of the reference audio) |
-| `MODELS` | `omni,vox` | `omni,vox` | |
+| knob (`DUB_VOICE_<KNOB>`) | A | H | N | why |
+|---|---|---|---|---|
+| `REF` | `anchor2` | `line` | `anchor` | H's reference changed every line and carried that line's English prosody. A: one anchor per character (8–15 s of its cleanest, neutral-loudness lines near its voice centroid, built in `transcribe` from the whole film, `<job cache>/anchors/`; jobs transcribed earlier build it from the first chunk with ≥ 3 s of the character), then spoken once as a neutral target-language sentence (`plan.ANCHOR_TEXT`), and the take with the least English accent becomes the reference of all later lines (`anchor` = the English anchor itself) |
+| `ACCENT` | 1 | 0 | 0 | QA adds P(source language) per take from Qwen3-ASR's own language header (no extra model); an accented take loses inside its error bucket |
+| `PER_CHAR` | 1 | 0 | 0 | the winning model alternated between OmniVoice and VoxCPM2 line by line (two different voices); A compares both on a character's first ≥ 4 lines (summed over chunks, `voice-model-scores-<lang>.json`) and uses the better one from then on (`<job cache>/voice-models-<lang>.json`), falling back to the other only for a line it can't say |
+| `RETRY` | 1 | 0 | 1 | a line without an intelligible take gets one more round with new seeds |
+| `MIN_DUR` | 1 | 0 | 0 | OmniVoice was asked for 0.2–0.4 s for "Hey."/"Hallo." and produced nothing usable: the line went silent |
+| `GAIN_FLOOR_DB` | 10 | 0 | 10 | the loudness match copied lines the separation left weak in the vocals stem, burying the dub under the background; floor = 10 dB under the character's median line in the chunk |
+| `TIMBRE` | 1 | 0 | 0 | VoxCPM2 continues the target-language anchor (accent) but takes the English anchor as its isolated voice reference: closer to the actor, steadier |
+| `VOX_MODE` | `cont` | `cont` | `cont` | `ref` = VoxCPM2 reference-only cloning (no continuation of the reference audio) |
+| `MODELS` | `omni,vox` | `omni,vox` | `conf` | `conf` = Confucius4-TTS ("Accent") |
+| `PROMPT` | | | `line` | Confucius4's delivery prompt: the line's own clip (lines under 1 s: H's extended clip) |
 
-`DUB_VOICE_RECIPE=H|A` picks a recipe, any knob overrides it (the bench's
-variants). A job's recipe is pinned at its first voice chunk
+`DUB_VOICE_RECIPE=N|A|H` picks a recipe (default: N for German, A for
+other languages; N for a language Confucius4 lacks falls back to the
+default), any knob overrides it (the bench's variants). A job's recipe is pinned at its first voice chunk
 (`voice-recipe-<lang>.json`): a job with chunks voiced before recipes
 existed finishes as H, so voices don't change mid-film; a chunk resumes
 with its own recipe (`state.json`). Each voiced chunk keeps `picks.json`
@@ -235,10 +314,12 @@ take selection are in that README ("Pipeline API").
 
 Two Python environments over nixpkgs (torch-bin = the official CUDA 13.2
 wheel with sm_120): "front" (transformers 5.27.1, orchestrator, separation,
-ASR, QA) and "tts" (5.22.2, OmniVoice + VoxCPM2); each GPU step is a child
-process, one model on the card at a time. Weights: pinned revisions
-(`dub_stages/models.py`) in `/var/lib/dub-worker/cache/huggingface`,
-downloaded on first use (16 GB). Per-job work (takes, scores, blocks)
+ASR, QA) and "tts" (5.22.2, OmniVoice + VoxCPM2 + Confucius4-TTS); each
+GPU step is a child process, one model on the card at a time. Weights:
+pinned revisions (`dub_stages/models.py`) in
+`/var/lib/dub-worker/cache/huggingface`, downloaded on first use (16 GB,
+plus 5.7 GB for recipe N: Confucius4 3.1 GB, w2v-BERT 2.0 2.3 GB, BigVGAN
+0.45 GB, CAMPPlus 27 MB). Per-job work (takes, scores, blocks)
 lives in `/var/lib/dub-worker/cache/dub-stages/job-<id>` (the task dir is
 wiped per task), so a SIGTERM (GPU yield) exits 75 and the next lease
 resumes; job caches idle 7 days are pruned. The worker unit then reaches

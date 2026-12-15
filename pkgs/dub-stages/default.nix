@@ -2,9 +2,9 @@
 # `dub-stage <kind> <taskdir>`, the recipe the A/B on vit picked (BandIt v2
 # separation, Nemotron diarization + whole-film voice clustering + an LLM
 # cast step, Qwen3-ASR + forced aligner, Claude translation with a syllable
-# budget, per-line OmniVoice + VoxCPM2 (+ Thai LoRA) takes chosen by
-# back-transcription, fit and similarity, LLM shortening rounds; header of
-# ./dub_stages/stage.py).
+# budget, per-line OmniVoice + VoxCPM2 (+ Thai LoRA) or Confucius4-TTS takes
+# chosen by back-transcription, fit and similarity, LLM shortening rounds;
+# header of ./dub_stages/stage.py).
 #
 # Two Python environments over nixpkgs' python3 set, because the models
 # need two transformers versions: "front" (transformers 5.27.1: the
@@ -13,7 +13,8 @@
 # is a child process of one of them. torch is nixpkgs' torch-bin (the
 # official CUDA 13.2 wheel, sm_120 included; the source build would be
 # hours of nvcc) in both, torchaudio likewise. Missing from nixpkgs and
-# packaged here from PyPI wheels (hash-pinned): omnivoice, voxcpm; BandIt
+# packaged here from PyPI wheels (hash-pinned): omnivoice, voxcpm;
+# Confucius4-TTS's model code from its repo at a pinned commit; BandIt
 # v2's model code and seed-tts-eval's speaker-similarity model come from
 # their upstream repos at pinned commits. PyThaiNLP is the one subtitle-ai
 # packages. Model weights are not in the store: fetched at pinned
@@ -181,6 +182,13 @@ let
     (omnivoice ps)
     (voxcpm ps)
     ps.soundfile
+    # Confucius4-TTS (./dub_stages/c4tts.py): its text normaliser and config,
+    # numbers spelled in the target language
+    ps.num2words
+    ps.inflect
+    ps.regex
+    ps.pyyaml
+    ps.scipy
   ]);
 
   # BandIt v2 model code (MIT), Lightning base class swapped for nn.Module
@@ -189,6 +197,14 @@ let
     repo = "Music-Source-Separation-Training";
     rev = "3e6b5011d1a1cd827bd755e87604b11e1d659d5c";
     hash = "sha256-K9w5CMJh8Z6WMscfuUj2IrUH1YR6cdnGHiOLGdMCi4w=";
+  };
+  # Confucius4-TTS model code (Apache-2.0; recipe N): imported by
+  # ./dub_stages/c4tts.py from $DUB_C4_SRC, only inference modules used
+  confucius4 = fetchFromGitHub {
+    owner = "netease-youdao";
+    repo = "Confucius4-TTS";
+    rev = "0267ef80fa29366dfa5a18edd93f0771e145f8ed";
+    hash = "sha256-eBQjTy8KfRCrB6pIH3lRzjNL+FR6ONF7nDlm4cCi72A=";
   };
   # seed-tts-eval's SIM model in plain transformers (Apache-2.0)
   ttsLeaderboard = fetchFromGitHub {
@@ -218,6 +234,8 @@ stdenvNoCC.mkDerivation {
   checkPhase = ''
     runHook preCheck
     HOME=$TMPDIR NUMBA_CACHE_DIR=$TMPDIR PYTHONPATH=$PWD ${frontEnv}/bin/python3 -m unittest discover -s tests -v
+    # the Confucius4 text normaliser runs in the tts environment
+    HOME=$TMPDIR PYTHONPATH=$PWD ${ttsEnv}/bin/python3 -m unittest discover -s tests -p test_c4tts.py -v
     runHook postCheck
   '';
   installPhase = ''
@@ -239,6 +257,7 @@ stdenvNoCC.mkDerivation {
       --prefix PYTHONPATH : $lib \
       --set DUB_FRONT_PY ${frontEnv}/bin/python3 \
       --set DUB_TTS_PY ${ttsEnv}/bin/python3 \
+      --set DUB_C4_SRC ${confucius4} \
       --set-default DUB_RUBBERBAND ${lib.getExe' rubberband "rubberband"} \
       --set-default SSL_CERT_FILE ${cacert}/etc/ssl/certs/ca-bundle.crt \
       --set-default TRITON_LIBCUDA_PATH /run/opengl-driver/lib \

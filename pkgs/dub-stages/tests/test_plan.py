@@ -122,6 +122,39 @@ class LlmIds(unittest.TestCase):
         self.assertEqual(llm.id_texts(res, {1, 2, 3}), {1: "a", 2: "b"})
         self.assertEqual(llm.id_texts({"not": "a list"}, {1}), {})
 
+    def test_foreign_script(self):
+        self.assertEqual(plan.foreign_letters("丢你!", "de"), "丢你")
+        self.assertEqual(plan.foreign_letters("Schöne Grüße, Straße! 42 €", "de"), "")
+        self.assertEqual(plan.foreign_letters("ผมไม่รู้ OK", "th"), "")
+        self.assertEqual(plan.foreign_letters("Привет", "th"), "Привет")
+        self.assertEqual(plan.foreign_letters("anything", "xx"), "")
+        self.assertEqual(plan.strip_foreign("丢你!", "de"), "")
+        self.assertEqual(plan.strip_foreign("Verdammt, 丢你!", "de"), "Verdammt!")
+        self.assertEqual(plan.strip_foreign("Gut.", "de"), "Gut.")
+        self.assertEqual(plan.foreign_letters("José, Zoë, Ångström, Façade, 5 µg, geht'sʼ", "de"), "")
+        self.assertEqual(plan.foreign_letters("人々 ｶﾀｶﾅ ＡＢＣ", "ja"), "")
+        self.assertEqual(plan.foreign_letters("1º y 2ª", "es"), "")
+
+    def test_translate_retries_foreign_then_strips(self):
+        from dub_stages import llm
+        calls = []
+
+        def fake(messages, kind="["):
+            calls.append(messages)
+            if len(calls) == 1:
+                return [{"id": 0, "text": "Gib uns was."}, {"id": 1, "text": "丢你!"}, {"id": 2, "text": "Mist, 丢!"}]
+            return [{"id": 1, "text": "Verpiss dich!"}, {"id": 2, "text": "Mist, 丢!"}]
+        old = llm.ask_json
+        llm.ask_json = fake
+        try:
+            items = [dict(id=i, en="x", dur=1.0, budget=n) for i, n in ((0, 4), (1, 4), (2, 2))]
+            tr = llm.translate_batch("sys", items, [], "de", lambda t: plan.syllables(t, "de"))
+        finally:
+            llm.ask_json = old
+        self.assertEqual(len(calls), 2)
+        self.assertIn("problem", calls[1][-1]["content"])
+        self.assertEqual(tr, {0: "Gib uns was.", 1: "Verpiss dich!", 2: "Mist!"})
+
 
 class Cast(unittest.TestCase):
     def test_cluster_choice_prefers_more_within_tolerance(self):
@@ -221,8 +254,16 @@ class Recipes(unittest.TestCase):
             for k in list(os.environ):
                 if k.startswith("DUB_VOICE_"):
                     del os.environ[k]
-            self.assertEqual(stage.recipe()["name"], "A")
+            self.assertEqual(stage.recipe("de")["name"], "N", "German: Confucius4 recipe")
+            self.assertEqual(stage.recipe("de")["models"], "conf")
+            self.assertEqual(stage.recipe("th")["name"], "A", "other languages keep A until measured")
             self.assertEqual(stage.recipe()["ref"], "anchor2")
+            os.environ["DUB_VOICE_RECIPE"] = "A"
+            self.assertEqual(stage.recipe("de")["name"], "A", "A stays selectable")
+            os.environ["DUB_VOICE_RECIPE"] = "nonsense"
+            self.assertEqual(stage.recipe("de")["name"], "N")
+            os.environ["DUB_VOICE_RECIPE"] = "N"
+            self.assertEqual(stage.recipe("sv")["name"], "A", "Confucius4 has no Swedish: the language default")
             os.environ["DUB_VOICE_RECIPE"] = "H"
             self.assertEqual(stage.recipe()["ref"], "line")
             os.environ["DUB_VOICE_ACCENT"] = "1"
@@ -244,7 +285,8 @@ class Recipes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as c:
             old = os.environ.pop("DUB_VOICE_RECIPE", None)
             try:
-                self.assertEqual(stage.job_recipe(c, "de")["name"], "A", "a new job takes the default")
+                self.assertEqual(stage.job_recipe(c, "de")["name"], "N", "a new German job takes the default")
+                self.assertEqual(stage.job_recipe(c, "de")["name"], "N", "pinned")
             finally:
                 if old is not None:
                     os.environ["DUB_VOICE_RECIPE"] = old
