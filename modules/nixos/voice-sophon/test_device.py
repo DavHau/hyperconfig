@@ -35,6 +35,31 @@ class LevelVad:
 
 d.silero = LevelVad
 
+
+class FakeEmbed:
+    """Stand-in for the speaker model (speaker.py): the test voices are
+    noise, voice "a" white (the waker), voice "b" low-passed (someone
+    else); the embedding tells them apart by how much of the energy is
+    high-frequency. The real model is benched with recorded voices
+    (test_speaker.py, tools/voice-bench)."""
+
+    delay = 0.0
+    fail = False
+
+    def __call__(self, x):
+        if self.fail:
+            raise RuntimeError("model broken")
+        if self.delay:
+            import time as _t
+            _t.sleep(self.delay)
+        x = np.asarray(x, np.float32)
+        hf = float(np.mean(np.diff(x) ** 2)) / (float(np.mean(x * x)) + 1e-12)
+        return np.array([1.0, 0.0] if hf > 1.0 else [0.0, 1.0], np.float32)
+
+
+EMBED = FakeEmbed()
+d.speaker.load_model = lambda path=None: EMBED
+
 # How va_client.cpp finds a phase: substring match, no JSON parser.
 NEEDLES = {p: '"value":"%s"' % p for p in ("listening", "thinking", "replying", "idle")}
 DEV_FRAME = 512  # the device's mic frame: 256 samples = 16 ms at 16 kHz
@@ -64,6 +89,19 @@ def noise(n: int, level: float) -> bytes:
     voices and echo. Not a constant: the echo remover works on spectra, and
     a constant (DC) is the same spectrum for the user and the echo."""
     return np.clip(_RNG.normal(0, level, n), -32768, 32767).astype("<i2").tobytes() if level else bytes(2 * n)
+
+
+_LP: list = [np.zeros(0)]
+
+
+def voice_b(n: int, level: float) -> bytes:
+    """Another person's voice: low-passed noise at rms `level` (FakeEmbed
+    tells it from the waker's white noise), continuous across frames."""
+    x = np.concatenate([_LP[0], _RNG.normal(0, 1, n)])
+    y = np.convolve(x, np.ones(8) / 8, mode="valid")[-n:]
+    _LP[0] = x[-7:]
+    y = y / (np.sqrt(np.mean(y * y)) + 1e-9) * level
+    return np.clip(y, -32768, 32767).astype("<i2").tobytes()
 
 
 def rms(raw: bytes) -> float:
@@ -150,22 +188,27 @@ class FakeSophon:
             seen["up"].append(ev)
             t = ev["type"]
             if t == "input_audio_buffer.append":
-                raw = base64.b64decode(ev["audio"])
-                seen.setdefault("chunks", []).append(len(raw))
-                ms += len(raw) / 32
-                if rms(raw) > 0.01 and not self.deaf:
-                    loud, quiet = loud + 1, 0
-                    if not on and loud >= 2:
-                        on = True
-                        item = self.script.pop(0) if self.script else {"kind": "silent"}
-                        seen["utterances"].append(item)
-                        await ws.send_json({"type": "input_audio_buffer.speech_started", "audio_start_ms": ms})
-                else:
-                    loud, quiet = 0, quiet + 1
-                    if on and quiet >= 5 and seen["utterances"][-1]["kind"] != "noise":
-                        on = False
-                        await ws.send_json({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": ms - 200})
-                        spawn(react(seen["utterances"][-1]))
+                whole = base64.b64decode(ev["audio"])
+                seen.setdefault("chunks", []).append(len(whole))
+                # per 40 ms (the listener's usual append; the real engine
+                # judges every 20 ms frame): an append that carries a held
+                # burst at once (speaker.py) is not one loud chunk
+                for k in range(0, len(whole), 1280):
+                    raw = whole[k:k + 1280]
+                    ms += len(raw) / 32
+                    if rms(raw) > 0.01 and not self.deaf:
+                        loud, quiet = loud + 1, 0
+                        if not on and loud >= 2:
+                            on = True
+                            item = self.script.pop(0) if self.script else {"kind": "silent"}
+                            seen["utterances"].append(item)
+                            await ws.send_json({"type": "input_audio_buffer.speech_started", "audio_start_ms": ms})
+                    else:
+                        loud, quiet = 0, quiet + 1
+                        if on and quiet >= 5 and seen["utterances"][-1]["kind"] != "noise":
+                            on = False
+                            await ws.send_json({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": ms - 200})
+                            spawn(react(seen["utterances"][-1]))
             elif t == "response.cancel":
                 self.cancelled = True
                 seen["cancels"] += 1
@@ -190,6 +233,7 @@ class Dev:
     def __init__(self, ws, follow_up_ms, flush=True):
         self.ws = ws
         self.level = 0
+        self.voice = "a"  # "b": another person (FakeEmbed)
         self.mic = False
         self.window = follow_up_ms / 1000
         self.flush = flush
@@ -208,7 +252,8 @@ class Dev:
         while not self.ws.closed:
             if self.mic:
                 lvl = max(self.level, ECHO if self.loop.time() < self.play_until else 0)
-                await self.ws.send_bytes(noise(DEV_FRAME // 2, lvl))
+                other = self.voice == "b" and self.level and lvl == self.level
+                await self.ws.send_bytes(voice_b(DEV_FRAME // 2, lvl) if other else noise(DEV_FRAME // 2, lvl))
                 if self.deadline is not None and self.loop.time() > self.deadline:
                     self.deadline = None
                     self.mic = False
@@ -523,13 +568,16 @@ def test_barge_in_cuts_the_reply(tmp_path, caplog):
         talk = asyncio.ensure_future(dev.say(0.6))  # the user talks over the reply
         j = await dev.until(lambda e: e[1] == "listening", 2, i)
         reaction = dev.events[j][0] - t_talk
-        assert reaction < 0.7, reaction  # bargeMs 300 + frames
+        # the speaker check's first look (0.5 s of voice) + the fake's detector;
+        # Dave's bar for a barge-in: within ~1 s
+        assert reaction < 1.0, reaction
         await talk
         assert fake.seen["cancels"] >= 1
         k = await dev.until(lambda e: e[1] == "idle", 4, j)
         assert len(fake.seen["utterances"]) == 2  # what the user said over the reply reached Sophon
-        # the cut reply's remaining audio (4 s) was not played: 0.6 s + the second answer
-        assert dev.pcm < 48000 * 2.2, dev.pcm
+        # the reply was cut: not all of its 4 s (the fake sends it at twice
+        # real time, so ~2.8 s had arrived by the cut ~0.9 s in) + the answer
+        assert dev.pcm < 48000 * 3.6, dev.pcm
         assert fake.seen["sessions"] == 1 and not any(over(e) for e in dev.events[:k + 1])
         await teardown(c, rest, dev)
     run(t())
@@ -1389,5 +1437,199 @@ def test_unanswered_follow_ups_keep_the_conversation_open(tmp_path):
         await dev.until(lambda e: e[1] == "replying", 4, start)  # the fourth was answered
         i = await dev.until(over, 8, start)  # and it still ends by itself afterwards
         assert dev.events[i][0] > dev.events[j][0]
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_room_talk_with_a_loud_onset_keeps_the_users_waiting_turn(tmp_path):
+    """2026-12-15 14:44: Dave's request waited for its answer; an
+    utterance with a loud onset began (a turn for us at its start) and
+    was judged room talk at its end. begin_speech had already started a
+    new turn, so Dave's turn was forgotten: its ask_hermes result went up
+    as stale, nothing was answered and the quiet clock ended the
+    conversation. Now the waiting turn comes back and is answered."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "It is sunny today."},
+            {"kind": "tool", "task": "slow weather today"},
+            {"kind": "silent"},
+        ], cfg_extra={"answerWait": 3.0, "conversationIdle": 2.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(0.3)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        await dev.say(0.3)  # the user's request (its result comes 1.5 s later)
+        await dev.until(lambda e: e[1] == "thinking", 2, start)
+        await asyncio.sleep(0.3)
+        # room talk: a loud onset (a door, a laugh close by), then far
+        dev.level = SPEECH
+        await asyncio.sleep(0.05)
+        dev.level = db_under(SPEECH, 25)
+        await asyncio.sleep(1.2)
+        dev.level = 0
+        await dev.until(lambda e: e[1] == "replying", 6, start)
+        await dev.until(lambda e: e[1] == "idle", 6, start)
+        assert fake.seen["ask"] == ["slow weather today"]
+        outs = [e["item"]["output"] for e in fake.seen["up"] if e["type"] == "conversation.item.create"]
+        assert d.STALE_RESULT not in outs, outs
+        await teardown(c, rest, dev)
+    run(t())
+
+
+# --- whose speech goes to Sophon (speaker.py) ---------------------------------
+def test_other_voice_right_after_the_request_never_reaches_sophon(tmp_path):
+    """2026-12-15 14:42 / 14:53: other people talking at the waker's level
+    right after the request (the AGC lifts them: no level rule can tell).
+    Their voice is not the waker's: Sophon gets the room floor instead, its
+    turn ends, the request is answered, and nothing of theirs is a turn or
+    an ask_hermes task."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"},
+            {"kind": "tool", "task": "weather today"},
+            {"kind": "tool", "task": "die Metadaten vom Torrent"},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(1.2)  # the waker (voice a): enrolled
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+
+        async def chatter():
+            await asyncio.sleep(0.05)
+            dev.voice = "b"
+            while True:
+                await dev.say(0.6, SPEECH)  # at the waker's level
+                await asyncio.sleep(0.05)
+        await dev.say(0.6)
+        ch = asyncio.ensure_future(chatter())
+        try:
+            await dev.until(lambda e: e[1] == "replying", 6, start)
+            await dev.until(lambda e: e[1] == "idle", 6, start)
+            await asyncio.sleep(1.0)
+        finally:
+            ch.cancel()
+            dev.voice, dev.level = "a", 0
+        assert fake.seen["ask"] == ["weather today"]
+        assert len(fake.seen["utterances"]) == 2  # the chatter never was speech for Sophon
+        await teardown(c, rest, dev)
+    run(t())
+
+
+@pytest.mark.parametrize("who", ["waker", "other"])
+def test_over_a_reply_the_waker_cuts_it_someone_else_does_not(tmp_path, who):
+    """The enrolled waker talking over a reply: Sophon hears them and cuts
+    it (barge-in still works through the speaker check). Someone else
+    talking over it at the same level: Sophon never hears it, the reply
+    plays on."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hi!"},
+            {"kind": "long", "say": "Here is a very long story about the weather."},
+            {"kind": "direct", "say": "Okay."},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(1.2)  # enrolled
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        await dev.say(0.6)
+        i = await dev.until(lambda e: e[1] == "replying", 4, start)
+        await asyncio.sleep(0.6)
+        dev.voice = "b" if who == "other" else "a"
+        t0 = dev.now()
+        # 6 dB over the first turn: the fake echo remover, having learned this
+        # session's echo, keeps a same-level voice under the fake's 0.01 also
+        # without the speaker gate (speakerGate 0 fails the same way)
+        talk = asyncio.ensure_future(dev.say(0.8, 2 * SPEECH))
+        if who == "waker":
+            j = await dev.until(lambda e: e[1] == "listening", 2, i)
+            # the speaker check (first look 0.5 s of voice, else 0.8 s) + the fake's detector
+            assert dev.events[j][0] - t0 < 1.2, dev.events[j][0] - t0
+            await talk
+            assert fake.seen["cancels"] >= 1 and len(fake.seen["utterances"]) == 3
+        else:
+            await talk
+            dev.voice = "a"
+            await asyncio.sleep(0.3)
+            assert len(fake.seen["utterances"]) == 2 and fake.seen["cancels"] == 0
+            assert "listening" not in dev.phases(i)
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_second_person_waking_it_is_answered(tmp_path):
+    """Another member of the household says the wake word inside the
+    conversation and asks: their voice is enrolled too, answered."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"},
+            {"kind": "tool", "task": "and tomorrow?"},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(1.2)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        await dev.wake()  # the second person's wake word
+        dev.voice = "b"
+        await dev.say(1.2)
+        dev.voice = "a"
+        await dev.until(lambda e: e[1] == "replying", 6, start)
+        await dev.until(lambda e: e[1] == "idle", 6, start)
+        assert fake.seen["ask"] == ["and tomorrow?"]
+        await teardown(c, rest, dev)
+    run(t())
+
+
+def test_a_new_conversation_enrolls_whoever_wakes_it(tmp_path):
+    """Each conversation starts from nothing: a guest (voice b) who wakes
+    the device is answered; voice a, the earlier waker, is not theirs now."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hi guest!"},
+            {"kind": "direct", "say": "Should not be heard."},
+        ], cfg_extra={"conversationIdle": 2.0})
+        dev = await connect(c)
+        dev.voice = "b"
+        await dev.wake()
+        await dev.say(1.2)
+        await dev.until(lambda e: e[1] == "replying", 4)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        dev.voice = "a"
+        await dev.say(1.0)
+        await asyncio.sleep(1.0)
+        assert len(fake.seen["utterances"]) == 1
+        await teardown(c, rest, dev)
+    run(t())
+
+
+@pytest.mark.parametrize("mode", ["slow", "broken"])
+def test_speaker_model_slow_or_broken_forwards_the_waker(tmp_path, mode):
+    """The model slower than the budget or failing: speech is forwarded
+    (never silently dropping the waker)."""
+    async def t():
+        c, fake, rest = await setup(tmp_path, [
+            {"kind": "direct", "say": "Hello!"},
+            {"kind": "direct", "say": "Sure."},
+        ], cfg_extra={"conversationIdle": 3.0})
+        dev = await connect(c)
+        await dev.wake()
+        await dev.say(1.2)
+        await dev.until(lambda e: e[1] == "idle", 4)
+        await asyncio.sleep(0.3)
+        start = len(dev.events)
+        EMBED.delay, EMBED.fail = (0.4, False) if mode == "slow" else (0.0, True)
+        try:
+            await dev.say(0.8)
+            await dev.until(lambda e: e[1] == "replying", 6, start)
+        finally:
+            EMBED.delay, EMBED.fail = 0.0, False
         await teardown(c, rest, dev)
     run(t())

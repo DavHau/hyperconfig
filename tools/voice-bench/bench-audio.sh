@@ -9,7 +9,7 @@
 set -u
 CODE=$1 OUT=$2 LABEL=${3:-run}
 B=$(cd "$(dirname "$0")" && pwd)
-W=/root/vbench/vr
+W=${VR:-/root/vbench/vr}
 PY=${PY:?python with aiohttp numpy pysilero-vad pyyaml}
 mkdir -p "$OUT"
 trap 'systemctl stop vr-listener-$LABEL vr-mockgw-$LABEL 2>/dev/null' EXIT
@@ -40,31 +40,43 @@ CASES=(
   "soft-en-on|{\"ac\":{\"state\":\"off\",\"temperature\":27}}|d['ac']['state']=='cool' and 'heat' not in t['ac']|en-on-s"
   "soft-th-cool|{\"ac\":{\"state\":\"heat\",\"temperature\":27}}|d['ac']['state']=='cool'|th-cool-s"
   "soft-de-on|{\"ac\":{\"state\":\"off\",\"temperature\":27}}|d['ac']['state']=='cool' and 'heat' not in t['ac']|de-on-s"
+  # 2026-12-15 14:42: far talk right after the request kept Sophon's turn open (no answer)
+  "far-talk-after-on|{\"ac\":{\"state\":\"off\",\"temperature\":27}}|d['ac']['state']=='cool' and 'heat' not in t['ac']|en-on-f"
+  # 14:53: other people talking at the waker's level right after the request: answered; their talk is no ask (asks <= turns)
+  "other-voice-after-on|{\"ac\":{\"state\":\"off\",\"temperature\":27}}|d['ac']['state']=='cool' and 'heat' not in t['ac']|en-on-o"
+  # 10 s of German room talk 18 dB under the waker after an answer: never answered, never an ask_hermes
+  "room-talk-de|{\"ac\":{\"state\":\"off\",\"temperature\":27}}|d['ac']['state']=='off' and not calls|en-weather-n ~18:talk-de-n"
 )
 : > $OUT/cases.jsonl
 for c in "${CASES[@]}"; do
   IFS='|' read -r name start expect wavs <<<"$c"
   curlu /reset -X POST -d "{\"start\":$start}" >/dev/null
-  args=(); for w in $wavs; do args+=("$W/$w.wav"); done
+  args=(); for w in $wavs; do case $w in "~"*) args+=("${w%%:*}:$W/${w#*:}.wav");; *) args+=("$W/$w.wav");; esac; done
   t0=$(date +%s)
+  : > $SOCK.asks; [ -f $OUT/asks.jsonl ] && cp $OUT/asks.jsonl $SOCK.asks
   timeout 240 $PY $(dirname $CODE/x)/device_bench.py ws://127.0.0.1:8791/v1/device $TOK $OUT/$name "${args[@]}" > $OUT/$name.log 2>&1
   st=$(curlu /state)
-  $PY - "$name" "$expect" "$st" "$OUT/$name.log" "$(echo $wavs | wc -w)" >> $OUT/cases.jsonl <<'PYEOF'
+  nasks=$(( $(cat $OUT/asks.jsonl 2>/dev/null | wc -l) - $(wc -l < $SOCK.asks) ))
+  $PY - "$name" "$expect" "$st" "$OUT/$name.log" "$(echo $wavs | wc -w)" "$nasks" >> $OUT/cases.jsonl <<'PYEOF'
 import json, sys
-name, expect, st, log, nturns = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+name, expect, st, log, nturns, nasks = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
 d, t, calls = st["devices"], st["trace"], st["calls"]
-turns = []
+turns, room = [], []
 for l in open(log):
     try:
         j = json.loads(l)
     except ValueError:
         continue
-    if "wav" in j:
+    if "room_db" in j:
+        room.append(j)  # room talk: must not be answered
+    elif "wav" in j:
         turns.append(j)
 answered = sum(1 for j in turns if j.get("bursts"))
+room_ok = all(j.get("answered") == 0 and not j.get("listening") for j in room) and nasks <= len(turns)
 ok_state = bool(eval(expect))
-print(json.dumps({"case": name, "pass": ok_state and answered == nturns, "state_ok": ok_state, "answered": answered,
-                  "turns": nturns, "first_audio": [j.get("first_audio") for j in turns], "end": d["ac"],
+print(json.dumps({"case": name, "pass": ok_state and answered == len(turns) == nturns - len(room) and room_ok,
+                  "state_ok": ok_state, "answered": answered, "turns": len(turns), "room_ok": room_ok, "asks": nasks,
+                  "first_audio": [j.get("first_audio") for j in turns], "end": d["ac"],
                   "trace": t["ac"], "calls": calls}))
 PYEOF
   tail -1 $OUT/cases.jsonl | cut -c1-220

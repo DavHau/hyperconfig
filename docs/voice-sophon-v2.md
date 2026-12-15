@@ -341,6 +341,35 @@ answer audio; the HA action itself happens at ~1.5 s.
   see the message from your sister" at -15 dB was answered as if Dave
   asked it). Level and language can't tell it from Dave; it still never
   keeps the conversation open past one answer plus the window.
+- Speaker gate (2026-12-15, after 14:42 "turn on the aircon" got no answer
+  and 14:53 a German conversation next to the device went to ask_hermes
+  twice): the XMOS AGC lifts people talking nearby to Dave's level (-12
+  vs -10 dBFS), so level rules can't keep them out, and their talk right
+  after a request kept Sophon's engine in one growing turn (any onset
+  after a release cancels the pending reply and merges: `/sophon/gateway.py`
+  `Sess.feed`). Now only the waker's VOICE reaches Sophon
+  (`modules/nixos/voice-sophon/speaker.py`, in `Device.forward` after the
+  noise gate): CAM++ speaker embedding (3D-Speaker zh/en, sherpa-onnx,
+  CPU, ~10 ms per verdict on som), enrolled per conversation from the
+  waker's first speech (the firmware sends no wake-word audio), more
+  voices after a wake inside the conversation (a second person), nothing
+  kept across conversations (guests work). Per speech segment the audio
+  waits for the verdict (first look 0.5 s of voice, else 0.8 s; the end
+  of speech at most one embedding later, ~10 ms) and Sophon gets the room
+  floor meanwhile; the waker's frames then go up at once, anyone else's
+  never. Costs: a barge-in over a reply reaches Sophon after >= 0.5 s of
+  voice (was ~0.2 s; not benched with echo residual yet); a pause inside
+  the waker's sentence longer than the noise gate's hang is lengthened by
+  up to 0.8 s of floor; fragments under 0.25 s are judged by level (not
+  while someone else talks).
+  Fails open: no model / slow (>150 ms) / error = forwarded. `speakerGate
+  = 0` (tuning.json) turns it off. Unit tests: test_device.py (fake
+  voices), test_speaker.py (the real model on recorded voices: waker
+  incl. 10 dB softer passes, German/Thai others at and above his level
+  do not). Live A/B against the real Sophon: see "Speaker gate A/B" below.
+  Also fixed: room talk with a loud onset (a turn at its start, far as a
+  whole) while the user's turn waited for its answer forgot that turn
+  (begin_speech -> new_turn; 14:44): it is kept aside and restored.
 - Barge-in (since 2026-12-14, Dave: "the root cause of the issue is our
   custom interruption hack ... give everything to sophon and filter out
   sophon's own voice properly"): full duplex. The listener forwards the
@@ -522,6 +551,39 @@ answer audio; the HA action itself happens at ~1.5 s.
 - Still open: the forward uses root's key on the inference guest (a
   restricted `restrict,port-forwarding,permitopen="127.0.0.1:30013"` key
   of its own is the follow-up: needs a gi-infra change).
+
+## Speaker gate A/B (live, real Sophon, 2026-12-15)
+
+Transient listener on som 127.0.0.1:8791 (old = main's device.py, new =
+this change) + the voice bench's mock gateway (mock HA: nothing actuates,
+no speaker), the real Sophon through the forward; `device_bench.py`
+plays the WAVs. Times from the end of the request; "asks" = ask_hermes
+calls (only the request may be one).
+
+| case | old (3 runs) | new (gate code across the review rounds) |
+|---|---|---|
+| 14:42 repro: request, then far German talk (-31 dBFS, 0.25 s gaps), ROOM 0.012 | 0/3 answered (no tool call, conversation ends) | 12/12 answered, answer 3.2-5.8 s, 1 ask each |
+| 14:53-like: request, then a German conversation AT the waker's level (-12..-14 dBFS) | 3/3 answered only after the talk ended (49-54 s), 2 asks each (the request again) | 11/12 answered in 3.3-5.4 s with 1 ask; 1 run Sophon asked "just to confirm ...?" instead of calling the tool (the talk was kept out: its decision, nobody answered in the WAV); 1 run (before the review-2 fix) let a 2nd ask through, see below |
+| plain EN request | 3/3, 3.1-3.5 s | 9/9, 2.9-5.1 s |
+| plain DE request | 3/3, 2.3-4.7 s | 6/6, 2.3-3.1 s |
+| plain TH request | 3/3, 7.2-15 s | 6/6 (+1 running), 5.3-15 s (Sophon's Thai, also before) |
+
+One earlier new-arm run (between the reviews) let a second ask through
+("turn off the aircon" made of the room talk): a blocked segment was
+released at 0.26 by the soft bar and level-judged fragments passed; both
+paths are closed since (soft bar only while nobody else talks and never
+to release a block; fragments after someone else's speech are theirs).
+Soft follow-ups of the same voice (request, then two -10 dB follow-ups):
+old 3/3 conversations fully answered, new 3/3. Not live-tested: the
+waker barging in over a reply with real speech (the bench clips for that
+use a different TTS voice per turn, which the gate correctly kept out),
+a second person waking it live. Known limit: while the first utterance
+had under ~0.6 s of voice (a very short request), the reference is too
+weak to block on: everything is forwarded (not learned) until the waker
+speaks again.
+Engine side: `/sophon/gateway.py` logs per reply (cancelled:barge_in,
+merged) only with `LOG` set; the container has none (patch for gi-infra
+`engines/sophon-realtime-v2.nix`: `LOG = "/logs/engine.jsonl"`).
 
 ## Review
 

@@ -60,7 +60,10 @@
   it while it speaks, with its own voice removed (./aec.py, against the
   reply audio we sent); echoMode 0 brings back the local barge-in
   detector as a fallback.
-  deviceListener.tuning: the echo remover's, barge-in fallback's and noise gate's values;
+  Only the waker's voice reaches Sophon (./speaker.py: a local CAM++
+  speaker embedding, sherpa-onnx on the CPU, enrolled per conversation;
+  speakerGate = 0 turns it off; it fails open).
+  deviceListener.tuning: the echo remover's, barge-in fallback's, noise gate's and speaker gate's values;
   /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
   overrides them at each conversation start, so they can be calibrated on
   the live device without a deploy; bake the result in here.
@@ -79,24 +82,34 @@ let
     ps.aiohttp
     ps.numpy
     ps.pysilero-vad # the listener's speech gate (device.py NoiseGate)
+    ps.sherpa-onnx # the speaker embedding (speaker.py: only the waker's speech goes to Sophon)
   ]);
-  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.numpy ps.pysilero-vad ps.pytest ])) ]; } ''
+  # CAM++ speaker embedding (3D-Speaker, zh/en "advanced", 16 kHz, ONNX),
+  # from sherpa-onnx's model release; local, CPU (./speaker.py)
+  speakerModel = pkgs.fetchurl {
+    url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
+    hash = "sha256-U8qyC6jy6y9uLYnswY6I7zIiFpthtEGcvBNmZ0SkV0s=";
+  };
+  bridge = pkgs.runCommand "voice-sophon-bridge" { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.aiohttp ps.numpy ps.pysilero-vad ps.sherpa-onnx ps.pytest ])) ]; } ''
     mkdir -p $out/bin $out/lib
     cp ${./bridge.py} $out/lib/bridge.py
     cp ${./device.py} $out/lib/device.py
+    cp ${./speaker.py} $out/lib/speaker.py
     cp ${./aec.py} $out/lib/aec.py
     cp ${./test_page.html} $out/lib/test_page.html
     cp ${./bench_client.py} $out/lib/bench_client.py
     cp ${./device_bench.py} $out/lib/device_bench.py
     cp ${./bridge.py} bridge.py
     cp ${./device.py} device.py
+    cp ${./speaker.py} speaker.py
     cp ${./aec.py} aec.py
     cp ${./test_aec.py} test_aec.py
     cp ${./test_bridge.py} test_bridge.py
     cp ${./test_device.py} test_device.py
     cp ${./test_gate.py} test_gate.py
+    cp ${./test_speaker.py} test_speaker.py
     cp -r ${./testdata} testdata
-    python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py
+    VOICE_SOPHON_SPEAKER_MODEL=${speakerModel} python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py test_speaker.py
     cat > $out/bin/voice-sophon-bridge <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bridge.py "\$@"
@@ -248,8 +261,11 @@ in
           # 0 = the local barge-in detector above (fallback)
           echoMode = 1;
           echoLate = 0.25;
+          # only the waker's voice goes to Sophon (./speaker.py); 0 = every voice
+          speakerGate = 1;
+          speakerThreshold = 0.35;
         };
-        description = "Echo remover (echoMode, echoLate), barge-in fallback, noise gate and near-field (nearDb) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
+        description = "Echo remover (echoMode, echoLate), barge-in fallback, noise gate, near-field (nearDb) and speaker gate (speakerGate, speakerThreshold) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";
       };
       acceptBridgeToken = lib.mkOption {
         type = lib.types.bool;
@@ -361,7 +377,11 @@ in
         "voice-gateway.service"
       ]
       ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
-      environment.PYTHONUNBUFFERED = "1";
+      environment = {
+        PYTHONUNBUFFERED = "1";
+        VOICE_SOPHON_SPEAKER_MODEL = "${speakerModel}"; # ./speaker.py
+        OMP_NUM_THREADS = "1";
+      };
       serviceConfig = hardening // {
         ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon-device.json" (builtins.toJSON deviceSettings)}";
         RestrictAddressFamilies = [

@@ -30,6 +30,15 @@ in the 0.018 room: 2026-12-14 11:30), now 24/24.
 (WAVs: TTS clips en-n0/de-n0/th-n0/tomorrow-n0, 16 kHz mono, rendered on
 vit with `POST :10201/preview`; the set used is in som:/root/vbench.)
 
+Speaker gate (only the waker's voice reaches Sophon,
+`modules/nixos/voice-sophon/speaker.py`): its real-model test is
+`test_speaker.py` there (runs in the package build); the audio bench
+case `other-voice-after-on` (`en-on-o.wav` from `mix_room.py`: the
+request, then a German conversation at the waker's level) must be
+answered with no ask_hermes for the talk. The live old-vs-new run against
+the real Sophon (the skill's rule: >= 3 runs each) is in
+`docs/voice-sophon-v2.md`, "Speaker gate A/B".
+
 Echo removal / full duplex (`aec_bench.py`, real Silero, the listener's
 own aec.py + NoiseGate + Sophon's engine turn rule): 10 recorded Sophon
 replies played through a simulated device (unknown delay 0.24-0.38 s,

@@ -44,6 +44,14 @@ ask_hermes task in another script than the conversation's first answer
 the utterance was within SWITCH_DB of the waker: dropped the same way.
 CONVERSATION_NOTE tells Sophon the same (answer only the person who
 started, say nothing to others, keep their language).
+Voice (2026-12-15 14:42/14:53: people talking next to the device reached
+it at Dave's level, the AGC lifts them; their talk kept Sophon's turn
+open, Dave's request went unanswered, or became an ask_hermes task):
+only the waker's VOICE goes to Sophon (speaker.py SpeakerGate in
+forward(), after the noise gate): a speaker embedding enrolled per
+conversation from the waker's first speech; anyone else's speech is
+replaced by the room floor before Sophon hears it, so it starts no turn
+and no ask_hermes. Fails open (no model, slow, errors: forwarded).
 
 It ends when
   - nobody speaks TO it for conversationIdle after the last answer has
@@ -108,7 +116,8 @@ utterances, and pulled to zero by the Live gateway's silence feed while
 we hold the mic during replies); a room above 0.01 rms (the XMOS AGC
 channel, an aircon) never ended an utterance there, so Sophon never
 answered; nor did a non-stationary room (an aircon) through a level gate.
-The gate brings everything that is not speech down to gateTarget.
+The gate brings everything that is not speech down to gateTarget;
+then the speaker gate keeps out speech that is not the waker's.
 Each turn logs Sophon's events and the mic floor. The session
 opens in a task of its own, bounded by CONNECT_TIMEOUT (the ssh forward
 accepts even when the guest is gone): interrupts and wakes are handled
@@ -134,6 +143,7 @@ try:  # the echo remover (./aec.py)
     import aec
 except ImportError:  # pragma: no cover  (echoMode then falls back to the local detector)
     aec = None  # type: ignore
+import speaker  # who is talking (./speaker.py): only the waker's speech goes to Sophon
 
 log = logging.getLogger("voice-sophon.device")
 
@@ -264,10 +274,19 @@ OPTS = {  # cfg key -> default (bridge.device_app passes them through)
     "nearDb": NEAR_DB,
     "echoLate": 0.25,  # s the device may play later than scheduled (aec.EchoRemover.set_late)
     "echoMode": 1.0,  # 1: the mic goes to Sophon through the echo remover, Sophon decides barge-ins; 0: local detector
+    "speakerGate": 1.0,  # 1: only the waker's voice goes to Sophon (speaker.py); 0: every voice (level rules only)
+    "speakerThreshold": speaker.THRESHOLD,  # cosine to the waker's voice that counts as theirs
 }
 # What TUNING_FILE may override (numbers only; the rest is fixed per deploy).
 TUNABLE = ("playLatency", "echoTail", "bargeOnsetIgnore", "bargeMs", "bargeRms", "bargeK", "bargeEnvMs",
-           "bargePct", "bargeWait", "stopAfterBarge", "gateP", "gateTarget", "gateHangMs", "nearDb", "echoMode", "echoLate")
+           "bargePct", "bargeWait", "stopAfterBarge", "gateP", "gateTarget", "gateHangMs", "nearDb", "echoMode", "echoLate",
+           "speakerGate", "speakerThreshold")
+
+
+# A turn's state (new_turn): what restore_waiting_turn brings back.
+TURN_STATE = ("n_turn", "open_calls", "awaiting_answer", "open_resp", "replying", "resp_text", "resp_audio",
+              "answered", "answer_resp", "resp_t_audio", "tool_called", "engine_error", "n_resp", "audio_out", "t",
+              "ev_counts", "turn_ms", "speech_start_ms", "room_since_turn")
 
 
 def compact(ev: dict) -> str:
@@ -373,7 +392,9 @@ class NoiseGate:
         self.open_ms = 0.0  # hang time left
         self.attenuated = 0  # frames brought down (logged per turn)
         self.frames = 0
-        self.trace: list[tuple[float, float]] = []  # the last process() call: (rms in, gain) per frame
+        # the last process() call, per frame out: (rms in, gain, speech: the
+        # frame passed as speech, the speaker gate's segments)
+        self.trace: list[tuple[float, float, bool]] = []
         # the delay line: frames wait LOOKAHEAD frames, so the gain a frame
         # gets is decided by what the model heard up to 80 ms after it (a
         # speech onset passes whole; the model needs 1-3 windows to fire)
@@ -407,7 +428,7 @@ class NoiseGate:
             self.delay.append(f)
             if len(self.delay) <= self.LOOKAHEAD:
                 out[i:i + n] = 0.0
-                self.trace.append((0.0, 1.0))  # the line filling: silence went out
+                self.trace.append((0.0, 1.0, False))  # the line filling: silence went out
                 continue
             g = self.delay.popleft()
             rms = float(np.sqrt((g * g).mean())) / 32768 if g.size else 0.0
@@ -433,7 +454,7 @@ class NoiseGate:
             # burst eased down over frames reached Sophon over its 0.01
             # floor (the hang already holds word tails at full level)
             out[i:i + n] = g * (np.linspace(g0, want, g.size, dtype=np.float32) if want > g0 else want)
-            self.trace.append((rms, min(g0, want)))
+            self.trace.append((rms, min(g0, want), speech))
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
 
 
@@ -485,6 +506,8 @@ class Device:
         self.env: deque = deque(maxlen=max(1, int(self.barge_env_ms // 16)))
         self.stretch: Optional[dict] = None  # this stretch's echo stats (echo_report)
         self.gate: Optional[NoiseGate] = None  # one per conversation (start_conversation)
+        self.speakers: Optional[speaker.SpeakerGate] = None  # one per conversation: whose speech goes up
+        self.playing_now = False  # a reply plays (on_mic): no speaker enrollment from its echo
         # the echo remover, per connection (same device, room, volume: what
         # it learned about the echo holds across conversations)
         self.echo = None
@@ -542,6 +565,8 @@ class Device:
             self.aec_warned = True
             log.warning("aec.py not importable: echoMode 0 (local barge-in detector)")
         self.echo_late = float(o["echoLate"])
+        self.speaker_gate = float(o["speakerGate"]) >= 0.5
+        self.speaker_threshold = float(o["speakerThreshold"])
         if getattr(self, "echo", None) is not None:
             self.echo.set_late(self.echo_late)
         env = getattr(self, "env", None)
@@ -558,6 +583,8 @@ class Device:
 
     def new_turn(self) -> None:
         self.n_turn += 1
+        self._turn_seq = getattr(self, "_turn_seq", 0) + 1
+        self.turn_id = self._turn_seq  # never reused: a late answer() of an old turn matches no later one
         self.in_speech = False  # Sophon's speech detector is between started and stopped
         self.open_calls = 0  # tool calls without a result yet
         self.awaiting_answer = False  # a result went up; its answer hasn't started
@@ -584,6 +611,9 @@ class Device:
         self.speech_start_ms: Optional[float] = None  # Sophon's audio_start_ms of this turn's utterance
         self.held_leadin = None
         self.room_since_turn = False  # room talk was overheard while this turn waited for its answer
+        # the user's turn that still waited for its answer when this one began
+        # (begin_speech): back if this one turns out to be room talk
+        self.waiting_turn: Optional[dict] = None
 
     # --- helpers ------------------------------------------------------------
     def spawn(self, coro) -> asyncio.Task:
@@ -737,6 +767,7 @@ class Device:
     async def start_conversation(self) -> None:
         self.load_tuning()
         self.gate = NoiseGate(self.gate_p, self.gate_target, self.gate_hang)
+        self.speakers = self.new_speaker_gate()
         self.raw_q.clear()  # aligned with the new gate's delay line
         if self.echo is not None:
             # nothing of an earlier conversation plays any more (a stop word
@@ -778,6 +809,9 @@ class Device:
             return
         failed = why in ("engine closed", "engine error", "no answer") and self.turn_waiting()
         log.info("%s conversation over (%s), turn %d", self.peer, why, self.n_turn)
+        if self.speakers is not None and not self.speakers.refs and not self.speakers.off:
+            log.info("%s speaker gate: no reference in this conversation (the waker's speech too short "
+                     "or too quiet): every voice was forwarded", self.peer)
         self.log_turn_events()
         self.conv_open = self.mic_open = False
         self.micbuf = self.rawbuf = b""
@@ -793,6 +827,16 @@ class Device:
         self.new_turn()
 
     # --- who is talking to us ------------------------------------------------
+    def new_speaker_gate(self) -> Optional[speaker.SpeakerGate]:
+        """The conversation's speaker gate (None: speakerGate 0). Without the
+        model it passes every voice (speaker.py: fail open)."""
+        if not self.speaker_gate:
+            return None
+        floor = self.near_floor
+        return speaker.SpeakerGate(speaker.load_model(), threshold=self.speaker_threshold, floor=self.gate_target,
+                                   near=lambda lv: floor() is None or lv >= floor(), waker_db=lambda: self.ref_db,
+                                   room=lambda: self.gate.floor() if self.gate is not None else 0.0, peer=self.peer)
+
     def level_db(self, start_ms: float, end_ms: float, loudest: bool = False) -> Optional[float]:
         """An utterance's level at the mic before the gate: the p90 of its
         20 ms frames in dBFS (the `utterance level` log line's number);
@@ -878,6 +922,7 @@ class Device:
         not played, the device goes back to its follow-up window, and the
         silence clock keeps running."""
         log.info("%s not a turn for us: %s", self.peer, why)
+        self.waiting_turn = None
         was_replying = self.replying
         await self.cancel_response()
         self.timer("idle", None)
@@ -893,6 +938,28 @@ class Device:
         self.far = True  # Sophon may still answer it: not played
         if "quiet" not in self.timers:
             self.arm_quiet()
+
+    async def restore_waiting_turn(self) -> None:
+        """Room talk that began like a turn (a loud onset) while the user's
+        own turn waited for its answer: that turn is back (its ask_hermes
+        result, still running, goes up as its own); what Sophon says next
+        answers the user (Sophon's engine merges the utterances into one
+        turn and answers that)."""
+        w, self.waiting_turn = self.waiting_turn, None
+        log.info("%s room talk while the user's turn %d waits: that turn goes on", self.peer, w["n_turn"])
+        self.timer("listen", None)
+        for k, v in w.items():
+            setattr(self, k, v)  # turn_id too: its pending answer() is the user's again (_turn_seq runs on)
+        # what Sophon was saying for it (a lead-in) was cancelled at the onset
+        # and its response.done went to the room turn: nothing open of it
+        self.open_resp, self.replying = 0, False
+        self.in_speech = False
+        self.listening_sent = True
+        self.far = False
+        await self.send_text(phase("thinking"))
+        self.arm_quiet()
+        if not self.busy():
+            self.timer("idle", self.answer_wait, self.reply_over)  # Sophon must answer: no hang
 
     def arm_quiet(self) -> None:
         """The conversation ends conversationIdle after the last reply has
@@ -1041,10 +1108,17 @@ class Device:
 
     async def answer(self, call_id: str, name: str, args: str) -> None:
         t0 = time.monotonic()
-        turn = self.n_turn
+        turn = self.turn_id
         out = self.keep_language(await self.b.tool_output(name, args, getattr(self, "conv_id", None)))
         log.info("%s ask_hermes result after %d ms: %r", self.peer, int((time.monotonic() - t0) * 1000), out[:160])
-        if turn != self.n_turn:
+        # an utterance began over this turn while it waited (begin_speech
+        # kept the turn aside): it is ours again if that was room talk;
+        # wait for the utterance's end to know (listenMax at most)
+        t1 = time.monotonic()
+        while self.waiting_turn is not None and self.waiting_turn["turn_id"] == turn and self.conv_open \
+                and time.monotonic() - t1 < self.listen_max:
+            await asyncio.sleep(0.05)  # until its speech_stopped decides (room talk: restored; else stale)
+        if turn != self.turn_id:
             # the user moved on (talked over it, a wake): Sophon's back office
             # still gets an output for the call, but not one to answer; the
             # new turn's state is not touched
@@ -1088,6 +1162,7 @@ class Device:
         await self.send_text(phase("listening"))  # the firmware flushes its TTS queue
         pre = b"".join(self.preroll)
         self.new_turn()  # an ask_hermes call still running belongs to the old turn (answer())
+        self.waiting_turn = None
         self.listening_sent = True
         self.barge_pending = True
         self.barge_at = now
@@ -1197,10 +1272,18 @@ class Device:
         self.far = False
         if self.t.get("speech_end"):
             # a new question before this turn's reply is over: the user
-            # talks over it (or the lead-in / the wait for ask_hermes)
+            # talks over it (or the lead-in / the wait for ask_hermes).
+            # If the user's turn still waits for its answer, it is kept
+            # aside: this utterance may turn out to be room talk at its end
+            # (a loud onset, far as a whole), and then the user's turn
+            # comes back (2026-12-15 14:44: it was forgotten, the quiet
+            # clock ended the conversation with Dave's request unanswered).
+            waiting = dict(vars(self)) if self.turn_waiting() else None
             await self.cancel_response()
             self.timer("idle", None)
             self.new_turn()
+            if waiting is not None:
+                self.waiting_turn = {k: waiting[k] for k in (*TURN_STATE, "turn_id")}
         elif self.replying:
             await self.cancel_response()
             self.listening_sent = False
@@ -1312,9 +1395,13 @@ class Device:
                 if not self.classify(self.speech_start_ms, float(end_ms), "utterance"):
                     # started near (a loud onset), far as a whole: room talk
                     self.speech_level(self.speech_start_ms, float(end_ms))
+                    if self.waiting_turn is not None:
+                        await self.restore_waiting_turn()
+                        return
                     await self.drop_turn("room talk")
                     return
             self.in_speech = False
+            self.waiting_turn = None  # the new utterance was the user's: the old turn is over (its result: stale)
             self.timer("listen", None)
             at = self.time_of_audio(float(end_ms)) if isinstance(end_ms, (int, float)) else None
             self.t["speech_end"] = at if at is not None else now
@@ -1515,6 +1602,7 @@ class Device:
                 return
             if self.conv_open:
                 # a wake inside the conversation: same session, a fresh turn
+                playing_before = self.replying or self.play_end + self.echo_tail > time.monotonic()
                 await self.cancel_response()
                 self.new_turn()
                 self.timer("idle", None)
@@ -1523,6 +1611,11 @@ class Device:
                     self.echo.flushed(time.monotonic())
                 self.mic_open = True
                 self.mark("wake")
+                if self.speakers is not None and not playing_before:
+                    # another person taking over: their (near) voice is
+                    # enrolled too. Not a wake over a reply: that is often
+                    # the device's own playback (18:25:52, 18:26:51)
+                    self.speakers.wake()
                 # the addressee and the silence clock stay (a wake inside the
                 # conversation is often the device's own playback, 18:25:52 /
                 # 18:26:51); a question after it is answered and that answer
@@ -1587,6 +1680,7 @@ class Device:
             return  # no conversation: dropped
         now = time.monotonic()
         playing = bool(pcm) and bool(self.play_end) and now < self.play_end + self.echo_tail
+        self.playing_now = playing
         if self.echo_mode and self.echo is not None:
             # Full duplex: the mic goes to Sophon all the time, its own
             # reply taken out (aec.py, reference = the reply as sent), and
@@ -1648,15 +1742,27 @@ class Device:
         for k in range(x.size // F_):
             f = x[k * F_:(k + 1) * F_]
             self.raw_q.append(float(np.sqrt((f * f).mean())))
-        ms = self.sent_ms
-        for rms, gain in self.gate.trace:
+        y = np.frombuffer(out, "<i2").astype(np.float32)
+        frames = []
+        for k, (rms, gain, speech) in enumerate(self.gate.trace):
             # the raw level of the frame the gate let out (its delay line)
             if len(self.raw_q) > NoiseGate.LOOKAHEAD:
                 rms = self.raw_q.popleft()
-            self.mic_trace.append((ms, rms, gain))
-            ms += NoiseGate.FRAME / IN_RATE * 1000
+            frames.append((y[k * F_:(k + 1) * F_], speech, (rms, gain)))
+        if self.speakers is not None:
+            # only the waker's speech goes on; anyone else's becomes the floor
+            frames = await self.speakers.process(frames, self.playing_now)
+        else:
+            frames = [(f, meta, False) for f, _, meta in frames]
+        if not frames:
+            return
+        ms = self.sent_ms
+        for f, (rms, gain), replaced in frames:
+            self.mic_trace.append((ms, self.gate_target if replaced else rms, 0.0 if replaced else gain))
+            ms += f.size / IN_RATE * 1000
+        out = np.clip(np.concatenate([f for f, _, _ in frames]), -32768, 32767).astype("<i2").tobytes()
         await self.up_send({"type": "input_audio_buffer.append", "audio": base64.b64encode(out).decode()})
-        self.sent_ms += n / 2 / IN_RATE * 1000
+        self.sent_ms = ms
         if self.overheard and self.classify(self.sent_ms - 300, self.sent_ms, "", learn=False, loudest=True):
             # an utterance that started soft (taken for room talk) has
             # reached the user's level: theirs, a turn from its start

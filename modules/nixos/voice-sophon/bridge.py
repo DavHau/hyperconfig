@@ -254,6 +254,8 @@ def device_app(cfg: dict) -> web.Application:
     b = Bridge(cfg)
     a = web.Application(client_max_size=4096)
     limits = device.Limits(int(cfg.get("maxConnections", device.MAX_CONNS)))
+    if float(cfg.get("speakerGate", device.OPTS["speakerGate"])) >= 0.5:
+        device.speaker.load_model()  # at startup, not in the first wake's event loop (~0.2 s)
 
     def tokens() -> list[str]:
         # tokenFile: the device's own token; legacyTokenFiles: tokens the
