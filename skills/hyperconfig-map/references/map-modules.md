@@ -376,6 +376,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nuvio-addon/package.nix — The add-on's Python package (./app). <- m/nuvio-addon/default.nix
 - modules/nixos/nuvio-addon/test-stub.py — - <- m/nuvio-addon/test.nix
 - modules/nixos/nuvio-addon/test.nix — The per-person Nuvio add-on in a VM (checks.x86_64-linux.nuvio-addon): <- flake.nix
+- modules/nixos/nuvio-addon/webdav-probe.sh — !/usr/bin/env bash Post-deploy check of the vault's WebDAV (docs/nuvio-tv.md, WebDAV), on som as root:
 - modules/nixos/nuvio-addon/app/nuvio_addon/__init__.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/core.py — -
 - modules/nixos/nuvio-addon/app/nuvio_addon/page.py — -

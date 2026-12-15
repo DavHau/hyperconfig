@@ -272,6 +272,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - webtor-internal: modules/nixos/webtor/native.nix
 - webtor-session: modules/nixos/webtor/default.nix
 - webtor-stremio: modules/nixos/webtor/default.nix
+- webtor-webdav: modules/nixos/webtor/default.nix
 - wifi-parasit: modules/nixos/role-parasit.nix
 - wireguard-network-${instanceName}: modules/clan/wireguard/default.nix
 - zfs-key: machines/nas/automount/default.nix, modules/nixos/zfs-remote-unlock/default.nix

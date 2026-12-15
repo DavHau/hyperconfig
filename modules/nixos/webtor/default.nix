@@ -618,6 +618,16 @@ in
         uuidgen -r | tr -d '\n' > "$out"/key
       '';
     };
+    # The WebDAV vault tree's token (scope webdav:read: only the read-only
+    # /webdav/vault/ of ./web-ui-webdav-vault.patch). Never at a client:
+    # ../nuvio-addon holds it and serves the tree per person (Basic auth).
+    clan.core.vars.generators.webtor-webdav = {
+      files.token.restartUnits = [ "webtor-provision.service" ];
+      runtimeInputs = [ pkgs.util-linux pkgs.coreutils ];
+      script = ''
+        uuidgen -r | tr -d '\n' > "$out"/token
+      '';
+    };
     # The Stremio add-on's token (in the add-on URL; scope stremio:read).
     # Dave: `clan vars get som webtor-stremio/token`.
     clan.core.vars.generators.webtor-stremio = {
@@ -776,8 +786,8 @@ in
 
     # Into the admin account (created as Webtor creates it: email "admin"):
     # the agents' key (hermes-agents, read and write), the add-on token
-    # (stremio, stremio:read; the name the profile page shows) and the
-    # Torznab indexers.
+    # (stremio, stremio:read; the name the profile page shows), the WebDAV
+    # vault tree's token (webdav-vault, webdav:read) and the Torznab indexers.
     systemd.services.webtor-provision = {
       description = "Webtor: API key, add-on token, Torznab indexers";
       wantedBy = [ "${unit}.service" ];
@@ -791,6 +801,7 @@ in
         LoadCredential = [
           "key:${vars.webtor-api.files.key.path}"
           "stremio:${vars.webtor-stremio.files.token.path}"
+          "webdav:${vars.webtor-webdav.files.token.path}"
         ]
         ++ lib.mapAttrsToList (name: i: "torznab-${name}:${i.apiKeyFile}") keyedIndexers;
         TimeoutStartSec = "15min";
@@ -802,7 +813,8 @@ in
         set -eu
         key=$(cat "$CREDENTIALS_DIRECTORY/key")
         stremio=$(cat "$CREDENTIALS_DIRECTORY/stremio")
-        for v in "$key" "$stremio"; do
+        webdav=$(cat "$CREDENTIALS_DIRECTORY/webdav")
+        for v in "$key" "$stremio" "$webdav"; do
           case "$v" in *[!0-9a-f-]*|"") echo "webtor-provision: malformed token" >&2; exit 1 ;; esac
         done
         ${lib.concatStrings (
@@ -820,6 +832,9 @@ in
           ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
         INSERT INTO access_token (token, user_id, name, scope)
           SELECT '$stremio', user_id, 'stremio', '{stremio:read}' FROM \"user\" WHERE email = 'admin'
+          ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
+        INSERT INTO access_token (token, user_id, name, scope)
+          SELECT '$webdav', user_id, 'webdav-vault', '{webdav:read}' FROM \"user\" WHERE email = 'admin'
           ON CONFLICT (user_id, name) DO UPDATE SET token = EXCLUDED.token, scope = EXCLUDED.scope, expires_at = NULL;
         ${lib.concatStrings (
           lib.mapAttrsToList (

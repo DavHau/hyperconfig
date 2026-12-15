@@ -18,6 +18,16 @@
 #     Encoded dots/slashes and dot segments are refused (400). Rate limits
 #     per client address (add-on requests and the streamed files apart) and
 #     one for the whole host; wrong codes are counted by the add-on itself.
+#     WebDAV for TV players (Kodi, VLC, Nova), read-only, the films in the
+#     vault: /webdav/... after an auth subrequest to the add-on with the
+#     client's Basic credentials (a person's own WebDAV password from the
+#     setup page; 401 + challenge otherwise), proxied to Webtor's vault
+#     tree (/token/<webdav token>/webdav/vault/..., the token only in the
+#     add-on's answer, never at the client). A file's 307 to its signed
+#     link is followed here (the player never sees the link, so revoking
+#     the person stops the next request), Range passes through; only GET,
+#     HEAD, PROPFIND and OPTIONS (others 403); Webtor's errors replaced by
+#     plain ones (its HTML pages would echo the token); per-client limit.
 #   - `gateway` (127.0.0.1:`gatewayPort`, only root and the add-on's uid may
 #     dial it, only nginx answers there: ./default.nix's nftables): the
 #     backends' add-on routes with their shared tokens, which only the
@@ -72,6 +82,51 @@ let
     proxy_send_timeout 6h;
     proxy_max_temp_file_size 0;
   '';
+  davGate = ''
+    auth_request /.nuvio-dav-auth;
+    auth_request_set $nuvio_upstream $upstream_http_x_nuvio_upstream;
+    limit_except GET PROPFIND OPTIONS { deny all; }
+    limit_req zone=nuvio_dav burst=200 nodelay;
+  '';
+  # Webtor's error pages are HTML naming the request URI (with the token)
+  davErrors = ''
+    proxy_intercept_errors on;
+    # the file's own errors after the 307 too
+    recursive_error_pages on;
+    error_page 401 = @nuvio-dav-login;
+    error_page 403 405 = @nuvio-dav-readonly;
+    error_page 400 404 409 413 = @nuvio-dav-missing;
+    error_page 500 502 503 504 = @nuvio-dav-down;
+  '';
+  # web-ui's own answers: every other error status too (the file
+  # server's 416 for a bad Range stays its own, in @nuvio-dav-file; 429
+  # stays nginx's own rate-limit answer)
+  davTreeErrors = ''
+    error_page 402 406 407 408 410 411 412 414 415 416 417 418 421 422 423 424 425 426 428 431 451 = @nuvio-dav-missing;
+    error_page 501 505 506 507 508 510 511 = @nuvio-dav-down;
+  '';
+  davError = status: text: extra: {
+    return = "${status} \"${text}\\n\"";
+    extraConfig = extra + ''
+      default_type "text/plain; charset=utf-8";
+      add_header Cache-Control "no-store" always;
+      add_header Referrer-Policy "no-referrer" always;
+      add_header X-Content-Type-Options "nosniff" always;
+    '';
+  };
+  # the WebDAV tree (the films in the vault), at /webdav and /webdav/...
+  davLocation = {
+    proxyPass = "http://${webtorBackend}$nuvio_upstream$nuvio_dav_rest";
+    recommendedProxySettings = false;
+    extraConfig = noTraversal + davGate + clean + hide + davErrors + davTreeErrors + ''
+      error_page 301 302 303 307 308 = @nuvio-dav-file;
+      proxy_hide_header Location;
+      proxy_set_header Host ${webtorHost};
+      proxy_read_timeout 60s;
+      # PROPFIND's XML body (the vhost's 4k is for the add-on)
+      client_max_body_size 16k;
+    '';
+  };
   gate = ''
     auth_request /.nuvio-auth;
     auth_request_set $nuvio_upstream $upstream_http_x_nuvio_upstream;
@@ -101,6 +156,21 @@ in
     limit_req_zone $nuvio_client zone=nuvio_addon:4m rate=10r/s;
     limit_req_zone $nuvio_client zone=nuvio_files:4m rate=40r/s;
     limit_req_zone $server_name zone=nuvio_host:64k rate=400r/s;
+    # WebDAV: listings, the auth answers (guessing) and a player's range
+    # requests while seeking
+    limit_req_zone $nuvio_client zone=nuvio_dav:4m rate=20r/s;
+    # the WebDAV path after /webdav, as sent (still encoded), no query
+    map $request_uri $nuvio_dav_rest {
+      "~^/webdav(?<nuvio_dav_r>/[^?]*)" $nuvio_dav_r;
+      default "/";
+    }
+    # Webtor's 307 for a WebDAV file: its signed link on Webtor's own
+    # file server, absolute on its public name or relative; nothing else
+    # (the path is fetched from the loopback backend, never the host named)
+    map $nuvio_dav_location $nuvio_dav_file {
+      "~^(https?://${lib.escapeRegex webtorHost})?(?<nuvio_dav_f>/torrent-http-proxy/[^#]*)$" $nuvio_dav_f;
+      default "";
+    }
     # the gateway's path without its /webtor or /subs prefix, as sent
     # (still encoded: a rewrite would pass nginx's decoded form)
     map $request_uri $nuvio_gateway_rest {
@@ -155,6 +225,53 @@ in
         proxyPass = "http://unix:${dubSocket}:$nuvio_upstream";
         recommendedProxySettings = false;
         extraConfig = noTraversal + gate + clean + hide + stream;
+      };
+      # WebDAV: the films in the vault, per person (Basic), read-only
+      # /webdav without the slash is the root too (some players do not
+      # follow a 301 on PROPFIND); $nuvio_dav_rest is "/" for it
+      "= /webdav" = davLocation;
+      "^~ /webdav/" = davLocation;
+      # a file: Webtor's signed link, followed here with the player's Range
+      "@nuvio-dav-file" = {
+        recommendedProxySettings = false;
+        extraConfig = ''
+          set $nuvio_dav_location $upstream_http_location;
+          if ($nuvio_dav_file = "") {
+            return 502;
+          }
+          if ($nuvio_dav_file ~ "(%2e|%2f|%5c|%00|/\.\.?(/|$|\?))") {
+            return 502;
+          }
+          proxy_pass http://${webtorBackend}$nuvio_dav_file;
+        '' + clean + hide + stream + davErrors + ''
+          proxy_set_header Host ${webtorHost};
+        '';
+      };
+      # wrong or no credentials: the challenge (players ask for the login)
+      "@nuvio-dav-login" = davError "401" "login needed" ''
+        add_header WWW-Authenticate "Basic realm=\"Dave's films\", charset=\"UTF-8\"" always;
+      '';
+      "@nuvio-dav-readonly" = davError "403" "read-only" "";
+      "@nuvio-dav-missing" = davError "404" "not found" "";
+      "@nuvio-dav-down" = davError "502" "not available" "";
+      "= /dav-auth" = {
+        return = "404 \"not found\\n\"";
+        extraConfig = ''
+          default_type "text/plain; charset=utf-8";
+        '';
+      };
+      "= /.nuvio-dav-auth" = {
+        proxyPass = "http://unix:${addonSocket}:/dav-auth";
+        recommendedProxySettings = false;
+        extraConfig = ''
+          internal;
+          proxy_pass_request_body off;
+          proxy_set_header Content-Length "";
+          proxy_set_header Cookie "";
+          proxy_set_header Authorization $http_authorization;
+          proxy_set_header X-Original-URI "";
+          proxy_set_header X-Real-IP $remote_addr;
+        '';
       };
       # the service's own subrequest route, never from outside
       "= /auth" = {

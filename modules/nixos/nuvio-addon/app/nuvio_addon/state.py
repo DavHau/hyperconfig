@@ -1,11 +1,13 @@
 """Who has an add-on address: /var/lib/nuvio-addon/state.json (0600, the
 service's own), per account a random nonce (the code is derived from it
-and the key, never stored), created / last-used times and a revoked flag.
-Writes go to a temporary file and are renamed into place; last-used times
+and the key, never stored), created / last-used times and a revoked flag;
+with a WebDAV login, `dav` (the keyed hash of its password, never the
+password: core.dav_hash) and its created / last-used times. Writes go to a temporary file and are renamed into place; last-used times
 are kept in memory and flushed at most once a minute."""
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets
@@ -112,8 +114,11 @@ class State:
             if v is None:
                 return
             v["revoked"] = int(time.time())
-            # a later restore gets a new code, never the leaked one
+            # a later restore gets a new code, never the leaked one, and
+            # no WebDAV login (the person makes a new password)
             v["nonce"] = secrets.token_hex(16)
+            for k in ("dav", "dav_created", "dav_used"):
+                v.pop(k, None)
             self._index()
             self.save()
 
@@ -129,6 +134,54 @@ class State:
 
     def listing(self) -> list[dict]:
         return [
-            {"account": a, "created": v.get("created"), "last_used": v.get("last_used"), "revoked": v.get("revoked")}
+            {
+                "account": a,
+                "created": v.get("created"),
+                "last_used": v.get("last_used"),
+                "revoked": v.get("revoked"),
+                "dav": bool(v.get("dav")),
+                "dav_used": v.get("dav_used"),
+            }
             for a, v in sorted(self.accounts.items())
         ]
+
+    # --- WebDAV logins
+    def dav_on(self, account: str) -> bool:
+        v = self.accounts.get(account)
+        return bool(v) and not v.get("revoked") and bool(v.get("dav"))
+
+    def dav_set(self, account: str, digest: str) -> bool:
+        """A new WebDAV password (its keyed hash); the old one stops. Not
+        for a revoked or unknown account."""
+        with self.lock:
+            v = self.accounts.get(account)
+            if v is None or v.get("revoked"):
+                return False
+            v["dav"] = digest
+            # strictly increasing: also part of the page's CSRF token
+            v["dav_created"] = max(int(time.time()), v.get("dav_created", 0) + 1)
+            v.pop("dav_used", None)
+            self.save()
+            return True
+
+    def dav_off(self, account: str) -> None:
+        with self.lock:
+            v = self.accounts.get(account)
+            if v is None or "dav" not in v:
+                return
+            for k in ("dav", "dav_created", "dav_used"):
+                v.pop(k, None)
+            self.save()
+
+    def dav_check(self, account: str, digest: str) -> bool:
+        with self.lock:
+            v = self.accounts.get(account)
+            if not v or v.get("revoked") or not isinstance(v.get("dav"), str):
+                return False
+            if not hmac.compare_digest(v["dav"], digest):
+                return False
+            now = int(time.time())
+            if now - v.get("dav_used", 0) >= 60:
+                v["dav_used"] = now
+                self.dirty = True
+            return True

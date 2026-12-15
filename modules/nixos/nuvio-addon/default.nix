@@ -34,6 +34,15 @@
 #     (../lan-front, which passes the account); admins (`admins`) see all
 #     accounts with their last use and revoke or restore them; each person
 #     can reset their own address.
+#   - WebDAV (TV players without Nuvio: Kodi, VLC, Nova): the films in the
+#     vault, read-only, at https://<host>/webdav/ with HTTP Basic auth: the
+#     user name is the pocket-id account, the password one the person
+#     makes on the setup page (20 characters, ~99 bits, shown once; the
+#     state keeps only its keyed hash). Off until made; the person can
+#     make a new one or switch it off; an admin's revoke drops it. Behind
+#     it Webtor's read-only vault tree (../webtor/web-ui-webdav-vault.patch)
+#     with the shared token of clan var webtor-webdav (scope webdav:read),
+#     which only this service holds.
 #   - Logs: the short host logs no request (codes are in every path), and
 #     nginx answers plain HTTP itself (no separate redirect server).
 {
@@ -224,6 +233,7 @@ in
     clan.core.vars.generators.webtor-stremio.files.token.restartUnits = [ "nuvio-addon.service" ];
     clan.core.vars.generators.subtitle-ai-addon.files.token.restartUnits = [ "nuvio-addon.service" ];
     clan.core.vars.generators.dubbing-addon.files.token.restartUnits = [ "nuvio-addon.service" ];
+    clan.core.vars.generators.webtor-webdav.files.token.restartUnits = [ "nuvio-addon.service" ];
 
     systemd.sockets.nuvio-addon = {
       description = "Nuvio add-on: the short host (nginx only)";
@@ -263,6 +273,7 @@ in
           "webtor-token:${vars.webtor-stremio.files.token.path}"
           "subs-token:${vars.subtitle-ai-addon.files.token.path}"
           "dub-token:${vars.dubbing-addon.files.token.path}"
+          "webdav-token:${vars.webtor-webdav.files.token.path}"
         ];
         StateDirectory = "nuvio-addon";
         StateDirectoryMode = "0700";
