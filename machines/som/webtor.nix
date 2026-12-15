@@ -42,6 +42,9 @@
     dataDataset = "zroot/root/nobackup/webtor-data";
     # the database apart from /storage: a full vault can't stop it
     pgDataset = "zroot/root/webtor-pg";
+    # the vault's films live on bam (vault/webtor over the vault NFS
+    # export; docs/webtor-vault-storage.md), cut over 2026-12-15
+    vaultRemote.enable = true;
     dataQuota = "200G";
     # bitmagnet's and Jackett's Torznab (their LAN fronts on this host's
     # loopback) as the add-on's and Discover's search
