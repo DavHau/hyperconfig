@@ -63,12 +63,23 @@ let
   # afk's omp plus our patches (./afk-omp-patches, the header of each says
   # why), their omp unit tests run at build. afk's wrapper execs its omp by
   # store path: the copy below points it (and lib/omp) at this one.
-  ompPatches = [ ./afk-omp-patches/omp-restore-no-blind-replay.patch ];
+  ompPatches = [
+    ./afk-omp-patches/omp-restore-no-blind-replay.patch
+    ./afk-omp-patches/omp-agent-override-session-model.patch
+  ];
+  # Bundled agents that run on the parent session's own model (Dave), not
+  # modelRoles.smol: `*` = the session's active model (omp-agent-override-
+  # session-model patch). Distro layer, so a user's config.yml still wins.
+  sessionModelAgents = [
+    "scout"
+    "sonic"
+    "librarian"
+  ];
   ompPatched = afkPkgs.omp-patched.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ ompPatches;
     postBuild = (old.postBuild or "") + ''
       echo "afk-omp-patches: unit tests"
-      (cd packages/coding-agent && HOME=$TMPDIR bun test --timeout 60000 test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts test/task/restore.test.ts test/task/restore-revive.test.ts test/task/restore-no-blind-replay.test.ts)
+      (cd packages/coding-agent && HOME=$TMPDIR bun test --timeout 60000 test/agent-session-restore.test.ts test/turn-recovery-replay-unsafe.test.ts test/task/restore.test.ts test/task/restore-revive.test.ts test/task/restore-no-blind-replay.test.ts test/task/agent-override-session-model.test.ts)
     '';
   });
   afkWithDefaultModel =
@@ -90,7 +101,12 @@ let
           for orig in $(grep -oE '/nix/store/[a-z0-9]{32}-distro-config[a-z-]*\.yml' "$f" | sort -u); do
             new=$out/share/afk/$(basename "$orig" | cut -d- -f2-)
             mkdir -p $out/share/afk
-            yq '.modelRoles.default = "${cfg.defaultModel}"' "$orig" > "$new"
+            yq '.modelRoles.default = "${cfg.defaultModel}"${
+              lib.concatMapStrings (a: " | .task.agentModelOverrides.${a} = \"*\"") sessionModelAgents
+            }' "$orig" > "$new"
+            for a in ${lib.concatStringsSep " " sessionModelAgents}; do
+              [ "$(yq ".task.agentModelOverrides.$a" "$new")" = "*" ] || { echo "afk: $a override missing in $new" >&2; exit 1; }
+            done
             substituteInPlace "$f" --replace-fail "$orig" "$new"
             found=$((found + 1))
           done

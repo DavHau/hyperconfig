@@ -1,0 +1,280 @@
+hyperconfig: `task.agentModelOverrides.<agent>: "*"` (or `@default`, `default`,
+`pi/default`, each optionally `:level`) runs that agent on the parent
+session's ACTIVE model, like a session-inherited frontmatter model does.
+
+Why: Dave wants scout, sonic and librarian (frontmatter `model: @smol`) on
+the session's own model. Upstream expands an override `*`/`@default`
+through resolveConfiguredModelPatterns to the CONFIGURED modelRoles.default,
+which differs from the session's model whenever it runs another one
+(`afk --model`, /model switch, resumed session, project role). The
+frontmatter path already falls through to the active model for these
+sentinels (isSessionInheritedAgentPattern); an override now does the same.
+afk.nix sets the three overrides in afk's distro layer (users can override).
+
+What must survive a rebase:
+- model-resolver.ts resolveEffectiveAgentModelSelection: after the request
+  model, a sentinel override (isSessionInheritedModelOverride; NOT @task)
+  resolves to activeModelPattern, else fallbackModelPattern, else the
+  default role (the frontmatter fallback chain), with the override's own
+  `:level` appended if it has one. No level: the agent's frontmatter
+  thinking level applies as before (executor.ts effectiveThinkingLevel),
+  unless the active pattern itself carries a `:level`.
+  role stays undefined (no role routing captured).
+- structured-subagent.ts: a sentinel override is not a pin, so a per-call
+  `model` is not refused ("conflicts with task.agentModelOverrides").
+- test/task/agent-override-session-model.test.ts (run in afk.nix's build).
+
+diff --git a/packages/coding-agent/src/config/model-resolver.ts b/packages/coding-agent/src/config/model-resolver.ts
+index 4ce5589..18f3494 100644
+--- a/packages/coding-agent/src/config/model-resolver.ts
++++ b/packages/coding-agent/src/config/model-resolver.ts
+@@ -1339,6 +1339,45 @@ export interface AgentModelPatternResolutionOptions {
+ 	fallbackModelPattern?: string;
+ }
+ 
++/**
++ * afk: whether a `task.agentModelOverrides` value means "the parent session's
++ * own model": `*`, `default`, `@default` or `pi/default`, optionally with a
++ * `:level`. Such an override runs the agent on the parent's ACTIVE model
++ * instead of expanding to the configured `modelRoles.default` (an own `:level`
++ * is appended; without one the agent's frontmatter thinking level applies),
++ * and it does not count as a pin that refuses a per-call `model`.
++ */
++export function isSessionInheritedModelOverride(value: string | string[] | undefined): boolean {
++	const patterns = normalizeModelPatternList(value);
++	if (patterns.length !== 1) return false;
++	const pattern = patterns[0];
++	const { base } = splitThinkingSuffix(
++		pattern,
++		modelRoleAliasPrefixLength(pattern) ?? -1,
++		MAX_THINKING_SUFFIX_OPTIONS,
++	);
++	return base !== formatModelRoleAlias("task") && base !== `${LEGACY_MODEL_ROLE_ALIAS_PREFIX}task`
++		? isSessionInheritedAgentPattern(base)
++		: false;
++}
++
++function sessionInheritedOverridePatterns(
++	override: string | string[] | undefined,
++	options: AgentModelPatternResolutionOptions,
++): string[] {
++	const { settings, activeModelPattern, fallbackModelPattern } = options;
++	const pattern = normalizeModelPatternList(override)[0];
++	const { level } = splitThinkingSuffix(pattern, modelRoleAliasPrefixLength(pattern) ?? -1, MAX_THINKING_SUFFIX_OPTIONS);
++	// The same chain a session-inherited frontmatter model takes: the parent's
++	// active model, else the session model string, else the default role.
++	const inherited =
++		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
++	const patterns = resolveConfiguredModelPatterns(inherited, settings);
++	// An own `:level` on the override is appended (the last suffix wins);
++	// without one the agent's frontmatter thinking level applies as before.
++	return level ? patterns.map(p => `${p}:${level}`) : patterns;
++}
++
+ interface EffectiveAgentModelSelection {
+ 	source?: string | string[];
+ 	patterns: string[];
+@@ -1354,6 +1393,14 @@ function resolveEffectiveAgentModelSelection(
+ 		return { source: requestModel, patterns: requestPatterns };
+ 	}
+ 
++	// afk: a session-inherit override (`*`, `@default`) follows the parent's
++	// active model like a session-inherited frontmatter model, instead of
++	// expanding to the configured default role.
++	if (isSessionInheritedModelOverride(settingsOverride)) {
++		const inherited = sessionInheritedOverridePatterns(settingsOverride, options);
++		if (inherited.length > 0) return { patterns: inherited };
++	}
++
+ 	const overridePatterns = resolveConfiguredModelPatterns(settingsOverride, settings);
+ 	if (overridePatterns.length > 0) {
+ 		return { source: settingsOverride, patterns: overridePatterns };
+diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
+index 723173f..9d01a82 100644
+--- a/packages/coding-agent/src/task/structured-subagent.ts
++++ b/packages/coding-agent/src/task/structured-subagent.ts
+@@ -12,6 +12,7 @@ import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+ import { modelKind } from "@oh-my-pi/pi-catalog/types";
+ import {
+ 	resolveAgentModelSelection,
++	isSessionInheritedModelOverride,
+ 	resolveConfiguredModelPatterns,
+ 	resolveExplicitModelRole,
+ 	getModelMatchPreferences,
+@@ -578,7 +579,8 @@ export async function resolveEffectiveSubagentPolicy(
+ 					request,
+ 					perCallSelector,
+ 					agent,
+-					Object.hasOwn(agentModelOverrides, agentName),
++					Object.hasOwn(agentModelOverrides, agentName) &&
++						!isSessionInheritedModelOverride(agentModelOverrides[agentName]),
+ 					userTaggedEffort,
+ 					// A multi-upstream or otherwise richer parent route cannot grant a simpler selector.
+ 					parentActiveModel
+diff --git a/packages/coding-agent/test/task/agent-override-session-model.test.ts b/packages/coding-agent/test/task/agent-override-session-model.test.ts
+new file mode 100644
+index 0000000..2ac9428
+--- /dev/null
++++ b/packages/coding-agent/test/task/agent-override-session-model.test.ts
+@@ -0,0 +1,161 @@
++import { afterEach, describe, expect, it, vi } from "bun:test";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import {
++	isSessionInheritedModelOverride,
++	resolveAgentModelPatterns,
++	resolveAgentModelSelection,
++	resolveConfiguredModelPatterns,
++} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
++import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
++import {
++	resolveEffectiveSubagentPolicy,
++	type StructuredSubagentRequest,
++} from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
++import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
++import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
++
++// afk-omp-patches: omp-agent-override-session-model. afk's distro layer sets
++// task.agentModelOverrides.{scout,sonic,librarian} = "*": those agents run on the
++// parent session's ACTIVE model, not modelRoles.smol and not the configured
++// modelRoles.default when the session runs another model.
++
++const roles = {
++	default: "anthropic/claude-opus-5-5:medium",
++	smol: "anthropic/claude-haiku-4-5",
++	slow: "openai/gpt-5.5:high",
++	task: "@default:medium",
++};
++const distroOverrides = { scout: "*", sonic: "*", librarian: "*" };
++const settings = () => Settings.isolated({ modelRoles: roles, "task.agentModelOverrides": distroOverrides });
++const ACTIVE = "p0/qwen";
++
++describe("session-inherit agent model override", () => {
++	it("recognises only the session-inherit sentinels", () => {
++		for (const v of ["*", "*:high", "@default", "@default:low", "default", "pi/default", ["*"]]) {
++			expect(isSessionInheritedModelOverride(v)).toBe(true);
++		}
++		for (const v of [undefined, "", "@smol", "@task", "pi/task", "@slow", "p0/qwen", "anthropic/x:high", ["*", "p0/qwen"]]) {
++			expect(isSessionInheritedModelOverride(v as string | string[] | undefined)).toBe(false);
++		}
++	});
++
++	it.each(["scout", "sonic", "librarian"] as const)("%s runs on the active session model, not smol or the default role", agent => {
++		const s = settings();
++		const sel = resolveAgentModelSelection({
++			settingsOverride: distroOverrides[agent],
++			agentModel: "@smol",
++			settings: s,
++			activeModelPattern: ACTIVE,
++			fallbackModelPattern: "anthropic/claude-opus-5-5",
++		});
++		// No `:level`: the agent's own frontmatter thinking level stays in force.
++		expect(sel).toEqual({ patterns: [ACTIVE], role: undefined });
++	});
++
++	it("keeps the session-inherit frontmatter fallback chain without a live parent model", () => {
++		const s = settings();
++		expect(resolveAgentModelPatterns({ settingsOverride: "*", agentModel: "@smol", settings: s, fallbackModelPattern: "p0/other" })).toEqual(["p0/other"]);
++		expect(resolveAgentModelPatterns({ settingsOverride: "*", agentModel: "@smol", settings: s })).toEqual([roles.default]);
++	});
++
++	it("appends an explicit :level of the override to the active model", () => {
++		expect(
++			resolveAgentModelPatterns({ settingsOverride: "*:high", agentModel: "@smol", settings: settings(), activeModelPattern: ACTIVE }),
++		).toEqual([`${ACTIVE}:high`]);
++		expect(
++			resolveAgentModelPatterns({ settingsOverride: "@default:low", agentModel: "@smol", settings: settings(), activeModelPattern: ACTIVE }),
++		).toEqual([`${ACTIVE}:low`]);
++	});
++
++	it("a non-sentinel override still wins, and a per-call model still beats everything", () => {
++		const s = settings();
++		expect(resolveAgentModelPatterns({ settingsOverride: "openai/gpt-4o", agentModel: "@smol", settings: s, activeModelPattern: ACTIVE })).toEqual(["openai/gpt-4o"]);
++		expect(resolveAgentModelPatterns({ settingsOverride: "@slow", agentModel: "@smol", settings: s, activeModelPattern: ACTIVE })).toEqual([roles.slow]);
++		expect(resolveAgentModelPatterns({ requestModel: "openai/gpt-4o", settingsOverride: "*", agentModel: "@smol", settings: s, activeModelPattern: ACTIVE })).toEqual(["openai/gpt-4o"]);
++	});
++
++	it("leaves agents without an override and the smol chores unchanged", () => {
++		const s = settings();
++		const base = Settings.isolated({ modelRoles: roles });
++		// reviewer (@slow), task (@task), designer (@designer), sonic-like @smol without override:
++		// identical to a config without the distro overrides.
++		for (const agentModel of ["@slow", "@task", "@designer", "@smol"]) {
++			expect(resolveAgentModelPatterns({ agentModel, settings: s, activeModelPattern: ACTIVE })).toEqual(
++				resolveAgentModelPatterns({ agentModel, settings: base, activeModelPattern: ACTIVE }),
++			);
++		}
++		expect(resolveAgentModelPatterns({ agentModel: "@slow", settings: s, activeModelPattern: ACTIVE })).toEqual([roles.slow]);
++		expect(resolveAgentModelPatterns({ agentModel: "@smol", settings: s, activeModelPattern: ACTIVE })).toEqual([roles.smol]);
++		// tiny/memory/title chores resolve through smol, untouched by agentModelOverrides.
++		for (const role of ["@smol", "@tiny", "@memory"]) {
++			expect(resolveConfiguredModelPatterns(role, s)).toEqual([roles.smol]);
++		}
++	});
++});
++
++describe("per-call model with a session-inherit override", () => {
++	const target = createMockModel({ id: "target" });
++	const AGENT: AgentDefinition = {
++		name: "scout",
++		description: "scout",
++		systemPrompt: "Scout.",
++		source: "bundled",
++		model: ["@smol"],
++		tools: ["read"],
++	};
++	function session(overrides: Record<string, unknown>): ToolSession {
++		return {
++			cwd: "/tmp",
++			hasUI: false,
++			settings: Settings.isolated({
++				"task.isolation.enabled": false,
++				"task.maxRecursionDepth": 2,
++				"task.perCallModel": "on",
++				modelRoles: { review: "mock/target", smol: "mock/smol" },
++				...overrides,
++			}),
++			getSessionFile: () => null,
++			getSessionSpawns: () => "*",
++			getSessionAgents: () => [],
++			getPlanModeState: () => undefined,
++			getActiveModelString: () => "mock/parent",
++			modelRegistry: {
++				getAll: () => [target],
++				getAvailable: () => [target],
++				isBackgroundRefreshPending: () => false,
++			},
++		} as unknown as ToolSession;
++	}
++	const request = (s: ToolSession, perCallModel?: string): StructuredSubagentRequest => ({
++		session: s,
++		invocationKind: "task",
++		assignment: "Look.",
++		agent: "scout",
++		...(perCallModel ? { perCallModel } : {}),
++	});
++	afterEach(() => vi.restoreAllMocks());
++
++	it("spawns on the parent's model without a per-call model", async () => {
++		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
++		const policy = await resolveEffectiveSubagentPolicy(request(session({ "task.agentModelOverrides": { scout: "*" } })));
++		expect(policy.modelOverride).toEqual(["mock/parent"]);
++	});
++
++	it("accepts an approved per-call model (no conflict with the sentinel)", async () => {
++		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
++		const policy = await resolveEffectiveSubagentPolicy(
++			request(session({ "task.agentModelOverrides": { scout: "*" } }), "mock/target:high"),
++		);
++		expect(policy.modelOverride).toEqual(["mock/target:high"]);
++	});
++
++	it("still refuses a per-call model against a real pin", async () => {
++		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
++		await expect(
++			resolveEffectiveSubagentPolicy(
++				request(session({ "task.agentModelOverrides": { scout: "mock/target" } }), "mock/target"),
++			),
++		).rejects.toThrow(/conflicts with task\.agentModelOverrides/);
++	});
++});

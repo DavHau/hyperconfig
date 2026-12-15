@@ -8,6 +8,15 @@
     (`afkWithDefaultModel`, yq over both distro-config*.yml). User
     config.yml and `/model` override it. Not settable from a preHook
     (afk's wrapper exports OMP_DISTRO_CONFIG after it).
+  - Same distro layer: `task.agentModelOverrides.{scout,sonic,librarian}
+    = "*"` (`sessionModelAgents` in afk.nix, Dave): these agents run on the
+    parent session's ACTIVE model, not `modelRoles.smol`; their own
+    frontmatter thinking level stays. Needs our omp patch
+    `afk-omp-patches/omp-agent-override-session-model.patch` (unpatched omp
+    expands `*` to the configured default role). Never repoint
+    `modelRoles.smol` for this: tiny/memory/title chores use it.
+  - `afk-omp-patches/*.patch`: our omp patches (header = why), unit tests
+    run in the build (`ompPatched` in afk.nix).
   - `hyper.afk.pinnedSettings`: omp overlay via `PI_CONFIG_FILES`, ABOVE
     the user's config.yml (forced; spaces turn web tools off with it).
   - `hyper.afk.extraSkills.<name> = ./dir`: skill dirs linked into
