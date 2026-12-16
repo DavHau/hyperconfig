@@ -96,7 +96,7 @@ report() {
   for id in $ids; do
     text=$(q "select content from messages where id = $id") || return 1
     if printf '%s\n' "$text" | grep -v -e '^[[:space:]]*$' | tail -n 1 |
-      grep -qxE '@verdictTag@: [a-z-]+'; then
+      grep -qxE '@verdictTag@: [a-z-]+( .*)?'; then
       printf '%s\n' "$text"
       return 0
     fi

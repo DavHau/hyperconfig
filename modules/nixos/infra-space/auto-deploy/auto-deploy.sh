@@ -343,7 +343,10 @@ while :; do
   [ "$(date +%s)" -lt "$((end + 600))" ] || { echo "no Tang peer ($tang) answers: not rebooting; the boot entry waits for the next deploy"; exit 1; }
   sleep 1
 done'
-systemd-run --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
+# --expand-environment=no: systemd-run would otherwise expand the
+# script's ${...} itself (2026-12-16: "${tang// /}" became empty, so the
+# Tang re-check was skipped, and "${u%.service}" dropped borg unit names)
+systemd-run --expand-environment=no --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
 EOF
       if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it)"; exit 0; fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')

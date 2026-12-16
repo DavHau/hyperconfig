@@ -891,6 +891,13 @@ class Registry(unittest.TestCase):
         # no verdict, no lock holder: crashed
         self.assertIn("hygiene-report failed in its last run", text)
         self.assertFalse(decision.job_failed(jobs[0]["logDir"], "CVE-WATCH", ["quiet"], at + timedelta(days=2)))
+        # a reason after the verdict word is still that verdict
+        with open(os.path.join(jobs[0]["logDir"], "2026-11-14T2000Z.log"), "w") as f:
+            f.write("report\nCVE-WATCH: quiet (nothing new)\nsession_id: x\n")
+        self.assertFalse(decision.job_failed(jobs[0]["logDir"], "CVE-WATCH", ["quiet"], at))
+        with open(os.path.join(jobs[0]["logDir"], "2026-11-14T2000Z.log"), "w") as f:
+            f.write("report\nCVE-WATCH: quietly failed\nsession_id: x\n")
+        self.assertTrue(decision.job_failed(jobs[0]["logDir"], "CVE-WATCH", ["quiet"], at))
 
     def test_settled_failures_said_once(self):
         at = datetime(2026, 11, 15, 2, 0, tzinfo=timezone.utc)

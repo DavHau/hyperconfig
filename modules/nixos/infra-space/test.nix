@@ -895,6 +895,8 @@ pkgs.testers.runNixOSTest {
           # -Q's trailing `session_id:` line aside)
           for text, ok in [("x\\nNIXPKGS-BUMP: merged\\n\\nsession_id: 20261110_013000_abc\\n", True),
                            ("NIXPKGS-BUMP: unchanged\\n", True),
+                           ("NIXPKGS-BUMP: merged (one reason)\\nsession_id: x\\n", True),
+                           ("NIXPKGS-BUMP: mergedx\\n", False),
                            ("NIXPKGS-BUMP: failed\\nsession_id: x\\n", False),
                            ("NIXPKGS-BUMP: merged\\nmore\\nsession_id: x\\n", False),
                            ("NIXPKGS-BUMP: merged\\nsession_id: x y\\n", False),

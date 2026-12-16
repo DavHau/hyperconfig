@@ -24,7 +24,8 @@
                  (the earlier one hangs), the unit fails, so the brief and
                  OnFailure= say so. The bump's: an earlier run's turn still
                  in the gateway
-    verdictTag   the report's last line is `<verdictTag>: <word>`
+    verdictTag   the report's last line is `<verdictTag>: <word>`, maybe
+                 followed by a space and a reason
     okVerdicts   words that count as a good run (anything else fails)
     quietVerdicts  good words that mean "nothing to tell Dave": the run's
                  session is archived (hidden from the dashboard's list,
@@ -130,6 +131,15 @@ let
       "${name} failed on $(${tz} date '+%F %H:%M'), see ''${log:-${logDir}} in infra-space"
   '';
 
+  # `<tag>: <word>`, alone or followed by a space and a reason: the
+  # skills' reports add one ("CVE-WATCH: acted (Firefox ... left
+  # unpatched)", 2026-12-16), and that good run was judged failed.
+  verdictCase =
+    words:
+    lib.concatMapStringsSep " | " (
+      v: "${lib.escapeShellArg "${verdictTag}: ${v}"} | ${lib.escapeShellArg "${verdictTag}: ${v} "}*"
+    ) words;
+
   verdict = pkgs.writeShellApplication {
     name = "${name}-verdict";
     runtimeInputs = [
@@ -141,7 +151,7 @@ let
       last=$(grep -v -e '^[[:space:]]*$' -e '^session_id: [^ ]*$' "$1" | tail -n 1 || true)
       echo "''${last:-none}"
       case "$last" in
-        ${lib.concatMapStringsSep " | " (v: lib.escapeShellArg "${verdictTag}: ${v}") okVerdicts}) exit 0 ;;
+        ${verdictCase okVerdicts}) exit 0 ;;
       esac
       exit 1
     '';
@@ -200,7 +210,7 @@ let
         (builtins.readFile ./agent-job-follow.sh);
   };
 
-  quietCase = lib.concatMapStringsSep " | " (v: lib.escapeShellArg "${verdictTag}: ${v}") quietVerdicts;
+  quietCase = verdictCase quietVerdicts;
 
   waitLocks = lib.concatMapStrings (l: ''
     # wait for ${l}'s holder to finish; hold nothing

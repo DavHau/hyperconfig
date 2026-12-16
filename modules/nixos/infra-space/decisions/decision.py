@@ -843,7 +843,7 @@ def job_failed(log_dir, tag, ok, at=None):
     except OSError:
         return False
     lines = [x.strip() for x in tail.splitlines() if x.strip() and not re.fullmatch(r"session_id: \S*", x.strip())]
-    if lines and lines[-1] in {f"{tag}: {v}" for v in ok}:
+    if lines and any(lines[-1] == f"{tag}: {v}" or lines[-1].startswith(f"{tag}: {v} ") for v in ok):
         return False
     if lines and lines[-1].startswith(f"{tag}: "):
         return True
