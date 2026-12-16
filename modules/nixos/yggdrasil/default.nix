@@ -26,7 +26,9 @@
 #     place in the spanning tree and lookups still pass through it.
 #   - ./yggdrasil-no-transit.patch: config key `NoTransit` ->
 #     core.NoTransit -> iwn.WithNoTransit, logged at start.
-#   Both apply with --fuzz=0: upstream drift fails the build (so does
+#   - ./ironwood-resume.patch (router._handleResponse): fresh tree
+#     coordinates after a laptop's resume, see "Resume" below.
+#   All apply with --fuzz=0: upstream drift fails the build (so does
 #   ./yggdrasil-peer-timeout.patch, below).
 #
 # What ironwood does around a no-transit node (read from its source,
@@ -77,6 +79,30 @@
 # neighbours only the smaller key calls at once, the other after 30 s
 # of beacons without a peering (one-way beacons, a failing call, an
 # unpatched neighbour). Static peers: ./peers.nix.
+#
+# Resume (./ironwood-resume.patch, checked in ./test-resume.nix): after
+# amy woke from a suspend, the mesh could not reach her for 5-8 min
+# although her peerings were back within a minute. A node's tree
+# coordinates are the ports its ancestors gave it; its parent allocates
+# the port (lowest free index) per peering node and frees it when the
+# last peering to that node drops. During the suspend the parent drops
+# the laptop, and another node may take its port. On resume a new
+# peering to the parent comes up while a zombie one (TCP not yet timed
+# out, 15 s peer timeout) still exists, so the router never sees the
+# parent leave: it re-sends its stored sig request, the parent answers
+# with the NEW port, and upstream drops that answer because one (with
+# the old port) is already stored. The laptop keeps announcing the dead
+# port, every node routes its traffic there (a blackhole, or to the
+# node now holding the port), and its path lookups carry the wrong
+# return coordinates, until the self-info refresh, a 4 min Go timer on
+# the monotonic clock (which stood still in the suspend), re-signs
+# from the stored stale answer, and the refresh after that from the
+# fresh one: two cycles, measured 477 s in the VM test. Patched: an
+# answer to the current request whose port differs from the stored one
+# replaces it, and an answer from our parent whose port differs from
+# our own info schedules the refresh at the next 1 s maintenance (seq
+# +1, as the timer would). Nothing changes on the wire; a mixed fleet
+# is fine (only the laptop's own router decides its coordinates).
 #
 # Transport (measured 2026-11-28 in VMs, two nodes, one link, this
 # package; idle = tcpdump bytes on the link per peering at rest, both
@@ -152,6 +178,8 @@ in
         chmod -R u+w vendor/github.com/Arceliar/ironwood
         patch -p1 --fuzz=0 --forward -d vendor/github.com/Arceliar/ironwood \
           < ${./ironwood-no-transit.patch}
+        patch -p1 --fuzz=0 --forward -d vendor/github.com/Arceliar/ironwood \
+          < ${./ironwood-resume.patch}
       '';
     });
     services.yggdrasil.settings = lib.mkMerge [

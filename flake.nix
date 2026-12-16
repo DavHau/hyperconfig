@@ -367,6 +367,10 @@
           yggdrasil-peer-timeout = import ./modules/nixos/yggdrasil/test-peer-timeout.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # Patched yggdrasil: a laptop reaches the mesh right after a resume.
+          yggdrasil-resume = import ./modules/nixos/yggdrasil/test-resume.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # Patched yggdrasil: one peering per neighbour and underlay.
           yggdrasil-one-peering = import ./modules/nixos/yggdrasil/test-one-peering.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

@@ -1,0 +1,25 @@
+diff -ru a/network/router.go b/network/router.go
+--- a/network/router.go
++++ b/network/router.go
+@@ -438,6 +438,21 @@
+ 		r.resSeqs[p.key] = r.resSeqCtr
+ 		r.responses[p.key] = *res
+ 		//r._fix() // This could become our new parent
++	} else if old := r.responses[p.key]; isIn && r.requests[p.key] == res.routerSigReq && old.port != res.port {
++		// hyperconfig: a new peering to a node we still hold a peering to
++		// (a laptop's resume: the old one is not timed out yet) re-sends
++		// the same request, and the node now answers with another port:
++		// it dropped us meanwhile and gave us a new one. Keep the fresh
++		// answer, the stored one names a dead port.
++		r.responses[p.key] = *res
++	}
++	if self := r.infos[r.core.crypto.publicKey]; self.parent == p.key && self.port != res.port && r.requests[p.key] == res.routerSigReq {
++		// hyperconfig: our parent now has us on another port than our own
++		// info says, so every node routes our traffic to the wrong place.
++		// Re-sign our info at the next maintenance (as the refresh timer
++		// would, up to 4 min later: a timer on the monotonic clock, which
++		// stood still during a suspend) instead of announcing a dead port.
++		r.refresh = true
+ 	}
+ 	if _, isIn := r.responded[p]; !isIn && r.requests[p.key] == res.routerSigReq {
+ 		r.responded[p] = struct{}{}
