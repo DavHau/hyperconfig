@@ -124,6 +124,9 @@ let
       bootCounting = cfg.bootCounting.enable;
       bootTries = cfg.bootCounting.tries;
       bootRequireGateway = cfg.bootHealth.requireGateway;
+      bootRequireReach = cfg.bootHealth.requireReach;
+      bootCoreUnits = cfg.bootHealth.coreUnits;
+      bootUpstreamWait = cfg.bootHealth.upstreamWait;
       bootHealthTimeout = cfg.bootHealth.timeout;
       bootHealthInterval = cfg.bootHealth.interval;
       bootTangPeers = cfg.bootHealth.tangPeers;
@@ -163,6 +166,7 @@ in
     ./deploy-guard.nix
     ./emergency.nix
     ./hardware-watchdog.nix
+    ./verify-closure.nix
     ./watchdog.nix
   ];
 

@@ -446,6 +446,13 @@
           self-heal-boot-counting = import ./modules/nixos/self-heal/boot-counting-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # The boot gate needs real reachability (core units, mesh, an
+          # anchor): a generation with broken D-Bus falls back to the last
+          # blessed one; a corrupt closure gets no boot entry; a roaming
+          # laptop offline is still blessed.
+          self-heal-boot-reach = import ./modules/nixos/self-heal/reach-gate-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # The runtime watchdog: no action on an upstream outage, staged
           # repair and one reboot on a local fault, the seat warning, the tang
           # peer gate, report-only laptops.

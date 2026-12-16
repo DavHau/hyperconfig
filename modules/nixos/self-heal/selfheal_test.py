@@ -5,6 +5,7 @@ selfheal.py next to this file. No root, no network: query_peer and the
 clocks are stubbed, state lives in a temporary directory.
 """
 
+import io
 import json
 import os
 import tempfile
@@ -340,6 +341,270 @@ class Decide(unittest.TestCase):
         self.assertIsNone(self.decide(self.up))
         sh.peer_refresh()
         self.assertFalse(os.path.exists(sh.peer_seen_path()))
+
+
+class BootGate(unittest.TestCase):
+    """The boot gate's reachability items and decisions (part 3), with the
+    probes stubbed: health("boot"), check_reach, upstream_boot,
+    boot_peer_override, pin_running_default."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        os.makedirs(os.path.join(d, "boot", "loader", "entries"))
+        sh.CFG.clear()
+        sh.CFG.update({
+            "stateDir": os.path.join(d, "state"), "metricsDir": os.path.join(d, "run"),
+            "hostName": "vit", "sshUnit": "sshd.service", "sshPorts": [22],
+            "meshUnits": ["yggdrasil.service"], "anchors": ["a1", "a2"], "anchorsPublic": ["p1"],
+            "internetProbes": ["i1"], "roaming": False, "unattendedReboot": True,
+            "bootCounting": True, "bootTries": 2, "bootRequireGateway": False, "bootRequireReach": True,
+            "bootCoreUnits": ["dbus.service", "systemd-logind.service", "NetworkManager.service"],
+            "bootMountPoint": os.path.join(d, "boot"), "bootTangPeers": [],
+            "watchdog": {"tangPeer": "som", "peerSeenWindow": 3600},
+        })
+        os.makedirs(sh.CFG["stateDir"])
+        self.units = {u: True for u in sh.CFG["bootCoreUnits"] + ["sshd.service", "yggdrasil.service"]}
+        self.anchors = set()
+        self.inet = False
+        self.gws = [("192.168.8.1", "wlo1")]
+        self.boot = "boot-now"
+        self.patches = [
+            mock.patch.object(sh, "unit_active", lambda u: self.units.get(u, False)),
+            mock.patch.object(sh, "listening_ports", lambda: {22} if self.units["sshd.service"] else set()),
+            mock.patch.object(sh, "reachable", lambda a, **kw: ["tcp"] if a in self.anchors else []),
+            mock.patch.object(sh, "reachable_set", lambda addrs, **kw: [a for a in addrs if (a in self.anchors) or (a.startswith("i") and self.inet)]),
+            mock.patch.object(sh, "default_gateways", lambda: self.gws),
+            mock.patch.object(sh, "gateway_answers", lambda g, d: True),
+            mock.patch.object(sh, "boot_id", lambda: self.boot),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def items(self):
+        h = sh.health("boot")
+        return h["healthy"], {i["name"]: i["ok"] for i in h["items"]}, h
+
+    def test_healthy_needs_anchor(self):
+        ok, items, _ = self.items()
+        self.assertFalse(ok)
+        self.assertFalse(items["reach"])
+        self.anchors = {"a2"}
+        ok, items, _ = self.items()
+        self.assertTrue(ok, items)
+
+    def test_broken_dbus_is_unhealthy_even_with_anchors(self):
+        # the 2026-12-16 generation: sshd up, D-Bus and NetworkManager down
+        self.anchors = {"a1"}
+        self.units["dbus.service"] = False
+        self.units["NetworkManager.service"] = False
+        ok, items, h = self.items()
+        self.assertFalse(ok)
+        self.assertFalse(items["unit:dbus.service"])
+        with mock.patch.object(sh, "unit_failed", lambda u: u == "dbus.service"):
+            self.assertTrue(sh.own_units_failed(h))
+        # merely inactive (still starting), not failed: no override
+        with mock.patch.object(sh, "unit_failed", lambda u: False):
+            self.assertFalse(sh.own_units_failed(h))
+
+    def test_mesh_daemon_down_is_unhealthy(self):
+        self.anchors = {"a1"}
+        self.units["yggdrasil.service"] = False
+        self.assertFalse(self.items()[0])
+
+    def test_seen_from_outside_counts(self):
+        sh.record_seen("selfheal confirm over ssh from 200::1")
+        ok, items, _ = self.items()
+        self.assertTrue(ok, items)
+        # a token from an earlier boot does not
+        self.boot = "boot-later"
+        self.assertFalse(self.items()[0])
+
+    def test_loopback_ssh_is_not_outside(self):
+        sh_own = mock.patch.object(sh, "own_addresses", lambda: {"192.168.8.112"})
+        sh_own.start()
+        self.addCleanup(sh_own.stop)
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.168.8.112 4000 192.168.8.112 22"}):
+            sh.record_seen_from_ssh("selfheal confirm")
+        self.assertFalse(self.items()[0])
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "::1 4000 ::1 22"}):
+            sh.record_seen_from_ssh("selfheal confirm")
+        self.assertFalse(self.items()[0])
+        with mock.patch.dict(os.environ, {"SSH_CONNECTION": "200:1b7::1 4000 200::2 22"}):
+            sh.record_seen_from_ssh("selfheal confirm")
+        self.assertTrue(self.items()[0])
+
+    def test_reach_off_is_old_gate(self):
+        sh.CFG["bootRequireReach"] = False
+        ok, items, _ = self.items()
+        self.assertTrue(ok)
+        self.assertNotIn("reach", items)
+
+    def test_roaming_offline_blessed(self):
+        sh.CFG["roaming"] = True
+        self.gws = []
+        self.assertTrue(self.items()[0])
+        # an uplink but no internet (captive portal): still fine
+        self.gws = [("10.0.0.1", "wlan0")]
+        self.assertTrue(self.items()[0])
+        # internet up while no anchor answers: the overlays are broken
+        self.inet = True
+        ok, items, _ = self.items()
+        self.assertFalse(ok)
+        self.anchors = {"a1"}
+        self.assertTrue(self.items()[0])
+
+    def test_roaming_still_needs_core_units(self):
+        sh.CFG["roaming"] = True
+        self.gws = []
+        self.units["dbus.service"] = False
+        self.assertFalse(self.items()[0])
+
+    def test_upstream_outage_detected(self):
+        # gateway answers, internet and public anchors silent, only reach fails
+        _, _, h = self.items()
+        self.assertTrue(sh.upstream_boot(h))
+        # internet up, anchors silent on their public addresses too: the
+        # anchors are down = upstream (as upstream_only)
+        self.inet = True
+        self.assertTrue(sh.upstream_boot(h))
+        self.anchors = {"p1"}  # internet up and the public address answers: our overlays are broken
+        _, _, h = self.items()
+        self.assertFalse(sh.upstream_boot(h))
+
+    def test_upstream_not_when_units_down(self):
+        self.units["NetworkManager.service"] = False
+        _, _, h = self.items()
+        self.assertFalse(sh.upstream_boot(h))
+
+    def write_seen(self, seconds_before_boot):
+        up = 300.0
+        d = os.path.join(sh.CFG["stateDir"], "watchdog")
+        os.makedirs(d, exist_ok=True)
+        boot_wall = 1_000_000 - up
+        with open(os.path.join(d, "peer-seen.json"), "w") as f:
+            json.dump({"at": boot_wall - seconds_before_boot, "bootId": "boot-before", "uptime": 5000}, f)
+        return up
+
+    def peer_override(self, seconds_before_boot=None):
+        up = self.write_seen(seconds_before_boot) if seconds_before_boot is not None else 300.0
+        real_open = open
+
+        def fake_open(p, *a, **kw):
+            if p == "/proc/uptime":
+                return io.StringIO(f"{up} 0")
+            return real_open(p, *a, **kw)
+        with mock.patch.object(sh, "now", lambda: 1_000_000), mock.patch("builtins.open", fake_open):
+            return sh.boot_peer_override()
+
+    def test_peer_override_recent_sighting(self):
+        allowed, why = self.peer_override(10 * 60)
+        self.assertTrue(allowed, why)
+
+    def test_peer_override_old_sighting(self):
+        allowed, why = self.peer_override(3 * H)
+        self.assertFalse(allowed, why)
+
+    def test_peer_override_no_record(self):
+        allowed, _ = self.peer_override(None)
+        self.assertFalse(allowed)
+
+    def test_blocker_tang_override(self):
+        sh.CFG["bootTangPeers"] = [{"address": "fe80::1", "dev": "wlo1"}]
+        with mock.patch.object(sh, "tcp_answers", lambda *a, **k: False), \
+             mock.patch.object(sh, "hold", lambda: None), \
+             mock.patch.object(sh, "switch_running", lambda: None):
+            c = ("nixos-x.conf", 1, 1)
+            self.assertTrue(sh.boot_reboot_blocker(c, "indeterminate").startswith(sh.NO_TANG_PEER))
+            self.assertIsNone(sh.boot_reboot_blocker(c, "indeterminate", tang_override=True))
+            # the override lifts the Tang rule only: tries cap, blessed, laptops still win
+            self.assertIsNotNone(sh.boot_reboot_blocker(("nixos-x.conf", 0, 3), "dirty", tang_override=True))
+            self.assertIsNotNone(sh.boot_reboot_blocker(c, "good", tang_override=True))
+            sh.CFG["unattendedReboot"] = False
+            self.assertIsNotNone(sh.boot_reboot_blocker(c, "indeterminate", tang_override=True))
+
+    def efivars(self, values):
+        d = os.path.join(self.tmp.name, "efivars")
+        os.makedirs(d, exist_ok=True)
+        for k, v in values.items():
+            with open(os.path.join(d, f"{k}-{sh.LOADER_GUID}"), "wb") as f:
+                f.write(b"\x07\0\0\0" + (v + "\0").encode("utf-16-le"))
+        return mock.patch.object(sh, "LOADER_VARS", d)
+
+    def entry(self, name):
+        open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", name), "w").close()
+
+    def run_pin(self, efi, status, after_bless=False):
+        calls = []
+        with self.efivars(efi), \
+             mock.patch.object(sh, "bless_status", lambda: status), \
+             mock.patch.object(sh, "run", lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=0, stderr="")):
+            sh.pin_running_default(after_bless=after_bless)
+        return calls
+
+    def test_pin_running_default_first_rollout(self):
+        self.entry("nixos-old.conf")
+        self.entry("nixos-new+2.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf"}, "clean"),
+                         [["bootctl", "set-default", "nixos-old.conf"]])
+
+    def test_pin_not_on_unblessed_boot(self):
+        self.entry("nixos-new+1-1.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-new.conf"}, "indeterminate"), [])
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-new.conf"}, "indeterminate", True), [])
+
+    def test_pin_never_names_a_counted_file(self):
+        # bless status good but the rename did not happen (crash before
+        # systemd-bless-boot): the default must not point at a counted file
+        self.entry("nixos-new+1-1.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-new.conf"}, "good", True), [])
+
+    def test_pin_keeps_existing_default(self):
+        self.entry("nixos-old.conf")
+        self.entry("nixos-older.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": "nixos-older.conf"}, "good"), [])
+
+    def test_after_bless_moves_default(self):
+        self.entry("nixos-new.conf")
+        self.entry("nixos-older.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-new.conf", "LoaderEntryDefault": "nixos-older.conf"}, "good", True),
+                         [["bootctl", "set-default", "nixos-new.conf"]])
+
+    def test_pin_replaces_default_whose_entry_is_gone(self):
+        self.entry("nixos-old.conf")
+        self.assertEqual(self.run_pin({"LoaderEntrySelected": "nixos-old.conf", "LoaderEntryDefault": "nixos-gc.conf"}, "good"),
+                         [["bootctl", "set-default", "nixos-old.conf"]])
+
+    def test_profile_entry_both_version_formats(self):
+        d = os.path.join(self.tmp.name, "prof")
+        os.makedirs(d)
+        top = os.path.join(self.tmp.name, "sys")
+        os.makedirs(top)
+        os.symlink(top, os.path.join(d, "system-7-link"))
+        os.symlink("system-7-link", os.path.join(d, "system"))
+        for name, ver in (("nixos-new+1-1.conf", "version 7"), ("nixos-old.conf", "version Generation 6 x")):
+            with open(os.path.join(sh.CFG["bootMountPoint"], "loader", "entries", name), "w") as f:
+                f.write(f"title t\n{ver}\noptions init={top}/init quiet\n")
+        real_readlink, real_realpath = os.readlink, sh.realpath
+        with mock.patch.object(sh.os, "readlink", lambda p: real_readlink(os.path.join(d, "system")) if p == "/nix/var/nix/profiles/system" else real_readlink(p)), \
+             mock.patch.object(sh, "realpath", lambda p: top if p == "/nix/var/nix/profiles/system" else real_realpath(p)):
+            pe = sh.profile_entry()
+        self.assertIsNotNone(pe)
+        self.assertTrue(pe[0].endswith("nixos-new+1-1.conf"), pe)
+        self.assertEqual(pe[1], ("nixos-new.conf", 1, 1))
+
+    def test_bless_itself_never_sets_default(self):
+        calls = []
+        os.makedirs(sh.CFG["metricsDir"], exist_ok=True)
+        with self.efivars({}), \
+             mock.patch.object(sh, "run", lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=0, stderr="")):
+            sh.bless(("nixos-new.conf", 1, 1))
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

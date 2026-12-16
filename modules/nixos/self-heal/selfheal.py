@@ -302,17 +302,99 @@ def health(level):
     """deploy: what we need to get in (sshd, mesh daemons, a mesh anchor).
     local: this machine's own side only (sshd, link, gateway), so an
     upstream outage never looks like a local fault.
-    boot: the boot counting gate (./boot-counting.nix): local, minus link
-    and gateway where `bootRequireGateway` is off (laptops boot offline)."""
+    boot: the boot gate (./boot-counting.nix): sshd, the core units
+    (D-Bus, logind, NetworkManager/networkd where enabled), and with
+    `bootRequireReach` the mesh daemons plus reachability (`reach`: an
+    anchor answers, or someone reached us from outside this boot; roaming
+    laptops without any uplink or internet pass); plus link and gateway
+    where `bootRequireGateway` is on."""
     items = []
     check_sshd(items)
     if level == "deploy":
         check_mesh(items)
         check_anchors(items)
-    elif level == "local" or CFG.get("bootRequireGateway", True):
+        return {"level": level, "healthy": all(i["ok"] for i in items), "items": items}
+    if level == "boot":
+        check_units(items, CFG.get("bootCoreUnits", []))
+        if CFG.get("bootRequireReach"):
+            check_mesh(items)
+            check_reach(items)
+    if level == "local" or CFG.get("bootRequireGateway", True):
         check_link(items)
         check_gateway(items)
     return {"level": level, "healthy": all(i["ok"] for i in items), "items": items}
+
+
+def check_units(items, units):
+    for unit in units:
+        ok = unit_active(unit)
+        items.append({"name": f"unit:{unit}", "ok": ok, "detail": "active" if ok else "not active"})
+
+
+SEEN = "seen.json"
+
+
+def record_seen(by):
+    """Someone reached this boot from outside (`selfheal confirm` over ssh
+    from a deploy, the Tang peer's peer-info): the boot gate counts it as
+    reachable. Per boot (/run, plus the boot id)."""
+    try:
+        os.makedirs(CFG["metricsDir"], exist_ok=True)
+        write_atomic(os.path.join(CFG["metricsDir"], SEEN),
+                     json.dumps({"bootId": boot_id(), "by": by, "time": iso(now())}) + "\n")
+    except OSError as e:
+        log(f"cannot record the outside sighting: {e}")
+
+
+def record_seen_from_ssh(what):
+    """record_seen for a command run over ssh from another machine; a
+    loopback login (ssh to localhost) proves nothing."""
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if not conn:
+        return
+    src = conn[0].split("%")[0]
+    if src in ("::1", "127.0.0.1") or src.startswith("127.") or src.startswith("::ffff:127."):
+        return
+    # our own address (som's containers ssh in over br0 with som's
+    # addresses as the route): not from outside either
+    try:
+        if src in own_addresses():
+            return
+    except Exception:  # noqa: BLE001 -- never break confirm/peer-info
+        return
+    record_seen(f"{what} over ssh from {src}")
+
+
+def seen_this_boot():
+    s = read_json(os.path.join(CFG["metricsDir"], SEEN))
+    return s if s and s.get("bootId") == boot_id() else None
+
+
+def check_reach(items):
+    """Reachable for real: an anchor answers over an overlay, or this boot
+    was reached from outside. Roaming laptops: no default route at all, or
+    no internet (train, captive portal) passes; internet up while no anchor
+    answers fails (the new system broke the overlays)."""
+    s = seen_this_boot()
+    if s:
+        items.append({"name": "reach", "ok": True, "detail": f"reached from outside ({s.get('by')})"})
+        return
+    sub = []
+    check_anchors(sub)
+    a = sub[0]
+    if a["ok"]:
+        items.append({"name": "reach", "ok": True, "detail": f"anchors: {a['detail']}"})
+        return
+    if CFG.get("roaming"):
+        if not default_gateways():
+            items.append({"name": "reach", "ok": True, "detail": "offline (roaming, no uplink)"})
+            return
+        if not reachable_set(CFG.get("internetProbes", []), port=443):
+            items.append({"name": "reach", "ok": True, "detail": "no internet (roaming: offline or captive portal)"})
+            return
+        items.append({"name": "reach", "ok": False, "detail": f"internet up, but anchors: {a['detail']}"})
+        return
+    items.append({"name": "reach", "ok": False, "detail": f"anchors: {a['detail']}, not reached from outside"})
 
 
 def failing(h):
@@ -555,12 +637,21 @@ def cmd_pre_switch(args):
         print(block_line(fl), file=sys.stderr)
         return BLOCKED_EXIT
     if action != "switch":
+        if action == "boot":
+            try:
+                pin_running_default()
+            except Exception as e:  # noqa: BLE001 -- never block a deploy on our bug
+                event("boot-default-failed", error=str(e))
         return 0
     if CFG.get("bootCounting") and realpath(args.toplevel) == realpath("/nix/var/nix/profiles/system"):
         try:
             retry_profile_entry()
         except Exception as e:  # noqa: BLE001 -- never block a deploy on our bug
             event("boot-entry-retry-failed", error=str(e))
+    try:
+        pin_running_default()
+    except Exception as e:  # noqa: BLE001
+        event("boot-default-failed", error=str(e))
     boot_fallback(at_boot=False)
     try:
         arm(realpath(args.toplevel))
@@ -897,11 +988,12 @@ def boot_metrics(**values):
         log(f"cannot write boot metrics: {e}")
 
 
-def boot_reboot_blocker(counter, status):
+def boot_reboot_blocker(counter, status, tang_override=False):
     """Why a failed boot must NOT reboot, or None. Never on a blessed or
     uncounted entry (that is what makes a loop impossible), and never on an
     entry booted again after its tries ran out (every entry bad: it would
-    just be picked again). So at most `tries` reboots per entry."""
+    just be picked again). So at most `tries` reboots per entry.
+    tang_override: the Tang peer rule is lifted (boot_peer_override)."""
     if not CFG.get("unattendedReboot", True):
         return "unattended reboots are off on this machine"
     if counter is None:
@@ -918,10 +1010,36 @@ def boot_reboot_blocker(counter, status):
     if sw:
         return f"a switch is running ({sw})"
     peers = CFG.get("bootTangPeers") or []
-    if peers and not any(tcp_answers(p["address"], p.get("dev"), TANG_PORT) for p in peers):
+    if peers and not tang_override and not any(tcp_answers(p["address"], p.get("dev"), TANG_PORT) for p in peers):
         names = ",".join(f"{p['address']}%{p.get('dev')}" for p in peers)
         return f"{NO_TANG_PEER} ({names}): after a reboot nobody could unlock this machine"
     return None
+
+
+def boot_started_wall():
+    """Wall-clock time this boot began (now minus uptime)."""
+    with open("/proc/uptime") as f:
+        return now() - float(f.read().split()[0])
+
+
+def boot_peer_override():
+    """The Tang peer can't be reached from this boot at all, and the gate
+    already polled it for bootTangPollTimeout. Restart anyway only if the
+    peer answered peer-info (the watchdog's peer-seen.json, D19) at most
+    peerSeenWindow before this boot began: then the peer was up when we
+    went down, and what cuts us off is this generation (vit 2026-12-16:
+    D-Bus broken, no network, so som's Tang link-local was unreachable
+    too). A peer not seen recently (a shared power cut) is never
+    overridden. Returns (allowed, why)."""
+    w = CFG.get("watchdog") or {}
+    if not w.get("tangPeer"):
+        return False, "no watchdog peer record on this machine"
+    seen = read_json(os.path.join(state_dir(), "watchdog", "peer-seen.json"))
+    began_at = boot_started_wall()
+    began = {"at": began_at, "bootId": boot_id(), "uptime": 0.0}
+    with open("/proc/uptime") as f:
+        up = float(f.read().split()[0])
+    return peer_override_allowed(seen, began, up, now(), boot_id(), w.get("peerSeenWindow", 3600))
 
 
 TANG_PORT = 7654
@@ -953,7 +1071,103 @@ def bless(counter, **extra):
     event("boot-healthy", entry=counter[0] if counter else "?",
           tries_done=counter[2] if counter else "?", **extra)
     boot_metrics(health_ok=1)
+    # LoaderEntryDefault moves only once systemd-bless-boot has renamed the
+    # entry (selfheal-boot-default.service, `selfheal boot-default`): the
+    # default lookup ignores counters, so it must never name a counted one.
     return 0
+
+
+LOADER_VARS = "/sys/firmware/efi/efivars"
+
+
+def efivar_str(name):
+    """A systemd-boot loader variable (UTF-16LE after 4 attribute bytes), or None."""
+    try:
+        with open(f"{LOADER_VARS}/{name}-{LOADER_GUID}", "rb") as f:
+            raw = f.read()[4:]
+    except OSError:
+        return None
+    return raw.decode("utf-16-le", errors="replace").rstrip("\0") or None
+
+
+def set_loader_default(entry_id, why):
+    """LoaderEntryDefault = the last entry that booted reachable. loader.conf's
+    `preferred` (the newest generation) still wins while it has tries left;
+    once it is bad, systemd-boot takes LoaderEntryDefault before the
+    `default nixos-*` pattern, so a failed generation falls back to the last
+    BLESSED one, not to the newest leftover entry that never booted."""
+    if efivar_str("LoaderEntryDefault") == entry_id:
+        return
+    r = run(["bootctl", "set-default", entry_id], timeout=30)
+    if r.returncode == 0:
+        event("boot-default", entry=entry_id, why=why)
+    else:
+        event("boot-default-failed", entry=entry_id, error=(r.stderr or "").strip()[:200])
+
+
+def pin_running_default(after_bless=False):
+    """LoaderEntryDefault = the running entry, but only when it is blessed
+    (bless status good) or uncounted (clean) AND its file carries no
+    counter (the default lookup ignores counters).
+    after_bless (selfheal-boot-default.service, after systemd-bless-boot):
+    always move it to this boot's entry. Otherwise (every `boot`/`switch`
+    pre-check, the first rollout): only when it is unset or names an entry
+    that is gone (configurationLimit removed it)."""
+    if not CFG.get("bootCounting"):
+        return
+    if not after_bless:
+        cur = efivar_str("LoaderEntryDefault")
+        if cur and entry_exists(cur):
+            return
+    sel = efivar_str("LoaderEntrySelected")
+    if not (sel and sel.startswith("nixos-") and entry_exists(sel)):
+        return
+    st = bless_status()
+    if st in ("clean", "good"):
+        set_loader_default(sel, "blessed" if after_bless else "running blessed entry (no usable default yet)")
+
+
+def entry_exists(entry_id):
+    """The entry file of this id WITHOUT a boot counter (blessed or
+    uncounted) exists on the ESP."""
+    return os.path.isfile(os.path.join(CFG["bootMountPoint"], "loader", "entries", entry_id))
+
+
+def cmd_boot_default(args):
+    pin_running_default(after_bless=True)
+    return 0
+
+
+def upstream_boot(h):
+    """Only `reach` fails, the gateway answers, and both the internet and
+    the anchors' public addresses are silent: an upstream outage, not this
+    generation. The gate then waits longer (bootUpstreamWait)."""
+    if {i["name"].split(":")[0] for i in failing(h)} != {"reach"}:
+        return False
+    loc = []
+    check_gateway(loc)
+    if not loc[0]["ok"]:
+        return False
+    # as upstream_only(): internet down, or internet up but the anchors'
+    # public addresses silent too (the anchors are down) = upstream; the
+    # public addresses answering = our overlays are broken = local fault
+    if not reachable_set(CFG.get("internetProbes", []), port=443):
+        return True
+    return not reachable_set(CFG.get("anchorsPublic", []), port=22, icmp=False)
+
+
+def own_units_failed(h):
+    """A core unit (D-Bus, logind, NetworkManager/networkd) has FAILED in
+    this boot (not merely inactive or still starting): the generation
+    itself broke (vit 2026-12-16: empty D-Bus config, dbus failed, so
+    NetworkManager failed on its dependency and som's Tang was out of
+    reach). A power cut or a dead router never fails these units, so this
+    can't mistake a shared outage of the Tang pair for our own fault."""
+    return any(i["name"].startswith("unit:") and unit_failed(i["name"][5:]) for i in failing(h))
+
+
+def unit_failed(unit):
+    return run(["systemctl", "is-failed", "--quiet", unit], timeout=10).returncode == 0
 
 
 def cmd_boot_health(args):
@@ -970,21 +1184,45 @@ def cmd_boot_health(args):
         return 0
     # monotonic: the gate starts right when timesyncd may step the clock
     end = time.monotonic() + CFG["bootHealthTimeout"]
+    upstream_end = None
     while True:
         ok, h = healthy_now()
         if ok:
             return bless(counter)
         if time.monotonic() >= end:
-            break
+            # Upstream outage (gateway fine, internet and the anchors'
+            # public addresses silent): not this generation's fault. Wait
+            # longer; never restart for it (rebooting can't fix upstream).
+            if upstream_end is None and upstream_boot(h):
+                upstream_end = time.monotonic() + CFG.get("bootUpstreamWait", 3600)
+                event("boot-upstream-waiting", failing="; ".join(f"{i['name']}: {i['detail']}" for i in failing(h)),
+                      wait=CFG.get("bootUpstreamWait", 3600))
+            if upstream_end is not None and time.monotonic() < upstream_end:
+                if upstream_boot(h):
+                    end = time.monotonic() + CFG["bootHealthInterval"]
+                else:
+                    # no longer upstream-only: a fresh short window to recover
+                    end = time.monotonic() + CFG["bootHealthInterval"] * 3
+                    upstream_end = time.monotonic()
+            else:
+                break
         nxt = min(end, time.monotonic() + CFG["bootHealthInterval"])
         while time.monotonic() < nxt:
             time.sleep(1)
     boot_metrics(health_ok=0)
+    if upstream_end is not None and upstream_boot(h):
+        event("boot-unhealthy", failing="; ".join(f"{i['name']}: {i['detail']}" for i in failing(h)),
+              reboot="no", why="upstream outage (gateway answers, internet and anchors silent)")
+        return 1
     # Blocked only because no Tang peer answers (vit/som after a power cut:
     # the peer's Wi-Fi or unlock may come late): poll the peer for a while
     # before giving up, and re-check health each time (a boot that recovers
     # meanwhile, e.g. the gateway back after the power cut, is blessed,
     # never restarted). Hold, a running switch and the tries cap still win.
+    # Exception: a core unit of this boot is down (the generation broke
+    # itself) and the peer answered right before this boot began: the
+    # peer is fine, this generation cut us off from it (vit 2026-12-16):
+    # restart without the peer check.
     poll_end = time.monotonic() + CFG.get("bootTangPollTimeout", 3600)
     logged = False
     while True:
@@ -992,7 +1230,13 @@ def cmd_boot_health(args):
         with Lock():
             blocker = boot_reboot_blocker(counter, status)
             withdrawn = False
-            if not blocker and CFG.get("bootTangPeers"):
+            override = ""
+            if blocker and blocker.startswith(NO_TANG_PEER) and own_units_failed(h):
+                allowed, owhy = boot_peer_override()
+                if allowed:
+                    blocker = boot_reboot_blocker(counter, status, tang_override=True)
+                    override = f"own core units down, tang peer out of reach; peer {owhy}"
+            if not blocker and CFG.get("bootTangPeers") and not override:
                 blocker = withdraw_and_recheck(counter, status)
                 withdrawn = not blocker
             if blocker == RECOVERED:
@@ -1000,8 +1244,9 @@ def cmd_boot_health(args):
             if not blocker:
                 assert counter is not None  # boot_reboot_blocker refuses uncounted boots
                 try:
+                    extra = {"override": override} if override else {}
                     event("boot-unhealthy", failing=why, reboot="yes", entry=counter[0],
-                          tries_left=counter[1], tries_done=counter[2])
+                          tries_left=counter[1], tries_done=counter[2], **extra)
                     os.sync()
                     # Under the lock, right after the switch check: narrows the
                     # window for a deploy starting now (clan-boot-* does not take
@@ -1101,7 +1346,9 @@ def profile_entry():
                 lines = f.read().splitlines()
         except OSError:
             continue
-        version = any(x.startswith(f"version Generation {gen} ") for x in lines)
+        # nixpkgs wrote `version Generation <N> <label>` until 2026-12;
+        # now `version <N>`: accept both
+        version = any(x == f"version {gen}" or x.startswith(f"version Generation {gen} ") for x in lines)
         boots = any(x.startswith("options ") and f"init={top}/init" in x.split() for x in lines)
         if version and boots:
             return os.path.join(edir, name), parse_counter(name)
@@ -1382,6 +1629,9 @@ def cmd_health(args):
 
 
 def cmd_confirm(args):
+    # Reached over ssh (a deploy's confirm): the boot gate counts this boot
+    # as reachable from outside. Not when run at the local console.
+    record_seen_from_ssh("selfheal confirm")
     p = pending()
     if not p:
         print(f"{host()}: no deploy pending")
@@ -1836,6 +2086,8 @@ def peer_info():
 
 
 def cmd_peer_info(args):
+    # the Tang peer reached us over ssh: reachable from outside
+    record_seen_from_ssh("tang peer's peer-info")
     print(json.dumps(peer_info()))
     return 0
 
@@ -2591,6 +2843,8 @@ def main():
     s.set_defaults(fn=cmd_boot)
     s = sub.add_parser("boot-health", help="gate boot-complete.target; reboot a counted entry that stays unhealthy")
     s.set_defaults(fn=cmd_boot_health)
+    s = sub.add_parser("boot-default", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_boot_default)
     dg = sub.add_parser("deploy-guard", help="deploy guard internals")
     dgs = dg.add_subparsers(dest="dgcmd", required=True)
     s = dgs.add_parser("assess")

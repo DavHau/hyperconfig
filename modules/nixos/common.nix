@@ -73,6 +73,13 @@
     "uid-range"
   ];
   nix.settings.auto-allocate-uids = true;
+  # fsync every store path's files before Nix registers it as valid. Off
+  # (Nix's default), a kernel panic or power cut shortly after a copy
+  # leaves paths the DB calls valid with empty or truncated files
+  # (vit 2026-12-16: 79 paths of a new generation, D-Bus config 0 bytes,
+  # the machine booted unreachable). Costs ~10x on store writes (som, ZFS:
+  # 200 MB of small files 1.6 s -> 17 s). docs/self-heal.md, part 7.
+  nix.settings.fsync-store-paths = lib.mkDefault true;
   nix.settings.experimental-features = [
     "auto-allocate-uids"
     "cgroups"

@@ -428,7 +428,7 @@ pkgs.testers.runNixOSTest {
           ev = events()[since:]
           armed = [e for e in ev if e["event"] == "armed"][-1]
           restore = [e for e in ev if e["event"] == "restore"][0]
-          d = (datetime.datetime.fromisoformat(restore["time"]) - datetime.datetime.fromisoformat(armed["time"])).total_seconds()
+          d = datetime.datetime.fromisoformat(restore["time"]).timestamp() - datetime.datetime.fromisoformat(armed["time"]).timestamp()
           assert d < 90, (armed, restore)
           target.succeed("systemctl is-active clan-switch-target-ff.service")
           wait_event("rearm", since, 90)

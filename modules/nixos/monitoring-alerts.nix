@@ -373,6 +373,18 @@ in
                 severity = "warning";
                 summary = "{{ .Labels.instance }} runs an older generation than its system profile: the new one never booted healthy (boot counting fell back) or was not picked; see `selfheal status` and docs/self-heal.md";
               })
+              # Store integrity (./self-heal/verify-closure.nix, part 7): a
+              # new generation's store paths are damaged on disk and could
+              # not be repaired; its switch/boot entry was refused. Pages:
+              # the machine owes a deploy until someone repairs the store.
+              (rule {
+                uid = "selfheal-store-corrupt";
+                title = "Corrupt Nix store paths, deploy refused";
+                expr = "max by (instance) (selfheal_store_corrupt) > 0";
+                for = "0s";
+                severity = "critical";
+                summary = "{{ .Labels.instance }} refused to boot/switch into a new generation: store paths of its closure are damaged on disk and could not be repaired (docs/self-heal.md part 7: `nix store verify --no-trust -r <toplevel>`, `nix-store --repair-path`)";
+              })
               # Runtime watchdog (./self-heal/watchdog.nix). A watchdog
               # reboot pages once: the machine was cut off for 30 min and
               # came back by itself; look at why. The stamp lasts, so the

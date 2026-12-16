@@ -14,10 +14,11 @@ one CLI `selfheal`), enabled on every machine but the installer by
 |---|---|---|---|
 | 1 | Deploy guard | Every live switch must leave the machine reachable; otherwise restore stopped units, then roll back to the previous generation and reboot into it. | on main, not yet deployed |
 | 2 | Hardware watchdog | Systemd pets `/dev/watchdog`; a hung kernel or PID 1 reboots. | on main, not yet deployed |
-| 3 | Boot counting | systemd-boot machines (amy joy nas som vit) fall back to the last good entry when a new generation never boots healthy. | on main, not yet deployed |
+| 3 | Boot counting | systemd-boot machines (amy joy nas som vit) fall back to the last BLESSED entry when a new generation never boots reachable (core units, mesh, an anchor or an outside sighting). GRUB (bam edi sgp) and extlinux (cm-pi): not covered. | deployed (sshd-only gate); reachability gate on main, not yet deployed |
 | 4 | Runtime watchdog | A local timer notices "I am cut off" (not an upstream outage) and escalates: restart units, restart the network, reboot. | on main, not yet deployed |
 | 5 | External power-cycle | Out of scope for now. | not planned |
 | 6 | Emergency mode | A machine stuck in emergency/rescue mode reboots after a 10 min console countdown, unless someone uses it on purpose; the initrd emergency shell takes root's password. | on main, not yet deployed |
+| 7 | Store integrity | Store paths are fsynced before Nix registers them (`fsync-store-paths`); before any boot entry or live switch the new closure's paths are verified on disk, repaired from the caches, and the switch is refused (`REBOOT-REFUSED-CORRUPT`) when that fails. | on main, not yet deployed |
 
 ## Health
 
@@ -34,8 +35,14 @@ one CLI `selfheal`), enabled on every machine but the installer by
 - local: sshd, a link up, and any default route's gateway answering
   (ICMP, or ARP for IPv4; v4 and v6, every uplink). Never looks past the
   gateway, so an upstream outage is not a local fault.
-- boot (part 3): local where `hyper.selfHeal.bootHealth.requireGateway`
-  is on; sshd alone on roaming laptops (amy, joy).
+- boot (part 3): sshd; the core units (`bootHealth.coreUnits`: D-Bus,
+  logind, NetworkManager / systemd-networkd where enabled); with
+  `bootHealth.requireReach` (default on) every mesh daemon plus `reach`:
+  an anchor answers over an overlay, or this boot was reached from outside
+  (`selfheal confirm` over ssh, the Tang peer's `peer-info`; recorded in
+  /run/selfheal/seen.json with the boot id). Roaming laptops pass `reach`
+  while they have no default route or no internet. Plus link and gateway
+  where `bootHealth.requireGateway` is on.
 
 A ping alone is not enough: on nas the link and kernel WireGuard kept
 running while sshd and the mesh daemons were gone.
@@ -275,6 +282,56 @@ How systemd-boot counts (nixpkgs `bootCounting`, systemd 262):
    (same contents), and the next boot would silently take the older entry.
    The new name comes only from the entry's own file name.
 
+7. Reachability, not just "it booted" (since 2026-12-16). On that day vit
+   booted a generation whose D-Bus config was empty (part 7): no D-Bus, so
+   no NetworkManager, no network, unreachable for 6 h, yet the old gate
+   (sshd listening, vit had `requireGateway = false`) blessed it in 1 s.
+   The gate now needs the core units, the mesh daemons and `reach` (Health
+   above), and waits up to 15 min (`bootHealth.timeout`, default 900 s).
+   - Upstream outage at boot (only `reach` fails, the gateway answers, the
+     internet and the anchors' public addresses are silent): the gate waits
+     another `bootHealth.upstreamWait` (1 h, `boot-upstream-waiting`), then
+     stays up unblessed; it never restarts for it (a restart can't fix
+     upstream, and an older generation would not reach the anchors
+     either).
+   - Laptops (`roaming`): `reach` passes offline (no default route, or no
+     internet); internet up while no anchor answers fails (the new system
+     broke the overlays; caveat: a network that blocks the overlays'
+     UDP does the same, and two such boots of a new generation mark it
+     bad, so the laptop boots the older one until the next deploy). They
+     never restart on their own anyway
+     (`unattendedReboot` off): a failed gate leaves the entry counting,
+     and Dave's next reboot spends a try.
+8. The loader default follows the last blessed boot. After
+   systemd-bless-boot has renamed the entry (blessed, no counter left),
+   `selfheal-boot-default.service` runs `bootctl set-default <entry>`
+   (`LoaderEntryDefault`, event `boot-default`). Never before the rename:
+   systemd-boot's default lookup ignores counters, so a default naming a
+   still-counted entry (crash between gate and rename) would boot it
+   again and again. systemd-boot picks (src/boot/boot.c): one-shot, then
+   loader.conf's `preferred` (the newest generation, skipped once bad),
+   then `LoaderEntryDefault`, then `default nixos-*`. Without the EFI
+   variable a failed generation fell to the newest entry that is not bad,
+   which can be another never-booted `+2` leftover (e.g. a generation that
+   was only ever written as a boot entry). With it, the fallback is the
+   last entry that booted reachable. The deploy guard's pre-switch check
+   (every `boot` and `switch`) pins the running entry when the variable is
+   unset or names a removed entry and the running boot is blessed or
+   uncounted: that covers the first deploy of this change onto machines
+   whose running entry was blessed by the old gate.
+   Caveat: a hand-run `bootctl set-default` still loses to `preferred`
+   while the preferred entry has tries left (vit 2026-12-16: the fallback
+   to generation 234 needed the 235 entry renamed to `+0-2`).
+9. Tang pair override. If the only blocker is "no Tang peer answers" and a
+   core unit of this boot has failed (the generation broke itself, like vit's
+   D-Bus), the gate restarts anyway when the runtime watchdog's record
+   (the unit is `failed`, not merely starting)
+   says the peer answered `peer-info` at most `peerSeenWindowMinutes`
+   (60 min) before this boot began (D19's rule, `boot_peer_override`):
+   the peer was up when we went down, so it can unlock us. A peer not seen
+   then (a shared power cut, both booting) is never overridden; neither
+   are the tries cap, a hold, a running switch or `unattendedReboot`.
+
 What it does not cover: a generation that never reaches the gate, e.g.
 one that ends in emergency.target (a failed mount without `nofail`, like
 nas's pool11) or hangs before multi-user. PID 1 is alive there, so the
@@ -411,6 +468,67 @@ trigger a restart; a generation
 with the uplink down fails on "no default route" and restarts; a running
 `clan-switch-*` unit blocks the restart (`why=a switch is running`); a
 `switch` to the profile renames its bad entry back to `+2`.
+
+## Part 7: store integrity
+
+Why (vit 2026-12-16): Nix copies a path into the store and then records
+it as valid in its SQLite database. `fsync-metadata` (on) makes the
+database write durable; `fsync-store-paths` (off by default) would make
+the file CONTENTS durable first. With it off, the database can say
+"valid" while the file data still sits in the page cache. ext4 with
+delayed allocation writes the directory entries and inodes in its journal
+before the data blocks exist; a crash then leaves the files present but
+empty or truncated after journal recovery. Nix never re-checks a valid
+path, so nothing notices until the next boot runs it.
+What happened: 08:03-08:14 a deploy copied generation 235's closure to
+vit (dbus-1 created 08:14:53). The deploy's `switch-to-configuration`
+called `syncfs()`, which waited more than 120 s for the writeback of
+those gigabytes; vit runs `kernel.hung_task_panic = 1`, so at 08:17:52
+the kernel panicked ("task .switch-to-conf blocked for more than 122
+seconds", pstore) and rebooted. The next boot's fsck "recovering
+journal": 79 new paths of 235 were registered but damaged (D-Bus config
+0 bytes, CUDA/torch libraries truncated). At 09:24 the next deploy found
+them valid, wrote 235's boot entry and rebooted cleanly into it.
+Nix's "atomicity" is a rename of a finished temporary directory plus a
+database transaction: atomic against a crashing process, not against
+the kernel or the power going away, unless `fsync-store-paths` is on.
+
+The fix, three layers:
+
+- `nix.settings.fsync-store-paths = true` fleet-wide (common.nix).
+  Measured on som (ZFS): copying a 200 MB closure of small files took
+  1.6 s without, 17-19 s with it (~10x on store writes; builds and
+  deploys of big closures get slower, everything else is untouched).
+- `system.preSwitchChecks.self-heal-verify-closure`
+  (`modules/nixos/self-heal/verify-closure.{nix,sh}`): every
+  `switch-to-configuration boot|switch|test` lists the new system's
+  closure minus the running and booted systems' closures, runs `nix store
+  verify --no-trust` on those (hashes every file against the database),
+  re-fetches damaged ones with `nix-store --repair-path` (substituters:
+  `hyper.selfHeal.verifyClosure.substituters`, default the machine's own:
+  ncro racing the fleet's harmonia caches, signatures required), and
+  exits 1 with `REBOOT-REFUSED-CORRUPT` when a path stays damaged: no boot
+  entry, no switch. Metric `selfheal_store_corrupt`. A check that cannot
+  finish (timeout 30 min, crash) lets the switch go on. Verified once per
+  boot per system (`/run/selfheal/verified/`).
+- The deploy tools run the same script from the main being deployed,
+  with the target's RUNNING nix, right after the copy and before anything
+  else (the new system's own switch-to-configuration could be the damaged
+  part): `auto-deploy apply` exits 9 (`REBOOT-REFUSED-CORRUPT`, nothing
+  changed); `deploy-parallel.sh` writes `<m> REBOOT-REFUSED-CORRUPT` into
+  `status`, notifies the orchestrator (`promise.py notify`) and exits 1.
+
+Repairing a machine by hand: `nix copy --repair --to ssh-ng://<m>.d
+<path>` does NOT repair a path that is valid on the target (Nix skips
+valid paths before it looks at `--repair`; tested). On the target:
+`nix store verify --no-trust -r <toplevel>` lists them, then
+`nix-store --repair-path <paths>` (from its substituters; som's harmonia
+at `http://som.d:5000` serves our own paths, signed `som.d-1`). Or run
+`bash verify-closure.sh <toplevel>` there. A damaged path built on the
+machine itself (in no cache) can't be re-fetched: delete it
+(`nix-store --delete --ignore-liveness` is NOT safe on a live system;
+rebuild the generation elsewhere, or `nix-build --check` it) before the
+deploy.
 
 ## Part 4: runtime watchdog
 

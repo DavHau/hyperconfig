@@ -68,7 +68,7 @@ let
     ];
     text =
       builtins.replaceStrings
-        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" "@agentJobs@" ]
+        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" "@agentJobs@" "@verifyClosure@" ]
         [
           lock
           "${config.nix.package}/bin/nix"
@@ -79,6 +79,8 @@ let
           "${../restart-needed/can-auto-unlock.sh}"
           # this container's agent jobs: som's detached reboot waits for them
           (lib.concatStringsSep "," (lib.attrNames config.infraSpace.agentJobs))
+          # store verification of the new closure, run on targets (part 7)
+          "${../self-heal/verify-closure.sh}"
         ]
         (builtins.readFile ./auto-deploy/auto-deploy.sh);
   };

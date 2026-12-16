@@ -8,6 +8,9 @@
 #                                        rebooted, see `laptops` below;
 #                                        refused with exit 7 when the root
 #                                        would not unlock on its own)
+# Every apply first verifies the new closure's store paths on the target
+# (../../self-heal/verify-closure.sh): corrupt and not repairable = exit 9,
+# REBOOT-REFUSED-CORRUPT, nothing changed.
 # `switch` of a server whose boot parts change (boot_changes: kernel,
 # initrd, kernel-modules, kernel-params) is refused with exit 3: reboot.
 #   auto-deploy apply MACHINE switch|reboot --detach
@@ -120,6 +123,9 @@ boot_changes() {
 # Will MACHINE's root unlock on its own after a reboot (Tang peers from
 # main's config: vit <-> som)? Prints ONE verdict line; exit 1 = no.
 unlock_script=@canAutoUnlock@
+# Part 7: NEW_TOPLEVEL -> verify (and repair) its new store paths on the
+# target; exit 9 + a REBOOT-REFUSED-CORRUPT line when corrupt.
+verify_script=@verifyClosure@
 # Exit 3 + the unit name when a reboot is pending on this machine.
 pending_q='for u in auto-deploy-reboot.timer auto-deploy-reboot.service; do systemctl is-active --quiet "$u" && { echo "$u"; exit 3; }; done; exit 0'
 can_auto_unlock() {
@@ -264,6 +270,19 @@ case "$cmd" in
     fi
     changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
     echo "$changes"
+    # Part 7: the new store paths must be intact on the target before any
+    # boot entry or live switch (a crash after an earlier copy leaves
+    # "valid" paths with empty files; vit 2026-12-16). Run with the
+    # target's RUNNING nix; damaged paths are re-fetched (substituters:
+    # som's cache through the target's ncro), else refused (exit 9).
+    verify_out=$(T=2400 r "$m" "$out" <"$verify_script" 2>&1)
+    vrc=$?
+    echo "$verify_out" | tail -n 25
+    case $vrc in
+      0) ;;
+      9) echo "auto-deploy: REBOOT-REFUSED-CORRUPT $m: $(echo "$verify_out" | grep -m1 '^REBOOT-REFUSED-CORRUPT' | cut -c24-400); nothing changed on $m" >&2; exit 9 ;;
+      *) echo "auto-deploy: verifying the new closure on $m did not finish (rc=$vrc); the pre-switch check verifies again" >&2 ;;
+    esac
     if [ "$action" = switch ] && echo "$changes" | grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)'; then
       echo "auto-deploy: a live switch of $m would stop network/ssh/mounts or is inhibited: use reboot (or hold $m)" >&2
       exit 3
@@ -291,7 +310,8 @@ case "$cmd" in
     T=60 r "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
     if [ "$action" = reboot ]; then
       # boot entry first, then a clean reboot a few seconds after ssh returns
-      T=600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
+      # 2400: the pre-switch store check may hash a big closure again
+      T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
         die "switch-to-configuration boot failed on $m (profile set; nothing activated)"
       delay=5 jobs=''
       # som (--detach): the reboot also waits until no agent job of this

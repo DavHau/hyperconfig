@@ -172,7 +172,7 @@ pkgs.testers.runNixOSTest {
 
       def entry(gen):
           """The entry file of generation `gen` (its name carries the counter)."""
-          out = machine.succeed(f"grep -l '^version Generation {gen} ' /boot/loader/entries/nixos-*.conf").split()
+          out = machine.succeed(f"grep -lE '^version (Generation )?{gen}( |$)' /boot/loader/entries/nixos-*.conf").split()
           assert len(out) == 1, out
           return out[0].rsplit("/", 1)[-1]
 
@@ -356,7 +356,8 @@ pkgs.testers.runNixOSTest {
           machine.succeed("ip link set eth0 down")
           machine.wait_until_fails("ip route show default | grep -q . || ip -6 route show default | grep -q .", timeout=30)
           h = json.loads(machine.succeed(f"{script} --config /tmp/roaming.json health --level boot --json"))
-          assert h["healthy"] and all(i["name"].split(":")[0] == "sshd" for i in h["items"]), h
+          # sshd, the core units and reach (offline: no uplink) only; no link/gateway
+          assert h["healthy"] and {i["name"].split(":")[0] for i in h["items"]} <= {"sshd", "unit", "mesh", "reach"}, h
           rc, o = machine.execute(f"{script} --config /tmp/roaming.json health --level local --json")
           h = json.loads(o)
           assert rc == 1 and not h["healthy"] and "no default route" in json.dumps(h), h

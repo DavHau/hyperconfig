@@ -57,6 +57,12 @@ when one gets stuck. Your last message is the report.
      root and no Tang peer answering; vit and som unlock each other, so
      never both down at once): file a notice
      ("<m>: REBOOT-NEEDED-MANUAL, <why>") and go on.
+   - Any `apply` exits 9 (`REBOOT-REFUSED-CORRUPT`) when the new
+     closure's store paths are damaged on the target and could not be
+     repaired: nothing changed. Never work around it (no
+     `NIXOS_NO_CHECK`); file an alert-level notice ("<m>:
+     REBOOT-REFUSED-CORRUPT, <paths>", docs/self-heal.md part 7) and go
+     on with the other machines.
    - **Laptops (amy, joy): switch only, never reboot.** Their disk asks
      Dave for a passphrase at boot: a reboot leaves the laptop dead at
      the prompt. Boot-part changes switch live (report line

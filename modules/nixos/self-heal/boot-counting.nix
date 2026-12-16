@@ -76,9 +76,39 @@ in
           is enough.
         '';
       };
+      requireReach = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          The boot gate needs the machine reachable for real: the mesh
+          daemons active and an anchor answering over an overlay, or someone
+          reached this boot from outside (`selfheal confirm` over ssh, the
+          Tang peer's peer-info). Roaming machines pass while they have no
+          uplink or no internet. An upstream outage (gateway answers,
+          internet and the anchors' public addresses silent) waits
+          `upstreamWait` and never restarts.
+        '';
+      };
+      coreUnits = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default =
+          [
+            "dbus.service"
+            "systemd-logind.service"
+          ]
+          ++ lib.optional config.networking.networkmanager.enable "NetworkManager.service"
+          ++ lib.optional config.systemd.network.enable "systemd-networkd.service";
+        defaultText = lib.literalMD "D-Bus, logind, and NetworkManager / systemd-networkd where enabled";
+        description = "Units the boot gate needs active (a generation that breaks them is not blessed).";
+      };
+      upstreamWait = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 3600;
+        description = "Seconds the gate keeps waiting past `timeout` while only an upstream outage keeps the machine unreachable; then it stays up unblessed, never restarts.";
+      };
       timeout = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 600;
+        default = 900;
         description = "Seconds the boot gate retries before the boot counts as failed.";
       };
       interval = lib.mkOption {
@@ -156,7 +186,7 @@ in
     };
 
     systemd.services.selfheal-boot-healthy = {
-      description = "selfheal: local health gate of boot-complete.target (boot counting)";
+      description = "selfheal: reachability gate of boot-complete.target (boot counting)";
       requiredBy = [ "boot-complete.target" ];
       before = [ "boot-complete.target" ];
       after = [
@@ -164,18 +194,38 @@ in
         "sshd.service"
         "sshd.socket"
         "selfheal-boot.service"
-      ];
-      # Only for the gateway: a laptop judged by sshd alone must not wait
+      ] ++ hcfg.coreUnits ++ lib.optionals hcfg.requireReach cfg.meshUnits;
+      # Only for the gateway/reach: a laptop judged offline must not wait
       # for a network that is not there.
-      wants = lib.optional hcfg.requireGateway "network-online.target";
+      wants = lib.optional (hcfg.requireGateway || hcfg.requireReach) "network-online.target";
       # A switch never re-runs the gate of a boot already assessed.
       restartIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         ExecStart = "${cfg.package}/bin/selfheal boot-health";
-        # gate + Tang peer polling + withdraw, plus slack
-        TimeoutStartSec = hcfg.timeout + hcfg.tangPollTimeout + hcfg.tangWithdraw + 300;
+        # gate + upstream wait + Tang peer polling + withdraw, plus slack
+        TimeoutStartSec = hcfg.timeout + hcfg.upstreamWait + hcfg.tangPollTimeout + hcfg.tangWithdraw + 300;
+      };
+    };
+
+    # After systemd-bless-boot renamed this boot's entry (blessed): make it
+    # the firmware default (LoaderEntryDefault), so a later generation that
+    # fails falls back to the last BLESSED entry, not to the newest entry
+    # that is merely not bad. Never before the rename: the default lookup
+    # ignores counters.
+    systemd.services.selfheal-boot-default = {
+      description = "selfheal: the blessed boot entry becomes the boot default";
+      wantedBy = [ "boot-complete.target" ];
+      after = [
+        "systemd-bless-boot.service"
+        "boot-complete.target"
+      ];
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${cfg.package}/bin/selfheal boot-default";
       };
     };
   };
