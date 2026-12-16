@@ -70,6 +70,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/initrd-wifi.nix — Wifi in the initrd, so a machine without a cable can reach its Tang servers (./tang-client.nix). <- vit, m/self-heal/watchdog.nix
 - modules/nixos/iodine-password.nix — Password of the iodine IP-over-DNS tunnel (ns.bruch-bu.de). <- m/role-iodine/default.nix
 - modules/nixos/ipv4-forward.nix — Lend sgp's public IPv4 to som. <- sgp, som, m/agave-tunnel.nix, m/ipv4-forward-slots-test/default.nix
+- modules/nixos/iwlwifi-ax210-firmware.nix — Intel AX210 firmware: the corrected upstream build for amy's card. <- amy
 - modules/nixos/jujutsu.nix — jj (jujutsu) on Dave's desktops, with its config. <- m/dave.nix
 - modules/nixos/kernel-latest-zfs.nix — Use the newest kernel series that the configured ZFS package supports. <- amy
 - modules/nixos/lan-printer.nix — lan-printer: one driverless (IPP Everywhere / AirPrint) CUPS queue, created by our own oneshot instead of hardware.prin… <- m/home-printer-host.nix, m/home-printer.nix
@@ -126,6 +127,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pi-agent.nix — The `pi` agent, split out of the former pi.nix when the patched-omp wrappers were dropped in favour of afk (./afk.nix). <- m/dave.nix
 - modules/nixos/pi-chat-openrouter.nix — The shared OpenRouter key (spaces.openrouter; <- m/dave.nix, m/dubbing/worker.nix, m/subtitle-ai/default.nix
 - modules/nixos/pinentry.nix — Curses pinentry (pinentry-curses). <- m/bitwarden.nix
+- modules/nixos/power-key-lock.nix — The power button locks the screen instead of suspending (amy). <- amy
 - modules/nixos/powersave-panel-refresh.nix — Drop the built-in laptop panel (eDP-*) to its lowest refresh rate at the current resolution while power-profiles-daemon… <- amy
 - modules/nixos/printing.nix — CUPS printing, with debug logging. <- m/dave.nix
 - modules/nixos/proton-vpn.nix — NetworkManager OpenVPN plugin, for Proton VPN connections. <- m/dave.nix
@@ -133,6 +135,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/prune-gcroots.nix — CLI to prune stale auto GC roots (nix-direnv devshells and old result links). <- m/common-tools.nix
 - modules/nixos/prune-gcroots.sh — - <- m/prune-gcroots.nix
 - modules/nixos/public-ipv6-token.nix — A stable, hand-picked IPv6 suffix on the LAN uplink, so the host has a predictable public address in whatever /64 the A… <- som
+- modules/nixos/resume-stall-probe.nix — Name what blocks the machine right after a resume (amy). <- amy
 - modules/nixos/rgb-off.nix — Control the machine's RGB LEDs. <- bam, som
 - modules/nixos/riscv64.nix — riscv64 override: drops all NetworkManager plugins, which don't build there. <- cm-pi
 - modules/nixos/role-parasit.nix — Wi-Fi client for the Parasit / Parasit_5G networks. <- nas

@@ -30,7 +30,8 @@
 #
 # While in power-saver the cap is re-asserted whenever cpu0 drifts off it:
 # ./amd-pstate-resume-fix.nix reinitializes the driver and restarts PPD on
-# every resume, which resets `scaling_max_freq` without changing the profile.
+# a resume that left the CPU stuck, which resets `scaling_max_freq` without
+# changing the profile.
 #
 # The profile is read with `busctl` rather than `powerprofilesctl`: the
 # latter is a Python script, and spawning an interpreter every 3 s is itself

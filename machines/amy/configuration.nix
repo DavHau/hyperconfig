@@ -18,6 +18,12 @@
     ../../modules/nixos/llama-swap-qwen36-amy.nix
     ../../modules/nixos/llama-swap-k2-horizon-amy.nix
     ../../modules/nixos/bluetooth-resume-fix.nix
+    # Wake from standby: the power button locks instead of re-suspending,
+    # the AX210 runs the corrected firmware build, and a probe names what
+    # blocks the first seconds after a resume.
+    ../../modules/nixos/power-key-lock.nix
+    ../../modules/nixos/iwlwifi-ax210-firmware.nix
+    ../../modules/nixos/resume-stall-probe.nix
     ../../modules/nixos/noctalia-anthropic-usage
     # the voice unlock code in the bar (../../modules/nixos/voice-gateway)
     ../../modules/nixos/voice-gateway/desk.nix
