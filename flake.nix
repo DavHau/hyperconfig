@@ -435,6 +435,11 @@
           scratch-dirs-age-out = import ./modules/nixos/entity-storage/dirs-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # The ext4 backend (vit): project quotas switched on in the
+          # initrd, homes tagged in place, limits, first age-out.
+          entity-storage-ext4 = import ./modules/nixos/entity-storage/ext4-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # Space containers' GUI apps on a Wayland session.
           space-gui = import ./modules/nixos/space-gui/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

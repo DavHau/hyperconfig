@@ -93,18 +93,39 @@ self-hosted Agave service's data, not a workspace).
 
 ## vit (ext4, no ZFS, no backup)
 
-vit's root is LUKS + ext4 (938G), so there are no datasets or snapshots:
-scratch is a list of directories (`hyper.entityStorage.scratchDirs`,
-`scratch-dirs-age-out`, daily, 15 days without a write or a read, never
-an entry a process uses, nothing in the first hour after boot). vit is
-in no borg job (`dave-backup` clients: amy, som), so nothing there is backed up.
+vit's root is LUKS + ext4 (938G), so there are no datasets or snapshots;
+vit is in no borg job (`dave-backup` clients: amy, som), so nothing there
+is backed up. Its GPU agents get som's economy all the same (Dave,
+2026-12-16: one system, not two): entity storage with
+`backend = "ext4"` (`modules/nixos/entity-storage/ext4.nix`). Each agent's
+home is split into two ext4 project quotas, tagged in place (nothing
+moves): a 10G home, and the scratch tier (`~/scratch`, `~/.cache`,
+`~/.local/share/containers`, `~/.local/share/docker`,
+`~/.local/state/sbox`, `~/jobs` plus
+per-user `scratchPaths`; 200G, dave-hermes 400G); the top-level
+entries of `~/scratch`, `~/jobs`, `~/.cache` and the `scratchPaths` age out after 15 days without a write or a read
+(`scratch-dirs-age-out`: never an entry a process uses, nothing in the
+first hour after boot). The project quota feature is switched on in the
+initrd at the first boot once no boot entry from before the change is
+left (they could not mount the root with it; the store GC drops them),
+so the limits start days after the deploy, the age-out at once; from
+then on every generation needs the quota modules in its initrd.
+`entity-storage-ext4`
+(hourly) tags and sets the limits; the quota series are the ZFS hosts'
+(`zfs_dataset_quota_*`, dataset `ext4:/home/<u>` / `ext4:/scratch/<u>`),
+so the fleet's agent quota alerts apply. Why project quotas: the root
+can't become ZFS without a reinstall, and a loop image per home would
+need every home moved while the agents' jobs run; tagging is in place.
 
 | Scratch | Set in |
 | --- | --- |
-| every GPU agent's `~/jobs/*`, `~/.cache/*`, `~/.cache/huggingface/hub/*` | `modules/nixos/hermes-agents-gpu-host.nix` |
-| dave-hermes' `omd2-*/root/work`, `omd2-jobs/{wt,target}`; `agent`'s `~/.cache`; `/var/lib/voice-realtime` | `machines/vit/configuration.nix` |
+| every GPU agent's `~/scratch`, `~/jobs`, `~/.cache` (+ `huggingface/hub` per model) | `modules/nixos/hermes-agents-gpu-host.nix` |
+| dave-hermes' `omd2-check`, `omd2-bgate`, `omd2-jobs/{wt,target}`, `fidfix*`; janine's `models`, `.rembg`; daniel's `.nuget-fpv` (the one-time sort, 2026-12-16) | `machines/vit/storage.nix` (`scratchPaths`) |
+| dave-hermes' `omd2-*/root/work`; `agent`'s `~/.cache`; `/var/lib/voice-realtime` | `machines/vit/storage.nix` (`scratchDirs`) |
 
-Also: omp worktrees (`afk-worktree-age-out`), store GC (fast-nix-gc,
-7 days, 2 rollback generations). Not scratch, left to their owners:
-`/var/lib/wakeword` (training inputs, venvs), `/var/lib/speech` (the
-speech service's state), the rest of the homes.
+Also: omp worktrees (`afk-worktree-age-out`), cargo build dirs
+(`disk-hygiene`'s cargo-build-gc), store GC (fast-nix-gc, 7 days, 2
+rollback generations), `/var/tmp` (systemd's 30 days). Not scratch, left
+to their owners: `/var/lib/wakeword` (training inputs, venvs),
+`/var/lib/speech` (the speech service's state), the dub worker's and
+bench's state.

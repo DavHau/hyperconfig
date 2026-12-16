@@ -48,4 +48,9 @@ Short interactive checks can run in the foreground: `ssh vit.d 'cd jobs/<name> &
   automatically once nothing in it was written or read for 15 days.
   Fetch results back to som as soon as a job ends; nothing on vit is
   kept for you. Keep job dirs under `~/jobs`, not elsewhere in your home.
+- Your vit home has the same two limits as on som (storage skill): the
+  rest of `~` is small (10 GB: code, config, your venv), `~/jobs`,
+  `~/.cache` and `~/scratch` share the larger scratch limit. `df -h ~
+  ~/jobs` on vit shows both. Anything big outside them fails with
+  `Disk quota exceeded`: put it under `~/jobs/<name>` or `~/scratch`.
 - Clean up finished job directories you no longer need.

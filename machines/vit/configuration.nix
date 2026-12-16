@@ -6,6 +6,7 @@
     ../../modules/nixos/laptop.nix
     ../../modules/nixos/user-dave.nix
     ./disko.nix
+    ./storage.nix
     ./agent-root-key.nix
     ./fan-curve.nix
     ./cpu-power-limit.nix
@@ -40,13 +41,7 @@
   # Boot gate (docs/self-heal.md): restart only while som's Tang answers; no gateway until vit's NM Wi-Fi is proven login-free.
   hyper.selfHeal.bootHealth = { tangPeers = [ { address = "fe80::7a6e:1"; dev = "wlo1"; } ]; requireGateway = false; };
 
-  # Scratch (ext4, no backup): entries unused for 15 days go
-  # (docs/storage-layout.md); the agents' ~/jobs and ~/.cache:
-  # ../../modules/nixos/hermes-agents-gpu-host.nix.
-  hyper.entityStorage.scratchDirs = [
-    "/home/dave-hermes/omd2-*/root/work" "/home/dave-hermes/omd2-jobs/wt"
-    "/home/dave-hermes/omd2-jobs/target" "/home/agent/.cache" "/var/lib/voice-realtime"
-  ];
+  # Agents' storage tiers and scratch: ./storage.nix.
 
   hyper.dubWorker = { enable = true; models.enable = true; }; # docs/ai-dubbing.md
   # Local STT/TTS for Home Assistant on cm-pi (iGPU + CPU, never the NVIDIA card).

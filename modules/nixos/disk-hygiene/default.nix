@@ -58,7 +58,10 @@ in
   };
   systemd.user.timers.cargo-build-gc.timerConfig.Persistent = true;
 
-  systemd.user.services.zpool-capacity-alert = {
+  # Hosts without ZFS (vit's ext4): no pools, nothing to watch; the
+  # fleet's filesystem alerts cover every filesystem
+  # (../monitoring-alerts.nix).
+  systemd.user.services.zpool-capacity-alert = lib.mkIf config.boot.zfs.enabled {
     description = "Warn when a ZFS pool is ${toString threshold}% full";
     serviceConfig = {
       Type = "oneshot";

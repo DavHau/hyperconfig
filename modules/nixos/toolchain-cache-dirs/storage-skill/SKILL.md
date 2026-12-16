@@ -30,6 +30,15 @@ If `~/scratch` does not exist, your account has not been switched over
 yet: follow the same rules, but do NOT create `~/scratch` yourself (the
 switch-over needs it absent or empty).
 
+## On the GPU host vit
+
+Same two tiers and the same rules for your account on vit (`ssh vit.d`),
+with three differences: nothing there is backed up (the home too: fetch
+what matters back), `~/jobs` belongs to the scratch tier next to
+`~/scratch` and `~/.cache` (each job dir idle for 15 days, no write and
+no read, is deleted), and the home limit is 10 GB. `df -h ~ ~/jobs`
+there shows both limits.
+
 ## What goes where
 
 - `~` (backed up): git repos, notes, configs, code, small results you

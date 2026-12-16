@@ -154,8 +154,23 @@ let
   dirsAgeOut = cfg.scratchDirs != [ ] && cfg.scratchMaxAgeDays != null;
 in
 {
+  imports = [ ./ext4.nix ];
+
   options.hyper.entityStorage = {
-    enable = lib.mkEnableOption "per-user home and scratch datasets";
+    enable = lib.mkEnableOption "per-user home and scratch tiers (datasets, or ext4 project quotas)";
+    backend = lib.mkOption {
+      type = lib.types.enum [
+        "zfs"
+        "ext4"
+      ];
+      default = "zfs";
+      description = "zfs: a dataset per tier (this file); ext4: project quotas on `fileSystem` (./ext4.nix).";
+    };
+    fileSystem = lib.mkOption {
+      type = lib.types.str;
+      default = "/";
+      description = "ext4 backend: the mount point (a fileSystems entry) holding /home.";
+    };
     dataset = lib.mkOption {
       type = lib.types.str;
       default = "zroot/root";
@@ -220,6 +235,22 @@ in
               default = null;
               description = "quota of scratch; null: defaults.scratchQuota.";
             };
+            scratchPaths = lib.mkOption {
+              type = lib.types.listOf (lib.types.strMatching "[^/[:space:]][^[:space:]]*");
+              default = [ ];
+              example = [
+                "jobs"
+                "models"
+              ];
+              description = ''
+                ext4 backend: more directories of the home (relative paths)
+                in the scratch tier, next to ~/scratch, ~/.cache and co.:
+                tagged in place, they count against scratchQuota and their
+                top-level entries age out like ~/scratch's. (ZFS:
+                entity-storage-migrate --to-scratch moves such paths into
+                ~/scratch.)
+              '';
+            };
           };
         }
       );
@@ -227,6 +258,7 @@ in
   };
 
   config = lib.mkMerge [
+    { system.build.scratchDirsAgeOut = scratchDirsAgeOut; }
     (lib.mkIf dirsAgeOut {
       environment.systemPackages = [ scratchDirsAgeOut ];
       # Each deletion is in the journal under
@@ -253,7 +285,7 @@ in
         };
       };
     })
-    (lib.mkIf cfg.enable {
+    (lib.mkIf (cfg.enable && cfg.backend == "zfs") {
       assertions = lib.mapAttrsToList (
         name: _:
         let

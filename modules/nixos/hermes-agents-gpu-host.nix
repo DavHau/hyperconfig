@@ -91,14 +91,26 @@ in
     ./vault-ids.nix
     ./zt-eu-lan-guard
     ./entity-storage
+    ./rust-build-cache.nix
+    ./disk-hygiene
   ];
 
-  # Hugging Face's hub one model at a time, the rest of a cache per tool.
-  hyper.entityStorage.scratchDirs = lib.concatMap (name: [
-    "/home/${name}/jobs"
-    "/home/${name}/.cache"
-    "/home/${name}/.cache/huggingface/hub"
-  ]) (lib.attrNames agents);
+  # The agents' storage economy, as on som (./entity-storage, the storage
+  # skill): a small home for what must stay, everything else in the
+  # scratch tier (~/scratch, ~/.cache and ~/jobs here), aged out after 15
+  # idle days. The host picks the backend (vit: ext4) and may move more
+  # of an agent's dirs into scratch (scratchPaths).
+  hyper.entityStorage = {
+    enable = true;
+    defaults.homeQuota = lib.mkDefault "10G";
+    users = lib.mapAttrs (_: _: { scratchPaths = [ "jobs" ]; }) agents;
+    # ~/jobs ages out with the scratch tier (scratchPaths); ~/.cache here
+    # too (unlike som's), Hugging Face's hub one model at a time.
+    scratchDirs = lib.concatMap (name: [
+      "/home/${name}/.cache"
+      "/home/${name}/.cache/huggingface/hub"
+    ]) (lib.attrNames agents);
+  };
 
   hyper.ztEuLanGuard.noLan.users = lib.attrNames (lib.filterAttrs (_: a: !a.lan) agents);
 
@@ -131,10 +143,17 @@ in
 
   systemd.services = lib.mkMerge (lib.mapAttrsToList (name: _: (venvOf name).services) agents);
 
+  # The agents' login shells (their jobs run under `bash -l`) also get
+  # som's tool-cache defaults (../../hyperhermes/modules/slot/vars.nix, as
+  # ./toolchain-cache-dirs sets them for everyone on som), so downloads
+  # land in ~/.cache, the scratch tier; the host's own users keep theirs.
   environment.extraInit = lib.concatStrings (
     lib.mapAttrsToList (name: a: ''
       if [ "$(${pkgs.coreutils}/bin/id -u)" = "${toString a.uid}" ]; then
         export PATH="${(venvOf name).venv}/bin:$PATH"
+        ${lib.concatStrings (
+          lib.mapAttrsToList (k: v: "export ${k}=\"${v}\"\n") (import ../../hyperhermes/modules/slot/vars.nix)
+        )}
       fi
     '') agents
   );

@@ -143,7 +143,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/router-ais.nix — Admin credentials of the AIS-issued ZTE F6107A router (http://192.168.1.1), the IPv6 firewall in front of the whole hom… <- amy
 - modules/nixos/router-cm-beryl.nix — Admin credentials of the GL.iNet Beryl (cm-beryl, OpenWrt) at http://192.168.8.1 — the LAN's IPv6 relay and the second… <- amy
 - modules/nixos/router-playa-isp.nix — Admin password of the ISP router at playa (http://192.168.10.1, user `admin`): <- amy
-- modules/nixos/rust-build-cache.nix — Shared Rust compile cache (sccache) and out-of-tree cargo build dirs. <- amy, som, m/disk-hygiene/default.nix
+- modules/nixos/rust-build-cache.nix — Shared Rust compile cache (sccache) and out-of-tree cargo build dirs. <- amy, som, m/disk-hygiene/default.nix, m/hermes-agents-gpu-host.nix
 - modules/nixos/sbox-age.nix — Shared age identity for sandboxes. <- m/dave.nix
 - modules/nixos/sbox-mullvad.nix — Enables sbox's Mullvad network front-end (sbox-net-mullvad) from the sbox input. <- m/dave.nix
 - modules/nixos/sbox-omp-worktrees.nix — omp task-isolation worktrees inside sbox live on the projects' filesystem. <- m/sbox.nix
@@ -167,7 +167,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/searxng-canary/default.nix, m/self-heal/default.nix, m/teamclaude-gateway/metrics.nix
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/searxng-canary/default.nix, m/self-heal/default.nix, +1
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -232,20 +232,25 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/dave-desktop/mesh-dashboards.nix — Dave's hermes apps reach the dashboards over yggdrasil, not the public internet: <- m/dave-desktop/default.nix, m/dave-desktop/isolated-apps.nix, m/spaces/host.nix
 - modules/nixos/dave-desktop/shared-app.nix — The shared "Hermes Desktop" app on Dave's desktops (./default.nix) for som's agents (machines/som/hermes-agents.nix), t… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one.nix, m/space-gui/hermes-app.nix
 - modules/nixos/disk-hygiene/cargo-build-gc.sh — Delete cargo build dirs (see ../rust-build-cache.nix) that are dead: <- m/disk-hygiene/default.nix
-- modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/rust-build-cache.nix
+- modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/hermes-agents-gpu-host.nix, m/rust-build-cache.nix
 - modules/nixos/dubbing/default.nix — AI dubbing on som (docs/ai-dubbing.md): <- machines/som/webtor.nix, m/dubbing/test.nix, m/nuvio-addon/default.nix
 - modules/nixos/dubbing/front.nix — nginx locations of the dubbing dashboard and add-on for ../lan-front, mounted into Webtor's site (webtor.davhau.com/dub… <- m/dubbing/default.nix
 - modules/nixos/dubbing/test-webtor.py — A stand-in for Webtor's API in ./test.nix: <- m/dubbing/test.nix
 - modules/nixos/dubbing/test.nix — AI dubbing in two VMs (checks.x86_64-linux.dubbing): <- flake.nix
 - modules/nixos/dubbing/worker.nix — The GPU side of AI dubbing (docs/ai-dubbing.md) on vit: <- vit, m/dubbing/test.nix
-- modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix
+- modules/nixos/entity-storage/age-out-lib.sh — Shared by the whole-tree age-outs: <- m/afk-worktree-age-out/default.nix, m/entity-storage/default.nix, m/entity-storage/ext4.nix
 - modules/nixos/entity-storage/common.sh — Shared by entity-storage-reconcile and entity-storage-migrate. <- m/entity-storage/default.nix
-- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/dirs-test.nix, m/entity-storage/test.nix, m/hermes-agents-gpu-host.nix, m/infra-space/default.nix
+- modules/nixos/entity-storage/default.nix — Per-user ZFS datasets: a backed-up home with a hard limit and a larger scratch space that is not snapshotted (docs/supe… <- som, m/afk-worktree-age-out/default.nix, m/entity-storage/dirs-test.nix, m/entity-storage/ext4-test.nix, m/entity-storage/ext4.nix, m/entity-storage/test.nix, m/hermes-agents-gpu-host.nix, m/infra-space/default.nix
 - modules/nixos/entity-storage/dirs-test.nix — Directory scratch age-out (./scratch-dirs-age-out.sh, scratchDirs) on a plain filesystem, no ZFS: <- flake.nix
+- modules/nixos/entity-storage/ext4-metrics.sh — entity-storage-ext4-metrics: <- m/entity-storage/ext4.nix
+- modules/nixos/entity-storage/ext4-tag.py — entity-storage-ext4-tag HOME HOME_ID SCRATCH_ID REL...: <- m/entity-storage/ext4.nix
+- modules/nixos/entity-storage/ext4-test.nix — Entity storage's ext4 backend (./ext4.nix) on a plain ext4 root, as on vit: <- flake.nix
+- modules/nixos/entity-storage/ext4.nix — Entity storage on a plain ext4 root (`hyper.entityStorage.backend = "ext4"`; <- m/entity-storage/default.nix
+- modules/nixos/entity-storage/ext4.sh — entity-storage-ext4 [--retag / --enforce-only]: <- m/entity-storage/ext4.nix
 - modules/nixos/entity-storage/migrate.sh — entity-storage-migrate USER [--to-scratch RELPATH]... <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/reconcile.sh — entity-storage-reconcile [user...]: <- m/entity-storage/default.nix
 - modules/nixos/entity-storage/scratch-age-out.sh — entity-storage-scratch-age-out [--dry-run] [--days N] [user...]: <- m/entity-storage/default.nix
-- modules/nixos/entity-storage/scratch-dirs-age-out.sh — scratch-dirs-age-out [--dry-run] [--days N] [dir...]: <- m/entity-storage/default.nix
+- modules/nixos/entity-storage/scratch-dirs-age-out.sh — scratch-dirs-age-out [--dry-run] [--days N] [dir...]: <- m/entity-storage/default.nix, m/entity-storage/ext4.nix
 - modules/nixos/entity-storage/test.nix — Entity storage (./default.nix) on a ZFS pool on an empty disk. <- flake.nix
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
@@ -751,7 +756,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/rea/default.nix — REA ("Reverse Engineer Anything", rea-agents, github.com/morluto/rea) for the agents that opt in (services.hyperhermes.…
 - hyperhermes/modules/slot/cache.sh — container-slot-cache <user> <group> <home>: <- hyperhermes/modules/slot/default.nix
 - hyperhermes/modules/slot/default.nix — The system inside a container slot (nixosModules.slot; <- hyperhermes/modules/container-slots.nix
-- hyperhermes/modules/slot/vars.nix — Tool-default overrides that move rebuildable downloads into ~/.cache (a non-snapshotted scratch dataset on hosts with e… <- hyperhermes/modules/slot/default.nix, m/toolchain-cache-dirs/default.nix
+- hyperhermes/modules/slot/vars.nix — Tool-default overrides that move rebuildable downloads into ~/.cache (a non-snapshotted scratch dataset on hosts with e… <- hyperhermes/modules/slot/default.nix, m/hermes-agents-gpu-host.nix, m/toolchain-cache-dirs/default.nix
 - hyperhermes/modules/slots/SKILL.md — Your own NixOS container (slot) on this host, with @summary@. Use to run a server or service of your own, deploy a NixOS <- hyperhermes/modules/slots/default.nix
 - hyperhermes/modules/slots/default.nix — Agent slots: every agent with `agents.<name>.slot.enable` gets its own container slot (../container-slots.nix, which th…
 - hyperhermes/modules/stt/default.nix — Shared speech-to-text for the agents (services.hyperhermes.stt):
