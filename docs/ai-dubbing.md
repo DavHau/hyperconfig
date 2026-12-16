@@ -84,6 +84,60 @@ needed. For agents (as uid nginx on som):
 Same gate as the rest of the dashboard (pocket-id, `X-Dub-Request`, Fetch
 Metadata); never on the add-on's ungated path.
 
+## Re-dub with the current pipeline
+
+A job keeps the voice recipe it started with (a film's voices don't change
+mid-film), so a pipeline change (a new recipe, a translation fix) reaches
+existing jobs only through **↻ Re-dub** on a job's card: a panel with
+**voices only** / **also the translation**, what is kept, a GPU-time
+estimate (about 5x the film's length: recipe N needs ~14 min per 210 s,
+plus mixing; a finished job separates its audio again, a few minutes) and
+Start / Cancel. Works for done, paused, failed and active jobs, not before
+the film is fetched and prepared.
+
+    POST /dub/api/jobs/<id>/redub   {from: "voice" (default) | "translate" | "transcribe"}   (X-Dub-Request: 1)
+      -> {id, generation, from, stage, redo: [kinds]}   409 while fetching/preparing
+
+- Kept: the HLS video, original audio and reference track, the transcript
+  (`from` voice/translate) and translation (`from` voice), the markers (film
+  time), the chunk cuts (when the new script cuts the same chunks), and the
+  **old dub**: it keeps playing; each chunk's segments are replaced in place
+  once that chunk is mixed again, front to back (new fragment names
+  `fg<generation>-…`; the old files are swept when the job is done). A new
+  script with other cuts (a new translation's timing never changes them; a
+  new transcript may) drops the old dub at `plan`: the dub track restarts
+  from the film's start while video and original keep their range. A film
+  dubbed to its end keeps `#EXT-X-ENDLIST` while it is re-dubbed, so Nuvio
+  still treats it as a finished film.
+- Redone: the tasks of the redone kinds are deleted (task ids are never
+  reused: a worker still holding one gets 410 on every call, and results
+  land only after a re-check under the scheduler's lock), every chunk goes
+  back to pending, the job is active again. A finished job's separation
+  stems were deleted when it was done: `separate` runs again on audio
+  decoded back from its original-audio HLS (the 160 kb/s AAC copy, a little
+  lossier than the source; a job not yet done keeps its stems and skips it).
+- The worker side: each task carries the job's `generation` and `reset`
+  `{kind: generation}`; the stage (`dub-stage`) drops that kind's per-job
+  cache once per generation (`<job cache>/reset.json`): voice = the recipe
+  pin, `voice/`, the per-character model choice and the target-language
+  anchors (the English anchors stay: cut from the original along the
+  transcript); translate = `translate-<lang>/` and the cast; transcribe =
+  `transcribe/` and all anchors (`from: transcribe` is API only: a change to
+  ASR, cast or anchor picking reaches a job only that way). So the voices
+  use the stage's current default recipe.
+- What a dub was made with: the stage writes `result.json`
+  (`{pipeline: stages-<hash of its code>, recipe}`, `dub-stage version`
+  prints the hash), the worker sends it with `done`, dubd records it per
+  chunk; the card shows "made with: recipe N · stages-… (22 chunks)" and
+  "being re-dubbed: 3/22 chunks new" while it runs. Chunks from before the
+  tracking say "before version tracking".
+- The job's log says what was redone, restarted where, and each chunk's
+  recipe when mixed. A paused job becomes active (the re-dub is the
+  request to run it).
+- Deploy order after a change here: vit's dub-worker first (it ignores
+  fields an old dubd lacks), then som's dubd; start a re-dub only once both
+  run the new code (an old worker would not drop the job's recipe pin).
+
 ## Clip jobs and a reference track
 
 `POST /dub/api/jobs` takes two optional keys (API only, no button):
@@ -168,6 +222,10 @@ Stereo/mono 48 kHz FLAC in and out; times in seconds.
 | `transcribe` | `vocals.flac` | `script.json`: `{"segments":[{"start","end","speaker","text"}…]}` |
 | `translate` | `script.json` | `translation.json`: same segments, `text` translated (extra keys kept) |
 | `voice` | `vocals.flac` (chunk), `lines.json` `{chunk,start,end,duration,lang,lines:[segments relative to the chunk]}` | `voice.flac`: the dubbed dialogue of the chunk, same length, chunk-relative |
+
+Optional for every kind: `result.json` `{pipeline, recipe}` (short tokens;
+shown per chunk on the dashboard). `task.json` also carries `generation`
+and `reset` (re-dub, "Re-dub" above).
 
 Stdout `progress <0..1> [message]` lines show on the dashboard. Exit 0:
 done; 75: give the task back (no attempt spent); other: failed (3
@@ -261,10 +319,10 @@ refuses letters of another script (job 7's line 11 was the Cantonese curse the A
 foreign letters are dropped (`plan.foreign_letters`).
 
 `DUB_VOICE_RECIPE=A` or `H` selects the older recipes; a job keeps the
-recipe it started with. To re-voice an existing German job with N, delete
-the job (dubd) and create it again; deleting only its pin
-(`voice-recipe-de.json`) gives a mixed film, because chunks already voiced
-keep their A takes.
+recipe it started with. To re-voice an existing job with the current
+default, use **Re-dub** on the dashboard ("Re-dub" below); deleting only
+its pin (`voice-recipe-de.json`) by hand gives a mixed film, because chunks
+already voiced keep their old takes.
 
 ### Voice consistency (recipe A, default for non-German targets)
 

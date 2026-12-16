@@ -15,6 +15,10 @@ the video and full width, the form stays off screen until Mark; tap Mark
 (pauses), Cancel; Mark, an issue chip, a comment, Save (resumes); the
 one-tap chip saves at once without a comment; after a reload both are
 listed, a tap on a row seeks, delete takes two taps.
+With --redub (with or without --mobile): the Re-dub button and its panel
+(Cancel sends nothing, a choice, what is kept and how long, the panel
+survives the 5 s refresh, Start re-dubs: the job's generation goes up and
+the card says "being re-dubbed"); on a phone with taps and >= 44 px targets.
 
 Requests the page makes can be mapped to another origin (--map
 https://webtor.example=http://127.0.0.1:8443, with extra --header
@@ -456,8 +460,70 @@ class Check:
                 self.ok(False, str(e))
         self.ok({m["id"] for m in api()} == before, "tap delete removed them on the server")
 
+    def run_redub(self):
+        """The Re-dub button and its panel: Cancel sends nothing; a choice,
+        the text says what is kept and how long, Start re-dubs (the API's
+        generation goes up, `from` as chosen) and the card says so. On a
+        phone: taps, targets >= 44 px, no sideways scrolling."""
+        c, sel = self.cdp, f"#job-{self.a.job}"
+        j0 = self.job()
+        mobile = self.a.mobile
+        frm = "translate" if mobile else "voice"
+
+        def press(s, what):
+            if mobile:
+                return self.tap(s, what)
+            c.until(f"!!document.querySelector({json.dumps(s)})", 15, what)
+            c.js(f"document.querySelector({json.dumps(s)}).scrollIntoView({{block: 'center'}})")
+            self.mouse_click(s)
+        press(f"{sel} button.redub", "the Re-dub button")
+        c.until(f"!!document.querySelector('{sel} .redub-panel')", 15, "Re-dub opens its panel")
+        txt = c.js(f"document.querySelector('{sel} .redub-panel').textContent")
+        self.ok("Kept:" in txt and "transcript" in txt and "marker" in txt and "GPU time: about" in txt,
+                f"the panel says what is kept and how long: {txt[:300]!r}")
+        if mobile:
+            lay = c.js(f"""(() => {{ const p = document.querySelector('{sel} .redub-panel');
+                const small = [...p.querySelectorAll('button')].filter((b) => b.getBoundingClientRect().height < 44).map((b) => b.textContent);
+                return {{small, sw: document.documentElement.scrollWidth, vw: innerWidth, coarse: matchMedia('(pointer: coarse)').matches,
+                        btn: document.querySelector('{sel} button.redub').getBoundingClientRect().height}}; }})()""")
+            self.ok(lay["coarse"] and not lay["small"] and lay["btn"] >= 44, f"phone: panel tap targets >= 44 px ({lay})")
+            self.ok(lay["sw"] <= lay["vw"] + 1, f"phone: no sideways scrolling ({lay['sw']} <= {lay['vw']})")
+        else:
+            # Cancel: nothing sent
+            press(f"{sel} .redub-cancel", "Cancel")
+            c.until(f"!document.querySelector('{sel} .redub-panel')", 15, "Cancel closes the panel")
+            c.pump(1.0)
+            self.ok(self.job()["generation"] == j0["generation"], "Cancel started nothing")
+            press(f"{sel} button.redub", "the Re-dub button again")
+            c.until(f"!!document.querySelector('{sel} .redub-panel')", 15, "the panel again")
+        press(f"{sel} .redub-from[data-from=\"{frm}\"]", f"the {frm} choice")
+        try:
+            c.until(f"document.querySelector('{sel} .redub-from[data-from=\"{frm}\"]').getAttribute('aria-pressed') === 'true'", 10, f"{frm} chosen")
+            self.ok(True, f"choice '{frm}' selected")
+        except AssertionError as e:
+            self.ok(False, str(e))
+        if frm == "translate":
+            self.ok("the translation" in c.js(f"document.querySelector('{sel} .redub-panel').textContent"), "the text names the translation")
+        # the 5 s refresh redraws the card: the panel stays open with the choice
+        c.pump(5.5)
+        self.ok(c.js(f"!!document.querySelector('{sel} .redub-from[data-from=\"{frm}\"][aria-pressed=\"true\"]')"),
+                "the panel and its choice survive the dashboard's refresh")
+        press(f"{sel} .redub-go", "Start re-dub")
+        try:
+            c.until(f"!document.querySelector('{sel} .redub-panel')", 20, "Start closes the panel")
+            j = c.until(f"fetch('api/jobs/{self.a.job}').then((r) => r.json()).then((j) => ({{ok: j.generation === {j0['generation'] + 1}, j}}))",
+                        20, "the re-dub started")["j"]
+            self.ok(j["redub"]["from"] == frm and j["redub"]["active"], f"re-dub {j['generation']} from {j['redub']['from']}")
+            c.until(f"document.querySelector('{sel}').textContent.includes('being re-dubbed')", 15, "the card says it is being re-dubbed")
+            self.ok(True, "the card says 'being re-dubbed'")
+        except AssertionError as e:
+            self.ok(False, str(e))
+
     def run(self):
         self.open()
+        if self.a.redub:
+            self.run_redub()
+            return self.final()
         j = self.job()
         chunks = [c for c in j["chunks"] if c["state"] == "mixed"]
         until = j["dubbed_until"]
@@ -518,7 +584,7 @@ class Check:
         self.final()
 
     def final(self):
-        st = self.state()
+        st = self.state() if self.cdp.js("!!document.querySelector('#video')") else {"errors": []}
         fatal = [e for e in st["errors"] if e.startswith("FATAL")]
         self.ok(not fatal, f"no fatal hls.js error (seen: {sorted(set(st['errors']))})")
         exc = [e for e in self.cdp.events if e[0] == "exception"]
@@ -537,6 +603,7 @@ def main():
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--markers", action="store_true")
     ap.add_argument("--mobile", action="store_true")
+    ap.add_argument("--redub", action="store_true")
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args()
     c = Check(a)

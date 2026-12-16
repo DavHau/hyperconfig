@@ -425,9 +425,10 @@ def film_timeline(outdir, idx, entries, start, init_path, prefix="f", duration=N
     return out
 
 
-def encode_chunk_audio(wav, outdir, idx, start, duration=None):
+def encode_chunk_audio(wav, outdir, idx, start, duration=None, prefix="f"):
     """Encode one mixed chunk as AAC fMP4 segments on the film's timeline
-    (decode time = `start` seconds, ./film_timeline). Returns parsed entries."""
+    (decode time = `start` seconds, ./film_timeline), named `<prefix><idx>-NNN.m4s`
+    (a re-dub's prefix tells its fragments from the old ones). Returns parsed entries."""
     name = f"c{idx:04d}"
     run([FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", "file:" + os.path.abspath(wav),
          "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"]
@@ -435,7 +436,7 @@ def encode_chunk_audio(wav, outdir, idx, start, duration=None):
         timeout=1800)
     with open(os.path.join(outdir, name + ".m3u8")) as f:
         raw = parse_media_playlist(f.read())
-    out = film_timeline(outdir, idx, raw, start, os.path.join(outdir, name + "-init.mp4"), duration=duration)
+    out = film_timeline(outdir, idx, raw, start, os.path.join(outdir, name + "-init.mp4"), prefix=prefix, duration=duration)
     for _, uri, _ in raw:
         os.unlink(os.path.join(outdir, uri))
     for n in (name + "-init.mp4", name + ".m3u8"):

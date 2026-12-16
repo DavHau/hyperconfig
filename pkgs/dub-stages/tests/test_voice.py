@@ -180,6 +180,64 @@ class VoiceStage(unittest.TestCase):
         self.assertEqual(p["lines"]["3"]["retried"], 1)
         self.assertIsNotNone(p["lines"]["3"], "kept, not silent")
 
+    def test_redub_drops_the_pin_and_runs_the_current_default(self):
+        """A German job pinned to A (voiced before N): a re-dub's reset
+        {voice: 1} drops the pin, the chunk's cached voice and the German
+        anchors once; the chunk is voiced again with N and result.json says
+        so. English anchors and the translation cache stay; a stale
+        generation (or a second run) drops nothing."""
+        os.environ["DUB_VOICE_RECIPE"] = "A"
+        d = self.job(11, 8, ["Ann", "Bob"])
+        self.stage.run("voice", d)
+        c = self.cache(11)
+        self.assertEqual(jread(os.path.join(c, "voice-recipe-de.json"))["name"], "A")
+        self.assertEqual(jread(os.path.join(d, "result.json"))["recipe"], "A")
+        idx = jread(os.path.join(c, "anchors", "index.json"))
+        self.assertTrue(os.path.exists(os.path.join(c, "anchors", f"{idx['Ann']['n']}.de.wav")))
+        os.makedirs(os.path.join(c, "translate-de"))
+        jwrite(os.path.join(c, "translate-de", "batch-0000.json"), {"0": "x"})
+        del os.environ["DUB_VOICE_RECIPE"]
+        # without a reset the job keeps its recipe (the chunk is cached)
+        self.stage.run("voice", self.job(11, 8, ["Ann", "Bob"], chunk=1))
+        self.assertEqual(self.picks(11, 1)["recipe"]["name"], "A", "a running job keeps its pin")
+        # the re-dub
+        d = self.job(11, 8, ["Ann", "Bob"])
+        t = jread(os.path.join(d, "task.json"))
+        jwrite(os.path.join(d, "task.json"), dict(t, generation=1, reset={"voice": 1}))
+        self.new = []
+        self.stage.run("voice", d)
+        self.assertTrue(self.new, "voiced again, not the cached chunk")
+        self.assertEqual(self.picks(11, 0)["recipe"]["name"], "N")
+        self.assertEqual(jread(os.path.join(c, "voice-recipe-de.json"))["name"], "N")
+        res = jread(os.path.join(d, "result.json"))
+        self.assertEqual(res["recipe"], "N")
+        self.assertTrue(res["pipeline"].startswith("stages-"))
+        self.assertFalse(os.path.exists(os.path.join(c, "voice", "chunk-00001")), "other chunks' old voices dropped too")
+        idx2 = jread(os.path.join(c, "anchors", "index.json"))
+        self.assertEqual(idx2["Ann"]["n"], idx["Ann"]["n"], "English anchors kept")
+        self.assertFalse(any(k.startswith("target_") for v in idx2.values() for k in v), "German anchor records dropped")
+        self.assertFalse(os.path.exists(os.path.join(c, "anchors", f"{idx['Ann']['n']}.de.wav")))
+        self.assertTrue(os.path.exists(os.path.join(c, "translate-de", "batch-0000.json")), "translation cache kept")
+        # the next chunk of the same generation: no second reset
+        d1 = self.job(11, 8, ["Ann", "Bob"], chunk=1)
+        jwrite(os.path.join(d1, "task.json"), dict(t, generation=1, reset={"voice": 1}))
+        self.stage.run("voice", d1)
+        self.assertTrue(os.path.exists(os.path.join(c, "voice", "chunk-00000", "voice.flac")), "chunk 0 stays")
+        self.assertEqual(self.picks(11, 1)["recipe"]["name"], "N")
+
+    def test_reset_translate_and_bad_values(self):
+        c = self.cache(12)
+        os.makedirs(os.path.join(c, "translate-de"))
+        os.makedirs(os.path.join(c, "transcribe"))
+        jwrite(os.path.join(c, "cast-de.json"), {})
+        self.stage.apply_reset(c, {"translate": True, "voice": "2", "../x": 5})
+        self.assertTrue(os.path.isdir(os.path.join(c, "translate-de")), "only int generations count")
+        self.stage.apply_reset(c, {"translate": 1, "voice": 1})
+        self.assertFalse(os.path.exists(os.path.join(c, "translate-de")))
+        self.assertFalse(os.path.exists(os.path.join(c, "cast-de.json")))
+        self.assertTrue(os.path.isdir(os.path.join(c, "transcribe")), "the transcript stays")
+        self.assertEqual(sorted(os.listdir(c)), ["reset.json", "transcribe"])
+
 
 if __name__ == "__main__":
     unittest.main()

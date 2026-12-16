@@ -6,7 +6,9 @@ Stage API (docs/ai-dubbing.md): `<stage-cmd> <kind> <taskdir>`, with
 taskdir/task.json (the task) and the inputs; it writes the outputs into
 taskdir and may print `progress <0..1> [message]` lines on stdout. Exit 0 =
 done; exit 75 (EX_TEMPFAIL) = give the task back without spending an
-attempt; anything else = failed (dubd retries up to 3 attempts).
+attempt; anything else = failed (dubd retries up to 3 attempts). An
+optional taskdir/result.json {pipeline, recipe} goes back with `done`
+(what the task was made with; the dashboard shows it per chunk).
 
 GPU politeness (before every lease and every 5 s while a stage runs): the
 worker yields while any of these holds
@@ -180,7 +182,10 @@ class Worker:
                                                         "Content-Length": str(os.path.getsize(p)),
                                                         "Content-Type": "application/octet-stream"})
                     urllib.request.urlopen(r, timeout=1800).close()
-            self.req("POST", f"{base}/done", {})
+            # what the stage made it with (result.json: {pipeline, recipe}),
+            # shown per chunk on the dashboard; dubd may hold the answer while
+            # it mixes a chunk (its scheduler lock): a generous timeout
+            self.req("POST", f"{base}/done", {"result": self.result(d)}, timeout=600)
         except urllib.error.HTTPError as e:
             if e.code in (404, 410):
                 log.info("task %s: withdrawn by dubd (paused/cancelled/deleted)", tid)
@@ -199,6 +204,17 @@ class Worker:
         finally:
             hb["stop"].set()
             shutil.rmtree(d, ignore_errors=True)
+
+    def result(self, d):
+        """The stage's result.json ({pipeline, recipe}), small strings only."""
+        try:
+            with open(os.path.join(d, "result.json")) as f:
+                r = json.loads(f.read(4096))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(r, dict):
+            return None
+        return {k: str(r[k])[:80] for k in ("pipeline", "recipe") if r.get(k)} or None
 
     def run_stage(self, t, d, hb):
         logf = open(os.path.join(d, "stage.log"), "w")

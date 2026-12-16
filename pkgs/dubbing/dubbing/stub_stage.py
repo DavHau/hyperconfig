@@ -48,6 +48,10 @@ def main():
         ff("-i", "file:" + p("vocals.flac"), "-af", "asetrate=48000*1.25,aresample=48000,atempo=0.8", "-ac", "2", "-c:a", "flac", p("voice.flac"))
     else:
         sys.exit(f"unknown kind {kind}")
+    # what it was made with (the real stage: its code version and recipe);
+    # DUB_STUB_RECIPE lets the test tell a re-dub's chunks from the old ones
+    json.dump({"pipeline": "stub", **({"recipe": os.environ["DUB_STUB_RECIPE"]} if kind == "voice" and
+                                      os.environ.get("DUB_STUB_RECIPE") else {})}, open(p("result.json"), "w"))
     print("progress 1", flush=True)
 
 

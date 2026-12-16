@@ -57,6 +57,50 @@ LANG_TAGS = {"th": ["tha", "th"], "de": ["ger", "deu", "de"], "en": ["eng", "en"
              "ja": ["jpn", "ja"], "es": ["spa", "es"], "fr": ["fre", "fra", "fr"]}
 REF_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ()._-]{0,39}$")
 MAX_JSON = 64 << 20
+# a re-dub (POST /dub/api/jobs/<id>/redub {from}): the GPU kinds it redoes
+REDO = {"voice": ["voice"], "translate": ["translate", "voice"], "transcribe": ["transcribe", "translate", "voice"]}
+# what the worker reports a task was made with ({pipeline, recipe}): short tokens only
+RESULT_KEYS = ("pipeline", "recipe")
+RESULT_VAL = re.compile(r"^[A-Za-z0-9_.:@+=,-]{1,80}$")
+
+
+def parse_result(r):
+    """The worker's report on a finished task -> {pipeline, recipe} with
+    short token values, or None (missing or malformed: not recorded)."""
+    if not isinstance(r, dict):
+        return None
+    out = {k: r[k] for k in RESULT_KEYS if isinstance(r.get(k), str) and RESULT_VAL.match(r[k])}
+    return out or None
+
+
+def playable(j):
+    """The dashboard's play button: once a chunk is mixed (also while a
+    re-dub redoes an earlier stage: the old dub keeps playing)."""
+    return j["stage"] == "done" or (j["dubbed_until"] or 0) > 0
+
+
+def servable(j):
+    """The HLS playlists answer (an empty EVENT playlist at voice is fine)."""
+    return j["stage"] in ("voice", "done") or (j["dubbed_until"] or 0) > 0
+
+
+def complete(j):
+    """#EXT-X-ENDLIST: the job is done, or a re-dub runs over a dub that
+    already covers the whole film (its chunks are replaced in place, players
+    keep treating it as a finished film)."""
+    if j["state"] == "done":
+        return True
+    redub = json.loads(j["meta"]).get("redub") or {}
+    return bool(redub.get("active")) and (j["duration"] or 0) > 0 and (j["dubbed_until"] or 0) >= j["duration"] - 0.01
+
+
+def made_label(made_with):
+    """A chunk's made_with (JSON from the store) -> a short label for the
+    dashboard: 'recipe N · <pipeline>', or 'before version tracking'."""
+    m = json.loads(made_with) if made_with else None
+    if not m:
+        return "before version tracking"
+    return " · ".join(x for x in (f"recipe {m['recipe']}" if m.get("recipe") else "", m.get("pipeline") or "") if x)
 
 
 def env(name, default=None):
@@ -163,6 +207,7 @@ class Dubd:
         # held by every scheduler step and by deletes: a delete never races
         # a mix that would recreate the job's files
         self.step_lock = threading.Lock()
+        self.restoring = set()   # jobs whose audio.flac a thread decodes back (re-dub)
         self.logs = {}   # job -> [lines]
 
     # -- paths
@@ -187,7 +232,10 @@ class Dubd:
                         continue
                     try:
                         with self.step_lock:
-                            if self.db.job(j["id"]) is None:
+                            # the row as it is now: a re-dub, pause or delete
+                            # may have changed it since the list was read
+                            j = self.db.job(j["id"])
+                            if j is None or j["state"] != "active":
                                 continue
                             self.step(j)
                     except Exception as e:
@@ -215,9 +263,14 @@ class Dubd:
         elif stage in store.GPU_WHOLE_FILM:
             t = self.db.task_of(jid, stage)
             if t is None:
+                if stage == "separate" and not os.path.exists(self.jdir(jid, "audio.flac")):
+                    return self.restore_audio_later(jid)   # a re-dub of a finished job
                 self.db.add_task(jid, stage)
                 self.jlog(jid, f"{stage}: queued for the GPU worker")
             elif t["state"] == "done":
+                if t["result"]:   # what the whole-film pass was made with
+                    mw = self.db.meta(jid).get("made_with") or {}
+                    self.db.set_meta(jid, made_with=dict(mw, **{stage: json.loads(t["result"])}))
                 nxt = store.STAGES[store.STAGES.index(stage) + 1]
                 self.db.advance(jid, nxt)
                 if nxt == "plan":
@@ -445,8 +498,19 @@ class Dubd:
             segs = json.load(f)["segments"]
         bounds = media.plan_chunks(j["duration"], segs, target=self.chunk_target, first_target=self.first_chunk,
                                    lo=self.chunk_target * 2 / 3, hi=self.chunk_target * 2, first_lo=self.first_chunk / 2)
-        self.db.set_chunks(jid, bounds)
-        self.jlog(jid, f"plan: {len(bounds)} chunks")
+        old = [(round(c["start"], 3), round(c["end"], 3)) for c in self.db.chunks(jid)]
+        if old and old == [(round(s, 3), round(e, 3)) for s, e in bounds]:
+            # a re-dub with the same cuts (the script's times did not change):
+            # the chunks stay, their old dub plays until each is mixed again
+            self.jlog(jid, f"plan: the same {len(bounds)} chunks; the old dub plays until each is re-dubbed")
+        else:
+            # the chunks no longer fit: the dub restarts (video and original
+            # keep the range a player may already be in: dubbed_until is kept)
+            if old:
+                self.db.drop_dub(jid)
+                self.jlog(jid, "plan: the new script cuts other chunks; the old dub is dropped")
+            self.db.set_chunks(jid, bounds)
+            self.jlog(jid, f"plan: {len(bounds)} chunks")
         self.db.advance(jid, "voice")
 
     def chunk_inputs(self, jid, idx):
@@ -506,10 +570,20 @@ class Dubd:
                    f"[1:a]aresample=48000,apad[v];[0:a][v]amix=inputs=2:duration=first:normalize=0,atrim=0:{dur:.3f}[m]",
                    "-map", "[m]", "-ac", "2", "-ar", "48000", wav], timeout=900)
         off = self.db.meta(jid).get("av_offset", 0.0)
-        entries = media.encode_chunk_audio(wav, self.jdir(jid, "hls", "dub"), c["idx"], c["start"] + off, c["end"] - c["start"])
-        self.db.append_segments(jid, c["idx"], entries, c["end"])
+        gen = int(self.db.meta(jid).get("generation") or 0)
+        # a re-dub's fragments get new names (fg<generation>-, still "f":
+        # on the film's timeline for migrate()): players and caches (a day)
+        # never mix an old fragment into the new playlist
+        entries = media.encode_chunk_audio(wav, self.jdir(jid, "hls", "dub"), c["idx"], c["start"] + off, c["end"] - c["start"],
+                                           prefix=f"fg{gen}-" if gen else "f")
+        t = self.db.task_of(jid, "voice", c["idx"])
+        made = json.loads(t["result"]) if t is not None and t["result"] else None
+        # the old fragments of a re-dubbed chunk stay on disk until the job is
+        # done (a player holding the old playlist still gets them)
+        self.db.replace_chunk(jid, c["idx"], entries, c["end"], made)
         shutil.rmtree(d, ignore_errors=True)
-        self.jlog(jid, f"chunk {c['idx']} mixed: dubbed up to {c['end']:.0f}s")
+        self.jlog(jid, f"chunk {c['idx']} mixed: dubbed up to {c['end']:.0f}s"
+                  + (f" ({made.get('recipe') or made.get('pipeline')})" if made else ""))
 
     def finish(self, jid):
         for f in ("audio.flac", "vocals.flac", "background.flac"):
@@ -518,9 +592,109 @@ class Dubd:
             except FileNotFoundError:
                 pass
         shutil.rmtree(self.jdir(jid, "chunks"), ignore_errors=True)
+        self.sweep_dub(jid)
         j = self.db.job(jid)
+        redub = self.db.meta(jid).get("redub")
+        if redub and redub.get("active"):
+            self.db.set_meta(jid, redub=dict(redub, active=False, done=round(time.time())))
+            self.jlog(jid, f"re-dub {redub.get('generation')} done")
         self.db.set(jid, stage="done", state="done", stage_progress=1.0, dubbed_until=j["duration"])
         self.jlog(jid, "done; intermediates deleted")
+
+    def sweep_dub(self, jid):
+        """Files of the dub track no segment refers to any more (a re-dub's
+        replaced fragments, an encoder's leftovers)."""
+        d = self.jdir(jid, "hls", "dub")
+        if not os.path.isdir(d):
+            return
+        used = {media.DUB_INIT}
+        for _, uri, mp in self.db.segments(jid):
+            used.update((uri, mp))
+        for n in os.listdir(d):
+            if n not in used:
+                try:
+                    os.unlink(os.path.join(d, n))
+                except (FileNotFoundError, IsADirectoryError):
+                    pass
+
+    # -- re-dub: the current pipeline over a job's existing media --------------
+    def redub(self, jid, frm):
+        """Redo the GPU stages from `frm` (REDO) with what the worker runs
+        now. Kept: the HLS video and original audio, the separation (when its
+        stems are still there), the transcript (and the translation for
+        frm=voice), the markers, the old dub (each chunk until it is mixed
+        again). The redone kinds' tasks are deleted (a worker still holding
+        one gets 410), the chunks go back to pending, the job's generation
+        goes up and `reset` tells the stage on the worker which of its
+        per-job caches to drop (the voice recipe pin and anchors among
+        them). The caller holds step_lock. Returns the job's new state, or
+        a string: why not."""
+        j = self.db.job(jid)
+        if j is None:
+            return "no such job"
+        si = store.STAGES.index
+        if si(j["stage"]) < si("separate"):
+            return "nothing to re-dub yet: the film is still being fetched or prepared"
+        kinds = list(REDO[frm])
+        stage = kinds[0]
+        if j["state"] != "done" and si(j["stage"]) < si(stage):
+            stage = j["stage"]   # not that far yet: it runs with the new pipeline anyway
+        if si(stage) > si("separate") and not all(os.path.exists(self.jdir(jid, f)) for f in ("vocals.flac", "background.flac")):
+            # a finished job's stems were deleted: separate again (from its HLS audio)
+            stage, kinds = "separate", ["separate"] + kinds
+        meta = self.db.meta(jid)
+        gen = int(meta.get("generation") or 0) + 1
+        reset = dict(meta.get("reset") or {}, **{k: gen for k in kinds})
+        redub = {"generation": gen, "from": frm, "active": True, "started": round(time.time()), "restart": stage,
+                 "previous_state": j["state"]}
+        self.db.redub(jid, kinds, stage, {"generation": gen, "reset": reset, "redub": redub})
+        shutil.rmtree(self.jdir(jid, "chunks"), ignore_errors=True)   # stale chunk inputs/outputs
+        n = len(self.db.chunks(jid))
+        self.jlog(jid, f"re-dub {gen} from {frm} with the current pipeline (was {j['state']} at {j['stage']}): "
+                  f"redoing {', '.join(kinds)}; restarting at {stage}; {n} chunks go back to pending, "
+                  f"the old dub plays until each is mixed again; markers kept")
+        return {"id": jid, "generation": gen, "from": frm, "stage": stage, "redo": kinds}
+
+    def restore_audio_later(self, jid):
+        """audio.flac for a re-dub of a finished job (deleted when it was
+        done), decoded from the job's original-audio HLS, in a thread."""
+        if jid in self.restoring:
+            return
+        self.restoring.add(jid)
+        self.jlog(jid, "re-dub: original audio back from the HLS copy for the separation")
+
+        def run():
+            try:
+                self.guard(jid, self.restore_audio)
+            finally:
+                self.restoring.discard(jid)
+                self.wake.set()
+        threading.Thread(target=run, daemon=True).start()
+
+    def restore_audio(self, jid):
+        hls = self.jdir(jid, "hls", "orig")
+        with open(os.path.join(hls, "index.m3u8")) as f:
+            entries = media.parse_media_playlist(f.read())
+        names = [entries[0][2]] + [uri for _, uri, _ in entries] if entries else []
+        if not names or not all(n and FILE_RE.match(n) for n in names):
+            raise RuntimeError("the original audio's HLS is not usable to re-dub")
+        joined = self.jdir(jid, ".orig-joined.mp4")
+        with open(joined, "wb") as out:
+            for n in names:
+                with open(os.path.join(hls, n), "rb") as f:
+                    shutil.copyfileobj(f, out, 1 << 20)
+        part = self.jdir(jid, ".audio.flac.part")
+        try:
+            media.run([media.FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file",
+                       "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2", "-i", "file:" + joined, "-vn", "-ac", "2", "-ar", "48000",
+                       "-c:a", "flac", "-f", "flac", part], timeout=3 * 3600)
+            os.replace(part, self.jdir(jid, "audio.flac"))
+        finally:
+            for p in (joined, part):
+                try:
+                    os.unlink(p)
+                except FileNotFoundError:
+                    pass
 
     # -- the Stremio video id (./resolve.py) ---------------------------------
     def bitmagnet(self, infohash):
@@ -614,14 +788,27 @@ class Dubd:
         dur = j["duration"] or 0
         pct = (j["dubbed_until"] / dur * 100) if dur else 0
         eta = None
-        if j["stage"] == "voice" and j["stage_started"] and j["dubbed_until"] > 0:
+        if j["stage"] == "voice" and j["stage_started"]:
             mixed = [c for c in chunks if c["state"] == "mixed"]
             if mixed:
                 done_s = sum(c["end"] - c["start"] for c in mixed)
+                left = sum(c["end"] - c["start"] for c in chunks if c["state"] != "mixed")
                 rate = done_s / max(1.0, time.time() - j["stage_started"])
-                eta = (dur - j["dubbed_until"]) / rate if rate > 0 else None
-        last = self.db.one("SELECT MAX(chunk) AS c FROM segments WHERE job=?", jid)["c"]
+                eta = left / rate if rate > 0 else None
         meta = json.loads(j["meta"])
+        redub = meta.get("redub") or None
+        if redub and redub.get("active"):
+            # the newest re-dubbed chunk (the old dub's chunks are not news)
+            new = [c["idx"] for c in chunks if c["state"] == "mixed"]
+            last = max(new) if new else None
+        else:
+            last = self.db.one("SELECT MAX(chunk) AS c FROM segments WHERE job=?", jid)["c"]
+        dubbed = {r["chunk"] for r in self.db.q("SELECT DISTINCT chunk FROM segments WHERE job=?", jid)}
+        made = {}
+        for c in chunks:
+            if c["idx"] in dubbed:   # what the dub that plays now was made with
+                k = made_label(c["made_with"])
+                made[k] = made.get(k, 0) + 1
         return {
             "id": jid, "infohash": j["infohash"], "content": j["content"], "lang": j["lang"],
             "language": LANGS.get(j["lang"], j["lang"]), "title": j["title"], "stage": j["stage"],
@@ -629,11 +816,18 @@ class Dubd:
             "stage_progress": round(j["stage_progress"], 3), "duration": dur, "dubbed_until": j["dubbed_until"],
             "percent": round(pct, 1), "eta_seconds": round(eta) if eta else None,
             "fetch_bytes": j["fetch_bytes"], "fetch_total": j["fetch_total"],
-            "chunks": [{"idx": c["idx"], "start": c["start"], "end": c["end"], "state": c["state"]} for c in chunks],
+            "chunks": [{"idx": c["idx"], "start": c["start"], "end": c["end"], "state": c["state"],
+                        "made_with": json.loads(c["made_with"]) if c["made_with"] else None} for c in chunks],
             "tasks": tasks, "sample_chunk": last, "video_id": meta.get("video_id"),
             "display_title": meta.get("display_title"), "link": meta.get("link") or {"state": "resolving"},
             "clip": meta.get("clip"), "reference": (meta.get("reference") or {}).get("name") if meta.get("reference_track") else None,
             "markers": self.db.one("SELECT COUNT(*) AS n FROM markers WHERE job=?", jid)["n"],
+            # re-dubs: generation, the latest one's {from, active, ...};
+            # made_with: {label: chunks} of the dub that plays now, and what
+            # the whole-film passes were made with
+            "generation": int(meta.get("generation") or 0), "redub": redub,
+            "made_with": made, "passes_made_with": meta.get("made_with") or {},
+            "playable": playable(j),
             "log": self.logs.get(jid, [])[-40:],
         }
 
@@ -644,14 +838,14 @@ class Dubd:
 
     def playlist(self, jid, track, prefix):
         j = self.db.job(jid)
-        if not j or j["stage"] not in ("voice", "done"):
+        if not j or not servable(j):
             return None
-        complete = j["state"] == "done"
+        done = complete(j)
         if track == "dub":
-            return media.render_media_playlist(self.db.segments(jid), prefix, complete)
+            return media.render_media_playlist(self.db.segments(jid), prefix, done)
         with open(self.jdir(jid, "hls", track, "index.m3u8")) as f:
             entries = media.parse_media_playlist(f.read())
-        return media.render_media_playlist(entries, prefix, complete, until=j["dubbed_until"], target=media.target_duration(entries))
+        return media.render_media_playlist(entries, prefix, done, until=j["dubbed_until"], target=media.target_duration(entries))
 
     def master(self, jid, base, dub_only=False):
         j = self.db.job(jid)
@@ -809,15 +1003,26 @@ def worker_route(app, h, path):
         if t["kind"] == "voice":
             os.path.exists(app.jdir(j["id"], "chunks", f"{t['chunk']:04d}", "lines.json")) or app.chunk_inputs(j["id"], t["chunk"])
         app.jlog(j["id"], f"{t['kind']}{'' if t['chunk'] is None else ' chunk ' + str(t['chunk'])}: leased by the worker (attempt {t['attempts']})")
+        meta = json.loads(j["meta"])
+        # generation: bumped by each re-dub; reset {kind: generation}: the
+        # stage drops its per-job caches of that kind once it sees a newer one
         return h.json({"task": {"id": t["id"], "kind": t["kind"], "job": j["id"], "chunk": t["chunk"], "lang": j["lang"],
                                 "title": j["title"], "duration": j["duration"], "inputs": TASK_INPUTS[t["kind"]],
-                                "outputs": TASK_OUTPUTS[t["kind"]], "lease_seconds": app.lease_s}})
+                                "outputs": TASK_OUTPUTS[t["kind"]], "lease_seconds": app.lease_s,
+                                "generation": int(meta.get("generation") or 0), "reset": meta.get("reset") or {}}})
     if len(rest) >= 2 and rest[0] == "tasks" and rest[1].isdigit():
         t = app.db.task(int(rest[1]))
-        if not t:
-            return h.send(404, "no such task\n")
+        if not t:   # deleted by a re-dub or with its job: no longer this worker's
+            return h.send(410, "task no longer yours\n")
         if t["state"] != "leased" or app.db.job(t["job"])["state"] != "active":
             return h.send(410, "task no longer yours\n")   # cancelled, paused or re-leased
+
+        def still_mine():
+            """Re-checked under step_lock right before a result lands: a
+            re-dub, pause or delete in between withdrew the task."""
+            cur = app.db.task(t["id"])
+            j = app.db.job(t["job"])
+            return cur is not None and cur["state"] == "leased" and j is not None and j["state"] == "active"
         jid = t["job"]
         cdir = app.jdir(jid, "chunks", f"{t['chunk']:04d}") if t["kind"] == "voice" else app.jdir(jid)
         if len(rest) == 4 and rest[2] == "input" and h.command in ("GET", "HEAD"):
@@ -837,7 +1042,9 @@ def worker_route(app, h, path):
                 return h.send(413, "missing length or too large\n")
             if shutil.disk_usage(app.state).free - n < app.min_free // 2:
                 return h.send(507, "no space\n")
-            tmp = os.path.join(cdir, "." + name + ".part")
+            if not os.path.isdir(cdir):   # a re-dub removed the chunk's directory: withdrawn
+                return h.send(410, "task no longer yours\n")
+            tmp = os.path.join(cdir, f".{t['id']}.{name}.part")   # per task: a stale upload never mixes in
             try:
                 with open(tmp, "wb") as f:
                     left = n
@@ -860,7 +1067,14 @@ def worker_route(app, h, path):
                 except ValueError:   # JSONDecodeError included
                     os.unlink(tmp)
                     raise
-            os.replace(tmp, os.path.join(cdir, name))
+            with app.step_lock:
+                if not still_mine():   # re-dubbed, paused or deleted during the upload
+                    try:
+                        os.unlink(tmp)
+                    except FileNotFoundError:
+                        pass
+                    return h.send(410, "task no longer yours\n")
+                os.replace(tmp, os.path.join(cdir, name))
             return h.send(204)
         if len(rest) == 3 and rest[2] == "heartbeat" and h.command == "POST":
             req = json.loads(h.body() or b"{}")
@@ -870,21 +1084,30 @@ def worker_route(app, h, path):
                 app.worker_state["gpu"] = req["gpu"]
             return h.json({"lease_seconds": app.lease_s})
         if len(rest) == 3 and rest[2] == "done" and h.command == "POST":
-            missing = [o for o in TASK_OUTPUTS[t["kind"]] if not os.path.exists(os.path.join(cdir, o))]
-            if missing:
-                return h.send(409, f"missing outputs: {', '.join(missing)}\n")
-            app.db.finish_task(t["id"])
-            app.jlog(jid, f"{t['kind']}{'' if t['chunk'] is None else ' chunk ' + str(t['chunk'])}: done on the worker")
+            req = json.loads(h.body() or b"{}")
+            res = parse_result(req.get("result") if isinstance(req, dict) else None)
+            with app.step_lock:
+                if not still_mine():
+                    return h.send(410, "task no longer yours\n")
+                missing = [o for o in TASK_OUTPUTS[t["kind"]] if not os.path.exists(os.path.join(cdir, o))]
+                if missing:
+                    return h.send(409, f"missing outputs: {', '.join(missing)}\n")
+                app.db.finish_task(t["id"], res)
+            app.jlog(jid, f"{t['kind']}{'' if t['chunk'] is None else ' chunk ' + str(t['chunk'])}: done on the worker"
+                     + (f" ({', '.join(f'{k} {v}' for k, v in res.items())})" if res else ""))
             app.wake.set()
             return h.send(204)
         if len(rest) == 3 and rest[2] in ("fail", "yield") and h.command == "POST":
             req = json.loads(h.body() or b"{}")
-            if rest[2] == "yield":   # preempted for the GPU's owners: back to the queue, no attempt spent
-                app.db.q("UPDATE tasks SET state='pending', lease_until=NULL, attempts=MAX(attempts-1,0), message='yielded the GPU' WHERE id=?", t["id"])
-                app.jlog(jid, f"{t['kind']}: worker yielded the GPU")
-            else:
-                st = app.db.fail_task(t["id"], str(req.get("error", "unknown"))[:2000])
-                app.jlog(jid, f"{t['kind']}: worker failed ({st}): {str(req.get('error'))[:300]}")
+            with app.step_lock:
+                if not still_mine():
+                    return h.send(410, "task no longer yours\n")
+                if rest[2] == "yield":   # preempted for the GPU's owners: back to the queue, no attempt spent
+                    app.db.q("UPDATE tasks SET state='pending', lease_until=NULL, attempts=MAX(attempts-1,0), message='yielded the GPU' WHERE id=?", t["id"])
+                    app.jlog(jid, f"{t['kind']}: worker yielded the GPU")
+                else:
+                    st = app.db.fail_task(t["id"], str(req.get("error", "unknown"))[:2000])
+                    app.jlog(jid, f"{t['kind']}: worker failed ({st}): {str(req.get('error'))[:300]}")
             app.wake.set()
             return h.send(204)
     return h.send(404, "not found\n")
@@ -906,7 +1129,7 @@ def serve_hls(app, h, jid, rest, base, dub_only=False):
         return h.send(404, "no such job\n")
     m3u8 = "application/vnd.apple.mpegurl"
     if rest == ["master.m3u8"]:
-        if j["stage"] not in ("voice", "done"):
+        if not servable(j):
             return h.send(409, "not playable yet\n")
         return h.send(200, app.master(jid, base, dub_only), m3u8)
     if len(rest) == 1 and rest[0] in ("video.m3u8", "orig.m3u8", "dub.m3u8", "ref.m3u8"):
@@ -1021,6 +1244,20 @@ def ui_route(app, h, path):
             req = json.loads(h.body())
             app.db.set(jid, priority=max(-10, min(10, int(req["priority"]))))
             return h.send(204)
+        if act == ["redub"] and h.command == "POST":
+            # the current pipeline over the job's media (docs/ai-dubbing.md, "Re-dub")
+            req = json.loads(h.body(4 << 10) or b"{}")
+            if not isinstance(req, dict):
+                raise ValueError("a JSON object")
+            frm = req.get("from", "voice")
+            if not isinstance(frm, str) or frm not in REDO:
+                raise ValueError("from: one of " + ", ".join(REDO))
+            with app.step_lock:
+                r = app.redub(jid, frm)
+            if isinstance(r, str):
+                return h.send(409, r + "\n")
+            app.wake.set()
+            return h.json(r)
         if act == ["markers"] and h.command in ("GET", "HEAD"):
             return h.json(markers_view(app, j))
         if act == ["markers"] and h.command == "POST":
@@ -1083,11 +1320,11 @@ def addon_route(app, h, p, base):
         for j in app.db.jobs():
             jm = json.loads(j["meta"])
             # a clip job (a section, for listening tests) is no dub of the film
-            if jm.get("video_id") != vid or jm.get("clip") or j["variant"] or j["stage"] not in ("voice", "done") or j["dubbed_until"] <= 0:
+            if jm.get("video_id") != vid or jm.get("clip") or j["variant"] or not servable(j) or j["dubbed_until"] <= 0:
                 continue
             v = app.job_view(j)
             lang = v["language"]
-            status = "" if j["state"] == "done" else f" - {v['percent']:.0f}% done"
+            status = "" if complete(j) else f" - {v['percent']:.0f}% done"
             streams.append({"name": f"{lang} dub (AI)", "title": f"{lang} dub (AI){status}\n{v['display_title'] or j['title']}",
                             "url": f"{base}/hls/{j['id']}/dub-only/master.m3u8",
                             "behaviorHints": {"notWebReady": False, "bingeGroup": f"dubd-{j['lang']}"}})

@@ -749,8 +749,11 @@ KINDS = {"separate": k_separate, "transcribe": k_transcribe, "translate": k_tran
 
 
 def main():
+    if sys.argv[1:] == ["version"]:
+        print(PIPELINE)
+        return
     if len(sys.argv) != 3 or sys.argv[1] not in KINDS:
-        sys.exit("usage: dub-stage <separate|transcribe|translate|voice> <taskdir>")
+        sys.exit("usage: dub-stage <separate|transcribe|translate|voice> <taskdir> | dub-stage version")
     kind, d = sys.argv[1], sys.argv[2]
 
     def on_term(*_):
@@ -772,11 +775,103 @@ def run(kind, d):
     global CACHE
     CACHE = cache
     os.utime(cache)
+    apply_reset(cache, t.get("reset"))
     if kind == "translate":
         # the voice stage's shortening needs the cast; keep it per job
         S = jload(os.path.join(d, "script.json")) or {}
         jsave(os.path.join(cache, f"cast-{t['lang']}.json"), S.get("cast") or {})
     KINDS[kind](t, d, cache)
+    # what the task was made with: dub-worker hands it to dubd, the dashboard
+    # shows it per chunk (whether a job is on the current pipeline)
+    res = {"pipeline": PIPELINE}
+    if kind == "voice":
+        L = jload(os.path.join(d, "lines.json")) or {}
+        vc = os.path.join(cache, "voice", f"chunk-{int(L.get('chunk', 0)):05d}")
+        r = (jload(os.path.join(vc, "picks.json")) or {}).get("recipe") or (jload(os.path.join(vc, "state.json")) or {}).get("recipe")
+        if r and r.get("name"):
+            res["recipe"] = str(r["name"])
+    jsave(os.path.join(d, "result.json"), res)
+
+
+def pipeline_version():
+    """The stage code's identity: a hash of this package's sources (so any
+    change to a recipe, prompt or model pin gives a new one)."""
+    import hashlib
+    h = hashlib.sha256()
+    here = os.path.dirname(os.path.abspath(__file__))
+    for n in sorted(os.listdir(here)):
+        if n.endswith((".py", ".yaml")):
+            with open(os.path.join(here, n), "rb") as f:
+                h.update(n.encode() + b"\0" + f.read())
+    return "stages-" + h.hexdigest()[:8]
+
+
+PIPELINE = pipeline_version()
+
+
+# Re-dub (docs/ai-dubbing.md, "Re-dub"): dubd's task carries reset {kind:
+# generation}; a generation newer than the one this job's cache last applied
+# drops that kind's per-job state once, so the kind runs with the code and
+# default recipe the stage has now. Never paths from the task: only these
+# fixed names under the job's cache.
+def reset_voice(cache):
+    """The voice recipe pin, every chunk's takes and results, the
+    per-character model choice, and the target-language anchors (spoken by
+    the old recipe's TTS). The English anchors stay: cut from the original
+    audio along the transcript, no recipe in them (a transcribe reset
+    drops them)."""
+    shutil.rmtree(os.path.join(cache, "voice"), ignore_errors=True)
+    for n in os.listdir(cache):
+        if n.startswith(("voice-recipe-", "voice-models-", "voice-model-scores-")) and n.endswith(".json"):
+            os.unlink(os.path.join(cache, n))
+    adir = os.path.join(cache, "anchors")
+    if os.path.isdir(adir):
+        for n in os.listdir(adir):
+            parts = n.split(".")
+            if len(parts) == 3 and parts[2] == "wav" and parts[0].isdigit():   # <n>.<lang>.wav
+                os.unlink(os.path.join(adir, n))
+        ip = os.path.join(adir, "index.json")
+        idx = jload(ip)
+        if isinstance(idx, dict):
+            for v in idx.values():
+                for k in [k for k in v if k.startswith("target_")]:
+                    del v[k]
+            jsave(ip, idx)
+
+
+def reset_translate(cache):
+    for n in os.listdir(cache):
+        p = os.path.join(cache, n)
+        if n.startswith("translate-") and os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif n.startswith("cast-") and n.endswith(".json"):
+            os.unlink(p)
+
+
+def reset_transcribe(cache):
+    for n in ("transcribe", "anchors"):
+        shutil.rmtree(os.path.join(cache, n), ignore_errors=True)
+
+
+def reset_separate(cache):
+    shutil.rmtree(os.path.join(cache, "separate"), ignore_errors=True)
+
+
+RESETS = {"separate": reset_separate, "transcribe": reset_transcribe, "translate": reset_translate, "voice": reset_voice}
+
+
+def apply_reset(cache, reset):
+    if not isinstance(reset, dict):
+        return
+    p = os.path.join(cache, "reset.json")
+    done = jload(p, {}) or {}
+    for kind, fn in RESETS.items():   # pipeline order: transcribe before voice
+        gen = reset.get(kind)
+        if isinstance(gen, int) and not isinstance(gen, bool) and gen > int(done.get(kind) or 0):
+            fn(cache)
+            done[kind] = gen
+            jsave(p, done)
+            log(f"re-dub {gen}: dropped this job's cached {kind} state")
 
 
 if __name__ == "__main__":

@@ -14,10 +14,13 @@ A job's `variant` tells jobs of the same file and language apart: '' for
 the whole film, 'clip:<start>-<end>' for a section (meta `clip`).
 """
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
+
+log = logging.getLogger("dubd")
 
 STAGES = ["queued", "fetch", "prepare", "separate", "transcribe", "translate", "plan", "voice", "done"]
 GPU_WHOLE_FILM = ["separate", "transcribe", "translate"]
@@ -85,6 +88,16 @@ class DB:
         self.migrate_variant()
         self.c.execute("PRAGMA foreign_keys=ON")
         self.c.executescript(SCHEMA)
+        # what the worker reported for a task (its stage's pipeline version,
+        # the voice recipe) and, per chunk, what its mixed dub was made with
+        self.add_column("tasks", "result", "TEXT")
+        self.add_column("chunks", "made_with", "TEXT")
+
+    def add_column(self, table, col, decl):
+        """Stores from before a column existed: ALTER TABLE ADD (names are
+        constants of this module)."""
+        if col not in [r[1] for r in self.c.execute(f"PRAGMA table_info({table})")]:
+            self.c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def migrate_variant(self):
         """Stores from before clip jobs: jobs gets the `variant` column and
@@ -206,8 +219,9 @@ class DB:
         self.q("UPDATE tasks SET lease_until=?, progress=COALESCE(?, progress), message=COALESCE(?, message) "
                "WHERE id=? AND state='leased'", time.time() + lease_s, progress, message, tid)
 
-    def finish_task(self, tid):
-        self.q("UPDATE tasks SET state='done', progress=1, lease_until=NULL WHERE id=?", tid)
+    def finish_task(self, tid, result=None):
+        self.q("UPDATE tasks SET state='done', progress=1, lease_until=NULL, result=? WHERE id=?",
+               json.dumps(result) if result else None, tid)
 
     def fail_task(self, tid, error):
         t = self.task(tid)
@@ -235,6 +249,51 @@ class DB:
                 self.q("INSERT INTO segments (job, seq, chunk, dur, uri, map) VALUES (?,?,?,?,?,?)", jid, n + i, chunk, d, uri, mp)
             self.q("UPDATE chunks SET state='mixed' WHERE job=? AND idx=?", jid, chunk)
             self.set(jid, dubbed_until=until)
+
+    def replace_chunk(self, jid, chunk, entries, until, made_with=None):
+        """A chunk mixed again (a re-dub): its segments replace the old ones
+        in place, the playlist stays in film order (seq renumbered); the rest
+        of the old dub keeps playing. The dubbed range never shrinks.
+        Returns the (uri, map) of the replaced segments."""
+        with self.tx():
+            rows = self.q("SELECT chunk, dur, uri, map FROM segments WHERE job=? ORDER BY seq", jid)
+            old = [(r["uri"], r["map"]) for r in rows if r["chunk"] == chunk]
+            if old and len(old) != len(entries):
+                # a live player's media sequence numbers shift after this chunk
+                # (same cuts and encoder give the same count; never seen)
+                log.warning("job %s chunk %s: re-mixed into %d segments, was %d", jid, chunk, len(entries), len(old))
+            keep = [(r["chunk"], r["dur"], r["uri"], r["map"]) for r in rows if r["chunk"] != chunk]
+            new = sorted(keep + [(chunk, d, uri, mp) for d, uri, mp in entries], key=lambda r: r[0])
+            self.q("DELETE FROM segments WHERE job=?", jid)
+            for seq, (c, d, uri, mp) in enumerate(new):
+                self.q("INSERT INTO segments (job, seq, chunk, dur, uri, map) VALUES (?,?,?,?,?,?)", jid, seq, c, d, uri, mp)
+            self.q("UPDATE chunks SET state='mixed', made_with=? WHERE job=? AND idx=?",
+                   json.dumps(made_with) if made_with else None, jid, chunk)
+            cur = self.job(jid)["dubbed_until"]
+            self.set(jid, dubbed_until=max(cur, until))
+            return old
+
+    def drop_dub(self, jid):
+        """The dub track's rows (its files are swept when the job is done).
+        dubbed_until stays: the video and original playlists never shrink
+        under a player (EVENT playlists only grow)."""
+        self.q("DELETE FROM segments WHERE job=?", jid)
+
+    def redub(self, jid, kinds, stage, meta_update):
+        """dubd.Dubd.redub's store side, one transaction: the redone kinds'
+        tasks deleted (a worker holding one gets 410: task ids are never
+        reused), failed ones of the other kinds retried, every chunk back to
+        pending (bounds, segments and made_with kept: the old dub plays on),
+        the job active at `stage`, `meta_update` merged into its meta."""
+        with self.tx():
+            ph = ",".join("?" * len(kinds))
+            self.q(f"DELETE FROM tasks WHERE job=? AND kind IN ({ph})", jid, *kinds)
+            self.q("UPDATE tasks SET state='pending', attempts=0, error=NULL WHERE job=? AND state='failed'", jid)
+            self.q("UPDATE chunks SET state='pending' WHERE job=?", jid)
+            m = self.meta(jid)
+            m.update(meta_update)
+            self.set(jid, stage=stage, state="active", error=None, stage_progress=0.0, stage_started=time.time(),
+                     meta=json.dumps(m))
 
     def segments(self, jid):
         return [(r["dur"], r["uri"], r["map"]) for r in self.q("SELECT * FROM segments WHERE job=? ORDER BY seq", jid)]

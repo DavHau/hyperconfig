@@ -140,7 +140,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "dubbing";
-  globalTimeout = 1500;
+  globalTimeout = 2400;
   node.specialArgs.inputs = { };
   nodes.som =
     { config, nodes, ... }:
@@ -409,6 +409,72 @@ pkgs.testers.runNixOSTest {
         # the add-on's ungated path never reaches the API
         c = code(f"{ph} {pub}/dub/addon/{atok}/api/jobs/1/markers")
         assert c == "404", c
+
+    with subtest("re-dub a done job from voice: new generation, stale results 410, markers kept, dub replaced"):
+        rd = f"{pub}/dub/api/jobs/1/redub"
+        assert code(f"{ph} -X POST -d '{{}}' {rd}") == "307"
+        assert code(f"{ok} -X POST -d '{{}}' {rd}") == "403"
+        assert code(f"{dub} -H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: cors' -X POST -d '{{}}' {rd}") == "403"
+        assert code(f"{dub} -X POST -d '{{\"from\":\"separate\"}}' {rd}") == "400"
+        j0 = api("jobs/1")
+        assert j0["made_with"] == {"stub": len(j0["chunks"])}, j0["made_with"]
+        old_pl = som.succeed(f"curl -sf {ok} {pub}/dub/hls/1/dub.m3u8")
+        old_uris = [l.rsplit("/", 1)[1] for l in old_pl.splitlines() if l.startswith("https://")]
+        nmark = len(api("jobs/1/markers")["markers"])
+        # the next voice chunks say recipe R2 (the stub stage's stand-in for a new recipe);
+        # the worker holds the GPU-hog-free queue, so stop it until the re-dub is in
+        vit.succeed("systemctl stop dub-worker.service")
+        vit.succeed("mkdir -p /run/systemd/system/dub-worker.service.d && printf '[Service]\\nEnvironment=DUB_STUB_RECIPE=R2 DUB_STUB_DELAY=8\\n' > /run/systemd/system/dub-worker.service.d/recipe.conf && systemctl daemon-reload")
+        r = json.loads(som.succeed(f"curl -sf {dub} -H 'Sec-Fetch-Site: same-origin' -X POST -d '{{\"from\":\"voice\"}}' {rd}"))
+        assert r["generation"] == 1 and r["from"] == "voice" and r["redo"] == ["separate", "voice"], r
+        j = api("jobs/1")
+        assert j["redub"]["active"] and j["state"] == "active" and j["playable"], j
+        assert len(api("jobs/1/markers")["markers"]) == nmark, "markers kept"
+        # the old dub still plays while it is re-dubbed
+        pl = som.succeed(f"curl -sf {ok} {pub}/dub/hls/1/dub.m3u8")
+        assert [l.rsplit("/", 1)[1] for l in pl.splitlines() if l.startswith("https://")] == old_uris
+        som.succeed(f"curl -sf {ok} {pub}/dub/hls/1/master.m3u8 | grep -q dub.m3u8")
+        vit.succeed("systemctl start dub-worker.service")
+        # a voice task of the new generation, leased: re-dub again under it ->
+        # the old task's results are refused (410) and the worker withdraws
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.tasks[\"voice:0\"].state == \"leased\"'", timeout=300)
+        cursor = vit.succeed("journalctl -u dub-worker -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+        r = json.loads(som.succeed(f"curl -sf {dub} -X POST -d '{{\"from\":\"voice\"}}' {rd}"))
+        assert r["generation"] == 2 and r["redo"] == ["voice"], r
+        vit.wait_until_succeeds(f"journalctl -u dub-worker --after-cursor='{cursor}' -o cat | grep -q 'withdrawn'", timeout=60)
+        som.succeed("journalctl -u dubd -o cat | grep -q 're-dub 2 from voice'")
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.state == \"done\"'", timeout=600)
+        j = api("jobs/1")
+        assert j["made_with"] == {"recipe R2 · stub": len(j["chunks"])}, j["made_with"]
+        assert not j["redub"]["active"] and j["generation"] == 2, j["redub"]
+        assert len(api("jobs/1/markers")["markers"]) == nmark, "markers kept"
+        pl = som.succeed(f"curl -sf {ok} {pub}/dub/hls/1/dub.m3u8")
+        new_uris = [l.rsplit("/", 1)[1] for l in pl.splitlines() if l.startswith("https://")]
+        assert new_uris and all(u.startswith("fg2-") for u in new_uris), new_uris[:3]
+        assert pl.rstrip().endswith("#EXT-X-ENDLIST")
+        total = sum(float(l[8:].split(",")[0]) for l in pl.splitlines() if l.startswith("#EXTINF:"))
+        assert abs(total - 150) < 3, total
+        files = som.succeed("ls /var/lib/dubbing/jobs/1/hls/dub").split()
+        assert not set(old_uris) & set(files), "the old fragments are swept"
+        som.succeed("${timelineCheck} https://${host}/dub/hls/1/dub.m3u8 >&2")
+
+    with subtest("re-dub from translate: a new translation, then new voices"):
+        r = json.loads(som.succeed(f"curl -sf {dub} -X POST -d '{{\"from\":\"translate\"}}' {pub}/dub/api/jobs/1/redub"))
+        assert r["redo"] == ["separate", "translate", "voice"] and r["generation"] == 3, r
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.state == \"done\" and .generation == 3'", timeout=600)
+        j = api("jobs/1")
+        assert j["passes_made_with"]["translate"] == {"pipeline": "stub"}, j["passes_made_with"]
+        # translated twice now: the first dub and this re-dub
+        n = int(som.succeed("journalctl -u dubd -o cat | grep -c 'job 1: translate: done on the worker' || true").strip())
+        assert n == 2, n
+        assert len(api("jobs/1/markers")["markers"]) == nmark
+
+    with subtest("browser: the Re-dub button and its panel (desktop and phone)"):
+        som.succeed("${browserCheck} --job 1 --redub >&2")
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.state == \"done\" and .generation == 4'", timeout=600)
+        som.succeed("${browserCheck} --job 1 --redub --mobile >&2")
+        som.wait_until_succeeds(f"curl -sf {ok} {pub}/dub/api/jobs/1 | jq -e '.state == \"done\" and .generation == 5'", timeout=600)
+        vit.succeed("rm /run/systemd/system/dub-worker.service.d/recipe.conf && systemctl daemon-reload && systemctl restart dub-worker.service")
 
     with subtest("delete from the dashboard removes the files"):
         assert code(f"{dub} -X DELETE {pub}/dub/api/jobs/1") == "204"

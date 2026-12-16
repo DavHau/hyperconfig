@@ -24,6 +24,9 @@ pre{font-size:.75rem;max-height:10rem;overflow:auto;background:#0004;padding:.5r
 #mlist{list-style:none;padding:0;margin:.4rem 0}#mlist li{display:flex;gap:.4rem;align-items:stretch;margin:.3rem 0}
 #mlist .seek{flex:1;text-align:left;min-height:3rem}#mlist .del{min-width:5.5rem;min-height:3rem}#mlist .del.sure{background:#7a2a2a}
 .kbd{color:#cbf;font-weight:400;font-size:.85rem}@media (hover:none),(pointer:coarse){.kbd{display:none}}
+.acts{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}.acts button,.acts select{min-height:2.75rem}
+.redub-panel{background:#1d2440;border:1px solid #7a4fd0;border-radius:8px;padding:.6rem;margin:.4rem 0}
+.redub-panel .chip{min-height:3rem}.redub-go{background:#2d5a3a;border-color:#4a8}.made{font-size:.85rem}
 """
 
 DASHBOARD = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -237,25 +240,85 @@ function linkNote(j) {
   if (l.state === 'unlinked') return el('span', {class: 'warn', title: l.note || ''}, ' · not linked to Nuvio');
   return el('span', {class: 'muted'}, ' · finding it for Nuvio…');
 }
+// Re-dub with the current pipeline: "↻ Re-dub" opens a panel in the card
+// (phone-sized targets, like the marker form): voices only / also the
+// translation, what is kept, roughly how long, Start / Cancel; Start POSTs
+// api/jobs/<id>/redub. The panel's state lives outside the card, so the
+// 5 s refresh keeps it open. GPU time: recipe N needs about 14 min per
+// 210 s of film (4x), the voice pass with QA and mixing ~5x; a new
+// translation adds a few minutes (LLM); a finished job separates again.
+const REDUB = {voice: 'voices only', translate: 'also the translation'};
+let redubOpen = null;   // {id, frm, note}
+function gpuEstimate(j, frm) {
+  const d = j.duration || 0;
+  const s = d * 5 + (frm === 'translate' ? Math.max(300, d * 0.15) : 0) + (j.state === 'done' ? d * 0.1 : 0);
+  return s >= 3600 ? `about ${(s / 3600).toFixed(1)} h` : `about ${Math.max(1, Math.round(s / 60))} min`;
+}
+function redubText(j, frm) {
+  const kept = ['the fetched film (video and original audio)', 'the transcript'];
+  if (frm === 'voice') kept.push('the translation');
+  kept.push(j.markers ? `your ${j.markers} marker${j.markers === 1 ? '' : 's'}` : 'markers');
+  return [`Kept: ${kept.join(', ')}.`,
+    `Redone with the current pipeline: ${frm === 'translate' ? 'the translation, then ' : ''}the voices of ${j.chunks.length ? 'all ' + j.chunks.length : 'all'} chunks.`,
+    j.dubbed_until > 0 ? 'The old dub keeps playing; each chunk switches to the new one once it is re-dubbed, front to back.' : '',
+    `GPU time: ${gpuEstimate(j, frm)} on vit (it waits while others use the GPU).`].filter((x) => x);
+}
+function madeNote(j) {
+  const m = Object.entries(j.made_with || {});
+  const r = j.redub && j.redub.active && j.state !== 'failed' ? j.redub : null;
+  if (!m.length && !r) return '';
+  const parts = m.map(([k, n]) => `${k} (${n} chunk${n === 1 ? '' : 's'})`);
+  return el('div', {class: 'muted made', title: 'what the dub that plays now was made with'}, m.length ? 'made with: ' + parts.join(', ') : '',
+    r ? el('span', {class: 'warn'}, ` · being re-dubbed (${REDUB[r.from] || r.from}): ${j.chunks.filter((c) => c.state === 'mixed').length}/${j.chunks.length} chunks new, the rest plays the old dub`) : '');
+}
+function redubButton(j) {
+  if (j.stages.indexOf(j.stage) < j.stages.indexOf('separate')) return '';
+  return el('button', {type: 'button', class: 'redub', title: 'redo the dub with the current pipeline (recipe, translation fixes)',
+    onclick: () => { redubOpen = redubOpen && redubOpen.id === j.id ? null : {id: j.id, frm: 'voice', note: ''}; refresh(); }}, '↻ Re-dub');
+}
+function redubPanel(j) {
+  if (!redubOpen || redubOpen.id !== j.id) return '';
+  const o = redubOpen;
+  const go = el('button', {type: 'button', class: 'redub-go', onclick: async () => {
+    if (o.busy) return;   // the 5 s refresh redraws the button: the flag lives in redubOpen
+    o.busy = true; go.disabled = true;
+    const r = await post(`api/jobs/${j.id}/redub`, {from: o.frm}).catch((e) => ({ok: false, status: 0, text: async () => String(e)}));
+    o.busy = false;
+    if (!r.ok) { o.note = `not started: ${r.status} ${(await r.text().catch(() => '')).trim()}`; refresh(); return; }
+    redubOpen = null; refresh();
+  }}, o.busy ? 'starting…' : 'Start re-dub');
+  if (o.busy) go.disabled = true;
+  return el('div', {class: 'redub-panel', role: 'dialog', 'aria-label': 're-dub'},
+    el('b', {}, 'Re-dub with the current pipeline'),
+    el('div', {class: 'chips', role: 'group'}, ...Object.entries(REDUB).map(([k, v]) => el('button', {type: 'button', class: 'chip redub-from', 'data-from': k,
+      'aria-pressed': String(o.frm === k), onclick: () => { o.frm = k; refresh(); }}, v))),
+    ...redubText(j, o.frm).map((t) => el('div', {class: 'muted'}, t)),
+    o.note ? el('div', {class: 'err'}, o.note) : '',
+    el('div', {class: 'row'}, go, el('button', {type: 'button', class: 'redub-cancel', onclick: () => { redubOpen = null; refresh(); }}, 'Cancel')));
+}
 function jobCard(j) {
   const act = (verb, body) => async () => { await post(`api/jobs/${j.id}/${verb}`, body); refresh(); };
-  const playable = (j.stage === 'voice' && j.dubbed_until > 0) || j.stage === 'done';
+  const playable = j.playable;
   const prio = el('select', {onchange: (e) => act('priority', {priority: +e.target.value})()}, ...[-5, 0, 5].map((p) => el('option', {value: p}, `priority ${p}`)));
   prio.value = j.priority;
+  const redubbing = j.redub && j.redub.active && j.state !== 'failed';
   const card = el('div', {class: 'job', id: `job-${j.id}`},
-    el('div', {}, el('b', {title: j.title || ''}, `${j.display_title || j.title || j.infohash} `), el('span', {class: 'muted'}, `→ ${j.language} · ${j.state}` + (j.eta_seconds ? ` · ETA ${fmt(j.eta_seconds)}` : '')), linkNote(j)),
+    el('div', {}, el('b', {title: j.title || ''}, `${j.display_title || j.title || j.infohash} `), el('span', {class: 'muted'}, `→ ${j.language} · ${j.state}` + (redubbing ? ` · being re-dubbed` : '') + (j.eta_seconds ? ` · ETA ${fmt(j.eta_seconds)}` : '')), linkNote(j)),
     stages(j),
     el('div', {class: 'bar', title: 'dubbed'}, el('i', {style: `width:${j.percent}%`})),
     j.clip ? el('div', {class: 'muted'}, `section ${fmt(j.clip.start)}-${fmt(j.clip.end)} of the film` + (j.reference ? ` · reference track: ${j.reference}` : '') + ` · ${j.markers} markers`) : '',
-    el('div', {class: 'muted'}, `dubbed ${fmt(j.dubbed_until)} of ${fmt(j.duration)} (${j.percent}%)` + (j.stage === 'fetch' && j.fetch_total ? ` · download ${Math.round(j.fetch_bytes / 1048576)} of ${Math.round(j.fetch_total / 1048576)} MiB` : '') + ` · ${j.chunks.filter((c) => c.state === 'mixed').length}/${j.chunks.length} chunks`),
+    el('div', {class: 'muted'}, `dubbed ${fmt(j.dubbed_until)} of ${fmt(j.duration)} (${j.percent}%)` + (j.stage === 'fetch' && j.fetch_total ? ` · download ${Math.round(j.fetch_bytes / 1048576)} of ${Math.round(j.fetch_total / 1048576)} MiB` : '') + ` · ${j.chunks.filter((c) => c.state === 'mixed').length}/${j.chunks.length} chunks` + (redubbing ? ' re-dubbed' : '')),
+    madeNote(j),
     j.error ? el('div', {class: 'err'}, j.error) : '',
-    el('p', {},
+    el('p', {class: 'acts'},
       playable ? el('button', {onclick: () => play(j)}, j.state === 'done' ? '▶ play' : '▶ play what is dubbed') : '', ' ',
       j.sample_chunk != null ? el('button', {onclick: () => play(j, j.sample_chunk)}, '▶ sample (newest chunk)') : '', ' ',
       j.state === 'active' ? el('button', {onclick: act('pause')}, 'pause') : '',
       j.state === 'paused' || j.state === 'failed' ? el('button', {onclick: act('resume')}, j.state === 'failed' ? 'retry' : 'resume') : '', ' ',
       j.state !== 'done' ? prio : '', ' ',
+      redubButton(j), ' ',
       el('button', {onclick: async () => { if (confirm((j.state === 'done' ? 'Delete this dub?' : 'Cancel and delete this job?') + (j.markers ? ` Its ${j.markers} marker${j.markers === 1 ? '' : 's'} ${j.markers === 1 ? 'is' : 'are'} deleted with it.` : ''))) { await fetch(`api/jobs/${j.id}`, {method: 'DELETE', headers: H}); refresh(); } }}, j.state === 'done' ? 'delete' : 'cancel')),
+    redubPanel(j),
     el('details', {}, el('summary', {class: 'muted'}, 'log'), el('pre', {}, j.log.join('\n'))));
   return card;
 }
