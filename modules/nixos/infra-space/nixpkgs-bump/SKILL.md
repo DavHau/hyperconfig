@@ -84,7 +84,8 @@ background with their output in a log; poll the log.
 
        nixpkgs-bump-eval $TMPDIR/eval
 
-   Every line `ok`. Red because of main itself: fix it anyway.
+   Every line `ok` (`same` for a machine's check, evaluated as its
+   `nixosConfigurations` entry). Red because of main itself: fix it anyway.
 2. **Builds**, one after another, `--out-link result-<m>` in the
    workspace:
    - `amy bam edi joy nas sgp som vit`:

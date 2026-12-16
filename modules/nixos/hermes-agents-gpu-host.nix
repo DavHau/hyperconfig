@@ -64,6 +64,14 @@ let
       cudaCapabilities = [ "12.0" ];
     };
   };
+  # torch is nixpkgs' torch-bin (the official CUDA wheel, sm_120 included,
+  # as ../../pkgs/dub-stages uses): the source build (magma, nvcc) took
+  # over an hour of every nixpkgs bump's vit build, and with it the
+  # agents' torch is the same wheel the dubbing stages run.
+  python = pkgsCuda.python3.override {
+    self = python;
+    packageOverrides = final: _: { torch = final.torch-bin; };
+  };
   pythonVenv = inputs.hyperhermes.lib.pythonVenv pkgs;
   venvOf =
     name:
@@ -72,8 +80,9 @@ let
       user = name;
       group = "users";
       stateDir = "/home/${name}";
-      python = pkgsCuda.python3;
-      # The agents' python set on som, built against CUDA here.
+      inherit python;
+      # The agents' python set on som, built against CUDA here (torch:
+      # the prebuilt wheel, above).
       packages = inputs.hyperhermes.lib.pythonPackages;
     };
 in

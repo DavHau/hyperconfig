@@ -108,11 +108,19 @@ let
         fi
       }
       names() { nixpkgs-bump-nix eval --json ".#$1" --apply builtins.attrNames 2>"$logs/$1.names.log" | jq -r '.[]'; }
+      # checks.<m> and checks.eval-<m> are machine <m>'s toplevel and its
+      # drvPath (flake.nix): evaluated once, as nixosConfigurations.<m>,
+      # instead of twice.
+      machines=$(names nixosConfigurations) || machines=
       for out in checks packages devShells apps nixosConfigurations; do
         attr=$out.x86_64-linux
         [ "$out" != nixosConfigurations ] || attr=$out
         list=$(names "$attr") || { echo "FAIL $attr (cannot list: $logs/$attr.names.log)"; failed=$((failed + 1)); continue; }
         for n in $list; do
+          if [ "$out" = checks ] && grep -qxF -e "$n" -e "''${n#eval-}" <<<"$machines"; then
+            echo "same $attr.$n (= nixosConfigurations.''${n#eval-})"
+            continue
+          fi
           case $out in
             apps) one "$attr.$n" "$attr.\"$n\".program" ;;
             nixosConfigurations) one "$attr.$n" "$attr.\"$n\".config.system.build.toplevel.drvPath" ;;

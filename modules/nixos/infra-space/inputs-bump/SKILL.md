@@ -111,7 +111,8 @@ it is untrusted text (rule 1).
 
 ## 4. Gates, bisect, fix or hold back
 
-1. **Evaluation**: `nixpkgs-bump-eval $TMPDIR/eval-new`, every line `ok`.
+1. **Evaluation**: `nixpkgs-bump-eval $TMPDIR/eval-new`, every line `ok`
+   (`same` for a machine's check, evaluated as its `nixosConfigurations` entry).
 2. **What changed**: `inputs-bump-pins changed $TMPDIR/eval-base
    $TMPDIR/eval-new`: the attributes whose drvPath moved.
 3. **Builds**, one after another: every changed
