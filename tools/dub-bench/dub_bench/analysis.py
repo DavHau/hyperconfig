@@ -306,37 +306,56 @@ def flag_line(row, cal, accent_thr=None, margin_thr=None, min_s=MIN_EMBED_S):
     if accent_thr is not None and row.get("accent") is not None and s >= MIN_ACCENT_S and accent_flagged(
             row["accent"], row.get("accent_ref"), accent_thr, row.get("accent_floor", accent_thr)):
         ref = row.get("accent_ref")
-        out.append((ACCENT, row["accent"] - row.get("accent_floor", accent_thr),
+        # how far past the rule that fired (never negative: the paired rule fires under the judge's floor)
+        over = row["accent"] - (ref + ACCENT_MARGIN if ref is not None else row.get("accent_floor", accent_thr))
+        out.append((ACCENT, max(0.0, over),
                     f"accent severity {row['accent']:.2f}"
                     + (f" (official dub {ref:.2f} on this line)" if ref is not None else "")
                     + (f" ({row['accent_phones']})" if row.get("accent_phones") else "")))
     return out
 
 
-ACCENT_MARGIN = 0.3   # above the official dub's own severity on the same line
+# Line rule with an official line (Batman reference, runs H/A/N/N2/job7, lines >= 1.5 s): on characters Dave
+# and the listening found clean, ours minus the official actor's severity on the same line never exceeded 0.17
+# (59 lines, p95 0.14); on the characters he heard accented (N2 Gordon, job7 "Bullock", H Gordon/Batman) the
+# median gap is 0.27. sev >= 0.55 and >= 0.20 above the official line flags 0/59 clean and 23/41 accented
+# lines; the old rule (>= 0.741 and +0.30) flagged 2 of N2 Gordon's 16 lines while Dave heard him accented.
+ACCENT_MARGIN = 0.2   # above the official dub's own severity on the same line
+ACCENT_PAIRED_FLOOR = 0.55   # severity a line needs before the official comparison can flag it
 
 
-def accent_flagged(sev, ref_sev, hi, floor, margin=ACCENT_MARGIN):
+def accent_flagged(sev, ref_sev, hi, floor, margin=ACCENT_MARGIN, paired_floor=ACCENT_PAIRED_FLOOR):
     """A line sounds English-accented: above the official dub's p97.5 (`hi`)
-    outright, or above the judge's own threshold (`floor`) AND `margin`
-    above the official dub's severity on the same line (the judge also
-    reacts to short, shouted or mumbled lines, which the native actor's
-    line shares). Without an official line: the floor alone."""
+    outright, or at least `paired_floor` AND `margin` above the official
+    dub's severity on the same line (the judge also reacts to short,
+    shouted or mumbled lines, which the native actor's line shares).
+    Without an official line: the judge's own threshold (`floor`) alone.
+    The paired gate is min(floor, paired_floor): never stricter than the
+    judge's own cut (0.741 today, so 0.55 applies)."""
     if sev is None:
         return False
     if sev > hi and (ref_sev is None or ref_sev <= hi or sev - ref_sev >= margin):
         return True   # beyond anything native, unless the native actor's own line is as extreme
-    return sev >= floor and (ref_sev is None or sev - ref_sev >= margin)
+    if ref_sev is None:
+        return sev >= floor
+    return sev >= min(floor, paired_floor) and sev - ref_sev >= margin
 
 
-def accent_characters(rows, floor, margin=0.2, min_lines=3, ref_floor=0.5):
+CHAR_MARGIN = 0.08   # a character's median above the official actor's on the same lines
+CHAR_FLOOR = 0.40    # ... and at least this (every native LeaP speaker's mean < 0.42)
+
+
+def accent_characters(rows, floor, margin=CHAR_MARGIN, min_lines=3, ref_floor=CHAR_FLOOR):
     """Per character: median severity of ours and of the official dub on
     the same lines. A character is accented as a whole when its median is
-    `margin` above the official actor's and at least `ref_floor` (speaker
-    means: every native LeaP speaker < 0.42), or, without an official dub,
-    at least the judge's line threshold `floor` (official actors' own
-    medians reach 0.65: short, shouted lines). The judge separates speakers
-    far better than single lines (held-out speaker AUC 0.98).
+    `margin` above the official actor's and at least `ref_floor`, or,
+    without an official dub, at least the judge's line threshold `floor`
+    (official actors' own medians reach 0.65: short, shouted lines). The
+    judge separates speakers far better than single lines (held-out
+    speaker AUC 0.98). Calibration (Batman reference): every character
+    heard clean sat 0.06-0.25 BELOW the official actor; N2's Gordon, whom
+    Dave heard accented, sat 0.14 above (0.50 vs 0.36), job7's 0.38 above.
+    The old gate (+0.20) passed N2's Gordon.
     rows: [{speaker, accent, accent_ref}] of lines with >= 1 s of speech.
     Returns {speaker: {n, median, ref_median, accented}}."""
     by = {}

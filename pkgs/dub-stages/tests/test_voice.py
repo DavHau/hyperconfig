@@ -122,7 +122,7 @@ class VoiceStage(unittest.TestCase):
         self.assertTrue(any(v["ref"].endswith(".de.wav") for v in p["lines"].values()))
         self.assertEqual(sorted(p["models"]), ["Ann", "Bob", "Tiny"], "one model per character with >= 4 lines")
 
-    def test_fresh_german_job_runs_n(self):
+    def test_fresh_german_job_runs_s(self):
         self.jobs = []
         old = self.fake_step
 
@@ -136,13 +136,14 @@ class VoiceStage(unittest.TestCase):
         self.stage.step = spy
         self.stage.run("voice", self.job(10, 8, ["Ann", "Bob", "Tiny"], short=("Tiny",)))
         p = self.picks(10, 0)
-        self.assertEqual(p["recipe"]["name"], "N")
+        self.assertEqual(p["recipe"]["name"], "S")
         self.assertEqual([k for k, v in p["lines"].items() if v is None], [], "no line lost")
         self.assertEqual({b for b, _ in self.jobs}, {"conf"}, "only Confucius4 takes")
         takes = [t for _, j in self.jobs for t in j["takes"]]
         idx = jread(os.path.join(self.cache(10), "anchors", "index.json"))
         ann = [t for t in takes if t["ref"].endswith(f"anchors/{idx['Ann']['n']}.wav")]
         self.assertTrue(ann, "the voice is the character's English anchor (no target-language anchor)")
+        self.assertTrue(all(t["shift"] == 1.0 and t["min_rate"] == 0.75 for t in takes), "every take carries the shift")
         self.assertEqual(len({t["prompt"] for t in ann}), len({t["text"] for t in ann}), "a prompt per line")
         self.assertTrue(all(t["prompt"].endswith(".own.wav") for t in ann), "2 s lines: their own clip")
         tiny = [t for t in takes if "Zeile 2" in t["text"]]
@@ -183,7 +184,7 @@ class VoiceStage(unittest.TestCase):
     def test_redub_drops_the_pin_and_runs_the_current_default(self):
         """A German job pinned to A (voiced before N): a re-dub's reset
         {voice: 1} drops the pin, the chunk's cached voice and the German
-        anchors once; the chunk is voiced again with N and result.json says
+        anchors once; the chunk is voiced again with the default (S) and result.json says
         so. English anchors and the translation cache stay; a stale
         generation (or a second run) drops nothing."""
         os.environ["DUB_VOICE_RECIPE"] = "A"
@@ -207,10 +208,10 @@ class VoiceStage(unittest.TestCase):
         self.new = []
         self.stage.run("voice", d)
         self.assertTrue(self.new, "voiced again, not the cached chunk")
-        self.assertEqual(self.picks(11, 0)["recipe"]["name"], "N")
-        self.assertEqual(jread(os.path.join(c, "voice-recipe-de.json"))["name"], "N")
+        self.assertEqual(self.picks(11, 0)["recipe"]["name"], "S")
+        self.assertEqual(jread(os.path.join(c, "voice-recipe-de.json"))["name"], "S")
         res = jread(os.path.join(d, "result.json"))
-        self.assertEqual(res["recipe"], "N")
+        self.assertEqual(res["recipe"], "S")
         self.assertTrue(res["pipeline"].startswith("stages-"))
         self.assertFalse(os.path.exists(os.path.join(c, "voice", "chunk-00001")), "other chunks' old voices dropped too")
         idx2 = jread(os.path.join(c, "anchors", "index.json"))
@@ -223,7 +224,7 @@ class VoiceStage(unittest.TestCase):
         jwrite(os.path.join(d1, "task.json"), dict(t, generation=1, reset={"voice": 1}))
         self.stage.run("voice", d1)
         self.assertTrue(os.path.exists(os.path.join(c, "voice", "chunk-00000", "voice.flac")), "chunk 0 stays")
-        self.assertEqual(self.picks(11, 1)["recipe"]["name"], "N")
+        self.assertEqual(self.picks(11, 1)["recipe"]["name"], "S")
 
     def test_reset_translate_and_bad_values(self):
         c = self.cache(12)

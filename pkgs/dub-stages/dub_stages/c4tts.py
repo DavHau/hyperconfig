@@ -166,9 +166,16 @@ class C4:
     # Keep it >= 1/1.72 (0.58): every semantic token keeps >= 1 mel frame
     MIN_RATE = 0.75
 
-    def synth(self, text, lang, sem, voice, duration=None):
+    def condition(self, sem):
+        """The T2S condition vector of a semantic prompt (what the speaker
+        encoder pools the prompt into: delivery AND the prompt's language)."""
+        with self.torch.inference_mode():
+            return self.t2s.speaker_encoder(sem).float()
+
+    def synth(self, text, lang, sem, voice, duration=None, shift=None):
         """One take (mono float32, self.sample_rate). Upstream defaults: beam 3 with sampling, repetition penalty 10,
-        25 flow steps, CFG 0.7. duration: the slot in seconds (None: natural length)."""
+        25 flow steps, CFG 0.7. duration: the slot in seconds (None: natural length). shift: a vector added to the
+        T2S condition (accent_shift(): moves an English prompt's condition to native target-language speech)."""
         T = self.torch
         style, mel = voice
         text = normalize(self.normalizer, text, lang)
@@ -176,10 +183,29 @@ class C4:
             text += "."  # like upstream's segmenter: the model was trained on closed sentences
         prompt = f"You are a helpful assistant. {self.lang_tokens.get(lang, lang)}:{text}"
         ids = self.tok.encode(prompt, return_tensors="pt").to(self.device)
+        enc = self.t2s.speaker_encoder
+        if shift is not None:
+            fwd = enc.forward
+            sh = T.as_tensor(shift, device=self.device)
+
+            def shifted(x, *a, **k):
+                # add the shift, keep the condition's norm (activation steering, arXiv 2603.05977; measured
+                # against the plain add: same accent, likeness +0.01 ECAPA, WER lower). generate() calls the
+                # encoder once per take (store_conditioning) and decodes from that cached condition.
+                y = fwd(x, *a, **k)
+                n0 = y.norm(dim=-1, keepdim=True)
+                y = y + sh.to(y.dtype).reshape(1, -1)
+                return y * (n0 / y.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+            enc.forward = shifted
+        try:
+            with T.inference_mode():
+                out = self.t2s.generate(text_inputs=ids, condition_vector=sem, max_length=1520, num_beams=3,
+                                        do_sample=True, top_p=0.8, top_k=30, temperature=0.8, repetition_penalty=10.0,
+                                        early_stopping=True, return_latent=True)
+        finally:
+            if shift is not None:
+                del enc.forward   # back to the class's forward
         with T.inference_mode():
-            out = self.t2s.generate(text_inputs=ids, condition_vector=sem, max_length=1520, num_beams=3, do_sample=True,
-                                    top_p=0.8, top_k=30, temperature=0.8, repetition_penalty=10.0,
-                                    early_stopping=True, return_latent=True)
             codes, lat = out["semantic_codes"], out["latent"]
             n = target_frames(codes.shape[1], duration, self.sample_rate, self.hop, self.MIN_RATE)
             m = self.s2a.inference(semantic_token=codes, lm_latent=lat, prompt_feat=mel, embedding=style,

@@ -86,12 +86,17 @@ def vox(lang):
 
 def conf(lang):
     """Confucius4-TTS (./c4tts.py): the voice from `ref` (the character's
-    anchor), prosody and energy from `prompt` (the line's own clip)."""
-    from . import c4tts
+    anchor), prosody and energy from `prompt` (the line's own clip).
+    shift (a take key, recipe S): alpha of the accent shift (./accent_shift.py)
+    added to the T2S condition, so an English prompt carries its delivery
+    but not its English pronunciation into the German tokens. min_rate: the
+    S2A compression floor (c4tts.C4.MIN_RATE)."""
+    from . import accent_shift, c4tts
     if lang not in c4tts.LANGS:
         raise RuntimeError(f"Confucius4-TTS has no language {lang!r}")
     m = c4tts.C4()
     voices, sems = {}, {}
+    vec = {}
 
     def synth(t):
         if t["ref"] not in voices:
@@ -103,7 +108,15 @@ def conf(lang):
             if len(sems) > 64:
                 sems.clear()
             sems[p] = m.semantic(p)
-        return m.synth(t["text"], lang, sems[p], voices[t["ref"]], t.get("duration")), m.sample_rate
+        sh = None
+        if t.get("shift"):
+            if lang not in vec:
+                vec[lang] = accent_shift.vector(lang)
+            if vec[lang] is None:
+                raise RuntimeError(f"no accent shift vector for {lang!r}")
+            sh = float(t["shift"]) * vec[lang]
+        m.MIN_RATE = float(t.get("min_rate") or c4tts.C4.MIN_RATE)
+        return m.synth(t["text"], lang, sems[p], voices[t["ref"]], t.get("duration"), shift=sh), m.sample_rate
     return synth
 
 

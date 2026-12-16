@@ -172,12 +172,23 @@ class Accent(unittest.TestCase):
         # official p97.5 below the floor (hi == floor): the same-line guard still holds
         self.assertFalse(A.accent_flagged(0.80, 0.85, hi=0.74, floor=0.74))
         self.assertTrue(A.accent_flagged(0.80, 0.40, hi=0.74, floor=0.74))
+        # recalibrated paired rule: N2's Gordon lines (0.69 vs 0.42, 0.77 vs 0.36) flag; a clean
+        # character's line 0.17 above its official line or under the paired floor does not
+        self.assertTrue(A.accent_flagged(0.69, 0.42, hi=0.97, floor=0.741))
+        self.assertTrue(A.accent_flagged(0.77, 0.36, hi=0.97, floor=0.741))
+        self.assertFalse(A.accent_flagged(0.62, 0.45, hi=0.97, floor=0.741))
+        self.assertFalse(A.accent_flagged(0.50, 0.20, hi=0.97, floor=0.741))
+        self.assertFalse(A.accent_flagged(0.69, None, hi=0.97, floor=0.741))   # no official line: judge's own cut
         self.assertEqual(A.flag_line(dict(speech_s=2, accent=0.8, accent_ref=0.75, accent_floor=0.7), {}, 0.95), [])
-        rows = [dict(speaker="B", accent=0.9, accent_ref=0.4)] * 4 + [dict(speaker="G", accent=0.5, accent_ref=0.4)] * 4
+        rows = [dict(speaker="B", accent=0.9, accent_ref=0.4)] * 4 + [dict(speaker="G", accent=0.4, accent_ref=0.4)] * 4
         rows += [dict(speaker="B", accent=0.1, accent_ref=None)] * 6   # unpaired lines do not enter the comparison
+        # N2's Gordon (0.50 vs 0.36) is accented; a clean character below its official actor is not
+        rows += [dict(speaker="N2G", accent=0.50, accent_ref=0.36)] * 5 + [dict(speaker="F", accent=0.41, accent_ref=0.65)] * 5
         ch = A.accent_characters(rows, floor=0.7)
         self.assertTrue(ch["B"]["accented"])
         self.assertFalse(ch["G"]["accented"])
+        self.assertTrue(ch["N2G"]["accented"])
+        self.assertFalse(ch["F"]["accented"])
 
     def test_wrong_language(self):
         self.assertEqual(A.wrong_language([], [], 0.95, 3.0), ["audio P(en) 0.95"])

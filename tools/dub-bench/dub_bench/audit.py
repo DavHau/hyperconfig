@@ -370,8 +370,9 @@ def summarize(rows, flags, calib, run_dir, ours, ref, dur, label=None):
     out = [f"# dub audit{': ' + label if label else ''}", "",
            f"- run: `{run_dir}`", f"- ours: `{ours}`", f"- reference: `{ref or 'none (calibrated on the English original)'}`",
            f"- {n} lines, {dur:.1f} s; calibration: {calib['source']}; accent: severity > {calib['accent_thr']:.3f} "
-           f"({calib['accent_how']}), or >= {calib.get('accent_floor', calib['accent_thr']):.3f} and "
-           f"{calib.get('accent_margin', 0):.2f} above the official dub's line; score {calib['accent_score']}", "",
+           f"({calib['accent_how']}), or >= {min(calib.get('accent_floor', calib['accent_thr']), A.ACCENT_PAIRED_FLOOR):.3f} and "
+           f"{calib.get('accent_margin', 0):.2f} above the official dub's line (no official line: >= "
+           f"{calib.get('accent_floor', calib['accent_thr']):.3f}); score {calib['accent_score']}", "",
            "| issue | lines flagged | rate per line |", "|---|---|---|"]
     for k, (c, r) in rt.items():
         out.append(f"| {k} | {c} | {r:.1%} |")
@@ -392,7 +393,8 @@ def summarize(rows, flags, calib, run_dir, ours, ref, dur, label=None):
         out.append(f"accent score ours median {np.median(ac):.3f} p90 {np.percentile(ac, 90):.3f}"
                    + (f" | official median {np.median(ra):.3f} p90 {np.percentile(ra, 90):.3f}" if ra else ""))
     if calib.get("accent_characters"):
-        out.append("accent per character (median severity ours / official dub on the same lines): " + ", ".join(
+        out.append(f"accent per character (median severity ours / official dub on the same lines; ACCENTED = median >= "
+                   f"{A.CHAR_FLOOR:.2f} and {A.CHAR_MARGIN:.2f} above the official actor): " + ", ".join(
             f"{k} {v['median']:.2f}/{'-' if v['ref_median'] is None else format(v['ref_median'], '.2f')}"
             + (" ACCENTED" if v["accented"] else "")
             for k, v in sorted(calib["accent_characters"].items(), key=lambda kv: -kv[1]["median"])))

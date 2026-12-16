@@ -245,9 +245,9 @@ similarity at the actor's own level, slot fit 0.92; German CER 4 %):
 | `separate` | BandIt v2 (DnR v3 English checkpoint, Zenodo): vocals = speech stem, background = mix − speech; 60 s blocks cached |
 | `transcribe` | Nemotron-3 diarization per 5 min window → utterances → Qwen3-ASR-1.7B + Qwen3-ForcedAligner (split at pauses ≥ 0.7 s) → WavLM-ECAPA embedding per line, whole-film agglomerative clustering → LLM cast step (clusters → characters + gender; merges an actor split into calm/shouting clusters) |
 | `translate` | Claude Sonnet (OpenRouter) in batches of 120 lines with 15 lines of context, a syllable budget per line (Thai 4.5 syl/s via PyThaiNLP, German 5), cast/gender/register, one refit pass per batch |
-| `voice` | recipe N for German (default, "Accent" below): per line 3 Confucius4-TTS takes, the voice from the character's English anchor, the delivery (energy, emotion, shouting) from the line's own clip; other languages recipe A: 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the character's voice anchor as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > (A: not accented by language ID) > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
+| `voice` | recipe S for German (default, "Accent" and "Accent shift" below): per line 3 Confucius4-TTS takes, the voice from the character's English anchor, the delivery (energy, emotion, shouting) from the line's own clip with its condition shifted toward native German; other languages recipe A: 3 OmniVoice takes (duration-targeted) + 3 VoxCPM2 takes (+ SiangTTS Thai LoRA for Thai), the character's voice anchor as reference; each take trimmed, fitted with rubberband (tempo 0.8–1.25), back-transcribed with Qwen3-ASR and scored for similarity; pick: error-rate bucket (15 %) > fits (≤ 1.3×) > (A: not accented by language ID) > similarity; up to 2 LLM shortening rounds for lines still > 1.25× their slot; loudness matched to the original line. No voice conversion (it hurt Thai). |
 
-### Accent (recipe N, German default since Dec 2026)
+### Accent (recipe N, German default Dec 2026, replaced by S)
 
 Dave heard job 7 (Batman reference scene, recipe A) still speak German
 with a strong English accent. Causes, measured on that scene
@@ -324,6 +324,50 @@ default, use **Re-dub** on the dashboard ("Re-dub" below); deleting only
 its pin (`voice-recipe-de.json`) by hand gives a mixed film, because chunks
 already voiced keep their old takes.
 
+### Accent shift (recipe S, German default since Dec 2026)
+
+Dave still heard Jim Gordon English-accented in recipe N2 (Batman reference
+scene), while the old audit flagged 2 of 58 lines. Measured
+(`$TMPDIR/gordon-accent-report.md` of that work): Gordon's judge median 0.50
+against the official actor's 0.36 on the same lines; every other character
+sat below its official actor. Ablation on 27 lines (11 Gordon), 2-4 seeds,
+changing one Confucius4 input at a time:
+
+| Confucius4 input changed | Gordon | all | arousal r | like the actor (ECAPA) |
+|---|---|---|---|---|
+| none (N2) | 0.48 | 0.41 | 0.70 | 0.52 |
+| voice (style vector + reference mel) from the official German actor | 0.49 | 0.36 | 0.56 | 0.23 |
+| delivery prompt from the official German line | 0.38 | 0.38 | 0.55 | 0.39 |
+| delivery prompt = line's English clip, condition shifted (S) | 0.37 | 0.36 | 0.70 | 0.50 |
+| official German dub | 0.36 | 0.42 | 0.58 | – |
+
+So the accent rides on the **delivery prompt**, not the voice: the line's
+own English clip (w2v-BERT layer 17, phonetic features) is pooled by the
+text-to-token model's speaker encoder into its condition vector, and that
+vector carries English pronunciation habits next to energy and emotion.
+The language tag (`German:` in the text prompt) is one token against that
+vector; Gordon's fast, clipped English lines pull hardest. A German prompt
+fixes it but loses the line's delivery and part of the voice. Recipe S keeps
+the English prompt and adds a fixed vector to its condition (then rescales
+it to its original norm, as activation steering does, arXiv 2603.05977):
+mean condition of native German speech (Common Voice German, 160 clips,
+CC0) minus mean condition of English film dialogue (Batman + Dexter, 114
+lines), `dub_stages/accent_shift_de.npy` (1280 floats). The direction is
+stable (two Common Voice halves cos 0.99; via Batman vs via Dexter English
+0.80). Alpha 1: accent at the official level, delivery kept,
+intelligibility better (German WER 0.10 vs 0.16), likeness −0.03 ECAPA;
+alpha 2 costs likeness (0.37). Dexter ch. 8 (42 lines, no official dub):
+judge median 0.61 → 0.47, arousal r 0.72 → 0.80, WER 0.29 → 0.16. One take
+set per line as before: no extra takes, no judge in the loop.
+
+Tried and rejected (same 27 lines): Chatterbox multilingual
+(`cfg_weight` 0, the model card's anti-accent setting: Gordon 0.58,
+Batman 0.98), native carrier + Chatterbox VC (S3Gen) back to the actor's
+timbre (VC re-adds accent: 0.38 → 0.48, WER 0.21), the delivery prompt
+from the whole English anchor (accent fixed, arousal r 0.44). Not tried:
+Seed-VC (its repository needs credentials from vit), RVC (per-voice
+training), dual-reference guidance (no code).
+
 ### Voice consistency (recipe A, default for non-German targets)
 
 Dave heard three faults in recipe H (each line cloned from its own English
@@ -344,9 +388,11 @@ another person spoke, and lines missing. Causes and fixes, all in
 | `VOX_MODE` | `cont` | `cont` | `cont` | `ref` = VoxCPM2 reference-only cloning (no continuation of the reference audio) |
 | `MODELS` | `omni,vox` | `omni,vox` | `conf` | `conf` = Confucius4-TTS ("Accent") |
 | `PROMPT` | | | `line` | Confucius4's delivery prompt: the line's own clip (lines under 1 s: H's extended clip) |
+| `SHIFT` | 0 | 0 | 0 | recipe S = N with `SHIFT=1`: Confucius4's text-to-token condition moved from English toward native German speech (`dub_stages/accent_shift.py`, "Accent shift (recipe S)" above) |
+| `FIT` | | | 0.75 | Confucius4's S2A compression floor (`c4tts.C4.MIN_RATE`; S: 0.75) |
 
-`DUB_VOICE_RECIPE=N|A|H` picks a recipe (default: N for German, A for
-other languages; N for a language Confucius4 lacks falls back to the
+`DUB_VOICE_RECIPE=S|N|A|H` picks a recipe (default: S for German, A for
+other languages; S/N for a language Confucius4 lacks falls back to the
 default), any knob overrides it (the bench's variants). A job's recipe is pinned at its first voice chunk
 (`voice-recipe-<lang>.json`): a job with chunks voiced before recipes
 existed finishes as H, so voices don't change mid-film; a chunk resumes

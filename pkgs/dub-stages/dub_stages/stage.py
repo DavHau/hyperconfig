@@ -263,20 +263,28 @@ def k_translate(t, d, cache):
 #   gain_floor_db  loudness floor under the character's median (0 = off)
 #   min_dur  OmniVoice is never asked for less than the text needs
 #   prompt   line: Confucius4's prosody prompt is the line's own clip
+#   shift    Confucius4: the T2S condition moved by this many times the
+#            accent shift (./accent_shift.py: native German minus English
+#            film speech), so the line's English clip gives its delivery but
+#            not its English pronunciation (0 = off)
+#   fit      Confucius4's S2A compression floor (c4tts.C4.MIN_RATE)
 # DUB_VOICE_RECIPE picks a recipe, DUB_VOICE_<KNOB> overrides one knob (the
 # bench's variants). A chunk keeps the recipe it was started with (its
 # state.json), so a job that was half done continues coherently.
 RECIPES = {
     "H": dict(ref="line", models="omni,vox", vox_mode="cont", accent=0, per_char=0, retry=0, gain_floor_db=0,
-              min_dur=0, timbre=0, prompt=""),
+              min_dur=0, timbre=0, prompt="", shift=0.0, fit=0.75),
     "A": dict(ref="anchor2", models="omni,vox", vox_mode="cont", accent=1, per_char=1, retry=1, gain_floor_db=10,
-              min_dur=1, timbre=1, prompt=""),
+              min_dur=1, timbre=1, prompt="", shift=0.0, fit=0.75),
     "N": dict(ref="anchor", models="conf", vox_mode="cont", accent=0, per_char=0, retry=1, gain_floor_db=10,
-              min_dur=0, timbre=0, prompt="line"),
+              min_dur=0, timbre=0, prompt="line", shift=0.0, fit=0.75),
+    # S = N with the accent shift on the line's prompt ("Accent", Gordon in the Batman scene)
+    "S": dict(ref="anchor", models="conf", vox_mode="cont", accent=0, per_char=0, retry=1, gain_floor_db=10,
+              min_dur=0, timbre=0, prompt="line", shift=1.0, fit=0.75),
 }
-# N is measured on German only (Batman reference scene, docs/ai-dubbing.md
+# S is measured on German only (Batman reference scene, Dexter; docs/ai-dubbing.md
 # "Accent"); other target languages keep A until they are checked
-DEFAULT = {"de": "N"}
+DEFAULT = {"de": "S"}
 DEFAULT_OTHER = "A"
 
 
@@ -526,6 +534,17 @@ def k_voice(t, d, cache):
     characters = jload(os.path.join(cache, f"cast-{lang}.json"), {})
     rounds = 1 + SHORTEN_ROUNDS
     base = 0.1 if r["ref"] == "anchor2" else 0.0
+    # Confucius4: the accent shift (recipe S) where the language has a vector;
+    # the take key keeps N's takes (shift 0, fit 0.75) under their old names
+    from . import accent_shift
+    shift = float(r.get("shift") or 0.0)
+    if shift and not os.path.exists(accent_shift.path(lang)):
+        log(f"recipe {r['name']}: no accent shift for {lang}, shift off")
+        shift = 0.0
+        r = dict(r, shift=0.0, name=r["name"] + "+shift=0")
+    fit = float(r.get("fit") or 0.75)
+    # the vector's own hash in the key: a rebuilt vector never reuses takes of the old one
+    conf_key = f"/fit{int(round(fit * 100))}" + (f"/shiftn{shift:g}-{accent_shift.digest(lang)}" if shift else "")
 
     def gen_round(texts, lo, hi, extra=None):
         """Takes for every line (or `extra` {id: attempt} retry lines with
@@ -555,19 +574,21 @@ def k_voice(t, d, cache):
                         rk = plan.text_key(ref + ("" if be != "vox" else ("/ref" if r["vox_mode"] != "cont" else "")
                                                   + ("/timbre" if r.get("timbre") else ""))
                                            + ("/prompt" if be == "conf" and prompts else "")
-                                           + ("/fit75" if be == "conf" else ""))[:6]
+                                           + (conf_key if be == "conf" else ""))[:6]
                         stem = os.path.join(tk, f"{l['id']}-{key}-{rk}-{be}{k}" + (f"r{a}" if a else ""))
                         seed = f"{l['id']}/{be}/{k}" + (f"/retry{a}" if a else "")
                     jobs[be].append(dict(out=stem + ".wav", text=txt, ref=ref, ref_text=rtext,
                                          duration=round(dur, 2), mode=r["vox_mode"],
                                          timbre=anchor_of.get(l["id"]) if r.get("timbre") and be == "vox" else None,
                                          prompt=prompts.get(l["id"]) if be == "conf" else None,
+                                         **({"shift": shift, "min_rate": fit} if be == "conf" else {}),
                                          seed=int(plan.text_key(seed), 16) % (1 << 31)))
                     qa_jobs.append(dict(take=stem + ".wav", fit=stem + ".fit.wav", score=stem + ".json", text=txt,
                                         start=l["start"], end=l["end"], sim_ref=anchor_of.get(l["id"]),
                                         meta=dict(model=be, ref=os.path.relpath(ref, cache),
                                                   **({"vox_mode": r["vox_mode"], "timbre": int(bool(r.get("timbre")))}
-                                                     if be == "vox" else {}))))
+                                                     if be == "vox" else {}),
+                                                  **({"conf": conf_key} if be == "conf" else {}))))
         span = hi - lo
         used = [m for m in ("omni", "vox", "conf") if jobs.get(m)]
         for n, be in enumerate(used):
@@ -600,6 +621,9 @@ def k_voice(t, d, cache):
                     if r["ref"] != "line" and s.get("vox_mode", "cont") != r["vox_mode"] and s["model"] == "vox":
                         continue
                     if r["ref"] != "line" and bool(s.get("timbre")) != bool(r.get("timbre")) and s["model"] == "vox":
+                        continue
+                    # Confucius4 takes of another shift/fit (a take scored before the knob existed was N's)
+                    if s["model"] == "conf" and s.get("conf", "/fit75") != conf_key:
                         continue
                     out.append(dict(s, fit=os.path.join(tk, f[:-5] + ".fit.wav"), name=f[:-5]))
         return out
@@ -794,13 +818,14 @@ def run(kind, d):
 
 
 def pipeline_version():
-    """The stage code's identity: a hash of this package's sources (so any
-    change to a recipe, prompt or model pin gives a new one)."""
+    """The stage code's identity: a hash of this package's sources and data
+    files (so any change to a recipe, prompt, model pin or the accent shift
+    vector gives a new one)."""
     import hashlib
     h = hashlib.sha256()
     here = os.path.dirname(os.path.abspath(__file__))
     for n in sorted(os.listdir(here)):
-        if n.endswith((".py", ".yaml")):
+        if n.endswith((".py", ".yaml", ".npy")):
             with open(os.path.join(here, n), "rb") as f:
                 h.update(n.encode() + b"\0" + f.read())
     return "stages-" + h.hexdigest()[:8]

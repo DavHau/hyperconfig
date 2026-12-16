@@ -242,7 +242,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     lib=$out/lib/dub-stages
     mkdir -p $lib/dub_stages/vendor/bandit_v2 $out/bin
-    cp dub_stages/*.py dub_stages/*.yaml $lib/dub_stages/
+    cp dub_stages/*.py dub_stages/*.yaml dub_stages/*.npy $lib/dub_stages/
     touch $lib/dub_stages/vendor/__init__.py $lib/dub_stages/vendor/bandit_v2/__init__.py
     cp ${msst}/models/bandit_v2/*.py $lib/dub_stages/vendor/bandit_v2/
     substituteInPlace $lib/dub_stages/vendor/bandit_v2/bandit.py \

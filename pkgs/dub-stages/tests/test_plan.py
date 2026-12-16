@@ -254,15 +254,16 @@ class Recipes(unittest.TestCase):
             for k in list(os.environ):
                 if k.startswith("DUB_VOICE_"):
                     del os.environ[k]
-            self.assertEqual(stage.recipe("de")["name"], "N", "German: Confucius4 recipe")
+            self.assertEqual(stage.recipe("de")["name"], "S", "German: Confucius4 with the accent shift")
             self.assertEqual(stage.recipe("de")["models"], "conf")
             self.assertEqual(stage.recipe("th")["name"], "A", "other languages keep A until measured")
             self.assertEqual(stage.recipe()["ref"], "anchor2")
             os.environ["DUB_VOICE_RECIPE"] = "A"
             self.assertEqual(stage.recipe("de")["name"], "A", "A stays selectable")
             os.environ["DUB_VOICE_RECIPE"] = "nonsense"
-            self.assertEqual(stage.recipe("de")["name"], "N")
+            self.assertEqual(stage.recipe("de")["name"], "S")
             os.environ["DUB_VOICE_RECIPE"] = "N"
+            self.assertEqual(stage.recipe("de")["shift"], 0.0, "N stays selectable, without the shift")
             self.assertEqual(stage.recipe("sv")["name"], "A", "Confucius4 has no Swedish: the language default")
             os.environ["DUB_VOICE_RECIPE"] = "H"
             self.assertEqual(stage.recipe()["ref"], "line")
@@ -285,8 +286,8 @@ class Recipes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as c:
             old = os.environ.pop("DUB_VOICE_RECIPE", None)
             try:
-                self.assertEqual(stage.job_recipe(c, "de")["name"], "N", "a new German job takes the default")
-                self.assertEqual(stage.job_recipe(c, "de")["name"], "N", "pinned")
+                self.assertEqual(stage.job_recipe(c, "de")["name"], "S", "a new German job takes the default")
+                self.assertEqual(stage.job_recipe(c, "de")["name"], "S", "pinned")
             finally:
                 if old is not None:
                     os.environ["DUB_VOICE_RECIPE"] = old
