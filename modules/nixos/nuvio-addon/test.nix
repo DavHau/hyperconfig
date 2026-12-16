@@ -22,16 +22,7 @@
 # requests (code in capitals, trailing slash, CORS on a simple GET,
 # OPTIONS refused) and the page's Stremio section; the rate limit; each backend down, the others answer;
 # no code or token in nginx's log or the journal; the gateway only for root
-# and the service; state.json 0600 without codes. WebDAV (/webdav/ on the
-# short host, a stub of Webtor's vault tree): no/wrong credentials and
-# other accounts' names 401 with a Basic challenge; a person's password
-# made on the setup page (shown once, never stored) lists the vault
-# (PROPFIND), a file's 307 is followed by nginx with Range (206, the right
-# bytes, no Location reaching the player), a 307 elsewhere or with dot
-# segments refused; every writing method 403 before Webtor; traversal
-# refused; Webtor's error pages replaced; rclone lists and reads a range
-# and cannot write; a new password stops the old one, off and an admin's
-# revoke stop it; the WebDAV rate limit; the token reaches no answer.
+# and the service; state.json 0600 without codes.
 # Not covered: real Webtor, subtitle-ai and dubd (their own tests), TLS
 # and ACME, the Mullvad tunnel (`tunnel` off), Nuvio itself.
 { pkgs }:
@@ -102,7 +93,6 @@ let
     webtor-stremio = "uuidgen -r | tr -d '\\n' > $out/token";
     dubbing-addon = "uuidgen -r | tr -d '\\n' > $out/token";
     subtitle-ai-addon = "openssl rand -hex 24 | tr -d '\\n' > $out/token";
-    webtor-webdav = "uuidgen -r | tr -d '\\n' > $out/token";
   };
 in
 pkgs.testers.runNixOSTest {
@@ -147,10 +137,7 @@ pkgs.testers.runNixOSTest {
           "private.example"
         ];
       };
-      networking.hosts."127.0.0.1" = [
-        "cinemeta-catalogs.private.example"
-        host
-      ];
+      networking.hosts."127.0.0.1" = [ "cinemeta-catalogs.private.example" ];
       systemd.services.test-vars = {
         wantedBy = [ "multi-user.target" ];
         before = [
@@ -209,7 +196,6 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         pkgs.curl
         pkgs.jq
-        pkgs.rclone
       ];
     };
 
@@ -223,7 +209,7 @@ pkgs.testers.runNixOSTest {
     som.wait_for_open_port(3341)
     som.wait_for_open_port(${toString shortPort})
 
-    toks = {n: som.succeed(f"cat /run/test-vars/{n}/token").strip() for n in ["webtor-stremio", "subtitle-ai-addon", "dubbing-addon", "webtor-webdav"]}
+    toks = {n: som.succeed(f"cat /run/test-vars/{n}/token").strip() for n in ["webtor-stremio", "subtitle-ai-addon", "dubbing-addon"]}
     secrets = list(toks.values()) + ["fffffff0-0000-4000-8000-000000000001", "eyJfile.eyJtoken.sig"]
     assert all(len(t) >= 32 for t in toks.values())
 
@@ -447,106 +433,6 @@ pkgs.testers.runNixOSTest {
         assert B2 != B and req(f"{local(B)}/manifest.json")[0] == 404 and req(file_b)[0] == 404
         assert req(f"{local(A3)}/manifest.json")[0] == 200 and req(f"{local(D)}/manifest.json")[0] == 200
 
-    with subtest("WebDAV: the vault per person, read-only, Basic over the short host"):
-        dav = f"{short}/webdav"
-        st, h, _ = req(f"{dav}/", "-X PROPFIND -H 'Depth: 1'")
-        assert st == 401 and h["www-authenticate"].startswith("Basic realm="), (st, h)
-        # nobody has a WebDAV login yet: the right account name with any password fails
-        assert req(f"{dav}/", "-X PROPFIND -u dave:abcdefghjkmnpqrstuvw")[0] == 401
-        c_page, _, C, c_csrf = page("chris")
-        assert "Make a WebDAV password" in c_page and "https://${host}/webdav/" in c_page
-        st, _, b = req(f"{pub}/setup/dav", f"{cookie('chris')} -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data 'csrf={c_csrf}&action=new'", ph)
-        assert st == 200, st
-        pw = must(re.search(r"<code id=davpw>([a-z0-9]{20})</code>", b.decode())).group(1)
-        dav_pws = [pw]
-        assert pw not in page("chris")[0], "shown once"
-        assert pw not in som.succeed("cat /var/lib/nuvio-addon/state.json")
-        assert post("chris", "/setup/dav", "csrf=bad&action=new") == 403, "csrf"
-        # a reload of the answer (the old form's token) makes no second password
-        assert post("chris", "/setup/dav", f"csrf={c_csrf}&action=new") == 403, "stale csrf"
-        c_csrf = page("chris")[3]
-        good = f"-u chris:{pw}"
-        # wrong password, another account's name, no password: 401
-        wrong = pw[:-1] + ("a" if pw[-1] != "a" else "b")
-        for bad in [f"-u chris:{wrong}", f"-u dave:{pw}", "-u chris:", f"-u Chris:{pw}x"]:
-            st, h, _ = req(f"{dav}/", f"-X PROPFIND {bad}")
-            assert st == 401 and "www-authenticate" in h, (bad, st)
-        st, h, b = req(f"{dav}/", f"-X PROPFIND -H 'Depth: 1' {good}")
-        assert st == 207 and b"<href>/webdav/Some%20Film/</href>" in b, (st, b[:300])
-        assert h.get("cache-control") is None or "no-store" in h.get("cache-control", ""), h
-        # the user name is case-insensitive (TV keyboards capitalise)
-        assert req(f"{dav}/", f"-X PROPFIND -u Chris:{pw}")[0] == 207
-        st, _, b = req(f"{dav}/Some%20Film/", f"-X PROPFIND -H 'Depth: 1' {good}")
-        assert st == 207 and b"<getcontentlength>1048576</getcontentlength>" in b, b[:400]
-        # a file: Webtor's 307 followed by nginx, Range passes, no Location to the player
-        st, h, b = req(f"{dav}/Some%20Film/film.mkv", f"-H 'Range: bytes=256-511' {good}")
-        assert st == 206 and h["content-range"] == "bytes 256-511/1048576" and b == bytes(range(256)), (st, h)
-        assert "location" not in h, h
-        st, h, b = req(f"{dav}/Some%20Film/film.mkv", f"-H 'Range: bytes=1048000-' {good}")
-        assert st == 206 and len(b) == 576, (st, len(b))
-        st, h, b = req(f"{dav}/Some%20Film/film.mkv", good)
-        assert st == 200 and len(b) == 1048576
-        st, h, b = req(f"{dav}/Some%20Film/film.mkv", f"-I {good}")
-        assert st == 200, st
-        # Webtor's Authorization never reaches Webtor
-        assert "auth=None" in som.succeed("cat /run/stub-dav") and "Basic" not in som.succeed("cat /run/stub-dav")
-        # a 307 elsewhere, or one with dot segments: refused, not followed
-        assert req(f"{dav}/Some%20Film/evil.mkv", good)[0] == 502
-        assert req(f"{dav}/Some%20Film/up.mkv", good)[0] == 502
-        assert f"/token/{toks['webtor-webdav']}/x" not in som.succeed("cat /run/stub-requests")
-        # Webtor's HTML 404 (echoing its URL with the token) replaced by a plain one
-        st, _, b = req(f"{dav}/nothing/", f"-X PROPFIND {good}")
-        assert st == 404 and b == b"not found\n", (st, b)
-        # read-only: every writing method refused before Webtor
-        for m in ["PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "POST", "LOCK"]:
-            st, _, _ = req(f"{dav}/Some%20Film/film.mkv", f"-X {m} -H 'Destination: {dav}/x' --data x {good}")
-            assert st == 403, (m, st)
-        assert "WRITE" not in som.succeed("cat /run/stub-requests")
-        # no traversal: encoded dots/slashes, dot segments
-        for p in ["/%2e%2e/%2e%2e/token/x", "/Some%20Film%2ffilm.mkv", "/../manifest.json"]:
-            st = req(f"{dav}{p}", f"-X PROPFIND --path-as-is {good}")[0]
-            # (/../manifest.json normalises out of /webdav/: the add-on's 403 to PROPFIND)
-            assert st in (400, 403, 404), (p, st)
-        assert req(f"{dav}/", f"-X OPTIONS {good}")[0] == 200
-        # a real client: rclone lists and reads a range
-        obs = som.succeed(f"rclone obscure '{pw}'").strip()
-        rc = f"rclone --config /dev/null --webdav-url http://${host}:${toString shortPort}/webdav/ --webdav-user chris --webdav-pass '{obs}'"
-        out = som.succeed(f"{rc} lsf -R :webdav:")
-        assert "Some Film/film.mkv" in out, out
-        som.succeed(f"{rc} cat --offset 1000 --count 24 ':webdav:Some Film/film.mkv' > /tmp/rc")
-        assert som.succeed("od -An -tu1 /tmp/rc").split() == [str((1000 + i) % 256) for i in range(24)]
-        som.fail(f"{rc} mkdir :webdav:new")
-        som.fail(f"echo x | {rc} rcat ':webdav:Some Film/x.txt'")
-        # another person without a WebDAV login: nothing; Chris's own password is his alone
-        assert req(f"{dav}/", f"-X PROPFIND -u philon:{pw}")[0] == 401
-        # a new password: the old one stops; off: everything stops
-        st, _, b = req(f"{pub}/setup/dav", f"{cookie('chris')} -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data 'csrf={c_csrf}&action=new'", ph)
-        pw2 = must(re.search(r"<code id=davpw>([a-z0-9]{20})</code>", b.decode())).group(1)
-        dav_pws.append(pw2)
-        assert pw2 != pw and req(f"{dav}/", f"-X PROPFIND {good}")[0] == 401
-        assert req(f"{dav}/", f"-X PROPFIND -u chris:{pw2}")[0] == 207
-        # /webdav without the slash is the root too
-        assert req(f"{short}/webdav", f"-X PROPFIND -H 'Depth: 1' -u chris:{pw2}")[0] == 207
-        c_csrf = page("chris")[3]
-        assert post("chris", "/setup/dav", f"csrf={c_csrf}&action=off") == 303
-        c_csrf = page("chris")[3]
-        assert req(f"{dav}/", f"-X PROPFIND -u chris:{pw2}")[0] == 401
-        # the admin's revoke drops it too
-        st, _, b = req(f"{pub}/setup/dav", f"{cookie('chris')} -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data 'csrf={c_csrf}&action=new'", ph)
-        pw3 = must(re.search(r"<code id=davpw>([a-z0-9]{20})</code>", b.decode())).group(1)
-        dav_pws.append(pw3)
-        assert req(f"{dav}/", f"-X PROPFIND -u chris:{pw3}")[0] == 207
-        d_page, _, _, d_csrf = page("dave")
-        assert "on, used" in d_page
-        assert post("dave", "/setup/admin", f"csrf={d_csrf}&account=chris&action=revoke") == 303
-        assert req(f"{dav}/", f"-X PROPFIND -u chris:{pw3}")[0] == 401
-        assert req(f"{dav}/Some%20Film/film.mkv", f"-H 'Range: bytes=0-9' -u chris:{pw3}")[0] == 401
-        # the internal auth route is not reachable from outside
-        assert req(f"{short}/dav-auth", good)[0] == 404
-        # the WebDAV rate limit
-        out = som.succeed(f"seq 400 | xargs -P 40 -I{{}} curl -s -o /dev/null -w '%{{http_code}}\\n' {sh} -X PROPFIND -u chris:x '{dav}/'")
-        assert "429" in out, out[:200]
-
     with subtest("rate limit"):
         out = som.succeed(f"seq 200 | xargs -P 20 -I{{}} curl -s -o /dev/null -w '%{{http_code}}\\n' {sh} '{short}/zzzzzzzzzzzz/manifest.json'")
         assert "429" in out, out[:200]
@@ -563,12 +449,12 @@ pkgs.testers.runNixOSTest {
 
     with subtest("no code or token in logs, state file 0600 without codes"):
         logs = som.succeed("cat /var/log/nginx/*.log 2>/dev/null; journalctl -o cat --no-pager")
-        codes = [u.rsplit("/", 1)[1] for u in (A, B, D, A3, B2, C)]
-        for t in secrets + codes + dav_pws:
+        codes = [u.rsplit("/", 1)[1] for u in (A, B, D, A3, B2)]
+        for t in secrets + codes:
             assert t not in logs, t
         assert som.succeed("stat -c %a /var/lib/nuvio-addon/state.json").strip() == "600"
         state = som.succeed("cat /var/lib/nuvio-addon/state.json")
-        for c in codes + dav_pws:
+        for c in codes:
             assert c not in state
 
     with subtest("the tokens are in no generated file"):
@@ -579,7 +465,7 @@ pkgs.testers.runNixOSTest {
         files.add(som.succeed("readlink -f /etc/nginx/nginx.conf || true").strip())
         files = sorted(f for f in files if f and "glibc-locales" not in f)
         assert any("nuvio-addon.json" in f for f in files), files
-        for t in secrets[:4]:
+        for t in secrets[:3]:
             som.succeed(f"! grep -rlF -- '{t}' {' '.join(files)}")
   '';
 }

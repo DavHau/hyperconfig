@@ -50,54 +50,6 @@ def derive(master: bytes, label: str) -> bytes:
     return hmac.new(master, b"nuvio-addon/" + label.encode(), hashlib.sha256).digest()
 
 
-# --- WebDAV passwords --------------------------------------------------------
-# A person's WebDAV login for TV players (Kodi, VLC, Nova): user = the
-# pocket-id account, password = 20 random characters of ALPHABET (~99 bits),
-# made here and shown once. The state keeps only HMAC(dav key, account,
-# password): with that much entropy a keyed hash is as good as a slow one,
-# and the check stays cheap under a guessing flood.
-
-DAV_LEN = 20
-DAV_RE = re.compile(f"[{ALPHABET}]{{{DAV_LEN}}}")
-
-
-def new_dav_password() -> str:
-    return "".join(ALPHABET[b % len(ALPHABET)] for b in _unbiased(DAV_LEN))
-
-
-def _unbiased(n: int) -> list[int]:
-    out: list[int] = []
-    lim = 256 - 256 % len(ALPHABET)
-    while len(out) < n:
-        for b in os.urandom(n * 2):
-            if b < lim and len(out) < n:
-                out.append(b)
-    return out
-
-
-def dav_hash(dav_key: bytes, account: str, password: str) -> str:
-    return hmac.new(dav_key, f"{account}\0{password}".encode(), hashlib.sha256).hexdigest()
-
-
-def parse_basic(header: str) -> tuple[str, str] | None:
-    """(account, password) of an `Authorization: Basic` header, account
-    lower-cased; None for anything malformed."""
-    scheme, _, b64 = header.strip().partition(" ")
-    if scheme.lower() != "basic" or not b64 or len(b64) > 512:
-        return None
-    try:
-        raw = base64.b64decode(b64.strip(), validate=True).decode("utf-8")
-    except Exception:
-        return None
-    user, sep, pw = raw.partition(":")
-    if not sep:
-        return None
-    user = user.strip().lower()
-    if not ACCOUNT_RE.fullmatch(user):
-        return None
-    return user, pw
-
-
 def make_code(code_key: bytes, account: str, nonce: str) -> str:
     d = hmac.new(code_key, f"{account}\0{nonce}".encode(), hashlib.sha256).digest()
     n = int.from_bytes(d, "big")

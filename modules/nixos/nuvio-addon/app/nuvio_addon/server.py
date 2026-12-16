@@ -14,11 +14,6 @@ Add-on routes, all under /<code>/ (unknown and revoked codes: the same 404):
   f/... and d/<job>/<track>/<segment>: nginx streams them after asking
   GET /auth (X-Original-URI), which answers the upstream path in
   X-Nuvio-Upstream.
-WebDAV (/webdav/ on the short host, for TV players): nginx asks GET
-/dav-auth with the client's Authorization header; a person's WebDAV
-password (made on the setup page) answers 200 with Webtor's vault tree
-path in X-Nuvio-Upstream (it holds the shared webdav token), else 401
-(nginx adds the Basic challenge).
 
 Backends through the nginx gateway on loopback (`gateway`): /webtor/
 (Webtor's add-on), /subs/ (subtitle-ai), /dub/ (dubd); Cinemeta and
@@ -138,9 +133,7 @@ class App:
         self.tok_webtor = read_secret(os.path.join(cred, "webtor-token"))
         self.tok_subs = read_secret(os.path.join(cred, "subs-token"))
         self.tok_dub = read_secret(os.path.join(cred, "dub-token"))
-        self.tok_dav = read_secret(os.path.join(cred, "webdav-token"))
-        self.dav_key = core.derive(master, "dav")
-        for name, t in (("webtor", self.tok_webtor), ("subs", self.tok_subs), ("dub", self.tok_dub), ("webdav", self.tok_dav)):
+        for name, t in (("webtor", self.tok_webtor), ("subs", self.tok_subs), ("dub", self.tok_dub)):
             if not re.fullmatch(r"[0-9a-fA-F-]{32,64}", t):
                 raise SystemExit(f"nuvio-addon: the {name} token has an unexpected format")
         self.state = State(os.path.join(cfg["stateDir"], "state.json"), self.code_key)
@@ -153,7 +146,6 @@ class App:
         self.resolved: dict[str, tuple[float, tuple[str, str, str]]] = {}
         self.cinemeta_catalogs: tuple[float, list | None] = (0.0, None)
         self.misses = 0
-        self.dav_misses = 0
 
     async def start(self, _app) -> None:
         self.http = aiohttp.ClientSession(
@@ -188,9 +180,6 @@ class App:
             if self.misses:
                 log.warning("%d requests with an unknown or revoked code in the last minute", self.misses)
                 self.misses = 0
-            if self.dav_misses:
-                log.warning("%d WebDAV requests with wrong or no credentials in the last minute", self.dav_misses)
-                self.dav_misses = 0
             now = time.time()
             self.resolved = {k: v for k, v in self.resolved.items() if v[0] > now}
 
@@ -256,8 +245,6 @@ class App:
         raw = request.raw_path.split("?", 1)[0]
         if raw == "/auth":
             return await self.auth(request)
-        if raw == "/dav-auth":
-            return self.dav_auth(request)
         m = ADDON_ROUTE.match(raw)
         if not m:
             return not_found()
@@ -467,35 +454,19 @@ class App:
             return web.Response(status=200, headers={"X-Nuvio-Upstream": up, "Cache-Control": "no-store"})
         return deny
 
-    def dav_auth(self, request: web.Request) -> web.Response:
-        """nginx's subrequest for /webdav/: 200 with Webtor's vault tree
-        path, or 401."""
-        h = {"Cache-Control": "no-store"}
-        who = core.parse_basic(request.headers.get("Authorization", ""))
-        if who and core.DAV_RE.fullmatch(who[1]) and self.state.dav_check(who[0], core.dav_hash(self.dav_key, who[0], who[1])):
-            h["X-Nuvio-Upstream"] = f"/token/{self.tok_dav}/webdav/vault"
-            return web.Response(status=200, headers=h)
-        if request.headers.get("Authorization"):
-            self.dav_misses += 1
-        # nginx answers the client with its own 401 and Basic challenge
-        return web.Response(status=401, headers=h)
-
     # --- the setup page ------------------------------------------------------
 
     def csrf(self, account: str) -> str:
-        """Bound to the account's current nonce and WebDAV password time: a
-        page from before a reset, revoke, restore or new WebDAV password
-        can no longer post (a reload of "make a password" does not silently
-        replace the one just shown)."""
+        """Bound to the account's current nonce: a page from before a
+        reset, revoke or restore can no longer post."""
         v = self.state.accounts.get(account) or {}
-        return hmac.new(self.csrf_key, f"{account}\0{v.get('nonce', '')}\0{v.get('dav_created', '')}".encode(), "sha256").hexdigest()
+        return hmac.new(self.csrf_key, f"{account}\0{v.get('nonce', '')}".encode(), "sha256").hexdigest()
 
-    def page_response(self, account: str, notice: str = "", dav_password: str | None = None) -> web.Response:
+    def page_response(self, account: str, notice: str = "") -> web.Response:
         code = self.state.code_for(account)
         link = f"{self.short}/{code}" if code else None
         admin = self.state.listing() if account in self.cfg.get("admins", []) else None
-        dav = {"url": f"{self.short}/webdav/", "on": self.state.dav_on(account), "password": dav_password} if link else None
-        body = page.render(self.cfg.get("page", {}), account, link, self.csrf(account), admin, notice, dav)
+        body = page.render(self.cfg.get("page", {}), account, link, self.csrf(account), admin, notice)
         return web.Response(text=body, content_type="text/html", headers=page.HEADERS)
 
     async def setup(self, request: web.Request) -> web.StreamResponse:
@@ -505,7 +476,7 @@ class App:
         path = request.raw_path.split("?", 1)[0]
         if request.method in ("GET", "HEAD") and path == "/setup/":
             return self.page_response(account)
-        if request.method != "POST" or path not in ("/setup/reset", "/setup/admin", "/setup/dav"):
+        if request.method != "POST" or path not in ("/setup/reset", "/setup/admin"):
             return not_found()
         origin = request.headers.get("Origin")
         if origin is not None and origin != f"https://{self.webtor_host}":
@@ -519,21 +490,6 @@ class App:
         if path == "/setup/reset":
             self.state.reset(account)
             log.info("account %s: reset its address", account)
-        elif path == "/setup/dav":
-            action = form.get("action", [""])[0]
-            if action == "off":
-                self.state.dav_off(account)
-                log.info("account %s: switched WebDAV off", account)
-            elif action == "new":
-                pw = core.new_dav_password()
-                if not self.state.dav_set(account, core.dav_hash(self.dav_key, account, pw)):
-                    return web.Response(status=403, text="switched off\n")
-                log.info("account %s: made a new WebDAV password", account)
-                # shown once, in this answer only (no redirect: the page
-                # after it no longer knows the password)
-                return self.page_response(account, "Your new WebDAV password is below. It is shown only now.", pw)
-            else:
-                return web.Response(status=400, text="bad request\n")
         else:
             if account not in self.cfg.get("admins", []):
                 return web.Response(status=403, text="admins only\n")

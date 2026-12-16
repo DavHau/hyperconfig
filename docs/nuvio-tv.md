@@ -65,52 +65,6 @@ get the same 404; requests are rate-limited per address (10/s add-on,
 40/s files) and for the whole host (400/s); tv.davhau.com logs no request
 and only critical errors; every answer has `Referrer-Policy: no-referrer`.
 
-## WebDAV: the vault in other TV players (Kodi, VLC, Nova)
-
-For players without Nuvio, the films in Webtor's vault are a read-only
-network folder at **`https://tv.davhau.com/webdav/`** (HTTP Basic over
-HTTPS; plain HTTP is refused before any credentials matter). Each film is
-a folder named after its torrent, its files inside; seeking works (Range).
-
-- Login: the user name is the person's pocket-id account (any case), the
-  password one they make themselves on the setup page, section "Films in
-  the vault on other TV apps (WebDAV)": 20 characters (a-z, 2-9, ~99
-  bits), shown once, stored only as a keyed hash in `state.json`. Off until
-  made; "Make a new password" replaces it, "Switch WebDAV off" ends it,
-  Dave's revoke ends it too (a restore does not bring it back). The admin
-  table shows per account whether it is on and when it was last used.
-- Content: exactly the vault (the token owner's `vault.pledge`, expired
-  ones left out), never the rest of Webtor. Read-only: only GET, HEAD,
-  PROPFIND, OPTIONS pass nginx; Webtor's own tree refuses every write.
-- How: nginx asks the add-on (`/dav-auth`, the client's Authorization
-  header) and proxies to Webtor's vault tree
-  (`modules/nixos/webtor/web-ui-webdav-vault.patch`,
-  `/token/<webtor-webdav token>/webdav/vault/`, scope `webdav:read`; the
-  token stays on som). A file's 307 to Webtor's signed link is followed by
-  nginx itself, so the player never holds a link that outlives a revoke.
-  Webtor's error pages are replaced by plain ones; 20 requests/s per
-  client (burst 200); wrong logins are counted in the journal per minute.
-- Upstream Webtor has its own WebDAV (profile page, `/s/<code>/webdav/`):
-  it lists Webtor's Library (empty here, not the vault), its token can
-  write, and it sits behind pocket-id; it stays unexposed.
-
-Setting up a player (the setup page shows the same steps):
-- Kodi: Videos, Files, Add videos..., Browse, Add network location;
-  protocol "WebDAV server (HTTPS)", server `tv.davhau.com`, remote path
-  `webdav`, port 443, user name and password.
-- VLC (Android TV): Browse, + (new favourite), protocol WebDAVS, server
-  `tv.davhau.com`, path `/webdav/`, user name and password.
-- Nova Video Player: Network, add a share, WebDAV (HTTPS), server
-  `tv.davhau.com`, path `/webdav/`, port 443, user name and password.
-
-Check it after a deploy, without anyone's password:
-`ssh som.d bash -s < modules/nixos/nuvio-addon/webdav-probe.sh` makes a
-password for a probe account through the setup page's socket, checks the
-public URL (401 without/with a wrong login, the vault listed, a Range read
-at the start and in the middle of the biggest file of a film, writes 403,
-rclone), then switches the probe off and revokes it; it prints statuses and
-sizes only.
-
 ## The add-ons with shared tokens (old, still working)
 
 Until Dave's TV and phone use their own address, the three add-ons with

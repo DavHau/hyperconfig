@@ -29,15 +29,6 @@
 #     as wtv:<infohash> with their own meta), the vault torrents first in
 #     every matching stream list, every catalog named (manifest 0.2.0);
 #     env STREMIO_VAULT_BITMAGNET_URL / STREMIO_VAULT_CINEMETA_URL;
-#   - ./web-ui-webdav-vault.patch: /webdav/vault/ (token scope webdav:read
-#     only), a READ-ONLY WebDAV tree of the token owner's Vault (one folder
-#     per kept torrent, its files inside; a file GET is a 307 to its signed
-#     link, Range is the file server's; every writing method 405), hrefs
-#     rooted at /webdav (the public path ../nuvio-addon/front.nix serves it
-#     on, never the token); upstream's PROPFIND now lists the collection
-#     itself first (RFC 4918; players read it; this also changes upstream's
-#     /webdav/fs/ and S3-less listings: keep it on the next rebase). Upstream's library tree
-#     (/webdav/fs/, webdav:read+write) is untouched and unexposed;
 #   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
@@ -74,7 +65,6 @@ buildGoModule (finalAttrs: {
   patches = [
     ./web-ui-resolve.patch
     ./web-ui-vault-catalog.patch
-    ./web-ui-webdav-vault.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -141,8 +131,7 @@ buildGoModule (finalAttrs: {
   # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
   # torrent stored before its listing, store outlives a cancelled request,
   # UHD kept, other episodes and other works dropped, Wikidata names, no open-instance banner with
-  # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests; the WebDAV vault tree:
-  # only the owner's vault, read-only, token scope, no token in hrefs); upstream's other
+  # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
   # packages are not ours to gate.
   checkPhase = ''
     runHook preCheck
@@ -151,9 +140,6 @@ buildGoModule (finalAttrs: {
       github.com/webtor-io/web-ui/services/stremio \
       github.com/webtor-io/web-ui/services/torznab \
       github.com/webtor-io/web-ui/services/auth \
-      github.com/webtor-io/web-ui/services/libfs \
-      github.com/webtor-io/web-ui/services/webdav/... \
-      github.com/webtor-io/web-ui/handlers/webdav \
       github.com/webtor-io/web-ui/handlers/stremio \
       github.com/webtor-io/web-ui/models
     runHook postCheck

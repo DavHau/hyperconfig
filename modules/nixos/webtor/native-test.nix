@@ -41,11 +41,7 @@
 # torrents become IMDb-id items with Cinemeta's name and poster (by
 # bitmagnet's match, else the name), two torrents of a film and a pack plus
 # an episode of a series one item each, an unknown one a wtv: item with its
-# own meta; the vault torrents lead the stream lists (⭐). The WebDAV vault
-# tree (./web-ui-webdav-vault.patch) with the provisioned webdav-vault token:
-# exactly the pledged torrents as folders under /webdav, no token in the
-# answer; the Stremio token 403, an unknown one 401, writes 405, upstream's
-# read-write library tree closed to it.
+# own meta; the vault torrents lead the stream lists (⭐).
 # Not covered (live only): the Mullvad tunnel, real torrents, playback.
 { pkgs }:
 let
@@ -296,7 +292,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
-    import json, base64, re, urllib.parse
+    import json, base64
     som.wait_for_unit("test-vars.service")
     som.wait_for_unit("nginx.service")
     for u in ["webtor-redis", "webtor-nats", "webtor-s3", "webtor-db", "webtor-torrent-store",
@@ -338,7 +334,6 @@ pkgs.testers.runNixOSTest {
         q = "SELECT name, scope FROM access_token ORDER BY name"
         out = som.succeed(f"echo \"{q}\" | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA")
         assert "hermes-agents|{api:read,api:write}" in out and "stremio|{stremio:read}" in out, out
-        assert "webdav-vault|{webdav:read}" in out, out
         out = som.succeed("echo 'SELECT name, url, enabled FROM torznab_indexer' | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA")
         rows = sorted(out.strip().splitlines())
         assert rows == ["bitmagnet|http://127.0.0.1:3333/torznab/api|t",
@@ -419,22 +414,6 @@ pkgs.testers.runNixOSTest {
         assert hs[:2] == ["c" * 40, "d" * 40], st
         hs, st = hashes("series", "tt2297757:1:2")
         assert hs[0] == "c" * 40 and "d" * 40 not in hs, st
-        # the WebDAV vault tree (./web-ui-webdav-vault.patch) on the real
-        # app: the provisioned read-only token lists exactly the vault, the
-        # hrefs under /webdav, never the token; other tokens and writes refused
-        dtok = som.succeed("cat /run/test-vars/webtor-webdav/token").strip()
-        dv = f"http://127.0.0.1:3341/token/{dtok}/webdav/vault/"
-        out = som.succeed(f"curl -sf -X PROPFIND -H 'Depth: 1' '{dv}'")
-        hrefs = re.findall(r"<href>([^<]*)</href>", out)
-        assert hrefs[0] == "/webdav/" and sorted(urllib.parse.unquote(x) for x in hrefs[1:]) == sorted(
-            "/webdav/" + n + "/" for _, n, _ in pledges), hrefs
-        assert dtok not in out and "/vault" not in out, out[:400]
-        assert code(f"-X PROPFIND 'http://127.0.0.1:3341/token/{tok}/webdav/vault/'") == "403", "stremio token"
-        assert code("-X PROPFIND 'http://127.0.0.1:3341/token/00000000-0000-4000-8000-000000000000/webdav/vault/'") == "401"
-        for m in ["PUT", "DELETE", "MKCOL", "MOVE"]:
-            assert code(f"-X {m} '{dv}x'") == "405", m
-        # upstream's library tree (read+write scope) stays closed to it
-        assert code(f"-X PROPFIND 'http://127.0.0.1:3341/token/{dtok}/webdav/fs/'") == "403"
         # the vault empty again for the subtests below (the Torznab stub's
         # hashes overlap these)
         som.succeed("echo 'DELETE FROM vault.pledge; DELETE FROM vault.resource' | runuser -u webtor -- psql -h /run/postgresql -d webtor -v ON_ERROR_STOP=1 -q")

@@ -213,6 +213,26 @@ def test_state_touch_and_listing():
         assert rows[0]["account"] == "philon" and rows[0]["last_used"] >= int(time.time()) - 5
 
 
+def test_state_drops_removed_webdav_fields():
+    # state.json from before WebDAV was removed: the account and its code
+    # keep working, the password hash and its times are dropped on load
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "state.json")
+        c = State(p, KEY).code_for("philon")
+        assert c
+        with open(p) as f:
+            data = json.load(f)
+        data["accounts"]["philon"].update(dav="ab" * 32, dav_created=1, dav_used=2)
+        with open(p, "w") as f:
+            json.dump(data, f)
+        s = State(p, KEY)
+        assert s.resolve(c)[0] == "philon"
+        assert not any(k.startswith("dav") for k in s.accounts["philon"])
+        assert set(s.listing()[0]) == {"account", "created", "last_used", "revoked"}
+        with open(p) as f:
+            assert "dav" not in json.load(f)["accounts"]["philon"]
+
+
 # --- page
 
 
@@ -325,71 +345,3 @@ def test_public_resolver_drops_private_answers():
     assert asyncio.run(run(["127.0.0.1", "1.1.1.1", "10.0.0.1"])) == ["1.1.1.1"]
     with pytest.raises(OSError):
         asyncio.run(run(["127.0.0.1", "::1", "192.168.1.5"]))
-
-
-# --- WebDAV logins
-
-
-def test_dav_password_and_basic():
-    pws = {core.new_dav_password() for _ in range(50)}
-    assert len(pws) == 50 and all(core.DAV_RE.fullmatch(p) for p in pws)
-    import base64 as b
-
-    def hdr(s):
-        return "Basic " + b.b64encode(s.encode()).decode()
-
-    assert core.parse_basic(hdr("Chris:pw:with:colons")) == ("chris", "pw:with:colons")
-    assert core.parse_basic(hdr("nocolon")) is None
-    assert core.parse_basic(hdr("../x:pw")) is None
-    assert core.parse_basic("Bearer abc") is None
-    assert core.parse_basic("Basic !!!") is None
-    assert core.parse_basic("Basic " + "A" * 600) is None
-    assert core.dav_hash(KEY, "chris", "p") != core.dav_hash(KEY, "dave", "p")
-    assert core.dav_hash(KEY, "chris", "p") != core.dav_hash(b"x" * 32, "chris", "p")
-
-
-def test_state_dav_lifecycle():
-    with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "state.json")
-        s = State(p, KEY)
-        s.code_for("chris")
-        s.code_for("dave")
-        assert not s.dav_on("chris") and not s.dav_check("chris", "x")
-        h1 = core.dav_hash(KEY, "chris", "pw1")
-        assert s.dav_set("chris", h1) and s.dav_on("chris")
-        assert s.dav_check("chris", h1) and not s.dav_check("chris", core.dav_hash(KEY, "chris", "pw2"))
-        assert not s.dav_check("dave", h1), "another account's hash"
-        assert "pw1" not in open(p).read()
-        # survives a restart
-        assert State(p, KEY).dav_check("chris", h1)
-        # a new password: the old one stops
-        h2 = core.dav_hash(KEY, "chris", "pw2")
-        s.dav_set("chris", h2)
-        assert not s.dav_check("chris", h1) and s.dav_check("chris", h2)
-        # the address reset leaves WebDAV alone; off switches it off
-        s.reset("chris")
-        assert s.dav_check("chris", h2)
-        s.dav_off("chris")
-        assert not s.dav_on("chris") and not s.dav_check("chris", h2)
-        # revoke drops it, restore does not bring it back
-        s.dav_set("chris", h2)
-        s.revoke("chris")
-        assert not s.dav_check("chris", h2) and not s.dav_set("chris", h2)
-        s.restore("chris")
-        assert not s.dav_on("chris") and not s.dav_check("chris", h2)
-        assert not s.dav_set("nobody", h2)
-        rows = {r["account"]: r for r in s.listing()}
-        assert rows["chris"]["dav"] is False
-
-
-def test_page_dav_section():
-    cfg = {"webtorUrl": "https://webtor.example", "releases": {}, "links": []}
-    url = "https://tv.example/webdav/"
-    off = page.render(cfg, "chris", "https://tv.example/abcdefghjkmn", "c" * 64, None, "", {"url": url, "on": False, "password": None})
-    assert "Make a WebDAV password" in off and "Switch WebDAV off" not in off and "WebDAV server (HTTPS)" in off
-    shown = page.render(cfg, "chris", "https://tv.example/abcdefghjkmn", "c" * 64, None, "", {"url": url, "on": True, "password": "abcdefghjkmnpqrstuvw"})
-    assert "abcdefghjkmnpqrstuvw" in shown and "shown only this once" in shown and "Switch WebDAV off" in shown
-    on = page.render(cfg, "chris", "https://tv.example/abcdefghjkmn", "c" * 64, None, "", {"url": url, "on": True, "password": None})
-    assert "abcdefghjkmnpqrstuvw" not in on and "Make a new password" in on
-    none = page.render(cfg, "chris", None, "c", None)
-    assert "WebDAV" not in none

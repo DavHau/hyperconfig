@@ -72,56 +72,7 @@ def qr_svg(text: str) -> str:
     return segno.make(text, error="m").svg_inline(scale=6, border=2, dark="#000", light="#fff", omitsize=False)
 
 
-def dav_section(account: str, csrf: str, dav: dict) -> str:
-    """WebDAV for TV players without Nuvio (Kodi, VLC, Nova Video Player):
-    the films in the vault as folders, read-only, with the person's own
-    user name and password."""
-    e = html.escape
-    url = dav["url"]
-    host = url.split("://", 1)[1].split("/", 1)[0]
-    out = [
-        "<h2>Films in the vault on other TV apps (WebDAV)</h2><div class=box>",
-        "<p>Players like <b>Kodi</b>, <b>VLC</b> or <b>Nova Video Player</b> can open the films Dave keeps in the vault "
-        "as a network folder (WebDAV). Read-only: you can watch, not change anything.</p>",
-    ]
-    if dav.get("password"):
-        out.append(
-            "<p><b>Your WebDAV login. Write the password down now: it is shown only this once.</b></p>"
-            f"<table><tr><td>Address</td><td><code id=davurl>{e(url)}</code></td></tr>"
-            f"<tr><td>User name</td><td><code id=davuser>{e(account)}</code></td></tr>"
-            f'<tr><td>Password</td><td><code id=davpw>{e(dav["password"])}</code> '
-            "<button type=button data-copy=davpw>Copy</button></td></tr></table>"
-        )
-    elif dav.get("on"):
-        out.append(
-            f"<p>WebDAV is on for <b>{e(account)}</b> at <code>{e(url)}</code>. The password was shown once when you made it. "
-            "Forgot it? Make a new one: the old one stops working.</p>"
-        )
-    else:
-        out.append(f"<p>The address is <code>{e(url)}</code>. Make a password to switch it on.</p>")
-    out.append(
-        "<p><b>Kodi:</b> Videos, Files, Add videos..., Browse, Add network location. Protocol <b>WebDAV server (HTTPS)</b>, "
-        f"server name <code>{e(host)}</code>, remote path <code>webdav</code>, port <code>443</code>, your user name and password. "
-        "OK, then OK again to add it as a source.</p>"
-        "<p><b>VLC</b> (Android TV): Browse, the plus (+) for a new favourite, protocol <b>WebDAVS</b>, "
-        f"server <code>{e(host)}</code>, path <code>/webdav/</code>, then your user name and password.</p>"
-        "<p><b>Nova Video Player:</b> Network, Add a share (or Network shares, +), type <b>WebDAV (HTTPS)</b>, "
-        f"server <code>{e(host)}</code>, path <code>/webdav/</code>, port <code>443</code>, your user name and password.</p>"
-        "<p class=muted>Each film is a folder; open it and pick the largest video file. Seeking works. "
-        "A film that was never played may take a minute to start.</p>"
-    )
-    label = "Make a new password" if dav.get("on") or dav.get("password") else "Make a WebDAV password"
-    out.append(
-        f'<form method=post action="/setup/dav"><input type=hidden name=csrf value="{e(csrf)}">'
-        f"<button type=submit name=action value=new>{label}</button>"
-    )
-    if dav.get("on") or dav.get("password"):
-        out.append("<button class=quiet type=submit name=action value=off>Switch WebDAV off</button>")
-    out.append("</form></div>")
-    return "".join(out)
-
-
-def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: list | None, notice: str = "", dav: dict | None = None) -> str:
+def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: list | None, notice: str = "") -> str:
     e = html.escape
     wt = cfg.get("webtorUrl", "")
     rel = cfg.get("releases", {})
@@ -200,8 +151,6 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
         "<li><b>It worked before and now nothing loads:</b> your address may have been reset. Copy the address from this "
         "page again, add it in Nuvio and remove the old one. Still stuck? Tell Dave.</li></ul></div>"
     )
-    if dav is not None:
-        parts.append(dav_section(account, csrf, dav))
     if links:
         parts.append("<h2>Dave's other services</h2><div class=box><ul>")
         for l in links:
@@ -219,7 +168,7 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
             "<button class=quiet type=submit>Get a new address</button></form></div>"
         )
     if admin_rows is not None:
-        parts.append("<h2>Accounts (admin)</h2><div class=box><table><tr><th>Account</th><th>Created</th><th>Last used</th><th>WebDAV</th><th></th></tr>")
+        parts.append("<h2>Accounts (admin)</h2><div class=box><table><tr><th>Account</th><th>Created</th><th>Last used</th><th></th></tr>")
         for r in admin_rows:
             a = e(r["account"])
             if r.get("revoked"):
@@ -230,13 +179,11 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
                 btn = f'<button class=danger name=action value=revoke>Revoke</button>'
             parts.append(
                 f"<tr><td>{a} <small>{e(state)}</small></td><td>{_t(r.get('created'))}</td><td>{_t(r.get('last_used'))}</td>"
-                f"<td>{'on, used ' + _t(r.get('dav_used')) if r.get('dav') else 'off'}</td>"
                 f'<td><form method=post action="/setup/admin"><input type=hidden name=csrf value="{e(csrf)}">'
                 f'<input type=hidden name=account value="{a}">{btn}</form></td></tr>'
             )
         parts.append("</table><p class=muted>Revoke stops that person's address and every film link made with it, "
-                     "and their WebDAV login, at their next request. Restore gives them a new address (the old one stays dead) "
-                     "and no WebDAV login until they make a new password.</p></div>")
+                     "at their next request. Restore gives them a new address (the old one stays dead).</p></div>")
     parts.append(f"<script>{COPY_JS}</script></main></body></html>")
     return "".join(parts)
 

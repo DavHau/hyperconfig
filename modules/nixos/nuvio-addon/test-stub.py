@@ -66,58 +66,14 @@ class H(http.server.BaseHTTPRequestHandler):
         return self.route()
 
     do_HEAD = do_GET
-    do_PROPFIND = do_GET
-    do_OPTIONS = do_GET
-
-    def do_PUT(self):
-        with open("/run/stub-requests", "a") as f:
-            f.write(f"WRITE {self.name} {self.command} {self.path}\n")
-        return self.send(403, "no")
-
-    do_DELETE = do_MKCOL = do_MOVE = do_COPY = do_PROPPATCH = do_POST = do_LOCK = do_PUT
-
-
-def dav_entry(href, size=None):
-    rt = "<resourcetype/>" if size is not None else "<resourcetype><collection/></resourcetype>"
-    extra = f"<getcontentlength>{size}</getcontentlength><getcontenttype>video/x-matroska</getcontenttype>" if size is not None else ""
-    return (f"<response><href>{href}</href><propstat><prop>{rt}{extra}"
-            "<getlastmodified>Tue, 15 Dec 2026 10:00:00 GMT</getlastmodified></prop>"
-            "<status>HTTP/1.1 200 OK</status></propstat></response>")
 
 
 class Webtor(H):
     name = "webtor"
 
-    def dav(self, r):
-        """Webtor's read-only vault tree (../webtor/web-ui-webdav-vault.patch)."""
-        with open("/run/stub-dav", "a") as f:
-            f.write(f"{self.command} {r} range={self.headers.get('Range')} auth={self.headers.get('Authorization')}\n")
-        dom = "https://webtor.example"
-        ms = lambda *e: '<?xml version="1.0" encoding="UTF-8"?><multistatus xmlns="DAV:">' + "".join(e) + "</multistatus>"
-        xml = "application/xml; charset=utf-8"
-        if self.command == "OPTIONS":
-            return self.send(200, "", "text/plain", {"DAV": "1", "Allow": "OPTIONS, GET, HEAD, PROPFIND"})
-        if self.command == "PROPFIND" and r == "/":
-            return self.send(207, ms(dav_entry("/webdav/"), dav_entry("/webdav/Some%20Film/")), xml)
-        if self.command == "PROPFIND" and r == "/Some%20Film/":
-            return self.send(207, ms(dav_entry("/webdav/Some%20Film/"), dav_entry("/webdav/Some%20Film/film.mkv", len(FILE))), xml)
-        if self.command == "PROPFIND" and r == "/Some%20Film/film.mkv":
-            return self.send(207, ms(dav_entry("/webdav/Some%20Film/film.mkv", len(FILE))), xml)
-        if self.command in ("GET", "HEAD") and r == "/Some%20Film/film.mkv":
-            return self.send(307, "", "text/plain", {"Location": f"{dom}/torrent-http-proxy/ab12/Some%20Film/film.mkv?api-key={FILE_KEY}&download=true&token={FILE_TOKEN}"})
-        if self.command in ("GET", "HEAD") and r == "/Some%20Film/evil.mkv":
-            return self.send(307, "", "text/plain", {"Location": "https://evil.example/torrent-http-proxy/x"})
-        if self.command in ("GET", "HEAD") and r == "/Some%20Film/up.mkv":
-            return self.send(307, "", "text/plain", {"Location": f"{dom}/torrent-http-proxy/../token/{tok('webtor-webdav')}/x"})
-        # Webtor's error pages echo the request URI, token included
-        return self.send(404, f"<html>not found: {self.path}</html>", "text/html")
-
     def route(self):
         t = tok("webtor-stremio")
         p = self.path
-        dpre = f"/token/{tok('webtor-webdav')}/webdav/vault"
-        if p.startswith(dpre + "/"):
-            return self.dav(p[len(dpre):])
         pre = f"/token/{t}/stremio/"
         if p.startswith("/torrent-http-proxy/"):
             path, _, q = p.partition("?")
