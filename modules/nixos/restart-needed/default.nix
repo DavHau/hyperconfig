@@ -34,7 +34,13 @@
   unattended (servers: hyper.selfHeal.unattendedReboot) a textfile metric
   `restart_needed` (../textfile-metrics.nix) backs the
   fleet-reboot-pending alert (../monitoring-alerts.nix): a server left on
-  an old kernel/module set for 2 h. Laptops only get the badge.
+  an old kernel/module set for 2 h. Two more gauges from the same check
+  back fleet-boot-entry-stranded: boot_entry_pending (the boot default
+  has other boot parts than the booted system: a reboot deploy wrote its
+  entry) and reboot_scheduled (auto-deploy's reboot waiter is active); an
+  entry pending with no waiter means the reboot will never come by itself
+  (2026-12-16: som's waiter was stopped, nothing noticed for an hour).
+  Laptops only get the badge.
 */
 {
   config,
@@ -46,7 +52,10 @@
 let
   tool = pkgs.writeShellApplication {
     name = "restart-needed";
-    runtimeInputs = [ pkgs.coreutils ];
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.systemd
+    ];
     text = builtins.readFile ./restart-needed.sh;
   };
   bin = "/run/current-system/sw/bin/restart-needed";
@@ -81,8 +90,8 @@ in
       hyper.textfileMetrics.restart-needed = {
         unit = "restart-needed-metrics";
         interval = "5min";
-        keep = "restart_needed";
-        service.description = "Write restart_needed (booted vs current kernel/initrd/modules/params) for Alloy";
+        keep = "restart_needed|boot_entry_pending|reboot_scheduled";
+        service.description = "Write restart_needed, boot_entry_pending, reboot_scheduled for Alloy";
         files = [
           {
             file = "restart-needed.prom";

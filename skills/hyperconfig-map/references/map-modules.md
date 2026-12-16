@@ -415,6 +415,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/residential-proxy/test.nix — ./service.nix with ../mullvad-egress (as ./default.nix wires it on som) against a fake Mullvad relay that also plays th… <- flake.nix
 - modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix, m/restart-needed/default.nix
 - modules/nixos/restart-needed/default.nix — A big red "Restart Needed" in the desktop's taskbar while a reboot is owed (the booted kernel, initrd, kernel modules o… <- m/common.nix, m/infra-space/auto-deploy.nix
+- modules/nixos/restart-needed/promql.nix — The PromQL of the alerts backed by ./restart-needed.sh's gauges, shared by ../monitoring-alerts.nix and ./test.nix (pro… <- m/monitoring-alerts.nix, m/restart-needed/test.nix
 - modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The fleet's one rule, used by the taskbar badge, the textfile metric behind the "serv… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix, m/restart-needed/test.nix
 - modules/nixos/restart-needed/test.nix — restart-needed.sh against fake booted/current systems: <- flake.nix, m/restart-needed/default.nix
 - modules/nixos/role-iodine/default.nix — iodine DNS-tunnel server for ns.bruch-bu.de on 192.168.123.1/24, with IP forwarding. <- nas

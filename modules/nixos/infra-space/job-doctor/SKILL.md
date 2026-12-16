@@ -89,6 +89,19 @@ is yours.
 
 ## Rules that stay (each a lesson)
 
+- **Stopping something another session may wait on is told at once.**
+  A reboot waiter (`auto-deploy-reboot` on any machine), a deploy, a
+  container, a user unit of infra: before or right after you stop or
+  replace it, wake the interactive session: `python3
+  /var/lib/hermes/infra/home/skills/infra-space/fleet-change-delegation/scripts/promise.py
+  notify --title "job-doctor stopped <unit>" "<what, why, what is now
+  pending>"` (it finds the orchestrator's chat and falls back to
+  Telegram). A
+  notice for the 09:00 brief is not enough: on 2026-12-16 a run
+  stopped som's buggy reboot waiter at 09:15 and wrote it only into its
+  report; a chain waiting for som's reboot sat silent for an hour and a
+  vit reboot went through that the waiter would have held back.
+
 - **Never weaken a job's guardrails as a fix**: its skill's rules,
   toolsets, locks, privacy limits, review steps. A job failing on its
   own rule gets the rule fixed in the open (a commit that says so), not

@@ -316,6 +316,11 @@ case "$cmd" in
 systemctl stop auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
 systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
 waiter='end=$(($(date +%s) + 10800)) last=
+# a verdict on every exit: stopped (by hand, a deploy, another agent) before
+# rebooting leaves the boot entry unbooted, and the journal said only
+# "Deactivated successfully" (2026-12-16); the boot-entry-stranded alert
+# (../../monitoring-alerts.nix) then fires after 30 min
+trap "echo \"stopped (SIGTERM) before it rebooted: unless this host is shutting down right now, the boot entry stays unbooted until the next reboot deploy\"; exit 143" TERM
 while [ "$(date +%s)" -lt "$end" ]; do
   busy=
   for u in $(echo "$1" | tr , " "); do

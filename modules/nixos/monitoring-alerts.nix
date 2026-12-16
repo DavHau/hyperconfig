@@ -14,6 +14,9 @@
 #     killers and per-unit caps should have acted long before
 #   - a server booted on another kernel/initrd/module set/params than its
 #     current system for 2 h (critical; ./restart-needed, laptops excluded)
+#   - a server with a written but never booted boot entry and no reboot
+#     scheduled (auto-deploy's waiter gone) for 30 min (critical;
+#     ./restart-needed/promql.nix; boot-counting fallbacks excluded)
 #   - ZFS dataset quota/refquota >= 80 % used (warning) / >= 95 % (critical),
 #     held 30 min
 #   - SearXNG (som, ./searxng-canary) degraded for 1 h: the canary query
@@ -481,6 +484,24 @@ in
                 for = "2h";
                 severity = "critical";
                 summary = "{{ .Labels.instance }} booted a kernel/initrd/module set or kernel params other than its current system's for 2 h: reboot it (deploy tools: auto-deploy apply <m> reboot)";
+              })
+              (rule {
+                uid = "fleet-boot-entry-stranded";
+                title = "Server has a new boot entry but no reboot coming";
+                # ./restart-needed: the boot default has other boot parts
+                # than the booted system (a reboot deploy wrote its entry)
+                # and auto-deploy's reboot waiter is not active. 2026-12-16:
+                # som's waiter was stopped mid-wait, the new kernel stayed
+                # unbooted and a chain waiting for som's reboot waited on in
+                # silence; fleet-reboot-pending can't see this (booted ==
+                # current boot parts until the reboot). The waiter itself
+                # waits up to 3 h, so a waiting som never fires. A hand-made
+                # `switch-to-configuration boot` without a reboot fires too
+                # (the same stranded state, on purpose).
+                expr = (import ./restart-needed/promql.nix).bootEntryStranded;
+                for = "30m";
+                severity = "critical";
+                summary = "{{ .Labels.instance }} has a boot entry with a new kernel/initrd/modules/params that was never booted, and no reboot is scheduled (auto-deploy-reboot gone): it stays on the old kernel until someone reboots it (deploy tools: auto-deploy apply <m> reboot; check why the waiter ended: journalctl -u auto-deploy-reboot)";
               })
               (rule {
                 uid = "fleet-agent-home-quota";
