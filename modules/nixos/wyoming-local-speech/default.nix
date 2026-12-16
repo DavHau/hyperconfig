@@ -96,8 +96,18 @@ let
     cp ${pkgs.intel-compute-runtime}/etc/OpenCL/vendors/intel-neo.icd $out/
   '';
 
+  # The venv belongs to speech alone. Anything a root run left in it
+  # (__pycache__ from a hand-run test) made the script's `rm -rf` fail on
+  # every start; take it back first. tmpfiles' Z works on fds and never
+  # follows symlinks, so speech can't point it elsewhere (hardlinks:
+  # fs.protected_hardlinks). Modes are kept.
+  venvOwner = pkgs.writeText "speech-venv-owner.conf" ''
+    Z ${venv} - speech speech -
+  '';
+
   importLocal = pkgs.writeShellScript "speech-import-local" ''
     set -eu
+    ${config.systemd.package}/bin/systemd-tmpfiles --create ${venvOwner}
     install -d -o speech -g speech ${models}
     p=${models}/pathumma-onnx
     if [ ! -s $p/decoder_joint-model.onnx ]; then
@@ -258,6 +268,11 @@ in
           ${lib.getExe pkgs.uv} pip install -q -p ${venv}/bin/python --require-hashes --no-deps -r ${./requirements-nodeps.txt}
           printf '%s' "$stamp" > ${venv}/.stamp
         fi
+        # No bytecode from ANY caller of this python (root included, where
+        # PYTHONDONTWRITEBYTECODE isn't set): sorts before the venv's own
+        # .pth files, so _distutils_hack is covered too.
+        printf 'import sys; sys.dont_write_bytecode = True\n' \
+          > ${venv}/${python.sitePackages}/00-no-bytecode.pth
         ${venv}/bin/python - <<'EOF'
         import json, os
         from huggingface_hub import snapshot_download
