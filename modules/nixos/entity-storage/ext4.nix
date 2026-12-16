@@ -184,7 +184,9 @@ in
       # A boot loader install may add an entry without the modules (a
       # revision without this backend): drop the verdict at once, the next
       # entity-storage-ext4 run checks the entries again.
-      boot.loader.systemd-boot.extraInstallCommands = "rm -f ${stateDir}/initrd-ready";
+      # Store path: systemd-boot's install script runs without coreutils
+      # on PATH (a bare `rm` failed vit's boot install, 2026-12-17).
+      boot.loader.systemd-boot.extraInstallCommands = "${pkgs.coreutils}/bin/rm -f ${stateDir}/initrd-ready";
       boot.initrd.kernelModules = [
         "quota_v2"
         "quota_tree"
