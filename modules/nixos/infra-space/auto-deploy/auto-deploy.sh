@@ -340,6 +340,14 @@ waiter='end=$(($(date +%s) + 10800)) last=
 # rebooting leaves the boot entry unbooted, and the journal said only
 # "Deactivated successfully" (2026-12-16); the boot-entry-stranded alert
 # (../../monitoring-alerts.nix) then fires after 30 min
+# Dave hears it right before it happens: one Telegram line through the
+# brief channel (edi fleet-brief with the key infra-space holds, the call
+# promise.py page makes; as infra inside the container: a plain
+# `nixos-container run` shell timed out towards edi, systemd-run -M got
+# through), bounded and never holding the reboot up
+announce() {
+  timeout 40 systemd-run -M infra-space --wait --pipe --quiet --uid=infra -p RuntimeMaxSec=30 /run/current-system/sw/bin/ssh -F /dev/null -i /run/infra-space/secrets/brief-ssh -o IdentitiesOnly=yes -l fleet-brief -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts -- edi.d send-nostamp <<<"$(hostname) reboots now (deploy: new kernel or boot parts); its hermes agents are away until it is back" >/dev/null 2>&1 || echo "reboot notice to Dave not sent"
+}
 trap "echo \"stopped (SIGTERM) before it rebooted: unless this host is shutting down right now, the boot entry stays unbooted until the next reboot deploy\"; exit 143" TERM
 while [ "$(date +%s)" -lt "$end" ]; do
   busy=
@@ -360,10 +368,10 @@ while [ "$(date +%s)" -lt "$end" ]; do
 done
 [ -z "$busy" ] || echo "still running after 3 h:$busy; rebooting anyway"
 tang=$(echo "$2" | tr , " ")
-[ -n "${tang// /}" ] || exec systemctl reboot
+[ -n "${tang// /}" ] || { announce; exec systemctl reboot; }
 while :; do
   for p in $tang; do
-    timeout 5 bash -c "exec 3<>/dev/tcp/\$1/7654" _ "$p" 2>/dev/null && exec systemctl reboot
+    timeout 5 bash -c "exec 3<>/dev/tcp/\$1/7654" _ "$p" 2>/dev/null && { announce; exec systemctl reboot; }
   done
   [ "$(date +%s)" -lt "$((end + 600))" ] || { echo "no Tang peer ($tang) answers: not rebooting; the boot entry waits for the next deploy"; exit 1; }
   sleep 1

@@ -459,6 +459,46 @@
           self-heal-net-watchdog = import ./modules/nixos/self-heal/watchdog-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # som reboots fast: every hermes gateway and dashboard unit writes
+          # the shutdown budget on stop (hyperhermes shutdownStopBudget),
+          # and every nspawn container stops within 30 s
+          # (modules/nixos/container-stop.nix). Evaluated from som's config.
+          som-stop-bounds =
+            let
+              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              c = self.nixosConfigurations.som.config;
+              svc = c.systemd.services;
+              lib = nixpkgs.lib;
+              secs = c.hyper.containerStop.seconds;
+              agents = builtins.attrNames c.services.hyperhermes.agents;
+              gateways = builtins.filter (n: svc ? ${n}) (
+                lib.concatMap (a: [ "hermes-agent-${a}" "hermes-dashboard-${a}" ]) agents
+              );
+              noMarker = builtins.filter (
+                n: !(lib.hasInfix "hermes-shutdown-marker" (toString (svc.${n}.serviceConfig.ExecStop or "")))
+              ) gateways;
+              containers = lib.filterAttrs (n: _: lib.hasPrefix "container@" n && n != "container@") svc;
+              slow = lib.filterAttrs (_: u: secs (u.serviceConfig.TimeoutStopSec or 90) > 30) containers;
+              report = builtins.toJSON {
+                budget = c.services.hyperhermes.shutdownStopBudget;
+                gateways = builtins.length gateways;
+                inherit noMarker;
+                containers = builtins.length (builtins.attrNames containers);
+                slow = builtins.attrNames slow;
+              };
+            in
+            assert lib.assertMsg (builtins.length gateways >= 20) "som-stop-bounds: found only ${toString (builtins.length gateways)} hermes units";
+            assert lib.assertMsg (noMarker == [ ]) "som-stop-bounds: hermes units without the shutdown marker: ${toString noMarker}";
+            assert lib.assertMsg (builtins.length (builtins.attrNames containers) >= 10) "som-stop-bounds: found only a few containers";
+            assert lib.assertMsg (slow == { }) "som-stop-bounds: containers stopping slower than 30 s: ${toString (builtins.attrNames slow)}";
+            pkgs.writeText "som-stop-bounds" report;
+          # The marker som's gateways write on stop, on a real systemd: read by
+          # the unprivileged service at SIGTERM during a reboot, absent on a
+          # plain restart (hyperhermes/checks/shutdown-marker).
+          hermes-shutdown-marker = import "${inputs.hyperhermes}/checks/shutdown-marker" {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            marker = nixpkgs.lib.removePrefix "+" self.nixosConfigurations.som.config.systemd.services.hermes-agent-stefan.serviceConfig.ExecStop;
+          };
           # Unit tests of the watchdog's tang peer override gate (D19).
           self-heal-peer-gate =
             let

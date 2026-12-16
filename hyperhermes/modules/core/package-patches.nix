@@ -121,5 +121,9 @@
     # long wait on a silent process blocks until it exits or prints where
     # no completion notice reaches the caller (subagents, chat -q/-z).
     ./patches/hermes-process-wait-silent-extension.patch
+    # A gateway or dashboard stop during a system shutdown fits the budget
+    # the unit's ExecStop writes (./agents.nix, shutdownStopBudget), via
+    # the launchd exit-budget path; a deploy restart drains as before.
+    ./patches/hermes-system-shutdown-bounded-stop.patch
   ];
 }

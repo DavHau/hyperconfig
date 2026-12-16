@@ -38,6 +38,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
 - hyper.bitmagnet: modules/nixos/bitmagnet/default.nix
 - hyper.comet: modules/nixos/comet/default.nix
+- hyper.containerStop: modules/nixos/container-stop.nix
 - hyper.coolerLcd.usbPort: modules/nixos/cooler-lcd/default.nix
 - hyper.daveDesktop.hermesOne.package: modules/nixos/dave-desktop/hermes-one.nix
 - hyper.daveDesktop.restrictForwarding: modules/nixos/dave-desktop/isolated-apps.nix

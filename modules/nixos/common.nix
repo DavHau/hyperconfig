@@ -18,6 +18,8 @@
     ./zfs-mount-guard
     # the one "reboot needed" rule: badge, deploy tools, alert metric
     ./restart-needed
+    # bounded stops of nspawn containers (reboots wait for none for long)
+    ./container-stop.nix
   ];
   users.mutableUsers = false;
 

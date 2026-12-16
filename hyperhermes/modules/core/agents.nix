@@ -221,6 +221,29 @@ let
     flakeIgnore = [ "E501" ];
   } (builtins.readFile ./profile-env.py);
 
+  # Gateway and dashboard stops during a system (or container) shutdown:
+  # the budget for patches/hermes-system-shutdown-bounded-stop.patch
+  # (options.nix, shutdownStopBudget). Root (`+`), so it reaches systemd's
+  # private socket once D-Bus is gone; only `stopping` (a shutdown job is
+  # queued) writes the marker, anything else (a deploy restart, a crash)
+  # clears it, so a cancelled shutdown leaves nothing behind.
+  shutdownMarker = pkgs.writeShellScript "hermes-shutdown-marker" ''
+    # The units' UMask (0007) applies to `+` commands too: without this the
+    # root-written marker is 0660 root:root and the agent cannot read it.
+    umask 022
+    marker=/run/hermes-system-stopping
+    state=$(${pkgs.coreutils}/bin/timeout 5 ${config.systemd.package}/bin/systemctl is-system-running 2>/dev/null)
+    if [ "$state" = stopping ]; then
+      echo ${toString cfg.shutdownStopBudget} > "$marker.$$" && ${pkgs.coreutils}/bin/mv -f "$marker.$$" "$marker"
+    else
+      ${pkgs.coreutils}/bin/rm -f "$marker"
+    fi
+    exit 0
+  '';
+  shutdownStop = lib.optionalAttrs (cfg.shutdownStopBudget != null) {
+    ExecStop = "+${shutdownMarker}";
+  };
+
   # Gateway and dashboard: never the first victim under memory pressure,
   # while their tools are (options.nix, oom.*; the tools raise their own
   # oom_score_adj through agent-config.nix's toolBash). OOMPolicy=continue:
@@ -641,10 +664,14 @@ let
             # (gateway/shutdown_watchdog.py), so systemd's SIGKILL comes
             # only after that. A turn still running at the drain's end
             # continues after the restart (restart_auto_continue).
+            # A system shutdown caps all of that to shutdownStopBudget
+            # (options.nix): ExecStop below writes the marker the gateway
+            # reads on SIGTERM.
             TimeoutStopSec = 180;
             UMask = "0007";
             BindPaths = userTmpBinds;
           }
+          // shutdownStop
           // oomProtect
           // memoryLowOf cfg.memoryLow
           // hardening;
@@ -748,8 +775,10 @@ let
             # old process running unsupervised.
             KillMode = "mixed";
             # Above the drain (60s) plus the exit flush (5s) and teardown.
+            # A system shutdown caps the drain to shutdownStopBudget - 8 s.
             TimeoutStopSec = 120;
           }
+          // shutdownStop
           // oomProtect
           // hardening;
         };

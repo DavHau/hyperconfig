@@ -277,6 +277,9 @@
         # Offline: a long wait on a silent process blocks until exit/output
         # where no completion notice reaches the caller (subagents).
         process-wait-silent = import ./checks/process-wait-silent { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a gateway stop during a system shutdown fits the unit's
+        # budget; a deploy restart keeps the full drain.
+        system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: restart durability (restart-safe background jobs, subagent

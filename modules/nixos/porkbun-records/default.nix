@@ -244,7 +244,12 @@ in
     # instead of at the next hourly run: this unit's restart trigger is the
     # record set, so switch-to-configuration restarts it exactly then.
     # RemainAfterExit makes it a unit a switch restarts on change; the sync
-    # itself stays a plain oneshot the timer can start again.
+    # itself stays a plain oneshot the timer can start again. Not at boot:
+    # started from the boot transaction, the sync (one API call per record,
+    # ~1.2 s each: 4 min 51 s for som's ~240 records on 2026-12-16) kept
+    # the system "starting" for minutes (`systemctl is-system-running
+    # --wait`, systemd-analyze); the timer's OnBootSec runs it 2 min after
+    # boot instead, outside that transaction.
     systemd.services.porkbun-records-on-change = {
       description = "Sync declared porkbun DNS records after they change";
       wantedBy = [ "multi-user.target" ];
@@ -252,7 +257,14 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${config.systemd.package}/bin/systemctl start --no-block porkbun-records.service";
+        ExecStart = pkgs.writeShellScript "porkbun-records-on-change" ''
+          state=$(${config.systemd.package}/bin/systemctl is-system-running 2>/dev/null)
+          if [ "$state" = starting ] || [ "$state" = initializing ]; then
+            echo "booting: the timer syncs the records 2 min after boot"
+            exit 0
+          fi
+          exec ${config.systemd.package}/bin/systemctl start --no-block porkbun-records.service
+        '';
       };
     };
     systemd.timers.porkbun-records = {

@@ -256,6 +256,34 @@ in
         '';
       };
 
+      shutdownStopBudget = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = 20;
+        description = ''
+          Seconds a gateway or dashboard stop may take while the whole
+          system (or the container it runs in) shuts down; null drains as
+          on any stop. A deploy restart of the unit drains running turns
+          for up to agent.restart_drain_timeout (90 s) because the process
+          comes straight back; a shutdown only waits for it (a deploy that
+          restarts a whole container is a shutdown of that guest, so hermes
+          inside gets this budget then too), with the model
+          provider's route often already going down (som 2026-12-16: one
+          cron turn held a reboot for 141 s and was lost anyway). The
+          units' root ExecStop writes the budget to
+          /run/hermes-system-stopping only while `systemctl
+          is-system-running` says stopping, and the gateway caps its
+          drain, cron floor and watchdog to it
+          (patches/hermes-system-shutdown-bounded-stop.patch). A chat turn
+          it cuts short continues after the boot (resume-pending,
+          restart_auto_continue); restart-safe cron workers and background
+          jobs are re-adopted; an agent cron run still in flight fails
+          (its owner is told) instead of holding the reboot, as one that
+          outlived the 90 s drain did before. Keep it below the
+          stop timeout of a container that runs hermes inside
+          (container@*.service, 30 s by default on this fleet).
+        '';
+      };
+
       memoryBudget = mkOption {
         type = types.nullOr types.ints.positive;
         default = 768;

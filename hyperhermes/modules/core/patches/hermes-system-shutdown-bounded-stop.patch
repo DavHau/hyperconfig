@@ -1,0 +1,272 @@
+hermes: a bounded gateway and dashboard stop while the system shuts down.
+
+Symptom (som, 2026-12-16 20:04): a reboot waited 141 s for ONE gateway.
+Its cron turn kept retrying the model provider (whose route was going
+down with the host), the drain waited the full restart_drain_timeout
+(90 s), then 45 s more for the turn's authority task to settle, and the
+run was lost anyway ("cron fire ownership was lost"). The network,
+yggdrasil and the reboot itself waited behind it; every hermes on the
+host stayed away ~2.5 min longer than needed.
+
+Fix: the unit's root ExecStop (hyperhermes agents.nix) writes
+/run/hermes-system-stopping with a budget (seconds) only while
+`systemctl is-system-running` says `stopping` (a shutdown job is queued,
+on the host or inside a container). The gateway's signal handler reads
+it (gateway/system_shutdown.py) and puts the budget into the runner's
+existing exit-budget field, the one upstream's launchd path uses: the
+drain, the cron floor, the authority settle and the watchdog leash all
+fit it (drain = budget - 10 s, leash = budget - 2 s). A deploy restart
+(no marker) keeps the full drain. The dashboard's tool-call drain is
+capped to budget - 8 s the same way. What the short drain leaves is
+marked resume-pending / continued after the boot by the restart-
+durability paths a timed-out drain already uses; an agent cron run still
+in flight fails with its owner notified (it was lost on 2026-12-16 too,
+after holding the reboot).
+
+Also: the "stale systemd unit" check asked `systemctl --user` first; a
+user manager answers `show` for a unit it does not have with defaults
+(90 s, exit 0), so every system unit read as stale. A system unit's
+cgroup (no /user.slice/) now asks the system manager first.
+
+diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
+index 01f9b41..73aba66 100644
+--- a/gateway/run_bootstrap.py
++++ b/gateway/run_bootstrap.py
+@@ -277,6 +277,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
+             # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
+             # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
+             runner._stop_requested_by_signal = True
++            # hyperhermes: the whole system (or container) is shutting down (the unit's ExecStop
++            # wrote the marker): give this stop a supervisor budget, as launchd's exit timeout does,
++            # so the drain, cron floor, settle and watchdog all fit it (gateway/system_shutdown.py).
++            def _system_shutdown_budget() -> None:
++                from gateway.system_shutdown import system_shutdown_budget
++                budget = system_shutdown_budget()
++                if budget is not None:
++                    runner._launchd_exit_timeout_s = budget
++                    logger.warning("System shutdown: this stop gets %.0fs; interrupted chat turns "
++                                   "continue after the boot", budget)
++
++            _best_effort(_system_shutdown_budget, "system shutdown budget check failed: %s")
+         # hyperhermes: restart-safe background jobs are handed over from the signal on, not from the first stop phase
+         # (terminal_backends/process_registry_restart.py begin_host_shutdown).
+         def _restart_safe_flag() -> None:
+diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
+index 7611f5b..c61bcd2 100644
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -2118,8 +2118,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+             timeout = effective_stop_drain_timeout(self)
+             if timeout < self._restart_drain_timeout:
+                 logger.warning(
+-                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "
+-                    "timeout of %.0fs — launchd SIGKILLs past it",
++                    "Shutdown drain capped to %.0fs (configured %.0fs) to fit the stop budget of %.0fs "
++                    "(launchd's exit timeout, or a system shutdown)",
+                     timeout, self._restart_drain_timeout, self._launchd_exit_timeout_s,
+                 )
+             await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
+diff --git a/gateway/shutdown_forensics.py b/gateway/shutdown_forensics.py
+index 2946f04..8ca66e6 100644
+--- a/gateway/shutdown_forensics.py
++++ b/gateway/shutdown_forensics.py
+@@ -216,13 +216,18 @@ def check_systemd_timing_alignment(
+         return None  # Not running under systemd (or at least not directly)
+     # /proc/self/cgroup: "0::/user.slice/.../hermes-gateway.service"
+     unit_name: Optional[str] = None
++    user_unit = True
+     with contextlib.suppress(OSError), open("/proc/self/cgroup", encoding="utf-8") as fh:
+         for line in fh:
+             parts = reversed(line.strip().split("/"))
+             unit_name = next((p for p in parts if p.endswith(".service")), None)
+             if unit_name:
++                # hyperhermes: a system unit asks the system manager first. A user manager answers
++                # `show` for a unit it does not have with the defaults (TimeoutStopUSec=1min 30s, exit
++                # 0), so the --user-first probe read 90 s for a 180 s system unit: a false "stale unit".
++                user_unit = "/user.slice/" in line
+                 break
+-    if (timeout_us := _systemd_timeout_stop_us(unit_name) if unit_name else None) is None:
++    if (timeout_us := _systemd_timeout_stop_us(unit_name, user_first=user_unit) if unit_name else None) is None:
+         return None
+     timeout_stop_sec = timeout_us / 1_000_000.0
+     expected = float(resolve_systemd_timeout_stop_sec(drain_timeout, cron_drain_timeout))
+@@ -231,9 +236,10 @@ def check_systemd_timing_alignment(
+             "mismatch": timeout_stop_sec < expected}
+ 
+ 
+-def _systemd_timeout_stop_us(unit_name: str) -> Optional[int]:
+-    """``TimeoutStopUSec`` of ``unit_name`` in microseconds; ``--user`` first (hermes' usual)."""
+-    for flag in (["--user"], []):
++def _systemd_timeout_stop_us(unit_name: str, user_first: bool = True) -> Optional[int]:
++    """``TimeoutStopUSec`` of ``unit_name`` in microseconds; ``--user`` first (hermes' usual) unless
++    the unit is a system one (``user_first=False``)."""
++    for flag in ((["--user"], []) if user_first else ([], ["--user"])):
+         try:
+             result = subprocess.run(
+                 ["systemctl", *flag, "show", unit_name, "--property=TimeoutStopUSec"],
+diff --git a/gateway/system_shutdown.py b/gateway/system_shutdown.py
+new file mode 100644
+index 0000000..ccb7f50
+--- /dev/null
++++ b/gateway/system_shutdown.py
+@@ -0,0 +1,47 @@
++"""hyperhermes: a bounded stop while the whole system (or container) shuts down.
++
++A gateway stop normally drains: running chat turns, cron and API runs get up to
++``agent.restart_drain_timeout`` (90 s on hyperhermes) plus the cron floor and the
++watchdog's grace, which is what a deploy restart wants (the process comes straight
++back, the turn finishes first). During a system shutdown or reboot the same drain
++only delays the machine: nothing comes back until the host has rebooted, the
++network a turn's model call needs is going down with it (som, 2026-12-16: one
++gateway's cron turn retried its provider for 141 s and held the whole reboot,
++then lost the run anyway), and whatever the drain leaves is continued after the
++boot by the same restart-durability paths a timed-out drain uses.
++
++The unit's root ``ExecStop`` (hyperhermes ``agents.nix``) writes MARKER with the
++stop budget in seconds, but only when ``systemctl is-system-running`` says
++``stopping``, i.e. a shutdown job is queued (host or container). The gateway's
++signal handler then treats the stop like a supervisor-timed one: the budget goes
++into the runner's existing exit-budget field (upstream's launchd path,
++``gateway.restart.effective_stop_drain_timeout`` and friends), which caps the
++drain, the cron floor, the authority settle and the watchdog leash to it.
++"""
++from __future__ import annotations
++
++import os
++import time
++from typing import Optional
++
++MARKER = "/run/hermes-system-stopping"
++# A marker older than this is not this stop's: ExecStop writes it right before
++# systemd sends the stop signal.
++MARKER_MAX_AGE_S = 120.0
++MIN_BUDGET_S = 12.0
++
++
++def system_shutdown_budget(path: str = MARKER, now: Optional[float] = None) -> Optional[float]:
++    """Seconds this stop may take when the system is shutting down, else None. Never raises."""
++    try:
++        st = os.stat(path)
++        if (time.time() if now is None else now) - st.st_mtime > MARKER_MAX_AGE_S:
++            return None
++        with open(path, encoding="utf-8") as fh:
++            raw = fh.read().strip()
++        budget = float(raw) if raw else 25.0
++    except (OSError, ValueError):
++        return None
++    if budget != budget or budget <= 0:  # NaN or off
++        return None
++    return max(MIN_BUDGET_S, budget)
+diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
+index 0fa0c5c..e89cfac 100644
+--- a/hermes_cli/web_server.py
++++ b/hermes_cli/web_server.py
+@@ -1254,12 +1254,22 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+         if not busy:
+             return original(sig, frame)
+         draining.set()
+-        _log.warning("SIGTERM: draining for up to %.0fs while a turn finishes its tool call", budget)
++        # hyperhermes: during a system shutdown (the unit's ExecStop wrote the marker) the drain fits
++        # that stop's budget, leaving room for the exit path (gateway/system_shutdown.py).
++        drain = budget
++        try:
++            from gateway.system_shutdown import system_shutdown_budget
++            shutdown_budget = system_shutdown_budget()
++        except Exception:
++            shutdown_budget = None
++        if shutdown_budget is not None:
++            drain = min(budget, max(0.0, shutdown_budget - 8.0))
++        _log.warning("SIGTERM: draining for up to %.0fs while a turn finishes its tool call", drain)
+ 
+         def wait() -> None:
+             # Done once no turn has been in a tool call for a full second: between two tool batches of
+             # one turn the flag drops only for the model call in between, which may last less.
+-            deadline = time.monotonic() + budget
++            deadline = time.monotonic() + drain
+             idle_since = None
+             while time.monotonic() < deadline:
+                 try:
+@@ -1274,7 +1284,7 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+                     break
+                 time.sleep(0.2)
+             else:
+-                _log.warning("shutdown drain budget (%.0fs) exhausted; interrupting running turns", budget)
++                _log.warning("shutdown drain budget (%.0fs) exhausted; interrupting running turns", drain)
+             original(sig, None)
+ 
+         threading.Thread(target=wait, name="hermes-shutdown-drain", daemon=True).start()
+diff --git a/tests/gateway/test_system_shutdown_budget.py b/tests/gateway/test_system_shutdown_budget.py
+new file mode 100644
+index 0000000..2a2cfd3
+--- /dev/null
++++ b/tests/gateway/test_system_shutdown_budget.py
+@@ -0,0 +1,69 @@
++"""hyperhermes: a bounded gateway stop during a system shutdown (gateway/system_shutdown.py)."""
++import os
++import time
++from types import SimpleNamespace
++
++from gateway import shutdown_forensics
++from gateway.restart import effective_stop_drain_timeout, effective_stop_watchdog_delay
++from gateway.shutdown_watchdog import resolve_shutdown_watchdog_delay
++from gateway.system_shutdown import system_shutdown_budget
++
++
++def test_no_marker_means_no_budget(tmp_path):
++    assert system_shutdown_budget(str(tmp_path / "absent")) is None
++
++
++def test_marker_gives_its_budget(tmp_path):
++    marker = tmp_path / "m"
++    marker.write_text("25\n")
++    assert system_shutdown_budget(str(marker)) == 25.0
++
++
++def test_empty_marker_defaults_and_small_budget_is_floored(tmp_path):
++    marker = tmp_path / "m"
++    marker.write_text("")
++    assert system_shutdown_budget(str(marker)) == 25.0
++    marker.write_text("3")
++    assert system_shutdown_budget(str(marker)) == 12.0
++
++
++def test_stale_or_bad_marker_is_ignored(tmp_path):
++    marker = tmp_path / "m"
++    marker.write_text("25")
++    old = time.time() - 600
++    os.utime(marker, (old, old))
++    assert system_shutdown_budget(str(marker)) is None
++    marker.write_text("nonsense")
++    assert system_shutdown_budget(str(marker)) is None
++    marker.write_text("0")
++    assert system_shutdown_budget(str(marker)) is None
++
++
++def test_budget_caps_drain_and_watchdog_of_a_signal_stop():
++    runner = SimpleNamespace(_restart_drain_timeout=90.0, _stop_requested_by_signal=True,
++                             _launchd_exit_timeout_s=25.0)
++    drain = effective_stop_drain_timeout(runner)
++    leash = effective_stop_watchdog_delay(runner, resolve_shutdown_watchdog_delay(drain))
++    assert drain == 15.0
++    assert leash <= 25.0
++
++
++def test_deploy_restart_keeps_the_full_drain():
++    # No marker, so no budget: a deploy's stop drains as configured.
++    runner = SimpleNamespace(_restart_drain_timeout=90.0, _stop_requested_by_signal=True,
++                             _launchd_exit_timeout_s=None)
++    assert effective_stop_drain_timeout(runner) == 90.0
++
++
++def test_system_unit_timeout_is_read_from_the_system_manager(monkeypatch):
++    calls = []
++
++    def fake_run(argv, **kw):
++        calls.append(argv)
++        out = "TimeoutStopUSec=1min 30s\n" if "--user" in argv else "TimeoutStopUSec=3min\n"
++        return SimpleNamespace(returncode=0, stdout=out)
++
++    monkeypatch.setattr(shutdown_forensics.subprocess, "run", fake_run)
++    assert shutdown_forensics._systemd_timeout_stop_us("hermes-agent-x.service", user_first=False) == 180_000_000
++    assert "--user" not in calls[-1]
++    assert shutdown_forensics._systemd_timeout_stop_us("hermes-gateway.service") == 90_000_000
