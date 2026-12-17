@@ -1,8 +1,8 @@
 /*
   Named agent spaces: NixOS containers like infra-space (../infra-space),
-  each for one job, none of them a fleet admin but one: agave-host, whose
-  Agave tenant is root on every fleet machine (./agave-host.nix,
-  ../agave-tunnel.nix; never its login user). hyper.spaces.<name> on the
+  each for one job, none of them a fleet admin (agave-fleet's Agave
+  reaches the machines' sshd through their tunnels, ./agave-fleet.nix,
+  ../agave-tunnel.nix, but no machine admits its key). hyper.spaces.<name> on the
   machines ./registry.nix assigns it to produces container <name>, its
   user <name>, its home /var/lib/spaces/<name>/home here.
 
@@ -168,7 +168,7 @@ in
 {
   imports = [
     ./geninf-space.nix
-    ./agave-host.nix
+    ./agave-fleet.nix
     ./usb-ports.nix
     # the mesh ssh forwards of ./slots.nix's container slots
     ./slot-forwards.nix
@@ -219,7 +219,7 @@ in
             systemCredentials = lib.mkOption {
               type = lib.types.attrsOf lib.types.str;
               default = { };
-              description = "Credential name -> path of a secret file here; only a system credential of the guest (/run/credentials/@system/<name>, root's), never installed for the space's user: for guest services that take it with LoadCredential (./agave-host.nix).";
+              description = "Credential name -> path of a secret file here; only a system credential of the guest (/run/credentials/@system/<name>, root's), never installed for the space's user: for guest services that take it with LoadCredential (./agave-fleet.nix).";
             };
             guestModules = lib.mkOption {
               type = lib.types.listOf lib.types.deferredModule;
@@ -287,7 +287,7 @@ in
                 80
                 443
               ];
-              description = "Guest ports this host's nginx may open connections to, beside the published window: what it fronts for the space (the SNI passthrough of hyperhermes' slots.sniBackends, ./agave-host.nix).";
+              description = "Guest ports this host's nginx may open connections to, beside the published window: what it fronts for the space (the SNI passthrough of hyperhermes' slots.sniBackends, ./agave-fleet.nix).";
             };
           };
         }

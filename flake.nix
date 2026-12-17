@@ -161,32 +161,26 @@
     nix-housing.url = "git+https://codeberg.org/decentstates/nix-housing?ref=latest";
     nix-housing.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Dave's self-hosted Agave (docs/agave-self-hosted.md): the server in
-    # the agave-host space on som (modules/nixos/spaces/agave-host.nix) and
-    # the tunnel on every machine (modules/nixos/agave-tunnel.nix). Pinned to
-    # the integration branch (agave main + the open self-hosting PRs); the
-    # weekly inputs bump moves it
+    # Dave's self-hosted Agave (docs/agave.md): upstream agave, unpatched,
+    # from its public read-only mirror of `main` (no key needed: every
+    # evaluator, joy's clone included, fetches it). The lock pins the
+    # commit; the weekly inputs bump moves it
     # (modules/nixos/infra-space/inputs-bump), reviewing the diff of
-    # agave's module.nix and template/modules each time (its fleet module
-    # runs as root on every machine). A private repository over ssh, so every
-    # evaluator of a machine needs a key with read access: Dave's own on
-    # his machines (git.geninf.io pinned in modules/nixos/git.nix), the
-    # shared read-only key agave-geninf-ro in infra-space (deploys, both
-    # bumps: modules/nixos/infra-space/guest.nix) and in the agave-host
-    # tenant, davhau-gi-bot's in geninf-space. Anyone else (joy's clone,
-    # a fresh checkout without a key) evaluates no machine. nixpkgs and
-    # clan-core stay agave's own (its template lock re-roots them, agave's
-    # flake.nix). Its marketplace and VM host inputs serve its checks only
-    # and point at this flake instead (`follows = ""`), so nothing fetches
-    # those private repositories.
-    agave.url = "git+ssh://gitea@git.geninf.io/generational-infrastructure/agave?ref=davhau/self-hosted";
+    # agave's module.nix and template/modules/agave-tunnel.nix each time
+    # (the tunnel runs on every machine). The server runs in the
+    # agave-fleet space on som (modules/nixos/spaces/agave-fleet.nix), the
+    # tunnel on every machine (modules/nixos/agave-tunnel.nix). nixpkgs,
+    # clan-core and llm-agents stay agave's own, as SELF-HOSTING.md asks
+    # (its template lock re-roots them; Agave keeps exactly those in its
+    # store). Inputs that only its checks and its desktop app use point at
+    # this flake instead (`follows = ""`): three are private repositories
+    # (marketplace, VM host, tranquil-pds), two are large and unused here.
+    agave.url = "git+https://git.geninf.io/agave/agave.git";
     agave.inputs.agave-marketplace.follows = "";
     agave.inputs.agave-vm-host.follows = "";
-    # Agave's agent omp from our llm-agents (afk's pin, its own nixpkgs as
-    # agave wants): agave's pin had omp 18.12.2 on bun 1.4.2, whose bundled
-    # brotli has CVE-2026-111497 (decoder overflow, fixed in bun 1.4.4; now
-    # omp 18.20.3 on bun 1.4.4).
-    agave.inputs.llm-agents.follows = "llm-agents";
+    agave.inputs.tranquil-pds.follows = "";
+    agave.inputs.nix-appimage.follows = "";
+    agave.inputs.nixpkgs-x86_64-darwin.follows = "";
 
   };
 

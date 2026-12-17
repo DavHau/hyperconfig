@@ -490,9 +490,9 @@ in
         IdentityFile ${secretsDir}/secrets-github
         IdentitiesOnly yes
 
-      # hyperconfig's private flake input `agave` (../../../flake.nix):
-      # every evaluation here (deploys, the nightly bump) fetches it with
-      # the shared read-only key (./default.nix, agave-geninf-ro).
+      # agave's private repositories (its source, PRs and the inputs only
+      # its own checks use), with the shared read-only key (./default.nix,
+      # agave-geninf-ro). hyperconfig's input `agave` is the public mirror.
       Host git.geninf.io
         User gitea
         IdentityFile ${secretsDir}/agave-geninf-ro

@@ -223,7 +223,7 @@ let
     sources = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      example = [ "ve-agave-host" ];
+      example = [ "ve-agave-fleet" ];
       description = ''
         Container host-side veths (`ve-*`) whose forwarded traffic
         may leave only through the tunnel, its DNS redirected to Mullvad's

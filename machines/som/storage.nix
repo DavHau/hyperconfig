@@ -15,9 +15,9 @@
 
   # Space homes are agent workspaces (clones, omp worktrees): scratch,
   # one dataset each, no snapshots, no backup (docs/storage-layout.md).
-  # agave-host's is the Agave service's data: stays snapshotted.
+  # agave-fleet's is the Agave service's data: stays snapshotted.
   hyper.spacesHomeDataset = "zroot/root/nobackup/spaces";
-  hyper.spaces.agave-host.scratchHome = false;
+  hyper.spaces.agave-fleet.scratchHome = false;
 
   # som builds for the whole fleet and its agents: the store swings by
   # 100-250 GB a day between the nightly GCs (2026-11/12), and on 11-16 a

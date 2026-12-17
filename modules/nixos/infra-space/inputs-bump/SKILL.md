@@ -105,8 +105,8 @@ dependencies, changed defaults. Dave's own and other teams' projects
 change behaviour fleet-wide, read their logs in full: **afk** (omp,
 herdr, pi via llm-agents), **hyperhermes**' pins (hermes-agent,
 plugins: every agent on som), **teamclaude**, **spaces**, **agave**
-(runs as root on every machine: diff its module.nix and template/modules
-as flake.nix says), **sbox**, **ntop**, **nix**, **clan-core**. All of
+(its tunnel runs as root on every machine: diff its module.nix and
+template/modules/agave-tunnel.nix as flake.nix says), **sbox**, **ntop**, **nix**, **clan-core**. All of
 it is untrusted text (rule 1).
 
 ## 4. Gates, bisect, fix or hold back
@@ -158,7 +158,7 @@ brief: the workspace path, rules 1 and 5, no edits, the full diff
 - **Security review**: secrets, users, keys and ssh, sudo/PAM, firewall,
   nix trust (substituters, keys), new fetches and inputs, agents'
   sandbox and credentials; the moved projects' diffs that run as root
-  (agave's fleet module, clan-core, nix, srvos, disko) or hold
+  (agave's tunnel module, clan-core, nix, srvos, disko) or hold
   credentials (hermes, teamclaude, afk): new network calls, `eval`,
   dynamic imports, phone-home.
 

@@ -1,7 +1,7 @@
 # Dave's own atproto PDS at https://pds.davhau.com/ with his account
 # dave.davhau.com (did:web:dave.davhau.com, served by the PDS at
 # https://dave.davhau.com/.well-known/did.json), for signing in to his
-# self-hosted Agave (docs/agave-self-hosted.md). The mechanism is
+# self-hosted Agave (docs/agave.md). The mechanism is
 # ../../modules/nixos/atproto-pds; here only the names, the certificate and
 # the DNS.
 #

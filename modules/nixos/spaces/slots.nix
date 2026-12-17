@@ -7,8 +7,8 @@
 #   machine   where the slot runs (services.container-slots.slots.<name>)
 #   sshPort   the port on that machine's yggdrasil address forwarded to the
 #             slot's sshd: the spaces' ladder (./registry.nix; 2222 unlock,
-#             2223 infra-space, 2224 geninf-space, 2225 retired, 2226
-#             agave-host), next free 2228
+#             2223 infra-space, 2224 geninf-space, 2225 and 2226 retired,
+#             2228 agave-fleet), next free 2229
 #   user      the login user in the slot
 #   hostKey   the slot's ed25519 host key (container-slots writes it once,
 #             the guest keeps it; `ssh-keyscan` of its address returns it).

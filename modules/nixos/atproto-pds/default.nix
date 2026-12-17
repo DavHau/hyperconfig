@@ -1,8 +1,8 @@
 # An atproto PDS (tranquil-pds, nixpkgs' services.tranquil-pds) for our own
 # accounts: each account's identity is a did:web the PDS hosts itself
 # (did:web:<handle>), so no PLC directory and no third party holds it.
-# Dave signs in with it to his self-hosted Agave (docs/agave-self-hosted.md,
-# H3/H4); som's instance is ../../../machines/som/atproto-pds.nix.
+# Dave signs in with it to his self-hosted Agave (docs/agave.md); som's
+# instance is ../../../machines/som/atproto-pds.nix.
 #
 # The PDS listens on 127.0.0.1:`port` behind this host's nginx, which owns
 # TLS (`tls`): https://<hostname>/ is the PDS, and every account's handle

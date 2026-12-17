@@ -806,10 +806,10 @@ in
         default = { };
         example = lib.literalExpression ''
           {
-            agave-host = {
+            agave = {
               hostnames = [ "agave.example.org" "*.agave.example.org" ];
-              https = "10.235.0.14:443";
-              http = "http://10.235.0.14:80";
+              https = "10.235.0.18:443";
+              http = "http://10.235.0.18:80";
             };
           }
         '';

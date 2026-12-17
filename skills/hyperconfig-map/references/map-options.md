@@ -32,7 +32,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
 - hyper.afk.worktreeMaxAgeDays: modules/nixos/afk-worktree-age-out/default.nix
-- hyper.agaveTunnel.reportRevision: modules/nixos/agave-tunnel.nix
 - hyper.agentUser.enable: modules/nixos/agent-user.nix
 - hyper.atprotoPds: modules/nixos/atproto-pds/default.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix

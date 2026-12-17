@@ -16,7 +16,7 @@
 #             10.235.1 (index in ../dave-desktop/apps.nix).
 #   sshPort   2222 is the unlock initrd's sshd, 2223 infra-space's
 #             (../infra-space/members.nix), 2227 the asof-agents slot's
-#             (./slots.nix); next free 2228.
+#             (./slots.nix), 2228 agave-fleet's; next free 2229.
 #   owners    pocket-id accounts that open the space's published apps
 #             (https://<port>.<name>.davhau.fyi/, ./publish.nix): the clan
 #             inventory puts them in the group space-<name>; default dave.
@@ -28,7 +28,9 @@
 # space too (at most 12 characters: the host's veth is ve-<name>).
 #
 # Retired slots, never reused: index 2, sshPort 2225, uids 1207/1208
-# (the agave space, merged into geninf-space 2026-11-11). geninf-space
+# (the agave space, merged into geninf-space 2026-11-11); index 3,
+# sshPort 2226, uids 1220/1221 (agave-host, Dave's first self-hosted
+# Agave, replaced by agave-fleet 2026-12). geninf-space
 # took over gi-infra's slot (index 1, 2224, 1205/1206) with its keys.
 {
   geninf-space = {
@@ -42,13 +44,13 @@
     proxyUid = 1206;
     owners = [ "dave" ];
   };
-  # Dave's self-hosted Agave (./agave-host.nix), at https://agave.davhau.com
-  agave-host = {
+  # Dave's self-hosted Agave (./agave-fleet.nix), at https://agave.davhau.com
+  agave-fleet = {
     machines = [ "som" ];
-    index = 3;
-    sshPort = 2226;
-    uid = 1220;
-    proxyUid = 1221;
+    index = 4;
+    sshPort = 2228;
+    uid = 1235;
+    proxyUid = 1236;
     owners = [ "dave" ];
   };
 }

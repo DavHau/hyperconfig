@@ -153,6 +153,7 @@ pkgs.testers.runNixOSTest {
         pkgs.netcat-openbsd
         pkgs.dnsutils
         pkgs.curl
+        pkgs.openssl
       ];
       users.users.tenant.isNormalUser = true;
       # som's nginx, the published windows' front (./publish.nix, there on
@@ -188,10 +189,38 @@ pkgs.testers.runNixOSTest {
           geninf-space.usbPorts = lib.mkForce (
             map (b: "0000:00:1e.0/usb${toString b}/${toString b}-1") (lib.range 1 8)
           );
-          # Repo mode clones GitHub, which this test has no route to:
-          # agave-setup would retry forever and fail every switch. The
-          # space's machinery is what this test covers.
-          agave-host.guestModules = [ { services.agave.repository = lib.mkForce null; } ];
+          # Agave's own certificate: the test has no ACME server, so a
+          # self-signed one for its name (as SELF-HOSTING.md's bring-your-own
+          # certificate), readable by `agave`.
+          agave-fleet.guestModules = [
+            (
+              { pkgs, ... }:
+              {
+                services.agave.sslCertificate = "/var/lib/agave-test-cert/cert.pem";
+                services.agave.sslCertificateKey = "/var/lib/agave-test-cert/key.pem";
+                systemd.services.agave-test-cert = {
+                  wantedBy = [ "multi-user.target" ];
+                  before = [ "agave.service" ];
+                  requiredBy = [ "agave.service" ];
+                  serviceConfig = {
+                    Type = "oneshot";
+                    RemainAfterExit = true;
+                  };
+                  script = ''
+                    d=/var/lib/agave-test-cert
+                    install -d -m 0750 -o root -g agave $d
+                    [ -e $d/cert.pem ] || ${pkgs.openssl}/bin/openssl req -x509 -newkey ec \
+                      -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+                      -subj /CN=agave.davhau.com \
+                      -addext "subjectAltName=DNS:agave.davhau.com,DNS:*.agave.davhau.com" \
+                      -keyout $d/key.pem -out $d/cert.pem
+                    chgrp agave $d/key.pem $d/cert.pem
+                    chmod 0640 $d/key.pem $d/cert.pem
+                  '';
+                };
+              }
+            )
+          ];
           # afk against a scripted model (../herdr-omp-resume/fake_anthropic.py)
           # on the guest's loopback, for the sessions that must survive its restart
           geninf-space.guestModules = [
@@ -286,10 +315,9 @@ pkgs.testers.runNixOSTest {
         "test-vars/space-geninf-space-token-geninf/token" = fake "geninf-space-token-geninf";
         "test-vars/space-geninf-space-token-clan-lol/token" = fake "geninf-space-token-clan-lol";
         "test-vars/space-geninf-space-token-ci/token" = fake "geninf-space-token-ci";
-        "test-vars/space-agave-host-hostkey/ssh_host_ed25519_key" = secret (keys + "/hostkey-agave-host");
-        "test-vars/space-agave-host-teamclaude/key" = fake "agave-host-teamclaude";
-        "test-vars/space-agave-host-github/id_ed25519" = fake "agave-host-github";
-        "test-vars/space-agave-host-tenant-ssh/id_ed25519" = fake "agave-host-tenant-ssh";
+        "test-vars/space-agave-fleet-hostkey/ssh_host_ed25519_key" = secret (keys + "/hostkey-agave-fleet");
+        "test-vars/space-agave-fleet-teamclaude/key" = fake "agave-fleet-teamclaude";
+        "test-vars/space-agave-fleet-tenant-ssh/id_ed25519" = secret (keys + "/tenant-agave-fleet");
         "dave-ssh/id_ed25519" = {
           source = keys + "/admin";
           mode = "0400";
@@ -328,7 +356,7 @@ pkgs.testers.runNixOSTest {
       spaces = json.loads('${builtins.toJSON spaces}')
       expected_creds = {
           "geninf-space": {"p0-api-key", "teamclaude-api-key", "openrouter-api-key", "root-ssh", "root-ssh-agave", "git-geninf", "git-clan-lol", "token-geninf", "token-clan-lol", "token-ci", "zero-age"},
-          "agave-host": {"p0-api-key", "teamclaude-api-key", "openrouter-api-key", "teamclaude-key", "agave-geninf-ro"},
+          "agave-fleet": {"p0-api-key", "teamclaude-api-key", "openrouter-api-key"},
       }
       # tea's logins: forge -> (bot user, token credential, default)
       expected_forges = {
@@ -515,25 +543,38 @@ pkgs.testers.runNixOSTest {
           space_root(name, "sh -c 'grep -q https://{port}.geninf-space.davhau.fyi $(grep -o \"motd=[^ ]*\" /etc/pam.d/sshd | cut -d= -f2)'")
           space_root(name, "systemctl stop pub-8095 pub-8100 pub-8096 pub-fwd")
 
-      with subtest("agave-host: this host's nginx reaches Agave's 80 and 443 (the SNI front), nobody else"):
-          g = spaces["agave-host"]["v4"]
+      with subtest("agave-fleet: Agave serves through this host's nginx uid (the SNI front) only, its keys root's and the tenant's"):
+          name = "agave-fleet"
+          g = spaces[name]["v4"]
           as_nginx = "setpriv --reuid=nginx --regid=nginx --clear-groups --"
-          host.wait_until_succeeds("nixos-container run agave-host -- systemctl is-active agave.service", timeout=180)
+          for unit in ("agave-tenant-key", "agave-setup", "agave", "agave-llm-anthropic", "sshd"):
+              host.wait_until_succeeds(f"nixos-container run {name} -- systemctl is-active {unit}.service", timeout=300)
           # the public half of the guest's host key, where Agave reads it
-          assert space_root("agave-host", "cat /etc/ssh/ssh_host_ed25519_key.pub").split()[:2] == spaces["agave-host"]["hostKey"].split()[:2]
+          assert space_root(name, "cat /etc/ssh/ssh_host_ed25519_key.pub").split()[:2] == spaces[name]["hostKey"].split()[:2]
           for port in (80, 443):
               host.wait_until_succeeds(f"{as_nginx} nc -z -w 5 {g} {port}", timeout=120)
               host.fail(f"runuser -u tenant -- nc -z -w 5 {g} {port}")
+          # Agave answers HTTPS by its name, as the SNI passthrough hands it
+          # over (the sign-in page is its own; no session needed)
+          out = host.succeed(f"{as_nginx} curl -sk -o /dev/null -w '%{{http_code}}' --resolve agave.davhau.com:443:{g} https://agave.davhau.com/auth/login")
+          assert out.strip() in ("200", "302", "303"), out
+          # and the tunnels' ssh on the same port (ALPN agave-tunnel)
+          out = host.succeed(f"{as_nginx} sh -c 'echo | timeout 10 openssl s_client -quiet -alpn agave-tunnel -servername agave.davhau.com -connect {g}:443 2>/dev/null | head -c 8'")
+          assert out == "SSH-2.0-", out
           # the tunnel login is the second user sshd lets in
-          out = space_root("agave-host", "grep -i '^AllowUsers' /etc/ssh/sshd_config").split()
-          assert sorted(out[1:]) == ["agave-host", "t-infra-tun"], out
-          space_root("agave-host", "systemctl is-active sshd.service")
-          # the push key and the fleet's root key: root's system credentials
-          # only, never the login user's
-          for cred in ("github", "tenant-ssh"):
-              assert space_root("agave-host", f"cat /run/credentials/@system/{cred}").strip() == f"test agave-host-{cred}", cred
-              space_fails("agave-host", f"cat /run/credentials/@system/{cred}")
-              space_root("agave-host", f"test ! -e /run/agave-host/secrets/{cred}")
+          out = space_root(name, "grep -i '^AllowUsers' /etc/ssh/sshd_config").split()
+          assert sorted(out[1:]) == ["agave-fleet", "t-infra-tun"], out
+          # Agave's keys: root's system credentials only, never the login user's
+          for cred in ("teamclaude-key", "tenant-ssh"):
+              space_root(name, f"test -s /run/credentials/@system/{cred}")
+              space_fails(name, f"cat /run/credentials/@system/{cred}")
+              space_root(name, f"test ! -e /run/{name}/secrets/{cred}")
+          # the tenant's identity is the clan var's, kept by agave-setup;
+          # the login user can't read it
+          want = "${pub "tenant-agave-fleet.pub"}".split()[1]
+          got = space_root(name, "cat /home/t-infra/.ssh/id_ed25519.pub").split()[1]
+          assert got == want, (got, want)
+          space_fails(name, "cat /home/t-infra/.ssh/id_ed25519")
 
       with subtest("without the forges the org's clones give up softly"):
           name = "geninf-space"

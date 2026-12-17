@@ -90,10 +90,8 @@
 # 1218 searxng-candidate (uid and gid; som's sandboxed scratch SearXNG of
 # the nightly bump, searxng-canary/candidate.nix, Mullvad-tunneled); none
 # are vault principals. 1219 slot-stefan-pq (som; vault-ro only, see the
-# tiers above). 1220 agave-host and 1221 agave-host-ssh (the agave-host
-# space's user and sshd forwarder, as 1205/1206 above; not vault
-# principals; inside its guest Agave's t-infra/t-infra-tun are 59000/59001,
-# guest ids only, ./spaces/agave-host.nix). 1222 residential-proxy (uid and
+# tiers above). 1220/1221 retired (were agave-host and agave-host-ssh,
+# Dave's first self-hosted Agave; do not reuse). 1222 residential-proxy (uid and
 # gid; som's Mullvad-tunneled gateway to Evomi, residential-proxy/; not a
 # vault principal). 1223 retired
 # (was infra-jobs, the infra-space guest's security-job account, removed
@@ -115,12 +113,16 @@
 # 1233 dub-worker (uid and gid; vit's AI-dubbing GPU worker,
 # dubbing/worker.nix; not a vault principal). 1234 nuvio-addon (uid and
 # gid; som's per-person Nuvio add-on, nuvio-addon/; not a vault principal).
+# 1235 agave-fleet and 1236 agave-fleet-ssh (the agave-fleet space's user
+# and sshd forwarder, as 1205/1206 above; not vault principals; inside its
+# guest Agave's t-infra/t-infra-tun are 59000/59001, guest ids only,
+# ./spaces/agave-fleet.nix).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,
 # privateUsers), container uid n being host uid 0x50000000 +
 # 0x10000 * <veth slot> + n (slot 64 * <third octet of the guest's
-# 10.235.x.y> + y / 4: infra-space 0, geninf-space 1, agave-host 3, the desktop app
+# 10.235.x.y> + y / 4: infra-space 0, geninf-space 1, agave-fleet 4, the desktop app
 # containers 64 + index); the hermes container slots have 0x60000000 up
 # (hyperhermes/modules/container-slots.nix). No host account in either.
 { lib, ... }:

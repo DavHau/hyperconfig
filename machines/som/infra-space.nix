@@ -12,9 +12,9 @@
   hyper.infraSpace.buildOnHost = true;
 
   # geninf-space's keys are the gi-infra and agave spaces' (renamed, not
-  # regenerated); agave-host is Dave's Agave at https://agave.davhau.com;
+  # regenerated); agave-fleet is Dave's Agave at https://agave.davhau.com;
   # modules/nixos/spaces/README.md has which public keys go where.
-  hyper.spaces = lib.genAttrs [ "geninf-space" "agave-host" ] (_: { enable = true; });
+  hyper.spaces = lib.genAttrs [ "geninf-space" "agave-fleet" ] (_: { enable = true; });
   # The infra-space agent's dashboard at https://infra-space.davhau.fyi/,
   # Dave only: its pocket-id client from the inventory
   # (../../modules/nixos/infra-space/dashboard-account.nix), TLS and the

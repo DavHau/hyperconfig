@@ -2,7 +2,8 @@
   infra-space's root access on every clan machine (wired via the `sshd`
   instance's server extraModules in modules/flake-parts/nixosConfigurations.nix,
   like ../agent-user.nix), and the same kind of access for other fleet
-  admins' keys (`extraKeyFiles`: Agave's tenant, ../agave-tunnel.nix).
+  admins' keys (`extraKeyFiles`; none set today: Agave's tenant joins in
+  phase c, docs/agave.md).
 
   The keys go into root's authorizedKeys.keyFiles, not into the clan
   instance's authorizedKeys: several modules copy root's `keys` list to
@@ -12,7 +13,7 @@
   (which carries both, so hosts whose sshd reads only that file, like vit,
   admit them too) and, by NixOS' default, the initrd sshd: whoever is root
   here can also unlock the disk (clan-unlock from infra-space). The
-  extraKeyFiles (Agave's tenant) stay out of the unlocking initrd.
+  extraKeyFiles stay out of the unlocking initrd.
 */
 {
   config,

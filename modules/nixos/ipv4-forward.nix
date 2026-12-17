@@ -98,7 +98,7 @@ in
       type = lib.types.str;
       readOnly = true;
       default = backendAddress;
-      description = "The backend's (${backendName}'s) end of the tunnel: where the gateway reaches what the backend serves on the public IPv4, since the gateway's own connections to that address stay local (./agave-tunnel.nix).";
+      description = "The backend's (${backendName}'s) end of the tunnel: where the gateway reaches what the backend serves on the public IPv4, since the gateway's own connections to that address stay local (./agave-tunnel.nix: agave.davhau.com).";
     };
   };
 
