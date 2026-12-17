@@ -10,20 +10,23 @@
 #     })
 #   ]
 [
-  # php84 8.4.28 (bam's Nextcloud / phpfpm): CVE-2026-115560,
-  # CVE-2026-126714, CVE-2026-129289, CVE-2026-129496, CVE-2026-129291,
-  # CVE-2026-129481, CVE-2026-127960, CVE-2026-128064, CVE-2026-128090.
-  # Same version/hash as upstream nixpkgs; php84's buildEnv is
-  # makeOverridable and passes version/hash on to generic.nix, keeping the
-  # default extension set. Drop once nixpkgs php84 >= 8.4.28.
+  # php84 8.4.29 (bam's Nextcloud / phpfpm, released 2026-12-17):
+  # CVE-2024-8928 (core: temp files of aborted requests fill the disk),
+  # CVE-2026-128988, CVE-2026-150185, CVE-2026-150387, CVE-2026-150630,
+  # CVE-2026-150690, CVE-2026-150691, CVE-2026-150728, CVE-2026-150739,
+  # CVE-2026-151055, CVE-2026-151056, CVE-2026-151070, CVE-2026-151083,
+  # CVE-2026-151112, CVE-2026-151113. Tarball checked against the
+  # php-src php-8.4.29 tag. php84's buildEnv is makeOverridable and passes
+  # version/hash on to generic.nix, keeping the default extension set.
+  # Drop once nixpkgs php84 >= 8.4.29.
   (final: prev: {
     php84 =
-      if prev.lib.versionAtLeast prev.php84.version "8.4.28" then
+      if prev.lib.versionAtLeast prev.php84.version "8.4.29" then
         prev.php84
       else
         prev.php84.override {
-          version = "8.4.28";
-          hash = "sha256-sjqhvlt0YprWJP0BNlwOTfbYh4RzmD8zc0lDPvNJwfc=";
+          version = "8.4.29";
+          hash = "sha256-eJUQUG+RV7Z8hIyfFnTXL8/LNK7egOGGYNM2aeTa+fc=";
         };
   })
 
