@@ -336,14 +336,22 @@ in
       };
       infra-space-github = {
         share = true;
-        files.id_ed25519.restartUnits = [ containerUnit ];
+        # Agave's container holds it too (../spaces/agave-fleet-deploy.nix)
+        files.id_ed25519.restartUnits = [
+          containerUnit
+          "container@agave-fleet.service"
+        ];
         files."id_ed25519.pub".secret = false;
         runtimeInputs = [ pkgs.openssh ];
         script = sshKeygen "infra-space@DavHau/hyperconfig";
       };
       infra-space-secrets-github = {
         share = true;
-        files.id_ed25519.restartUnits = [ containerUnit ];
+        # Agave's container holds it too (../spaces/agave-fleet-deploy.nix)
+        files.id_ed25519.restartUnits = [
+          containerUnit
+          "container@agave-fleet.service"
+        ];
         files."id_ed25519.pub".secret = false;
         runtimeInputs = [ pkgs.openssh ];
         script = sshKeygen "infra-space@DavHau/hyperconfig-secrets";

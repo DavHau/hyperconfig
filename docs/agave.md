@@ -2,15 +2,108 @@
 
 Dave runs his own Agave at https://agave.davhau.com and signs in as
 `dave.davhau.com` (did:web:dave.davhau.com, his own PDS at
-https://pds.davhau.com). The goal is a smooth handover: Agave takes over
-managing the whole fleet (hyperconfig) step by step, and this Hermes'
-fleet role (infra-space and its jobs) winds down. Dave stays in control
-of what is installed and deployed at every step.
+https://pds.davhau.com). Since 2026-12-17 (Dave: "a fully functional
+setup with agave deploying directly to my machines ... make sure the
+repo is properly synced between agave and this hermes so I can keep
+using both") Agave manages and deploys the whole fleet, side by side
+with this Hermes' infra agent. Both change hyperconfig and both deploy;
+the rules below keep them from undoing each other.
 
 This replaces the first setup (space `agave-host`, input pinned to our
 integration branch `davhau/self-hosted` with PRs A1-A8, W1-W2, its own
 GitHub write key, a tenant key that was root on every machine). That
-setup was never used and is gone: this one is built from upstream only.
+setup was never used and is gone: this one is built from upstream only,
+unpatched.
+
+## Two deployers
+
+**One truth: GitHub's `main`.** Both agents commit to
+github.com:DavHau/hyperconfig `main` and nothing else.
+- Hermes: jj workspaces, rebase onto main, fast-forward push (as
+  always). The nightly bumps push there too.
+- Agave: its working copy syncs with `main` every 2 minutes and before
+  each message (upstream: fetch, merge, push, never force, never
+  rebase). Its deploy pushes its own commits first (fast-forward).
+- Why not a branch `agave` that Dave merges: Dave wants Agave to deploy
+  directly, and a deploy may only ship what is on main (below); a
+  second branch would only add merges he must make by hand.
+- Dave's force-pushes: Agave's working copy would otherwise merge the
+  rewritten main and push the dropped commits back. Every GitHub ssh
+  connection of Agave's tenant passes `agave-fleet-gate`: when main no
+  longer contains what it saw last, the gate closes (no sync fetches or
+  pushes), `agave-fleet-follow-main` moves the working copy onto the new
+  main with Agave's own commits on top (old state at
+  `refs/agave/before-force-push`), and the gate opens again. A conflict
+  keeps it closed with a note the agent reads. Hermes' workspaces rebase
+  onto the new main as they always did.
+
+**The deploy guard lives on each machine** (`fleet-deploy-guard`,
+`modules/nixos/fleet-deploy-guard`, every machine via common.nix), so it
+holds whichever tool deploys:
+1. A deploy claims the machine before writing anything to it (vars,
+   profile, boot entry): the revision must be on GitHub's main (a
+   treeless fetch of the public repo) and descend from the last revision
+   claimed there; after a force-push of main, only main's new tip. A
+   lease keeps the other deployer off the machine while one deploys.
+2. The pre-switch check refuses any system but the running one or the
+   one the latest claim named. A stale tree, a bare `clan machines
+   update`, an older main: never activated.
+3. Escapes for a person who means it: `fleet-deploy-guard allow
+   <toplevel> <why>` (one hour), or `NIXOS_NO_CHECK=1`.
+
+**One deploy tool, the same rules.** Agave's `clan machines update`
+(what its `agave-recipes deploy` runs) is `agave-fleet-deploy`: push,
+then Hermes' own `auto-deploy` (`modules/nixos/infra-space/auto-deploy`,
+built for Agave with its checkout, remote and the tunnels' host names).
+So both deploy main the same way: build, copy, verify the closure,
+claim, vars, switch; servers whose kernel/initrd/modules/params change
+get a clean reboot only when their disk unlocks on its own; laptops
+(amy, joy) are only switched, never rebooted; the Tang pair vit <-> som
+is never down together (the rebooting deployer holds the peer's lease
+for 3 h, so the other one can't reboot it meanwhile); som last and
+detached. Hermes deploys through `deploy-parallel.sh` (claims each
+machine first) and the nightly `auto-deploy`.
+
+What each agent sees when the other was faster: `already has a newer
+main` / `SKIPPED-NEWER` = fine, nothing to do; `BUSY` = the other one is
+deploying that machine right now, it waits up to an hour.
+
+**Root.** Agave's tenant key (som's var `space-agave-fleet-tenant-ssh`)
+is root on every machine with the tunnel, as `from="127.0.0.1,::1"`
+(`modules/nixos/agave-root-access.nix`): only through its tunnel, never
+in an initrd (no disk unlock). Every localhost sshd login is key-only,
+so Agave's container can't password-log in anywhere (Roman's LAN
+password login on nas is unchanged).
+
+**Secrets.** Agave's age identity is som's var
+`space-agave-fleet-tenant-age` (a classic X25519 key: age refuses to mix
+post-quantum and classic recipients); its public half is a recipient in
+`modules/nixos/infra-space/age-recipients.nix`, every machine's key was
+re-encrypted with `clan vars fix`. Agave checks out the encrypted store
+(DavHau/hyperconfig-secrets) at `~/clan-secrets` with the shared deploy
+key `infra-space-secrets-github`, kept level with GitHub by the same
+`clan-secrets-sync` as infra-space; its `clan` runs every write between
+a pull and a push under the store's lock.
+
+**GitHub access without a new key.** Upstream's Settings > Code makes a
+new deploy key per Connect for the owner to add on GitHub; the fleet has
+no credential that can add one (no API token, only deploy keys). So
+Agave uses the existing write deploy key of DavHau/hyperconfig (shared
+var `infra-space-github`, Hermes' own): `agave-fleet-remote-key` puts it
+where Agave's sync reads it (`~/.ssh/fleet-remote`) and puts it back
+whenever a Connect writes a new one. Nothing for Dave to click.
+
+**Agave's knowledge.** `.omp/skills` links to the repo's `skills/`:
+`fleet-deploy` (the rules above, for the agent) and `hyperconfig-map`.
+`AGENTS.md` points at both.
+
+### Secrets store conflict
+
+Both agents and Dave write the store. A conflicting var (written on two
+sides at once) stops `clan` with "refusing to run on a secrets store out
+of sync": in `~/clan-secrets`, `git status`, keep GitHub's side for the
+file (`git checkout --theirs`), regenerate the var, push. Same runbook
+as infra-space's (its skill, "Secrets store conflict").
 
 ## Upstream, as pinned
 
@@ -63,26 +156,20 @@ What upstream gives a self-hoster now:
 
 ## Requirements, upstream, gaps
 
-| Requirement | Upstream feature | Gap | Plan |
+| Requirement | Upstream feature | Gap | How we close it |
 |---|---|---|---|
 | Self-hosted, our primitives | NixOS module | uids 90000/90001 don't exist in a space's own user namespace (64k ids) | config: `mkForce` 59000/59001 (agave-fleet.nix) |
 | Pinned upstream, unpatched | public mirror, flake input | none | input `git+https://git.geninf.io/agave/agave.git`, locked rev; no patch |
-| Dave signs in, nobody else | atproto, `signup = "allowlist"`, `admins` | none | his did:web on his PDS (unchanged, `machines/som/atproto-pds.nix`) |
-| Agave sees hyperconfig | Settings > Code + Use this repository's code | none | Dave connects it once (Dave's steps) |
+| Dave signs in, nobody else | atproto, `signup = "allowlist"`, `admins` | none | his did:web on his PDS (`machines/som/atproto-pds.nix`) |
+| Agave works on hyperconfig | Settings > Code + Use this repository's code | needs a deploy key Dave would add on GitHub | the existing write deploy key (var infra-space-github), put in place by agave-fleet-remote-key |
 | Agave sees every machine online | computers from `machines/`, tunnel keys from vars | none | upstream tunnel module on every machine (`modules/nixos/agave-tunnel.nix`) |
-| Agave cannot write `main` (Hermes deploys `main` every night) | deploy key, one branch | a write deploy key can push to every branch | phase a: read-only key (Agave pushes nothing). Phase b: write key on branch `agave` plus a GitHub ruleset that refuses deploy keys everywhere but `agave` (Dave) |
-| Nothing deploys without Dave | "a push never deploys"; `confirm_action` before deploys | Agave's tenant could deploy any machine whose root trusts its key | no machine trusts it before phase c (`hyper.infraSpace.fleetAccess.extraKeyFiles` stays empty) |
-| Secrets only via clan vars | upstream keeps its tenant age key and deploy key in its home | deploy key is Agave's own, not a clan var | accepted: it is revocable on GitHub alone and reaches only the repo. Tenant ssh key and model key are clan vars (agave-fleet.nix) |
-| Agave reads/writes our clan vars | `keys/*.age` recipients, `clan vars fix` (template fleets) | our clan takes recipients from `age-recipients.nix`, not `keys/` | phase c: add the tenant's age key there (Dave's go), like infra-space's |
-| Deploy targets | `root@<name>` through the tunnel socket | som's `targetHost` is `root@som.d`, sgp's/nas'/cm-pi's are their own; Agave's ssh config matches `<name>` only | phase c: `deploy` through its tunnel by machine name; check `clan machines update <m>` resolves via the tunnel alias (one test) before turning on |
-| Laptops never rebooted unattended | none (Agave asks before a reboot) | none in phase a/b (no root) | phase c: same `hyper.selfHeal.unattendedReboot = false` rule, plus AGENTS.md lines Agave reads |
-| vit and som never reboot together (Tang pair) | none | Agave doesn't know the pair | phase c: AGENTS.md rule; Hermes' auto-deploy keeps the reboot guard until (d) |
-| Nightly jobs (bump, deploy, security) | Routines | Routines run the agent; no lock, no build host limits | phase c/d, one job at a time, each proven next to Hermes' run before Hermes' is turned off |
-| Commit shows the machine runs (Behind) | none (our A4 PR not merged) | Agave can't show "behind main" | not needed for (a)/(b); revisit upstream |
-
-No patch is needed for phases a and b. Our old PRs: A1 (`nixosModules.fleet`)
-is merged; A2/A3/A5 (repo mode by options) are superseded by Settings >
-Code; A4 (Behind), A6, W1, W2, A7, A8 are not upstream and not needed now.
+| Agave is root on every machine | `ssh root@<name>` through the tunnel socket | no machine trusted its key | `agave-root-access.nix`: tenant key, `from="127.0.0.1,::1"` |
+| Agave decrypts the vars | `keys/*.age` recipients (template fleets) | our clan takes recipients from `age-recipients.nix` and an external store | its age var as a recipient, `clan vars fix`; store checkout + clan wrapper (agave-fleet-deploy.nix) |
+| Deploys follow the fleet's rules | `agave-recipes deploy` = bare `clan machines update`, reboots on its own when inhibited | no reboot-needed rule, no laptop/Tang/som-last rules, no coordination with Hermes | `clan` wrapper: `machines update` = push + Hermes' `auto-deploy`; the on-machine guard |
+| Neither agent rolls back the other | none | none upstream | `fleet-deploy-guard` (claims, high-water mark, lease, pre-switch check) |
+| Force-pushes of main by Dave | merge sync, never force | merging a rewritten main brings dropped commits back | `agave-fleet-gate` + `agave-fleet-follow-main` |
+| Agave's agent knows the rules | skills from `.omp/skills` | none | `.omp/skills -> skills/`, `skills/fleet-deploy` |
+| Evaluating som in the agent's sandbox | 4 GB per sandbox unit | som's eval needs ~7 GB | drop-in: agave-agent.service MemoryMax=16G |
 
 ## The design
 
@@ -110,93 +197,33 @@ Code; A4 (Behind), A6, W1, W2, A7, A8 are not upstream and not needed now.
   (its sshd; every tunnel pins it), `space-agave-fleet-teamclaude` (its
   TeamClaude client key; root-only credential, read by its LLM proxy),
   `space-agave-fleet-tenant-ssh` (the tenant's ssh identity, installed
-  before Agave's setup, which keeps it; admitted by no machine yet).
+  before Agave's setup, which keeps it; root on every machine through
+  the tunnels), `space-agave-fleet-tenant-age` (its age identity, a vars
+  recipient).
 - **Tunnels**: every machine but the installer runs upstream's tunnel
   module (`modules/nixos/agave-tunnel.nix`, with the quiet backoff we
-  had). It only gives Agave a socket to each sshd; root logs in with no
-  key Agave holds.
-- **The repository**: GitHub DavHau/hyperconfig, through Agave's own
-  deploy key (Dave adds it). Phase a read-only on `main`; phase b
-  read-write on branch `agave`.
+  had). It gives Agave a socket to each sshd, where root admits Agave's
+  tenant key (from localhost only).
+- **The repository**: GitHub DavHau/hyperconfig `main`, read-write,
+  with the fleet's existing deploy key ("Two deployers").
 
-## Phases
+## History
 
-### a. Agave up beside Hermes, read-only view (this change)
-
-- Entry: som's three vars generated and committed FIRST (`clan vars
-  generate som`: space-agave-fleet-{hostkey,teamclaude,tenant-ssh}); a
-  machine evaluated before the host key's public value is in the repo
-  gets no tunnel. Then every machine deployed, som last.
-- Cleanup of the old setup at that deploy (orchestrator): on every
-  machine `grep -c "agave-host tenant" /etc/ssh/authorized_keys.d/root`
-  is 0 (laptops when they come online); on som `teamclaude-keys revoke
-  agave-host` (static client keys stay live after their declaration
-  goes), shred the old tenant and GitHub private keys left in
-  /var/lib/nixos-containers/agave-host (root-on-fleet credentials, not
-  Dave's data), delete the old vars `per-machine/som/space-agave-host-*`
-  in the secrets store.
-- Dave: (1) open https://agave.davhau.com/auth/login, sign in as
-  `dave.davhau.com`; (2) Settings > Code: address
-  `git@github.com:DavHau/hyperconfig.git`, branch `main`, Connect; add
-  the shown key at GitHub > hyperconfig > Settings > Deploy keys, title
-  "agave-fleet", **without** write access; Check; then "Use this
-  repository's code".
-- Expected: the Computers list shows som, vit, bam, nas, edi, sgp,
-  cm-pi, amy, joy, installer; all but the installer come online within
-  minutes of that (their tunnels retry with up to 5 min pause). Asking
-  the agent "what runs on bam?" answers from the code.
-- What it can't do: push (read-only key; its sync reports the failed
-  push), log in to any machine as root.
-- Rollback: Disconnect in Settings > Code and remove the deploy key; or
-  `hyper.spaces.agave-fleet.enable = false` on som and drop the
-  `agave-tunnel` importer instance.
-
-### b. Agave proposes, Dave confirms, Hermes deploys
-
-- Entry: (a) works for a week; Dave decides.
-- Dave: (1) GitHub > hyperconfig > Settings > Rules > Rulesets > New
-  branch ruleset "only agave for deploy keys": target all branches,
-  exclude `agave`; rules Restrict creations, Restrict updates, Restrict
-  deletions; bypass list: Repository admin (always). Plus a tag ruleset
-  with the same rules. (2) Settings > Code: Disconnect, Connect with
-  branch `agave`, add the new key **with** write access. (3) Test once:
-  ask Agave to push to `main` (must be refused by GitHub).
-- Then: Agave commits every change it makes to `agave`; Dave (or
-  Hermes on his word) reviews and merges into `main`; Hermes deploys
-  as today.
-- Rollback: Disconnect and delete the key.
-
-### c. Agave deploys, the nightly jobs move over
-
-- Entry: (b) for some weeks, Dave's go per step.
-- Steps, each its own reviewed change: the tenant's key admitted for
-  root through the tunnels (`hyper.infraSpace.fleetAccess.extraKeyFiles`
-  with `from="127.0.0.1,::1"`, outside the initrd); its age key as one
-  more recipient in `age-recipients.nix` and `clan vars fix`; deploy
-  target per machine through the tunnel alias; an `AGENTS.md` with the
-  fleet rules (laptops never rebooted, vit/som never together, som last,
-  secrets only through clan vars); then one job at a time as an Agave
-  routine next to Hermes' (deploy, nixpkgs bump, inputs bump, security,
-  job-doctor, weekly reviews), compared for a week, then Hermes' off.
-- Rollback per step: revert that change.
-
-### d. Hermes' fleet role off
-
-- Entry: every job of (c) runs on Agave for a month without Hermes
-  stepping in.
-- infra-space's nightly jobs and fleet keys go (its age recipient, its
-  root key on every machine), Hermes stays for Dave's other agents.
-- Rollback: the reverted commits bring infra-space's jobs back.
+The first plan (phases a-d: read-only, then a branch `agave` Dave
+merges, then deploys, then Hermes' fleet role off) was replaced on
+2026-12-17 by the two-deployer design above on Dave's word. Hermes' fleet
+role stays for now; moving its nightly jobs to Agave routines is open.
 
 ## Status
 
 | Step | Status |
 |---|---|
-| Research, gap table, design | done (2026-12-17) |
-| agave-fleet space, tunnels on the upstream module, input on the mirror | landed, waits for deploy and vars |
-| Old agave-host space, its keys, integration-branch input, old doc | removed in the repo; live cleanup at the deploy (Phases, a); home on som kept, Dave decides |
-| Dave signs in and connects the repo read-only | waits for deploy |
-| Phase b | waits for Dave |
+| agave-fleet space, tunnels, upstream input | live since 2026-12-17 |
+| Dave's sign-in (owner session) | done 2026-12-17 (by infra) |
+| Deploy guard on every machine, Hermes' tools claim | landed, waits for deploy |
+| Agave root via tunnels, age recipient, secrets checkout, deploy tool, force-push gate | landed, waits for deploy |
+| Repo connected in Agave (Settings > Code, branch main) | after the deploy (post-deploy script) |
+| Hermes' nightly jobs as Agave routines | open |
 
 ## Where it lives
 
@@ -206,6 +233,14 @@ Code; A4 (Behind), A6, W1, W2, A7, A8 are not upstream and not needed now.
 - the tunnel: `modules/nixos/agave-tunnel.nix` (importer instance
   `agave-tunnel` in `modules/flake-parts/nixosConfigurations.nix`).
 - the PDS: `machines/som/atproto-pds.nix`, `modules/nixos/atproto-pds`.
-- test: `checks.x86_64-linux.spaces` (Agave answers HTTPS and the
+- deploys: `modules/nixos/spaces/agave-fleet-deploy.nix` (+ `-deploy.sh`,
+  `-gate.sh`, `-follow-main.sh`), the guard
+  `modules/nixos/fleet-deploy-guard`, root `modules/nixos/agave-root-access.nix`,
+  Agave's skill `skills/fleet-deploy`.
+- tests: `checks.x86_64-linux.spaces` (Agave answers HTTPS and the
   tunnel's ssh through the SNI front, keys root-only, the tenant key
-  from the clan var).
+  from the clan var), `fleet-deploy-guard` (claims, leases, older
+  revisions, force-push), `agave-fleet-access` (VM: root from the tunnel
+  only, localhost key-only with Roman's LAN password intact, the guard as
+  a real pre-switch check), `agave-fleet-sync` (force-push gate,
+  follow-main, the deploy's push-first step).

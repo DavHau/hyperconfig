@@ -28,15 +28,14 @@
   "allowlist"` with that DID alone, so nobody else becomes a member.
 
   The repository: upstream's Settings > Code (SELF-HOSTING.md, "Your own
-  repository"). Dave connects git@github.com:DavHau/hyperconfig.git there;
-  Agave makes the deploy key in its tenant's home (one per Connect, not a
-  clan var: upstream makes it, and it is revocable on GitHub alone) and
-  Dave adds it. Phase a: read-only key on `main` (Agave sees the fleet and
-  can push nothing). Phase b: write key on branch `agave`, confined by a
-  GitHub ruleset; Dave merges. docs/agave.md, Phases.
+  repository"), connected to git@github.com:DavHau/hyperconfig.git, branch
+  main. Agave deploys the fleet beside Hermes (docs/agave.md, "Two
+  deployers"): ./agave-fleet-deploy.nix (its GitHub key, secrets store,
+  `clan`, deploy and force-push handling).
 
   Its own keys, clan vars of som without prompts (`clan vars generate
-  som`), each revocable alone:
+  som`), each revocable alone (the shared GitHub keys below are not:
+  ./agave-fleet-deploy.nix, "What the tenant holds"):
     space-agave-fleet-hostkey    the guest's ssh host key (./instance.nix);
                                  sshd serves it, and every tunnel pins its
                                  public half (../agave-tunnel.nix). Agave
@@ -52,12 +51,16 @@
                                  through their tunnels. Installed as
                                  ~/.ssh/id_ed25519 before agave-setup,
                                  which keeps a key that is there
-                                 (internal/priv/sys/keys.go). No machine
-                                 trusts it: phase c would add it to
-                                 hyper.infraSpace.fleetAccess.extraKeyFiles
-                                 (docs/agave.md).
-  The login user `agave-fleet` (Dave's keys, afk) holds none of them:
-  all three are `systemCredentials`, root's in the guest.
+                                 (internal/priv/sys/keys.go). Root on
+                                 every machine, from its tunnel only
+                                 (../agave-root-access.nix).
+    space-agave-fleet-tenant-age the tenant's age identity, a recipient of
+                                 the clan vars
+                                 (../infra-space/age-recipients.nix).
+  Plus the fleet's two shared GitHub deploy keys infra-space uses
+  (infra-space-github, infra-space-secrets-github; ./agave-fleet-deploy.nix
+  says why). The login user `agave-fleet` (Dave's keys, afk) holds none of
+  them: all are `systemCredentials`, root's in the guest.
 
   Agave's tenant users sit below the guest's 65536 ids (its own user
   namespace, ./host.nix privateUsers): upstream's 90000/90001 do not
@@ -66,8 +69,9 @@
 
   Dave stays in control: no marketplace, no VM host, no registry, no use
   reports, no installer download, no dongle updates or scans. A push
-  never deploys (upstream). Its agent deploys only through the tunnels,
-  which root on no machine admits until phase c.
+  never deploys (upstream). Its agent deploys through the tunnels, by the
+  fleet's rules (skills/fleet-deploy), which the machines enforce
+  (../fleet-deploy-guard).
 */
 {
   config,
@@ -112,6 +116,11 @@ in
         systemCredentials = {
           teamclaude-key = vars.space-agave-fleet-teamclaude.files.key.path;
           tenant-ssh = vars.space-agave-fleet-tenant-ssh.files.id_ed25519.path;
+          # Agave deploys (./agave-fleet-deploy.nix): its age identity,
+          # and the fleet's two GitHub deploy keys infra-space uses too
+          tenant-age = vars.space-agave-fleet-tenant-age.files.identity.path;
+          github = vars.infra-space-github.files.id_ed25519.path;
+          secrets-github = vars.infra-space-secrets-github.files.id_ed25519.path;
         };
         # the SNI router's passthrough (below)
         frontPorts = [
@@ -122,6 +131,11 @@ in
         publish.enable = false;
         guestModules = [
           inputs.agave.nixosModules.default
+          (import ./agave-fleet-deploy.nix {
+            agentJobs = lib.optionals (config.containers.infra-space.config.infraSpace or { } ? agentJobs) (
+              lib.attrNames config.containers.infra-space.config.infraSpace.agentJobs
+            );
+          })
           (
             { pkgs, ... }:
             {
@@ -226,6 +240,21 @@ in
       lib.mkMerge [
         {
           clan.core.vars.generators = {
+            # The tenant's age identity: its public half is a recipient of
+            # the clan vars (../infra-space/age-recipients.nix), so Agave
+            # decrypts what it deploys. Rotating it: regenerate, update the
+            # recipient there, `clan vars fix` every machine.
+            space-agave-fleet-tenant-age = {
+              files.identity.restartUnits = [ containerUnit ];
+              files.recipient.secret = false;
+              runtimeInputs = [ pkgs.age ];
+              script = ''
+                # classic X25519: age refuses to mix a post-quantum recipient
+                # with the classic (TPM) ones the vars already have
+                age-keygen -pq=false -o "$out/identity" 2>/dev/null
+                age-keygen -y "$out/identity" > "$out/recipient"
+              '';
+            };
             space-agave-fleet-tenant-ssh = {
               files.id_ed25519.restartUnits = [ containerUnit ];
               files."id_ed25519.pub".secret = false;

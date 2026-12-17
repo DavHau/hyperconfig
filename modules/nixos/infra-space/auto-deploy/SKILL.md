@@ -11,7 +11,9 @@ when one gets stuck. Your last message is the report.
 
 ## Rules
 
-1. **Only main@origin.** `auto-deploy` builds and deploys exactly that;
+1. **Only main@origin.** Every machine's fleet-deploy-guard refuses
+   anything else, and any revision older than the newest it got (Agave
+   deploys main too). `auto-deploy` builds and deploys exactly that;
    never a workspace's tree, never `clan machines update` by hand (it
    bypasses the lock below).
 2. **One deploy at a time.** `auto-deploy apply` holds the fleet deploy
@@ -87,6 +89,10 @@ when one gets stuck. Your last message is the report.
    runs `selfheal confirm`. Exit codes: 3 refused live switch, 4 not
    back / unreachable, 5 runs another generation (self-heal fell back),
    6 new failed units, 7 would not unlock on its own (nothing changed),
+   10 `SKIPPED-NEWER`: Dave's Agave (the fleet's second deployer,
+   hyperconfig docs/agave.md) already put a newer main there: done, not
+   a failure; 75 `BUSY`: Agave is deploying that machine right now: try
+   it again after the others,
    8 a hermes agent process still runs the old package (`STALE <unit>`
    lines: `systemctl restart` each, then `hermes-runtime-check` on the
    machine must say ok; som's detached switch is checked by its

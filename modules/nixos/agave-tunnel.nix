@@ -9,9 +9,8 @@
   som's SNI router passes through to Agave.
 
   What it gives Agave: this machine's sshd on a unix socket inside the
-  Agave guest, so Agave shows the machine online. It gives no login:
-  nothing here authorizes Agave's tenant key for root. That is phase c
-  (docs/agave.md), Dave's decision.
+  Agave guest, so Agave shows the machine online; root through that
+  socket only is ./agave-root-access.nix (imported here).
 
     - The tunnel pins the guest's ssh host key, the public value of som's
       space-agave-fleet-hostkey, read from the repo (clanLib.getPublicValue,
@@ -51,7 +50,10 @@ let
   isGateway = (options ? hyper.ipv4Forward) && config.hyper.ipv4Forward.role == "gateway";
 in
 {
-  imports = [ "${inputs.agave}/template/modules/agave-tunnel.nix" ];
+  imports = [
+    "${inputs.agave}/template/modules/agave-tunnel.nix"
+    ./agave-root-access.nix
+  ];
 
   config = lib.mkMerge [
     {
@@ -63,6 +65,7 @@ in
       };
 
       systemd.services.agave-tunnel.enable = hostKey != null;
+
       # Quiet while Agave is unreachable or doesn't list this machine yet.
       # Upstream's unit reruns ssh every 5 s (Restart=always, RestartSec=5,
       # no start limit), and every switch then reports "failed:

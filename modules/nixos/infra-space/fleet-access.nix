@@ -2,8 +2,7 @@
   infra-space's root access on every clan machine (wired via the `sshd`
   instance's server extraModules in modules/flake-parts/nixosConfigurations.nix,
   like ../agent-user.nix), and the same kind of access for other fleet
-  admins' keys (`extraKeyFiles`; none set today: Agave's tenant joins in
-  phase c, docs/agave.md).
+  admins' keys (`extraKeyFiles`: Agave's tenant key, ../agave-root-access.nix).
 
   The keys go into root's authorizedKeys.keyFiles, not into the clan
   instance's authorizedKeys: several modules copy root's `keys` list to

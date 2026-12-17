@@ -584,6 +584,22 @@
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
           # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
+          # The fleet deploy guard (docs/agave.md, "Two deployers"): claims,
+          # leases, older revisions and force-pushes against a local main.
+          fleet-deploy-guard = import ./modules/nixos/fleet-deploy-guard/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # Agave's working copy after a force-push of main (gate,
+          # follow-main) and its deploy's push-first step.
+          agave-fleet-sync = import ./modules/nixos/spaces/agave-fleet-sync-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
+          # Agave's root through its tunnel only, key-only localhost logins
+          # (Roman's LAN password intact), the guard as a real pre-switch
+          # check (VM).
+          agave-fleet-access = import ./modules/nixos/fleet-deploy-guard/access-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           auto-deploy-unlock = import ./modules/nixos/infra-space/auto-deploy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };

@@ -34,55 +34,15 @@
 let
   lock = "/run/agent-jobs/deploy.lock";
   logDir = "/home/infra/auto-deploy";
-  machines = [
-    "amy"
-    "bam"
-    "cm-pi"
-    "edi"
-    "joy"
-    "nas"
-    "sgp"
-    "som"
-    "vit"
-  ];
+  # the fleet's machines (Agave's deploy takes the same list)
+  machines = import ./auto-deploy/machines.nix;
 
-  tool = pkgs.writeShellApplication {
-    name = "auto-deploy";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.git
-      pkgs.gnugrep
-      pkgs.gnused
-      pkgs.gnutar
-      pkgs.gzip
-      pkgs.openssh
-      pkgs.util-linux
-    ];
-    # the remote scripts are single-quoted on purpose (they expand on the
-    # target)
-    excludeShellChecks = [ "SC2016" ];
-    # failures are handled step by step
-    bashOptions = [
-      "nounset"
-      "pipefail"
-    ];
-    text =
-      builtins.replaceStrings
-        [ "@lock@" "@nix@" "@machines@" "@steps@" "@restartNeeded@" "@canAutoUnlock@" "@agentJobs@" "@verifyClosure@" ]
-        [
-          lock
-          "${config.nix.package}/bin/nix"
-          (lib.concatStringsSep " " machines)
-          "${logDir}/steps"
-          # the fleet's one reboot rule and the unlock check, run on targets
-          "${../restart-needed/restart-needed.sh}"
-          "${../restart-needed/can-auto-unlock.sh}"
-          # this container's agent jobs: som's detached reboot waits for them
-          (lib.concatStringsSep "," (lib.attrNames config.infraSpace.agentJobs))
-          # store verification of the new closure, run on targets (part 7)
-          "${../self-heal/verify-closure.sh}"
-        ]
-        (builtins.readFile ./auto-deploy/auto-deploy.sh);
+  tool = import ./auto-deploy/package.nix {
+    inherit pkgs lib machines lock;
+    nix = config.nix.package;
+    steps = "${logDir}/steps";
+    # this container's agent jobs: som's detached reboot waits for them
+    agentJobs = lib.attrNames config.infraSpace.agentJobs;
   };
 
   job = import ./agent-job.nix { inherit config inputs lib pkgs; } {

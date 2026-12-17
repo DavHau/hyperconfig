@@ -36,15 +36,27 @@
 # swapped in, as clan's upload does (a bare upload dials the raw mesh IP,
 # which fails host-key checks). Root's shell on targets is fish: every
 # remote step is a bash script on stdin.
-repo=/home/infra/hyperconfig
+#
+# Before the first write to a machine (vars), apply claims it with the
+# machine's fleet-deploy-guard (../../fleet-deploy-guard): the rev must be
+# on GitHub's main and not older than what the machine already got from
+# any deployer (Hermes or Agave); another deployer's lease = exit 75 (try
+# later), an older rev = exit 10 (skipped: a newer deploy came first).
+# The same script is Agave's deploy (../../spaces/agave-fleet-deploy.nix),
+# with @repo@ its fleet, @remote@ its git remote, @hostSuffix@ empty (its
+# ssh reaches `<m>` through the tunnels) and @holder@ agave.
+repo=@repo@
+gitremote=@remote@
+hs=@hostSuffix@
+holder=@holder@
 lock=@lock@
 nixc=(@nix@ --max-jobs 2 --cores 8)
-clan=/run/current-system/sw/bin/clan
+clan=@clan@
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 machines=" @machines@ "
 
 die() { echo "auto-deploy: $*" >&2; exit 2; }
-r() { local m=$1; shift; timeout "${T:-60}" ssh "${ssh_opts[@]}" "$m.d" bash -s -- "$@"; }
+r() { local m=$1; shift; timeout "${T:-60}" ssh "${ssh_opts[@]}" "$m$hs" bash -s -- "$@"; }
 # Dave's laptops: switched only, never rebooted (their disk asks for a
 # passphrase at boot, so an unattended reboot leaves them at the prompt).
 # A pending kernel shows as a red "Restart Needed" in their taskbar
@@ -56,18 +68,32 @@ check_machine() { case "$machines" in *" $1 "*) ;; *) die "not a fleet machine: 
 wt=''
 rev=''
 vd=''
+claimed=''
+# Tang peers whose lease this run holds (can_auto_unlock, a subshell)
+heldf=$(mktemp "${TMPDIR:-/tmp}/auto-deploy-held.XXXXXX")
 steps=@steps@
 cleanup() {
   [ -z "$vd" ] || rm -rf "$vd" "$vd.log"
+  # the lease only: the claim (high-water, intent) stays, so a scheduled
+  # switch or reboot of this run still passes the machine's check
+  [ -z "$claimed" ] || T=30 r "$claimed" "$holder" "${out:-/nonexistent}" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$2/sw/bin/fleet-deploy-guard; [ -x "$g" ] && "$g" release "$1"; true' >/dev/null 2>&1
+  # held Tang peers: released once this machine is back; a detached (som)
+  # reboot keeps them until their lease runs out (3 h, its longest wait)
+  if [ -s "$heldf" ] && [ "${keep_held:-}" != 1 ]; then
+    while read -r s; do
+      T=30 r "$s" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] && "$g" release "$1"; true' >/dev/null 2>&1 </dev/null
+    done <"$heldf"
+  fi
+  rm -f "$heldf"
   [ -z "$wt" ] || { git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
 }
 trap cleanup EXIT
 worktree() { # origin/main in a throwaway worktree: sets wt and rev
-  git -C "$repo" fetch -q origin || die "git fetch failed"
-  rev=$(git -C "$repo" rev-parse origin/main) || die "no origin/main"
+  git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" || die "git fetch failed"
+  rev=$(git -C "$repo" rev-parse "refs/remotes/$gitremote/main") || die "no $gitremote/main"
   if [ -n "${AUTO_DEPLOY_REV:-}" ]; then
     # deploy-parallel.sh pins the main it decided on; only main's history
-    git -C "$repo" merge-base --is-ancestor "$AUTO_DEPLOY_REV" "$rev" 2>/dev/null || die "AUTO_DEPLOY_REV $AUTO_DEPLOY_REV is not on origin/main"
+    git -C "$repo" merge-base --is-ancestor "$AUTO_DEPLOY_REV" "$rev" 2>/dev/null || die "AUTO_DEPLOY_REV $AUTO_DEPLOY_REV is not on $gitremote/main"
     rev=$(git -C "$repo" rev-parse "$AUTO_DEPLOY_REV^{commit}") || die "bad AUTO_DEPLOY_REV"
   fi
   wt=$(mktemp -d "${TMPDIR:-/tmp}/auto-deploy.XXXXXX")
@@ -161,6 +187,16 @@ can_auto_unlock() {
       3) echo "no: Tang server $s has a reboot pending ($out), and the pair is never down together (own unlock: ${v#yes: })"; return 1 ;;
       *) echo "no: Tang server $s unreachable over ssh (6 tries, rc=$rc: $(echo "$out" | tail -n 1)), so a pending reboot there cannot be ruled out (own unlock: ${v#yes: })"; return 1 ;;
     esac
+    # The other deployer (Hermes or Agave) must not start a reboot of the
+    # peer while this one reboots: hold the peer's deploy lease for 3 h
+    # (som's detached reboot may wait that long); a peer someone else
+    # holds is being deployed right now, so no.
+    out=$(T=60 r "$s" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$1" 10800' 2>&1)
+    rc=$?
+    case $rc in
+      0) echo "$s" >>"${heldf:-/dev/null}" ;;
+      *) echo "no: Tang server $s is being deployed by another deployer right now ($(echo "$out" | tail -n 1)), and the pair is never down together (own unlock: ${v#yes: })"; return 1 ;;
+    esac
   done
   echo "$v"
 }
@@ -169,7 +205,9 @@ build() { # MACHINE -> toplevel path (built or substituted on som, rooted)
   local m=$1 out
   out=$("${nixc[@]}" build --no-link --print-out-paths "$wt#nixosConfigurations.$m.config.system.build.toplevel" 2>"$steps/build-$m.log") ||
     { echo "auto-deploy: build of $m failed, last lines:" >&2; tail -n 30 "$steps/build-$m.log" >&2; return 1; }
-  infra-space-gcroot "$m" "$out" >/dev/null 2>&1 || echo "auto-deploy: gcroot for $m failed (not fatal)" >&2
+  if command -v infra-space-gcroot >/dev/null; then
+    infra-space-gcroot "$m" "$out" >/dev/null 2>&1 || echo "auto-deploy: gcroot for $m failed (not fatal)" >&2
+  fi
   echo "$out"
 }
 
@@ -184,7 +222,7 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   rc=$?
   if [ $rc = 0 ]; then
     tar -C "$d/v" --owner=0 --group=0 -czf - . |
-      timeout 300 ssh "${ssh_opts[@]}" "$m.d" "bash -c 'L=$loc; N=\$L.new; rm -rf \$N && install -d -m 700 \$N && tar -C \$N -xzf - && chmod -R u=rX,go= \$N && chmod 700 \$N && { rm -rf \$L.old; [ ! -e \$L ] || mv \$L \$L.old; } && mv \$N \$L && rm -rf \$L.old'"
+      timeout 300 ssh "${ssh_opts[@]}" "$m$hs" "bash -c 'L=$loc; N=\$L.new; rm -rf \$N && install -d -m 700 \$N && tar -C \$N -xzf - && chmod -R u=rX,go= \$N && chmod 700 \$N && { rm -rf \$L.old; [ ! -e \$L ] || mv \$L \$L.old; } && mv \$N \$L && rm -rf \$L.old'"
     rc=$?
   else
     cat "$d.log" >&2
@@ -265,7 +303,7 @@ case "$cmd" in
     out=$(build "$m") || exit 1
     echo "toplevel=$out"
     if NIX_SSHOPTS="${ssh_opts[*]}" timeout 14400 "${nixc[@]}" copy --substitute-on-destination --no-check-sigs \
-      --to "ssh-ng://root@$m.d?compress=true" "$out" >"$steps/copy-$m.log" 2>&1; then :; else
+      --to "ssh-ng://root@$m$hs?compress=true" "$out" >"$steps/copy-$m.log" 2>&1; then :; else
       tail -n 20 "$steps/copy-$m.log" >&2; die "copying the closure to $m failed: nothing changed on $m"
     fi
     changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
@@ -306,13 +344,40 @@ case "$cmd" in
       }
       echo "$m: unlock after reboot: $unlock"
     fi
+    # The machine's own deploy guard (header): from here on this deploy
+    # writes to it. The running system's guard decides; a machine whose
+    # running system predates it uses the new system's.
+    claim_out=$(T=180 r "$m" "$out" "$rev" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard
+[ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard
+[ -x "$g" ] || { echo "no fleet-deploy-guard in $1 or the running system (a main before the guard): nothing to claim"; exit 0; }
+"$g" claim "$1" "$2" "$3"' 2>&1)
+    crc=$?
+    echo "$claim_out" | tail -n 3
+    case $crc in
+      0) claimed=$m ;;
+      3) echo "auto-deploy: SKIPPED-NEWER $m: it already runs or was given a newer main than $rev (another deployer came first); nothing changed on $m" >&2; exit 10 ;;
+      75) echo "auto-deploy: BUSY $m: another deployer holds it right now; nothing changed on $m, try again later" >&2; exit 75 ;;
+      *)
+        # the claim may have gone through before ssh failed: give the lease
+        # back (holder-checked, harmless otherwise)
+        claimed=$m
+        die "the deploy guard on $m refused $rev (rc=$crc): $(echo "$claim_out" | tail -n 1); nothing changed on $m"
+        ;;
+    esac
     upload_vars "$m" || die "uploading $m's secrets failed: nothing switched on $m"
+    # the guard's check first, so a refused system never becomes the
+    # profile's (the next bootloader install anywhere would make it the
+    # default entry)
+    T=60 r "$m" "$out" "$action" <<<'a=$2; [ "$a" = reboot ] && a=boot; g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" check "$1" "$a"' ||
+      die "the deploy guard on $m refuses $out now (claimed by a newer deploy meanwhile?); nothing changed on $m"
     T=60 r "$m" "$out" <<<'nix-env -p /nix/var/nix/profiles/system --set "$1"' || die "setting $m's profile failed"
     if [ "$action" = reboot ]; then
       # boot entry first, then a clean reboot a few seconds after ssh returns
       # 2400: the pre-switch store check may hash a big closure again
-      T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' ||
-        die "switch-to-configuration boot failed on $m (profile set; nothing activated)"
+      T=2400 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-boot -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" boot' || {
+        T=60 r "$m" <<<'nix-env -p /nix/var/nix/profiles/system --set "$(readlink -f /run/current-system)"' >/dev/null 2>&1
+        die "switch-to-configuration boot failed on $m (profile set back to the running system; nothing activated)"
+      }
       delay=5 jobs=''
       # som (--detach): the reboot also waits until no agent job of this
       # container runs (at most 3 h): a reboot 180 s after the deploy
@@ -381,7 +446,14 @@ done'
 # Tang re-check was skipped, and "${u%.service}" dropped borg unit names)
 systemd-run --expand-environment=no --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
 EOF
-      if [ "$detach" = --detach ]; then echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it)"; exit 0; fi
+      if [ "$detach" = --detach ]; then
+        # its Tang peer stays held until the lease runs out (3 h, the
+        # reboot's longest wait): the other deployer can't reboot it meanwhile
+        keep_held=1
+        # som's own lease too, until the reboot (/run starts empty)
+        T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$2" 10800 >/dev/null' && claimed=''
+        echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it)"; exit 0
+      fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
       # back = a new boot id (40 min: encrypted pools wait for tang, a
@@ -397,7 +469,12 @@ EOF
       T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' || true
     else
       if [ "$detach" = --detach ]; then
-        T=30 r "$m" "$out" <<<'systemd-run --on-active=180 --collect --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" switch' || die "scheduling the switch failed on $m"
+        # this run's lease stays until the scheduled switch ends (its
+        # ExecStopPost gives it back): the other deployer can't upload its
+        # vars under this switch meanwhile. (A `hold` lease: `status` shows
+        # no rev for it; the intent and high-water mark keep both.)
+        T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; if [ -x "$g" ]; then "$g" hold "$2" 3600 >/dev/null; set -- "$1" "-p" "ExecStopPost=$g release $2"; else set -- "$1" "-p" "ExecStopPost=/run/current-system/sw/bin/true"; fi; systemd-run --on-active=180 --collect --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$2" "$3" "$1/bin/switch-to-configuration" switch' || die "scheduling the switch failed on $m"
+        claimed=''
         echo "$m: switch starts in 180s (it restarts this job's container); the deploy guard confirms or rolls back on its own"
         exit 0
       fi
@@ -421,5 +498,5 @@ EOF
     [ -z "$new_failed" ] || exit 6
     case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; exit 8 ;; esac
     ;;
-  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | lock CMD..." ;;
+  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | lock CMD... (apply exits 10 SKIPPED-NEWER, 75 BUSY: the machine's deploy guard)" ;;
 esac

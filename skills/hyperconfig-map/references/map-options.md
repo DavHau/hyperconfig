@@ -32,6 +32,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
 - hyper.afk.worktreeMaxAgeDays: modules/nixos/afk-worktree-age-out/default.nix
+- hyper.agaveRootAccess.key: modules/nixos/agave-root-access.nix
 - hyper.agentUser.enable: modules/nixos/agent-user.nix
 - hyper.atprotoPds: modules/nixos/atproto-pds/default.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
@@ -48,6 +49,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.entityStorage: modules/nixos/entity-storage/default.nix
 - hyper.execUsage: modules/nixos/exec-usage/default.nix
 - hyper.firmwareOnly: modules/nixos/firmware-only.nix
+- hyper.fleetDeployGuard: modules/nixos/fleet-deploy-guard/default.nix
 - hyper.geninfSpace.ciToken: modules/nixos/spaces/geninf-space.nix
 - hyper.headwindMdm: modules/nixos/headwind-mdm/default.nix, modules/nixos/headwind-mdm/server.nix
 - hyper.headwindMdm.agent.package: modules/nixos/headwind-mdm/agent-sign.nix

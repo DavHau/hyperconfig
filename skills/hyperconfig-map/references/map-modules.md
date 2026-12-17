@@ -13,7 +13,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/acme-local-resolver.nix — lego's DNS-01 orders on a machine behind the home router (cm-beryl). <- som
 - modules/nixos/afk-user-skills-test.nix — A user's own skill in ~/.agents/skills (./afk.nix header) survives what rewrites the Nix-managed skills (spaces' relink… <- flake.nix
 - modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/afk-worktree-age-out/default.nix, m/dave.nix, m/spaces/afk.nix
-- modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/ipv4-forward.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
+- modules/nixos/agave-root-access.nix — Root for Dave's Agave (docs/agave.md, "Two deployers"; <- m/agave-tunnel.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/fleet-access.nix, m/spaces/agave-fleet.nix
+- modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/ipv4-forward.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
 - modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix
 - modules/nixos/alacritty.nix — Alacritty terminal, wrapped with FiraCode Nerd Font at size 14. <- m/dave.nix
 - modules/nixos/all-hardware.nix — Enables hardware.enableAllHardware (plus the x86 vmd initrd module) for broad hardware support. <- m/common.nix
@@ -32,7 +33,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +4
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +5
 - modules/nixos/container-stop.nix — Bounded stops for the nspawn containers, so a reboot of a host with many of them (som: <- m/common.nix
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
@@ -255,6 +256,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
+- modules/nixos/fleet-deploy-guard/access-test.nix — VM test (check agave-fleet-access) of what Agave's deploy role puts on every machine: <- flake.nix
+- modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/spaces/agave-fleet.nix
+- modules/nixos/fleet-deploy-guard/fleet-deploy-guard.sh — !/usr/bin/env bash fleet-deploy-guard: <- m/fleet-deploy-guard/default.nix, m/fleet-deploy-guard/test.nix
+- modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix
 - modules/nixos/headwind-mdm/agent-sign.nix — Signs our Headwind agent (./agent, unsigned in the store) on the host, so neither the signing key nor the shared secret… <- m/headwind-mdm/default.nix, m/headwind-mdm/test.nix
@@ -271,7 +276,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
-- modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/default.nix
+- modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
@@ -279,11 +284,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/agent-tools-toolsets.py — - <- m/infra-space/agent-tools-test.nix
 - modules/nixos/infra-space/agent-tools.nix — The infra agent's tools for web signups (som only, ./agent-tools-guest.nix in the guest): <- machines/som/hermes-agents.nix, m/infra-space/agent-tools-guest.nix, m/infra-space/agent-tools-test.nix, m/infra-space/default.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/auto-deploy.nix — The nightly deploy: the infra agent with ./auto-deploy/SKILL.md (goal: every machine runs main@origin by morning, healt… <- m/infra-space/hermes.nix, m/restart-needed/default.nix
+- modules/nixos/infra-space/clan-secrets-sync.nix — clan-secrets-sync: keep a checkout of the clan vars' encrypted store (DavHau/hyperconfig-secrets) level with GitHub's m… <- m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/dashboard-account.nix — Who signs in to the infra-space dashboard (./dashboard.nix, on som), as plain data for the two evaluations that need it: <- machines/som/infra-space.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/mesh-dashboards.nix, m/infra-space/dashboard.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/dashboard.nix — The infra-space agent's hermes dashboard, published by this host's nginx (som only: <- m/agent-upload/default.nix, m/infra-space/default.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix
 - modules/nixos/infra-space/decisions.nix — The fleet's decision registry: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/default.nix — infra-space: a NixOS container on every member machine (./members.nix), identical on each, from which the fleet is mana… <- amy, som, m/infra-space/agent-tools-test.nix, m/infra-space/dashboard.nix, m/infra-space/fleet-access.nix, m/infra-space/gcroots.nix, m/infra-space/guest.nix, m/infra-space/hermes.nix, +9
-- modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
+- modules/nixos/infra-space/fleet-access.nix — infra-space's root access on every clan machine (wired via the `sshd` instance's server extraModules in modules/flake-p… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/default.nix, m/infra-space/test.nix, m/telegram-send/default.nix
 - modules/nixos/infra-space/gcroots.nix — GC roots on this host for systems built from the infra-space guest (a host module, imported by ./default.nix; <- m/infra-space/default.nix
 - modules/nixos/infra-space/guest.nix — The system inside the infra-space container (./default.nix sets the options below from the host side). <- m/infra-space/default.nix, m/infra-space/gcroots.nix, m/infra-space/hermes.nix, m/infra-space/secret-prompt/default.nix, m/spaces/client.nix, m/spaces/guest-base.nix
 - modules/nixos/infra-space/hermes.nix — The infra-space's hermes agent, inside the container (./default.nix appends this to the guest's modules on every member… <- m/infra-space/agent-tools-guest.nix, m/infra-space/auto-deploy.nix, m/infra-space/dashboard.nix, m/infra-space/decisions.nix, m/infra-space/default.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/voice-api.nix
@@ -303,7 +309,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix
+- modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
+- modules/nixos/infra-space/auto-deploy/package.nix — The `auto-deploy` tool (./auto-deploy.sh) for one deployer. <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/test.nix — auto-deploy.sh's reboot guard (can_auto_unlock) with ssh and nix stubbed: <- flake.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix, m/infra-space/job-doctor.nix
@@ -422,10 +430,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/residential-proxy/service.nix — The residential proxy gateway's mechanism (./gateway.py as a unit), without clan: <- m/residential-proxy/default.nix, m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test-provider.py — - <- m/residential-proxy/test.nix
 - modules/nixos/residential-proxy/test.nix — ./service.nix with ../mullvad-egress (as ./default.nix wires it on som) against a fake Mullvad relay that also plays th… <- flake.nix
-- modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/test.nix, m/restart-needed/default.nix
+- modules/nixos/restart-needed/can-auto-unlock.sh — can-auto-unlock: may this server be rebooted unattended, i.e. will its root come back without a passphrase? Run on the… <- m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/restart-needed/default.nix
 - modules/nixos/restart-needed/default.nix — A big red "Restart Needed" in the desktop's taskbar while a reboot is owed (the booted kernel, initrd, kernel modules o… <- m/common.nix, m/infra-space/auto-deploy.nix
 - modules/nixos/restart-needed/promql.nix — The PromQL of the alerts backed by ./restart-needed.sh's gauges, shared by ../monitoring-alerts.nix and ./test.nix (pro… <- m/monitoring-alerts.nix, m/restart-needed/test.nix
-- modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The fleet's one rule, used by the taskbar badge, the textfile metric behind the "serv… <- m/infra-space/auto-deploy.nix, m/restart-needed/default.nix, m/restart-needed/test.nix
+- modules/nixos/restart-needed/restart-needed.sh — restart-needed: is a reboot owed? The fleet's one rule, used by the taskbar badge, the textfile metric behind the "serv… <- m/infra-space/auto-deploy/package.nix, m/restart-needed/default.nix, m/restart-needed/test.nix
 - modules/nixos/restart-needed/test.nix — restart-needed.sh against fake booted/current systems: <- flake.nix, m/restart-needed/default.nix
 - modules/nixos/role-iodine/default.nix — iodine DNS-tunnel server for ns.bruch-bu.de on 192.168.123.1/24, with IP forwarding. <- nas
 - modules/nixos/role-sshuttle-server/default.nix — sshuttle server side: installs python3, which sshuttle needs on the remote. <- nas
@@ -457,7 +465,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/selfheal_test.py — - <- flake.nix
 - modules/nixos/self-heal/test.nix — VM test of ./deploy-guard.nix (check self-heal-deploy-guard): <- flake.nix
 - modules/nixos/self-heal/verify-closure.nix — Self-heal part 7: never boot or switch into a corrupt closure (docs/self-heal.md). Every `switch-to-configuration boot/… <- m/self-heal/default.nix
-- modules/nixos/self-heal/verify-closure.sh — !/usr/bin/env bash verify-closure: <- m/infra-space/auto-deploy.nix, m/self-heal/reach-gate-test.nix, m/self-heal/verify-closure.nix
+- modules/nixos/self-heal/verify-closure.sh — !/usr/bin/env bash verify-closure: <- m/infra-space/auto-deploy/package.nix, m/self-heal/reach-gate-test.nix, m/self-heal/verify-closure.nix
 - modules/nixos/self-heal/watchdog-test.nix — VM test of ./watchdog.nix (check self-heal-net-watchdog). <- flake.nix
 - modules/nixos/self-heal/watchdog.nix — Self-heal part 4: the runtime watchdog (docs/self-heal.md). Every minute `selfheal watchdog tick` (./selfheal.py, secti… <- m/self-heal/default.nix
 - modules/nixos/short-videos/default.nix — `short-videos` command, the ffmpeg script ./short-videos.sh. <- m/dave.nix
@@ -471,7 +479,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/space-gui/hermes-app.nix — The hermes desktop app as a space-gui command (./default.nix): <- m/dave-desktop/isolated-apps.nix
 - modules/nixos/space-gui/test.nix — space-gui (./default.nix) on one machine: <- flake.nix, m/space-gui/default.nix
 - modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/afk-worktree-age-out/default.nix, m/spaces/instance.nix
-- modules/nixos/spaces/agave-fleet.nix — The agave-fleet space: Dave's self-hosted Agave (docs/agave.md), the upstream server (`services.agave`, the flake input… <- m/agave-tunnel.nix, m/spaces/default.nix
+- modules/nixos/spaces/agave-fleet-deploy.nix — Agave deploys the fleet (docs/agave.md, "Two deployers"): <- m/fleet-deploy-guard/default.nix, m/spaces/agave-fleet.nix
+- modules/nixos/spaces/agave-fleet-deploy.sh — agave-fleet-deploy MACHINE...: <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/spaces/agave-fleet-follow-main.sh — agave-fleet-follow-main: after a force-push of GitHub's main (detected by ./agave-fleet-gate.sh, which leaves ~/.cache/… <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/spaces/agave-fleet-gate.sh — agave-fleet-gate HOST PORT: <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/spaces/agave-fleet-sync-test.nix — Agave's force-push handling (./agave-fleet-gate.sh, ./agave-fleet-follow-main.sh) and its deploy's "only main" step (./… <- flake.nix
+- modules/nixos/spaces/agave-fleet.nix — The agave-fleet space: Dave's self-hosted Agave (docs/agave.md), the upstream server (`services.agave`, the flake input… <- m/agave-tunnel.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/default.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/dubbing/worker.nix, m/spaces/default.nix
 - modules/nixos/spaces/client.nix — Dave's way into every space-like container, on his desktops (../dave-desktop): <- m/dave-desktop/default.nix, m/herdr-omp-resume/default.nix, m/spaces/default.nix, m/spaces/instance.nix, m/spaces/slot-forwards.nix, m/spaces/test.nix
 - modules/nixos/spaces/default.nix — Named agent spaces: NixOS containers like infra-space (../infra-space), each for one job, none of them a fleet admin (a… <- amy, som, m/spaces/agave-fleet.nix, m/spaces/client.nix, m/spaces/forges.nix, m/spaces/geninf-space.nix, m/spaces/guest.nix, m/spaces/host.nix, +4

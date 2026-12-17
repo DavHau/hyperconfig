@@ -15,6 +15,8 @@
     ./no-ca-derivations.nix
     ./security-fixes.nix
     ./self-heal
+    # no deploy rolls back a newer one, whoever deploys (docs/agave.md)
+    ./fleet-deploy-guard
     ./zfs-mount-guard
     # the one "reboot needed" rule: badge, deploy tools, alert metric
     ./restart-needed
