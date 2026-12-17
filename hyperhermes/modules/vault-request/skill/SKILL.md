@@ -67,6 +67,23 @@ created a login with a generated password (`browser_vault create_login`)
 and they may want to sign in themselves. If `where` returns no page, there
 is none on this host: say so, do not invent one.
 
+## When a fill does not work
+
+`browser_vault fill` tries several ways to write each field (a script
+write, the same once the field has settled, then real key input) and
+checks each field afterwards. If it still answers `fill_not_written` or
+`fill_partial`, its `not_filled` list says, per field, what was tried.
+
+- Do not work around it: no typing, pasting or scripting card values,
+  no renaming or re-tagging the page's inputs with `browser_console` to
+  make the vault see them, no second card or other site.
+- Tell the user in one line that the vault could not fill this form and
+  that they can enter the card themselves, and quote the tool result
+  (`error_type` and `not_filled`; it holds no card data) so they can pass
+  it to infra and the vault gets fixed for every shop.
+- `fields` is only for inputs the vault did not recognise at all
+  (`no_payment_fields`); naming inputs it already found is harmless.
+
 ## Never
 
 - Name a page, URL, menu or setting to the user that you have not seen

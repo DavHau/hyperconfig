@@ -39,6 +39,15 @@ controlled-input framework does (an input event counts only when the value did n
 element's own setter) and beacons the lengths it saw to /seen; GET /fields (JSON, on the serving
 origin) returns those reports and clears them.
 
+The write-ladder corpus (hermes-vault-fill-write-ladder.patch; vault.py `corpus`): /pay-shopee (ShopeePay's
+add-card shape: unlabelled-by-attribute tel inputs, a component that drops a value written before a field's
+first focus settled), /pay-masked (inputs that keep only trusted key input), /pay-mmyy (the same with a
+4-character MMYY expiry), /pay-vue (v-model style), /pay-selects (month and year selects), /pay-hosted-masked
+(embeds /card-masked from the processor origin: a key-only hosted card frame), /pay-thief (moves the focus to
+a gift-message box after the first key). Each keeps its own state, formats what it shows (groups of four,
+MM/YY) and enables its Submit only when every field is valid; it beacons {field: state length, ok: Submit
+enabled, keys: trusted keydowns seen} to /seen.
+
 Files are deterministic bytes; `site.py --sha <name>` prints a file's sha256.
 """
 import hashlib
@@ -357,6 +366,124 @@ CARD_PLAIN = ("<!doctype html><html><head><meta charset=\"utf-8\"><title>card</t
               "<label>Card number <input id=\"n\" name=\"cardnumber\"></label><label>Expiry <input id=\"e\" name=\"expiry\"></label>"
               "<label>CVC <input id=\"c\" name=\"cvc\"></label>"
               "<script>['n','e','c'].forEach((i) => track(document.getElementById(i)));</script></body></html>").encode()
+
+# The write-ladder corpus (hermes-vault-fill-write-ladder.patch; vault.py `corpus`): checkout shapes that take a
+# value differently. Each input keeps the page's own state (what a framework would submit), the page formats
+# what it shows from that state, and its Submit button is enabled only when every field is valid; the page
+# beacons {field: state length, "ok": submit enabled} to /seen. Kinds:
+#   first_drop  ShopeePay's add-card (pay.shopee.co.th, measured 2026-12): a component that re-renders on the
+#               first focus of a field and drops a value written before it settled; a later write lands.
+#   keys_only   a mask that accepts a value only from key input: an input event counts only right after a
+#               trusted keydown on that field (the vault's script writes dispatch no keydown, and in Camoufox
+#               their events are trusted, so isTrusted alone tells nothing); a script write is reverted.
+#   thief       keys_only, and after its first accepted key it moves the focus to a gift-message box: the vault
+#               must stop typing (focus checked before every key) and the box must stay empty.
+# Every page also reports "keys": the trusted keydowns it saw, which proves which rung filled it.
+#   vmodel      Vue v-model: state follows every input event.
+# Formats: number in groups of 4 (maxlength 19, type tel), expiry MM/YY with its own slash (maxlength 5) or
+# MMYY (maxlength 4), CVC digits (password, maxlength 3).
+_CORPUS_JS = """<script>
+const state = {}, valid = {};
+let keys = 0;
+document.addEventListener('keydown', (e) => { if (e.isTrusted) keys += 1; }, true);
+const report = () => { const i = new Image(); const d = Object.assign({}, state); d.keys = keys;
+  d.ok = document.getElementById('submit').disabled ? 0 : 1; i.src = '/seen?d=' + encodeURIComponent(JSON.stringify(d)); };
+const FMT = {
+  num: (v) => (v.replace(/\\D/g, '').slice(0, 16).match(/.{1,4}/g) || []).join(' '),
+  exp: (v) => { const d = v.replace(/\\D/g, '').slice(0, 4); return d.length > 2 ? d.slice(0, 2) + '/' + d.slice(2) : d; },
+  exp4: (v) => v.replace(/\\D/g, '').slice(0, 4),
+  cvc: (v) => v.replace(/\\D/g, '').slice(0, 3),
+  text: (v) => v,
+};
+const OK = { num: (v) => v.replace(/\\D/g, '').length === 16, exp: (v) => /^\\d\\d\\/\\d\\d$/.test(v), exp4: (v) => /^\\d{4}$/.test(v),
+             cvc: (v) => /^\\d{3}$/.test(v), text: (v) => v.trim().length > 1 };
+const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+function field(el, kind, fmt, key) {
+  key = key || el.id;
+  state[key] = 0; let s = ''; let settled = true;
+  const render = () => proto.set.call(el, s);
+  const check = () => { valid[key] = OK[fmt](s); state[key] = s.length;
+    document.getElementById('submit').disabled = !Object.keys(valid).every((k) => valid[k]); report(); };
+  valid[key] = false;
+  if (kind === 'first_drop') {
+    el.addEventListener('focus', () => { settled = false; setTimeout(() => { settled = true; }, 120); });
+  }
+  let keyed = false;
+  el.addEventListener('keydown', (e) => { if (e.isTrusted) keyed = true; });
+  el.addEventListener('input', () => {
+    const byKey = keyed; keyed = false;
+    if ((kind === 'first_drop' && !settled) || ((kind === 'keys_only' || kind === 'thief') && !byKey)) { render(); return; }
+    s = FMT[fmt](proto.get.call(el)); render(); check();
+    if (kind === 'thief') { kind = 'keys_only'; document.getElementById('gift').focus(); }
+  });
+}
+</script>"""
+
+
+def _corpus(fields: str, setup: str) -> str:
+    return (fields + '<button id="submit" type="button" disabled>Submit</button>' + _PHONE
+            + "<script>" + setup + "</script>")
+
+
+# ShopeePay's DOM: no id, name or autocomplete; a floating <label> (no for=) AFTER the input's wrapper.
+_SHOPEE = ('<div class="t">Add Credit Card</div>'
+           + "".join(f'<div class="w"><div class="b"><div class="i"><input data-k="{k}" {attrs}></div>'
+                     f'<label class="pl">{label}</label></div><div></div></div>'
+                     for k, attrs, label in (
+                         ("n", 'type="tel" maxlength="19" inputmode="numeric" autocomplete="off"', "Card Number"),
+                         ("e", 'type="tel" maxlength="5" inputmode="numeric" autocomplete="off"', "Expiry Date (MM/YY)"),
+                         ("c", 'type="password" maxlength="3" inputmode="numeric"', "CVV"),
+                         ("h", 'type="text" autocomplete="off"', "Name on Card"))))
+CORPUS = {
+    "/pay-shopee": _corpus(_SHOPEE, "[['n','num'],['e','exp'],['c','cvc'],['h','text']].forEach(([i, f]) => "
+                                    "field(document.querySelector('[data-k=' + i + ']'), 'first_drop', f, i));"),
+    "/pay-masked": _corpus('<form><label>Card number <input id="n" type="tel" maxlength="19"></label>'
+                           '<label>Expiry (MM/YY) <input id="e" type="tel" maxlength="5"></label>'
+                           '<label>CVC <input id="c" type="password" maxlength="3"></label></form>',
+                           "[['n','num'],['e','exp'],['c','cvc']].forEach(([i, f]) => "
+                           "field(document.getElementById(i), 'keys_only', f));"),
+    "/pay-mmyy": _corpus('<form><label>Card number <input id="n" type="tel" maxlength="19"></label>'
+                         '<label>Expiry MMYY <input id="e" type="tel" maxlength="4" placeholder="MMYY"></label>'
+                         '<label>CVC <input id="c" type="tel" maxlength="3"></label></form>',
+                         "[['n','num'],['e','exp4'],['c','cvc']].forEach(([i, f]) => "
+                         "field(document.getElementById(i), 'keys_only', f));"),
+    "/pay-thief": _corpus('<form><label>Card number <input id="n" type="tel" maxlength="19"></label>'
+                          '<label>Expiry (MM/YY) <input id="e" placeholder="MM/YY"></label>'
+                          '<label>CVC <input id="c" maxlength="3"></label></form>'
+                          '<label>Gift message <textarea id="gift"></textarea></label>',
+                          "field(document.getElementById('n'), 'thief', 'num'); field(document.getElementById('e'), 'vmodel', 'exp');"
+                          "field(document.getElementById('c'), 'vmodel', 'cvc'); const g = document.getElementById('gift');"
+                          "g.addEventListener('input', () => { state.gift = g.value.length; report(); });"),
+    "/pay-vue": _corpus('<form><label>Card number <input id="n" inputmode="numeric"></label>'
+                        '<label>Expiry <input id="e" placeholder="MM/YY"></label><label>CVC <input id="c" maxlength="4"></label>'
+                        '<label>Name on card <input id="h"></label></form>',
+                        "[['n','num'],['e','exp'],['c','cvc'],['h','text']].forEach(([i, f]) => "
+                        "field(document.getElementById(i), 'vmodel', f));"),
+    "/pay-selects": _corpus('<form><label>Card number <input id="n" autocomplete="cc-number"></label>'
+                            '<label>Month <select id="m" autocomplete="cc-exp-month"><option value="">MM</option>'
+                            + "".join(f'<option value="{i:02d}">{i:02d}</option>' for i in range(1, 13))
+                            + '</select></label><label>Year <select id="y" autocomplete="cc-exp-year"><option value="">YYYY</option>'
+                            + "".join(f'<option value="{y}">{y}</option>' for y in range(2026, 2040))
+                            + '</select></label><label>CVC <input id="c" autocomplete="cc-csc"></label></form>',
+                            "field(document.getElementById('n'), 'vmodel', 'num'); field(document.getElementById('c'), 'vmodel', 'cvc');"
+                            "['m','y'].forEach((i) => { const s = document.getElementById(i); valid[i] = false; state[i] = 0;"
+                            " s.addEventListener('change', () => { valid[i] = !!s.value; state[i] = s.value.length;"
+                            " document.getElementById('submit').disabled = !Object.keys(valid).every((k) => valid[k]); report(); }); });"),
+}
+# A hosted card frame whose fields take only trusted keys (a script-proof processor field), embedded by
+# /pay-hosted-masked from the processor origin.
+CARD_MASKED = ("<!doctype html><html><head><meta charset=\"utf-8\"><title>card</title>" + _CORPUS_JS + "</head><body>"
+               + _corpus('<label>Card number <input id="n" name="cardnumber" type="tel" maxlength="19"></label>'
+                         '<label>Expiry <input id="e" name="expiry" type="tel" maxlength="5" placeholder="MM / YY"></label>'
+                         '<label>CVC <input id="c" name="cvc" type="tel" maxlength="3"></label>',
+                         "[['n','num'],['e','exp'],['c','cvc']].forEach(([i, f]) => "
+                         "field(document.getElementById(i), 'keys_only', f));")
+               + "</body></html>").encode()
+
+
+def corpus(path: str) -> bytes:
+    return ("<!doctype html><html><head><meta charset=\"utf-8\"><title>checkout</title>" + _CORPUS_JS + "</head><body>"
+            "<p>Order total: USD 442.60</p>" + CORPUS[path] + "</body></html>").encode()
 SEEN: list[str] = []
 
 
@@ -423,7 +550,8 @@ class H(BaseHTTPRequestHandler):
             SEEN.append(parse_qs(urlsplit(self.path).query).get("d", ["{}"])[0])
             self.send_response(204)
             self.end_headers()
-        elif self.path in GENERIC or self.path in ("/fields", "/card-plain", "/pay-unknown"):
+        elif self.path in GENERIC or self.path in CORPUS or self.path in ("/fields", "/card-plain", "/pay-unknown",
+                                                                          "/card-masked", "/pay-hosted-masked"):
             if self.path == "/fields":
                 page, ctype = json.dumps(SEEN).encode(), "application/json"
                 SEEN.clear()
@@ -431,6 +559,12 @@ class H(BaseHTTPRequestHandler):
                 page, ctype = CARD_PLAIN, "text/html"
             elif self.path == "/pay-unknown":
                 page, ctype = checkout(f"http://localhost:{CARD_PORT}/card-plain"), "text/html"
+            elif self.path == "/card-masked":
+                page, ctype = CARD_MASKED, "text/html"
+            elif self.path == "/pay-hosted-masked":
+                page, ctype = checkout(f"http://localhost:{CARD_PORT}/card-masked"), "text/html"
+            elif self.path in CORPUS:
+                page, ctype = corpus(self.path), "text/html"
             else:
                 page, ctype = generic(self.path), "text/html"
             self.send_response(200)

@@ -16,6 +16,19 @@
  *   POST /tabs/:tabId/vault-evaluate { userId, expression }
  *     -> { ok, result }: the same for the tab's main frame (the vault's
  *        top-level password and card writes).
+ *   POST /tabs/:tabId/vault-type { userId, frameId?, nonce, index, text, origin, ancestor? }
+ *     -> { ok: true } | { ok: false, refused }: types `text` as TRUSTED key
+ *        input (Playwright's keyboard: the events a person's keys make) into
+ *        the one control the vault's inspection stamped
+ *        (data-hermes-vault-slot-<nonce>="<index>") in the main frame or a
+ *        listed direct child frame. A page whose framework rewrites or drops
+ *        a value a script wrote (a controlled, masked card input) takes keys.
+ *        Before EVERY key the same isolated script re-checks the frame's
+ *        origin (and its only ancestor), finds the stamped control and asserts
+ *        it holds focus (in a child frame: and that the page's focus is that
+ *        frame), so a page that moves focus gets at most nothing: the next key
+ *        is not sent. Inside the mask's trackFill like every vault script.
+ *        The text is never logged nor answered.
  *   POST /tabs/:tabId/vault-mark { userId, ref }
  *     -> { ok, selector, frameUrl }: a snapshot ref (e12) the agent named as
  *        a card field: its element gets a random data-hermes-vault-target
@@ -249,6 +262,115 @@ export async function register(app, ctx) {
       }
       log('error', 'vault evaluate failed', { reqId: req.reqId, tabId });
       res.status(500).json({ error: 'evaluate failed' });
+    }
+  });
+
+  // Value-free check before every key of /vault-type (isolated world): the frame is still on the bound origin
+  // (and, for a card frame, still the direct child of the bound page), the stamped control is there, and it
+  // holds focus. `refocus` (first key only) focuses it and selects its text, so the keys replace a value.
+  const FOCUS_CHECK = `(args) => {
+    "use strict";
+    const l = window.location;
+    if (l.origin !== args.origin) return { refused: "origin_changed" };
+    const a = l.ancestorOrigins;
+    if (args.ancestor !== null && (!a || a.length !== 1 || a[0] !== args.ancestor)) return { refused: "origin_changed" };
+    const slot = "data-hermes-vault-slot-" + args.nonce;
+    let el = null;
+    (function walk(root) {
+      for (const e of root.querySelectorAll("*")) {
+        if (!el && e.getAttribute(slot) === String(args.index)) el = e;
+        if (e.shadowRoot) walk(e.shadowRoot);
+      }
+    })(document);
+    if (!el || el.tagName !== "INPUT" || el.disabled || el.readOnly) return { refused: "not_found" };
+    if (args.refocus) { try { el.focus(); el.select(); } catch (e) { /* detached */ } }
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+    if (active !== el) return { refused: "focus_lost" };
+    return { ok: true, length: el.value.length };
+  }`;
+  const VALID_TYPE = (b) => typeof b.text === 'string' && b.text.length > 0 && b.text.length <= 64
+    && /^[0-9a-f]{8,64}$/.test(String(b.nonce || '')) && Number.isInteger(b.index) && b.index >= 0
+    && typeof b.origin === 'string' && /^https?:\/\/[^/\s]+$/.test(b.origin)
+    && (b.ancestor === undefined || b.ancestor === null || /^https?:\/\/[^/\s]+$/.test(String(b.ancestor)));
+
+  app.post('/tabs/:tabId/vault-type', async (req, res) => {
+    const { tabId } = req.params;
+    try {
+      const b = req.body || {};
+      if (!VALID_TYPE(b)) return res.status(400).json({ error: 'nonce, index, origin and text (1-64 chars) are required' });
+      const t = lookup(req, res);
+      if (!t) return;
+      const result = await withUserLimit(t.userId, () => withTabLock(
+        tabId,
+        async () => {
+          const page = t.tabState.page;
+          let frame = page.mainFrame();
+          if (b.frameId) {
+            frame = idsFor(page).get(String(b.frameId));
+            if (!frame || frame.isDetached() || frame.parentFrame() !== page.mainFrame()) return { gone: true };
+          }
+          if (!maskingReady || !launchOptions || !camouConfigIsolated(launchOptions.env)) throw new IsolationError('not isolated');
+          const ancestor = b.frameId ? String(b.ancestor || '') : null;
+          const check = async (refocus) => {
+            if (b.frameId) {
+              // The key goes to the focused frame: the page's focus must be this frame's element (read in the
+              // page's isolated world too: the same Xray probe as every vault script).
+              if (frame.isDetached() || frame.parentFrame() !== page.mainFrame()) return { refused: 'origin_changed' };
+              const mainXray = await page.mainFrame().evaluate('typeof document.wrappedJSObject === "object" && document.wrappedJSObject !== document');
+              if (mainXray !== true) throw new IsolationError('not isolated');
+              const owner = await frame.frameElement();
+              try {
+                if (refocus) await owner.focus();
+                const held = await owner.evaluate((e) => e.ownerDocument.activeElement === e);
+                if (!held) return { refused: 'focus_lost' };
+              } finally {
+                await owner.dispose().catch(() => {});
+              }
+            }
+            const xray = await frame.evaluate('typeof document.wrappedJSObject === "object" && document.wrappedJSObject !== document');
+            if (xray !== true) throw new IsolationError('not isolated');
+            return frame.evaluate(`(${FOCUS_CHECK})(${JSON.stringify({ origin: b.origin, ancestor, nonce: b.nonce, index: b.index, refocus })})`);
+          };
+          // The text's characters, one trusted key each; a check before every one (only the first may focus).
+          return trackFill(page, frame, async () => {
+            const keys = Array.from(b.text);
+            let first = await check(true);
+            if (!first || !first.ok) return { refused: (first && first.refused) || 'focus_lost', typed: 0 };
+            // A value already in the field: trusted Backspaces (the page's own handlers see a delete) until it is
+            // empty, bounded; the check runs before each one, and a field that does not empty is refused.
+            for (let n = 0; first.length > 0 && n < 64; n += 1) {
+              await page.keyboard.press('End');
+              await page.keyboard.press('Backspace');
+              first = await check(false);
+              if (!first || !first.ok) return { refused: (first && first.refused) || 'focus_lost', typed: 0 };
+            }
+            if (first.length > 0) return { refused: 'not_cleared', typed: 0 };
+            for (let i = 0; i < keys.length; i += 1) {
+              if (i > 0) {
+                const ok = await check(false);
+                if (!ok || !ok.ok) return { refused: (ok && ok.refused) || 'focus_lost', typed: i };
+              }
+              await page.keyboard.type(keys[i], { delay: 0 });
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            return { ok: true, typed: keys.length };
+          });
+        },
+        timeoutMs(),
+        () => destroyTimedOutTab(t.session, tabId, 'operation_timeout', t.userId),
+      ));
+      if (result.gone) return res.status(404).json({ error: 'frame is no longer a direct child of the tab' });
+      // Counts only: never the text.
+      log('info', 'vault type', { reqId: req.reqId, tabId, ok: !!result.ok, refused: result.refused || null });
+      res.json(result.ok ? { ok: true } : { ok: false, refused: String(result.refused), typed: result.typed || 0 });
+    } catch (err) {
+      if (err instanceof IsolationError) {
+        log('error', 'vault type refused: not isolated', { reqId: req.reqId, tabId });
+        return res.status(409).json({ error: 'not an isolated world' });
+      }
+      log('error', 'vault type failed', { reqId: req.reqId, tabId });
+      res.status(500).json({ error: 'type failed' });
     }
   });
 

@@ -25,6 +25,8 @@
 # for a main model with native vision (was a hunk of the core patch
 # hermes-vision-every-model). The vault (browser_vault on the Camofox tab) is upstream's now:
 # core's browser page backend seam plus the plugin's camofox_vault.py;
+# ./vault-type.patch: trusted key input into a stamped card field (the vault's write ladder,
+# core hermes-vault-fill-write-ladder.patch; server route vault-type).
 # ./vault-frames.patch lets it reach the tab's hosted card-field iframes
 # (core: hermes-vault-payment-iframe-page-backend.patch; server:
 # ../camofox-browser/vault-frames-plugin). ./task-contexts.patch: subagents
@@ -100,4 +102,5 @@ runCommand "hermes-camofox-plugin-1.1.0"
     patch -p1 < ${./checkout-tools.patch}
     patch -p1 < ${./action-feedback.patch}
     patch -p1 < ${./popups.patch}
+    patch -p1 < ${./vault-type.patch}
   ''

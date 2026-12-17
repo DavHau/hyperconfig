@@ -64,6 +64,10 @@
     # tokens of 8+) enter the substring scrub; a scrubbed CVC, expiry or
     # postcode was an oracle that revealed the value.
     ./patches/hermes-vault-redaction-no-oracle.patch
+    # After it: every card/address field goes through a verified write ladder (script write, again after
+    # focus settled, trusted keys via the page backend), a field that takes none is reported with what was
+    # tried; naming a field the vault detected itself is accepted (merged), not refused.
+    ./patches/hermes-vault-fill-write-ladder.patch
     # After the env-base-url patch (uses its anthropic_env_base_url): an
     # auxiliary call (compaction's main-model fallback, the auto route)
     # reaches the TeamClaude gateway the credential is paired with.

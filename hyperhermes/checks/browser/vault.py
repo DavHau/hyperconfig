@@ -27,6 +27,14 @@ registry like the agent loop, against her real camofox-browser and the login and
                  and when the checkout navigates the card frame to a hostile page right after the vault's
                  value-free check (the navigation race), the write is refused and that page gets nothing.
 
+  corpus <site> <processor>
+                 the write ladder (hermes-vault-fill-write-ladder.patch, camofox-browser's vault-type route) on site.py's
+                 corpus: ShopeePay's add-card shape (a field drops a value written before its first focus settled),
+                 key-only masked inputs (MM/YY and MMYY), v-model, month/year selects and a key-only hosted card frame;
+                 every page's own state holds the card and its Submit is enabled, and its count of trusted keys
+                 shows which rung filled it; a page that moves the focus after the first key stops the typing and
+                 its other box stays empty; naming the detected fields is accepted.
+
   generic <site> <processor>
                  generic card fields (hermes-vault-card-fields-generic.patch) on site.py's /pay-* pages, none
                  with autocomplete: an unlabelled tel number next to expiry and CVC (the Trip.com shape),
@@ -390,9 +398,10 @@ def generic(site, processor):
         check("phone" not in got, "the phone field stays empty")
         out, prompts = fill(fields={"number": "#phone"})
         check(out.get("error_type") == "bad_target" and prompts == 0, "naming the phone box as the number is refused")
+        # hermes-vault-fill-write-ladder.patch: naming the input the vault found itself is accepted, not refused.
         out, prompts = fill(fields={"cvc": "#c"})
-        check(out.get("error_type") == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
-              and prompts == 0, "naming a field the vault found itself is refused (targets are a fallback, not an override)")
+        check(out.get("success") is True and "fields_ignored" not in out and prompts == 1,
+              "naming the field the vault found itself fills it (no 'nothing was asked or written')")
         out, prompts = fill(fields={"cvc": "#n", "number": "#phone"})
         check(out.get("error_type") == "bad_target" and prompts == 0
               and any(t.get("status") == "vault_detects_this_as_number" for t in out.get("targets", [])),
@@ -481,9 +490,93 @@ def generic(site, processor):
                     headers=bc._auth_headers(), timeout=30)
 
 
+def corpus(site, processor):
+    """The write-ladder corpus (site.py CORPUS): every checkout shape fills, its own state holds every value and its
+    Submit button is enabled; nothing of the card reaches a result, the snapshot or the server's journal."""
+    import time
+    from unittest.mock import patch
+
+    from tools import browser_vault_tool as vault_tool
+
+    meta = get_vault_store().add_item("payment", "corpus card", CARD, origin=site)
+    asked = []
+
+    def seen(origin, wait=10):
+        deadline = time.monotonic() + wait
+        merged = {}
+        while time.monotonic() < deadline:
+            for r in requests.get(origin + "/fields", timeout=10).json():
+                d = json.loads(r)
+                d["keys"] = max(d.get("keys", 0), merged.get("keys", 0))  # beacons arrive out of order
+                merged.update(d)
+            if merged.get("ok") == 1:
+                break
+            time.sleep(0.25)
+        return merged
+
+    def fill(path, origin=None, **extra):
+        check(call("browser_navigate", url=site + path).get("success") is True, f"{path} loads")
+        time.sleep(1)
+        requests.get((origin or site) + "/fields", timeout=10)
+        return call("browser_vault", action="fill", handle=meta.id, **extra), seen(origin or site)
+
+    grouped = len(CARD["card_number"]) + 3  # the pages show the number in groups of four
+    with patch.object(vault_tool, "PAYMENT_FRAME_ORIGINS", vault_tool.PAYMENT_FRAME_ORIGINS | {processor}), \
+            patch("approval.prompt.request_elicitation_consent", side_effect=lambda *a, **k: asked.append(a) or "accept"):
+        # ShopeePay's shape: the first script write into an untouched field is dropped.
+        out, got = fill("/pay-shopee")
+        check(out.get("success") is True and out.get("fields") == ["cc-csc", "cc-exp", "cc-name", "cc-number"],
+              f"/pay-shopee: number, expiry, CVC and name are filled ({out.get('not_filled')})")
+        check(got.get("n") == grouped and got.get("e") == 5 and got.get("c") == 3 and got.get("h") == len(CARD["cardholder_name"])
+              and got.get("ok") == 1, f"/pay-shopee: the page's own state holds them and Submit is enabled ({got})")
+        check(got.get("keys") == 0, f"/pay-shopee: filled by the settled script write, no key typed (as live) ({got})")
+        check("phone" not in got or got.get("phone") == 0, "the phone field stays empty")
+        # Naming the inputs the vault detected itself is no error (the ShopeePay session's second failure).
+        out, got = fill("/pay-shopee", fields={"number": '[data-k="n"]', "name": '[data-k="h"]'})
+        check(out.get("success") is True and "fields_ignored" not in out and got.get("ok") == 1,
+              f"/pay-shopee: naming the fields the vault found fills them ({out.get('error_type')})")
+        # Inputs that take only trusted keys, MM/YY with the page's own slash.
+        out, got = fill("/pay-masked")
+        check(out.get("success") is True and got.get("n") == grouped and got.get("e") == 5 and got.get("c") == 3
+              and got.get("ok") == 1 and got.get("keys", 0) >= 16 + 4 + 3,
+              f"/pay-masked: trusted keys fill a key-only masked form, the CVC (type=password) too ({got}, {out.get('not_filled')})")
+        # A 4-character MMYY expiry that takes keys only.
+        out, got = fill("/pay-mmyy")
+        check(out.get("success") is True and got.get("e") == 4 and got.get("ok") == 1 and got.get("keys", 0) > 0,
+              f"/pay-mmyy: the expiry goes in as MMYY by key ({got}, {out.get('not_filled')})")
+        out, got = fill("/pay-vue")
+        check(out.get("success") is True and got.get("n") == grouped and got.get("ok") == 1 and got.get("keys") == 0,
+              f"/pay-vue: v-model state, filled by script, no key typed ({got})")
+        # A page that moves the focus after the first key: typing stops, the box it moved to stays empty, and
+        # the number is reported with what was tried.
+        out, got = fill("/pay-thief")
+        miss = {m.get("field"): m for m in out.get("not_filled") or []}
+        check(out.get("success") is False and out.get("error_type") == "fill_partial" and "number" in miss
+              and any("focus_lost after 1 key" in t for t in miss["number"].get("tried", [])),
+              f"/pay-thief: typing stops when the page moves the focus; the number is reported ({out})")
+        check(not got.get("gift") and field("document.getElementById('gift').value.length") == 0,
+              f"/pay-thief: the box the focus moved to got nothing ({got})")
+        out, got = fill("/pay-selects")
+        check(out.get("success") is True and got.get("m") == 2 and got.get("y") == 4 and got.get("ok") == 1,
+              f"/pay-selects: month and year selects ({got})")
+        # A hosted card frame whose fields take only trusted keys.
+        out, got = fill("/pay-hosted-masked", origin=processor)
+        check(out.get("success") is True and out.get("frames") == [processor] and got.get("n") == grouped
+              and got.get("ok") == 1 and got.get("keys", 0) >= 16 + 4 + 3,
+              f"/pay-hosted-masked: trusted keys reach the processor frame ({got}, {out.get('not_filled')})")
+        snap = call("browser_snapshot")
+        check(CARD["card_number"] not in json.dumps(snap) and "4242 4242" not in json.dumps(snap),
+              "the snapshot shows no card number")
+
+    requests.delete(f"{bc.get_camofox_url()}/sessions/{bc.get_session(T)['user_id']}",
+                    headers=bc._auth_headers(), timeout=30)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "generic":
         generic(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "corpus":
+        corpus(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "card":
         card(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "hostile":

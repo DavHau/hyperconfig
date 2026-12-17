@@ -56,7 +56,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### sgp
 - header: Proxmox KVM guest in Singapore (provider search domain sgp3):
-- own files: disko.nix
+- own files: agave-proof.nix, disko.nix
 - imports: m/common.nix, m/common-tools.nix, m/ipv4-forward.nix, m/ultahost-account.nix
 - vars generated: agave-tunnel ipv4-forward-wg openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version ultahost-account yggdrasil
 

@@ -32,6 +32,11 @@
 # site's signup form, saves it in her vault bound to that origin with the
 # given identifier and fills the password and its confirmation with it,
 # never returning it; on a page without a password field it saves nothing.
+# Write ladder (./vault.py corpus, hermes-vault-fill-write-ladder.patch, the plugin's
+# vault-type.patch, the vault-frames plugin's vault-type route): ShopeePay's
+# add-card shape, key-only masked inputs, an MMYY expiry, v-model, selects and a
+# key-only processor frame are filled; each page's own state holds the card and
+# its Submit is enabled.
 # Card frames (hermes-vault-payment-iframe-*.patch, the plugin's
 # vault-frames.patch): a test card is filled into the card iframe a checkout
 # embeds directly from the processor's origin (a second local site), and
@@ -339,6 +344,16 @@ pkgs.testers.runNixOSTest {
         out = machine.succeed("${vaultDriver "alice" "generic http://127.0.0.1:8765 http://localhost:8767"}")
         print(out)
         assert "ALL PASSED" in out, out
+
+    with subtest("the write ladder: ShopeePay's shape, key-only masked inputs, MMYY, v-model, selects, a key-only card frame"):
+        out = machine.succeed("${vaultDriver "alice" "corpus http://127.0.0.1:8765 http://localhost:8767"}")
+        print(out)
+        assert "ALL PASSED" in out, out
+        # The trusted-key route ran (key-only pages) and logs neither the typed keys nor the card.
+        journal = machine.succeed("journalctl -u hermes-camofox-alice --no-pager")
+        assert "4242424242424242" not in journal and "Test User" not in journal
+        typed = [l for l in journal.splitlines() if '"msg":"vault type"' in l]
+        assert any('"ok":true' in l for l in typed) and any('"refused":"focus_lost"' in l for l in typed), typed[-5:]
 
     with subtest("a whole card purchase: masked screenshots and snapshots, nested-frame clicks and captcha, real values posted"):
         machine.wait_for_unit("captcha-site.service")

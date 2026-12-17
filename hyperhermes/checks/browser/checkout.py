@@ -28,6 +28,7 @@ Exits 1 on the first failed check; every check prints a PASS/FAIL line.
 import base64
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -77,6 +78,8 @@ def check(cond, what):
 
 
 def clean(text):
+    # Ids the server makes (tab, download, frame UUIDs) are random hex: one holding "987" (the CVC) is no leak.
+    text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<id>", str(text))
     return not any(s in text for s in SECRETS)
 
 

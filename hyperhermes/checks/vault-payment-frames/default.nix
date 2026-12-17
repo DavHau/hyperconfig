@@ -29,6 +29,11 @@
 # targets (selectors, refs) and their refusals (not found, ambiguous, not a
 # text input, a frame not embedded directly), pieces registered for redaction.
 #
+# Write ladder (hermes-vault-fill-write-ladder.patch): per field, a script write, the same after focus
+# settled (a form that drops the first write), trusted keys through the page backend (masked inputs; the
+# digits alone for an expiry the plain value did not fit), each read back; a field none fills is listed
+# with what was tried and no value; passwords never typed; a detected field named by the agent is accepted.
+#
 # No redaction oracle (hermes-vault-redaction-no-oracle.patch): only card
 # numbers and values of 8+ characters (12+ if digits only) enter the global
 # substring scrub; CVC, expiry, postcode and OTP codes pass unredacted.
@@ -56,6 +61,10 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/bots/desktop/test_bot_desktop_browser_fence.py"
     "tests/tools/test_browser_vault_page_backend.py"
     "tests/tools/test_vault_card_fields_generic.py"
+    "tests/tools/test_vault_fill_write_ladder.py"
+    "tests/tools/test_browser_vault.py"
+    "tests/tools/test_browser_vault_trusted_typing.py"
+    "tests/agent/test_vault_fill_scripts.py"
     "tests/agent/test_vault_redaction_no_oracle.py"
     "tests/agent/test_vault_broker_client.py"
   ];

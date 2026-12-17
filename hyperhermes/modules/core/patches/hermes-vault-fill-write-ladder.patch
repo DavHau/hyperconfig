@@ -1,0 +1,1045 @@
+browser_vault fills every card field with a verified write ladder; naming a detected field is no error.
+
+Symptom (dave-hermes, ShopeePay add-card page pay.shopee.co.th/payment-v2/add-card, 2026-12-17): the vault
+found number, expiry, CVC and name but answered fill_not_written ("No field accepted the write"); naming the
+same inputs in `fields` answered bad_target page_already_has_this_field ("Nothing was asked or written"). The
+agent gave up.
+
+Cause (measured live, test card, never submitted): the page's React inputs drop the first script write into
+an untouched field (the value is gone right on the input event: a re-render on first interaction); the same
+write lands once the field has been focused and the page settled, and trusted key input always lands. The
+vault wrote all fields once, in one script, counted once, and had no trusted-input path for cards at all
+(trusted typing was a login identifier over CDP only; Camofox had none).
+
+Fix: _write_ladder writes each document's fields (the page, every card frame) by strategy, keeping each field
+that holds its value and retrying only the others: dom_events (the guarded script write), dom_events_settled
+(focus and click the field, wait, write again), trusted_keys (the page backend's optional type_stamped: the
+Camofox vault-type route types one trusted key per focus/origin/stamp check, the digits alone when an
+expiry or number with separators did not fit). Every rung is read back per field (build_fill_verify_js now
+lists the held stamp indexes, never values). A field no rung fills is reported in `not_filled` with the
+strategies tried and how each failed, and the error tells the agent not to type or script card data but to
+report the result to infra. Passwords are never typed by key; card and address values never go over CDP
+Input.insertText (no per-key focus check there).
+
+`fields`: naming an input the vault detects as that field is a no-op (the target is dropped; the vault routes
+exactly as with no target, so a named look-alike can never outrank the vault's own choice); naming another
+input for a field the vault found is merged the same way (listed in `fields_ignored`), never a refusal that
+writes nothing. Relabelling a detected input (the number named as cvc, one box of a split number named as
+the number) is still refused, and the agent's other box gets nothing.
+
+Detection: a floating label (a <label> after the input, inside wrappers holding only that control, at most 40
+characters) counts as the control's label, its phone/promo/ID words vetoing it like a real label's; the
+not-a-card words gain ID card, national ID, citizen, tax, VAT.
+
+diff --git a/agent/vault_login_classifier.py b/agent/vault_login_classifier.py
+index 2d15a8df..fc31f7db 100644
+--- a/agent/vault_login_classifier.py
++++ b/agent/vault_login_classifier.py
+@@ -90,6 +90,8 @@ class LoginControl:
+     brand_near: bool = False
+     selector: str = ""
+     target: str = ""
++    # hyperhermes (hermes-vault-fill-write-ladder.patch): a floating label's text (see the inspection's floatLabel).
++    float_label: str = ""
+ 
+     @classmethod
+     def from_dict(cls, raw: dict[str, Any]) -> LoginControl:
+@@ -113,6 +115,7 @@ class LoginControl:
+             brand_near=bool(raw.get("brandNear")),
+             selector=str(raw.get("selector") or "")[:200],
+             target=str(raw.get("target") or ""),
++            float_label=str(raw.get("floatLabel") or "")[:40],
+         )
+ 
+ 
+@@ -353,7 +356,8 @@ _ML_CARD_NAME = re.compile(
+ _ML_NOT_CARD = re.compile(
+     r"phone|mobile|telephone|\btel\b|手机|電話|电话|携帯|전화|โทรศัพท์|e[\s-]?mail|\bzip\b|postal|postcode|plz|"
+     r"one[\s-]?time|\botp\b|\bsms\b|verification\s*code(?!.*card)|coupon|promo|voucher|gift\s*card|loyalty|member|"
+-    r"passport|\biban\b|account\s*number|routing|quantity|\bqty\b|search"
++    r"passport|\biban\b|account\s*number|routing|quantity|\bqty\b|search|\bid\s*card|national\s*id|citizen|"
++    r"\btax\b|\bvat\b"
+ )
+ # A placeholder that shows a card number's digit groups: "0000 0000 0000 0000", "1234 5678 9012 3456", "•••• ••••".
+ _RE_CARD_PLACEHOLDER = re.compile(r"^(?:[0-9x•*·●]{4}[\s-]?){3}[0-9x•*·●]{1,7}$", re.I)
+@@ -392,7 +396,7 @@ def score_card_control(control: LoginControl) -> dict[str, tuple[int, str]]:
+         if token in ac:
+             add(token, 100, f"autocomplete={token}")
+     attr = _fold(_camel(control.name) + " " + _camel(control.attrs))
+-    label = _fold(control.label)
++    label = _fold(control.label + " " + control.float_label)
+     near = _fold(control.context)
+     placeholder = (control.placeholder or "").strip()
+     for token, rx in (("cc-number", _ML_CARD_NUMBER), ("cc-csc", _ML_CVC), ("cc-name", _ML_CARD_NAME),
+@@ -471,7 +475,8 @@ def classify_card_controls(controls: list[LoginControl]) -> tuple[list[Classifie
+             continue
+         free = [c for c in members if c.index not in taken and c.type in ("text", "tel", "number", "")
+                 and (c.index not in best or best[c.index][1] < CARD_THRESHOLD)
+-                and not _ML_NOT_CARD.search(_fold(" ".join((_camel(c.name), c.label, c.placeholder, _camel(c.attrs)))))]
++                and not _ML_NOT_CARD.search(_fold(" ".join((_camel(c.name), c.label, c.float_label, c.placeholder,
++                                                            _camel(c.attrs)))))]
+         anchor = min((c.index for c in members if c.index in best and best[c.index][1] >= CARD_THRESHOLD
+                       and best[c.index][0] != "cc-name"), default=None)
+         before = [c for c in free if anchor is None or c.index < anchor]
+@@ -512,7 +517,7 @@ def classify_card_controls(controls: list[LoginControl]) -> tuple[list[Classifie
+         report.append({
+             "detected": detected, "targeted": bool(c.target),
+             "index": c.index, "selector": c.selector, "type": c.type,
+-            "hint": " ".join((c.label or c.context or c.name).split())[:60],
++            "hint": " ".join((c.label.strip() or c.float_label or c.context or c.name).split())[:60],
+             "taken_as": chosen.token if chosen else None,
+             "best_guess": (f"{top[0]} (score {top[1][0]}: {top[1][1]})" if top else "no card signal"),
+         })
+@@ -725,6 +730,16 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+     }
+     return clip(parts.filter(Boolean).join(" | "), 300);
+   };
++  // hyperhermes (hermes-vault-fill-write-ladder.patch): a floating label: the short text of the largest wrapper
++  // around the control that holds no other control (Material, ShopeePay's add-card form put a <label> without
++  // for= AFTER the input, where the text-before walk never looks). Scored as a label, so its phone/promo/code
++  // words veto the field like a real label's; a wrapper with more than a label's worth of text gives nothing.
++  const floatLabel = (e) => {
++    let solo = null, up = e.parentElement, hop = 0;
++    while (up && hop < 5 && up.querySelectorAll("input, select, textarea").length === 1) { solo = up; up = up.parentElement; hop += 1; }
++    const t = solo ? String(solo.textContent || "").replace(/\\s+/g, " ").trim() : "";
++    return t.length <= 40 ? t : "";
++  };
+   const dataAttrs = (e) => clip([e.getAttribute("class") || "",
+     ...Array.from(e.attributes).filter((a) => a.name.startsWith("data-") && !a.name.startsWith("data-hermes-")).map((a) => a.name + " " + a.value)
+   ].join(" "), 300);
+@@ -823,6 +838,7 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
+       name: [element.name, element.id].join(" "),
+       type: element.tagName === "SELECT" ? "select" : (element.type || ""),
+       context: targets === null ? "" : nearText(element),
++      floatLabel: targets === null ? "" : floatLabel(element),
+       attrs: targets === null ? "" : dataAttrs(element),
+       placeholder: element.getAttribute("placeholder") || "",
+       inputMode: element.getAttribute("inputmode") || "",
+@@ -1164,16 +1180,19 @@ __OPTION_MATCH__
+   let landed = 0;
+   let reverted = 0;
+   const missing = [];
++  // hyperhermes (hermes-vault-fill-write-ladder.patch): which fields hold their value, by stamp index only
++  // (never a value): the write ladder retries just the others.
++  const held = [];
+   for (const f of fills) {
+     const el = find("[" + slot + '="' + f.index + '"]')[0];
+     if (!el) { missing.push(f.index); continue; }
+     if (el.tagName === "SELECT") {
+       const selected = el.options[el.selectedIndex];
+-      if (selected && optionMatches(selected, f.value)) landed += 1; else reverted += 1;
++      if (selected && optionMatches(selected, f.value)) { landed += 1; held.push(f.index); } else reverted += 1;
+       continue;
+     }
+-    if (holds(f, String(el.value))) landed += 1; else reverted += 1;
++    if (holds(f, String(el.value))) { landed += 1; held.push(f.index); } else reverted += 1;
+   }
+   if (__UNSTAMP__) find("[" + slot + "]").forEach((n) => n.removeAttribute(slot));
+-  return { __proto__: null, landed, reverted, missing };
++  return { __proto__: null, landed, reverted, missing, held };
+ })()"""
+diff --git a/tests/agent/test_vault_fill_scripts.py b/tests/agent/test_vault_fill_scripts.py
+index 641f884f..a30f1282 100644
+--- a/tests/agent/test_vault_fill_scripts.py
++++ b/tests/agent/test_vault_fill_scripts.py
+@@ -213,7 +213,7 @@ class TestReadBack:
+           stamp(select(document, [["US", "United States"], ["CA", "Canada"]], 1), 3);
+         """
+         js = build_fill_verify_js([{"index": 3, "token": "country-name", "value": "US"}], nonce=NONCE, expected_origin=ORIGIN)
+-        assert _run(setup, js) == {"landed": 0, "reverted": 1, "missing": []}
++        assert _run(setup, js) == {"landed": 0, "reverted": 1, "missing": [], "held": []}
+ 
+     @pytest.mark.parametrize(("value", "selected"), [
+         ("United States", 0),   # matched by visible text, case/space-insensitive like the writer
+@@ -224,7 +224,7 @@ class TestReadBack:
+           stamp(select(document, [["US", "United States"], ["7", "7"]], {selected}), 3);
+         """
+         js = build_fill_verify_js([{"index": 3, "token": "country-name", "value": value}], nonce=NONCE, expected_origin=ORIGIN)
+-        assert _run(setup, js) == {"landed": 1, "reverted": 0, "missing": []}
++        assert _run(setup, js) == {"landed": 1, "reverted": 0, "missing": [], "held": [3]}
+ 
+     def test_the_writer_and_the_read_back_agree_on_a_select(self):
+         """Whatever option the fill script selects, the read-back accepts."""
+@@ -234,7 +234,7 @@ class TestReadBack:
+         fills = [{"index": 3, "token": "cc-exp-month", "value": "july"}]
+         expr = ("(() => { " + build_fill_js(fills, expected_origin="https://example.com", nonce=NONCE)
+                 + "; return " + build_fill_verify_js(fills, nonce=NONCE, expected_origin=ORIGIN) + "; })()")
+-        assert _run(setup, expr) == {"landed": 1, "reverted": 0, "missing": []}
++        assert _run(setup, expr) == {"landed": 1, "reverted": 0, "missing": [], "held": [3]}
+ 
+     @pytest.mark.parametrize(("token", "value", "shown"), [
+         ("cc-number", "4111111111111111", "4111 1111 1111 1111"),
+@@ -311,7 +311,7 @@ class TestOverlappingOperations:
+                 "const left = document.all().filter((n) => Object.keys(n.attrs).some((k) => k.startsWith("
+                 "'data-hermes-vault-slot'))).length; "
+                 "return { first, second, left }; })()")
+-        landed = {"landed": 1, "reverted": 0, "missing": []}
++        landed = {"landed": 1, "reverted": 0, "missing": [], "held": [0]}
+         assert json.loads(_node(setup, expr)) == {"first": landed, "second": landed, "left": 0}
+ 
+ 
+@@ -383,7 +383,7 @@ class TestOriginGuard:
+ 
+     def test_the_same_page_still_reads_back(self):
+         setup = f'stamp(add(document, "input", {{ type: "password", value: "{_SENTINEL}" }}), 1);'
+-        assert _run(setup, _secret_scripts()["read-back"]) == {"landed": 1, "reverted": 0, "missing": []}
++        assert _run(setup, _secret_scripts()["read-back"]) == {"landed": 1, "reverted": 0, "missing": [], "held": [1]}
+ 
+     @pytest.mark.parametrize("build", [
+         lambda fills: build_focus_js(fills, nonce=NONCE, expected_origin=ORIGIN),
+@@ -449,7 +449,7 @@ _OWN_VERDICTS = {
+     "focus": (_GUARDED_SCRIPTS["focus"], {"focused": 1}),
+     "clear": (_GUARDED_SCRIPTS["clear"], {"cleared": 1}),
+     "fill": (_GUARDED_SCRIPTS["fill"], {"filled": 1}),
+-    "read-back": (_GUARDED_SCRIPTS["read-back"], {"landed": 1, "reverted": 0, "missing": []}),
++    "read-back": (_GUARDED_SCRIPTS["read-back"], {"landed": 1, "reverted": 0, "missing": [], "held": [1]}),
+     "unstamp": (lambda: build_unstamp_js(NONCE), {"unstamped": True}),
+ }
+ 
+@@ -497,7 +497,7 @@ class TestForgedVerdicts:
+         """On the checked origin the read-back's counts are the script's own: a field that lost its
+         stamp (re-rendered) is missing, not landed, whatever JSON or ``then`` the page defined."""
+         setup = 'add(document, "input", { type: "password", value: "" });' + _LYING_PAGES[page]
+-        assert _run(setup, _secret_scripts()["read-back"]) == {"landed": 0, "reverted": 0, "missing": [1]}
++        assert _run(setup, _secret_scripts()["read-back"]) == {"landed": 0, "reverted": 0, "missing": [1], "held": []}
+ 
+     @pytest.mark.parametrize("page", _ANSWERING_PAGES)
+     @pytest.mark.parametrize("script", sorted(_OWN_VERDICTS))
+diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
+index c160aeb3..80878b8a 100644
+--- a/tests/tools/test_browser_vault.py
++++ b/tests/tools/test_browser_vault.py
+@@ -965,7 +965,9 @@ class TestBrowserVaultTools:
+              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
+              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret):
+             out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, with_identifier=False))
+-        assert out["success"] is False and out["error_type"] == "fill_reverted"
++        # hyperhermes (hermes-vault-fill-write-ladder.patch): every write strategy was tried and the field is
++        # listed as not filled, with what was tried.
++        assert out["success"] is False and out["error_type"] == "fill_not_written" and out["not_filled"]
+ 
+     def test_a_revert_lasting_a_frame_or_two_is_seen(self):
+         """The read-back samples; a revert shorter than its sampling gap passes unseen. A framework
+@@ -1859,7 +1861,9 @@ class TestTwoFactor:
+             unlock_mod.set_code_prompt_callback(None)
+         assert out["success"] is (path == "enter_code"), out
+         if path == "fill_not_written":
+-            assert out["error_type"] == "fill_not_written"
++            # hyperhermes (hermes-vault-fill-write-ladder.patch): the ladder reads the page back instead of trusting
++            # the script's count; this fake page cannot be read back.
++            assert out["error_type"] in ("fill_not_written", "fill_unverified")
+         assert page["stamped"] is False
+ 
+     def test_without_a_key_the_user_is_asked_and_split_boxes_get_one_digit_each(self, store):
+diff --git a/tests/tools/test_vault_card_fields_generic.py b/tests/tools/test_vault_card_fields_generic.py
+index 2acdce8b..b92ba01f 100644
+--- a/tests/tools/test_vault_card_fields_generic.py
++++ b/tests/tools/test_vault_card_fields_generic.py
+@@ -483,20 +483,23 @@ def test_enter_code_finds_a_code_box_by_its_nearby_text():
+ 
+ # ── security review: targets are a fallback, values stay with the number's document ──
+ 
+-def test_a_target_for_a_field_the_page_already_labels_is_refused(store):
+-    # A prompt-injected agent must not send a labelled checkout's number into the page's search box.
++def test_a_target_for_a_field_the_page_already_labels_is_ignored_not_written(store):
++    # A prompt-injected agent must not send a labelled checkout's number into the page's notes box: the vault
++    # keeps its own number field (hermes-vault-fill-write-ladder.patch: merged, not a refusal that fills nothing).
+     page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, autocomplete="cc-csc"),
+                  _c(3, name="note", group=5, formIndex=1)], selectors={"#note": 3})
+     out, writes, prompts = _fill(store, page, fields={"number": "#note"})
+-    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
+-    assert writes == [] and prompts == []
++    assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"], out
++    assert out["fields_ignored"][0]["field"] == "number" and len(prompts) == 1
++    assert all('"index": 3' not in w for _f, w in writes) and any('"index": 0' in w for _f, w in writes)
+ 
+ 
+-def test_a_target_for_a_field_a_known_processor_frame_already_labels_is_refused(store):
++def test_a_target_for_a_field_a_known_processor_frame_already_labels_is_ignored(store):
+     frame = _Doc([_c(0, autocomplete="cc-number")])
+     page = _Doc([_c(0, type="tel", group=None, formIndex=None)], selectors={"#x": 0})
+     out, writes, prompts = _fill(store, page, {"f": ("https://js.stripe.com", frame)}, fields={"number": "#x"})
+-    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++    assert out["success"] is True and out["fields_ignored"][0]["vault_uses"]["where"] == "https://js.stripe.com"
++    assert {w[0] for w in writes} == {"f"}, writes
+ 
+ 
+ @pytest.mark.parametrize("status", ["not_a_card_field", "not_visible_to_the_user"])
+@@ -553,15 +556,16 @@ def test_a_target_cannot_displace_a_number_the_vault_infers_by_group(store):
+     page = _Doc([_c(0, type="tel"), _c(1, placeholder="MM / YY"), _c(2, type="tel", maxLength=3, placeholder="123"),
+                  _c(5, name="x9", group=7, formIndex=1)], selectors={"#x9": 5})
+     out, writes, prompts = _fill(store, page, fields={"number": "#x9"})
+-    assert out["error_type"] == "bad_target" and out["targets"][0]["status"] == "page_already_has_this_field"
+-    assert writes == [] and prompts == []
++    assert out["success"] is True and out["fields_ignored"][0]["field"] == "number"
++    assert all('"index": 5' not in w for _f, w in writes)
+ 
+ 
+ def test_naming_exp_month_when_the_page_has_a_combined_expiry_is_refused(store):
+     page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, name="x9", group=7)],
+                 selectors={"#x9": 2})
+     out, writes, prompts = _fill(store, page, fields={"exp_month": "#x9"})
+-    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++    assert out["success"] is True and out["fields_ignored"][0]["field"] == "exp_month"
++    assert all('"index": 2' not in w for _f, w in writes)
+ 
+ 
+ def test_relabelling_the_detected_number_does_not_free_it_for_another_box(store):
+@@ -569,7 +573,7 @@ def test_relabelling_the_detected_number_does_not_free_it_for_another_box(store)
+                  _c(3, type="tel", name="x9", group=5, formIndex=1)], selectors={"#pan": 0, "#x9": 3})
+     out, writes, prompts = _fill(store, page, fields={"number": "#x9", "cvc": "#pan"})
+     assert out["error_type"] == "bad_target" and writes == [] and prompts == []
+-    assert {t["status"] for t in out["targets"]} == {"vault_detects_this_as_number", "page_already_has_this_field"}
++    assert {t["status"] for t in out["targets"]} == {"vault_detects_this_as_number", "vault_uses_its_own"}
+ 
+ 
+ def test_relabelling_the_detected_expiry_is_refused(store):
+@@ -625,3 +629,37 @@ def test_a_snapshot_ref_mark_survives_the_consent_inspection(store):
+     assert out["success"] is True, out
+     with_marks = [i for i, c in enumerate(_CLEANUPS) if "data-hermes-vault-target" in c]
+     assert len(_CLEANUPS) >= 2 and with_marks == [len(_CLEANUPS) - 1], _CLEANUPS
++
++
++# ── hyperhermes (hermes-vault-fill-write-ladder.patch): naming what the vault found is no error ──
++
++def test_naming_the_fields_the_vault_found_itself_fills_them(store):
++    # The ShopeePay session: the agent named exactly the inputs the vault had detected and got
++    # "page_already_has_this_field ... Nothing was asked or written".
++    page = _Doc([_c(0, autocomplete="cc-number", selector="#cardnumber"), _c(1, autocomplete="cc-exp"),
++                 _c(2, autocomplete="cc-csc"), _c(3, autocomplete="cc-name", selector="#ccname")],
++                selectors={"#cardnumber": 0, "#ccname": 3})
++    out, writes, prompts = _fill(store, page, fields={"number": "#cardnumber", "name": "#ccname"})
++    assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-name", "cc-number"], out
++    assert len(prompts) == 1 and "fields_ignored" not in out
++
++
++def test_naming_one_box_of_a_split_number_as_the_number_is_a_relabel(store):
++    # A whole card number must not go into one of four 4-digit boxes because the agent named it "number".
++    page = _Doc([_c(i, type="tel", maxLength=4, group=1) for i in range(4)]
++                + [_c(4, placeholder="MM/YY", group=1), _c(5, label="CVC", group=1)], selectors={"#p0": 0})
++    out, writes, prompts = _fill(store, page, fields={"number": "#p0"})
++    assert out["error_type"] == "bad_target" and writes == [] and prompts == []
++    assert out["targets"][0]["status"].startswith("vault_detects_this_as_")
++
++
++def test_naming_a_detected_lookalike_never_steers_the_number_into_it(store):
++    # Review round 2: an accepted "the vault found it" target must not outrank the vault's own routing. The page
++    # holds the real number; a widget frame of an unknown origin has a look-alike the vault also detects.
++    page = _Doc([_c(0, autocomplete="cc-number"), _c(1, autocomplete="cc-exp"), _c(2, autocomplete="cc-csc")])
++    lookalike = _Doc([_c(0, label="Card number", selector="#x"), _c(1, label="CVC")], selectors={"#x": 0})
++    out, writes, prompts = _fill(store, page, {"fake": ("https://widget.test", lookalike)},
++                                 fields={"number": {"selector": "#x", "frame": "https://widget.test"}})
++    assert out["success"] is True, out
++    assert [w[0] for w in writes if '"cc-number"' in w[1]] == [None], writes
++    assert all(w[0] != "fake" for w in writes) and "widget.test" not in prompts[0][1]
+diff --git a/tests/tools/test_vault_fill_write_ladder.py b/tests/tools/test_vault_fill_write_ladder.py
+new file mode 100644
+index 00000000..59af5131
+--- /dev/null
++++ b/tests/tools/test_vault_fill_write_ladder.py
+@@ -0,0 +1,253 @@
++"""hyperhermes (hermes-vault-fill-write-ladder.patch): the vault's write ladder, field by field.
++
++Pages differ in how they take a value. The ladder writes by script (rung 1), again per field after focusing it
++and letting the page settle (rung 2: ShopeePay's add-card form drops the first script write into an untouched
++field), then by trusted keys through the page backend (rung 3: masked inputs that only take key events), and
++the digits alone when the value with separators did not fit. Every rung is read back per field; a field no rung
++got in is reported with what was tried, never with a value.
++"""
++import json
++import re
++from unittest.mock import patch
++
++import pytest
++
++from tools import browser_vault_tool as vault
++
++ORIGIN = "https://shop.test"
++NUMBER = "4242424242424242"
++
++
++class _Page:
++    """Fields by stamp index. mode: plain (takes a script write), first_drop (drops the first script write, like
++    ShopeePay), keys_only (only trusted keys), digits_keys (keys only, digits only: maxlength 4 expiry), dead."""
++
++    def __init__(self, modes):
++        self.modes = modes
++        self.values = {i: "" for i in modes}
++        self.touched = set()
++        self.typed = []
++        self.scripts = []
++
++    @staticmethod
++    def _fills(expression):
++        m = re.search(r"const fills = (\[.*?\]);\n", expression)
++        return json.loads(m.group(1)) if m else []
++
++    def secret(self, task_id, expression, frame_id=None):
++        expression = str(expression)
++        self.scripts.append(expression)
++        if "let landed = 0" in expression:
++            held = []
++            for f in self._fills(expression):
++                got, want = self.values[f["index"]], str(f["value"])
++                same = got == want or (f.get("token") == "cc-exp" and re.sub(r"\D", "", got) == re.sub(r"\D", "", want) and got)
++                if same:
++                    held.append(f["index"])
++            return {"success": True, "result": {"landed": len(held), "reverted": 0, "missing": [], "held": held}}
++        if "let filled = 0" in expression:
++            n = 0
++            for f in self._fills(expression):
++                i, mode = f["index"], self.modes[f["index"]]
++                if mode == "plain" or (mode == "first_drop" and i in self.touched):
++                    self.values[i] = str(f["value"]); n += 1
++                self.touched.add(i)
++            return {"success": True, "result": {"filled": n}}
++        if "focused: true" in expression:
++            i = int(re.search(r"const index = (\d+);", expression).group(1))
++            self.touched.add(i)
++            return {"success": True, "result": {"focused": True}}
++        return {"success": True, "result": {}}
++
++    def type_stamped(self, task_id, *, nonce, index, text, origin, frame_id=None, ancestor=None):
++        assert origin == ORIGIN and nonce == "n0nce"
++        self.typed.append((index, len(text)))
++        mode = self.modes[index]
++        if mode == "keys_only":
++            self.values[index] = text
++        elif mode == "digits_keys":
++            self.values[index] = re.sub(r"\D", "", text)[:4] if text.isdigit() else text[:4]
++        return {"ok": True, "refused": "", "typed": len(text)}
++
++
++@pytest.fixture(autouse=True)
++def _fast(monkeypatch):
++    monkeypatch.setattr(vault, "_LADDER_SETTLE_S", 0.0)
++    monkeypatch.setattr(vault, "_LADDER_POLL_S", 0.0)
++    monkeypatch.setattr(vault, "_LADDER_HOLD_CEILING_S", 0.02)
++    monkeypatch.setattr(vault, "_LADDER_HOLD_STABLE_S", 0.0)
++
++
++FILLS = [{"index": 0, "token": "cc-number", "value": NUMBER}, {"index": 1, "token": "cc-exp", "value": "12/34"},
++         {"index": 2, "token": "cc-csc", "value": "123"}, {"index": 3, "token": "cc-name", "value": "Test User"}]
++
++
++def _run(page, backend=True, fills=FILLS, types=None, **kw):
++    be = page if backend else None
++    with patch.object(vault, "_eval_js_secret", side_effect=lambda *a, **k: page.secret(*a, **k)), \
++         patch.object(vault, "_page_backend", return_value=be):
++        out = vault._write_ladder("t", fills, nonce="n0nce", page_origin=ORIGIN, secret={"card_number": NUMBER},
++                                  selectors={0: "#n", 1: "#e"}, types=types or {}, **kw)
++    raw = json.dumps(out)
++    assert NUMBER not in raw and "4242 4242" not in raw and "Test User" not in raw
++    return out
++
++
++def test_a_plain_form_takes_the_script_write_and_types_nothing():
++    page = _Page({0: "plain", 1: "plain", 2: "plain", 3: "plain"})
++    assert _run(page) == {"success": True}
++    assert page.typed == []
++
++
++def test_a_form_that_drops_the_first_write_takes_it_after_focus_settled():
++    # ShopeePay add-card (pay.shopee.co.th, 2026-12): the first script write into an untouched field reverts.
++    page = _Page({0: "first_drop", 1: "first_drop", 2: "first_drop", 3: "first_drop"})
++    assert _run(page) == {"success": True}
++    assert page.typed == [] and all(page.values[i] for i in range(4))
++
++
++def test_a_masked_input_gets_trusted_keys_only_for_the_fields_that_need_them():
++    page = _Page({0: "keys_only", 1: "plain", 2: "keys_only", 3: "plain"})
++    assert _run(page) == {"success": True}
++    assert [i for i, _n in page.typed] == [0, 2]
++
++
++def test_an_expiry_that_only_takes_digits_gets_the_digits():
++    page = _Page({0: "plain", 1: "digits_keys", 2: "plain", 3: "plain"})
++    assert _run(page) == {"success": True}
++    assert page.typed == [(1, 5), (1, 4)]
++
++
++def test_a_field_no_rung_fills_is_reported_with_what_was_tried_and_no_value():
++    page = _Page({0: "dead", 1: "plain", 2: "plain", 3: "plain"})
++    out = _run(page)
++    assert out["success"] is False and out["error_type"] == "fill_partial" and out["filled_fields"] == 3
++    [miss] = out["not_filled"]
++    assert miss["field"] == "number" and miss["selector"] == "#n" and len(miss["tried"]) >= 3
++    assert miss["tried"][0].startswith("dom_events") and any(t.startswith("trusted_keys") for t in miss["tried"])
++    assert "infra" in out["error"] and "Do not type" in out["error"] and "no card data" in out["error"]
++
++
++def test_without_trusted_input_the_report_says_so():
++    page = _Page({0: "keys_only", 1: "plain", 2: "plain", 3: "plain"})
++    out = _run(page, backend=False)
++    assert out["error_type"] == "fill_partial"
++    assert "trusted_keys: this browser offers no trusted key input here" in out["not_filled"][0]["tried"]
++
++
++def test_passwords_are_never_typed_by_key():
++    page = _Page({0: "keys_only"})
++    out = _run(page, fills=[{"index": 0, "token": "current-password", "value": "pw-0123456789"}])
++    assert out["success"] is False and page.typed == []
++    assert "trusted_keys: not used for this kind of field" in out["not_filled"][0]["tried"]
++
++
++def test_a_refused_key_stops_that_field_and_names_why():
++    page = _Page({0: "keys_only", 1: "plain", 2: "plain", 3: "plain"})
++    page.type_stamped = lambda *a, **k: {"ok": False, "refused": "focus_lost", "typed": 3}
++    out = _run(page)
++    assert "trusted_keys: focus_lost after 3 key(s)" in out["not_filled"][0]["tried"]
++
++
++def test_the_page_leaving_the_origin_while_typing_stops_everything():
++    page = _Page({0: "keys_only", 1: "keys_only", 2: "plain", 3: "plain"})
++    calls = []
++
++    def moved(*a, **k):
++        calls.append(1)
++        return {"ok": False, "refused": "origin_changed", "typed": 0}
++    page.type_stamped = moved
++    out = _run(page)
++    assert out["error_type"] == "origin_changed" and calls == [1]
++
++
++def test_the_verify_script_reports_held_fields_by_index_only():
++    from agent.vault_login_classifier import build_fill_verify_js
++    js = build_fill_verify_js(FILLS, nonce="n", expected_origin=ORIGIN)
++    assert "held.push(f.index)" in js and "held }" in js
++
++
++def test_the_inspection_reports_a_floating_label_placed_after_the_input():
++    # ShopeePay's add-card inputs carry no id, name or autocomplete; each sits in wrappers whose only text is a
++    # <label> placed after it (the browser check's /pay-shopee runs this script on that DOM).
++    from agent.vault_login_classifier import build_inspection_js
++    js = build_inspection_js("n", [])
++    assert 'querySelectorAll("input, select, textarea").length === 1' in js and "t.length <= 40" in js
++    assert "floatLabel: targets === null" in js
++
++
++def _shopee(**over):
++    from agent.vault_login_classifier import LoginControl
++    raw = [{"index": 0, "type": "tel", "maxLength": 19, "inputMode": "numeric", "floatLabel": "Card Number", "group": 0},
++           {"index": 1, "type": "tel", "maxLength": 5, "inputMode": "numeric", "floatLabel": "Expiry Date (MM/YY)", "group": 1},
++           {"index": 2, "type": "password", "maxLength": 3, "inputMode": "numeric", "floatLabel": "CVV", "group": 1},
++           {"index": 3, "type": "text", "floatLabel": "Name on Card", "group": 0}]
++    for i, extra in over.items():
++        raw[int(i[1:])].update(extra)
++    return [LoginControl.from_dict(r) for r in raw]
++
++
++def test_a_floating_label_after_the_input_classifies_the_shopee_form():
++    from agent.vault_login_classifier import classify_checkout_controls
++    classified, _report = classify_checkout_controls(_shopee(), "payment")
++    assert {c.control.index: c.token for c in classified} == {0: "cc-number", 1: "cc-exp", 2: "cc-csc", 3: "cc-name"}
++
++
++def test_a_floating_label_saying_phone_or_promo_vetoes_the_box():
++    # The floating label counts as a label: its phone/promo words veto the box like a real label's.
++    from agent.vault_login_classifier import classify_checkout_controls
++    for words in ("Phone number", "Promo code"):
++        classified, _report = classify_checkout_controls(
++            _shopee(c0={"floatLabel": words}), "payment")
++        assert 0 not in {c.control.index for c in classified if c.token.startswith("cc-number")}, words
++
++
++def test_a_card_cvc_rendered_as_password_is_typed_but_a_login_password_never():
++    page = _Page({0: "plain", 1: "plain", 2: "keys_only", 3: "plain"})
++    assert _run(page, types={2: "password"}) == {"success": True}
++    assert [i for i, _n in page.typed] == [2]
++
++
++def test_rung_two_skips_a_select():
++    page = _Page({0: "dead"})
++    page.secret_orig = page.secret
++
++    def secret(task_id, expression, frame_id=None):
++        if "focused: true" in str(expression):
++            return {"success": True, "result": {"refused": "not_text"}}
++        return page.secret_orig(task_id, expression, frame_id)
++    page.secret = secret
++    out = _run(page, fills=[{"index": 0, "token": "cc-exp-month", "value": "12"}], types={0: "select"})
++    assert out["success"] is False and page.typed == []
++
++
++def test_the_float_label_script_reads_shopees_dom_shape():
++    """Run the inspection's floatLabel function itself (node) on ShopeePay's wrapper shape: the label after the
++    input is read; a wrapper holding a second control or a paragraph of text gives nothing."""
++    import shutil
++    import subprocess
++
++    from agent.vault_login_classifier import build_inspection_js
++    node = shutil.which("node")
++    if node is None:
++        pytest.skip("node is not available")
++    js = build_inspection_js("n", [])
++    fn = js[js.index("const floatLabel"):js.index("const dataAttrs")]
++    dom = r"""
++    class El {
++      constructor(tag, text, kids) { this.tagName = tag; this.own = text || ""; this.kids = kids || []; this.parentElement = null;
++        for (const k of this.kids) k.parentElement = this; }
++      get textContent() { return this.own + this.kids.map((k) => k.textContent).join(""); }
++      querySelectorAll() { const out = []; const walk = (n) => { for (const k of n.kids) { if (k.tagName === "INPUT") out.push(k); walk(k); } }; walk(this); return out; }
++    }
++    const input = () => new El("INPUT");
++    const shopee = input();
++    new El("DIV", "", [new El("DIV", "", [new El("DIV", "", [new El("DIV", "", [shopee]), new El("LABEL", "Card Number")]), new El("DIV")]),
++                       new El("DIV", "", [new El("DIV", "", [input()])])]);
++    const crowded = input();
++    new El("DIV", "", [new El("DIV", "", [crowded]), new El("P", "Pay securely by credit card. Your details are encrypted and never stored on our servers.")]);
++    """
++    out = subprocess.run([node, "-e", dom + fn + "process.stdout.write(JSON.stringify([floatLabel(shopee), floatLabel(crowded)]));"],
++                         capture_output=True, text=True, timeout=30)
++    assert out.returncode == 0, out.stderr
++    assert json.loads(out.stdout) == ["Card Number", ""]
+diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
+index 32381ffc..eb4dce3e 100644
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -1232,8 +1232,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+     The identifier is typed as trusted browser input: a normal input tool writes the value into
+     the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
+     password goes by the guarded JS write on its stamped control (never a keystroke, which lands
+-    wherever focus is). Both are read back. A card or address item goes by the same JS write:
+-    the login identifier is the only value ever typed.
++    wherever focus is). Both are read back. hyperhermes (hermes-vault-fill-write-ladder.patch): a card or
++    address item (and a login on a page backend) goes through the write ladder: the same JS write, again
++    after focus settled, then trusted keys through the page backend (one key per focus check), each field
++    read back; a field no method got in is reported with what was tried.
+     Pass ``with_identifier=False`` to write the password only.
+     The password is resolved server-side and never enters a result; the result reports only
+     counts and metadata.
+@@ -1706,6 +1708,257 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+     return {"success": True, "landed": landed}
+ 
+ 
++# hyperhermes (hermes-vault-fill-write-ladder.patch): a write that the page's own code drops is retried by
++# the next strategy, per field, and every field is read back before the next rung. Pages differ in how they
++# take a value: a plain or React/Vue-controlled input keeps a script write with input events (rung 1); a
++# component that re-renders on its first focus or interaction (ShopeePay's add-card form) drops that first
++# write and keeps the same write once focus has settled (rung 2); a masked or otherwise script-proof input
++# takes only trusted key input, the events a person's keys make (rung 3, through the page backend's
++# ``type_stamped`` on Camofox or CDP Input.insertText on a supervised page). The result names, per field
++# that did not take the value, every strategy tried and how it failed: counts and selectors only, never a
++# value.
++_LADDER_SETTLE_S = 0.3
++_LADDER_POLL_S = 0.05
++_LADDER_HOLD_CEILING_S = 0.6
++_LADDER_HOLD_STABLE_S = 0.15
++
++
++def _doc_eval(task_id: str, expression: str, page_origin: str, nonce: str,
++              frame: Optional[tuple[str, str]], *, values: bool) -> dict[str, Any]:
++    """Run a vault script in the page (``frame`` None) or one card frame ``(frame_id, frame_origin)``: bound to
++    that document's origin (a frame: still the direct child of ``page_origin``), isolated, two-phase when it
++    carries values. Returns ``_eval_js_secret``'s answer with the parsed result under ``parsed``."""
++    if frame is None:
++        script = _secret_script(expression, page_origin, nonce) if values else _value_free(expression)
++        res = _eval_js_secret(task_id, script)
++    else:
++        guarded = _guard_frame_ancestry(expression, page_origin)
++        script = _secret_script(guarded, frame[1], nonce, page_origin) if values else _value_free(guarded)
++        res = _eval_js_secret(task_id, script, frame_id=frame[0])
++    parsed = _parse_json_result(res.get("result")) if res.get("success") else None
++    if isinstance(parsed, str):
++        parsed = _parse_json_result(parsed)
++    return dict(res, parsed=parsed)
++
++
++_LADDER_FOCUS_JS = """(() => {
++__ORIGIN_GUARD__
++  const nonce = __NONCE__;
++  const index = __INDEX__;
++  const slot = "data-hermes-vault-slot-" + nonce;
++  let el = null;
++  (function walk(root) {
++    for (const e of root.querySelectorAll("*")) {
++      if (!el && e.getAttribute(slot) === String(index)) el = e;
++      if (e.shadowRoot) walk(e.shadowRoot);
++    }
++  })(document);
++  if (!el) return { __proto__: null, refused: "not_found" };
++  // Only a text-like input: a click would toggle a checkbox or open a select's or date picker's popup.
++  const textLike = el.tagName === "TEXTAREA" || (el.tagName === "INPUT"
++    && ["text", "tel", "number", "password", "search", "email", ""].includes(el.type));
++  if (!textLike) return { __proto__: null, refused: "not_text" };
++  try { el.focus(); el.click(); } catch (e) { /* a detached node */ }
++  return { __proto__: null, focused: true };
++})()"""
++
++
++def _ladder_focus_js(nonce: str, index: int, expected_origin: str) -> str:
++    """Value-free: focus (and click, as a person would) one stamped control so a component that re-renders on
++    its first focus has done so before the value is written again."""
++    from agent.vault_login_classifier import _guarded
++    return (_guarded(_LADDER_FOCUS_JS, expected_origin).replace("__NONCE__", json.dumps(nonce))
++            .replace("__INDEX__", json.dumps(int(index))))
++
++
++def _held_now(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origin: str,
++              frame: Optional[tuple[str, str]], filled_before: int = 0) -> set[int] | dict[str, Any]:
++    """Poll the fields until every one holds its value for a short stable window, or the ceiling passes;
++    the stamp indexes of the fields that hold it at the end, or a refusal (the document moved)."""
++    from agent.vault_login_classifier import build_fill_verify_js
++
++    origin = page_origin if frame is None else frame[1]
++    started = time.monotonic()
++    stable_since: Optional[float] = None
++    held: set[int] = set()
++    while True:
++        time.sleep(_LADDER_POLL_S)
++        res = _doc_eval(task_id, build_fill_verify_js(fills, nonce=nonce, expected_origin=origin, unstamp=False),
++                        page_origin, nonce, frame, values=True)
++        moved = _channel_refusal(res)
++        if moved is not None:
++            return dict(moved, filled_fields=filled_before)
++        parsed = res.get("parsed")
++        if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
++            return {"success": False, "error_type": "origin_changed", "filled_fields": filled_before,
++                    "error": (f"The page left the bound origin ({origin}) during the fill "
++                              f"(now on {parsed.get('found') or 'unknown'}). Nothing further was written.")}
++        if not isinstance(parsed, dict) or parsed.get("refused"):
++            return {"success": False, "error_type": "fill_unverified", "filled_fields": filled_before,
++                    "error": "The page could not be read back; treating the fill as failed."}
++        held = {int(i) for i in (parsed.get("held") or []) if isinstance(i, int)}
++        if "held" not in parsed:  # a read-back without the per-field list: all or nothing by its count
++            held = {f["index"] for f in fills} if int(parsed.get("landed", 0) or 0) == len(fills) else set()
++        now = time.monotonic()
++        if len(held) == len(fills):
++            stable_since = now if stable_since is None else stable_since
++            if now - stable_since >= _LADDER_HOLD_STABLE_S:
++                return held
++        else:
++            stable_since = None
++        if now - started >= _LADDER_HOLD_CEILING_S:
++            return held
++
++
++def _key_variants(f: dict[str, Any]) -> list[str]:
++    """What to type for a field, in order: the value, then (expiry, number) its digits alone, the form a mask
++    that inserts its own separators or a maxlength too short for them takes."""
++    value = str(f["value"])
++    out = [value]
++    if f.get("token") in ("cc-exp", "cc-number", "cc-number-part"):
++        digits = "".join(ch for ch in value if ch.isdigit())
++        if digits and digits != value:
++            out.append(digits)
++    return out
++
++
++# Tokens never typed by key: a keystroke lands wherever focus is when the browser processes it.
++_NEVER_TYPED = ("current-password", "new-password")
++
++
++def _write_ladder(task_id: str, fills: list[dict[str, Any]], *, nonce: str, page_origin: str, secret: dict,
++                  frame: Optional[tuple[str, str]] = None, selectors: Optional[dict[int, str]] = None,
++                  types: Optional[dict[int, str]] = None, filled_before: int = 0) -> dict[str, Any]:
++    """Write ``fills`` into one document (the page, or the card frame ``frame``) strategy by strategy, keeping
++    each field that holds its value and retrying only the others. ``{"success": True}`` once every field holds
++    it (the caller's ``_read_back`` then checks it stays), else a refusal naming, per field, what was tried.
++
++    Rungs: ``dom_events`` (the guarded script write: native setter, input/change events, blur), then
++    ``dom_events_settled`` (focus, let the page settle, write that field again), then ``trusted_keys``
++    (text inputs other than passwords, through the page backend's ``type_stamped``, which re-checks origin,
++    stamp and focus before every key; the digits alone for an expiry or number the plain value did not
++    fit)."""
++    from agent.vault_login_classifier import build_fill_js
++    from agent.vault_store import scrub_secret_from_text
++
++    origin = page_origin if frame is None else frame[1]
++    selectors = selectors or {}
++    types = types or {}
++    tried: dict[int, list[str]] = {f["index"]: [] for f in fills}
++
++    def refusal_of(res: dict[str, Any]) -> Optional[dict[str, Any]]:
++        moved = _channel_refusal(res)
++        if moved is not None:
++            return dict(moved, filled_fields=filled_before)
++        if not res.get("success"):
++            out = {"success": False, "filled_fields": filled_before,
++                   "error": scrub_secret_from_text(str(res.get("error") or "fill failed"), secret)}
++            if res.get("error_type"):
++                out["error_type"] = res["error_type"]
++            return out
++        parsed = res.get("parsed")
++        if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
++            where = page_origin if frame is None else f"the {frame[1]} card frame in {page_origin}"
++            return {"success": False, "error_type": "origin_changed", "filled_fields": filled_before,
++                    "error": (f"Refused: {where} moved to another origin before the fill could run "
++                              f"(now on {parsed.get('found') or 'unknown'}). "
++                              + ("Nothing was written." if not filled_before else
++                                 "Fields written before this point stay filled."))}
++        return _write_refusal(parsed, filled_before)
++
++    def script_write(subset: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
++        return refusal_of(_doc_eval(task_id, build_fill_js(subset, expected_origin=origin, nonce=nonce),
++                                    page_origin, nonce, frame, values=True))
++
++    # Rung 1: every field at once by script.
++    refused = script_write(fills)
++    if refused is not None:
++        return refused
++    held = _held_now(task_id, fills, nonce, page_origin, frame, filled_before)
++    if isinstance(held, dict):
++        return held
++    missing = [f for f in fills if f["index"] not in held]
++    for f in missing:
++        tried[f["index"]].append("dom_events: the page did not keep the value")
++
++    # Rung 2: per field, focus it, let the page settle (a component that re-renders on first focus drops a
++    # write made before), then the same script write again.
++    if missing:
++        for f in missing:
++            res = _doc_eval(task_id, _ladder_focus_js(nonce, f["index"], origin), page_origin, nonce, frame, values=False)
++            if isinstance(res.get("parsed"), dict) and res["parsed"].get("refused") == "not_text":
++                continue  # a select/checkbox: rung 1 is its only write
++            refused = refusal_of(res)
++            if refused is not None:
++                return refused
++            time.sleep(_LADDER_SETTLE_S)
++            refused = script_write([f])
++            if refused is not None:
++                return refused
++        held = _held_now(task_id, fills, nonce, page_origin, frame, filled_before)
++        if isinstance(held, dict):
++            return held
++        missing = [f for f in fills if f["index"] not in held]
++        for f in missing:
++            tried[f["index"]].append("dom_events_settled: the page did not keep the value")
++
++    # Rung 3: trusted key input, field by field.
++    if missing:
++        page = _page_backend(task_id)
++        type_stamped = getattr(page, "type_stamped", None) if page is not None else None
++        for f in missing:
++            # A login password never goes by key; a card field rendered as type=password (a CVC) does.
++            if f.get("token") in _NEVER_TYPED or types.get(f["index"]) in ("select", "checkbox", "radio") \
++                    or (types.get(f["index"]) == "password" and not str(f.get("token") or "").startswith("cc-")):
++                tried[f["index"]].append("trusted_keys: not used for this kind of field")
++                continue
++            if type_stamped is None:
++                tried[f["index"]].append("trusted_keys: this browser offers no trusted key input here")
++                continue
++            for variant in _key_variants(f):
++                try:
++                    typed = type_stamped(task_id, nonce=nonce, index=f["index"], text=variant, origin=origin,
++                                         frame_id=frame[0] if frame else None,
++                                         ancestor=page_origin if frame else None)
++                except Exception as exc:  # health: allow BLE001 -- transport text never carries the value
++                    logger.debug("vault fill: trusted typing unavailable (%s)", type(exc).__name__)
++                    tried[f["index"]].append("trusted_keys: the browser refused trusted input")
++                    break
++                if not typed.get("ok"):
++                    why = re.sub(r"[^a-z_]", "", str(typed.get("refused") or "refused"))[:40] or "refused"
++                    if why == "origin_changed":
++                        return {"success": False, "error_type": "origin_changed", "filled_fields": filled_before,
++                                "error": (f"Refused: the page left {origin} while the value was being typed. "
++                                          "Nothing further was typed.")}
++                    tried[f["index"]].append(f"trusted_keys: {why} after {int(typed.get('typed') or 0)} key(s)")
++                    break
++                one = _held_now(task_id, [f], nonce, page_origin, frame, filled_before)
++                if isinstance(one, dict):
++                    return one
++                if f["index"] in one:
++                    break
++                tried[f["index"]].append("trusted_keys: the page did not keep the typed value"
++                                         + (" (digits only)" if variant != str(f["value"]) else ""))
++        held = _held_now(task_id, fills, nonce, page_origin, frame, filled_before)
++        if isinstance(held, dict):
++            return held
++        missing = [f for f in fills if f["index"] not in held]
++
++    if not missing:
++        return {"success": True}
++    where = "page" if frame is None else frame[1]
++    report = [{"field": _TOKEN_FIELD.get(str(f.get("token") or ""), str(f.get("token") or "")), "where": where,
++               "selector": selectors.get(f["index"], ""), "tried": tried[f["index"]]} for f in missing]
++    kept = len(fills) - len(missing)
++    return {"success": False, "error_type": "fill_not_written" if not kept else "fill_partial",
++            "filled_fields": filled_before + kept, "not_filled": report[:12],
++            "error": (f"{len(missing)} of {len(fills)} field(s) did not take the value with any write strategy "
++                      "(`not_filled` lists each with what was tried). Do not type or paste card data yourself and "
++                      "do not rewrite the page's inputs. Tell the user the vault could not fill this form, quote "
++                      "error_type and not_filled (they hold no card data) so it can be reported to infra and fixed, "
++                      "and let the user enter the card themselves meanwhile.")}
++
++
+ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+                   targets: Optional[list[dict[str, str]]] = None
+                   ) -> tuple[list[dict[str, Any]], list[Any], dict[int, str], list[Any]] | dict[str, Any]:
+@@ -1796,20 +2049,45 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+         return (c.get("where") == "page" or c.get("where") in PAYMENT_FRAME_ORIGINS or c.get("where") == where
+                 or (where != "page" and where not in PAYMENT_FRAME_ORIGINS))
+ 
++    # hyperhermes (hermes-vault-fill-write-ladder.patch): naming an input the vault itself detects as that field
++    # is a no-op: the target is dropped and the vault routes exactly as if nothing were named (a kept target
++    # would outrank the vault's own choice, e.g. steer the number into a look-alike frame). Naming another input
++    # for a field the vault found is merged the same way and listed in ``fields_ignored``: the vault's own input
++    # is used, never a refusal that writes nothing. Only a relabel (the vault's number named as the cvc) is
++    # still refused.
++    ignored: list[dict[str, Any]] = []
++    agreed: list[dict[str, Any]] = []
+     for r in target_reports:
+         if r.get("status") != "ok":
+             continue
+         family = _family(r.get("token"))
+         own = next((c for c in found if c.get("where") == r.get("where") and c.get("fid") == r.get("fid")
+                     and c.get("index") == r.get("index")), None)
+-        if own is not None and own.get("detected") and _family(own.get("detected")) != family:
++        if own is not None and own.get("detected") and (_family(own.get("detected")) != family
++                                                         or (own.get("detected") == "cc-number-part"
++                                                             and r.get("token") == "cc-number")):
+             r["status"] = "vault_detects_this_as_" + _TOKEN_FIELD.get(own["detected"], own["detected"])
+             continue
++        if own is not None and own.get("detected") and _family(own.get("detected")) == family:
++            r["status"] = "vault_found_it"
++            agreed.append({"field": _TOKEN_FIELD.get(r.get("token"), r.get("token")), "where": r.get("where")})
++            continue
+         other = next((c for c in found if c.get("detected") and _family(c.get("detected")) == family
+-                      and _counts_against(c, r)), None)
++                      and _counts_against(c, r) and c is not own), None)
+         if other is not None:
+-            r["status"] = "page_already_has_this_field"
+-            r["page_field"] = {k: other.get(k) for k in ("where", "selector")}
++            r["status"] = "vault_uses_its_own"
++            ignored.append({"field": _TOKEN_FIELD.get(r.get("token"), r.get("token")), "where": r.get("where"),
++                            "vault_uses": {k: other.get(k) for k in ("where", "selector")}})
++    merged = ("ok", "vault_uses_its_own", "vault_found_it")
++    if (ignored or agreed) and not [r for r in target_reports if r.get("status") not in merged] and not missing:
++        dropped = {(i["field"], "" if i["where"] == "page" else i["where"]) for i in ignored + agreed}
++        kept = [t for t in targets if (_TOKEN_FIELD.get(t["token"], t["token"]), t.get("frame") or "") not in dropped]
++        again = _inspect_page(task_id, kind, nonce, page_origin, kept)
++        if isinstance(again, dict):
++            return again
++        out_tuple = _Inspected(again)
++        out_tuple.ignored = tuple(ignored) + tuple(getattr(again, "ignored", ()))
++        return out_tuple
+     bad = [r for r in target_reports if r.get("status") != "ok"]
+     oks = [(r.get("token"), r.get("where")) for r in target_reports if r.get("status") == "ok"]
+     dupes = sorted({tok for tok, _ in oks if [t for t, _ in oks].count(tok) > 1})
+@@ -1823,10 +2101,10 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+                           "be a CSS selector (or a snapshot ref) matching exactly one visible, enabled text input "
+                           "(a <select> only for exp_month/exp_year) on the page or in a frame embedded directly "
+                           "in it (give that frame's origin as frame), look like a card field (not a search, notes, contact, address "
+-                          "or coupon box) a person can see, and name only fields the vault did not find itself "
+-                          "(page_already_has_this_field: drop that one from fields; vault_detects_this_as_<field>: that input is "
+-                          "already the vault's <field>). Fix them from `targets` and `candidates`, "
+-                          "then call fill again; after two more failures ask the user to enter the card.")}
++                          "or coupon box) a person can see, and not an input the vault takes as another field "
++                          "(vault_detects_this_as_<field>: that input is already the vault's <field>). Fix them from "
++                          "`targets` and `candidates`, then call fill again; after two more failures ask the user to "
++                          "enter the card.")}
+     frame_controls = [control for *_, controls in frame_targets for control in controls]
+     if kind == "payment" and not any(control.token in ("cc-number", "cc-number-part")
+                                      for control in classified + frame_controls):
+@@ -1848,7 +2126,13 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+         return out
+     if not classified and not frame_targets:
+         return {"success": False, "error": f"No {kind} form fields were found on the current page."}
+-    return raw_controls, classified, type_by_index, frame_targets
++    return _Inspected((raw_controls, classified, type_by_index, frame_targets))
++
++
++class _Inspected(tuple):
++    """An inspection's ``(raw_controls, classified, type_by_index, frame_targets)``; ``ignored`` lists the agent's
++    fields the vault replaced by its own input for the same field."""
++    ignored: tuple = ()
+ 
+ 
+ # The model-facing field names of a fill's ``fields`` and the autocomplete tokens they stand for.
+@@ -2165,6 +2449,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     if isinstance(inspected, dict):
+         return json.dumps(inspected)
+     raw_controls, classified, type_by_index, frame_targets = inspected
++    fields_ignored = list(getattr(inspected, "ignored", []))
+     if consented_frames is not None and set(_receiving_frames(classified, frame_targets)) - set(consented_frames):
+         return json.dumps({"success": False, "error_type": "frames_changed",
+                            "error": ("The checkout's payment processor frames changed after you confirmed. Nothing "
+@@ -2227,30 +2512,46 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     # inspection stamped (no plugin page backend in front of it).
+     trusted = (bool(callable(insert_text)) and page_backend is None
+                and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
+-    # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
++    # Only a login's identifier is typed over CDP: Input.insertText lands wherever focus is when the browser
+     # processes it, and a frame inside a closed shadow root (which no page script can see) can take
+-    # focus after the check. The password, card and address values go by the guarded JS write,
+-    # which addresses the stamped control itself; an address is bound to its site like a card.
++    # focus after the check. The password, card and address values go by the write ladder below: the
++    # guarded JS write on the stamped control first; trusted keys only through a page backend that checks
++    # focus before every single key (hermes-vault-fill-write-ladder.patch), never for a password.
+     type_fills = [f for f in fills
+                   if f["index"] in type_by_index
+                   and type_by_index[f["index"]] not in ("select", "checkbox", "radio")
+                   and meta.kind == "login" and f.get("token") not in ("current-password", "new-password")]
+     js_fills = [f for f in fills if f not in type_fills]
+ 
++    # hyperhermes (hermes-vault-fill-write-ladder.patch): every other fill (cards, addresses, a login on a page
++    # backend) goes through the write ladder: script write, the same after focus settled, then trusted keys
++    # (the page backend's type_stamped; on a supervised page without frames, the trusted typing below), each
++    # field read back before the next rung. A field no rung gets in is reported with what was tried.
++    # Trusted keys come only from a page backend whose route types ONE key per focus check (Camofox's
++    # vault-type); the CDP typer inserts a whole value at once, so card and address values stay off it.
++    selectors = {c.control.index: c.control.selector for c in classified if getattr(c.control, "selector", "")}
++
+     if trusted and type_fills:
+         typed = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
+                                      page_origin, nonce, secret)
+         if not typed.get("ok"):
+             return json.dumps({k: v for k, v in typed.items() if k != "ok"})
+     elif fills:
+-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret)
++        written = _write_ladder(effective_task_id, fills, page_origin=page_origin, nonce=nonce, secret=secret,
++                                selectors=selectors, types=type_by_index)
+         if not written.get("success"):
+             return json.dumps(written)
+     # Card frames after the page: each write bound to its frame's origin and re-checking its ancestry.
+-    for frame_fill in frame_fills:
+-        refused = _frame_write(effective_task_id, frame_fill, page_origin, secret, len(fills))
+-        if refused is not None:
+-            return json.dumps(refused)
++    done = len(fills)
++    for frame_id, frame_origin, frame_nonce, selected in frame_fills:
++        frame_controls = [c.control for fid, _o, _n, controls in frame_targets if fid == frame_id for c in controls]
++        written = _write_ladder(effective_task_id, selected, page_origin=page_origin, nonce=frame_nonce,
++                                secret=secret, frame=(frame_id, frame_origin),
++                                selectors={c.index: c.selector for c in frame_controls if c.selector},
++                                types={c.index: c.type for c in frame_controls}, filled_before=done)
++        if not written.get("success"):
++            return json.dumps(written)
++        done += len(selected)
+ 
+     landed = 0
+     if fills:
+@@ -2274,8 +2575,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     if meta.kind != "login":
+         # which controls were targeted, never the values
+         out["fields"] = sorted({f["token"] for f in fills} | {f["token"] for *_, sel in frame_fills for f in sel})
+-        if targets:
++        if targets and len(fields_ignored) < len(targets):
+             out["targeted"] = True
++        if fields_ignored:
++            out["fields_ignored"] = fields_ignored[:8]
+         if frame_fills:
+             out["frames"] = sorted({frame_origin for _, frame_origin, _, _ in frame_fills})
+     return json.dumps(out)
+@@ -2419,7 +2722,10 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
+         "payment_declined. A card fill that finds no card field (no_payment_fields) lists the inputs it saw: "
+         "if you can tell which take the card, call fill again with fields={number, expiry or exp_month/exp_year, "
+-        "cvc, name} as CSS selectors or snapshot refs (per field {selector, frame: <frame origin>} for an iframe)."
++        "cvc, name} as CSS selectors or snapshot refs (per field {selector, frame: <frame origin>} for an iframe). "
++        "A fill tries several write methods per field (script, then trusted key input) and checks each; if a field "
++        "still does not take the card (fill_not_written / fill_partial with not_filled), never type, paste or "
++        "script card data yourself: tell the user and quote the result for infra."
+     ),
+     "parameters": {
+         "type": "object",
+@@ -2433,7 +2739,8 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+                 "fill of a card only, when the vault did not recognise the card inputs: which input takes what. "
+                 "Keys number, expiry (MM/YY in one input), exp_month, exp_year, cvc, name; each a CSS selector, a "
+                 "snapshot ref like @e12, or {selector, frame} with frame the origin of the iframe holding it. "
+-                "Only the fields you name are taken from you; the rest are still detected.")},
++                "Only the fields you name are taken from you; the rest are still detected. Naming an input the vault "
++                "found itself is fine; for a field the vault found elsewhere it keeps its own (fields_ignored).")},
+             "target": {"type": "string", "enum": ["browser", "preview"],
+                        "description": "fill / create_login / save_login / enter_code: 'preview' = the Desktop in-app browser "
+                                       "page beside the chat, 'browser' = the managed automation browser."},
