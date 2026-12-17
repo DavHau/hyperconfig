@@ -26,6 +26,11 @@
 #    reveals a login's name and password, never a card; a child of it,
 #    alice's uid and root are refused; every reveal is audited without a
 #    value;
+#  - owner pre-approvals (hermes-vault-preapprove): root only; alice's uid
+#    cannot read, plant or take one; the gateway's main process takes a
+#    matching one once (look-alike site, total over the limit, a login:
+#    nothing), audited, the owner told through hermes-notify (a stand-in);
+#    a revoked one is gone;
 #  - the gateway (and dashboard) units run with no core dumps.
 { pkgs, self }:
 let
@@ -77,6 +82,10 @@ pkgs.testers.runNixOSTest {
           ExecStart = "${pkgs.python3}/bin/python3 ${./owner.py}";
           DynamicUser = true;
         };
+        # hermes-notify's stand-in: the owner's notice of a used pre-approval
+        hermes-vault-preapprove-notify.environment.HERMES_PREAPPROVE_NOTIFY = "${pkgs.writeShellScript "notify-standin" ''
+          { echo "$*"; ${pkgs.coreutils}/bin/cat; echo; } >> /run/preapprove-notices
+        ''}";
         hermes-agent-bob.serviceConfig = {
           Type = lib.mkForce "oneshot";
           ExecStart = lib.mkForce "${pkgs.coreutils}/bin/true";
@@ -214,6 +223,52 @@ pkgs.testers.runNixOSTest {
           assert out.startswith("child ") and "values go only to the agent's gateway" in out, out
           journal = machine.succeed("journalctl -u hermes-vault-alice -o cat")
           assert f"resolve {card} kind=payment label=Nomad?card home=home unit=hermes-agent-alice.service" in journal, journal
+          assert "4111111111111111" not in machine.succeed("journalctl -o cat")
+
+      with subtest("owner pre-approval: root only, out of alice's reach, used once by the fill process"):
+          machine.fail("runuser -u alice -- hermes-vault-preapprove alice --site shop.example --ttl 1h --any-total --reason 'x y z'")
+          pa = machine.succeed(
+              f"hermes-vault-preapprove alice --site shop.example --ttl 1h --max-total 50 --currency EUR "
+              f"--card {card} --reason 'order 42: test' --by infra").strip()
+          assert pa.startswith("pa_"), pa
+          # refused: a public suffix (also a hosting platform's), a ttl over 24 h, no total decision
+          for bad in ("--site co.th --ttl 1h --any-total", "--site github.io --ttl 1h --any-total",
+                      "--site myshopify.com --ttl 1h --any-total", "--site shop.example --ttl 25h --any-total",
+                      "--site shop.example --ttl 1h"):
+              machine.fail(f"hermes-vault-preapprove alice {bad} --reason 'order 42: test'")
+          # alice can neither see nor plant nor remove one
+          machine.fail("runuser -u alice -- ls ${state}/preapproval/pending")
+          machine.fail(f"runuser -u alice -- cat ${state}/preapproval/pending/{pa}.json")
+          machine.fail("runuser -u alice -- touch ${state}/preapproval/pending/pa_000000000000.json")
+          # from a shell (another process than the gateway's) the consume is refused, nothing used
+          raw = agent("alice", "raw", "/run/hermes-vault/alice.sock", json.dumps(
+              {"op": "preapproval_consume", "home": "${aliceHome}", "item_id": card,
+               "origin": "https://shop.example", "amount": "€ 10.00"}))
+          assert raw["ok"] is False and "values go only to the agent's gateway" in raw["error"], raw
+          machine.succeed(f"test -f ${state}/preapproval/pending/{pa}.json")
+          # no match: a look-alike site, a total over the limit, a login instead of the card
+          assert fill(f"preapproval:{card}:https|//shop.example.evil.test:€10.00", "${aliceHome}") == "none"
+          assert fill(f"preapproval:{card}:https|//pay.shop.example:€60.00", "${aliceHome}") == "none"
+          assert fill(f"preapproval:{login}:https|//pay.shop.example:€10.00", "${aliceHome}") == "none"
+          # the match: taken once, with the note; a replay gets nothing
+          out = fill(f"preapproval:{card}:https|//pay.shop.example:€10.00", "${aliceHome}")
+          assert out == f"taken confirmed by owner pre-approval {pa} (set by infra: order 42: test)", out
+          assert fill(f"preapproval:{card}:https|//pay.shop.example:€10.00", "${aliceHome}") == "none"
+          journal = machine.succeed("journalctl -u hermes-vault-alice -o cat")
+          assert f"preapproval-consume {pa} agent=alice store=home item={card} origin=https://pay.shop.example" in journal, journal
+          assert "reason=origin" in journal and "reason=total-over-limit" in journal and "reason=kind" in journal
+          assert f"preapproval-create {pa} agent=alice" in machine.succeed("journalctl -t hermes-vault-preapprove -o cat")
+          # the owner is told (hermes-notify stand-in), the outbox emptied
+          machine.wait_until_succeeds("test -s /run/preapprove-notices", timeout=60)
+          notice = machine.succeed("cat /run/preapprove-notices")
+          assert "alice --new --title Card pre-approval used: pay.shop.example --from vault" in notice and pa in notice, notice
+          machine.wait_until_succeeds(f"! test -e ${state}/preapproval/outbox/{pa}.json", timeout=30)
+          listing = machine.succeed("hermes-vault-preapprove list alice")
+          assert f"{pa}\talice\thome\tused" in listing, listing
+          # a revoked one is gone (expiry: the unit tests)
+          pb = machine.succeed("hermes-vault-preapprove alice --site shop.example --ttl 1h --any-total --reason 'order 43: test'").strip()
+          machine.succeed(f"hermes-vault-preapprove revoke alice {pb}")
+          assert fill(f"preapproval:{card}:https|//shop.example:", "${aliceHome}") == "none"
           assert "4111111111111111" not in machine.succeed("journalctl -o cat")
 
       with subtest("quotas and deadlines: an oversized legacy record is not imported, a slow client is cut off"):

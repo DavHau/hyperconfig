@@ -744,6 +744,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/vault-broker.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault-cli.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault-migrate.py — - <- hyperhermes/modules/core/vault-broker.nix
+- hyperhermes/modules/core/vault-preapprove-cli.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_items.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/software/SKILL.md — Get a program or library this host lacks, without root. Use whenever a command is not found, a task needs a tool, compil <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/flake-registry.nix — The global flake registry (NixOS/flake-registry) as a store file, for nix.settings.flake-registry: <- hyperhermes/modules/core/software.nix

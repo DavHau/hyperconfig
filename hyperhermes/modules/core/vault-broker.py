@@ -13,6 +13,9 @@ Who may do what (SO_PEERCRED, checked on every request, never the socket's mode)
     (or another unit the host names in BROKER_FILL_UNITS), checked against systemd's MainPID per
     request, and the connecting process pinned with a pidfd so a recycled pid cannot pass. A
     terminal command, a script, a kernel, a cron worker is another process and is refused.
+  - preapproval_consume (an owner pre-approval root recorded with hermes-vault-preapprove, in place of a
+    card fill's confirmation): only the fill's process, like resolve_secret; matched and used up here
+    (agent/vault_preapproval.py), never created or listed through this socket.
   - no operation returns the key or exports the store.
   - owner_list, owner_reveal, owner_remove (the owner's vault page, ../vault-request/owner.py):
     only the main process of BROKER_OWNER_UNIT (a unit of its own with a dynamic uid, behind the
@@ -74,6 +77,7 @@ from agent.vault_store import VaultError, VaultStore  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vault_items  # noqa: E402
+from agent import vault_preapproval  # noqa: E402  (hermes-vault-owner-preapproval.patch)
 
 
 class Refused(Exception):
@@ -312,6 +316,29 @@ def handle(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
         take_resolve(meta.kind)
         log(f"resolve {vault_items.safe(item_id)} kind={vault_items.safe(meta.kind)} label={vault_items.safe(meta.label)} home={key} unit={unit}")
         return store.resolve_secret(item_id)
+    if op == "preapproval_consume":
+        # An owner pre-approval in place of the card fill's confirmation (agent/vault_preapproval.py,
+        # ./vault-preapprove-cli.py): only
+        # the process that fills may take one, for an item of this store, matched here (the item's kind
+        # and label are the store's, not the caller's).
+        item_id = str(req.get("item_id", ""))
+        unit = filling_unit(conn, pid)
+        meta = store.get_meta(item_id)
+        if meta is None:
+            raise Refused(f"no vault item with id {item_id!r}")
+        frames = req.get("frames") if isinstance(req.get("frames"), list) else []
+        unknown = req.get("unknown_frames") if isinstance(req.get("unknown_frames"), list) else []
+        amount = req.get("amount")
+        rec = vault_preapproval.consume(
+            STATE / "preapproval", agent=AGENT, store=key, item_id=item_id, label=meta.label, kind=meta.kind,
+            # one past the matcher's cap, so a longer list is refused there, never cut to a passing one
+            origin=str(req.get("origin") or "")[:300], frames=[str(f)[:300] for f in frames[:17]],
+            unknown_frames=[str(f)[:300] for f in unknown[:17]],
+            amount=str(amount)[:40] if isinstance(amount, str) else None,
+            targeted=bool(req.get("targeted")), log=lambda m: log(f"{m} unit={unit}", 5))
+        if rec is None:
+            return None
+        return {"id": rec["id"], "note": vault_preapproval.note(rec)}
     raise Refused("unknown operation")
 
 

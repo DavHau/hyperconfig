@@ -43,6 +43,10 @@
 # for the store's home, a server of the caller's own uid is refused, an
 # unreachable broker fails closed (no local vault minted). The broker
 # itself: ../vault-broker.
+# Owner pre-approval (hermes-vault-owner-preapproval.patch): the matcher
+# (origin and look-alikes, total and currency, card, agent, profile, frames,
+# expiry), single use under concurrent fills, and the fill taking one in place
+# of the prompt (noted in the result; the total-changed guard still applies).
 # Runs in upstream's tests/ tree with every patch's test hunks (../patch-tests.nix).
 {
   pkgs,
@@ -67,5 +71,6 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/agent/test_vault_fill_scripts.py"
     "tests/agent/test_vault_redaction_no_oracle.py"
     "tests/agent/test_vault_broker_client.py"
+    "tests/agent/test_vault_owner_preapproval.py"
   ];
 }

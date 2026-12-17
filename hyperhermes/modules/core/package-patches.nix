@@ -68,6 +68,10 @@
     # focus settled, trusted keys via the page backend), a field that takes none is reported with what was
     # tried; naming a field the vault detected itself is accepted (merged), not refused.
     ./patches/hermes-vault-fill-write-ladder.patch
+    # After it: a root-only owner pre-approval (vault-broker.nix,
+    # hermes-vault-preapprove) stands in for one card fill's confirmation,
+    # matched and used up by the agent's vault broker.
+    ./patches/hermes-vault-owner-preapproval.patch
     # After the env-base-url patch (uses its anthropic_env_base_url): an
     # auxiliary call (compaction's main-model fallback, the auto route)
     # reaches the TeamClaude gateway the credential is paired with.

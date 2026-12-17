@@ -239,6 +239,57 @@ short of a terminal on the host. Two ways in now:
   store (a missing store lists as empty), drops root's `HERMES_*` variables,
   and prints agent-written fields without control bytes.
 
+## Owner pre-approval of one card fill
+
+A card fill waits for the owner's confirmation in their app. When the
+owner says "go, confirm it without me" for one purchase to someone with
+root on the host, root records that go:
+`hermes-vault-preapprove <agent> [--profile P] --site <domain|https://origin>
+--ttl <=24h --reason TEXT (--max-total N --currency C | --any-total)
+[--card ID|LABEL] [--frame https://origin] [--allow-agent-fields]`, plus
+`list`, `revoke` (`modules/core/vault-preapprove-cli.py`). A site that is a
+public suffix per the Public Suffix List (incl. its PRIVATE section:
+`myshopify.com`, `github.io`, where anyone gets a subdomain) is refused;
+a domain covers every host under it, so prefer the checkout's exact
+origin. Root works in the broker-owned directory through directory fds
+only (no link followed).
+
+- Store: `/var/lib/private/hermes-vault/<agent>/preapproval/pending/`,
+  owned by the broker's dynamic user under root's 0700 parent: the agent's
+  uid can't read, plant or remove one. No tool, no broker op creates one.
+- Use: browser_vault's card fill asks the broker (`preapproval_consume`,
+  the fill process only, like `resolve_secret`) before prompting
+  (`patches/hermes-vault-owner-preapproval.patch`). The broker matches
+  (`agent/vault_preapproval.py`): its own agent and home/profile, a card,
+  the named card's id, https page origin equal to the approved origin or
+  under the approved registrable domain, card frames known processors /
+  under the site / listed, no agent-chosen fields unless allowed, page
+  total (the prompt's `_page_amount`) in the currency and <= the limit
+  (`$`/`¥` or no total never match a limit), not expired. The first match
+  is renamed to `used/` (atomic: one fill only) and returned; the fill
+  then goes on with the later `amount_changed`/`frames_changed` guards as
+  before. The tool result carries `owner_preapproval: confirmed by owner
+  pre-approval <id> (set by <who>: <reason>)`. No match or a broker error:
+  the normal prompt.
+- The total is page text the agent's own browser tools can change, so a
+  limit narrows an honest fill, it does not bound a hostile agent; the
+  site, the card, single use and the ttl are the real bounds (a capped or
+  single-use virtual card bounds the amount at the issuer).
+- Audit: create/revoke/notice `journalctl -t hermes-vault-preapprove`;
+  consume, no-match (with reason) and expire `journalctl -u
+  hermes-vault-<agent>`. Each use is told to the owner through a new chat
+  session of the agent (`hermes-notify --new`, titled by root "Card
+  pre-approval used: <host>", the message verbatim in the session's history
+  whatever the model answers) by `hermes-vault-preapprove-notify` (path
+  unit per agent on `outbox/`, hourly retry and expiry sweep; a notice the
+  broker staged but never published is published once its record is used).
+- Review (independent, request-changes, then fixed): PSL-backed site check
+  (was a short heuristic), explicit `--any-total`, the total's weakness
+  stated in the CLI/doc/notice, fd-only CLI writes, crash-safe outbox,
+  tolerant expiry parse, no frame-list truncation, notifier sandboxing,
+  a root-written notice title. Kept: the notice goes through the agent's
+  session (Dave's app lists it; no model-free push path exists today).
+
 Deploying a broker change restarts only the broker
 (`stopIfChanged = false`): stopped and started, the switch would also stop
 its socket and every unit requiring it (the agent's gateway and

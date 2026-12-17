@@ -38,6 +38,17 @@
 #     and password, of a card its brand and last 4 digits only, and writes
 #     the owner page's audit line (journalctl -t hermes-vault-<agent>
 #     _UID=0).
+#   - `hermes-vault-preapprove <agent> --site S --ttl T --reason R
+#     [--max-total N --currency C] [--card ID|LABEL]` (./vault-preapprove-cli.py),
+#     root only: the owner's explicit go for ONE card fill, recorded in the
+#     broker's state (agent's uid: no access). The broker's
+#     preapproval_consume (fill process only) matches site, card, total,
+#     frames and expiry and uses it up in place of the in-app confirmation
+#     (patches/hermes-vault-owner-preapproval.patch); `list`, `revoke`.
+#     Audit: journalctl -t hermes-vault-preapprove, -u hermes-vault-<agent>;
+#     hermes-vault-preapprove-notify (path unit per agent, hourly timer)
+#     tells each use to the agent's owner (hermes-notify --new), sweeps
+#     expired ones.
 #   - the owner's vault page (../vault-request/owner.nix) gets owner_list,
 #     owner_reveal, owner_remove from the broker, for its own unit's main
 #     process only (BROKER_OWNER_UNIT), never for the agent's uid.
@@ -69,6 +80,7 @@ let
       ./vault-broker.py
       ./vault_items.py
       ./vault-cli.py
+      ./vault-preapprove-cli.py
     ];
   };
   # Root's look into an agent's vault (./vault-cli.py): the broker's own
@@ -79,6 +91,16 @@ let
       exit 77
     fi
     exec ${python} ${src}/vault-cli.py "$@"
+  '';
+  # Root's owner pre-approval of one card fill (./vault-preapprove-cli.py).
+  preapproveCli = pkgs.writeShellScriptBin "hermes-vault-preapprove" ''
+    if [ "$(${pkgs.coreutils}/bin/id -u)" != 0 ]; then
+      echo "hermes-vault-preapprove: root only" >&2
+      exit 77
+    fi
+    export HERMES_PREAPPROVE_PSL=${pkgs.publicsuffix-list}/share/publicsuffix/public_suffix_list.dat
+    export HERMES_PREAPPROVE_NOTIFY=''${HERMES_PREAPPROVE_NOTIFY:-/run/current-system/sw/bin/hermes-notify}
+    exec ${python} ${src}/vault-preapprove-cli.py "$@"
   '';
   agentUnits = user: [
     "hermes-agent-${user}"
@@ -117,7 +139,28 @@ in
   };
 
   config = lib.mkIf (cfg.agents != { }) {
-    environment.systemPackages = lib.optional (enabled != { }) cli;
+    environment.systemPackages = lib.optionals (enabled != { }) [
+      cli
+      preapproveCli
+    ];
+
+    # A used pre-approval is told to the agent's owner (a new chat session of the agent, via
+    # hermes-notify) as soon as the broker queues it (path unit per agent); expired ones are swept
+    # and failed notices retried hourly (the service: systemd.services below).
+    systemd.paths = lib.mapAttrs' (
+      user: _:
+      lib.nameValuePair "hermes-vault-preapprove-notify-${user}" {
+        wantedBy = [ "paths.target" ];
+        pathConfig = {
+          PathExistsGlob = "/var/lib/private/hermes-vault/${user}/preapproval/outbox/pa_*.json";
+          Unit = "hermes-vault-preapprove-notify.service";
+        };
+      }
+    ) enabled;
+    systemd.timers.hermes-vault-preapprove-notify = lib.mkIf (enabled != { }) {
+      wantedBy = [ "timers.target" ];
+      timerConfig.OnCalendar = "hourly";
+    };
 
     systemd.tmpfiles.rules = [
       "d /run/hermes-vault 0755 root root - -"
@@ -147,7 +190,32 @@ in
     ) enabled;
 
     systemd.services = lib.mkMerge (
-      lib.mapAttrsToList (user: a: {
+      [
+        {
+          hermes-vault-preapprove-notify = lib.mkIf (enabled != { }) {
+            description = "Tell agent owners about used vault pre-approvals";
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${preapproveCli}/bin/hermes-vault-preapprove notify";
+              TimeoutStartSec = "15min";
+              UMask = "0077";
+              # root parsing broker-written JSON; hermes-notify still needs systemctl, the
+              # agents' notify sockets and their homes (its per-sender budget)
+              NoNewPrivileges = true;
+              PrivateTmp = true;
+              ProtectKernelModules = true;
+              ProtectKernelTunables = true;
+              ProtectKernelLogs = true;
+              ProtectControlGroups = true;
+              RestrictNamespaces = true;
+              LockPersonality = true;
+              SystemCallArchitectures = "native";
+              LimitCORE = 0;
+            };
+          };
+        }
+      ]
+      ++ lib.mapAttrsToList (user: a: {
         "hermes-vault-${user}" = {
           description = "Vault broker of ${user}";
           requires = [ "hermes-vault-${user}.socket" ];

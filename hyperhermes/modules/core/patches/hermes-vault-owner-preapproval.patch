@@ -1,0 +1,847 @@
+The owner's pre-approval of one card fill, in place of the in-app confirmation (hyperhermes).
+
+Need: an agent's card fill (browser_vault fill, kind payment) waits for the
+owner's confirmation in their signed-in app (_confirm_payment_fill ->
+approval.prompt.request_elicitation_consent). When the owner says "go, confirm
+it without me" for one purchase to the fleet's admin (root on the host), there
+was no supported way to honour that; root already holds the vault, so a
+root-only pre-approval adds no new trust boundary, but it must be narrow,
+single use and audited so a prompt injection in the agent cannot mint or
+reuse one.
+
+Change (all agents and profiles):
+- agent/vault_preapproval.py (new): the matcher and the single-use consume,
+  run by the host's vault broker (hyperhermes modules/core/vault-broker.py
+  op preapproval_consume; records written by root's hermes-vault-preapprove
+  into the broker's state, out of the agent's reach). A record covers a fill
+  when: same agent and vault home/profile; a card; the card's vault id if
+  named; the page origin is https and the approved origin, or a host under
+  the approved registrable domain (no look-alike prefixes/suffixes, no other
+  port; bare public suffixes and IPs refused at creation); every frame that
+  receives card fields is a known processor, under the site or listed; no
+  agent-chosen fields unless allowed; the page total (as _page_amount reads
+  it) parses in the approved currency (an ambiguous $/¥ or no total never
+  matches a limit) and is <= max_total; not expired (ttl <= 24 h). That
+  total is page text the agent's browser tools can change: it narrows an
+  honest fill only; site, card, single use and ttl are the bounds. Sites
+  are checked against the Public Suffix List (root's CLI) so a hosting
+  platform where anyone gets a subdomain is never a site. The first
+  match is renamed out of pending/ (atomic, so one fill takes it), copied to
+  used/ and outbox/ (root's notifier tells the owner), one journal line per
+  create/consume/no-match/expire/revoke; never a card value.
+- agent/vault_store.py: VaultStore.consume_preapproval -> the broker's op
+  (a file vault has none: None).
+- tools/browser_vault_tool.py: before _confirm_payment_fill, a card in the
+  Hermes vault asks the broker for a pre-approval; one taken = accept, and
+  the tool result carries owner_preapproval "confirmed by owner pre-approval
+  <id> (set by <who>: <reason>)" so the session shows it; none (or a broker
+  error) = the prompt, unchanged. The later amount_changed and frames_changed
+  guards still apply (the pre-approval is used up all the same).
+- tests/agent/test_vault_owner_preapproval.py: match/mismatch (origin,
+  look-alikes, exact origin, total over limit, currency, unreadable total,
+  expired, second use, concurrent use, wrong agent/profile/card/kind,
+  unknown frame, agent fields), creation limits, the tool path (no prompt,
+  note, fallback to the prompt, total-changed guard), no tool action creates
+  one.
+
+diff --git a/agent/vault_preapproval.py b/agent/vault_preapproval.py
+new file mode 100644
+index 00000000..09bd3df0
+--- /dev/null
++++ b/agent/vault_preapproval.py
+@@ -0,0 +1,352 @@
++"""Owner pre-approvals of vault card fills (hyperhermes: hermes-vault-owner-preapproval.patch).
++
++A card fill normally waits for the owner's confirmation in their signed-in app
++(``tools.browser_vault_tool._confirm_payment_fill``). When the owner has said "go" for one purchase
++through someone with root on the host (the fleet's admin agent), root records that go as a
++pre-approval with the root-only ``hermes-vault-preapprove`` CLI. The agent's vault broker (the
++process that already holds the cards, out of the agent's reach) consumes it for the one fill it
++matches, instead of the prompt:
++
++  - the agent's own vault broker, the agent's home or the named profile;
++  - a card item (``kind == payment``), the named card (its vault id) when one is given;
++  - the page origin is https and the approved origin itself, or a host under the approved registrable
++    domain (``shop.example`` covers ``pay.shop.example``; ``shop.example.evil.test`` and
++    ``evilshop.example`` are not under it);
++  - every frame that would receive card fields is a payment processor hermes knows, under the
++    approved site, or an origin the pre-approval lists;
++  - no field the agent chose itself (``fields``) unless the pre-approval allows it;
++  - the page's total (as the consent prompt reads it, ``_page_amount``) parses in the approved
++    currency and is at most ``max_total``; an ambiguous mark ($, ¥) or no total never matches a limit.
++    That total is page text the agent's own browser tools can change: the limit narrows an honest
++    fill, it does not bound a hostile agent; the site, the card, single use and the ttl do;
++  - not expired (at most 24 h), and not used: the record is renamed out of ``pending/`` before the
++    fill goes on, so exactly one fill can take it.
++
++Anything else: no match, and the owner is asked as before. Nothing here is reachable as a tool: the
++agent's uid can neither write the broker's state (root's 0700 /var/lib/private) nor call the broker's
++consume operation from another process than its gateway's or dashboard's main process.
++
++Layout under the broker's state directory (``<state>/preapproval``), owned by the broker's user:
++``pending/<id>.json`` (written by root's CLI), ``used/``, ``expired/``, ``revoked/`` (moved there,
++kept as the record), ``outbox/<id>.json`` (a used one, for root's notifier).
++"""
++from __future__ import annotations
++
++import json
++import os
++import re
++import time
++from decimal import Decimal, InvalidOperation
++from pathlib import Path
++from typing import Any, Callable, Optional
++from urllib.parse import urlsplit
++
++MAX_TTL = 24 * 3600
++MAX_FRAMES = 16
++ID_RE = re.compile(r"^pa_[0-9a-f]{12}$")
++CURRENCIES = ("EUR", "USD", "GBP", "CHF", "THB")
++# Marks that name one currency. "$" and "¥" name several (USD/SGD/AUD..., JPY/CNY): never a match.
++_MARKS = {"€": "EUR", "£": "GBP", "฿": "THB"}
++_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
++# Two-label domains that are a public suffix of their own (co.th, com.au, ...): never a site.
++_SECOND_LEVEL = {"ac", "co", "com", "edu", "gov", "go", "in", "mil", "ne", "net", "or", "org", "gob", "nic"}
++
++
++class BadPreapproval(ValueError):
++    """A pre-approval argument root's CLI refuses."""
++
++
++def load_psl(path: str) -> tuple[set, set, set]:
++    """The Public Suffix List (ICANN and PRIVATE sections): (rules, wildcards, exceptions)."""
++    rules, wild, exc = set(), set(), set()
++    with open(path, encoding="utf-8") as f:
++        for line in f:
++            rule = line.split("//", 1)[0].strip().lower()
++            if not rule:
++                continue
++            rule = rule.encode("idna").decode("ascii") if not rule.isascii() and "*" not in rule else rule
++            if rule.startswith("!"):
++                exc.add(rule[1:])
++            elif rule.startswith("*."):
++                wild.add(rule[2:])
++            else:
++                rules.add(rule)
++    return rules, wild, exc
++
++
++def public_suffix_len(host: str, psl: tuple[set, set, set]) -> int:
++    """How many trailing labels of ``host`` are its public suffix (PSL algorithm, default rule ``*``)."""
++    rules, wild, exc = psl
++    labels = host.split(".")
++    best = 1
++    for i in range(len(labels)):
++        cand = ".".join(labels[i:])
++        n = len(labels) - i
++        if cand in exc:
++            return n - 1
++        if cand in rules:
++            best = max(best, n)
++        if i > 0 and ".".join(labels[i:]) in wild:
++            best = max(best, n + 1)
++    return best
++
++
++def _is_ip(host: str) -> bool:
++    return bool(re.fullmatch(r"[0-9.]+", host)) or ":" in host
++
++
++def normalize_site(value: str, psl: Optional[tuple[set, set, set]] = None) -> dict[str, str]:
++    """``https://host[:port]`` -> an exact origin; ``host.tld`` -> a registrable domain and every host
++    under it. ASCII (punycode) only, no IP, no single label, no public suffix (with ``psl``: the Public
++    Suffix List incl. its PRIVATE section, so ``myshopify.com`` or ``github.io`` where anyone gets a
++    subdomain is refused; without it a short built-in list, for tests only)."""
++    value = (value or "").strip().lower().rstrip("/")
++    if "://" in value:
++        parts = urlsplit(value)
++        if parts.scheme != "https" or parts.username or parts.password or parts.path or parts.query \
++                or parts.fragment or not parts.hostname:
++            raise BadPreapproval("an origin must be https://host[:port], nothing else")
++        host = parts.hostname
++        try:
++            port = parts.port
++        except ValueError:
++            raise BadPreapproval("bad port") from None
++        _check_host(host, origin=True, psl=psl)
++        return {"kind": "origin", "value": f"https://{host}" + (f":{port}" if port and port != 443 else "")}
++    _check_host(value, origin=False, psl=psl)
++    return {"kind": "domain", "value": value}
++
++
++def _check_host(host: str, *, origin: bool, psl: Optional[tuple[set, set, set]] = None) -> None:
++    if not host.isascii() or _is_ip(host):
++        raise BadPreapproval("a site is an ASCII (punycode) host name, not an IP address")
++    labels = host.split(".")
++    if len(labels) < 2 or not all(_LABEL_RE.match(lab) for lab in labels) or labels[-1].isdigit():
++        raise BadPreapproval(f"not a host name: {host!r}")
++    if psl is not None:
++        if public_suffix_len(host, psl) >= len(labels):
++            raise BadPreapproval(f"{host!r} is a public suffix (anyone can register under it), not a site; "
++                                 "name the shop's own domain or exact origin")
++    elif not origin and len(labels) == 2 and labels[0] in _SECOND_LEVEL:
++        raise BadPreapproval(f"{host!r} is a public suffix, not a site; name the shop's domain")
++
++
++def _host_port(origin: str) -> Optional[tuple[str, Optional[int]]]:
++    try:
++        parts = urlsplit(origin)
++        port = parts.port
++    except ValueError:
++        return None
++    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
++        return None
++    return parts.hostname.lower().rstrip("."), (None if port in (None, 443) else port)
++
++
++def origin_under_site(origin: str, site: dict[str, str]) -> bool:
++    """Whether a page or frame origin belongs to the approved site (https only)."""
++    hp = _host_port(str(origin or ""))
++    if hp is None:
++        return False
++    host, port = hp
++    if site.get("kind") == "origin":
++        want = _host_port(site.get("value", ""))
++        return want is not None and (host, port) == want
++    domain = site.get("value", "")
++    return bool(domain) and port is None and (host == domain or host.endswith("." + domain))
++
++
++def parse_amount(text: Optional[str]) -> Optional[tuple[str, Decimal]]:
++    """``"฿ 1,234.50"`` -> ``("THB", Decimal("1234.50"))``; None when the currency is ambiguous or absent
++    or the number does not parse. A separator followed by exactly 3 digits is a thousands separator
++    (``1,234`` = 1234: the larger reading, so a limit errs towards asking the owner)."""
++    if not text:
++        return None
++    s = str(text).strip()
++    cur = None
++    for code in CURRENCIES:
++        if code in s:
++            cur = code if cur is None else "?"
++    for mark, code in _MARKS.items():
++        if mark in s:
++            cur = code if cur in (None, code) else "?"
++    if cur in (None, "?") or "$" in s or "¥" in s:
++        return None
++    digits = re.sub(r"[^0-9.,' ]", "", s).strip()
++    if not digits or not digits[0].isdigit() or not digits[-1].isdigit():
++        return None
++    m = re.search(r"[.,]([0-9]+)$", digits)
++    if m and len(m.group(1)) in (1, 2):
++        whole, frac = digits[:m.start()], m.group(1)
++    else:
++        whole, frac = digits, ""
++    whole = re.sub(r"[^0-9]", "", whole)
++    try:
++        return cur, Decimal(whole + ("." + frac if frac else ""))
++    except InvalidOperation:
++        return None
++
++
++def parse_ttl(value: str) -> int:
++    m = re.fullmatch(r"\s*([0-9]{1,6})\s*([smh]?)\s*", str(value or ""))
++    if not m:
++        raise BadPreapproval("ttl is <n>s, <n>m or <n>h")
++    secs = int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
++    if not 60 <= secs <= MAX_TTL:
++        raise BadPreapproval("ttl is 1 minute to 24 hours")
++    return secs
++
++
++def _num(x: Any) -> float:
++    try:
++        return float(x)
++    except (TypeError, ValueError):
++        return 0.0  # malformed: expired
++
++
++def mismatch(rec: dict[str, Any], *, agent: str, store: str, item_id: str, label: str, kind: str, origin: str,
++             frames: list[str], unknown_frames: list[str], amount: Optional[str], targeted: bool,
++             now: float) -> Optional[str]:
++    """Why ``rec`` does not cover this fill (a short word for the journal), or None when it does."""
++    if rec.get("v") != 1 or not ID_RE.match(str(rec.get("id", ""))):
++        return "malformed"
++    if _num(rec.get("expires")) <= now:
++        return "expired"
++    if rec.get("agent") != agent:
++        return "agent"
++    if rec.get("store", "home") != store:
++        return "profile"
++    if kind != "payment":
++        return "kind"
++    if rec.get("card") and rec["card"] != item_id:  # a vault id (root's CLI resolves a label once)
++        return "card"
++    site = rec.get("site") or {}
++    if not origin_under_site(origin, site):
++        return "origin"
++    allowed = set(rec.get("frames") or [])
++    if len(frames) > MAX_FRAMES or len(unknown_frames) > MAX_FRAMES:
++        return "frame"
++    for f in unknown_frames:
++        if not (origin_under_site(f, site) or f in allowed):
++            return "frame"
++    for f in frames:
++        if _host_port(f) is None:
++            return "frame"
++    if targeted and not rec.get("allow_agent_fields"):
++        return "agent-fields"
++    if rec.get("max_total") is not None:
++        parsed = parse_amount(amount)
++        if parsed is None:
++            return "total-unreadable"
++        cur, value = parsed
++        if cur != rec.get("currency"):
++            return "currency"
++        try:
++            limit = Decimal(str(rec["max_total"]))
++        except InvalidOperation:
++            return "malformed"
++        if value > limit:
++            return "total-over-limit"
++    return None
++
++
++def _read(path: Path) -> Optional[dict[str, Any]]:
++    try:
++        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
++    except OSError:
++        return None
++    try:
++        with os.fdopen(fd, "rb") as f:
++            data = f.read(64 * 1024)
++        rec = json.loads(data.decode("utf-8"))
++        return rec if isinstance(rec, dict) else None
++    except (OSError, ValueError, UnicodeDecodeError):
++        return None
++
++
++def _move(base: Path, name: str, to: str) -> bool:
++    """Atomic: exactly one caller moves a pending record (rename within one file system)."""
++    (base / to).mkdir(mode=0o700, exist_ok=True)
++    try:
++        os.rename(base / "pending" / name, base / to / name)
++        return True
++    except FileNotFoundError:
++        return False
++
++
++def sweep(base: Path, log: Callable[[str], None], now: Optional[float] = None) -> int:
++    """Move expired pending records to ``expired/`` (one journal line each)."""
++    now = time.time() if now is None else now
++    pending = base / "pending"
++    n = 0
++    if not pending.is_dir():
++        return 0
++    for p in sorted(pending.glob("pa_*.json")):
++        rec = _read(p)
++        if rec is not None and _num(rec.get("expires")) > now:
++            continue
++        if _move(base, p.name, "expired"):
++            n += 1
++            log(f"preapproval-expire {p.name[:-5]} agent={_safe((rec or {}).get('agent'))}")
++    return n
++
++
++def consume(base: Path, *, agent: str, store: str, item_id: str, label: str, kind: str, origin: str,
++            frames: list[str], unknown_frames: list[str], amount: Optional[str], targeted: bool,
++            log: Callable[[str], None], now: Optional[float] = None) -> Optional[dict[str, Any]]:
++    """Take the first pending record that covers this fill (oldest first), or None. The record is
++    moved to ``used/`` (and a copy queued in ``outbox/`` for the owner's notice) before it is
++    returned: a second fill finds nothing."""
++    now = time.time() if now is None else now
++    sweep(base, log, now)
++    pending = base / "pending"
++    if not pending.is_dir():
++        return None
++    candidates = []
++    for p in pending.glob("pa_*.json"):
++        rec = _read(p)
++        if rec is not None and p.name == f"{rec.get('id')}.json":
++            candidates.append((_num(rec.get("created")), p.name, rec))
++    for _, name, rec in sorted(candidates, key=lambda c: (c[0], c[1])):
++        why = mismatch(rec, agent=agent, store=store, item_id=item_id, label=label, kind=kind, origin=origin,
++                       frames=frames, unknown_frames=unknown_frames, amount=amount, targeted=targeted, now=now)
++        if why is not None:
++            log(f"preapproval-nomatch {rec['id'] if ID_RE.match(str(rec.get('id'))) else '?'} reason={why} "
++                f"origin={_safe(origin)} item={_safe(item_id)}")
++            continue
++        used = dict(rec, used_at=now, used_origin=origin, used_item=item_id, used_amount=amount)
++        # The owner's notice is staged first (a name root's notifier skips), so a crash after the
++        # rename below still leaves it for the notifier's next run (which sends a staged notice whose
++        # record is in used/); a lost race drops it.
++        (base / "outbox").mkdir(mode=0o700, exist_ok=True)
++        staged = base / "outbox" / f".{name}.{os.urandom(4).hex()}.staged"  # per attempt: fills race
++        _write(staged, used)
++        if not _move(base, name, "used"):
++            staged.unlink(missing_ok=True)
++            continue  # another fill took it first
++        _write(base / "used" / name, used)
++        os.rename(staged, base / "outbox" / name)
++        log(f"preapproval-consume {rec['id']} agent={_safe(agent)} store={_safe(store)} item={_safe(item_id)} "
++            f"origin={_safe(origin)} total={_safe(amount or '-')} by={_safe(rec.get('by'))}")
++        return used
++    return None
++
++
++def _write(path: Path, rec: dict[str, Any]) -> None:
++    tmp = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
++    with os.fdopen(fd, "w") as f:
++        json.dump(rec, f)
++    os.rename(tmp, path)
++
++
++def _safe(s: object) -> str:
++    """A field for a journal line: no space or control byte (no forged audit line)."""
++    return re.sub(r"[^A-Za-z0-9._@+/:-]", "?", str(s))[:120]
++
++
++def note(rec: dict[str, Any]) -> str:
++    """The line the agent's tool result (and so its session) carries."""
++    reason = re.sub(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]", " ",
++                    str(rec.get("reason") or ""))[:200]
++    by = _safe(rec.get("by") or "root")
++    return f"confirmed by owner pre-approval {rec.get('id')} (set by {by}: {reason})"
+diff --git a/agent/vault_store.py b/agent/vault_store.py
+index cddad34d..a7096dc2 100644
+--- a/agent/vault_store.py
++++ b/agent/vault_store.py
+@@ -827,6 +827,17 @@ class VaultStore:
+                     return self._meta(rec)
+         return None
+ 
++    def consume_preapproval(self, item_id: str, **fill: Any) -> Optional[dict[str, Any]]:
++        """hyperhermes (hermes-vault-owner-preapproval.patch): the broker's owner pre-approval that covers
++        this card fill (``{"id", "note"}``), taken (single use), or None. Only a host's vault broker holds
++        pre-approvals (root writes them out of the agent's reach); a file vault has none."""
++        if not self._broker:
++            return None
++        found = self._call("preapproval_consume", item_id=item_id, **fill)
++        if isinstance(found, dict) and isinstance(found.get("id"), str) and isinstance(found.get("note"), str):
++            return {"id": found["id"][:40], "note": found["note"][:400]}
++        return None
++
+     def snapshot(self) -> dict[str, tuple[VaultItemMeta, dict[str, Any]]]:
+         """Every item's metadata and secret payload from ONE locked read, by id (server-side only, like
+         ``resolve_secret``): a fill checks the origin and resolves the secret from the same edit.
+diff --git a/tests/agent/test_vault_owner_preapproval.py b/tests/agent/test_vault_owner_preapproval.py
+new file mode 100644
+index 00000000..db0bdaca
+--- /dev/null
++++ b/tests/agent/test_vault_owner_preapproval.py
+@@ -0,0 +1,337 @@
++"""Owner pre-approvals of vault card fills (hyperhermes: hermes-vault-owner-preapproval.patch).
++
++The matcher and the single-use consume of ``agent.vault_preapproval`` (run by the vault broker), and the
++card fill using one in place of the owner's in-app confirmation. The broker side (root's CLI, the
++agent's uid locked out, the fill process only) is the container check hyperhermes/checks/vault-broker.
++"""
++
++from __future__ import annotations
++
++import json
++import threading
++import time
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++
++from agent import vault_preapproval as vp
++
++NOW = 1_800_000_000.0
++
++
++def _rec(**over):
++    rec = {"v": 1, "id": "pa_0123456789ab", "agent": "dave", "store": "home",
++           "site": {"kind": "domain", "value": "shopee.co.th"}, "frames": [], "card": None,
++           "max_total": "1500", "currency": "THB", "allow_agent_fields": False,
++           "created": NOW - 60, "expires": NOW + 3600, "reason": "order 123: rice cooker", "by": "infra"}
++    rec.update(over)
++    return rec
++
++
++def _fill(**over):
++    fill = {"agent": "dave", "store": "home", "item_id": "vault_aa", "label": "Visa", "kind": "payment",
++            "origin": "https://pay.shopee.co.th", "frames": [], "unknown_frames": [], "amount": "฿1,299.00",
++            "targeted": False, "now": NOW}
++    fill.update(over)
++    return fill
++
++
++def test_a_matching_fill_is_covered():
++    assert vp.mismatch(_rec(), **_fill()) is None
++    assert vp.mismatch(_rec(), **_fill(origin="https://shopee.co.th")) is None
++
++
++@pytest.mark.parametrize("origin", [
++    "https://shopee.co.th.evil.example",   # the approved name as a prefix of another site
++    "https://evilshopee.co.th",            # a suffix without the dot
++    "http://pay.shopee.co.th",             # plain http
++    "https://pay.shopee.co.th:8443",       # another port
++    "https://xn--shope-9ua.co.th",         # a punycode look-alike
++    "https://user@pay.shopee.co.th",
++    "",
++    "javascript:alert(1)",
++])
++def test_look_alike_or_other_origins_do_not_match(origin):
++    assert vp.mismatch(_rec(), **_fill(origin=origin)) == "origin", origin
++
++
++def test_trailing_dot_host_is_the_same_site_not_a_bypass():
++    # Browsers treat "shopee.co.th." as the same registrable name; matching it is no widening.
++    assert vp.origin_under_site("https://pay.shopee.co.th.", {"kind": "domain", "value": "shopee.co.th"})
++
++
++def test_an_exact_origin_covers_only_itself():
++    rec = _rec(site={"kind": "origin", "value": "https://pay.shopee.co.th"})
++    assert vp.mismatch(rec, **_fill()) is None
++    assert vp.mismatch(rec, **_fill(origin="https://shopee.co.th")) == "origin"
++    assert vp.mismatch(rec, **_fill(origin="https://x.pay.shopee.co.th")) == "origin"
++
++
++@pytest.mark.parametrize("amount,why", [
++    ("฿1,500.00", None),
++    ("฿ 1,500", None),
++    ("THB 1500.01", "total-over-limit"),
++    ("฿1,501", "total-over-limit"),
++    ("฿15,000", "total-over-limit"),
++    ("1,299.00", "total-unreadable"),     # no currency
++    ("$1,299.00", "total-unreadable"),    # ambiguous mark
++    ("¥1200", "total-unreadable"),
++    ("€ 12.00", "currency"),
++    ("EUR 5 THB 5", "total-unreadable"),  # two currencies
++    (None, "total-unreadable"),           # no total shown
++])
++def test_the_total_must_be_readable_in_the_currency_and_within_the_limit(amount, why):
++    assert vp.mismatch(_rec(), **_fill(amount=amount)) == why
++
++
++def test_without_a_limit_any_total_is_covered():
++    assert vp.mismatch(_rec(max_total=None, currency=None), **_fill(amount=None)) is None
++
++
++@pytest.mark.parametrize("over,want", [
++    ({"agent": "mallory"}, "agent"),
++    ({"store": "profiles/x"}, "profile"),
++    ({"kind": "address"}, "kind"),
++    ({"item_id": "vault_bb"}, "card"),
++    ({"now": NOW + 3600}, "expired"),
++    ({"unknown_frames": ["https://cards.evil.example"], "frames": ["https://cards.evil.example"]}, "frame"),
++    ({"targeted": True}, "agent-fields"),
++])
++def test_other_agent_card_kind_expiry_frame_or_agent_fields_do_not_match(over, want):
++    assert vp.mismatch(_rec(card="vault_aa"), **_fill(**over)) == want
++
++
++def test_a_card_named_by_label_is_not_enough():
++    # root's CLI resolves a label to the id once; a record's card is compared with the id only, so an
++    # agent that adds a second card with the same label gets nothing.
++    assert vp.mismatch(_rec(card="Visa"), **_fill()) == "card"
++
++
++def test_frames_under_the_site_or_listed_are_covered():
++    rec = _rec(frames=["https://cards.psp.example"])
++    assert vp.mismatch(rec, **_fill(frames=["https://cards.psp.example"],
++                                    unknown_frames=["https://cards.psp.example"])) is None
++    assert vp.mismatch(rec, **_fill(frames=["https://card.shopee.co.th"],
++                                    unknown_frames=["https://card.shopee.co.th"])) is None
++    assert vp.mismatch(rec, **_fill(frames=["https://js.stripe.com"], unknown_frames=[])) is None
++
++
++PSL = ({"th", "co.th", "com", "io", "github.io", "myshopify.com", "uk", "me.uk", "jp"}, {"ck"}, {"www.ck"})
++
++
++@pytest.mark.parametrize("site", ["co.th", "github.io", "myshopify.com", "me.uk", "foo.ck", "https://myshopify.com"])
++def test_a_public_suffix_of_the_psl_is_refused(site):
++    with pytest.raises(vp.BadPreapproval):
++        vp.normalize_site(site, PSL)
++
++
++@pytest.mark.parametrize("site", ["shopee.co.th", "pay.shopee.co.th", "evil.myshopify.com", "www.ck",
++                                  "https://pay.shopee.co.th"])
++def test_a_registrable_site_under_the_psl_is_accepted(site):
++    assert vp.normalize_site(site, PSL)["value"].endswith(site.split("://")[-1])
++
++
++def test_too_many_frames_never_match():
++    many = [f"https://f{i}.shopee.co.th" for i in range(17)]
++    assert vp.mismatch(_rec(), **_fill(frames=many, unknown_frames=many)) == "frame"
++
++
++def test_a_malformed_record_is_swept_not_fatal(tmp_path):
++    base, log = tmp_path / "pa", []
++    _pending(base, _rec(id="pa_111111111111", expires="soon"))
++    _pending(base, _rec(created="x"))
++    assert _consume(base, log) is not None
++    assert (base / "expired" / "pa_111111111111.json").exists()
++
++
++@pytest.mark.parametrize("site", ["co.th", "com.au", "localhost", "10.0.0.1", "http://shop.example",
++                                  "https://shop.example/path", "shöp.example", "https://a@shop.example"])
++def test_root_cannot_record_a_public_suffix_ip_or_non_https_site(site):
++    with pytest.raises(vp.BadPreapproval):
++        vp.normalize_site(site)
++
++
++@pytest.mark.parametrize("ttl", ["0s", "30s", "25h", "1d", "", "-1h"])
++def test_ttl_is_bounded_to_24_hours(ttl):
++    with pytest.raises(vp.BadPreapproval):
++        vp.parse_ttl(ttl)
++    assert vp.parse_ttl("24h") == 86400 and vp.parse_ttl("90m") == 5400
++
++
++def _pending(base: Path, rec: dict) -> None:
++    (base / "pending").mkdir(parents=True, exist_ok=True)
++    (base / "pending" / f"{rec['id']}.json").write_text(json.dumps(rec))
++
++
++def _consume(base, log, **over):
++    f = _fill(**over)
++    return vp.consume(base, log=log.append, **f)
++
++
++def test_consume_is_single_use_and_audited(tmp_path):
++    base, log = tmp_path / "pa", []
++    _pending(base, _rec())
++    used = _consume(base, log)
++    assert used and used["id"] == "pa_0123456789ab" and used["used_origin"] == "https://pay.shopee.co.th"
++    assert _consume(base, log) is None  # a second fill (replay) gets nothing
++    assert not list((base / "pending").iterdir())
++    assert (base / "used" / "pa_0123456789ab.json").exists() and (base / "outbox" / "pa_0123456789ab.json").exists()
++    assert [p.name for p in (base / "outbox").iterdir()] == ["pa_0123456789ab.json"]  # no staged leftover
++    assert any(m.startswith("preapproval-consume pa_0123456789ab agent=dave") for m in log)
++    assert "confirmed by owner pre-approval pa_0123456789ab (set by infra: order 123: rice cooker)" == vp.note(used)
++
++
++def test_a_mismatch_keeps_the_pre_approval_for_the_right_fill(tmp_path):
++    base, log = tmp_path / "pa", []
++    _pending(base, _rec())
++    assert _consume(base, log, origin="https://shopee.co.th.evil.example") is None
++    assert _consume(base, log, amount="฿9,999") is None
++    assert any("reason=origin" in m for m in log) and any("reason=total-over-limit" in m for m in log)
++    assert _consume(base, log) is not None
++
++
++def test_expired_ones_are_swept_and_logged(tmp_path):
++    base, log = tmp_path / "pa", []
++    _pending(base, _rec(expires=NOW - 1))
++    assert _consume(base, log) is None
++    assert (base / "expired" / "pa_0123456789ab.json").exists()
++    assert any(m.startswith("preapproval-expire pa_0123456789ab") for m in log)
++
++
++def test_a_record_whose_name_is_not_its_id_is_ignored(tmp_path):
++    base, log = tmp_path / "pa", []
++    (base / "pending").mkdir(parents=True)
++    (base / "pending" / "pa_ffffffffffff.json").write_text(json.dumps(_rec()))
++    (base / "pending" / "pa_000000000000.json").symlink_to(base / "pending" / "pa_ffffffffffff.json")
++    assert _consume(base, log) is None
++
++
++def test_two_concurrent_fills_take_it_once(tmp_path):
++    base = tmp_path / "pa"
++    _pending(base, _rec())
++    got, barrier = [], threading.Barrier(8)
++
++    def run():
++        barrier.wait()
++        got.append(vp.consume(base, log=lambda m: None, **_fill()))
++
++    threads = [threading.Thread(target=run) for _ in range(8)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    assert sum(1 for g in got if g) == 1
++
++
++# -- the card fill -------------------------------------------------------------------------------
++
++from tests.tools.test_browser_vault_payment_consent import _CARD, _CARD_CONTROLS, _FakePage  # noqa: E402
++
++
++@pytest.fixture()
++def card(tmp_path):
++    from agent import redact
++    from agent.vault_backends.local import LocalLoginBackend
++    from agent.vault_store import VaultStore
++
++    store = VaultStore(base_dir=tmp_path / "vault")
++    meta = store.add_item(kind="payment", label="Test card", secret=_CARD)
++    try:
++        with patch("agent.vault_store.get_vault_store", return_value=store), \
++             patch("agent.vault_backends.backend_for_handle", return_value=LocalLoginBackend()):
++            yield store, meta
++    finally:
++        redact.clear_vault_redaction_values()
++
++
++def _tool_fill(meta, page, consume, decision="accept"):
++    from tools import browser_vault_tool
++
++    prompts = []
++
++    def consent(*a, **k):
++        prompts.append(a)
++        return decision
++
++    with patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page), \
++         patch.object(browser_vault_tool, "_payment_frames", return_value=[]), \
++         patch("agent.vault_store.VaultStore.consume_preapproval", side_effect=consume), \
++         patch("approval.prompt.request_elicitation_consent", side_effect=consent):
++        return json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t")), prompts
++
++
++def test_a_pre_approval_stands_in_for_the_prompt_and_is_noted(card):
++    _store, meta = card
++    page = _FakePage("https://pay.shopee.co.th/checkout", _CARD_CONTROLS)
++    page.amounts = ["฿1,299.00"]
++    calls = []
++
++    def consume(handle, **fill):
++        calls.append((handle, fill))
++        return {"id": "pa_0123456789ab", "note": "confirmed by owner pre-approval pa_0123456789ab (set by infra: x)"}
++
++    out, prompts = _tool_fill(meta, page, consume)
++    assert out["success"] is True and prompts == [] and len(page.writes) == 1
++    assert out["owner_preapproval"].startswith("confirmed by owner pre-approval pa_0123456789ab")
++    [(handle, fill)] = calls
++    assert handle == meta.id and fill["origin"] == "https://pay.shopee.co.th" and fill["amount"] == "฿1,299.00"
++    assert fill["targeted"] is False and fill["unknown_frames"] == []
++    assert _CARD["card_number"] not in json.dumps(out)
++
++
++def test_no_pre_approval_asks_the_owner_as_before(card):
++    _store, meta = card
++    page = _FakePage("https://pay.shopee.co.th/checkout", _CARD_CONTROLS)
++    out, prompts = _tool_fill(meta, page, lambda handle, **fill: None, decision="decline")
++    assert out["error_type"] == "payment_declined" and len(prompts) == 1 and page.writes == []
++    assert "owner_preapproval" not in out
++
++
++def test_a_broker_failure_asks_the_owner(card):
++    from agent.vault_store import VaultError
++
++    _store, meta = card
++    page = _FakePage("https://pay.shopee.co.th/checkout", _CARD_CONTROLS)
++
++    def boom(handle, **fill):
++        raise VaultError("the vault broker is not reachable")
++
++    out, prompts = _tool_fill(meta, page, boom)
++    assert out["success"] is True and len(prompts) == 1 and "owner_preapproval" not in out
++
++
++def test_the_total_changed_guard_still_applies_after_a_pre_approval(card):
++    _store, meta = card
++    page = _FakePage("https://pay.shopee.co.th/checkout", _CARD_CONTROLS)
++    page.amounts = ["฿1,299.00"]
++
++    def consume(handle, **fill):
++        page.amounts = ["฿9,999.00"]  # the page raises the total once the fill is approved
++        return {"id": "pa_0123456789ab", "note": "confirmed by owner pre-approval pa_0123456789ab (set by infra: x)"}
++
++    out, prompts = _tool_fill(meta, page, consume)
++    assert out["error_type"] == "amount_changed" and page.writes == [] and prompts == []
++    assert "pa_0123456789ab" in out["owner_preapproval"]  # used up all the same: the session says so
++
++
++def test_a_file_vault_has_no_pre_approvals(tmp_path):
++    from agent.vault_store import VaultStore
++
++    store = VaultStore(base_dir=tmp_path / "vault")
++    meta = store.add_item(kind="payment", label="c", secret=_CARD)
++    assert store.consume_preapproval(meta.id, origin="https://shop.example") is None
++
++
++def test_the_agent_has_no_way_to_create_one():
++    """No tool action, no broker operation and no hermes path writes a pre-approval: browser_vault's
++    actions are fill/list/... only, the client sends only preapproval_consume, and the module writes
++    only inside the broker's directory it is handed."""
++    from tools.browser_vault_tool import BROWSER_VAULT_SCHEMA
++    import agent.vault_store as vs
++    import inspect
++
++    actions = BROWSER_VAULT_SCHEMA["parameters"]["properties"]["action"]["enum"]
++    assert not [a for a in actions if "approv" in a]
++    src = inspect.getsource(vs)
++    assert "preapproval_consume" in src and "preapproval_create" not in src and "preapproval_add" not in src
+diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
+index eb4dce3e..71e277f0 100644
+--- a/tools/browser_vault_tool.py
++++ b/tools/browser_vault_tool.py
+@@ -1281,6 +1281,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+         targets = parsed_targets
+     consented_frames: Optional[list[str]] = None
+     amount = None
++    preapproved = None
+     if meta.kind in ("payment", "address"):
+         # Ask only when this page can take the item: a checkout whose card inputs sit in a processor's
+         # cross-origin frame would otherwise prompt for a fill that cannot happen. This inspection runs on
+@@ -1301,10 +1302,15 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+         if isinstance(inspected, dict):
+             return json.dumps(inspected)
+         consented_frames = _receiving_frames(inspected[1], inspected[3])
+-        decision = _confirm_payment_fill(meta.label, page.origin, consented_frames, kind=meta.kind,
+-                                         saved_for=saved_origins(meta), amount=amount,
+-                                         targeted=_targeted_fields(inspected[1], inspected[3]) if targets else [],
+-                                         frame_fields=_receiving_frame_fields(inspected[1], inspected[3]))
++        # hyperhermes (hermes-vault-owner-preapproval.patch): a pre-approval root recorded on the owner's
++        # explicit go for this purchase stands in for the prompt, once; none that covers this fill: ask.
++        preapproved = _owner_preapproval(backend, handle, meta, page.origin, consented_frames, amount,
++                                         bool(targets))
++        decision = "accept" if preapproved else _confirm_payment_fill(
++            meta.label, page.origin, consented_frames, kind=meta.kind,
++            saved_for=saved_origins(meta), amount=amount,
++            targeted=_targeted_fields(inspected[1], inspected[3]) if targets else [],
++            frame_fields=_receiving_frame_fields(inspected[1], inspected[3]))
+         what = "payment card" if meta.kind == "payment" else "address"
+         if decision == "cancel":
+             # Nobody answered in time (approvals.timeout) or the prompt was withdrawn: not a refusal.
+@@ -1321,12 +1327,39 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+     with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
+         if refusal is not None:
+-            return json.dumps(refusal)
+-        nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
+-        with _stamps_removed(effective_task_id, nonce):
+-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
+-                                    consented_frames=consented_frames, targets=targets,
+-                                    consented_amount=amount if meta.kind == "payment" else None)
++            out = json.dumps(refusal)
++        else:
++            nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
++            with _stamps_removed(effective_task_id, nonce):
++                out = _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce,
++                                       with_identifier, consented_frames=consented_frames, targets=targets,
++                                       consented_amount=amount if meta.kind == "payment" else None)
++    if preapproved:
++        # The session shows who confirmed: the owner's pre-approval (used up, whatever the fill's outcome).
++        result = json.loads(out)
++        result["owner_preapproval"] = preapproved["note"]
++        out = json.dumps(result)
++    return out
++
++
++def _owner_preapproval(backend: Any, handle: str, meta: Any, origin: str, frames: Optional[list[str]],
++                       amount: Optional[str], targeted: bool) -> Optional[dict[str, str]]:
++    """hyperhermes (hermes-vault-owner-preapproval.patch): the owner's pre-approval for this card fill, taken
++    from the host's vault broker (single use), or None. Only cards in the Hermes vault (the broker holds both
++    the card and root's pre-approvals); an address, another backend, a file vault or any broker failure: None,
++    and the owner is asked as before."""
++    if meta.kind != "payment" or getattr(backend, "name", "") != "local":
++        return None
++    frames = list(frames or [])
++    try:
++        from agent.vault_store import get_vault_store
++        return get_vault_store().consume_preapproval(
++            handle, origin=origin, frames=frames,
++            unknown_frames=[o for o in frames if o not in PAYMENT_FRAME_ORIGINS],
++            amount=amount, targeted=targeted)
++    except Exception as exc:  # health: allow BLE001 -- no pre-approval: the owner is asked
++        logger.info("browser_vault: owner pre-approval lookup failed (%s); asking the owner", type(exc).__name__)
++        return None
+ 
+ 
+ def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
