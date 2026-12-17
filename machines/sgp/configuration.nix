@@ -3,6 +3,7 @@
 { ... }:
 {
   imports = [
+    ./agave-proof.nix
     ../../modules/nixos/common.nix
     ../../modules/nixos/common-tools.nix
     ../../modules/nixos/ipv4-forward.nix
