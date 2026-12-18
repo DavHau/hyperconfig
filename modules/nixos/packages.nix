@@ -5,6 +5,24 @@
 let
   docker = config.virtualisation.docker.enable || config.virtualisation.docker.rootless.enable;
   podman = config.virtualisation.podman.enable;
+  # WebGPU: Chromium on Linux exposes navigator.gpu but requestAdapter()
+  # returns null until its Vulkan backend is on; with it, pages and
+  # workers get the real GPU (amy: amd/rdna-3 via radv). Measured on amy
+  # (Chromium 159, niri Wayland): canvas frames reach the compositor,
+  # WebGL and video playback unchanged; --enable-unsafe-webgpu is not
+  # needed (alone it only gives the SwiftShader CPU fallback). Chromium
+  # logs "'--ozone-platform=wayland' is not compatible with Vulkan" but
+  # keeps compositing through GL. With NIXOS_OZONE_WL set (none of
+  # dave.nix's machines does) the wrapper adds its own --enable-features
+  # first and this later one wins (measured), dropping
+  # WaylandWindowDecorations: list both here then. Not on NVIDIA (vit):
+  # untested there.
+  # Check: checks.chromium-webgpu (./chromium-webgpu-check.nix).
+  chromium' =
+    if lib.elem "nvidia" config.services.xserver.videoDrivers then
+      pkgs.chromium
+    else
+      pkgs.chromium.override { commandLineArgs = "--enable-features=Vulkan"; };
 in
 {
   environment.systemPackages = with pkgs; [
@@ -71,7 +89,7 @@ in
     # file manager
     filezilla nautilus eog
     # browser
-    (wrapFirefox (callPackage ../../pkgs/firefox-no-tabs { }) { }) chromium
+    (wrapFirefox (callPackage ../../pkgs/firefox-no-tabs { }) { }) chromium'
     # media viewer
     vlc freetube
     # graphical tools

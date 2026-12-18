@@ -28,6 +28,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/boot.nix — Boot defaults for Dave's desktops: <- m/dave.nix
 - modules/nixos/captchakraken-server.nix — CaptchaKraken v1.2 (Qwen3.5-9B captcha merge, GGUF Q4_K_M + F16 vision projector) on llama-server, for web-bench's camo… <- vit
 - modules/nixos/chores-on-ac.nix — Run maintenance chores (store GC/optimise, backups, ZFS scrub/trim, fstrim, firmware metadata refresh) only while the l… <- amy
+- modules/nixos/chromium-webgpu-check.nix — checks.x86_64-linux.chromium-webgpu: <- flake.nix
 - modules/nixos/clan-secrets-mirror-test.nix — The secrets mirror (./clan-secrets-mirror.nix) against a local bare repo standing in for GitHub: <- flake.nix
 - modules/nixos/clan-secrets-mirror.nix — A root-only copy of the clan's encrypted vars store (the private GitHub repo hyperconfig-secrets) on every machine but… <- modules/flake-parts/nixosConfigurations.nix, m/clan-secrets-mirror-test.nix
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix

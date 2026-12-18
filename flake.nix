@@ -267,6 +267,11 @@
           niri-terminal-cwd = import ./modules/nixos/niri-terminal-cwd-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # amy's Chromium wrapper carries the WebGPU flag (./modules/nixos/packages.nix).
+          chromium-webgpu = import ./modules/nixos/chromium-webgpu-check.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            amy = self.nixosConfigurations.amy;
+          };
           mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
