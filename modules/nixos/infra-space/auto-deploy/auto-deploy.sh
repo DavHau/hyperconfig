@@ -426,6 +426,10 @@ while [ "$(date +%s)" -lt "$end" ]; do
   [ "$1" = , ] || for u in $(systemctl list-units --plain --no-legend --state=active,activating,deactivating "borgbackup-job-*.service" | cut -d" " -f1); do
     busy="$busy ${u%.service}"
   done
+  # and, on every host, backups other hosts write to this one (borg serve
+  # runs as user borg): a nas reboot from its own deploy cut off som'\''s
+  # 04:30 borgbackup-job-nas on 2026-12-17 and 2026-12-18
+  ! pgrep -u borg >/dev/null 2>&1 || busy="$busy borg-serve"
   [ -n "$busy" ] || break
   [ "$busy" = "$last" ] || echo "reboot waits for agent jobs/backups:$busy"
   last=$busy
@@ -460,7 +464,10 @@ EOF
       # failed boot falls back to the last good entry via self-heal)
       deadline=$(($(date +%s) + 2400))
       while :; do
-        id=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id' 2>/dev/null)
+        id=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id; systemctl is-active --quiet auto-deploy-reboot.service && echo waiting' 2>/dev/null)
+        # the reboot still waits (an incoming backup): the 40 min run from
+        # when it actually reboots
+        case $id in *waiting*) deadline=$(($(date +%s) + 2400)) id=${id%%$'\n'*} ;; esac
         [ -n "$id" ] && [ "$id" != "$old" ] && break
         [ "$(date +%s)" -lt "$deadline" ] || { echo "auto-deploy: $m did not come back within 40 min of the reboot" >&2; exit 4; }
         sleep 1
