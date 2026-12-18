@@ -13,7 +13,11 @@
 # The simpler single-port shape, "only these accounts (and root) may dial
 # this loopback port", is `allowOnlyRules`: ./ollama.nix
 # (`hyper.ollama.allowedUsers`) and ./monitoring-client.nix
-# (`hyper.monitoringClient.uiUsers`), ./atproto-pds (nginx only).
+# (`hyper.monitoringClient.uiUsers`), ./atproto-pds (nginx only),
+# ./jackett, ./headwind-mdm. A service's own backend ports, "only these
+# dial, only its owner answers", are `ownedPortRules` (or its halves
+# `dialRules`/`answerOnlyRules`): ./comet, ./webtor, ./subtitle-ai,
+# ./nuvio-addon.
 # A plain function (`import ./loopback-gate.nix { inherit lib; }`), no
 # options of its own.
 { lib }:
@@ -94,18 +98,64 @@ rec {
       users,
     }:
     let
-      uidOf =
-        n:
-        let
-          u = config.users.users.${n}.uid;
-        in
-        if u == null then throw "${where}: ${n} has no pinned uid" else toString u;
-      uids = lib.concatStringsSep ", " (lib.unique ([ "0" ] ++ map uidOf users));
+      uids = lib.concatStringsSep ", " (lib.unique ([ "0" ] ++ map (pinnedUid config where) users));
     in
     [
       "ip daddr 127.0.0.0/8 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
       "ip6 daddr ::1 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
     ];
+
+  # Output-chain rules for loopback `portList` a service owns, in two halves
+  # (`ownedPortRules` = both): `dialRules`, only root and `dialers` may
+  # open them (SYN reset otherwise), and `answerOnlyRules`, only `owner`'s
+  # socket may answer (accept-then-drop on the SYN-ACK: a SYN-cookie
+  # SYN-ACK has no socket, hence no skuid, so it must fall through to the
+  # drop, not past a "!=" match). A listener another account binds while
+  # the service is down gets no handshake. Lines, for an `output` filter
+  # chain; accounts need pinned uids (`where` names the caller).
+  dialRules =
+    {
+      config,
+      where,
+      portList,
+      dialers,
+    }:
+    [
+      ''oifname "lo" tcp dport ${set (lib.unique (map toString portList))} tcp flags syn / syn,ack meta skuid != { ${
+        lib.concatStringsSep ", " (lib.unique ([ "0" ] ++ map (pinnedUid config where) dialers))
+      } } reject with tcp reset''
+    ];
+  answerOnlyRules =
+    {
+      config,
+      where,
+      portList,
+      owner,
+    }:
+    let
+      match = ''oifname "lo" tcp sport ${set (lib.unique (map toString portList))} tcp flags syn,ack / syn,ack'';
+    in
+    [
+      "${match} meta skuid ${pinnedUid config where owner} accept"
+      "${match} drop"
+    ];
+  ownedPortRules =
+    args@{
+      config,
+      where,
+      portList,
+      owner,
+      dialers,
+    }:
+    dialRules (removeAttrs args [ "owner" ]) ++ answerOnlyRules (removeAttrs args [ "dialers" ]);
+
+  # Account name -> its uid as nft text; throws naming `where` if unpinned.
+  pinnedUid =
+    config: where: n:
+    let
+      u = config.users.users.${n}.uid;
+    in
+    if u == null then throw "${where}: ${n} has no pinned uid" else toString u;
 
   # Assertions every user of the model shares: unprivileged ports name
   # their owner, owners have static uids.

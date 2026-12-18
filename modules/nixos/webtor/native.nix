@@ -722,26 +722,39 @@ in
       family = "inet";
       content =
         let
-          uid = toString config.users.users.${user}.uid;
-          nginxUid = toString config.users.users.${config.services.nginx.user}.uid;
-          pgUid = toString config.users.users.postgres.uid;
-          set = l: "{ ${lib.concatMapStringsSep ", " toString l} }";
+          gate = import ../loopback-gate.nix { inherit lib; };
+          where = "hyper.webtor";
         in
         ''
           chain output {
             type filter hook output priority filter - 1; policy accept;
-            oifname "lo" tcp dport ${set gatedPorts} tcp flags syn / syn,ack meta skuid != { 0, ${uid} } reject with tcp reset
-            oifname "lo" tcp dport ${toString cfg.backendPort} tcp flags syn / syn,ack meta skuid != { 0, ${uid}, ${nginxUid} } reject with tcp reset
-            # accept-then-drop: a SYN-cookie SYN-ACK has no socket (no
-            # skuid), so it must fall through to the drop, not past a
-            # "!=" match
-            oifname "lo" tcp sport ${set (gatedPorts ++ [ cfg.backendPort ])} tcp flags syn,ack / syn,ack meta skuid ${uid} accept
-            oifname "lo" tcp sport ${set (gatedPorts ++ [ cfg.backendPort ])} tcp flags syn,ack / syn,ack drop
+          ${lib.concatMapStrings (r: "  ${r}\n") (
+            gate.dialRules {
+              inherit config where;
+              portList = gatedPorts;
+              dialers = [ user ];
+            }
+            ++ gate.dialRules {
+              inherit config where;
+              portList = [ cfg.backendPort ];
+              dialers = [
+                user
+                config.services.nginx.user
+              ];
+            }
+            ++ gate.answerOnlyRules {
+              inherit config where;
+              portList = gatedPorts ++ [ cfg.backendPort ];
+              owner = user;
+            }
             # postgres' TCP port (webtor's services send their password
             # there): only postgres answers
-            oifname "lo" tcp sport ${toString pgPort} tcp flags syn,ack / syn,ack meta skuid ${pgUid} accept
-            oifname "lo" tcp sport ${toString pgPort} tcp flags syn,ack / syn,ack drop
-          }
+            ++ gate.answerOnlyRules {
+              inherit config where;
+              portList = [ pgPort ];
+              owner = "postgres";
+            }
+          )}}
         '';
     };
   };

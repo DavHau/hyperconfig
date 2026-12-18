@@ -320,19 +320,19 @@ in
     networking.nftables.enable = true;
     networking.nftables.tables.nuvio-addon-gateway = {
       family = "inet";
-      content =
-        let
-          nginxUid = toString config.users.users.${config.services.nginx.user}.uid;
-          port = toString cfg.gatewayPort;
-        in
-        ''
-          chain output {
-            type filter hook output priority filter - 1; policy accept;
-            oifname "lo" tcp dport ${port} tcp flags syn / syn,ack meta skuid != { 0, ${toString uid} } reject with tcp reset
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack meta skuid ${nginxUid} accept
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack drop
+      content = ''
+        chain output {
+          type filter hook output priority filter - 1; policy accept;
+        ${lib.concatMapStrings (r: "  ${r}\n") (
+          (import ../loopback-gate.nix { inherit lib; }).ownedPortRules {
+            inherit config;
+            where = "hyper.nuvioAddon";
+            portList = [ cfg.gatewayPort ];
+            owner = config.services.nginx.user;
+            dialers = [ user ];
           }
-        '';
+        )}}
+      '';
     };
 
     services.nginx.appendHttpConfig = front.appendHttpConfig;

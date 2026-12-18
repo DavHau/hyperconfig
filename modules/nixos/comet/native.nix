@@ -121,22 +121,22 @@ in
 
     networking.nftables.tables.comet-loopback = {
       family = "inet";
-      content =
-        let
-          uid = toString config.users.users.${user}.uid;
-          nginxUid = toString config.users.users.${config.services.nginx.user}.uid;
-          port = toString cfg.backendPort;
-        in
-        ''
-          chain output {
-            type filter hook output priority filter - 1; policy accept;
-            oifname "lo" tcp dport ${port} tcp flags syn / syn,ack meta skuid != { 0, ${uid}, ${nginxUid} } reject with tcp reset
-            # accept-then-drop: a SYN-cookie SYN-ACK has no socket (no
-            # skuid), so it must fall through to the drop
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack meta skuid ${uid} accept
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack drop
+      content = ''
+        chain output {
+          type filter hook output priority filter - 1; policy accept;
+        ${lib.concatMapStrings (r: "  ${r}\n") (
+          (import ../loopback-gate.nix { inherit lib; }).ownedPortRules {
+            inherit config;
+            where = "hyper.comet";
+            portList = [ cfg.backendPort ];
+            owner = user;
+            dialers = [
+              user
+              config.services.nginx.user
+            ];
           }
-        '';
+        )}}
+      '';
     };
     networking.nftables.enable = true;
   };

@@ -275,19 +275,19 @@ in
     # no handshake, nginx sends the token there); only root and nginx dial it.
     networking.nftables.tables.subtitle-ai-loopback = {
       family = "inet";
-      content =
-        let
-          nginxUid = toString config.users.users.${config.services.nginx.user}.uid;
-          port = toString cfg.backendPort;
-        in
-        ''
-          chain output {
-            type filter hook output priority filter - 1; policy accept;
-            oifname "lo" tcp dport ${port} tcp flags syn / syn,ack meta skuid != { 0, ${nginxUid} } reject with tcp reset
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack meta skuid ${toString uid} accept
-            oifname "lo" tcp sport ${port} tcp flags syn,ack / syn,ack drop
+      content = ''
+        chain output {
+          type filter hook output priority filter - 1; policy accept;
+        ${lib.concatMapStrings (r: "  ${r}\n") (
+          (import ../loopback-gate.nix { inherit lib; }).ownedPortRules {
+            inherit config;
+            where = "hyper.subtitleAi";
+            portList = [ cfg.backendPort ];
+            owner = user;
+            dialers = [ config.services.nginx.user ];
           }
-        '';
+        )}}
+      '';
     };
     networking.nftables.enable = true;
 
