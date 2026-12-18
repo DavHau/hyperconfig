@@ -3,19 +3,22 @@ gen_useragent() only makes Firefox UAs (DuckDuckGo, Wikidata SPARQL, image
 proxy, autocomplete). Those paired a Firefox UA with Chrome's TLS/HTTP2
 fingerprint and Chrome's sec-ch-ua headers; impersonate Firefox for them.
 
+Sets kwargs["impersonate"] before extract_kwargs_clients() moves it into
+the client kwargs, so the hunk's context is the same in nixpkgs' snapshot
+and in upstream master (which, since 2026-12-18, logs kwargs_clients right
+after the extraction).
+
 --- a/searx/network/network.py
 +++ b/searx/network/network.py
-@@ -273,6 +273,13 @@
+@@ -272,4 +272,11 @@
+         retries = self.retries
          was_disconnected = False
-         do_raise_for_httperror = Network.extract_do_raise_for_httperror(kwargs)
-         kwargs_clients = Network.extract_kwargs_clients(kwargs)
 +        # gen_useragent() only makes Firefox UAs: keep the TLS and HTTP/2
 +        # fingerprint (and the absence of sec-ch-ua) coherent with them.
 +        # (Headers may be a list of pairs: google sends two User-Agents.)
 +        headers = kwargs.get("headers") or {}
 +        user_agent = headers.get("User-Agent", "") if isinstance(headers, dict) else ""
-+        if "impersonate" not in kwargs_clients and "Firefox/" in user_agent:
-+            kwargs_clients["impersonate"] = "firefox"
-         while retries >= 0:  # pragma: no cover
-             client = await self.get_client(**kwargs_clients)
-             try:
++        if "impersonate" not in kwargs and "Firefox/" in user_agent:
++            kwargs["impersonate"] = "firefox"
+         do_raise_for_httperror = Network.extract_do_raise_for_httperror(kwargs)
+         kwargs_clients = Network.extract_kwargs_clients(kwargs)
