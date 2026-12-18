@@ -256,6 +256,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
+- modules/nixos/firefox-translations/check.nix — checks.x86_64-linux.firefox-translations: <- flake.nix
+- modules/nixos/firefox-translations/check.py — Behaviour check for ./prefs.nix: <- m/firefox-translations/check.nix
+- modules/nixos/firefox-translations/default.nix — Firefox with local page translation for machines without home-manager Firefox (joy): <- joy
+- modules/nixos/firefox-translations/prefs.nix — Firefox prefs that make the built-in, on-device page translation (Firefox Translations: <- modules/home-manager/firefox.nix, m/firefox-translations/check.nix, m/firefox-translations/default.nix
 - modules/nixos/fleet-deploy-guard/access-test.nix — VM test (check agave-fleet-access) of what Agave's deploy role puts on every machine: <- flake.nix
 - modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/spaces/agave-fleet.nix
 - modules/nixos/fleet-deploy-guard/fleet-deploy-guard.sh — !/usr/bin/env bash fleet-deploy-guard: <- m/fleet-deploy-guard/default.nix, m/fleet-deploy-guard/test.nix

@@ -110,7 +110,10 @@ let
       "signon.rememberSignons" = false;
 
       "toolkit.legacyUserProfileCustomizations.stylesheets" = true;
-    };
+    }
+    # Local page translation also offered on late-rendering pages (Thai
+    # shops); why: ../nixos/firefox-translations/prefs.nix header.
+    // import ../nixos/firefox-translations/prefs.nix;
   };
 in
 {

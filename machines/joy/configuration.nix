@@ -13,6 +13,8 @@
     ../../modules/nixos/dave-desktop/idle.nix
     # `bandwidth-saver on|off` (bar button on amy) for slow links.
     ../../modules/nixos/bandwidth-saver
+    # Firefox with local page translation offered on Thai shops.
+    ../../modules/nixos/firefox-translations
     ./output-formats.nix
   ];
 
@@ -32,7 +34,6 @@
   programs.localsend.enable = true;
 
   environment.systemPackages = with pkgs; [
-    firefox
     gimp
     inkscape
     krita

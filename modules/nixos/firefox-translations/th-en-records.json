@@ -1,0 +1,90 @@
+{
+ "translations-models-v2": [
+  {
+   "architecture": "base-memory",
+   "attachment": {
+    "filename": "lex.50.50.then.s2t.bin.zst",
+    "hash": "5dd4e3082a661fe63f4f279f091be69a6ca21d5496849dbc9f270cab51dd14e4",
+    "location": "main-workspace/translations-models-v2/505ecdab-e15c-4c3a-8bb3-d8e81520e0e1.zst",
+    "mimetype": "application/zstd",
+    "size": 1646914
+   },
+   "decompressedHash": "3a7661a7f5c811c83f05f53008083b042fea0334fc6044ca1fda4982a8d48453",
+   "decompressedSize": 4487056,
+   "fileType": "lex",
+   "filter_expression": "",
+   "id": "3c4c4a52-04ea-49ae-9fe8-4b149feee765",
+   "last_modified": 1773763814055,
+   "name": "lex.50.50.then.s2t.bin",
+   "schema": 1773698920492,
+   "sourceLanguage": "th",
+   "targetLanguage": "en",
+   "version": "3.0"
+  },
+  {
+   "architecture": "base-memory",
+   "attachment": {
+    "filename": "model.then.intgemm.alphas.bin.zst",
+    "hash": "27c4f9cc9d2ade0cfaaf3734c667342033a6687b7831051bd8eda48e3ba272c7",
+    "location": "main-workspace/translations-models-v2/21bd4fc2-ddd2-406c-a6fe-ae65381baff8.zst",
+    "mimetype": "application/zstd",
+    "size": 22425194
+   },
+   "decompressedHash": "f70a501324743668b031bee19cd001a66839e8e5dfc0b4a1c44d5ea99d4e8d66",
+   "decompressedSize": 31561787,
+   "fileType": "model",
+   "filter_expression": "",
+   "id": "fe172ddd-16e2-46d1-979c-380b36a03ab5",
+   "last_modified": 1773763814034,
+   "name": "model.then.intgemm.alphas.bin",
+   "schema": 1773698910607,
+   "sourceLanguage": "th",
+   "targetLanguage": "en",
+   "version": "3.0"
+  },
+  {
+   "architecture": "base-memory",
+   "attachment": {
+    "filename": "vocab.then.spm.zst",
+    "hash": "d4ed7d2c170c75e9e08bc9e012b80d889018fb1d79f9945edb73907de58c5bc5",
+    "location": "main-workspace/translations-models-v2/dc20c451-7d9f-451d-8164-c0b5fd2ef42f.zst",
+    "mimetype": "application/zstd",
+    "size": 372594
+   },
+   "decompressedHash": "b625d3dcdfa2b4bbec496c9a0a30d169c917464ac5ea75506c0699972fea95f0",
+   "decompressedSize": 995429,
+   "fileType": "vocab",
+   "filter_expression": "",
+   "id": "7ca30391-2c9b-41bb-97ed-5974976cabc7",
+   "last_modified": 1773763814061,
+   "name": "vocab.then.spm",
+   "schema": 1773698909389,
+   "sourceLanguage": "th",
+   "targetLanguage": "en",
+   "version": "3.0"
+  }
+ ],
+ "translations-wasm-v2": [
+  {
+   "attachment": {
+    "filename": "bergamot-translator.wasm.zst",
+    "hash": "327fcfc7b7e9d95f6fa0844ebf899cfc05469872ef02d3aef5783182839a6255",
+    "location": "main-workspace/translations-wasm-v2/a76f9efe-b185-4a7f-9c3b-5f5d216d12e6.zst",
+    "mimetype": "application/zstd",
+    "size": 1211955
+   },
+   "decompressedHash": "f38ef807636a7c994afedaab7ff8ffe0d590d21897f05139f747b80fd7bbe926",
+   "decompressedSize": 4960506,
+   "filter_expression": "",
+   "fx_release": "144.0a1",
+   "id": "ce71828c-5e7a-4024-8f18-03064bf0b9f0",
+   "last_modified": 1760455775494,
+   "license": "MPL-2.0",
+   "name": "bergamot-translator",
+   "release": "v0.6.0",
+   "revision": "1de4a085d3a7afb625c51a60aabb5ad298e4059f",
+   "schema": 1760449158298,
+   "version": "4.0"
+  }
+ ]
+}

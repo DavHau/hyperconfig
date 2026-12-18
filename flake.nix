@@ -257,6 +257,13 @@
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             inherit (self.nixosConfigurations.amy.config.systemd) units;
           };
+          # Dave's Firefox (amy's package, headless, offline) offers Thai->English
+          # translation on a late-rendering page; amy's and joy's prefs carry it.
+          firefox-translations = import ./modules/nixos/firefox-translations/check.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            amy = self.nixosConfigurations.amy;
+            joy = self.nixosConfigurations.joy;
+          };
           niri-terminal-cwd = import ./modules/nixos/niri-terminal-cwd-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
