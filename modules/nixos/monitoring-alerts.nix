@@ -483,6 +483,41 @@ in
                 severity = "critical";
                 summary = "{{ .Labels.instance }}: tasks stalled on memory {{ with .Values.A }}{{ humanize .Value }}{{ end }} % of the time for 10 min (RAM and swap full?)";
               })
+              # nix-daemon workers (./nix-daemon-reaper). A reap means some
+              # client left a worker behind for 15 min: the reaper keeps
+              # builds going, the cause still needs a look (digest).
+              (rule {
+                uid = "nix-daemon-workers-reaped";
+                title = "nix-daemon workers with a dead client reaped";
+                expr = "sum by (instance) (increase(nix_daemon_workers_reaped_total[1h])) > 0";
+                for = "0s";
+                keepFiringFor = "1h";
+                severity = "warning";
+                summary = "{{ .Labels.instance }}: nix-daemon-reaper killed {{ with .Values.A }}{{ humanize .Value }}{{ end }} daemon workers in the last hour whose client was gone for 15 min (journalctl -u nix-daemon-reaper; modules/nixos/nix-daemon-reaper)";
+              })
+              # Many at once, or reaps that don't keep up: the 2026-12-18
+              # shape (2500 workers, every build hung). Pages.
+              (rule {
+                uid = "nix-daemon-workers-piling-up";
+                title = "nix-daemon workers with a dead client piling up";
+                expr = "max by (instance) (nix_daemon_workers_client_closed) > 50 or sum by (instance) (increase(nix_daemon_workers_reaped_total[1h])) > 50";
+                for = "10m";
+                severity = "critical";
+                summary = "{{ .Labels.instance }}: over 50 nix-daemon workers whose client is gone (or reaped in the last hour); something blocks workers (gc.lock? `grep -c -- '->' /proc/locks`, `ss -xp`; modules/nixos/nix-daemon-reaper)";
+              })
+              (rule {
+                uid = "nix-gc-lock-waiters";
+                title = "Processes queued on the Nix GC lock";
+                # Builds never queue on it (they register roots through the
+                # GC's socket); only GCs do, behind another GC: the daily
+                # fast-nix-gc takes up to ~20 min, so 30 min with waiters
+                # means a stuck GC and builds hanging at "waiting for the
+                # big garbage collector lock".
+                expr = "max by (instance) (nix_gc_lock_waiters) > 0";
+                for = "30m";
+                severity = "critical";
+                summary = "{{ .Labels.instance }}: {{ with .Values.A }}{{ humanize .Value }}{{ end }} processes have waited on /nix/var/nix/gc.lock for 30 min: builds hang (who holds it: grep gc.lock inode in /proc/locks; modules/nixos/fast-nix-gc)";
+              })
               (rule {
                 uid = "fleet-reboot-pending";
                 title = "Server left on an old kernel/module set";

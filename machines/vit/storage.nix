@@ -1,5 +1,5 @@
 # vit's storage rules: som's agent storage economy on vit's ext4 root
-# (docs/storage-layout.md, vit). Store GC: ../../modules/nixos/fast-nix-gc.nix;
+# (docs/storage-layout.md, vit). Store GC: ../../modules/nixos/fast-nix-gc;
 # alerts: ../../modules/nixos/monitoring-alerts.nix.
 {
   # The GPU agents' homes: som's economy on ext4 project quotas (10G home,

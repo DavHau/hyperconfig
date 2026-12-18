@@ -698,6 +698,12 @@
           nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # nix-daemon workers whose client is gone are reaped, live ones
+          # kept; the free-space GC (modules/nixos/fast-nix-gc) collects.
+          nix-daemon-reaper = import ./modules/nixos/nix-daemon-reaper/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit inputs;
+          };
           # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

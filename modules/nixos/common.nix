@@ -10,7 +10,9 @@
   imports = [
     ./all-hardware.nix
     ./timedated-ntp.nix
-    ./fast-nix-gc.nix
+    ./fast-nix-gc
+    # reaps daemon workers whose client is gone; worker/gc.lock metrics
+    ./nix-daemon-reaper
     ./ghostty-terminfo.nix
     ./no-ca-derivations.nix
     ./security-fixes.nix

@@ -1,4 +1,4 @@
-# Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space limits.
+# Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space GC.
 # Also build users, daily store optimisation and distributed builds.
 { pkgs, lib, ... }:
 {
@@ -24,9 +24,10 @@
     builders-use-substitutes = true;
     experimental-features = [ "nix-command" "flakes" "impure-derivations" "recursive-nix" ];
     log-lines = 25;
-    min-free = 10 * 1000 * 1000 * 1000;
-    max-free = 20 * 1000 * 1000 * 1000;
   };
+  # Free-space GC (./fast-nix-gc, never nix's own min-free/max-free).
+  hyper.fastNixGc.freeBelow = lib.mkDefault (10 * 1000 * 1000 * 1000);
+  hyper.fastNixGc.freeTarget = lib.mkDefault (20 * 1000 * 1000 * 1000);
   nix.nrBuildUsers = 100;
   # Hourly re-hashed the whole store (minutes of CPU, GBs of reads) each run.
   nix.optimise.dates = [ "daily" ];

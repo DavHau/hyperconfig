@@ -6,7 +6,7 @@
   The problem: the guest builds through this host's nix-daemon, and the
   daemon registers the guest's `nix build` result links as indirect roots
   in gcroots/auto under the guest's paths (/home/infra/..., /var/lib/...),
-  which do not exist here. Nix's GC and fast-nix-gc (../fast-nix-gc.nix)
+  which do not exist here. Nix's GC and fast-nix-gc (../fast-nix-gc)
   take those for dangling and delete them: nothing the guest built was
   protected beyond fast-nix-gc's --keep-recent day. A cross build of cm-pi
   (~6 h from source) was lost every night.

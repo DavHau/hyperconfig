@@ -48,6 +48,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.encryptedDns: modules/nixos/encrypted-dns.nix
 - hyper.entityStorage: modules/nixos/entity-storage/default.nix
 - hyper.execUsage: modules/nixos/exec-usage/default.nix
+- hyper.fastNixGc: modules/nixos/fast-nix-gc/default.nix
 - hyper.firmwareOnly: modules/nixos/firmware-only.nix
 - hyper.fleetDeployGuard: modules/nixos/fleet-deploy-guard/default.nix
 - hyper.geninfSpace.ciToken: modules/nixos/spaces/geninf-space.nix

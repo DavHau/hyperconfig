@@ -1,5 +1,5 @@
 /*
-  Keep the disk from filling up (store GC itself: ../fast-nix-gc.nix, via
+  Keep the disk from filling up (store GC itself: ../fast-nix-gc, via
   ../common.nix):
   - cargo-build-gc: hourly per-user deletion of cargo build dirs whose
     workspace is gone (finished omp worktrees) or that are untouched for

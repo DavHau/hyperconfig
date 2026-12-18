@@ -34,7 +34,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +5
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +6
 - modules/nixos/container-stop.nix — Bounded stops for the nspawn containers, so a reboot of a host with many of them (som: <- m/common.nix
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
@@ -44,7 +44,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/encrypted-dns.nix — System DNS only ever leaves this machine encrypted: <- m/dave.nix
 - modules/nixos/esphome-secrets.nix — Secrets of the ESPHome devices (locations/*/esphome, machines/cm-pi/esphome), one shared generator per ESPHome director… <- amy
 - modules/nixos/etc-hosts.nix — Static /etc/hosts entries for home-network hosts and routers. <- m/dave.nix
-- modules/nixos/fast-nix-gc.nix — Fleet-wide store GC (imported by ./common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/firewall.nix — Desktop firewall openings: <- m/dave.nix
 - modules/nixos/firmware-only.nix — Only the linux-firmware files a machine loads, instead of the whole ~850 MiB redistributable set that hardware.enableAl… <- m/all-hardware.nix
 - modules/nixos/fish.nix — Fish as the default shell for all users. <- m/shell-profile.nix
@@ -86,7 +85,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/ollama.nix, m/zt-eu-lan-guard/default.nix
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
@@ -104,8 +103,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-terminal-cwd-test.nix — Behavior test for niri-terminal-cwd: <- flake.nix
 - modules/nixos/niri-terminal-cwd.nix — Mod+T terminal that follows the focused window's working directory. <- m/dave.nix
 - modules/nixos/nix-development.nix — Nix development tools: nixos-shell. <- m/dave.nix
-- modules/nixos/nix-gc-server.nix — Store settings for small-disk servers (no local development, deployed from elsewhere): <- edi
-- modules/nixos/nix-gc.nix — Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space limits. Also build use… <- m/dave.nix
+- modules/nixos/nix-gc-server.nix — Store settings for small-disk servers (no local development, deployed from elsewhere): <- edi, m/fast-nix-gc/default.nix
+- modules/nixos/nix-gc.nix — Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space GC. Also build users,… <- m/dave.nix, m/fast-nix-gc/default.nix
 - modules/nixos/nix-lazy.nix — `nix-lazy` command running the nix from the nix-lazy flake input. <- m/dave.nix
 - modules/nixos/nix-parallel-downloads.nix — Chunked parallel substituter downloads for the custom parallel-downloads nix. <- m/dave.nix
 - modules/nixos/nix-registry.nix — Flake registry entry `n` pointing at this system's nixpkgs. <- m/dave.nix
@@ -169,7 +168,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/searxng-canary/default.nix, m/self-heal/default.nix, +1
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/searxng-canary/default.nix, +2
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -259,6 +258,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
+- modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/infra-space/gcroots.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix
+- modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT (./default.nix): <- m/fast-nix-gc/default.nix
 - modules/nixos/firefox-translations/check.nix — checks.x86_64-linux.firefox-translations: <- flake.nix
 - modules/nixos/firefox-translations/check.py — Behaviour check for ./prefs.nix: <- m/firefox-translations/check.nix
 - modules/nixos/firefox-translations/default.nix — Firefox with local page translation for machines without home-manager Firefox (joy): <- joy
@@ -386,6 +387,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-spaces/niri-render-binds.py — !/usr/bin/env python3 <- m/niri-spaces/niri.nix
 - modules/nixos/niri-spaces/niri.nix — Vendored from the `spaces` flake input (github:generational-infrastructure/spaces-os). <- m/niri-spaces/desktop-profile.nix
 - modules/nixos/nix-build-debug/nix-build-debug.sh — ! /usr/bin/env bash
+- modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-daemon-reaper/test.nix
+- modules/nixos/nix-daemon-reaper/reaper.py — Reaps nix-daemon workers whose client is gone and writes worker/gc.lock metrics (./default.nix). <- m/nix-daemon-reaper/default.nix
+- modules/nixos/nix-daemon-reaper/test.nix — VM test of ./default.nix (check nix-daemon-reaper) and of the free-space GC in ../fast-nix-gc, on one machine with its… <- flake.nix
 - modules/nixos/noctalia/default.nix — Noctalia v5 (native C++ shell, pkgs.noctalia) as a per-user systemd service. <- m/niri-spaces/desktop-profile.nix, m/restart-needed/default.nix
 - modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/dave-desktop/idle.nix, m/niri-spaces/desktop-profile.nix
 - modules/nixos/noctalia-anthropic-usage/default.nix — Usage mini-bars in the noctalia bar, one per Claude account pooled in our TeamClaude gateway: <- amy, m/noctalia-anthropic-usage/test.nix
