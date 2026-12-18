@@ -1,14 +1,15 @@
 /*
   Safety net for nix-daemon (every machine, ../common.nix): every 2 min
   nix-daemon-reaper (./reaper.py) reaps per-connection workers whose
-  client is verifiably gone (the accepted daemon-socket connection has no
-  peer any more, checked through sock_diag, not the client pid in argv,
-  which means nothing for clients in containers) for >= 15 min, and
-  exports their counts plus the number of processes queued on gc.lock
-  (textfile metrics, ../textfile-metrics.nix). Alerts
-  (../monitoring-alerts.nix): reaped workers (a reap means a bug left
-  them: look, don't rely on it), dead-client workers piling up, gc.lock
-  waiters for 15 min.
+  client is verifiably gone (POLLHUP on a pidfd_getfd copy of the
+  worker's daemon-socket connection, not the client pid in argv, which
+  means nothing for clients in containers) for >= 15 min, and exports
+  their counts, the number of processes queued on gc.lock and whether a
+  scheduled GC unit holds it (textfile metrics, ../textfile-metrics.nix).
+  Alerts (../monitoring-alerts.nix): reaped workers (a reap means a bug
+  left them: look, don't rely on it), dead-client workers piling up,
+  gc.lock waiters for 30 min while no fast-nix-gc unit holds it (a GC
+  unit's run is bounded by its TimeoutStartSec, ../fast-nix-gc).
 
   Why: until 2026-12-18 nix's in-daemon auto-GC (min-free) queued one GC
   per worker on gc.lock and a waiting worker never noticed its client
@@ -39,16 +40,15 @@ in
       directory = dir;
       unit = "nix-daemon-reaper";
       interval = "2min";
-      keep = "nix_daemon_workers|nix_daemon_workers_client_closed|nix_daemon_worker_client_closed_max_age_seconds|nix_daemon_workers_reaped_total|nix_gc_lock_waiters";
+      keep = "nix_daemon_workers|nix_daemon_workers_client_closed|nix_daemon_worker_client_closed_max_age_seconds|nix_daemon_workers_reaped_total|nix_gc_lock_waiters|nix_gc_lock_held_by_gc_unit";
       service = {
         description = "Reap nix-daemon workers whose client is gone; worker and gc.lock metrics";
-        path = [
-          config.systemd.package
-          pkgs.iproute2
-        ];
+        path = [ config.systemd.package ];
         serviceConfig = {
           StateDirectory = "nix-daemon-reaper";
           ExecStart = "${lib.getExe reaper} --after 900 --prom ${dir}/nix-daemon.prom";
+          # a hang must not stop every later run and freeze the metrics
+          TimeoutStartSec = "5min";
         };
       };
     };

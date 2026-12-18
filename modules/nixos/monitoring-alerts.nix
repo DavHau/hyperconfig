@@ -509,14 +509,19 @@ in
                 uid = "nix-gc-lock-waiters";
                 title = "Processes queued on the Nix GC lock";
                 # Builds never queue on it (they register roots through the
-                # GC's socket); only GCs do, behind another GC: the daily
-                # fast-nix-gc takes up to ~20 min, so 30 min with waiters
-                # means a stuck GC and builds hanging at "waiting for the
-                # big garbage collector lock".
-                expr = "max by (instance) (nix_gc_lock_waiters) > 0";
+                # GC's socket); only GCs and infra-space-gcroot do. Waiting
+                # behind a fast-nix-gc unit is normal (som: up to ~90 min)
+                # and bounded by the units' TimeoutStartSec (a stuck one
+                # fails: fleet-unit-failed); 30 min of waiters behind
+                # anything else means a stuck GC and builds hanging at
+                # "waiting for the big garbage collector lock". A GC unit
+                # that hangs holding it pages only through
+                # fleet-unit-failed, after its 4 h (free-space) or 6 h
+                # (daily) timeout.
+                expr = "max by (instance) (nix_gc_lock_waiters) > 0 unless on (instance) max by (instance) (nix_gc_lock_held_by_gc_unit) == 1";
                 for = "30m";
                 severity = "critical";
-                summary = "{{ .Labels.instance }}: {{ with .Values.A }}{{ humanize .Value }}{{ end }} processes have waited on /nix/var/nix/gc.lock for 30 min: builds hang (who holds it: grep gc.lock inode in /proc/locks; modules/nixos/fast-nix-gc)";
+                summary = "{{ .Labels.instance }}: {{ with .Values.A }}{{ humanize .Value }}{{ end }} processes have waited on /nix/var/nix/gc.lock for 30 min, not behind a fast-nix-gc unit: builds hang (who holds it: gc.lock's dev:inode in /proc/locks; modules/nixos/fast-nix-gc)";
               })
               (rule {
                 uid = "fleet-reboot-pending";

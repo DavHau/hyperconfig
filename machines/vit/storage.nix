@@ -43,4 +43,16 @@
       "/var/lib/voice-realtime"
     ];
   };
+
+  # Free-space store GC (../../modules/nixos/fast-nix-gc): the root is
+  # 938G ext4 shared with the agents' homes and scratch (2026-12-19: 106G
+  # avail at 89 %; store ~144G of narSize, ~6G registered per busy 6 h,
+  # daily GCs freeing 0-2G). "Filesystem full" pages at 95 % of
+  # used+avail (~47G avail): the GC runs just before that line, not at
+  # dave.nix's laptop default of 10G, and backs off when the store has
+  # nothing to give (the agents' data fills it).
+  hyper.fastNixGc = {
+    freeBelow = 50 * 1000 * 1000 * 1000;
+    freeTarget = 80 * 1000 * 1000 * 1000;
+  };
 }

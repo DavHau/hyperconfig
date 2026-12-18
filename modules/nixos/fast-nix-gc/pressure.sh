@@ -1,36 +1,154 @@
-# fast-nix-gc-pressure BELOW TARGET KEEP_RECENT (./default.nix): one
-# fast-nix-gc --ensure-free TARGET when the store's free space is below
-# BELOW. Skips while the daily fast-nix-gc runs, and while the last run
-# left the store within 3 % of its result less than an hour ago (nothing
-# new to free: the rest is alive), like nix's own availAfterGC rule.
+# fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR
+# (./default.nix, every 30 s). Below BELOW bytes free on the store's
+# filesystem, runs one fast-nix-gc --ensure-free TARGET, unless:
+# - another fast-nix-gc runs. Both this and the daily fast-nix-gc.service
+#   take /run/fast-nix-gc/lock (directory 0700 root: no other user can
+#   open it and hold it), this one non-blocking, so the two never
+#   queue on gc.lock (a queued run also sizes --ensure-free before its
+#   wait and then over-collects).
+# - the last run ENDED less than BACKOFF s ago. BACKOFF starts at
+#   MIN_INTERVAL, doubles (up to MAX_INTERVAL) after each run that freed
+#   less than MIN_GAIN without getting back above BELOW, and resets after
+#   any other run. Where the store is a minority of the filesystem (som's
+#   pool), the space is held by other data: a full GC per hour freeing
+#   nothing would hold gc.lock half the time and delete unrooted outputs
+#   for no gain.
+# - Within the backoff, a run still comes early (never before
+#   MIN_INTERVAL) once the paths that left the keep-recent window since
+#   the last run add up to MIN_GAIN * (BACKOFF / MIN_INTERVAL) (narSize from
+#   nix's db; an upper bound of the new garbage: build churn).
+# - The daily run's end counts as a run (its lock wait included).
+# - Below FLOOR (nearly full) no backoff, at most 5 min between runs.
+# Skips log at info (<6>), which the unit drops (LogLevelMax=notice);
+# everything else, errors included, at the unit's SyslogLevel=notice.
 below=$1
 target=$2
 keep_recent=$3
-state=/var/lib/fast-nix-gc-pressure/last
+min_gain=$4
+min_int=$5
+max_int=$6
+floor=$7
+run=/run/fast-nix-gc
+lock=$run/lock
+dir=/var/lib/fast-nix-gc-pressure
+state=$dir/state
+db=/nix/var/nix/db/db.sqlite
 
+say() { echo "$*"; }
+skip() {
+  echo "<6>$*"
+  exit 0
+}
 avail_bytes() { df -B1 --output=avail /nix/store | tail -n1 | tr -d ' '; }
+# fast-nix-gc's --keep-recent spellings used here: <n>[smhd]
+secs() {
+  local n=${1%[smhd]}
+  if ! [[ $n =~ ^[0-9]+$ ]]; then
+    echo 0
+    return
+  fi
+  case $1 in
+  *d) echo $((n * 86400)) ;;
+  *h) echo $((n * 3600)) ;;
+  *m) echo $((n * 60)) ;;
+  *) echo "$n" ;;
+  esac
+}
 
 avail=$(avail_bytes)
 if ((avail >= below)); then
   exit 0
 fi
-if systemctl is-active --quiet fast-nix-gc.service; then
-  echo "daily fast-nix-gc is running; skip"
-  exit 0
+
+# tmpfiles makes it at boot (./default.nix); this covers a removal
+install -d -m 0700 "$run"
+exec 9>>"$lock"
+if ! flock -n 9; then
+  skip "free $avail < $below, but another fast-nix-gc runs; skip"
 fi
+
 now=$(date +%s)
+# state: <start of the last run> <its end> <backoff>
+last_start=0
+last_end=0
+backoff=$min_int
 if [[ -r $state ]]; then
-  read -r last_t last_after <"$state" || true
-  if [[ ${last_t:-} =~ ^[0-9]+$ && ${last_after:-} =~ ^[0-9]+$ ]] &&
-    ((now - last_t < 3600 && avail * 100 >= last_after * 97)); then
-    echo "free $avail, last run $((now - last_t)) s ago left $last_after: nothing new to free; skip"
-    exit 0
-  fi
+  read -r last_start last_end backoff <"$state" || true
 fi
-echo "free $avail < $below: collecting until $target is free"
-rc=0
-fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum || rc=$?
+# decimal, at most 12 digits (no octal "08", no overflow below)
+num='^(0|[1-9][0-9]{0,11})$'
+if ! [[ ${last_start:-} =~ $num ]]; then last_start=0; fi
+if ! [[ ${last_end:-} =~ $num ]]; then last_end=$last_start; fi
+if ! [[ ${backoff:-} =~ $num ]] || ((backoff < min_int)); then backoff=$min_int; fi
+if ((backoff > max_int)); then backoff=$max_int; fi
+# A daily run that ended since counts as the last run (same backoff).
+daily_end=$(stat -c %Y "$run/daily-end" 2>/dev/null || true)
+if [[ $daily_end =~ ^[0-9]+$ ]] && ((daily_end > last_end && daily_end <= now)); then
+  last_start=$daily_end
+  last_end=$daily_end
+fi
+
+# Nearly full: no backoff, at most a 5 min gap (the stored backoff and
+# its ramp stay as they are for when free space is back above FLOOR).
+step=$min_int
+stored=$backoff
+if ((avail < floor)); then
+  if ((min_int > 300)); then min_int=300; fi
+  backoff=$min_int
+fi
+# Wall clock: the state survives reboots. A clock that went backwards
+# counts as elapsed (a disk filling up matters more than one extra run).
+since=$((now - last_end))
+if ((last_end > 0 && since >= 0 && since < backoff)); then
+  if ((since < min_int)); then
+    skip "free $avail < $below; last run ended ${since} s ago (< ${min_int} s); skip"
+  fi
+  # The paths the last run kept as recent (registered after its start
+  # minus KEEP_RECENT) and that are past that window now. A full scan of
+  # ValidPaths (~1 s on som): at most every MIN_INTERVAL (5 min at most).
+  checked=$(stat -c %Y "$run/early-check" 2>/dev/null || echo 0)
+  every=$((min_int < 300 ? min_int : 300))
+  if ((now - checked >= 0 && now - checked < every)); then
+    skip "free $avail < $below; backoff ${backoff} s (last run ended ${since} s ago); skip"
+  fi
+  touch "$run/early-check"
+  kr=$(secs "$keep_recent")
+  new=$(sqlite3 -readonly -cmd '.timeout 5000' "$db" \
+    "select coalesce(sum(narSize), 0) from ValidPaths where registrationTime >= $((last_start - kr)) and registrationTime < $((now - kr))" \
+    2>/dev/null) || new=0
+  if ! [[ $new =~ ^[0-9]+$ ]]; then new=0; fi
+  need=$((min_gain * (backoff / min_int)))
+  if ((new < need)); then
+    skip "free $avail < $below; backoff ${backoff} s (last run ended ${since} s ago), newly collectable at most ${new} < ${need}; skip"
+  fi
+  say "free $avail < $below: ${new} bytes left the keep-recent window since the last run (>= ${need}): running before the ${backoff} s backoff ends"
+fi
+
+say "free $avail < $below: collecting until $target is free"
+out=$dir/last-run.log
+set +e
+fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum 2>&1 | tee "$out"
+rc=${PIPESTATUS[0]}
+set -e
+# "<n> store paths deleted, 1.23 GiB freed" (fast-nix-gc's format_size)
+freed=$(awk '/ store paths deleted, .* freed$/ {
+  u = $(NF - 1); m = 1
+  if (u == "GiB") m = 1073741824; else if (u == "MiB") m = 1048576; else if (u == "KiB") m = 1024
+  printf "%d", $(NF - 2) * m }' "$out")
+if ! [[ $freed =~ ^[0-9]+$ ]]; then freed=0; fi
 after=$(avail_bytes)
-echo "$now $after" >"$state"
-echo "free after: $after (exit $rc)"
+if ((rc == 0 && (freed >= min_gain || after >= below))); then
+  backoff=$step
+else
+  backoff=$((stored * 2))
+  if ((backoff > max_int)); then backoff=$max_int; fi
+fi
+if ((after < below)); then
+  say "still only $after free (< $below) after freeing $freed: the rest is alive or outside the store; next run in >= ${backoff} s unless new paths become collectable (5 min below $floor)"
+fi
+# Also after a failed run: a failing GC must not retry every 30 s.
+rm -f "$run/early-check"
+printf '%s %s %s\n' "$now" "$(date +%s)" "$backoff" >"$state.tmp"
+mv "$state.tmp" "$state"
+say "freed $freed, free after: $after (exit $rc), backoff ${backoff} s"
 exit "$rc"

@@ -23,23 +23,33 @@
   # 100-250 GB a day between the nightly GCs (2026-11/12), and on 11-16 a
   # build burst took the pool from 208 GiB to 0 free in 5.5 h (ENOSPC for
   # every service). The free-space GC (../../modules/nixos/fast-nix-gc)
-  # collects once the store's free space (the pool's avail: no dataset
-  # quota on /nix) drops below freeBelow, until freeTarget is free again.
-  # 10/20 GB (../../modules/nixos/nix-gc.nix) left too little room to
-  # react. 150 GB avail is about zpool's 88-90 % (2026-12-05: avail 156G
-  # at 86-88 %; the 30G reserve and slop sit in between), where the
-  # alerts' ratio used/(used+avail) already reads ~94 % (block-cloned data
-  # counts once per copy in `used`), just before "Filesystem full" pages
-  # at 95 %; the GC starts 50 GB earlier, at 200 GB, so a build burst
-  # (up to ~40 GB/h) never reaches that line while it runs (it frees
-  # ~190 GB in 7-20 min, 2026-12-17/18). 280 GB as the target, as nix's
-  # old max-free 250 left the next run only 50 GB away. It costs unrooted
-  # build outputs older than 3 h that the nightly GC would keep for a day.
-  # Until 2026-12-18 this was nix's own min-free/max-free 150/250: its
-  # per-worker auto-GC hung every build on som for hours (the module's
-  # header).
+  # collects once the store's free space drops below freeBelow. That is
+  # the POOL's avail (no dataset quota on /nix), and the store is a
+  # minority of the pool (2026-12-19: store 202G, scratch 342G, slots
+  # 229G, homes 157G; garbage in the store only ~14G of narSize, daily
+  # runs freeing ~0.1G): most of the time a GC can't free what fills it.
+  # So:
+  # - freeBelow 130 GB: the pool's "Filesystem full" page fires at 95 %
+  #   of used+avail, ~125 GB avail; a GC that can free something runs
+  #   just before it. Below that line the pool needs a person (scratch,
+  #   slots), not repeated store GCs. A build burst (up to ~40 GB/h)
+  #   during som's slowest GC (~90 min) still leaves ~70 GB.
+  # - freeTarget 200 GB: frees up to 70 GB of garbage when there is that
+  #   much (it was ~190 GB on 12-17/18), ~2 h of a burst before the next.
+  # - minGain 15 GB and the module's backoff: a run freeing less (today's
+  #   case) waits 30 min, 1 h, ... up to 8 h before the next, unless that
+  #   much left the 3 h keep-recent window meanwhile; never more often
+  #   than every 30 min (a full GC holds gc.lock for 20-90 min here,
+  #   blocking infra-space-gcroot).
+  # It costs unrooted build outputs older than 3 h that the nightly GC
+  # would keep for a day. 200/280 GB (2026-12-19, never deployed) was
+  # unreachable: a full GC every hour. Until 2026-12-18 this was nix's
+  # own min-free/max-free 150/250: its per-worker auto-GC hung every
+  # build on som for hours (the module's header).
   hyper.fastNixGc = {
-    freeBelow = lib.mkForce (200 * 1000 * 1000 * 1000);
-    freeTarget = lib.mkForce (280 * 1000 * 1000 * 1000);
+    freeBelow = lib.mkForce (130 * 1000 * 1000 * 1000);
+    freeTarget = lib.mkForce (200 * 1000 * 1000 * 1000);
+    pressureMinGain = 15 * 1000 * 1000 * 1000;
+    pressureMinInterval = 30 * 60;
   };
 }

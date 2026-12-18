@@ -10,23 +10,33 @@
   Replaces nix.gc everywhere. Laptops gate the daily timer behind
   ../chores-on-ac.nix.
 
-  Free-space GC (hyper.fastNixGc.freeBelow/freeTarget: 512 MiB/1.5 GiB by
-  default, raised in ../nix-gc.nix, ../nix-gc-server.nix,
-  machines/som/storage.nix): every
-  2 min ./pressure.sh checks the store's free space and, below
-  `freeBelow`, runs ONE fast-nix-gc --ensure-free `freeTarget` (unit
-  fast-nix-gc-pressure). It replaces nix's own min-free/max-free, which
-  must stay off (assertion below): nix-daemon runs that auto-GC inside
-  every per-connection worker that adds a path, each worker its own GC
-  (the "GC already running" state is per process), all queued one after
-  another on gc.lock, and a worker waiting there never notices that its
-  client is gone. On som (2026-12-18) ~600 such workers queued behind
-  ~90 min GCs each: every build, eval and deploy hung at "waiting for the
-  big garbage collector lock" for hours and the dead clients' workers
-  piled up (../nix-daemon-reaper reaps such leftovers and alerts).
-  fast-nix-gc frees the same in minutes and serves the GC roots socket
-  while it runs, so builds don't wait for it. Test:
-  ../nix-daemon-reaper/test.nix.
+  Free-space GC (hyper.fastNixGc.*: 3/9 GiB by default, raised in
+  ../nix-gc.nix and machines/som/storage.nix): every 30 s ./pressure.sh
+  checks the store's free space and, below `freeBelow`, runs ONE
+  fast-nix-gc --ensure-free `freeTarget` (unit fast-nix-gc-pressure).
+  The daily and the pressure GC share /run/fast-nix-gc/lock, so they never
+  queue on gc.lock behind each other. A run that frees less than
+  `pressureMinGain` without getting back above `freeBelow` doubles the
+  wait before the next one (`pressureMinInterval` .. `pressureMaxInterval`):
+  where other data fills the filesystem (som's pool) the store cannot
+  free it, and repeated full GCs would only hold gc.lock (./pressure.sh).
+
+  It replaces nix's own min-free/max-free, which must stay off (assertion
+  below): nix-daemon runs that auto-GC inside every per-connection worker
+  that adds a path, each worker its own GC (the "GC already running"
+  state is per process), all queued one after another on gc.lock, and a
+  worker waiting there never notices that its client is gone. On som
+  (2026-12-18) ~600 such workers queued behind ~90 min GCs each: every
+  build, eval and deploy hung at "waiting for the big garbage collector
+  lock" for hours and the dead clients' workers piled up
+  (../nix-daemon-reaper reaps such leftovers and alerts). The assertion
+  covers nix.conf only: a trusted client (root, @wheel, dave) can still
+  pass `--option min-free` (or NIX_CONFIG) for its own connection and
+  gets that worker's auto-GC; don't. That is also why small disks get no
+  per-copy min-free for deploys: a 30 s check with a floor sized for
+  ~30 s of a copy (3 GiB at ~100 MB/s) instead.
+  fast-nix-gc serves the GC roots socket while it runs, so builds don't
+  wait for it. Test: ../nix-daemon-reaper/test.nix.
 */
 {
   config,
@@ -37,11 +47,18 @@
 }:
 let
   cfg = config.hyper.fastNixGc;
+  # 0700 root (tmpfiles below): a lock any user can open, any user can
+  # hold, stopping both GCs (why fast-nix-gc makes gc.lock 0600)
+  runDir = "/run/fast-nix-gc";
+  lockFile = "${runDir}/lock";
+  gib = 1024 * 1024 * 1024;
   pressure = pkgs.writeShellApplication {
     name = "fast-nix-gc-pressure";
     runtimeInputs = [
       pkgs.coreutils
-      config.systemd.package
+      pkgs.gawk
+      pkgs.sqlite
+      pkgs.util-linux
       config.services.fast-nix-gc.package
       # `nix config show` for keep-outputs/keep-derivations
       config.nix.package
@@ -55,8 +72,8 @@ in
   options.hyper.fastNixGc = {
     freeBelow = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.unsigned;
-      # the net clan-core's nix settings gave every machine (min-free)
-      default = 512 * 1024 * 1024;
+      # ~30 s of a deploy copy at ~100 MB/s between two checks
+      default = 3 * gib;
       example = 10 * 1000 * 1000 * 1000;
       description = "Bytes free on the store's filesystem below which fast-nix-gc-pressure collects garbage; null: no free-space GC.";
     };
@@ -64,12 +81,34 @@ in
       type = lib.types.ints.unsigned;
       default = 3 * cfg.freeBelow;
       defaultText = lib.literalExpression "3 * freeBelow";
-      description = "Bytes free that fast-nix-gc-pressure frees up to.";
+      description = "Bytes free that fast-nix-gc-pressure frees up to (beyond what is garbage: it collects all garbage and stops).";
     };
     pressureKeepRecent = lib.mkOption {
       type = lib.types.str;
       default = "3h";
-      description = "fast-nix-gc --keep-recent of the free-space GC: paths registered this recently stay (running builds keep theirs through temp roots anyway).";
+      description = "fast-nix-gc --keep-recent of the free-space GC (<n>[smhd]): paths registered this recently stay (running builds keep theirs through temp roots anyway).";
+    };
+    pressureMinGain = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = (cfg.freeTarget - cfg.freeBelow) / 4;
+      defaultText = lib.literalExpression "(freeTarget - freeBelow) / 4";
+      description = "A free-space GC run that frees less than this and leaves free space below freeBelow doubles the wait before the next run.";
+    };
+    pressureFloor = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = cfg.freeBelow / 4;
+      defaultText = lib.literalExpression "freeBelow / 4";
+      description = "Below this many bytes free the disk is nearly full: no backoff, at most 5 min between free-space GC runs.";
+    };
+    pressureMinInterval = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30 * 60;
+      description = "Seconds between two free-space GC runs at least, also the first backoff step.";
+    };
+    pressureMaxInterval = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 8 * 3600;
+      description = "Longest backoff in seconds after unproductive free-space GC runs.";
     };
   };
 
@@ -85,6 +124,34 @@ in
         # Keep paths fetched for builds of the last day.
         keepRecent = "1d";
       };
+
+      # The daily run waits for a running free-space GC on our lock (not
+      # on gc.lock, where a waiter means a stuck GC to the alert); the
+      # free-space GC skips while the daily one runs.
+      systemd.services.fast-nix-gc.serviceConfig = {
+        ExecStart = lib.mkForce (
+          lib.escapeShellArgs (
+            [
+              "${pkgs.util-linux}/bin/flock"
+              lockFile
+            ]
+            ++ config.services.fast-nix-gc.argv
+          )
+        );
+        # its end counts as a free-space GC run (./pressure.sh); systemd's
+        # own ExecMainExitTimestamp is gone once the unit is unloaded
+        ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0700 ${runDir}";
+        ExecStopPost = "${pkgs.coreutils}/bin/touch ${runDir}/daily-end";
+        # bounds a stuck run (gc.lock waiters behind it don't page:
+        # ../monitoring-alerts.nix); som's slowest took ~90 min
+        TimeoutStartSec = "6h";
+      };
+
+      systemd.tmpfiles.rules = [
+        "d ${runDir} 0700 root root -"
+        # 914cded3's state file (other format), never read
+        "r /var/lib/fast-nix-gc-pressure/last"
+      ];
 
       # One collector: nix-collect-garbage would race fast-nix-gc on the same
       # store.
@@ -109,6 +176,10 @@ in
           assertion = cfg.freeTarget > cfg.freeBelow;
           message = "hyper.fastNixGc.freeTarget must exceed freeBelow.";
         }
+        {
+          assertion = cfg.pressureMaxInterval >= cfg.pressureMinInterval;
+          message = "hyper.fastNixGc.pressureMaxInterval must be at least pressureMinInterval.";
+        }
       ];
       systemd.services.fast-nix-gc-pressure = {
         description = "Collect store garbage when free space runs low";
@@ -122,14 +193,32 @@ in
             (toString cfg.freeBelow)
             (toString cfg.freeTarget)
             cfg.pressureKeepRecent
+            (toString cfg.pressureMinGain)
+            (toString cfg.pressureMinInterval)
+            (toString cfg.pressureMaxInterval)
+            (toString cfg.pressureFloor)
           ];
+          # som's slowest full GC took ~90 min (2026-12-18)
+          TimeoutStartSec = "4h";
+          # Every 30 s: systemd's own start/stop lines and the skips (info)
+          # stay out of the journal; the script's other output, errors
+          # included, logs at notice.
+          LogLevelMax = "notice";
+          SyslogLevel = "notice";
+          # Low priority, but not the idle IO class: an emergency GC must
+          # not starve behind the very copy that fills the disk.
+          Nice = 19;
+          CPUWeight = 10;
+          IOSchedulingClass = "best-effort";
+          IOSchedulingPriority = 7;
         };
       };
       systemd.timers.fast-nix-gc-pressure = {
         wantedBy = [ "timers.target" ];
         timerConfig = {
-          OnBootSec = "2min";
-          OnUnitInactiveSec = "2min";
+          OnBootSec = "1min";
+          OnUnitInactiveSec = "30s";
+          AccuracySec = "5s";
         };
       };
     })

@@ -103,7 +103,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/niri-terminal-cwd-test.nix — Behavior test for niri-terminal-cwd: <- flake.nix
 - modules/nixos/niri-terminal-cwd.nix — Mod+T terminal that follows the focused window's working directory. <- m/dave.nix
 - modules/nixos/nix-development.nix — Nix development tools: nixos-shell. <- m/dave.nix
-- modules/nixos/nix-gc-server.nix — Store settings for small-disk servers (no local development, deployed from elsewhere): <- edi, m/fast-nix-gc/default.nix
+- modules/nixos/nix-gc-server.nix — Store settings for small-disk servers (no local development, deployed from elsewhere): <- edi
 - modules/nixos/nix-gc.nix — Nix daemon settings: substituters, sandbox, connection limits, experimental features, free-space GC. Also build users,… <- m/dave.nix, m/fast-nix-gc/default.nix
 - modules/nixos/nix-lazy.nix — `nix-lazy` command running the nix from the nix-lazy flake input. <- m/dave.nix
 - modules/nixos/nix-parallel-downloads.nix — Chunked parallel substituter downloads for the custom parallel-downloads nix. <- m/dave.nix
@@ -259,7 +259,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
 - modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/infra-space/gcroots.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix
-- modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT (./default.nix): <- m/fast-nix-gc/default.nix
+- modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR (./default.nix, every 30 s). <- m/fast-nix-gc/default.nix
 - modules/nixos/firefox-translations/check.nix — checks.x86_64-linux.firefox-translations: <- flake.nix
 - modules/nixos/firefox-translations/check.py — Behaviour check for ./prefs.nix: <- m/firefox-translations/check.nix
 - modules/nixos/firefox-translations/default.nix — Firefox with local page translation for machines without home-manager Firefox (joy): <- joy

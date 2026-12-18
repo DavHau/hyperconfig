@@ -13,7 +13,7 @@ pid is from another pid namespace, and an accepted unix socket lives in
 the client's network namespace, so the host's sock_diag never lists it
 (som 2026-12-19: 11 such workers, invisible to `ss`). Such a worker is killed only after it was seen
 client-less for `--after` seconds on consecutive runs (state file keyed by
-pid + start time), through a pidfd, so a reused pid is never signalled:
+pid + start time, ages on the monotonic clock within one boot), through a pidfd, so a reused pid is never signalled:
 SIGTERM, then SIGKILL after --grace s (a worker parked in nix's GC wait
 ignores SIGTERM: it only sets the interrupt flag nothing checks there).
 
@@ -23,6 +23,8 @@ Metrics (textfile, one write via .tmp + rename):
   nix_daemon_worker_client_closed_max_age_seconds
   nix_daemon_workers_reaped_total        counter, persisted in the state
   nix_gc_lock_waiters                    processes queued on gc.lock
+  nix_gc_lock_held_by_gc_unit            1 while fast-nix-gc(-pressure).service
+                                         holds it (a normal, bounded GC)
 """
 
 import argparse
@@ -56,12 +58,20 @@ def main_pid(unit):
 
 
 def cgroup_procs(unit):
-    path = f"/sys/fs/cgroup/system.slice/{unit}/cgroup.procs"
-    try:
-        with open(path) as f:
-            return [int(x) for x in f.read().split()]
-    except FileNotFoundError:
-        return []
+    """Every process in the unit's cgroup tree: with nix's `use-cgroups`
+    workers sit in a sub-cgroup (nix-daemon.service/nix-daemon), and a
+    flat read would silently see none."""
+    root = f"/sys/fs/cgroup/system.slice/{unit}"
+    pids = []
+    for d, _, files in os.walk(root):
+        if "cgroup.procs" not in files:
+            continue
+        try:
+            with open(os.path.join(d, "cgroup.procs")) as f:
+                pids += [int(x) for x in f.read().split()]
+        except OSError:
+            continue
+    return pids
 
 
 def stat_fields(pid):
@@ -150,20 +160,40 @@ def client_state(pid):
     return found
 
 
-def gc_lock_waiters():
+def unit_of(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line.strip().rsplit("/", 1)[-1]
+    except OSError:
+        pass
+    return None
+
+
+def gc_lock(gc_units):
+    """(waiters, held by a scheduled GC unit) for gc.lock, matched by
+    device and inode in /proc/locks. A holder line carries the pid of
+    the flock(2) taker (fast-nix-gc, nix); OFD locks show -1."""
     try:
         st = os.stat(GC_LOCK)
     except FileNotFoundError:
-        return 0
-    n = 0
+        return 0, False
+    want = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    waiters = 0
+    by_gc_unit = False
     with open("/proc/locks") as f:
         for line in f:
-            if "->" not in line:
+            m = re.search(r"\s(-?\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s", line)
+            if not m:
                 continue
-            m = re.search(r"\s([0-9a-f]+):([0-9a-f]+):(\d+)\s", line)
-            if m and int(m.group(3)) == st.st_ino:
-                n += 1
-    return n
+            if (int(m.group(2), 16), int(m.group(3), 16), int(m.group(4))) != want:
+                continue
+            if "->" in line:
+                waiters += 1
+            elif unit_of(int(m.group(1))) in gc_units:
+                by_gc_unit = True
+    return waiters, by_gc_unit
 
 
 def alive(pid, start):
@@ -198,15 +228,24 @@ def kill_all(victims, grace):
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline and any(alive(p, s) for p, (_, s) in fds.items()):
         time.sleep(0.2)
-    gone = []
     for pid, (pfd, start) in fds.items():
         if alive(pid, start):
             try:
                 signal.pidfd_send_signal(pfd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+    # SIGKILL lands once the task leaves an uninterruptible sleep: count
+    # only what is really gone; the rest stays recorded for the next run
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and any(alive(p, s) for p, (_, s) in fds.items()):
+        time.sleep(0.1)
+    gone = []
+    for pid, (pfd, start) in fds.items():
+        if not alive(pid, start):
+            gone.append(pid)
+        else:
+            log(f"worker {pid} still there after SIGKILL (uninterruptible?)")
         os.close(pfd)
-        gone.append(pid)
     return gone
 
 
@@ -218,15 +257,21 @@ def main():
     ap.add_argument("--state", default="/var/lib/nix-daemon-reaper/state.json")
     ap.add_argument("--prom", default=None, help="textfile to write")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--gc-unit", action="append", help="unit whose gc.lock hold is a normal GC (repeatable)")
     args = ap.parse_args()
 
-    now = time.time()
+    # Ages on the monotonic clock (system-wide, immune to NTP steps such
+    # as cm-pi's at boot); it restarts at boot, so the first-seen times
+    # only count within one boot_id.
+    now = time.monotonic()
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        boot_id = f.read().strip()
     try:
         with open(args.state) as f:
             state = json.load(f)
     except (FileNotFoundError, ValueError):
         state = {}
-    seen = state.get("closed_since", {})
+    seen = state.get("closed_since", {}) if state.get("boot_id") == boot_id else {}
     reaped_total = int(state.get("reaped_total", 0))
 
     mpid = main_pid(args.unit)
@@ -267,11 +312,11 @@ def main():
     os.makedirs(os.path.dirname(args.state), exist_ok=True)
     tmp = args.state + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"closed_since": new_seen, "reaped_total": reaped_total}, f)
+        json.dump({"boot_id": boot_id, "closed_since": new_seen, "reaped_total": reaped_total}, f)
     os.replace(tmp, args.state)
 
-    waiters = gc_lock_waiters()
-    log(f"workers={workers} client_closed={closed} reaped={reaped} reaped_total={reaped_total} gc_lock_waiters={waiters}")
+    waiters, by_gc_unit = gc_lock(args.gc_unit or ["fast-nix-gc.service", "fast-nix-gc-pressure.service"])
+    log(f"workers={workers} client_closed={closed} reaped={reaped} reaped_total={reaped_total} gc_lock_waiters={waiters} gc_lock_held_by_gc_unit={int(by_gc_unit)}")
     if args.prom:
         lines = [
             "# TYPE nix_daemon_workers gauge",
@@ -284,6 +329,8 @@ def main():
             f"nix_daemon_workers_reaped_total {reaped_total}",
             "# TYPE nix_gc_lock_waiters gauge",
             f"nix_gc_lock_waiters {waiters}",
+            "# TYPE nix_gc_lock_held_by_gc_unit gauge",
+            f"nix_gc_lock_held_by_gc_unit {int(by_gc_unit)}",
         ]
         tmp = args.prom + ".tmp"
         with open(tmp, "w") as f:

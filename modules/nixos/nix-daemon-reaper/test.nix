@@ -8,9 +8,15 @@
 # 2026-12-18. A live client
 # (a build sleeping 600 s) runs alongside. The reaper's first run only
 # records the dead-client worker, a run after --after reaps it; the live
-# build survives; metrics count it. Free-space GC: back on the fleet's
-# daemon config, fast-nix-gc-pressure (threshold above the VM's free
-# space) deletes a dead path, and a second run right after skips.
+# build survives; metrics count it. Free-space GC, back on the fleet's
+# daemon config, with a threshold above the VM's free space (every run
+# is short of its target): it deletes a dead path; runs that free less
+# than pressureMinGain double the wait (up to the max), new collectable
+# paths bring a run forward, a productive run resets it, below the floor
+# no backoff holds. Daily and free-space GC concurrently, both orders:
+# neither queues on gc.lock behind the other (only on their own lock),
+# the free-space GC skips, the daily run's end counts as a run. The
+# gc.lock holder metric tells a GC unit from anything else.
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
@@ -46,6 +52,12 @@ pkgs.testers.runNixOSTest {
       # absurd threshold: every run of the free-space GC wants to collect
       hyper.fastNixGc.freeBelow = 1000 * 1000 * 1000 * 1000 * 1000;
       hyper.fastNixGc.pressureKeepRecent = "0h";
+      hyper.fastNixGc.pressureMinGain = 1024 * 1024;
+      hyper.fastNixGc.pressureMinInterval = 10;
+      hyper.fastNixGc.pressureMaxInterval = 20;
+      hyper.fastNixGc.pressureFloor = 0;
+      # the skips log at info, which the fleet drops
+      systemd.services.fast-nix-gc-pressure.serviceConfig.LogLevelMax = lib.mkForce "debug";
       users.users.alice = {
         isNormalUser = true;
       };
@@ -128,19 +140,152 @@ pkgs.testers.runNixOSTest {
         "systemctl daemon-reload && systemctl restart nix-daemon.service"
     )
     machine.wait_until_succeeds("! grep -q -- '->' /proc/locks", timeout=60)
+    st_file = "/var/lib/fast-nix-gc-pressure/state"
+
+    def pressure():
+        cur = machine.succeed("journalctl -n0 --show-cursor | sed -n 's/^-- cursor: //p'").strip()
+        machine.succeed("systemctl start fast-nix-gc-pressure.service")
+        # every path ends with a "skip" or the "backoff <n> s" summary
+        # line; wait for it to reach the journal
+        q = f"journalctl -u fast-nix-gc-pressure -o cat --after-cursor='{cur}'"
+        machine.wait_until_succeeds(f"{q} | grep -Eq 'skip$|backoff [0-9]+ s$'", timeout=30)
+        out = machine.succeed(q)
+        print(out)
+        return out
+
+    def state():
+        # (end of the last run, backoff)
+        _, e, b = machine.succeed(f"cat {st_file}").split()
+        return int(e), int(b)
+
+    def wait_since(t, s):
+        machine.wait_until_succeeds(f"test $(date +%s) -ge {t + s}", timeout=s + 30)
+
+    def next_second():
+        # --keep-recent 0h keeps what was registered this very second
+        t0 = int(machine.succeed("date +%s"))
+        machine.wait_until_succeeds(f"test $(date +%s) -gt {t0}")
+
+    gc_ino = machine.succeed("stat -c %i /nix/var/nix/gc.lock").strip()
+
+    def gc_lock_waiters():
+        return int(machine.succeed(f"grep -- '->' /proc/locks | grep -c ':{gc_ino} ' || true").strip())
+
+    # --- B2: a first run clears what the reaper part left behind
+    next_second()
+    pressure()
+    machine.succeed(f"rm {st_file}")
+    # one unproductive run (frees < 1 MiB, still below freeBelow)
     dead = machine.succeed("echo dead-$RANDOM > /tmp/d; nix-store --add /tmp/d").strip()
     machine.succeed(f"test -e {dead}")
-    # --keep-recent 0h keeps what was registered this very second
-    t0 = int(machine.succeed("date +%s"))
-    machine.wait_until_succeeds(f"test $(date +%s) -gt {t0}")
-    machine.succeed("systemctl start fast-nix-gc-pressure.service")
+    next_second()
+    out = pressure()
     machine.fail(f"test -e {dead}")
-    out = machine.succeed("journalctl -u fast-nix-gc-pressure -o cat")
+    assert "collecting until" in out and "still only" in out, out
+    t, b = state()
+    assert b == 20, (t, b)
+    # within the minimum interval: skip
+    out = pressure()
+    assert "(< 10 s); skip" in out, out
+    assert state() == (t, b)
+    # past it, inside the backoff, nothing new: skip
+    wait_since(t, 10)
+    out = pressure()
+    assert "backoff 20 s" in out and "skip" in out and "collecting" not in out, out
+    # 3 MiB of new paths (>= 1 MiB * 20/10) bring the run forward; it
+    # frees them (>= minGain): the backoff resets
+    big = machine.succeed("head -c 3M /dev/urandom > /tmp/big; nix-store --add /tmp/big").strip()
+    next_second()
+    # the db scan behind it runs at most every min interval
+    machine.succeed("rm -f /run/fast-nix-gc/early-check")
+    out = pressure()
+    assert "running before the 20 s backoff ends" in out and "collecting until" in out, out
+    machine.fail(f"test -e {big}")
+    t, b = state()
+    assert b == 10, (t, b)
+    # unproductive again: 20, then capped at the max (20)
+    wait_since(t, 10)
+    pressure()
+    t, b = state()
+    assert b == 20, (t, b)
+    wait_since(t, 20)
+    pressure()
+    t, b = state()
+    assert b == 20, (t, b)
+    # below the floor (here: the script with floor = everything) no
+    # backoff holds, only the minimum interval
+    wait_since(t, 10)
+    import shlex
+    exec_start = machine.succeed("systemctl show -p ExecStart --value fast-nix-gc-pressure.service")
+    argv = shlex.split(exec_start.split("argv[]=", 1)[1].split(" ;", 1)[0])
+    argv[-1] = str(10**18)
+    out = machine.succeed(" ".join(shlex.quote(a) for a in argv) + " 2>&1")
     print(out)
     assert "collecting until" in out, out
-    machine.succeed("systemctl start fast-nix-gc-pressure.service")
-    out = machine.succeed("journalctl -u fast-nix-gc-pressure -o cat")
-    assert "nothing new to free; skip" in out, out
+    # ... also with a min interval above 5 min: 5 min apart, no backoff
+    argv[5], argv[6] = "600", "2400"
+    cmd = " ".join(shlex.quote(a) for a in argv) + " 2>&1"
+    now = int(machine.succeed("date +%s"))
+    machine.succeed(f"echo {now - 400} {now - 100} 2400 > {st_file}")
+    out = machine.succeed(cmd)
+    print(out)
+    assert "(< 300 s); skip" in out, out
+    machine.succeed(f"echo {now - 400} {now - 310} 2400 > {st_file}")
+    out = machine.succeed(cmd)
+    print(out)
+    assert "collecting until" in out, out
+
+    # --- B1: the daily GC runs (queued on gc.lock behind a reader):
+    # the free-space GC skips and adds no gc.lock waiter
+    machine.succeed("setsid flock -o -s /nix/var/nix/gc.lock sleep 3600 >/dev/null 2>&1 < /dev/null &")
+    machine.wait_until_succeeds(f"grep -E 'FLOCK +ADVISORY +READ .*:{gc_ino} ' /proc/locks")
+    machine.succeed("systemctl start --no-block fast-nix-gc.service")
+    machine.wait_until_succeeds(f"grep -- '->' /proc/locks | grep -q ':{gc_ino} '", timeout=60)
+    assert gc_lock_waiters() == 1
+    machine.fail("flock -n /run/fast-nix-gc/lock true")
+    # nobody but root can open the lock (and hold it)
+    assert machine.succeed("stat -c %a:%U /run/fast-nix-gc").strip() == "700:root"
+    machine.fail("su - alice -c 'flock -n /run/fast-nix-gc/lock true'")
+    machine.succeed(f"echo 0 0 10 > {st_file}")
+    out = pressure()
+    assert "another fast-nix-gc runs; skip" in out, out
+    assert gc_lock_waiters() == 1
+    # holder is no GC unit: the alert's exemption doesn't apply
+    out = machine.succeed("nix-daemon-reaper --state /tmp/s2.json --prom /tmp/m2.prom")
+    assert "gc_lock_waiters=1 " in out and "gc_lock_held_by_gc_unit=0" in out, out
+    machine.succeed("systemctl stop fast-nix-gc.service")
+
+    # --- B1 reversed: a free-space GC runs, the daily one starts: it
+    # waits on /run/fast-nix-gc/lock, not on gc.lock
+    t = int(machine.succeed("date +%s"))
+    wait_since(t, 10)  # the stopped daily run counts as a run
+    machine.succeed(f"echo 0 0 10 > {st_file}")
+    machine.succeed("systemctl start --no-block fast-nix-gc-pressure.service")
+    machine.wait_until_succeeds(f"grep -- '->' /proc/locks | grep -q ':{gc_ino} '", timeout=60)
+    machine.succeed("systemctl start --no-block fast-nix-gc.service")
+    run_ino = machine.succeed("stat -c %i /run/fast-nix-gc/lock").strip()
+    machine.wait_until_succeeds(f"grep -- '->' /proc/locks | grep -q ':{run_ino} '", timeout=30)
+    assert gc_lock_waiters() == 1
+    # release the reader: the free-space GC, then the daily one run through
+    machine.succeed("pkill -f '^flock -o -s /nix/var/nix/gc.lock'")
+    for u in ["fast-nix-gc-pressure", "fast-nix-gc"]:
+        machine.wait_until_succeeds(f"test $(systemctl show -p ActiveState --value {u}.service) = inactive", timeout=120)
+        assert machine.succeed(f"systemctl show -p Result --value {u}.service").strip() == "success"
+    # the daily run's end counts as the last run
+    machine.succeed(f"echo 0 0 10 > {st_file}")
+    out = pressure()
+    assert "(< 10 s); skip" in out, out
+
+    # --- the holder metric names a GC unit (a stand-in unit, as the real
+    # ones hold gc.lock only briefly in the VM)
+    machine.succeed("systemd-run --unit=fake-gc $(command -v flock) /nix/var/nix/gc.lock $(command -v sleep) 600")
+    machine.wait_until_succeeds(f"grep -E 'FLOCK +ADVISORY +WRITE .*:{gc_ino} ' /proc/locks", timeout=30)
+    out = machine.succeed("nix-daemon-reaper --state /tmp/s3.json --gc-unit fake-gc.service")
+    assert "gc_lock_held_by_gc_unit=1" in out, out
+    out = machine.succeed("nix-daemon-reaper --state /tmp/s3.json")
+    assert "gc_lock_held_by_gc_unit=0" in out, out
+    machine.succeed("systemctl stop fake-gc.service")
+
     # builds work afterwards
     machine.succeed("echo after > /tmp/a; nix-store --add /tmp/a")
   '';
