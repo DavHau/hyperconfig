@@ -140,8 +140,8 @@ def reconcile_clients(desired, group_ids):
             "logoutCallbackURLs": spec["logoutCallbackURLs"],
             "isPublic": spec["public"],
             "pkceEnabled": spec["pkce"],
-            "skipConsent": True,
-            "requiresReauthentication": False,
+            "skipConsent": spec["skipConsent"],
+            "requiresReauthentication": spec["requiresReauthentication"],
             "requiresPushedAuthorizationRequests": False,
             # Without this pocket-id ignores allowedUserGroups (anyone may
             # sign in) and an update clears them. Every client declares groups.

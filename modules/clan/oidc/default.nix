@@ -65,6 +65,16 @@ let
           type = lib.types.listOf lib.types.str;
           description = "User groups whose members may log in to this client. Must be non-empty.";
         };
+        skipConsent = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Skip pocket-id's consent screen (all our clients are first-party).";
+        };
+        requiresReauthentication = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Ask for the passkey on every sign-in to this client, even with a live pocket-id session (pocket-id skips it within a minute of a passkey sign-in): no silent sign-in, a link someone else made can't complete without a deliberate passkey tap.";
+        };
       };
     };
 
@@ -188,6 +198,8 @@ in
                     public
                     pkce
                     allowedGroups
+                    skipConsent
+                    requiresReauthentication
                     ;
                 }) clients;
               }

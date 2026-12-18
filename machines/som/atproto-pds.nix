@@ -9,9 +9,8 @@
 # button (tranquil's OIDC SSO, client atproto-pds of the clan's pocket-id,
 # modules/flake-parts/nixosConfigurations.nix), and only his pocket-id
 # user's id (`ssoSubject`) maps to his account; the account has no
-# password at all (`passwordless`). To give it one again: drop
-# `passwordless`, deploy (a random var), then `clan-secret-prompt som
-# atproto-pds-dave-password password` and a deploy.
+# password at all (`passwordless`). Recovery when Pocket ID is down or
+# his user was recreated: docs/agave.md, "Sign-in security and recovery".
 { config, ... }:
 let
   exposure = config.services.hyperhermes.exposure;

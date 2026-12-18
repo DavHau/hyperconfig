@@ -2,7 +2,10 @@
 JWKS, an /authorize that signs in at once as the user its `test-idp-sub`
 file names (no form: the "passkey" already happened) and redirects back
 with a code, and /token issuing an RS256 ID token with the request's
-nonce, after checking client secret, redirect URI and PKCE.
+nonce, after checking client secret, redirect URI and PKCE. A token can
+be made wrong on purpose: <sub file>.mode holding bad-iss, bad-aud or
+bad-nonce. No userinfo endpoint (tranquil falls back to it when the ID
+token fails validation), so a bad token fails the sign-in.
 
     test-idp.py <port> <client id> <client secret> <sub file>
 """
@@ -86,6 +89,16 @@ class Handler(BaseHTTPRequestHandler):
                   "preferred_username": "dave"}
         if c["nonce"]:
             claims["nonce"] = c["nonce"]
+        try:
+            bad = open(sub_file + ".mode").read().strip()
+        except FileNotFoundError:
+            bad = ""
+        if bad == "bad-iss":
+            claims["iss"] = "http://127.0.0.1:1"
+        elif bad == "bad-aud":
+            claims["aud"] = "another-client"
+        elif bad == "bad-nonce":
+            claims["nonce"] = "not-the-nonce"
         tok = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "test"})
         self._json({"access_token": secrets.token_urlsafe(16), "token_type": "Bearer", "id_token": tok})
 

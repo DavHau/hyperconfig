@@ -1,0 +1,295 @@
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
+index 2db4a34..f34a70a 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/consent.rs
+@@ -352,6 +352,7 @@ pub async fn consent_get(
+ 
+ pub async fn consent_post(
+     State(state): State<AppState>,
++    headers: HeaderMap,
+     Json(form): Json<ConsentSubmit>,
+ ) -> Response {
+     tracing::info!(
+@@ -403,6 +404,20 @@ pub async fn consent_post(
+         }
+     };
+ 
++    // A request authenticated in a browser that holds a device (always so
++    // after SSO) is approved only by that browser: the request_uri alone
++    // must not be enough to collect the code.
++    if let Some(bound) = request_data.device_id.as_ref()
++        && !extract_device_cookies(&headers).contains(bound)
++    {
++        tracing::warn!("consent_post: device cookie does not match the authenticated request");
++        return json_error(
++            StatusCode::FORBIDDEN,
++            "access_denied",
++            "Approve the sign-in in the browser that signed in",
++        );
++    }
++
+     let did = flow_with_user.did().clone();
+     let requested = scope_resolution::requested_scopes(&request_data.parameters);
+ 
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+index 10b73e7..35260f9 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+@@ -127,6 +127,22 @@ fn is_granular_scope(scope: &tranquil_scopes::Scope) -> bool {
+     )
+ }
+ 
++/// Every validly signed device cookie the request carries (a browser may
++/// send several of the same name, e.g. one planted for a longer path).
++pub(crate) fn extract_device_cookies(headers: &HeaderMap) -> Vec<tranquil_types::DeviceId> {
++    headers
++        .get_all("cookie")
++        .iter()
++        .filter_map(|v| v.to_str().ok())
++        .flat_map(|cookie_str| cookie_str.split(';').map(|c| c.trim()))
++        .filter_map(|cookie| {
++            cookie
++                .strip_prefix(&format!("{}=", DEVICE_COOKIE_NAME))
++                .and_then(|value| tranquil_pds::config::AuthConfig::get().verify_device_cookie(value))
++        })
++        .collect()
++}
++
+ pub(crate) fn extract_device_cookie(headers: &HeaderMap) -> Option<tranquil_types::DeviceId> {
+     headers
+         .get("cookie")
+@@ -143,7 +159,7 @@ pub(crate) fn extract_device_cookie(headers: &HeaderMap) -> Option<tranquil_type
+         })
+ }
+ 
+-fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
++pub(crate) fn extract_user_agent(headers: &HeaderMap) -> Option<String> {
+     headers
+         .get("user-agent")
+         .and_then(|v| v.to_str().ok())
+@@ -267,7 +283,7 @@ fn cookie_retry_html(continue_url: &str) -> String {
+     )
+ }
+ 
+-fn make_device_cookie(device_id: &tranquil_types::DeviceId) -> String {
++pub(crate) fn make_device_cookie(device_id: &tranquil_types::DeviceId) -> String {
+     let signed_value = tranquil_pds::config::AuthConfig::get().sign_device_cookie(device_id);
+     format!(
+         "{}={}; Path=/oauth; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000",
+diff --git a/crates/tranquil-oauth-server/src/sso_endpoints.rs b/crates/tranquil-oauth-server/src/sso_endpoints.rs
+index 179140f..cdc0436 100644
+--- a/crates/tranquil-oauth-server/src/sso_endpoints.rs
++++ b/crates/tranquil-oauth-server/src/sso_endpoints.rs
+@@ -27,6 +27,50 @@ use crate::endpoints::authorize::{
+     SecondFactorRequirement, UNDELIVERABLE_CODE, begin_second_factor,
+ };
+ 
++// The SSO flow is bound to the browser that started it (login CSRF: else
++// anyone could start a flow, have a victim's signed-in IdP session finish
++// it, and collect the victim's sign-in). /oauth/sso/initiate sets a random
++// secret in an HttpOnly cookie and uses its hash as the `state`; the
++// callback is accepted only with the cookie whose hash is that state.
++// `__Host-`: no sibling subdomain can plant (toss) this cookie.
++const SSO_BINDING_COOKIE: &str = "__Host-oauth_sso_binding";
++
++fn sso_state_for_binding(binding: &str) -> String {
++    use sha2::{Digest, Sha256};
++    let mut h = Sha256::new();
++    h.update(b"tranquil-sso-binding:");
++    h.update(binding.as_bytes());
++    URL_SAFE_NO_PAD.encode(h.finalize())
++}
++
++fn extract_sso_binding(headers: &HeaderMap) -> Option<String> {
++    headers
++        .get_all(axum::http::header::COOKIE)
++        .iter()
++        .filter_map(|v| v.to_str().ok())
++        .flat_map(|c| c.split(';'))
++        .map(str::trim)
++        .find_map(|c| c.strip_prefix(&format!("{SSO_BINDING_COOKIE}=")))
++        .map(str::to_string)
++}
++
++fn sso_binding_matches(headers: &HeaderMap, sso_state: &str) -> bool {
++    use subtle::ConstantTimeEq;
++    extract_sso_binding(headers).is_some_and(|b| {
++        sso_state_for_binding(&b)
++            .as_bytes()
++            .ct_eq(sso_state.as_bytes())
++            .into()
++    })
++}
++
++fn with_cookie(mut resp: Response, cookie: &str) -> Response {
++    if let Ok(v) = axum::http::HeaderValue::from_str(cookie) {
++        resp.headers_mut().append(axum::http::header::SET_COOKIE, v);
++    }
++    resp
++}
++
+ fn generate_nonce() -> String {
+     use rand::RngCore;
+     let mut bytes = [0u8; 16];
+@@ -78,7 +122,7 @@ pub async fn sso_initiate(
+     _rate_limit: RateLimited<SsoInitiateLimit>,
+     headers: HeaderMap,
+     Json(input): Json<SsoInitiateRequest>,
+-) -> Result<Json<SsoInitiateResponse>, ApiError> {
++) -> Result<Response, ApiError> {
+     if let Some(ref uri) = input.request_uri
+         && uri.len() > 500
+     {
+@@ -134,7 +178,8 @@ pub async fn sso_initiate(
+         }
+     };
+ 
+-    let sso_state = tranquil_pds::util::generate_random_token();
++    let binding = tranquil_pds::util::generate_random_token();
++    let sso_state = sso_state_for_binding(&binding);
+     let nonce = generate_nonce();
+     let redirect_uri = SsoConfig::get_redirect_uri();
+ 
+@@ -166,9 +211,15 @@ pub async fn sso_initiate(
+         "SSO flow initiated"
+     );
+ 
+-    Ok(Json(SsoInitiateResponse {
+-        redirect_url: auth_result.url,
+-    }))
++    Ok(with_cookie(
++        Json(SsoInitiateResponse {
++            redirect_url: auth_result.url,
++        })
++        .into_response(),
++        &format!(
++            "{SSO_BINDING_COOKIE}={binding}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900"
++        ),
++    ))
+ }
+ 
+ #[derive(Debug, Deserialize)]
+@@ -206,16 +257,30 @@ fn redirect_to_login_with_error(request_uri: &str, message: &str) -> Response {
+ 
+ pub async fn sso_callback(
+     State(state): State<AppState>,
+-    _rate_limit: RateLimited<SsoCallbackLimit>,
++    rate_limit: RateLimited<SsoCallbackLimit>,
+     headers: axum::http::HeaderMap,
+     Query(query): Query<SsoCallbackQuery>,
+ ) -> Response {
+-    sso_callback_internal(&state, &headers, query).await
++    sso_callback_internal(&state, &headers, rate_limit.client_ip(), query).await
+ }
+ 
+ async fn sso_callback_internal(
+     state: &AppState,
+     headers: &axum::http::HeaderMap,
++    client_ip: &str,
++    query: SsoCallbackQuery,
++) -> Response {
++    let resp = sso_callback_bound(state, headers, client_ip, query).await;
++    with_cookie(
++        resp,
++        &format!("{SSO_BINDING_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"),
++    )
++}
++
++async fn sso_callback_bound(
++    state: &AppState,
++    headers: &axum::http::HeaderMap,
++    client_ip: &str,
+     query: SsoCallbackQuery,
+ ) -> Response {
+     tracing::debug!(
+@@ -257,6 +322,15 @@ async fn sso_callback_internal(
+         }
+     };
+ 
++    // Checked after the state is consumed: a refused callback also ends
++    // the flow, so its code can't be replayed from the starting browser.
++    if !sso_binding_matches(headers, &sso_state) {
++        tracing::warn!("SSO callback without the binding cookie of the browser that started it");
++        return redirect_to_error(
++            "This sign-in was started in another browser. Please start it again here.",
++        );
++    }
++
+     tracing::debug!(
+         provider = %auth_state.provider.as_str(),
+         action = %auth_state.action,
+@@ -320,6 +394,7 @@ async fn sso_callback_internal(
+             handle_sso_login(
+                 state,
+                 headers,
++                client_ip,
+                 &auth_state.request_uri,
+                 auth_state.provider,
+                 &user_info,
+@@ -347,7 +422,7 @@ async fn sso_callback_internal(
+ 
+ pub async fn sso_callback_post(
+     State(state): State<AppState>,
+-    _rate_limit: RateLimited<SsoCallbackLimit>,
++    rate_limit: RateLimited<SsoCallbackLimit>,
+     headers: axum::http::HeaderMap,
+     Form(form): Form<SsoCallbackForm>,
+ ) -> Response {
+@@ -366,7 +441,7 @@ pub async fn sso_callback_post(
+         error_description: form.error_description,
+     };
+ 
+-    sso_callback_internal(&state, &headers, query).await
++    sso_callback_internal(&state, &headers, rate_limit.client_ip(), query).await
+ }
+ 
+ fn generate_registration_token() -> String {
+@@ -379,6 +454,7 @@ fn generate_registration_token() -> String {
+ async fn handle_sso_login(
+     state: &AppState,
+     headers: &axum::http::HeaderMap,
++    client_ip: &str,
+     request_uri: &str,
+     provider: SsoProviderType,
+     user_info: &tranquil_pds::sso::providers::SsoUserInfo,
+@@ -513,10 +589,27 @@ async fn handle_sso_login(
+         ),
+     };
+ 
++    // Bind the authenticated request to a device made for this sign-in
++    // (never one the browser presents: a cookie planted from a sibling host
++    // must not decide the binding), so only this browser can approve
++    // consent for it.
++    let device_id = tranquil_pds::oauth::DeviceId::generate();
++    let data = tranquil_pds::oauth::DeviceData {
++        session_id: tranquil_pds::oauth::SessionId::generate(),
++        user_agent: crate::endpoints::authorize::extract_user_agent(headers),
++        ip_address: client_ip.to_string(),
++        last_seen_at: chrono::Utc::now(),
++    };
++    if let Err(e) = state.repos.oauth.create_device(&device_id, &data).await {
++        tracing::error!("Failed to create device for SSO login: {:?}", e);
++        return redirect_to_error("Failed to authenticate");
++    }
++    let device_cookie_header = crate::endpoints::authorize::make_device_cookie(&device_id);
++
+     if let Err(e) = state
+         .repos
+         .oauth
+-        .set_authorization_did(&request_id, &identity.did, None, stage)
++        .set_authorization_did(&request_id, &identity.did, Some(&device_id), stage)
+         .await
+     {
+         tracing::error!("Failed to set authorization DID: {:?}", e);
+@@ -538,7 +631,10 @@ async fn handle_sso_login(
+         "SSO login successful"
+     );
+ 
+-    Redirect::to(&redirect_path).into_response()
++    with_cookie(
++        Redirect::to(&redirect_path).into_response(),
++        &device_cookie_header,
++    )
+ }
+ 
+ async fn handle_sso_link(

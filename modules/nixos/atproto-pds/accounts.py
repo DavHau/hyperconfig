@@ -150,10 +150,15 @@ def pin_sso(name, did, sub):
 
 def make_passwordless(name, did):
     """No password: tranquil's own "remove password" columns. The first
-    time also drops app passwords (password-like credentials)."""
+    time also drops app passwords (password-like credentials) and the
+    remembered OAuth devices (a browser that once ticked "remember" would
+    otherwise pick the account again with no credential at all). OAuth
+    grants (Agave's) stay."""
     out = psql("BEGIN;\n"
                "DELETE FROM app_passwords WHERE user_id = (SELECT id FROM users"
                " WHERE did = :'did' AND password_hash IS NOT NULL);\n"
+               "DELETE FROM oauth_account_device WHERE did = :'did' AND EXISTS"
+               " (SELECT 1 FROM users WHERE did = :'did' AND password_hash IS NOT NULL);\n"
                "UPDATE users SET password_hash = NULL, password_required = FALSE"
                " WHERE did = :'did';\n"
                "SELECT count(*) FROM users WHERE did = :'did'"

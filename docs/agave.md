@@ -19,6 +19,35 @@ GitHub write key, a tenant key that was root on every machine). That
 setup was never used and is gone: this one is built from upstream only,
 unpatched.
 
+## Sign-in security and recovery
+
+- The PDS's SSO is browser-bound (patched tranquil,
+  `modules/nixos/atproto-pds/tranquil-sso-browser-binding.patch`): an
+  SSO sign-in started in one browser cannot be finished or approved in
+  another, so a link someone else started gets them nothing. The
+  pocket-id client `atproto-pds` asks for the passkey on every sign-in
+  (`requiresReauthentication`), even with a live id.davhau.com session
+  (pocket-id skips it only within a minute of a passkey sign-in there).
+- Agave keeps working while id.davhau.com is down: its refresh token
+  stays valid. Only a NEW sign-in needs Pocket ID.
+- **Pocket ID down for good, or Dave's pocket-id user recreated (new
+  id), and a new sign-in is needed** (root on the fleet, i.e. this
+  infra agent):
+  1. Recreated user: read the new id at id.davhau.com (admin, Users) or
+     on edi via the admin API, set it as `ssoSubject` in
+     `machines/som/atproto-pds.nix`, land, deploy som. Done.
+  2. Pocket ID unusable: in `machines/som/atproto-pds.nix` drop
+     `passwordless = true;` (keep `ssoSubject`), land, deploy som (the
+     accounts unit gives the account the random var
+     `atproto-pds-dave-password`).
+  3. `clan-secret-prompt som atproto-pds-dave-password password` (Dave
+     types a password of his choice), deploy som: the unit writes it and
+     revokes the old sessions and grants (Agave signs in again).
+  4. Once Pocket ID is back: restore `passwordless = true;` and deploy.
+  A one-off without a deploy: on som, `runuser -u tranquil-pds -- psql
+  -d tranquil-pds` and fix `external_identities.provider_user_id` (the
+  next deploy's accounts run pins it back to the config).
+
 ## Two deployers
 
 **One truth: GitHub's `main`.** Both agents commit to

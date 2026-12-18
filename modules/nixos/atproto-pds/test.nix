@@ -21,7 +21,17 @@
 # did:web:dave.davhau.com without a password; another subject at the same
 # provider (same email) gets the sign-up page, not Dave's account; a link
 # moved to another subject (as the PDS's UI could) is put back by the next
-# run, and the rerun is idempotent.
+# run, and the rerun is idempotent. Login CSRF (the patched tranquil binds
+# an SSO sign-in to the browser that started it): a flow started in one
+# browser and finished by another's IdP session is refused and the starter
+# gets no tokens (nor by replaying the callback); consent for an SSO
+# sign-in from another browser is refused; a callback without the
+# browser's cookie is refused. SSO sign-up without an invite code is
+# refused; an ID token with a wrong issuer, audience or nonce does not sign
+# in. Back in the first container, Dave's password account with a live
+# OAuth grant (Agave's case on som) is switched to passwordless + SSO by
+# the accounts script with that config: the password stops working, the
+# grant's refresh token still works (SSO sign-in itself: the sso container).
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -63,6 +73,25 @@ let
     ps.pyjwt
     ps.cryptography
   ]);
+  ssoSettings = {
+    enable = true;
+    issuer = "http://127.0.0.1:${toString idpPort}";
+    clientId = "atproto-pds";
+    clientSecretFile = "/run/test-vars/sso-client-secret";
+    displayName = "Pocket ID";
+  };
+  ssoPieces = {
+    systemd.tmpfiles.rules = [
+      "f /run/test-vars/sso-client-secret 0400 root root - test-client-secret+/=x"
+      "f /run/test-idp-sub 0644 root root - dave-sub-0001"
+    ];
+    systemd.services.test-idp = {
+      wantedBy = [ "multi-user.target" ];
+      before = [ "tranquil-pds.service" ];
+      serviceConfig.ExecStart = "${python}/bin/python3 ${./test-idp.py} ${toString idpPort} atproto-pds test-client-secret+/=x /run/test-idp-sub";
+    };
+  };
+  ssoFlow = pkgs.writeShellScriptBin "sso-flow" "exec ${python}/bin/python3 ${./test-sso-flow.py} http://127.0.0.1 pds.davhau.com \"$@\"";
   secretsEnv = pkgs.writeText "atproto-pds-secrets-env" ''
     JWT_SECRET=test-jwt-secret-0123456789abcdef0123456789abcdef
     DPOP_SECRET=test-dpop-secret-0123456789abcdef0123456789abcdef
@@ -102,6 +131,7 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [
       pkgs.curl
       pkgs.jq
+      ssoFlow
     ];
   };
 
@@ -109,6 +139,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       ./.
       clanStub
+      ssoPieces
     ];
     hyper.atprotoPds = {
       enable = true;
@@ -121,28 +152,15 @@ pkgs.testers.runNixOSTest {
         ssoSubject = "dave-sub-0001";
         passwordless = true;
       };
-      sso = {
-        enable = true;
-        issuer = "http://127.0.0.1:${toString idpPort}";
-        clientId = "atproto-pds";
-        clientSecretFile = "/run/test-vars/sso-client-secret";
-        displayName = "Pocket ID";
-      };
+      sso = ssoSettings;
     };
     systemd.tmpfiles.rules = [
       "d /run/test-vars/atproto-pds-secrets 0700 root root -"
       "L+ /run/test-vars/atproto-pds-secrets/env - - - - ${secretsEnv}"
-      "f /run/test-vars/sso-client-secret 0400 root root - test-client-secret+/=x"
-      "f /run/test-idp-sub 0644 root root - dave-sub-0001"
     ];
-    systemd.services.test-idp = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "tranquil-pds.service" ];
-      serviceConfig.ExecStart = "${python}/bin/python3 ${./test-idp.py} ${toString idpPort} atproto-pds test-client-secret+/=x /run/test-idp-sub";
-    };
     environment.systemPackages = [
       pkgs.curl
-      (pkgs.writeShellScriptBin "sso-flow" "exec ${python}/bin/python3 ${./test-sso-flow.py} http://127.0.0.1 pds.davhau.com")
+      ssoFlow
     ];
   };
 
@@ -259,6 +277,42 @@ pkgs.testers.runNixOSTest {
         som.succeed("curl -sf http://127.0.0.1:2583/xrpc/_health")
         som.fail("runuser -u mallory -- curl -sf --max-time 5 http://127.0.0.1:2583/xrpc/_health")
 
+    with subtest("som's switch to passwordless + SSO keeps a live OAuth grant"):
+        out = som.succeed("sso-flow password dave.davhau.com Dave2-NewSecretPassw0rd /root/agave.json")
+        assert "LOGIN did:web:dave.davhau.com" in out, out
+        assert "REFRESHED did:web:dave.davhau.com" in som.succeed("sso-flow refresh /root/agave.json")
+        devices = ("runuser -u tranquil-pds -- psql -d tranquil-pds -tAc "
+                   "\"SELECT count(*) FROM oauth_account_device WHERE did = 'did:web:dave.davhau.com'\"")
+        assert int(som.succeed(devices).strip()) >= 1
+        # The accounts unit as som's deploy runs it, with the account now
+        # declared passwordless + ssoSubject (a container test can't switch
+        # to a specialisation): same script, the new config.
+        exec_start = som.succeed("systemctl cat atproto-pds-accounts.service | grep '^ExecStart='")
+        script, conf = exec_start.strip().removeprefix("ExecStart=").split()[:2]
+        c = json.loads(som.succeed(f"cat {conf}"))
+        c["accounts"][0].update(passwordless=True, ssoSubject="dave-sub-0001")
+        som.succeed(f"echo '{json.dumps(c)}' > /root/accounts-sso.json")
+        out = som.succeed(f"{script} /root/accounts-sso.json")
+        print(out)
+        assert "dave: did:web:dave.davhau.com has no password" in out, out
+        assert "dave: SSO subject pinned to did:web:dave.davhau.com" in out, out
+        assert "restarting" not in out, out
+        assert pw_hash() == "", pw_hash()
+        # a remembered browser no longer picks the account without a credential
+        assert som.succeed(devices).strip() == "0"
+        for pw in ("Dave2-NewSecretPassw0rd", "Pds1-initialPassw0rd"):
+            out = som.succeed(
+                "curl -s -o /dev/null -w '%{http_code}' -H 'Host: pds.davhau.com' -H 'Content-Type: application/json' "
+                f"--data '{json.dumps({'identifier': 'dave.davhau.com', 'password': pw})}' "
+                "http://127.0.0.1/xrpc/com.atproto.server.createSession").strip()
+            assert out in ("400", "401"), f"createSession with the old password: {out}"
+        out = som.succeed("sso-flow refresh /root/agave.json")
+        assert "REFRESHED did:web:dave.davhau.com" in out, out
+        # a rerun (every later start) keeps it so
+        out = som.succeed(f"{script} /root/accounts-sso.json")
+        assert "restarting" not in out, out
+        assert "REFRESHED did:web:dave.davhau.com" in som.succeed("sso-flow refresh /root/agave.json")
+
     def sso_q(sql):
         return sso.succeed(f"runuser -u tranquil-pds -- psql -d tranquil-pds -tAc \"{sql}\"").strip()
 
@@ -309,5 +363,43 @@ pkgs.testers.runNixOSTest {
         assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
         assert sso_q("SELECT count(*) FROM external_identities") == "1"
         assert sso_q("SELECT password_hash IS NULL FROM users") == "t"
+
+    with subtest("sso: login CSRF, a flow finished by another browser's IdP session gives nothing"):
+        out = sso.succeed("sso-flow cross-callback")
+        print(out)
+        assert "ATTACK-REFUSED" in out and "ATTACK-TOKENS" not in out, out
+
+    with subtest("sso: consent for an SSO sign-in only from the browser that signed in"):
+        out = sso.succeed("sso-flow cross-consent")
+        print(out)
+        assert "CONSENT-REFUSED" in out and "ATTACK-TOKENS" not in out, out
+        assert "SIGNER-LOGIN did:web:dave.davhau.com" in out, out
+
+    with subtest("sso: a callback without the starting browser's cookie is refused"):
+        out = sso.succeed("sso-flow no-cookie-callback")
+        print(out)
+        assert "NO-COOKIE -> /app/oauth/error" in out and "another" in out, out
+
+    with subtest("sso: sign-up through SSO needs an invite code"):
+        users = sso_q("SELECT count(*) FROM users")
+        sso.succeed("echo eve-sub-0003 > /run/test-idp-sub")
+        out = sso.succeed("sso-flow")
+        print(out)
+        token = [l.split()[1] for l in out.splitlines() if l.startswith("REGISTER ")][0]
+        out = sso.succeed(f"sso-flow register {token} eve.davhau.com")
+        print(out)
+        assert "REGISTER-STATUS 400" in out and ("InviteCodeRequired" in out or "InvalidInviteCode" in out), out
+        assert sso_q("SELECT count(*) FROM users") == users
+        assert sso_q("SELECT count(*) FROM external_identities WHERE provider_user_id = 'eve-sub-0003'") == "0"
+        sso.succeed("echo dave-sub-0001 > /run/test-idp-sub")
+
+    with subtest("sso: an ID token with a wrong issuer, audience or nonce does not sign in"):
+        for bad in ("bad-iss", "bad-aud", "bad-nonce"):
+            sso.succeed(f"echo {bad} > /run/test-idp-sub.mode")
+            out = sso.succeed("sso-flow")
+            print(bad, out)
+            assert "REFUSED callback /app/oauth/login?" in out and "LOGIN" not in out, f"{bad}: {out}"
+        sso.succeed("rm /run/test-idp-sub.mode")
+        assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
   '';
 }

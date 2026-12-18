@@ -390,11 +390,16 @@ in {
                 # Sign-in to Dave's atproto PDS (machines/som/atproto-pds.nix,
                 # the button on its login page; tranquil's fixed callback),
                 # Dave only. The PDS maps only his user's id to his account.
+                # A passkey tap on every sign-in (unless one happened at
+                # id.davhau.com in the last minute): a PDS sign-in grants Agave,
+                # which runs the fleet, so a link someone else started must
+                # never complete silently on his live pocket-id session.
                 atproto-pds = {
                   name = "atproto PDS";
                   callbackURLs = [ "https://pds.davhau.com/oauth/sso/callback" ];
                   pkce = true;
                   allowedGroups = [ "pds" ];
+                  requiresReauthentication = true;
                 };
                 hermes = somHermesClients.hermes // {
                   callbackURLs = somHermesClients.hermes.callbackURLs ++ [

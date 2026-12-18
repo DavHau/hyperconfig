@@ -58,12 +58,25 @@
 # tranquil as SSO_OIDC_CLIENT_SECRET from a systemd credential (the
 # build-time config check would refuse a secret-less [sso.oidc] in the TOML).
 #
+# tranquil 0.10.0 does not bind an SSO sign-in to the browser that started
+# it (login CSRF): anyone could create an OAuth request, start its SSO,
+# hand the IdP link to the account's owner, whose live IdP session finishes
+# it, and approve consent with the bare request_uri. The package carries
+# ./tranquil-sso-browser-binding.patch: /oauth/sso/initiate
+# sets a random HttpOnly cookie whose hash is the IdP `state`, the callback
+# refuses a request without it, the authenticated request is bound to a
+# device cookie made for that sign-in, and consent is refused from any
+# browser without it.
+# Not upstream yet (a report to tranquil is pending); drop
+# it once tranquil ships an equivalent, and re-check on every bump.
+#
 # `passwordless` accounts have no password at all (users.password_hash NULL,
 # password_required false: what tranquil's own "remove password" writes): a
 # password sign-in (createSession, the OAuth login form) cannot succeed,
 # the login form sends the handle to the passkey step instead; SSO (and a
 # passkey, if the owner adds one) remain. The first switch to passwordless
-# also deletes the account's app passwords; sessions stay (nothing leaked).
+# also deletes the account's app passwords and remembered OAuth devices;
+# sessions and OAuth grants stay (nothing leaked).
 # Requires `sso` and a `ssoSubject`, so the account is never left with no
 # way in. The account's password var is then not declared at all.
 #
@@ -221,6 +234,10 @@ in
 
     services.tranquil-pds = {
       enable = true;
+      # Login CSRF fix, see the header.
+      package = pkgs.tranquil-pds.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./tranquil-sso-browser-binding.patch ];
+      });
       database.createLocally = true;
       environmentFiles = [ config.clan.core.vars.generators.atproto-pds-secrets.files.env.path ];
       settings = {
@@ -248,6 +265,9 @@ in
           SSO_OIDC_DISPLAY_NAME = cfg.sso.displayName;
         };
         serviceConfig.LoadCredential = [ "sso-client-secret:${cfg.sso.clientSecretFile}" ];
+        # Replaces upstream's ExecStart (`getExe package`, no arguments in
+        # nixpkgs' module as of tranquil 0.10.0): re-check on bumps that it
+        # gained no flags this wrapper would drop.
         serviceConfig.ExecStart = lib.mkForce (
           pkgs.writeShellScript "tranquil-pds-sso" ''
             SSO_OIDC_CLIENT_SECRET=$(< "$CREDENTIALS_DIRECTORY/sso-client-secret")
