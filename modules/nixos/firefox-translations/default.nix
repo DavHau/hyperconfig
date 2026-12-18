@@ -1,7 +1,8 @@
 # Firefox with local page translation for machines without home-manager
-# Firefox (joy): the system Firefox gets ./prefs.nix as default prefs
-# through a policy (/etc/firefox/policies/policies.json); the user can
-# still change them in about:config.
+# Firefox (joy): the system Firefox gets ./prefs.nix (and WebGPU,
+# ./webgpu.nix) as default prefs through a policy
+# (/etc/firefox/policies/policies.json); the user can still change them
+# in about:config.
 #
 # Machines with home-manager Firefox (amy, som, vit) get the same prefs
 # through ../../home-manager/firefox.nix instead. This module refuses to
@@ -31,7 +32,7 @@ in
 
   programs.firefox = {
     enable = true;
-    preferences = import ./prefs.nix;
+    preferences = import ./prefs.nix // import ./webgpu.nix;
     preferencesStatus = "default";
   };
 }

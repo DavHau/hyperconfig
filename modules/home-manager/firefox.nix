@@ -1,4 +1,4 @@
-{pkgs, ...}:
+{ pkgs, ... }:
 let
   # Patched Firefox: new tabs open as windows, tab bar collapsed
   # (pkgs/firefox-no-tabs, after friedow). Replaces the "No Tabs" extension.
@@ -113,7 +113,10 @@ let
     }
     # Local page translation also offered on late-rendering pages (Thai
     # shops); why: ../nixos/firefox-translations/prefs.nix header.
-    // import ../nixos/firefox-translations/prefs.nix;
+    // import ../nixos/firefox-translations/prefs.nix
+    # WebGPU (navigator.gpu), off by default on Linux; why:
+    # ../nixos/firefox-translations/webgpu.nix header.
+    // import ../nixos/firefox-translations/webgpu.nix;
   };
 in
 {

@@ -9,6 +9,9 @@
 # hash) seeded into the fresh profile. joy's policy route is checked at
 # eval only: under automation Firefox ignores local policies.json.
 #
+# WebGPU part: the same Firefox exposes navigator.gpu (page and worker)
+# with ./webgpu.nix and not without it (./webgpu_check.py).
+#
 # ./th-en-records.json is a copy of the th->en records of Remote Settings'
 # translations-models-v2 and the translations-wasm-v2 record
 # (firefox.settings.services.mozilla.com/v1/buckets/main/collections/<c>/records).
@@ -20,7 +23,7 @@
 }:
 let
   inherit (pkgs) lib;
-  prefs = import ./prefs.nix;
+  prefs = import ./prefs.nix // import ./webgpu.nix;
   hmFirefox = amy.config.home-manager.users.${amy.config.hyper.daveDesktop.user}.programs.firefox;
   missingIn =
     where: settings:
@@ -34,7 +37,8 @@ let
     ++ missingIn "joy policy" (
       lib.mapAttrs (_: v: v.Value) joy.config.programs.firefox.policies.Preferences
     );
-  prefsJson = pkgs.writeText "firefox-translations-prefs.json" (builtins.toJSON prefs);
+  prefsJson = pkgs.writeText "firefox-translations-prefs.json" (builtins.toJSON (import ./prefs.nix));
+  webgpuJson = pkgs.writeText "firefox-webgpu-prefs.json" (builtins.toJSON (import ./webgpu.nix));
   # Remote Settings attachments are content-addressed by sha256.
   fixture = lib.mapAttrs (
     _:
@@ -54,6 +58,8 @@ pkgs.runCommand "firefox-translations-check"
     nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.selenium ])) ];
   }
   ''
+    HOME=$TMPDIR python3 ${./webgpu_check.py} ${lib.getExe hmFirefox.finalPackage} \
+      ${lib.getExe pkgs.geckodriver} ${webgpuJson} | tee $out
     HOME=$TMPDIR python3 ${./check.py} ${lib.getExe hmFirefox.finalPackage} \
-      ${lib.getExe pkgs.geckodriver} ${prefsJson} ${fixtureJson} | tee $out
+      ${lib.getExe pkgs.geckodriver} ${prefsJson} ${fixtureJson} | tee -a $out
   ''
