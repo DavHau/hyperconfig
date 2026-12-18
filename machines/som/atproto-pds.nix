@@ -5,8 +5,13 @@
 # ../../modules/nixos/atproto-pds; here only the names, the certificate and
 # the DNS.
 #
-# Dave sets his password with `clan-secret-prompt som
-# atproto-pds-dave-password password` and a deploy (random until then).
+# Dave signs in without a password: the PDS's login page has a "Pocket ID"
+# button (tranquil's OIDC SSO, client atproto-pds of the clan's pocket-id,
+# modules/flake-parts/nixosConfigurations.nix), and only his pocket-id
+# user's id (`ssoSubject`) maps to his account; the account has no
+# password at all (`passwordless`). To give it one again: drop
+# `passwordless`, deploy (a random var), then `clan-secret-prompt som
+# atproto-pds-dave-password password` and a deploy.
 { config, ... }:
 let
   exposure = config.services.hyperhermes.exposure;
@@ -23,8 +28,23 @@ in
     accounts.dave = {
       handle = "dave.davhau.com";
       email = "info@davhau.com";
+      # Dave's user id at id.davhau.com (pocket-id's `sub`)
+      ssoSubject = "f667e6fd-cdb5-445f-b224-61cc172e2876";
+      passwordless = true;
+    };
+    sso = {
+      enable = true;
+      inherit (config.hyper.oidc) issuer;
+      clientId = config.hyper.oidc.clients.atproto-pds.clientId;
+      clientSecretFile = toString config.hyper.oidc.clients.atproto-pds.secretFile;
+      displayName = "Pocket ID";
     };
   };
+
+  # A new client secret reaches tranquil only at a start.
+  clan.core.vars.generators."oidc-client-atproto-pds".files.secret.restartUnits = [
+    "tranquil-pds.service"
+  ];
 
   # One certificate for the PDS and the handle hosts, by DNS-01 like som's
   # other certificates (exposure's helper: porkbun, readable by nginx).

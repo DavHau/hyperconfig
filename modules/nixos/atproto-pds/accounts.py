@@ -2,13 +2,15 @@
 password vars (./default.nix has the why).
 
 argv[1]: JSON config (url, unit, self, stateDir, database, dbUser, accounts:
-[{name, handle, email, did}]). Each account's password is the systemd
-credential <name>. Runs as root after tranquil-pds.service.
+[{name, handle, email, did, passwordless, ssoSubject}]). Each account's
+password (unless passwordless) is the systemd credential <name>. Runs as
+root after tranquil-pds.service.
 """
 
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -19,7 +21,8 @@ import bcrypt
 
 cfg = json.load(open(sys.argv[1]))
 url = cfg["url"]
-creds = os.environ["CREDENTIALS_DIRECTORY"]
+# unset when every account is passwordless (no credential to load)
+creds = os.environ.get("CREDENTIALS_DIRECTORY", "")
 
 
 def log(msg):
@@ -125,59 +128,129 @@ def mark(name, password):
     os.replace(tmp, marker_path(name))
 
 
+def pin_sso(name, did, sub):
+    """Make (did, oidc, sub) the account's only oidc link and sub's only
+    account: drop every other oidc row of either, add the pinned one."""
+    out = psql("BEGIN;\n"
+               "DELETE FROM external_identities WHERE provider = 'oidc'"
+               " AND (did = :'did' OR provider_user_id = :'sub')"
+               " AND NOT (did = :'did' AND provider_user_id = :'sub');\n"
+               "INSERT INTO external_identities (did, provider, provider_user_id)"
+               " VALUES (:'did', 'oidc', :'sub')"
+               " ON CONFLICT (provider, provider_user_id) DO NOTHING;\n"
+               "SELECT count(*) FROM external_identities WHERE provider = 'oidc'"
+               " AND did = :'did' AND provider_user_id = :'sub';\n"
+               "COMMIT;\n", did=did, sub=sub)
+    if out != "1":
+        log(f"{name}: SSO link for {did} not in place ({out})")
+        return False
+    log(f"{name}: SSO subject pinned to {did}")
+    return True
+
+
+def make_passwordless(name, did):
+    """No password: tranquil's own "remove password" columns. The first
+    time also drops app passwords (password-like credentials)."""
+    out = psql("BEGIN;\n"
+               "DELETE FROM app_passwords WHERE user_id = (SELECT id FROM users"
+               " WHERE did = :'did' AND password_hash IS NOT NULL);\n"
+               "UPDATE users SET password_hash = NULL, password_required = FALSE"
+               " WHERE did = :'did';\n"
+               "SELECT count(*) FROM users WHERE did = :'did'"
+               " AND password_hash IS NULL AND NOT password_required;\n"
+               "COMMIT;\n", did=did)
+    if out != "1":
+        log(f"{name}: making {did} passwordless matched {out}")
+        return False
+    # A later switch back to a password var must write it again.
+    if os.path.exists(marker_path(name)):
+        os.remove(marker_path(name))
+    log(f"{name}: {did} has no password")
+    return True
+
+
+def create(a, password):
+    """createAccount with the bootstrap invite code (an empty PDS only)."""
+    name, did = a["name"], a["did"]
+    code = bootstrap_code()
+    if code is None:
+        # Only an empty PDS logs one; another account was made first.
+        log(f"{name}: {did} missing and no bootstrap invite code (the PDS has users already)")
+        return False
+    status, body = xrpc("com.atproto.server.createAccount", {
+        "handle": a["handle"],
+        "email": a["email"],
+        "password": password,
+        "inviteCode": code,
+        "didType": "web",
+    })
+    if status != 200 or body.get("did") != did:
+        log(f"{name}: createAccount failed: {status} {body.get('error')} {body.get('message')}")
+        return False
+    log(f"{name}: created {did}")
+    return True
+
+
+def apply_password(name, did, password):
+    """Write a changed password var; returns None (unchanged), True
+    (applied, ways in revoked) or False (failed)."""
+    if applied(name, password):
+        log(f"{name}: {did} unchanged")
+        return None
+    h = bcrypt.hashpw(secret(password), bcrypt.gensalt(12)).decode()
+    # A changed var may be a leaked password's rotation: cut every way
+    # in made with the old one too (sessions, OAuth grants, remembered
+    # OAuth devices, which sign in again without the password, pending
+    # authorizations, app passwords), more than tranquil's own reset
+    # (sessions only). Passkeys and TOTP stay: they are the owner's.
+    n = psql("BEGIN;\n"
+             "DELETE FROM session_tokens WHERE did = :'did';\n"
+             "DELETE FROM oauth_token WHERE did = :'did';\n"
+             "DELETE FROM oauth_account_device WHERE did = :'did';\n"
+             "DELETE FROM oauth_authorization_request WHERE did = :'did';\n"
+             "DELETE FROM app_passwords WHERE user_id = (SELECT id FROM users WHERE did = :'did');\n"
+             "WITH u AS (UPDATE users SET password_hash = :'hash', password_required = TRUE"
+             " WHERE did = :'did' RETURNING 1)"
+             " SELECT count(*) FROM u;\n"
+             "COMMIT;\n", hash=h, did=did)
+    if n != "1":
+        log(f"{name}: password update matched {n} rows")
+        return False
+    mark(name, password)
+    log(f"{name}: password applied to {did}, its sessions, OAuth tokens and devices and app passwords revoked")
+    return True
+
+
 def main():
     wait_healthy()
     failed = False
     revoked = False
     for a in cfg["accounts"]:
         name, did = a["name"], a["did"]
-        password = open(os.path.join(creds, name)).read().strip()
+        if a["passwordless"]:
+            # createAccount wants one; it is removed right after.
+            password = "Pds1-" + secrets.token_hex(24)
+        else:
+            password = open(os.path.join(creds, name)).read().strip()
         if not exists(did):
-            code = bootstrap_code()
-            if code is None:
-                # Only an empty PDS logs one; another account was made first.
-                log(f"{name}: {did} missing and no bootstrap invite code (the PDS has users already)")
+            if not create(a, password):
                 failed = True
                 continue
-            status, body = xrpc("com.atproto.server.createAccount", {
-                "handle": a["handle"],
-                "email": a["email"],
-                "password": password,
-                "inviteCode": code,
-                "didType": "web",
-            })
-            if status != 200 or body.get("did") != did:
-                log(f"{name}: createAccount failed: {status} {body.get('error')} {body.get('message')}")
+            if not a["passwordless"]:
+                mark(name, password)
+        elif not a["passwordless"]:
+            r = apply_password(name, did, password)
+            if r is False:
                 failed = True
                 continue
-            mark(name, password)
-            log(f"{name}: created {did}")
-            continue
-        if applied(name, password):
-            log(f"{name}: {did} unchanged")
-            continue
-        h = bcrypt.hashpw(secret(password), bcrypt.gensalt(12)).decode()
-        # A changed var may be a leaked password's rotation: cut every way
-        # in made with the old one too (sessions, OAuth grants, remembered
-        # OAuth devices, which sign in again without the password, pending
-        # authorizations, app passwords), more than tranquil's own reset
-        # (sessions only). Passkeys and TOTP stay: they are the owner's.
-        n = psql("BEGIN;\n"
-                 "DELETE FROM session_tokens WHERE did = :'did';\n"
-                 "DELETE FROM oauth_token WHERE did = :'did';\n"
-                 "DELETE FROM oauth_account_device WHERE did = :'did';\n"
-                 "DELETE FROM oauth_authorization_request WHERE did = :'did';\n"
-                 "DELETE FROM app_passwords WHERE user_id = (SELECT id FROM users WHERE did = :'did');\n"
-                 "WITH u AS (UPDATE users SET password_hash = :'hash' WHERE did = :'did' RETURNING 1)"
-                 " SELECT count(*) FROM u;\n"
-                 "COMMIT;\n", hash=h, did=did)
-        if n != "1":
-            log(f"{name}: password update matched {n} rows")
+            revoked = revoked or r is True
+        if a["passwordless"] and not make_passwordless(name, did):
             failed = True
-            continue
-        mark(name, password)
-        revoked = True
-        log(f"{name}: password applied to {did}, its sessions, OAuth tokens and devices and app passwords revoked")
+        if a["ssoSubject"] is None:
+            # Declared accounts get exactly the links the config names.
+            psql("DELETE FROM external_identities WHERE provider = 'oidc' AND did = :'did';\n", did=did)
+        elif not pin_sso(name, did, a["ssoSubject"]):
+            failed = True
     if revoked:
         # tranquil caches a session as valid for 60 s (ripple, in memory):
         # a restart drops that. It restarts this unit too (Requires=), so

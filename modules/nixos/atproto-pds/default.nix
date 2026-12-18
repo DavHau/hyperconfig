@@ -42,6 +42,31 @@
 # first 72 bytes only, as tranquil's does. psql gets the hash on stdin, not
 # in argv (/proc/*/cmdline is readable by every uid).
 #
+# Single sign-on (`sso`): tranquil's generic OIDC provider (SSO_OIDC_*,
+# checked against tranquil 0.10.0's crates/tranquil-pds/src/sso and
+# crates/tranquil-oauth-server/src/sso_endpoints.rs) puts a "sign in with
+# <displayName>" button on the PDS's OAuth login page; the IdP's redirect
+# URI is fixed by tranquil: https://<hostname>/oauth/sso/callback. tranquil
+# maps a sign-in to an account ONLY by the IdP's `sub` (table
+# external_identities, unique per provider+sub and per account+provider),
+# never by email; an unknown `sub` lands on tranquil's SSO sign-up page,
+# which needs an invite code like every signup here. An account's
+# `ssoSubject` pins that row: the accounts unit writes exactly
+# (did, 'oidc', ssoSubject) and drops any other oidc link to the account or
+# of that subject, so only that IdP identity signs in as it (a link made in
+# the PDS's UI is replaced at the next run). The client secret reaches
+# tranquil as SSO_OIDC_CLIENT_SECRET from a systemd credential (the
+# build-time config check would refuse a secret-less [sso.oidc] in the TOML).
+#
+# `passwordless` accounts have no password at all (users.password_hash NULL,
+# password_required false: what tranquil's own "remove password" writes): a
+# password sign-in (createSession, the OAuth login form) cannot succeed,
+# the login form sends the handle to the passkey step instead; SSO (and a
+# passkey, if the owner adds one) remain. The first switch to passwordless
+# also deletes the account's app passwords; sessions stay (nothing leaked).
+# Requires `sso` and a `ssoSubject`, so the account is never left with no
+# way in. The account's password var is then not declared at all.
+#
 # Secrets: atproto-pds-secrets (JWT_SECRET, DPOP_SECRET, MASTER_KEY,
 # RIPPLE_CLUSTER_KEY). MASTER_KEY encrypts the accounts' signing keys:
 # never regenerate it, or every account's did:web key is lost.
@@ -62,6 +87,7 @@ let
   stateDir = "/var/lib/atproto-pds-accounts";
   genOf = name: "atproto-pds-${name}-password";
   didOf = a: "did:web:${a.handle}";
+  withPassword = lib.filterAttrs (_: a: !a.passwordless) cfg.accounts;
 
   accountsScript = pkgs.writers.writePython3 "atproto-pds-accounts" {
     libraries = [ pkgs.python3Packages.bcrypt ];
@@ -77,8 +103,9 @@ let
       dbUser = pds.user;
       accounts = lib.mapAttrsToList (name: a: {
         inherit name;
-        inherit (a) handle email;
+        inherit (a) handle email passwordless;
         did = didOf a;
+        ssoSubject = if cfg.sso.enable then a.ssoSubject else null;
       }) cfg.accounts;
     }
   );
@@ -130,19 +157,67 @@ in
               type = types.str;
               description = "The account's email (createAccount requires one; this PDS sends no mail).";
             };
+            ssoSubject = mkOption {
+              type = types.nullOr (types.strMatching "[A-Za-z0-9._:-]+");
+              default = null;
+              example = "f667e6fd-cdb5-445f-b224-61cc172e2876";
+              description = "The `sub` of the one identity at the SSO provider that signs in as this account (Pocket ID: the user's id). Kept as the account's only SSO link.";
+            };
+            passwordless = mkOption {
+              type = types.bool;
+              default = false;
+              description = "No password on the account (sign-in through SSO, or a passkey the owner adds); needs `sso` and `ssoSubject`.";
+            };
           };
         }
       );
     };
+
+    sso = {
+      enable = lib.mkEnableOption "sign-in through an OpenID Connect provider (tranquil's generic OIDC SSO)";
+      issuer = mkOption {
+        type = types.str;
+        example = "https://id.example.com";
+        description = "OIDC issuer, exactly as the provider's ID tokens carry it in `iss`.";
+      };
+      clientId = mkOption {
+        type = types.str;
+        description = "Client id at the provider; its redirect URI is https://<hostname>/oauth/sso/callback.";
+      };
+      clientSecretFile = mkOption {
+        type = types.str;
+        description = "File holding the client secret (root-readable; passed as a systemd credential).";
+      };
+      displayName = mkOption {
+        type = types.str;
+        default = "SSO";
+        description = "Button label on the PDS's login page.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.mapAttrsToList (name: a: {
-      assertion =
-        lib.hasSuffix ".${cfg.handleDomain}" a.handle
-        && !lib.hasInfix "." (lib.removeSuffix ".${cfg.handleDomain}" a.handle);
-      message = "hyper.atprotoPds.accounts.${name}.handle must be one label below ${cfg.handleDomain}.";
-    }) cfg.accounts;
+    assertions =
+      lib.mapAttrsToList (name: a: {
+        assertion =
+          lib.hasSuffix ".${cfg.handleDomain}" a.handle
+          && !lib.hasInfix "." (lib.removeSuffix ".${cfg.handleDomain}" a.handle);
+        message = "hyper.atprotoPds.accounts.${name}.handle must be one label below ${cfg.handleDomain}.";
+      }) cfg.accounts
+      ++ lib.mapAttrsToList (name: a: {
+        assertion = a.passwordless -> (cfg.sso.enable && a.ssoSubject != null);
+        message = "hyper.atprotoPds.accounts.${name}.passwordless needs hyper.atprotoPds.sso.enable and a ssoSubject (else no way in).";
+      }) cfg.accounts
+      ++ [
+        {
+          assertion =
+            let
+              subs = lib.filter (s: s != null) (lib.mapAttrsToList (_: a: a.ssoSubject) cfg.accounts);
+            in
+            lib.length subs == lib.length (lib.unique subs);
+          message = "hyper.atprotoPds.accounts: one ssoSubject may sign in as one account only.";
+        }
+      ];
 
     services.tranquil-pds = {
       enable = true;
@@ -162,7 +237,26 @@ in
         cache.ripple.bind_addr = "127.0.0.1:0";
       };
     };
-    systemd.services.tranquil-pds.environment.NO_COLOR = "1";
+    systemd.services.tranquil-pds = lib.mkMerge [
+      { environment.NO_COLOR = "1"; }
+      (lib.mkIf cfg.sso.enable {
+        # Not in the TOML: its build-time check wants the secret there.
+        environment = {
+          SSO_OIDC_ENABLED = "true";
+          SSO_OIDC_ISSUER = cfg.sso.issuer;
+          SSO_OIDC_CLIENT_ID = cfg.sso.clientId;
+          SSO_OIDC_DISPLAY_NAME = cfg.sso.displayName;
+        };
+        serviceConfig.LoadCredential = [ "sso-client-secret:${cfg.sso.clientSecretFile}" ];
+        serviceConfig.ExecStart = lib.mkForce (
+          pkgs.writeShellScript "tranquil-pds-sso" ''
+            SSO_OIDC_CLIENT_SECRET=$(< "$CREDENTIALS_DIRECTORY/sso-client-secret")
+            export SSO_OIDC_CLIENT_SECRET
+            exec ${lib.getExe pds.package} "$@"
+          ''
+        );
+      })
+    ];
 
     clan.core.vars.generators = {
       atproto-pds-secrets = {
@@ -192,10 +286,10 @@ in
           restartUnits = [ "atproto-pds-accounts.service" ];
         };
       }
-    ) cfg.accounts;
+    ) withPassword;
 
     systemd.services.atproto-pds-accounts = lib.mkIf (cfg.accounts != { }) {
-      description = "Create the atproto PDS's accounts and apply their password vars";
+      description = "Create the atproto PDS's accounts, apply their password vars and SSO links";
       # and again after every start of the PDS
       wantedBy = [
         "multi-user.target"
@@ -216,7 +310,7 @@ in
         StateDirectoryMode = "0700";
         LoadCredential = lib.mapAttrsToList (
           name: _: "${name}:${config.clan.core.vars.generators.${genOf name}.files.password.path}"
-        ) cfg.accounts;
+        ) withPassword;
         UMask = "0077";
       };
     };

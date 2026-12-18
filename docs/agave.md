@@ -2,7 +2,11 @@
 
 Dave runs his own Agave at https://agave.davhau.com and signs in as
 `dave.davhau.com` (did:web:dave.davhau.com, his own PDS at
-https://pds.davhau.com). Since 2026-12-17 (Dave: "a fully functional
+https://pds.davhau.com). Agave itself only knows atproto sign-in; the
+PDS's login page then offers "Pocket ID" (OIDC SSO to id.davhau.com, his
+passkey). The PDS account has no password at all (Dave: "I don't want a
+password ... better authenticate through pocketid";
+`machines/som/atproto-pds.nix`). Since 2026-12-17 (Dave: "a fully functional
 setup with agave deploying directly to my machines ... make sure the
 repo is properly synced between agave and this hermes so I can keep
 using both") Agave manages and deploys the whole fleet, side by side

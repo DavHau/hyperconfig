@@ -303,7 +303,7 @@ in {
                     email = "need-more-ram@davhau.com";
                     displayName = "Dave";
                     admin = true;
-                    groups = [ "apps" "hermes" "stats" "voices" "voice" ];
+                    groups = [ "apps" "hermes" "stats" "voices" "voice" "pds" ];
                   };
                   stefan = { displayName = "Stefan"; groups = [ "hermes" ]; };
                   pinpox = { displayName = "Pinpox"; groups = [ "hermes" ]; };
@@ -386,6 +386,15 @@ in {
                   callbackURLs = [ "https://voice.davhau.com/callback" ];
                   pkce = true;
                   allowedGroups = [ "voice" ];
+                };
+                # Sign-in to Dave's atproto PDS (machines/som/atproto-pds.nix,
+                # the button on its login page; tranquil's fixed callback),
+                # Dave only. The PDS maps only his user's id to his account.
+                atproto-pds = {
+                  name = "atproto PDS";
+                  callbackURLs = [ "https://pds.davhau.com/oauth/sso/callback" ];
+                  pkce = true;
+                  allowedGroups = [ "pds" ];
                 };
                 hermes = somHermesClients.hermes // {
                   callbackURLs = somHermesClients.hermes.callbackURLs ++ [
