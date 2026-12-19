@@ -743,9 +743,15 @@ in
         # progress its attempt back (up to 20 refunds) and restarts the
         # deadline from that progress, and tells the resumed child what the
         # restart did to its background processes and its own subagents.
+        # And a resumed child continues its own interrupted turn from its
+        # transcript: the model call the restart cut off is made again, a
+        # tool call without a result gets the handed-over process (below)
+        # or an UNKNOWN-effect result, no "you were stopped, end BLOCKED if
+        # unsure" turn (patches/hermes-restart-durability-v2.patch).
         delegation = {
           auto_resume = lib.mkDefault true;
           auto_resume_deadline_minutes = lib.mkDefault 1440;
+          resume_in_place = lib.mkDefault true;
         };
         # Background processes (terminal background=true) outlive a
         # graceful gateway or dashboard stop: each non-PTY one runs in its
@@ -754,6 +760,9 @@ in
         # re-adopts it and delivers its output and exit status; one a
         # restart did kill is reported. Upstream v1 killed them all at
         # every stop (patches/hermes-restart-durability-v1.patch).
+        # The same option hands a FOREGROUND command running at the stop
+        # over to the next process (its own scope, output teed to a log),
+        # instead of killing it (patches/hermes-restart-durability-v2.patch).
         terminal.background_restart_safe = lib.mkDefault true;
 
         # The OpenRouter model picker (desktop app, dashboard, TUI, /model)

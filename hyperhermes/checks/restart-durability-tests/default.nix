@@ -23,6 +23,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/hermes_cli/test_gateway_drop_exit_code.py"
     # hermes-oneshot-restart-durable.patch
     "tests/hermes_cli/test_oneshot_restart_durable.py"
+    # hermes-restart-durability-v2.patch
+    "tests/tools/test_restart_durability_v2.py"
   ];
   # The boot-time check that starts an on-demand dashboard for left work: its stale-checkpoint guard.
   extra = ''

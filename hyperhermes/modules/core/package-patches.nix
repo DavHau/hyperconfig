@@ -137,5 +137,12 @@
     # vault-request plugin's secret_request, ../vault-request) instead of
     # the profile .env. Touches only save_env_value_secure.
     ./patches/hermes-secret-capture-sink.patch
+    # Last (extends restart-durability-v1's process_registry_restart.py and
+    # session_reaper.py, and the subagent resume's continuation.py): a
+    # foreground command running at a restart is handed over to the next
+    # process instead of killed, and a resumed subagent continues its own
+    # interrupted turn (delegation.resume_in_place), no synthetic
+    # "you were stopped" turn.
+    ./patches/hermes-restart-durability-v2.patch
   ];
 }

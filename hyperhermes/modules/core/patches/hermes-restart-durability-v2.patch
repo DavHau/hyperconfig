@@ -1,0 +1,1109 @@
+hermes v1.0.2: a restart loses no work and starts no synthetic turn (restart durability, part 2).
+
+Symptom (som, infra-space, 2026-12-19): 45 of 203 delegate_task children of the infra agent were stopped by a
+restart of the process that ran them (a deploy restarting the dashboard/gateway, the container restart of the
+som switch) and continued with a new user turn "Your run was stopped by a gateway restart; continue where you
+left off ... if your last tool call has no recorded result ... finish with a result that starts with BLOCKED:"
+(upstream agent/subagents/auto_resume.py resume_message). The model call in flight at the stop was lost (the
+transcript ends "Operation interrupted: waiting for model response"), a foreground terminal command the child was
+in (a nix build) was killed with the process, and the child read its own run as interrupted.
+
+1. Foreground commands are handed over, not killed (terminal.background_restart_safe, on a restart-safe host:
+   the supervised gateway or a dashboard host; terminal_backends/process_registry_restart.py, bottom). The
+   command runs in its own hermes-worker-<id>.scope (outside the host's cgroup, out of the owner-death
+   supervisor) with its output teed to logs/process-output/<id>.log (a process substitution `> >(tee -p -a log)`,
+   so a background grandchild holding the output never holds the call, and tee keeps writing the log once the
+   pipe is gone) and its exit recorded beside it, plus a sidecar <id>.fg.json naming the tool call. Collected normally (exit,
+   timeout, a person's stop) the files are removed and nothing changes. When the wait is interrupted while the
+   host shuts down, the still-running command becomes a restart-safe job of the registry (checkpointed now,
+   re-adopted by the next host, which reports output and exit once), the call returns status
+   yielded_to_background with a note ("do not run it again; process_manage wait"), and the exit-time kill of
+   live foreground commands leaves it alone. A host that died without the hand-over (SIGKILL, OOM) leaves the
+   sidecar: the next host adopts the command from it, for each served profile (not while the recorded owner
+   process still lives). A handed-over command no longer has the call's timeout (the note says so).
+   Dashboard: the restart-safe flag is now set before the subagents are stopped, so their commands hand over too.
+2. A subagent continues its own interrupted turn (delegation.resume_in_place; agent/subagents/resume_in_place.py).
+   An automatic resume (delegation.auto_resume) rebuilds the stopped turn from the child's transcript instead of
+   sending upstream's resume message: the turn's user row is the last stored user row (sent with its stored
+   api_content, not written again), the rows after it stay, a trailing interrupted reply (the cut-off model
+   call) is dropped and marked rewound, so the call is made again; a tool call without a recorded result gets the
+   hand-over's result (still running / finished with exit N / killed by a container restart, with the process
+   id) or, without one, an UNKNOWN-effect result (read-only tools: "run it again"); the parent's binding steers
+   and the restart note (background processes kept/killed, waiting subagents) follow as one user row after the
+   last tool result. A transcript that ends in a finished reply keeps upstream's continue message.
+
+Known limits: a person's /stop that races a host shutdown is treated as the restart (the command is handed over,
+not killed); on the crash-adoption path (no hand-over) the last bytes tee had not yet written when the command
+exited may be missing from the reported output (never the exit status).
+Not covered: a container restart or reboot still kills every process of the container (the command is then
+reported killed by its log/sidecar, never re-run blindly); PTY commands; the classic CLI's own turns.
+
+Tests: tests/tools/test_restart_durability_v2.py (real processes, logs, checkpoints: normal collection leaves no
+files, `sleep 5 &` does not hold the call, hand-over at shutdown with the next registry reporting exit 5 and the late output, a person's stop still
+kills (exit 130), crash adoption from the sidecar once, the in-place plan: dangling calls answered, interrupted
+reply dropped, finished turn refused, hand-over result used, the plan reads the rows unrepaired since the
+alternation repair prunes the dangling call); the VM check restart-durability subtests (a), (g), (h).
+
+Apply last (after every other patch; extends hermes-restart-durability-v1.patch's process_registry_restart.py and
+session_reaper.py hunks and hermes-subagents-resume-after-restart.patch's continuation).
+diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
+index 999d404a..17ffd3ac 100644
+--- a/agent/subagents/child_run.py
++++ b/agent/subagents/child_run.py
+@@ -1071,6 +1071,11 @@ class _ChildRun:
+         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
+         task_text = self.goal if resume else _brief
+         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
++        # hyperhermes: an in-place resume replays the interrupted turn's own user row (resume_in_place.py).
++        _in_place = getattr(child, "_resume_in_place", None)
++        if resume and isinstance(_in_place, dict):
++            from agent.subagents.resume_in_place import apply_to_child
++            resume, user_message = apply_to_child(child, {**_in_place, "history": _history})
+ 
+         def _run_with_thread_capture():
+             worker_thread_holder["t"] = threading.current_thread()
+diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
+index b44bd264..b2e9009e 100644
+--- a/agent/subagents/continuation.py
++++ b/agent/subagents/continuation.py
+@@ -79,11 +79,12 @@ def _transcript_store(parent_agent: Any) -> Iterator[Any]:
+         yield store
+ 
+ 
+-def _conversation(store: Any, session_id: str) -> list[dict[str, Any]]:
+-    """The child's saved transcript as the conversation its next turn replays (a user;user wedge healed)."""
++def _conversation(store: Any, session_id: str, *, repair: bool = True) -> list[dict[str, Any]]:
++    """The child's saved transcript as the conversation its next turn replays (a user;user wedge healed).
++    hyperhermes: ``repair=False`` reads the rows as stored (resume_in_place answers a dangling tool call itself)."""
+     from persistence.conversation.messages import ConversationRequest
+     return [m.as_openai_message() for m in store.messages.read_conversation(
+-        session_id, ConversationRequest(repair_alternation=True))]
++        session_id, ConversationRequest(repair_alternation=repair))]
+ 
+ 
+ def _refusal(parent_agent: Any) -> Optional[str]:
+@@ -184,6 +185,7 @@ def _start(
+         if err:
+             return None, err
+         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
++        note = ""
+         if record is not None:
+             # hyperhermes: tell the resumed child what the restart did to its background processes and which of
+             # its own subagents wait to be continued (agent/subagents/resumable.py restart_note).
+@@ -191,6 +193,18 @@ def _start(
+             with contextlib.suppress(Exception):
+                 if note := restart_note(record, _db_path_for(parent_agent)):
+                     task_list = [{"goal": message + note}]
++        # hyperhermes: an automatic resume continues the child's interrupted turn itself, no new user turn
++        # (agent/subagents/resume_in_place.py).
++        in_place = None
++        if run_origin == "auto" and record is not None:
++            from agent.subagents import resume_in_place
++            if resume_in_place.enabled():
++                from agent.subagents.auto_resume import _steers_text
++                # the raw rows: the alternation repair prunes the very tool call the stop left unanswered
++                raw = _conversation(db, session_id, repair=False)
++                in_place = resume_in_place.plan(raw, resume_in_place.note_row(_steers_text(record), note or ""))
++                if in_place is not None:
++                    task_list = [{"goal": "[continuing the run a Hermes restart interrupted]"}]
+         live_home = _parent_live_home(parent_agent)
+         live_id, writers, paths = create_live_transcripts(
+             task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
+@@ -212,6 +226,13 @@ def _start(
+         if delegated_from := db.sessions.get(session_id).model_config.get("_delegate_from"):
+             children[0][2]._session_init_model_config["_delegate_from"] = delegated_from
+         children[0][2]._delegate_continue_history = history
++        if in_place is not None:
++            from agent.subagents import resume_in_place
++            with contextlib.suppress(Exception):
++                resume_in_place.rewind_dropped(db, session_id, in_place["dropped"])
++            children[0][2]._delegate_continue_history = in_place["history"]
++            children[0][2]._resume_in_place = {"user": in_place["user"], "tail": in_place["tail"],
++                                               "note": in_place["note"]}
+         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
+         from agent.subagents.resumable import hold_claim, last_workspace
+         children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
+diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
+new file mode 100644
+index 00000000..056a8240
+--- /dev/null
++++ b/agent/subagents/resume_in_place.py
+@@ -0,0 +1,166 @@
++"""hyperhermes: a subagent a restart stopped continues its OWN run, not a new turn about the restart.
++
++``delegation.resume_in_place`` (default off upstream; hyperhermes turns it on). Upstream's automatic resume
++(``auto_resume``) continues a stopped child on its saved transcript with a new user turn ("Your run was stopped by a
++gateway restart ... finish with BLOCKED: if ..."): the child loses the model call that was in flight, reads its own
++work as interrupted, and often ends BLOCKED instead of finishing. With this on, the continue rebuilds the child's
++interrupted turn from the transcript instead:
++
++- the turn's user row is the last persisted user row (its original brief, a steer, or an earlier resume's turn), sent
++  with the bytes it was sent with before (``api_content``), and NOT written again;
++- every row after it (the turn's assistant tool calls and results) stays, as it is in ``state.db``;
++- an assistant row the stop left as the interrupted reply (``finish_reason=interrupted``: the model call the restart
++  cut off) is dropped from the replay and marked rewound in the store, so the model call is simply made again;
++- a tool call whose result was never recorded (the process died inside it) gets a result that says so (its effect is
++  unknown for a tool that may change things: check the state before repeating it; ``replay_cleanup``'s wording),
++  never a silent re-run;
++- binding steers the parent sent while it was stopped and the restart note (background processes kept, killed,
++  finished) are delivered as one standalone user row after the last tool result, like a mid-run steer.
++
++A transcript that does not end inside a turn (its last row is a finished reply) is no restart stop: the caller falls
++back to upstream's continue message.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Optional
++
++logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
++
++# The result a tool call gets whose own result the stop never recorded.
++UNKNOWN_EFFECT = ("[Restart recovery: Hermes restarted while this call ran and its result was never recorded; its "
++                  "effect is UNKNOWN. Check the state it would have changed (files, git, services, and "
++                  "process_manage(action='list') for a command that may still run) before repeating it.]")
++NO_EFFECT = "[Restart recovery: Hermes restarted while this read-only call ran; it did not complete. Run it again.]"
++
++
++def enabled() -> bool:
++    from agent.subagents.config import _load_config
++    from utils import is_truthy_value
++    return is_truthy_value(_load_config().get("resume_in_place", False))
++
++
++def _interrupted_reply(msg: Any) -> bool:
++    """The assistant row a stop leaves for the model call it cut off (visible text or the hidden placeholder)."""
++    if not isinstance(msg, dict) or msg.get("role") != "assistant" or msg.get("tool_calls"):
++        return False
++    raw_meta = msg.get("display_metadata")
++    meta: dict = raw_meta if isinstance(raw_meta, dict) else {}
++    if msg.get("finish_reason") == "interrupted" or meta.get("interrupted"):
++        return True
++    from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, _LEGACY_INTERRUPTED_PLACEHOLDER
++    return msg.get("display_kind") == "hidden" and str(msg.get("api_content") or msg.get("content") or "").strip() in (
++        _INTERRUPTED_PLACEHOLDER, _LEGACY_INTERRUPTED_PLACEHOLDER)
++
++
++def _call_id(call: Any) -> str:
++    if isinstance(call, dict):
++        return str(call.get("id") or call.get("call_id") or "")
++    return str(getattr(call, "id", "") or "")
++
++
++def _call_name(call: Any) -> str:
++    fn = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
++    name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
++    return str(name or "")
++
++
++def _missing_results(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """Results for the calls of the last tool-calling assistant row that have none after it."""
++    from agent.tool_dispatch_helpers import _normalize_tool_call_id, make_tool_result_message
++    from tools.results import tool_may_have_side_effect
++    last = next((i for i in range(len(tail) - 1, -1, -1)
++                 if tail[i].get("role") == "assistant" and tail[i].get("tool_calls")), None)
++    if last is None:
++        return []
++    answered = {_normalize_tool_call_id(str(m.get("tool_call_id") or "")) for m in tail[last + 1:]
++                if m.get("role") == "tool"}
++    out = []
++    for call in tail[last].get("tool_calls") or []:
++        cid = _call_id(call)
++        if not cid or _normalize_tool_call_id(cid) in answered:
++            continue
++        name = _call_name(call) or "unknown"
++        effect = tool_may_have_side_effect(name)
++        text = UNKNOWN_EFFECT if effect else NO_EFFECT
++        # A foreground command the restart handed over (or left to the next start) has a record by its call id.
++        try:
++            from terminal_backends.process_registry_restart import handover_result_text, sidecar_for_call
++            if (info := sidecar_for_call(cid)) is not None:
++                text = handover_result_text(info)
++        except Exception:  # health: allow BLE001 -- the UNKNOWN notice is the safe fallback
++            logger.debug("hand-over lookup for %s failed", cid, exc_info=True)
++        out.append(make_tool_result_message(name, text, cid, effect_disposition="unknown" if effect else "none"))
++    return out
++
++
++def note_row(steers: str, restart: str) -> Optional[dict[str, Any]]:
++    """The one user row of news for the continued turn, or None: the parent's binding steers in the steer marker
++    (``auto_resume._steers_text``), then Hermes' own note on what the restart did to the child's background
++    processes and subagents (``resumable.restart_note``), as a system note, not as words of the parent."""
++    from agent.message_metadata import stamp_message_timestamp
++    from agent.prompt_builder import STEER_DISPLAY_KIND, format_steer_marker
++    parts = []
++    if steers.strip():
++        parts.append(format_steer_marker(steers.strip()).lstrip())
++    if restart.strip():
++        parts.append(restart.strip())
++    if not parts:
++        return None
++    return stamp_message_timestamp({"role": "user", "content": "\n\n".join(parts), "display_kind": STEER_DISPLAY_KIND})
++
++
++def plan(history: list[dict[str, Any]], note: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
++    """Split *history* (the child's replay projection) into the interrupted turn: ``{"history", "user", "tail",
++    "dropped", "note"}``. ``dropped`` are the interrupted replies left out (rewind them in the store); *note* (a
++    ``note_row``) follows the last tool result; with no tool result to follow, its text rides the turn's one-shot
++    context notes instead (``note``). None when the transcript
++    does not end inside a turn."""
++    idx = next((i for i in range(len(history) - 1, -1, -1)
++                if isinstance(history[i], dict) and history[i].get("role") == "user"), None)
++    if idx is None:
++        return None
++    prefix, user, tail = list(history[:idx]), history[idx], list(history[idx + 1:])
++    dropped = []
++    while tail and _interrupted_reply(tail[-1]):
++        dropped.append(tail.pop())
++    if tail and tail[-1].get("role") == "assistant" and not tail[-1].get("tool_calls"):
++        return None  # a finished reply: not stopped inside its turn
++    tail += _missing_results(tail)
++    pending_note = ""
++    if note is not None:
++        if tail and tail[-1].get("role") == "tool":
++            tail.append(note)
++        else:
++            pending_note = str(note.get("content") or "")
++    return {"history": prefix, "user": user, "tail": tail, "dropped": dropped, "note": pending_note}
++
++
++def rewind_dropped(store: Any, session_id: str, dropped: list[dict[str, Any]]) -> int:
++    """Mark the dropped interrupted replies rewound (inactive) so later replays don't carry them; by uid."""
++    uids = {m.get("message_uid") for m in dropped if m.get("message_uid")}
++    if not uids or store is None:
++        return 0
++    from persistence.conversation.messages import ConversationRequest
++    from persistence.core.identity import MessageId
++    # the rows as stored: the alternation repair may have pruned the very reply being rewound
++    rows = store.messages.read_conversation(session_id, ConversationRequest(include_row_ids=True))
++    done = 0
++    for m in rows:
++        msg = m.as_openai_message()
++        if msg.get("message_uid") in uids and isinstance(msg.get("_row_id"), int):
++            try:
++                done += bool(store.messages.deactivate_message(session_id, MessageId(msg["_row_id"])))
++            except Exception:  # health: allow BLE001 -- the replay already leaves it out
++                logger.debug("could not rewind interrupted reply of %s", session_id, exc_info=True)
++    return done
++
++
++def apply_to_child(child: Any, resume: dict[str, Any]) -> tuple[dict[str, Any], Any]:
++    """Arm *child* for the in-place turn; ``(run_conversation kwargs, user_message)``."""
++    child._resume_in_place = {"user": resume["user"], "tail": resume["tail"]}
++    if resume.get("note"):
++        prior = getattr(child, "_gateway_turn_context_notes", "") or ""
++        child._gateway_turn_context_notes = f"{prior}\n\n{resume['note']}" if prior else resume["note"]
++    return {"conversation_history": resume["history"]}, resume["user"].get("content")
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 8ae3a8c8..67eb883f 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -1324,10 +1324,18 @@ def build_turn_context(
+     _hydrate_from_history(agent, conversation_history)
+     # Every estimator this turn prices images at the cost learned from this model's real usage.
+     bind_image_token_cost(agent)
++    # hyperhermes: a subagent resumed in place continues the turn a restart interrupted: its stored user row (not
++    # written again) and the rows after it (agent/subagents/resume_in_place.py). Consumed once.
++    _in_place = getattr(agent, "_resume_in_place", None)
++    agent._resume_in_place = None
++    if isinstance(_in_place, dict) and isinstance(_in_place.get("user"), dict):
++        user_msg = _in_place["user"]
+     # Append the user message now that close persistence is safe.
+     append_message(messages, user_msg)
+     current_turn_user_idx = len(messages) - 1
+     agent._persist_user_message_idx = current_turn_user_idx
++    if isinstance(_in_place, dict) and isinstance(_in_place.get("user"), dict):
++        messages.extend(m for m in (_in_place.get("tail") or []) if isinstance(m, dict))
+ 
+     agent._user_turn_count += 1
+     # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
+diff --git a/gateway/run_startup.py b/gateway/run_startup.py
+index 4947ee85..fa3cffa7 100644
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -1178,8 +1178,16 @@ class GatewayStartupMixin:
+             logger.log(level, fail_fmt, *fail_args, exc_info=True)
+ 
+     def _recover_process_checkpoints(self, process_registry) -> int:
+-        return process_registry.recover_from_checkpoint() + self._recover_secondary_process_checkpoints(
++        recovered = process_registry.recover_from_checkpoint() + self._recover_secondary_process_checkpoints(
+             process_registry)
++        # hyperhermes: foreground commands a crashed predecessor neither collected nor handed over
++        # (terminal_backends/process_registry_restart.py).
++        try:
++            from terminal_backends.process_registry_restart import adopt_foreground_sidecars
++            recovered += adopt_foreground_sidecars(process_registry)
++        except Exception:
++            logger.warning("foreground command adoption failed", exc_info=True)
++        return recovered
+ 
+     def _recover_secondary_process_checkpoints(self, process_registry) -> int:
+         """Replay every SERVED secondary profile's ``processes.json`` under its own scope.
+@@ -1196,6 +1204,9 @@ class GatewayStartupMixin:
+             try:
+                 with _profile_runtime_scope(Path(profile_home)):
+                     recovered += process_registry.recover_from_checkpoint()
++                    # hyperhermes: and that profile's foreground commands a crash left (process_registry_restart.py)
++                    from terminal_backends.process_registry_restart import adopt_foreground_sidecars
++                    recovered += adopt_foreground_sidecars(process_registry)
+             except Exception:
+                 logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
+         return recovered
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 40531e65..1f5f265c 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -1360,6 +1360,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         # suppressed. auto_resume: opt-in (spends tokens unattended), gives up with one failure after the deadline.
+         "surface_child_process_notifications": False,
+         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
++        # hyperhermes: an automatic resume continues the stopped turn itself (agent/subagents/resume_in_place.py).
++        "resume_in_place": False,
+     },
+     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
+     # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
+diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
+index 944f8237..b6f57e93 100644
+--- a/terminal_backends/environment.py
++++ b/terminal_backends/environment.py
+@@ -546,6 +546,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+                 trace.iterations += 1
+                 if is_interrupted() or is_thread_interrupted(watch_interrupt_tid):
+                     trace.interrupted()
++                    # hyperhermes: a restart (not a person) interrupts this wait: the command keeps running as a
++                    # restart-safe job the next host re-adopts (terminal_backends/process_registry_restart.py).
++                    if getattr(proc, "_hermes_handover", None):
++                        from terminal_backends.process_registry_restart import hand_over_foreground
++                        if drain_stop is not None:
++                            drain_stop.set()
++                        drain_thread.join(timeout=1)
++                        handed = hand_over_foreground(proc)
++                        if handed is not None:
++                            handed["output"] = output.render(final=False)
++                            output.close_spill()
++                            return handed
+                     _kill_and_join()
+                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
+                             "hermes_interrupted": True}
+diff --git a/terminal_backends/environment_foreground.py b/terminal_backends/environment_foreground.py
+index d4313658..046d0634 100644
+--- a/terminal_backends/environment_foreground.py
++++ b/terminal_backends/environment_foreground.py
+@@ -140,9 +140,18 @@ def kill_live_foreground_processes(*, now: bool = False) -> int:
+     remote: list[threading.Thread] = []
+ 
+     def _signal(items: list[tuple[int, tuple[BaseEnvironment, ProcessHandle]]]) -> None:
++        # hyperhermes: a command a restart hands over to the next host is left running (process_registry_restart).
++        from terminal_backends.process_registry_restart import keep_at_exit
+         for key, (env, proc) in items:
+             if key in killed:
+                 continue
++            try:
++                keep = keep_at_exit(proc)
++            except Exception:
++                keep = False
++            if keep:
++                killed[key] = proc
++                continue
+             killed[key] = proc
+             if not now:
+                 token = _quiet_start_graceful(env, proc)
+diff --git a/terminal_backends/local.py b/terminal_backends/local.py
+index e342f7e4..ef691b14 100644
+--- a/terminal_backends/local.py
++++ b/terminal_backends/local.py
+@@ -1627,12 +1627,20 @@ class LocalEnvironment(BaseEnvironment):
+             if _IS_WINDOWS and len(cmd_string) > 8_000:
+                 command_file, cmd_string = _stage_bash_command(cmd_string, self.get_temp_dir())
+             args = [bash, *(["-l"] if login else []), "-c", cmd_string]
++            # hyperhermes: on a restart-safe host the command runs in a scope of its own with its output teed to a
++            # log, so a restart hands it over instead of killing it (terminal_backends/process_registry_restart.py).
++            from terminal_backends.process_registry_restart import prepare_foreground
++            handover = None if _IS_WINDOWS else prepare_foreground(args, run_env, login=login, stdin_data=stdin_data)
+             # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
+             # its group to the owner-death supervisor and _wait_for_process releases it.
+             # Foreground parity with the background scope: an OOM/limit breach inside the
+             # command must not take the gateway cgroup (and the messaging control plane)
+             # down with it. See #70716.
+-            scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
++            if handover is not None:
++                scoped_args, handover = handover
++                scope_unit, run_env = handover["unit"], handover.pop("env")
++            else:
++                scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
+             proc = subprocess.Popen(
+                 scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
+                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+@@ -1652,13 +1660,19 @@ class LocalEnvironment(BaseEnvironment):
+                     os.close(fd)  # the child holds its copy; the reader sees EOF once it is gone
+         proc._hermes_command_file = command_file
+         proc._hermes_secret_reader = secret_reader
++        if handover is not None:
++            from terminal_backends.process_registry_restart import note_foreground_started
++            note_foreground_started(proc, handover)
+         if not _IS_WINDOWS:
+             # The command dies with this process however it dies: a SIGKILLed / OOM-killed host left a
+             # running `npm run dev` or `sleep` on init. Released once the wait returns (see below).
+-            own_process_groups([proc.pid])
++            # hyperhermes: not a command a restart hands over (its scope keeps it; the next host adopts it).
++            if handover is None:
++                own_process_groups([proc.pid])
++                proc._hermes_owned_pgid = proc.pid
+             # start_new_session: the group is the leader's pid by construction (a getpgid read-back
+             # fails on macOS once a fast `cmd &` wrapper has exited, losing the group).
+-            proc._hermes_owned_pgid = proc._hermes_pgid = proc.pid
++            proc._hermes_pgid = proc.pid
+             # Record the group leader's start-time fingerprint so _kill_process can
+             # detect PID/PGID recycling before signalling the group (#43044). The
+             # psutil fallback in get_process_start_time captures a baseline on every
+@@ -1690,6 +1704,11 @@ class LocalEnvironment(BaseEnvironment):
+             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                 proc._hermes_owned_pgid = None
+                 release_process_groups([owned_pgid])
++            # hyperhermes: a command collected here needs no hand-over files any more.
++            if getattr(proc, "_hermes_handover", None):
++                from terminal_backends.process_registry_restart import foreground_finished
++                with contextlib.suppress(Exception):
++                    foreground_finished(proc)
+ 
+     def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
+         """A long-lived process on this host: the same run environment as a command, owned so it and
+diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
+index 9b6ce233..c9e45683 100644
+--- a/terminal_backends/process_registry_output_log.py
++++ b/terminal_backends/process_registry_output_log.py
+@@ -49,6 +49,8 @@ def prepare_output_log(session_id: str) -> Path:
+         with suppress(FileNotFoundError):
+             if exited.stat().st_mtime < cutoff:
+                 exited.with_suffix(".log").unlink(missing_ok=True)
++                # hyperhermes: a handed-over foreground command's record goes with its log (process_registry_restart).
++                exited.with_name(exited.stem + ".fg.json").unlink(missing_ok=True)
+                 exited.unlink()
+     return directory / f"{session_id}.log"
+ 
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+index 4bb4e838..9f207d8d 100644
+--- a/terminal_backends/process_registry_restart.py
++++ b/terminal_backends/process_registry_restart.py
+@@ -116,6 +116,8 @@ def recover_dashboard_jobs(registry: Any) -> int:
+             with registry._lock:
+                 before = {*registry._running, *registry._finished}
+             recovered += registry.recover_from_checkpoint()
++            # and the foreground commands its predecessor left without a hand-over (a crash)
++            recovered += adopt_foreground_sidecars(registry)
+             with registry._lock:
+                 adopted = [s for sid, s in (*registry._running.items(), *registry._finished.items())
+                            if sid not in before]
+@@ -228,3 +230,281 @@ def survives(registry: Any, process: Any, source: str) -> bool:
+         return True
+     # A finished subagent's own jobs still go with it (upstream contract); only a session's re-adopted job stays.
+     return bool(get("detached", False)) and not str(get("owner_task_id", "") or "").startswith("sa-")
++
++
++# ── hyperhermes: foreground commands survive a restart too ─────────────────
++# A foreground ``terminal`` call on a restart-safe host runs in its own ``hermes-worker-<id>.scope`` (outside the
++# host's cgroup and out of the owner-death supervisor), its output teed into ``logs/process-output/<id>.log`` and its
++# exit recorded beside it, plus a sidecar ``<id>.fg.json`` naming the call. Normally nothing changes: the call reads
++# its pipe, returns, and the files are removed. When the host shuts down while it runs (a deploy, a restart), the
++# interrupted wait hands the still-running command to the process registry as a restart-safe job instead of killing
++# it (``hand_over_foreground``): the checkpoint keeps it, the next host re-adopts it, and the tool result says which
++# process to wait on. A host that died without the hand-over (SIGKILL, OOM) leaves the sidecar: the next host adopts
++# the command from it (``adopt_foreground_sidecars``). A resumed subagent finds the sidecar by its tool call id and is
++# told the same (agent/subagents/resume_in_place.py). A container restart or reboot still kills it: then the sidecar
++# says so and the effect is reported unknown, never re-run blindly.
++import contextlib as _contextlib
++import contextvars as _contextvars
++import json as _json
++import os
++import time
++
++FOREGROUND_SIDECAR = ".fg.json"
++_foreground_owner: _contextvars.ContextVar[Optional[dict]] = _contextvars.ContextVar("hermes_fg_owner", default=None)
++HANDOVER_NOTE = (
++    "Hermes restarted while this command was running. It was NOT killed: it keeps running as the background process "
++    "named in session_id. Get its output and exit status with process_manage(action='wait', session_id=...) (or "
++    "'log'); do not run it again. The call's timeout no longer applies to it: kill it yourself if it hangs.")
++
++
++@_contextlib.contextmanager
++def foreground_owner(**owner: Any):
++    """Bind who runs the foreground command (task ids, session key, command, cwd) for ``prepare_foreground``."""
++    token = _foreground_owner.set(owner)
++    try:
++        yield
++    finally:
++        _foreground_owner.reset(token)
++
++
++def _start_time(pid: Any) -> Any:
++    from terminal_backends.process_registry import ProcessRegistry
++    return ProcessRegistry._safe_host_start_time(pid)
++
++
++def _owner_alive(info: dict) -> bool:
++    """The process that ran the command still lives (it collects or hands it over itself)."""
++    pid = info.get("owner_pid")
++    if not isinstance(pid, int) or pid <= 0:
++        return False
++    from gateway.status import _pid_exists
++    if not _pid_exists(pid):
++        return False
++    start = _start_time(pid)
++    return start is None or info.get("owner_start") is None or start == info.get("owner_start")
++
++
++def _sidecar(log: Path) -> Path:
++    return log.with_name(log.stem + FOREGROUND_SIDECAR)
++
++
++def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_data: Any) -> Optional[tuple[list[str], dict]]:
++    """``(scoped argv, handover info)`` for a foreground command this host can hand over at shutdown, else None
++    (then upstream's spawn runs unchanged)."""
++    owner = _foreground_owner.get()
++    if owner is None or login or stdin_data is not None:
++        return None
++    try:
++        if not spawn_is_restart_safe(False):
++            return None
++        import shlex
++        import shutil
++        import uuid
++        from gateway import systemd_scope
++        from terminal_backends.process_registry_output_log import prepare_output_log, record_exit_command
++        tee = shutil.which("tee", path=run_env.get("PATH") or None) or shutil.which("tee")
++        if tee is None:
++            return None
++        bus_env = systemd_scope.systemd_user_bus_env({k: v for k, v in run_env.items() if k != "DBUS_SESSION_BUS_ADDRESS"})
++        if "DBUS_SESSION_BUS_ADDRESS" not in bus_env:
++            return None
++        proc_id = f"proc_{uuid.uuid4().hex[:12]}"
++        log = prepare_output_log(proc_id)
++        inner = " ".join(shlex.quote(a) for a in args)
++        # Every byte goes to the pipe the call reads and to the log; tee -p keeps writing the log once the pipe is
++        # gone (the host exited), and the shell records the command's own exit status beside it. A process
++        # substitution, not a pipeline: the shell must not wait for tee, which stays open as long as a background
++        # grandchild (`server &`) holds the output; the call returns when the command does, as upstream's.
++        wrapper = record_exit_command(
++            log, f"{inner} > >(exec {shlex.quote(tee)} -p -a {shlex.quote(str(log))}) 2>&1; exit $?")
++        own_bus = run_env.get("DBUS_SESSION_BUS_ADDRESS")
++        shell = [args[0], "-c", wrapper]
++        if own_bus and own_bus != bus_env["DBUS_SESSION_BUS_ADDRESS"]:
++            shell = ["env", f"DBUS_SESSION_BUS_ADDRESS={own_bus}", *shell]
++        scoped = systemd_scope._build_systemd_scope_argv(shell, unit_suffix=proc_id, memory_max=False)
++        if scoped == shell:
++            return None
++        from approval.context import _approval_tool_call_id
++        info = {"id": proc_id, "log": str(log), "unit": f"hermes-worker-{proc_id}.scope",
++                "tool_call_id": _approval_tool_call_id.get() or "", "started_at": time.time(),
++                "command": str(owner.get("command") or ""), "cwd": str(owner.get("cwd") or ""),
++                "task_id": str(owner.get("task_id") or ""), "owner_task_id": str(owner.get("owner_task_id") or ""),
++                "session_key": str(owner.get("session_key") or ""), "owner_pid": os.getpid(),
++                "owner_start": _start_time(os.getpid())}
++        _write_sidecar(log, info)
++        return scoped, {**info, "env": bus_env}
++    except Exception:
++        logger.debug("foreground hand-over setup failed; running the command as before", exc_info=True)
++        return None
++
++
++
++def _write_sidecar(log: Path, info: dict) -> None:
++    path = _sidecar(log)
++    tmp = path.with_suffix(".tmp")
++    data = {k: v for k, v in info.items() if k != "env"}
++    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++    with os.fdopen(fd, "w", encoding="utf-8") as f:
++        _json.dump(data, f)
++    os.replace(tmp, path)
++
++
++def note_foreground_started(proc: Any, info: dict) -> None:
++    """After the spawn: the pid (with its start time) goes into the sidecar, for a host that adopts it after a crash."""
++    info = {k: v for k, v in info.items() if k != "env"}
++    info.update(pid=proc.pid, host_start_time=_start_time(proc.pid))
++    proc._hermes_handover = info
++    with _contextlib.suppress(OSError):
++        _write_sidecar(Path(info["log"]), info)
++
++
++def foreground_finished(proc: Any) -> None:
++    """The call collected its command itself: remove the log, the exit file and the sidecar."""
++    info = getattr(proc, "_hermes_handover", None)
++    if not info or info.get("handed"):
++        return
++    # Also a command this call stopped (timeout, a person's stop): it is not the next host's to report.
++    log = Path(info["log"])
++    for path in (log, log.with_suffix(".exit"), _sidecar(log)):
++        with _contextlib.suppress(OSError):
++            path.unlink()
++
++
++def hand_over_foreground(proc: Any) -> Optional[dict]:
++    """The wait was interrupted: while this host shuts down, the running command becomes a restart-safe job of the
++    registry (checkpointed, re-adopted by the next host) instead of being killed. The result for the call, or None."""
++    info = getattr(proc, "_hermes_handover", None)
++    if not info or proc.poll() is not None:
++        return None
++    from terminal_backends.process_registry import process_registry
++    if not getattr(process_registry, "_host_shutting_down", False):
++        return None
++    try:
++        session = adopt_restart_foreground(process_registry, proc, info)
++    except Exception:
++        logger.warning("hand-over of foreground command %s failed; it is stopped as before", info.get("id"),
++                       exc_info=True)
++        return None
++    info["handed"] = True
++    with _contextlib.suppress(OSError):
++        _write_sidecar(Path(info["log"]), {**info, "adopted": True})
++    # Nobody reads the pipe any more: tee keeps writing the log only (-p).
++    with _contextlib.suppress(Exception):
++        proc.stdout.close()
++    logger.info("foreground command handed over at shutdown as %s (pid %s)", session.id, session.pid)
++    return {"output": "", "returncode": None, "yielded_session_id": session.id, "pid": session.pid,
++            "hermes_restart_handover": True}
++
++
++def adopt_restart_foreground(registry: Any, proc: Any, info: dict) -> Any:
++    """Register a running foreground command as this host's restart-safe job: log-backed (its reader tails the log
++    the command's tee writes), checkpointed now, so the next host re-adopts it and reports its exit once."""
++    from terminal_backends.process_registry import ProcessSession
++    session = ProcessSession(
++        id=str(info["id"]), command=str(info.get("command") or ""), task_id=str(info.get("task_id") or ""),
++        owner_task_id=str(info.get("owner_task_id") or ""), session_key=str(info.get("session_key") or ""),
++        cwd=str(info.get("cwd") or "") or None, pid=proc.pid, host_start_time=info.get("host_start_time"),
++        systemd_unit=str(info.get("unit") or ""), started_at=float(info.get("started_at") or time.time()),
++        restart_safe=True, output_log=str(info["log"]),
++        notify_on_complete=not str(info.get("owner_task_id") or "").startswith("sa-"))
++    session.process = proc
++    from gateway.session_context import get_session_env
++    session.parent_session_id = get_session_env("HERMES_SESSION_ID", "")
++    registry._track_started(session, registry._log_reader_loop, f"proc-log-reader-{session.id}")
++    return session
++
++
++def keep_at_exit(proc: Any) -> bool:
++    """The exit-time kill of live foreground commands leaves this one running: it is (or is about to be) handed
++    over, or a crash leaves it to the next host's sidecar adoption."""
++    if not getattr(proc, "_hermes_handover", None):
++        return False
++    from terminal_backends.process_registry import process_registry
++    return bool(getattr(process_registry, "_host_shutting_down", False))
++
++
++def adopt_foreground_sidecars(registry: Any) -> int:
++    """A host's start: foreground commands its predecessor never collected nor handed over (it crashed): adopt each
++    from its sidecar as a restart-safe job (its log reader reports the recorded exit, or ``lost``)."""
++    if not is_restart_safe_host():
++        return 0
++    from terminal_backends.process_registry import ProcessSession
++    from terminal_backends.process_registry_output_log import output_dir
++    adopted = 0
++    with registry._lock:
++        known = {*registry._running, *registry._finished}
++    for path in sorted(output_dir().glob(f"proc_*{FOREGROUND_SIDECAR}")):
++        try:
++            info = _json.loads(path.read_text(encoding="utf-8"))
++        except (OSError, ValueError):
++            continue
++        sid = str(info.get("id") or "")
++        log = Path(str(info.get("log") or ""))
++        if not sid or sid in known or info.get("adopted") or log.parent != output_dir() or not log.exists():
++            continue
++        if _owner_alive(info):  # another live host on this home (gateway beside dashboard) still runs it
++            continue
++        session = ProcessSession(
++            id=sid, command=str(info.get("command") or ""), task_id=str(info.get("task_id") or ""),
++            owner_task_id=str(info.get("owner_task_id") or ""), session_key=str(info.get("session_key") or ""),
++            cwd=str(info.get("cwd") or "") or None, pid=info.get("pid"), host_start_time=info.get("host_start_time"),
++            systemd_unit=str(info.get("unit") or ""), started_at=float(info.get("started_at") or time.time()),
++            detached=True, restart_safe=True, output_log=str(log),
++            notify_on_complete=not str(info.get("owner_task_id") or "").startswith("sa-"))
++        registry._track_started(session, registry._log_reader_loop, f"proc-log-reader-{sid}")
++        with _contextlib.suppress(OSError):
++            _write_sidecar(log, {**info, "adopted": True})
++        adopted += 1
++        logger.info("adopted foreground command %s left by a previous process: %s", sid, session.command[:60])
++    return adopted
++
++
++def sidecar_for_call(tool_call_id: str) -> Optional[dict]:
++    """The hand-over record of the foreground command a tool call started, if any (this profile's output dir)."""
++    if not tool_call_id:
++        return None
++    from terminal_backends.process_registry_output_log import output_dir
++    for path in output_dir().glob(f"proc_*{FOREGROUND_SIDECAR}"):
++        with _contextlib.suppress(OSError, ValueError):
++            info = _json.loads(path.read_text(encoding="utf-8"))
++            if info.get("tool_call_id") == tool_call_id:
++                return info
++    return None
++
++
++def handover_result_text(info: dict) -> str:
++    """What a resumed run is told about the command its interrupted call started."""
++    from terminal_backends.process_registry import process_registry
++    sid = info.get("id")
++    live = process_registry.get(str(sid or ""))
++    if live is not None and live.exited and live.completion_reason in ("lost", "killed"):
++        return (f"[Restart recovery: this command ran as {sid} and was KILLED by the restart (a container restart or "
++                f"reboot) before it finished. Its output so far: process_manage(action='log', session_id='{sid}'). "
++                "Check what it already did before running it again.]")
++    if live is not None and live.exited:
++        return (f"[Restart recovery: Hermes restarted while this command ran; it was not killed and has finished "
++                f"(exit {live.exit_code}) as background process {sid}. Read its output with "
++                f"process_manage(action='log', session_id='{sid}'); do not run it again.]")
++    return (f"[Restart recovery: Hermes restarted while this command ran; it was not killed and still runs as "
++            f"background process {sid}. Wait for its output and exit status with "
++            f"process_manage(action='wait', session_id='{sid}'); do not run it again.]")
++
++
++def yield_foreground(registry: Any, proc: Any, output_so_far: str = "") -> Any:
++    """An explicit yield (the wait moved to the background) of a command set up for hand-over: it becomes the same
++    log-backed restart-safe job a shutdown hand-over makes, so a later restart keeps it too. None: not possible
++    (the caller then adopts it the upstream way)."""
++    info = getattr(proc, "_hermes_handover", None)
++    if not info or proc.poll() is not None:
++        return None
++    try:
++        session = adopt_restart_foreground(registry, proc, info)
++    except Exception:
++        logger.debug("restart-safe yield of %s failed", info.get("id"), exc_info=True)
++        return None
++    info["handed"] = True
++    with _contextlib.suppress(OSError):
++        _write_sidecar(Path(info["log"]), {**info, "adopted": True})
++    with _contextlib.suppress(Exception):
++        proc.stdout.close()
++    return session
+diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
+new file mode 100644
+index 00000000..4ed5be4a
+--- /dev/null
++++ b/tests/tools/test_restart_durability_v2.py
+@@ -0,0 +1,230 @@
++"""hyperhermes: hermes-restart-durability-v2 (restart = no lost work, no synthetic "you were stopped" turn).
++
++1. A foreground ``terminal`` command running when its host shuts down is handed over, still running, as a
++   restart-safe job (checkpointed, re-adopted by the next host, its output and exit status delivered), instead of
++   being killed; outside a shutdown nothing changes and no files are left; a crashed host's command is adopted from
++   its sidecar.
++2. An automatically resumed subagent continues its interrupted turn in place: no new user row, the interrupted model
++   call is made again, a tool call without a recorded result gets an honest result (the handed-over process, else
++   UNKNOWN effect), steers and the restart note follow as one row.
++
++Real processes, output logs and checkpoints; only "this is a supervised host with a user systemd" is faked (the
++command then runs without the scope wrapper, which is systemd's business, not this test's).
++"""
++import json
++import os
++import threading
++import time
++
++import pytest
++
++
++def _host(monkeypatch, tmp_path):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    (tmp_path / "config.yaml").write_text(json.dumps({"terminal": {"background_restart_safe": True}}))
++    from terminal_backends import process_registry as pr
++    from terminal_backends import process_registry_restart as rs
++    import gateway.systemd_scope as scope
++    monkeypatch.setattr(pr, "_checkpoint_path", lambda: tmp_path / "processes.json")
++    monkeypatch.setattr(scope, "_is_supervised_gateway_process", lambda: True)
++    monkeypatch.setattr(scope, "_systemd_run_user_scope_available", lambda: True)
++    monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: False)
++    monkeypatch.setattr(rs, "enabled_in_config", lambda: True)
++    # No user manager here: the "scope" is the shell itself, and the bus env is a dummy.
++    monkeypatch.setattr(scope, "_build_systemd_scope_argv", lambda argv, **kw: ["env", *argv])
++    monkeypatch.setattr(scope, "systemd_user_bus_env", lambda env: {**env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/x"})
++    reg = pr.ProcessRegistry()
++    monkeypatch.setattr(pr, "process_registry", reg)
++    return pr, rs, reg
++
++
++def _wait(pred, timeout=20.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        if pred():
++            return True
++        time.sleep(0.1)
++    return False
++
++
++def _run_fg(rs, env, command, cwd, result):
++    from approval.context import reset_current_observability_context, set_current_observability_context
++    tokens = set_current_observability_context(tool_call_id="call_fg_1")
++    try:
++        with rs.foreground_owner(command=command, cwd=cwd, task_id="sess", owner_task_id="sess", session_key="key"):
++            result["tid"] = threading.get_ident()
++            result["value"] = env.execute(command, cwd=cwd, timeout=60, bounded_capture=True)
++    finally:
++        reset_current_observability_context(tokens)
++
++
++@pytest.mark.platforms("linux")
++def test_foreground_command_collected_normally_leaves_nothing(tmp_path, monkeypatch):
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    out: dict = {}
++    _run_fg(rs, env, "echo hello-fg; exit 4", str(tmp_path), out)
++    assert out["value"]["returncode"] == 4 and "hello-fg" in out["value"]["output"]
++    assert not list((tmp_path / "logs" / "process-output").glob("proc_*")), "a collected command leaves no files"
++
++
++@pytest.mark.platforms("linux")
++def test_foreground_command_is_handed_over_at_shutdown_and_reported_by_the_next_host(tmp_path, monkeypatch):
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    marker = tmp_path / "go"
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    cmd = f"echo part-one; while [ ! -e {marker} ]; do sleep 0.2; done; echo part-two; exit 5"
++    out: dict = {}
++    t = threading.Thread(target=_run_fg, args=(rs, env, cmd, str(tmp_path), out))
++    t.start()
++    assert _wait(lambda: list((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")))
++    sidecar = json.loads(next((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")).read_text())
++    assert sidecar["tool_call_id"] == "call_fg_1" and sidecar.get("pid")
++    assert _wait(lambda: "part-one" in (tmp_path / "logs" / "process-output" / f"{sidecar['id']}.log").read_text())
++    # The host shuts down: the turn's interrupt reaches the wait, the command is handed over, not killed.
++    rs.begin_host_shutdown(reg)
++    set_interrupt(True, out["tid"])
++    t.join(10)
++    assert not t.is_alive()
++    res = out["value"]
++    assert res.get("hermes_restart_handover") and res["yielded_session_id"] == sidecar["id"], res
++    assert "part-one" in res["output"]
++    os.kill(sidecar["pid"], 0)  # still running
++    # The exit-time kill of live foreground commands leaves it alone.
++    from terminal_backends.environment_foreground import kill_live_foreground_processes
++    kill_live_foreground_processes(now=True)
++    os.kill(sidecar["pid"], 0)
++    # The next host re-adopts it from the checkpoint, tails the same log, reports output and exit once.
++    new = pr.ProcessRegistry()
++    assert new.recover_from_checkpoint() == 1
++    adopted = new.get(sidecar["id"])
++    assert adopted is not None and adopted.restart_safe
++    marker.write_text("")
++    assert _wait(lambda: adopted.exited, timeout=30)
++    assert adopted.exit_code == 5 and "part-two" in adopted.output_buffer
++    # The tool call id still finds the command, for a resumed run.
++    info = rs.sidecar_for_call("call_fg_1")
++    assert info and info["id"] == sidecar["id"]
++    monkeypatch.setattr(pr, "process_registry", new)
++    assert "has finished (exit 5)" in rs.handover_result_text(info)
++
++
++@pytest.mark.platforms("linux")
++def test_a_background_grandchild_does_not_hold_the_call(tmp_path, monkeypatch):
++    """`server &` keeps the output open: the call still returns when the command itself does (no tee pipeline the
++    shell waits for), and the command's exit status is kept."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    out: dict = {}
++    t0 = time.monotonic()
++    _run_fg(rs, env, "sleep 5 & echo started; exit 3", str(tmp_path), out)
++    assert time.monotonic() - t0 < 3, time.monotonic() - t0
++    assert out["value"]["returncode"] == 3 and "started" in out["value"]["output"], out["value"]
++
++
++@pytest.mark.platforms("linux")
++def test_a_person_stop_still_kills_the_foreground_command(tmp_path, monkeypatch):
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    out: dict = {}
++    t = threading.Thread(target=_run_fg, args=(rs, env, "echo x; sleep 30", str(tmp_path), out))
++    t.start()
++    assert _wait(lambda: list((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")))
++    sidecar = json.loads(next((tmp_path / "logs" / "process-output").glob("proc_*.fg.json")).read_text())
++    assert _wait(lambda: sidecar.get("pid") or json.loads(next(
++        (tmp_path / "logs" / "process-output").glob("proc_*.fg.json")).read_text()).get("pid"))
++    set_interrupt(True, out["tid"])  # no shutdown: a /stop
++    t.join(10)
++    assert out["value"]["returncode"] == 130
++    assert not list((tmp_path / "logs" / "process-output").glob("proc_*")), "a stopped command leaves no files"
++
++
++@pytest.mark.platforms("linux")
++def test_crashed_host_command_is_adopted_from_its_sidecar(tmp_path, monkeypatch):
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    import subprocess
++    from terminal_backends.process_registry_output_log import prepare_output_log, record_exit_command
++    log = prepare_output_log("proc_crashed00001")
++    proc = subprocess.Popen(["bash", "-c", record_exit_command(log, f"echo crash-out >> {log}; exit 2")])
++    proc.wait()
++    rs._write_sidecar(log, {"id": "proc_crashed00001", "log": str(log), "command": "x", "pid": proc.pid,
++                            "owner_pid": 999999, "tool_call_id": "call_c", "owner_task_id": "sess"})
++    assert rs.adopt_foreground_sidecars(reg) == 1
++    s = reg.get("proc_crashed00001")
++    assert _wait(lambda: s.exited, timeout=20) and s.exit_code == 2 and "crash-out" in s.output_buffer
++    assert rs.adopt_foreground_sidecars(pr.ProcessRegistry()) == 0, "adopted once"
++
++
++def _history():
++    return [
++        {"role": "user", "content": "brief", "api_content": "brief + context", "message_uid": "u1", "_db_persisted": True},
++        {"role": "assistant", "content": "", "_db_persisted": True,
++         "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
++        {"role": "tool", "tool_call_id": "call_a", "content": "ok", "_db_persisted": True},
++        {"role": "assistant", "content": "", "_db_persisted": True,
++         "tool_calls": [{"id": "call_b", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
++                        {"id": "call_r", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
++    ]
++
++
++def test_in_place_plan_answers_dangling_calls_and_keeps_the_turn(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from agent.subagents.resume_in_place import NO_EFFECT, UNKNOWN_EFFECT, note_row, plan
++    p = plan(_history(), note_row("use the staging host", "[System note on the restart:\n- proc_1 kept running]"))
++    assert p["user"]["content"] == "brief" and p["user"]["api_content"] == "brief + context"
++    roles = [m["role"] for m in p["tail"]]
++    assert roles == ["assistant", "tool", "assistant", "tool", "tool", "user"], roles
++    assert UNKNOWN_EFFECT in p["tail"][3]["content"] and p["tail"][3]["effect_disposition"] == "unknown"
++    assert NO_EFFECT in p["tail"][4]["content"]
++    assert "use the staging host" in p["tail"][5]["content"] and "proc_1 kept running" in p["tail"][5]["content"]
++    assert not any("Your run was stopped" in str(m.get("content")) for m in p["tail"])
++
++
++def test_in_place_plan_drops_the_interrupted_reply_and_refuses_a_finished_turn(tmp_path, monkeypatch):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from agent.subagents.resume_in_place import plan
++    h = _history()[:3] + [{"role": "assistant", "content": "Operation interrupted: waiting for model response",
++                           "finish_reason": "interrupted", "display_metadata": {"interrupted": True}, "message_uid": "u9"}]
++    p = plan(h)
++    assert [m["role"] for m in p["tail"]] == ["assistant", "tool"] and [m["message_uid"] for m in p["dropped"]] == ["u9"]
++    assert plan(_history()[:3] + [{"role": "assistant", "content": "all done"}]) is None
++    assert plan([{"role": "assistant", "content": "x"}]) is None
++
++
++def test_in_place_plan_uses_the_handed_over_process(tmp_path, monkeypatch):
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.process_registry_output_log import prepare_output_log
++    log = prepare_output_log("proc_handed00001")
++    rs._write_sidecar(log, {"id": "proc_handed00001", "log": str(log), "tool_call_id": "call_b", "adopted": True})
++    from agent.subagents.resume_in_place import plan
++    p = plan(_history())
++    assert "proc_handed00001" in p["tail"][3]["content"] and "do not run it again" in p["tail"][3]["content"]
++
++
++def test_the_repaired_read_prunes_the_dangling_call_so_the_plan_reads_raw_rows():
++    """The alternation repair drops an unanswered tool call: planning on that projection would re-run the
++    command. continuation._start therefore plans on the rows as stored (repair=False)."""
++    import inspect
++    from agent.subagents import continuation
++    from session_rules.turns import repair_message_sequence
++    h = _history()
++    repaired = [dict(m) for m in h]
++    repair_message_sequence(None, repaired)
++    assert not any(c.get("id") == "call_b" for m in repaired for c in (m.get("tool_calls") or [])), repaired
++    src = inspect.getsource(continuation._start)
++    assert "_conversation(db, session_id, repair=False)" in src
++
++
++def test_turn_context_replays_the_stored_user_row_without_a_new_one():
++    """The in-place hand-off in build_turn_context: the turn's user row IS the stored dict (persisted marker kept,
++    so the flush skips it) and the tail follows it; consumed once."""
++    import inspect
++    from agent import turn_context
++    src = inspect.getsource(turn_context.build_turn_context)
++    assert "_resume_in_place" in src and "messages.extend" in src
+diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
+index 456e9913..0ec7aa4c 100644
+--- a/tools/terminal_tool.py
++++ b/tools/terminal_tool.py
+@@ -1555,12 +1555,16 @@ def _run_foreground(
+             # internal env.execute() consumers stay unbounded.
+             # Only the session's inherited cwd may fall back (the result tells the model); a
+             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
+-            result = env.execute(
+-                command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
+-                allow_cwd_fallback=not workdir,
+-                **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
+-                                task_id=task_id, session_key=session_key),
+-            )
++            # hyperhermes: who runs it, for a restart's hand-over (terminal_backends/process_registry_restart.py).
++            from terminal_backends.process_registry_restart import foreground_owner
++            with foreground_owner(command=command, cwd=command_cwd, task_id=eff, owner_task_id=task_id or eff,
++                                  session_key=session_key):
++                result = env.execute(
++                    command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
++                    allow_cwd_fallback=not workdir,
++                    **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
++                                    task_id=task_id, session_key=session_key),
++                )
+             break
+         except Exception as e:
+             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
+@@ -1579,10 +1583,13 @@ def _run_foreground(
+             return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
+ 
+     if result.get("yielded_session_id"):  # handed to the background: no exit status yet
++        _note = _YIELDED_NOTE
++        if result.get("hermes_restart_handover"):
++            from terminal_backends.process_registry_restart import HANDOVER_NOTE as _note
+         return json.dumps({
+             "output": result.get("output", ""), "exit_code": None, "error": None,
+             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
+-            "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
++            "pid": result.get("pid"), "notify_on_complete": True, "note": _note,
+             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
+         }, ensure_ascii=False)
+     if metered:
+diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
+index 11b8cb00..b85971c8 100644
+--- a/tools/terminal_tool_background.py
++++ b/tools/terminal_tool_background.py
+@@ -282,6 +282,15 @@ def yield_to_background_handler(
+ 
+     def _handler(proc, output_so_far: str, held_back: str) -> dict:
+         from terminal_backends.process_registry import process_registry
++        # hyperhermes: a command already set up for a restart's hand-over moves to the background restart-safe
++        # (log-backed, checkpointed), so a later restart does not kill it either (process_registry_restart.py).
++        if getattr(proc, "_hermes_handover", None):
++            from terminal_backends.process_registry_restart import yield_foreground
++            if (handed := yield_foreground(process_registry, proc, output_so_far + held_back)) is not None:
++                _stamp_routing_if_gateway(process_registry, handed, session_key)
++                logger.info("foreground command yielded to background as %s (pid %s)", handed.id, handed.pid)
++                return {"output": output_so_far, "returncode": None, "yielded_session_id": handed.id,
++                        "pid": handed.pid}
+         session = process_registry.adopt_local(
+             proc, command=command, cwd=cwd, task_id=effective_task_id,
+             owner_task_id=task_id or effective_task_id, session_key=session_key,
+diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
+index b23a4be9..7d032590 100644
+--- a/tui_gateway/session_reaper.py
++++ b/tui_gateway/session_reaper.py
+@@ -128,19 +128,20 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
+     group and would outlive the gateway, reparented to init. One still alive halfway through the budget
+     ignored the interrupt's SIGTERM: SIGKILL it then, early enough for its result to land as well (the
+     interrupt's own TERM, 1s, KILL outlasts the SIGTERM path's ~1s grace)."""
+-    # hyperhermes: background subagents stop as a restart (resumable, continued by the next process's
+-    # delegation.auto_resume), not as the user stop the session closes below would make them
+-    # (tui_gateway/subagent_auto_resume.py).
+-    with contextlib.suppress(Exception):
+-        from tui_gateway import subagent_auto_resume
+-        subagent_auto_resume.stop_for_shutdown()
+-    # hyperhermes: a dashboard host's restart-safe background jobs outlive this exit; the closes below spare them
++    # hyperhermes: a dashboard host's restart-safe background jobs outlive this exit; the closes below spare them.
++    # First: the subagents stopped next hand their running foreground commands over only while this is set
+     # (terminal_backends/process_registry_restart.py).
+     with contextlib.suppress(Exception):
+         from terminal_backends import process_registry_restart as rs
+         if rs.is_dashboard_host():
+             from terminal_backends.process_registry import process_registry
+             rs.begin_host_shutdown(process_registry)
++    # hyperhermes: background subagents stop as a restart (resumable, continued by the next process's
++    # delegation.auto_resume), not as the user stop the session closes below would make them
++    # (tui_gateway/subagent_auto_resume.py).
++    with contextlib.suppress(Exception):
++        from tui_gateway import subagent_auto_resume
++        subagent_auto_resume.stop_for_shutdown()
+     with _sessions_lock:
+         running = [(sid, s) for sid, s in _sessions.items() if s.get("running")]
+     threads = []

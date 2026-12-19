@@ -5,8 +5,9 @@
 # chats over a fake ntfy server (./fake-ntfy.py, the upstream ntfy
 # platform plugin) with a scripted model (./fake-llm.py):
 #  (a) a background subagent running when the unit is restarted continues
-#      in its own conversation (same child session) and its result reaches
-#      the chat;
+#      in its own conversation (same child session), its cut-off model call
+#      made again with no "your run was stopped" turn, and its result
+#      reaches the chat;
 #  (b) a chat turn running at the restart continues by itself, once;
 #  (c) a running background job survives the restart and its output is
 #      delivered when it ends;
@@ -17,7 +18,16 @@
 #      taken for the client's death) and exits 0 with the turn's reply;
 #  (f) a one-shot whose turn outlives the drain waits for the gateway,
 #      continues the turn once and exits 0
-#      (patches/hermes-oneshot-restart-durable.patch).
+#      (patches/hermes-oneshot-restart-durable.patch);
+#  (g) two background subagents, each inside a long foreground command,
+#      through a gateway restart: the commands are handed over, not killed,
+#      each child continues its own turn (no "your run was stopped" turn),
+#      gets its command's output, finishes its next step, and each result
+#      reaches the parent once; the command's side effect happened once;
+#  (h) the same through a restart of the whole container (the commands
+#      die with it): each child resumes from its transcript after the boot,
+#      learns its command was killed, checks the side effect instead of
+#      repeating it, and finishes (patches/hermes-restart-durability-v2.patch).
 # The unit's drain is shortened to 10 s (deployed: 90 s).
 { pkgs, self }:
 let
@@ -70,6 +80,8 @@ pkgs.testers.runNixOSTest {
     };
 
     systemd.tmpfiles.rules = [
+      # the v2 subtests' side effects (one line per run of a child's long command)
+      "d /var/lib/hermes-v2-effects 0755 ${user} users - -"
       "d /run/hh-secrets 0700 root root - -"
       "f ${secret} 0400 root root - fake-key"
     ];
@@ -101,6 +113,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import datetime
     import json
 
     unit = "${unit}"
@@ -172,9 +185,10 @@ pkgs.testers.runNixOSTest {
 
     with subtest("(a) the subagent continues in its own conversation, result reaches the chat"):
         machine.succeed("touch ${llmDir}/release")
-        machine.wait_until_succeeds(
-            f"test $(grep -c 'Your run was stopped' {llm_log}) -gt {stopped0}", timeout=300)
-        machine.wait_until_succeeds(f"grep -q 'child done' {llm_log}", timeout=120)
+        machine.wait_until_succeeds(f"grep -q 'child done' {llm_log}", timeout=300)
+        # its interrupted model call was simply made again: no "your run was stopped" turn
+        # (delegation.resume_in_place, patches/hermes-restart-durability-v2.patch)
+        assert llm_count("Your run was stopped") == stopped0, llm_count("Your run was stopped")
         after = machine.succeed(db + "\"select id from sessions where source='subagent'\"").split()
         assert after == child_sessions, (child_sessions, after)
         # The parent's turn on the completion notice (the scripted model
@@ -255,5 +269,118 @@ pkgs.testers.runNixOSTest {
         assert "exit=0" in out and "RESUMED-TURN" in out, out
         assert "Continuing the interrupted turn after the gateway restart (1/3)" in out, out
         assert llm_count("RESUMED-TURN") == resumed0 + 1, (resumed0, llm_count("RESUMED-TURN"))
+
+    # hermes-restart-durability-v2: two background subagents, each in a long foreground command, through a
+    # gateway restart (g) and then a restart of the whole container (h).
+    effects = "/var/lib/hermes-v2-effects"
+
+    def fg_started(n):
+        return int(machine.succeed(f"grep -c '^FG-{n}$' ${llmDir}/started.log || true").strip() or 0)
+
+    def child_rows(needle):
+        return int(machine.succeed(
+            db + f"\"select count(*) from messages m join sessions s on s.id = m.session_id "
+                 f"where s.source = 'subagent' and m.content like '%{needle}%'\"").strip() or 0)
+
+    def parent_results(n):
+        # the parent's rows carrying child n's final result (its completion notice)
+        return int(machine.succeed(
+            db + f"\"select count(*) from messages m join sessions s on s.id = m.session_id "
+                 f"where s.source != 'subagent' and m.role = 'user' and m.content like '%WORKER-{n} FINISHED%'\"").strip() or 0)
+
+    def handed_count():
+        return int(machine.succeed(
+            "grep -c 'foreground command handed over at shutdown' ${hermesHome}/logs/agent.log || true").strip() or 0)
+
+    def side_effects(n):
+        return machine.succeed(f"cat {effects}/side-{n} 2>/dev/null || true").split()
+
+    def run_two_workers(label, restart):
+        machine.succeed(f"rm -f ${llmDir}/release-fg {effects}/side-1 {effects}/side-2")
+        started_at = float(machine.succeed("date +%s").strip())
+        handed0 = handed_count()
+        stopped0, notices0 = llm_count("Your run was stopped"), {n: parent_results(n) for n in (1, 2)}
+        started0 = {n: fg_started(n) for n in (1, 2)}
+        inject(f"DELEGATE-TWO {label}")
+        for n in (1, 2):
+            machine.wait_until_succeeds(f"test $(grep -c '^FG-{n}$' ${llmDir}/started.log) -gt {started0[n]}", timeout=180)
+            machine.wait_until_succeeds(f"grep -qx side-{n} {effects}/side-{n}", timeout=120)
+        pids = {n: machine.succeed(f"pgrep -u ${user} -f 'side-{n} >> {effects}' | head -1").strip() for n in (1, 2)}
+        restart()
+        return stopped0, notices0, pids, started_at, handed0
+
+    def assert_workers_done(stopped0, notices0, started_at):
+        try:
+            _assert_workers_done(stopped0, notices0, started_at)
+        except Exception:
+            # the driver streams only the first boot's journal: show the second's state on failure
+            print(machine.succeed("tail -n 150 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
+            print(machine.succeed(db + "\"select subagent_id, state, stop_cause, substr(record_json, 1, 300) from resumable_subagents\" || true"))
+            print(machine.succeed("ls -la ${hermesHome}/logs/process-output/ || true"))
+            print(machine.succeed("grep WORKER- ${llmDir}/requests.log | cut -c1-900 || true"))
+            print(machine.succeed(
+                db + "\"select m.session_id, m.id, m.role, m.active, m.finish_reason, "
+                     "substr(replace(m.content, char(10), char(32)), 1, 140), substr(m.tool_calls, 1, 80) "
+                     "from messages m join sessions s on s.id = m.session_id where s.source = 'subagent' order by m.id\" || true"))
+            raise
+
+    def _assert_workers_done(stopped0, notices0, started_at):
+        for n in (1, 2):
+            retry(lambda _last, n=n: parent_results(n) > notices0[n], timeout=datetime.timedelta(seconds=600))
+        # a late duplicate would come with the next notice: wait for both workers' rows, then compare
+        for n in (1, 2):
+            # each child's result reaches the parent exactly once
+            assert parent_results(n) == notices0[n] + 1, (n, notices0[n], parent_results(n))
+            # its side effect happened once: never repeated, even where the restart killed the command
+            assert side_effects(n) == [f"side-{n}"], (n, side_effects(n))
+        assert llm_count("Your run was stopped") == stopped0, "a synthetic 'you were stopped' turn was sent"
+        for n in (1, 2):
+            # the continued turn is the stored one: the child's brief is its only user row (not written again),
+            # and the continue's placeholder goal never reached the transcript
+            briefs = int(machine.succeed(
+                db + f"\"select count(*) from messages m join sessions s on s.id = m.session_id where s.source = 'subagent' "
+                     f"and m.role = 'user' and m.active = 1 and m.content like 'WORKER-{n}: run the long command%' "
+                     f"and m.session_id in (select m2.session_id from messages m2 where m2.tool_calls like '%side-{n} >> %'"
+                     f" and m2.timestamp > {started_at})\"").strip() or 0)
+            assert briefs == 1, (n, briefs)
+        assert child_rows("[continuing the run") == 0, "the continue's placeholder goal was written as a user row"
+
+    with subtest("(g) gateway restart: both children's long commands keep running and their results come back"):
+        def gateway_restart():
+            machine.succeed(f"systemctl restart {unit}")
+            machine.wait_for_unit(unit)
+            subscribed()
+        stopped0, notices0, pids, started_at, handed0 = run_two_workers("gw", gateway_restart)
+        for n, pid in pids.items():
+            machine.succeed(f"kill -0 {pid}")  # the command was not killed by the restart
+        # it ran in the foreground (not a background job from the start) and was handed over at the stop
+        assert handed_count() == handed0 + 2, (handed0, handed_count())
+        machine.succeed("touch ${llmDir}/release-fg")
+        assert_workers_done(stopped0, notices0, started_at)
+        # the long commands' own output was delivered: the children saw FG-<n>-DONE from the handed-over process
+        for n in (1, 2):
+            assert child_rows(f"FG-{n}-DONE") >= 1, n
+            assert child_rows(f"FG-{n}-DONE rerun") == 0, "re-ran a command that survived"
+
+    with subtest("(h) container restart: children resume from state, the lost command is not repeated blindly"):
+        def container_restart():
+            machine.shutdown()
+            # the nspawn driver caches the first boot's leader pid (get_systemd_process, a cached_property)
+            # and its readiness: forget both, or every command after the restart nsenters a dead pid
+            machine.__dict__.pop("get_systemd_process", None)
+            with machine._notify_lock:
+                machine._notify_ready = False
+                machine._notify_leader_pid = None
+            machine.start()
+            machine.wait_for_unit("fake-llm.service")
+            machine.wait_for_unit("fake-ntfy.service")
+            machine.wait_for_unit(unit)
+            subscribed()
+        # the commands die with the container; Hermes reports them killed and never re-runs them by itself.
+        # The scripted model then checks the side effect before doing the rest (`grep -qx || echo`): this
+        # proves Hermes repeated nothing silently, not what a real model would decide.
+        stopped0, notices0, _, started_at, _ = run_two_workers("ct", container_restart)
+        machine.succeed("touch ${llmDir}/release-fg")
+        assert_workers_done(stopped0, notices0, started_at)
   '';
 }

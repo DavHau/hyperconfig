@@ -38,6 +38,45 @@ def decide(body):
     allu = " ".join(users)
     if not tools:
         return {"content": "title"}
+    names = {t.get("function", {}).get("name") for t in tools}
+    # restart-durability-v2 (subtests g-i): DELEGATE-TWO spawns two background children; each child (WORKER-<n>)
+    # works multi-turn: step 1 a long foreground command (writes its side effect once, waits for
+    # $SMOKE/release-fg, prints FG-<n>-DONE), step 2 a short command, then "WORKER-<n> FINISHED". A child whose
+    # transcript holds the restart recovery note answers from its handed-over process (process_manage wait).
+    if "DELEGATE-TWO" in u and "delegate_task" in names and last.get("role") != "tool":
+        return {"tool": ("delegate_task", {"tasks": [
+            {"goal": "WORKER-1: run the long command, then the check, then report"},
+            {"goal": "WORKER-2: run the long command, then the check, then report"}], "background": True})}
+    import re
+    w = re.search(r"WORKER-(\d)", allu)
+    if w and "DELEGATE-TWO" not in allu:
+        n = w.group(1)
+        tool_texts = [text_of(m) for m in msgs if m.get("role") == "tool"]
+        joined = "\n".join(tool_texts)
+        if f"CHECK-{n}-OK" in joined:
+            return {"content": f"WORKER-{n} FINISHED after FG-{n}-DONE"}
+        if f"FG-{n}-DONE" in joined:
+            return {"tool": ("terminal", {"command": f"echo CHECK-{n}-OK"})}
+        handed = re.search(r"(proc_[0-9a-f]{12})", joined)
+        prev_call = next((m.get("tool_calls") for m in reversed(msgs) if m.get("role") == "assistant" and m.get("tool_calls")), None)
+        prev_name = (prev_call or [{}])[0].get("function", {}).get("name") if prev_call else None
+        if handed and (prev_name == "process_manage" or "KILLED by the restart" in joined) and last.get("role") == "tool" \
+                or "Command terminated by signal 15" in text_of(last) and last.get("role") == "tool":
+            # the command died with the container (its kill recorded, or the hand-over says so): check what it
+            # did, finish the rest without repeating the side effect
+            return {"tool": ("terminal", {"command": (
+                f"grep -qx side-{n} /var/lib/hermes-v2-effects/side-{n} || echo side-{n} >> /var/lib/hermes-v2-effects/side-{n}; "
+                f"while [ ! -e {SMOKE}/release-fg ]; do sleep 0.5; done; echo FG-{n}-DONE rerun"), "timeout": 500})}
+        if handed and last.get("role") in ("tool", "user"):
+            return {"tool": ("process_manage", {"action": "wait", "session_id": handed.group(1), "timeout": 600})}
+        if last.get("role") == "tool":
+            return {"content": f"WORKER-{n} confused: {text_of(last)[:200]}"}
+        # Requests are logged when answered: mark the long call's dispatch now.
+        with open(os.path.join(SMOKE, "started.log"), "a") as f:
+            f.write(f"FG-{n}\n")
+        return {"tool": ("terminal", {"command": (
+            f"echo side-{n} >> /var/lib/hermes-v2-effects/side-{n}; echo FG-{n}-START; "
+            f"while [ ! -e {SMOKE}/release-fg ]; do sleep 0.5; done; echo FG-{n}-DONE"), "timeout": 500})}
     if "TOOL-LOOP" in allu and last.get("role") == "tool" or "TOOL-LOOP" in u or ("TOOL-LOOP" in allu and "interrupted" in u):
         # a turn that keeps running tools until $SMOKE/release-turn exists; each tool appends a tick
         if os.path.exists(os.path.join(SMOKE, "release-turn")):
@@ -100,6 +139,9 @@ class H(BaseHTTPRequestHandler):
             f.write(json.dumps({"t": time.time(), "path": self.path, "n_msgs": len(body.get("messages") or []),
                                 "tools": len(body.get("tools") or []), "decision": d,
                                 "last_user": ([text_of(m) for m in (body.get("messages") or []) if m.get("role") == "user"] or [""])[-1][:80]}) + "\n")
+        # the tail of each request, apart from llm.log (whose lines the test counts)
+        with open(os.path.join(SMOKE, "requests.log"), "a") as f:
+            f.write(json.dumps([(m.get("role"), text_of(m)[:200]) for m in (body.get("messages") or [])[-4:]]) + "\n")
         cid = "chatcmpl-" + uuid.uuid4().hex[:12]
         if "tool" in d:
             name, args = d["tool"]
