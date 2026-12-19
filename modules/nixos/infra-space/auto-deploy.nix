@@ -84,6 +84,44 @@ lib.mkMerge [
     environment.systemPackages = [ tool ];
     # /run/agent-jobs itself comes from ./security-jobs.nix
     systemd.tmpfiles.rules = [ "f ${lock} 0640 infra infra -" ];
+    # A detached som apply (`apply som switch|reboot --detach`, by this
+    # job or deploy-parallel.sh) ends before its switch, which may restart
+    # this container and kill whoever started it (2026-12-19 22:14: a
+    # deploy's status line, post-checks and done marker never came). Its
+    # verdict is collected here instead: at every start of the container
+    # (after the restart the switch did, or the reboot), from the record
+    # the apply left in
+    # ${logDir}/steps/pending; collected once (moved to pending-done/), so a
+    # second start finds nothing. When the switch only reloads this guest,
+    # the caller's own `auto-deploy collect` (deploy-parallel) gives it.
+    # restartIfChanged off: the switch that reloads this guest must not kill
+    # a collect waiting for it. The nightly job's records end up in this
+    # unit's journal (journalctl -M infra-space -u auto-deploy-collect).
+    systemd.services.auto-deploy-collect = {
+      description = "Verdict of a detached som deploy (auto-deploy collect --pending)";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "infra-space-secrets.service"
+      ];
+      restartIfChanged = false;
+      unitConfig.ConditionDirectoryNotEmpty = "${logDir}/steps/pending";
+      path = [ pkgs.coreutils ];
+      serviceConfig = {
+        # not oneshot: a guest switch that starts it (its first deploy)
+        # must not wait for it while it waits for that very switch
+        Type = "exec";
+        User = "infra";
+        Group = "infra";
+        WorkingDirectory = "/home/infra";
+        Environment = [ "HOME=/home/infra" ];
+        ExecStart = "${tool}/bin/auto-deploy collect --pending";
+        # a reboot's record waits up to ~4 h, a switch's ~1 h
+        RuntimeMaxSec = "5h";
+        SuccessExitStatus = [ 3 ];
+      };
+    };
   }
   job
 ]

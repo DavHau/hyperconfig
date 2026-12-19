@@ -618,6 +618,11 @@
           auto-deploy-unlock = import ./modules/nixos/infra-space/auto-deploy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # A detached som deploy's verdict, collected once, after the
+          # switch that restarts the container that started it.
+          auto-deploy-collect = import ./modules/nixos/infra-space/auto-deploy/collect-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # Recurring tasks' freshness exporter (host + nspawn guest) and
           # the alert rule's PromQL against a local Prometheus.
           recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {

@@ -19,6 +19,20 @@
 #                                        on som (it restarts this container);
 #                                        a reboot also waits until no agent
 #                                        job of infra-space runs (max 3 h)
+#   auto-deploy collect RECORD|--pending  a detached som apply's verdict:
+#                                        waits for its scheduled switch on
+#                                        som, then the checks apply ends
+#                                        with (current, new failed units,
+#                                        selfheal confirm, hermes runtime).
+#                                        Every --detach switch leaves a record
+#                                        in @steps@/pending (AUTO_DEPLOY_STATUS:
+#                                        a deploy-parallel status file the
+#                                        verdict line is appended to); the
+#                                        container's auto-deploy-collect
+#                                        service runs `collect --pending` at
+#                                        each start, so the verdict outlives
+#                                        the restart of the container that
+#                                        started the deploy. Collected once.
 #   auto-deploy lock CMD...             CMD under the fleet deploy lock
 #
 # deploy-parallel.sh (the fleet-change-delegation skill) reboots servers
@@ -230,6 +244,127 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   rm -rf "$d" "$d.log"
   vd=''
   return $rc
+}
+
+# The verdict after a switch or reboot of MACHINE to OUT (BEFORE: the facts
+# from before it): the checks apply ends with, shared with collect. Exit
+# codes as apply's (0 ok, 4 unreachable, 5 another system, 6 new failed
+# units, 8 stale hermes processes).
+verify_after() {
+  local m=$1 out=$2 action=$3 before=$4 after cur new_failed stale
+  after=$(T=60 r "$m" <<<"$facts") || { echo "auto-deploy: $m unreachable after the $action (its deploy guard rolls back within ~15 min)" >&2; return 4; }
+  echo "$after" | grep -E '^(current|booted|kernel|state|failed)='
+  cur=$(echo "$after" | sed -n 's/^current=//p')
+  [ "$cur" = "$out" ] || { echo "auto-deploy: $m runs $cur, not $out" >&2; return 5; }
+  if [ "$action" = reboot ]; then
+    [ "$(echo "$after" | sed -n 's/^booted=//p')" = "$out" ] || { echo "auto-deploy: $m booted another generation (self-heal fallback?)" >&2; return 5; }
+  fi
+  new_failed=$(comm -13 <(echo "$before" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) <(echo "$after" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) | grep . | tr '\n' ' ')
+  echo "new-failed=${new_failed:-none}"
+  T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1'
+  # Every hermes agent process on the new package (hyperhermes'
+  # runtime-check.nix); a unit mid-restart is skipped, so a miss is real.
+  stale=$(T=60 r "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime=unknown (hermes-runtime-check on $m did not answer)"
+  echo "$stale" | sed 's/^hermes-runtime-check: ok.*//; /^$/d'
+  [ -z "$new_failed" ] || return 6
+  case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; return 8 ;; esac
+  return 0
+}
+
+# A detached (som) apply's record, for `collect` after the switch or reboot
+# that may restart this container: @steps@/pending/<machine>.<time>, one
+# key=value per line (the facts base64: they span lines).
+pending_record() {
+  local m=$1 out=$2 action=$3 before=$4 f
+  mkdir -p "$steps/pending"
+  f="$steps/pending/$m.$(date +%s)"
+  {
+    echo "machine=$m"
+    echo "out=$out"
+    echo "action=$action"
+    echo "rev=$rev"
+    echo "status=${AUTO_DEPLOY_STATUS:-}"
+    echo "before=$(printf %s "$before" | base64 -w0)"
+    echo "boot_id=$(echo "$before" | sed -n 's/^boot_id=//p')"
+    echo "scheduled=$(date +%s)"
+  } >"$f.tmp" && mv "$f.tmp" "$f"
+  echo "pending=$f"
+}
+
+# collect RECORD: wait (bounded) for the scheduled switch or reboot the
+# record names, then the verdict apply would have given: the checks'
+# output on stdout and, when the record names a status file
+# (deploy-parallel's), one "<m> exit=<rc> ... (collected ...)" line appended
+# to it, plus "done" for a switch (a reboot's caller wrote its own). A
+# record found more than an hour past its window is retired unjudged. The record moves to pending-done/ (once).
+# Exit: verify_after's; 3 another collect holds it.
+collect_one() {
+  local f=$1 m out action st before old_boot sched until line rc cur vout confirm runtime failed
+  exec 8>>"$f.lock"
+  flock -n 8 || { echo "auto-deploy: $f is being collected elsewhere"; return 3; }
+  [ -e "$f" ] || { rm -f "$f.lock"; return 0; }
+  m=$(sed -n 's/^machine=//p' "$f")
+  out=$(sed -n 's/^out=//p' "$f")
+  action=$(sed -n 's/^action=//p' "$f")
+  st=$(sed -n 's/^status=//p' "$f")
+  before=$(sed -n 's/^before=//p' "$f" | base64 -d)
+  old_boot=$(sed -n 's/^boot_id=//p' "$f")
+  sched=$(sed -n 's/^scheduled=//p' "$f")
+  case "$machines" in *" $m "*) ;; *) m='' ;; esac
+  case $sched in '' | *[!0-9]*) sched='' ;; esac
+  if [ -z "$m" ] || [ -z "$out" ] || [ -z "$sched" ] || { [ "$action" != switch ] && [ "$action" != reboot ]; }; then
+    echo "auto-deploy: $f is not a valid pending record; moved to pending-done, no verdict written"
+    mkdir -p "$steps/pending-done"
+    mv "$f" "$steps/pending-done/" && rm -f "$f.lock"
+    return 0
+  fi
+  echo "collect $m $action $out (scheduled $(date -d "@$sched" +%T))"
+  if [ "$action" = reboot ]; then until=$((sched + 10800 + 600 + 2400)); else until=$((sched + 180 + 3600)); fi
+  if [ "$(date +%s)" -gt $((until + 3600)) ]; then
+    # found long after its window (the container never restarted for it, e.g. a reboot that
+    # never came): no verdict from today's state, which may be another deploy's
+    echo "auto-deploy: $f expired unobserved; moved to pending-done, no verdict written"
+    mkdir -p "$steps/pending-done"
+    mv "$f" "$steps/pending-done/" && rm -f "$f.lock"
+    return 0
+  fi
+  # switch: its timer/unit gone (or the 180 s + 1 h window passed);
+  # reboot: a new boot id (its waiter waits up to 3 h for agent jobs and
+  # backups, then 40 min to come back)
+  while :; do
+    if [ "$action" = reboot ]; then
+      line=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id; systemctl is-active --quiet auto-deploy-reboot.service auto-deploy-reboot.timer && echo waiting' 2>/dev/null) || line=''
+      case $line in *waiting* | '') ;; *) [ "$line" != "$old_boot" ] && break ;; esac
+    else
+      line=$(T=20 r "$m" <<<'systemctl is-active --quiet auto-deploy-switch.timer auto-deploy-switch.service && echo waiting; readlink -f /run/current-system' 2>/dev/null) || line=''
+      case $line in *waiting* | '') ;; *) break ;; esac
+    fi
+    [ "$(date +%s)" -lt "$until" ] || break
+    sleep 1
+  done
+  [ "$action" != reboot ] || T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' >/dev/null 2>&1 || true
+  vout=$(verify_after "$m" "$out" "$action" "$before" 2>&1)
+  rc=$?
+  echo "$vout"
+  cur=$(T=30 r "$m" <<<'readlink -f /run/current-system' 2>/dev/null)
+  # the checks' own values, as deploy-parallel's clan path reports them
+  confirm=$(echo "$vout" | sed -n 's/^confirm=//p' | tail -n 1)
+  runtime=$(echo "$vout" | sed -n 's/^hermes-runtime=//p' | tail -n 1)
+  [ "$rc" != 8 ] || runtime=STALE
+  failed=$(echo "$vout" | sed -n 's/^new-failed=//p' | tail -n 1)
+  if [ -n "$st" ] && [ -d "$(dirname "$st")" ]; then
+    case $rc in
+      4) echo "$m UNREACHABLE-AFTER-SWITCH exit=4 $(date +%T) (collected after the detached $action)" ;;
+      *) echo "$m exit=$rc $(date +%T) current=$(echo "$cur" | cut -c12-43) confirm=${confirm:-n/a} hermes-runtime=${runtime:-n/a} new-failed=${failed:-n/a} (collected after the detached $action; 5 another system, 6 new failed units, 8 stale hermes processes)" ;;
+    esac >>"$st"
+    # a detached switch's caller (deploy-parallel) leaves "done" to this; a detached reboot's caller
+    # wrote its own (REBOOT-SCHEDULED) and gets this verdict line after it
+    [ "$action" = reboot ] || echo "done $(date +%T) (collected)" >>"$st"
+  fi
+  mkdir -p "$steps/pending-done"
+  mv "$f" "$steps/pending-done/" && rm -f "$f.lock"
+  echo "collected=$rc"
+  return "$rc"
 }
 
 cmd=${1:-}
@@ -456,7 +591,8 @@ EOF
         keep_held=1
         # som's own lease too, until the reboot (/run starts empty)
         T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$2" 10800 >/dev/null' && claimed=''
-        echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it)"; exit 0
+        pending_record "$m" "$out" reboot "$before"
+        echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it; auto-deploy-collect gives the verdict after)"; exit 0
       fi
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
@@ -482,28 +618,32 @@ EOF
         # no rev for it; the intent and high-water mark keep both.)
         T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; if [ -x "$g" ]; then "$g" hold "$2" 3600 >/dev/null; set -- "$1" "-p" "ExecStopPost=$g release $2"; else set -- "$1" "-p" "ExecStopPost=/run/current-system/sw/bin/true"; fi; systemd-run --on-active=180 --collect --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$2" "$3" "$1/bin/switch-to-configuration" switch' || die "scheduling the switch failed on $m"
         claimed=''
-        echo "$m: switch starts in 180s (it restarts this job's container); the deploy guard confirms or rolls back on its own"
+        pending_record "$m" "$out" switch "$before"
+        echo "$m: switch starts in 180s (it may restart this job's container); the container's auto-deploy-collect gives the verdict after it (auto-deploy collect --pending), the deploy guard confirms or rolls back on its own"
         exit 0
       fi
       T=3600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" switch' 2>&1 | tail -n 15
       echo "switch exit=${PIPESTATUS[0]} (4 = some unit failed during the switch; judge below)"
     fi
-    after=$(T=60 r "$m" <<<"$facts") || { echo "auto-deploy: $m unreachable after the $action (its deploy guard rolls back within ~15 min)" >&2; exit 4; }
-    echo "$after" | grep -E '^(current|booted|kernel|state|failed)='
-    cur=$(echo "$after" | sed -n 's/^current=//p')
-    [ "$cur" = "$out" ] || { echo "auto-deploy: $m runs $cur, not $out" >&2; exit 5; }
-    if [ "$action" = reboot ]; then
-      [ "$(echo "$after" | sed -n 's/^booted=//p')" = "$out" ] || { echo "auto-deploy: $m booted another generation (self-heal fallback?)" >&2; exit 5; }
-    fi
-    new_failed=$(comm -13 <(echo "$before" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) <(echo "$after" | sed -n 's/^failed=//p' | tr ' ' '\n' | sort -u) | grep . | tr '\n' ' ')
-    echo "new-failed=${new_failed:-none}"
-    T=200 r "$m" <<<'command -v selfheal >/dev/null || exit 0; for i in $(seq 90); do selfheal confirm >/dev/null 2>&1 && { echo confirm=ok; exit 0; }; sleep 1; done; echo confirm=FAILED; exit 1'
-    # Every hermes agent process on the new package (hyperhermes'
-    # runtime-check.nix); a unit mid-restart is skipped, so a miss is real.
-    stale=$(T=60 r "$m" <<<'command -v hermes-runtime-check >/dev/null || { echo hermes-runtime=n/a; exit 0; }; hermes-runtime-check 2>&1 && echo hermes-runtime=ok; exit 0') || stale="hermes-runtime=unknown (hermes-runtime-check on $m did not answer)"
-    echo "$stale" | sed 's/^hermes-runtime-check: ok.*//; /^$/d'
-    [ -z "$new_failed" ] || exit 6
-    case $stale in *hermes-runtime=*) ;; *) echo "auto-deploy: $m runs hermes processes of another package (above): systemctl restart them" >&2; exit 8 ;; esac
+    verify_after "$m" "$out" "$action" "$before"
+    exit $?
     ;;
-  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | lock CMD... (apply exits 10 SKIPPED-NEWER, 75 BUSY: the machine's deploy guard)" ;;
+  collect)
+    [ $# = 1 ] || die "usage: auto-deploy collect RECORD|--pending"
+    if [ "$1" = --pending ]; then
+      worst=0
+      for f in "$steps"/pending/*.[0-9]*; do
+        case $f in *.lock | *.tmp) continue ;; esac
+        [ -f "$f" ] || continue
+        collect_one "$f"
+        rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 3 ] || worst=$rc
+      done
+      exit "$worst"
+    fi
+    case $1 in "$steps"/pending/*) ;; *) die "not a pending record: $1" ;; esac
+    collect_one "$1"
+    exit $?
+    ;;
+  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 75 BUSY: the machine's deploy guard)" ;;
 esac

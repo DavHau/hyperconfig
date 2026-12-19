@@ -119,7 +119,9 @@ when one gets stuck. Your last message is the report.
    other agent job runs in this container, at most 3 h). Write the report text BEFORE
    calling it, then end your turn right after with that report (ending
    with the AUTO-DEPLOY line). Its deploy guard confirms or rolls back on its own; the
-   next run (step 1) checks the result.
+   container's auto-deploy-collect.service writes the verdict after the
+   switch or reboot (`journalctl -M infra-space -u auto-deploy-collect`
+   on som); the next run (step 1) checks the result.
 
 ## Report
 
