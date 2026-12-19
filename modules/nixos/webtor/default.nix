@@ -135,6 +135,7 @@ let
   tunnelAddr4 = lib.head (map (a: lib.head (lib.splitString "/" a)) (lib.filter (a: !lib.hasInfix ":" a) tunnel.addresses));
   # torrent-web-seeder with TORRENT_CLIENT_LISTEN_PORT, static for the image
   seederStatic = (pkgs.callPackage ../../../pkgs/webtor { }).torrent-web-seeder-static;
+  webAssets = (pkgs.callPackage ../../../pkgs/webtor { }).web-ui.assets;
   # Written before each container start: pasta forwards the port into the
   # container (TCP and UDP, only from the tunnel address), the seeder
   # listens on it. podman reads CONTAINERS_CONF_OVERRIDE last.
@@ -653,6 +654,10 @@ in
         "${webUi}/bin/web-ui:/app/web-ui/web-ui:ro"
         # upstream's templates with the "Dub (AI)" form (./web-ui-dub.patch)
         "${webUi.templates}:/app/web-ui/templates:ro"
+        # the JS/CSS bundle built from the same patched tree
+        # (./web-ui-discover.patch: Discover's watchlist, sort, Back), over
+        # the image's
+        "${webAssets}:/app/web-ui/assets/dist:ro"
       ]
       # the vault's bucket on the NFS share (./vault-remote.nix), over the
       # state dataset's storage/vault

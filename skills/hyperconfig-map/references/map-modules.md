@@ -611,6 +611,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webtor/default.nix — Webtor self-hosted (torrent streaming/downloading web app: <- machines/som/webtor.nix, m/webtor/native-test.nix, m/webtor/restart-test.nix, m/webtor/vault-remote.nix
+- modules/nixos/webtor/discover-browser-test.py — Discover in a real browser (headless Chromium, Playwright) against the VM's Webtor behind its nginx front (./native-tes… <- m/webtor/native-test.nix
 - modules/nixos/webtor/front.nix — Webtor's nginx locations for ../lan-front (a plain function, so ./test.nix renders exactly what som serves): <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/webtor/native-names.nix — Names and loopback ports of the native Webtor services (./native.nix), shared with ./default.nix (egress table, provisi… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/native.nix
 - modules/nixos/webtor/native-test.nix — The native Webtor (./native.nix, `hyper.webtor.native`) in a VM (checks.x86_64-linux.webtor-native): <- flake.nix

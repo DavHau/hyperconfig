@@ -42,6 +42,14 @@
 # bitmagnet's match, else the name), two torrents of a film and a pack plus
 # an episode of a series one item each, an unknown one a wtv: item with its
 # own meta; the vault torrents lead the stream lists (⭐).
+# Discover in headless Chromium (./discover-browser-test.py,
+# ./web-ui-discover.patch): a 9-title watchlist without metadata rows is
+# listed in full (named from a Cinemeta stub), per-type counts, the
+# IMDb-rating sort on watchlist/catalog/search kept in the URL and across a
+# reload, and Back from Discover entered via the logo -> Series -> a series
+# -> an episode -> a stream -> the torrent page -> Save to Vault: "Back to
+# Discover" lands on the episode, Back on the series, Back on the Series
+# grid with the Series tab selected.
 # Not covered (live only): the Mullvad tunnel, real torrents, playback.
 { pkgs }:
 let
@@ -121,13 +129,35 @@ let
     http.server.ThreadingHTTPServer(("127.0.0.1", 3333), H).serve_forever()
   '';
   stubOptions = import ./test-stub-options.nix { inherit pkgs; };
+  # Discover in headless Chromium (./discover-browser-test.py)
+  browserPython = pkgs.python3.withPackages (ps: [ ps.playwright ]);
+  browsers = pkgs.playwright-driver.browsers.override {
+    withFirefox = false;
+    withWebkit = false;
+    withFfmpeg = false;
+  };
+  # a tiny single-file torrent (bencoded by hand), stored through the API
+  # for the stream the browser picks
+  mkTorrent = pkgs.writeText "mk-torrent.py" ''
+    import hashlib, sys
+    data = b"x" * 16384
+    def b(v):
+        if isinstance(v, int): return b"i%de" % v
+        if isinstance(v, bytes): return b"%d:%s" % (len(v), v)
+        if isinstance(v, str): return b(v.encode())
+        if isinstance(v, dict): return b"d" + b"".join(b(k) + b(v[k]) for k in sorted(v)) + b"e"
+    info = {"length": len(data), "name": "Nathan.for.You.S01E02.1080p.WEB-DL.mkv",
+            "piece length": 16384, "pieces": hashlib.sha1(data).digest()}
+    open(sys.argv[1], "wb").write(b({"announce": "udp://127.0.0.1:1/announce", "info": info}))
+    print(hashlib.sha1(b(info)).hexdigest())
+  '';
 in
 assert webtor.web-ui.unwrapped.drvPath == webUiBin.drvPath;
 assert lib.elem ./web-ui-resolve.patch webUiBin.patches;
 assert webUiBin.doCheck && lib.hasInfix "services/link_resolver" webUiBin.checkPhase;
 pkgs.testers.runNixOSTest {
   name = "webtor-native";
-  globalTimeout = 1800;
+  globalTimeout = 2700;
   node.specialArgs.inputs.hyperhermes.lib.mkAgentSkill = import ../../../hyperhermes/lib/agent-skill.nix;
   nodes.som =
     { config, ... }:
@@ -267,7 +297,12 @@ pkgs.testers.runNixOSTest {
       services.nginx = {
         enable = true;
         appendHttpConfig = vhosts.httpConfig;
-        inherit (vhosts) virtualHosts;
+        # the browser (./discover-browser-test.py) reaches the public vhost
+        # as http://localhost:8443: a plain-HTTP origin a browser still
+        # treats as secure (web-ui's session cookie is Secure, DOMAIN https)
+        virtualHosts = lib.recursiveUpdate vhosts.virtualHosts {
+          webtor-public.serverAliases = [ "localhost" ];
+        };
       };
       systemd.services.stub-oauth2 = (stubs.services { backendPort = 1; }).stub-oauth2;
       # bitmagnet's Torznab row: a stub answering every search with the
@@ -282,6 +317,7 @@ pkgs.testers.runNixOSTest {
         uid = 1500;
       };
       environment.systemPackages = [
+        browserPython
         pkgs.curl
         pkgs.jq
         pkgs.natscli
@@ -610,6 +646,39 @@ pkgs.testers.runNixOSTest {
             else:
                 # only the BitTorrent clients' peer listeners leave loopback
                 assert "torrent-web-se" in l or "magnet2torrent" in l, l
+
+    with subtest("Discover in a browser: watchlist, IMDb-rating sort, Back after Save to Vault"):
+        # ./web-ui-discover.patch. The shared account's watchlist: 3 films
+        # and 6 series, newest first as listed, no metadata rows (som has
+        # no TMDB/OMDB keys: upstream's list was empty while the badge said 9)
+        rows = [("movie", "tt0000101"), ("movie", "tt0000102"), ("movie", "tt0000103"),
+                ("series", "tt2297757"), ("series", "tt0000201"), ("series", "tt0000202"),
+                ("series", "tt0000203"), ("series", "tt0000204"), ("series", "tt0000205")]
+        usertab = chr(34) + "user" + chr(34)
+        sql = "".join(
+            f"INSERT INTO {t}_watchlist (user_id, video_id, source, created_at) "
+            f"SELECT user_id, '{v}', 'catalog', now() - interval '{len(rows) - n} minutes' FROM {usertab} WHERE email = 'admin'; "
+            for n, (t, v) in enumerate(rows))
+        sql += "SELECT (SELECT count(*) FROM movie_metadata) + (SELECT count(*) FROM series_metadata);"
+        b = base64.b64encode(sql.encode()).decode()
+        out = som.succeed(f"echo {b} | base64 -d | runuser -u webtor -- psql -h /run/postgresql -d webtor -v ON_ERROR_STOP=1 -qtA")
+        assert out.strip().splitlines()[-1] == "0", out
+        wl = json.loads(som.succeed(f"curl -sf {ph} {ok} '{pub}/discover/watchlist'"))
+        assert sorted(i["video_id"] for i in wl["items"]) == sorted(v for _, v in rows), wl
+        # the torrent the stream list offers, stored through the API
+        ih = som.succeed("${pkgs.python3}/bin/python3 ${mkTorrent} /tmp/ep.torrent").strip()
+        out = som.succeed(f"curl -sf -m 120 {lh} -H 'Authorization: Bearer {key}' -H 'Content-Type: application/x-bittorrent' --data-binary @/tmp/ep.torrent {lan}/api/v1/resource")
+        assert ih in out, out
+        som.succeed("mkdir -p /tmp/discover-shots")
+        rc, out = som.execute(
+            "PLAYWRIGHT_BROWSERS_PATH=${browsers} PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true HOME=/tmp "
+            f"timeout 600 ${browserPython}/bin/python3 ${./discover-browser-test.py} {ih} /tmp/discover-shots 2>&1"
+        )
+        print(out)
+        for shot in som.succeed("ls /tmp/discover-shots").split():
+            png = som.succeed(f"base64 -w0 /tmp/discover-shots/{shot}")
+            (som.out_dir / shot).write_bytes(base64.b64decode(png))
+        assert rc == 0 and "DISCOVER-BROWSER ALL OK" in out, out[-3000:]
 
     with subtest("answer gate: another uid's listener on a gated port gets no handshake"):
         som.succeed("systemctl stop webtor-redis.service")

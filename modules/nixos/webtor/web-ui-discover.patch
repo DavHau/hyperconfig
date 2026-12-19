@@ -1,0 +1,930 @@
+diff --git a/assets/src/js/app/resource/get.js b/assets/src/js/app/resource/get.js
+index 74ea286..23a0e23 100644
+--- a/assets/src/js/app/resource/get.js
++++ b/assets/src/js/app/resource/get.js
+@@ -8,6 +8,23 @@ import { initStreamToggle } from '../../lib/streamToggle';
+ import '../../lib/share/share';
+ import { takesPart, whenDeclared, setPendingFallback } from '../../lib/player/decode-declaration';
+ import { hasJob } from '../../lib/actionBusy';
++import { claim as claimDiscoverReturn, mountBackLink } from '../../lib/discoverReturn';
++
++// hyperconfig (web-ui-discover.patch): "‹ Back to Discover" on a torrent page
++// opened from Discover's stream list (lib/discoverReturn.js). The label's
++// locale chunk loads only when there is a link to show.
++async function initDiscoverBack() {
++    const root = document.querySelector('main section > div');
++    if (!root || !claimDiscoverReturn(window)) return;
++    let label = 'Back to Discover';
++    try {
++        const i18n = await import('../../lib/discover/i18n');
++        await i18n.init();
++        const l = i18n.t('discover.backToDiscover');
++        if (l && l !== 'discover.backToDiscover') label = l;
++    } catch (e) { /* English then */ }
++    mountBackLink(root, label);
++}
+ // Plot clamp: when the 3-line clamped paragraph overflows, cut the text
+ // at the longest fitting prefix (shared findTextCut from lib/textClamp)
+ // and append a clickable inline "\u2026" that expands the full plot; an
+@@ -50,6 +67,7 @@ function initPlotClamp() {
+ }
+ av( async function() {
+     initPlotClamp();
++    initDiscoverBack();
+     // The line under the .torrent button for a visitor from a tool page
+     // (partials/resource/tool_intent) — before the #action early return.
+     initToolIntent(this);
+diff --git a/assets/src/js/lib/async.js b/assets/src/js/lib/async.js
+index a89ff92..d117866 100644
+--- a/assets/src/js/lib/async.js
++++ b/assets/src/js/lib/async.js
+@@ -285,7 +285,24 @@ function asyncLinks(p = {}) {
+             context: 'links',
+             async wrap(fetch, push, url, fetchParams) {
+                 push(url, fetchParams);
+-                return fetch();
++                const res = await fetch();
++                // hyperconfig (web-ui-discover.patch): a link the server
++                // answered with a redirect (the logo's "/", sent on to
++                // /discover) shows the page it was redirected to, so that
++                // is the entry's address: the page's own scripts build
++                // their URLs from location.pathname, and Back must re-fetch
++                // what was shown.
++                if (res && res.redirected && res.url) {
++                    const u = new URL(res.url);
++                    if (u.origin === window.location.origin) {
++                        const dest = u.pathname + u.search;
++                        const st = window.history.state;
++                        if (st && st.url === url) {
++                            window.history.replaceState({ ...st, url: dest }, '', dest);
++                        }
++                    }
++                }
++                return res;
+             }
+         },
+         fetchParams() {
+diff --git a/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js b/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
+index 5f6d28d..ef702eb 100644
+--- a/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
++++ b/assets/src/js/lib/discover/components/DiscoverApp.catalogParam.test.js
+@@ -288,7 +288,7 @@ test('links: a genre, an unknown genre, a year, an unknown year', async () => {
+ test('a type with one catalog still gets its genre select (legacy manifest form)', async () => {
+     const root = openMeta({ type: 'series' });
+     await until(() => fetched.includes(`${META}/catalog/series/top.json`) && genreSelect(root), 'the series catalog and its select');
+-    assert.equal(root.querySelectorAll('select').length, 1, 'no catalog select, the genre one alone');
++    assert.equal(root.querySelectorAll('select:not([data-discover-sort])').length, 1, 'no catalog select, the genre one alone (hyperconfig: the sort select aside)');
+     assert.deepEqual(values(genreSelect(root)), ['', 'Drama', 'Reality-TV']);
+     choose(genreSelect(root), 'Reality-TV');
+     await until(() => fetched.includes(`${META}/catalog/series/top/genre=Reality-TV.json`), 'the Reality-TV page');
+diff --git a/assets/src/js/lib/discover/components/DiscoverApp.jsx b/assets/src/js/lib/discover/components/DiscoverApp.jsx
+index d85b267..5bd7ba3 100644
+--- a/assets/src/js/lib/discover/components/DiscoverApp.jsx
++++ b/assets/src/js/lib/discover/components/DiscoverApp.jsx
+@@ -4,7 +4,7 @@ import {
+     discoverReducer, initialState,
+     getCatalogsForType, getTypes,
+     getSearchTypes, getSearchResultsForType,
+-    overlayLocalized,
++    overlayLocalized, sortItems, normalizeSort,
+ } from './discoverReducer';
+ import { StreamModal } from './StreamModal';
+ import { dedupeStreamsByHash, interleaveBySource } from '../stream';
+@@ -21,7 +21,7 @@ import { RatingDialog } from './RatingDialog';
+ import { SearchBar } from './SearchBar';
+ import { ItemGrid } from './ItemGrid';
+ import { CalendarView } from './CalendarView';
+-import { TypeTabs, SearchTabs, CatalogSelector, GenreSelector } from './Tabs';
++import { TypeTabs, SearchTabs, CatalogSelector, GenreSelector, SortSelector } from './Tabs';
+ import { LoadMore, LoadingSpinner, NoAddons, NoCatalogs, ErrorState, NoResults, CatalogUnavailable } from './EmptyStates';
+ import { AddonHealthChip } from './AddonHealthChip';
+ import { AISection } from './ai/AISection';
+@@ -30,6 +30,7 @@ import { fetchTorznabStreams, hasIndexers, indexerLabel } from '../torznabClient
+ import { startProbe, decodedTokens, declaredTokens, takesPart } from '../../player/decode-declaration';
+ import { usePlaybackContext } from '../usePlaybackContext';
+ import { genreFor } from '../genres';
++import { remember as rememberDiscoverReturn } from '../../discoverReturn';
+ 
+ // The declaration module as the stream modal's switches ask it
+ // (usePlaybackContext): one object, so the context is not gathered again on
+@@ -204,6 +205,7 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+                 }
+ 
+                 dispatch({ type: 'INIT_SUCCESS', manifests, catalogs, selectedType, selectedCatalog, selectedGenre: urlGenre, addons, viewMode: getViewMode() });
++                dispatch({ type: 'SET_SORT', sortBy: urlParams.get('sort') });
+ 
+                 // Store page/modal restore targets
+                 if (urlPage > 0) restoredPageRef.current = urlPage;
+@@ -304,6 +306,15 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+         window.umami?.track('discover-genre-selected', { type: catalog?.type, catalog: catalog?.id, genre: genre || 'all' });
+     }, [state.selectedCatalog]);
+ 
++    // hyperconfig (web-ui-discover.patch): the grid's order, a history
++    // entry of its own (?sort=rating; the default leaves the URL alone).
++    const selectSort = useCallback((sortBy) => {
++        const v = normalizeSort(sortBy);
++        url.push({ sort: v === 'default' ? null : v, id: null, season: null, episode: null });
++        dispatch({ type: 'SET_SORT', sortBy: v });
++        window.umami?.track?.('discover-sort-selected', { sort: v });
++    }, []);
++
+     // --- Load more ---
+     const loadMore = useCallback(() => {
+         loadCatalog(state.selectedCatalog, state.items.length, state.items, state.selectedGenre);
+@@ -718,6 +729,9 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+     }, []);
+ 
+     const handleStreamClick = useCallback(async (infoHash, fileIdx) => {
++        // hyperconfig (web-ui-discover.patch): the torrent page this opens
++        // offers the way back to exactly this view (lib/discoverReturn.js).
++        rememberDiscoverReturn(window);
+         const currentTitle = state.modal?.title;
+         const currentPoster = state.modal?.poster;
+         const currentBackToEpisodes = state.modal?.backToEpisodes;
+@@ -766,7 +780,14 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+             streamAbortRef.current = null;
+         }
+         dispatch({ type: 'CLOSE_MODAL' });
+-        url.replace({ id: null, season: null, episode: null, tab: null });
++        // hyperconfig (web-ui-discover.patch): pushed, not replaced -- the
++        // replace overwrote the series' (or episode's) entry with the grid,
++        // so Back after closing skipped the series it had just shown. Only
++        // while the URL still names a title: a close that follows Back (the
++        // URL has no id any more) must not add an entry.
++        if (new URLSearchParams(window.location.search).get('id')) {
++            url.push({ id: null, season: null, episode: null, tab: null });
++        }
+     }, []);
+ 
+     // Primary ⇄ reviews tab inside the stream modal. The tab lives in the
+@@ -808,6 +829,9 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+ 
+         const cur = stateRef.current;
+ 
++        const urlSort = normalizeSort(urlParams.get('sort'));
++        if (urlSort !== cur.sortBy) dispatch({ type: 'SET_SORT', sortBy: urlSort });
++
+         // Tab-only history steps (primary ⇄ reviews within the same open
+         // modal view) must not re-open the modal — just sync the tab. The
+         // view-shape check (episode param ↔ modal view) keeps this from
+@@ -1006,12 +1030,14 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+             if (state.page > 0) params.page = state.page;
+         }
+ 
++        if (state.sortBy && state.sortBy !== 'default') params.sort = state.sortBy;
++
+         // Preserve modal params if present
+         const cur = new URLSearchParams(window.location.search);
+         ['id', 'season', 'episode', 'tab'].forEach(k => { const v = cur.get(k); if (v != null) params[k] = v; });
+ 
+         url.replaceAll(params);
+-    }, [state.phase, state.selectedType, state.selectedCatalog, state.selectedGenre, state.isSearchMode, state.searchQuery, state.searchType, state.watchlistFilterEnabled, state.watchlistType, state.page]);
++    }, [state.phase, state.selectedType, state.selectedCatalog, state.selectedGenre, state.isSearchMode, state.searchQuery, state.searchType, state.watchlistFilterEnabled, state.watchlistType, state.page, state.sortBy]);
+ 
+     const retry = useCallback(() => {
+         dispatch({ type: 'SET_PHASE', phase: 'loading' });
+@@ -1295,7 +1321,26 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+     const loadWatchlistItems = useCallback(async () => {
+         const data = await fetchWatchlist();
+         dispatch({ type: 'WATCHLIST_ITEMS_LOADED', items: data.items, ids: data.ids, limit: data.limit });
+-    }, []);
++        // hyperconfig (web-ui-discover.patch): rows the server has no
++        // metadata for (no TMDB/OMDB keys here) come with an empty name and
++        // no rating; their cards get Cinemeta's name, poster and IMDb rating
++        // -- what the catalog cards show, and what the rating sort needs.
++        // Six at a time: a full watchlist is 200 titles.
++        const missing = data.items.filter(it => it.needsMeta);
++        if (!missing.length) return;
++        const metas = {};
++        let next = 0;
++        await Promise.all(Array.from({ length: Math.min(6, missing.length) }, async () => {
++            while (next < missing.length) {
++                const it = missing[next++];
++                try {
++                    const m = await client.fetchMeta(it.type, it.id);
++                    if (m) metas[it.id] = m;
++                } catch (e) { /* the card stays as the server sent it */ }
++            }
++        }));
++        dispatch({ type: 'WATCHLIST_ITEMS_PATCHED', metas });
++    }, [client]);
+ 
+     // If the watchlist view is active (either via direct URL or popstate)
+     // and items aren't loaded yet, fetch them. Covers the init-from-URL
+@@ -1493,10 +1538,10 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+         } else {
+             items = state.items;
+         }
+-        return overlayLocalized(items, state.localized);
++        return sortItems(overlayLocalized(items, state.localized), state.sortBy);
+     }, [state.isSearchMode, state.items, state.searchResults, state.searchType,
+         state.watchlistFilterEnabled, state.watchlistItems, state.watchlistType,
+-        state.localized]);
++        state.localized, state.sortBy]);
+ 
+     const showBadges = useMemo(() => {
+         if (state.isSearchMode) return state.searchType === 'all';
+@@ -1505,6 +1550,9 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+     }, [state.isSearchMode, state.searchType, state.watchlistFilterEnabled, state.watchlistType]);
+ 
+     const selectWatchlistType = useCallback((wt) => {
++        // hyperconfig (web-ui-discover.patch): a history entry, as the
++        // search type's is, so Back walks the watchlist's type tabs too.
++        url.push({ 'watchlist-type': wt === 'all' ? null : wt, id: null, season: null, episode: null });
+         dispatch({ type: 'SELECT_WATCHLIST_TYPE', watchlistType: wt });
+     }, []);
+ 
+@@ -1657,12 +1705,15 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+             <div class="sticky top-[72px] z-10 -mx-3 sm:-mx-6 px-3 sm:px-6 py-3 bg-w-bg/90 backdrop-blur-lg border-b border-w-line/30">
+                 <AddonHealthChip addons={state.addons} onRetry={retryAddons} />
+                 {state.isSearchMode ? (
+-                    <SearchTabs
+-                        searchResults={state.searchResults}
+-                        searchTypes={searchTypes}
+-                        searchType={state.searchType}
+-                        onSelect={selectSearchType}
+-                    />
++                    <div class="flex items-center gap-2 flex-wrap">
++                        <SearchTabs
++                            searchResults={state.searchResults}
++                            searchTypes={searchTypes}
++                            searchType={state.searchType}
++                            onSelect={selectSearchType}
++                        />
++                        <div class="ml-auto"><SortSelector value={state.sortBy} onSelect={selectSort} /></div>
++                    </div>
+                 ) : (
+                     <>
+                         {/* Type tabs on the left, mode switcher on the right.
+@@ -1749,12 +1800,15 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+                         </div>
+                         {/* The genre select comes after the catalog one, and
+                             shows on a catalog with no others to choose from. */}
+-                        {!state.watchlistFilterEnabled && (catalogsForType.length > 1 || state.selectedCatalog?.filter) && (
+-                            <div class="mt-2 flex flex-col sm:flex-row gap-2">
+-                                <CatalogSelector catalogs={catalogsForType} selectedCatalog={state.selectedCatalog} onSelect={selectCatalog} />
+-                                <GenreSelector filter={state.selectedCatalog?.filter} value={state.selectedGenre} onSelect={selectGenre} />
+-                            </div>
+-                        )}
++                        <div class="mt-2 flex flex-col sm:flex-row gap-2">
++                            {!state.watchlistFilterEnabled && (catalogsForType.length > 1 || state.selectedCatalog?.filter) && (
++                                <>
++                                    <CatalogSelector catalogs={catalogsForType} selectedCatalog={state.selectedCatalog} onSelect={selectCatalog} />
++                                    <GenreSelector filter={state.selectedCatalog?.filter} value={state.selectedGenre} onSelect={selectGenre} />
++                                </>
++                            )}
++                            {!isCalendarMode && <SortSelector value={state.sortBy} onSelect={selectSort} />}
++                        </div>
+                     </>
+                 )}
+             </div>
+@@ -1785,6 +1839,17 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+                 </div>
+             )}
+ 
++            {/* hyperconfig (web-ui-discover.patch): the badge counts every
++                saved title; a type tab with none of them says so. */}
++            {!state.isSearchMode && state.watchlistFilterEnabled && state.watchlistItemsLoaded && state.watchlistItems.length > 0 && displayItems.length === 0 && (
++                <div class="text-center py-12 max-w-md mx-auto" data-watchlist-type-empty>
++                    <p class="text-sm text-w-muted">{t('discover.watchlist.typeEmpty')}</p>
++                    <button type="button" class="btn btn-sm btn-ghost border border-w-line mt-3" onClick={() => selectWatchlistType('all')}>
++                        {t('discover.allTab')} ({state.watchlistItems.length})
++                    </button>
++                </div>
++            )}
++
+             {isCalendarMode ? (
+                 <CalendarView
+                     items={displayItems}
+diff --git a/assets/src/js/lib/discover/components/Tabs.jsx b/assets/src/js/lib/discover/components/Tabs.jsx
+index bf718ab..cc3f569 100644
+--- a/assets/src/js/lib/discover/components/Tabs.jsx
++++ b/assets/src/js/lib/discover/components/Tabs.jsx
+@@ -145,3 +145,22 @@ export function GenreSelector({ filter, value, onSelect }) {
+         </div>
+     );
+ }
++
++// hyperconfig (web-ui-discover.patch): the grid's order (discoverReducer
++// sortItems): the source's own, or IMDb rating (Cinemeta's imdbRating).
++export function SortSelector({ value, onSelect }) {
++    return (
++        <div>
++            <select
++                class="select select-sm bg-w-surface border-w-line text-w-text w-full sm:w-auto"
++                aria-label={t('discover.sort.label')}
++                data-discover-sort
++                onChange={(e) => onSelect(e.target.value)}
++                value={value || 'default'}
++            >
++                <option value="default">{t('discover.sort.default')}</option>
++                <option value="rating">{t('discover.sort.rating')}</option>
++            </select>
++        </div>
++    );
++}
+diff --git a/assets/src/js/lib/discover/components/discoverReducer.js b/assets/src/js/lib/discover/components/discoverReducer.js
+index 45c15f6..3ca8e61 100644
+--- a/assets/src/js/lib/discover/components/discoverReducer.js
++++ b/assets/src/js/lib/discover/components/discoverReducer.js
+@@ -84,6 +84,53 @@ export function getSearchResultsForType(searchResults, type) {
+ // time. Items are NOT mutated in state — catalog/search/watchlist arrays
+ // get replaced wholesale on reload, so a render-time overlay survives that
+ // while keeping the English original as fallback.
++// hyperconfig (web-ui-discover.patch): the grid's order. 'default' is the
++// source's own (catalog, search ranking, watchlist newest first); 'rating'
++// is Cinemeta's imdbRating, highest first, unrated last, ties in the
++// source's order (a stable sort). URL param ?sort=rating.
++export const SORTS = ['default', 'rating'];
++
++export function normalizeSort(v) {
++    return SORTS.includes(v) ? v : 'default';
++}
++
++function ratingOf(item) {
++    const r = parseFloat(item && item.imdbRating);
++    return Number.isFinite(r) ? r : null;
++}
++
++export function sortItems(items, sortBy) {
++    if (sortBy !== 'rating') return items;
++    return items
++        .map((item, i) => ({ item, i, r: ratingOf(item) }))
++        .sort((a, b) => {
++            if (a.r === null && b.r === null) return a.i - b.i;
++            if (a.r === null) return 1;
++            if (b.r === null) return -1;
++            return b.r - a.r || a.i - b.i;
++        })
++        .map(x => x.item);
++}
++
++// Fills watchlist cards the server sent without metadata (an empty name:
++// no TMDB/OMDB row for it) from Cinemeta's meta, keyed by id.
++export function patchWatchlistItems(items, metas) {
++    if (!metas || Object.keys(metas).length === 0) return items;
++    return items.map(it => {
++        const m = metas[it.id];
++        if (!m) return it;
++        return {
++            ...it,
++            name: it.name || m.name || it.id,
++            year: it.year || (m.year ? parseInt(m.year, 10) || undefined : undefined) || (m.releaseInfo ? parseInt(m.releaseInfo, 10) || undefined : undefined),
++            poster: it.posterFromServer ? it.poster : (m.poster || it.poster),
++            imdbRating: it.imdbRating != null ? it.imdbRating : (m.imdbRating || undefined),
++            genres: it.genres || m.genres,
++            description: it.description || m.description,
++        };
++    });
++}
++
+ export function overlayLocalized(items, localized) {
+     if (!localized || Object.keys(localized).length === 0) return items;
+     return items.map(item => {
+@@ -203,6 +250,8 @@ export const initialState = {
+     // 'all' | 'movie' | 'series' — mirrors searchType so we can reuse the
+     // SearchTabs component (counts + chip styling) for the watchlist view.
+     watchlistType: 'all',
++    // hyperconfig: 'default' | 'rating' (sortItems), from ?sort=.
++    sortBy: 'default',
+     // 'grid' | 'calendar'. The calendar view is a series-only mode that
+     // re-renders the current displayItems as a timeline of upcoming/recent
+     // episodes (see CalendarView). Hydrated from prefs in INIT_SUCCESS.
+@@ -313,6 +362,10 @@ export function discoverReducer(state, action) {
+             return { ...state, watchlistFilterEnabled: !state.watchlistFilterEnabled, watchlistType: 'all' };
+         case 'WATCHLIST_FILTER_SET':
+             return { ...state, watchlistFilterEnabled: !!action.enabled, watchlistType: 'all' };
++        case 'SET_SORT':
++            return { ...state, sortBy: normalizeSort(action.sortBy) };
++        case 'WATCHLIST_ITEMS_PATCHED':
++            return { ...state, watchlistItems: patchWatchlistItems(state.watchlistItems, action.metas) };
+         case 'SELECT_WATCHLIST_TYPE':
+             return { ...state, watchlistType: action.watchlistType };
+         case 'WATCHLIST_ADD': {
+diff --git a/assets/src/js/lib/discover/components/discoverReducer.sort.test.js b/assets/src/js/lib/discover/components/discoverReducer.sort.test.js
+new file mode 100644
+index 0000000..3981da0
+--- /dev/null
++++ b/assets/src/js/lib/discover/components/discoverReducer.sort.test.js
+@@ -0,0 +1,58 @@
++// hyperconfig (web-ui-discover.patch): the IMDb-rating sort and the
++// watchlist's Cinemeta fill.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++// lib/i18n.js reads webpack's define at module scope (watchlistClient imports it)
++globalThis.__SUPPORTED_LOCALES__ = ['en', 'de'];
++const { sortItems, normalizeSort, patchWatchlistItems, discoverReducer, initialState } = await import('./discoverReducer.js');
++const { adaptItem } = await import('../watchlistClient.js');
++
++const items = [
++    { id: 'tt1', imdbRating: '7.1' },
++    { id: 'tt2' },
++    { id: 'tt3', imdbRating: '8.9' },
++    { id: 'tt4', imdbRating: 7.1 },
++    { id: 'tt5', imdbRating: '' },
++    { id: 'tt6', imdbRating: '9.0' },
++];
++
++test('default keeps the source order, untouched', () => {
++    assert.equal(sortItems(items, 'default'), items);
++});
++
++test('rating: highest first, ties in source order, unrated last', () => {
++    assert.deepEqual(sortItems(items, 'rating').map(i => i.id), ['tt6', 'tt3', 'tt1', 'tt4', 'tt2', 'tt5']);
++    assert.deepEqual(items.map(i => i.id), ['tt1', 'tt2', 'tt3', 'tt4', 'tt5', 'tt6'], 'input not mutated');
++});
++
++test('unknown sort values fall back to the default', () => {
++    assert.equal(normalizeSort('rating'), 'rating');
++    assert.equal(normalizeSort('evil'), 'default');
++    assert.equal(normalizeSort(null), 'default');
++    assert.equal(discoverReducer(initialState, { type: 'SET_SORT', sortBy: 'x' }).sortBy, 'default');
++});
++
++test('a watchlist row without metadata is kept and filled from Cinemeta', () => {
++    const row = adaptItem({ video_id: 'tt0096697', type: 'series', title: '', year: null, poster_url: '', rating: null });
++    assert.equal(row.needsMeta, true);
++    assert.equal(row.name, '');
++    const [p] = patchWatchlistItems([row], { tt0096697: { name: 'The Simpsons', poster: 'https://img/s.jpg', imdbRating: '8.6', releaseInfo: '1989-' } });
++    assert.equal(p.name, 'The Simpsons');
++    assert.equal(p.poster, 'https://img/s.jpg');
++    assert.equal(p.imdbRating, '8.6');
++    assert.equal(p.year, 1989);
++    const full = adaptItem({ video_id: 'tt1', type: 'movie', title: 'X', year: 2000, poster_url: 'p', rating: 7 });
++    assert.equal(full.needsMeta, false);
++    assert.deepEqual(patchWatchlistItems([full], { tt1: { name: 'Y', poster: 'q' } })[0].name, 'X');
++});
++
++test('Discover URLs go under the page language (langPath, as useDiscoverUrl writes them)', async () => {
++    const { JSDOM } = await import('jsdom');
++    const { langPath } = await import('../../i18n.js');
++    for (const [lang, want] of [['en', '/discover'], ['de', '/de/discover']]) {
++        const dom = new JSDOM(`<!doctype html><html lang="${lang}"><body></body></html>`, { url: 'https://w.example/?type=series' });
++        globalThis.document = dom.window.document;
++        assert.equal(langPath('/discover'), want, lang);
++    }
++});
+diff --git a/assets/src/js/lib/discover/components/useDiscoverUrl.js b/assets/src/js/lib/discover/components/useDiscoverUrl.js
+index 50d059e..8257fb7 100644
+--- a/assets/src/js/lib/discover/components/useDiscoverUrl.js
++++ b/assets/src/js/lib/discover/components/useDiscoverUrl.js
+@@ -1,6 +1,18 @@
+ import { useRef, useEffect, useCallback } from 'preact/hooks';
+ import { addPopstateFilter } from '../../async';
+-import { stripLangPrefix } from '../../i18n';
++import { stripLangPrefix, langPath } from '../../i18n';
++
++// The path every Discover URL is written under: the app's own route
++// (/discover, /{lang}/discover), never whatever the address bar says.
++// hyperconfig (web-ui-discover.patch): a visit that reached Discover through
++// a redirect (the logo's "/", which the front sends to /discover) kept "/"
++// in the address, so every pushed state became "/?type=series&id=..." --
++// outside the popstate filter's /discover prefix, so Back left the app and
++// fetched the old front page with those params ("no way back to the
++// series").
++function discoverPath() {
++    return langPath('/discover');
++}
+ 
+ function buildUrl(params) {
+     const url = new URLSearchParams(window.location.search);
+@@ -9,7 +21,7 @@ function buildUrl(params) {
+         else url.delete(k);
+     }
+     const search = url.toString() ? `?${url}` : '';
+-    return window.location.pathname + search;
++    return discoverPath() + search;
+ }
+ 
+ function buildUrlClean(params) {
+@@ -18,7 +30,7 @@ function buildUrlClean(params) {
+         if (v != null && v !== '') url.set(k, String(v));
+     }
+     const search = url.toString() ? `?${url}` : '';
+-    return window.location.pathname + search;
++    return discoverPath() + search;
+ }
+ 
+ export function useDiscoverUrl(pathPrefix) {
+diff --git a/assets/src/js/lib/discover/watchlistClient.js b/assets/src/js/lib/discover/watchlistClient.js
+index 22cbfa0..1195bf5 100644
+--- a/assets/src/js/lib/discover/watchlistClient.js
++++ b/assets/src/js/lib/discover/watchlistClient.js
+@@ -12,14 +12,19 @@
+ import { langPath } from './i18n';
+ import { csrfHeaders } from './http';
+ 
+-function adaptItem(row) {
++// hyperconfig (web-ui-discover.patch): a row without metadata (no TMDB/OMDB
++// row for it: the server lists it now, with an empty title) is marked
++// `needsMeta`; DiscoverApp fills it from Cinemeta (patchWatchlistItems).
++export function adaptItem(row) {
+     return {
+         id: row.video_id,
+         type: row.type,
+-        name: row.title,
++        name: row.title || '',
+         year: row.year || undefined,
+         poster: row.poster_url || `/lib/${row.type}/poster/${row.video_id}/500.jpg`,
++        posterFromServer: !!row.poster_url,
+         imdbRating: row.rating != null ? row.rating : undefined,
++        needsMeta: !row.title || row.rating == null,
+     };
+ }
+ 
+diff --git a/assets/src/js/lib/discoverReturn.js b/assets/src/js/lib/discoverReturn.js
+new file mode 100644
+index 0000000..48b58da
+--- /dev/null
++++ b/assets/src/js/lib/discoverReturn.js
+@@ -0,0 +1,79 @@
++// hyperconfig (web-ui-discover.patch): the way back from a torrent page
++// opened from Discover (a stream picked in an episode's or a film's list) to
++// the Discover view it came from: the series, its season, the episode's
++// streams, with the tab, filters and search of the page under it.
++//
++// Discover remembers its URL when a stream is picked (remember); the torrent
++// page it lands on shows a "Back to Discover" link (mountBackLink). The link
++// is a step back in history when the torrent page is the very next entry
++// (the vault's dialogs push none), so the page under it comes back as it
++// was; otherwise (a reload, a step on from the torrent page) it opens the
++// remembered URL, which Discover restores the view from.
++
++const KEY = 'hyper.discoverReturn';
++
++export function remember(win = window) {
++    try {
++        win.sessionStorage.setItem(KEY, JSON.stringify({
++            url: win.location.pathname + win.location.search,
++            depth: win.history.length,
++        }));
++    } catch (e) { /* private mode: no link, browser Back still works */ }
++}
++
++export function recall(win = window) {
++    try {
++        const v = JSON.parse(win.sessionStorage.getItem(KEY) || 'null');
++        if (!v || typeof v.url !== 'string') return null;
++        // only our own Discover paths: /discover or /<lang>/discover
++        if (!/^\/([a-z]{2}\/)?discover(\?|$)/.test(v.url)) return null;
++        return v;
++    } catch (e) {
++        return null;
++    }
++}
++
++// The marker is consumed by the torrent page it led to: the first page
++// shown after the pick. `path` is that page's path; it is stored on the
++// marker so a later torrent page (opened from the library, say) shows no
++// link to an unrelated Discover view.
++export function claim(win = window) {
++    const v = recall(win);
++    if (!v) return null;
++    if (v.page && v.page !== win.location.pathname) return null;
++    if (!v.page) {
++        v.page = win.location.pathname;
++        try { win.sessionStorage.setItem(KEY, JSON.stringify(v)); } catch (e) { /* ignore */ }
++    }
++    return v;
++}
++
++// Used once: the marker goes with the step back, so a later visit to the
++// same torrent page shows no link to a view left long ago.
++export function goBack(win, v) {
++    try { win.sessionStorage.removeItem(KEY); } catch (e) { /* ignore */ }
++    if (win.history.length === v.depth + 1) {
++        win.history.back();
++        return 'back';
++    }
++    win.location.assign(v.url);
++    return 'assign';
++}
++
++export function mountBackLink(root, label, win = window) {
++    const v = claim(win);
++    if (!v || !root) return null;
++    if (root.querySelector('[data-discover-back]')) return null;
++    const a = win.document.createElement('a');
++    a.href = v.url;
++    a.setAttribute('data-discover-back', '');
++    a.className = 'btn btn-ghost btn-sm px-2 mb-3 text-w-sub hover:text-base-content normal-case gap-1';
++    a.textContent = '\u2039 ' + label;
++    a.addEventListener('click', (e) => {
++        e.preventDefault();
++        e.stopPropagation();
++        goBack(win, v);
++    });
++    root.prepend(a);
++    return a;
++}
+diff --git a/assets/src/js/lib/discoverReturn.test.js b/assets/src/js/lib/discoverReturn.test.js
+new file mode 100644
+index 0000000..b401351
+--- /dev/null
++++ b/assets/src/js/lib/discoverReturn.test.js
+@@ -0,0 +1,45 @@
++// hyperconfig (web-ui-discover.patch): the torrent page's way back to Discover.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { JSDOM } from 'jsdom';
++import { remember, claim, mountBackLink, goBack } from './discoverReturn.js';
++
++function win(url) {
++    return new JSDOM('<!doctype html><main><section><div id="r"></div></section></main>', { url }).window;
++}
++
++test('a Discover view is remembered and claimed by the next torrent page only', () => {
++    const w = win('https://w.example/discover?type=series&id=tt1&season=2&episode=3');
++    remember(w);
++    w.history.pushState({}, '', '/' + 'a'.repeat(40));
++    const v = claim(w);
++    assert.equal(v.url, '/discover?type=series&id=tt1&season=2&episode=3');
++    assert.equal(claim(w).page, '/' + 'a'.repeat(40), 'the same page again: still its link');
++    w.history.pushState({}, '', '/' + 'b'.repeat(40));
++    assert.equal(claim(w), null, 'another torrent page: no link');
++});
++
++test('only Discover URLs are honoured', () => {
++    const w = win('https://w.example/x');
++    w.sessionStorage.setItem('hyper.discoverReturn', JSON.stringify({ url: 'https://evil.example/discover', depth: 1 }));
++    assert.equal(claim(w), null);
++    w.sessionStorage.setItem('hyper.discoverReturn', JSON.stringify({ url: '/de/discover?search=x', depth: 1 }));
++    assert.equal(claim(w).url, '/de/discover?search=x');
++});
++
++test('the link steps back when the torrent page is the next entry, else opens the URL', () => {
++    const w = win('https://w.example/discover?type=series');
++    remember(w);
++    w.history.pushState({}, '', '/' + 'c'.repeat(40));
++    const a = mountBackLink(w.document.getElementById('r'), 'Back to Discover', w);
++    assert.ok(a && a.textContent.includes('Back to Discover'));
++    assert.equal(mountBackLink(w.document.getElementById('r'), 'x', w), null, 'once');
++    let backs = 0, assigned = null;
++    const fake = { history: { length: 5, back() { backs++; } }, location: { assign(u) { assigned = u; } } };
++    fake.sessionStorage = w.sessionStorage;
++    assert.equal(goBack(fake, { url: '/discover', depth: 4 }), 'back');
++    assert.equal(claim(w), null, 'used once: no link on a later visit');
++    assert.equal(goBack(fake, { url: '/discover', depth: 2 }), 'assign');
++    assert.equal(backs, 1);
++    assert.equal(assigned, '/discover');
++});
+diff --git a/locales/cs.json b/locales/cs.json
+index bcaf247..b2aab02 100644
+--- a/locales/cs.json
++++ b/locales/cs.json
+@@ -1000,6 +1000,11 @@
+     "discover.watchlist.addFailed": "Nepodařilo se přidat do Watchlistu",
+     "discover.watchlist.removeFailed": "Nepodařilo se odebrat z Watchlistu",
+     "discover.watchlist.limitReached": "Watchlist je plný. Odeber některé položky nebo upgraduj plán.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Odběr zapnut",
+     "discover.subscriptions.removed": "Odběr zrušen",
+     "discover.subscriptions.addFailed": "Odběr se nepodařilo zapnout",
+diff --git a/locales/de.json b/locales/de.json
+index fae7ee4..b65a66e 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -970,6 +970,11 @@
+     "discover.watchlist.addFailed": "Hinzufügen zur Watchlist fehlgeschlagen",
+     "discover.watchlist.removeFailed": "Entfernen aus der Watchlist fehlgeschlagen",
+     "discover.watchlist.limitReached": "Watchlist ist voll. Entferne Einträge oder rüste deinen Plan auf.",
++    "discover.sort.label": "Sortierung",
++    "discover.sort.default": "Standardreihenfolge",
++    "discover.sort.rating": "IMDb-Bewertung",
++    "discover.watchlist.typeEmpty": "Nichts dieser Art auf deiner Merkliste.",
++    "discover.backToDiscover": "Zurück zu Discover",
+     "discover.subscriptions.added": "Abo aktiviert",
+     "discover.subscriptions.removed": "Abo beendet",
+     "discover.subscriptions.addFailed": "Abo konnte nicht angelegt werden",
+diff --git a/locales/en.json b/locales/en.json
+index dfe4681..2ca2694 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -1099,6 +1099,11 @@
+     "discover.watchlist.addFailed": "Couldn't add to Watchlist",
+     "discover.watchlist.removeFailed": "Couldn't remove from Watchlist",
+     "discover.watchlist.limitReached": "Watchlist is full. Remove some items or upgrade your plan.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Subscribed",
+     "discover.subscriptions.removed": "Unsubscribed",
+     "discover.subscriptions.addFailed": "Couldn't subscribe",
+diff --git a/locales/es.json b/locales/es.json
+index c9d209a..8230f79 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -970,6 +970,11 @@
+     "discover.watchlist.addFailed": "No se pudo añadir a Watchlist",
+     "discover.watchlist.removeFailed": "No se pudo quitar de Watchlist",
+     "discover.watchlist.limitReached": "Watchlist llena. Elimina elementos o mejora tu plan.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Suscripción activada",
+     "discover.subscriptions.removed": "Suscripción cancelada",
+     "discover.subscriptions.addFailed": "No se pudo suscribir",
+diff --git a/locales/fr.json b/locales/fr.json
+index eeaefb4..0c3a37c 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -974,6 +974,11 @@
+     "discover.watchlist.addFailed": "Impossible d'ajouter à la Watchlist",
+     "discover.watchlist.removeFailed": "Impossible de retirer de la Watchlist",
+     "discover.watchlist.limitReached": "Watchlist pleine. Supprimez des éléments ou passez à une offre supérieure.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Abonnement activé",
+     "discover.subscriptions.removed": "Abonnement annulé",
+     "discover.subscriptions.addFailed": "Impossible de s'abonner",
+diff --git a/locales/it.json b/locales/it.json
+index e2c2262..ab57a2c 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -974,6 +974,11 @@
+     "discover.watchlist.addFailed": "Impossibile aggiungere alla Watchlist",
+     "discover.watchlist.removeFailed": "Impossibile rimuovere dalla Watchlist",
+     "discover.watchlist.limitReached": "Watchlist piena. Rimuovi elementi o passa a un piano superiore.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Iscrizione attivata",
+     "discover.subscriptions.removed": "Iscrizione annullata",
+     "discover.subscriptions.addFailed": "Impossibile iscriversi",
+diff --git a/locales/nl.json b/locales/nl.json
+index 5004d62..9de5810 100644
+--- a/locales/nl.json
++++ b/locales/nl.json
+@@ -970,6 +970,11 @@
+     "discover.watchlist.addFailed": "Toevoegen aan Watchlist mislukt",
+     "discover.watchlist.removeFailed": "Verwijderen uit Watchlist mislukt",
+     "discover.watchlist.limitReached": "Watchlist is vol. Verwijder items of upgrade je abonnement.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Geabonneerd",
+     "discover.subscriptions.removed": "Abonnement opgezegd",
+     "discover.subscriptions.addFailed": "Abonneren is niet gelukt",
+diff --git a/locales/pl.json b/locales/pl.json
+index 1e68326..5950381 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -1000,6 +1000,11 @@
+     "discover.watchlist.addFailed": "Nie udało się dodać do Watchlist",
+     "discover.watchlist.removeFailed": "Nie udało się usunąć z Watchlist",
+     "discover.watchlist.limitReached": "Watchlist jest pełna. Usuń pozycje lub zmień plan na wyższy.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Subskrypcja włączona",
+     "discover.subscriptions.removed": "Subskrypcja wyłączona",
+     "discover.subscriptions.addFailed": "Nie udało się zasubskrybować",
+diff --git a/locales/pt.json b/locales/pt.json
+index 4ccb32e..83cf4f3 100644
+--- a/locales/pt.json
++++ b/locales/pt.json
+@@ -974,6 +974,11 @@
+     "discover.watchlist.addFailed": "Não foi possível adicionar à Watchlist",
+     "discover.watchlist.removeFailed": "Não foi possível remover da Watchlist",
+     "discover.watchlist.limitReached": "Watchlist cheia. Remova itens ou faça upgrade do plano.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Assinatura ativada",
+     "discover.subscriptions.removed": "Assinatura cancelada",
+     "discover.subscriptions.addFailed": "Não foi possível assinar",
+diff --git a/locales/ru.json b/locales/ru.json
+index 1fbfe85..749766a 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -1000,6 +1000,11 @@
+     "discover.watchlist.addFailed": "Не удалось добавить в Watchlist",
+     "discover.watchlist.removeFailed": "Не удалось убрать из Watchlist",
+     "discover.watchlist.limitReached": "Watchlist переполнен. Удалите часть позиций или повысьте план.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Подписка оформлена",
+     "discover.subscriptions.removed": "Подписка отключена",
+     "discover.subscriptions.addFailed": "Не удалось подписаться",
+diff --git a/locales/tr.json b/locales/tr.json
+index da92356..252fedf 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -970,6 +970,11 @@
+     "discover.watchlist.addFailed": "Watchlist'e eklenemedi",
+     "discover.watchlist.removeFailed": "Watchlist'ten çıkarılamadı",
+     "discover.watchlist.limitReached": "Watchlist dolu. Bazı öğeleri kaldır ya da paketini yükselt.",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "Abone olundu",
+     "discover.subscriptions.removed": "Abonelik kaldırıldı",
+     "discover.subscriptions.addFailed": "Abone olunamadı",
+diff --git a/locales/zh.json b/locales/zh.json
+index e03fb49..8c301dd 100644
+--- a/locales/zh.json
++++ b/locales/zh.json
+@@ -955,6 +955,11 @@
+     "discover.watchlist.addFailed": "无法加入 Watchlist",
+     "discover.watchlist.removeFailed": "无法从 Watchlist 移除",
+     "discover.watchlist.limitReached": "Watchlist 已满，请移除部分项目或升级套餐。",
++    "discover.sort.label": "Sort",
++    "discover.sort.default": "Default order",
++    "discover.sort.rating": "IMDb rating",
++    "discover.watchlist.typeEmpty": "Nothing of this type on your Watchlist.",
++    "discover.backToDiscover": "Back to Discover",
+     "discover.subscriptions.added": "已订阅",
+     "discover.subscriptions.removed": "已取消订阅",
+     "discover.subscriptions.addFailed": "无法订阅",
+diff --git a/models/movie_watchlist.go b/models/movie_watchlist.go
+index e727847..204f1db 100644
+--- a/models/movie_watchlist.go
++++ b/models/movie_watchlist.go
+@@ -126,23 +126,27 @@ func FilterMovieWatchlistVideoIDs(ctx context.Context, db *pg.DB, userID uuid.UU
+ }
+ 
+ // ListMovieWatchlistItems returns the user's watchlist with metadata joined,
+-// ready for the grid. Items whose metadata isn't (yet) in our cache are
+-// skipped — the client can't render a useful card without at least a title.
+-// In practice this is rare because the handler triggers enrichment on add.
++// ready for the grid. Every row is listed: one whose metadata isn't (yet) in
++// our cache comes with an empty title and poster, and the client fills the
++// card from Cinemeta (lib/discover/watchlistClient.js). hyperconfig
++// (web-ui-discover.patch): upstream skipped them (an inner join), so on an
++// instance without TMDB/OMDB keys -- no metadata row ever -- the Watchlist
++// badge counted every row (ListMovieWatchlistVideoIDs, no join) while the
++// list itself was empty.
+ func ListMovieWatchlistItems(ctx context.Context, db *pg.DB, userID uuid.UUID) ([]WatchlistItem, error) {
+ 	var out []WatchlistItem
+ 	_, err := db.QueryContext(ctx, &out, `
+ 		SELECT
+ 			mw.video_id,
+ 			'movie'::text  AS type,
+-			mmd.title,
++			coalesce(mmd.title, '') AS title,
+ 			mmd.year,
+-			mmd.poster_url,
++			coalesce(mmd.poster_url, '') AS poster_url,
+ 			mmd.rating,
+ 			mw.source,
+ 			extract(epoch FROM mw.created_at)::bigint AS created_at
+ 		FROM movie_watchlist mw
+-		JOIN movie_metadata mmd ON mmd.video_id = mw.video_id
++		LEFT JOIN movie_metadata mmd ON mmd.video_id = mw.video_id
+ 		WHERE mw.user_id = ?
+ 		ORDER BY mw.created_at DESC
+ 	`, userID)
+diff --git a/models/series_watchlist.go b/models/series_watchlist.go
+index d0eb877..b500616 100644
+--- a/models/series_watchlist.go
++++ b/models/series_watchlist.go
+@@ -95,20 +95,21 @@ func FilterSeriesWatchlistVideoIDs(ctx context.Context, db *pg.DB, userID uuid.U
+ 	return out, nil
+ }
+ 
++// ListSeriesWatchlistItems: as ListMovieWatchlistItems, every row listed.
+ func ListSeriesWatchlistItems(ctx context.Context, db *pg.DB, userID uuid.UUID) ([]WatchlistItem, error) {
+ 	var out []WatchlistItem
+ 	_, err := db.QueryContext(ctx, &out, `
+ 		SELECT
+ 			sw.video_id,
+ 			'series'::text AS type,
+-			smd.title,
++			coalesce(smd.title, '') AS title,
+ 			smd.year,
+-			smd.poster_url,
++			coalesce(smd.poster_url, '') AS poster_url,
+ 			smd.rating,
+ 			sw.source,
+ 			extract(epoch FROM sw.created_at)::bigint AS created_at
+ 		FROM series_watchlist sw
+-		JOIN series_metadata smd ON smd.video_id = sw.video_id
++		LEFT JOIN series_metadata smd ON smd.video_id = sw.video_id
+ 		WHERE sw.user_id = ?
+ 		ORDER BY sw.created_at DESC
+ 	`, userID)

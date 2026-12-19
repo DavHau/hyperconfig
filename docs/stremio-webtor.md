@@ -100,6 +100,21 @@ opens a torrent Webtor already has, and is a 404 for a hash it has never
 seen (that is why a bare-hash URL fails while Sintel, added before, opens).
 Use the paste box or the `/magnet:?...` form for a new torrent.
 
+Discover's own fixes (`web-ui-discover.patch`, its JS bundle mounted over
+the image's): the **Watchlist** lists every saved title, named and rated
+from Cinemeta (upstream's list needed TMDB/OMDB metadata this instance
+has no keys for: the badge counted the titles, the list stayed empty); a
+type tab without saved titles says so. **Sort** "IMDb rating" (Cinemeta's
+imdbRating, unrated last; it orders the titles loaded so far and re-sorts
+with each "Load more") for catalogs, search and the Watchlist, kept in
+the URL as `?sort=rating`. **Back** stays in Discover: tab, filters, search,
+the series, its season and episode are each a history entry under
+`/discover` (entering through the logo's `/` used to write them under `/`,
+and Back then fell out to the old front page); a torrent page opened from a
+stream list has "‹ Back to Discover" to the exact view, also after Save to
+Vault. Tested in headless Chromium in `checks.webtor-native`
+(`modules/nixos/webtor/discover-browser-test.py`).
+
 ## Limits
 
 - **One shared library:** without Webtor's own accounts, every pocket-id

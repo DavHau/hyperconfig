@@ -301,6 +301,9 @@
               webtor = pkgs.callPackage ./pkgs/webtor { };
             in
             pkgs.linkFarm "webtor-packages" (nixpkgs.lib.filterAttrs (_: nixpkgs.lib.isDerivation) webtor);
+          # Discover's JS (modules/nixos/webtor/web-ui-discover.patch) and
+          # upstream's own JS tests, on the patched web-ui tree
+          webtor-web-ui-js = (nixpkgs.legacyPackages.x86_64-linux.callPackage ./pkgs/webtor { }).web-ui.tests.npm;
           # The podman Webtor in a VM: the database in its own dataset, a
           # restart stops postgres cleanly and answers 200 within 60 s.
           webtor-restart = import ./modules/nixos/webtor/restart-test.nix {

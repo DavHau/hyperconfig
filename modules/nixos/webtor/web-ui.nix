@@ -32,6 +32,19 @@
 #   - WEBTOR_EXTERNAL_AUTH=true: an instance without an administrator
 #     password is not flagged "open" (no "set a password" banner on every
 #     page): pocket-id gates access in front. The auto-admin stays.
+#   - ./web-ui-discover.patch, Discover (its JS bundle too: pkgs/webtor's
+#     web-ui assets build applies these patches, and ./default.nix mounts it
+#     over the image's): the Watchlist lists every saved title (upstream's
+#     list inner-joined TMDB/OMDB metadata this instance never has, so its
+#     badge counted every saved title and the list stayed empty), cards without metadata
+#     filled from Cinemeta, a type tab without titles says so; an "IMDb
+#     rating" sort for catalogs, search and the watchlist (?sort=rating);
+#     Back stays in Discover: its URLs are always /discover (one reached via
+#     the logo's redirected "/" wrote "/?id=..." and Back left for the old
+#     front page), an async link records where its redirect landed, closing
+#     a title pushes instead of replacing, and a torrent page opened from
+#     Discover has "‹ Back to Discover" to the exact view (lib/discoverReturn.js);
+#     its JS tests (npm test, upstream's and ours) are checks.webtor-web-ui-js.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -65,6 +78,7 @@ buildGoModule (finalAttrs: {
   patches = [
     ./web-ui-resolve.patch
     ./web-ui-vault-catalog.patch
+    ./web-ui-discover.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";

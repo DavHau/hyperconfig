@@ -87,6 +87,12 @@ let
     pname = "webtor-web-ui-assets";
     inherit (webUiBin) version;
     src = webUiSrc;
+    # the web-ui build's patches (Discover's JS and the locales:
+    # web-ui-discover.patch). Its JS tests are `passthru.tests.npm`
+    # (checks.webtor-web-ui-js), not this build's check: som deploys this
+    # derivation, and upstream has timing-sensitive tests that fail under
+    # load (20-30 ms windows in its player tests).
+    inherit (webUiBin) patches;
     npmDepsHash = "sha256-nBUnElng7lREW3KcSfwU9eI6jvraNf+WXse9FKRAyhQ=";
     npmBuildScript = "build";
     installPhase = ''
@@ -171,6 +177,18 @@ lib.recurseIntoAttrs rec {
     passthru = {
       unwrapped = webUiBin;
       assets = webUiAssets;
+      # the patched tree's JS tests (package.json's `npm test`), checks.webtor-web-ui-js
+      tests.npm = webUiAssets.overrideAttrs {
+        pname = "webtor-web-ui-js-tests";
+        doCheck = true;
+        # upstream's player tests have 20-30 ms timing windows: run on a
+        # quiet builder (they fail while VM tests load it)
+        checkPhase = ''
+          runHook preCheck
+          npm test
+          runHook postCheck
+        '';
+      };
     };
     meta.mainProgram = "web-ui";
   } ''
