@@ -100,10 +100,20 @@ in
     security.tpm2.enable = true;
 
     # Access to /dev/tpmrm0 requires tss group membership. This module is shared
-    # across laptops whose primary interactive user differs (grmpf on amy, dave
-    # on vit), so grant every normal user rather than hardcoding one.
+    # across machines whose primary interactive user differs (grmpf on amy,
+    # dave on som/vit), so grant Dave's own accounts: the normal users in
+    # wheel. Not every normal user: on som and vit those include every tenant
+    # (spaces slots, ssh logins), and tss drives the TPM's owner hierarchy,
+    # which has no password here: evict persistent objects, extend PCRs,
+    # write NV, trip the dictionary-attack lockout that guards Dave's
+    # PIN-protected keys (security-audit 2026-12-20). The spaces'
+    # guests get the TPM through a per-uid ACL instead (./spaces/host.nix);
+    # ssh-tpm-agent opens the TPM lazily, in its key callback (0.9.0
+    # cmd/ssh-tpm-agent/main.go), so tenants' agents should keep proxying
+    # their plain keys without it.
     users.groups.${config.security.tpm2.tssGroup}.members =
-      builtins.attrNames (lib.filterAttrs (_: u: u.isNormalUser) config.users.users);
+      builtins.attrNames (lib.filterAttrs
+        (_: u: u.isNormalUser && lib.elem "wheel" u.extraGroups) config.users.users);
 
     environment.systemPackages = [ sshTpmAgent ];
 
