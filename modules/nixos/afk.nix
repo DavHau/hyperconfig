@@ -60,6 +60,8 @@ let
   # at edited copies. afk's own default stays visible in its source.
   afkPkgs = inputs.afk.packages.${pkgs.stdenv.hostPlatform.system};
   afkUpstream = afkPkgs.afk;
+  afkGit = inputs.afk.inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system}.git;
+  swapGit = lib.versionOlder afkGit.version pkgs.git.version;
   # afk's omp plus our patches (./afk-omp-patches, the header of each says
   # why), their omp unit tests run at build. afk's wrapper execs its omp by
   # store path: the copy below points it (and lib/omp) at this one.
@@ -90,6 +92,7 @@ let
         nativeBuildInputs = [ pkgs.yq-go ];
         inherit (afkUpstream) meta;
         passthru = afkUpstream.passthru or { };
+        disallowedRequisites = lib.optional swapGit afkGit;
       }
       ''
         cp -a ${afkUpstream} $out
@@ -126,6 +129,14 @@ let
         done
         ! grep -rq '${afkPkgs.omp-patched}' $out || { echo "afk: unpatched omp left in $out" >&2; exit 1; }
         ! find $out -lname '${afkPkgs.omp-patched}*' | grep -q . || { echo "afk: link to the unpatched omp left" >&2; exit 1; }
+        # Use our git instead of the one afk's own (older) nixpkgs puts first
+        # on PATH: as of 2026-12 that is 2.56.0, hit by CVE-2026-111760
+        # (submodule gitfile symlink -> hooks run on `clone
+        # --recurse-submodules`; fixed 2.56.1). Only while ours is newer.
+        ${lib.optionalString swapGit ''
+          grep -q '${afkGit}/bin' $out/bin/afk || { echo "afk: wrapper does not put ${afkGit} on PATH" >&2; exit 1; }
+          substituteInPlace $out/bin/afk --replace-fail '${afkGit}/bin' '${pkgs.git}/bin'
+        ''}
       '';
 in
 {
