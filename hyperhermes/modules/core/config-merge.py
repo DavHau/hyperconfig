@@ -2,7 +2,11 @@
 
 usage: config-merge.py SETTINGS.json HOME_CONFIG [PROFILE_CONFIG...]
 
-Run as the agent before every gateway start (./agents.nix, preStart). The
+Run as the agent before every gateway start (./agents.nix, preStart), and
+with HOME_CONFIG "-" (profiles only) whenever profiles/ changes
+(hermes-profile-env-<agent>): a profile created while the gateway runs got
+none of the Nix settings (no hyperhermes plugins, skills or tool settings)
+until the next restart. The
 merge is upstream's (hermes-agent nix/configMergeScript.nix, same YAML
 settings): a deep merge where the Nix keys win and every key the owner or
 the dashboard added stays. HOME_CONFIG is created when missing; a
@@ -125,6 +129,9 @@ def main():
         nix = json.load(f)
     failed = False
     for i, path in enumerate(sys.argv[2:]):
+        # "-" as HOME_CONFIG: profiles only (hermes-profile-env-<agent>, while the gateway runs)
+        if i == 0 and path == "-":
+            continue
         try:
             merge_one(nix, path, create=(i == 0))
         except Exception as e:

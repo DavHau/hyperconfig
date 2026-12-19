@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import hmac
 import html
+import json
 import os
 import re
 import socket
@@ -36,6 +37,7 @@ import common  # noqa: E402
 
 MAX_BODY = 16 * 1024
 MAX_FIELD = 512
+MAX_SECRET = 8 * 1024  # a secret's one field: an API token, a key file's text
 IDLE_EXIT = 600
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; "
        "base-uri 'none'")
@@ -143,6 +145,41 @@ def _address(form: dict) -> dict:
 VALIDATE = {"payment": _payment, "login": _login, "address": _address}
 
 
+def _store_secret(req: dict, value: str) -> str:
+    """A generic secret into the agent's vault broker (../core/vault_secrets.py), with the uses the
+    owner saw on this page. This process can add it but never read it back."""
+    from agent.vault_store import VaultError, _broker_call, broker_socket_path
+
+    home = _home_of(req)
+    try:
+        path = broker_socket_path()
+    except VaultError as exc:
+        raise Invalid(str(exc)) from None
+    if not path:
+        raise Invalid("This host keeps no vault broker for this agent.")
+    uses = req.get("secret") or {}
+    try:
+        meta = _broker_call(path, "secret_put", home=str(home), name=req["label"], value=value,
+                            description=req.get("reason") or "", hosts=list(uses.get("hosts") or []),
+                            exec=bool(uses.get("exec")), via="link")
+    except VaultError as exc:
+        raise Invalid(str(exc)) from None
+    return str((meta or {}).get("name") or req["label"])
+
+
+def _secret_uses(req: dict) -> str:
+    e = html.escape
+    uses = req.get("secret") or {}
+    hosts = [f"<b>{e(h)}</b>" for h in uses.get("hosts") or []]
+    parts = []
+    if hosts:
+        parts.append("sent only to " + ", ".join(hosts) + " (in a request the agent makes, without seeing it)")
+    if uses.get("exec"):
+        parts.append('<span class="warn">also given to commands the agent runs</span> (a program it writes '
+                     "could read it)")
+    return "; ".join(parts)
+
+
 def _home_of(req: dict) -> Path:
     """The vault's home: the agent's own, or one of its profiles. Nothing else."""
     root = Path(os.environ["HERMES_HOME"]).resolve()
@@ -197,6 +234,18 @@ def _site_row(req: dict) -> tuple[str, str]:
 
 def _summary(req: dict) -> str:
     e = html.escape
+    if req["kind"] == common.SECRET:
+        try:  # what the store will use (resolved), so the page shows where it really goes
+            home = _home_of(req)
+        except Invalid:
+            home = Path("/")
+        profile = home.name if home.parent.name == "profiles" else "main"
+        rows = [("What", "a secret (API key, token)"), ("Name", f"<b>{e(req['label'])}</b>"),
+                ("Agent's description", f"<i>{e(req.get('reason') or '')}</i>"), ("Used", _secret_uses(req)),
+                ("Profile", e(profile)),
+                ("Link expires", time.strftime("%H:%M %Z", time.localtime(float(req["expires"]))))]
+        return ('<div class="box"><table>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows)
+                + "</table></div>")
     rows = [("What", KIND_NAMES[req["kind"]]), ("Label", e(req["label"])),
             _site_row(req),
             ("Link expires", time.strftime("%H:%M %Z", time.localtime(float(req["expires"]))))]
@@ -205,8 +254,41 @@ def _summary(req: dict) -> str:
     return '<div class="box"><table>' + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table></div>"
 
 
+def _shown(req: dict) -> str:
+    """A digest of what the secret page shows the owner (name, description, hosts, exec). The form
+    carries it and the submit must match: the request file is the agent's, and an agent that
+    rewrote it between the owner's look and the submit would otherwise widen where the value goes."""
+    import hashlib
+    uses = req.get("secret") or {}
+    blob = json.dumps([req.get("label"), req.get("reason"), sorted(uses.get("hosts") or []), bool(uses.get("exec")),
+                       str(req.get("hermes_home") or "")])
+    return hashlib.sha256(blob.encode()).hexdigest()[:32]
+
+
+def _secret_form(req: dict, error: str = "") -> bytes:
+    e = html.escape
+    parts = ["<h1>Give your agent a secret</h1>",
+             "<p>Your agent asked for this. What you enter goes straight into its vault: the agent never "
+             "sees it, not in the chat, not in a file. It can only use it as described below. Only continue "
+             "if you expected this request.</p>", _summary(req)]
+    if error:
+        parts.append(f'<p class="warn"><b>{e(error)}</b> Nothing was saved.</p>')
+    parts.append('<form method="post" autocomplete="off">'
+                 f'<input type="hidden" name="token" value="{e(req["token"])}">'
+                 f'<input type="hidden" name="shown" value="{_shown(req)}">'
+                 '<label for="value">The secret</label>'
+                 f'<input id="value" name="value" type="password" autocomplete="off" maxlength="{MAX_SECRET}" '
+                 'autocapitalize="none" spellcheck="false" required>'
+                 '<button type="submit">Save to vault</button></form>'
+                 '<p class="muted">You can see, rename and delete your agents\' secrets on your vault page. '
+                 "If this page was open for long, reload it first: an expired sign-in drops what you typed.</p>")
+    return _page("Give a secret", "".join(parts))
+
+
 def _form(req: dict, error: str = "") -> bytes:
     e = html.escape
+    if req["kind"] == common.SECRET:
+        return _secret_form(req, error)
     parts = [f"<h1>Add {KIND_NAMES[req['kind']]} to your agent's vault</h1>",
              "<p>Your agent asked for this. What you enter goes straight into its encrypted vault: the "
              "agent never sees the values, it can only fill them into "
@@ -338,10 +420,21 @@ class Handler(BaseHTTPRequestHandler):
             self._attempt(req, "This form is stale: reload the page.")
             return
         try:
-            if any(len(v) > MAX_FIELD for v in form.values()):
-                raise Invalid("A field is too long.")
-            label = common.one_line(form.get("label", ""), common.MAX_LABEL, "The name") or req["label"]
-            secret = VALIDATE[req["kind"]](form)
+            if req["kind"] == common.SECRET:
+                if set(form) - {"token", "value", "shown"} or len(form.get("value", "")) > MAX_SECRET:
+                    raise Invalid("Unexpected or too long field.")
+                if not hmac.compare_digest(form.get("shown", "").encode(), _shown(req).encode()):
+                    raise Invalid("This request changed since the page was opened: reload it and check it again.")
+                value = form.get("value", "").strip("\r\n")
+                if not value.strip():
+                    raise Invalid("Enter the secret.")
+                label, secret = req["label"], {"value": value}
+                del value
+            else:
+                if any(len(v) > MAX_FIELD for v in form.values()):
+                    raise Invalid("A field is too long.")
+                label = common.one_line(form.get("label", ""), common.MAX_LABEL, "The name") or req["label"]
+                secret = VALIDATE[req["kind"]](form)
         except (Invalid, common.RequestError) as exc:
             self._attempt(req, str(exc))
             return
@@ -350,7 +443,8 @@ class Handler(BaseHTTPRequestHandler):
         req["state"] = "saving"
         common.save(req)
         try:
-            req["item_id"] = _store(req, label, secret)
+            req["item_id"] = (_store_secret(req, secret["value"]) if req["kind"] == common.SECRET
+                              else _store(req, label, secret))
             req["state"], req["error"] = "done", ""
         except Exception as exc:  # never stuck in saving; the vault's own errors carry no values
             req["state"] = "error"

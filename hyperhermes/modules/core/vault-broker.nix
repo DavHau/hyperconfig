@@ -79,6 +79,7 @@ let
     fileset = lib.fileset.unions [
       ./vault-broker.py
       ./vault_items.py
+      ./vault_secrets.py
       ./vault-cli.py
       ./vault-preapprove-cli.py
     ];

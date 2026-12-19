@@ -759,6 +759,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/vault-migrate.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault-preapprove-cli.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_items.py — - <- hyperhermes/modules/core/vault-broker.nix
+- hyperhermes/modules/core/vault_secrets.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/software/SKILL.md — Get a program or library this host lacks, without root. Use whenever a command is not found, a task needs a tool, compil <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/flake-registry.nix — The global flake registry (NixOS/flake-registry) as a store file, for nix.settings.flake-registry: <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/nix-index-db.nix — nix-index's prebuilt database of nixpkgs (nix-community/nix-index-database, a weekly release), the full one: <- hyperhermes/modules/core/software.nix
@@ -795,6 +796,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/vault-request/service.py — - <- hyperhermes/modules/vault-request/default.nix
 - hyperhermes/modules/vault-request/plugin/__init__.py — - <- hyperhermes/modules/vault-request/default.nix
 - hyperhermes/modules/vault-request/plugin/common.py — - <- hyperhermes/modules/vault-request/default.nix
+- hyperhermes/modules/vault-request/plugin/secret_tools.py — - <- hyperhermes/modules/vault-request/default.nix
+- hyperhermes/modules/vault-request/secret-skill/SKILL.md — "Use when a user gives or you need an API key, token, password, credential or secret. Masked field or link; never in cha <- hyperhermes/modules/vault-request/default.nix
 - hyperhermes/modules/vault-request/skill/SKILL.md — "Use when a task needs a card, login or address the vault lacks, or the user asks where their stored logins are. One-tim <- hyperhermes/modules/vault-request/default.nix
 - hyperhermes/modules/wallet/default.nix — One shared Bitcoin/Lightning wallet for the agents that opt in (services.hyperhermes.agents.<name>.wallet.enable):
 - hyperhermes/modules/wallet/phoenixd.nix — phoenixd 0.9.3 segfaults in ld.so (dl_main) before main: <- hyperhermes/modules/wallet/default.nix

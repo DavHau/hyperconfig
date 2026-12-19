@@ -17,6 +17,13 @@ Who may do what (SO_PEERCRED, checked on every request, never the socket's mode)
     card fill's confirmation): only the fill's process, like resolve_secret; matched and used up here
     (agent/vault_preapproval.py), never created or listed through this socket.
   - no operation returns the key or exports the store.
+  - generic secrets (./vault_secrets.py: an API key, a token; name, description, the hosts it may
+    be sent to, whether a command may get it): secret_put, secret_list, secret_remove for any
+    process of the agent (a put replaces value and uses together, so nobody widens where an
+    existing value may go without entering the value again); secret_resolve only for the fill
+    processes above, and only for a use the record allows (an https request to one of its hosts,
+    or a command's environment when exec is allowed), capped per hour, every one logged; root's
+    secret_import (moving a hand-kept token in). The owner page lists, renames and removes them.
   - owner_list, owner_reveal, owner_remove (the owner's vault page, ../vault-request/owner.py):
     only the main process of BROKER_OWNER_UNIT (a unit of its own with a dynamic uid, behind the
     front door's sign-in), checked and pinned like a fill. Never any process of the agent. The
@@ -58,6 +65,8 @@ OWNER_UNIT = os.environ.get("BROKER_OWNER_UNIT", "").strip()
 SYSTEMCTL = os.environ.get("BROKER_SYSTEMCTL", "systemctl")
 LIMITS = {"login": int(os.environ.get("BROKER_LOGIN_RESOLVES_PER_HOUR", "60")),
           "card": int(os.environ.get("BROKER_CARD_RESOLVES_PER_HOUR", "30")),
+          # an API token is used per request: a script paging through statements makes hundreds
+          "secret": int(os.environ.get("BROKER_SECRET_RESOLVES_PER_HOUR", "600")),
           "owner": int(os.environ.get("BROKER_OWNER_REVEALS_PER_HOUR", "30"))}
 MAX_REQUEST = 64 * 1024
 MAX_IMPORT = 8 * 1024 * 1024  # root's migration request
@@ -77,6 +86,7 @@ from agent.vault_store import VaultError, VaultStore  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vault_items  # noqa: E402
+import vault_secrets  # noqa: E402
 from agent import vault_preapproval  # noqa: E402  (hermes-vault-owner-preapproval.patch)
 
 
@@ -207,6 +217,90 @@ def owner_store(key: object) -> tuple[str, VaultStore]:
     return key, VaultStore(base_dir=STATE / key / "vault", direct=True)
 
 
+def secrets_of(key: str) -> vault_secrets.SecretStore:
+    return vault_secrets.SecretStore(STATE / key / "secrets")
+
+
+def _put_origin(conn: socket.socket, pid: int, claimed: str) -> str:
+    """Who entered a secret, as far as the broker can tell (the audit trail, the owner page): "chat"
+    only from the gateway/dashboard main process, "link" only from the vault-request page's unit;
+    any other process of the agent is "agent", whatever it claims."""
+    units = {"chat": [f"hermes-agent-{AGENT}.service", f"hermes-dashboard-{AGENT}.service"],
+             "link": [f"hermes-vault-request-{AGENT}.service"]}
+    if claimed in units:
+        try:
+            main_process_of(conn, pid, units[claimed], "")
+            return claimed
+        except Refused:
+            pass
+    return "agent"
+
+
+def handle_secret(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
+    """Generic secrets (./vault_secrets.py). The caller's uid is checked by handle() first."""
+    op = req["op"]
+    if op == "secret_import":  # root names the store: the agent's home or one of its profiles (by name)
+        key = str(req.get("store") or "")
+        if key != "home" and not (key.startswith("profiles/") and PROFILE_RE.match(key.split("/", 1)[1])):
+            raise Refused("store: home or profiles/<name>")
+    else:
+        key = home_key(str(req.get("home") or ""))
+    store = secrets_of(key)
+    if op in ("secret_put", "secret_import"):
+        via = "import" if op == "secret_import" else _put_origin(conn, pid, str(req.get("via") or ""))
+        meta = store.put(str(req.get("name") or ""), req.get("value"), str(req.get("description") or ""),
+                         vault_secrets.check_hosts(req.get("hosts")), bool(req.get("exec")), via)
+        log(f"secret-put {vault_secrets.check_name(meta['name'])} home={key} hosts="
+            f"{vault_items.safe(','.join(meta['hosts']) or '-')} exec={int(meta['exec'])} "
+            f"via={vault_items.safe(meta['via'])} pid={pid} uid={uid}", 5)
+        return meta
+    if op == "secret_list":
+        return store.list()
+    if op == "secret_remove":
+        name = vault_secrets.check_name(req.get("name"))
+        removed = store.remove(name)
+        log(f"secret-remove {name} home={key} pid={pid} removed={removed}", 5)
+        return removed
+    # secret_resolve: the value, into the gateway's own request or command only
+    name = vault_secrets.check_name(req.get("name"))
+    use = str(req.get("use") or "")
+    host = str(req.get("host") or "").lower()
+    try:
+        # only the agent's own gateway or dashboard: not the browser-fill helpers (BROKER_FILL_UNITS)
+        unit = main_process_of(conn, pid, [f"hermes-agent-{AGENT}.service", f"hermes-dashboard-{AGENT}.service"],
+                               "secrets go only to the agent's gateway or dashboard process")
+    except Refused:
+        global _refusal_logged
+        if time.monotonic() - _refusal_logged > 10:
+            _refusal_logged = time.monotonic()
+            log(f"REFUSED secret-resolve {name} home={key} pid={pid} (not the gateway or dashboard)", 4)
+        raise
+    take_resolve("secret", "secret")
+    try:
+        value, meta = store.resolve(name, use, host)
+    except vault_secrets.SecretError as exc:
+        log(f"REFUSED secret-resolve {name} use={vault_items.safe(use)} host={vault_items.safe(host or '-')} "
+            f"home={key} unit={unit}: {vault_items.safe(str(exc)[:60])}", 4)
+        raise
+    log(f"secret-resolve {name} use={vault_items.safe(use)} host={vault_items.safe(host or '-')} home={key} "
+        f"unit={unit} uses={meta.get('uses')}")
+    return {"value": value, "meta": meta}
+
+
+def owner_secrets() -> list[dict]:
+    out = []
+    for key in vault_items.store_keys(STATE, "secrets"):
+        try:
+            secrets = secrets_of(key).list()
+        except (vault_secrets.SecretError, ValueError, OSError):
+            log(f"owner-list secrets store={key}: could not be read", 4)
+            out.append({"store": key, "title": vault_items.store_title(key), "error": "could not be read"})
+            continue
+        out.append({"store": key, "title": vault_items.store_title(key),
+                    "secrets": [vault_items.secret_view(s) for s in secrets]})
+    return out
+
+
 def owner_record(store: VaultStore, item_id: str) -> dict:
     with store._locked():
         rec = next((r for r in store._read_all() if r.get("id") == item_id), None)
@@ -240,6 +334,20 @@ def handle_owner(conn: socket.socket, req: dict, pid: int) -> object:
                     meta.to_dict() | {"identifier_type": meta.identifier_type}, r))
             out.append(entry)
         return out
+    if op == "owner_secrets":
+        return owner_secrets()
+    if op in ("owner_secret_rename", "owner_secret_remove"):
+        key = str(req.get("store") or "")
+        if not vault_items.STORE_RE.match(key) or key not in vault_items.store_keys(STATE, "secrets"):
+            raise Refused("no such vault")
+        name = vault_secrets.check_name(req.get("name"))
+        if op == "owner_secret_remove":
+            removed = secrets_of(key).remove(name)
+            log(vault_items.audit_line("secret-delete", name, "secret", key, account, "page") + f" removed={removed}", 5)
+            return removed
+        meta = secrets_of(key).rename(name, str(req.get("new_name") or ""))
+        log(vault_items.audit_line("secret-rename", name, "secret", key, account, "page") + f" to={meta['name']}", 5)
+        return vault_items.secret_view(meta)
     key, store = owner_store(req.get("store"))
     item_id = str(req.get("item_id", ""))
     rec = owner_record(store, item_id)
@@ -264,7 +372,10 @@ def handle(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
     if uid == 0 and op == "import":
         key, store = store_for(str(req.get("home") or ""))
         return import_items(key, store, req.get("items"))
-    if op in ("owner_list", "owner_reveal", "owner_remove"):
+    if uid == 0 and op == "secret_import":
+        return handle_secret(conn, req, pid, uid)
+    if op in ("owner_list", "owner_reveal", "owner_remove", "owner_secrets", "owner_secret_rename",
+              "owner_secret_remove"):
         try:
             if not OWNER_UNIT or uid in (AGENT_UID, 0):
                 raise Refused("only the owner's vault page may do this")
@@ -277,6 +388,8 @@ def handle(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
             raise
     if uid != AGENT_UID:
         raise Refused("this vault belongs to another account")
+    if op in ("secret_put", "secret_list", "secret_remove", "secret_resolve"):
+        return handle_secret(conn, req, pid, uid)
     key, store = store_for(str(req.get("home") or ""))
     if op == "list_items":
         return [m.to_dict() | {"identifier_type": m.identifier_type} for m in store.list_items()]
@@ -380,7 +493,7 @@ def serve_one(conn: socket.socket, slots: threading.Semaphore) -> None:
         reply = {"ok": True, "result": handle(conn, req, pid, uid)}
     except (Refused, TimeoutError) as exc:
         reply = {"ok": False, "error": str(exc) or "request too slow"}
-    except VaultError as exc:
+    except (VaultError, vault_secrets.SecretError) as exc:
         reply = {"ok": False, "error": str(exc)[:300]}
     except Exception as exc:  # never a value: log the type only
         log(f"error {type(exc).__name__}", 3)

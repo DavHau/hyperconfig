@@ -230,6 +230,8 @@
         # agent's vault, and the refusals (reuse, cross-site, another
         # agent's owner).
         vault-request = import ./checks/vault-request { inherit pkgs self hermesPackage; };
+        # Generic secrets: masked field and link in, http/exec use, refusals, no trace.
+        secret-request = import ./checks/secret-request { inherit pkgs self hermesPackage; };
         # A Zulip bot agent against a fake Zulip: one reply per allowed
         # mention or DM, strangers ignored, the allowlist across a restart.
         zulip = import ./checks/zulip { inherit pkgs self; };
@@ -280,6 +282,8 @@
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };
+        # The masked secret prompt's answer to a bound caller, not the .env.
+        secret-capture-sink = import ./checks/secret-capture-sink { inherit pkgs hermesPackage hermes-agent; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: restart durability (restart-safe background jobs, subagent

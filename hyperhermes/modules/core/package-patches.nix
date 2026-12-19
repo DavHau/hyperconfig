@@ -133,5 +133,9 @@
     # the unit's ExecStop writes (./agents.nix, shutdownStopBudget), via
     # the launchd exit-budget path; a deploy restart drains as before.
     ./patches/hermes-system-shutdown-bounded-stop.patch
+    # The masked `secret` prompt's answer goes to a bound caller (the
+    # vault-request plugin's secret_request, ../vault-request) instead of
+    # the profile .env. Touches only save_env_value_secure.
+    ./patches/hermes-secret-capture-sink.patch
   ];
 }

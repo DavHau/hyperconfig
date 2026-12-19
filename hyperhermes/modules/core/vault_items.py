@@ -16,10 +16,11 @@ STORE_RE = re.compile(r"^(?:home|profiles/[a-z0-9][a-z0-9_-]{0,63}|other/[0-9a-f
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,64}$")
 
 
-def store_keys(state: Path) -> list[str]:
-    """The stores the broker holds, in a stable order (no links followed)."""
+def store_keys(state: Path, sub: str = "vault") -> list[str]:
+    """The stores the broker holds, in a stable order (no links followed). `sub`: "vault" (hermes'
+    items) or "secrets" (./vault_secrets.py)."""
     keys = []
-    if (state / "home" / "vault").is_dir() and not (state / "home").is_symlink():
+    if (state / "home" / sub).is_dir() and not (state / "home").is_symlink():
         keys.append("home")
     for parent in ("profiles", "other"):
         d = state / parent
@@ -27,7 +28,7 @@ def store_keys(state: Path) -> list[str]:
             continue
         for p in sorted(d.iterdir()):
             key = f"{parent}/{p.name}"
-            if STORE_RE.match(key) and not p.is_symlink() and (p / "vault").is_dir():
+            if STORE_RE.match(key) and not p.is_symlink() and (p / sub).is_dir():
                 keys.append(key)
     return keys
 
@@ -81,6 +82,17 @@ def owner_view(meta: dict, record: dict) -> dict:
     if meta.get("kind") == "payment":
         number = str((record.get("secret") or {}).get("card_number") or "")
         out["brand"], out["last4"] = card_brand(number), last4(number)
+    return out
+
+
+def secret_view(meta: dict) -> dict:
+    """A generic secret (./vault_secrets.py) as its owner's list shows it: never the value."""
+    out = {k: printable(meta[k]) for k in ("name", "description", "via") if meta.get(k) is not None}
+    out["hosts"] = [printable(h, 260) for h in (meta.get("hosts") or [])][:8]
+    out["exec"] = bool(meta.get("exec"))
+    for k in ("created", "updated", "last_used", "uses"):
+        if isinstance(meta.get(k), int):
+            out[k] = meta[k]
     return out
 
 

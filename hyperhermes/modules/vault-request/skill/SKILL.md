@@ -29,9 +29,9 @@ works in every chat (Telegram, WhatsApp, the dashboard).
   desktop app / TUI).
 - A form needs a shipping or billing address and the vault has none.
 
-Not for anything else: API keys, one-time codes (use `browser_vault
-action=enter_code`), or values the user is happy to type into the site
-themselves.
+Not for anything else: API keys, tokens and other secrets go through `secret_request` (the
+`secret-request` skill); one-time codes use `browser_vault action=enter_code`; values the user is
+happy to type into the site themselves need nothing.
 
 ## How
 

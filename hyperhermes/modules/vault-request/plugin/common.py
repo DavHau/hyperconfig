@@ -24,6 +24,9 @@ import unicodedata
 from pathlib import Path
 
 KINDS = ("payment", "login", "address")
+# A generic secret (an API key, a token): not a vault item, held by the broker's secrets store
+# (../../core/vault_secrets.py) and asked for by secret_request (./secret_tools.py), never by vault_request.
+SECRET = "secret"
 TTL = 30 * 60
 # A pending or expired (never used) request may be renewed: the same link for another TTL, at most
 # this long after it was created.
@@ -147,12 +150,26 @@ def _clean_origin(origin: str, normalize_origin, VaultError) -> str:
     return f"{scheme}://{host}{colon}{port}"
 
 
-def create(kind: str, label: str, origin: str, reason: str, hermes_home: str) -> dict:
+def create(kind: str, label: str, origin: str, reason: str, hermes_home: str, secret: dict | None = None) -> dict:
     """A new pending request (no secrets in it). Raises RequestError. ``origin``: a login's exact site
-    (required); for a card or address optional, a hint (they fill on any site, each fill confirmed)."""
+    (required); for a card or address optional, a hint (they fill on any site, each fill confirmed).
+    ``kind`` SECRET: ``label`` is the secret's name, ``reason`` its description, ``secret`` its uses
+    ({"hosts": [...], "exec": bool}), shown to the owner and bound to the value by the page."""
     from agent.vault_store import VaultError, normalize_origin
 
-    if kind not in KINDS:
+    uses = None
+    if kind == SECRET:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", str(label or "")):
+            raise RequestError("name: 2-63 characters of a-z, 0-9 and '-'")
+        hosts = [str(h) for h in (secret or {}).get("hosts") or []]
+        if len(hosts) > 8 or any(not re.fullmatch(r"[a-z0-9.-]{1,253}(?::\d{1,5})?", h) or "." not in h
+                                 for h in hosts):
+            raise RequestError("hosts: up to 8 exact host names such as api.wise.com")
+        uses = {"hosts": hosts, "exec": bool((secret or {}).get("exec"))}
+        if not hosts and not uses["exec"]:
+            raise RequestError("hosts: name at least one host, or allow exec")
+        origin = ""
+    elif kind not in KINDS:
         raise RequestError(f"kind must be one of {', '.join(KINDS)}")
     label = one_line(label, MAX_LABEL, "label")
     if not label:
@@ -185,6 +202,8 @@ def create(kind: str, label: str, origin: str, reason: str, hermes_home: str) ->
         "error": "",
         "attempts": 0,
     }
+    if uses is not None:
+        req["secret"] = uses
     save(req)
     return req
 

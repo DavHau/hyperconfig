@@ -25,7 +25,8 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("HERMES_VAULT_STATE_ROOT", "/var/lib/private/hermes-vault"))
 AGENT_RE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
-USAGE = "usage: hermes-vault <agent> [--profile P] list | show <label-or-id>"
+USAGE = ("usage: hermes-vault <agent> [--profile P] list | show <label-or-id> | "
+         "secret-import NAME --host H [--host H2] [--exec] [--description TEXT] < value")
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,6 +44,56 @@ def fail(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
+def secret_import(agent: str, profile: str | None, args: list[str]) -> None:
+    """`secret-import NAME --host H [--host H2] [--exec] [--description TEXT]`: the value from stdin
+    (never argv), into the agent's broker over its socket (root's secret_import op); nothing printed
+    of it. For moving a token an agent was handed the wrong way (a file) into the vault."""
+    import json
+    import socket
+
+    if not args or not args[0] or args[0].startswith("-"):
+        fail("usage: hermes-vault <agent> [--profile P] secret-import NAME --host H [--exec] [--description T] < value", 64)
+    name, rest = args[0], args[1:]
+    hosts, exec_ok, description = [], False, "imported by root"
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--exec":
+            exec_ok = True
+        elif flag in ("--host", "--description") and rest:
+            value = rest.pop(0)
+            if flag == "--host":
+                hosts.append(value)
+            else:
+                description = value
+        else:
+            fail(f"unknown argument {clean(flag)!r}", 64)
+    value = sys.stdin.read()
+    if not value.strip():
+        fail("no value on stdin")
+    store = "home" if profile is None else f"profiles/{profile}"
+    data = b""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    try:
+        sock.settimeout(15)
+        sock.connect(f"/run/hermes-vault/{agent}.sock")
+        sock.sendall(json.dumps({"op": "secret_import", "store": store, "name": name, "value": value,
+                                 "hosts": hosts, "exec": exec_ok, "description": description}).encode() + b"\n")
+        sock.shutdown(socket.SHUT_WR)
+        while chunk := sock.recv(65536):
+            data += chunk
+    except OSError as exc:
+        fail(f"the vault broker of {agent} is not reachable ({type(exc).__name__})")
+    finally:
+        sock.close()
+        value = ""
+    reply = json.loads(data or b"{}")
+    if not reply.get("ok"):
+        fail(clean(reply.get("error") or "refused"))
+    meta = reply.get("result") or {}
+    print(f"stored {clean(meta.get('name'))} in {vault_items.store_title('home' if profile is None else 'profiles/' + profile)}"
+          f" of {agent}: hosts={clean(','.join(meta.get('hosts') or []) or '-')} exec={bool(meta.get('exec'))}")
+
+
 def main(argv: list[str]) -> None:
     if os.geteuid() != 0:
         fail("root only", 77)
@@ -54,6 +105,13 @@ def main(argv: list[str]) -> None:
             fail(USAGE, 64)
         profile = args[i + 1]
         del args[i:i + 2]
+    if len(args) >= 2 and args[1] == "secret-import":
+        if not args[0] or set(args[0]) - AGENT_RE_CHARS:
+            fail("bad agent name", 64)
+        if profile is not None and not vault_items.PROFILE_RE.match(profile):
+            fail("bad profile name", 64)
+        secret_import(args[0], profile, args[2:])
+        return
     if len(args) < 2 or args[1] not in ("list", "show") or (args[1] == "show") != (len(args) == 3):
         fail(USAGE, 64)
     agent, cmd = args[0], args[1]

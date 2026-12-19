@@ -191,17 +191,20 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the agent has the tool, the skill and the page's settings"):
         reg = tool("--register")
-        assert reg == {"name": "vault_request", "toolset": "vault-request", "available": True}, reg
+        assert reg == {"name": "vault_request", "toolset": "vault-request", "available": True,
+                       "also": ["secret_request", "secret_list", "secret_http", "secret_exec"],
+                       "hooks": 1, "prompt_sections": 1}, reg
         # and hermes' own loader, as a session of alice's agent starts it
         loaded = tool("--hermes")
-        assert loaded == {"enabled": True, "tools": 1, "error": None, "registered": True}, loaded
+        assert loaded == {"enabled": True, "tools": 5, "error": None, "registered": True}, loaded
         config = machine.succeed("cat ${aliceHome}/config.yaml")
         assert "vault-request" in config, config
         managed = machine.succeed("systemctl show -p Environment hermes-agent-alice")
         managed_dir = [w.split("=", 1)[1] for w in managed.split() if w.startswith("HERMES_MANAGED_DIR=")][0]
         env = machine.succeed(f"cat {managed_dir}/.env")
         assert "HERMES_VAULT_REQUEST_URL=${origin "alice"}" in env, env
-        assert "agent-skill-vault-request/share/skills" in machine.succeed(f"cat {managed_dir}/config.yaml")
+        # (the skill roots are root's stable copies, hermes-skills-<agent>, named after the package)
+        assert "agent-skill-vault-request" in machine.succeed(f"cat {managed_dir}/config.yaml")
         assert machine.succeed("stat -c '%U %a' ${hlib.stateDir "alice"}/vault-requests").strip() == "alice 700"
         assert machine.succeed("stat -c '%U %G %a' /run/hermes-vault-request/alice.sock").strip() == "root nginx 660"
 

@@ -298,6 +298,7 @@ dashboard). A change to the agents' environment (this one adds
 
 ## Review
 
+Generic secrets (API keys, tokens): see "Generic secrets" below; reviewed separately.
 Implementation security review: request changes, then fixed: the agent
 could stall the migration (and its gateway's start, and a deploy) with a
 FIFO or a held lock; `import` bypassed the quotas and the agent could
@@ -337,3 +338,61 @@ Container check `vault-broker`:
 Also: `vault-request` (a card saved through the page lands in the broker),
 `browser` (the real fills run from a driver unit allowed via
 `vaultBroker.fillUnits`), `vault-payment-frames` (the client's unit tests).
+
+## Generic secrets (API keys, tokens)
+
+Why: on 2026-12-19 dave-hermes's new `tax` profile had no hyperhermes skills (a profile made while
+the gateway runs got the Nix settings only at the next restart), vault_request had no kind for a
+token anyway ("Not for API keys"), and nothing told the agent not to improvise. It told Dave to
+make a file with `read -s` and then ran its own web form on port 33520 writing
+`~/.config/tax/wise-token`.
+
+What there is now:
+
+- **Storage**: the broker holds a second store per home, `<state>/<home>/secrets/`
+  (`modules/core/vault_secrets.py`, Fernet, not hermes' VaultStore: browser_vault must never
+  "fill" a token). A record is name, value, description, `hosts` (exact HTTPS hosts it may go
+  to), `exec` (a command may get it), created/updated/last use. A put replaces value and uses
+  together, so widening where a value may go needs the value typed again.
+- **Input**, all into the broker, never the profile `.env`:
+  - `secret_request` in a chat with a masked field (the dashboard's chat, Hermes Desktop,
+    Hermes One, the TUI): hermes' own masked `secret` prompt (the skill-setup one). Its answer
+    goes through `save_env_value_secure`, which `hermes-secret-capture-sink.patch` lets a bound
+    caller take (a ContextVar sink for one exact name), so the value goes from the response frame
+    to the broker. No client change.
+  - everywhere else (Telegram, WhatsApp, cron): a one-time link to the vault-request page, kind
+    `secret`: one password field; the page shows the name, the agent's description, the hosts and
+    an exec warning.
+  - root: `hermes-vault <agent> [--profile P] secret-import NAME --host H [--exec] < value`.
+- **Use** (the plugin, in the gateway's main process, the only process the broker resolves for):
+  - `secret_http`: `{{secret:NAME}}` in a header, query or body; https only; the host must be one
+    of the secret's; no redirects followed; the reply scrubbed (raw, JSON, URL and base64 forms).
+  - `secret_exec`: env `{VAR: NAME}` for one command (through the agent's tool bash, so
+    toolSandbox applies), only for secrets with `exec`; output scrubbed.
+  - every value the process resolved is published to hermes' exact-value redaction for that
+    profile and a `transform_tool_result` hook masks it in every later tool result.
+- **Owner**: the owner vault page lists them (name, description, profile, hosts, last use) with
+  rename and delete; never the value. Audit lines `owner-secret-rename/-delete` and
+  `secret-put/-resolve/-remove` in the broker's journal.
+- **Discoverability**: a system-prompt section (plugin `register_system_prompt_section`) in every
+  session of every agent with the plugin: never ask for a credential in chat, never a file,
+  command or own form; call secret_request. The `secret-request` skill (triggers: API key, token,
+  password, credential, secret); vault_request refuses other kinds with a pointer.
+- **Profiles**: `hermes-profile-env-<agent>` (the path unit on profiles/) now also merges the Nix
+  settings into each profile's config.yaml, so a new profile has the plugins and skills at once.
+
+Threat model:
+
+- Closed: the value in the chat, the transcript/state.db, the LLM request, tool results, hermes'
+  logs, nginx's logs, the profile `.env` or any file the agent's uid reads; another agent or
+  account (broker uid check); another profile (per-home store, against the agent's scripts: the
+  gateway's own process names the home, so code inside the gateway is trusted for this); a script
+  or terminal command of the agent reading it (resolve is gateway/dashboard-MainPID-only, not even
+  the browser-fill helper units); sending it to another host via secret_http. The audit's `via`
+  (chat, link, import) is the broker's own finding, not the caller's claim.
+- Not closed: a secret with `exec` is in a process the agent controls; code the agent writes can
+  send it anywhere (scrubbing only hides it from the model, it does not stop exfiltration). That
+  is why exec is opt-in per secret and shown to the owner. A prompt-injected agent can also make
+  legitimate-looking calls with it to its allowed host (e.g. a transfer on a bank API): use
+  read-only tokens where the service offers them. Code running inside the gateway process
+  (plugins) can resolve any secret of that agent. Resolves are capped (600/h) and logged.

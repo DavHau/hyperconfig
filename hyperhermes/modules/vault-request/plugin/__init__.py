@@ -33,7 +33,7 @@ SCHEMA = {
         "created with a generated password); give the user that exact address, never one you have not "
         "got from this tool. "
         "Never ask for or accept card numbers, CVCs or passwords in chat: if the user pastes one, tell "
-        "them to use the link instead."
+        "them to use the link instead. Not for API keys or tokens: use secret_request."
     ),
     "parameters": {
         "type": "object",
@@ -69,6 +69,9 @@ def _fail(msg: str) -> str:
 def _create(args: dict) -> str:
     from hermes_constants import get_hermes_home
 
+    if str(args.get("kind") or "") not in common.KINDS:
+        return _fail(f"kind must be one of {', '.join(common.KINDS)}; an API key, token or other secret: "
+                     "use secret_request instead")
     req = common.create(str(args.get("kind") or ""), str(args.get("label") or ""),
                         str(args.get("origin") or ""), str(args.get("reason") or ""),
                         str(get_hermes_home()))
@@ -173,3 +176,6 @@ def _available() -> bool:
 def register(ctx) -> None:
     ctx.register_tool(name=SCHEMA["name"], toolset=TOOLSET, schema=SCHEMA, handler=handle,
                       check_fn=_available, emoji="🔑")
+    # API keys and tokens: secret_request / secret_http / secret_exec / secret_list (./secret_tools.py)
+    from . import secret_tools as generic_secrets
+    generic_secrets.register(ctx, TOOLSET)

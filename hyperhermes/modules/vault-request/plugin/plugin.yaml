@@ -1,6 +1,10 @@
 name: vault-request
-version: 1.0.0
-description: "vault_request: ask the user to add a missing card, login or address to the vault on a page behind the agent's dashboard sign-in; values never pass through the chat."
+version: 1.1.0
+description: "vault_request: ask the user to add a missing card, login or address to the vault on a page behind the agent's dashboard sign-in; secret_request/secret_http/secret_exec/secret_list: API keys and tokens the agent uses without seeing them. Values never pass through the chat."
 kind: standalone
 provides_tools:
   - vault_request
+  - secret_request
+  - secret_http
+  - secret_exec
+  - secret_list

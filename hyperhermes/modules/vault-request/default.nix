@@ -83,6 +83,7 @@ let
       ./plugin/plugin.yaml
       ./plugin/__init__.py
       ./plugin/common.py
+      ./plugin/secret_tools.py
     ];
   };
   skill = import ../../lib/agent-skill.nix pkgs {
@@ -90,6 +91,14 @@ let
     src = lib.fileset.toSource {
       root = ./skill;
       fileset = ./skill/SKILL.md;
+    };
+  };
+  # API keys and tokens (./plugin/secret_tools.py): secret_request, secret_http, secret_exec
+  secretSkill = import ../../lib/agent-skill.nix pkgs {
+    name = "secret-request";
+    src = lib.fileset.toSource {
+      root = ./secret-skill;
+      fileset = ./secret-skill/SKILL.md;
     };
   };
 
@@ -124,7 +133,10 @@ in
               HERMES_VAULT_REQUEST_DIR = requestDirOf name;
               HERMES_VAULT_REQUEST_URL = config.dashboard.url;
             };
-            skillDirs = [ "${skill}/share/skills" ];
+            skillDirs = [
+              "${skill}/share/skills"
+              "${secretSkill}/share/skills"
+            ];
           };
         }
       )

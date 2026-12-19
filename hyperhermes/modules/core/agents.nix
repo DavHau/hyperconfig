@@ -344,6 +344,22 @@ let
         }
       );
       syncProfiles = "${profileEnv} ${hermesHome} ${profileSpec}";
+      # The same for a profile created while the gateway runs
+      # (hermes-profile-env-<agent>): its .env blocks, plugins and skills
+      # (above), then the Nix settings merged into its config.yaml, as the
+      # preStart does for every profile. Without the merge a new profile
+      # had none of them (no hyperhermes plugin such as vault-request, no
+      # skills.external_dirs) until the gateway's next restart.
+      syncNewProfiles = pkgs.writeShellScript "hermes-profile-sync-${user}" ''
+        rc=0
+        ${syncProfiles} || rc=$?
+        shopt -s nullglob
+        profiles=(${hermesHome}/profiles/*/config.yaml)
+        if [ ''${#profiles[@]} -gt 0 ]; then
+          ${configMerge} ${ac.settingsFile user ucfg} - "''${profiles[@]}" || rc=$?
+        fi
+        exit $rc
+      '';
       # "<key> <store path>" per Nix skill root (ac.skillCopies), for
       # hermes-skills-<agent>.
       skillList = pkgs.writeText "hermes-skills-${user}" (
@@ -564,7 +580,7 @@ let
             Type = "oneshot";
             User = user;
             Group = "users";
-            ExecStart = syncProfiles;
+            ExecStart = syncNewProfiles;
             UMask = "0077";
           }
           // hardening

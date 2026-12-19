@@ -46,7 +46,16 @@ if arg == "--register":
 
     class Ctx:
         def register_tool(self, **kw):
-            seen.update(name=kw["name"], toolset=kw["toolset"], available=kw["check_fn"]())
+            if kw["name"] == "vault_request":
+                seen.update(name=kw["name"], toolset=kw["toolset"], available=kw["check_fn"]())
+            else:
+                seen.setdefault("also", []).append(kw["name"])
+
+        def register_hook(self, *a, **kw):
+            seen["hooks"] = seen.get("hooks", 0) + 1
+
+        def register_system_prompt_section(self, *a, **kw):
+            seen["prompt_sections"] = seen.get("prompt_sections", 0) + 1
 
     mod.register(Ctx())
     print(json.dumps(seen))

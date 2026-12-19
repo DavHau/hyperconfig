@@ -47,6 +47,7 @@ IDLE_EXIT = 600
 ID_RE = re.compile(r"^vault_[0-9a-f]{1,32}$")
 STORE_RE = re.compile(r"^(?:home|profiles/[a-z0-9][a-z0-9_-]{0,63}|other/[0-9a-f]{32})$")
 KIND_NAMES = {"payment": "Card", "login": "Login", "address": "Address"}
+SECRET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}$")
 
 
 class BrokerError(Exception):
@@ -141,7 +142,66 @@ def _created(value: str) -> str:
     return html.escape((value or "")[:10])
 
 
-def list_page(account: str, stores: list) -> bytes:
+def _secret_hidden(account: str, store: str, name: str) -> str:
+    e = html.escape
+    return (f'<input type="hidden" name="token" value="{e(token_for(account))}">'
+            f'<input type="hidden" name="store" value="{e(store)}">'
+            f'<input type="hidden" name="name" value="{e(name)}">')
+
+
+def _when(ts: object) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if isinstance(ts, int) and ts > 0 else "never"
+
+
+def secrets_section(account: str, stores: list) -> str:
+    """The agent's generic secrets (API keys, tokens): name, what for, where it may go, last use.
+    Rename and delete; never the value (the owner has it already; a leaked one is rotated at its
+    service, then given again)."""
+    e = html.escape
+    parts = ["<h2>Secrets (API keys, tokens)</h2>",
+             '<p class="muted">Your agent uses these without seeing them: sent only to the hosts listed, or '
+             "(where marked) given to commands it runs. Values are never shown here. To replace one, ask your "
+             "agent for it again.</p>"]
+    rows = []
+    for s in stores:
+        if s.get("error"):
+            parts.append(f'<p class="warn">{e(str(s.get("title", "")))}: {e(str(s["error"]))}.</p>')
+        for it in s.get("secrets") or []:
+            name = str(it.get("name") or "")
+            uses = ", ".join(e(str(h)) for h in it.get("hosts") or []) or "-"
+            if it.get("exec"):
+                uses += ' <span class="warn">+ commands</span>'
+            actions = (f'<form method="post" action="{PATH}">{_secret_hidden(account, s["store"], name)}'
+                       '<input type="hidden" name="action" value="secret-rename">'
+                       f'<input name="new_name" value="{e(name)}" maxlength="63" style="width:11rem" '
+                       'pattern="[a-z0-9][a-z0-9\\-]{1,62}" aria-label="new name"> '
+                       '<button type="submit">Rename</button></form> '
+                       f'<form method="post" action="{PATH}">{_secret_hidden(account, s["store"], name)}'
+                       '<input type="hidden" name="action" value="secret-delete">'
+                       '<button class="del" type="submit">Delete</button></form>')
+            rows.append(f"<tr><td><b>{e(name)}</b><br><span class=\"muted\">{e(str(it.get('description') or ''))}"
+                        f"</span></td><td>{e(str(s.get('title', '')))}</td><td>{uses}</td>"
+                        f"<td>{_when(it.get('last_used'))} ({int(it.get('uses') or 0)}x)</td><td>{actions}</td></tr>")
+    if rows:
+        parts.append("<table><tr><th>Name</th><th>Profile</th><th>Sent to</th><th>Last used</th><th></th></tr>"
+                     + "".join(rows) + "</table>")
+    else:
+        parts.append('<p class="muted">No secrets.</p>')
+    return "".join(parts)
+
+
+def secret_confirm_page(account: str, store: str, name: str) -> bytes:
+    e = html.escape
+    return _page("Delete?", f"<h1>Delete the secret {e(name)}?</h1>"
+                 "<p>Your agent can no longer use it. If it may have leaked, also revoke it at the service "
+                 "that issued it. This cannot be undone.</p>"
+                 f'<form method="post" action="{PATH}">{_secret_hidden(account, store, name)}'
+                 '<input type="hidden" name="action" value="secret-delete"><input type="hidden" name="confirm" value="yes">'
+                 '<button class="del" type="submit">Delete</button></form> '
+                 f'<a href="{PATH}">Cancel</a>')
+
+
+def list_page(account: str, stores: list, secret_stores: list | None = None) -> bytes:
     e = html.escape
     parts = [f"<h1>Vault of {e(AGENT)}</h1>",
              "<p>What your agent keeps in its encrypted vault. It fills these into web pages itself and "
@@ -182,6 +242,7 @@ def list_page(account: str, stores: list) -> bytes:
         parts.append("</table>")
     parts.append('<p class="muted">Every password shown and every delete is recorded (which item, never the '
                  "value). Add a card or login when your agent sends you a request link.</p>")
+    parts.append(secrets_section(account, secret_stores or []))
     if DASHBOARD:
         parts.append(f'<p class="muted"><a href="{e(DASHBOARD)}/">Back to the dashboard</a></p>')
     return _page(f"Vault of {AGENT}", "".join(parts))
@@ -259,7 +320,12 @@ class Handler(BaseHTTPRequestHandler):
         except BrokerError as exc:
             self._message(503, f"The vault is not available: {exc}")
             return
-        self._send(200, list_page(account, stores if isinstance(stores, list) else []))
+        try:
+            secret_stores = broker("owner_secrets", account=account)
+        except BrokerError:
+            secret_stores = [{"store": "home", "title": "secrets", "error": "not available"}]
+        self._send(200, list_page(account, stores if isinstance(stores, list) else [],
+                                  secret_stores if isinstance(secret_stores, list) else []))
 
     def do_POST(self):
         account = self._account()
@@ -288,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
             self._message(403, "This page is stale: go back to the vault and try again.")
             return
         store, item_id, action = form.get("store", ""), form.get("item_id", ""), form.get("action", "")
+        if action in ("secret-rename", "secret-delete"):
+            self._secret_action(account, form, store, action)
+            return
         if not STORE_RE.match(store) or not ID_RE.match(item_id) or action not in ("reveal", "delete"):
             self._message(400, "Bad request.")
             return
@@ -315,6 +384,30 @@ class Handler(BaseHTTPRequestHandler):
                                                  f'<p><a href="{PATH}">Back to the vault</a></p>'))
         except BrokerError as exc:
             self._message(400 if "no vault item" in str(exc) or "only a login" in str(exc) else 503, str(exc))
+
+    def _secret_action(self, account: str, form: dict, store: str, action: str) -> None:
+        name = form.get("name", "")
+        # one form each: max_num_fields covers token, store, name, action, new_name, confirm
+        if not STORE_RE.match(store) or not SECRET_NAME_RE.match(name):
+            self._message(400, "Bad request.")
+            return
+        try:
+            if action == "secret-delete" and form.get("confirm") != "yes":
+                self._send(200, secret_confirm_page(account, store, name))
+            elif action == "secret-delete":
+                removed = broker("owner_secret_remove", account=account, store=store, name=name)
+                self._send(200, _page("Deleted", f"<p>{'Deleted.' if removed else 'Already gone.'}</p>"
+                                                 f'<p><a href="{PATH}">Back to the vault</a></p>'))
+            else:
+                new = form.get("new_name", "").strip()
+                if not SECRET_NAME_RE.match(new):
+                    self._message(400, "A name is 2-63 characters of a-z, 0-9 and '-'.")
+                    return
+                broker("owner_secret_rename", account=account, store=store, name=name, new_name=new)
+                self._send(200, _page("Renamed", f"<p>Renamed to {html.escape(new)}. Tell your agent the new "
+                                                 f'name.</p><p><a href="{PATH}">Back to the vault</a></p>'))
+        except BrokerError as exc:
+            self._message(400, str(exc))
 
 
 class Server(HTTPServer):
