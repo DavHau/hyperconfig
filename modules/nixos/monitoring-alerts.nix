@@ -39,6 +39,8 @@
 #   - a LAN's DNS server (the home router, probed from bam by
 #     ./monitoring-lan-dns.nix) not answering for 5 min, or its probe stale
 #     for 10 min (critical, held 15 min)
+#   - the Voice PE on the LAN but not connected to som's voice-sophon-device
+#     for 10 min, or its probe stale (critical; ./voice-sophon deviceMac)
 #   - TeamClaude subscription OAuth expiring or rejected (warning); stale
 #     OAuth status is a separate gateway-level warning, not a re-login
 # ZFS is judged per pool from ./monitoring-zfs-pools.nix (pool health and the
@@ -644,6 +646,22 @@ in
                 keepFiringFor = "15m";
                 severity = "critical";
                 summary = "DNS server {{ .Labels.server }} probed from {{ .Labels.instance }} does not answer: LAN clients cannot resolve names (home router: logread -e dns-guard -e dnsproxy on cm-beryl)";
+              })
+              # The Voice PE blinks red when it has no bridge connection
+              # (2026-12-19: a new DHCP lease outside the listener's
+              # allowlist). Present on the LAN (answers ping, found by MAC)
+              # but not connected to voice-sophon-device for 10 min; or the
+              # probe stale. Unplugged = not present = no alert.
+              (rule {
+                uid = "voice-pe-not-connected";
+                title = "Voice PE not connected to its bridge";
+                expr = lib.concatStringsSep " or " [
+                  ''label_replace(voice_pe_lan_present * (1 - voice_pe_bridge_connected), "why", "on the LAN but no connection to voice-sophon-device", "", "")''
+                  ''label_replace(clamp_max(floor((time() - voice_pe_probe_last_run_timestamp_seconds) / 600), 1), "why", "probe not run for 10 min", "", "")''
+                ];
+                for = "10m";
+                severity = "critical";
+                summary = "Voice PE ({{ .Labels.instance }}): {{ .Labels.why }}; its LED blinks red. Check its address against hyper.voiceSophon.deviceListener.allowedSources (DHCP reservation `voice-pe` in home-networks/sites.nix, `nix run .#home-dhcp-apply -- --dry-run`) and journalctl -u voice-sophon-device";
               })
               (rule {
                 uid = "recurring-task-stale";

@@ -28,11 +28,13 @@
 #
 # Build and flash OTA from vit (on the home LAN, 192.168.8.112, reaches the
 # device; som is memory-tight, never compile there). One ESPHome HOME per
-# build dir; the 2026-12-12 build is in vit:/root/vpe-build/esphome:
+# build dir; the build is in vit:/root/vpe-build/esphome, tools from
+# ./vpe-build (sync-to-vit.sh; the address is the DHCP reservation
+# `voice-pe` in home-networks/sites.nix, 192.168.8.248):
 #   locations/common/esphome/esphome-secrets.sh locations/home/esphome
-#   esphome compile locations/home/esphome/voice-pe-realtime.yaml
-#   esphome run locations/home/esphome/voice-pe-realtime.yaml --device 192.168.8.249 --no-logs
-# Back to production: esphome run locations/home/esphome/voice-pe.yaml --device 192.168.8.249
+#   /root/vpe-build/build.sh voice-pe-realtime.yaml compile
+#   /root/vpe-build/build.sh voice-pe-realtime.yaml run --no-logs
+# Back to production: /root/vpe-build/build.sh voice-pe.yaml run
 substitutions:
   name: home-assistant-voice-09fcea
   friendly_name: Home Assistant Voice 09fcea

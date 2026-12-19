@@ -241,12 +241,44 @@ answer audio; the HA action itself happens at ~1.5 s.
   `ws://192.168.8.20:8790/v1/device`. 192.168.8.20/24 is a static
   secondary address on som's br0 (som's own .176 is DHCP; .20 is outside
   the Beryl's pool .100-.249). nftables accepts 8790 on br0 only from
-  the Voice PE (192.168.8.249 and its SLAAC
+  the Voice PE (192.168.8.248 and its SLAAC
   2405:9800:b901:94e3:22f8:3bff:fe09:fcea), the unit's `IPAddressAllow`
   admits only those plus localhost; token required. Plain ws, no TLS: LAN
   only, one allowed source, and the firmware has no CA handling for a
-  private cert. The device's DHCP lease is not reserved: if it moves,
-  update `allowedSources` (machines/som/configuration.nix).
+  private cert.
+- Its address is a DHCP reservation on the Beryl, declared once in
+  `home-networks/sites.nix` (`home.router.dhcp.reservations.voice-pe`,
+  MAC 20:f8:3b:09:fc:ea -> 192.168.8.248) and put on the router with
+  `nix run .#home-dhcp-apply` (`--dry-run` first; tools/router-cm-beryl
+  `dhcp-reservations`). som's `allowedSources` are derived from that
+  entry (`homeDevice "voice-pe"` in `home-networks/default.nix`: the
+  reserved IPv4 and the EUI-64 SLAAC address of the MAC), so a change of
+  address is one edit plus the apply and a som deploy. Until 2026-12-19
+  the lease was not reserved; it moved from .249 to .248 and the device
+  blinked red until a runtime allowlist fix.
+- Why the source allowlist stays narrow although a token is required (the
+  token check is strong: 256 bit, constant-time compare, a token of its
+  own per device): the WebSocket handshake and HTTP parsing run before
+  the token is checked, the token crosses the LAN in plain ws, and what
+  it opens is the voice agent (house control, a terminal). A /24 allowlist
+  would expose that pre-auth surface, and any replay of a sniffed token,
+  to every LAN device (guests' phones, cloud-firmware IoT). Against an
+  active attacker on the LAN (ARP spoofing can steal the token and fake
+  the source address alike) neither fence helps; the narrow list is
+  against the parser surface and compromised or careless devices. With the
+  reservation the device's address is stable, so the narrow list costs
+  nothing; the alert below covers the residual case.
+- **Red blinking LED = no bridge connection** (the firmware turns the wake
+  models off: `bridge not connected: wake models off` in its log). Check
+  in this order: is `voice-sophon-device` running on som; does the
+  device's current address (HA's esphome config entry on cm-pi, or `ip
+  neigh | grep 20:f8:3b:09:fc:ea` on som) match `allowedSources`; was the
+  reservation lost on the router (`nix run .#home-dhcp-apply --
+  --dry-run`). The `voice-pe-not-connected` alert (critical, Grafana on
+  edi) fires when the device answers ping on the LAN (found by MAC in
+  som's neighbour table, so a moved device still counts) but has had no
+  connection to the listener for 10 min (probe `voice-pe-probe` on som,
+  `deviceListener.deviceMac`).
 - Conversation (since 2026-12-12 afternoon; the morning version answered
   one question per wake and closed the session): one wake word opens ONE
   Sophon session for the whole conversation. Follow-ups need no wake word
@@ -532,8 +564,12 @@ answer audio; the HA action itself happens at ~1.5 s.
   then as root on vit `systemd-run -u vpe-flash --collect -E
   PATH=/run/current-system/sw/bin -E HOME=/root
   /run/current-system/sw/bin/bash /root/vpe-build/build.sh
-  voice-pe-realtime.yaml run --device 192.168.8.249 --no-logs`. Back:
-  the same with `voice-pe.yaml`.
+  voice-pe-realtime.yaml run --no-logs` (the address comes from the
+  reservation, `vpe.py`). Back: the same with `voice-pe.yaml`. The tools
+  in vit:/root/vpe-build are `locations/home/esphome/vpe-build/`, put
+  there by its `sync-to-vit.sh`; ESPHome and the aioesphomeapi Python
+  are GC roots there (`esphome-env`, `py-env`), so nix GC can't break
+  them.
 - Bench with room noise (2026-12-12 15:13-15:30, real Sophon, temp
   instance of this listener, every WAV with 0.018 rms noise under it, 4
   conversations of en / "and tomorrow?" / "what is the aircon in the

@@ -189,6 +189,22 @@ class Router:
         )
         self.run(script, timeout=120)
 
+    # --- DHCP reservations (./dhcp.py) ---------------------------------------
+
+    def dhcp_show(self) -> str:
+        """`uci -X show dhcp`: anonymous sections by their cfg ids."""
+        return self.run("uci -X show dhcp")
+
+    def dhcp_config(self) -> str:
+        return self.run("cat /etc/config/dhcp")
+
+    def dhcp_leases(self) -> str:
+        return self.run("cat /tmp/dhcp.leases 2>/dev/null || true")
+
+    def dhcp_apply(self, script: str) -> None:
+        """Run a ./dhcp.py script (all-or-nothing uci, commit, dnsmasq reload)."""
+        self.run(script, timeout=120)
+
     # --- lan6 fallback ------------------------------------------------------
 
     def install_lan6_fallback(self, prefix: str, overwrite: bool) -> None:

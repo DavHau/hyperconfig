@@ -72,12 +72,36 @@
         # ships the same mtkhnat.ko/mtk_warp.ko. Analysis:
         # ~/.local/share/beryl-crash/ANALYSIS.md on infra-space.
         hwNat = false;
+        # The Beryl's static DHCP leases (uci `dhcp.@host[]`), pool
+        # .100-.249. `nix run .#home-dhcp-apply` converges them
+        # (../tools/router-cm-beryl `dhcp-reservations converge`): matched
+        # by MAC, undeclared host sections are deleted. `name` = the
+        # dnsmasq host name (absent: none set). A device keeps its current
+        # lease until it renews, so reserve the address it holds today.
+        dhcp.reservations = {
+          # TCL Google TV; HA's binary_sensor.tv_screen probes its port
+          # 6466 and ../modules/nixos/tv-remote adb at this address.
+          tv = {
+            mac = "38:26:56:72:7a:9a";
+            ip = "192.168.8.204";
+            name = "tv";
+          };
+          # Pre-existing, unnamed (an ESP32, GL's UI tag esp32-58E7C0).
+          esp32-58e7c0 = {
+            mac = "d8:bc:38:58:e7:c0";
+            ip = "192.168.8.10";
+          };
+          # Home Assistant Voice 09fcea on the va_client firmware: som's
+          # voice-sophon-device admits only this address and its SLAAC v6
+          # (../machines/som/configuration.nix). Unreserved, it moved from
+          # .249 to .248 on 2026-12-19 and blinked red (no bridge).
+          voice-pe = {
+            mac = "20:f8:3b:09:fc:ea";
+            ip = "192.168.8.248";
+            name = "home-assistant-voice-09fcea";
+          };
+        };
       };
-      # Static DHCP leases on the Beryl, set by hand (uci dhcp host +
-      # dnsmasq reload; apply.py does not converge dhcp yet), pool .100-.249:
-      #   - tv: 38:26:56:72:7a:9a -> 192.168.8.204 (TCL Google TV; HA's
-      #     binary_sensor.tv_screen probes its port 6466 at this address)
-      #   - (pre-existing, unnamed) D8:BC:38:58:E7:C0 -> 192.168.8.10
       lan.ipv4 = "192.168.8.0/24";
       lan.ipv6 = null; # relayed provider prefix, no ULA
       # Public v6 that is LAN all the same: the provider /64 the Beryl

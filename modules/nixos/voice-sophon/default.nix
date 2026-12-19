@@ -159,6 +159,7 @@ let
     lib.optional (v4Sources != [ ]) ''iifname "${dl.interface}" ip saddr { ${lib.concatStringsSep ", " v4Sources} } tcp dport ${toString dl.port} accept''
     ++ lib.optional (v6Sources != [ ]) ''iifname "${dl.interface}" ip6 saddr { ${lib.concatStringsSep ", " v6Sources} } tcp dport ${toString dl.port} accept'';
   ipAllow = [ "localhost" ] ++ dl.allowedSources;
+  probe = dl.enable && dl.deviceMac != null;
   hardening = {
     User = user;
     Group = user;
@@ -182,6 +183,8 @@ let
   knownHosts = pkgs.writeText "voice-sophon-known-hosts" "${cfg.sophonForward.host} ${cfg.sophonForward.hostKey}\n";
 in
 {
+  imports = [ ../textfile-metrics.nix ]; # deviceMac's probe
+
   options.hyper.voiceSophon = {
     enable = lib.mkEnableOption "the Sophon-Realtime v2 bridge (ask_hermes -> the voice gateway)";
     sophonForward = {
@@ -278,7 +281,25 @@ in
       };
       allowedSources = lib.mkOption {
         type = lib.types.listOf lib.types.str;
+        default = lib.optionals (dl.device != null) [
+          dl.device.ipv4
+          dl.device.ipv6Slaac
+        ];
+        defaultText = lib.literalExpression "[ device.ipv4 device.ipv6Slaac ]";
         description = "The device's addresses (IPv4 and IPv6); everything else is dropped.";
+      };
+      device = lib.mkOption {
+        type = lib.types.nullOr (lib.types.attrsOf lib.types.str);
+        default = null;
+        example = lib.literalExpression ''(import <repo>/home-networks { inherit lib; }).homeDevice "voice-pe"'';
+        description = "The device as its DHCP reservation gives it ({ ipv4; ipv6Slaac; mac; }, home-networks/default.nix homeDevice): the defaults of allowedSources and deviceMac.";
+      };
+      deviceMac = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = if dl.device != null then dl.device.mac else null;
+        defaultText = lib.literalExpression "device.mac";
+        example = "20:f8:3b:09:fc:ea";
+        description = "The device's MAC. Set: a probe every minute (voice-pe-probe) writes whether the device is on the LAN (any address som's neighbour table has for this MAC answers ping) and whether it holds a connection to the listener, for the voice-pe-not-connected alert (../monitoring-alerts.nix).";
       };
     };
   };
@@ -404,6 +425,69 @@ in
     );
 
     networking.firewall.extraInputRules = lib.mkIf dl.enable (lib.concatStringsSep "\n" firewallRules);
+
+    # "On the LAN but not connected" (the red LED: the device has no bridge
+    # connection; 2026-12-19 its DHCP lease moved off allowedSources). The
+    # device's addresses come from som's neighbour table by MAC, not from
+    # allowedSources, so a device that moved still counts as present (its
+    # ARP for the listener's address puts it there). Each one is pinged, so
+    # a stale entry of an unplugged device does not.
+    users.users.voice-pe-probe = lib.mkIf probe {
+      isSystemUser = true;
+      group = "voice-pe-probe";
+    };
+    users.groups.voice-pe-probe = lib.mkIf probe { };
+    hyper.textfileMetrics.voice-pe = lib.mkIf probe {
+      directory = "/run/voice-pe-probe";
+      unit = "voice-pe-probe";
+      keep = "voice_pe_.*";
+      service = {
+        description = "Probe the Voice PE's LAN presence and bridge connection for Alloy";
+        path = [
+          pkgs.iproute2
+          pkgs.iputils
+          pkgs.gawk
+          pkgs.coreutils
+        ];
+        serviceConfig = {
+          # Not DynamicUser: Alloy must read the RuntimeDirectory.
+          User = "voice-pe-probe";
+          Group = "voice-pe-probe";
+          RuntimeDirectoryMode = "0755";
+          NoNewPrivileges = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          CapabilityBoundingSet = "";
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+            "AF_NETLINK"
+            "AF_UNIX"
+          ];
+        };
+        script = ''
+          mac=${lib.escapeShellArg (lib.toLower dl.deviceMac)}
+          dir=/run/voice-pe-probe
+          present=0
+          for a in $(ip neigh show dev ${dl.interface} | awk -v m="$mac" 'tolower($3) == m { print $1 }'); do
+            if ping -c1 -W2 -q "$a" >/dev/null 2>&1; then present=1; break; fi
+          done
+          connected=$(ss -Htn state established '( sport = :${toString dl.port} )' \
+            | awk '$4 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ { n++ } END { print n ? 1 : 0 }')
+          {
+            echo "# TYPE voice_pe_lan_present gauge"
+            echo "voice_pe_lan_present $present"
+            echo "# TYPE voice_pe_bridge_connected gauge"
+            echo "voice_pe_bridge_connected $connected"
+            echo "# TYPE voice_pe_probe_last_run_timestamp_seconds gauge"
+            echo "voice_pe_probe_last_run_timestamp_seconds $(date +%s)"
+          } > $dir/voice-pe.prom.tmp
+          mv $dir/voice-pe.prom.tmp $dir/voice-pe.prom
+        '';
+      };
+    };
 
     systemd.services.voice-sophon-forward = lib.mkIf cfg.sophonForward.enable {
       description = "ssh forward to Sophon-Realtime v2's Live gateway (inference guest)";

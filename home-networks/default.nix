@@ -39,6 +39,31 @@ let
 
   routedSites = lib.filter (s: s.routeLan) (lib.attrValues sites);
 
+  # The SLAAC (modified EUI-64) address a MAC forms in a /64: the MAC's
+  # universal/local bit flipped, ff:fe in the middle; groups without
+  # leading zeros (as `ip` and nft print them).
+  eui64 =
+    prefix64: mac:
+    let
+      b = map lib.fromHexString (lib.splitString ":" mac);
+      bytes = [
+        (builtins.bitXor (lib.elemAt b 0) 2)
+        (lib.elemAt b 1)
+        (lib.elemAt b 2)
+        255
+        254
+        (lib.elemAt b 3)
+        (lib.elemAt b 4)
+        (lib.elemAt b 5)
+      ];
+      group = i: lib.toLower (lib.toHexString (lib.elemAt bytes (2 * i) * 256 + lib.elemAt bytes (2 * i + 1)));
+      net = lib.head (lib.splitString "::/64" prefix64);
+      # a prefix written with fewer than 4 groups leaves zeros to "::"
+      sep = if lib.length (lib.splitString ":" net) == 4 then ":" else "::";
+    in
+    assert lib.hasSuffix "::/64" prefix64 && lib.length b == 6;
+    "${net}${sep}${lib.concatMapStringsSep ":" group (lib.range 0 3)}";
+
   # Prefixes a site's LAN can be reached from over zt-eu: zt-eu itself and
   # the other sites' routed LANs.
   remotePrefixes =
@@ -63,7 +88,32 @@ in
     sites
     ;
 
+  inherit eui64;
+
   routers = lib.mapAttrsToList (_: s: s.router) sites;
+
+  # A home-LAN device's addresses from its DHCP reservation (sites.nix
+  # home.router.dhcp.reservations.<key>): the reserved IPv4 and the SLAAC
+  # address its MAC forms in the relayed provider /64. For allowlists
+  # (../machines/som/configuration.nix voiceSophon.deviceListener).
+  homeDevice =
+    key:
+    let
+      r = sites.home.router.dhcp.reservations.${key};
+    in
+    {
+      inherit (r) mac;
+      ipv4 = r.ip;
+      ipv6Slaac = eui64 (lib.head sites.home.lan.publicIpv6) r.mac;
+    };
+
+  # sites.nix home's reservations as `router-cm-beryl dhcp-reservations
+  # converge --state` reads them (../modules/flake-parts/router-cm-beryl.nix).
+  homeDhcpState = {
+    lan = sites.home.lan.ipv4;
+    router = "192.168.8.1";
+    inherit (sites.home.router.dhcp) reservations;
+  };
 
   # Every member edi pins (../modules/nixos/zt-eu-sites.nix): the routers
   # and ./sites.nix's `pinned`, as { name; ztNodeId; ztIpv4; }.

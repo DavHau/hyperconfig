@@ -11,6 +11,7 @@ let
     root = ../..;
     fileset = lib.fileset.unions [
       ../../flake.nix
+      ../../home-networks # imported by machines (som's voice-pe reservation)
       ../../machines
       ../../modules
       ../../hyperhermes/modules

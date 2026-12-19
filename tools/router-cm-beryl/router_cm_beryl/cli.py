@@ -1,4 +1,4 @@
-"""router-cm-beryl: manage IPv6 rules and the LAN IPv6 fallback on the GL.iNet Beryl from the command line."""
+"""router-cm-beryl: manage IPv6 rules, DHCP reservations and the LAN IPv6 fallback on the GL.iNet Beryl from the command line."""
 
 import argparse
 import ipaddress
@@ -6,12 +6,17 @@ import json
 import os
 import subprocess
 import sys
+import time
 
+from . import dhcp
 from .client import PORT_PROTOS, PROTOS, Router, RouterError, Rule
 
 DEFAULT_HOST = "192.168.8.1"
 PROTECTED_ADDRESS = ipaddress.IPv6Address("2405:9800:b901:94e3::feed:da7a")
 LAN_PREFIX = ipaddress.IPv6Network(f"{PROTECTED_ADDRESS}/64", strict=False)
+# The LAN side (dhcp-reservations add checks addresses against it).
+LAN_V4 = "192.168.8.0/24"
+ROUTER_LAN_IP = "192.168.8.1"
 CLAN_VAR = ["clan", "vars", "get", "amy", "router-cm-beryl/password"]
 
 
@@ -133,7 +138,114 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"overwrite the recorded /64 (default: keep it; seed {LAN_PREFIX} if none is recorded)",
     )
     lsub.add_parser("status", help="show recorded prefix and current mode (relay or fallback)")
+
+    dh = sub.add_parser("dhcp-reservations", help="static DHCP leases (uci dhcp host sections)")
+    dsub = dh.add_subparsers(dest="rcmd", required=True)
+    dsub.add_parser("list", help="show the host sections and the current lease of each MAC")
+    dadd = dsub.add_parser("add", help="reserve an IPv4 for a MAC (refused if the MAC already has a section)")
+    dadd.add_argument("--mac", required=True)
+    dadd.add_argument("--ip", required=True)
+    dadd.add_argument("--name", help="dnsmasq host name (one DNS label)")
+    ddel = dsub.add_parser("delete", help="delete a host section by section id or MAC")
+    ddel.add_argument("host", help="section id (cfg1234ab) or MAC")
+    conv = dsub.add_parser("converge", help="make the host sections exactly the declared reservations")
+    conv.add_argument("--state", required=True, help="JSON {lan, router, reservations: {key: {mac, ip, name?}}}")
+    conv.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    conv.add_argument("--keep-undeclared", action="store_true", help="do not delete host sections the state does not declare")
     return p
+
+
+def backup_dir() -> str:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "router-cm-beryl")
+
+
+def dhcp_backup(router: Router) -> str:
+    """The router's /etc/config/dhcp, saved locally before any write."""
+    d = backup_dir()
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, f"dhcp-before-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}.conf")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(router.dhcp_config())
+    return path
+
+
+def dhcp_write(router: Router, steps: list) -> None:
+    if not steps:
+        return
+    path = dhcp_backup(router)
+    print(f"saved /etc/config/dhcp to {path}", file=sys.stderr)
+    router.dhcp_apply(dhcp.script(steps))  # failures name their state on stderr
+
+
+def run_dhcp(router: Router, args: argparse.Namespace) -> int:
+    def read():
+        return dhcp.hosts(dhcp.parse_show(router.dhcp_show())), dhcp.parse_leases(router.dhcp_leases())
+
+    have, leases = read()
+    if args.rcmd == "list":
+        leased = {l.mac: l for l in leases}
+        rows = []
+        for h in have:
+            lease = next((leased[m] for m in h.macs if m in leased), None)
+            rows.append({
+                "section": h.section, "mac": " ".join(h.macs), "ip": h.ip, "name": h.name,
+                "other": dict(h.other), "lease": f"{lease.ip} {lease.hostname}".strip() if lease else "",
+            })
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print_table(
+                ["section", "mac", "ip", "name", "lease now", "other"],
+                [[r["section"], r["mac"] or "-", r["ip"] or "-", r["name"] or "-", r["lease"] or "-",
+                  " ".join(f"{k}={v}" for k, v in r["other"].items()) or "-"] for r in rows],
+            )
+        return 0
+
+    if args.rcmd == "add":
+        want = dhcp.wanted({"cli": {"mac": args.mac, "ip": args.ip, "name": args.name}}, LAN_V4, ROUTER_LAN_IP)
+        if any(want[0].mac in h.macs for h in have):
+            raise RouterError(f"{want[0].mac} already has a host section; delete it first or use converge")
+        if any(h.ip == want[0].ip for h in have):
+            raise RouterError(f"{want[0].ip} is already reserved")
+        for n in dhcp.check_leases(want, leases):
+            print(f"note: {n}")
+        steps = dhcp.plan(have, want, delete_undeclared=False)
+    elif args.rcmd == "delete":
+        key = args.host.lower()
+        hits = [h for h in have if h.section == args.host or key in h.macs]
+        if len(hits) != 1:
+            raise RouterError(f"{len(hits)} host sections match {args.host!r}")
+        steps = [(f"delete {hits[0].section}", [f"uci delete dhcp.{hits[0].section}"])]
+    else:  # converge
+        with open(args.state) as f:
+            state = json.load(f)
+        want = dhcp.wanted(state["reservations"], state["lan"], state["router"])
+        notes = dhcp.check_leases(want, leases)
+        steps = dhcp.plan(have, want, delete_undeclared=not args.keep_undeclared)
+        for what, _ in steps:
+            print(f"  {what}")
+        for n in notes:
+            print(f"  note: {n}")
+        if not steps:
+            print("no changes")
+            return 0
+        if args.dry_run:
+            print("dry run: nothing changed")
+            return 0
+
+    dhcp_write(router, steps)
+    for what, _ in steps:
+        if args.rcmd != "converge":
+            print(what)
+    if args.rcmd == "converge":
+        have, _ = read()
+        left = dhcp.plan(have, want, delete_undeclared=not args.keep_undeclared)
+        if left:
+            raise RouterError("the router does not show the declared reservations after applying: " + "; ".join(w for w, _ in left))
+        print("verified: the router matches")
+    return 0
 
 
 def run(args: argparse.Namespace) -> int:
@@ -166,6 +278,12 @@ def run(args: argparse.Namespace) -> int:
             [[z["name"], ",".join(z["network"]) or "-", z["input"], z["output"], z["forward"]] for z in info["zones"]],
         )
         return 0
+
+    if args.cmd == "dhcp-reservations":
+        try:
+            return run_dhcp(router, args)
+        except dhcp.DhcpError as e:
+            raise RouterError(str(e)) from None
 
     if args.cmd == "lan6-fallback":
         if args.rcmd == "install":

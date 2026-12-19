@@ -161,9 +161,10 @@
   # gateway's untrusted path (../../modules/nixos/voice-sophon,
   # ../../docs/voice-sophon-v2.md). deviceListener: the Voice PE on the
   # va_client firmware (locations/home/esphome/voice-pe-realtime.yaml)
-  # at ws://192.168.8.20:8790/v1/device, only from the Voice PE
-  # (DHCP lease 192.168.8.249, MAC 20:f8:3b:09:fc:ea, its SLAAC address);
-  # .20 is outside the Beryl's pool (.100-.249).
+  # at ws://192.168.8.20:8790/v1/device, only from the Voice PE: its DHCP
+  # reservation on the Beryl (home-networks/sites.nix `voice-pe`, the one
+  # source; `nix run .#home-dhcp-apply` puts it on the router) and the
+  # SLAAC address its MAC forms; .20 is outside the pool (.100-.249).
   hyper.voiceSophon = {
     enable = true;
     sophonForward.enable = true;
@@ -172,10 +173,8 @@
       interface = "br0";
       networkdUnit = "40-br0";
       address = "192.168.8.20/24";
-      allowedSources = [
-        "192.168.8.249"
-        "2405:9800:b901:94e3:22f8:3bff:fe09:fcea"
-      ];
+      # allowedSources and the voice-pe-not-connected probe's MAC from it
+      device = (import ../../home-networks { inherit lib; }).homeDevice "voice-pe";
     };
   };
 
