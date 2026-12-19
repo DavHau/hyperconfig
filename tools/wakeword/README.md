@@ -73,6 +73,54 @@ is capped at `GPU_MB` (7000): the GPU is shared.
 - Negatives: microWakeWord's speech / dinner party / no-speech sets;
   false accepts are validated on its `dinner_party_eval` ambient set.
 
+## Room talk: hey_diggi v2 (2026-12-20)
+
+Dave: "Hey Diggi" barely worked with people talking in the room or right
+after someone spoke. Offline bench (`wake_bench.py`, the device's exact
+chain: micro frontend via pymicro-features, the firmware's int8 feature
+formula, streaming int8 model, sliding window, the reset after a detection,
+VAD 0.3; each trial one continuous stream: 4 s room, optionally 1-5 s of
+someone else talking, the phrase, 1.5 s) showed it was the model: v1 was
+trained with music/AudioSet backgrounds only and silence before the phrase,
+so babble at 10 dB SNR cut recall to 0.63 and it also fired on room talk.
+
+v2 recipe (`generate_babble.sh` then `train_v2.sh`, ~1.5 h on vit's GPU
+under `flock /var/lib/dub-bench/gpu.lock`): Piper talk EN/DE mixed into
+`babble_16k` (1-6 talkers, reverb) as an extra background at p 0.95,
+`positives_hey_ctx` (every positive right after 0.8-2.2 s of other talk,
+sometimes with talk under it), `babble_neg` (room talk alone as negatives),
+Thai API voices (8 of 12; 4 held out), 40k steps. The model then needs
+sliding window 12 (in its json): at window 5 it fired on room talk 2-4x as
+often as v1.
+
+Bench (`bench.sh detect|fa`; clips `bench_clips.py`, talk by unseen voices
+`bench_talk_held.py` + `bench_chatter.py`), same trials for both models, 86
+clips of voices never trained on (EN/DE held-out + the 4 held-out Thai
+voices; `pos_hey_diggi_th` also holds the 8 trained Thai voices: leave those
+out when reading the per-clip lists). CHiME-6 is the trainer's validation
+split (it chose best weights), DiPCo its untouched test split.
+
+| | v1 0.77 w5 (device until diggi.7) | v2 0.77 w12 | v2 0.69 w12 |
+|---|---|---|---|
+| clean (Thai held-out 8 clips) | 0.91 (0/8) | 0.94 (7/8) | 0.94 (7/8) |
+| babble 10 / 5 / 0 dB | 0.73 / 0.41 / 0.05 | 0.92 / 0.73 / 0.26 | 0.97 / 0.74 / 0.31 |
+| TV 10 dB | 0.55 | 0.79 | 0.80 |
+| after talk (louder) / + babble 10 dB | 0.78 / 0.69 | 0.99 / 0.88 | 1.00 / 0.92 |
+| far (reverb) + babble 10 dB | 0.65 | 0.77 | 0.83 |
+| FA DiPCo 5.3 h / CHiME-6 9.7 h | 11 / 12 | 1 / 6 | 2 / 6 |
+| FA room talk 2 h / AudioSet 1.4 h | 32 / 1 | 18 / 0 | 27 / 0 |
+
+The window and cutoff were picked on these same sets (no separate test
+split); v2 at window 5 fired on room talk 2-4x as often as v1, so the window
+does much of the false-accept work. `babble_neg2` (generate_babble.py) is
+not in v2: it is for a v3 with denser room-talk negatives.
+
+Known costs: ~0.2 s more detection latency (window 12); v2 also fires on
+"Okay Diggi" (18/48 held-out clips at 0.69), irrelevant while only one of
+the two is selected. Synthetic TTS clips, not a real room: the daytime e2e
+on the device decides (README section above: 30-50 of Dave's own takes
+with people talking would be the next step).
+
 ## Result "Hey Diggi" (model of 2026-11-13, seed 1234, 20k steps)
 
 `hey_diggi.tflite` (63 KB, sha256 `b8a31a36…`), cutoff 0.90 in

@@ -11,12 +11,19 @@ from math import gcd
 
 API = "http://127.0.0.1:10201"
 TEXTS = ["Okay Diggi", "Okay, Diggi", "Okeh Diggi", "Okay Diggi!", "Okay Diggi?", "Okay, Diggi."]
-if sys.argv[2:] == ["hey"]:
+if sys.argv[2:3] == ["hey"]:
     TEXTS = ["Hey Diggi", "Hey, Diggi", "Hei Diggi", "Hey Diggi!", "Hey Diggy?", "Hey, Diggi."]
+# Thai voices (`hey th`): Thai spellings; the last 4 Wayu voices stay out (bench_clips.py)
+TH = ["เฮ ดิ๊กกี้", "เฮ้ ดิกกี้", "เฮ้ ดิ๊กกี้!", "เฮ ดิกกี้", "เฮ้, ดิ๊กกี้", "เฮย์ ดิ๊กกี้"]
+TH_HELD = ["wayu_thai/f_young_clear", "wayu_thai/f_mid_warm", "wayu_thai/m_young_clear", "wayu_thai/f_elderly_soft"]
 out = pathlib.Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 voices = json.load(urllib.request.urlopen(API + "/voices"))["languages"]
 jobs = []
-for lang in ("en", "de"):
+if sys.argv[3:] == ["th"]:
+    for v in voices["th"]["voices"]:
+        if v["id"] not in TH_HELD:
+            jobs += [("th", v["id"], i, t) for i, t in enumerate(TH)]
+for lang in (() if sys.argv[3:] == ["th"] else ("en", "de")):
     for v in voices[lang]["voices"]:
         if v["engine"] not in ("kokoro82", "supertonic"):
             continue

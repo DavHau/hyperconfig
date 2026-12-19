@@ -5,6 +5,10 @@
 #   POS="<sets>"        positive sets (default "positives"; "Hey Diggi":
 #                       MODEL=hey_diggi POS=positives_hey; both in one model:
 #                       POS="positives positives_hey", worse, see README)
+#   NEG="<sets>"        extra negative clip sets (e.g. babble_neg: room talk alone)
+#   FTAG=<suffix>       feature dirs features/<set><suffix>: a second augmentation
+#                       recipe (BG_EXTRA/BG_MIN_SNR/BG_MAX_SNR, features.py) next
+#                       to the first; hey_diggi v2: FTAG=_bab BG_EXTRA=babble_16k
 # Positive sets: data/positives ("Okay Diggi"), data/positives_hey ("Hey
 # Diggi"); each: EN LibriTTS-R generator, DE Piper voices, vit's
 # Kokoro/Supertonic API voices. Adversarial near-misses: data/adversarial.
@@ -17,26 +21,33 @@ F=$WW/features
 mkdir -p $F
 MODEL=${MODEL:-okay_diggi}
 POS=${POS:-positives}
+NEG=${NEG:-}
+X=${FTAG:-}
 for p in $POS; do
-  [ -f $F/$p/.done ] || { $PY features.py data/$p $F/$p --train-repeat 2 && touch $F/$p/.done; }
+  [ -f $F/$p$X/.done ] || { $PY features.py data/$p $F/$p$X --train-repeat 2 && touch $F/$p$X/.done; }
 done
-[ -f $F/adversarial/.done ] || { $PY features.py data/adversarial $F/adversarial --train-repeat 1 && touch $F/adversarial/.done; }
+for p in adversarial $NEG; do
+  [ -f $F/$p$X/.done ] || { $PY features.py data/$p $F/$p$X --train-repeat 1 && touch $F/$p$X/.done; }
+done
 
 # Positive sets share a sampling weight of 3 (2 for a single set).
 w=$(awk -v n="$(echo $POS | wc -w)" 'BEGIN { print (n > 1 ? 3.0 / n : 2.0) }')
 { printf 'window_step_ms: 10\ntrain_dir: %s\nfeatures:\n' "$WW/trained_models/$MODEL"
 for p in $POS; do
-  echo "  - {features_dir: $F/$p, sampling_weight: $w, penalty_weight: 1.0, truth: true, truncation_strategy: truncate_start, type: mmap}"
+  echo "  - {features_dir: $F/$p$X, sampling_weight: $w, penalty_weight: 1.0, truth: true, truncation_strategy: truncate_start, type: mmap}"
+done
+for p in $NEG; do
+  echo "  - {features_dir: $F/$p$X, sampling_weight: ${NEG_W:-4.0}, penalty_weight: 1.0, truth: false, truncation_strategy: random, type: mmap}"
 done
 cat <<EOF
-  - {features_dir: $F/adversarial, sampling_weight: 3.0, penalty_weight: 1.0, truth: false, truncation_strategy: truncate_start, type: mmap}
+  - {features_dir: $F/adversarial$X, sampling_weight: 3.0, penalty_weight: 1.0, truth: false, truncation_strategy: truncate_start, type: mmap}
   - {features_dir: $WW/data/negative_datasets/speech, sampling_weight: 10.0, penalty_weight: 1.0, truth: false, truncation_strategy: random, type: mmap}
   - {features_dir: $WW/data/negative_datasets/dinner_party, sampling_weight: 10.0, penalty_weight: 1.0, truth: false, truncation_strategy: random, type: mmap}
   - {features_dir: $WW/data/negative_datasets/no_speech, sampling_weight: 5.0, penalty_weight: 1.0, truth: false, truncation_strategy: random, type: mmap}
   - {features_dir: $WW/data/negative_datasets/dinner_party_eval, sampling_weight: 0.0, penalty_weight: 1.0, truth: false, truncation_strategy: split, type: mmap}
 training_steps: [${STEPS:-20000}]
 positive_class_weight: [1]
-negative_class_weight: [20]
+negative_class_weight: [${NEG_CW:-20}]
 learning_rates: [0.001]
 batch_size: 128
 time_mask_max_size: [0]

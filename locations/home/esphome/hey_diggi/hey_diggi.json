@@ -7,9 +7,9 @@
   "trained_languages": ["en", "de"],
   "version": 2,
   "micro": {
-    "probability_cutoff": 0.9,
+    "probability_cutoff": 0.77,
     "feature_step_size": 10,
-    "sliding_window_size": 5,
+    "sliding_window_size": 12,
     "tensor_arena_size": 37000,
     "minimum_esphome_version": "2024.7.0"
   }

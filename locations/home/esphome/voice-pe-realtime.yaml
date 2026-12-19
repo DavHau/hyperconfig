@@ -45,7 +45,7 @@ substitutions:
   va_url: "ws://192.168.8.20:8790/v1/device"
   va_token: !secret va_token
   va_client_ref: 83a618fc378a8430e9cf64758462d89e22f91068
-  fw_version: "1.4.1-diggi.7"
+  fw_version: "1.4.1-diggi.8"
   # The package's error sound (a failed turn, on_audible_error) is HA's
   # stock "Home Assistant Cloud expired" announcement; this device never
   # talks to HA Cloud. A short neutral two-tone instead (ffmpeg aevalsrc
@@ -57,9 +57,21 @@ substitutions:
   wake_word_model: hey_diggi/hey_diggi.json
   default_wake_word: "Hey Leonard"
   wake_model_name: "hey_diggi"
-  wake_model_sha256: "b8a31a369c8ed7435632f4f7c3681bb4df06f6505e3656946a4c8abd36e5433a"
-  wake_model_window: "5"
-  wake_cutoff_slight: "230"   # 0.9 (voice-pe.yaml: held-out recall 48/48, 0 false accepts/h)
+  wake_model_sha256: "6cc6280e0159ed5418955109631ae55e941c2c6c69456dce87ab13d58513032f"
+  wake_model_window: "12"     # only reported; the engine reads the manifest's sliding_window_size
+  # hey_diggi v2 (2026-12-20, trained with room talk: tools/wakeword README,
+  # "Room talk"). Offline bench (tools/wakeword/wake_bench.py, the device's
+  # frontend + detection, 86 clips of unseen voices incl. Thai; false accepts
+  # on DiPCo 5.3 h + CHiME-6 9.7 h dinner parties + 2 h TTS room talk + 1.4 h
+  # AudioSet):
+  #   0.77 (196): babble 10 dB recall 0.92, 5 dB 0.73; FA 1 + 6 + 18 + 0
+  #   0.69 (176): babble 10 dB recall 0.97, 5 dB 0.74; FA 2 + 6 + 27 + 0
+  # v1 at "Very sensitive" (0.77, window 5): 0.73 / 0.41; FA 11 + 12 + 32 + 1.
+  # All three tiers are explicit: "auto" would subtract 18/33 from the
+  # manifest cutoff, below the benched range.
+  wake_cutoff_slight: "196"    # 0.77
+  wake_cutoff_moderate: "186"  # 0.73
+  wake_cutoff_very: "176"      # 0.69
 
 packages:
   realtime:

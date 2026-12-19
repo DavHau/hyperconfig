@@ -91,6 +91,6 @@ micro_wake_word:
       probability_cutoff: 0.7
     - model: hey_diggi/hey_diggi.json
       id: hey_diggi
-      # Held-out (48 clips of unseen voices, 1.37 h AudioSet): 0.9 -> recall
-      # 48/48, 0 false accepts/h; 0.85 -> 48/48, 1.5/h; 0.8 -> 48/48, 2.2/h.
-      probability_cutoff: 0.9
+      # v2 (trained with room talk, sliding window 12 from its json): the
+      # json's 0.77; numbers in voice-pe-realtime.yaml and tools/wakeword.
+      probability_cutoff: 0.77

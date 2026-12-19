@@ -28,11 +28,12 @@ clips = Clips(input_directory=a.clips, file_pattern="**/*.wav", max_clip_duratio
 aug = Augmentation(
     augmentation_duration_s=3.2,
     augmentation_probabilities={"SevenBandParametricEQ": 0.1, "TanhDistortion": 0.1, "PitchShift": 0.1,
-                                "BandStopFilter": 0.1, "AddColorNoise": 0.1, "AddBackgroundNoise": 0.75,
+                                "BandStopFilter": 0.1, "AddColorNoise": 0.1, "AddBackgroundNoise": float(os.environ.get("BG_P", "0.75")),
                                 "Gain": 1.0, "RIR": 0.5},
     impulse_paths=[f"{D}/mit_rirs"],
-    background_paths=[f"{D}/fma_16k", f"{D}/audioset_16k"],
-    background_min_snr_db=-5, background_max_snr_db=10,
+    # BG_EXTRA: more background dirs (e.g. "babble_16k": room talk, generate_babble.sh)
+    background_paths=[f"{D}/fma_16k", f"{D}/audioset_16k"] + [f"{D}/{b}" for b in os.environ.get("BG_EXTRA", "").split()],
+    background_min_snr_db=int(os.environ.get("BG_MIN_SNR", "-5")), background_max_snr_db=int(os.environ.get("BG_MAX_SNR", "10")),
     min_jitter_s=0.195, max_jitter_s=0.205)
 
 for split in a.split.split(","):

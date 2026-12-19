@@ -834,10 +834,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - tools/voice-bench/bench-audio.sh — !/usr/bin/env bash Audio bench of the Sophon path, silent (no speaker):
 - tools/voice-bench/default.nix — The voice bench (./README.md) as Nix outputs: <- flake.nix, modules/flake-parts/apps.voice-bench.nix
 ### tools/wakeword
+- tools/wakeword/bench.sh — !/usr/bin/env bash Wake noise bench on vit (silent, CPU only).
 - tools/wakeword/download.sh — !/usr/bin/env bash Download the negative feature sets (pre-computed microWakeWord spectrograms) and the raw augmentatio…
 - tools/wakeword/env.sh — Source me after any nix call (this LD_LIBRARY_PATH breaks nix itself):
 - tools/wakeword/generate.sh — !/usr/bin/env bash Generate positive ("Okay Diggi") and adversarial negative clips.
+- tools/wakeword/generate_babble.sh — !/usr/bin/env bash Room-talk data for a wake word that works while other people talk (generate_babble.py builds the mix…
 - tools/wakeword/setup.sh — !/usr/bin/env bash Set up the microWakeWord training environment on vit (x86_64, NVIDIA GPU).
 - tools/wakeword/train.sh — !/usr/bin/env bash Augment clips into features, then train + export the streaming int8 model.
+- tools/wakeword/train_v2.sh — !/usr/bin/env bash Train hey_diggi v2 (the v1 recipe plus room talk from generate_babble.sh and Thai voices) on vit und…
 ### tools/web-bench
 - tools/web-bench/default.nix — - <- modules/flake-parts/web-bench.nix
