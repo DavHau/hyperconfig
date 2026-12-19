@@ -394,6 +394,27 @@ in
     # (A host without the monitoring client, e.g. a test, has no such option.)
   })
   (lib.mkIf cfg.hermes (
+    # The always-on agent's (and its subagents' and headless reviewers')
+    # own TeamClaude client key, booked as `infra-space`, apart from the
+    # fleet's shared `hyperconfig` key (./hermes.nix). The gateway runs on
+    # the agent's host (som) and generates the per-machine var
+    # teamclaude-infra-space; a host without the gateway (a test) passes
+    # the shared key under the same name.
+    (
+      if options ? hyper.teamclaudeGateway.generatedClients then
+        {
+          hyper.teamclaudeGateway.generatedClients = [ "infra-space" ];
+          hyper.infraSpace.credentials.teamclaude-infra-space =
+            config.clan.core.vars.generators.teamclaude-infra-space.files.key.path;
+        }
+      else
+        {
+          hyper.infraSpace.credentials.teamclaude-infra-space =
+            config.clan.core.vars.generators.teamclaude-api-key.files.key.path;
+        }
+    )
+  ))
+  (lib.mkIf cfg.hermes (
     lib.optionalAttrs (options.hyper ? recurringTasks) {
       hyper.recurringTasks.guestHermesHomes = lib.genAttrs [ "infra" ] (a: {
         machine = name;

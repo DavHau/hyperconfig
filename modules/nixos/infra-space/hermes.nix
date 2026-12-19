@@ -77,11 +77,11 @@
       build performance) and job-doctor (./job-doctor.nix: failed
       scheduled jobs repaired, on failure and daily at 07:00).
 
-  Inference: Claude Opus 5.5 through TeamClaude (the model) with the
-  shared client key (../provider-keys.nix, booked as `hyperconfig`),
+  Inference: Claude Opus 5.5 through TeamClaude (the model) with
+  its own client key `infra-space` (./default.nix, not the shared `hyperconfig`),
   and p0's Qwen as a provider (machines/som/hermes-inference.nix) for
   titles and as the vision describer for text-only models. Both keys arrive as the host's credentials
-  `p0-api-key` and `teamclaude-api-key`, the dashboard's OIDC client secret
+  `p0-api-key` and `teamclaude-infra-space`, the dashboard's OIDC client secret
   (som only) as `dashboard-oidc-secret`; hermes-locked-infra takes them
   from the guest's system credentials into the root-owned .env.
 
@@ -486,13 +486,16 @@ in
         agents.${user} = {
           inherit (config.space) uid;
           lockedConfig = true;
-          # TeamClaude as the Anthropic endpoint, with the fleet's shared
-          # client key (hermes seeds its env:ANTHROPIC_TOKEN credential with
-          # ANTHROPIC_BASE_URL, as hyperhermes' teamclaude module sets them).
+          # TeamClaude as the Anthropic endpoint, with the agent's own
+          # client key `infra-space` (../infra-space/default.nix; not the
+          # fleet's shared `hyperconfig` key), so its usage, its subagents'
+          # and its headless runs' is booked apart (hermes seeds its
+          # env:ANTHROPIC_TOKEN credential with ANTHROPIC_BASE_URL, as
+          # hyperhermes' teamclaude module sets them).
           environment.ANTHROPIC_BASE_URL = "https://teamclaude.davhau.com";
           secretEnv = {
             P0_API_KEY = credential "p0-api-key";
-            ANTHROPIC_TOKEN = credential "teamclaude-api-key";
+            ANTHROPIC_TOKEN = credential "teamclaude-infra-space";
             # OpenRouter for headless runs on other models (hermes chat --provider openrouter)
             OPENROUTER_API_KEY = credential "openrouter-api-key";
           };
