@@ -81,6 +81,11 @@
     stylix.url = "github:nix-community/stylix";
     stylix.inputs.nixpkgs.follows = "nixpkgs";
     stylix.inputs.flake-parts.follows = "flake-parts";
+    # stylix pins base16-fish to the head of an unmerged PR
+    # (tomyun/base16-fish#16, a fork's commit not on any branch); keep
+    # upstream's default branch until that PR merges, then drop this line.
+    stylix.inputs.base16-fish.url = "github:tomyun/base16-fish";
+    stylix.inputs.base16-fish.flake = false;
 
     nixvirt.url = "github:AshleyYakeley/NixVirt";
     nixvirt.inputs.nixpkgs.follows = "nixpkgs";
