@@ -186,6 +186,10 @@ pkgs.testers.runNixOSTest {
         out = som.succeed("ss -Hltnpe 'sport = :${toString backendPort}'")
         assert "127.0.0.1:${toString backendPort}" in out and "uid:276" in out, out
         assert "*:${toString backendPort}" not in out and "[::]:${toString backendPort}" not in out, out
+        # IPv4 only (a tunnel with dead IPv6 hung every search): the switch
+        # reaches the running process
+        pid = som.succeed("systemctl show -p MainPID --value jackett.service").strip()
+        som.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ | grep -qx DOTNET_SYSTEM_NET_DISABLEIPV6=1")
 
     with subtest("a UI change to the indexers survives a restart; the key does not"):
         som.succeed(f"rm {conf}/Indexers/yts.json")

@@ -106,6 +106,13 @@ in
 
     systemd.services.jackett = {
       path = [ pkgs.jq ];
+      # IPv4 only. .NET connects to a site's AAAA first and has no fast
+      # fallback (no happy eyeballs): through a tunnel whose IPv6 is dead
+      # (some ProtonVPN servers pass no IPv6 while IPv4 works, som
+      # 2026-12-20) every Cloudflare-fronted site hung to HttpClient's 100 s
+      # timeout and the aggregate feed took 40 s per search; IPv4 only,
+      # the same searches answered in 0.5-1.2 s. The sites all have IPv4.
+      environment.DOTNET_SYSTEM_NET_DISABLEIPV6 = "1";
       serviceConfig = {
         LoadCredential = [ "key:${keyPath}" ];
         MemoryMax = "1G";

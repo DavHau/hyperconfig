@@ -128,7 +128,9 @@ Vault. Tested in headless Chromium in `checks.webtor-native`
   streaming a file is well within the limit.
 - Results depend on bitmagnet's index (only what the crawler has seen,
   matched by title; no TMDB enrichment), on what Jackett's sites answer
-  within 8 s (the list waits that long at most for the slowest indexer),
+  within 3 s (a list waits that long per indexer; a slower search runs on
+  for up to 30 s and its answer, kept 6 h as the last good one, serves the
+  next lists of that title),
   and on live peers: a torrent without seeders lists but does not play.
 - The first tap on a stream Webtor has never stored fetches the torrent's
   metadata through Mullvad (a few seconds; the player may give up first

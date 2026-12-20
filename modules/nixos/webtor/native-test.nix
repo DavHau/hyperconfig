@@ -8,7 +8,7 @@
 # Covered: every service unit comes up (web-ui migrates its schema, vault
 # its own, NATS has the stream and its four consumers); webtor-provision
 # writes the agents' key, the add-on token and the Torznab rows (bitmagnet;
-# jackett with its key file and caps snapshot; TORZNAB_TIMEOUT); the API
+# jackett with its key file and caps snapshot; TORZNAB_TIMEOUT, _WAIT); the API
 # answers the agents' key through the LAN port and refuses a wrong one;
 # the add-on manifest answers through the public vhost without a login
 # with the catalogs named; the app is behind the gate (307), the
@@ -231,6 +231,7 @@ pkgs.testers.runNixOSTest {
             };
           };
           timeout = "8s";
+          wait = "3s";
           loopbackPorts = [ 3333 ];
         };
         # the stubs above (no internet in the VM)
@@ -385,6 +386,7 @@ pkgs.testers.runNixOSTest {
         assert out.split() == ["bitmagnet|-|-", 'jackett|0123456789abcdef0123456789abcdef|["q"]'], out
         e = som.succeed("tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value webtor-web-ui.service)/environ")
         assert "TORZNAB_TIMEOUT=8s" in e.splitlines(), "TORZNAB_TIMEOUT"
+        assert "TORZNAB_WAIT=3s" in e.splitlines(), "TORZNAB_WAIT"
         out = som.succeed("echo 'SELECT count(*) FROM gopg_migrations' | runuser -u webtor -- psql -h /run/postgresql -d webtor_vault -tA")
         assert int(out.strip()) > 0, out
 

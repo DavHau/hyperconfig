@@ -53,6 +53,20 @@
 #     a title pushes instead of replacing, and a torrent page opened from
 #     Discover has "‹ Back to Discover" to the exact view (lib/discoverReturn.js);
 #     its JS tests (npm test, upstream's and ours) are checks.webtor-web-ui-js.
+#   - ./web-ui-latency.patch (Dave 2026-12-20: Dune's list took 8 s, a
+#     torrent page failed then opened on the third click):
+#     - a stream list waits for an indexer TORZNAB_WAIT, not its whole
+#       TORZNAB_TIMEOUT; the search runs on, and every search's last good
+#       answer (6 h, services/stremio/stale_streams.go) serves the lists
+#       that stop waiting or whose search failed; Discover shows the first
+#       list and asks once more when an indexer was pending;
+#     - the magnet wait (jobs/scripts/load_wait.go) holds the whole minute
+#       or ten minutes it shows: a failed store ("failed to push", the
+#       torrent-store's S3 write slow) is started again, the resource is
+#       looked up every 5 s (a fetch that landed late opens the page), a
+#       lookup rest-api cannot answer (500, timeout) is no verdict, stores
+#       run detached and shared per hash (a second click joins); the dead
+#       card is not replayed to the next click.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -87,6 +101,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-resolve.patch
     ./web-ui-vault-catalog.patch
     ./web-ui-discover.patch
+    ./web-ui-latency.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -153,7 +168,9 @@ buildGoModule (finalAttrs: {
   # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
   # torrent stored before its listing, store outlives a cancelled request,
   # every Torznab page read (page two's release kept, dedupe, slow pages cut),
-  # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names, no open-instance banner with
+  # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names,
+  # a slow indexer's late answer serving the next list, the magnet wait
+  # retrying a failed store and finding late metadata, no replayed dead card, no open-instance banner with
   # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
   # packages are not ours to gate.
   checkPhase = ''
@@ -164,6 +181,9 @@ buildGoModule (finalAttrs: {
       github.com/webtor-io/web-ui/services/torznab \
       github.com/webtor-io/web-ui/services/auth \
       github.com/webtor-io/web-ui/handlers/stremio \
+      github.com/webtor-io/web-ui/handlers/discover \
+      github.com/webtor-io/web-ui/jobs \
+      github.com/webtor-io/web-ui/jobs/scripts \
       github.com/webtor-io/web-ui/models
     runHook postCheck
   '';

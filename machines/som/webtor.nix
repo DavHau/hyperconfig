@@ -51,7 +51,7 @@
     # loopback) as the add-on's and Discover's search
     # (docs/stremio-webtor.md). Jackett's aggregate feed `all` by title
     # (its sites ignore IMDb ids: 2 results by id where the title found
-    # 149); the timeout caps how long its fan-out holds up the stream list.
+    # 149); `wait` caps how long its fan-out holds up the stream list.
     torznab = {
       indexers.bitmagnet = "http://127.0.0.1:${toString config.hyper.bitmagnet.port}/torznab/api";
       indexers.jackett = {
@@ -65,7 +65,10 @@
           categories = [ 2000 5000 ];
         };
       };
-      timeout = "8s";
+      # a list waits 3 s per indexer; a slower search runs on for 30 s and
+      # its answer serves the next lists (web-ui-latency.patch)
+      timeout = "30s";
+      wait = "3s";
       loopbackPorts = [ config.hyper.bitmagnet.port config.hyper.jackett.port ];
     };
     # the add-on's "Webtor vault" rows: vault torrents' IMDb ids from

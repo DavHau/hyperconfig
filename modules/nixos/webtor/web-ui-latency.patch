@@ -1,0 +1,1523 @@
+diff --git a/assets/src/js/lib/discover/components/DiscoverApp.jsx b/assets/src/js/lib/discover/components/DiscoverApp.jsx
+index 5bd7ba3..b1da695 100644
+--- a/assets/src/js/lib/discover/components/DiscoverApp.jsx
++++ b/assets/src/js/lib/discover/components/DiscoverApp.jsx
+@@ -26,7 +26,7 @@ import { LoadMore, LoadingSpinner, NoAddons, NoCatalogs, ErrorState, NoResults,
+ import { AddonHealthChip } from './AddonHealthChip';
+ import { AISection } from './ai/AISection';
+ import { t, langPath } from '../i18n';
+-import { fetchTorznabStreams, hasIndexers, indexerLabel } from '../torznabClient';
++import { fetchTorznabStreams, hasIndexers, indexerLabel, isPending } from '../torznabClient';
+ import { startProbe, decodedTokens, declaredTokens, takesPart } from '../../player/decode-declaration';
+ import { usePlaybackContext } from '../usePlaybackContext';
+ import { genreFor } from '../genres';
+@@ -484,6 +484,7 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+         // the one carrying a file index. Completion order would hand that
+         // to whichever source answered first.
+         const bySource = addonStatuses.map(() => []);
++        let torznabPending = false;
+         const promises = addons.map(async (addon, i) => {
+             try {
+                 const streams = await client.fetchStreamFromAddon(addon, type, id, { signal: streamSignal });
+@@ -500,7 +501,8 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+         if (useIndexers) {
+             promises.push((async () => {
+                 try {
+-                    const streams = await fetchTorznabStreams(type, id, { signal: streamSignal });
++                    const streams = await fetchTorznabStreams(type, id, { signal: streamSignal, quick: true });
++                    torznabPending = isPending(streams);
+                     // Relabel: the response carries the indexer's current
+                     // name, which the first search of a freshly added
+                     // indexer is what teaches. Without this the row keeps
+@@ -536,6 +538,32 @@ export function DiscoverApp({ addonUrls, addonSeeds, hasCustomAddons }) {
+         const failedAddons = [...failedFromFetch, ...inferredFailures];
+         dispatch({ type: 'SHOW_MODAL', modal: { view: 'streams', title, poster, metaId, itemType, ...itemMeta, streams: allStreams, addons: [...addonStatuses], failedAddons, ...modalExtra } });
+         window.umami?.track('discover-streams-loaded', { type, id, count: allStreams.length, cached: allStreams.filter(s => s.cached).length, failedAddons: failedAddons.length });
++        // A slow indexer missed the server's wait: the list above is shown
++        // now, and one more request joins its running search and adds its
++        // streams the moment it lands (no second wait for everyone else).
++        if (useIndexers && torznabPending) {
++            // not awaited: loadStreams' callers (episode back link) go on
++            (async () => {
++                try {
++                    const later = await fetchTorznabStreams(type, id, { signal: streamSignal });
++                    // only onto the very list shown above: a click on a
++                    // stream meanwhile opened its progress view, which must
++                    // stay
++                    const shown = modalRef.current;
++                    if (!current() || later.length <= bySource[indexerIdx].length) return;
++                    if (!shown || shown.view !== 'streams' || shown.streams !== allStreams) return;
++                    bySource[indexerIdx] = later;
++                    addonStatuses[indexerIdx] = { ...addonStatuses[indexerIdx], status: 'done', count: later.length };
++                    const merged = await withCached(interleaveBySource(dedupeStreamsByHash(bySource.flat())));
++                    // re-read: a tab switch meanwhile keeps the same list
++                    const now = modalRef.current;
++                    if (!current() || !now || now.view !== 'streams' || now.streams !== allStreams) return;
++                    dispatch({ type: 'SHOW_MODAL', modal: { ...now, streams: merged, addons: [...addonStatuses] } });
++                } catch (e) {
++                    // the first list stands
++                }
++            })();
++        }
+     }, [client]);
+ 
+     const cardClick = useCallback(async (item) => {
+diff --git a/assets/src/js/lib/discover/torznabClient.js b/assets/src/js/lib/discover/torznabClient.js
+index 581f704..b84e28f 100644
+--- a/assets/src/js/lib/discover/torznabClient.js
++++ b/assets/src/js/lib/discover/torznabClient.js
+@@ -35,7 +35,11 @@ export function indexerLabel() {
+ // fetchTorznabStreams returns stream objects in the same shape the addon
+ // client produces — {name, title, infoHash, fileIdx} — so StreamModal needs
+ // no special case to render them.
+-export async function fetchTorznabStreams(type, id, { signal } = {}) {
++//
++// quick: the first ask, answered within about a second with what the
++// indexers have by then; a slow one is then flagged pending (isPending) and
++// a second, normal ask joins its running search.
++export async function fetchTorznabStreams(type, id, { signal, quick = false } = {}) {
+     const controller = new AbortController();
+     const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+     if (signal) {
+@@ -45,7 +49,7 @@ export async function fetchTorznabStreams(type, id, { signal } = {}) {
+         const res = await fetch(langPath('/discover/torznab/streams'), {
+             method: 'POST',
+             headers: csrfHeaders(),
+-            body: JSON.stringify({ type, id }),
++            body: JSON.stringify(quick ? { type, id, quick: true } : { type, id }),
+             signal: controller.signal,
+         });
+         if (!res.ok) throw new Error(`Indexer search failed with ${res.status}`);
+@@ -59,13 +63,23 @@ export async function fetchTorznabStreams(type, id, { signal } = {}) {
+         if (Array.isArray(data.indexers) && data.indexers.length) {
+             window._indexers = data.indexers;
+         }
+-        return (data.streams || []).map(s => ({
++        const streams = (data.streams || []).map(s => ({
+             ...s,
+             // First line of name is the indexer label, same convention the
+             // addon streams follow.
+             addonName: (s.name || '').split('\n')[0],
+         }));
++        // An indexer missed the server's wait and its search runs on: the
++        // caller shows this list and asks again (isPending).
++        if (data.pending) streams.pending = true;
++        return streams;
+     } finally {
+         clearTimeout(timeoutId);
+     }
+ }
++
++// isPending says a fetchTorznabStreams answer lacks an indexer that is still
++// searching; asking again joins that search and returns once it lands.
++export function isPending(streams) {
++    return !!(streams && streams.pending);
++}
+diff --git a/assets/src/js/lib/discover/torznabClient.test.js b/assets/src/js/lib/discover/torznabClient.test.js
+new file mode 100644
+index 0000000..74174e6
+--- /dev/null
++++ b/assets/src/js/lib/discover/torznabClient.test.js
+@@ -0,0 +1,30 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++// Browser things the imports reach for (see subscriptionsClient.test.js).
++globalThis.__SUPPORTED_LOCALES__ = ['en', 'ru'];
++globalThis.document = { documentElement: { lang: 'en' } };
++globalThis.window = { _CSRF: 'csrf-token' };
++const { fetchTorznabStreams, isPending } = await import('./torznabClient.js');
++
++let sent;
++function answer(body) {
++    globalThis.fetch = async (_url, opts) => { sent = JSON.parse(opts.body); return { ok: true, json: async () => body }; };
++}
++
++// A slow indexer missed the server's wait: the answer says so, and Discover
++// asks again for its streams instead of dropping them (DiscoverApp.jsx).
++test('pending answer is flagged, a complete one is not', async () => {
++    answer({ streams: [{ name: 'bitmagnet\n4K', infoHash: 'a'.repeat(40) }], pending: true });
++    const first = await fetchTorznabStreams('movie', 'tt15239678', { quick: true });
++    assert.deepEqual(sent, { type: 'movie', id: 'tt15239678', quick: true });
++    assert.equal(first.length, 1);
++    assert.equal(first[0].addonName, 'bitmagnet');
++    assert.equal(isPending(first), true);
++
++    answer({ streams: [{ name: 'bitmagnet', infoHash: 'a'.repeat(40) }, { name: 'The Pirate Bay', infoHash: 'b'.repeat(40) }] });
++    const later = await fetchTorznabStreams('movie', 'tt15239678');
++    assert.deepEqual(sent, { type: 'movie', id: 'tt15239678' });
++    assert.equal(later.length, 2);
++    assert.equal(isPending(later), false);
++});
+diff --git a/handlers/discover/torznab.go b/handlers/discover/torznab.go
+index c7cc7de..6b1dc86 100644
+--- a/handlers/discover/torznab.go
++++ b/handlers/discover/torznab.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"net/http"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/go-pg/pg/v10"
+@@ -17,8 +18,17 @@ import (
+ type torznabStreamsRequest struct {
+ 	Type string `json:"type"`
+ 	ID   string `json:"id"`
++	// Quick: Discover's first ask, answered within quickWait with what the
++	// indexers have by then (a slow one's last answer, if any); its second
++	// ask (when the answer is Pending) waits the normal TORZNAB_WAIT and
++	// joins the searches still running.
++	Quick bool `json:"quick,omitempty"`
+ }
+ 
++// quickWait bounds Discover's first ask: bitmagnet answers a film's every
++// page in well under a second, Jackett's aggregate feed in one to several.
++const quickWait = 1200 * time.Millisecond
++
+ type torznabStreamsResponse struct {
+ 	Streams []stremio.StreamItem `json:"streams"`
+ 	// Indexers is the current name of every indexer that was queried.
+@@ -31,6 +41,11 @@ type torznabStreamsResponse struct {
+ 	// rest of the session, while the result rows below it already show the
+ 	// new one — two names for one source in one modal.
+ 	Indexers []indexerView `json:"indexers"`
++	// Pending: an indexer did not answer within the list's wait (its
++	// search goes on in the background, TORZNAB_WAIT) or failed; Discover
++	// shows this list and asks once more, which joins the running search
++	// and returns as soon as it lands.
++	Pending bool `json:"pending,omitempty"`
+ }
+ 
+ // torznabStreams is the Level 1 handler for POST /discover/torznab/streams.
+@@ -65,7 +80,11 @@ func (h *Handler) torznabStreams(c *gin.Context) {
+ 	}
+ 
+ 	u := auth.GetUserFromContext(c)
+-	resp, err := torznabStreamsFor(c.Request.Context(), h.sb, h.pg.Get(), u, contentType, contentID)
++	wait := time.Duration(0)
++	if req.Quick {
++		wait = quickWait
++	}
++	resp, err := torznabStreamsFor(c.Request.Context(), h.sb, h.pg.Get(), u, contentType, contentID, wait)
+ 	if err != nil {
+ 		log.WithError(err).Error("failed to fetch torznab streams")
+ 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch streams"})
+@@ -76,7 +95,10 @@ func (h *Handler) torznabStreams(c *gin.Context) {
+ 
+ // torznabStreamsFor is the Level 2 half: no gin, so it is testable with a
+ // stub builder.
+-func torznabStreamsFor(ctx context.Context, sb *stremio.Builder, db *pg.DB, u *auth.User, contentType, contentID string) (*torznabStreamsResponse, error) {
++//
++// wait > 0 bounds the search alone (Discover's quick first ask), not the
++// database reads around it.
++func torznabStreamsFor(ctx context.Context, sb *stremio.Builder, db *pg.DB, u *auth.User, contentType, contentID string, wait time.Duration) (*torznabStreamsResponse, error) {
+ 	out := &torznabStreamsResponse{Streams: []stremio.StreamItem{}, Indexers: []indexerView{}}
+ 	svc, err := sb.BuildTorznabStreamsService(ctx, u)
+ 	if err != nil {
+@@ -85,13 +107,20 @@ func torznabStreamsFor(ctx context.Context, sb *stremio.Builder, db *pg.DB, u *a
+ 	if svc == nil {
+ 		return out, nil
+ 	}
+-	resp, err := svc.GetStreams(ctx, contentType, contentID)
++	sctx := ctx
++	if wait > 0 {
++		var cancel context.CancelFunc
++		sctx, cancel = context.WithTimeout(ctx, wait)
++		defer cancel()
++	}
++	resp, err := svc.GetStreams(sctx, contentType, contentID)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	if resp != nil && resp.Streams != nil {
+ 		out.Streams = resp.Streams
+ 	}
++	out.Pending = resp != nil && resp.SourcesFailed > 0
+ 	// Read the names back after the search, not before: this is the request
+ 	// that teaches them.
+ 	out.Indexers = indexerViews(ctx, db, u)
+diff --git a/jobs/load.go b/jobs/load.go
+index 4b9fbeb..525382c 100644
+--- a/jobs/load.go
++++ b/jobs/load.go
+@@ -134,12 +134,15 @@ func magnetErrKey(me *scripts.MagnetError) string {
+ 
+ func (s *Jobs) renderMagnetError(c *web.Context, j *job.Job, args *scripts.LoadArgs, me *scripts.MagnetError, hash string) error {
+ 	key := magnetErrKey(me)
+-	if me.Kind == "private" {
+-		// The refusal answers the link that was submitted (no tracker in
+-		// it), not the torrent. The stored card goes when this run retires,
+-		// so a later magnet with the tracker runs instead of replaying it.
+-		j.DoNotCache()
+-	}
++	// Not kept for replay, any kind. The private refusal answers the link
++	// that was submitted (no tracker in it), not the torrent: a later magnet
++	// with the tracker must run. The dead card is no answer about the
++	// torrent either: its metadata store goes on in the background after
++	// the wait (scripts/load_wait.go) and may land a minute later; a stored
++	// card replayed "nobody is sharing it" to every click for half an hour
++	// while the torrent was there. A new click runs again: a cheap lookup
++	// first, then a wait that joins the store still running.
++	j.DoNotCache()
+ 	log.WithError(me).WithField("err_key", key).WithField("long", me.Long).WithField("waited_s", int(me.Waited.Seconds())).Info("user error shown")
+ 	data := newMagnetErrorData(args, me, hash)
+ 	tpl := s.tb.Build("load/errors/magnet").WithLayoutBody(`{{ template "main" . }}`)
+diff --git a/jobs/load_cache_test.go b/jobs/load_cache_test.go
+index 9ca0f32..cb1afd8 100644
+--- a/jobs/load_cache_test.go
++++ b/jobs/load_cache_test.go
+@@ -37,7 +37,8 @@ import (
+ // sha1(infohash/lang/uid). The upload must run and reach the resource, not
+ // replay the card. The private card is not kept at all: it answers the link
+ // that was submitted (no tracker in it), not the torrent. The dead card is
+-// kept on purpose, for the next visitor of the same dead magnet.
++// not kept either: the metadata may land after the wait, and a replayed card
++// hid it (scripts/load_wait.go).
+ func TestUploadAfterMagnetCardRunsAFreshLoad(t *testing.T) {
+ 	torrent, hash := privateTorrent(t)
+ 	for _, c := range []struct {
+@@ -46,7 +47,7 @@ func TestUploadAfterMagnetCardRunsAFreshLoad(t *testing.T) {
+ 		cacheable bool
+ 	}{
+ 		{"private", http.StatusUnprocessableEntity, false},
+-		{"dead", http.StatusInternalServerError, true},
++		{"dead", http.StatusInternalServerError, false},
+ 	} {
+ 		t.Run(c.kind, func(t *testing.T) {
+ 			st := &memStorage{logs: map[string][]job.LogItem{}, closed: make(chan string, 8)}
+diff --git a/jobs/load_retry_test.go b/jobs/load_retry_test.go
+new file mode 100644
+index 0000000..0e7acd1
+--- /dev/null
++++ b/jobs/load_retry_test.go
+@@ -0,0 +1,67 @@
++package j
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"sync/atomic"
++	"testing"
++
++	ra "github.com/webtor-io/rest-api/services"
++
++	"github.com/webtor-io/web-ui/jobs/scripts"
++	"github.com/webtor-io/web-ui/services/api"
++	"github.com/webtor-io/web-ui/services/job"
++	"github.com/webtor-io/web-ui/services/web"
++)
++
++// Dave, 2026-12-20: the dead card after a minute, then "the same torrent
++// again -> immediate error", then the page. The first run's card was stored
++// and replayed to the next click although the torrent had landed. A dead card
++// is no answer about the torrent: the next click (another replica here, as
++// after the run retired) runs again and finds the metadata.
++func TestDeadCardDoesNotPoisonTheNextClick(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dde"
++	var landed atomic.Bool
++	st := &memStorage{logs: map[string][]job.LogItem{}, closed: make(chan string, 8)}
++	newJobs := testJobsWith(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch {
++		case r.Method == http.MethodGet && r.URL.Path == "/resource/"+hash:
++			if landed.Load() {
++				_ = json.NewEncoder(w).Encode(ra.ResourceResponse{ID: hash})
++				return
++			}
++			w.WriteHeader(http.StatusNotFound)
++		case r.Method == http.MethodPost && r.URL.Path == "/resource":
++			w.WriteHeader(http.StatusInternalServerError)
++			_, _ = w.Write([]byte(`{"error":"failed to push torrent"}`))
++		default:
++			w.WriteHeader(http.StatusTeapot)
++		}
++	}), st)
++	wc := &web.Context{Lang: "en", ApiClaims: &api.Claims{}}
++	args := &scripts.LoadArgs{Query: "magnet:?xt=urn:btih:" + hash}
++
++	first, err := newJobs().Load(wc, args)
++	if err != nil {
++		t.Fatal(err)
++	}
++	id := st.waitClosed(t, "the first click")
++	if !hasItem(st.log(id), func(l job.LogItem) bool { return l.Level == job.Custom && l.Body == "dead card" }) {
++		t.Fatalf("want the dead card first, got %+v", st.log(id))
++	}
++	if first.Cacheable() {
++		t.Fatal("the dead card is kept for replay")
++	}
++	// the run retires (as after its 60 s grace): its card leaves the store
++	_ = st.Drop(context.Background(), "load", id)
++
++	landed.Store(true)
++	if _, err := newJobs().Load(wc, args); err != nil {
++		t.Fatal(err)
++	}
++	st.waitClosed(t, "the second click")
++	if !hasItem(st.log(id), func(l job.LogItem) bool { return l.Level == job.Redirect && l.Location == "/"+hash }) {
++		t.Fatalf("the second click must open the torrent, got %+v", st.log(id))
++	}
++}
+diff --git a/jobs/main_wait_test.go b/jobs/main_wait_test.go
+new file mode 100644
+index 0000000..05adf12
+--- /dev/null
++++ b/jobs/main_wait_test.go
+@@ -0,0 +1,17 @@
++package j
++
++import (
++	"os"
++	"testing"
++	"time"
++
++	"github.com/webtor-io/web-ui/jobs/scripts"
++)
++
++// The package's tests run the magnet wait at 1/100 of its length.
++func TestMain(m *testing.M) {
++	restore := scripts.ShortenWaitsForTest(0.01, 50*time.Millisecond)
++	code := m.Run()
++	restore()
++	os.Exit(code)
++}
+diff --git a/jobs/scripts/embed_private_test.go b/jobs/scripts/embed_private_test.go
+index d2e8be0..ed793ac 100644
+--- a/jobs/scripts/embed_private_test.go
++++ b/jobs/scripts/embed_private_test.go
+@@ -184,7 +184,18 @@ func TestEmbedRefusesPrivate(t *testing.T) {
+ 			}
+ 			mu.Lock()
+ 			defer mu.Unlock()
+-			if !slices.Equal(calls, tc.calls) {
++			got := calls
++			if tc.name == "magnet, dead" && len(got) > len(tc.calls) {
++				// a store that failed is tried again within the wait,
++				// with lookups between (load_wait.go): only these two
++				for _, c := range got[len(tc.calls):] {
++					if !slices.Contains(tc.calls, c) {
++						t.Errorf("rest-api got %q during the wait", c)
++					}
++				}
++				got = got[:len(tc.calls)]
++			}
++			if !slices.Equal(got, tc.calls) {
+ 				t.Errorf("rest-api got %q, want %q", calls, tc.calls)
+ 			}
+ 		})
+diff --git a/jobs/scripts/load.go b/jobs/scripts/load.go
+index 220dd25..81802e6 100644
+--- a/jobs/scripts/load.go
++++ b/jobs/scripts/load.go
+@@ -10,6 +10,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
++	log "github.com/sirupsen/logrus"
+ 
+ 	"github.com/anacrolix/torrent/metainfo"
+ 	"github.com/pkg/errors"
+@@ -110,9 +111,13 @@ func magnetCountdown(tp func(string, map[string]any) string, left time.Duration)
+ 
+ // countdown redraws the job status line every second until ctx ends or the
+ // deadline passes; stop() ends it early.
++// stop also waits for the redraw to end: a line drawn after it raced the
++// script's next write to the job (go test -race).
+ func countdown(ctx context.Context, j *job.Job, tp func(string, map[string]any) string, until time.Time) (stop func()) {
+ 	cctx, cancel := context.WithCancel(ctx)
++	exited := make(chan struct{})
+ 	go func() {
++		defer close(exited)
+ 		tick := time.NewTicker(time.Second)
+ 		defer tick.Stop()
+ 		for {
+@@ -126,7 +131,10 @@ func countdown(ctx context.Context, j *job.Job, tp func(string, map[string]any)
+ 			}
+ 		}
+ 	}()
+-	return cancel
++	return func() {
++		cancel()
++		<-exited
++	}
+ }
+ 
+ func NewLoadScript(api *api.Api, i18nSvc *i18n.Service, c *web.Context, args *LoadArgs) *LoadScript {
+@@ -187,14 +195,22 @@ func (s *LoadScript) storeQuery(ctx context.Context, j *job.Job, query string) (
+ 		return nil, errors.Wrap(err, "wrong resource provided")
+ 	}
+ 	query = magnet
+-	apiCtx, apiCancel := context.WithTimeout(ctx, 60*time.Second)
++	apiCtx, apiCancel := context.WithTimeout(ctx, lookupTimeout)
+ 	defer apiCancel()
+ 	known, err := s.api.LookupResource(apiCtx, api.InternalClaims(), hash)
+-	if err != nil {
++	if err != nil && !transientLookupError(err) {
+ 		return nil, errors.Wrap(err, "failed to load resource by magnet")
+ 	}
++	if err != nil {
++		// rest-api could not answer (torrent-store slow on its S3, a
++		// restart): not an answer about the torrent. The wait below asks
++		// again and stores meanwhile; failing here made the dead card's
++		// "try ten minutes" end in seconds with "failed to load".
++		log.WithError(err).WithField("hash", hash).Warn("resource lookup failed, waiting for the store instead")
++		known = nil
++	}
+ 	j.Done()
+-	if known != nil && !(known.Private && s.args.Source != "embed" && common.QueryHasTrackers(magnet)) {
++	if s.usable(known, magnet) {
+ 		return known, nil
+ 	}
+ 	j.Info(s.t("job.magnetizing.info"))
+@@ -204,6 +220,7 @@ func (s *LoadScript) storeQuery(ctx context.Context, j *job.Job, query string) (
+ 		wait = MagnetWaitDefault
+ 	}
+ 	long := wait > MagnetWaitDefault
++	wait = time.Duration(float64(wait) * waitScale)
+ 	if s.args.Debug != "" && gin.Mode() != gin.ReleaseMode {
+ 		// Dev-only: play the wait and the failure without a network.
+ 		return nil, s.debugMagnet(ctx, j, s.args.Debug)
+@@ -212,8 +229,12 @@ func (s *LoadScript) storeQuery(ctx context.Context, j *job.Job, query string) (
+ 	defer magnetizeCancel()
+ 	stop := countdown(magnetizeCtx, j, s.tp, time.Now().Add(wait))
+ 	started := time.Now()
+-	res, err := s.api.StoreResource(magnetizeCtx, s.c.ApiClaims, []byte(query))
++	res, found, err := s.awaitMetadata(magnetizeCtx, hash, query, magnet)
+ 	stop()
++	if found != nil {
++		j.Done()
++		return found, nil
++	}
+ 	if errors.Is(err, api.ErrForbidden) {
+ 		// torrent-store refused the hash (stoplisted, banned): no peer will
+ 		// change that, so not the dead-magnet card and its ten-minute retry,
+diff --git a/jobs/scripts/load_wait.go b/jobs/scripts/load_wait.go
+new file mode 100644
+index 0000000..eba3ba8
+--- /dev/null
++++ b/jobs/scripts/load_wait.go
+@@ -0,0 +1,239 @@
++package scripts
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"strings"
++	"sync"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++
++	"github.com/webtor-io/web-ui/services/api"
++	"github.com/webtor-io/web-ui/services/common"
++
++	ra "github.com/webtor-io/rest-api/services"
++)
++
++// The metadata wait (Dave, som 2026-12-20, Dune Part Two's remux): the
++// magnet resolved in 3 s, but torrent-store's write of the .torrent into its
++// S3 took 30 s to 3 min on a busy disk; rest-api answered the store with
++// "failed to push" after 40 s and the page showed the dead-magnet card ("no
++// info from peers"). The ten-minute retry then failed at once: its lookup got
++// rest-api's 500 (torrent-store reading the same slow S3) and ended as
++// "failed to load". The next click replayed the stored failure; only a click
++// after the write had landed opened the page.
++//
++// So the wait now holds the whole budget it shows: a store that fails before
++// the deadline is started again (rest-api's store of an already fetched
++// torrent is cheap), the resource is looked up every few seconds meanwhile
++// (a store that finished on another path, or one torrent-store completed
++// after rest-api gave up, is picked up), and a lookup that rest-api cannot
++// answer is not an answer about the torrent. Stores run detached from any one
++// request and coalesce per hash, so a second click attaches to the running
++// one instead of starting over.
++
++var (
++	// lookupTimeout bounds the first "is it known" lookup.
++	lookupTimeout = 20 * time.Second
++	// lookupEvery is how often the wait asks whether the resource exists.
++	lookupEvery = 5 * time.Second
++	// storeRetryPause is the pause before a failed store starts again.
++	storeRetryPause = 2 * time.Second
++	// storeBudget bounds one detached store (rest-api and magnet2torrent cap
++	// a resolution at ten minutes too).
++	storeBudget = MagnetWaitLong
++	// maxDetachedStores caps the stores that run on past their wait; more
++	// at once get only their caller's remaining wait, as before the change.
++	maxDetachedStores = 32
++	// waitScale shrinks the magnet wait in tests only (ShortenWaitsForTest).
++	waitScale = 1.0
++)
++
++// ShortenWaitsForTest scales the magnet wait and shortens the lookup and
++// retry pauses, for other packages' tests; restore undoes it. Never called
++// by the server.
++func ShortenWaitsForTest(scale float64, every time.Duration) (restore func()) {
++	ws, le, sp, lt := waitScale, lookupEvery, storeRetryPause, lookupTimeout
++	waitScale, lookupEvery, storeRetryPause, lookupTimeout = scale, every, every/2, every*4
++	return func() { waitScale, lookupEvery, storeRetryPause, lookupTimeout = ws, le, sp, lt }
++}
++
++// transientLookupError says rest-api could not answer the lookup (a 5xx
++// without a code, a timeout, a refused connection), not that it refused the
++// hash: a refusal (403) and a private answer stay what they are.
++func transientLookupError(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, api.ErrForbidden) || errors.Is(err, api.ErrPrivateMagnet) {
++		return false
++	}
++	var pe *api.PrivateError
++	if errors.As(err, &pe) {
++		return false
++	}
++	return true
++}
++
++// permanentStoreError is a store answer no retry changes: a refusal, a
++// private torrent, a broken link.
++func permanentStoreError(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, api.ErrForbidden) || errors.Is(err, api.ErrPrivateMagnet) {
++		return true
++	}
++	var pe *api.PrivateError
++	if errors.As(err, &pe) {
++		return true
++	}
++	var ne net.Error
++	if errors.As(err, &ne) {
++		return false
++	}
++	return isInvalidMagnet(err)
++}
++
++func isInvalidMagnet(err error) bool {
++	return err != nil && strings.Contains(err.Error(), "failed to parse magnet")
++}
++
++// usable says a looked-up resource answers the load: known, and not the
++// case where a known private torrent must still get the user's magnet with
++// its tracker (see storeQuery).
++func (s *LoadScript) usable(known *api.Resource, magnet string) bool {
++	return known != nil && !(known.Private && s.args.Source != "embed" && common.QueryHasTrackers(magnet))
++}
++
++// storeFlight is one detached store of a query, shared by every wait for it.
++type storeFlight struct {
++	done chan struct{}
++	res  *ra.ResourceResponse
++	err  error
++}
++
++var (
++	storeFlightsMu sync.Mutex
++	storeFlights   = map[string]*storeFlight{}
++)
++
++// detachedStore starts (or joins) the store of query under key and returns
++// its flight. It runs on its own budget, not the caller's: a wait that ends
++// leaves it running, and the next click's wait attaches to it.
++//
++// Past maxDetachedStores flights at once, a new one gets only fallback (the
++// caller's remaining wait): a flood of distinct dead magnets holds no more
++// rest-api work than the request-bound stores did before.
++func detachedStore(key string, fallback time.Duration, store func(ctx context.Context) (*ra.ResourceResponse, error)) *storeFlight {
++	storeFlightsMu.Lock()
++	defer storeFlightsMu.Unlock()
++	if f, ok := storeFlights[key]; ok {
++		return f
++	}
++	budget := storeBudget
++	if len(storeFlights) >= maxDetachedStores && fallback < budget {
++		budget = fallback
++	}
++	f := &storeFlight{done: make(chan struct{})}
++	storeFlights[key] = f
++	go func() {
++		ctx, cancel := context.WithTimeout(context.Background(), budget)
++		defer cancel()
++		f.res, f.err = store(ctx)
++		storeFlightsMu.Lock()
++		delete(storeFlights, key)
++		storeFlightsMu.Unlock()
++		close(f.done)
++	}()
++	return f
++}
++
++// awaitMetadata waits until ctx ends for the query's resource: by a store
++// (started again after a failure that a retry can change) or by a lookup
++// that finds it. found is the lookup's resource (the caller returns it as
++// is); otherwise res/err are the last store's answer, a permanent store
++// error at once.
++func (s *LoadScript) awaitMetadata(ctx context.Context, hash, query, magnet string) (res *ra.ResourceResponse, found *api.Resource, err error) {
++	// One flight per hash and caller: a user's own magnet (tr=) is stored as
++	// that user, a bare one is the same for everyone.
++	key := fmt.Sprintf("%p/%s", s.api, hash)
++	if s.c != nil && s.c.ApiClaims != nil && common.QueryHasTrackers(query) {
++		key += "/" + s.c.ApiClaims.Uid
++	}
++	var claims *api.Claims
++	if s.c != nil {
++		claims = s.c.ApiClaims
++	}
++	tick := time.NewTicker(lookupEvery)
++	defer tick.Stop()
++	for {
++		left := storeBudget
++		if dl, ok := ctx.Deadline(); ok {
++			left = time.Until(dl)
++		}
++		f := detachedStore(key, left, func(sctx context.Context) (*ra.ResourceResponse, error) {
++			return s.api.StoreResource(sctx, claims, []byte(query))
++		})
++	wait:
++		for {
++			select {
++			case <-f.done:
++				res, err = f.res, f.err
++				if err == nil && res != nil {
++					return res, nil, nil
++				}
++				if permanentStoreError(err) {
++					return nil, nil, err
++				}
++				log.WithError(err).WithField("hash", hash).Info("metadata store failed, trying again within the wait")
++				// a store that failed may still have landed in
++				// torrent-store (it writes on after rest-api gave up)
++				if r := s.lookup(ctx, hash, magnet); r != nil {
++					return nil, r, nil
++				}
++				select {
++				case <-ctx.Done():
++					return res, nil, orDeadline(err, ctx)
++				case <-time.After(storeRetryPause):
++				}
++				break wait
++			case <-tick.C:
++				if r := s.lookup(ctx, hash, magnet); r != nil {
++					return nil, r, nil
++				}
++			case <-ctx.Done():
++				// last look: the fetch may have landed this second
++				lctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++				r := s.lookup(lctx, hash, magnet)
++				cancel()
++				if r != nil {
++					return nil, r, nil
++				}
++				return res, nil, orDeadline(err, ctx)
++			}
++		}
++	}
++}
++
++func orDeadline(err error, ctx context.Context) error {
++	if err != nil {
++		return err
++	}
++	return ctx.Err()
++}
++
++// lookup returns the resource when rest-api knows it and it answers the
++// load; nil on a miss or any lookup error (the wait goes on).
++func (s *LoadScript) lookup(ctx context.Context, hash, magnet string) *api.Resource {
++	lctx, cancel := context.WithTimeout(ctx, lookupEvery)
++	defer cancel()
++	r, err := s.api.LookupResource(lctx, api.InternalClaims(), hash)
++	if err != nil || !s.usable(r, magnet) {
++		return nil
++	}
++	return r
++}
+diff --git a/jobs/scripts/load_wait_test.go b/jobs/scripts/load_wait_test.go
+new file mode 100644
+index 0000000..71328c0
+--- /dev/null
++++ b/jobs/scripts/load_wait_test.go
+@@ -0,0 +1,228 @@
++package scripts
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/webtor-io/web-ui/services/api"
++	"github.com/webtor-io/web-ui/services/job"
++
++	ra "github.com/webtor-io/rest-api/services"
++)
++
++// fakeSlowStore is rest-api in front of a torrent-store whose S3 write is
++// slow (som 2026-12-20, Dune Part Two): the magnet resolves, but the store
++// answers "failed to push" after a while and the torrent becomes known only
++// later; lookups meanwhile answer 500 when lookupFails is set.
++type fakeSlowStore struct {
++	hash        string
++	failStores  atomic.Int32 // stores that answer 500 before one succeeds
++	knownAfter  time.Time    // GET answers 200 from then on
++	lookupFails atomic.Bool  // GET answers 500 (manifest read timed out)
++	mu          sync.Mutex
++	posts, gets int
++}
++
++func (f *fakeSlowStore) handler(t *testing.T) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		f.mu.Lock()
++		known := !f.knownAfter.IsZero() && time.Now().After(f.knownAfter)
++		f.mu.Unlock()
++		switch {
++		case r.Method == http.MethodGet && r.URL.Path == "/resource/"+f.hash:
++			f.mu.Lock()
++			f.gets++
++			f.mu.Unlock()
++			if known {
++				_ = json.NewEncoder(w).Encode(map[string]any{"id": f.hash})
++				return
++			}
++			if f.lookupFails.Load() {
++				w.WriteHeader(http.StatusInternalServerError)
++				_, _ = w.Write([]byte(`{"error":"failed to get manifest"}`))
++				return
++			}
++			w.WriteHeader(http.StatusNotFound)
++		case r.Method == http.MethodPost && r.URL.Path == "/resource":
++			f.mu.Lock()
++			f.posts++
++			f.mu.Unlock()
++			if f.failStores.Add(-1) >= 0 {
++				time.Sleep(20 * time.Millisecond)
++				w.WriteHeader(http.StatusInternalServerError)
++				_, _ = w.Write([]byte(`{"error":"failed to push torrent: context deadline exceeded"}`))
++				return
++			}
++			_ = json.NewEncoder(w).Encode(map[string]any{"id": f.hash})
++		default:
++			t.Errorf("unexpected %v %v", r.Method, r.URL.Path)
++			w.WriteHeader(http.StatusTeapot)
++		}
++	})
++}
++
++func runStore(t *testing.T, s *LoadScript, hash string) (*api.Resource, error, time.Duration) {
++	t.Helper()
++	j := job.New(context.Background(), "t", "test", nil, &job.NilStorage{}, false, nil)
++	start := time.Now()
++	r, err := s.storeQuery(context.Background(), j, "magnet:?xt=urn:btih:"+hash)
++	return r, err, time.Since(start)
++}
++
++// A store that fails ("failed to push") inside the wait is tried again, and
++// the page opens as soon as one succeeds: no dead card while the wait runs.
++func TestFailedStoreIsRetriedWithinTheWait(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dde"
++	f := &fakeSlowStore{hash: hash}
++	f.failStores.Store(2)
++	srv := httptest.NewServer(f.handler(t))
++	defer srv.Close()
++	s := testLoadScript(t, srv, &api.Claims{})
++	r, err, took := runStore(t, s, hash)
++	if err != nil || r == nil || r.ID != hash {
++		t.Fatalf("r=%+v err=%v, want the resource after the retries", r, err)
++	}
++	// wait = 60 s * 0.01 = 600 ms; three stores fit easily
++	if took > 600*time.Millisecond {
++		t.Fatalf("took %v, want it within the wait", took)
++	}
++	if f.posts != 3 {
++		t.Fatalf("posts=%d, want 3 (two failures, one success)", f.posts)
++	}
++}
++
++// The torrent lands in the store although every store call failed (torrent-
++// store finished its S3 write after rest-api gave up): a lookup within the
++// wait picks it up.
++func TestLookupPicksUpMetadataThatLandedLate(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dd0"
++	f := &fakeSlowStore{hash: hash}
++	f.failStores.Store(1 << 20)
++	srv := httptest.NewServer(f.handler(t))
++	defer srv.Close()
++	s := testLoadScript(t, srv, &api.Claims{})
++	f.mu.Lock()
++	f.knownAfter = time.Now().Add(250 * time.Millisecond)
++	f.mu.Unlock()
++	r, err, took := runStore(t, s, hash)
++	if err != nil || r == nil {
++		t.Fatalf("r=%+v err=%v, want the late resource", r, err)
++	}
++	if took < 250*time.Millisecond || took > 450*time.Millisecond {
++		t.Fatalf("took %v, want soon after it landed (250 ms)", took)
++	}
++}
++
++// The ten-minute retry: rest-api's lookup answers 500 (torrent-store's
++// manifest read timed out). That is no answer about the torrent: the retry
++// waits and stores instead of failing in seconds with "failed to load".
++func TestLongRetrySurvivesALookupError(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dd1"
++	f := &fakeSlowStore{hash: hash}
++	f.lookupFails.Store(true)
++	f.failStores.Store(1)
++	srv := httptest.NewServer(f.handler(t))
++	defer srv.Close()
++	s := testLoadScript(t, srv, &api.Claims{})
++	s.args = &LoadArgs{MagnetWait: MagnetWaitLong}
++	r, err, _ := runStore(t, s, hash)
++	if err != nil || r == nil {
++		t.Fatalf("r=%+v err=%v, want the resource, not a lookup error", r, err)
++	}
++}
++
++// The extended wait really waits: a store that keeps failing ends as the
++// dead card only after the whole (scaled) ten minutes, not seconds.
++func TestLongWaitHoldsItsBudget(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dd2"
++	f := &fakeSlowStore{hash: hash}
++	f.failStores.Store(1 << 20)
++	srv := httptest.NewServer(f.handler(t))
++	defer srv.Close()
++	s := testLoadScript(t, srv, &api.Claims{})
++	s.args = &LoadArgs{MagnetWait: MagnetWaitLong}
++	_, err, took := runStore(t, s, hash)
++	me, ok := err.(*MagnetError)
++	if !ok || me.Kind != "dead" || !me.Long {
++		t.Fatalf("err=%v, want the long dead card", err)
++	}
++	want := time.Duration(float64(MagnetWaitLong) * waitScale)
++	if took < want-50*time.Millisecond {
++		t.Fatalf("gave up after %v, want the whole wait (%v)", took, want)
++	}
++}
++
++// Two clicks wait on one store: the second joins the first's flight.
++func TestSecondWaitJoinsTheRunningStore(t *testing.T) {
++	const hash = "47aa6ec310f691d6a5db6c994229a5a9c79a5dd3"
++	var posts atomic.Int32
++	release := make(chan struct{})
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch {
++		case r.Method == http.MethodGet:
++			w.WriteHeader(http.StatusNotFound)
++		case r.Method == http.MethodPost:
++			posts.Add(1)
++			<-release
++			_ = json.NewEncoder(w).Encode(map[string]any{"id": hash})
++		}
++	}))
++	defer srv.Close()
++	s := testLoadScript(t, srv, &api.Claims{})
++	var wg sync.WaitGroup
++	for i := 0; i < 2; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if r, err, _ := runStore(t, s, hash); err != nil || r == nil {
++				t.Errorf("r=%+v err=%v", r, err)
++			}
++		}()
++	}
++	time.Sleep(100 * time.Millisecond)
++	close(release)
++	wg.Wait()
++	if posts.Load() != 1 {
++		t.Fatalf("posts=%d, want one shared store", posts.Load())
++	}
++}
++
++// Past the cap, a new detached store gets only its caller's wait.
++func TestDetachedStoresAreCapped(t *testing.T) {
++	old := maxDetachedStores
++	maxDetachedStores = 1
++	defer func() { maxDetachedStores = old }()
++	block := make(chan struct{})
++	defer close(block)
++	first := detachedStore("cap-a", time.Hour, func(ctx context.Context) (*ra.ResourceResponse, error) {
++		<-block
++		return nil, nil
++	})
++	var budget time.Duration
++	got := make(chan struct{})
++	second := detachedStore("cap-b", 30*time.Millisecond, func(ctx context.Context) (*ra.ResourceResponse, error) {
++		dl, _ := ctx.Deadline()
++		budget = time.Until(dl)
++		close(got)
++		<-ctx.Done()
++		return nil, ctx.Err()
++	})
++	<-got
++	if budget > 30*time.Millisecond {
++		t.Fatalf("second store budget %v, want the caller's 30ms", budget)
++	}
++	select {
++	case <-second.done:
++	case <-time.After(time.Second):
++		t.Fatal("capped store outlived its caller's wait")
++	}
++	if first == second {
++		t.Fatal("distinct keys share a flight")
++	}
++}
+diff --git a/jobs/scripts/main_wait_test.go b/jobs/scripts/main_wait_test.go
+new file mode 100644
+index 0000000..75961e9
+--- /dev/null
++++ b/jobs/scripts/main_wait_test.go
+@@ -0,0 +1,15 @@
++package scripts
++
++import (
++	"os"
++	"testing"
++	"time"
++)
++
++// The package's tests run the magnet wait at 1/100 of its length.
++func TestMain(m *testing.M) {
++	restore := ShortenWaitsForTest(0.01, 50*time.Millisecond)
++	code := m.Run()
++	restore()
++	os.Exit(code)
++}
+diff --git a/services/stremio/builder.go b/services/stremio/builder.go
+index 04abc8a..2052cdf 100644
+--- a/services/stremio/builder.go
++++ b/services/stremio/builder.go
+@@ -30,6 +30,7 @@ type Builder struct {
+ 	tn               *tn.Client
+ 	titles           tn.TitleResolver
+ 	tnCache          *lazymap.LazyMap[*StreamsResponse]
++	tnStale          *StaleStreams
+ 	vault            *VaultLookup
+ }
+ 
+@@ -60,6 +61,9 @@ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, reque
+ 			Expire:      1 * time.Minute,
+ 			ErrorExpire: 10 * time.Second,
+ 		}),
++		// a search's last good answer, for the lists that stop waiting
++		// before a slow indexer answers (stale_streams.go)
++		tnStale: NewStaleStreams(6*time.Hour, 2000),
+ 	}
+ }
+ 
+@@ -122,7 +126,7 @@ func (s *Builder) BuildTorznabStreamsService(ctx context.Context, u *auth.User)
+ 	if db == nil {
+ 		return nil, errors.New("database not initialized")
+ 	}
+-	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache)
++	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale)
+ }
+ 
+ // BuildPollStreamsService builds the pipeline the release-subscription
+@@ -163,7 +167,7 @@ func (s *Builder) BuildPollStreamsService(ctx context.Context, u *auth.User) (St
+ 	services = append(services, acs)
+ 
+ 	if s.tn != nil {
+-		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache)
++		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, nil)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -205,7 +209,7 @@ func (s *Builder) BuildStreamsService(ctx context.Context, u *auth.User, lr *lr.
+ 		// keeps the first stream per infohash, and an addon result carries
+ 		// a file index the indexer has no way of knowing.
+ 		if s.tn != nil {
+-			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache)
++			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+diff --git a/services/stremio/stale_streams.go b/services/stremio/stale_streams.go
+new file mode 100644
+index 0000000..057312c
+--- /dev/null
++++ b/services/stremio/stale_streams.go
+@@ -0,0 +1,75 @@
++package stremio
++
++import (
++	"sync"
++	"time"
++)
++
++// StaleStreams keeps each Torznab search's last good answer for a while
++// after the fresh cache (a minute) let it go: a stream list waits for an
++// indexer only TORZNAB_WAIT, and a slow indexer (Jackett's aggregate feed
++// fans out to every site it has, through a VPN) then answers this list from
++// its last answer while the search that runs on in the background refreshes
++// it for the next one. A title opened again within the hour shows every
++// indexer's streams at once instead of dropping the slow one each time.
++type StaleStreams struct {
++	mu  sync.Mutex
++	ttl time.Duration
++	max int
++	m   map[string]staleEntry
++	now func() time.Time
++}
++
++type staleEntry struct {
++	r  *StreamsResponse
++	at time.Time
++}
++
++// NewStaleStreams keeps at most max answers, each for ttl. A nil
++// *StaleStreams is valid and keeps nothing.
++func NewStaleStreams(ttl time.Duration, max int) *StaleStreams {
++	return &StaleStreams{ttl: ttl, max: max, m: map[string]staleEntry{}, now: time.Now}
++}
++
++func (s *StaleStreams) Put(key string, r *StreamsResponse) {
++	if s == nil || r == nil {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	now := s.now()
++	if _, ok := s.m[key]; !ok && len(s.m) >= s.max {
++		// drop the expired ones, then the oldest if still full
++		oldest, oldestAt := "", now
++		for k, e := range s.m {
++			if now.Sub(e.at) > s.ttl {
++				delete(s.m, k)
++				continue
++			}
++			if e.at.Before(oldestAt) {
++				oldest, oldestAt = k, e.at
++			}
++		}
++		if len(s.m) >= s.max && oldest != "" {
++			delete(s.m, oldest)
++		}
++	}
++	s.m[key] = staleEntry{r: r, at: now}
++}
++
++func (s *StaleStreams) Get(key string) *StreamsResponse {
++	if s == nil {
++		return nil
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	e, ok := s.m[key]
++	if !ok {
++		return nil
++	}
++	if s.now().Sub(e.at) > s.ttl {
++		delete(s.m, key)
++		return nil
++	}
++	return e.r
++}
+diff --git a/services/stremio/stale_streams_test.go b/services/stremio/stale_streams_test.go
+new file mode 100644
+index 0000000..f329574
+--- /dev/null
++++ b/services/stremio/stale_streams_test.go
+@@ -0,0 +1,177 @@
++package stremio
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	uuid "github.com/satori/go.uuid"
++	"github.com/webtor-io/lazymap"
++
++	"github.com/webtor-io/web-ui/models"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++const staleMovieFeed = `<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
++<channel>
++  <item>
++    <title>Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR</title>
++    <torznab:attr name="seeders" value="37"/>
++    <torznab:attr name="infohash" value="47aa6ec310f691d6a5db6c994229a5a9c79a5dde"/>
++  </item>
++</channel>
++</rss>`
++
++// slowIndexer answers after delay; calls counts the searches it served.
++func slowIndexer(t *testing.T, delay *atomic.Int64, calls *atomic.Int32) *httptest.Server {
++	t.Helper()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		select {
++		case <-time.After(time.Duration(delay.Load())):
++		case <-r.Context().Done():
++			return
++		}
++		_, _ = w.Write([]byte(staleMovieFeed))
++	}))
++	t.Cleanup(srv.Close)
++	return srv
++}
++
++func staleTestStream(srvURL string, wait, timeout time.Duration, fresh time.Duration, stale *StaleStreams) *TorznabStream {
++	return NewTorznabStream(
++		tn.NewWithOptions(tn.Options{AllowPrivateNetwork: true, Timeout: timeout, Wait: wait}),
++		models.TorznabIndexer{ID: uuid.NewV4(), Url: srvURL, Name: strp("Jackett"),
++			Caps: &models.TorznabCaps{MovieParams: []string{"imdbid"}, Categories: []int{2000}}},
++		&fakeTitles{title: &tn.Title{Name: "Dune: Part Two", Year: "2024"}},
++		lazymap.New[*StreamsResponse](&lazymap.Config{Expire: fresh, ErrorExpire: time.Millisecond}),
++		nil,
++	).SetStale(stale)
++}
++
++// The list waits for an indexer only TORZNAB_WAIT, not its whole search
++// budget: Webtor's stream list took 8 s whenever Jackett's aggregate feed
++// hung (som, 2026-12-20: 40 s per search through a tunnel without IPv6).
++func TestTorznabWaitIsShorterThanTheSearch(t *testing.T) {
++	cl := tn.NewWithOptions(tn.Options{Timeout: 12 * time.Second, Wait: 2 * time.Second})
++	if cl.Wait() != 2*time.Second || cl.Timeout() != 12*time.Second {
++		t.Fatalf("wait=%v timeout=%v", cl.Wait(), cl.Timeout())
++	}
++	if got := tn.NewWithOptions(tn.Options{Timeout: 5 * time.Second}).Wait(); got != 5*time.Second {
++		t.Fatalf("unset wait = %v, want the timeout", got)
++	}
++	if got := tn.NewWithOptions(tn.Options{Timeout: 5 * time.Second, Wait: time.Minute}).Wait(); got != 5*time.Second {
++		t.Fatalf("wait above the timeout = %v, want the timeout", got)
++	}
++	s := staleTestStream("http://127.0.0.1:1", 2*time.Second, 12*time.Second, time.Minute, nil)
++	if s.GetTimeout() != 2*time.Second {
++		t.Fatalf("GetTimeout = %v, want the wait", s.GetTimeout())
++	}
++}
++
++// A search slower than the list's wait is dropped from THAT list, but runs
++// on, and its answer serves the next list at once, also after the fresh
++// cache let it go; while a refresh runs again, the last answer stands in.
++func TestSlowIndexerAnswerServesTheNextList(t *testing.T) {
++	var delay atomic.Int64
++	var calls atomic.Int32
++	delay.Store(int64(400 * time.Millisecond))
++	srv := slowIndexer(t, &delay, &calls)
++	stale := NewStaleStreams(time.Hour, 100)
++	s := staleTestStream(srv.URL, 0, 2*time.Second, 50*time.Millisecond, stale)
++
++	wait := func() (*StreamsResponse, error, time.Duration) {
++		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++		defer cancel()
++		start := time.Now()
++		r, err := s.GetStreams(ctx, "movie", "tt15239678")
++		return r, err, time.Since(start)
++	}
++
++	// 1st list: nothing known yet, the indexer is dropped after the wait
++	if r, err, took := wait(); err == nil || r != nil || took > 300*time.Millisecond {
++		t.Fatalf("first list: r=%v err=%v took=%v, want a timeout after the wait", r, err, took)
++	}
++	// the search finishes in the background
++	deadline := time.Now().Add(2 * time.Second)
++	for stale.Get("torznab_"+s.indexer.ID.String()+"_movie_tt15239678") == nil {
++		if time.Now().After(deadline) {
++			t.Fatal("the background search never stored its answer")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	// 2nd list: the fresh cache still has it
++	if r, err, _ := wait(); err != nil || r == nil || len(r.Streams) != 1 {
++		t.Fatalf("second list: r=%v err=%v, want the late answer", r, err)
++	}
++	// 3rd list after the fresh cache expired: a new search starts, the list
++	// gets the last answer within its wait
++	time.Sleep(80 * time.Millisecond)
++	before := calls.Load()
++	r, err, took := wait()
++	if err != nil || r == nil || len(r.Streams) != 1 || took > 300*time.Millisecond {
++		t.Fatalf("third list: r=%v err=%v took=%v, want the last answer within the wait", r, err, took)
++	}
++	deadline = time.Now().Add(2 * time.Second)
++	for calls.Load() == before {
++		if time.Now().After(deadline) {
++			t.Fatal("no refresh search started")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++// A failed search (indexer down) answers from the last good answer.
++func TestFailedSearchServesLastAnswer(t *testing.T) {
++	var delay atomic.Int64
++	var calls atomic.Int32
++	srv := slowIndexer(t, &delay, &calls)
++	stale := NewStaleStreams(time.Hour, 100)
++	s := staleTestStream(srv.URL, 0, time.Second, time.Millisecond, stale)
++	if r, err := s.GetStreams(context.Background(), "movie", "tt15239678"); err != nil || len(r.Streams) != 1 {
++		t.Fatalf("warm-up: %v %v", r, err)
++	}
++	srv.Close()
++	time.Sleep(5 * time.Millisecond)
++	r, err := s.GetStreams(context.Background(), "movie", "tt15239678")
++	if err != nil || r == nil || len(r.Streams) != 1 {
++		t.Fatalf("indexer down: r=%v err=%v, want the last answer", r, err)
++	}
++}
++
++func TestStaleStreamsBounds(t *testing.T) {
++	now := time.Unix(0, 0)
++	st := NewStaleStreams(time.Minute, 2)
++	st.now = func() time.Time { return now }
++	st.Put("a", &StreamsResponse{})
++	now = now.Add(time.Second)
++	st.Put("b", &StreamsResponse{})
++	now = now.Add(time.Second)
++	st.Put("c", &StreamsResponse{})
++	if st.Get("a") != nil || st.Get("b") == nil || st.Get("c") == nil {
++		t.Fatal("full map must drop the oldest")
++	}
++	now = now.Add(2 * time.Minute)
++	if st.Get("b") != nil {
++		t.Fatal("expired entry served")
++	}
++	var nilStale *StaleStreams
++	nilStale.Put("x", &StreamsResponse{})
++	if nilStale.Get("x") != nil {
++		t.Fatal("nil keeps nothing")
++	}
++}
++
++// The release poller waits every search in full and takes no last answer:
++// nobody waits on it, and an old list is no news.
++func TestPollStreamWaitsInFull(t *testing.T) {
++	s := staleTestStream("http://127.0.0.1:1", 2*time.Second, 12*time.Second, time.Minute, NewStaleStreams(time.Hour, 10))
++	s.SetFullWait()
++	if s.GetTimeout() != 12*time.Second || s.stale != nil {
++		t.Fatalf("poll stream: timeout %v stale %v", s.GetTimeout(), s.stale)
++	}
++}
+diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
+index 8fd90e8..f5d9f1e 100644
+--- a/services/stremio/torznab_stream.go
++++ b/services/stremio/torznab_stream.go
+@@ -46,6 +46,10 @@ type TorznabStream struct {
+ 	titles  tn.TitleResolver
+ 	cache   *lazymap.LazyMap[*StreamsResponse]
+ 	names   trackerNameStore
++	stale   *StaleStreams
++	// fullWait: wait the whole search budget and serve no last answer
++	// (the release poller: nobody waits, a stale list is no news).
++	fullWait bool
+ }
+ 
+ // trackerNameStore persists the display name an indexer's own results carry.
+@@ -79,26 +83,77 @@ func (s *TorznabStream) GetName() string {
+ 	return fmt.Sprintf("TorznabStream (%v)", s.indexer.GetName())
+ }
+ 
+-// GetTimeout gives Torznab searches a longer budget than the 5s addons get.
+-// A Jackett endpoint pointed at "all" indexers queries every configured
+-// tracker before answering, and cutting that at 5s drops the whole indexer
+-// from the results far more often than not.
++// GetTimeout is how long a stream list waits for this indexer: the client's
++// Wait (TORZNAB_WAIT) when set, else its whole search budget. A Jackett
++// endpoint pointed at "all" indexers queries every configured tracker before
++// answering; with a separate, shorter wait the list no longer holds every
++// fast indexer's streams back for it, and its late answer still lands (see
++// GetStreams).
+ func (s *TorznabStream) GetTimeout() time.Duration {
+-	return s.cl.Timeout()
++	if s.fullWait {
++		return s.cl.Timeout()
++	}
++	return s.cl.Wait()
++}
++
++// SetFullWait makes the stream wait its whole search budget and never
++// answer from the last good answer (BuildPollStreamsService).
++func (s *TorznabStream) SetFullWait() *TorznabStream {
++	s.fullWait = true
++	s.stale = nil
++	return s
++}
++
++// SetStale gives the stream the shared last-good answers (StaleStreams).
++func (s *TorznabStream) SetStale(st *StaleStreams) *TorznabStream {
++	s.stale = st
++	return s
+ }
+ 
+ func (s *TorznabStream) GetStreams(ctx context.Context, contentType, contentID string) (*StreamsResponse, error) {
+ 	cacheKey := fmt.Sprintf("torznab_%s_%s_%s", s.indexer.ID, contentType, contentID)
+-	return s.cache.Get(cacheKey, func() (*StreamsResponse, error) {
+-		// Detached from this caller's cancellation on purpose: the result
+-		// is shared with everyone waiting on the same key, so a user who
+-		// closes the Discover modal must not fail the /stremio/stream
+-		// request that arrived a moment later. The client's own budget
+-		// still bounds the work.
+-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cl.Timeout())
+-		defer cancel()
+-		return s.fetchStreams(fetchCtx, contentType, contentID)
+-	})
++	type answer struct {
++		r   *StreamsResponse
++		err error
++	}
++	done := make(chan answer, 1)
++	go func() {
++		r, err := s.cache.Get(cacheKey, func() (*StreamsResponse, error) {
++			// Detached from this caller's cancellation on purpose: the result
++			// is shared with everyone waiting on the same key, so a user who
++			// closes the Discover modal must not fail the /stremio/stream
++			// request that arrived a moment later, and an answer that comes
++			// after this caller's wait still fills the caches for the next
++			// one. The client's own budget still bounds the work.
++			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cl.Timeout())
++			defer cancel()
++			return s.fetchStreams(fetchCtx, contentType, contentID)
++		})
++		if err == nil && r != nil {
++			s.stale.Put(cacheKey, r)
++		}
++		done <- answer{r, err}
++	}()
++	select {
++	case a := <-done:
++		if a.err != nil {
++			if st := s.stale.Get(cacheKey); st != nil {
++				log.WithError(a.err).WithField("indexer", s.indexer.GetName()).
++					Info("torznab search failed, serving its last answer")
++				return st, nil
++			}
++		}
++		return a.r, a.err
++	case <-ctx.Done():
++		// The search goes on in the background (above) and refreshes the
++		// last answer; this list takes the last answer meanwhile.
++		if st := s.stale.Get(cacheKey); st != nil {
++			log.WithField("indexer", s.indexer.GetName()).
++				Debug("torznab search still running, serving its last answer")
++			return st, nil
++		}
++		return nil, ctx.Err()
++	}
+ }
+ 
+ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID string) (*StreamsResponse, error) {
+@@ -606,7 +661,10 @@ func parseContentID(contentID string) (string, *int, *int) {
+ 
+ // NewTorznabCompositeStreamsByUserID builds a CompositeStream over every
+ // enabled indexer of a user, mirroring NewAddonCompositeStreamsByUserID.
+-func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse]) (*CompositeStream, error) {
++//
++// stale nil: the poller's shape, every search waited for in full and no
++// last answer served (SetFullWait).
++func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse], stale *StaleStreams) (*CompositeStream, error) {
+ 	indexers, err := models.GetUserTorznabIndexers(ctx, db, userID)
+ 	if err != nil {
+ 		return nil, errors.Wrap(err, "failed to get user torznab indexers")
+@@ -614,7 +672,13 @@ func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.C
+ 	names := pgTrackerNames{db: db}
+ 	services := make([]StreamsService, 0, len(indexers))
+ 	for _, indexer := range indexers {
+-		services = append(services, NewTorznabStream(cl, indexer, titles, cache, names))
++		ts := NewTorznabStream(cl, indexer, titles, cache, names)
++		if stale == nil {
++			ts.SetFullWait()
++		} else {
++			ts.SetStale(stale)
++		}
++		services = append(services, ts)
+ 	}
+ 	return NewCompositeStream(services), nil
+ }
+diff --git a/services/torznab/client.go b/services/torznab/client.go
+index 1f52e43..11e33ee 100644
+--- a/services/torznab/client.go
++++ b/services/torznab/client.go
+@@ -41,6 +41,7 @@ type Client struct {
+ 	dl           *http.Client
+ 	ua           string
+ 	timeout      time.Duration
++	wait         time.Duration
+ 	maxResults   int
+ 	proxied      bool
+ 	allowPrivate bool
+@@ -50,7 +51,9 @@ type Client struct {
+ // Options is the client configuration, separated from the cli.Context so
+ // tests can build a client without one.
+ type Options struct {
+-	Timeout             time.Duration
++	Timeout time.Duration
++	// Wait is how long a stream list waits for one search (0: Timeout).
++	Wait                time.Duration
+ 	MaxResults          int
+ 	UserAgent           string
+ 	AllowPrivateNetwork bool
+@@ -65,6 +68,7 @@ type Options struct {
+ func New(c *cli.Context) *Client {
+ 	return NewWithOptions(Options{
+ 		Timeout:             c.Duration(TimeoutFlag),
++		Wait:                c.Duration(WaitFlag),
+ 		MaxResults:          c.Int(MaxResultsFlag),
+ 		UserAgent:           c.String(UserAgentFlag),
+ 		AllowPrivateNetwork: c.Bool(AllowPrivateNetworkFlag),
+@@ -84,6 +88,7 @@ func NewWithOptions(o Options) *Client {
+ 		dl:           newHTTPClient(o.AllowPrivateNetwork, o.Timeout, true, o.Proxy),
+ 		ua:           o.UserAgent,
+ 		timeout:      o.Timeout,
++		wait:         o.Wait,
+ 		maxResults:   o.MaxResults,
+ 		proxied:      o.Proxy != "",
+ 		allowPrivate: o.AllowPrivateNetwork,
+@@ -96,6 +101,15 @@ func (c *Client) Timeout() time.Duration {
+ 	return c.timeout
+ }
+ 
++// Wait is how long a stream list waits for one search: Options.Wait, or
++// the whole Timeout when unset or longer.
++func (c *Client) Wait() time.Duration {
++	if c.wait <= 0 || c.wait > c.timeout {
++		return c.timeout
++	}
++	return c.wait
++}
++
+ // MaxResults is how many results survive a single query, highest seeded
+ // first.
+ func (c *Client) MaxResults() int {
+diff --git a/services/torznab/flags.go b/services/torznab/flags.go
+index 50eedf4..a05852e 100644
+--- a/services/torznab/flags.go
++++ b/services/torznab/flags.go
+@@ -8,6 +8,7 @@ import (
+ 
+ const (
+ 	TimeoutFlag             = "torznab-timeout"
++	WaitFlag                = "torznab-wait"
+ 	MaxResultsFlag          = "torznab-max-results"
+ 	UserAgentFlag           = "torznab-user-agent"
+ 	AllowPrivateNetworkFlag = "torznab-allow-private-network"
+@@ -28,6 +29,12 @@ func RegisterFlags(f []cli.Flag) []cli.Flag {
+ 			Value:  DefaultTimeout,
+ 			EnvVar: "TORZNAB_TIMEOUT",
+ 		},
++		cli.DurationFlag{
++			Name: WaitFlag,
++			Usage: "how long a stream list waits for one indexer (0: the whole torznab-timeout); " +
++				"a search still running then goes on in the background and its answer serves the next lists",
++			EnvVar: "TORZNAB_WAIT",
++		},
+ 		cli.IntFlag{
+ 			Name:   MaxResultsFlag,
+ 			Usage:  "max results kept per Torznab indexer per query (highest seeded first); the stream list caps them per resolution afterwards",

@@ -75,8 +75,9 @@
 #     upserted by webtor-provision (with an API key from a clan var as a
 #     systemd credential, and a caps snapshot that picks id or title
 #     queries, where given: ../jackett); their results join the add-on's
-#     and Discover's streams, the list waiting at most `torznab.timeout`
-#     for the slowest. TORZNAB_ALLOW_PRIVATE_NETWORK lets Webtor reach
+#     and Discover's streams, the list waiting at most `torznab.wait` (else
+#     `torznab.timeout`) for each, a slower search's answer serving the
+#     next lists. TORZNAB_ALLOW_PRIVATE_NETWORK lets Webtor reach
 #     them (one account behind pocket-id: only the front's users can add
 #     indexer URLs, and it holds for those too: they can reach the
 #     container's own loopback services, which that one account owns
@@ -187,7 +188,8 @@ let
   # Webtor's Torznab settings, for both variants (./native.nix too).
   torznabEnv =
     lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
-    // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; };
+    // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; }
+    // lib.optionalAttrs (cfg.torznab.wait != null) { TORZNAB_WAIT = cfg.torznab.wait; };
   # The add-on's vault catalogs' lookups (./web-ui-vault-catalog.patch), for
   # both variants (./native.nix too).
   vaultCatalogEnv = {
@@ -449,7 +451,13 @@ in
         type = lib.types.nullOr (lib.types.strMatching "[0-9]+s");
         default = null;
         example = "8s";
-        description = "TORZNAB_TIMEOUT: one indexer search's budget (web-ui's default 12s). The add-on's stream list waits for the slowest indexer up to it, so it bounds how long a slow feed delays the others' results.";
+        description = "TORZNAB_TIMEOUT: one indexer search's budget (web-ui's default 12s). Without `wait` the add-on's stream list waits for the slowest indexer up to it.";
+      };
+      wait = lib.mkOption {
+        type = lib.types.nullOr (lib.types.strMatching "[0-9]+(ms|s)");
+        default = null;
+        example = "3s";
+        description = "TORZNAB_WAIT (./web-ui-latency.patch): how long a stream list waits for one indexer; a search still running then goes on up to `timeout` in the background and its answer (kept 6 h as the last good one) serves the next lists. Null: the whole `timeout`.";
       };
       loopbackPorts = lib.mkOption {
         type = lib.types.listOf lib.types.port;

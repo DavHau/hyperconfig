@@ -117,6 +117,7 @@ let
     }
     // lib.optionalAttrs (cfg.torznab.indexers != { }) { TORZNAB_ALLOW_PRIVATE_NETWORK = "true"; }
     // lib.optionalAttrs (cfg.torznab.timeout != null) { TORZNAB_TIMEOUT = cfg.torznab.timeout; }
+    // lib.optionalAttrs (cfg.torznab.wait != null) { TORZNAB_WAIT = cfg.torznab.wait; }
     // {
       # ./web-ui-vault-catalog.patch (as ./default.nix's vaultCatalogEnv)
       STREMIO_VAULT_BITMAGNET_URL = toString cfg.vaultCatalog.bitmagnetUrl;
