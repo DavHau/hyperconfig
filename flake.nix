@@ -650,6 +650,11 @@
           storagebox = import ./modules/nixos/storagebox-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # Borg backups resume after a client or target reboot/crash;
+          # stale repo and cache locks are broken only when nothing holds them.
+          borgbackup-resume = import ./modules/nixos/borgbackup-resume/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # ipv4-forward's return path into hyperhermes' container slots.
           ipv4-forward-slots = import ./modules/nixos/ipv4-forward-slots-test {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

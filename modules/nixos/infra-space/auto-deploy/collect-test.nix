@@ -198,14 +198,15 @@ pkgs.runCommand "auto-deploy-collect-test"
       rm -rf steps; SCHED_FAIL=1 TARGET=$t bash h.sh start-switch > s7.out 2>&1
       [ "$(ls steps/pending | grep -vc lock)" = 1 ] || fail "record retired though the target is $t"
     done
-    # the detached reboot: record first, 1 s, waits for backups only
+    # the detached reboot: record first, 1 s, waits for nothing but Tang
     rm -rf steps ticks at-schedule; : > status
     bash h.sh start-reboot > s8.out 2>&1; cat s8.out
     grep -q '^rc=0' s8.out || fail "start-reboot rc"
     grep -q '^som\.[0-9]' at-schedule || fail "no pending record when the reboot was scheduled"
-    grep -q '^args=som 1 1 fe80::1%br0$' at-schedule || fail "reboot not at once: $(cat at-schedule)"
+    grep -q '^args=som 1 fe80::1%br0$' at-schedule || fail "reboot not at once: $(cat at-schedule)"
     ! grep -qi 'infra-space show\|agent job' schedule-script || fail "the reboot still waits for agent jobs"
-    grep -q 'borgbackup-job-' schedule-script || fail "the backup wait went missing"
+    ! grep -q 'borgbackup-job-\|pgrep -u borg\|waits for backups' schedule-script || fail "the reboot still waits for backups"
+    ! grep -q '10800' schedule-script || fail "a 3 h wait is left in the waiter"
     grep -q '^action=reboot' steps/pending/som.* || fail "reboot record"
     touch $out
   ''

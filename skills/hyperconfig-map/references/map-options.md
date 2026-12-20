@@ -37,6 +37,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.atprotoPds: modules/nixos/atproto-pds/default.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
 - hyper.bitmagnet: modules/nixos/bitmagnet/default.nix
+- hyper.borgbackupResume: modules/nixos/borgbackup-resume/default.nix
 - hyper.comet: modules/nixos/comet/default.nix
 - hyper.containerStop: modules/nixos/container-stop.nix
 - hyper.coolerLcd.usbPort: modules/nixos/cooler-lcd/default.nix
@@ -160,6 +161,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - remotes: hyperhermes/modules/core/remotes.nix
 - restartUnits: modules/nixos/webtor/test-stub-options.nix
 - secretFile: hyperhermes/modules/sso.nix
+- services.borgbackup.jobs: modules/nixos/borgbackup-resume/default.nix
 - services.container-slots: hyperhermes/modules/container-slots-storage/default.nix, hyperhermes/modules/container-slots.nix
 - services.hyperhermes: hyperhermes/modules/core/options.nix, hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/mail/default.nix, hyperhermes/modules/rea/default.nix, hyperhermes/modules/slots/default.nix, hyperhermes/modules/teamclaude.nix, hyperhermes/modules/wallet/default.nix
 - services.hyperhermes.agents: hyperhermes/modules/browser/camofox.nix, hyperhermes/modules/browser/ocr.nix, hyperhermes/modules/browser/options.nix, hyperhermes/modules/browser/residential-proxy.nix, hyperhermes/modules/browser/searxng.nix, hyperhermes/modules/browser/web-access-skill.nix, hyperhermes/modules/browser/web-extract.nix, hyperhermes/modules/clan.nix, hyperhermes/modules/core/cron-jobs.nix, hyperhermes/modules/core/forwards.nix, hyperhermes/modules/core/paused.nix, hyperhermes/modules/core/remotes.nix, hyperhermes/modules/core/tool-sandbox.nix, hyperhermes/modules/core/vault-broker.nix, hyperhermes/modules/dashboards/default.nix, hyperhermes/modules/publish/default.nix, hyperhermes/modules/stt/default.nix, hyperhermes/modules/vault-request/default.nix, hyperhermes/modules/vault-request/owner.nix, hyperhermes/modules/zulip/default.nix, machines/som/hermes-inference.nix

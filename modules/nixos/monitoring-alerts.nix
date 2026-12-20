@@ -552,7 +552,8 @@ in
                 # unbooted and a chain waiting for som's reboot waited on in
                 # silence; fleet-reboot-pending can't see this (booted ==
                 # current boot parts until the reboot). The waiter itself
-                # waits up to 3 h, so a waiting som never fires. A hand-made
+                # waits at most 10 min (for a Tang peer), so a waiting som
+                # never fires. A hand-made
                 # `switch-to-configuration boot` without a reboot fires too
                 # (the same stranded state, on purpose).
                 expr = (import ./restart-needed/promql.nix).bootEntryStranded;

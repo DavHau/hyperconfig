@@ -117,8 +117,9 @@ when one gets stuck. Your last message is the report.
    units are not yours tonight; mention them in the report only.
 6. **som last**: its switch/reboot may restart this container.
    `auto-deploy apply som switch|reboot --detach` writes the pending
-   record, then starts the activation on som at once (no hold-off: a
-   reboot waits only for a running borg backup) and returns. Write what
+   record, then starts the activation on som at once (no hold-off, no
+   wait for backups: a cut borg run resumes after the boot,
+   modules/nixos/borgbackup-resume) and returns. Write what
    you have of the report first (your log), then call it. If the
    container restarts, this run is cut off and resumed by itself when the
    container is back (`auto-deploy-resume`): check som then (`auto-deploy

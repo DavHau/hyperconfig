@@ -24,6 +24,8 @@
     ./restart-needed
     # bounded stops of nspawn containers (reboots wait for none for long)
     ./container-stop.nix
+    # borg backups resume after a restart; deploys never wait for them
+    ./borgbackup-resume
   ];
   users.mutableUsers = false;
 

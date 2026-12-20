@@ -34,7 +34,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/clan-vars-restart-units-test.nix — restartUnits of clan vars with the age backend (./clan-vars-restart-units.nix) in real switches. <- flake.nix
 - modules/nixos/clan-vars-restart-units.nix — `restartUnits` of clan vars, for clan's age backend. <- modules/flake-parts/nixosConfigurations.nix, m/clan-vars-restart-units-test.nix
 - modules/nixos/common-tools.nix — Small CLI toolset (bat, git, htop, tmux, vim, ...) on every server and desktop, plus ./prune-gcroots.nix. <- bam, cm-pi, edi, joy, nas, sgp, m/shell-profile.nix
-- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/dave.nix, +6
+- modules/nixos/common.nix — Fleet-wide defaults for every machine but the installer (imported by each machine's configuration.nix): <- bam, cm-pi, edi, joy, nas, sgp, modules/flake-parts/nixosConfigurations.nix, m/borgbackup-resume/default.nix, +7
 - modules/nixos/container-stop.nix — Bounded stops for the nspawn containers, so a reboot of a host with many of them (som: <- m/common.nix
 - modules/nixos/cpu-powersave-cap.nix — Apply an extra CPU frequency ceiling on top of power-profiles-daemon's `power-saver` profile, going below what PPD does… <- m/laptop.nix
 - modules/nixos/dave.nix — Dave's desktops and workstations (amy, som, vit): <- amy, som, vit, m/dave-desktop/default.nix
@@ -211,6 +211,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bitmagnet/test.nix — ./web.nix in ../lan-front's vhosts against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
 - modules/nixos/bitmagnet/web.nix — bitmagnet's HTTP exposure and unit sandbox, shared by ./default.nix and ./test.nix (checks.x86_64-linux.bitmagnet), so… <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/skill/SKILL.md — Search BitTorrent metadata (torrent names, sizes, files, magnet links, seeders) on the local bitmagnet index via its web <- m/bitmagnet/default.nix
+- modules/nixos/borgbackup-resume/default.nix — Borg backups that survive restarts: <- m/borgbackup-resume/test.nix, m/common.nix
+- modules/nixos/borgbackup-resume/lock-sweep.sh — borgbackup-lock-sweep USER REPO [USER REPO ...]: <- m/borgbackup-resume/default.nix
+- modules/nixos/borgbackup-resume/test.nix — VM test of ./default.nix: <- flake.nix, m/borgbackup-resume/default.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
 - modules/nixos/cloudflare-warp/nft-wrap.sh — Stands in for /usr/sbin/nft inside warp-svc's mount namespace. <- m/cloudflare-warp/default.nix
