@@ -789,7 +789,9 @@ in
       # not for the whole switch.
       stopIfChanged = false;
       # the database's users and postgres stop cleanly before podman's stop
-      preStop = lib.mkBefore "${stopInside}";
+      # (a stop right after the port forward was switched on finds no
+      # forward.conf yet: write it so podman can read its configuration)
+      preStop = lib.mkBefore (lib.optionalString forwardPort "${writeForward} || true\n" + "${stopInside}");
       # the forwarded port's pasta option and the seeder's env (above); the
       # port forwarder's first round first, if the tunnel is up
       environment = lib.mkIf forwardPort { CONTAINERS_CONF_OVERRIDE = forwardConf; };
@@ -797,8 +799,10 @@ in
       serviceConfig = {
         # before podman's own pre-start; /run/webtor is the unit's
         # RuntimeDirectory (oci-containers)
+        # writeForward first: every podman call of the unit (the pg
+        # migration too) reads CONTAINERS_CONF_OVERRIDE and fails without it
         ExecStartPre = lib.mkBefore (
-          lib.optional pgSplit "${migratePg}" ++ lib.optional forwardPort "${writeForward}"
+          lib.optional forwardPort "${writeForward}" ++ lib.optional pgSplit "${migratePg}"
         );
         # stopInside (postgres' checkpoint, up to 100 s), then podman stop
         TimeoutStopSec = lib.mkForce 180;
