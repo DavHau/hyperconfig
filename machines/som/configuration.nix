@@ -172,6 +172,8 @@
       enable = true;
       interface = "br0";
       networkdUnit = "40-br0";
+      # also som's LAN address for the home router's local DNS records
+      # (../../home-networks/sites.nix `localDns`): keep both in step
       address = "192.168.8.20/24";
       # allowedSources and the voice-pe-not-connected probe's MAC from it
       device = (import ../../home-networks { inherit lib; }).homeDevice "voice-pe";

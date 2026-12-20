@@ -134,6 +134,7 @@ in
     host = lib.mkOption {
       type = lib.types.str;
       default = "tv.davhau.com";
+      # also listed in ../../../home-networks/sites.nix `localDns` (LAN A record)
       description = "Short public name of the add-on (no pocket-id: players cannot log in; the codes are the secret).";
     };
     localPort = lib.mkOption {

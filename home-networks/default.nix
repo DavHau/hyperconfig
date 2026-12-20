@@ -113,6 +113,7 @@ in
     lan = sites.home.lan.ipv4;
     router = "192.168.8.1";
     inherit (sites.home.router.dhcp) reservations;
+    inherit (sites.home.router) localDns;
   };
 
   # Every member edi pins (../modules/nixos/zt-eu-sites.nix): the routers

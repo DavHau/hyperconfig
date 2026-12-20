@@ -101,6 +101,23 @@
             name = "home-assistant-voice-09fcea";
           };
         };
+        # LAN-only A records in the Beryl's dnsmasq (converged with the
+        # reservations above, `nix run .#home-dhcp-apply`): som's public
+        # names answer with its LAN IPv4 inside the home. Their public A is
+        # sgp's borrowed IPv4, so an IPv4-only LAN client (the TV: no IPv6
+        # address) streamed out the home uplink and back through wg-v4fwd:
+        # ~30 Mbit/s for a 65 Mbit/s 4K remux, rebuffering every few
+        # seconds (2026-12-20; 200 MB took 25 s that way, 0.7 s on the LAN).
+        # Only A: AAAA still comes from upstream (dual-stack clients keep
+        # som's public v6, already LAN). The names: the lan-front sites
+        # (webtor.davhau.com serves the streams) and the Nuvio add-on's host
+        # (../modules/nixos/nuvio-addon `host`).
+        localDns = builtins.listToAttrs (
+          map (name: {
+            inherit name;
+            value = "192.168.8.20"; # som on br0 (../machines/som/configuration.nix)
+          }) (builtins.attrValues (import ../modules/nixos/lan-front/public-hosts.nix) ++ [ "tv.davhau.com" ])
+        );
       };
       lan.ipv4 = "192.168.8.0/24";
       lan.ipv6 = null; # relayed provider prefix, no ULA

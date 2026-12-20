@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -149,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     ddel = dsub.add_parser("delete", help="delete a host section by section id or MAC")
     ddel.add_argument("host", help="section id (cfg1234ab) or MAC")
     conv = dsub.add_parser("converge", help="make the host sections exactly the declared reservations")
-    conv.add_argument("--state", required=True, help="JSON {lan, router, reservations: {key: {mac, ip, name?}}}")
+    conv.add_argument("--state", required=True, help="JSON {lan, router, reservations: {key: {mac, ip, name?}}, localDns?: {fqdn: ipv4}}")
     conv.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     conv.add_argument("--keep-undeclared", action="store_true", help="do not delete host sections the state does not declare")
     return p
@@ -184,6 +185,7 @@ def run_dhcp(router: Router, args: argparse.Namespace) -> int:
         return dhcp.hosts(dhcp.parse_show(router.dhcp_show())), dhcp.parse_leases(router.dhcp_leases())
 
     have, leases = read()
+    want_dns = None  # converge only
     if args.rcmd == "list":
         leased = {l.mac: l for l in leases}
         rows = []
@@ -222,14 +224,19 @@ def run_dhcp(router: Router, args: argparse.Namespace) -> int:
         with open(args.state) as f:
             state = json.load(f)
         want = dhcp.wanted(state["reservations"], state["lan"], state["router"])
+        # absent in an older state file: leave our local DNS sections alone
+        want_dns = dhcp.wanted_local(state["localDns"], state["lan"]) if "localDns" in state else None
         notes = dhcp.check_leases(want, leases)
         steps = dhcp.plan(have, want, delete_undeclared=not args.keep_undeclared)
+        if want_dns is not None:
+            steps += dhcp.plan_local(dhcp.parse_show(router.dhcp_show()), want_dns)
         for what, _ in steps:
             print(f"  {what}")
         for n in notes:
             print(f"  note: {n}")
         if not steps:
             print("no changes")
+            dns_verify(router, want_dns)
             return 0
         if args.dry_run:
             print("dry run: nothing changed")
@@ -242,10 +249,34 @@ def run_dhcp(router: Router, args: argparse.Namespace) -> int:
     if args.rcmd == "converge":
         have, _ = read()
         left = dhcp.plan(have, want, delete_undeclared=not args.keep_undeclared)
+        if want_dns is not None:
+            left += dhcp.plan_local(dhcp.parse_show(router.dhcp_show()), want_dns)
         if left:
             raise RouterError("the router does not show the declared reservations after applying: " + "; ".join(w for w, _ in left))
+        dns_verify(router, want_dns)
         print("verified: the router matches")
     return 0
+
+
+def answers(nslookup_out: str, ip: str) -> bool:
+    """Whether busybox nslookup's output lists ip as an answer ("Address: <ip>" or "Address 1: <ip> <name>")."""
+    lines = nslookup_out.splitlines()
+    # skip the "Server:"/"Address: 127.0.0.1#53" header block up to the first blank line
+    body = lines[next((i for i, l in enumerate(lines) if not l.strip()), len(lines)):]
+    return any(ip in l.replace(":", " ").split() for l in body if l.lstrip().startswith("Address"))
+
+
+def dns_verify(router: Router, want_dns) -> None:
+    """dnsmasq answers each local name with its LAN address (polled: a reload returns before it listens)."""
+    for r in want_dns or []:
+        out = ""
+        for _ in range(10):
+            out = router.run(f"nslookup {shlex.quote(r.name)} 127.0.0.1 2>&1 || true")
+            if answers(out, r.ip):
+                break
+            time.sleep(1)
+        else:
+            raise RouterError(f"dnsmasq does not answer {r.name} with {r.ip}: {out.strip()[-200:]}")
 
 
 def run(args: argparse.Namespace) -> int:

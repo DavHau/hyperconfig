@@ -196,6 +196,73 @@ def plan(have: list[Host], want: list[Want], delete_undeclared: bool = True) -> 
     return steps
 
 
+# --- local DNS records (uci `dhcp` sections of type `domain`) ---------------
+#
+# A LAN-only A record: dnsmasq answers it from its hosts file (/tmp/hosts),
+# so an IPv4-only LAN client reaches a LAN server by its LAN address instead
+# of the name's public IPv4 (som's, borrowed from sgp: a 4K stream to the TV
+# went out the home uplink and back through that tunnel at ~30 Mbit/s).
+# Only A: the name's AAAA is still asked upstream (dnsmasq forwards a type
+# its hosts file lacks), so dual-stack clients keep the public v6 they use.
+# Ours are the named sections `lan_dns_<name>`; GL's own anonymous ones
+# (console.gl-inet.com) are never touched.
+
+LOCAL_PREFIX = "lan_dns_"
+FQDN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+@dataclass(frozen=True)
+class Record:
+    section: str
+    name: str
+    ip: str
+
+
+def local_section(name: str) -> str:
+    return LOCAL_PREFIX + re.sub(r"[^a-z0-9]", "_", name)
+
+
+def wanted_local(records: dict, lan: str) -> list[Record]:
+    """Check the declared {name: ipv4} records: FQDNs, addresses on the LAN, one section each."""
+    net = ipaddress.IPv4Network(lan)
+    out, seen = [], {}
+    for name, ip in sorted(records.items()):
+        name = str(name).lower()
+        if not FQDN.match(name):
+            raise DhcpError(f"local DNS {name!r}: not a host name")
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            raise DhcpError(f"local DNS {name}: bad IPv4 {ip!r}") from None
+        if addr not in net or addr in (net.network_address, net.broadcast_address):
+            raise DhcpError(f"local DNS {name}: {addr} is not a host address of {net}")
+        sec = local_section(name)
+        if sec in seen:
+            raise DhcpError(f"local DNS {seen[sec]} and {name}: same uci section {sec}")
+        seen[sec] = name
+        out.append(Record(section=sec, name=name, ip=str(addr)))
+    return out
+
+
+def plan_local(sections: dict[str, dict], want: list[Record]) -> list[tuple[str, list[str]]]:
+    """[(description, uci commands)] turning our `lan_dns_*` sections into `want` (others deleted)."""
+    q = shlex.quote
+    have = {s: o for s, o in sections.items() if s.startswith(LOCAL_PREFIX)}
+    steps = []
+    for w in want:
+        o = have.pop(w.section, None)
+        if o is not None and o.get(".type") == "domain" and o.get("name") == [w.name] and o.get("ip") == [w.ip] \
+                and set(o) == {".type", "name", "ip"}:
+            continue
+        cmds = [f"uci delete dhcp.{w.section}"] if o is not None else []
+        cmds += [f"uci set dhcp.{w.section}=domain", f"uci set dhcp.{w.section}.name={q(w.name)}",
+                 f"uci set dhcp.{w.section}.ip={q(w.ip)}"]
+        steps.append((f"local DNS {w.name} -> {w.ip}" + (" (replace)" if o is not None else ""), cmds))
+    for sec, o in have.items():
+        steps.append((f"delete {sec}: local DNS {' '.join(o.get('name', [])) or '-'} (not declared)", [f"uci delete dhcp.{sec}"]))
+    return steps
+
+
 def script(steps: list[tuple[str, list[str]]], reload: str = DNSMASQ_RELOAD) -> str:
     """One shell script: all commands or none (uci revert), then commit + reload.
 

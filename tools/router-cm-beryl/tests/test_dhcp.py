@@ -194,3 +194,70 @@ def test_multi_mac_section_refused():
     hs = dhcp.hosts(dhcp.parse_show("dhcp.cfg1=host\ndhcp.cfg1.mac='20:f8:3b:09:fc:ea aa:bb:cc:dd:ee:ff'\ndhcp.cfg1.ip='192.168.8.9'\n"))
     with pytest.raises(dhcp.DhcpError, match="several MACs"):
         dhcp.plan(hs, dhcp.wanted(WANT, "192.168.8.0/24", "192.168.8.1"))
+
+
+# --- local DNS records (lan_dns_* domain sections) ---------------------------
+
+GL_DOMAIN = "\nconfig domain\n\toption name 'console.gl-inet.com'\n\toption ip '192.168.8.1'\n"
+DNS = {"webtor.davhau.com": "192.168.8.20", "tv.davhau.com": "192.168.8.20"}
+
+
+def converge_local(r, records):
+    steps = dhcp.plan_local(dhcp.parse_show(r.show()), dhcp.wanted_local(records, "192.168.8.0/24"))
+    if steps:
+        res = r.sh(dhcp.script(steps, reload="true"))
+        assert res.returncode == 0, res.stderr
+    return steps
+
+
+def test_local_dns_added_idempotent_and_gl_untouched(tmp_path):
+    r = FakeRouter(tmp_path, BERYL + GL_DOMAIN)
+    steps = converge_local(r, DNS)
+    assert sorted(s[0] for s in steps) == ["local DNS tv.davhau.com -> 192.168.8.20", "local DNS webtor.davhau.com -> 192.168.8.20"]
+    secs = dhcp.parse_show(r.show())
+    assert secs["lan_dns_webtor_davhau_com"] == {".type": "domain", "name": ["webtor.davhau.com"], "ip": ["192.168.8.20"]}
+    gl = [o for s, o in secs.items() if o.get(".type") == "domain" and not s.startswith("lan_dns_")]
+    assert gl == [{".type": "domain", "name": ["console.gl-inet.com"], "ip": ["192.168.8.1"]}]
+    assert converge_local(r, DNS) == []
+    # the reservations' converge leaves them alone (they are not host sections)
+    r.converge(WANT)
+    assert "lan_dns_tv_davhau_com" in dhcp.parse_show(r.show())
+
+
+def test_local_dns_changed_and_undeclared_deleted(tmp_path):
+    r = FakeRouter(tmp_path, BERYL + GL_DOMAIN)
+    converge_local(r, DNS)
+    steps = converge_local(r, {"webtor.davhau.com": "192.168.8.21"})
+    assert sorted(s[0].split(":")[0] for s in steps) == ["delete lan_dns_tv_davhau_com", "local DNS webtor.davhau.com -> 192.168.8.21 (replace)"]
+    secs = dhcp.parse_show(r.show())
+    assert secs["lan_dns_webtor_davhau_com"]["ip"] == ["192.168.8.21"]
+    assert "lan_dns_tv_davhau_com" not in secs
+    assert any(o.get("name") == ["console.gl-inet.com"] for o in secs.values())
+
+
+@pytest.mark.parametrize(
+    "records, msg",
+    [
+        ({"not a name": "192.168.8.20"}, "not a host name"),
+        ({"x.davhau.com; reboot": "192.168.8.20"}, "not a host name"),
+        ({"x.davhau.com": "10.0.0.1"}, "not a host address"),
+        ({"x.davhau.com": "192.168.8.255"}, "not a host address"),
+        ({"x.davhau.com": "nope"}, "bad IPv4"),
+    ],
+)
+def test_local_dns_rejects(records, msg):
+    with pytest.raises(dhcp.DhcpError, match=msg):
+        dhcp.wanted_local(records, "192.168.8.0/24")
+
+
+def test_nslookup_answer_parsing():
+    from router_cm_beryl import cli
+
+    # busybox nslookup on the Beryl, as read 2026-12-20
+    hit = "Server:\t\t127.0.0.1\nAddress:\t127.0.0.1#53\n\nName:      tv.davhau.com\nAddress 1: 192.168.8.20\n"
+    miss = "Server:\t\t127.0.0.1\nAddress:\t127.0.0.1#53\n"
+    other = "Server:\t\t127.0.0.1\nAddress:\t127.0.0.1#53\n\nName:      tv.davhau.com\nAddress 1: 38.89.142.76\nAddress 2: 2405:9800:b901:94e3::c0de:ba5e\n"
+    assert cli.answers(hit, "192.168.8.20")
+    assert not cli.answers(miss, "192.168.8.20")
+    assert not cli.answers(other, "192.168.8.20")
+    assert not cli.answers(miss, "127.0.0.1")  # the server header is no answer
