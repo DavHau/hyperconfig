@@ -134,9 +134,9 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
     parts.append(
         "<h2>4. Watching</h2><div class=box><ul>"
         "<li>Search for a film or series, or pick one from the rows on the home screen. "
-        "The row <b>Webtor vault</b> holds the films Dave keeps on the server: they start fastest.</li>"
-        "<li>Open it and pick a source. The ones at the top come from the vault, then the ones starting with <b>[WT]</b>. "
-        "Higher numbers (2160p, 1080p) mean better picture.</li>"
+        "The rows <b>Vault</b> hold the films Dave keeps on the server: they start fastest.</li>"
+        "<li>Open it and pick a source. The ones named <b>Vault</b> come first, then torrent search results named by their site (bitmagnet, The Pirate Bay, ...). "
+        "Higher numbers (4K, 1080p) mean better picture; the second line shows the size and the average bitrate (more Mbit/s = more detail, and more for the network to carry).</li>"
         "<li>Subtitles: in the player choose <b>Thai (AI)</b>. It is translated while you watch: at first only the "
         "first minutes are there. If the subtitles stop, choose another track and then Thai (AI) again.</li>"
         f'<li>Dubbed audio: on <a rel="noreferrer noopener" href="{e(wt)}">{e(wt)}</a> open the film and press <b>Dub (AI)</b>. '
@@ -215,7 +215,7 @@ def stremio_section(link: str) -> str:
         "</ol>"
         "<p class=muted>Typing it on the TV itself also works: capital letters are fine, but keep "
         "<code>https://</code> in front and <code>/manifest.json</code> at the end. "
-        "Thai (AI) subtitles and the <b>Webtor vault</b> rows show up in Stremio as in Nuvio. "
+        "Thai (AI) subtitles and the <b>Vault</b> rows show up in Stremio as in Nuvio. "
         "Dubbed audio (AI) needs a player that plays HLS: not tested on TVs. "
         "Stremio keeps your address in your Stremio account: if that account is shared, "
         "so is the address.</p></div>"

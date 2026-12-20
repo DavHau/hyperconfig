@@ -165,6 +165,95 @@ def test_manifest_has_everything():
     assert any(c["id"] == "cinemeta.top" and any(e["name"] == "search" for e in c["extra"]) for c in m["catalogs"])
 
 
+def test_manifest_names():
+    # the add-on is "Webtor" (all of Dave's server), its vault rows "Vault";
+    # the id stays, so an installed add-on just updates
+    m = core.manifest(core.DEFAULT_NAME, None)
+    assert m["name"] == "Webtor" and m["id"] == "com.davhau.nuvio"
+    assert [c["name"] for c in m["catalogs"][:2]] == ["Vault", "Vault"]
+    assert "Vault" in m["description"] and "films" not in m["name"]
+
+
+# --- stream rows as Nuvio shows them
+
+
+def test_split_stream_name():
+    assert core.split_stream_name("⭐ [⚡WT]\nVault\n2160p DV HDR Remux") == ("Vault", ["4K", "DV", "HDR", "Remux"], "⚡WT", True)
+    assert core.split_stream_name("[WT]\nbitmagnet\n4k HDR") == ("bitmagnet", ["4K", "HDR"], "WT", False)
+    assert core.split_stream_name("[WT]\nThe Pirate Bay\n1080p") == ("The Pirate Bay", ["1080p"], "WT", False)
+    assert core.split_stream_name("[WT]\nbitmagnet") == ("bitmagnet", [], "WT", False)
+    assert core.split_stream_name("") == ("", [], "", False)
+    # Discover splits labels on "|" too (Torrentio-style names)
+    assert core.split_stream_name("[P2P]\nTorrentio\n4k DV | HDR10+") == ("Torrentio", ["4K", "DV", "HDR10+"], "P2P", False)
+
+
+def test_present_marker_rows():
+    lib = {"name": "⭐ [⚡WT]\nWebtor.io\n1080p", "title": "Film\n💾 1.41 GB  ⚙️ Library"}
+    assert core.present_stream(lib, None, False)["name"] == "⭐ ⚡ Library · 1080p"
+    assert core.present_stream({"name": "[P2P]\nTorrentio\n4k", "title": "x"}, None, False)["name"] == "P2P · Torrentio · 4K"
+    assert core.present_stream({"name": "[⚡RD]\nbitmagnet\n1080p", "title": "x"}, None, False)["name"] == "⚡ RD · bitmagnet · 1080p"
+
+
+def test_runtime_minutes():
+    assert core.runtime_minutes("166 min") == 166
+    assert core.runtime_minutes("2h 46min") == 166
+    assert core.runtime_minutes("1h") == 60
+    assert core.runtime_minutes("45m") == 45
+    for bad in (None, "", "N/A", "0 min", 166, "about two hours"):
+        assert core.runtime_minutes(bad) is None, bad
+
+
+def test_present_vault_stream():
+    s = {
+        "name": "⭐ [⚡WT]\nVault\n2160p DV HDR Remux",
+        "title": "Dune.Part.Two.2024.UHD.BluRay.2160p.DV.HEVC.REMUX-FraMeSToR\n💾 64.29 GB ⚙️ Vault",
+        "url": BASE + "/play/x",
+        "behaviorHints": {"bingeGroup": "webtorio|ab", "videoSize": 69030000000},
+    }
+    out = core.present_stream(s, 166, False)
+    assert out["name"] == "Vault · 4K DV HDR Remux"
+    # 69.03e9 B x 8 / 9960 s = 55.4 Mbit/s
+    assert out["description"] == "Dune.Part.Two.2024.UHD.BluRay.2160p.DV.HEVC.REMUX-FraMeSToR\n💾 64.3 GB · ~55 Mbit/s"
+    assert out["title"] == out["description"]
+    assert out["behaviorHints"] == {"bingeGroup": "webtorio|ab", "videoSize": 69030000000}
+    assert out["url"] == s["url"] and s["name"].startswith("⭐")  # the input is not changed
+    # Webtor before its vault rows were renamed / without a size
+    old = core.present_stream({"name": "⭐ [⚡WT]\nWebtor vault\n2160p", "title": "Film.2160p\n⚙️ Vault"}, 120, False)
+    assert old["name"] == "Vault · 4K" and old["description"] == "Film.2160p" and "behaviorHints" not in old
+
+
+def test_present_search_stream():
+    s = {"name": "[WT]\nbitmagnet\n2160p", "title": "Dune Part Two (2024) [2160p] [4K] [WEB] [YTS.MX]\n👤 233 💾 7.40 GB"}
+    out = core.present_stream(s, 166, False)
+    assert out["name"] == "bitmagnet · 4K"
+    assert out["description"] == "Dune Part Two (2024) [2160p] [4K] [WEB] [YTS.MX]\n💾 7.4 GB · ~6.4 Mbit/s · 👤 233"
+    assert out["behaviorHints"]["videoSize"] == int(7.40 * 1024**3)
+    # already on the server
+    assert core.present_stream(dict(s, name="[⚡WT]\nbitmagnet\n2160p"), 166, False)["name"] == "⚡ bitmagnet · 4K"
+    # runtime unknown: size only
+    assert core.present_stream(s, None, False)["description"].endswith("\n💾 7.4 GB · 👤 233")
+
+
+def test_present_episode_streams():
+    pack = {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01.1080p.WEB-DL\n👤 9 💾 20.00 GB"}
+    one = {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01E05.1080p.WEB-DL\n👤 9 💾 1.50 GB"}
+    rng = {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01E01-E03.1080p.WEB-DL\n👤 9 💾 4.50 GB"}
+    vault = {"name": "⭐ [⚡WT]\nVault\n1080p", "title": "Show.S01.1080p\n💾 1.20 GB ⚙️ Vault", "behaviorHints": {"videoSize": 1288490188}}
+    # a season pack's size over one episode's runtime is no bitrate
+    assert "Mbit/s" not in core.present_stream(pack, 45, True)["description"]
+    assert "Mbit/s" not in core.present_stream(rng, 45, True)["description"]
+    assert core.present_stream(one, 45, True)["description"].endswith("💾 1.5 GB · ~4.8 Mbit/s · 👤 9")
+    # the vault row's size is the episode's own file
+    assert core.present_stream(vault, 45, True)["description"].endswith("💾 1.2 GB · ~3.8 Mbit/s")
+
+
+def test_bitrate_bounds():
+    assert core.average_bitrate(10 * 1024**3, 1) is None  # not a film's
+    assert core.average_bitrate(0, 100) is None and core.average_bitrate(10**9, None) is None
+    assert core.fmt_bitrate(55.4e6) == "55 Mbit/s" and core.fmt_bitrate(6.4e6) == "6.4 Mbit/s"
+    assert core.fmt_size(800 * 1024**2) == "800 MB" and core.fmt_size(int(1.5 * 1024**3)) == "1.5 GB"
+
+
 def test_validation():
     assert core.valid_id("tt0111161") and core.valid_id("tt0903747:1:5") and core.valid_id("wtv:" + "a" * 40)
     assert not core.valid_id("../x") and not core.valid_id("tt1/../../x")

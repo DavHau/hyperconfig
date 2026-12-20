@@ -1,0 +1,303 @@
+diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
+index c53820a..eb90505 100644
+--- a/services/stremio/torznab_stream.go
++++ b/services/stremio/torznab_stream.go
+@@ -624,6 +624,11 @@ func (s *TorznabStream) toStreamItems(ctx context.Context, results []tn.Result)
+ 				// A Torznab result names a torrent, not a file in it.
+ 				FileIdxUnknown: true,
+ 			}
++			// the torrent's size, for players' size chips (Nuvio) and
++			// Discover's size filter
++			if res.Size > 0 && res.Size <= math.MaxInt64 {
++				items[index].BehaviorHints = &StreamBehaviorHints{VideoSize: int64(res.Size)}
++			}
+ 		}(i, r)
+ 	}
+ 	wg.Wait()
+@@ -652,19 +657,26 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+ 	if t := strings.TrimSpace(r.Tracker); t != "" {
+ 		name = t
+ 	}
+-	label := parseResolution(r.Title)
+-	if dr := dynamicRange(r.Title); dr != "" {
++	if label := releaseLabel(r.Title); label != "" {
++		return name + "\n" + label
++	}
++	return name
++}
++
++// releaseLabel is the label line of a stream name (Discover's chips): the
++// resolution, the HDR format and Remux, read from the release name. Indexer
++// and vault streams share it, so a vault film shows the same chips.
++func releaseLabel(title string) string {
++	label := parseResolution(title)
++	if dr := dynamicRange(title); dr != "" {
+ 		label = strings.TrimSpace(label + " " + dr)
+ 	}
+ 	// Discover's Remux chip (release-filter.js reads the name too), and
+ 	// what a player's list should say about a 60 GB file
+-	if isRemux(r.Title) {
++	if isRemux(title) {
+ 		label = strings.TrimSpace(label + " Remux")
+ 	}
+-	if label != "" {
+-		return name + "\n" + label
+-	}
+-	return name
++	return label
+ }
+ 
+ // resolutionParser is shared: GetFieldParser already hands out one global
+diff --git a/services/stremio/torznab_stream_test.go b/services/stremio/torznab_stream_test.go
+index 9cbb3e7..4f3eacb 100644
+--- a/services/stremio/torznab_stream_test.go
++++ b/services/stremio/torznab_stream_test.go
+@@ -853,6 +853,10 @@ func TestTorznabStreamKeepsUHD(t *testing.T) {
+ 	var names []string
+ 	for _, st := range resp.Streams {
+ 		names = append(names, st.Name)
++		// the feed's <size>, for players' size chips
++		if st.BehaviorHints == nil || st.BehaviorHints.VideoSize != 4000000000 {
++			t.Errorf("%q: behaviorHints = %+v, want videoSize 4000000000", st.Name, st.BehaviorHints)
++		}
+ 		switch ResolutionBucket(st.Name) {
+ 		case "4k":
+ 			uhd++
+diff --git a/services/stremio/types.go b/services/stremio/types.go
+index 21872ae..7015383 100644
+--- a/services/stremio/types.go
++++ b/services/stremio/types.go
+@@ -6,6 +6,9 @@ import "encoding/json"
+ type StreamBehaviorHints struct {
+ 	BingeGroup string `json:"bingeGroup,omitempty"`
+ 	Filename   string `json:"filename,omitempty"`
++	// VideoSize is the file's (or the torrent's) size in bytes: players
++	// show it (Nuvio's size chip), Discover's size filter reads it.
++	VideoSize int64 `json:"videoSize,omitempty"`
+ }
+ 
+ type StreamItem struct {
+diff --git a/services/stremio/vault_catalog.go b/services/stremio/vault_catalog.go
+index bf24f82..9ef2bc1 100644
+--- a/services/stremio/vault_catalog.go
++++ b/services/stremio/vault_catalog.go
+@@ -1,6 +1,6 @@
+ package stremio
+ 
+-// The "Webtor vault" catalogs: what the add-on token's user saved to Vault
++// The vault catalogs (named "Vault"): what the add-on token's user saved to Vault
+ // (vault.pledge), shown in Stremio/Nuvio as one movie row and one series row
+ // with Stremio's own ids, so the clients render proper posters and their
+ // detail pages, and the vault torrent is the first stream of each item.
+@@ -51,9 +51,11 @@ import (
+ 
+ const (
+ 	VaultCatalogID   = "webtor-vault"
+-	VaultCatalogName = "Webtor vault"
++	VaultCatalogName = "Vault"
+ 	vaultIDPrefix    = "wtv:"
+-	vaultStreamName  = "Webtor vault"
++	// the stream rows say only "Vault": the add-on's own name (Webtor, or
++	// the per-person Nuvio add-on's) already says whose it is
++	vaultStreamName  = "Vault"
+ 	vaultBodyLimit   = 4 << 20
+ 	vaultLookupLimit = 6
+ )
+@@ -651,6 +653,7 @@ func (s *Vault) GetMeta(ctx context.Context, ct, id string) (*MetaResponse, erro
+ type vaultFile struct {
+ 	idx, season, episode int
+ 	name                 string
++	size                 int64
+ }
+ 
+ func (s *Vault) videoFiles(ctx context.Context, hash string) []vaultFile {
+@@ -672,7 +675,7 @@ func (s *Vault) videoFiles(ctx context.Context, hash string) []vaultFile {
+ 			if err != nil || ti.Sample {
+ 				continue
+ 			}
+-			out = append(out, vaultFile{idx: it.Index, season: ti.Season, episode: ti.Episode, name: it.Name})
++			out = append(out, vaultFile{idx: it.Index, season: ti.Season, episode: ti.Episode, name: it.Name, size: it.Size})
+ 		}
+ 		if len(resp.Items) == 0 || resp.Count-int(offset) <= len(resp.Items) {
+ 			return out
+@@ -724,23 +727,14 @@ func (s *Vault) GetStreams(ctx context.Context, ct, contentID string) (*StreamsR
+ 			if e.Hash != hash {
+ 				continue
+ 			}
+-			st := s.stream(e)
++			files := s.videoFiles(ctx, hash)
++			st := s.stream(e, playedSize(files, args.Season, args.Episode))
+ 			if ct == "series" && args.Episode > 0 {
+-				idx, ok := -1, false
+-				for _, f := range s.videoFiles(ctx, hash) {
+-					season := f.season
+-					if season <= 0 {
+-						season = 1
+-					}
+-					if season == args.Season && f.episode == args.Episode {
+-						idx, ok = f.idx, true
+-						break
+-					}
+-				}
++				f, ok := episodeFile(files, args.Season, args.Episode)
+ 				if !ok {
+ 					break
+ 				}
+-				st.FileIdx, st.FileIdxUnknown = idx, false
++				st.FileIdx, st.FileIdxUnknown = f.idx, false
+ 			}
+ 			streams = append(streams, st)
+ 		}
+@@ -766,26 +760,67 @@ func (s *Vault) GetStreams(ctx context.Context, ct, contentID string) (*StreamsR
+ 				continue
+ 			}
+ 		}
+-		streams = append(streams, s.stream(it.VaultEntry))
++		files := s.videoFiles(ctx, it.VaultEntry.Hash)
++		streams = append(streams, s.stream(it.VaultEntry, playedSize(files, args.Season, args.Episode)))
+ 	}
+ 	return &StreamsResponse{Streams: streams}, nil
+ }
+ 
++// episodeFile is the torrent's file of that episode (a file without a
++// season number counts as season 1).
++func episodeFile(files []vaultFile, season, episode int) (vaultFile, bool) {
++	for _, f := range files {
++		fs := f.season
++		if fs <= 0 {
++			fs = 1
++		}
++		if fs == season && f.episode == episode {
++			return f, true
++		}
++	}
++	return vaultFile{}, false
++}
++
++// playedSize is the size of the file a play of this torrent opens: the
++// episode's file, else the largest video (what /resolve picks for a film);
++// 0 when unknown.
++func playedSize(files []vaultFile, season, episode int) int64 {
++	if episode > 0 {
++		if f, ok := episodeFile(files, season, episode); ok {
++			return f.size
++		}
++	}
++	var largest int64
++	for _, f := range files {
++		largest = max(largest, f.size)
++	}
++	return largest
++}
++
+ // stream: no file index (the resolve link picks the main file, or the
+-// episode's from the content id's season/episode).
+-func (s *Vault) stream(e VaultEntry) StreamItem {
++// episode's from the content id's season/episode). Its name carries the same
++// labels as an indexer stream's (releaseLabel: resolution, HDR, Remux), its
++// title the size like theirs, and behaviorHints.videoSize the bytes.
++func (s *Vault) stream(e VaultEntry, size int64) StreamItem {
+ 	name := vaultStreamName
+-	if ti, err := ptn.Parse(&ptn.TorrentInfo{}, e.Name); err == nil && ti.Resolution != "" {
+-		name += "\n" + ti.Resolution
++	if label := releaseLabel(e.Name); label != "" {
++		name += "\n" + label
++	}
++	title := firstNonEmpty(e.Name, e.Hash)
++	if size > 0 {
++		title += "\n💾 " + humanizeBytes(size) + " ⚙️ Vault"
++	} else {
++		title += "\n⚙️ Vault"
+ 	}
+ 	return StreamItem{
+ 		Name:           name,
+-		Title:          firstNonEmpty(e.Name, e.Hash) + "\n⚙️ Vault",
++		Title:          title,
+ 		InfoHash:       e.Hash,
+ 		FileIdxUnknown: true,
+ 		BehaviorHints: &StreamBehaviorHints{
+ 			BingeGroup: libraryBingeGroupPrefix + e.Hash,
+ 			Filename:   "",
++			VideoSize:  max(size, 0),
+ 		},
+ 	}
+ }
+diff --git a/services/stremio/vault_catalog_test.go b/services/stremio/vault_catalog_test.go
+index 9e8774e..7f309fe 100644
+--- a/services/stremio/vault_catalog_test.go
++++ b/services/stremio/vault_catalog_test.go
+@@ -23,6 +23,7 @@ const (
+ 	hShowX   = "ffffffffffffffffffffffffffffffffffffffff"
+ 	hWrongBM = "1111111111111111111111111111111111111111"
+ 	hNoYear  = "2222222222222222222222222222222222222222"
++	hRemux   = "3333333333333333333333333333333333333333"
+ )
+ 
+ // stubs: bitmagnet knows the first Matrix torrent; Cinemeta knows The
+@@ -75,6 +76,11 @@ func (f fakeFiles) ListResourceContentCached(_ context.Context, _ *api.Claims, h
+ 	return &ra.ListResponse{Items: items, Count: len(items)}, nil
+ }
+ 
++func sized(it ra.ListItem, n int64) ra.ListItem {
++	it.Size = n
++	return it
++}
++
+ func vid(idx int, name string) ra.ListItem {
+ 	return ra.ListItem{Name: name, PathStr: "/" + name, Type: ra.ListTypeFile, MediaFormat: ra.Video, Index: idx}
+ }
+@@ -86,6 +92,7 @@ func testVault(t *testing.T, entries []VaultEntry) (*Vault, *int32, *int32) {
+ 	files := fakeFiles{
+ 		hNathan:  {vid(0, "Nathan.for.You.S01E01.1080p.mkv"), vid(1, "Nathan.for.You.S01E02.1080p.mkv"), vid(2, "sample.mkv")},
+ 		hUnknown: {vid(0, "Qwzx.Home.Video.Part.S01E03.mkv"), vid(4, "Qwzx.Home.Video.Part.S01E01.mkv")},
++		hRemux:   {sized(vid(0, "sample.mkv"), 50<<20), sized(vid(1, "Dune.Part.Two.2024.mkv"), 69_030_000_000)},
+ 	}
+ 	v := NewVault(func(context.Context) ([]VaultEntry, error) { return entries, nil }, look, files, nil)
+ 	return v, &bmCalls, &cmCalls
+@@ -233,6 +240,46 @@ func TestVaultStreams(t *testing.T) {
+ 	}
+ }
+ 
++// A vault row reads like an indexer row: "Vault" plus the release's labels
++// (resolution, HDR, Remux) in the name, the size in the title and in
++// behaviorHints.videoSize (the played file's: the largest video, or the
++// episode's); no size line when the torrent's files are unknown.
++func TestVaultStreamLabelsAndSize(t *testing.T) {
++	e := VaultEntry{Hash: hRemux, Name: "Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR"}
++	v, _, _ := testVault(t, []VaultEntry{e})
++	r, err := v.GetStreams(context.Background(), "movie", "wtv:"+hRemux)
++	if err != nil || len(r.Streams) != 1 {
++		t.Fatalf("streams = %+v, %v", r, err)
++	}
++	st := r.Streams[0]
++	if st.Name != "Vault\n2160p DV HDR Remux" {
++		t.Errorf("name = %q", st.Name)
++	}
++	if st.Title != e.Name+"\n💾 64.29 GB ⚙️ Vault" {
++		t.Errorf("title = %q", st.Title)
++	}
++	if st.BehaviorHints == nil || st.BehaviorHints.VideoSize != 69_030_000_000 || !isLibraryStream(&st) {
++		t.Errorf("behaviorHints = %+v", st.BehaviorHints)
++	}
++	// unknown files: no size, still the labels
++	st = v.stream(VaultEntry{Hash: hMatrix, Name: "The.Matrix.1999.1080p.BluRay"}, 0)
++	if st.Name != "Vault\n1080p" || st.Title != "The.Matrix.1999.1080p.BluRay\n⚙️ Vault" || st.BehaviorHints.VideoSize != 0 {
++		t.Errorf("no-size stream = %+v", st)
++	}
++	b, _ := json.Marshal(st)
++	if strings.Contains(string(b), "videoSize") {
++		t.Errorf("videoSize 0 serialised: %s", b)
++	}
++	// an episode's own file size
++	files := []vaultFile{{idx: 0, season: 1, episode: 1, size: 100}, {idx: 1, season: 1, episode: 2, size: 300}, {idx: 2, size: 200}}
++	if got := playedSize(files, 1, 1); got != 100 {
++		t.Errorf("episode size = %d", got)
++	}
++	if got := playedSize(files, 0, 0); got != 300 {
++		t.Errorf("film size = %d", got)
++	}
++}
++
+ func TestVaultMeta(t *testing.T) {
+ 	v, _, cm := testVault(t, sampleVault)
+ 	ctx := context.Background()

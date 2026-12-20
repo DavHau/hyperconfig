@@ -36,7 +36,7 @@
 # another uid cannot dial the internal ports (redis, NATS, S3, rest-api,
 # torrent-http-proxy, web-ui) nor the backend port; the egress table lets
 # uid webtor reach its own services and nothing else on loopback.
-# The add-on's "Webtor vault" catalogs (./web-ui-vault-catalog.patch),
+# The add-on's vault catalogs ("Vault") (./web-ui-vault-catalog.patch),
 # against bitmagnet/Cinemeta stubs: empty vault = empty lists; pledged
 # torrents become IMDb-id items with Cinemeta's name and poster (by
 # bitmagnet's match, else the name), two torrents of a film and a pack plus
@@ -399,7 +399,7 @@ pkgs.testers.runNixOSTest {
         for base, hh in [(pub, ph), (lan, lh)]:
             m = json.loads(som.succeed(f"curl -sf {hh} '{base}/token/{tok}/stremio/manifest.json'"))
             assert [(c["type"], c["id"], c.get("name")) for c in m["catalogs"]] == [
-                ("movie", "webtor-vault", "Webtor vault"), ("series", "webtor-vault", "Webtor vault"),
+                ("movie", "webtor-vault", "Vault"), ("series", "webtor-vault", "Vault"),
                 ("movie", "Webtor.io", "Webtor"), ("series", "Webtor.io", "Webtor")], m
 
     def catalog(ct):
@@ -453,7 +453,7 @@ pkgs.testers.runNixOSTest {
             return [s.get("infoHash") or s["url"] for s in st], st
         hs, st = hashes("movie", "tt0133093")
         assert hs[:2] == ["a" * 40, "b" * 40], st
-        assert all(s["name"].startswith("⭐") for s in st[:2]), st
+        assert all(s["name"].startswith("⭐") and "\nVault" in s["name"] for s in st[:2]), st
         hs, st = hashes("series", "tt2297757:1:5")
         assert hs[:2] == ["c" * 40, "d" * 40], st
         hs, st = hashes("series", "tt2297757:1:2")

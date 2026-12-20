@@ -145,6 +145,9 @@ class App:
         self.net: aiohttp.ClientSession | None = None
         self.resolved: dict[str, tuple[float, tuple[str, str, str]]] = {}
         self.cinemeta_catalogs: tuple[float, list | None] = (0.0, None)
+        # Cinemeta's runtime per IMDb id (the bitrate estimate in stream rows)
+        self.runtimes: dict[str, tuple[float, float | None]] = {}
+        self.tasks: set[asyncio.Task] = set()
         self.misses = 0
 
     async def start(self, _app) -> None:
@@ -182,6 +185,7 @@ class App:
                 self.misses = 0
             now = time.time()
             self.resolved = {k: v for k, v in self.resolved.items() if v[0] > now}
+            self.runtimes = {k: v for k, v in self.runtimes.items() if v[0] > now}
 
     # --- backends -------------------------------------------------------
 
@@ -264,7 +268,7 @@ class App:
             h = {"Cache-Control": "no-store", "Content-Security-Policy": page.OPEN_CSP, "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
             return web.Response(text=page.open_page(base), content_type="text/html", headers=h)
         if rest == "manifest.json":
-            name = self.cfg.get("addonName", "Dave's films")
+            name = self.cfg.get("addonName", core.DEFAULT_NAME)
             return jresp(core.manifest(name, await self.cinemeta_manifest_catalogs()), "private, max-age=600")
         r = RESOURCE.fullmatch(rest)
         if r:
@@ -317,12 +321,41 @@ class App:
             return jresp({"meta": None})
         return jresp({"meta": meta}, "private, max-age=3600")
 
+    async def runtime(self, type_: str, id_: str) -> float | None:
+        """The title's runtime in minutes from Cinemeta (a series' is one
+        episode's), cached a day (a miss ten minutes); None for non-IMDb ids
+        or when Cinemeta does not say."""
+        imdb = id_.split(":", 1)[0]
+        if not imdb.startswith("tt"):
+            return None
+        key = f"{type_}/{imdb}"
+        hit = self.runtimes.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        d = await self.fetch("cinemeta", f"{self.cfg['cinemetaUrl']}/meta/{type_}/{imdb}.json", self.t["runtime"], internet=True)
+        meta = d.get("meta") if isinstance(d, dict) else None
+        mins = core.runtime_minutes(meta.get("runtime")) if isinstance(meta, dict) else None
+        self.runtimes[key] = (time.time() + (86400 if mins else 600), mins)
+        return mins
+
     async def streams(self, rw, type_, id_) -> web.Response:
         qid = quote(id_, safe=":")
+        rt = asyncio.ensure_future(self.runtime(type_, id_))
+        # a strong reference while it runs on past this request
+        self.tasks.add(rt)
+        rt.add_done_callback(lambda t: (self.tasks.discard(t), t.cancelled() or t.exception()))
         jobs = [self.fetch("webtor", self.webtor_url(f"stream/{type_}/{qid}.json"), self.t["webtor"])]
         if id_.startswith("tt"):
             jobs.append(self.fetch("dubs", f"{self.gw}/dub/addon/{self.tok_dub}/stream/{type_}/{qid}.json", self.t["dub"]))
         got = await asyncio.gather(*jobs)
+        # the runtime only refines the rows: at most a second past Webtor's
+        # answer (it keeps loading into the cache for the next list)
+        minutes = None
+        if isinstance(got[0], dict) and got[0].get("streams"):
+            done, _ = await asyncio.wait({rt}, timeout=1)
+            if done and not rt.cancelled() and rt.exception() is None:
+                minutes = rt.result()
+        episode = id_.count(":") == 2
 
         def items(d, fix):
             if not isinstance(d, dict) or not isinstance(d.get("streams"), list):
@@ -331,7 +364,7 @@ class App:
             # else of a backend (another URL, a bare infoHash) reaches the app
             return [x for x in (fix(s) for s in d["streams"] if isinstance(s, dict)) if x and str(x.get("url", "")).startswith(rw.base + "/")]
 
-        webtor = items(got[0], rw.webtor_stream)
+        webtor = [core.present_stream(s, minutes, episode) for s in items(got[0], rw.webtor_stream)]
         dubs = items(got[1], rw.dub_stream) if len(got) > 1 else []
         return jresp({"streams": core.merge_streams(webtor, dubs)})
 

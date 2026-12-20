@@ -71,7 +71,7 @@
       wait = "5s";
       loopbackPorts = [ config.hyper.bitmagnet.port config.hyper.jackett.port ];
     };
-    # the add-on's "Webtor vault" rows: vault torrents' IMDb ids from
+    # the add-on's "Vault" rows: vault torrents' IMDb ids from
     # bitmagnet (its port is in loopbackPorts above)
     vaultCatalog.bitmagnetUrl = "http://127.0.0.1:${toString config.hyper.bitmagnet.port}/graphql";
     agents = builtins.attrNames (import ./hermes-agents-data.nix);

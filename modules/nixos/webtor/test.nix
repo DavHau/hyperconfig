@@ -39,7 +39,7 @@ let
   # the patched web-ui's manifest shape (named catalogs); the front only
   # passes it through (the real manifest: ./native-test.nix)
   manifestTok = "11111111-2222-4333-8444-555555555555";
-  manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.2.0","catalogs":[{"type":"movie","id":"webtor-vault","name":"Webtor vault"},{"type":"series","id":"webtor-vault","name":"Webtor vault"},{"type":"movie","id":"Webtor.io","name":"Webtor"},{"type":"series","id":"Webtor.io","name":"Webtor"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
+  manifest = pkgs.writeText "manifest.json" ''{"id":"org.stremio.webtor.io","name":"Webtor.io","version":"0.2.0","catalogs":[{"type":"movie","id":"webtor-vault","name":"Vault"},{"type":"series","id":"webtor-vault","name":"Vault"},{"type":"movie","id":"Webtor.io","name":"Webtor"},{"type":"series","id":"Webtor.io","name":"Webtor"}],"resources":["stream","catalog","meta"],"types":["movie","series"]}'';
   vhosts = import ../lan-front/vhosts.nix { inherit lib; } {
     name = "webtor";
     inherit port;
@@ -168,7 +168,7 @@ pkgs.testers.runNixOSTest {
         import json
         for base, hh in [(pub, ph), (lan, lh)]:
             m = json.loads(som.succeed(f"curl -sf {hh} '{base}/token/${manifestTok}/stremio/manifest.json'"))
-            assert [c.get("name") for c in m["catalogs"]] == ["Webtor vault", "Webtor vault", "Webtor", "Webtor"], m
+            assert [c.get("name") for c in m["catalogs"]] == ["Vault", "Vault", "Webtor", "Webtor"], m
             assert m["name"] == "Webtor.io" and m["id"] == "org.stremio.webtor.io", m
 
     with subtest("not the add-on: other token routes, bad tokens, traversal"):

@@ -237,9 +237,160 @@ class Rewriter:
 
 
 def merge_streams(webtor: list | None, dubs: list | None) -> list:
-    """Webtor's list as it orders it (vault first, then [WT] results),
-    then the AI dubs."""
+    """Webtor's list as it orders it (vault first, then the search
+    results), then the AI dubs."""
     return list(webtor or []) + list(dubs or [])
+
+
+# --- how a Webtor stream reads in the app -------------------------------------
+#
+# Nuvio (TV and phone) shows a stream as: its name in bold, then its
+# description (or, without one, its title) below, the add-on's name next to
+# it (TV) or as a group header (phone), and a size chip from
+# behaviorHints.videoSize. It does not sort or filter plain add-on streams by
+# quality; the user's own auto-play regex and badge rules read name, title and
+# description (presets match "2160p|4k|remux", "hdr|dv|dolby vision").
+# So: the name says where the stream comes from and Webtor's labels (Vault /
+# the indexer's site, then 4K/1080p, DV, HDR, Remux: Discover's chips), one
+# line; the description has the release name, then size, average bitrate and
+# seeders.
+
+# Discover's own spelling of resolutions (stream.js RESOLUTION_MAP)
+_RESOLUTIONS = {"2160p": "4K", "4k": "4K", "uhd": "4K", "1440p": "2K"}
+_BRACKET = re.compile(r"(?:⭐\s*)?\[([^\]\n]{0,16})\]")
+_SIZE = re.compile(r"💾\s*(\d+(?:[.,]\d+)?)\s*(TB|GB|MB|KB)\b", re.I)
+_SEEDERS = re.compile(r"👤\s*(\d{1,7})")
+_UNITS = {"KB": 1024, "MB": 1024**2, "GB": 1024**3, "TB": 1024**4}
+# a release naming one episode (S01E05), not a range or a season pack
+_ONE_EPISODE = re.compile(r"(?i)(?<![a-z0-9])s\d{1,2}[ ._-]?e\d{1,4}(?![0-9])(?![ ._-]?(?:-|e\d))")
+VAULT_LABEL = "Vault"
+# names Webtor's vault rows had before its streams said just "Vault"
+_VAULT_SOURCES = {"vault", "webtor vault"}
+# Webtor's Library rows (the person's own library, pinned with ⭐)
+_LIBRARY_SOURCES = {"webtor.io"}
+
+
+def split_stream_name(name: str) -> tuple[str, list[str], str, bool]:
+    """Webtor's stream name ("⭐ [⚡WT]\\nVault\\n2160p DV HDR Remux",
+    "[WT]\\nbitmagnet\\n4k HDR") -> (source, labels, marker, starred).
+    The marker is EnrichStream's: "⚡WT" (on the server already), "WT",
+    "P2P", "RD", "TB", or "" without one. Labels split like Discover's
+    parseStreamName (stream.js: on spaces and "|")."""
+    lines = [x.strip() for x in str(name or "").split("\n") if x.strip()]
+    marker, starred = "", False
+    if lines:
+        m = _BRACKET.fullmatch(lines[0])
+        if m:
+            marker, starred = m.group(1).strip(), lines[0].startswith("⭐")
+            lines = lines[1:]
+    source = lines[0] if lines else ""
+    labels: list[str] = []
+    for tok in re.split(r"[|\s]+", " ".join(lines[1:])):
+        if not tok:
+            continue
+        tok = _RESOLUTIONS.get(tok.lower(), tok)
+        if tok.lower() not in (x.lower() for x in labels):
+            labels.append(tok)
+    return source, labels, marker, starred
+
+
+def runtime_minutes(runtime) -> float | None:
+    """Cinemeta's runtime ("166 min", "2h 46min", "1h") in minutes."""
+    if not isinstance(runtime, str):
+        return None
+    s = runtime.strip().lower()
+    m = re.fullmatch(r"(?:(\d{1,2})\s*h(?:ours?|rs?)?)?\s*(?:(\d{1,4})\s*m(?:in(?:utes?|s)?)?)?", s)
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    mins = int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+    return float(mins) if mins > 0 else None
+
+
+def stream_size(s: dict) -> int | None:
+    """The stream's bytes: behaviorHints.videoSize, else the "💾 64.29 GB"
+    in Webtor's title."""
+    bh = s.get("behaviorHints")
+    v = bh.get("videoSize") if isinstance(bh, dict) else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+        return int(v)
+    for field in ("title", "description"):
+        m = _SIZE.search(str(s.get(field) or ""))
+        if m:
+            return int(float(m.group(1).replace(",", ".")) * _UNITS[m.group(2).upper()])
+    return None
+
+
+def fmt_size(n: int) -> str:
+    """Bytes as Nuvio's size chip writes them (1024-based, one decimal)."""
+    for unit in ("TB", "GB", "MB"):
+        v = n / _UNITS[unit]
+        if v >= 1:
+            return f"{v:.1f} {unit}" if v < 100 else f"{v:.0f} {unit}"
+    return f"{n / 1024:.0f} KB"
+
+
+def fmt_bitrate(bits_per_s: float) -> str:
+    mb = bits_per_s / 1e6
+    return f"{mb:.1f} Mbit/s" if mb < 10 else f"{mb:.0f} Mbit/s"
+
+
+def average_bitrate(size: int | None, minutes: float | None) -> float | None:
+    """size x 8 / runtime; None when either is unknown or the result is not
+    a film's (a season pack's size over one episode's runtime)."""
+    if not size or not minutes:
+        return None
+    b = size * 8 / (minutes * 60)
+    return b if 0.1e6 <= b <= 400e6 else None
+
+
+def present_stream(s: dict, minutes: float | None, episode: bool) -> dict:
+    """One Webtor stream as Nuvio should show it (see the block above):
+    name "Vault · 4K DV HDR Remux" / "⚡ bitmagnet · 4K HDR", description
+    "<release>\\n💾 64.3 GB · ~55 Mbit/s · 👤 233", behaviorHints.videoSize.
+    The bitrate is an estimate from Cinemeta's runtime (hence "~"), left out
+    for an episode request unless the size is that one episode's file (a
+    vault row) or the release names one episode."""
+    source, labels, marker, starred = split_stream_name(s.get("name", ""))
+    vault = source.lower() in _VAULT_SOURCES
+    if vault:
+        source = VAULT_LABEL
+    elif source.lower() in _LIBRARY_SOURCES:
+        source = "Library"
+    head = f"{source} · {' '.join(labels)}" if labels else source
+    # "Vault" says it all for the vault; elsewhere keep what the marker
+    # tells: ⭐ the person's own library, ⚡ already on som, and a stream
+    # som does not serve itself (P2P, a debrid service)
+    if not vault:
+        kind = marker.replace("⚡", "").strip()
+        if kind and kind != "WT":
+            head = f"{kind} · {head}"
+        if "⚡" in marker:
+            head = "⚡ " + head
+        if starred:
+            head = "⭐ " + head
+    raw_title = str(s.get("title") or s.get("description") or "")
+    release = raw_title.split("\n", 1)[0].strip()
+    size = stream_size(s)
+    facts = []
+    if size:
+        facts.append("💾 " + fmt_size(size))
+        if not episode or vault or _ONE_EPISODE.search(release):
+            br = average_bitrate(size, minutes)
+            if br:
+                facts.append("~" + fmt_bitrate(br))
+    m = _SEEDERS.search(raw_title)
+    if m and not vault:
+        facts.append("👤 " + m.group(1))
+    text = "\n".join(x for x in (release, " · ".join(facts)) if x)
+    out = dict(s, name=head or s.get("name", ""))
+    if text:
+        out["title"] = text
+        out["description"] = text
+    if size:
+        bh = dict(s["behaviorHints"]) if isinstance(s.get("behaviorHints"), dict) else {}
+        bh["videoSize"] = size
+        out["behaviorHints"] = bh
+    return out
 
 
 def _is_lang(s: dict, *codes: str) -> bool:
@@ -267,7 +418,10 @@ def merge_subtitles(ours: list | None, opensubs: list | None) -> list:
 CINEMETA_CATALOGS = ("top", "year", "imdbRating")
 CINEMETA_PREFIX = "cinemeta."
 VAULT_ID = "webtor-vault"
-VAULT_NAME = "Webtor vault"
+# the vault rows: plainly "Vault" (Dave: the add-on's name must not read as
+# the vault, it carries search results too)
+VAULT_NAME = "Vault"
+DEFAULT_NAME = "Webtor"
 
 # Cinemeta's catalogs as its manifest names them, for when it cannot be
 # asked (the manifest must still list rows and search)
@@ -294,7 +448,7 @@ def manifest(name: str, cinemeta_catalogs: list | None) -> dict:
         "id": "com.davhau.nuvio",
         "version": "1.0.0",
         "name": name,
-        "description": "Films and series from Dave's Webtor (vault and search), Thai AI and OpenSubtitles subtitles, AI dubs, and Cinemeta's catalogue: one add-on per person.",
+        "description": "Everything from Dave's server: his Vault (films kept on the server, they start fastest) and torrent search through Webtor, Thai AI and OpenSubtitles subtitles, AI dubs, and Cinemeta's catalogue. One add-on per person.",
         "types": ["movie", "series"],
         "idPrefixes": ids,
         "catalogs": catalogs,

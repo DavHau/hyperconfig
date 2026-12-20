@@ -12,7 +12,8 @@
 # (a catalog served after one on its origin; to loopback, an IP literal, a
 # host off `redirectDomains` or one resolving to loopback refused, at most
 # three); streams in order
-# (vault, [WT], dub), entries still naming a shared token or not
+# (vault, search, dub) named "Vault · 4K ..." / "<site> · 1080p" with size and
+# bitrate (Cinemeta's runtime), entries still naming a shared token or not
 # rewritable dropped; playback through the person's path (302, Range 206,
 # the right bytes); dub playlists rewritten and segments served; subtitles
 # ordered (Thai AI, English, rest) and the AI file served; no shared token,
@@ -283,6 +284,8 @@ pkgs.testers.runNixOSTest {
         assert {r["name"] for r in m["resources"]} == {"catalog", "meta", "stream", "subtitles"}, m
         ids = [c["id"] for c in m["catalogs"]]
         assert ids[0] == "webtor-vault" and "cinemeta.top" in ids, ids
+        # the add-on is "Webtor", its vault rows "Vault"
+        assert m["name"] == "Webtor" and m["catalogs"][0]["name"] == "Vault", (m["name"], m["catalogs"][0])
         assert any(e["name"] == "search" for c in m["catalogs"] if c["id"] == "cinemeta.top" for e in c.get("extra", []))
         assert h["referrer-policy"] == "no-referrer"
         # a browser at the bare link (a scanned QR): the open page
@@ -341,10 +344,18 @@ pkgs.testers.runNixOSTest {
         st, _, b = req(f"{local(A)}/stream/movie/tt0000001.json")
         s = json.loads(b)["streams"]
         names = [x["name"] for x in s]
-        assert names == ["Webtor vault", "[WT] bitmagnet 1080p", "Thai dub (AI)"], names
+        assert names == ["Vault · 4K DV HDR Remux", "bitmagnet · 1080p", "Thai dub (AI)"], names
+        # size and the bitrate from Cinemeta's runtime (stub: 166 min)
+        assert s[0]["description"] == "Some.Film.2160p.REMUX\n💾 64.3 GB · ~55 Mbit/s", s[0]
+        assert s[0]["behaviorHints"]["videoSize"] == 69030000000, s[0]
+        assert s[1]["description"] == "Some.Film.1080p\n💾 7.4 GB · ~6.4 Mbit/s · 👤 12", s[1]
         assert all(x["url"].startswith(A + "/") for x in s), s
         play = local(s[0]["url"])
         dub_master = local(s[2]["url"])
+        # no runtime in Cinemeta: the size without a bitrate, the list still answers
+        st, _, b = req(f"{local(A)}/stream/movie/tt0000002.json")
+        s2 = json.loads(b)["streams"]
+        assert st == 200 and s2[0]["description"] == "Some.Film.2160p.REMUX\n💾 64.3 GB", (st, s2[:1])
 
     with subtest("playback through the person's path, with Range"):
         st, h, _ = req(play)

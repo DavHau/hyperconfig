@@ -85,7 +85,7 @@
 #     host's for each of `torznab.loopbackPorts`, and the webtor-egress
 #     table allows uid webtor exactly those ports on lo.
 #   - Vault in Stremio/Nuvio (./web-ui-vault-catalog.patch): the add-on's
-#     first two catalogs (movie, series; id webtor-vault, "Webtor vault")
+#     first two catalogs (movie, series; id webtor-vault, "Vault")
 #     list what was saved to Vault, as IMDb-id items with Cinemeta's
 #     name and poster (bitmagnet's match of the infohash via
 #     `vaultCatalog.bitmagnetUrl`, else the torrent name in Cinemeta
@@ -470,7 +470,7 @@ in
         type = lib.types.nullOr (lib.types.strMatching "http://127\\.0\\.0\\.1:[0-9]+/graphql");
         default = null;
         example = "http://127.0.0.1:3333/graphql";
-        description = "bitmagnet's GraphQL on this host's loopback (its port must be in `torznab.loopbackPorts`): the IMDb id of a vault torrent for the add-on's \"Webtor vault\" catalogs. Null: not asked (the torrent name is looked up in Cinemeta only).";
+        description = "bitmagnet's GraphQL on this host's loopback (its port must be in `torznab.loopbackPorts`): the IMDb id of a vault torrent for the add-on's vault catalogs (\"Vault\"). Null: not asked (the torrent name is looked up in Cinemeta only).";
       };
       cinemetaUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;

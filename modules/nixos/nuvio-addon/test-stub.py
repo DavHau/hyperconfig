@@ -90,10 +90,11 @@ class Webtor(H):
             return self.send(404, "no")
         r = p[len(pre):]
         dom = "https://webtor.example"
-        if r == "stream/movie/tt0000001.json":
+        # tt0000002: the same streams, Cinemeta knows no runtime for it
+        if r in ("stream/movie/tt0000001.json", "stream/movie/tt0000002.json"):
             return self.send(200, {"streams": [
-                {"name": "Webtor vault", "title": "Some Film (vault)", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}"},
-                {"name": "[WT] bitmagnet 1080p", "title": "Some.Film.1080p", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}x"},
+                {"name": "⭐ [⚡WT]\nVault\n2160p DV HDR Remux", "title": "Some.Film.2160p.REMUX\n💾 64.29 GB ⚙️ Vault", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}", "behaviorHints": {"bingeGroup": "webtorio|x", "videoSize": 69030000000}},
+                {"name": "[WT]\nbitmagnet\n1080p", "title": "Some.Film.1080p\n👤 12 💾 7.40 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}x"},
                 {"name": "leak", "title": f"x {t}", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}y"},
                 {"name": "p2p", "infoHash": "ab" * 20},
             ]})
@@ -181,7 +182,7 @@ class Internet(H):
         if p.startswith("/cinemeta/catalog/movie/top"):
             return self.send(200, {"metas": [{"id": "tt0000001", "type": "movie", "name": "Some Film"}]})
         if p == "/cinemeta/meta/movie/tt0000001.json":
-            return self.send(200, {"meta": {"id": "tt0000001", "type": "movie", "name": "Some Film"}})
+            return self.send(200, {"meta": {"id": "tt0000001", "type": "movie", "name": "Some Film", "runtime": "166 min"}})
         if p.startswith("/os/subtitles/movie/tt0000001"):
             return self.send(200, {"subtitles": [
                 {"id": "1", "url": "https://dl.opensubtitles.example/ger.srt", "lang": "ger"},

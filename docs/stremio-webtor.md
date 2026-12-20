@@ -49,7 +49,7 @@ Nuvio (github.com/NuvioMedia/NuvioMobile) installs Stremio add-ons by URL:
 ## Your Vault in Nuvio
 
 What you save to Vault on webtor.davhau.com shows up in Nuvio as two
-**Home rows** (and Discover catalogs) named **"Webtor vault"** (films,
+**Home rows** (and Discover catalogs) named **"Vault"** (films,
 series), newest first, with the film's poster and Nuvio's normal detail
 page; the vault torrent is the first (⭐) stream of that film or episode.
 Webtor finds each torrent's IMDb id itself (bitmagnet's match of the

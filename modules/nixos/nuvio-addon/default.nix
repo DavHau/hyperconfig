@@ -85,6 +85,8 @@ let
         subs = 6;
         subfile = 25;
         internet = 8;
+        # Cinemeta's runtime for the bitrate in stream rows
+        runtime = 4;
       };
       page = {
         webtorUrl = "https://${config.hyper.webtor.publicHost}";
@@ -159,7 +161,7 @@ in
     };
     addonName = lib.mkOption {
       type = lib.types.str;
-      default = "Dave's films";
+      default = "Webtor";
       description = "The add-on's name in Nuvio.";
     };
     cinemetaUrl = lib.mkOption {

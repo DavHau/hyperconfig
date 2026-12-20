@@ -20,13 +20,46 @@ o), shown on **https://webtor.davhau.com/setup/** (behind pocket-id: the
 page for friends, with install steps, a copy button, a QR code and an
 "Open in Nuvio" link). That one address is all a person adds. It serves:
 
-- Webtor's streams: the vault first, then the `[WT]` indexer results;
+- Webtor's streams: the vault first, then the indexer results (see
+  "How a stream reads" below);
 - the AI dubs (`<Language> dub (AI)`, started with the "Dub (AI)" button
   on webtor.davhau.com, `docs/ai-dubbing.md`);
 - subtitles: `Thai (AI)` first, then English (the AI add-on's and
   OpenSubtitles'), then OpenSubtitles' other languages;
-- catalogs: the two "Webtor vault" rows and Cinemeta's (Popular, New,
+- catalogs: the two "Vault" rows and Cinemeta's (Popular, New,
   Featured; search through Popular), and Cinemeta's details pages.
+
+The add-on is named **Webtor** (option `hyper.nuvioAddon.addonName`; it was
+"Dave's films", which read as if it were only the vault). The manifest id
+stays `com.davhau.nuvio`, so an installed add-on renames itself: NuvioTV
+re-reads manifests at each app start (and every 6 h), NuvioMobile at each
+cold start; a phone signed in to Nuvio sync may keep the old name until the
+add-on is renamed there or reinstalled.
+
+### How a stream reads in Nuvio
+
+Nuvio shows a stream's `name` in bold, its `description` (else `title`)
+below, the add-on's name beside it (TV) or as a group header (phone), and a
+size chip from `behaviorHints.videoSize`. It does not parse, sort or filter
+plain add-on streams by quality (those settings are for debrid results
+only); the user's own auto-play regex and badge rules read name and
+description. So the add-on (`core.present_stream`) sends:
+
+| field | vault row | search row |
+|---|---|---|
+| name | `Vault · 4K DV HDR Remux` | `bitmagnet · 4K HDR` (`⚡ ` when already on som) |
+| description | release name, then `💾 64.3 GB · ~55 Mbit/s` | release name, then `💾 7.4 GB · ~6.4 Mbit/s · 👤 233` |
+| videoSize | the played file (largest video or the episode's) | the torrent's size |
+
+Webtor's other rows keep their marker: `⭐ ⚡ Library · 1080p` (the person's
+Webtor library), `P2P · ...` / `RD · ...` for streams som does not serve.
+
+The labels are Webtor Discover's chips (resolution, DV/HDR, Remux: Go
+`releaseLabel` in `web-ui-vault-labels.patch`); "2160p" reads "4K".
+The bitrate is size x 8 / Cinemeta's runtime, hence `~`; it is left out
+without a runtime and for season packs (one episode's runtime). Webtor's
+media probe (exact bit rate) is not used: it runs only when a file is
+played in the browser and is not stored.
 
 The TV installs Cinemeta and OpenSubtitles v3 by default; they can be
 removed (otherwise rows and subtitles show twice). The phone app installs
@@ -82,7 +115,7 @@ service reads the new token when it restarts).
 
 | In Nuvio's stream list | Add-on | Who downloads the torrent | What the TV gets |
 |---|---|---|---|
-| `Webtor vault` / `[WT] bitmagnet 1080p` | the person's address (Webtor, `docs/stremio-webtor.md`) | som, behind Mullvad | plain HTTPS from tv.davhau.com |
+| `Vault · 4K` / `bitmagnet · 1080p` | the person's address (Webtor, `docs/stremio-webtor.md`) | som, behind Mullvad | plain HTTPS from tv.davhau.com |
 | `Comet (bitmagnet)` / `[TORRENT] Comet 1080p` | Comet (`modules/nixos/comet`) | the TV itself (Nuvio's P2P engine) | an infoHash; the TV joins the swarm |
 
 Both search the same index, som's bitmagnet (Torznab by IMDb id), so they

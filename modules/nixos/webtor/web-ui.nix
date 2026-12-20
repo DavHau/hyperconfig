@@ -31,7 +31,8 @@
 #     the IMDb id) followed by a tag, a film's year within 1 of its own:
 #     Jackett's sites answer anything sharing a word ("Master of the
 #     House" for "Master Eder and His Pumuckl"); id matches are not checked;
-#   - ./web-ui-vault-catalog.patch: "Webtor vault" catalogs (movie, series)
+#   - ./web-ui-vault-catalog.patch: "Webtor vault" catalogs (movie, series;
+#     named "Vault" since ./web-ui-vault-labels.patch)
 #     of the user's Vault pledges with Stremio ids (bitmagnet by infohash,
 #     else the name in Cinemeta; titles compared as release names spell
 #     them: "Dune.Part.One.2021" = Cinemeta's "Dune" (2021), Part One/1/I,
@@ -81,6 +82,13 @@
 #     (resolution x size chip x Remux x HDR) so a "4K + 6–12 GB" pick finds
 #     the small UHD releases bigger remuxes outranked; the add-on's lists
 #     keep the per-resolution caps alone (one search shared by both).
+#   - ./web-ui-vault-labels.patch (Dave 2026-12-20, Nuvio): the vault's rows
+#     and catalogs are named just "Vault" (the add-on's name says whose);
+#     a vault stream's name carries the same labels as an indexer's
+#     (releaseLabel: resolution, DV/HDR, Remux), its title the played
+#     file's size ("💾 64.29 GB", the largest video or the episode's file),
+#     and every vault and indexer stream sets behaviorHints.videoSize
+#     (Nuvio's size chip; Discover's size filter reads it too).
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -117,6 +125,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-discover.patch
     ./web-ui-latency.patch
     ./web-ui-filters.patch
+    ./web-ui-vault-labels.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
