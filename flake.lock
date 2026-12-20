@@ -1888,11 +1888,11 @@
     "searxng": {
       "flake": false,
       "locked": {
-        "lastModified": 1797694337,
-        "narHash": "sha256-4kmYc9lEXakNK8iXIkbrOCYLkmSDbZiT8GsqCK5ygJY=",
+        "lastModified": 1797782635,
+        "narHash": "sha256-MdVTsaN9BiBUEQwy5roATX0EnVZqdO/BZ7CRf7mSomc=",
         "owner": "searxng",
         "repo": "searxng",
-        "rev": "d32e8c0b9d3457cb8fac222ab7696fe0dd1a7504",
+        "rev": "7338ddb4683a620c534c4803b7c29dc091949131",
         "type": "github"
       },
       "original": {
