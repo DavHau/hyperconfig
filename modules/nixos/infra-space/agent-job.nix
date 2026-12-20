@@ -59,6 +59,18 @@
                  at session creation and needs no skills toolset
                  (decisions-curate runs the same way, ./decisions.nix)
 
+  Restarts: a run that a container restart or reboot cuts off (a som
+  deploy; never held off for a running job, Dave 2026-12-20) is resumed
+  when the container is back: the run keeps a marker <logDir>/.running
+  while its prompt is out (removed when it ends, or when the unit is
+  stopped outside a shutdown), `<name>-resume.service` starts the unit at
+  boot when the marker is there, and the run then continues the cut-off
+  session through the follower (./agent-job-interrupted.sh decides which
+  session; at most 3 container-level resumes per run, then it fails) into
+  the same log, holding its shared lock again. Nothing else re-runs it:
+  the timer already fired, and the gateway's restart continue leaves
+  unattended turns alone.
+
   Failures: the unit fails (journal, `systemctl --failed` in the guest;
   a stale recurring task once ../recurring-tasks/registry.nix lists it,
   read from som's host), OnFailure= files `decision notice "<name> failed, see <log>"`
@@ -212,6 +224,39 @@ let
 
   quietCase = verdictCase quietVerdicts;
 
+  marker = "${logDir}/.running";
+  interrupted = pkgs.writeShellApplication {
+    name = "${name}-interrupted";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gnugrep
+      pkgs.gnused
+      pkgs.sqlite
+    ];
+    bashOptions = [
+      "nounset"
+      "pipefail"
+    ];
+    text =
+      builtins.replaceStrings
+        [
+          "@logDir@"
+          "@stateDb@"
+          "@name@"
+          "@maxResumes@"
+          "@window@"
+        ]
+        [
+          logDir
+          "${inputs.hyperhermes.lib.lockedHermesHome user}/state.db"
+          name
+          "3"
+          # a marker older than the unit's longest run is stale
+          "86400"
+        ]
+        (builtins.readFile ./agent-job-interrupted.sh);
+  };
+
   waitLocks = lib.concatMapStrings (l: ''
     # wait for ${l}'s holder to finish; hold nothing
     if [ -e ${l} ] && ! flock -w ${toString waitTimeout} ${l} true; then
@@ -230,6 +275,38 @@ let
       echo "${name}: another run holds ${logDir}/.lock" >&2
       exit 1
     fi
+    # A run a container restart or reboot cut off (header, Restarts):
+    # continue its session into its own log, nothing else first.
+    resume=$(${lib.getExe interrupted})
+    irc=$?
+    # A run cut off while it still waits (locks, the `after` units): its
+    # marker names no session yet, so the start at boot is a fresh run.
+    # Every exit before the prompt goes out removes it again.
+    if [ "$irc" = 1 ]; then
+      printf 'start=%s\nlog=%s\nresumes=0\n' "$(date +%s)" "${logDir}/waiting.log" >${marker}.tmp && mv ${marker}.tmp ${marker}
+    fi
+    case $irc in
+      0) ;;
+      1) resume= ;;
+      *) echo "${name}: the interrupted run is not resumed (above); failed" >&2; rm -f ${marker}; exit 1 ;;
+    esac
+    if [ -n "$resume" ]; then
+      read -r sid log rstart <<<"$resume"
+      ${lib.optionalString (sharedLock != null) ''
+        exec 8>${sharedLock}
+        if ! flock -w ${toString waitTimeout} 8; then
+          echo "${name}: ${sharedLock} still held after ${toString waitTimeout}s, not resuming" >&2
+          rm -f ${marker}
+          exit 1
+        fi
+      ''}
+      start=$(date -u -d "@$rstart" +%FT%H:%M:%S)
+      echo "${name}: resuming session $sid, cut off by a container restart or reboot (report in $log)" | tee -a "$log" >&2
+      FOLLOW_GATEWAY_INVOCATION= ${lib.getExe follow} "$sid" "$log"
+      last=$(${lib.getExe verdict} "$log")
+      ok=$?
+      rc=resumed
+    else
     ${lib.optionalString (busyCheck != null) ''
       if why=$(${pkgs.writeShellScript "${name}-busy" busyCheck}); then
         echo "${name}: an earlier run is still going ($why): not starting" >&2
@@ -237,8 +314,10 @@ let
         printf '%s\n%s\n' "an earlier run is still going: $why" "${verdictTag}: skipped" >${logDir}/$(date -u +%FT%H%MZ).log
         if [ -n "$prev" ] && grep -qx '${verdictTag}: skipped' "$prev"; then
           echo "${name}: skipped twice in a row: the earlier run looks stuck" >&2
+          rm -f ${marker}
           exit 1
         fi
+        rm -f ${marker}
         exit 0
       fi
     ''}
@@ -263,6 +342,7 @@ let
       exec 8>${sharedLock}
       if ! flock -w ${toString waitTimeout} 8; then
         echo "${name}: ${sharedLock} still held after ${toString waitTimeout}s, not starting" >&2
+        rm -f ${marker}
         exit 1
       fi
     ''}
@@ -287,6 +367,8 @@ let
     # The gateway instance the prompt went to: the follower waits for the
     # gateway's own restart continue only when it restarted since.
     gateway_invocation=$(systemctl show -p InvocationID --value hermes-agent-${user}.service 2>/dev/null || true)
+    # The marker (header, Restarts): written before the prompt goes out
+    printf 'start=%s\nlog=%s\nresumes=0\n' "$(date +%s)" "$log" >${marker}.tmp && mv ${marker}.tmp ${marker}
     for attempt in 1 2 3; do
       /run/current-system/sw/bin/hermes chat -Q -s ${skill} -t ${lib.concatStringsSep "," runToolsets} \
         --max-turns ${toString maxTurns} --in ${logDir} --query-file "$query" 2>&1 | tee -a "$log"
@@ -315,6 +397,9 @@ let
         rc=resumed
       fi
     fi
+    fi
+    # the run ended on its own: nothing to resume
+    rm -f ${marker}
     ${lib.optionalString (quietVerdicts != [ ]) ''
       # Nothing to tell Dave: hide this run's session from the dashboard's
       # list (archived, not deleted; the log keeps the report).
@@ -341,6 +426,7 @@ in
   environment.systemPackages = [
     verdict
     follow
+    interrupted
   ];
 
   infraSpace.agentJobs.${name} = {
@@ -383,7 +469,24 @@ in
       Group = user;
       WorkingDirectory = home;
       ExecStart = run;
+      # stopped by hand or timed out: nothing to resume; stopped by a
+      # shutdown (container restart, reboot): the marker stays (Restarts)
+      ExecStopPost = pkgs.writeShellScript "${name}-stop-post" ''
+        [ "$(${config.systemd.package}/bin/systemctl is-system-running 2>/dev/null)" = stopping ] || ${pkgs.coreutils}/bin/rm -f ${marker}
+      '';
       TimeoutStartSec = timeout;
+    };
+  };
+
+  # At the container's start: a run the restart or reboot cut off goes on
+  # (header, Restarts). --no-block: the unit runs for hours.
+  systemd.services."${name}-resume" = {
+    description = "Resume ${name} if a restart cut its last run off";
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.ConditionPathExists = marker;
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${config.systemd.package}/bin/systemctl start --no-block ${name}.service";
     };
   };
 

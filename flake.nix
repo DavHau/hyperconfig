@@ -631,6 +631,11 @@
           auto-deploy-collect = import ./modules/nixos/infra-space/auto-deploy/collect-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # An agent job cut off by a container restart or reboot (a som
+          # deploy, never held off for it) resumes its own session.
+          agent-job-resume = import ./modules/nixos/infra-space/agent-job-resume-test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # Recurring tasks' freshness exporter (host + nspawn guest) and
           # the alert rule's PromQL against a local Prometheus.
           recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {

@@ -41,8 +41,6 @@ let
     inherit pkgs lib machines lock;
     nix = config.nix.package;
     steps = "${logDir}/steps";
-    # this container's agent jobs: som's detached reboot waits for them
-    agentJobs = lib.attrNames config.infraSpace.agentJobs;
   };
 
   job = import ./agent-job.nix { inherit config inputs lib pkgs; } {
@@ -76,7 +74,9 @@ let
       "cve-watch.service"
     ];
     timeout = "8h";
-    resumeNote = " Deploy only through auto-deploy; som last.";
+    # a run som's switch or reboot cut off is resumed after it
+    # (./agent-job.nix, Restarts): it checks som, never applies it twice
+    resumeNote = " Deploy only through auto-deploy; som last. If som was applied already (its pending record in ~/auto-deploy/steps, fleet-deploy-guard status on som), never apply it again: read its verdict (journalctl -u auto-deploy-collect) and finish the report.";
   };
 in
 lib.mkMerge [

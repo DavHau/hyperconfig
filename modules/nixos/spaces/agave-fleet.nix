@@ -150,11 +150,7 @@ in
         publish.enable = false;
         guestModules = [
           inputs.agave.nixosModules.default
-          (import ./agave-fleet-deploy.nix {
-            agentJobs = lib.optionals (config.containers.infra-space.config.infraSpace or { } ? agentJobs) (
-              lib.attrNames config.containers.infra-space.config.infraSpace.agentJobs
-            );
-          })
+          ./agave-fleet-deploy.nix
           (
             { pkgs, ... }:
             {

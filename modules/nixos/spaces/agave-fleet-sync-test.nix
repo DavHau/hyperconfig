@@ -154,7 +154,7 @@ $said2"
     git -C $f fetch -q remote
     sed -e "s|@repo@|$f|; s|@remote@|remote|; s|@hostSuffix@||; s|@holder@|agave|" \
       -e "s|@lock@|$TMPDIR/deploy.lock|; s|@nix@|$PWD/bin/nix|; s|@machines@|amy bam edi nas sgp vit|; s|@steps@|$TMPDIR/steps|" \
-      -e "s|@clan@|$PWD/bin/clan|; s|@agentJobs@||; s|@restartNeeded@|/dev/null|; s|@canAutoUnlock@|/dev/null|; s|@verifyClosure@|/dev/null|" \
+      -e "s|@clan@|$PWD/bin/clan|; s|@restartNeeded@|/dev/null|; s|@canAutoUnlock@|/dev/null|; s|@verifyClosure@|/dev/null|" \
       $autoDeploy > ad.sh
     top=/nix/store/00000000000000000000000000000000-nixos-system-x
     # nix: the build answers $top, the secret location /etc/secret-vars

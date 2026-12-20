@@ -44,8 +44,8 @@ background: `docs/agave.md` ("Two deployers").
    The deploy refuses to reboot one while the other has a reboot pending
    or is being deployed by the other agent.
 7. **`som` last, and alone.** som hosts Agave and Hermes; its switch or
-   reboot restarts both (Agave's deploy of som runs detached, 180 s
-   later). Deploy the other machines first, then som in a deploy of its
+   reboot restarts both (Agave's deploy of som runs detached: it starts
+   at once, its verdict is collected after the restart). Deploy the other machines first, then som in a deploy of its
    own (`--machine som`; som anywhere but last in a deploy is refused);
    never put work after som in the same turn.
 8. **cm-pi** is cross-built (hours). Deploy it only when Dave asks or

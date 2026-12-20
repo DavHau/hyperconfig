@@ -282,7 +282,7 @@ vit (ext4, no snapshots; 45 MB of hermes state):
 Deploy (the fleet's script; it builds main, one log per machine). First a
 dry run of every machine: main also carries a nixpkgs bump, so a server
 whose kernel changed gets a reboot instead of a live switch (som too:
-scheduled on som, 180 s after its status line); know that before step 4:
+scheduled on som, right after its status line); know that before step 4:
 
     S=/var/lib/hermes/infra/home/skills/infra-space/fleet-change-delegation/scripts/deploy-parallel.sh
     DEPLOY_DRY_RUN=1 bash $S $TMPDIR/deploy-hv1-dry amy joy vit nas som   # background + notify

@@ -8,6 +8,12 @@
 # nothing; a new failed unit gives exit 6 and says so; a record another
 # collect holds is left to it (3); a record found long past its window, or
 # a malformed one, is retired without a verdict.
+# The detached start itself (start_detached_switch/-reboot, no hold-off):
+# the record exists before the switch or reboot is scheduled, both start
+# after 1 s (no 180 s, no wait for agent jobs); a caller killed right
+# after scheduling (the container restart) still gets its verdict from a
+# later collect; a collect started before the switch took over waits for
+# it; a failed scheduling retires the record unless the target is unsure.
 { pkgs }:
 pkgs.runCommand "auto-deploy-collect-test"
   {
@@ -31,6 +37,12 @@ pkgs.runCommand "auto-deploy-collect-test"
     eval "$(sed -n '/^verify_after() {/,/^}/p' "$script")"
     eval "$(sed -n '/^pending_record() {/,/^}/p' "$script")"
     eval "$(sed -n '/^collect_one() {/,/^}/p' "$script")"
+    eval "$(sed -n '/^retire_unscheduled() {/,/^}/p' "$script")"
+    # its heredoc holds a line-leading } of its own: up to the heredoc's end
+    eval "$(sed -n '/^schedule_reboot() {/,/^EOF$/p' "$script"; echo '}')"
+    eval "$(sed -n '/^start_detached_switch() {/,/^}/p' "$script")"
+    eval "$(sed -n '/^start_detached_reboot() {/,/^}/p' "$script")"
+    holder=hermes claimed=som keep_held=
     ticks() { wc -l < "$WORK/ticks" 2>/dev/null || echo 0; }
     # som: the switch timer (or the reboot waiter) is pending for 3 polls,
     # then current=/new (a new boot id after a reboot); FAILED_AFTER adds a
@@ -38,7 +50,27 @@ pkgs.runCommand "auto-deploy-collect-test"
     r() {
       local in; in=$(cat)
       case $in in
+        *"systemd-run --on-active="* | *"systemctl stop auto-deploy-reboot.timer"*)
+          # scheduling: what exists at this moment, and how it is asked for
+          ls "$steps/pending" 2>/dev/null | grep -v lock > "$WORK/at-schedule" || true
+          echo "args=$*" >> "$WORK/at-schedule"
+          printf '%s\n' "$in" > "$WORK/schedule-script"
+          [ -z "''${SCHED_FAIL:-}" ] || return 255
+          # the switch restarts the container: the caller dies right here
+          [ -z "''${KILL_CALLER:-}" ] || kill -9 $$
+          return 0 ;;
+        *'for u in "$@"'*)
+          # retire_unscheduled's look at the target
+          case ''${TARGET:-idle} in
+            down) return 255 ;;
+            started) echo scheduled; return 0 ;;
+            # a switch that ran and failed at once: no active unit, but
+            # its journal since the record (the remote check prints this)
+            ran) case $in in *journalctl*"--since"*) echo scheduled; return 0 ;; esac; echo b1; echo /nix/store/old; return 0 ;;
+            idle) echo b1; echo /nix/store/old; return 0 ;;
+          esac ;;
         *auto-deploy-switch.timer*)
+          if [ -n "''${NOTYET:-}" ] && [ "$(ticks)" -lt 3 ]; then echo /nix/store/old; return 0; fi
           if [ "$(ticks)" -lt 3 ]; then echo waiting; fi
           echo /nix/store/new; return 0 ;;
         *auto-deploy-reboot.service*)
@@ -46,6 +78,7 @@ pkgs.runCommand "auto-deploy-collect-test"
         *is-system-running*) return 0 ;;
         *selfheal*) echo "confirm=''${CONFIRM:-ok}"; return 0 ;;
         *hermes-runtime-check*) echo hermes-runtime=ok; return 0 ;;
+        *"fleet-deploy-guard"*) return 0 ;;
       esac
       case $in in
         FACTS)
@@ -57,6 +90,8 @@ pkgs.runCommand "auto-deploy-collect-test"
     }
     case $1 in
       record) AUTO_DEPLOY_STATUS=$WORK/status pending_record som /nix/store/new "''${2:-switch}" "$(printf 'current=/nix/store/old\nboot_id=b1\nfailed=')" ;;
+      start-switch) AUTO_DEPLOY_STATUS=$WORK/status start_detached_switch som /nix/store/new "$(printf 'current=/nix/store/old\nboot_id=b1\nfailed=')"; echo "rc=$?" ;;
+      start-reboot) AUTO_DEPLOY_STATUS=$WORK/status start_detached_reboot som /nix/store/new "$(printf 'current=/nix/store/old\nboot_id=b1\nfailed=')" "fe80::1%br0"; echo "rc=$?" ;;
       collect) shift; for f in "$steps"/pending/*.[0-9]*; do case $f in *.lock|*.tmp) continue;; esac; [ -f "$f" ] || continue; collect_one "$f"; echo "rc=$?"; done ;;
     esac
     EOF
@@ -121,5 +156,56 @@ pkgs.runCommand "auto-deploy-collect-test"
     bash h.sh collect > c4.out 2>&1; cat c4.out
     grep -q '^rc=3' c4.out || fail "want rc=3 while locked"
     [ ! -s status ] || fail "wrote while another collect holds it"
+    exec 8>&-
+    rm -rf steps ticks
+    # --- the detached start: no hold-off, the record first
+    : > status
+    bash h.sh start-switch > s1.out 2>&1; cat s1.out
+    grep -q '^rc=0' s1.out || fail "start-switch rc"
+    grep -q '^som\.[0-9]' at-schedule || fail "no pending record when the switch was scheduled"
+    grep -q -- '--on-active=1 ' schedule-script || fail "the switch does not start at once"
+    ! grep -q -- '--on-active=180' schedule-script || fail "180 s hold-off still there"
+    bash h.sh collect > s2.out 2>&1
+    grep -q '^som exit=0 ' status || fail "no verdict after the immediate switch"
+    # caller killed right after scheduling (the container restart):
+    # the record is there, the next collect (the container's start) judges
+    rm -rf steps ticks at-schedule; : > status
+    KILL_CALLER=1 bash h.sh start-switch > s3.out 2>&1 && fail "caller survived the kill"
+    grep -q '^som\.[0-9]' at-schedule || fail "no record before the killing switch"
+    [ "$(ls steps/pending | grep -vc lock)" = 1 ] || fail "record lost with the caller"
+    bash h.sh collect > s4.out 2>&1; cat s4.out
+    grep -q '^rc=0' s4.out || fail "collect after a killed caller"
+    grep -q '^som exit=0 .*collected after the detached switch' status || fail "no verdict after a killed caller"
+    grep -q '^done .*(collected)' status || fail "no done after a killed caller"
+    # a collect started right after the record, before the switch took
+    # over (old system, no unit yet): it waits for the switch, never
+    # judges the old system
+    rm -rf steps ticks; : > status
+    bash h.sh record >/dev/null
+    NOTYET=1 bash h.sh collect > s5.out 2>&1; cat s5.out
+    [ "$(wc -l < ticks)" -ge 3 ] || fail "judged before the switch started"
+    grep -q '^som exit=0 ' status || fail "early collect: no exit=0 verdict"
+    # scheduling failed, the target answers and shows nothing: retired, no verdict
+    rm -rf steps ticks; : > status
+    SCHED_FAIL=1 bash h.sh start-switch > s6.out 2>&1; cat s6.out
+    grep -q '^rc=1' s6.out || fail "failed scheduling not reported"
+    [ -z "$(ls steps/pending | grep -v lock)" ] || fail "record left after a failed scheduling"
+    grep -q '^retired=not scheduled' steps/pending-done/som.* || fail "record not retired"
+    [ ! -s status ] || fail "verdict written for an unscheduled switch"
+    # scheduling failed but the target is unsure (unreachable, or it did
+    # start): the record stays for collect
+    for t in down started ran; do
+      rm -rf steps; SCHED_FAIL=1 TARGET=$t bash h.sh start-switch > s7.out 2>&1
+      [ "$(ls steps/pending | grep -vc lock)" = 1 ] || fail "record retired though the target is $t"
+    done
+    # the detached reboot: record first, 1 s, waits for backups only
+    rm -rf steps ticks at-schedule; : > status
+    bash h.sh start-reboot > s8.out 2>&1; cat s8.out
+    grep -q '^rc=0' s8.out || fail "start-reboot rc"
+    grep -q '^som\.[0-9]' at-schedule || fail "no pending record when the reboot was scheduled"
+    grep -q '^args=som 1 1 fe80::1%br0$' at-schedule || fail "reboot not at once: $(cat at-schedule)"
+    ! grep -qi 'infra-space show\|agent job' schedule-script || fail "the reboot still waits for agent jobs"
+    grep -q 'borgbackup-job-' schedule-script || fail "the backup wait went missing"
+    grep -q '^action=reboot' steps/pending/som.* || fail "reboot record"
     touch $out
   ''

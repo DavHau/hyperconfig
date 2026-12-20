@@ -15,16 +15,22 @@
 # initrd, kernel-modules, kernel-params) is refused with exit 3: reboot.
 #   auto-deploy apply MACHINE switch|reboot --detach
 #                                        som only: everything up to the
-#                                        activation, which starts 180 s later
-#                                        on som (it restarts this container);
-#                                        a reboot also waits until no agent
-#                                        job of infra-space runs (max 3 h)
+#                                        activation, then the pending record,
+#                                        then the activation starts on som
+#                                        at once (its own unit, 1 s timer only
+#                                        so the scheduling ssh returns; it
+#                                        restarts this container, so the
+#                                        caller may die any time after the
+#                                        record is written: collect gives
+#                                        the verdict). No hold-off: agent jobs
+#                                        cut by the restart resume at the
+#                                        container's start (../agent-job.nix)
 #   auto-deploy collect RECORD|--pending  a detached som apply's verdict:
 #                                        waits for its scheduled switch on
 #                                        som, then the checks apply ends
 #                                        with (current, new failed units,
 #                                        selfheal confirm, hermes runtime).
-#                                        Every --detach switch leaves a record
+#                                        Every --detach apply leaves a record
 #                                        in @steps@/pending (AUTO_DEPLOY_STATUS:
 #                                        a deploy-parallel status file the
 #                                        verdict line is appended to); the
@@ -218,9 +224,9 @@ can_auto_unlock() {
   # shellcheck disable=SC2086 # one word per peer
   v=$(T=60 r "$1" $peers <"$unlock_script") || { echo "${v:-no: the unlock check on $1 failed}"; return 1; }
   # Tang servers (machine names: vit <-> som) must stay up while MACHINE
-  # boots: none may have a reboot scheduled (som's --detach reboot runs
-  # 180 s after its deploy lock is released, or later once no agent job
-  # runs, up to 3 h; its waiting unit counts as pending). MACHINE's own pending
+  # boots: none may have a reboot scheduled (a reboot waiter may still wait
+  # for a running backup, up to 3 h; its waiting unit counts as pending).
+  # MACHINE's own pending
   # reboot is not checked: it is the one going down anyway, and apply
   # replaces it with its own (`systemctl stop` before scheduling).
   # Unreachable: retried for ~1 min (a mesh path re-converging after a
@@ -245,7 +251,7 @@ can_auto_unlock() {
     esac
     # The other deployer (Hermes or Agave) must not start a reboot of the
     # peer while this one reboots: hold the peer's deploy lease for 3 h
-    # (som's detached reboot may wait that long); a peer someone else
+    # (a reboot waiting for a backup may wait that long); a peer someone else
     # holds is being deployed right now, so no.
     out=$(T=60 r "$s" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$1" 10800' 2>&1)
     rc=$?
@@ -333,6 +339,143 @@ pending_record() {
   echo "pending=$f"
 }
 
+# retire_unscheduled RECORD MACHINE UNITS: scheduling the activation the
+# record names failed. The record goes to pending-done/ without a verdict
+# only when MACHINE answers and shows nothing of it (none of UNITS active,
+# neither running the record's system nor booted anew, and none of UNITS
+# logged anything since the record: a switch that started and failed at
+# once leaves no active unit); unsure (unreachable, or the activation did
+# start: an ssh that failed after systemd-run) it stays, and collect
+# judges it as usual.
+retire_unscheduled() {
+  local f=$1 m=$2 units=$3 out old_boot sched now
+  out=$(sed -n 's/^out=//p' "$f")
+  old_boot=$(sed -n 's/^boot_id=//p' "$f")
+  sched=$(sed -n 's/^scheduled=//p' "$f")
+  case $sched in '' | *[!0-9]*) return 0 ;; esac
+  # shellcheck disable=SC2086 # one word per unit
+  now=$(T=20 r "$m" "$sched" $units <<<'s=$1; shift; for u in "$@"; do systemctl is-active --quiet "$u" && { echo scheduled; exit 0; }; [ -z "$(journalctl -q -o cat -n 1 -u "$u" --since "@$s" 2>/dev/null)" ] || { echo scheduled; exit 0; }; done; cat /proc/sys/kernel/random/boot_id; readlink -f /run/current-system' 2>/dev/null) ||
+    { echo "auto-deploy: $m did not answer: the record $f stays for collect" >&2; return 0; }
+  case $now in
+    *scheduled* | *"$out"*) echo "auto-deploy: the activation on $m started after all: the record $f stays for collect" >&2; return 0 ;;
+  esac
+  [ "${now%%$'\n'*}" = "$old_boot" ] || { echo "auto-deploy: $m booted anew: the record $f stays for collect" >&2; return 0; }
+  exec 8>>"$f.lock"
+  flock -n 8 || return 0
+  mkdir -p "$steps/pending-done"
+  echo "retired=not scheduled ($(date +%T))" >>"$f"
+  mv "$f" "$steps/pending-done/" && rm -f "$f.lock"
+  echo "auto-deploy: nothing was scheduled on $m: record retired without a verdict" >&2
+}
+
+# schedule_reboot MACHINE DELAY BACKUPS TANG: MACHINE's reboot waiter
+# (auto-deploy-reboot), DELAY s from now. BACKUPS "1" (som, --detach):
+# it waits for the host's own borgbackup jobs first, up to 3 h (a som
+# reboot cut off the 04:30 run on 2026-12-12/13 and nothing re-runs a cut
+# backup: its timer already fired); every host waits for backups other
+# hosts write to it (borg serve). TANG: comma-separated peers, one must
+# answer before it reboots. An earlier run's still-pending timer (or
+# waiting reboot) is replaced, not doubled. Lists are comma-separated
+# (ssh joins the arguments into one command line, so a space would split
+# them; an empty one is sent as "," because ssh drops empty arguments).
+schedule_reboot() {
+  T=30 r "$1" "$2" "${3:-,}" "${4:-,}" <<'EOF'
+systemctl stop auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
+systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
+waiter='end=$(($(date +%s) + 10800)) last=
+# a verdict on every exit: stopped (by hand, a deploy, another agent) before
+# rebooting leaves the boot entry unbooted, and the journal said only
+# "Deactivated successfully" (2026-12-16); the boot-entry-stranded alert
+# (../../monitoring-alerts.nix) then fires after 30 min
+# Dave hears it right before it happens: one Telegram line through the
+# brief channel (edi fleet-brief with the key infra-space holds, the call
+# promise.py page makes; as infra inside the container: a plain
+# `nixos-container run` shell timed out towards edi, systemd-run -M got
+# through), bounded and never holding the reboot up
+announce() {
+  timeout 40 systemd-run -M infra-space --wait --pipe --quiet --uid=infra -p RuntimeMaxSec=30 /run/current-system/sw/bin/ssh -F /dev/null -i /run/infra-space/secrets/brief-ssh -o IdentitiesOnly=yes -l fleet-brief -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts -- edi.d send-nostamp <<<"$(hostname) reboots now (deploy: new kernel or boot parts); its hermes agents are away until it is back" >/dev/null 2>&1 || echo "reboot notice to Dave not sent"
+}
+trap "echo \"stopped (SIGTERM) before it rebooted: unless this host is shutting down right now, the boot entry stays unbooted until the next reboot deploy\"; exit 143" TERM
+while [ "$(date +%s)" -lt "$end" ]; do
+  busy=
+  # the host backups (borg), on the detached (som) path only: a som
+  # reboot cut off the 04:30 run on 2026-12-12 and 2026-12-13, and a cut
+  # backup is not run again until the next night
+  [ "$1" = , ] || for u in $(systemctl list-units --plain --no-legend --state=active,activating,deactivating "borgbackup-job-*.service" | cut -d" " -f1); do
+    busy="$busy ${u%.service}"
+  done
+  # and, on every host, backups other hosts write to this one (borg serve
+  # runs as user borg): a nas reboot from its own deploy cut off som'\''s
+  # 04:30 borgbackup-job-nas on 2026-12-17 and 2026-12-18
+  ! pgrep -u borg >/dev/null 2>&1 || busy="$busy borg-serve"
+  [ -n "$busy" ] || break
+  [ "$busy" = "$last" ] || echo "reboot waits for backups:$busy"
+  last=$busy
+  sleep 1
+done
+[ -z "$busy" ] || echo "still running after 3 h:$busy; rebooting anyway"
+tang=$(echo "$2" | tr , " ")
+[ -n "${tang// /}" ] || { announce; exec systemctl reboot; }
+while :; do
+  for p in $tang; do
+    timeout 5 bash -c "exec 3<>/dev/tcp/\$1/7654" _ "$p" 2>/dev/null && { announce; exec systemctl reboot; }
+  done
+  [ "$(date +%s)" -lt "$((end + 600))" ] || { echo "no Tang peer ($tang) answers: not rebooting; the boot entry waits for the next deploy"; exit 1; }
+  sleep 1
+done'
+# --expand-environment=no: systemd-run would otherwise expand the
+# script's ${...} itself (2026-12-16: "${tang// /}" became empty, so the
+# Tang re-check was skipped, and "${u%.service}" dropped borg unit names)
+systemd-run --expand-environment=no --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
+EOF
+}
+
+# start_detached_switch MACHINE OUT BEFORE (som, --detach): the pending
+# record first, then the switch, at once. The switch may restart this
+# container (and kill this caller) any moment after it starts; the
+# verdict (auto-deploy-collect at the container's start, or the caller's
+# own collect) needs only the record. The 1 s timer only lets the
+# scheduling ssh return before the switch runs. This run's lease stays
+# until the switch ends (its ExecStopPost gives it back): the other
+# deployer can't upload its vars under this switch meanwhile (a `hold`
+# lease: `status` shows no rev for it; the intent and high-water mark keep
+# both). Scheduling failed: the record is retired (retire_unscheduled), 1.
+start_detached_switch() {
+  local m=$1 out=$2 before=$3 rec
+  rec=$(pending_record "$m" "$out" switch "$before") || { echo "auto-deploy: writing the pending record failed: nothing scheduled on $m" >&2; return 1; }
+  echo "$rec"
+  rec=${rec#pending=}
+  T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; if [ -x "$g" ]; then "$g" hold "$2" 3600 >/dev/null; set -- "$1" "-p" "ExecStopPost=$g release $2"; else set -- "$1" "-p" "ExecStopPost=/run/current-system/sw/bin/true"; fi; systemd-run --on-active=1 --collect --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$2" "$3" "$1/bin/switch-to-configuration" switch' || {
+    retire_unscheduled "$rec" "$m" 'auto-deploy-switch.timer auto-deploy-switch.service'
+    echo "auto-deploy: scheduling the switch failed on $m" >&2
+    return 1
+  }
+}
+
+# start_detached_reboot MACHINE OUT BEFORE TANG (som, --detach; its boot
+# entry is written): the pending record first, then the reboot, at once
+# (1 s, as the switch). No wait for infra-space's agent jobs (Dave
+# 2026-12-20: never hold off a deploy; agents are durable): a job the
+# reboot cuts off resumes its session when the container is back
+# (../agent-job.nix, `<job>-resume`), this caller (the nightly job)
+# included. Only a running borg backup is waited for (schedule_reboot).
+# MACHINE's Tang peer stays held until its lease runs out (3 h, the
+# longest backup wait), and MACHINE's own lease until the reboot (/run
+# starts empty): the other deployer can't reboot either meanwhile.
+start_detached_reboot() {
+  local m=$1 out=$2 before=$3 tang=$4 rec
+  keep_held=1
+  T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$2" 10800 >/dev/null' && claimed=''
+  rec=$(pending_record "$m" "$out" reboot "$before") || { echo "auto-deploy: writing the pending record failed (boot entry written, no reboot scheduled)" >&2; return 1; }
+  echo "$rec"
+  rec=${rec#pending=}
+  schedule_reboot "$m" 1 1 "$tang" || {
+    retire_unscheduled "$rec" "$m" 'auto-deploy-reboot.timer auto-deploy-reboot.service'
+    echo "auto-deploy: scheduling the reboot failed on $m" >&2
+    return 1
+  }
+}
+
 # collect RECORD: wait (bounded) for the scheduled switch or reboot the
 # record names, then the verdict apply would have given: the checks'
 # output on stdout and, when the record names a status file
@@ -361,7 +504,7 @@ collect_one() {
     return 0
   fi
   echo "collect $m $action $out (scheduled $(date -d "@$sched" +%T))"
-  if [ "$action" = reboot ]; then until=$((sched + 10800 + 600 + 2400)); else until=$((sched + 180 + 3600)); fi
+  if [ "$action" = reboot ]; then until=$((sched + 10800 + 600 + 2400)); else until=$((sched + 3600)); fi
   if [ "$(date +%s)" -gt $((until + 3600)) ]; then
     # found long after its window (the container never restarted for it, e.g. a reboot that
     # never came): no verdict from today's state, which may be another deploy's
@@ -370,16 +513,21 @@ collect_one() {
     mv "$f" "$steps/pending-done/" && rm -f "$f.lock"
     return 0
   fi
-  # switch: its timer/unit gone (or the 180 s + 1 h window passed);
-  # reboot: a new boot id (its waiter waits up to 3 h for agent jobs and
-  # backups, then 40 min to come back)
+  # switch: its timer/unit gone and the record's system running (or, not
+  # running it, 60 s past the record: the record is written before the
+  # switch is scheduled, so a collect right then must not judge the old
+  # system); the 1 h window caps it; reboot: a new boot id (its waiter
+  # waits up to 3 h for a backup, then 40 min to come back)
   while :; do
     if [ "$action" = reboot ]; then
       line=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id; systemctl is-active --quiet auto-deploy-reboot.service auto-deploy-reboot.timer && echo waiting' 2>/dev/null) || line=''
       case $line in *waiting* | '') ;; *) [ "$line" != "$old_boot" ] && break ;; esac
     else
       line=$(T=20 r "$m" <<<'systemctl is-active --quiet auto-deploy-switch.timer auto-deploy-switch.service && echo waiting; readlink -f /run/current-system' 2>/dev/null) || line=''
-      case $line in *waiting* | '') ;; *) break ;; esac
+      case $line in
+        *waiting* | '') ;;
+        *) [ "$line" != "$out" ] && [ "$(date +%s)" -lt $((sched + 60)) ] || break ;;
+      esac
     fi
     [ "$(date +%s)" -lt "$until" ] || break
     sleep 1
@@ -575,87 +723,17 @@ case "$cmd" in
         T=60 r "$m" <<<'nix-env -p /nix/var/nix/profiles/system --set "$(readlink -f /run/current-system)"' >/dev/null 2>&1
         die "switch-to-configuration boot failed on $m (profile set back to the running system; nothing activated)"
       }
-      delay=5 jobs=''
-      # som (--detach): the reboot also waits until no agent job of this
-      # container runs (at most 3 h): a reboot 180 s after the deploy
-      # killed cve-watch and hygiene-report mid-run (2026-12-12/13), and
-      # the shutdown even dropped their OnFailure=; it also waits for the
-      # host's borgbackup jobs (same kill). The caller (this
-      # run's own agent job) ends right after, so it never waits on itself
-      # for long.
-      [ "$detach" = --detach ] && delay=180 jobs="@agentJobs@"
       # The Tang peers checked above must still answer when the reboot
       # finally runs (the wait can be long): none answers by the deadline
       # means no reboot (the boot entry stays; the next deploy reboots).
       tang=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.bootHealth.tangPeers" \
         --apply 'ps: builtins.concatStringsSep "," (map (p: p.address + "%" + p.dev) ps)' 2>/dev/null) ||
         die "evaluating $m's Tang peers failed (boot entry written, no reboot scheduled)"
-      # an earlier run's still-pending timer (or waiting reboot) on $m is
-      # replaced, not doubled. Lists are comma-separated (ssh joins the
-      # arguments into one command line, so a space would split them; an
-      # empty one is sent as "," because ssh drops empty arguments).
-      T=30 r "$m" "$delay" "${jobs:-,}" "${tang:-,}" <<'EOF' || die "scheduling the reboot failed on $m"
-systemctl stop auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
-systemctl reset-failed auto-deploy-reboot.timer auto-deploy-reboot.service 2>/dev/null
-waiter='end=$(($(date +%s) + 10800)) last=
-# a verdict on every exit: stopped (by hand, a deploy, another agent) before
-# rebooting leaves the boot entry unbooted, and the journal said only
-# "Deactivated successfully" (2026-12-16); the boot-entry-stranded alert
-# (../../monitoring-alerts.nix) then fires after 30 min
-# Dave hears it right before it happens: one Telegram line through the
-# brief channel (edi fleet-brief with the key infra-space holds, the call
-# promise.py page makes; as infra inside the container: a plain
-# `nixos-container run` shell timed out towards edi, systemd-run -M got
-# through), bounded and never holding the reboot up
-announce() {
-  timeout 40 systemd-run -M infra-space --wait --pipe --quiet --uid=infra -p RuntimeMaxSec=30 /run/current-system/sw/bin/ssh -F /dev/null -i /run/infra-space/secrets/brief-ssh -o IdentitiesOnly=yes -l fleet-brief -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/etc/ssh/ssh_known_hosts -- edi.d send-nostamp <<<"$(hostname) reboots now (deploy: new kernel or boot parts); its hermes agents are away until it is back" >/dev/null 2>&1 || echo "reboot notice to Dave not sent"
-}
-trap "echo \"stopped (SIGTERM) before it rebooted: unless this host is shutting down right now, the boot entry stays unbooted until the next reboot deploy\"; exit 143" TERM
-while [ "$(date +%s)" -lt "$end" ]; do
-  busy=
-  for u in $(echo "$1" | tr , " "); do
-    case $(systemctl -M infra-space show -p ActiveState --value "$u.service" 2>/dev/null) in
-      active | activating | deactivating | reloading) busy="$busy $u" ;;
-    esac
-  done
-  # and the host backups (borg), on the detached (som) path only: a som
-  # reboot cut off the 04:30 run on 2026-12-12 and 2026-12-13
-  [ "$1" = , ] || for u in $(systemctl list-units --plain --no-legend --state=active,activating,deactivating "borgbackup-job-*.service" | cut -d" " -f1); do
-    busy="$busy ${u%.service}"
-  done
-  # and, on every host, backups other hosts write to this one (borg serve
-  # runs as user borg): a nas reboot from its own deploy cut off som'\''s
-  # 04:30 borgbackup-job-nas on 2026-12-17 and 2026-12-18
-  ! pgrep -u borg >/dev/null 2>&1 || busy="$busy borg-serve"
-  [ -n "$busy" ] || break
-  [ "$busy" = "$last" ] || echo "reboot waits for agent jobs/backups:$busy"
-  last=$busy
-  sleep 1
-done
-[ -z "$busy" ] || echo "still running after 3 h:$busy; rebooting anyway"
-tang=$(echo "$2" | tr , " ")
-[ -n "${tang// /}" ] || { announce; exec systemctl reboot; }
-while :; do
-  for p in $tang; do
-    timeout 5 bash -c "exec 3<>/dev/tcp/\$1/7654" _ "$p" 2>/dev/null && { announce; exec systemctl reboot; }
-  done
-  [ "$(date +%s)" -lt "$((end + 600))" ] || { echo "no Tang peer ($tang) answers: not rebooting; the boot entry waits for the next deploy"; exit 1; }
-  sleep 1
-done'
-# --expand-environment=no: systemd-run would otherwise expand the
-# script's ${...} itself (2026-12-16: "${tang// /}" became empty, so the
-# Tang re-check was skipped, and "${u%.service}" dropped borg unit names)
-systemd-run --expand-environment=no --on-active="$1" --collect --unit=auto-deploy-reboot -E PATH bash -c "$waiter" auto-deploy-reboot "$2" "$3"
-EOF
       if [ "$detach" = --detach ]; then
-        # its Tang peer stays held until the lease runs out (3 h, the
-        # reboot's longest wait): the other deployer can't reboot it meanwhile
-        keep_held=1
-        # som's own lease too, until the reboot (/run starts empty)
-        T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 0; "$g" hold "$2" 10800 >/dev/null' && claimed=''
-        pending_record "$m" "$out" reboot "$before"
-        echo "$m: boot entry written, reboot in ${delay}s once no agent job runs (at most 3 h; this job's container goes down with it; auto-deploy-collect gives the verdict after)"; exit 0
+        start_detached_reboot "$m" "$out" "$before" "$tang" || exit 2
+        echo "$m: boot entry written, reboot starts now (once no backup runs; this job's container goes down with it; auto-deploy-collect gives the verdict after, interrupted agent jobs resume)"; exit 0
       fi
+      schedule_reboot "$m" 5 , "$tang" || die "scheduling the reboot failed on $m"
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
       # back = a new boot id (40 min: encrypted pools wait for tang, a
@@ -674,14 +752,9 @@ EOF
       T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' || true
     else
       if [ "$detach" = --detach ]; then
-        # this run's lease stays until the scheduled switch ends (its
-        # ExecStopPost gives it back): the other deployer can't upload its
-        # vars under this switch meanwhile. (A `hold` lease: `status` shows
-        # no rev for it; the intent and high-water mark keep both.)
-        T=30 r "$m" "$out" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || g=$1/sw/bin/fleet-deploy-guard; if [ -x "$g" ]; then "$g" hold "$2" 3600 >/dev/null; set -- "$1" "-p" "ExecStopPost=$g release $2"; else set -- "$1" "-p" "ExecStopPost=/run/current-system/sw/bin/true"; fi; systemd-run --on-active=180 --collect --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$2" "$3" "$1/bin/switch-to-configuration" switch' || die "scheduling the switch failed on $m"
+        start_detached_switch "$m" "$out" "$before" || exit 2
         claimed=''
-        pending_record "$m" "$out" switch "$before"
-        echo "$m: switch starts in 180s (it may restart this job's container); the container's auto-deploy-collect gives the verdict after it (auto-deploy collect --pending), the deploy guard confirms or rolls back on its own"
+        echo "$m: switch started (it may restart this job's container); the container's auto-deploy-collect gives the verdict after it (auto-deploy collect --pending), the deploy guard confirms or rolls back on its own"
         exit 0
       fi
       T=3600 r "$m" "$out" <<<'systemd-run --wait --collect --quiet --unit=auto-deploy-switch -E LOCALE_ARCHIVE "$1/bin/switch-to-configuration" switch' 2>&1 | tail -n 15

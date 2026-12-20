@@ -288,6 +288,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
+- modules/nixos/infra-space/agent-job-interrupted.sh — <job>-interrupted: was this agent job's last run (./agent-job.nix) cut off by a container restart or reboot, and which… <- m/infra-space/agent-job-resume-test.nix, m/infra-space/agent-job.nix
+- modules/nixos/infra-space/agent-job-resume-test.nix — ./agent-job-interrupted.sh (an agent job's run cut off by a container restart or reboot is resumed at the container's s… <- flake.nix
 - modules/nixos/infra-space/agent-job.nix — One unattended agent job of the infra-space agent: <- m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/job-doctor.nix, m/infra-space/nixpkgs-bump.nix, m/infra-space/review-jobs.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/agent-tools-guest.nix — The infra agent's side of ./agent-tools.nix (the host serves; <- m/infra-space/agent-tools.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/agent-tools-test.nix — ./agent-tools.nix and ./agent-tools-guest.nix on one host (som): <- flake.nix

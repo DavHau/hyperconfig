@@ -56,9 +56,6 @@
     GitHub), its age var (and `clan vars fix`), and its tenant ssh var.
     Its agent never prints a var's value (skills/fleet-deploy).
 */
-# agentJobs: infra-space's agent jobs on som, which a reboot of som waits
-# for (auto-deploy's --detach), whoever deploys.
-{ agentJobs }:
 {
   pkgs,
   lib,
@@ -103,7 +100,6 @@ let
     hostSuffix = "";
     holder = "agave";
     clan = lib.getExe clanStore;
-    inherit agentJobs;
   };
 
   # the real clan between a pull and a push of the store (infra-space's

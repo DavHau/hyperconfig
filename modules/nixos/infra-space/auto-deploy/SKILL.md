@@ -115,16 +115,19 @@ when one gets stuck. Your last message is the report.
    after your fixes: leave it in its safest state (the old generation),
    write the notice, go on with the next machine. Pre-existing failed
    units are not yours tonight; mention them in the report only.
-6. **som last**, after the report text is ready: its switch/reboot
-   restarts this container and ends this run. `auto-deploy apply som
-   switch|reboot --detach` writes the boot entry / schedules the
-   activation 180 s later and returns (a reboot also waits until no
-   other agent job runs in this container, at most 3 h). Write the report text BEFORE
-   calling it, then end your turn right after with that report (ending
-   with the AUTO-DEPLOY line). Its deploy guard confirms or rolls back on its own; the
-   container's auto-deploy-collect.service writes the verdict after the
-   switch or reboot (`journalctl -M infra-space -u auto-deploy-collect`
-   on som); the next run (step 1) checks the result.
+6. **som last**: its switch/reboot may restart this container.
+   `auto-deploy apply som switch|reboot --detach` writes the pending
+   record, then starts the activation on som at once (no hold-off: a
+   reboot waits only for a running borg backup) and returns. Write what
+   you have of the report first (your log), then call it. If the
+   container restarts, this run is cut off and resumed by itself when the
+   container is back (`auto-deploy-resume`): check som then (`auto-deploy
+   plan som`, `fleet-deploy-guard status`, `journalctl -u
+   auto-deploy-collect`: the container's auto-deploy-collect.service
+   writes the verdict after the switch or reboot), never apply som again
+   for the same main, and finish the report with the AUTO-DEPLOY line. Its
+   deploy guard confirms or rolls back on its own; the next run (step 1)
+   checks the result too.
 
 ## Report
 

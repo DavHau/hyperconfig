@@ -15,7 +15,6 @@
   hostSuffix ? ".d",
   holder ? "hermes",
   clan ? "/run/current-system/sw/bin/clan",
-  agentJobs ? [ ],
 }:
 pkgs.writeShellApplication {
   name = "auto-deploy";
@@ -46,7 +45,6 @@ pkgs.writeShellApplication {
         "@steps@"
         "@restartNeeded@"
         "@canAutoUnlock@"
-        "@agentJobs@"
         "@verifyClosure@"
         "@repo@"
         "@remote@"
@@ -62,8 +60,6 @@ pkgs.writeShellApplication {
         # the fleet's one reboot rule and the unlock check, run on targets
         "${../../restart-needed/restart-needed.sh}"
         "${../../restart-needed/can-auto-unlock.sh}"
-        # infra-space's agent jobs: som's detached reboot waits for them
-        (lib.concatStringsSep "," agentJobs)
         # store verification of the new closure, run on targets (part 7)
         "${../../self-heal/verify-closure.sh}"
         repo
