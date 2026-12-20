@@ -326,6 +326,48 @@
       "fetch": { "type": "url", "url": "https://registry.npmjs.org/hls.js/-/hls.js-{v}.tgz" },
       "hash": "hls\\.js-[0-9.]+\\.tgz\";\\n\\s*hash = \"(?P<h>[^\"]+)\";",
       "recipe": "the dashboard's player (pkgs/dubbing): move the URL's version and the hash; checks.dubbing covers the playlists, not hls.js: play a job on https://webtor.davhau.com/dub/ after the deploy."
+    },
+    {
+      "id": "iwlwifi-ax210-firmware",
+      "file": "modules/nixos/iwlwifi-ax210-firmware.nix",
+      "follow": false,
+      "reason": "amy's AX210 ucode+PNVM at the linux-firmware commit that replaced Intel's withdrawn build (header): retires itself once nixpkgs' linux-firmware is from 2026-12-14 or later, never followed"
+    },
+    {
+      "id": "firefox-translations-models",
+      "file": "modules/nixos/firefox-translations/check.nix",
+      "follow": false,
+      "reason": "the check's th->en model and engine, by hash from ./th-en-records.json (a copy of Remote Settings' records): refreshed only when a Firefox bump stops accepting these versions (header)"
+    },
+    {
+      "id": "pythainlp",
+      "file": "modules/nixos/subtitle-ai/package.nix",
+      "follow": false,
+      "reason": "PyThaiNLP for subtitle-ai's segmentation (and dub-stages, which reuses it); a move changes the subtitles' word breaks: moved by hand with subtitle-ai's tests"
+    },
+    {
+      "id": "voice-sophon-speaker-model",
+      "file": "modules/nixos/voice-sophon/default.nix",
+      "follow": false,
+      "reason": "the CAM++ speaker-embedding model the speaker gate's thresholds were measured with (speaker.py): a new model needs new enrolments and thresholds"
+    },
+    {
+      "id": "webtor-restart-test-image",
+      "file": "modules/nixos/webtor/restart-test.nix",
+      "follow": false,
+      "reason": "the test's copy of the self-hosted image pin webtor carries (comment: move the hash with the digest): moves only with pin webtor"
+    },
+    {
+      "id": "webtor-versitygw",
+      "file": "modules/nixos/webtor/vault-remote-test.nix",
+      "follow": false,
+      "reason": "versitygw at the version Webtor's pinned image ships (header): moves only with pin webtor"
+    },
+    {
+      "id": "dub-stages",
+      "file": "pkgs/dub-stages/default.nix",
+      "follow": false,
+      "reason": "the AI-dubbing recipe the A/B on vit picked (header): transformers per environment, omnivoice, voxcpm, Confucius4/BandIt/seed-tts-eval at pinned commits; a move changes the dubbed output and is a measured step on vit, not unattended"
     }
   ],
   "ignore": {
