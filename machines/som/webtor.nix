@@ -41,6 +41,11 @@
     # the vault's films live on bam (vault/webtor over the vault NFS
     # export; docs/webtor-vault-storage.md), cut over 2026-12-15
     vaultRemote.enable = true;
+    # content-transcoder's video encodes (4K -> 1080p) on the iGPU (Radeon
+    # 610M, VCN): 4K HEVC 10-bit -> 1080p H.264 at 3.4x realtime and ~10%
+    # of one core, against 6.3x at ~17 cores in software (2026-12-20).
+    # Nothing else uses the node; it stays shared.
+    vaapiDevice = "/dev/dri/renderD128";
     dataQuota = "200G";
     # bitmagnet's and Jackett's Torznab (their LAN fronts on this host's
     # loopback) as the add-on's and Discover's search

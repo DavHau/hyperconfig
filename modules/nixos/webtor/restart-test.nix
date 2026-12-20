@@ -9,7 +9,13 @@
 # `pgDataset` at the next start with its rows; a unit restart stops the
 # database's users and postgres cleanly first ("database system was shut
 # down", never "not properly shut down"), takes seconds to stop, and Webtor
-# answers 200 again within 60 s.
+# answers 200 again within 60 s. 4K in the browser: inside the image the
+# mounted content-transcoder (pkgs/webtor, FFmpeg 7+ on its PATH) runs with
+# MAX_TRANSCODE_HEIGHT; a 2160p HEVC Main10 PQ sample served from the
+# container's /data gets POST /session passed through to a browser that
+# declares UHD HEVC/PQ (the source probe answers: -data_dump_format), and
+# the 1080p H.264 encode (writes segments) for one that declares nothing
+# (no VAAPI in the VM: the software path).
 # Not covered (live only): the tunnel, the port forward, real ZFS quotas,
 # a switch-to-configuration run (stopIfChanged=false is plain NixOS
 # semantics).
@@ -27,6 +33,13 @@ let
     hash = "sha256-H4pd8MecBjVtZwKjD7VJ01F4bJ7hJzAvYSUKinpe5vU=";
   };
   stubOptions = import ./test-stub-options.nix { inherit pkgs; };
+  # 3 s of 2160p HEVC Main10, PQ/BT.2020 in the bitstream, with AAC
+  uhdSample = pkgs.runCommand "webtor-uhd-sample.mkv" { nativeBuildInputs = [ pkgs.ffmpeg-headless ]; } ''
+    ffmpeg -v error -f lavfi -i testsrc2=s=3840x2160:r=24 -f lavfi -i sine=f=440:r=48000 -t 3 \
+      -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le \
+      -x265-params log-level=error:keyint=24:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc \
+      -c:a aac -ac 2 $out
+  '';
   stub = script: lib.mkForce {
     serviceConfig = {
       Type = "oneshot";
@@ -34,6 +47,38 @@ let
     };
     inherit script;
   };
+  # Run inside the container (the image's busybox sh, curl): the
+  # transcoder's environment and FFmpeg, then two sessions on the sample,
+  # which a store python serves in place of torrent-http-proxy.
+  uhdCheck = pkgs.writeText "webtor-uhd-check.sh" ''
+    set -eu
+    . /etc/webtor/common.env
+    t=http://127.0.0.1:$CONTENT_TRANSCODER_SERVICE_PORT
+    pid=$(pgrep -f '^/app/content-transcoder' | head -1)
+    tr '\0' '\n' < /proc/$pid/environ | grep -qx MAX_TRANSCODE_HEIGHT=1080
+    ff=$(sed -n "s#^PATH='\(/nix/store/[^']*ffmpeg[^']*/bin\)'.*#\1#p" /app/content-transcoder | head -1)
+    v=$("$ff/ffprobe" -version | head -1)
+    echo "transcoder's $v"
+    case "$v" in "ffprobe version 6."* | "") exit 1 ;; esac
+    # the store is mounted in the container (default.nix): a store python serves
+    (cd /data/uhd && ${pkgs.python3}/bin/python3 -m http.server -b 127.0.0.1 18099 >/dev/null 2>&1 &)
+    i=0; until curl -sf -o /dev/null -r 0-0 http://127.0.0.1:18099/uhd.mkv; do i=$((i + 1)); [ $i -lt 30 ] || exit 1; sleep 1; done
+    src='X-Source-Url: http://127.0.0.1:18099/uhd.mkv'
+    a=$(curl -sf -X POST -H "$src" "$t/session?decode=hevc10,hevc10-2160,hdr-pq")
+    echo "UHD browser: $a"
+    echo "$a" | grep -q '"video_route":"passthrough"'
+    echo "$a" | grep -q '"route_reason":"ok"'
+    b=$(curl -sf -X POST -H "$src" "$t/session?decode=aac51")
+    echo "no HEVC: $b"
+    echo "$b" | grep -q '"video_route":"reencode"'
+    id=$(echo "$b" | sed 's/.*"id":"\([0-9a-f]*\)".*/\1/')
+    curl -sf "$t/session/$id/index.m3u8" | grep -q v0-1080.m3u8
+    i=0
+    until curl -sf "$t/session/$id/v0-1080.m3u8" | grep -q 'v0-1080-0.ts'; do
+      i=$((i + 1)); [ $i -lt 120 ] || exit 1; sleep 1
+    done
+    echo UHD-OK
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "webtor-restart";
@@ -175,5 +220,16 @@ pkgs.testers.runNixOSTest {
             assert "database system was shut down at" in log, log[-4000:]
             assert "stopping postgres in the container failed" not in log, log[-4000:]
             assert stop_start < 60, stop_start
+
+    with subtest("4K: the mounted transcoder's FFmpeg 7+ probes, passes through, encodes to 1080p"):
+        som.succeed("install -d -o webtor -g webtor /var/lib/webtor/data/uhd")
+        som.succeed("install -o webtor -g webtor -m 0644 ${uhdSample} /var/lib/webtor/data/uhd/uhd.mkv")
+        som.succeed("install -o webtor -g webtor -m 0755 ${uhdCheck} /var/lib/webtor/data/uhd/check.sh")
+        out = som.succeed(
+            "runuser -u webtor -- env HOME=/var/lib/webtor XDG_RUNTIME_DIR=/run/user/1227 "
+            "podman exec webtor sh /data/uhd/check.sh"
+        )
+        print(out)
+        assert "UHD-OK" in out, out
   '';
 }

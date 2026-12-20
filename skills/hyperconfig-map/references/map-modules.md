@@ -623,6 +623,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/restart-test.nix — The podman Webtor (./default.nix, container mode, som's shape) in a VM (checks.x86_64-linux.webtor-restart): <- flake.nix
 - modules/nixos/webtor/test-stub-options.nix — Minimal stand-ins for the options ./default.nix sets on other modules (clan vars at /run/test-vars/<generator>/<file>,… <- m/webtor/native-test.nix, m/webtor/restart-test.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
+- modules/nixos/webtor/transcode-env.nix — content-transcoder's 4K and GPU settings, for both variants (./default.nix's container, ./native.nix's unit): <- m/webtor/default.nix, m/webtor/native.nix
 - modules/nixos/webtor/vault-remote-test.nix — The vault's object storage on an NFS share (checks.x86_64-linux.webtor-vault-remote): <- flake.nix
 - modules/nixos/webtor/vault-remote.nix — The vault's object storage on another host (bam's `vault` pool, Dave 2026-12-14: <- m/webtor/default.nix, m/webtor/vault-remote-test.nix
 - modules/nixos/webtor/vault-server.nix — The vault's object storage for som's Webtor (./vault-remote.nix), the server's side: <- bam, m/webtor/vault-remote-test.nix, m/webtor/vault-remote.nix

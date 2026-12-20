@@ -1,0 +1,674 @@
+diff --git a/services/hls.go b/services/hls.go
+index a6d462a..28a10e7 100644
+--- a/services/hls.go
++++ b/services/hls.go
+@@ -19,6 +19,8 @@ const (
+ 	DisableVideoTranscodingFlag = "disable-video-transcoding"
+ 	FFmpegThreadsFlag           = "ffmpeg-threads"
+ 	PaceLeadFlag                = "pace-lead"
++	MaxTranscodeHeightFlag      = "max-transcode-height"
++	VAAPIDeviceFlag             = "vaapi-device"
+ )
+ 
+ func RegisterHLSFlags(f []cli.Flag) []cli.Flag {
+@@ -41,6 +43,14 @@ func RegisterHLSFlags(f []cli.Flag) []cli.Flag {
+ 		Usage:  "how far (media time) FFmpeg may get ahead of the furthest requested segment before it is frozen; 0 disables pacing",
+ 		EnvVar: "PACE_LEAD",
+ 		Value:  5 * time.Minute,
++	}, cli.UintFlag{
++		Name:   MaxTranscodeHeightFlag,
++		Usage:  "encode a video taller than 1080p down to this height (fit into a 16:9 box of it) instead of refusing it; 0 refuses, as before",
++		EnvVar: "MAX_TRANSCODE_HEIGHT",
++	}, cli.StringFlag{
++		Name:   VAAPIDeviceFlag,
++		Usage:  "VAAPI render node (/dev/dri/renderD128) the video encode runs on: hardware decode where the GPU can, scale_vaapi (to BT.709 SDR) and h264_vaapi; a source whose GPU run fails is encoded in software from the next start. Empty encodes in software, as before",
++		EnvVar: "VAAPI_DEVICE",
+ 	})
+ }
+ 
+@@ -194,6 +204,9 @@ type ParamOptions struct {
+ 	// completed run, no restart), so it is set only for a source that
+ 	// failed on timestamps (see timestampsFailure).
+ 	Lenient bool
++	// Software encodes the video with libx264 although the transcoder has
++	// a VAAPI device: set after a run on the GPU failed (vaapiFailure).
++	Software bool
+ }
+ 
+ func (h *HLS) GetFFmpegParams(out string) ([]string, error) {
+@@ -223,7 +236,7 @@ func (h *HLS) contentError() error {
+ 			if h.cfg.disableVideoTranscoding {
+ 				return ErrTranscodingDisabled
+ 			}
+-			if h.primary[0].s.GetHeight() > 1080 {
++			if h.primary[0].s.GetHeight() > 1080 && h.cfg.maxHeight == 0 {
+ 				return ErrResolutionNotSupported
+ 			}
+ 		}
+@@ -262,6 +275,9 @@ func (h *HLS) ffmpegParamsFor(out string, opts ParamOptions, gen string) ([]stri
+ 	// Reconnect a dropped source connection (resuming with a Range request)
+ 	// instead of failing: a run pacing holds frozen leaves its connection
+ 	// idle, and torrent-http-proxy retries a lost seeder on another pod.
++	if h.usesVAAPI(opts) {
++		params = append(params, vaapiInputParams(h.cfg.vaapiDevice)...)
++	}
+ 	params = append(params,
+ 		"-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5",
+ 		"-fix_sub_duration",
+@@ -369,6 +385,9 @@ func (h *HLSStream) codecParams(opts ParamOptions) []string {
+ 		// hev1, which Apple players refuse.
+ 		return append(params, "copy", "-bsf:v", "hevc_mp4toannexb", "-tag:v", "hvc1")
+ 	}
++	if h.st == Video && (h.force || h.s.GetCodecName() != "h264") && h.cfg != nil && h.cfg.vaapiDevice != "" && !opts.Software {
++		return append(params, vaapiVideoCodecParams(h.r)...)
++	}
+ 	if h.st == Video && (h.force || h.s.GetCodecName() != "h264") {
+ 		params = append(
+ 			params,
+@@ -588,7 +607,7 @@ func NewHLS(in string, probe *cp.ProbeReply, cfg *HLSConfig) *HLS {
+ 	for _, s := range probe.GetStreams() {
+ 		if s.GetCodecType() == "video" && s.GetCodecName() != "mjpeg" && s.GetCodecName() != "png" && vi < 1 {
+ 			if cfg.sm == Online {
+-				h.video = append(h.video, NewHLSStream(vi, Video, s, &Rendition{Height: uint(s.GetHeight())}, cfg, false))
++				h.video = append(h.video, NewHLSStream(vi, Video, s, &Rendition{Height: cfg.encodeHeight(s)}, cfg, false))
+ 			} else if cfg.sm == MultiBitrate {
+ 				rs := h.getRenditions(uint(s.GetHeight()))
+ 				for ri := range rs {
+@@ -682,6 +701,8 @@ type HLSBuilder struct {
+ 	disableVideoTranscoding bool
+ 	threads                 int
+ 	paceLead                time.Duration
++	maxHeight               uint
++	vaapiDevice             string
+ 	// passthrough is the capability "which source video codecs are handed
+ 	// over as they are"; nil passes none.
+ 	passthrough *passthroughCapabilitySource
+@@ -697,6 +718,12 @@ type HLSConfig struct {
+ 	// paceLead is how far ahead of its viewers a run may get (pacing.go);
+ 	// 0 disables pacing.
+ 	paceLead time.Duration
++	// maxHeight: a video over 1080p that is encoded goes out at most this
++	// tall (encodeHeight); 0 refuses it (ErrResolutionNotSupported).
++	maxHeight uint
++	// vaapiDevice: the render node video encodes run on (vaapi.go); ""
++	// encodes in software.
++	vaapiDevice string
+ }
+ 
+ func NewHLSBuilder(c *cli.Context) *HLSBuilder {
+@@ -707,11 +734,17 @@ func NewHLSBuilder(c *cli.Context) *HLSBuilder {
+ 	log.WithField("threads", threads).Info("hls: FFmpeg threads per decoder/encoder (0 = FFmpeg decides)")
+ 	paceLead := c.Duration(PaceLeadFlag)
+ 	logPaceConfig(paceLead)
++	maxHeight := c.Uint(MaxTranscodeHeightFlag)
++	if maxHeight > 0 {
++		log.WithField("maxHeight", maxHeight).Info("hls: videos over 1080p are encoded down to this height")
++	}
+ 	return &HLSBuilder{
+ 		aacCodec:                c.String(HLSAACCodecFlag),
+ 		disableVideoTranscoding: c.Bool(DisableVideoTranscodingFlag),
+ 		threads:                 threads,
+ 		paceLead:                paceLead,
++		maxHeight:               maxHeight,
++		vaapiDevice:             usableVAAPIDevice(c.String(VAAPIDeviceFlag)),
+ 		passthrough:             newPassthroughCapabilitySource(c.String(PassthroughVideoCodecsFlag), c.String(PassthroughVideoCodecsFileFlag)),
+ 	}
+ }
+@@ -729,6 +762,8 @@ func (s *HLSBuilder) Build(in string, probe *cp.ProbeReply) *HLS {
+ 		disableVideoTranscoding: s.disableVideoTranscoding,
+ 		threads:                 s.threads,
+ 		paceLead:                s.paceLead,
++		maxHeight:               s.maxHeight,
++		vaapiDevice:             s.vaapiDevice,
+ 	})
+ }
+ 
+diff --git a/services/transcode_run.go b/services/transcode_run.go
+index c60c4dd..ac0cd67 100644
+--- a/services/transcode_run.go
++++ b/services/transcode_run.go
+@@ -579,6 +579,12 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
+ 			r.fallbacks.EncodeAudio = true
+ 			r.fallbacks.Lenient = true
+ 		}
++		// A run on the GPU that failed: the source is encoded in software
++		// from the next start when its stderr names the GPU path
++		// (vaapiFailure); other failures keep it on the GPU.
++		if r.h != nil && r.h.usesVAAPI(before) && vaapiFailure(tail) {
++			r.fallbacks.Software = true
++		}
+ 		// Seek runs never have -xerror, so for them there is nothing to drop.
+ 		if r.seekTime == 0 && timestampsFailure(tail) {
+ 			r.fallbacks.Lenient = true
+@@ -589,6 +595,7 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
+ 			r.logger.WithFields(log.Fields{
+ 				"encodeAudio": after.EncodeAudio,
+ 				"lenient":     after.Lenient,
++				"software":    after.Software,
+ 			}).Warn("run: switching FFmpeg options for this source from the next start")
+ 			if r.onFallbacks != nil {
+ 				r.onFallbacks(fallbackKey(r.hashDir, r.h), after)
+diff --git a/services/vaapi.go b/services/vaapi.go
+new file mode 100644
+index 0000000..f397e66
+--- /dev/null
++++ b/services/vaapi.go
+@@ -0,0 +1,143 @@
++package services
++
++// VAAPI video encodes (VAAPI_DEVICE) and the 1080p cap for sources over
++// 1080p (MAX_TRANSCODE_HEIGHT). Both are off by default: the old route's
++// arguments are then what they were (by construction: every new branch
++// needs one of them set; TestMaxHeight_OffRefuses).
++//
++// On the GPU a run decodes in hardware where the GPU can (-hwaccel vaapi
++// falls back to the software decoder by itself for a codec it cannot:
++// MPEG-4 part 2, ...), uploads what is still in system memory, scales with
++// scale_vaapi and converts to BT.709 SDR in the GPU's video processor (an
++// HDR10 source is tone-mapped there: tonemap_vaapi needs Intel's driver,
++// radeonsi refuses it with "VAAPI driver doesn't support HDR"), and encodes
++// with h264_vaapi. Measured on a Ryzen 9950X's Radeon 610M (VCN 4), 4K HEVC
++// Main10 PQ remux to 1080p: 3.4x realtime at 8-11% of one core, against
++// 6.3x at 1680% (libx264 veryfast, no tone mapping) and 3.7x at 1730%
++// (with zscale/hable). A run that fails on the GPU (driver, surface or
++// encoder error, a lost device: vaapiFailure) is retried in software from its next start
++// and every later run of the source too (ParamOptions.Software, the
++// fallbacks the run manager remembers).
++
++import (
++	"fmt"
++	"os"
++	"regexp"
++	"strings"
++
++	log "github.com/sirupsen/logrus"
++	cp "github.com/webtor-io/content-prober/content-prober"
++)
++
++// usableVAAPIDevice is dev if it can be opened read-write (the render
++// node), else "" with the reason logged: a transcoder without the device
++// encodes in software rather than failing every run once.
++func usableVAAPIDevice(dev string) string {
++	if dev == "" {
++		return ""
++	}
++	f, err := os.OpenFile(dev, os.O_RDWR, 0)
++	if err != nil {
++		log.WithError(err).WithField("device", dev).Warn("hls: VAAPI device not usable, video encodes run in software")
++		return ""
++	}
++	f.Close()
++	log.WithField("device", dev).Info("hls: video encodes run on VAAPI (software after a failed GPU run)")
++	return dev
++}
++
++// encodeHeight is the height the Online rendition of video stream s is
++// made at: the source's, or with maxHeight set and a source over 1080p
++// that is encoded (not H.264, which is copied as it always was), the
++// largest even height whose frame fits a maxHeight-tall 16:9 box (a 3840x
++// 1600 scope film becomes 1920x800, not 2592x1080).
++func (c *HLSConfig) encodeHeight(s *cp.Stream) uint {
++	h := uint(s.GetHeight())
++	if c == nil || c.maxHeight == 0 || h <= 1080 || s.GetCodecName() == "h264" {
++		return h
++	}
++	out := h
++	if out > c.maxHeight {
++		out = c.maxHeight
++	}
++	if w := uint(s.GetWidth()); w > 0 {
++		maxW := c.maxHeight * 16 / 9
++		if fit := h * maxW / w; fit < out {
++			out = fit
++		}
++	}
++	return out &^ 1
++}
++
++// usesVAAPI reports whether a run of h under opts encodes its video on the
++// GPU: a device is configured, the run does not fall back to software, and
++// the primary video is encoded (not copied, not passed through).
++func (h *HLS) usesVAAPI(opts ParamOptions) bool {
++	if h == nil || h.cfg == nil || h.cfg.vaapiDevice == "" || opts.Software || h.passthrough {
++		return false
++	}
++	v := h.primaryVideo()
++	if v == nil {
++		return false
++	}
++	c := v.codecParams(opts)
++	return len(c) > 0 && c[len(c)-1] != "copy"
++}
++
++// vaapiInputParams go before -i: the device, frames decoded into its
++// surfaces where the GPU decodes the codec.
++func vaapiInputParams(dev string) []string {
++	return []string{
++		"-init_hw_device", "vaapi=va:" + dev,
++		"-filter_hw_device", "va",
++		"-hwaccel", "vaapi",
++		"-hwaccel_device", "va",
++		"-hwaccel_output_format", "vaapi",
++	}
++}
++
++// vaapiVideoCodecParams are the video codec options on the GPU (after
++// "-c:v"), the same rendition, GOP and rates as the libx264 ones.
++func vaapiVideoCodecParams(r *Rendition) []string {
++	return []string{
++		"h264_vaapi",
++		// software-decoded frames (a codec the GPU cannot decode) are
++		// uploaded; hardware frames pass format and hwupload unchanged
++		"-vf", fmt.Sprintf("format=nv12|p010le|vaapi,hwupload,scale_vaapi=w=-2:h=%v:format=nv12:"+
++			"out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709:out_range=tv", r.Height),
++		"-profile:v", "high",
++		"-g", "48", "-keyint_min", "48",
++		"-rc_mode", "VBR",
++		"-b:v", fmt.Sprintf("%vK", r.Rate()),
++		"-maxrate", fmt.Sprintf("%vK", uint(float64(r.Rate())*1.3)),
++		"-bufsize", fmt.Sprintf("%vK", uint(float64(r.Rate())*1.5)),
++	}
++}
++
++// vaapiPattern matches what FFmpeg says when the GPU path fails: the
++// device or driver (libva, "Device creation failed"), the hardware decoder
++// ("hwaccel", "decode issue", "Failed to end picture"), surfaces and
++// frames contexts, the VAAPI filters and encoder, and a filter graph that
++// cannot link to them ("Impossible to convert between the formats").
++var vaapiPattern = regexp.MustCompile(`(?i)vaapi|libva|hwaccel|hwupload|hw_?frames|hardware|device creation failed|surface|decode issue|failed to end picture|impossible to convert between the formats`)
++
++// ffmpegInfoLine matches FFmpeg's description of its inputs and outputs
++// ("Stream #0:0 -> #0:0 (hevc (native) -> h264 (h264_vaapi))", "Video:
++// h264 (High), vaapi(tv, bt709)", metadata "key : value" lines): a GPU run
++// prints them whatever it later dies of, and h264_vaapi writes no end
++// statistics after them, so they are often in the tail of a failure that
++// is not the GPU's (-xerror on a corrupt packet, timestamps). The tail
++// comes trimmed per line (stderrTail): metadata is told by its padded key
++// ("%-16s: "), never by indentation.
++var ffmpegInfoLine = regexp.MustCompile(`^\s*(Stream #|Input #|Output #|Stream mapping:|Metadata:|Duration:|Side data:|Press \[q\])|^\s*[\w-]+\s+: `)
++
++// vaapiFailure reports a failed run whose stderr tail names the GPU path,
++// FFmpeg's stream descriptions left out.
++func vaapiFailure(tail string) bool {
++	for _, l := range strings.Split(tail, "\n") {
++		if !ffmpegInfoLine.MatchString(l) && vaapiPattern.MatchString(l) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/services/vaapi_test.go b/services/vaapi_test.go
+new file mode 100644
+index 0000000..ddaf034
+--- /dev/null
++++ b/services/vaapi_test.go
+@@ -0,0 +1,369 @@
++package services
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	cp "github.com/webtor-io/content-prober/content-prober"
++)
++
++func uhdHLS(cfg *HLSConfig, codec string, w, h int32) *HLS {
++	return NewHLS("http://src/movie.mkv", &cp.ProbeReply{Streams: []*cp.Stream{
++		{Index: 0, CodecType: "video", CodecName: codec, Width: w, Height: h},
++		{Index: 1, CodecType: "audio", CodecName: "truehd", Channels: 8},
++	}}, cfg)
++}
++
++func argsAfter(params []string, flag string) string {
++	for i, p := range params {
++		if p == flag && i+1 < len(params) {
++			return params[i+1]
++		}
++	}
++	return ""
++}
++
++// Off by default: a 2160p source is refused as it always was.
++func TestMaxHeight_OffRefuses(t *testing.T) {
++	h := uhdHLS(&HLSConfig{sm: Online, aacCodec: "aac"}, "hevc", 3840, 2160)
++	if _, err := h.GetFFmpegParams(t.TempDir()); !errors.Is(err, ErrResolutionNotSupported) {
++		t.Fatalf("err %v, want %v", err, ErrResolutionNotSupported)
++	}
++}
++
++// With MAX_TRANSCODE_HEIGHT a 2160p HEVC is encoded at 1080p (scope films
++// fit a 16:9 box), the TrueHD track to AAC; H.264 over 1080p is copied.
++func TestMaxHeight_EncodesDown(t *testing.T) {
++	cfg := &HLSConfig{sm: Online, aacCodec: "aac", maxHeight: 1080}
++	for _, c := range []struct {
++		codec      string
++		w, h       int32
++		wantHeight string
++		wantScale  string
++	}{
++		{"hevc", 3840, 2160, "1080", "scale=-2:1080"},
++		{"hevc", 3840, 1600, "800", "scale=-2:800"},
++		{"av1", 4096, 2160, "1012", "scale=-2:1012"},
++		{"hevc", 1920, 1080, "1080", "scale=-2:1080"},
++	} {
++		h := uhdHLS(cfg, c.codec, c.w, c.h)
++		p, err := h.GetFFmpegParams("/out")
++		if err != nil {
++			t.Fatalf("%s %dx%d: %v", c.codec, c.w, c.h, err)
++		}
++		if got := argsAfter(p, "-vf"); got != c.wantScale {
++			t.Errorf("%s %dx%d: -vf %q, want %q", c.codec, c.w, c.h, got, c.wantScale)
++		}
++		if got := h.primary[0].GetPlaylistName(); got != "v0-"+c.wantHeight+".m3u8" {
++			t.Errorf("%s %dx%d: playlist %s", c.codec, c.w, c.h, got)
++		}
++		if got := argsAfter(p, "-c:a"); got != "aac" {
++			t.Errorf("truehd: -c:a %q, want aac", got)
++		}
++	}
++	h := uhdHLS(cfg, "h264", 3840, 2160)
++	p, err := h.GetFFmpegParams("/out")
++	if err != nil || argsAfter(p, "-c:v") != "copy" {
++		t.Errorf("h264 2160: %v %v, want a copy", err, p)
++	}
++}
++
++// With a VAAPI device the encode runs on the GPU; the Software fallback,
++// a copy and passthrough do not touch it.
++func TestVAAPI_Args(t *testing.T) {
++	cfg := &HLSConfig{sm: Online, aacCodec: "aac", maxHeight: 1080, vaapiDevice: "/dev/dri/renderD128", threads: 4}
++	h := uhdHLS(cfg, "hevc", 3840, 2160)
++	p, err := h.GetFFmpegParams("/out")
++	if err != nil {
++		t.Fatal(err)
++	}
++	joined := strings.Join(p, " ")
++	for _, want := range []string{
++		"-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -reconnect",
++		"-c:v h264_vaapi -vf format=nv12|p010le|vaapi,hwupload,scale_vaapi=w=-2:h=1080:format=nv12:out_color_matrix=bt709",
++		"-b:v 8000K -maxrate 10400K -bufsize 12000K",
++	} {
++		if !strings.Contains(joined, want) {
++			t.Errorf("args lack %q:\n%s", want, joined)
++		}
++	}
++	if strings.Contains(joined, "libx264") || strings.Contains(joined, "-pix_fmt") || strings.Contains(joined, "-crf") {
++		t.Errorf("software encoder options on the GPU route:\n%s", joined)
++	}
++	if !h.usesVAAPI(ParamOptions{}) || h.usesVAAPI(ParamOptions{Software: true}) {
++		t.Error("usesVAAPI")
++	}
++	sw, _ := h.GetFFmpegParamsWith("/out", ParamOptions{Software: true})
++	sj := strings.Join(sw, " ")
++	if strings.Contains(sj, "vaapi") || argsAfter(sw, "-c:v") != "h264" || argsAfter(sw, "-vf") != "scale=-2:1080" {
++		t.Errorf("software fallback:\n%s", sj)
++	}
++	cph := uhdHLS(cfg, "h264", 1920, 1080)
++	cpp, _ := cph.GetFFmpegParams("/out")
++	if strings.Contains(strings.Join(cpp, " "), "vaapi") || cph.usesVAAPI(ParamOptions{}) {
++		t.Errorf("a copied video initialises the GPU: %v", cpp)
++	}
++	pt := uhdHLS(cfg, "hevc", 3840, 2160)
++	if !pt.usePassthrough() || pt.usesVAAPI(ParamOptions{}) {
++		t.Error("passthrough uses the GPU")
++	}
++}
++
++func TestUsableVAAPIDevice(t *testing.T) {
++	if usableVAAPIDevice("") != "" || usableVAAPIDevice(filepath.Join(t.TempDir(), "renderD128")) != "" {
++		t.Error("a missing device is used")
++	}
++	f := filepath.Join(t.TempDir(), "dev")
++	os.WriteFile(f, nil, 0600)
++	if usableVAAPIDevice(f) != f {
++		t.Error("an openable device is not used")
++	}
++}
++
++// A run that fails on the GPU is started again in software, and later runs
++// of the source start there.
++func TestVAAPI_FailedRunFallsBackToSoftware(t *testing.T) {
++	dir := t.TempDir()
++	log := filepath.Join(dir, "calls")
++	// fails when it is asked for the GPU, runs otherwise
++	script := "#!/bin/sh\necho \"$*\" >> " + log + "\ncase \"$*\" in *h264_vaapi*) echo 'Failed to initialise VAAPI connection' >&2; exit 1;; esac\nexec sleep 60\n"
++	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte(script), 0755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
++	web, sm, _ := goldenWeb(t, func(web *Web) {
++		web.hlsBuilder.maxHeight = 1080
++		web.hlsBuilder.vaapiDevice = "/dev/dri/renderD128"
++	})
++	hashDir, _, _ := web.sourceHashDir("http://source/uhd/file.mkv")
++	probe, _ := json.Marshal(&cp.ProbeReply{Streams: []*cp.Stream{
++		{Index: 0, CodecType: "video", CodecName: "hevc", Width: 3840, Height: 2160},
++		{Index: 1, CodecType: "audio", CodecName: "truehd", Channels: 8},
++	}, Format: &cp.Format{Duration: "60"}})
++	os.WriteFile(filepath.Join(hashDir, "index.json"), probe, 0644)
++	sess, code, msg := web.openSession("http://source/uhd/file.mkv", true)
++	if sess == nil {
++		t.Fatalf("open: %d %s", code, msg)
++	}
++	deadline := time.Now().Add(10 * time.Second)
++	for time.Now().Before(deadline) && !sm.runMgr.rememberedFallbacks(hashDir, sess.h).Software {
++		time.Sleep(20 * time.Millisecond)
++	}
++	if !sm.runMgr.rememberedFallbacks(hashDir, sess.h).Software {
++		t.Fatal("the failed GPU run did not switch the source to software")
++	}
++	if err := sess.Start(0); err != nil {
++		t.Fatal(err)
++	}
++	for time.Now().Before(deadline) {
++		b, _ := os.ReadFile(log)
++		if strings.Contains(string(b), "-c:v h264 ") {
++			break
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	b, _ := os.ReadFile(log)
++	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
++	if !strings.Contains(lines[0], "h264_vaapi") || !strings.Contains(lines[len(lines)-1], "-c:v h264 ") || strings.Contains(lines[len(lines)-1], "vaapi") {
++		t.Fatalf("calls:\n%s", b)
++	}
++}
++
++// A failure that is not the GPU's (the source, an audio muxer) keeps the
++// run on the GPU.
++func TestVAAPIFailure(t *testing.T) {
++	for tail, want := range map[string]bool{
++		"Failed to initialise VAAPI connection: -1":                                      true,
++		"[h264_vaapi @ 0x1] Failed to create encode pipeline":                            true,
++		"Device creation failed: -5.":                                                    true,
++		"[hevc @ 0x1] Failed to end picture decode issue: 23 (internal decoding error).": true,
++		"[AVHWFramesContext @ 0x1] Failed to create surface":                             true,
++		"Impossible to convert between the formats supported by the filter":              true,
++		"[aost#1:0] Unknown encoder 'libfdk_aac'":                                        false,
++		"Connection refused\nError opening input file":                                   false,
++		"Failed to set value 'base64' for option 'data_dump_format'":                     false,
++		"Stream #0:0 -> #0:0 (hevc (native) -> h264 (h264_vaapi))\n  Stream #0:0: Video: h264 (High), vaapi(tv, bt709, progressive), 1920x1080\n      encoder         : Lavc63.1.102 h264_vaapi\n[in#0/matroska @ 0x1] corrupt input packet in stream 1\nError while decoding stream #0:1: Invalid data found when processing input": false,
++		"Stream #0:0 -> #0:0 (hevc (native) -> h264 (h264_vaapi))\n[h264_vaapi @ 0x1] Failed to create encode pipeline": true,
++		"Non-monotonic DTS; previous: 5, current: 4": false,
++	} {
++		// as the run reads it: ffmpeg.err through stderrTail (lines trimmed)
++		f := filepath.Join(t.TempDir(), "ffmpeg.err")
++		if err := os.WriteFile(f, []byte(tail+"\n"), 0644); err != nil {
++			t.Fatal(err)
++		}
++		if got := vaapiFailure(stderrTail(f)); got != want {
++			t.Errorf("vaapiFailure(%q) = %v, want %v", tail, got, want)
++		}
++	}
++}
++
++// The arguments really work: with VAAPI_TEST_DEVICE (a render node) and a
++// 2160p HEVC Main10 sample made here, a 1080p H.264 comes out of the GPU
++// route, and the same arguments with Software out of libx264.
++func TestVAAPI_RealFFmpeg(t *testing.T) {
++	dev := os.Getenv("VAAPI_TEST_DEVICE")
++	if dev == "" {
++		t.Skip("VAAPI_TEST_DEVICE not set")
++	}
++	dir := t.TempDir()
++	src := filepath.Join(dir, "uhd.mkv")
++	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=24", "-t", "3",
++		"-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error", src).CombinedOutput(); err != nil {
++		t.Fatalf("sample: %v %s", err, out)
++	}
++	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
++	t.Cleanup(srv.Close)
++	for _, sw := range []bool{false, true} {
++		cfg := &HLSConfig{sm: Online, aacCodec: "aac", maxHeight: 1080, vaapiDevice: dev}
++		h := NewHLS(srv.URL+"/uhd.mkv", &cp.ProbeReply{Streams: []*cp.Stream{{Index: 0, CodecType: "video", CodecName: "hevc", Width: 3840, Height: 2160}}}, cfg)
++		out := t.TempDir()
++		p, err := h.GetFFmpegParamsWith(out, ParamOptions{Software: sw})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if b, err := exec.Command("ffmpeg", append([]string{"-v", "error", "-y"}, p...)...).CombinedOutput(); err != nil {
++			t.Fatalf("software=%v: %v %s", sw, err, b)
++		}
++		b, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,height,pix_fmt", "-of", "csv=p=0", filepath.Join(out, "v0-1080-0.ts")).Output()
++		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(b)), "h264,1080,yuv420p") {
++			t.Errorf("software=%v: segment %q %v", sw, b, err)
++		}
++	}
++}
++
++// A real 4K session end to end: VAAPI_TEST_SOURCE (a 2160p HEVC file the
++// browser cannot get passed through, e.g. Dolby Vision profile 7) is
++// served over HTTP, POST /session with a full HEVC declaration takes the
++// old route (the source probe runs and refuses passthrough), the run on
++// VAAPI_TEST_DEVICE writes 1080p H.264 with AAC audio, and a seek starts a
++// run that writes too.
++func TestVAAPI_RealSession(t *testing.T) {
++	dev, src := os.Getenv("VAAPI_TEST_DEVICE"), os.Getenv("VAAPI_TEST_SOURCE")
++	if dev == "" || src == "" {
++		t.Skip("VAAPI_TEST_DEVICE or VAAPI_TEST_SOURCE not set")
++	}
++	srv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(src))))
++	t.Cleanup(srv.Close)
++	web, sm := realWeb(t)
++	web.hlsBuilder.maxHeight = 1080
++	web.hlsBuilder.vaapiDevice = dev
++	web.hlsBuilder.aacCodec = "aac"
++	r := httptest.NewRequest(http.MethodPost, "/session?decode=hevc8,hevc10,hevc8-2160,hevc10-2160,hevc-high,hdr-pq,aac51&api-key=K&token=T", nil)
++	r.Header.Set("X-Source-Url", srv.URL+"/"+filepath.Base(src))
++	w := httptest.NewRecorder()
++	web.handler.ServeHTTP(w, r)
++	var resp sessionCreateResponse
++	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil {
++		t.Fatalf("POST: %d %s", w.Code, w.Body.String())
++	}
++	t.Logf("route %s reason %s", resp.VideoRoute, resp.RouteReason)
++	sess := sm.Get(resp.ID)
++	const q = "?api-key=K&token=T"
++	master := realGet(t, web, sess, "index.m3u8"+q).Body.String()
++	if !strings.Contains(master, "v0-1080.m3u8") {
++		t.Fatalf("master:\n%s", master)
++	}
++	check := func(what string) {
++		t.Helper()
++		var vb, seg string
++		for i := 0; i < 600 && seg == ""; i++ {
++			vb = realGet(t, web, sess, "v0-1080.m3u8"+q).Body.String()
++			seg = regexp.MustCompile(`v0-1080-\d+\.ts`).FindString(vb)
++			if seg == "" {
++				time.Sleep(100 * time.Millisecond)
++			}
++		}
++		if seg == "" {
++			t.Fatalf("%s: variant without segments:\n%s", what, vb)
++		}
++		body := realGet(t, web, sess, seg+q).Body.Bytes()
++		f := filepath.Join(t.TempDir(), "seg.ts")
++		os.WriteFile(f, body, 0644)
++		b, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,height", "-of", "csv=p=0", f).Output()
++		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(b)), "h264,1080") {
++			t.Errorf("%s: %s is %q %v", what, seg, b, err)
++		}
++		args := strings.Join(sess.currentRun().cmd.Args, " ")
++		if !strings.Contains(args, "h264_vaapi") {
++			t.Errorf("%s: not on the GPU: %s", what, args)
++		}
++		if ab := realGet(t, web, sess, "a0.m3u8"+q); ab.Code != 200 || !strings.Contains(ab.Body.String(), ".ts") {
++			t.Errorf("%s: audio playlist %d %s", what, ab.Code, ab.Body.String())
++		}
++	}
++	check("start")
++	w = httptest.NewRecorder()
++	web.handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/session/"+sess.id+"/seek?t=600", nil))
++	if w.Code != 200 {
++		t.Fatalf("seek: %d %s", w.Code, w.Body.String())
++	}
++	check("seek 600")
++}
++
++// A 2160p HEVC Main10 HDR10 source made here (ffmpeg with libx265 on
++// PATH, UHD_REAL_FFMPEG set): the source probe (ffprobe 7+:
++// -data_dump_format) answers, a browser declaring UHD HEVC 10-bit and PQ
++// gets it passed through, one declaring nothing gets the 1080p H.264
++// encode (MAX_TRANSCODE_HEIGHT, software) instead of the refusal.
++func TestUHD_RealFFmpeg(t *testing.T) {
++	if os.Getenv("UHD_REAL_FFMPEG") == "" {
++		t.Skip("UHD_REAL_FFMPEG not set")
++	}
++	dir := t.TempDir()
++	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=24", "-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "2",
++		"-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
++		"-x265-params", "log-level=error:keyint=24:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc", "-c:a", "aac", "-ac", "2", filepath.Join(dir, "uhd.mkv")).CombinedOutput(); err != nil {
++		t.Fatalf("sample: %v %s", err, out)
++	}
++	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
++	t.Cleanup(srv.Close)
++	src := srv.URL + "/uhd.mkv"
++	f, err := probeSourceFacts(src, 0)
++	if err != nil || f.PixFmt != "yuv420p10le" || f.transfer() != transferPQ {
++		t.Fatalf("source probe: pix_fmt %s transfer %q dovi %v: %v", f.PixFmt, f.transfer(), f.DOVI, err)
++	}
++	post := func(decode string) (*Session, sessionCreateResponse, *Web) {
++		web, sm := realWeb(t)
++		web.hlsBuilder.maxHeight = 1080
++		web.hlsBuilder.aacCodec = "aac"
++		r := httptest.NewRequest(http.MethodPost, "/session?decode="+decode+"&api-key=K&token=T", nil)
++		r.Header.Set("X-Source-Url", src)
++		w := httptest.NewRecorder()
++		web.handler.ServeHTTP(w, r)
++		var resp sessionCreateResponse
++		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &resp) != nil {
++			t.Fatalf("POST decode=%s: %d %s", decode, w.Code, w.Body.String())
++		}
++		return sm.Get(resp.ID), resp, web
++	}
++	sess, resp, _ := post("hevc10,hevc10-2160,hdr-pq")
++	if resp.VideoRoute != videoRoutePassthrough || resp.RouteReason != reasonOK {
++		t.Errorf("UHD declaration: route %s %s, want passthrough ok", resp.VideoRoute, resp.RouteReason)
++	}
++	_ = sess
++	sess, resp, web := post("aac51")
++	if resp.VideoRoute == videoRoutePassthrough {
++		t.Fatalf("no HEVC declaration passed through")
++	}
++	const q = "?api-key=K&token=T"
++	if m := realGet(t, web, sess, "index.m3u8"+q).Body.String(); !strings.Contains(m, "v0-1080.m3u8") {
++		t.Fatalf("master:\n%s", m)
++	}
++	waitCompleted(t, sess)
++	body := realGet(t, web, sess, "v0-1080-0.ts"+q).Body.Bytes()
++	seg := filepath.Join(dir, "seg.ts")
++	os.WriteFile(seg, body, 0644)
++	b, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,height", "-of", "csv=p=0", seg).Output()
++	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(b)), "h264,1080") {
++		t.Errorf("encoded segment %q %v", b, err)
++	}
++}

@@ -50,7 +50,9 @@
 # -> an episode -> a stream -> the torrent page -> Save to Vault: "Back to
 # Discover" lands on the episode, Back on the series, Back on the Series
 # grid with the Series tab selected.
-# Not covered (live only): the Mullvad tunnel, real torrents, playback.
+# content-transcoder gets MAX_TRANSCODE_HEIGHT (./transcode-env.nix).
+# Not covered (live only): the Mullvad tunnel, real torrents, playback,
+# the VAAPI encode (no GPU in a VM; pkgs/webtor's tests skip it too).
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -360,6 +362,10 @@ pkgs.testers.runNixOSTest {
             assert kv in e.splitlines(), kv
         for u in ["webtor-torrent-store", "webtor-magnet2torrent"]:
             assert "udp://tracker.bittor.pw:1337/announce" in env(u), u
+        # 4K: a video over 1080p is encoded down instead of refused
+        # (./transcode-env.nix); no vaapiDevice here: no GPU env
+        e = env("webtor-content-transcoder").splitlines()
+        assert "MAX_TRANSCODE_HEIGHT=1080" in e and not any(l.startswith("VAAPI_DEVICE=") for l in e), e
 
     with subtest("NATS: stream common and the four consumers"):
         out = som.succeed("nats -s nats://127.0.0.1:3368 consumer ls common -n")

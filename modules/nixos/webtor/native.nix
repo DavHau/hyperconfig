@@ -41,6 +41,7 @@ let
   cfg = config.hyper.webtor;
   user = "webtor";
   names = import ./native-names.nix;
+  transcodeEnv = import ./transcode-env.nix { inherit lib pkgs cfg; };
   p = names.ports;
   webtor = pkgs.callPackage ../../../pkgs/webtor { };
   vars = config.clan.core.vars.generators;
@@ -578,9 +579,17 @@ in
             # 4K/HEVC to a browser that decodes it, as it is (see default.nix)
             PASSTHROUGH_VIDEO_CODECS = "hevc";
             OUTPUT = dataDir;
-          };
+          }
+          // transcodeEnv;
           rw = [ dataDir ];
           workDir = "${webtor.content-transcoder}/share/content-transcoder";
+          # the render node in the private /dev (./default.nix vaapiDevice)
+          extra = lib.optionalAttrs (cfg.vaapiDevice != null) {
+            serviceConfig = {
+              BindPaths = [ cfg.vaapiDevice ];
+              DeviceAllow = [ "${cfg.vaapiDevice} rw" ];
+            };
+          };
         };
         webtor-content-prober = svc "content-prober" {
           exec = "${lib.getExe webtor.content-prober} --host ${lo} --port ${toString p.content-prober}";

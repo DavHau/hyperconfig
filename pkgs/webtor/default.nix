@@ -148,10 +148,28 @@ lib.recurseIntoAttrs rec {
   external-proxy = component "external-proxy" { };
   video-info = component "video-info" { };
   subtitle-translate = component "subtitle-translate" { };
-  # shells out to ffmpeg/ffprobe (PATH lookup); `player` is its HTML player
+  # shells out to ffmpeg/ffprobe (PATH lookup); `player` is its HTML player.
+  # ./content-transcoder-vaapi-1080p.patch: MAX_TRANSCODE_HEIGHT (a video
+  # over 1080p is encoded down instead of refused) and VAAPI_DEVICE (the
+  # encode on the GPU, software after a failed GPU run); both off unless
+  # set. Its tests run here against real FFmpeg: a 2160p HEVC Main10 PQ
+  # sample is probed (-data_dump_format: FFmpeg 7+), passed through to a
+  # browser declaring UHD HEVC, encoded to 1080p H.264 for one that does
+  # not; the GPU tests skip without a render node (VAAPI_TEST_DEVICE).
+  # Upstream's TestGolden_* are left out: they fail on this builder with
+  # and without the patch (a segment Content-Type from the build host's
+  # mime table).
   content-transcoder = component "content-transcoder" {
     extra = {
+      patches = [ ./content-transcoder-vaapi-1080p.patch ];
       nativeBuildInputs = [ makeWrapper ];
+      doCheck = true;
+      nativeCheckInputs = [ ffmpeg-headless ];
+      checkPhase = ''
+        runHook preCheck
+        UHD_REAL_FFMPEG=1 go test github.com/webtor-io/content-transcoder/services -run 'TestMaxHeight|TestVAAPI|TestUsableVAAPI|TestUHD_RealFFmpeg|TestLegacyPlaylist_Unsupported|TestSessionPlaylist_Unsupported|TestSourceProbe|TestSourceProber|TestParseSourceProbe|TestVideoRoute' -v
+        runHook postCheck
+      '';
       postFixup = ''
         wrapProgram $out/bin/content-transcoder --prefix PATH : ${lib.makeBinPath [ ffmpeg-headless ]}
         mkdir -p $out/share/content-transcoder

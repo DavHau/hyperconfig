@@ -106,6 +106,12 @@
 #     into every stored non-private torrent: bitmagnet's magnets often
 #     carry none) and `seederEnv` (torrent-web-seeder's readahead and
 #     connection limits, raised for one fast stream over the tunnel).
+#   - 4K in the browser: content-transcoder is built from source
+#     (../../../pkgs/webtor, nixpkgs' FFmpeg) and mounted over the image's
+#     with /nix/store read-only (the image's FFmpeg 6.1 lacks the source
+#     probe's -data_dump_format); HEVC passes through to a browser that
+#     decodes it, anything over 1080p it can't take is encoded to 1080p
+#     (./transcode-env.nix), on `vaapiDevice` (som's iGPU) when set.
 #   - Agents: the `webtor` skill (./skill/SKILL.md).
 #   - `native` (off on som until the cut-over, ../../../docs/webtor-native.md):
 #     the same services without podman, each a systemd unit of uid webtor
@@ -136,6 +142,14 @@ let
   # torrent-web-seeder with TORRENT_CLIENT_LISTEN_PORT, static for the image
   seederStatic = (pkgs.callPackage ../../../pkgs/webtor { }).torrent-web-seeder-static;
   webAssets = (pkgs.callPackage ../../../pkgs/webtor { }).web-ui.assets;
+  # content-transcoder from source with nixpkgs' FFmpeg on its PATH, mounted
+  # over the image's: the image's /usr/bin/ffprobe is 6.1, and the source
+  # probe that decides HEVC passthrough needs -data_dump_format (FFmpeg 7+;
+  # "Option not found" failed every 4K session as probe_failed). The
+  # wrapper and FFmpeg's libraries live in the store, mounted read-only.
+  transcoder = (pkgs.callPackage ../../../pkgs/webtor { }).content-transcoder;
+  # 4K and the GPU for content-transcoder (./transcode-env.nix)
+  transcodeEnv = import ./transcode-env.nix { inherit lib pkgs cfg; };
   # Written before each container start: pasta forwards the port into the
   # container (TCP and UDP, only from the tunnel address), the seeder
   # listens on it. podman reads CONTAINERS_CONF_OVERRIDE last.
@@ -516,6 +530,12 @@ in
       };
       description = "Environment of torrent-web-seeder (its flags' env names: readahead, connection limits, dial rate).";
     };
+    vaapiDevice = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/dev/dri/renderD128";
+      description = "VAAPI render node content-transcoder encodes video on (hardware decode, scale to 1080p BT.709 SDR, H.264), passed into the container or the native unit; a source whose GPU run fails is encoded in software from then on. The node is shared, nothing is reserved. Null: software only.";
+    };
     native = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -668,6 +688,10 @@ in
         # (./web-ui-discover.patch: Discover's watchlist, sort, Back), over
         # the image's
         "${webAssets}:/app/web-ui/assets/dist:ro"
+        # content-transcoder with FFmpeg 7+ (transcoder above), and the
+        # store its wrapper, FFmpeg and mesa's VAAPI driver are in
+        "/nix/store:/nix/store:ro"
+        "${transcoder}/bin/content-transcoder:/app/content-transcoder:ro"
       ]
       # the vault's bucket on the NFS share (./vault-remote.nix), over the
       # state dataset's storage/vault
@@ -705,6 +729,7 @@ in
         # browser that can't gets the transcode or the download as before.
         PASSTHROUGH_VIDEO_CODECS = "hevc";
       }
+      // transcodeEnv
       // cfg.seederEnv
       // torznabEnv
       // vaultCatalogEnv
@@ -725,7 +750,9 @@ in
         # podman stop's grace after stopInside (TimeoutStopSec 180 covers
         # both): a slow checkpoint is not cut short at 10 s
         "--stop-timeout=60"
-      ];
+      ]
+      # the render node (world read-write on the host: rootless podman binds it)
+      ++ lib.optional (cfg.vaapiDevice != null) "--device=${cfg.vaapiDevice}";
     };
 
     systemd.services.podman-webtor = lib.mkIf (!cfg.native) {
