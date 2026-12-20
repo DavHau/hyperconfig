@@ -60,7 +60,7 @@ index 6708405f..76e8e074 100644
  	if err != nil {
  		_ = c.AbortWithError(http.StatusInternalServerError, errors.Wrap(err, "failed to build meta service"))
 diff --git a/services/stremio/builder.go b/services/stremio/builder.go
-index b6a43f6f..04abc8ab 100644
+index b6a43f6f..5b50a115 100644
 --- a/services/stremio/builder.go
 +++ b/services/stremio/builder.go
 @@ -30,6 +30,7 @@ type Builder struct {
@@ -76,7 +76,7 @@ index b6a43f6f..04abc8ab 100644
  		tn:               tnClient,
  		titles:           titles,
 +		vault: NewVaultLookup(c.String(StremioVaultBitmagnetURLFlag), c.String(StremioVaultCinemetaURLFlag),
-+			&http.Client{Timeout: 15 * time.Second}),
++			&http.Client{Timeout: 15 * time.Second}).WithAliases(aliasResolverOf(titles)),
  		// Indexers get their own map. lazymap serialises work per map with
  		// a default concurrency of 10, and a Torznab fetch occupies its
  		// slot for up to 12s against an addon's 5s — sharing one map lets
@@ -267,10 +267,10 @@ index 0c13d063..21872aee 100644
  type ManifestResponse struct {
 diff --git a/services/stremio/vault_catalog.go b/services/stremio/vault_catalog.go
 new file mode 100644
-index 00000000..bf24f826
+index 00000000..f65df3a6
 --- /dev/null
 +++ b/services/stremio/vault_catalog.go
-@@ -0,0 +1,795 @@
+@@ -0,0 +1,872 @@
 +package stremio
 +
 +// The "Webtor vault" catalogs: what the add-on token's user saved to Vault
@@ -283,20 +283,27 @@ index 00000000..bf24f826
 +//  1. bitmagnet's classification of the infohash (GraphQL: content type and
 +//     the IMDb id attribute of its TMDB match), when a bitmagnet URL is set;
 +//  2. the torrent name (parse_torrent_name: title, year, season) searched
-+//     in Cinemeta (Stremio's catalogue), taking only an exact title match
-+//     of the right type, by year (+-1) when the name has one.
++//     in Cinemeta (Stremio's catalogue), taking only a title match of the
++//     right type, by year (+-1) when the name has one.
++// Release names spell titles their own way ("Dune.Part.One.2021" is
++// Cinemeta's "Dune" (2021)): titles are compared in levels (vault_match.go),
++// also against Wikidata's names of the candidate id (labels and aliases in
++// every language: "Dune: Part One"), when an alias source is set.
 +//
 +// Name, poster and year then come from Cinemeta's meta of that id. Torrents
 +// of the same film or series collapse into one item; their streams are all
 +// listed under it. An entry nothing identifies keeps a "wtv:<infohash>" id
 +// (meta and streams answered here: a movie plays the main file, a series
 +// lists the episodes its file names carry). A wrong id is worse than none
-+// (the torrent would show under another film), hence exact matches only.
++// (the torrent would show under another film), hence only close matches,
++// and a loose one only when bitmagnet and the year agree too.
 +//
 +// Identifications are cached for a day; misses (nothing identifies it yet,
 +// e.g. bitmagnet has not classified a fresh torrent) and failures for five
 +// minutes, so a stream list for a title asks nothing remote once the
-+// catalog was shown and a late classification still shows up.
++// catalog was shown and a late classification still shows up. The cache
++// lives in memory: a restart (every deploy of a new matcher) identifies
++// everything again.
 +
 +import (
 +	"bytes"
@@ -311,7 +318,6 @@ index 00000000..bf24f826
 +	"strconv"
 +	"strings"
 +	"time"
-+	"unicode"
 +
 +	"github.com/go-pg/pg/v10"
 +	"github.com/pkg/errors"
@@ -320,6 +326,7 @@ index 00000000..bf24f826
 +	ra "github.com/webtor-io/rest-api/services"
 +	"github.com/webtor-io/web-ui/services/api"
 +	ptn "github.com/webtor-io/web-ui/services/parse_torrent_name"
++	tn "github.com/webtor-io/web-ui/services/torznab"
 +)
 +
 +const (
@@ -329,6 +336,9 @@ index 00000000..bf24f826
 +	vaultStreamName  = "Webtor vault"
 +	vaultBodyLimit   = 4 << 20
 +	vaultLookupLimit = 6
++	// Wikidata lookups per name search (the first candidates within the
++	// year, when no Cinemeta name matches)
++	vaultAliasLookups = 3
 +)
 +
 +// VaultEntry is one pledge: the torrent saved and when.
@@ -352,6 +362,7 @@ index 00000000..bf24f826
 +	bitmagnetURL string
 +	cinemetaURL  string
 +	cl           *http.Client
++	aliases      tn.AliasResolver // other names of an IMDb id (Wikidata); nil: none
 +	idents       *lazymap.LazyMap[*VaultIdent]
 +	metas        *lazymap.LazyMap[json.RawMessage]
 +}
@@ -377,6 +388,32 @@ index 00000000..bf24f826
 +			ErrorExpire: 5 * time.Minute,
 +		}),
 +	}
++}
++
++// WithAliases sets where other names of an IMDb id come from (nil: none).
++func (s *VaultLookup) WithAliases(a tn.AliasResolver) *VaultLookup {
++	s.aliases = a
++	return s
++}
++
++// aliasResolverOf is the title resolver's alias source, if it has one.
++func aliasResolverOf(t tn.TitleResolver) tn.AliasResolver {
++	if a, ok := t.(tn.AliasResolver); ok && a != nil {
++		return a
++	}
++	return nil
++}
++
++// aliasNames are Wikidata's names of an IMDb id (none on any error).
++func (s *VaultLookup) aliasNames(ctx context.Context, imdb string) []string {
++	if s.aliases == nil {
++		return nil
++	}
++	a, err := s.aliases.Aliases(ctx, imdb)
++	if err != nil || a == nil {
++		return nil
++	}
++	return a.Names
 +}
 +
 +// Identify never fails: an entry nothing identifies gets its wtv: id.
@@ -413,10 +450,11 @@ index 00000000..bf24f826
 +		kind, imdb, err := s.bitmagnet(ctx, e.Hash)
 +		if err == nil && imdb != "" && kind != "" {
 +			// bitmagnet's TMDB match is its own guess: kept only when
-+			// Cinemeta names that id like the torrent (and, given a year in
-+			// the name, within a year), else the name search below decides
++			// Cinemeta (or Wikidata) names that id like the torrent (and,
++			// given a year in the name, within a year), else the name
++			// search below decides
 +			id := &VaultIdent{Type: kind, ID: imdb, Name: p.title}
-+			if s.decorate(ctx, id) && sameTitle(id, p) {
++			if s.decorate(ctx, id) && s.confirms(ctx, id, p) {
 +				return id, nil
 +			}
 +		}
@@ -432,32 +470,48 @@ index 00000000..bf24f826
 +		if err != nil {
 +			return nil, err
 +		}
-+		if m := pickCinemeta(metas, p.title, p.year); m != nil {
-+			// warm the full meta (detail page, episodes) with the lookup
-+			_, _ = s.rawMeta(ctx, p.kind, m.id())
-+			return &VaultIdent{
++		names := func(imdb string) []string { return s.aliasNames(ctx, imdb) }
++		if s.aliases == nil {
++			names = nil
++		}
++		if m := pickCinemeta(metas, p.title, p.year, names); m != nil {
++			id := &VaultIdent{
 +				Type:        p.kind,
 +				ID:          m.id(),
 +				Name:        firstNonEmpty(m.Name, p.title),
 +				Poster:      m.Poster,
 +				ReleaseInfo: m.ReleaseInfo,
-+			}, nil
++			}
++			// the full meta (detail page, episodes) warms with the lookup
++			// and has the poster a search result may lack
++			if poster := id.Poster; s.decorate(ctx, id) && id.Poster == "" {
++				id.Poster = poster
++			}
++			return id, nil
 +		}
 +	}
 +	return nil, errVaultMiss
 +}
 +
-+func sameTitle(id *VaultIdent, p vaultName) bool {
-+	if p.title == "" || normTitle(id.Name) != normTitle(p.title) {
++// confirms reports whether the torrent's name agrees with bitmagnet's id:
++// given a year in the name, within one of the id's and any title match
++// ("Dune Part One" for "Dune"); without one, a close match.
++func (s *VaultLookup) confirms(ctx context.Context, id *VaultIdent, p vaultName) bool {
++	if p.title == "" {
 +		return false
 +	}
++	need := matchVariant
 +	if p.year > 0 {
 +		y := yearOf(id.ReleaseInfo)
-+		if y == 0 || y-p.year > 1 || p.year-y > 1 {
++		if y == 0 || yearsApart(y, p.year) > 1 {
 +			return false
 +		}
++		need = matchLoose
 +	}
-+	return true
++	if titleMatch(p.title, id.Name) >= need {
++		return true
++	}
++	return bestNameMatch(p.title, s.aliasNames(ctx, id.ID)) >= need
 +}
 +
 +func fallbackIdent(e VaultEntry) *VaultIdent {
@@ -670,23 +724,6 @@ index 00000000..bf24f826
 +	return out
 +}
 +
-+func normTitle(s string) string {
-+	s = strings.ToLower(strings.ReplaceAll(s, "&", " and "))
-+	var b strings.Builder
-+	for _, r := range s {
-+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-+			b.WriteRune(r)
-+		} else {
-+			b.WriteRune(' ')
-+		}
-+	}
-+	t := strings.Join(strings.Fields(b.String()), " ")
-+	for _, a := range []string{"the ", "a ", "an "} {
-+		t = strings.TrimPrefix(t, a)
-+	}
-+	return t
-+}
-+
 +var yearOfRe = regexp.MustCompile(`\d{4}`)
 +
 +func yearOf(s string) int {
@@ -694,44 +731,84 @@ index 00000000..bf24f826
 +	return y
 +}
 +
-+// pickCinemeta returns the search result that is this title: the same
-+// normalised name and, when the name has a year, within one year of it;
-+// without a year only an unambiguous name counts.
-+func pickCinemeta(metas []cinemetaMeta, title string, year int) *cinemetaMeta {
-+	want := normTitle(title)
-+	if want == "" {
++// pickCinemeta returns the search result that is this title: a close
++// title match (vault_match.go: the same name, or one with/without "Part
++// One"; the main title before a subtitle only with a year), of Cinemeta's
++// name or, when no Cinemeta name matches, of the id's other names (names,
++// nil: none; asked for the first vaultAliasLookups candidates), and, when
++// the name has a year, within one year of it. An exact name wins, then
++// the nearest year, then the best level
++// ("Harry.Potter.and.the.Deathly.Hallows.2011" is Part 2, not the 2010
++// Part 1 it matches better); a tie between two ids is no answer (without
++// a year only an unambiguous name counts).
++func pickCinemeta(metas []cinemetaMeta, title string, year int, names func(imdb string) []string) *cinemetaMeta {
++	if len(canonTokens(title)) == 0 {
 +		return nil
 +	}
-+	var same []cinemetaMeta
-+	for _, m := range metas {
-+		if imdbRe.MatchString(m.id()) && normTitle(m.Name) == want {
-+			same = append(same, m)
-+		}
++	accepts := func(l matchLevel) bool { return l >= matchVariant || (l == matchMain && year > 0) }
++	type pick struct {
++		m     *cinemetaMeta
++		level matchLevel
++		d     int
 +	}
-+	if year > 0 {
-+		best, bestD := -1, 2
-+		for i, m := range same {
++	// rank: an exact name first, then the nearest year, then the level
++	rank := func(p pick) [3]int {
++		exact := 0
++		if p.level == matchExact {
++			exact = 1
++		}
++		return [3]int{exact, -p.d, int(p.level)}
++	}
++	var inYear []pick
++	for i := range metas {
++		m := &metas[i]
++		if !imdbRe.MatchString(m.id()) {
++			continue
++		}
++		d := 0
++		if year > 0 {
 +			y := yearOf(m.ReleaseInfo)
-+			if y == 0 {
++			if y == 0 || yearsApart(y, year) > 1 {
 +				continue
 +			}
-+			d := y - year
-+			if d < 0 {
-+				d = -d
++			d = yearsApart(y, year)
++		}
++		inYear = append(inYear, pick{m, titleMatch(title, m.Name), d})
++	}
++	var picks []pick
++	for _, p := range inYear {
++		if accepts(p.level) {
++			picks = append(picks, p)
++		}
++	}
++	// Wikidata's names only when no Cinemeta name matches: fewer lookups,
++	// and a stray alias never competes with a real match
++	if len(picks) == 0 && names != nil {
++		for i, p := range inYear {
++			if i >= vaultAliasLookups {
++				break
 +			}
-+			if d < bestD {
-+				best, bestD = i, d
++			if l := bestNameMatch(title, names(p.m.id())); accepts(l) {
++				p.level = l
++				picks = append(picks, p)
 +			}
 +		}
-+		if best < 0 {
++	}
++	if len(picks) == 0 {
++		return nil
++	}
++	best := picks[0]
++	for _, p := range picks[1:] {
++		if r, br := rank(p), rank(best); r[0] > br[0] || (r[0] == br[0] && (r[1] > br[1] || (r[1] == br[1] && r[2] > br[2]))) {
++			best = p
++		}
++	}
++	for _, p := range picks {
++		if rank(p) == rank(best) && p.m.id() != best.m.id() {
 +			return nil
 +		}
-+		return &same[best]
 +	}
-+	if len(same) == 1 {
-+		return &same[0]
-+	}
-+	return nil
++	return best.m
 +}
 +
 +func firstNonEmpty(v ...string) string {
@@ -1068,7 +1145,7 @@ index 00000000..bf24f826
 +var _ MetaService = (*Vault)(nil)
 diff --git a/services/stremio/vault_catalog_test.go b/services/stremio/vault_catalog_test.go
 new file mode 100644
-index 00000000..9e8774e1
+index 00000000..ce8c9b8f
 --- /dev/null
 +++ b/services/stremio/vault_catalog_test.go
 @@ -0,0 +1,308 @@
@@ -1349,19 +1426,19 @@ index 00000000..9e8774e1
 +		{ID: "tt0000102", Name: "The Thing", ReleaseInfo: "2011"},
 +		{ID: "tt0000103", Name: "Thing Two", ReleaseInfo: "2011"},
 +	}
-+	if m := pickCinemeta(ms, "Thing", 1982); m == nil || m.ID != "tt0000101" {
++	if m := pickCinemeta(ms, "Thing", 1982, nil); m == nil || m.ID != "tt0000101" {
 +		t.Errorf("by year: %+v", m)
 +	}
-+	if m := pickCinemeta(ms, "The Thing", 2012); m == nil || m.ID != "tt0000102" {
++	if m := pickCinemeta(ms, "The Thing", 2012, nil); m == nil || m.ID != "tt0000102" {
 +		t.Errorf("year +-1: %+v", m)
 +	}
-+	if m := pickCinemeta(ms, "The Thing", 0); m != nil {
++	if m := pickCinemeta(ms, "The Thing", 0, nil); m != nil {
 +		t.Errorf("ambiguous without a year: %+v", m)
 +	}
-+	if m := pickCinemeta(ms, "Thing Two", 0); m == nil || m.ID != "tt0000103" {
++	if m := pickCinemeta(ms, "Thing Two", 0, nil); m == nil || m.ID != "tt0000103" {
 +		t.Errorf("unique: %+v", m)
 +	}
-+	if m := pickCinemeta(ms, "The Thing", 1995); m != nil {
++	if m := pickCinemeta(ms, "The Thing", 1995, nil); m != nil {
 +		t.Errorf("wrong year: %+v", m)
 +	}
 +}
@@ -1378,5 +1455,453 @@ index 00000000..9e8774e1
 +		if got := parseVaultName(name); got != want {
 +			t.Errorf("%q: %+v, want %+v", name, got, want)
 +		}
++	}
++}
+diff --git a/services/stremio/vault_match.go b/services/stremio/vault_match.go
+new file mode 100644
+index 00000000..d37f4afe
+--- /dev/null
++++ b/services/stremio/vault_match.go
+@@ -0,0 +1,174 @@
++package stremio
++
++// How a vault torrent's parsed title is compared with a Cinemeta name (or a
++// Wikidata name of the same IMDb id). Release names spell titles their own
++// way: "Dune.Part.One.2021" for Cinemeta's "Dune" (2021), "Kill.Bill.Vol.1"
++// for "Kill Bill: Vol. 1", "Rocky.2" for "Rocky II", "Amelie" for "Amélie",
++// no colons or dashes at all. Both sides are folded to canonical tokens
++// (normTokens of the title check: case, diacritics, "&" -> and; then a
++// leading article and studio prefix dropped, "pt" -> part, "vol" ->
++// volume, number words and roman numerals after
++// part/chapter/volume/book/episode -> digits, roman II..IX anywhere ->
++// digits) and compared in levels:
++//   - matchExact: the same tokens;
++//   - matchVariant: equal once a trailing "Part 1" (chapter/volume 1) is
++//     dropped from either side (a sequel's "Part 2" never is);
++//   - matchMain: the release names only the main title before a subtitle
++//     (": " or " - ") of at least two tokens ("Mission: Impossible" of
++//     "Mission: Impossible - Dead Reckoning Part One"); counts only with a
++//     year in the release name;
++//   - matchLoose: one side starts with the whole other ("Dune" + "Part One
++//     Hybrid Cut"; never "Planet Dune"). Loose ("Dune Messiah" would pass),
++//     so it only confirms an IMDb id bitmagnet already matched to the
++//     infohash, and only with the year in the name within one of the id's.
++// A name search alone (no bitmagnet match) needs matchVariant or better
++// (matchMain with a year) and, for films, the year (+-1); among several
++// an exact name wins, then the nearest year, then the level, and a tie
++// between two ids is no answer.
++
++import (
++	"regexp"
++	"strings"
++)
++
++type matchLevel int
++
++const (
++	matchNone matchLevel = iota
++	matchLoose
++	matchMain
++	matchVariant
++	matchExact
++)
++
++var (
++	partMarkers = map[string]bool{"part": true, "chapter": true, "volume": true, "book": true, "episode": true}
++	// after a part marker: "Part One", "Part I", "Vol. 1"
++	partNumbers = map[string]string{
++		"one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
++		"six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
++		"i": "1", "v": "5", "x": "10",
++		"first": "1", "second": "2", "third": "3",
++	}
++	// anywhere: unambiguous roman numerals ("Rocky II", "Star Wars Episode
++	// IV"); single letters I/V/X stay words ("V for Vendetta", "X-Men")
++	romanNumerals = map[string]string{"ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}
++	tokenAliases  = map[string]string{"pt": "part", "vol": "volume", "chap": "chapter", "ep": "episode"}
++	subtitleSepRe = regexp.MustCompile(`\s*(?::|\s[-–—]\s)\s*`)
++)
++
++// canonTokens folds a title to the tokens compared (see the file comment).
++func canonTokens(s string) []string {
++	t := normTokens(s)
++	out := make([]string, 0, len(t))
++	for _, w := range t {
++		if a, ok := tokenAliases[w]; ok {
++			w = a
++		}
++		if len(out) > 0 && partMarkers[out[len(out)-1]] {
++			if n, ok := partNumbers[w]; ok {
++				w = n
++			}
++		}
++		if n, ok := romanNumerals[w]; ok {
++			w = n
++		}
++		out = append(out, w)
++	}
++	if len(out) > 1 && (out[0] == "the" || out[0] == "a" || out[0] == "an") {
++		out = out[1:]
++	}
++	// "Disney Pixars Up", "Marvels The Avengers"
++	out = trimLeading(out)
++	if len(out) > 1 && (out[0] == "the" || out[0] == "a" || out[0] == "an") {
++		out = out[1:]
++	}
++	return out
++}
++
++func tokensEqual(a, b []string) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i] != b[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// sameName compares with spaces squeezed out ("Ong-Bak" = "Ongbak",
++// "d.Amelie" = "d'Amélie").
++func sameName(a, b []string) bool {
++	return len(a) > 0 && strings.Join(a, "") == strings.Join(b, "")
++}
++
++func tokensHavePrefix(t, pre []string) bool {
++	return len(pre) > 0 && len(t) >= len(pre) && tokensEqual(t[:len(pre)], pre)
++}
++
++// stripPartOne drops a trailing "part 1" (chapter/volume/book 1): the
++// first instalment is often named without it on one side.
++func stripPartOne(t []string) []string {
++	if n := len(t); n > 2 && t[n-1] == "1" && partMarkers[t[n-2]] && t[n-2] != "episode" {
++		return t[:n-2]
++	}
++	return t
++}
++
++// mainTitles are the leading parts of a name before a subtitle separator
++// that carry at least two tokens ("Mission: Impossible" of "Mission:
++// Impossible - Dead Reckoning Part One"; not "Dune" of "Dune: Part Two").
++func mainTitles(name string) [][]string {
++	var out [][]string
++	locs := subtitleSepRe.FindAllStringIndex(name, -1)
++	for _, l := range locs {
++		if t := canonTokens(name[:l[0]]); len(t) >= 2 {
++			out = append(out, t)
++		}
++	}
++	return out
++}
++
++// titleMatch compares a release's parsed title with a known name.
++func titleMatch(release, name string) matchLevel {
++	r, n := canonTokens(release), canonTokens(name)
++	if len(r) == 0 || len(n) == 0 {
++		return matchNone
++	}
++	if sameName(r, n) {
++		return matchExact
++	}
++	r1, n1 := stripPartOne(r), stripPartOne(n)
++	if sameName(r1, n) || sameName(r, n1) || sameName(r1, n1) {
++		return matchVariant
++	}
++	for _, m := range mainTitles(name) {
++		if sameName(r, m) {
++			return matchMain
++		}
++	}
++	if tokensHavePrefix(r, n) || tokensHavePrefix(n, r) {
++		return matchLoose
++	}
++	return matchNone
++}
++
++// bestNameMatch is the best level among several names of one work.
++func bestNameMatch(release string, names []string) matchLevel {
++	best := matchNone
++	for _, n := range names {
++		if l := titleMatch(release, n); l > best {
++			best = l
++		}
++	}
++	return best
++}
++
++func yearsApart(a, b int) int {
++	if a > b {
++		return a - b
++	}
++	return b - a
++}
+diff --git a/services/stremio/vault_match_test.go b/services/stremio/vault_match_test.go
+new file mode 100644
+index 00000000..99875572
+--- /dev/null
++++ b/services/stremio/vault_match_test.go
+@@ -0,0 +1,262 @@
++package stremio
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++func TestTitleMatch(t *testing.T) {
++	for _, c := range []struct {
++		release, name string
++		want          matchLevel
++	}{
++		{"Dune", "Dune", matchExact},
++		{"Dune Part One", "Dune", matchVariant},
++		{"Dune Part 1", "Dune", matchVariant},
++		{"Dune Part I", "Dune", matchVariant},
++		{"Dune", "Dune: Part One", matchVariant},
++		{"Dune Part Two", "Dune: Part Two", matchExact},
++		{"Dune Part 2", "Dune: Part Two", matchExact},
++		{"Dune Part II", "Dune: Part Two", matchExact},
++		{"Dune Part Two", "Dune", matchLoose}, // a sequel's part is never dropped
++		{"Dune", "Dune: Part Two", matchLoose},
++		{"Mission Impossible Dead Reckoning Part One", "Mission: Impossible - Dead Reckoning Part One", matchExact},
++		{"Mission Impossible Dead Reckoning", "Mission: Impossible - Dead Reckoning Part One", matchVariant},
++		{"Rebel Moon Part One", "Rebel Moon - Part One: A Child of Fire", matchMain},
++		{"Kill Bill Vol 1", "Kill Bill: Vol. 1", matchExact},
++		{"Kill Bill Volume 1", "Kill Bill: Vol. 1", matchExact},
++		{"Rocky 2", "Rocky II", matchExact},
++		{"Amelie", "Amélie", matchExact},
++		{"Fast and Furious", "Fast & Furious", matchExact},
++		{"Lion King", "The Lion King", matchExact},
++		{"Ong Bak", "Ong-Bak", matchExact},
++		{"Le Fabuleux Destin d Amelie Poulain", "Le Fabuleux Destin d'Amélie Poulain", matchExact},
++		{"Marvels The Avengers", "The Avengers", matchExact},
++		{"V for Vendetta", "V for Vendetta", matchExact},
++		// negatives
++		{"Dune", "Planet Dune", matchNone},
++		{"Dune", "Jodorowsky's Dune", matchNone},
++		{"Dune", "The Dunes", matchNone},
++		{"Dune Part One", "Rebel Moon - Part One: A Child of Fire", matchNone},
++		{"Dune Part One", "Fear Street: Part One - 1994", matchNone},
++		{"Mission", "Mission: Impossible", matchLoose},
++		{"", "Dune", matchNone},
++	} {
++		if got := titleMatch(c.release, c.name); got != c.want {
++			t.Errorf("titleMatch(%q, %q) = %d, want %d", c.release, c.name, got, c.want)
++		}
++	}
++}
++
++// Cinemeta's answers (2026-12-20) for the searches the vault makes.
++var (
++	cmDunePartOne = []cinemetaMeta{
++		{ID: "tt1160419", Name: "Dune", ReleaseInfo: "2021"},
++		{ID: "tt15239678", Name: "Dune: Part Two", ReleaseInfo: "2024"},
++		{ID: "tt31378509", Name: "Dune: Part Three", ReleaseInfo: "2026"},
++		{ID: "tt9603212", Name: "Mission: Impossible - Dead Reckoning Part One", ReleaseInfo: "2023"},
++		{ID: "tt14998742", Name: "Rebel Moon - Part One: A Child of Fire", ReleaseInfo: "2023"},
++		{ID: "tt6566576", Name: "Fear Street: Part One - 1994", ReleaseInfo: "2021"},
++		{ID: "tt6277462", Name: "Brahmastra Part One: Shiva", ReleaseInfo: "2022"},
++		{ID: "tt0892255", Name: "Che: Part One", ReleaseInfo: "2008"},
++	}
++	cmDune = []cinemetaMeta{
++		{ID: "tt1160419", Name: "Dune", ReleaseInfo: "2021"},
++		{ID: "tt15239678", Name: "Dune: Part Two", ReleaseInfo: "2024"},
++		{ID: "tt31378509", Name: "Dune: Part Three", ReleaseInfo: "2026"},
++		{ID: "tt0087182", Name: "Dune", ReleaseInfo: "1984"},
++		{ID: "tt0058625", Name: "Woman in the Dunes", ReleaseInfo: "1964"},
++		{ID: "tt1935156", Name: "Jodorowsky's Dune", ReleaseInfo: "2013"},
++		{ID: "tt15331462", Name: "Planet Dune", ReleaseInfo: "2021"},
++		{ID: "tt6910678", Name: "The Dunes", ReleaseInfo: "2021"},
++	}
++	cmDunePartTwo = []cinemetaMeta{
++		{ID: "tt15239678", Name: "Dune: Part Two", ReleaseInfo: "2024"},
++		{ID: "tt31378509", Name: "Dune: Part Three", ReleaseInfo: "2026"},
++		{ID: "tt1160419", Name: "Dune", ReleaseInfo: "2021"},
++		{ID: "tt23137904", Name: "Rebel Moon - Part Two: The Scargiver", ReleaseInfo: "2024"},
++		{ID: "tt9701940", Name: "Fear Street: Part Two - 1978", ReleaseInfo: "2021"},
++	}
++	cmMIDR = []cinemetaMeta{
++		{ID: "tt9603212", Name: "Mission: Impossible - Dead Reckoning Part One", ReleaseInfo: "2023"},
++		{ID: "tt9603208", Name: "Mission: Impossible - The Final Reckoning", ReleaseInfo: "2025"},
++	}
++	cmRebelMoon = []cinemetaMeta{
++		{ID: "tt14998742", Name: "Rebel Moon - Part One: A Child of Fire", ReleaseInfo: "2023"},
++		{ID: "tt23137904", Name: "Rebel Moon - Part Two: The Scargiver", ReleaseInfo: "2024"},
++	}
++	cmHallows = []cinemetaMeta{
++		{ID: "tt0926084", Name: "Harry Potter and the Deathly Hallows: Part 1", ReleaseInfo: "2010"},
++		{ID: "tt1201607", Name: "Harry Potter and the Deathly Hallows: Part 2", ReleaseInfo: "2011"},
++	}
++	cmFearStreet = []cinemetaMeta{
++		{ID: "tt6566576", Name: "Fear Street: Part One - 1994", ReleaseInfo: "2021"},
++		{ID: "tt9701940", Name: "Fear Street: Part Two - 1978", ReleaseInfo: "2021"},
++		{ID: "tt9701942", Name: "Fear Street: Part Three - 1666", ReleaseInfo: "2021"},
++	}
++)
++
++func TestPickCinemetaReleaseNames(t *testing.T) {
++	for _, c := range []struct {
++		release string
++		metas   []cinemetaMeta
++		want    string
++	}{
++		{"Dune.Part.One.2021.Hybrid.2160p.UHD.BluRay.REMUX.DV.HDR10Plus.HEVC.TrueHD.7.1.Atmos-WiLDCAT", cmDunePartOne, "tt1160419"},
++		{"Dune.Part.1.2021.1080p.WEB", cmDunePartOne, "tt1160419"},
++		{"Dune.2021.2160p.WEB-DL", cmDune, "tt1160419"},
++		{"Dune.2022.1080p", cmDune, "tt1160419"}, // a year late
++		{"Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos", cmDunePartTwo, "tt15239678"},
++		{"Dune.Part.II.2024.1080p", cmDunePartTwo, "tt15239678"},
++		{"Mission.Impossible.Dead.Reckoning.Part.One.2023.2160p.WEB-DL", cmMIDR, "tt9603212"},
++		{"Mission.Impossible.Dead.Reckoning.2023.1080p", cmMIDR, "tt9603212"},
++		{"Rebel.Moon.Part.One.A.Child.of.Fire.2023.1080p", cmRebelMoon, "tt14998742"},
++		{"Rebel.Moon.Part.One.2023.1080p", cmRebelMoon, "tt14998742"},
++		{"Harry.Potter.and.the.Deathly.Hallows.Part.1.2010.1080p", cmHallows, "tt0926084"},
++		{"Harry.Potter.and.the.Deathly.Hallows.Part.2.2011.1080p", cmHallows, "tt1201607"},
++		{"Harry.Potter.and.the.Deathly.Hallows.2011.1080p", cmHallows, "tt1201607"},
++		// negatives: the 1984 film is not the 2021 one and vice versa
++		{"Dune.1984.1080p.BluRay", cmDune, "tt0087182"},
++		{"Dune.Part.One.1984.1080p", cmDunePartOne, ""},
++		{"Dune.Part.Two.2021.1080p", cmDunePartTwo, ""}, // wrong year for Part Two
++		{"Dune.Part.Three.2026.1080p", cmDunePartOne, "tt31378509"},
++		{"Dune.Messiah.2026.1080p", cmDunePartOne, ""},
++		{"Planet.Dune.2021.1080p", cmDune, "tt15331462"},
++		{"Fear.Street.2021.1080p", cmFearStreet, ""}, // three films, one name: ambiguous
++		{"Dune.1080p", cmDune, ""},                   // no year
++	} {
++		p := parseVaultName(c.release)
++		var got string
++		if p.year > 0 || p.kind != "movie" {
++			if m := pickCinemeta(c.metas, p.title, p.year, nil); m != nil {
++				got = m.id()
++			}
++		}
++		if got != c.want {
++			t.Errorf("%s (%q %d) -> %q, want %q", c.release, p.title, p.year, got, c.want)
++		}
++	}
++}
++
++func TestPickCinemetaAliases(t *testing.T) {
++	// an exact name a year off beats a main-title match in the year
++	sw := []cinemetaMeta{
++		{ID: "tt0076759", Name: "Star Wars", ReleaseInfo: "1977"},
++		{ID: "tt0000301", Name: "Star Wars: A Documentary", ReleaseInfo: "1978"},
++	}
++	if m := pickCinemeta(sw, "Star Wars", 1978, nil); m == nil || m.id() != "tt0076759" {
++		t.Errorf("exact a year off: %+v", m)
++	}
++	// Wikidata is asked only when no Cinemeta name matches
++	asked := 0
++	count := func(string) []string { asked++; return nil }
++	if m := pickCinemeta(cmDunePartOne, "Dune Part One", 2021, count); m == nil || m.id() != "tt1160419" || asked != 0 {
++		t.Errorf("Dune Part One: %+v, %d alias lookups", m, asked)
++	}
++	ms := []cinemetaMeta{
++		{ID: "tt0211915", Name: "Amélie", ReleaseInfo: "2001"},
++		{ID: "tt0000201", Name: "Something Else", ReleaseInfo: "2001"},
++	}
++	names := func(imdb string) []string {
++		if imdb == "tt0211915" {
++			return []string{"Le Fabuleux Destin d'Amélie Poulain", "Die fabelhafte Welt der Amélie"}
++		}
++		return nil
++	}
++	p := parseVaultName("Le.Fabuleux.Destin.d.Amelie.Poulain.2001.1080p.BluRay")
++	if m := pickCinemeta(ms, p.title, p.year, names); m == nil || m.id() != "tt0211915" {
++		t.Errorf("by alias: %+v (%+v)", m, p)
++	}
++	if m := pickCinemeta(ms, p.title, p.year, nil); m != nil {
++		t.Errorf("without aliases: %+v", m)
++	}
++	// an alias of a film from another year does not count
++	if m := pickCinemeta(ms, p.title, 1990, names); m != nil {
++		t.Errorf("alias, wrong year: %+v", m)
++	}
++}
++
++type stubAliases map[string][]string
++
++func (a stubAliases) Aliases(_ context.Context, imdb string) (*tn.Aliases, error) {
++	n, ok := a[imdb]
++	if !ok {
++		return nil, errors.New("no wikidata item")
++	}
++	return &tn.Aliases{Names: n}, nil
++}
++
++// The live case: bitmagnet has the torrent but no TMDB match, Cinemeta's
++// search lists "Dune" (2021) first.
++func TestVaultIdentifyDunePartOne(t *testing.T) {
++	const (
++		hDune   = "db390c7b6399b38c61bb5cbe99daa4dc652a35e0"
++		hDune84 = "3333333333333333333333333333333333333333"
++		hBMDune = "4444444444444444444444444444444444444444"
++	)
++	bm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var q struct {
++			Variables struct{ H []string } `json:"variables"`
++		}
++		_ = json.NewDecoder(r.Body).Decode(&q)
++		items := `[{"contentType":"movie","content":null}]`
++		if len(q.Variables.H) == 1 && (q.Variables.H[0] == hDune84 || q.Variables.H[0] == hBMDune) {
++			// bitmagnet's (wrong for the 1984 torrent) TMDB match: Dune 2021
++			items = `[{"contentType":"movie","content":{"attributes":[{"source":"imdb","key":"id","value":"tt1160419"}]}}]`
++		}
++		_, _ = w.Write([]byte(`{"data":{"torrentContent":{"search":{"items":` + items + `}}}}`))
++	}))
++	defer bm.Close()
++	cm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		p := r.URL.Path
++		write := func(ms []cinemetaMeta) {
++			b, _ := json.Marshal(map[string]any{"metas": ms})
++			_, _ = w.Write(b)
++		}
++		switch {
++		case p == "/meta/movie/tt1160419.json":
++			_, _ = w.Write([]byte(`{"meta":{"id":"tt1160419","type":"movie","name":"Dune","poster":"https://img/dune.jpg","releaseInfo":"2021"}}`))
++		case p == "/meta/movie/tt0087182.json":
++			_, _ = w.Write([]byte(`{"meta":{"id":"tt0087182","type":"movie","name":"Dune","poster":"https://img/dune84.jpg","releaseInfo":"1984"}}`))
++		case p == "/catalog/movie/top/search=Dune Part One.json":
++			write(cmDunePartOne)
++		case p == "/catalog/movie/top/search=Dune.json", p == "/catalog/movie/top/search=Dune Hybrid Cut.json":
++			write(cmDune)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	defer cm.Close()
++	look := NewVaultLookup(bm.URL, cm.URL, nil).WithAliases(stubAliases{"tt1160419": {"Dune", "Dune: Part One", "Duna"}})
++	for _, c := range []struct {
++		e          VaultEntry
++		id, poster string
++	}{
++		{VaultEntry{Hash: hDune, Name: "Dune.Part.One.2021.Hybrid.2160p.UHD.BluRay.REMUX.DV.HDR10Plus.HEVC.TrueHD.7.1.Atmos-WiLDCAT"}, "tt1160419", "https://img/dune.jpg"},
++		// bitmagnet claims Dune 2021 for the 1984 film: the year refuses it
++		{VaultEntry{Hash: hDune84, Name: "Dune.1984.1080p.BluRay.x264"}, "tt0087182", "https://img/dune84.jpg"},
++		// bitmagnet + year + a loose title ("Dune" starts the name) agree
++		{VaultEntry{Hash: hBMDune, Name: "Dune.Hybrid.Cut.2021.1080p"}, "tt1160419", "https://img/dune.jpg"},
++	} {
++		got := look.Identify(c.e)
++		if got.ID != c.id || got.Poster != c.poster || got.Type != "movie" {
++			t.Errorf("%s -> %+v, want %s", c.e.Name, got, c.id)
++		}
++	}
++	// without bitmagnet and Wikidata the name search alone finds it too
++	plain := NewVaultLookup("", cm.URL, nil)
++	if got := plain.Identify(VaultEntry{Hash: hDune, Name: "Dune.Part.One.2021.Hybrid.2160p.UHD.BluRay.REMUX-WiLDCAT"}); got.ID != "tt1160419" {
++		t.Errorf("name search: %+v", got)
++	}
++	// a name search's loose hit is not enough without bitmagnet
++	if got := plain.Identify(VaultEntry{Hash: hBMDune, Name: "Dune.Hybrid.Cut.2021.1080p"}); !strings.HasPrefix(got.ID, vaultIDPrefix) {
++		t.Errorf("loose title without bitmagnet: %+v", got)
 +	}
 +}

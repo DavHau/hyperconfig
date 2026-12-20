@@ -33,7 +33,10 @@
 #     House" for "Master Eder and His Pumuckl"); id matches are not checked;
 #   - ./web-ui-vault-catalog.patch: "Webtor vault" catalogs (movie, series)
 #     of the user's Vault pledges with Stremio ids (bitmagnet by infohash,
-#     else the name in Cinemeta; Cinemeta's name/poster; unidentified ones
+#     else the name in Cinemeta; titles compared as release names spell
+#     them: "Dune.Part.One.2021" = Cinemeta's "Dune" (2021), Part One/1/I,
+#     subtitles, Wikidata's names; vault_match.go); Cinemeta's name/poster;
+#     unidentified ones
 #     as wtv:<infohash> with their own meta), the vault torrents first in
 #     every matching stream list, every catalog named (manifest 0.2.0);
 #     env STREMIO_VAULT_BITMAGNET_URL / STREMIO_VAULT_CINEMETA_URL;
@@ -177,7 +180,8 @@ buildGoModule (finalAttrs: {
   subPackages = [ "." ];
 
   # The patched packages' tests, the regression tests among them (vault
-  # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
+  # catalogs: grouping, ids, posters, empty vault, vault-first streams,
+  # release-name title variants (Dune Part One 2021 -> tt1160419); unknown
   # torrent stored before its listing, store outlives a cancelled request,
   # every Torznab page read (page two's release kept, dedupe, slow pages cut),
   # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names,
