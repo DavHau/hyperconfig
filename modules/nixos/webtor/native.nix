@@ -575,7 +575,7 @@ in
             WEB_HOST = lo;
             WEB_PORT = toString p.content-transcoder;
             HLS_AAC_CODEC = "aac";
-            # 4K/HEVC to a browser that decodes it, as it is (../default.nix)
+            # 4K/HEVC to a browser that decodes it, as it is (see default.nix)
             PASSTHROUGH_VIDEO_CODECS = "hevc";
             OUTPUT = dataDir;
           };
