@@ -27,7 +27,9 @@
 # are pinned in ./proton-servers.json, in failover order (measured from
 # som; refreshed by ./proton-servers.py, from gluetun's server list:
 # Proton's own API needs a signed-in session). The failover
-# (./failover.sh) moves the peer on when the server stops answering; while
+# (./failover.sh) moves the peer on when the server stops answering, or
+# answers but passes no IPv6 (or IPv4) through the tunnel (its data-path
+# check, every tunnel's; MY#10 did so on 2026-12-20); while
 # none answers, the tunnel's users fall back to the Mullvad crawler tunnel
 # (`fallback`: still a VPN, never the uplink; no inbound port there;
 # shared with bitmagnet's crawl, so a crawler key Mullvad refuses leaves
@@ -176,7 +178,11 @@ in
         "10.2.0.2/32"
         "2a07:b944::2:2/128"
       ];
-      relays = map (s: { inherit (s) endpoint publicKey; }) protonServers;
+      relays = map (s: {
+        inherit (s) endpoint publicKey;
+        # measured to pass no IPv6: tried after those that do
+        v4Only = !(s.ipv6 or true);
+      }) protonServers;
       # none of them answers: the Mullvad crawler tunnel, never clear text
       fallback = "crawler";
       users = [ protonUser ];

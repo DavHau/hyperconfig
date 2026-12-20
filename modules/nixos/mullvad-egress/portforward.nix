@@ -144,6 +144,7 @@ in
             t.interface
             (toString retryFor)
             (lib.optionalString (t.fallback != null) "/var/lib/mullvad-egress-${name}-failover/fallback")
+            "/var/lib/mullvad-egress-${name}-failover/searching"
           ];
           RuntimeDirectory = "mullvad-egress-${name}-portforward";
           RuntimeDirectoryMode = "0755";

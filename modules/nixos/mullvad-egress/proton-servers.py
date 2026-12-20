@@ -6,7 +6,11 @@ session with the "vpn" scope since 2026 (an anonymous session gets 403
 "MissingScopes: vpn"), so the list comes from gluetun's community-maintained
 server data (github.com/qdm12/gluetun-servers, MIT, refreshed from Proton's
 API by its maintainer): per server its name, entry IP, WireGuard public key
-and feature flags (port_forward = P2P with NAT-PMP).
+and feature flags (port_forward = P2P with NAT-PMP). It has no IPv6 flag,
+but lists an IPv6 entry address exactly for the servers that pass IPv6
+through the tunnel (measured from som 2026-12-20, 7 of 7): that is
+`ipv6` here (false: the failover tries the server only after the others,
+./egress.nix relays' v4Only).
 
     proton-servers.py refresh   # update ./proton-servers.json in place
     proton-servers.py check     # exit 1 if a pinned server changed or is gone
@@ -14,7 +18,7 @@ and feature flags (port_forward = P2P with NAT-PMP).
 
 `refresh` keeps the pinned servers and their order (the order is the
 failover order, chosen by measurements from som: ./proton-servers.json
-`_doc`) and rewrites only their endpoint and public key; a pinned server
+`_doc`) and rewrites only their endpoint, public key and `ipv6`; a pinned server
 that vanished or lost port forwarding is dropped with a warning (the list
 must keep at least two). New servers are only listed (`candidates`): adding
 one is a measured choice (handshake, NAT-PMP, throughput from som), not a
@@ -58,6 +62,7 @@ def fetch():
         out[s["server_name"]] = {
             "endpoint": f"{ips[0]}:51820",
             "publicKey": key,
+            "ipv6": any(isinstance(ip, str) and ":" in ip for ip in s.get("ips", [])),
             "country": s.get("country", ""),
             "city": s.get("city", ""),
         }
@@ -83,7 +88,7 @@ def diff(pinned, upstream):
         u = upstream.get(s["name"])
         if u is None:
             gone.append(s["name"])
-        elif (u["endpoint"], u["publicKey"]) != (s["endpoint"], s["publicKey"]):
+        elif (u["endpoint"], u["publicKey"], u["ipv6"]) != (s["endpoint"], s["publicKey"], s.get("ipv6", True)):
             changed.append((s["name"], u))
     return changed, gone
 
@@ -95,7 +100,7 @@ def main(argv):
     changed, gone = diff(pinned, upstream)
     if cmd == "check":
         for n, u in changed:
-            print(f"changed: {n} -> {u['endpoint']} {u['publicKey']}")
+            print(f"changed: {n} -> {u['endpoint']} {u['publicKey']} ipv6={u['ipv6']}")
         for n in gone:
             print(f"gone (or no port forwarding): {n}")
         return 1 if changed or gone else 0
@@ -112,7 +117,10 @@ def main(argv):
                 print(f"{s['name']}: endpoint {s['endpoint']} -> {u['endpoint']}")
             if u["publicKey"] != s["publicKey"]:
                 print(f"{s['name']}: public key {s['publicKey']} -> {u['publicKey']}")
-            keep.append({**s, "endpoint": u["endpoint"], "publicKey": u["publicKey"]})
+            # IPv6 changes the failover order's tiers (./egress.nix v4Only)
+            if u["ipv6"] != s.get("ipv6", True):
+                print(f"{s['name']}: ipv6 {s.get('ipv6', True)} -> {u['ipv6']} (re-measure from som; a server with ipv6 belongs before those without)")
+            keep.append({**s, "endpoint": u["endpoint"], "publicKey": u["publicKey"], "ipv6": u["ipv6"]})
         if len(keep) < 2:
             print("refusing: fewer than two pinned servers left; pick new ones (`candidates`, measure from som)", file=sys.stderr)
             return 1
@@ -128,7 +136,7 @@ def main(argv):
         names = {s["name"] for s in pinned["servers"]}
         for n, u in sorted(upstream.items()):
             if u["country"] in countries:
-                print(f"{'pinned ' if n in names else '       '}{n:10} {u['endpoint']:22} {u['city']}")
+                print(f"{'pinned ' if n in names else '       '}{n:10} {u['endpoint']:22} {'ipv6' if u['ipv6'] else 'v4  '} {u['city']}")
         return 0
     print(__doc__, file=sys.stderr)
     return 2

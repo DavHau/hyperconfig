@@ -1,6 +1,6 @@
 # One round of ./portforward.nix: renew the NAT-PMP mapping, publish its port.
 # Args: <gateway> <user> <nft set: family table set> <port file> <units>
-#       <interface> <retry seconds>
+#       <interface> <retry seconds> [<fallback mark> [<search mark>]]
 gateway=$1
 user=$2
 read -r -a set <<<"$3"
@@ -14,6 +14,19 @@ fallbackMark=${8:-}
 if [ -n "$fallbackMark" ] && [ -e "$fallbackMark" ]; then
   echo "users of $iface are on the fallback tunnel; no mapping until a relay answers"
   exit 0
+fi
+# the failover moves the peer through its relays right now (its
+# `searching` mark, next to `fallback`): a mapping now would be on a relay
+# it may leave in seconds and restart the units for a port about to
+# change; the round after the search maps on the relay it ended on. A mark
+# older than 20 min is a killed run's (the next failover run clears it).
+searchMark=${9:-}
+if [ -n "$searchMark" ] && [ -e "$searchMark" ]; then
+  since=$(cat "$searchMark" 2>/dev/null || true)
+  if [[ $since =~ ^[0-9]+$ ]] && [ $(($(date +%s) - since)) -lt 1200 ]; then
+    echo "the failover is searching a relay for $iface; no mapping until it settles"
+    exit 0
+  fi
 fi
 
 current=$(cat "$portfile" 2>/dev/null || true)

@@ -36,6 +36,11 @@ let
   # node numbers follow the sorted names: client .1, proton .2 (also the
   # client's gateway), proton2 .3, relaymv .4
   proton2Endpoint = "192.168.1.3:51820";
+  # the client's tunnel IPv6 address, as Proton's (/128 on the server)
+  clientV6 = "2a07:b944::2:2/128";
+  # the probes: "the internet" of each server, both families
+  probe4 = "http://203.0.113.10/";
+  probe6 = "http://[2001:db8:ff::10]/";
   mvEndpoint = "192.168.1.4:51820";
 
   # another WireGuard server: "the internet" (203.0.113.10 says `tag` and
@@ -46,6 +51,7 @@ let
       key,
       peer,
       peerIp,
+      peerIps6 ? [ ],
       gateway,
       tag,
       dnsAnswer,
@@ -56,13 +62,14 @@ let
         ips = [
           "${gateway}/32"
           "203.0.113.10/32"
+          "2001:db8:ff::10/128"
         ];
         listenPort = 51820;
         privateKeyFile = "${key}";
         peers = [
           {
             publicKey = peer;
-            allowedIPs = [ "${peerIp}/32" ];
+            allowedIPs = [ "${peerIp}/32" ] ++ peerIps6;
           }
         ];
       };
@@ -156,13 +163,17 @@ pkgs.testers.runNixOSTest {
         "10.2.0.1/32"
         "203.0.113.10/32"
         "192.0.2.2/32"
+        "2001:db8:ff::10/128"
       ];
       listenPort = 51820;
       privateKeyFile = "${serverKey}";
       peers = [
         {
           publicKey = clientPub;
-          allowedIPs = [ "10.2.0.2/32" ];
+          allowedIPs = [
+            "10.2.0.2/32"
+            clientV6
+          ];
         }
       ];
     };
@@ -226,6 +237,7 @@ pkgs.testers.runNixOSTest {
         key = proton2Key;
         peer = clientPub;
         peerIp = "10.2.0.2";
+        peerIps6 = [ clientV6 ];
         gateway = "10.2.0.1";
         tag = "proton2";
         dnsAnswer = "203.0.113.52";
@@ -313,7 +325,14 @@ pkgs.testers.runNixOSTest {
           interface = "wg-proton";
           table = 51832;
           privateKeyFile = "${clientKey}";
-          addresses = [ "10.2.0.2/32" ];
+          addresses = [
+            "10.2.0.2/32"
+            clientV6
+          ];
+          probe = {
+            ipv4 = [ probe4 ];
+            ipv6 = [ probe6 ];
+          };
           relays = [
             {
               endpoint = "192.0.2.2:51820";
@@ -567,7 +586,7 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 'mullvad 10.64.0.3'", timeout=60)
 
     with subtest("back: a Proton server answers again, the users return and get a port"):
-        proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32")
+        proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32,${clientV6}")
         # the next run finds it (whichever peer the last run left)
         seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
         log = failover(FAILOVER_WAIT=10)
@@ -581,6 +600,76 @@ pkgs.testers.runNixOSTest {
         assert client.succeed("cat ${portFile}").strip() == "42000"
         client.wait_until_succeeds("ss -ltn | grep -q ':42000 '", timeout=30)
         proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 42000 | grep -qx seeder", timeout=30)
+
+    with subtest("data path: a server that handshakes but drops IPv6 is left for one passing both"):
+        # proton keeps answering and forwarding IPv4, but drops every
+        # IPv6 packet of the client (MY#10's shape); proton2 passes both
+        proton2.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32,${clientV6}")
+        proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32")
+        assert exit_of("curl -sS -4 --max-time 3 ${probe4}") == "10.2.0.2", exit_of("curl -sS -4 --max-time 3 ${probe4}")
+        dns_inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
+        # one run: noted, no move yet (hysteresis)
+        log = failover(FAILOVER_WAIT=10)
+        assert "passes no IPv6" in log and "1 run(s) in a row" in log, log
+        client.succeed("wg show wg-proton endpoints | grep -qF '192.0.2.2:51820'")
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() == dns_inv
+        # the second run in a row searches and moves to proton2
+        log = failover(FAILOVER_WAIT=10)
+        assert "passes the data-path check" in log and "moved to ${proton2Endpoint}" in log, log
+        client.succeed("wg show wg-proton endpoints | grep -qF '${proton2Endpoint}'")
+        client.succeed("grep -qxF '${proton2Pub}' /var/lib/mullvad-egress-proton-failover/relay")
+        client.succeed("grep -qF '${serverPub}' /var/lib/mullvad-egress-proton-failover/degraded")
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/searching")
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
+        # the resolver restarted, the seeder is the port forwarder's (once)
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() != dns_inv
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == seeder_inv
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS -6 --max-time 3 ${probe6} | grep -qx 'proton2 2a07:b944::2:2'", timeout=30)
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "43000"
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() != seeder_inv
+        # settled: the next runs leave it alone
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
+        dns_inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        failover()
+        client.succeed("wg show wg-proton endpoints | grep -qF '${proton2Endpoint}'")
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() == dns_inv
+
+    with subtest("data path: the port forwarder waits while a search moves the peer"):
+        client.succeed("date +%s > /var/lib/mullvad-egress-proton-failover/searching")
+        pf_round()
+        client.succeed("journalctl -u mullvad-egress-proton-portforward --no-pager -o cat | grep -q 'the failover is searching'")
+        assert client.succeed("cat ${portFile}").strip() == "43000"
+        # the next failover run (holding the lock: no search runs) clears it
+        failover()
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/searching")
+
+    with subtest("data path: every server IPv4-only keeps the best one, with a warning, no fallback"):
+        # proton2 dies; proton answers but still drops IPv6: taken anyway
+        proton2.succeed("wg set wg0 peer ${clientPub} remove")
+        log = failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=10)
+        assert "no relay passes the data-path check; on 192.0.2.2:51820 (no IPv6)" in log, log
+        client.succeed("wg show wg-proton endpoints | grep -qF '192.0.2.2:51820'")
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
+        client.succeed("ip route show table 51832 | grep -q 'default dev wg-proton'")
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS -4 --max-time 3 ${probe4} | grep -qx 10.2.0.2", timeout=30)
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "42000"
+        # no flapping: the next runs stay on it and restart nothing
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
+        dns_inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        for _ in range(3):
+            log = failover(FAILOVER_WAIT=10)
+            assert "switching" not in log, log
+        client.succeed("wg show wg-proton endpoints | grep -qF '192.0.2.2:51820'")
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == seeder_inv
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() == dns_inv
+        # IPv6 back on proton: passes both again, the degraded count ends
+        proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32,${clientV6}")
+        failover(FAILOVER_WAIT=10)
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/grade")
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS -6 --max-time 3 ${probe6} | grep -qx 2a07:b944::2:2", timeout=30)
 
     with subtest("tunnel down: no traffic leaves, the gateway is not reached off the tunnel"):
         # both links: with only wg-proton down its users would take the

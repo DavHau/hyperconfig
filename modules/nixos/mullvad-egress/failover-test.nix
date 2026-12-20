@@ -40,6 +40,11 @@ let
         done
         hs=0
         if grep -qxF -- "$iface $k" "$FAKE_WG/alive" 2>/dev/null; then hs=$(date +%s); fi
+        # answers once only: off the alive list after this set
+        if grep -qxF -- "$iface $k" "$FAKE_WG/once" 2>/dev/null; then
+          grep -vxF -- "$iface $k" "$FAKE_WG/alive" >"$FAKE_WG/alive.tmp" || true
+          mv "$FAKE_WG/alive.tmp" "$FAKE_WG/alive"
+        fi
         echo "$k $hs $e" >>"$d/peers"
         echo "set $iface $e" >>"$FAKE_WG/log"
       done
@@ -47,6 +52,27 @@ let
     esac
   '';
   fakeSystemctl = pkgs.writeShellScript "systemctl" ''echo "systemctl $*" >>"$FAKE_WG/log"'';
+  # data path of the current peer: "<iface> <key> <families>" lines in
+  # $FAKE_WG/path ("46", "4", "6", "-"); a peer not listed passes both.
+  # Logs each probe.
+  fakeCurl = pkgs.writeShellScript "curl" ''
+    fam="" iface="" url=""
+    while [ $# -gt 0 ]; do
+      case $1 in
+      -4 | -6) fam=''${1#-} ;;
+      --interface) iface=$2; shift ;;
+      --) url=$2; shift ;;
+      esac
+      shift
+    done
+    k=$(cut -d' ' -f1 "$FAKE_WG/$iface/peers" | head -n 1)
+    echo "curl -$fam $k" >>"$FAKE_WG/probes"
+    # a target that never answers, whatever the relay
+    [[ $url != *fail* ]] || exit 7
+    p=$(awk -v i="$iface" -v k="$k" '$1 == i && $2 == k { print $3 }' "$FAKE_WG/path" 2>/dev/null)
+    [ -n "$p" ] || p=46
+    [[ $p == *"$fam"* ]]
+  '';
   # logs route changes; `ip -6 addr show` reports a global address
   fakeIp = pkgs.writeShellScript "ip" ''
     case "$*" in
@@ -67,6 +93,7 @@ pkgs.runCommand "mullvad-egress-failover-test"
     ln -s ${fakeSystemctl} fake/systemctl
     ln -s ${fakeIp} fake/ip
     ln -s ${fakeSleep} fake/sleep
+    ln -s ${fakeCurl} fake/curl
     export PATH="$PWD/fake:${
       pkgs.lib.makeBinPath [
         pkgs.coreutils
@@ -267,6 +294,182 @@ pkgs.runCommand "mullvad-egress-failover-test"
     ! grep -q "^ip " "$FAKE_WG/log"
     [ ! -e "$STATE_DIRECTORY/fallback" ]
     echo "ok: no fallback configured, routes untouched"
+
+    # Data path (FAILOVER_PROBE4/6). The fake curl reads $FAKE_WG/path.
+    expect_file() {
+      [ "$(cat "$1" 2>/dev/null)" = "$2" ] || { echo "FAIL $3: $1 is '$(cat "$1" 2>/dev/null)', want '$2'"; cat out; exit 1; }
+    }
+    no_restart() {
+      ! grep -q "systemctl try-restart" "$FAKE_WG/log" || { echo "FAIL $1: restarted"; cat "$FAKE_WG/log"; exit 1; }
+    }
+    reset
+    echo "$B $now b:1" >"$FAKE_WG/wg0/peers"
+    run check
+    [ ! -e "$FAKE_WG/probes" ] || { echo "FAIL: probed without FAILOVER_PROBE4/6"; exit 1; }
+    echo "ok: no probe URLs, no probes"
+
+    export FAILOVER_PROBE4="https://p4a/ https://p4b/" FAILOVER_PROBE6="https://p6a/ https://p6b/"
+
+    # D1. The current relay is dead; B answers but drops IPv6 (MY#10's
+    #     shape), C passes both: the search goes on to C.
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' "wg0 $B" "wg0 $C" >"$FAKE_WG/alive"
+    echo "wg0 $B 4" >"$FAKE_WG/path"
+    : >out
+    run check
+    expect_sets "b:1 c:1" "a relay that drops IPv6 is passed over"
+    expect_file "$STATE_DIRECTORY/relay" "$C" "the relay passing both is saved"
+    grep -q "^$B " "$STATE_DIRECTORY/degraded" || { echo "FAIL: B not marked degraded"; exit 1; }
+    grep -q "b:1 answered but passes no IPv6" out
+    [ "$(grep -c 'try-restart -- u1.service' "$FAKE_WG/log")" = 1 ]
+    [ ! -e "$STATE_DIRECTORY/searching" ]
+    echo "ok: moved on past the IPv6-less relay, restarted once"
+
+    # D2. Every relay that answers drops IPv6: the best (first) one is
+    #     kept, with a warning and a backoff before the next search.
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' "wg0 $B" "wg0 $C" "wg0 $D" >"$FAKE_WG/alive"
+    printf '%s\n' "wg0 $B 4" "wg0 $C 4" "wg0 $D 4" >"$FAKE_WG/path"
+    : >out
+    run check
+    expect_sets "b:1 c:1 d:1 b:1" "all IPv4-only: back on the first that answered"
+    expect_file "$STATE_DIRECTORY/relay" "$B" "best IPv4-only relay saved"
+    grep -q "no relay passes the data-path check; on b:1 (no IPv6), next search for a better one in 3600 s" out
+    [ "$(cut -d' ' -f2 "$STATE_DIRECTORY/upgrade")" = 3600 ]
+    [ "$(grep -c 'try-restart -- u1.service' "$FAKE_WG/log")" = 1 ]
+    echo "ok: all IPv4-only keeps the best one with a warning"
+
+    # D3. ... and does not flap: the next runs stay (backoff).
+    : >"$FAKE_WG/log"
+    : >out
+    run check
+    run check
+    expect_sets "" "IPv4-only relay kept while the backoff runs"
+    no_restart "IPv4-only relay kept"
+    grep -q "next search for a better relay in" out
+    echo "ok: no flapping while backing off"
+
+    # D4. The current relay loses IPv6 while answering: one run is not
+    #     enough (hysteresis), the second searches and B passes both.
+    reset
+    echo "$A $now a:1" >"$FAKE_WG/wg0/peers"
+    echo "wg0 $B" >"$FAKE_WG/alive"
+    echo "wg0 $A 4" >"$FAKE_WG/path"
+    : >out
+    run check
+    expect_sets "" "one degraded run: no search yet"
+    no_restart "one degraded run"
+    expect_file "$STATE_DIRECTORY/grade" "$A 1 1" "degraded run counted"
+    run check
+    expect_sets "b:1" "second degraded run: upgrade search finds B"
+    expect_file "$STATE_DIRECTORY/relay" "$B" "upgraded relay saved"
+    grep -q "systemctl try-restart -- u1.service" "$FAKE_WG/log"
+    grep -q "^$A " "$STATE_DIRECTORY/degraded"
+    # the next upgrade search waits the base backoff (one move per hour)
+    [ "$(cut -d' ' -f1 "$STATE_DIRECTORY/upgrade")" -gt "$now" ]
+    : >"$FAKE_WG/log"
+    run check
+    expect_sets "" "upgraded relay left alone"
+    no_restart "upgraded relay left alone"
+    echo "ok: hysteresis, then an upgrade to a relay passing both"
+
+    # D5. Upgrade search that finds nothing better: back on the current
+    #     relay, no restart, no fallback; the backoff doubles; the users
+    #     never leave for the fallback over the data path.
+    export FAILOVER_TABLE=51832 FAILOVER_FALLBACK=wg-mv
+    reset
+    echo "$A $now a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' "wg0 $A" "wg0 $B" "wg0 $C" "wg0 $D" >"$FAKE_WG/alive"
+    printf '%s\n' "wg0 $A 4" "wg0 $B 4" "wg0 $C 4" "wg0 $D 4" >"$FAKE_WG/path"
+    echo "$A 1 1" >"$STATE_DIRECTORY/grade"
+    : >out
+    run check
+    expect_sets "b:1 c:1 d:1 a:1" "fruitless upgrade search returns to the current relay"
+    no_restart "fruitless upgrade search"
+    ! grep -q "route del" "$FAKE_WG/log" || { echo "FAIL: fallback for a data-path problem"; exit 1; }
+    [ "$(cut -d' ' -f2 "$STATE_DIRECTORY/upgrade")" = 3600 ]
+    : >"$FAKE_WG/log"
+    run check
+    expect_sets "" "no second search within the backoff"
+    # the backoff ran out: the others are marked degraded now, nothing to try
+    echo "1 3600" >"$STATE_DIRECTORY/upgrade"
+    run check
+    expect_sets "" "degraded relays not retried by an upgrade search"
+    [ "$(cut -d' ' -f2 "$STATE_DIRECTORY/upgrade")" = 7200 ]
+    echo "8 28800" >"$STATE_DIRECTORY/upgrade"
+    run check
+    [ "$(cut -d' ' -f2 "$STATE_DIRECTORY/upgrade")" = 28800 ]
+    no_restart "backoff"
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    # with a resolver among the units: a search that moved the peer and
+    # came back restarts only the resolver (it may have marked its
+    # upstream down), never the exit-bound units
+    export FAILOVER_RESOLVER_UNITS=u1.service
+    rm -f "$STATE_DIRECTORY/degraded" "$STATE_DIRECTORY/dead"
+    echo "1 3600" >"$STATE_DIRECTORY/upgrade"
+    : >"$FAKE_WG/log"
+    run check
+    [ "$(grep -o 'try-restart -- u[12].service' "$FAKE_WG/log" | paste -sd' ')" = "try-restart -- u1.service" ] ||
+      { echo "FAIL: fruitless search with a resolver: want only u1 restarted"; cat "$FAKE_WG/log"; exit 1; }
+    unset FAILOVER_RESOLVER_UNITS
+    echo "ok: fruitless searches back off (1 h, 2 h, capped at 8 h), no restart, no fallback"
+    unset FAILOVER_TABLE FAILOVER_FALLBACK
+
+    # D6. FAILOVER_V4ONLY: a relay measured without IPv6 comes after the
+    #     others, even though it is next in the list.
+    export FAILOVER_V4ONLY="$B"
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' "wg0 $B" "wg0 $C" >"$FAKE_WG/alive"
+    run check
+    expect_sets "c:1" "v4-only relay tried after the others"
+    unset FAILOVER_V4ONLY
+
+    # D7. Relays that answer but pass nothing at all: still better than
+    #     the fallback (never worse than a handshake check).
+    export FAILOVER_TABLE=51832 FAILOVER_FALLBACK=wg-mv
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    echo "wg0 $B" >"$FAKE_WG/alive"
+    echo "wg0 $B -" >"$FAKE_WG/path"
+    run check
+    expect_sets "b:1 c:1 d:1 b:1" "nothing passes: the relay that answered"
+    expect_file "$STATE_DIRECTORY/relay" "$B" "answering relay kept"
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    ! grep -q "^$B " "$STATE_DIRECTORY/dead" || { echo "FAIL: kept relay marked dead"; exit 1; }
+    echo "ok: a relay that answers beats the fallback"
+
+    # D7b. The best answering relay does not answer again: the next best
+    #      that answered in this run, not the fallback. (fake wg: a key in
+    #      $FAKE_WG/once answers only at its first `wg set`)
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' "wg0 $B" "wg0 $C" >"$FAKE_WG/alive"
+    printf '%s\n' "wg0 $B 4" "wg0 $C -" >"$FAKE_WG/path"
+    echo "wg0 $B" >"$FAKE_WG/once"
+    run check
+    expect_sets "b:1 c:1 d:1 b:1 c:1" "best does not answer again: the next answering one"
+    expect_file "$STATE_DIRECTORY/relay" "$C" "next answering relay kept"
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    echo "ok: the next answering relay, not the fallback"
+    unset FAILOVER_TABLE FAILOVER_FALLBACK
+
+    # D8. One target that never answers fails no family; all of them do.
+    export FAILOVER_PROBE6="https://fail/ https://p6b/"
+    reset
+    echo "$A $now a:1" >"$FAKE_WG/wg0/peers"
+    run check
+    grep -q "curl -6 $A" "$FAKE_WG/probes"
+    [ ! -e "$STATE_DIRECTORY/grade" ]
+    echo "ok: one dead target does not fail IPv6"
+    export FAILOVER_PROBE6="https://fail1/ https://fail2/"
+    : >"$FAKE_WG/probes"
+    run check
+    expect_file "$STATE_DIRECTORY/grade" "$A 1 1" "every IPv6 target dead: degraded"
+    [ "$(grep -c "curl -6 $A" "$FAKE_WG/probes")" = 4 ]
+    echo "ok: every IPv6 target dead degrades, after two passes over the list"
 
     touch $out
   ''

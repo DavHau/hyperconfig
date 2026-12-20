@@ -58,6 +58,15 @@
 # forwarder, which restarts them once on the new server's port. A
 # restart that fails, or a run killed mid-way, leaves the units
 # not yet restarted in the marker, and the next run restarts those.
+# A handshake alone is not enough (`probe`): every run also fetches a few
+# public HTTPS addresses as root through the tunnel, IPv4 and IPv6 (any
+# one answering passes a family), and a relay passing only one family is
+# degraded: searches prefer relays passing both, and two such runs in a
+# row on the current relay start a search for a better one (at most one
+# per hour, backing off to 8 h; the users never move to the fallback for
+# it). The probes use their own table (`probe.table`, table + 100; rule
+# 5990: uid 0, oif the tunnel), which keeps the tunnel's default routes
+# while its users are on the fallback.
 #
 # `fallback` (a tunnel's last resort, e.g. ProtonVPN -> the Mullvad
 # crawler): the fallback tunnel's link carries a third rule per user of
@@ -202,6 +211,7 @@ let
     name = "mullvad-egress-failover";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.curl
       pkgs.wireguard-tools
       pkgs.gawk
       pkgs.gnugrep
@@ -223,6 +233,11 @@ let
         description = "host:port";
       };
       publicKey = lib.mkOption { type = lib.types.str; };
+      v4Only = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "The relay is known to pass no IPv6 through the tunnel (measured): the failover tries it only after the relays not so marked (./failover.sh, FAILOVER_V4ONLY).";
+      };
     };
   };
 
@@ -266,6 +281,44 @@ let
       default = [ ];
       example = [ "10.2.0.1" ];
       description = "The provider's addresses inside the tunnel (its resolver, NAT-PMP gateway): nobody reaches them but through this tunnel.";
+    };
+    probe = lib.mkOption {
+      default = { };
+      description = ''
+        The failover's data-path check (./failover.sh): every run fetches
+        these URLs as root through the tunnel (its probe table, below);
+        a family passes when any of its URLs answers. A relay that
+        handshakes but passes no IPv6 (or IPv4) is degraded: the
+        failover prefers relays passing both. Empty lists: handshake only.
+        Defaults: Cloudflare, Quad9 and Google's public resolvers over
+        HTTPS (stable anycast addresses, no DNS needed).
+      '';
+      type = lib.types.submodule {
+        options = {
+          ipv4 = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [
+              "https://1.1.1.1/"
+              "https://9.9.9.9/"
+              "https://8.8.8.8/"
+            ];
+          };
+          ipv6 = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [
+              "https://[2606:4700:4700::1111]/"
+              "https://[2620:fe::fe]/"
+              "https://[2001:4860:4860::8888]/"
+            ];
+          };
+          table = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = null;
+            example = 51932;
+            description = "Routing table of the probes (default: the tunnel's table + 100); it holds the tunnel's default routes even while its users are on the fallback.";
+          };
+        };
+      };
     };
     restartOnExitChange = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -336,7 +389,8 @@ let
           ];
           pair = sel: both sel 6000 "main" "0" ++ both sel 6001 (toString table) "-";
         in
-        map (p: "${if lib.hasInfix ":" p then "-6" else "-4"} 5999 to ${p} table main -") prefixes
+        lib.optionals probing (both "uidrange 0-0 oif ${iface}" 5990 (toString probeTable) "-")
+        ++ map (p: "${if lib.hasInfix ":" p then "-6" else "-4"} 5999 to ${p} table main -") prefixes
         ++ lib.concatMap (uid: pair "uidrange ${toString uid}-${toString uid}") uids
         ++ lib.concatMap (i: pair "iif ${i}") t.sources
         ++ lib.concatMap (uid: both "uidrange ${toString uid}-${toString uid}" 6002 (toString table) "-") fallbackUids;
@@ -361,11 +415,18 @@ let
 
       # the failover's restarts: the tunnel's resolver first (the shared
       # one rides the default tunnel), then restartOnExitChange
-      restartUnits =
+      resolverUnits =
         lib.optional (name == "default" && config.systemd.services ? mullvad-egress-dns) "mullvad-egress-dns"
-        ++ lib.optional (config.systemd.services ? "mullvad-egress-${name}-dns") "mullvad-egress-${name}-dns"
-        ++ t.restartOnExitChange;
+        ++ lib.optional (config.systemd.services ? "mullvad-egress-${name}-dns") "mullvad-egress-${name}-dns";
+      restartUnits = resolverUnits ++ t.restartOnExitChange;
       hasFailover = registered && (lib.length t.relays > 1 || fb != null);
+      # the failover's data-path probes (./failover.sh): root's sockets
+      # bound to the interface use the probe table, which keeps the
+      # tunnel's default routes while its users are on the fallback (and
+      # gives IPv6 a route at all: a bound IPv6 socket finds none in main)
+      probing = hasFailover && (t.probe.ipv4 != [ ] || t.probe.ipv6 != [ ]);
+      probeTable = if t.probe.table != null then t.probe.table else table + 100;
+      hasV6 = lib.any (lib.hasInfix ":") t.addresses;
 
       # ./failover.sh's two modes share the state directory: the relay
       # last seen answering and the relays recently dead for this key.
@@ -396,11 +457,23 @@ let
             "FAILOVER_TABLE=${toString table}"
             "FAILOVER_FALLBACK=${fb.interface}"
           ]
+          # (quoted: systemd splits an unquoted Environment= at spaces)
+          ++ lib.optionals probing [
+            (builtins.toJSON "FAILOVER_PROBE4=${toString t.probe.ipv4}")
+            (builtins.toJSON "FAILOVER_PROBE6=${lib.optionalString hasV6 (toString t.probe.ipv6)}")
+            "FAILOVER_PROBE_TABLE=${toString probeTable}"
+          ]
+          ++ lib.optional (resolverUnits != [ ]) (
+            builtins.toJSON "FAILOVER_RESOLVER_UNITS=${toString (map (u: "${u}.service") resolverUnits)}"
+          )
+          ++ lib.optional (lib.any (r: r.v4Only) t.relays) (
+            builtins.toJSON "FAILOVER_V4ONLY=${toString (map (r: r.publicKey) (lib.filter (r: r.v4Only) t.relays))}"
+          )
           # restarted by the port forwarder on its new port instead, when
           # the tunnel moves onto a relay (./failover.sh)
-          ++ lib.optional (t.portForward.enable && t.portForward.restartUnits != [ ]) "FAILOVER_PORT_UNITS=${
-            lib.concatMapStringsSep " " (u: "${u}.service") t.portForward.restartUnits
-          }";
+          ++ lib.optional (t.portForward.enable && t.portForward.restartUnits != [ ]) (
+            builtins.toJSON "FAILOVER_PORT_UNITS=${lib.concatMapStringsSep " " (u: "${u}.service") t.portForward.restartUnits}"
+          );
       };
     in
     {
@@ -542,7 +615,30 @@ let
           address = t.addresses;
           networkConfig.LinkLocalAddressing = "no";
           linkConfig.RequiredForOnline = "no";
+          # the failover's probe table (above): the tunnel's default routes,
+          # which ./failover.sh never removes
+          routes = lib.optionals probing (
+            [
+              {
+                Destination = "0.0.0.0/0";
+                Table = probeTable;
+              }
+            ]
+            ++ lib.optional hasV6 {
+              Destination = "::/0";
+              Table = probeTable;
+            }
+          );
           routingPolicyRules =
+            # root's sockets bound to the tunnel (the failover's probes)
+            lib.optional probing {
+              User = 0;
+              OutgoingInterface = iface;
+              Table = probeTable;
+              Priority = 5990;
+              Family = "both";
+            }
+            ++
             map (prefix: {
               To = prefix;
               Table = "main";
@@ -637,8 +733,9 @@ let
             # its restart marker (./failover.sh), kept between runs
             RuntimeDirectory = unit "failover";
             RuntimeDirectoryPreserve = "yes";
-            # up to 15 s per relay, then the restarts
-            TimeoutStartSec = "5min";
+            # per relay up to 15 s for its handshake and 2 x 3 x 4 s per
+            # family for the data-path probes, then the restarts
+            TimeoutStartSec = "15min";
             ExecStart = failoverCmd "check";
           };
         };
@@ -659,8 +756,10 @@ let
           unitConfig.ReloadPropagatedFrom = [ "systemd-networkd.service" ];
           serviceConfig = failoverService // {
             RemainAfterExit = true;
-            # up to 150 s for a check run's lock + 30 s for networkd's peer
-            TimeoutSec = "4min";
+            # up to 600 s for a check run's lock + up to 2 x 30 s (the
+            # fallback's route, networkd's peer); a networkd restart during
+            # a search waits for it
+            TimeoutSec = "12min";
             ExecStart = failoverCmd "restore";
             ExecReload = failoverCmd "restore";
           };
@@ -902,6 +1001,7 @@ in
             addresses
             sources
             restartOnExitChange
+            probe
             ;
           privateKeyFile = lib.mkIf opts.privateKeyFile.isDefined cfg.privateKeyFile;
           relays = lib.mkIf opts.relays.isDefined cfg.relays;
@@ -925,8 +1025,21 @@ in
               let
                 act = lib.attrValues active;
               in
-              lib.allUnique (map (t: t.interface) act) && lib.allUnique (map (t: t.table) act);
-            message = "hyper.mullvadEgress.tunnels: two tunnels share an interface or a table.";
+              lib.allUnique (map (t: t.interface) act)
+              && lib.allUnique (
+                map (t: t.table) act ++ map (t: if t.probe.table != null then t.probe.table else t.table + 100) act
+              )
+              # nor a kernel table (default/main/local) or tailscale's
+              && lib.all (
+                t:
+                !lib.elem (if t.probe.table != null then t.probe.table else t.table + 100) [
+                  52
+                  253
+                  254
+                  255
+                ]
+              ) act;
+            message = "hyper.mullvadEgress.tunnels: two tunnels share an interface or a table (probe tables included: `probe.table`, default table + 100), or a probe table is a reserved one (52, 253-255).";
           }
           {
             assertion = cfg.tunnels ? ${cfg.crawler} && cfg.tunnels ? ${cfg.torrent};

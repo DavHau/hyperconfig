@@ -23,6 +23,10 @@ let
   crawlerPub = "dQXMTCr+59P2rLcW+xc4bj9gA32vcyKtILlvnIpDX3E=";
   # Nothing listens for this one: the failover has to move off it.
   deadPub = "LgBD+YGGtYEOgvHvaTh1JWq5pgEGKrWQnKz0vEKJAy0=";
+  probeUrls = {
+    ipv4 = [ "http://203.0.113.10/" ];
+    ipv6 = [ "http://[2001:db8:ff::10]/" ];
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "mullvad-egress";
@@ -211,9 +215,12 @@ pkgs.testers.runNixOSTest {
           "crawler"
         ];
         crawler = "crawler";
+        # the failovers' data-path probes: the relay's "internet"
+        probe = probeUrls;
         tunnels.crawler = {
           interface = "wg-mv-crawler";
           table = 51831;
+          probe = probeUrls;
           users = [ "crawler" ];
           restartOnExitChange = [ "crawler" ];
           addresses = [
@@ -741,15 +748,16 @@ pkgs.testers.runNixOSTest {
     with subtest("tunnel down: refused v4 and v6, no fallback to the uplink"):
         client.succeed("ip link set wg-mullvad down")
         # networkd drops the link's rules: only nftables stands in the way.
-        client.fail("ip rule | grep uidrange | grep -qv 1214-1214")
-        client.fail("ip -6 rule | grep uidrange | grep -qv 1214-1214")
+        # (the crawler tunnel's own probe rule, uid 0 oif wg-mv-crawler, stays)
+        client.fail("ip rule | grep uidrange | grep -v 'oif wg-mv-crawler uidrange 0-0' | grep -qv 1214-1214")
+        client.fail("ip -6 rule | grep uidrange | grep -v 'oif wg-mv-crawler uidrange 0-0' | grep -qv 1214-1214")
         # and the rules check leaves it so, without failing
         client.succeed("systemctl start mullvad-egress-rules-check.service")
         status, log = rules_check_log()
         assert status == "0" and "is not configured" in log and "missing" not in log, f"{status}: {log}"
         assert client.succeed("systemctl show -p Result --value mullvad-egress-rules-check.service").strip() == "success"
-        client.fail("ip rule | grep uidrange | grep -qv 1214-1214")
-        client.fail("ip -6 rule | grep uidrange | grep -qv 1214-1214")
+        client.fail("ip rule | grep uidrange | grep -v 'oif wg-mv-crawler uidrange 0-0' | grep -qv 1214-1214")
+        client.fail("ip -6 rule | grep uidrange | grep -v 'oif wg-mv-crawler uidrange 0-0' | grep -qv 1214-1214")
         client.fail("ip rule | grep -q 'iif ve-guest'")
         client.fail("ip -6 rule | grep -q 'iif ve-guest'")
         for url in public:
