@@ -30,12 +30,12 @@ Not upstream yet (to propose on #136981 / #140788).
 v1.0.2 port: rebased: plugin-backend frame listing/eval goes through v1.0.2's pinned channel (_eval_channel), frame read-back and stamp cleanup on the backend too; secret wrapper uses the null-prototype failure literal.
 
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index 80ff86a614..2346e16d52 100644
+index 252ad7a3ba..e0f97b8971 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -40,3 +40,18 @@ class BrowserPageBackend(ProviderBase):
-         answers synchronously with a null-prototype object, so a transport that awaits still gets the
-         script's verdict, but a non-null-prototype value it awaited would be resolved through the page's
+@@ -66,3 +66,18 @@ class BrowserPageBackend(ProviderBase):
+         null-prototype object, so a transport that awaits still gets the script's verdict, but a
+         non-null-prototype value it awaited would be resolved through the page's
          ``Object.prototype.then``, i.e. answered by the page."""
 +
 +    def child_frames(self, task_id: str) -> list[dict[str, str]]:
@@ -276,10 +276,10 @@ index 0000000000..052cf52053
 +        "3782 8224 6310 005", "3782-8224-6310-005", "3782 822463 10005", "3782-822463-10005"]
 +    assert vault._grouped_card_numbers("123") == []
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 28684653d7..826458d322 100644
+index accaf6b4cd..f2d66fb34e 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -151,6 +151,24 @@ def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) ->
+@@ -157,6 +157,24 @@ def _page_eval(backend: BrowserBackend, task_id: str, expression: str, *, secret
      return {"success": True, "result": result}
  
  
@@ -304,7 +304,7 @@ index 28684653d7..826458d322 100644
  @dataclass(frozen=True)
  class _CheckedPage:
      """A page origin and the channel it was checked on: the plugin page backend (``page``), or the
-@@ -314,8 +332,7 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
+@@ -320,8 +338,7 @@ def _eval_js_secret(task_id: str, expression: str, frame_id: Optional[str] = Non
  
      if page is not None:
          if frame_id:
@@ -314,7 +314,7 @@ index 28684653d7..826458d322 100644
          return _page_eval(page, task_id, expression, secret=True)
      assert supervisor is not None
      try:
-@@ -396,11 +413,19 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
+@@ -402,11 +419,19 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
  # ancestor origin is the item's bound origin), re-checked inside the iframe in the same script as the write.
  # Card numbers/CVCs on most checkouts live in such iframes (PCI scope reduction), out of reach of the
  # top-level fill. Stripe is verified live; Braintree and Adyen use the same direct-child embedding.
@@ -334,7 +334,7 @@ index 28684653d7..826458d322 100644
  })
  
  _PAYMENT_FRAME_SELECTOR = ", ".join(f'iframe[src^="{o}/"]' for o in sorted(PAYMENT_FRAME_ORIGINS))
-@@ -426,7 +451,7 @@ def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
+@@ -432,7 +457,7 @@ def _frame_eval(task_id: str, frame_id: str, expression: str) -> dict[str, Any]:
      if refusal is not None:
          return refusal
      if page is not None:
@@ -343,7 +343,7 @@ index 28684653d7..826458d322 100644
      supervisor = _ensure_supervisor(task_id)  # None when no supervisor can attach
      if supervisor is None:
          return {"success": False, "error": "supervisor required"}
-@@ -447,15 +472,23 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
+@@ -453,15 +478,23 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
      from agent.vault_store import VaultError
  
      page, session, refusal = _eval_channel(task_id)
@@ -375,7 +375,7 @@ index 28684653d7..826458d322 100644
      if not isinstance(listed, dict) or not listed.get("ok"):
          return []
      out = []
-@@ -1433,6 +1466,18 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
+@@ -1432,6 +1465,18 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
      return raw_controls, classified, type_by_index, frame_targets
  
  
@@ -394,7 +394,7 @@ index 28684653d7..826458d322 100644
  def _classify_controls(raw_controls: list, classify) -> list:
      from agent.vault_login_classifier import LoginControl
  
-@@ -1563,6 +1608,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1562,6 +1607,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      # Address values are not secrets but the card fields are: register every payment value.
      for value in (secret.values() if meta.kind == "payment" else [secret.get("password", "")]):
          register_vault_redaction_value(value)

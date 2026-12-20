@@ -214,10 +214,10 @@ index e8b4bb7e68..59c027fa00 100644
          try:
              resp = S.handle_request({"jsonrpc": "2.0", "id": f"agent-notify-resume-{key}",
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 599894fd6d..eb0aad663c 100644
+index 6ed4dd6a1b..18b27ca78a 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
-@@ -55,6 +55,12 @@ def _shutdown_keeps_marker(session: dict, status: str | None = None) -> bool:
+@@ -60,6 +60,12 @@ def _shutdown_keeps_marker(session: dict, status: str | None = None) -> bool:
      return bool(session.get("_shutdown_interrupted")) and status != "complete"
  
  
@@ -230,7 +230,7 @@ index 599894fd6d..eb0aad663c 100644
  def _auto_continue_note(prompt: str) -> str:
      # Same opening as the gateway's recovery notes (transcript tooling recognizes both). The prompt is embedded: a hard
      # crash persists nothing else of the turn.
-@@ -89,6 +95,9 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
+@@ -94,6 +100,9 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
      age = time.time() - marker["started_at"]
      if not enabled or age > freshness_secs or marker["attempts"] >= max_attempts:
          clear_turn_marker(home, session_key)  # stale/disabled/crash-looping: a manual message continues
@@ -240,7 +240,7 @@ index 599894fd6d..eb0aad663c 100644
          return None
      if session.get("_auto_continue_scheduled"):
          return None
-@@ -156,6 +165,11 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
+@@ -161,6 +170,11 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
  # notification poller run without a client; a client that opens the session later attaches to it.
  _STARTUP_RESUME_DELAY_S = 3.0
  _STARTUP_RESUME_MAX_SESSIONS = 16
@@ -252,7 +252,7 @@ index 599894fd6d..eb0aad663c 100644
  
  
  def _startup_resume_enabled() -> bool:
-@@ -216,11 +230,15 @@ def _startup_resume_targets(home) -> list:
+@@ -221,11 +235,15 @@ def _startup_resume_targets(home) -> list:
  _STARTUP_RESUME_SOURCES = frozenset({"desktop", "tui"})
  
  
@@ -271,7 +271,7 @@ index 599894fd6d..eb0aad663c 100644
      row = None
      with contextlib.suppress(Exception):
          import sqlite3
-@@ -231,8 +249,13 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+@@ -236,8 +254,13 @@ def _startup_resume_session(profile, home, key: str) -> bool:
      # (the messaging gateway recovers and delivers its sessions itself).
      if source not in _STARTUP_RESUME_SOURCES:
          logger.debug("startup resume: session %s skipped (source %r)", key, source or None)
@@ -287,7 +287,7 @@ index 599894fd6d..eb0aad663c 100644
      token = bind_transport(_detached_ws_transport)  # unattached: emits are dropped until a client attaches
      try:
          resp = handle_request({"jsonrpc": "2.0", "id": f"startup-resume-{key}", "method": "session.resume",
-@@ -241,45 +264,164 @@ def _startup_resume_session(profile, home, key: str) -> bool:
+@@ -246,45 +269,164 @@ def _startup_resume_session(profile, home, key: str) -> bool:
          reset_transport(token)
      result = resp.get("result") if isinstance(resp, dict) else None
      if not isinstance(result, dict):

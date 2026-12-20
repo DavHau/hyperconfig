@@ -16,10 +16,10 @@ Chromium's switches-first re-serialisation of a second launch's argv.
 v1.0.2 port: rebased (v1.0.2's handleDeepLink still drops a session payload; hunk moved, errorMessage() context)
 
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index ca6cb892f5..223de61065 100644
+index 6d5a5d32e9..ff33c700c0 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -16865,7 +16865,11 @@ function handleDeepLink(url) {
+@@ -16736,7 +16736,11 @@ function handleDeepLink(url) {
      // #130810 un-hide a tray-hidden window; #83998 no foreground re-pump.
      activateWindow(mainWindow)
  

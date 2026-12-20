@@ -9,12 +9,11 @@ trusted key per check that the document is still on the bound origin (a card fra
 child of the bound page), the inspection's stamped control exists and holds focus. Same transport rules
 as the vault's evaluate: loopback or HTTPS only, no redirects, no environment proxies. Never echoes the text.
 Not upstream (hermes-official-plugins).
-
 diff --git a/camofox_vault.py b/camofox_vault.py
-index a0fd674..b157dd6 100644
+index 0a7ce2b83c..b90b8251ed 100644
 --- a/camofox_vault.py
 +++ b/camofox_vault.py
-@@ -104,4 +104,31 @@ def make_page_backend():
+@@ -108,4 +108,31 @@ def make_page_backend():
                  raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "ref not found")
              return {"selector": str(resp["selector"]), "frame_url": str(resp.get("frameUrl") or "")}
  
@@ -39,7 +38,7 @@ index a0fd674..b157dd6 100644
 +            # A non-2xx answer (no such route on an old server, a frame gone, not isolated) raises: core reports
 +            # the strategy as unavailable, with fixed text.
 +            resp = client.request("post", client.tab_path(session, "vault-type"), allow_redirects=False,
-+                                  proxies={"http": None, "https": None}, json=body).json()
++                                  proxies=NO_PROXIES, json=body).json()
 +            if not isinstance(resp, dict) or resp.get("error"):
 +                raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "type failed")
 +            return {"ok": bool(resp.get("ok")), "refused": str(resp.get("refused") or ""),

@@ -20,21 +20,13 @@ Python callers (no Request) get the dict as before.
 Tests: tests/hermes_cli/test_session_messages_etag.py.
 
 v1.0.2 port: rewritten: upstream #165247 added ETag/304 to the session LIST routes only (_conditional_list_response); the messages page now reuses that helper (strong tag over the exact body, W/ echo matches). Test ported to the storage interface.
+v1.0.8 port: rebased: upstream added the request parameter to the messages route itself; the signature hunk is dropped, the conditional response kept.
 
 diff --git a/hermes_cli/web_routers/sessions.py b/hermes_cli/web_routers/sessions.py
-index fec7d4a022..9821c0d842 100644
+index 483847b310..0096d100e0 100644
 --- a/hermes_cli/web_routers/sessions.py
 +++ b/hermes_cli/web_routers/sessions.py
-@@ -978,7 +978,7 @@ async def get_session_messages(
-     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-     include_compacted: bool = Query(False), inline_images: bool = Query(True),
-     tool_preview_chars: _ToolPreviewChars = None,
--    before_cursor: Optional[str] = None):
-+    before_cursor: Optional[str] = None, request: Request = None):
-     if order not in (None, "oldest", "latest"):
-         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
-     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
-@@ -1026,7 +1026,7 @@ async def get_session_messages(
+@@ -1116,7 +1116,7 @@ async def get_session_messages(
      if latest_page:
          pagination["has_more"] = has_more
          pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
@@ -43,7 +35,7 @@ index fec7d4a022..9821c0d842 100644
          "session_id": sid,
          # The same stamp list rows carry, so the Desktop keys a page under the
          # owner it already routes the session by.
-@@ -1034,6 +1034,12 @@ async def get_session_messages(
+@@ -1124,6 +1124,12 @@ async def get_session_messages(
          "messages": projected_messages,
          "pagination": pagination,
      }

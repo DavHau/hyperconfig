@@ -1,7 +1,7 @@
 # hermes' Camofox browser backend, a hermes plugin since hermes v0.23.0
 # (Camofox left core, NousResearch/hermes-agent#143146): upstream's
-# official `camofox` plugin at the commit hermes v0.23.0's catalog pins
-# (plugin-catalog/camofox.yaml), plus hyperhermes' two tools in the
+# official `camofox` plugin at the commit hermes v1.0.8's catalog pins
+# (plugin-catalog/camofox.yaml, version 1.2.3), plus hyperhermes' two tools in the
 # plugin's `camofox` toolset (./camofox_extras.py, registered by
 # ./register-extras.patch):
 #   - browser_downloads: the files a page download starts, which
@@ -32,6 +32,8 @@
 # ../camofox-browser/vault-frames-plugin). ./task-contexts.patch: subagents
 # and cron runs browse in a context of their own (cookies, storage), not the
 # agent's shared profile; browser_context switches explicitly.
+# (Since plugin 1.2.x a cron job with browser.camofox.durable_agent_identity
+# keeps upstream's per-job identity: it is its own context already.)
 # ./checkout-tools.patch: what a card checkout needs: browser_vision says why
 # the server refused a screenshot it could not mask (vault-filled fields),
 # browser_click takes x/y for a point no ref reaches, browser_snapshot takes
@@ -64,8 +66,8 @@ let
   src = fetchFromGitHub {
     owner = "NousResearch";
     repo = "hermes-official-plugins";
-    rev = "1138f25c8b7b5a8fb882b3161e248f29abbd1a46";
-    hash = "sha256-t9U2/4M5h25Poeg+A0nusjMNwqWv9Sw19zCBz5aaK7I=";
+    rev = "29d4315d151fed9cd4c8c4e196f3dc5007ad4167";
+    hash = "sha256-gQ2PulqgL9NOmeEW13YcGw/r2NHzUcITyYzFhKXVdF0=";
   };
   repo = "https://github.com/NousResearch/hermes-official-plugins";
   installRecord = writeText "hermes-camofox-install-record.json" (
@@ -83,7 +85,7 @@ let
     }
   );
 in
-runCommand "hermes-camofox-plugin-1.1.0"
+runCommand "hermes-camofox-plugin-1.2.3"
   {
     passthru = { inherit src installRecord; };
     meta.license = lib.licenses.mit;

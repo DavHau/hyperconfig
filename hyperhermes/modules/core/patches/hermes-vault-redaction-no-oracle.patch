@@ -39,7 +39,7 @@ hermes-vault-card-fields-generic.patch (edits its fill hunk and tests).
 v1.0.2 port: rebased onto the moved registry: v1.0.2 moved the vault-value registry to agent/redact_vault_values.py (48ce11e894), so the scrubbable gate (8+ chars without separators, 12+ if digits only) lives there and agent/redact re-exports vault_redaction_value_is_scrubbable. Card fills register only the number and its layouts; _combined_expiries dropped. Not upstream in v1.0.2 (it still scrubs every card value).
 
 diff --git a/agent/redact.py b/agent/redact.py
-index 399b7aa101..932ead5748 100644
+index 522bc8889e..2d633c3813 100644
 --- a/agent/redact.py
 +++ b/agent/redact.py
 @@ -42,6 +42,7 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro
@@ -271,10 +271,10 @@ index fe554a8b63..868a55df18 100644
          elif 'setAttribute("data-hermes-vault-slot-" + nonce' in expr:
              result = json.dumps(CONTROLS)
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 9771c8862f..32381ffc7e 100644
+index 2228760deb..9e2531ec34 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -1965,17 +1965,6 @@ def _grouped_card_numbers(number: Any) -> list[str]:
+@@ -1964,17 +1964,6 @@ def _grouped_card_numbers(number: Any) -> list[str]:
      return [sep.join(g) for g in groups for sep in (" ", "-")]
  
  
@@ -292,7 +292,7 @@ index 9771c8862f..32381ffc7e 100644
  def _classify_controls(raw_controls: list, classify) -> list:
      from agent.vault_login_classifier import LoginControl
  
-@@ -2212,23 +2201,21 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -2211,23 +2200,21 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      # Register the secret bytes with the model-egress redaction boundary
      # BEFORE they touch the page: any later browser_* result (including
      # browser_cdp Runtime.evaluate reads) that echoes them is scrubbed.

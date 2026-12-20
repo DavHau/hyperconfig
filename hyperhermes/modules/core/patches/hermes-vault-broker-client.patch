@@ -22,7 +22,7 @@ values only to the agent's gateway or dashboard process.
 v1.0.2 port: rewritten: broker branches on v1.0.2's add_item/list/has/remove/get_meta/resolve_secret; snapshot() (v1.0.2 fill_context) goes through the broker lazily (_BrokerSnapshot: meta+secret fetched once per item per fill); update_item (new in v1.0.2) refused under a broker (the broker has no edit op). Tests: 7 passed unstubbed (2 of them check broker_socket_path, which pytest.sh stubs).
 
 diff --git a/agent/vault_store.py b/agent/vault_store.py
-index 8de3e4a74e..cddad34dbd 100644
+index 148407018e..1123f0ae2c 100644
 --- a/agent/vault_store.py
 +++ b/agent/vault_store.py
 @@ -15,6 +15,12 @@ Design notes:
@@ -47,7 +47,7 @@ index 8de3e4a74e..cddad34dbd 100644
  import threading
  import uuid
  from contextlib import contextmanager, suppress
-@@ -245,13 +253,117 @@ class VaultItemMeta:
+@@ -252,13 +260,117 @@ class VaultItemMeta:
          return out
  
  
@@ -167,7 +167,7 @@ index 8de3e4a74e..cddad34dbd 100644
          self._vault_path = self._base / "vault.json.enc"
          self._key_path = self._base / "vault.key"
          # Keychain mode (vault.key_storage: keychain) keeps only this non-secret pointer beside the
-@@ -386,6 +498,8 @@ class VaultStore:
+@@ -393,6 +505,8 @@ class VaultStore:
          the clone must not be published sharing the source's entry."""
          from agent import vault_keychain as kc
  
@@ -176,7 +176,7 @@ index 8de3e4a74e..cddad34dbd 100644
          ref = kc.read_ref(self._keyref_path)
          if ref is None or self._key_path.exists():
              return None  # key file layout (a vault.key always wins on read): nothing is shared
-@@ -452,6 +566,9 @@ class VaultStore:
+@@ -459,6 +573,9 @@ class VaultStore:
          """Where this vault's key lives (never the key itself), for ``hermes vault key``."""
          from agent import vault_keychain as kc
  
@@ -186,7 +186,7 @@ index 8de3e4a74e..cddad34dbd 100644
          ref = kc.read_ref(self._keyref_path)
          if self._key_path.exists():
              where = {"storage": "file", "path": str(self._key_path)}
-@@ -466,6 +583,9 @@ class VaultStore:
+@@ -473,6 +590,9 @@ class VaultStore:
          and re-running it finishes the job."""
          if target not in ("file", "keychain"):
              raise VaultError("key storage must be 'file' or 'keychain'")
@@ -196,7 +196,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              self._ensure_dir()
              return self._migrate_to_keychain() if target == "keychain" else self._migrate_to_file()
-@@ -600,6 +720,9 @@ class VaultStore:
+@@ -607,6 +727,9 @@ class VaultStore:
          ``password`` stays in the encrypted secret payload. ``payment`` and
          ``address`` payloads remain fully secret.
          """
@@ -206,7 +206,7 @@ index 8de3e4a74e..cddad34dbd 100644
          fields = self._validated(kind, label, secret, origin)
          item_id = f"vault_{uuid.uuid4().hex[:12]}"
          record = {
-@@ -634,6 +757,9 @@ class VaultStore:
+@@ -642,6 +765,9 @@ class VaultStore:
          """
          if secret is not None and not isinstance(secret, dict):
              raise VaultError("secret must be an object")
@@ -216,7 +216,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              items = self._read_all()
              index = next((i for i, rec in enumerate(items) if rec.get("id") == item_id), None)
-@@ -666,17 +792,23 @@ class VaultStore:
+@@ -678,17 +804,23 @@ class VaultStore:
  
      def list_items(self) -> list[VaultItemMeta]:
          """Metadata-only listing. Secret payloads are never included."""
@@ -240,7 +240,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              items = self._read_all()
              remaining = [rec for rec in items if rec.get("id") != item_id]
-@@ -686,6 +818,9 @@ class VaultStore:
+@@ -698,6 +830,9 @@ class VaultStore:
              return True
  
      def get_meta(self, item_id: str) -> Optional[VaultItemMeta]:
@@ -250,7 +250,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              for rec in self._read_all():
                  if rec.get("id") == item_id:
-@@ -694,7 +829,14 @@ class VaultStore:
+@@ -706,7 +841,14 @@ class VaultStore:
  
      def snapshot(self) -> dict[str, tuple[VaultItemMeta, dict[str, Any]]]:
          """Every item's metadata and secret payload from ONE locked read, by id (server-side only, like
@@ -266,7 +266,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              return {str(rec.get("id")): (self._meta(rec), dict(rec.get("secret") or {}))
                      for rec in self._read_all()}
-@@ -704,7 +846,13 @@ class VaultStore:
+@@ -716,7 +858,13 @@ class VaultStore:
  
          Callers must never place the returned values into tool results,
          logs, exceptions, or any string that reaches the session DB.
@@ -280,7 +280,7 @@ index 8de3e4a74e..cddad34dbd 100644
          with self._locked():
              for rec in self._read_all():
                  if rec.get("id") == item_id:
-@@ -760,6 +908,10 @@ class VaultStore:
+@@ -772,6 +920,10 @@ class VaultStore:
              "secret": dict(secret),
          }
  

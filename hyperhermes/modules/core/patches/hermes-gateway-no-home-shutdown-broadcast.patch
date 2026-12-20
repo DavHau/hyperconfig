@@ -35,10 +35,10 @@ agent. All fail without this change.
 v1.0.2 port: rewritten: upstream split the home broadcast into run_shutdown_home_notice.py (loop guard, takeover/drain skips, still broadcasts on every plain stop); we drop only the call of _notify_home_channels_of_shutdown, keep the loop-chain recording.
 
 diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
-index fe3650b54e..0529d12c3e 100644
+index ed4dde14c7..36f4b5006e 100644
 --- a/gateway/run_shutdown.py
 +++ b/gateway/run_shutdown.py
-@@ -1122,9 +1122,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+@@ -1050,9 +1050,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                  presented = await present_notification(_send_active, platform=platform, diagnostic=restart_key != dedup_key)
              if not presented:
                  notified.add(dedup_key)  # suppressed: latch so the home-channel pass does not re-target it
@@ -137,10 +137,10 @@ index b2278f9a3b..f626a82aa1 100644
          assert call.kwargs["metadata"]["_interim_send"] is True
  
 diff --git a/tests/gateway/test_restart_resume_pending.py b/tests/gateway/test_restart_resume_pending.py
-index f8122a4631..73fe76e269 100644
+index 5dd7398aad..aa902c62a6 100644
 --- a/tests/gateway/test_restart_resume_pending.py
 +++ b/tests/gateway/test_restart_resume_pending.py
-@@ -1030,9 +1030,10 @@ async def test_warmup_disabled_by_nonpositive_timeout(monkeypatch):
+@@ -1258,9 +1258,10 @@ async def test_warmup_disabled_by_nonpositive_timeout(monkeypatch):
  
  
  @pytest.mark.asyncio
@@ -153,7 +153,7 @@ index f8122a4631..73fe76e269 100644
      runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
          platform=Platform.TELEGRAM,
          chat_id="home-42",
-@@ -1041,14 +1042,12 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
+@@ -1269,14 +1270,12 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
  
      await runner._notify_active_sessions_of_shutdown()
  
@@ -170,7 +170,7 @@ index f8122a4631..73fe76e269 100644
      session_key = "agent:main:telegram:group:999"
      runner.session_store._entries[session_key] = MagicMock(
          origin=SessionSource(
-@@ -1062,15 +1061,15 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
+@@ -1290,15 +1289,15 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
      runner._running_agents[session_key] = MagicMock()
      runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
          platform=Platform.TELEGRAM,

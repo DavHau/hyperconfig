@@ -77,7 +77,7 @@ modules/core/package.nix applied.
 v1.0.2 port: rebased: delegate_task collapse/note/index mapping moved into agent/subagents/spawn.py (before refuse_waiting_duplicates, so waiting-goal copies collapse to one refused entry); tests moved to tests/agent/subagents/. The _RESUME_META skip and its test are dropped: restart resume is now upstream delegation.auto_resume via delegate_task(action='continue'), which never reaches the tasks normalization.
 
 diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
-index 94c7ed534a..bb094cc7e8 100644
+index 7812d64938..2ef217c3f5 100644
 --- a/agent/subagents/spawn.py
 +++ b/agent/subagents/spawn.py
 @@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
@@ -96,9 +96,9 @@ index 94c7ed534a..bb094cc7e8 100644
 +    _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _collapse_duplicate_tasks, _map_task_indexes,
 +    _normalize_task_images, _normalize_task_list,
  )
+ from agent.subagents.resumable import refused_start
  from agent.subagents.tuning import pin_child_service_tier
- from agent.subagents.toolsets import (
-@@ -663,6 +665,15 @@ def delegate_task(
+@@ -683,6 +685,15 @@ def delegate_task(
              max_iterations, default_max_iter,
          )
      max_children = _get_max_concurrent_children()
@@ -114,7 +114,7 @@ index 94c7ed534a..bb094cc7e8 100644
      task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
      if not err:
          task_schemas, err = _coerce_task_schemas(task_list, output_schema)
-@@ -675,21 +686,24 @@ def delegate_task(
+@@ -695,21 +706,24 @@ def delegate_task(
          # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
          routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
      if err:
@@ -143,7 +143,7 @@ index 94c7ed534a..bb094cc7e8 100644
  
      overall_start = time.monotonic()
      # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message
-@@ -721,10 +735,24 @@ def delegate_task(
+@@ -741,10 +755,24 @@ def delegate_task(
          live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
      )
      if err:

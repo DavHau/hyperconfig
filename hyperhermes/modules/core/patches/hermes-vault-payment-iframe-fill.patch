@@ -515,10 +515,10 @@ index 0000000000..691d89d70c
 +    supervisor.assert_not_called()
 +    page_backend.return_value.evaluate.assert_not_called()
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index a3775f4c84..28684653d7 100644
+index 693139f98a..accaf6b4cd 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -107,6 +107,9 @@ class _Pin:
+@@ -111,6 +111,9 @@ class _Pin:
  # ``_eval_channel`` refuses once ``_page_backend`` names another channel, so no script runs on a page
  # the operation never inspected. None = no operation is running.
  _fill_pin: ContextVar[Optional[_Pin]] = ContextVar("vault_fill_pin", default=None)
@@ -528,7 +528,7 @@ index a3775f4c84..28684653d7 100644
  
  _MOVED = {"success": False, "error_type": "supervisor_required",
            "error": "The browser moved to another tab or is reconnecting since the page origin was checked. "
-@@ -180,10 +183,15 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
+@@ -186,10 +189,15 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
      It still runs while a human holds the Bot Desktop screen (see ``_fenced_page_op``).
      """
      from agent.vault_login_classifier import build_unstamp_js
@@ -544,7 +544,7 @@ index a3775f4c84..28684653d7 100644
  
  
  @contextmanager
-@@ -267,8 +275,9 @@ def _ensure_supervisor(task_id: str):
+@@ -273,8 +281,9 @@ def _ensure_supervisor(task_id: str):
          return None
  
  
@@ -555,7 +555,7 @@ index a3775f4c84..28684653d7 100644
  
      Fails closed: there is deliberately NO subprocess path, because that would
      place the expression — and therefore the credential bytes — in argv,
-@@ -304,10 +313,14 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
+@@ -310,10 +319,14 @@ def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
          return taken
  
      if page is not None:
@@ -571,7 +571,7 @@ index a3775f4c84..28684653d7 100644
      except Exception as exc:  # health: allow BLE001 -- its text can quote the expression, i.e. the secret
          logger.debug("vault fill: secret-bearing evaluate raised %s", type(exc).__name__)
          return {"success": False, "error_type": "eval_failed",
-@@ -378,10 +391,25 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
+@@ -384,10 +397,25 @@ def _deep_probe(selector: str, *, rendered: bool = True) -> str:
              + json.dumps(selector) + ", " + shown + ")")
  
  
@@ -598,7 +598,7 @@ index a3775f4c84..28684653d7 100644
      "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
  }
  # Input.insertText types into whatever holds focus, and a frame on the page (another origin, its own
-@@ -391,6 +419,77 @@ _TAB_PROBES = {
+@@ -397,6 +425,77 @@ _TAB_PROBES = {
  _FRAME_PROBE = _deep_probe("iframe, frame, object, embed", rendered=False)
  
  
@@ -676,7 +676,7 @@ index a3775f4c84..28684653d7 100644
  def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str) -> Optional[_CheckedPage]:
      """Point the supervisor's page session at the open tab on one of ``origins`` that holds a ``kind``
      form (browser_exec sessions open their own tabs, so the tab the supervisor attached to first is
-@@ -896,7 +995,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -902,7 +1001,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
                  return json.dumps(unpinned)
              pre_nonce = secrets.token_hex(8)
              with _stamps_removed(effective_task_id, pre_nonce):
@@ -685,7 +685,7 @@ index a3775f4c84..28684653d7 100644
          if isinstance(inspected, dict):
              return json.dumps(inspected)
          if not _confirm_payment_fill(meta.label, page.origin):
-@@ -1216,7 +1315,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
+@@ -1215,7 +1314,8 @@ def _js_write(task_id: str, fills: list[dict[str, Any]], page_origin: str, nonce
      return {"success": True}
  
  
@@ -695,7 +695,7 @@ index a3775f4c84..28684653d7 100644
      """Poll the filled controls until the page has kept every value for ``_FILL_VERIFY_STABLE_S``.
  
      A miss resets the window; a fill that has not landed in full by ``_FILL_VERIFY_CEILING_S`` is
-@@ -1227,9 +1327,19 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1226,9 +1326,19 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      Polling rather than sleeping once: a mask reformat or a late revert writes twice, and the second
      write is the one that matters. Counts only — no value leaves the page. Each poll re-asserts
      ``page_origin`` in the page: a login that submits on input can land on the next page mid-poll.
@@ -715,7 +715,7 @@ index a3775f4c84..28684653d7 100644
      expected = len(fills)
      started = time.monotonic()
      held_since: Optional[float] = None
-@@ -1237,8 +1347,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1236,8 +1346,7 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      reverted = 0
      while True:
          time.sleep(_FILL_VERIFY_INTERVAL_S)
@@ -725,7 +725,7 @@ index a3775f4c84..28684653d7 100644
          moved = _channel_refusal(verify)
          if moved is not None:
              return moved
-@@ -1246,8 +1355,9 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1245,8 +1354,9 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
          if isinstance(verified, str):
              verified = _parse_json_result(verified)
          if isinstance(verified, dict) and verified.get("refused") == "origin_changed":
@@ -736,7 +736,7 @@ index a3775f4c84..28684653d7 100644
                                f"back (now on {verified.get('found') or 'unknown'}); treating it as failed.")}
          if not isinstance(verified, dict):
              return {"success": False, "error_type": "fill_unverified", "filled_fields": 0,
-@@ -1270,10 +1380,13 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1269,10 +1379,13 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      return {"success": True, "landed": landed}
  
  
@@ -753,7 +753,7 @@ index a3775f4c84..28684653d7 100644
      from agent.vault_login_classifier import (
          ClassifiedLoginControl,
          LoginControl,
-@@ -1307,14 +1420,103 @@ def _inspect_page(task_id: str, kind: str, nonce: str) -> tuple[list[dict[str, A
+@@ -1306,14 +1419,103 @@ def _inspect_page(task_id: str, kind: str, nonce: str) -> tuple[list[dict[str, A
          result = classify(control)
          if result is not None:
              classified.append(result)
@@ -863,7 +863,7 @@ index a3775f4c84..28684653d7 100644
  
  
  def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-@@ -1323,17 +1525,18 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1322,17 +1524,18 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
      login's (non-secret) identifier."""
      from agent.redact import register_vault_redaction_value
@@ -885,7 +885,7 @@ index a3775f4c84..28684653d7 100644
      try:
          if meta.kind == "login":
              secret = {"password": backend.resolve_password(handle)}
-@@ -1344,11 +1547,12 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1343,11 +1546,12 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
                  fills += identifier_fill
          else:
              secret = backend.resolve_secret(handle)
@@ -900,7 +900,7 @@ index a3775f4c84..28684653d7 100644
          return json.dumps(
              {"success": False, "error": f"No fillable {meta.kind} field matched the saved item on this page."}
          )
-@@ -1385,16 +1589,27 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1381,16 +1585,27 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
                                       page_origin, nonce, secret)
          if not typed.get("ok"):
              return json.dumps({k: v for k, v in typed.items() if k != "ok"})
@@ -934,7 +934,7 @@ index a3775f4c84..28684653d7 100644
  
      out = {"success": True, "filled_fields": landed, "backend": backend.name,
             "kind": meta.kind, "origin": page_origin}
-@@ -1404,7 +1619,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1400,7 +1615,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
          out["identifier_filled"] = bool(identifier_fill)
          out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
      if meta.kind != "login":

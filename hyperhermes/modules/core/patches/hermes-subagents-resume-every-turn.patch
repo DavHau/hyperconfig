@@ -82,12 +82,13 @@ Generated against v0.23.0 with every earlier patch of
 hyperhermes/modules/core/package.nix applied first.
 
 v1.0.2 port: rewritten, partly upstream (delegation.auto_resume #154163 #154353 #164016: resume of the stopped child in its own conversation independent of turns/idle claims, refuse_waiting_duplicates for parked goals, waiting children in action='list', one report to the parent): our every-turn re-dispatch, resume notes, task_subagents/steer forwarding chains and dead_processes notes are dropped (dead/kept background processes and nested children: hermes-restart-durability-v1.patch restart_note). Kept the gaps: a steer to a child waiting to resume is stored on its record (newest 20, 16000 chars) and given to it as binding instructions in the resume message, once; the duplicate refusal also covers a child already running again after its automatic resume; a task 'force: true' (schema + RESERVED_TASK_PARAMETERS) dispatches anyway.
+v1.0.8 port: rebased: the stored-steer branch follows upstream's new stop re-check/unavailable refusal.
 
 diff --git a/agent/delegation_provider.py b/agent/delegation_provider.py
-index 839b133b7a..e495e16130 100644
+index 7b75fa11b5..a49a292065 100644
 --- a/agent/delegation_provider.py
 +++ b/agent/delegation_provider.py
-@@ -45,6 +45,7 @@ from agent.provider_base import ProviderBase
+@@ -55,6 +55,7 @@ from agent.provider_base import ProviderBase
  RESERVED_TASK_PARAMETERS = frozenset({
      "goal", "context", "index", "output_schema", "images", "group", "role", "toolsets",
      "acp_command", "acp_args", "provider", "model", "base_url", "api_key", "api_mode",
@@ -96,10 +97,10 @@ index 839b133b7a..e495e16130 100644
  
  #: Keys a route may carry; anything else in a provider's answer is ignored.
 diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
-index ec8525e1fb..12fa461051 100644
+index a813b29a82..61096e6948 100644
 --- a/agent/subagents/auto_resume.py
 +++ b/agent/subagents/auto_resume.py
-@@ -306,7 +306,7 @@ def resume_message(record: dict[str, Any]) -> str:
+@@ -314,7 +314,7 @@ def resume_message(record: dict[str, Any]) -> str:
      return (f"Your run was stopped by {_cause(record)}; continue where you left off. Check git status and the effect "
              "of your last tool call before re-running anything with side effects. If your last tool call has no "
              "recorded result and you cannot establish whether it ran, do not repeat it: finish with a result that "
@@ -108,7 +109,7 @@ index ec8525e1fb..12fa461051 100644
  
  
  def _claim(record: dict[str, Any], parent_sid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-@@ -539,8 +539,12 @@ def waiting_entries(parent_agent: Any) -> list[dict[str, Any]]:
+@@ -559,8 +559,12 @@ def waiting_entries(parent_agent: Any) -> list[dict[str, Any]]:
  
  def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any], parent_agent: Any) -> list[Any]:
      """*routes* with each task whose goal is exactly (``strip()``) the goal of one of this parent's children waiting
@@ -122,7 +123,7 @@ index ec8525e1fb..12fa461051 100644
      waiting.pop("", None)
      if not waiting:
          return routes
-@@ -548,15 +552,71 @@ def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any]
+@@ -568,15 +572,71 @@ def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any]
      out = list(routes)
      for i, task in enumerate(task_list):
          hit = waiting.get(str(task.get("goal") or "").strip())
@@ -197,13 +198,13 @@ index ec8525e1fb..12fa461051 100644
      """A ledger result entry (or boot result) for a child still waiting on its promised automatic resume, or an
      automatic attempt that never started (``unstarted_auto``: not an outcome the parent is told about)."""
 diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
-index 894c8e3fe7..19b6ba5e21 100644
+index 3afb53a348..208459d9e2 100644
 --- a/agent/subagents/registry.py
 +++ b/agent/subagents/registry.py
-@@ -334,6 +334,16 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
-             return json.dumps({"action": "stop", "subagent_id": sid, "status": "stop_recorded",
-                                "note": "Your continue of it is starting: if that continue is refused it ends "
-                                        "stopped and never resumes automatically; if it starts, stop it again."})
+@@ -344,6 +344,16 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
+             record = _active_subagents.get(sid)
+         if record is None and dismissed == "unavailable":
+             return tool_error("Could not confirm Stop in the session store. The child may still run.")
 +    if record is None and action == "steer" and (message or "").strip():
 +        # hyperhermes: a child a restart stopped that waits on its automatic resume keeps the steer for it.
 +        from agent.subagents.auto_resume import store_steer
@@ -218,10 +219,10 @@ index 894c8e3fe7..19b6ba5e21 100644
          return tool_error(
              f"No live subagent '{sid}' in this conversation's spawn tree. It "
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 985c503f7c..04db93d680 100644
+index ff26fedbae..6dc92cc3f0 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
-@@ -325,6 +325,7 @@ def record_start(run: Any) -> None:
+@@ -326,6 +326,7 @@ def record_start(run: Any) -> None:
                        "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto,
                        # hyperhermes: which scheduler may resume it (auto_resume.scheduler_kind; None: the gateway).
                        "scheduler": _scheduler_kind()}

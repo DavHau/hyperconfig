@@ -61,10 +61,10 @@ Upstream status: not reported; hyperhermes-only option.
 v1.0.2 port: rebased (not upstream): delegate hunks moved to agent/subagents/{config,spawn}.py, fallback rewrite placed before v1.0.2's resolve_route_entry_client (shared with 'hermes fallback check --live'), /model hunk onto the new _build_switch_result; _native_fast_route readers accept only a tuple. Offline check hyperhermes/checks/openrouter-native needs 'tools.delegate_tool_config' -> 'agent.subagents.config' and the ~anthropic/claude-sonnet-latest expectation -> claude-sonnet-5-5 (v1.0.2 curated list).
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 36e949741a..a67d048697 100644
+index 500708a6fb..940ca744b4 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -2063,6 +2063,30 @@ def init_agent(
+@@ -2034,6 +2034,30 @@ def init_agent(
          fallback_model = {}
      _install_safe_stdio()
  
@@ -96,7 +96,7 @@ index 36e949741a..a67d048697 100644
      for _name in _PASSTHROUGH_PARAMS:
          setattr(agent, _name, _params[_name])
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index 954f178d22..51120e19d4 100644
+index e3a93a560a..4bd7a10324 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
 @@ -1907,6 +1907,17 @@ def switch_model(
@@ -127,10 +127,10 @@ index 954f178d22..51120e19d4 100644
      _finish_switch(agent, new_provider, old_norm, new_norm)
      agent._reconcile_credits_after_switch()  # Nous credits lines leave with the Nous route
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index c9cea3e8e7..1a2332525a 100644
+index 90cb999838..76180a6158 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -2233,6 +2233,11 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2230,6 +2230,11 @@ def _try_openrouter(explicit_api_key: Optional[str | Callable[[], str]] = None,
                      explicit_base_url: Optional[str] = None) -> tuple[Optional[OpenAI], Optional[str]]:
      free_only, cfg_model = _aux_openrouter_settings()
      or_model = model or cfg_model
@@ -142,7 +142,7 @@ index c9cea3e8e7..1a2332525a 100644
      if free_only and not _is_free_model(or_model):
          logger.warning(
              "Auxiliary client: auxiliary.free_only is enabled but the OpenRouter fallback model %r is "
-@@ -5173,6 +5178,15 @@ def resolve_provider_client(
+@@ -5166,6 +5171,15 @@ def resolve_provider_client(
      # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
      original_provider = (provider or "").strip().lower()
      provider = _normalize_aux_provider(provider)
@@ -201,10 +201,10 @@ index 64b1512a3d..40186d4e55 100644
      route = resolve_route_entry_client(entry, provider, model)
      client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
 diff --git a/agent/subagents/config.py b/agent/subagents/config.py
-index d052e3d552..d0a2f69b16 100644
+index 431c44fc27..cd4eecf3ac 100644
 --- a/agent/subagents/config.py
 +++ b/agent/subagents/config.py
-@@ -679,4 +679,26 @@ def _resolve_child_runtime(
+@@ -736,4 +736,26 @@ def _resolve_child_runtime(
      child_max_tokens = getattr(parent_agent, "max_tokens", None)
      if isinstance(child_max_tokens, int):
          kwargs["max_tokens"] = child_max_tokens
@@ -232,10 +232,10 @@ index d052e3d552..d0a2f69b16 100644
 +    )
      return kwargs
 diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
-index bb094cc7e8..bf84a42da4 100644
+index 2ef217c3f5..c5b754addd 100644
 --- a/agent/subagents/spawn.py
 +++ b/agent/subagents/spawn.py
-@@ -301,6 +301,8 @@ def _build_child_agent(
+@@ -314,6 +314,8 @@ def _build_child_agent(
              request_overrides = dict(override_request_overrides)
          else:
              request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
@@ -245,10 +245,10 @@ index bb094cc7e8..bf84a42da4 100644
          child_session_db = _open_child_session_db(parent_agent)
          # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 2d4731c4f6..b831e1cd4e 100644
+index da78efa17b..64d063b57e 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1993,6 +1993,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1987,6 +1987,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # true: the OpenRouter picker lists the curated models above first, then every other model
          # of OpenRouter's live catalog that supports tool calling (sorted by id).
          "openrouter_all_models": False,
@@ -260,7 +260,7 @@ index 2d4731c4f6..b831e1cd4e 100644
          # providers: {openrouter: {url: https://example.com/my-curation.json}}.
          "providers": {},
 diff --git a/hermes_cli/model_switch.py b/hermes_cli/model_switch.py
-index a9e813b444..2855819367 100644
+index bdb9c3dbbc..ba42e30f17 100644
 --- a/hermes_cli/model_switch.py
 +++ b/hermes_cli/model_switch.py
 @@ -1222,6 +1222,7 @@ class _Switch:
@@ -311,10 +311,10 @@ index a9e813b444..2855819367 100644
          if fail is not None:
              return fail
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index ecc18590a7..64e543f9ed 100644
+index d80de9797e..ba416dd8f1 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -663,6 +663,13 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
+@@ -662,6 +662,13 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
  
  
  def fetch_openrouter_models(
@@ -328,7 +328,7 @@ index ecc18590a7..64e543f9ed 100644
      timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
      """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
  
-@@ -1972,6 +1979,9 @@ def _credential_fingerprint(provider: str) -> str:
+@@ -1959,6 +1966,9 @@ def _credential_fingerprint(provider: str) -> str:
          # The cached catalog is model_ids()' list, whose shape this option decides: flipping it must
          # not keep serving the other list from provider_models_cache.json for up to a week.
          parts.append(f"model_catalog.openrouter_all_models={_openrouter_all_models_enabled()}")
@@ -339,7 +339,7 @@ index ecc18590a7..64e543f9ed 100644
      blob = "|".join(parts).encode("utf-8", errors="replace")
      # blake2b, not sha256: fingerprint only (collisions = a harmless cache miss), and CodeQL's
 diff --git a/hermes_cli/models_validate.py b/hermes_cli/models_validate.py
-index 0701b32419..de5e278f2b 100644
+index d3f82dd782..2c9c980e4a 100644
 --- a/hermes_cli/models_validate.py
 +++ b/hermes_cli/models_validate.py
 @@ -238,15 +238,20 @@ def offered_model_ids(models, provider: Optional[str], base_url: Optional[str] =
@@ -722,10 +722,10 @@ index 0000000000..9f377918f2
 +        if not fast_ok:
 +            overrides.pop("speed", None)
 diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
-index 3eb7864c6e..f4e956e98b 100644
+index 0fc7478848..c2ea8ac90b 100644
 --- a/hermes_cli/runtime_provider.py
 +++ b/hermes_cli/runtime_provider.py
-@@ -1407,7 +1407,41 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
+@@ -1435,7 +1435,41 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
      from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
      raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),
                                    explicit_api_key=explicit_api_key)

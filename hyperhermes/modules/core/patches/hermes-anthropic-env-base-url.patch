@@ -46,23 +46,22 @@ runtime path, the auxiliary client, catalog and doctor, and the usage
 read calls api.anthropic.com with the gateway token.
 
 v1.0.2 port: partly upstream (doctor probes ANTHROPIC_BASE_URL / the runtime's endpoint: 757f17f552, b02de3d46d; doctor hunk dropped, its test adapted): runtime, aux, catalog (via anthropic_catalog_route) and OAuth-usage guard rebased onto the Foundry/owned-URL and usage-401-refresh code.
+v1.0.8 port: rebased: account_usage.py imports the token resolver from agent.allowance.anthropic now; the direct-api.anthropic.com guard sits before upstream's _UsageAttempt.
 
 diff --git a/agent/account_usage.py b/agent/account_usage.py
-index 5c3a8623b2..bf1adb20ee 100644
+index 11e111d2b1..7c12c3283f 100644
 --- a/agent/account_usage.py
 +++ b/agent/account_usage.py
-@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
+@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
  
  import httpx
  
--from agent.anthropic_credentials import _is_oauth_token, resolve_anthropic_token
-+from agent.anthropic_credentials import (
-+    _is_oauth_token, anthropic_env_base_url, is_native_anthropic_host, resolve_anthropic_token,
-+)
+-from agent.anthropic_credentials import _is_oauth_token
++from agent.anthropic_credentials import _is_oauth_token, anthropic_env_base_url, is_native_anthropic_host
+ from agent.allowance.anthropic import resolve_anthropic_usage_token as resolve_anthropic_token
+ from agent.retry_utils import parse_retry_after_seconds
  from hermes_cli.auth import AuthError, _read_codex_tokens, resolve_codex_runtime_credentials
- from hermes_cli.auth_codex import _codex_pool_route_base_url
- from hermes_cli.runtime_provider import resolve_runtime_provider
-@@ -566,6 +568,12 @@ def _fetch_anthropic_account_usage(
+@@ -754,6 +754,12 @@ def _fetch_anthropic_account_usage(
      if not _is_oauth_token(token):
          return _snapshot("anthropic", "oauth_usage_api", [], [],
                           unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts.")
@@ -72,14 +71,14 @@ index 5c3a8623b2..bf1adb20ee 100644
 +        return _snapshot("anthropic", "oauth_usage_api", [], [],
 +                         unavailable_reason="Anthropic account limits are only available for a direct api.anthropic.com login, "
 +                                            "not through a custom Anthropic endpoint.")
+     attempt = attempt or _UsageAttempt()
      try:
-         payload = _get_anthropic_usage_payload(token)
-     except httpx.HTTPStatusError as exc:
+         payload = attempt.anthropic_payload(token)
 diff --git a/agent/anthropic_credentials.py b/agent/anthropic_credentials.py
-index 41536e380f..c9b23c4e79 100644
+index cfcd5aed83..3c660462a9 100644
 --- a/agent/anthropic_credentials.py
 +++ b/agent/anthropic_credentials.py
-@@ -26,6 +26,7 @@ import time
+@@ -25,6 +25,7 @@ import time
  from collections import OrderedDict
  from pathlib import Path
  from typing import Any, Dict, Optional
@@ -87,7 +86,7 @@ index 41536e380f..c9b23c4e79 100644
  
  from hermes_constants import get_hermes_home
  from utils import atomic_json_write, base_url_host_matches, base_url_hostname
-@@ -83,6 +84,35 @@ def is_native_anthropic_host(base_url: Any) -> bool:
+@@ -82,6 +83,35 @@ def is_native_anthropic_host(base_url: Any) -> bool:
      return not text or base_url_hostname(text) == "api.anthropic.com"
  
  
@@ -124,10 +123,10 @@ index 41536e380f..c9b23c4e79 100644
      """Claude Code OAuth identity for one Anthropic Messages route (#114967).
  
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index a8c6817d1f..c9cea3e8e7 100644
+index 1e5b261f71..90cb999838 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -2964,7 +2964,9 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2961,7 +2961,9 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
                     requested_model: Optional[str] = None) -> tuple[Optional[Any], Optional[str]]:
      try:
          from agent.anthropic_adapter import build_anthropic_client
@@ -138,7 +137,7 @@ index a8c6817d1f..c9cea3e8e7 100644
      except ImportError:
          return None, None
      model = _get_aux_model_for_provider("anthropic") or "claude-haiku-4-5-20251001"
-@@ -2972,7 +2974,10 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2969,7 +2971,10 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
      pool_present, entry = _select_pool_entry("anthropic", requested_model or model)  # (False, None) when absent
      # Honor config.yaml model.base_url only when provider is anthropic AND the URL is an aux Anthropic
      # target (compatible host or loopback proxy root); a foreign host (Codex, OpenRouter) would 401 every aux call.
@@ -150,7 +149,7 @@ index a8c6817d1f..c9cea3e8e7 100644
      model_cfg: Any = {}
      with contextlib.suppress(Exception):
          from hermes_cli.config import load_config_readonly
-@@ -2983,7 +2988,7 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2980,7 +2985,7 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
              if cfg_provider == "anthropic":
                  cfg_base_url = (model_cfg.get("base_url") or "").strip().rstrip("/")
                  if cfg_base_url and _is_aux_anthropic_target(cfg_base_url):
@@ -160,7 +159,7 @@ index a8c6817d1f..c9cea3e8e7 100644
      # both the pool row and config.yaml, under the same Anthropic-compatible host rule the
      # primary path applies. A foreign host is REFUSED outright rather than silently demoted to
 diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
-index 8797db221a..3eb7864c6e 100644
+index e5b72ac896..0fc7478848 100644
 --- a/hermes_cli/runtime_provider.py
 +++ b/hermes_cli/runtime_provider.py
 @@ -24,6 +24,7 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
@@ -169,9 +168,9 @@ index 8797db221a..3eb7864c6e 100644
  )
 +from agent.anthropic_credentials import anthropic_env_base_url, effective_anthropic_base_url
  from agent.secret_scope import get_secret_str
+ from hermes_cli.runtime_readiness import runtime_has_credentials
  from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
-     ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, AuthError, DEFAULT_CODEX_BASE_URL, MODEL_RATE_LIMITED_CODE, DEFAULT_QWEN_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL,
-@@ -484,9 +485,12 @@ def _anthropic_base_url_override_ok(base_url: str) -> bool:
+@@ -485,9 +486,12 @@ def _anthropic_base_url_override_ok(base_url: str) -> bool:
  
  
  def _anthropic_cfg_base_url(model_cfg: dict[str, Any]) -> str:
@@ -186,7 +185,7 @@ index 8797db221a..3eb7864c6e 100644
  
  
  def _anthropic_token_or_raise(*, model: str | None = None) -> str:
-@@ -933,7 +937,7 @@ def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[s
+@@ -939,7 +943,7 @@ def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[s
  
  
  def _explicit_anthropic(requested_provider, model_cfg, api_key, base_url, target_model):
@@ -195,7 +194,7 @@ index 8797db221a..3eb7864c6e 100644
      if base_url_host_matches(base_url, "azure.com"):  # every alias (claude, claude-code) lands here: never OAuth on Foundry
          if not (api_key := api_key or anthropic_foundry_key(model_cfg, base_url, target_model)):
              raise AuthError(_NO_AZURE_KEY)
-@@ -1161,10 +1165,13 @@ def anthropic_discovery_token(api_key: Optional[str], base_url: Optional[str]) -
+@@ -1167,10 +1171,13 @@ def anthropic_discovery_token(api_key: Optional[str], base_url: Optional[str]) -
  
  def anthropic_catalog_route(model_cfg: dict[str, Any]) -> dict[str, Optional[str]]:
      """``base_url``/``api_key`` kwargs the Anthropic picker discovers with: ``model.*`` only when the
@@ -212,7 +211,7 @@ index 8797db221a..3eb7864c6e 100644
  
  
  def anthropic_catalog_headers_identity(model_cfg: dict[str, Any]) -> str:
-@@ -1180,8 +1187,9 @@ def anthropic_catalog_headers_identity(model_cfg: dict[str, Any]) -> str:
+@@ -1186,8 +1193,9 @@ def anthropic_catalog_headers_identity(model_cfg: dict[str, Any]) -> str:
  
  def _anthropic_env_runtime(requested_provider: str, model_cfg: dict[str, Any], target_model: str | None = None) -> dict[str, Any]:
      """Native Anthropic (Messages API) from env/auth store; ``model.base_url`` honoured only when

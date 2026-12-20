@@ -29,10 +29,10 @@ Upstream status: not reported; hyperhermes-only.
 v1.0.2 port: rebased (not upstream; applied cleanly): the fallback unbatch now sits in v1.0.2's resolve_route_entry_client, so bind_route_entry and 'hermes fallback check --live' both see the plain id.
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index a67d048697..db7fad78b2 100644
+index 940ca744b4..52b277da67 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -2086,6 +2086,9 @@ def init_agent(
+@@ -2057,6 +2057,9 @@ def init_agent(
      if _native_overrides:  # an OpenRouter -fast id: the base model with fast mode on, for that model only
          request_overrides = {**(request_overrides or {}), **_native_overrides}
          agent._native_fast_route = (model, dict(_native_overrides))
@@ -43,7 +43,7 @@ index a67d048697..db7fad78b2 100644
      _params = locals()
      for _name in _PASSTHROUGH_PARAMS:
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index 51120e19d4..5be96ce1de 100644
+index 4bd7a10324..8704ee20b4 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
 @@ -1918,6 +1918,8 @@ def switch_model(
@@ -56,10 +56,10 @@ index 51120e19d4..5be96ce1de 100644
      old_provider = agent.provider
      # ── Reload credential pool for the new provider (issue #52727) ── Without this,
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 1a2332525a..e7cde72b06 100644
+index 76180a6158..12d5ac1c1f 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -5187,6 +5187,8 @@ def resolve_provider_client(
+@@ -5180,6 +5180,8 @@ def resolve_provider_client(
          explicit_base_url = explicit_api_key = None
          if api_mode and api_mode != "anthropic_messages":
              api_mode = None
@@ -83,7 +83,7 @@ index 40186d4e55..3b1ddfed8b 100644
      # of falling through to OpenRouter defaults.
      base_url_hint = (entry.get("base_url") or "").strip() or None
 diff --git a/hermes_cli/model_switch.py b/hermes_cli/model_switch.py
-index 2855819367..beffbefca7 100644
+index ba42e30f17..520c5cd3e1 100644
 --- a/hermes_cli/model_switch.py
 +++ b/hermes_cli/model_switch.py
 @@ -1761,6 +1761,16 @@ def _native_instead_of_openrouter(st: _Switch) -> Optional[ModelSwitchResult]:
@@ -114,10 +114,10 @@ index 2855819367..beffbefca7 100644
          if fail is not None:
              return fail
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index 64e543f9ed..2851134726 100644
+index ba416dd8f1..ceb7968eed 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -666,7 +666,8 @@ def fetch_openrouter_models(
+@@ -665,7 +665,8 @@ def fetch_openrouter_models(
      timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
      """The OpenRouter picker list without the vendors ``model_catalog.openrouter_exclude_native`` serves natively."""
      from hermes_cli.openrouter_native import filter_catalog
@@ -127,7 +127,7 @@ index 64e543f9ed..2851134726 100644
  
  
  def _fetch_openrouter_models_all(
-@@ -1982,6 +1983,7 @@ def _credential_fingerprint(provider: str) -> str:
+@@ -1969,6 +1970,7 @@ def _credential_fingerprint(provider: str) -> str:
          # Rows of natively served vendors are hidden only while that native credential works.
          from hermes_cli.openrouter_native import fingerprint_part
          parts.append(fingerprint_part())
@@ -136,7 +136,7 @@ index 64e543f9ed..2851134726 100644
      blob = "|".join(parts).encode("utf-8", errors="replace")
      # blake2b, not sha256: fingerprint only (collisions = a harmless cache miss), and CodeQL's
 diff --git a/hermes_cli/models_validate.py b/hermes_cli/models_validate.py
-index de5e278f2b..882364469b 100644
+index 2c9c980e4a..b96b381901 100644
 --- a/hermes_cli/models_validate.py
 +++ b/hermes_cli/models_validate.py
 @@ -241,6 +241,7 @@ def drop_unofferable_model_ids(rows: list) -> None:

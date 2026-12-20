@@ -3,7 +3,7 @@
 # own tests (../../checks/patch-tests.nix).
 {
   hermesWheelPatches = [
-    # In the order of the v1.0.2 port's commits: the patches apply with
+    # In the order of the v1.0.8 port's commits: the patches apply with
     # fuzz 0 in exactly this order. "After X" notes name what a patch
     # builds on.
     ./patches/hermes-gateway-restart-foreign-unit.patch

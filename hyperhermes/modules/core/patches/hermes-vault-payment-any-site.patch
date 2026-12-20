@@ -536,7 +536,7 @@ index c676a1e3cf..78c3b9e8bb 100644
      return {"success": False, "error_type": "origin_mismatch",
              "error": (f"Refused: the saved item changed before the fill and no longer binds {page_origin}. "
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 9d9b36af97..ad58166c56 100644
+index f0727efd89..038f8e476b 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
 @@ -10,8 +10,10 @@ paid per request) and available wherever a browser is. Its actions:
@@ -551,18 +551,18 @@ index 9d9b36af97..ad58166c56 100644
 +  re-asserted synchronously inside the fill script,
    the field is chosen by the ported login-control classifier, injection runs
    exclusively over the supervisor CDP WebSocket (never argv) — or, for a plugin browser with no CDP
-   endpoint, through its registered ``BrowserPageBackend`` (Camofox's REST evaluate) — and the tool
-@@ -46,7 +48,8 @@ from typing import Any, Dict, Generator, NamedTuple, Optional
- import string
+   endpoint, through its registered ``BrowserBackend`` (Camofox's REST evaluate) — and the tool
+@@ -47,7 +49,8 @@ import string
  
+ from agent.browser_page_backend import BrowserBackend, PageValue, is_page_value
  from agent.vault_store import normalize_origin
 -from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
 +from tools.browser_vault_context import (fills_on_any_site, plugin_errors_as_refusal, saved_origins, snapshot_refusal,
 +                                         write_backend_code)
  
- logger = logging.getLogger(__name__)
- 
-@@ -658,13 +661,17 @@ def _write_refusal(parsed: Any, filled: int = 0) -> Optional[dict[str, Any]]:
+ if TYPE_CHECKING:
+     from browser.supervisor import CDPSupervisor
+@@ -664,13 +667,17 @@ def _write_refusal(parsed: Any, filled: int = 0) -> Optional[dict[str, Any]]:
                        + " Call browser_vault action=fill again.")}
  
  
@@ -582,7 +582,7 @@ index 9d9b36af97..ad58166c56 100644
      if _page_backend(task_id) is not None:
          return None
      try:
-@@ -673,7 +680,15 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
+@@ -679,7 +686,15 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
          supervisor = None
      if supervisor is None:
          return None
@@ -599,7 +599,7 @@ index 9d9b36af97..ad58166c56 100644
      if not focused.get("ok"):
          return None
      if isinstance(origins, str):
-@@ -681,6 +696,30 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
+@@ -687,6 +702,30 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
      return _CheckedPage(normalize_origin(str(focused.get("url") or "")), focused.get("session_id"))
  
  
@@ -630,7 +630,7 @@ index 9d9b36af97..ad58166c56 100644
  def _current_page_check(task_id: str) -> Optional[_CheckedPage]:
      """The current page's origin, read on the channel current now (the plugin page, or the session the
      supervisor holds) and returned with it. The read is pinned to that channel, so a reconnect or a
-@@ -727,6 +766,31 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
+@@ -733,6 +772,31 @@ def _bound_page_origin(task_id: str, meta: Any, probe_kind: str) -> _CheckedPage
      caller pins the checked session and hands the origin to ``build_fill_js``, which re-asserts it
      inside the page immediately before the write (navigation between check and fill)."""
      allowed = saved_origins(meta)
@@ -662,7 +662,7 @@ index 9d9b36af97..ad58166c56 100644
      if not allowed:
          return {"success": False, "error_type": "no_origin",
                  "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
-@@ -771,6 +835,10 @@ def browser_vault_list() -> str:
+@@ -777,6 +841,10 @@ def browser_vault_list() -> str:
          for meta in metas:
              entry = {"handle": meta.id, "backend": backend.name, "label": meta.label, "kind": meta.kind,
                       "origin": meta.origin, "available": meta.kind == "login" or bool(meta.origin)}
@@ -673,7 +673,7 @@ index 9d9b36af97..ad58166c56 100644
              if len(meta.allowed_origins) > 1:
                  entry["allowed_origins"] = list(meta.allowed_origins)
              if meta.has_otp or backend.needs_unlock:
-@@ -1035,6 +1103,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
+@@ -1041,6 +1109,9 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
      socket and never enters the conversation. A saved login's code is only minted on its saved origin(s)."""
      effective_task_id = task_id or "default"
      backend, meta = _saved_login(handle)
@@ -683,7 +683,7 @@ index 9d9b36af97..ad58166c56 100644
      if meta is not None:
          page = _bound_page_origin(effective_task_id, meta, "otp")
          if isinstance(page, dict):
-@@ -1162,23 +1233,32 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1168,23 +1239,32 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
      page = _bound_page_origin(effective_task_id, meta, meta.kind)
      if isinstance(page, dict):
          return json.dumps(page)
@@ -721,7 +721,7 @@ index 9d9b36af97..ad58166c56 100644
  
      with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
          refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
-@@ -1187,7 +1267,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1193,7 +1273,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
          with _stamps_removed(effective_task_id, nonce):
              return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
@@ -730,7 +730,7 @@ index 9d9b36af97..ad58166c56 100644
  
  
  def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
-@@ -1868,22 +1948,89 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+@@ -1864,22 +1944,89 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
              "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
  
  
@@ -828,7 +828,7 @@ index 9d9b36af97..ad58166c56 100644
  # ---------------------------------------------------------------------------
  # Schemas + registration
  # ---------------------------------------------------------------------------
-@@ -1894,9 +2041,9 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+@@ -1890,9 +2037,9 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
          "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never "
          "enter the conversation. "
          "Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear "

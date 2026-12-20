@@ -34,11 +34,13 @@ Tests: tests/hermes_cli/test_chat_upload_1g.py (new); updated
 test_web_server_surface.py (upload route on every surface) and
 test_webapp_uploads.py (read-back cap is the data-URL cap).
 
+v1.0.8 port: rewritten in tui_gateway/prompt_attachments.py: upstream opens the source before staging (EPERM falls back to the data URL) and reads a capped file into memory; the capped streaming copy now runs on that open handle.
+
 diff --git a/hermes_cli/web_routers/files.py b/hermes_cli/web_routers/files.py
-index bb1941641b..c39a584123 100644
+index 4d57b9c421..3bdfac1689 100644
 --- a/hermes_cli/web_routers/files.py
 +++ b/hermes_cli/web_routers/files.py
-@@ -1135,12 +1135,12 @@ async def stream_upload_to_path(
+@@ -1202,12 +1202,12 @@ async def stream_upload_to_path(
      """Stream a multipart upload to ``target`` in chunks; returns bytes written.
  
      Writes a sibling temp file first so a partial/aborted upload never clobbers
@@ -53,7 +55,7 @@ index bb1941641b..c39a584123 100644
      tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent))
      tmp_path = Path(tmp_name)
      total = 0
-@@ -1152,7 +1152,7 @@ async def stream_upload_to_path(
+@@ -1219,7 +1219,7 @@ async def stream_upload_to_path(
                  if not chunk:
                      break
                  total += len(chunk)
@@ -63,7 +65,7 @@ index bb1941641b..c39a584123 100644
                  # Only the read stays on the event loop, so an abort still reaches the cleanup below.
                  await asyncio.to_thread(out.write, chunk)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 4f05f5c1d1..aa14f389a2 100644
+index e652b9ce39..a178254590 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
 @@ -37,7 +37,7 @@ PROJECT_ROOT = Path(project_root_str())
@@ -75,7 +77,7 @@ index 4f05f5c1d1..aa14f389a2 100644
  from hermes_cli.config import load_config
  from hermes_cli.version_info import get_version_info
  
-@@ -684,7 +684,11 @@ elif _GATEWAY_HEALTH_TIMEOUT > _GATEWAY_HEALTH_TIMEOUT_MAX:
+@@ -703,7 +703,11 @@ elif _GATEWAY_HEALTH_TIMEOUT > _GATEWAY_HEALTH_TIMEOUT_MAX:
  
  
  _MANAGED_FILE_MAX_BYTES = 100 * 1024 * 1024
@@ -88,9 +90,9 @@ index 4f05f5c1d1..aa14f389a2 100644
  # Multipart uploads stream to a temp file in fixed chunks and rename into
  # place: constant memory, no base64 inflation, no proxy body-size 502s (NS-501).
  _UPLOAD_CHUNK_BYTES = 1024 * 1024
-@@ -845,7 +849,11 @@ from hermes_cli.web_server_surface import private_launch, route_on as _route_on
- 
+@@ -865,7 +869,11 @@ from hermes_cli.web_server_surface import private_launch, route_on as _route_on
  app.include_router(_files_routes.router)
+ app.include_router(_report_export_routes.router)
  # The Webapp's routes exist only on the surfaces whose policy names them (404 elsewhere).
 -app.include_router(_upload_routes.router, dependencies=[_Depends(_route_on("browser_files"))])
 +# hyperhermes: the chat upload route on every surface (the standalone dashboard too): Hermes
@@ -102,10 +104,10 @@ index 4f05f5c1d1..aa14f389a2 100644
  app.include_router(_git_routes.router)
  app.include_router(_linear_routes.router)
 diff --git a/hermes_cli/web_upload_limit.py b/hermes_cli/web_upload_limit.py
-index 0e8dcdbae4..967b7e974e 100644
+index c92be87e39..bc94c7bfe3 100644
 --- a/hermes_cli/web_upload_limit.py
 +++ b/hermes_cli/web_upload_limit.py
-@@ -42,7 +42,8 @@ class ChatFileUploadLimitMiddleware:
+@@ -48,7 +48,8 @@ class ChatFileUploadLimitMiddleware:
              path = path[len(root) :]
          body_max = _BODY_MAX_BYTES.get(path)
          if (scope["type"] != "http" or scope["method"] != "POST" or body_max is None
@@ -116,10 +118,10 @@ index 0e8dcdbae4..967b7e974e 100644
              return
  
 diff --git a/hermes_constants.py b/hermes_constants.py
-index 6440f9a8d3..ecd80e0e80 100644
+index 437fd47a75..5d351cb974 100644
 --- a/hermes_constants.py
 +++ b/hermes_constants.py
-@@ -22,11 +22,13 @@ _profile_fallback_warned: bool = False
+@@ -23,11 +23,13 @@ _profile_fallback_warned: bool = False
  INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
  DEFAULT_INDICATOR_STYLE: str = "kaomoji"
  
@@ -336,7 +338,7 @@ index 0c2a481ff3..fe5e51244c 100644
  
  def test_the_webapp_serves_web_access_and_the_browser_file_routes(monkeypatch):
 diff --git a/tests/hermes_cli/test_webapp_uploads.py b/tests/hermes_cli/test_webapp_uploads.py
-index b1d833998c..a8cbc0406d 100644
+index 325959fcb6..5643ac0e6c 100644
 --- a/tests/hermes_cli/test_webapp_uploads.py
 +++ b/tests/hermes_cli/test_webapp_uploads.py
 @@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
@@ -360,10 +362,10 @@ index b1d833998c..a8cbc0406d 100644
          upload = client.post(
              "/api/chat/file-upload",
 diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
-index 9f85fc4f41..93b7ae4d66 100644
+index ef876df87d..51d0732f55 100644
 --- a/tui_gateway/methods_prompt.py
 +++ b/tui_gateway/methods_prompt.py
-@@ -1164,11 +1164,22 @@ def _(rid, params: dict) -> dict:
+@@ -1251,11 +1251,22 @@ def _(rid, params: dict) -> dict:
          return err
      raw, data_url, name = (
          str(params.get(k, "") or "").strip() for k in ("path", "data_url", "name"))
@@ -390,36 +392,37 @@ index 9f85fc4f41..93b7ae4d66 100644
          return _ok(rid, {
              "attached": True, "name": stored_path.name, "path": str(stored_path),
 diff --git a/tui_gateway/prompt_attachments.py b/tui_gateway/prompt_attachments.py
-index b43006ae5e..df08cea28f 100644
+index 0dce427cdc..191282b7cf 100644
 --- a/tui_gateway/prompt_attachments.py
 +++ b/tui_gateway/prompt_attachments.py
-@@ -304,8 +304,9 @@ def _stage_session_file_attachment(
-     if resolved is not None:
-         if _referenced_in_place(session, resolved, workspace, staged=staged):
-             return resolved, False
--        # Without a cap the copy below streams the file, so its size never reaches memory.
--        payload = None if max_bytes is None else _read_attachment_bytes(resolved, max_bytes)
-+        # The copy below streams the file (capped at max_bytes as it goes), so its size never
-+        # reaches memory: a browser upload may be up to 1 GiB (hyperhermes).
-+        payload = None
-         filename = resolved.name
-     else:
-         if not data_url:
-@@ -344,9 +345,15 @@ def _stage_session_file_attachment(
-     try:
-         with upload:
-             if payload is None:
--                import shutil as _shutil
-                 with resolved.open("rb") as source:
--                    _shutil.copyfileobj(source, upload, 1024 * 1024)
+@@ -344,10 +344,9 @@ def _stage_session_file_attachment(
+                 with resolved.open("rb"):
+                     pass
+                 return resolved, False
+-            if max_bytes is None:
+-                source_handle = resolved.open("rb")
+-            else:
+-                payload = _read_attachment_bytes(resolved, max_bytes)
++            # The copy below streams the file (capped at max_bytes as it goes), so its size never
++            # reaches memory: a browser upload may be up to 1 GiB (hyperhermes).
++            source_handle = resolved.open("rb")
+             filename = resolved.name
+         except PermissionError as exc:
+             if not data_url:
+@@ -382,8 +381,14 @@ def _stage_session_file_attachment(
+         try:
+             with upload:
+                 if source_handle is not None:
+-                    import shutil as _shutil
+-                    _shutil.copyfileobj(source_handle, upload, 1024 * 1024)
 +                    copied = 0
-+                    while chunk := source.read(1024 * 1024):
++                    while chunk := source_handle.read(1024 * 1024):
 +                        copied += len(chunk)
 +                        # Bound the actual bytes, not just stat(): the source can grow meanwhile.
 +                        if max_bytes is not None and copied > max_bytes:
 +                            raise ValueError(_too_large(
-+                                "attachment", os.fstat(source.fileno()).st_size, max_bytes))
++                                "attachment", os.fstat(source_handle.fileno()).st_size, max_bytes))
 +                        upload.write(chunk)
-             else:
-                 upload.write(payload)
-     except Exception:
+                 elif payload is not None:
+                     upload.write(payload)
+         except Exception:

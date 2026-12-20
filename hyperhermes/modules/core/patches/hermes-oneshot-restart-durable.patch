@@ -73,10 +73,10 @@ Apply after hermes-restart-durability-v1.patch (uses its restart_drop.py;
 its config default sits next to agent.restart_auto_continue); otherwise
 order-free.
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
-index c6169367..e4b4fcf4 100644
+index 613f8f99d5..b2e6356eee 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -1219,6 +1219,15 @@ class AuthorityConnection:
+@@ -1333,6 +1333,15 @@ class AuthorityConnection:
              if live is None or set(live.subscribers) != {subscription}:
                  return
              handle = self.authority._handle(ref)
@@ -93,10 +93,10 @@ index c6169367..e4b4fcf4 100644
                  await self.interrupt(ref, {'execution_generation': handle.execution_generation})
                  logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index a226172b..40531e65 100644
+index dd6694fcfe..1d2e7720ed 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -116,6 +116,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -111,6 +111,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # effect: inspect state before retrying). Off = upstream: "send your message again", and a
          # lost turn pauses its session until /discard (gateway/restart_auto_continue.py).
          "restart_auto_continue": False,
@@ -109,10 +109,10 @@ index a226172b..40531e65 100644
          # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
          # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
 diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
-index 0475baaf..f117a0fb 100644
+index 06b36cd043..a93c0cc0ee 100644
 --- a/hermes_cli/gateway_agent.py
 +++ b/hermes_cli/gateway_agent.py
-@@ -103,6 +103,11 @@ class _Turn:
+@@ -165,6 +165,11 @@ class _Turn:
          self.reasoned = False
  
  
@@ -124,7 +124,7 @@ index 0475baaf..f117a0fb 100644
  class GatewayAgent:
      """Gateway-backed stand-in for ``run_agent.AIAgent`` (constructed at the same call site)."""
  
-@@ -819,6 +824,7 @@ class GatewayAgent:
+@@ -907,6 +912,7 @@ class GatewayAgent:
          else:
              self._drain_stale()
              self._taken_turn_route = None
@@ -132,7 +132,7 @@ index 0475baaf..f117a0fb 100644
              try:
                  # Inside the try: staging an image is a gateway call, and its failure is a failed turn.
                  # Building the params consumes a ``/model --once`` pick (``_take_turn_route``).
-@@ -829,14 +835,28 @@ class GatewayAgent:
+@@ -917,16 +923,30 @@ class GatewayAgent:
                  if self._stop(turn)():
                      raise CallStopped("prompt.submit")
                  self._state().mark_own(params["submission_id"])
@@ -147,6 +147,8 @@ index 0475baaf..f117a0fb 100644
              except CallStopped:  # main moved on (a later turn, /new, Ctrl-C's bound) before the submit
                  self._give_back_turn_route()  # nothing was sent: the pick is still owed
                  return self._failed(history, user_message, "Stopped before the prompt was sent; nothing was sent.")
+             except ClipRefused as exc:  # an attached clip _stage_clip refused to read; nothing was sent
+                 return self._unadmitted(history, user_message, f"{exc}; nothing was sent.")
              except GatewayRPCError as exc:
 +                follower = self._restart_follower(turn, history, user_message, params, stream_callback) \
 +                    if str(exc) in ("runtime_draining", "runtime_retired") and params is not None else None
@@ -162,7 +164,7 @@ index 0475baaf..f117a0fb 100644
                  if busy:
                      # Nothing was admitted: the resend carries the pick (the CLI keeps its restore).
                      self._give_back_turn_route()
-@@ -844,7 +864,15 @@ class GatewayAgent:
+@@ -934,7 +954,15 @@ class GatewayAgent:
                                      failure_reason="session_busy" if busy else None, retryable=busy)
              except GatewayClientError as exc:
                  if str(exc) == NOT_SENT:
@@ -178,7 +180,7 @@ index 0475baaf..f117a0fb 100644
                  return self._failed(history, user_message, str(exc), failure_reason="gateway_connection")
              if (receipt or {}).get("voice_stopped") is True:
                  return self._voice_stopped(history)
-@@ -860,15 +888,37 @@ class GatewayAgent:
+@@ -950,15 +978,37 @@ class GatewayAgent:
              if self._owns(turn):
                  self._generation_done()
          if isinstance(outcome, Exception) and self._owns(turn):
@@ -217,19 +219,19 @@ index 0475baaf..f117a0fb 100644
          """Frames left from an earlier turn of this viewer (a late settlement) are not this turn's. A
          ``/queue`` admission's start among them is remembered: that turn is painted after this one."""
 diff --git a/hermes_cli/gateway_chat_view.py b/hermes_cli/gateway_chat_view.py
-index ada33697..c056181f 100644
+index 0b3cd1c904..3349084f05 100644
 --- a/hermes_cli/gateway_chat_view.py
 +++ b/hermes_cli/gateway_chat_view.py
-@@ -358,7 +358,7 @@ class GatewayChatView:
+@@ -367,7 +367,7 @@ class GatewayChatView:
      async def submit(self, text):
          self.mutations.retire(self.session_id)
          sid, gaps = self.session_id, self.gaps
 -        receipt = await self.client.rpc("prompt.submit", session_id=self.session_id,
 +        receipt = await _submit_retrying(self.client, session_id=self.session_id,
                                          input_id=uuid.uuid4().hex, text=text,
-                                         **({"finite": True} if self.finite else {}),
+                                         **({"finite": True} if self.finite else cli_reply_surface(self.client)),
                                          **({"unattended": True} if self.finite and self.unattended else {}),
-@@ -704,6 +704,23 @@ class GatewayChatView:
+@@ -719,6 +719,23 @@ class GatewayChatView:
                  self._close_resume_store()
  
  
@@ -255,7 +257,7 @@ index ada33697..c056181f 100644
      EOFError, which then could not tell the user's quit from the input going away."""
 diff --git a/hermes_cli/oneshot_restart_wait.py b/hermes_cli/oneshot_restart_wait.py
 new file mode 100644
-index 00000000..6176d4cb
+index 0000000000..6176d4cb0f
 --- /dev/null
 +++ b/hermes_cli/oneshot_restart_wait.py
 @@ -0,0 +1,355 @@
@@ -616,7 +618,7 @@ index 00000000..6176d4cb
 +
 diff --git a/tests/hermes_cli/test_oneshot_restart_durable.py b/tests/hermes_cli/test_oneshot_restart_durable.py
 new file mode 100644
-index 00000000..73464eee
+index 0000000000..73464eee65
 --- /dev/null
 +++ b/tests/hermes_cli/test_oneshot_restart_durable.py
 @@ -0,0 +1,414 @@

@@ -31,8 +31,10 @@ Detection: a floating label (a <label> after the input, inside wrappers holding 
 characters) counts as the control's label, its phone/promo/ID words vetoing it like a real label's; the
 not-a-card words gain ID card, national ID, citizen, tax, VAT.
 
+v1.0.8 port: rebased: v1.0.8's _typing_channel returns only the supervisor and None when a page backend owns the page, which is the guard this patch added; that hunk is dropped.
+
 diff --git a/agent/vault_login_classifier.py b/agent/vault_login_classifier.py
-index 2d15a8df..fc31f7db 100644
+index 2d15a8df57..fc31f7db24 100644
 --- a/agent/vault_login_classifier.py
 +++ b/agent/vault_login_classifier.py
 @@ -90,6 +90,8 @@ class LoginControl:
@@ -139,7 +141,7 @@ index 2d15a8df..fc31f7db 100644
 +  return { __proto__: null, landed, reverted, missing, held };
  })()"""
 diff --git a/tests/agent/test_vault_fill_scripts.py b/tests/agent/test_vault_fill_scripts.py
-index 641f884f..a30f1282 100644
+index 641f884fa7..a30f12821e 100644
 --- a/tests/agent/test_vault_fill_scripts.py
 +++ b/tests/agent/test_vault_fill_scripts.py
 @@ -213,7 +213,7 @@ class TestReadBack:
@@ -206,7 +208,7 @@ index 641f884f..a30f1282 100644
      @pytest.mark.parametrize("page", _ANSWERING_PAGES)
      @pytest.mark.parametrize("script", sorted(_OWN_VERDICTS))
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index c160aeb3..80878b8a 100644
+index c160aeb3de..80878b8a30 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
 @@ -965,7 +965,9 @@ class TestBrowserVaultTools:
@@ -232,7 +234,7 @@ index c160aeb3..80878b8a 100644
  
      def test_without_a_key_the_user_is_asked_and_split_boxes_get_one_digit_each(self, store):
 diff --git a/tests/tools/test_vault_card_fields_generic.py b/tests/tools/test_vault_card_fields_generic.py
-index 2acdce8b..b92ba01f 100644
+index 2acdce8b55..b92ba01f36 100644
 --- a/tests/tools/test_vault_card_fields_generic.py
 +++ b/tests/tools/test_vault_card_fields_generic.py
 @@ -483,20 +483,23 @@ def test_enter_code_finds_a_code_box_by_its_nearby_text():
@@ -334,7 +336,7 @@ index 2acdce8b..b92ba01f 100644
 +    assert all(w[0] != "fake" for w in writes) and "widget.test" not in prompts[0][1]
 diff --git a/tests/tools/test_vault_fill_write_ladder.py b/tests/tools/test_vault_fill_write_ladder.py
 new file mode 100644
-index 00000000..59af5131
+index 0000000000..59af51312a
 --- /dev/null
 +++ b/tests/tools/test_vault_fill_write_ladder.py
 @@ -0,0 +1,253 @@
@@ -592,10 +594,10 @@ index 00000000..59af5131
 +    assert out.returncode == 0, out.stderr
 +    assert json.loads(out.stdout) == ["Card Number", ""]
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 32381ffc..eb4dce3e 100644
+index 9e2531ec34..3ec53fa97f 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -1232,8 +1232,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1238,8 +1238,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
      The identifier is typed as trusted browser input: a normal input tool writes the value into
      the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
      password goes by the guarded JS write on its stamped control (never a keystroke, which lands
@@ -608,7 +610,7 @@ index 32381ffc..eb4dce3e 100644
      Pass ``with_identifier=False`` to write the password only.
      The password is resolved server-side and never enters a result; the result reports only
      counts and metadata.
-@@ -1706,6 +1708,257 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1705,6 +1707,257 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      return {"success": True, "landed": landed}
  
  
@@ -866,7 +868,7 @@ index 32381ffc..eb4dce3e 100644
  def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
                    targets: Optional[list[dict[str, str]]] = None
                    ) -> tuple[list[dict[str, Any]], list[Any], dict[int, str], list[Any]] | dict[str, Any]:
-@@ -1796,20 +2049,45 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+@@ -1795,20 +2048,45 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
          return (c.get("where") == "page" or c.get("where") in PAYMENT_FRAME_ORIGINS or c.get("where") == where
                  or (where != "page" and where not in PAYMENT_FRAME_ORIGINS))
  
@@ -916,7 +918,7 @@ index 32381ffc..eb4dce3e 100644
      bad = [r for r in target_reports if r.get("status") != "ok"]
      oks = [(r.get("token"), r.get("where")) for r in target_reports if r.get("status") == "ok"]
      dupes = sorted({tok for tok, _ in oks if [t for t, _ in oks].count(tok) > 1})
-@@ -1823,10 +2101,10 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+@@ -1822,10 +2100,10 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
                            "be a CSS selector (or a snapshot ref) matching exactly one visible, enabled text input "
                            "(a <select> only for exp_month/exp_year) on the page or in a frame embedded directly "
                            "in it (give that frame's origin as frame), look like a card field (not a search, notes, contact, address "
@@ -931,7 +933,7 @@ index 32381ffc..eb4dce3e 100644
      frame_controls = [control for *_, controls in frame_targets for control in controls]
      if kind == "payment" and not any(control.token in ("cc-number", "cc-number-part")
                                       for control in classified + frame_controls):
-@@ -1848,7 +2126,13 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
+@@ -1847,7 +2125,13 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = "",
          return out
      if not classified and not frame_targets:
          return {"success": False, "error": f"No {kind} form fields were found on the current page."}
@@ -946,7 +948,7 @@ index 32381ffc..eb4dce3e 100644
  
  
  # The model-facing field names of a fill's ``fields`` and the autocomplete tokens they stand for.
-@@ -2165,6 +2449,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -2164,6 +2448,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      if isinstance(inspected, dict):
          return json.dumps(inspected)
      raw_controls, classified, type_by_index, frame_targets = inspected
@@ -954,10 +956,10 @@ index 32381ffc..eb4dce3e 100644
      if consented_frames is not None and set(_receiving_frames(classified, frame_targets)) - set(consented_frames):
          return json.dumps({"success": False, "error_type": "frames_changed",
                             "error": ("The checkout's payment processor frames changed after you confirmed. Nothing "
-@@ -2227,30 +2512,46 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
-     # inspection stamped (no plugin page backend in front of it).
-     trusted = (bool(callable(insert_text)) and page_backend is None
-                and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
+@@ -2223,30 +2508,46 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+     # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
+     supervisor = _typing_channel(effective_task_id)
+     trusted = supervisor is not None and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True
 -    # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
 +    # Only a login's identifier is typed over CDP: Input.insertText lands wherever focus is when the browser
      # processes it, and a frame inside a closed shadow root (which no page script can see) can take
@@ -1009,7 +1011,7 @@ index 32381ffc..eb4dce3e 100644
  
      landed = 0
      if fills:
-@@ -2274,8 +2575,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -2270,8 +2571,10 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      if meta.kind != "login":
          # which controls were targeted, never the values
          out["fields"] = sorted({f["token"] for f in fills} | {f["token"] for *_, sel in frame_fills for f in sel})
@@ -1021,7 +1023,7 @@ index 32381ffc..eb4dce3e 100644
          if frame_fills:
              out["frames"] = sorted({frame_origin for _, frame_origin, _, _ in frame_fills})
      return json.dumps(out)
-@@ -2419,7 +2722,10 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+@@ -2415,7 +2718,10 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
          "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
          "payment_declined. A card fill that finds no card field (no_payment_fields) lists the inputs it saw: "
          "if you can tell which take the card, call fill again with fields={number, expiry or exp_month/exp_year, "
@@ -1033,7 +1035,7 @@ index 32381ffc..eb4dce3e 100644
      ),
      "parameters": {
          "type": "object",
-@@ -2433,7 +2739,8 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+@@ -2429,7 +2735,8 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
                  "fill of a card only, when the vault did not recognise the card inputs: which input takes what. "
                  "Keys number, expiry (MM/YY in one input), exp_month, exp_year, cvc, name; each a CSS selector, a "
                  "snapshot ref like @e12, or {selector, frame} with frame the origin of the iframe holding it. "

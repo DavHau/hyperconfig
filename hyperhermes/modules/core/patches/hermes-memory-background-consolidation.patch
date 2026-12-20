@@ -50,10 +50,10 @@ hyperhermes calls it from the agent unit's preStart
 Tests: tests/tools/test_memory_background_consolidation.py.
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 9217703a0d..7526b1c4e1 100644
+index 52e4e4cc1b..bf996674c1 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1264,6 +1264,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1258,6 +1258,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # true = foreground writes prompt inline; background writes are staged (/memory
          # pending|approve <id>|reject <id>). To disable memory: memory_enabled.
          "write_approval": False,

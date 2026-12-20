@@ -239,6 +239,9 @@ in
               # key only) instead of "No browser session" and a fresh tab that
               # lost the page's state (an open dialog, a filled form).
               camofox.adopt_existing_tab = lib.mkDefault true;
+              # camofox plugin 1.2.x: true would send vault secrets over plain
+              # HTTP to any host; managed off so an agent cannot set it.
+              camofox.allow_insecure_transport = false;
               # Tab creation, which carries the first navigation, may take its
               # route budget (60 s with the challenge wait) before it answers.
               command_timeout = lib.mkDefault 65;

@@ -29,10 +29,10 @@ user manager answers `show` for a unit it does not have with defaults
 cgroup (no /user.slice/) now asks the system manager first.
 
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index 01f9b41..73aba66 100644
+index 2f7e3c261f..2bca17d6aa 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -277,6 +277,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
+@@ -280,6 +280,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
              # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
              # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
              runner._stop_requested_by_signal = True
@@ -52,10 +52,10 @@ index 01f9b41..73aba66 100644
          # (terminal_backends/process_registry_restart.py begin_host_shutdown).
          def _restart_safe_flag() -> None:
 diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
-index 7611f5b..c61bcd2 100644
+index 0862dab9b2..79e95b955b 100644
 --- a/gateway/run_shutdown.py
 +++ b/gateway/run_shutdown.py
-@@ -2118,8 +2118,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+@@ -1997,8 +1997,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
              timeout = effective_stop_drain_timeout(self)
              if timeout < self._restart_drain_timeout:
                  logger.warning(
@@ -67,7 +67,7 @@ index 7611f5b..c61bcd2 100644
                  )
              await GatewayRunner._stop_drain_active_work(self, timeout, ctx)
 diff --git a/gateway/shutdown_forensics.py b/gateway/shutdown_forensics.py
-index 2946f04..8ca66e6 100644
+index 2946f04c39..8ca66e6947 100644
 --- a/gateway/shutdown_forensics.py
 +++ b/gateway/shutdown_forensics.py
 @@ -216,13 +216,18 @@ def check_systemd_timing_alignment(
@@ -106,7 +106,7 @@ index 2946f04..8ca66e6 100644
                  ["systemctl", *flag, "show", unit_name, "--property=TimeoutStopUSec"],
 diff --git a/gateway/system_shutdown.py b/gateway/system_shutdown.py
 new file mode 100644
-index 0000000..ccb7f50
+index 0000000000..ccb7f50268
 --- /dev/null
 +++ b/gateway/system_shutdown.py
 @@ -0,0 +1,47 @@
@@ -158,10 +158,10 @@ index 0000000..ccb7f50
 +        return None
 +    return max(MIN_BUDGET_S, budget)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 0fa0c5c..e89cfac 100644
+index 282887222c..d0fd88f4b3 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1254,12 +1254,22 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+@@ -1274,12 +1274,22 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
          if not busy:
              return original(sig, frame)
          draining.set()
@@ -186,7 +186,7 @@ index 0fa0c5c..e89cfac 100644
              idle_since = None
              while time.monotonic() < deadline:
                  try:
-@@ -1274,7 +1284,7 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+@@ -1294,7 +1304,7 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
                      break
                  time.sleep(0.2)
              else:
@@ -197,7 +197,7 @@ index 0fa0c5c..e89cfac 100644
          threading.Thread(target=wait, name="hermes-shutdown-drain", daemon=True).start()
 diff --git a/tests/gateway/test_system_shutdown_budget.py b/tests/gateway/test_system_shutdown_budget.py
 new file mode 100644
-index 0000000..2a2cfd3
+index 0000000000..2a2cfd3bb3
 --- /dev/null
 +++ b/tests/gateway/test_system_shutdown_budget.py
 @@ -0,0 +1,69 @@

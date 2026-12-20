@@ -26,6 +26,7 @@ after the last flush before the session-switch tail),
 use-message-stream/stream-flush.test.tsx.
 
 v1.0.2 port: rebased (v1.0.2 raised the floor 33 -> 40 ms itself; this keeps upstream's note and raises it to 100 ms; the delta-flush test's 'past the floor' time stays STREAM_DELTA_FLUSH_MS + 1. The redesigned shell's loops (portal-shell.css, portal-composer.css voice orb, review-note.css) already key off data-renderer-animations-paused, so they now also sleep while the window is unfocused)
+v1.0.8 port: the code-card glow hunk is obsolete: v1.0.8 moved the infinite glow to an opacity-only ::after (compositor-only, no per-frame paint) and pauses it with data-renderer-animations-paused; the unfocused-pause comment, flush floor and loop pause are kept.
 
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx b/apps/desktop/src/app/session/hooks/use-message-stream/delta-flush.test.tsx
 index 63a441b5c5..eb3d1d448e 100644
@@ -71,10 +72,10 @@ index 63a441b5c5..eb3d1d448e 100644
      expect(cachedText()).toBe('first second third fourth quiet tail')
      act(() => vi.advanceTimersByTime(400))
 diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
-index 344b83e5aa..11abcb651e 100644
+index b95f7675e3..3292a68c95 100644
 --- a/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
 +++ b/apps/desktop/src/app/session/hooks/use-message-stream/index.ts
-@@ -414,11 +414,11 @@ export function useMessageStream({
+@@ -529,11 +529,11 @@ export function useMessageStream({
      // ADAPTIVE: the floor scales with what the last flush actually cost.
      // With several sessions streaming at once (split tiles), one flush carries
      // every stream's commit + markdown re-parse; when that work approaches or
@@ -146,10 +147,10 @@ index 0ff1c2ee25..0bbdb52388 100644
  
    return () => {
 diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
-index 8fbc3fb090..00865ba277 100644
+index fb8516f1e2..0eafc676ca 100644
 --- a/apps/desktop/src/styles.css
 +++ b/apps/desktop/src/styles.css
-@@ -67,8 +67,9 @@
+@@ -76,8 +76,9 @@
    }
  }
  
@@ -161,30 +162,3 @@ index 8fbc3fb090..00865ba277 100644
     wake/pet overlays retain their purpose-built visibility behavior. */
  :root[data-renderer-animations-paused]
    :is(
-@@ -85,11 +86,7 @@
-     .portal-indicator-spin,
-     .portal-indicator-orbit
-   ),
--:root[data-renderer-animations-paused] .arc-border::before,
--:root[data-renderer-animations-paused]
--  [data-slot='aui_assistant-message-content']
--  .aui-md
--  [data-slot='code-card'][data-streaming='true'] {
-+:root[data-renderer-animations-paused] .arc-border::before {
-   animation-play-state: paused !important;
- }
- 
-@@ -2426,9 +2423,10 @@ body.guest-pointer-lock :is(webview, iframe) {
- }
- 
- [data-slot='aui_assistant-message-content'] .aui-md [data-slot='code-card'][data-streaming='true'] {
--  animation:
--    code-card-stream-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both,
--    code-card-stream-glow 1.8s ease-in-out 180ms infinite alternate;
-+  /* No infinite glow: an animated box-shadow repaints the card on the main
-+     thread every frame for the whole stream. The static shadow below keeps
-+     the "streaming" look. */
-+  animation: code-card-stream-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
-   box-shadow:
-     0 0 0 0.0625rem color-mix(in srgb, var(--dt-ring) 10%, transparent),
-     0 0.625rem 1.75rem color-mix(in srgb, var(--dt-ring) 8%, transparent);

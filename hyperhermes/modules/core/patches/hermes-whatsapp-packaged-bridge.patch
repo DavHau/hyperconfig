@@ -25,7 +25,7 @@ The package (hyperhermes modules/core/package.nix) ships the bridge with
 its lockfile's node_modules and that stamp.
 
 diff --git a/gateway/platforms/whatsapp_common.py b/gateway/platforms/whatsapp_common.py
-index 41fd183..f8a327d 100644
+index 41fd183135..f8a327d905 100644
 --- a/gateway/platforms/whatsapp_common.py
 +++ b/gateway/platforms/whatsapp_common.py
 @@ -305,15 +305,41 @@ def locate_whatsapp_bridge_dir(project_root: Optional[Path] = None) -> Path:
@@ -94,7 +94,7 @@ index 41fd183..f8a327d 100644
          # bridge (one without /auth-proof can never pass the adapter's token proof). node_modules is the mirror's
 diff --git a/tests/gateway/test_whatsapp_bridge_dir_nix_package.py b/tests/gateway/test_whatsapp_bridge_dir_nix_package.py
 new file mode 100644
-index 0000000..cf318b8
+index 0000000000..cf318b8768
 --- /dev/null
 +++ b/tests/gateway/test_whatsapp_bridge_dir_nix_package.py
 @@ -0,0 +1,53 @@

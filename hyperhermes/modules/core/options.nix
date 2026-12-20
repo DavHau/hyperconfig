@@ -794,7 +794,7 @@ in
         # stats?" strip, the TUI). Every surface reads consent_state
         # (hermes_cli/observability/shared_metrics_consent.py) from the raw
         # config.yaml: answered once enabled or send is written, but an
-        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 and v1.0.2) is
+        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 to v1.0.8) is
         # asked again; recheck it on a hermes bump. enabled is also the
         # only collection gate (relay_shared_metrics.py, enabled).
         # hermes 1.0 installs the catalog's `default: true` plugins into
@@ -806,6 +806,19 @@ in
         # also stops pm's other on-demand PyPI installs; Nix provides the
         # Python env).
         security.allow_lazy_installs = lib.mkDefault false;
+        # hermes v1.0.4+ applies catalog plugin updates unattended unless
+        # plugins.auto_apply is false (unset meant off up to v1.0.2,
+        # hermes_cli/plugins_cadence.py auto_apply_enabled). Every plugin
+        # here is a store copy its Nix module pins (camofox, zulip,
+        # vault-request, ...): a hermes bump re-pins them, never the agent.
+        plugins.auto_apply = lib.mkDefault false;
+        # v1.0.8 raised goals.max_turns (a /goal's continuation turns) from
+        # 20 to 250: kept at 20, a runaway goal costs 12x less.
+        goals.max_turns = lib.mkDefault 20;
+        # v1.0.8's prompt suggestions (display.prompt_suggestions, on by
+        # default): one extra request on the session's model after every
+        # turn, for composer ghost text; off.
+        display.prompt_suggestions = lib.mkDefault false;
 
         telemetry.shared_metrics = {
           enabled = lib.mkDefault false;

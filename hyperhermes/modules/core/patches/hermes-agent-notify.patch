@@ -30,19 +30,13 @@ reachable only over the dashboard's /api/ws with an owner login.
   such a message carries none of the user's authority.
 - hermes_cli/web_server.py: start the listener after the bind.
 
+v1.0.8 port: rebased (not upstream): prompt_builder.py already imports re.
+
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index fed7a8c6ae..df5d9b6602 100644
+index 3d28473bec..b63d76d6e8 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
-@@ -9,6 +9,7 @@ import json
- import logging
- import os
- import queue
-+import re
- import sys
- import threading
- from collections import OrderedDict
-@@ -571,11 +572,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
+@@ -573,11 +573,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
  CONTROL_FRAME_OPENERS = (
      "/?OUT-OF-BAND USER MESSAGE", "CONTEXT COMPACTION", "CONTEXT SUMMARY]", "PRIOR CONTEXT", "Runtime note:",
      "System note:", "System:", "SYSTEM]", "IMPORTANT:", "Planning state preserved", "ASYNC DELEGATION",
@@ -100,7 +94,7 @@ index fed7a8c6ae..df5d9b6602 100644
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 4ae2d3a516..0bd8759850 100644
+index 06d5a3d61b..45f37a7ba0 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
 @@ -23,7 +23,7 @@ from agent.prompt_builder import (
@@ -112,7 +106,7 @@ index 4ae2d3a516..0bd8759850 100644
      TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
  )
  from agent import prompt_builder as _pb
-@@ -601,6 +601,7 @@ def _guidance_parts(agent: Any) -> list[str]:
+@@ -635,6 +635,7 @@ def _guidance_parts(agent: Any) -> list[str]:
      from agent.oneshot_footprint import agent_is_oneshot
      if getattr(agent, "platform", None) != "cron" and not agent_is_oneshot(agent):
          parts.append(STEER_CHANNEL_NOTE)
@@ -121,10 +115,10 @@ index 4ae2d3a516..0bd8759850 100644
      # matches the hardcoded model lists; true/false force; a list gives custom
      # model-name substrings.  Execution guidance is an independent gate so
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 19d02513b2..4f05f5c1d1 100644
+index 49ef0560e6..e652b9ce39 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1434,6 +1434,15 @@ def _on_server_started(
+@@ -1454,6 +1454,15 @@ def _on_server_started(
  
      _best_effort("startup auto-continue", _startup_resume)
  

@@ -25,9 +25,8 @@ Redaction: browser_console parses a page result that is JSON, so a field the
 vault filled with an all-digit card number read back came out as an int, past
 redact_output (strings only): numbers now get the same scrub.
 Not upstream (hermes-official-plugins).
-
 diff --git a/camofox_policy.py b/camofox_policy.py
-index eb3270f..21d3fd6 100644
+index c305d23e9f..aa114742bc 100644
 --- a/camofox_policy.py
 +++ b/camofox_policy.py
 @@ -67,6 +67,12 @@ def redact_output(value: Any, *, _depth: int = 0) -> Any:
@@ -44,10 +43,10 @@ index eb3270f..21d3fd6 100644
  
  
 diff --git a/camofox_vault.py b/camofox_vault.py
-index 1b917f9..a0fd674 100644
+index e9f59f9618..0a7ce2b83c 100644
 --- a/camofox_vault.py
 +++ b/camofox_vault.py
-@@ -50,13 +50,58 @@ def make_page_backend():
+@@ -53,14 +53,59 @@ def make_page_backend():
                  raise RuntimeError(client.NO_SESSION_ERROR)
              if secret and not secret_transport_ok(client.get_camofox_url()):
                  raise RuntimeError("vault fills need CAMOFOX_URL on loopback or HTTPS")
@@ -55,11 +54,12 @@ index 1b917f9..a0fd674 100644
 +            # (pkgs/camofox-browser/vault-frames-plugin), which runs it only in an isolated world (it asserts
 +            # that, and refuses otherwise) and does not put it on core's tab:evaluate plugin event. A server
 +            # without the route answers 404: no fill, never the plain route.
-             # proxies=None per scheme: requests would otherwise route through HTTP(S)_PROXY from the
-             # environment, sending the fill script in clear text past the loopback/HTTPS check above.
+             # Empty-string proxies per scheme AND for "all": requests drops None-valued keys after it
+             # merged the environment, so ALL_PROXY would still carry the fill script past the
+             # loopback/HTTPS check above; "" survives the merge and means "no proxy".
 -            resp = client.request("post", client.tab_path(session, "evaluate"), allow_redirects=False,
 +            resp = client.request("post", client.tab_path(session, "vault-evaluate" if secret else "evaluate"),
-+                                  allow_redirects=False, proxies={"http": None, "https": None},
++                                  allow_redirects=False, proxies=NO_PROXIES,
 +                                  json={"expression": expression, "userId": session["user_id"]}).json()
 +            if not isinstance(resp, dict) or "result" not in resp or resp.get("error"):
 +                raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "evaluate failed")
@@ -72,7 +72,7 @@ index 1b917f9..a0fd674 100644
 +            if not session or not session.get("tab_id"):
 +                return []
 +            resp = client.request("post", client.tab_path(session, "vault-frames"), allow_redirects=False,
-                                   proxies={"http": None, "https": None},
+                                   proxies=NO_PROXIES,
 +                                  json={"userId": session["user_id"]}).json()
 +            frames = resp.get("frames") if isinstance(resp, dict) else None
 +            return [{"frame_id": str(f["frameId"]), "url": str(f.get("url") or "")}
@@ -87,7 +87,7 @@ index 1b917f9..a0fd674 100644
 +            if not frame_id.replace("-", "").isalnum():
 +                raise RuntimeError("bad frame id")
 +            resp = client.request("post", client.tab_path(session, f"vault-frames/{frame_id}/evaluate"),
-+                                  allow_redirects=False, proxies={"http": None, "https": None},
++                                  allow_redirects=False, proxies=NO_PROXIES,
                                    json={"expression": expression, "userId": session["user_id"]}).json()
              if not isinstance(resp, dict) or "result" not in resp or resp.get("error"):
                  raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "evaluate failed")
@@ -100,7 +100,7 @@ index 1b917f9..a0fd674 100644
 +            if not session or not session.get("tab_id"):
 +                raise RuntimeError(client.NO_SESSION_ERROR)
 +            resp = client.request("post", client.tab_path(session, "vault-mark"), allow_redirects=False,
-+                                  proxies={"http": None, "https": None},
++                                  proxies=NO_PROXIES,
 +                                  json={"ref": ref, "userId": session["user_id"]}).json()
 +            if not isinstance(resp, dict) or resp.get("error") or not resp.get("selector"):
 +                raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "ref not found")

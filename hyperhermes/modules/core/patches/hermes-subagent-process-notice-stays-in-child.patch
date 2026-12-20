@@ -84,10 +84,10 @@ index 0000000000..315a8b376b
 +def test_opt_in_flag_still_surfaces_child_processes(surface, monkeypatch):
 +    assert _run([CHILD, PARENT], monkeypatch, surface_child=True) == ["proc_child", "proc_parent"]
 diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
-index d5bbb61cd4..ed3ee7ac0d 100644
+index 7002c26ff4..b279fa9b24 100644
 --- a/tui_gateway/session_notifications.py
 +++ b/tui_gateway/session_notifications.py
-@@ -711,6 +711,12 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
+@@ -724,6 +724,12 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
          return True
      if evt_type == "completion" and registry.is_completion_consumed(evt.get("session_id", "")):
          return True

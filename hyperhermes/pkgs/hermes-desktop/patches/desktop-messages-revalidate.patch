@@ -26,12 +26,13 @@ copy). A 304/204 is never gunzipped.
 Tests: electron/json-revalidation.test.ts.
 
 v1.0.2 port: rebased (v1.0.2's desktop client still sends no If-None-Match; v1.0.2's dashboard now tags the session LIST routes (#165247, _conditional_list_response), which this client now revalidates too; the messages route's ETag still comes from core's hermes-dashboard-messages-etag patch. fetchJson keeps v1.0.2's Retry-After on 4xx; OAuth reads keep noteSent; cloud sign-out clears held bodies via the clearLegacyPortalCookies dep of registerHermesCloudIpc, as hermes:cloud:logout moved to hermes-cloud-runtime.ts)
+v1.0.8 port: rebased onto v1.0.8's fetchJson request/response split: If-None-Match on the request, jsonRevalidation.settle in the response handler; a stale 304 re-reads through settle().
 
 diff --git a/apps/desktop/electron/api-transport.ts b/apps/desktop/electron/api-transport.ts
-index fd5b31fd88..8a4faa6cc2 100644
+index d993d3ae35..bfa9a192d0 100644
 --- a/apps/desktop/electron/api-transport.ts
 +++ b/apps/desktop/electron/api-transport.ts
-@@ -309,12 +309,13 @@ function withAcceptEncoding<T extends http.OutgoingHttpHeaders>(headers: T): T {
+@@ -376,12 +376,13 @@ function withAcceptEncoding<T extends http.OutgoingHttpHeaders>(headers: T): T {
    return named ? headers : { ...headers, 'Accept-Encoding': JSON_ACCEPT_ENCODING }
  }
  
@@ -541,10 +542,10 @@ index 0000000000..f73b781ef5
 +/** The process-wide cache fetchJson and the OAuth-session reads share. */
 +export const jsonRevalidation = new JsonRevalidationCache()
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index c2e23c348d..6c6cb52836 100644
+index 241eef0e62..6587a75b0a 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -57,6 +57,7 @@ import {
+@@ -59,6 +59,7 @@ import {
  } from './api-transport'
  import { installAppEntryNavigationGuard } from './app-entry-navigation'
  import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
@@ -552,7 +553,7 @@ index c2e23c348d..6c6cb52836 100644
  import { createAppRelauncher, relaunchApp } from './app-relaunch'
  import {
    appVersionInfo,
-@@ -5093,6 +5094,13 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5027,6 +5028,13 @@ function fetchJson(url, token, options: any = {}) {
    // never reached the server (see shouldRetryRequest) — never double-submit.
    return withRetry(
      async (requestState: any) => {
@@ -566,79 +567,79 @@ index c2e23c348d..6c6cb52836 100644
        // Mint inside each retry: a grant authorizes exactly one HTTP request.
        const nativeHeaders = options.gatewayDescriptor
          ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, HERMES_HOME, options.method || 'GET', options.upload ? undefined : options.body)
-@@ -5133,7 +5141,8 @@ function fetchJson(url, token, options: any = {}) {
-               // the gateway's OAuth gate verifies it via the provider stack with
-               // no cookie involved.
-               ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
--              ...(body ? { 'Content-Length': String(body.length) } : {})
-+              ...(body ? { 'Content-Length': String(body.length) } : {}),
-+              ...(sentTag ? { 'If-None-Match': sentTag } : {})
-             })
-           },
-           res => {
-@@ -5142,10 +5151,27 @@ function fetchJson(url, token, options: any = {}) {
-             bodyStream.on('error', reject)
-             bodyStream.on('data', chunk => chunks.push(chunk))
-             bodyStream.on('end', () => {
--              const text = Buffer.concat(chunks).toString('utf8')
-+              const settled = jsonRevalidation.settle(
-+                options.method,
-+                url,
-+                res.statusCode || 500,
-+                res.headers as any,
-+                Buffer.concat(chunks).toString('utf8'),
-+                sentTag
-+              )
+@@ -5065,7 +5073,8 @@ function fetchJson(url, token, options: any = {}) {
+             // the gateway's OAuth gate verifies it via the provider stack with
+             // no cookie involved.
+             ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
+-            ...(body ? { 'Content-Length': String(body.length) } : {})
++            ...(body ? { 'Content-Length': String(body.length) } : {}),
++            ...(sentTag ? { 'If-None-Match': sentTag } : {})
+           })
+         })
  
--              if ((res.statusCode || 500) >= 400) {
--                const error = httpStatusError(res.statusCode, text, res.statusMessage)
-+              if (!settled) {
-+                // Our tag's 304, its body no longer held: read it again once,
-+                // without a tag (a 304 to that is rejected as a 3xx below).
-+                resolve(fetchJson(url, token, { ...options, revalidate: false }))
+@@ -5081,10 +5090,27 @@ function fetchJson(url, token, options: any = {}) {
+           bodyStream.on('error', fail)
+           bodyStream.on('data', chunk => chunks.push(chunk))
+           bodyStream.on('end', () => {
+-            const text = Buffer.concat(chunks).toString('utf8')
++            const settled = jsonRevalidation.settle(
++              options.method,
++              url,
++              res.statusCode || 500,
++              res.headers as any,
++              Buffer.concat(chunks).toString('utf8'),
++              sentTag
++            )
+ 
+-            if ((res.statusCode || 500) >= 400) {
+-              const error = httpStatusError(res.statusCode, text, res.statusMessage)
++            if (!settled) {
++              // Our tag's 304, its body no longer held: read it again once,
++              // without a tag (a 304 to that is rejected as a 3xx below).
++              settle(fetchJson(url, token, { ...options, revalidate: false }))
 +
-+                return
-+              }
++              return
++            }
 +
-+              const { statusCode, text } = settled
++            const { statusCode, text } = settled
 +
-+              if (statusCode >= 400) {
-+                const error = httpStatusError(statusCode, text, res.statusMessage)
++            if (statusCode >= 400) {
++              const error = httpStatusError(statusCode, text, res.statusMessage)
  
-                 // Rate-limit answers (portal §5 429) say when to come back.
-                 if (res.headers['retry-after']) {
-@@ -5160,8 +5186,8 @@ function fetchJson(url, token, options: any = {}) {
-               // http.request never follows redirects, so any 3xx -- with an HTML
-               // login page, an empty body, whatever -- is the request bouncing
-               // off a proxy or a scheme/slash mismatch, never JSON.
--              if ((res.statusCode ?? 0) >= 300) {
--                reject(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
-+              if (statusCode >= 300) {
-+                reject(htmlResponseError(url, statusCode, res.headers.location))
+               // Rate-limit answers (portal §5 429) say when to come back.
+               if (res.headers['retry-after']) {
+@@ -5099,8 +5125,8 @@ function fetchJson(url, token, options: any = {}) {
+             // http.request never follows redirects, so any 3xx -- with an HTML
+             // login page, an empty body, whatever -- is the request bouncing
+             // off a proxy or a scheme/slash mismatch, never JSON.
+-            if ((res.statusCode ?? 0) >= 300) {
+-              fail(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
++            if (statusCode >= 300) {
++              fail(htmlResponseError(url, statusCode, res.headers.location))
  
-                 return
-               }
-@@ -5180,7 +5206,8 @@ function fetchJson(url, token, options: any = {}) {
-               const contentType = String(res.headers['content-type'] || '')
+               return
+             }
+@@ -5119,7 +5145,8 @@ function fetchJson(url, token, options: any = {}) {
+             const contentType = String(res.headers['content-type'] || '')
  
-               if (looksHtml || contentType.includes('text/html')) {
--                reject(htmlResponseError(url, res.statusCode))
-+                jsonRevalidation.forget(url)
-+                reject(htmlResponseError(url, statusCode))
+             if (looksHtml || contentType.includes('text/html')) {
+-              fail(htmlResponseError(url, res.statusCode))
++              jsonRevalidation.forget(url)
++              fail(htmlResponseError(url, statusCode))
  
-                 return
-               }
-@@ -5188,7 +5215,8 @@ function fetchJson(url, token, options: any = {}) {
-               try {
-                 resolve(JSON.parse(text))
-               } catch {
--                reject(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
-+                jsonRevalidation.forget(url)
-+                reject(new Error(`Invalid JSON from ${url} (status ${statusCode}): ${text.slice(0, 200)}`))
-               }
-             })
-           }
-@@ -7054,7 +7082,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+               return
+             }
+@@ -5127,7 +5154,8 @@ function fetchJson(url, token, options: any = {}) {
+             try {
+               settle(JSON.parse(text))
+             } catch {
+-              fail(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
++              jsonRevalidation.forget(url)
++              fail(new Error(`Invalid JSON from ${url} (status ${statusCode}): ${text.slice(0, 200)}`))
+             }
+           })
+         })
+@@ -6931,7 +6959,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
          url,
          session: sess,
          useSessionCookies: true,
@@ -650,7 +651,7 @@ index c2e23c348d..6c6cb52836 100644
        } as any)
  
        setJsonRequestHeaders(request)
-@@ -7074,6 +7105,16 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+@@ -6951,6 +6982,16 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
        // The recovery deletes from the jar and the mirror this attempt used.
        noteSent(explicit, own)
  
@@ -667,7 +668,7 @@ index c2e23c348d..6c6cb52836 100644
        for (const [name, value] of Object.entries(headerBag)) {
          request.setHeader(name, String(value))
        }
-@@ -7099,7 +7140,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
+@@ -6976,7 +7017,10 @@ function fetchJsonViaOauthSession(url, options: any = {}) {
            clearTimer: (): void => clearTimeout(timer),
            resolve,
            reject,
@@ -679,7 +680,7 @@ index c2e23c348d..6c6cb52836 100644
          })
        })
        request.on('error', error => {
-@@ -13911,6 +13955,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
+@@ -13788,6 +13832,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
    // Tear down owned backends/tunnels and evict per-id metadata (even if the teardown throws): label slugs
    // are recycled, so cached profiles must not follow a re-added connection.
    await stopRegistryConnectionBackends(key).finally(() => evictConnectionCaches(key))
@@ -687,7 +688,7 @@ index c2e23c348d..6c6cb52836 100644
    // Secondary windows must close remote/cloud sockets with no process to stop.
    broadcastConnectionsChanged({ connectionId: key, reason: 'removed' })
    desktopProfilePreferences.connectionRemoved(key)
-@@ -14599,6 +14644,8 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
+@@ -14460,6 +14505,8 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
    // Clear before awaiting cookie I/O: a pending login/refresh cannot restore
    // logout, and a later login must not be erased when cookie clearing settles.
    nativeAccessTokenCoordinator.clearTokens(baseUrl)
@@ -696,7 +697,7 @@ index c2e23c348d..6c6cb52836 100644
    await clearOauthSession(baseUrl)
  
    // Report against the SAME liveness notion the Settings indicator uses
-@@ -14614,7 +14661,12 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
+@@ -14475,7 +14522,12 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
  // silent per-agent token exchange. See the Hermes Cloud helpers above.
  registerHermesCloudIpc(ipcMain, hermesCloud, {
    portalBaseUrl: resolvePortalBaseUrl,

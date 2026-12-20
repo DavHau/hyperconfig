@@ -73,12 +73,13 @@ Generated against v0.23.0 with
 hermes-dashboard-resume-after-restart.patch applied first.
 
 v1.0.2 port: rewritten (mostly upstream: delegation.auto_resume, #154163 #154353 #164016): our re-dispatch-from-goal ledger mechanism (resuming state, _RESUME_META, _resume_remap, begin_shutdown/interrupt_for_shutdown, session_auto_continue re-dispatch, dashboard drain for children) is dropped. Upstream continues a restart-stopped child in its OWN conversation, reports once to the parent, refuses waiting duplicates and lists waiting children, but only the gateway owning gateway.lock runs its scheduler and promises resumes. Kept gap: a legacy dashboard (dashboard.sessions: legacy) that runs its chats in-process becomes a scheduler of its own (tui_gateway/subagent_auto_resume.py): records stamped scheduler=dashboard (each scheduler takes only its own), tick every 15 s per profile home continuing on the parent chat's live agent (reopened server-side when needed), SIGTERM stops units via interrupt_all(resumable=True) so they stay resumable. Also fixes the startup resume's stale tools.async_delegation import.
+v1.0.8 port: partly upstream: the _self_promised hunk (a child that recorded its own promised stop before its owner exited is not 'outcome unknown') is dropped: v1.0.8's continuable_of/boot_notice/reports path covers it (its test test_an_owner_that_exited_before_the_unit_finalized_leaves_a_promised_child_waiting_not_unknown is kept as proof). hold_completions rebased onto _persist_completion's 'dropped' return.
 
 diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
-index a7bcdf0a23..ec8525e1fb 100644
+index 8ec5fd618e..a813b29a82 100644
 --- a/agent/subagents/auto_resume.py
 +++ b/agent/subagents/auto_resume.py
-@@ -117,12 +117,32 @@ def gave_up(record: dict[str, Any]) -> Optional[str]:
+@@ -118,12 +118,32 @@ def gave_up(record: dict[str, Any]) -> Optional[str]:
  
  def _scheduler_runs() -> bool:
      """Whether this process is the gateway serving the bound profile, so its watcher will run the resume (a
@@ -112,7 +113,7 @@ index a7bcdf0a23..ec8525e1fb 100644
  def waiting_text(auto: dict[str, Any]) -> str:
      """``waiting to resume at HH:MM (attempt n of 2)``."""
      when = f"at {_hhmm(auto['at'])}" if auto.get("at") else "once the gateway is back up"
-@@ -220,6 +240,7 @@ def _candidates(now: float, *, owed_only: bool = False) -> list[dict[str, Any]]:
+@@ -228,6 +248,7 @@ def _candidates(now: float, *, owed_only: bool = False) -> list[dict[str, Any]]:
                   "expired": row.state.value == "expired" or (row.expires_at is not None and row.expires_at <= now)}
                  for row in ledger.list_auto_resume_candidates(owed_only=owed_only)]
      return [r for r in (_write(read) or []) if r.get("resume_mode") in (AUTO_AT, AUTO_ON_BOOT)
@@ -121,69 +122,17 @@ index a7bcdf0a23..ec8525e1fb 100644
  
  
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 7f9794e2cc..663b8e747e 100644
+index 41b4b1a568..42c6a5ad78 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -226,6 +226,21 @@ def _recovered_results(task: dict[str, Any], stored: Any, error: str) -> Optiona
-     return [recorded.get(i) or {"task_index": i, "status": "unknown", "summary": None, "error": error} for i in indexes]
- 
- 
-+def _self_promised(ledger, sids: list[str]) -> dict[str, dict[str, Any]]:
-+    """hyperhermes: ``{sid: record}`` of those of *sids* whose stored record promises an automatic resume (and did
-+    not give up)."""
-+    from agent.subagents.resumable import _as_record
-+    out = {}
-+    for sid in sids:
-+        try:
-+            record = _as_record(ledger.get_subagent(subagent_id=sid)) or {}
-+        except Exception:  # health: allow BLE001 -- a read failure leaves the child reported as unknown
-+            continue
-+        if record.get("auto_promised") and not record.get("auto_gave_up"):
-+            out[sid] = record
-+    return out
-+
-+
- def _owner_liveness() -> Optional[Callable[[Any, Any], bool]]:
-     """``alive(owner_pid, owner_started_at)`` over the shared drift-tolerant start-time comparator,
-     or None when the liveness probes cannot be imported."""
-@@ -296,13 +311,29 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
-             diagnostics["resumable_subagent_ids"] = continuable
-             from agent.subagents.auto_resume import boot_notice
-             notice, promised = boot_notice(continuable, records)
-+            # hyperhermes: a child that recorded its own stop with a promised resume before its owner exited (a
-+            # restart that did not wait for the unit to finalize) waits on the scheduler too: not "outcome unknown".
-+            own = _self_promised(ledger, [sid for sid in continuable if sid not in records and sid not in promised])
-+            notice += "".join(f" Subagent {sid} is waiting to resume automatically, on its own conversation and "
-+                              "worktree. Do not re-dispatch it: its result, or one failure if it gives up, will "
-+                              f"arrive here." for sid in own)
-+            promised = [*promised, *own]
-             promised_ids.update(promised)
-+            # Their per-task entries read as waiting, not as an unknown outcome (the goal names the task).
-+            waiting_goals = {str((records.get(sid) or own.get(sid) or {}).get("goal") or "").strip()
-+                             for sid in promised} - {""}
-+            goals = task.get("goals") or []
-+            for r in recovered_results or ():
-+                i = r.get("task_index")
-+                if (r.get("status") == "unknown" and isinstance(i, int) and i < len(goals)
-+                        and str(goals[i]).strip() in waiting_goals):
-+                    r["status"], r["error"] = "waiting_to_resume", "Waiting to resume automatically (see above)."
-             error += notice or (
-                 " Its subagents can be continued on their own conversation and worktree: "
-                 "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
-                 "last tool before re-running side effects.")
-             n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
--            finished = any(r.get("status") != "unknown" for r in recovered_results or ())
-+            finished = any(r.get("status") not in ("unknown", "waiting_to_resume") for r in recovered_results or ())
-             silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
-             diagnostics.update({"waiting_to_resume": promised} if silent else {})
-         event = {
-@@ -1081,11 +1112,20 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
+@@ -1256,12 +1256,21 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
                       "result lost: %s", record.get("delegation_id"), exc)
          return
      evt, result, silent = completion_event(record, result, status)
 +    persisted = False
      try:
-         _persist_completion(evt, result, delivery="delivered" if silent else "pending")
+         if _persist_completion(evt, result, delivery="delivered" if silent else "pending") == "dropped":
+             return
 +        persisted = True
      except Exception as exc:
          logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
@@ -198,7 +147,7 @@ index 7f9794e2cc..663b8e747e 100644
      if silent:
          logger.info("Async delegation %s: every child waits on an automatic resume; no completion delivered",
                      record.get("delegation_id"))
-@@ -1336,6 +1376,17 @@ def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str,
+@@ -1513,6 +1522,17 @@ def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str,
      return count
  
  
@@ -217,7 +166,7 @@ index 7f9794e2cc..663b8e747e 100644
      """Signal every running async delegation to stop (``/stop``, shutdown). Returns how
      many. The child still emits a completion event (status='interrupted') via the
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index d13bf8599d..985c503f7c 100644
+index 2b249c4c00..ff26fedbae 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -250,6 +250,11 @@ def endpoint_identity(provider: Any, base_url: Any) -> tuple[Any, Optional[str]]
@@ -232,7 +181,7 @@ index d13bf8599d..985c503f7c 100644
  def _owner_identity() -> dict[str, Any]:
      from gateway.status import get_process_start_time
      started = get_process_start_time(os.getpid())
-@@ -317,7 +322,9 @@ def record_start(run: Any) -> None:
+@@ -318,7 +323,9 @@ def record_start(run: Any) -> None:
                        # Kept across continues: a tree the child made in an earlier run is still its own.
                        "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
                        # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
@@ -244,10 +193,10 @@ index d13bf8599d..985c503f7c 100644
              # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
              # must not hand its tree to the sweep. Bounded by the same TTL.
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index aa14f389a2..de392f7377 100644
+index a178254590..680042ab6b 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1440,6 +1440,19 @@ def _on_server_started(
+@@ -1460,6 +1460,19 @@ def _on_server_started(
  
          _schedule_startup_auto_continue()
  
@@ -431,10 +380,10 @@ index 0000000000..2b5120f6a1
 +    bg._push_completion_event(record, result, "completed")  # a live process still delivers in-memory
 +    assert persisted == ["pending", "pending"] and q.get_nowait()["delegation_id"] == "deleg-shutdown"
 diff --git a/tests/tools/test_delegate_auto_resume_silent.py b/tests/tools/test_delegate_auto_resume_silent.py
-index 621af57de9..877238e499 100644
+index b9a7b0476c..28621466fe 100644
 --- a/tests/tools/test_delegate_auto_resume_silent.py
 +++ b/tests/tools/test_delegate_auto_resume_silent.py
-@@ -562,3 +562,23 @@ def test_a_failed_start_whose_hand_back_also_failed_still_reports_once_after_the
+@@ -873,3 +873,23 @@ def test_a_failed_start_whose_hand_back_also_failed_still_reports_once_after_the
              tick(_scheduler(parent, dispatched), capacity=3, now=time.time() + 30 * 86400)
      events = _events(unit) + [e for d in dispatched for e in _events(d)]
      assert len(events) == 1 and events[0]["results"][0]["status"] == "failed", (events, _db_rows(parent)[sid])
@@ -459,10 +408,10 @@ index 621af57de9..877238e499 100644
 +    assert _ledger(parent, unit) == ("unknown", "delivered")  # silent: no generic "outcome unknown" wake
 +    assert _events(unit) == []
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 260de60dec..0417d8cd66 100644
+index f377f7c102..10d8248f5e 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
-@@ -192,7 +192,7 @@ def _startup_resume_targets(home) -> list:
+@@ -197,7 +197,7 @@ def _startup_resume_targets(home) -> list:
      if db_path.exists():
          token = set_hermes_home_override(str(home))
          try:

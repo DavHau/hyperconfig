@@ -255,7 +255,7 @@ index 0000000000..1b4ac4549d
 +  })
 +})
 diff --git a/apps/desktop/src/store/layout.ts b/apps/desktop/src/store/layout.ts
-index 3fa3c202ea..abf6450f27 100644
+index 63fdb92074..b5e1369d16 100644
 --- a/apps/desktop/src/store/layout.ts
 +++ b/apps/desktop/src/store/layout.ts
 @@ -50,6 +50,7 @@ export const SIDEBAR_FILTERED_PAGE_SIZE = 300

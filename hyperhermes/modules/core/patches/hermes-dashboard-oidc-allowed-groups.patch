@@ -23,7 +23,7 @@ None, refresh, then re-login). The issuer emits `groups` only for the
  2 files changed, 117 insertions(+), 9 deletions(-)
 
 diff --git a/plugins/dashboard_auth/self_hosted/__init__.py b/plugins/dashboard_auth/self_hosted/__init__.py
-index 20102c3137..e86310bdfc 100644
+index 40f3ba9702..fa7f933949 100644
 --- a/plugins/dashboard_auth/self_hosted/__init__.py
 +++ b/plugins/dashboard_auth/self_hosted/__init__.py
 @@ -5,9 +5,14 @@ endpoints from ``{issuer}/.well-known/openid-configuration``, builds the PKCE (S
@@ -87,7 +87,7 @@ index 20102c3137..e86310bdfc 100644
          # Discovery + JWKS resolve lazily so registration never hits the network
          # (the IDP may be down at boot; fail per-request instead).
          self._discovery: dict[str, Any] | None = None
-@@ -183,7 +200,11 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
+@@ -187,7 +204,11 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
                  "OIDC token response missing id_token — ensure the 'openid' "
                  "scope is configured and the client is allowed to receive an "
                  "ID token."))
@@ -100,7 +100,7 @@ index 20102c3137..e86310bdfc 100644
          # Prefer a freshly-issued RT, else keep the previous (some IDPs don't rotate).
          return self._session(id_token, refresh_token_from(payload, previous_refresh_token), claims)
  
-@@ -263,9 +284,23 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
+@@ -267,9 +288,23 @@ class SelfHostedOIDCProvider(JwtOAuthProvider):
  
      def _verify_id_token(self, id_token: str) -> dict[str, Any]:
          issuer = self._get_discovery()["issuer"]
@@ -125,7 +125,7 @@ index 20102c3137..e86310bdfc 100644
  
      _claims_for = _verify_id_token
  
-@@ -314,7 +349,8 @@ def _settings() -> dict:
+@@ -318,7 +353,8 @@ def _settings() -> dict:
          # Credential: canonical home is the env var / ~/.hermes/.env. Empty ⇒ public client.
          "client_secret": setting("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "client_secret"),
          # Clock-skew tolerance for ID-token exp/nbf/iat (config.yaml only; default 60s, 0 = strict).
@@ -135,7 +135,7 @@ index 20102c3137..e86310bdfc 100644
  
  
  def register(ctx) -> None:
-@@ -325,5 +361,6 @@ def register(ctx) -> None:
+@@ -329,5 +365,6 @@ def register(ctx) -> None:
      if kw is not None:
          logger.info(
              "dashboard-auth-self-hosted: registered provider "
@@ -145,7 +145,7 @@ index 20102c3137..e86310bdfc 100644
 +            kw["issuer"], kw["client_id"], kw["scopes"], bool(kw["client_secret"]), kw["id_token_leeway"],
 +            kw["allowed_groups"])  # never log the secret itself
 diff --git a/tests/plugins/dashboard_auth/test_self_hosted_provider.py b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
-index 653fa9db90..9b83306373 100644
+index d794d67a3d..50a011b707 100644
 --- a/tests/plugins/dashboard_auth/test_self_hosted_provider.py
 +++ b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
 @@ -130,6 +130,7 @@ def _make_provider(
@@ -165,7 +165,7 @@ index 653fa9db90..9b83306373 100644
      p = oidc_plugin.SelfHostedOIDCProvider(**kwargs)
      # Pre-seed discovery so nothing hits the network.
      disco = dict(_DISCOVERY_DOC)
-@@ -740,6 +743,62 @@ class TestVerifySession:
+@@ -758,6 +761,62 @@ class TestVerifySession:
  
  
  
@@ -228,7 +228,7 @@ index 653fa9db90..9b83306373 100644
  # ---------------------------------------------------------------------------
  # Plugin entry point: env + config.yaml precedence
  # ---------------------------------------------------------------------------
-@@ -753,6 +812,7 @@ class TestPluginRegister:
+@@ -771,6 +830,7 @@ class TestPluginRegister:
              "HERMES_DASHBOARD_OIDC_CLIENT_ID",
              "HERMES_DASHBOARD_OIDC_SCOPES",
              "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
@@ -236,7 +236,7 @@ index 653fa9db90..9b83306373 100644
          ):
              monkeypatch.delenv(var, raising=False)
  
-@@ -818,6 +878,16 @@ class TestPluginRegister:
+@@ -836,6 +896,16 @@ class TestPluginRegister:
          ctx.register_dashboard_auth_provider.assert_not_called()
  
  

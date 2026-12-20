@@ -72,10 +72,10 @@ index 3451ec8254..ba4e03c2ba 100644
          out = json.loads(browser_vault_tool.browser_vault_fill(meta.id, task_id="t"))
      assert out["success"] is True and out["filled_fields"] == 2, out
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index ad58166c56..961142c8f7 100644
+index 038f8e476b..c0e78712e4 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -1253,9 +1253,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1259,9 +1259,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          if isinstance(inspected, dict):
              return json.dumps(inspected)
          consented_frames = sorted({t[1] for t in inspected[3]})
@@ -96,7 +96,7 @@ index ad58166c56..961142c8f7 100644
              return json.dumps({"success": False, "error_type": "payment_declined",
                                 "error": (f"The user did not confirm filling this {what}. "
                                           "Nothing was written. Do not retry; ask them instead.")})
-@@ -1948,8 +1956,16 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
+@@ -1944,8 +1952,16 @@ def _login_next(meta: Any, *, identifier_filled: bool) -> str:
              "this handle" + (" (a code will be generated automatically)." if meta.has_otp else "."))
  
  
@@ -114,7 +114,7 @@ index ad58166c56..961142c8f7 100644
      """Human confirmation before a card (or address) is written into a page: a prompt injection that reaches
      a checkout must not be able to spend. Routes through the approval surface of the active session (gateway
      button round-trip or CLI panel); headless sessions cannot confirm and the fill is refused. Names the payment
-@@ -1958,7 +1974,10 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+@@ -1954,7 +1970,10 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
      hyperhermes: a card or address fills on any site, so this prompt is the only gate: it names the exact page
      origin the write is pinned to, the origin the item was saved for when that differs (a hint only), and the
      amount the page shows (best effort, page-controlled, never trusted). One call, one fill: no remember_key,
@@ -126,7 +126,7 @@ index ad58166c56..961142c8f7 100644
      from approval.prompt import request_elicitation_consent
  
      frames = (" Card fields go into the payment processor's frame from " + ", ".join(frame_origins) + "."
-@@ -1978,12 +1997,12 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+@@ -1974,12 +1993,12 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
              f"Give {site} your address? ({_one_line(label)}){tag}",
              f"The agent wants to enter your saved address into a form on {origin}." + hint
              + " Approve only if you want to give this site your address.",

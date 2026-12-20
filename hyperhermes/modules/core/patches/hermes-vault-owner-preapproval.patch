@@ -46,7 +46,7 @@ Change (all agents and profiles):
 
 diff --git a/agent/vault_preapproval.py b/agent/vault_preapproval.py
 new file mode 100644
-index 00000000..09bd3df0
+index 0000000000..09bd3df078
 --- /dev/null
 +++ b/agent/vault_preapproval.py
 @@ -0,0 +1,352 @@
@@ -403,10 +403,10 @@ index 00000000..09bd3df0
 +    by = _safe(rec.get("by") or "root")
 +    return f"confirmed by owner pre-approval {rec.get('id')} (set by {by}: {reason})"
 diff --git a/agent/vault_store.py b/agent/vault_store.py
-index cddad34d..a7096dc2 100644
+index 1123f0ae2c..06e7b1ca3b 100644
 --- a/agent/vault_store.py
 +++ b/agent/vault_store.py
-@@ -827,6 +827,17 @@ class VaultStore:
+@@ -839,6 +839,17 @@ class VaultStore:
                      return self._meta(rec)
          return None
  
@@ -426,7 +426,7 @@ index cddad34d..a7096dc2 100644
          ``resolve_secret``): a fill checks the origin and resolves the secret from the same edit.
 diff --git a/tests/agent/test_vault_owner_preapproval.py b/tests/agent/test_vault_owner_preapproval.py
 new file mode 100644
-index 00000000..db0bdaca
+index 0000000000..db0bdacae2
 --- /dev/null
 +++ b/tests/agent/test_vault_owner_preapproval.py
 @@ -0,0 +1,337 @@
@@ -768,10 +768,10 @@ index 00000000..db0bdaca
 +    src = inspect.getsource(vs)
 +    assert "preapproval_consume" in src and "preapproval_create" not in src and "preapproval_add" not in src
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index eb4dce3e..71e277f0 100644
+index 3ec53fa97f..60593372a1 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -1281,6 +1281,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1287,6 +1287,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          targets = parsed_targets
      consented_frames: Optional[list[str]] = None
      amount = None
@@ -779,7 +779,7 @@ index eb4dce3e..71e277f0 100644
      if meta.kind in ("payment", "address"):
          # Ask only when this page can take the item: a checkout whose card inputs sit in a processor's
          # cross-origin frame would otherwise prompt for a fill that cannot happen. This inspection runs on
-@@ -1301,10 +1302,15 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1307,10 +1308,15 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          if isinstance(inspected, dict):
              return json.dumps(inspected)
          consented_frames = _receiving_frames(inspected[1], inspected[3])
@@ -799,7 +799,7 @@ index eb4dce3e..71e277f0 100644
          what = "payment card" if meta.kind == "payment" else "address"
          if decision == "cancel":
              # Nobody answered in time (approvals.timeout) or the prompt was withdrawn: not a refusal.
-@@ -1321,12 +1327,39 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1327,12 +1333,39 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
      with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
          refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
          if refusal is not None:

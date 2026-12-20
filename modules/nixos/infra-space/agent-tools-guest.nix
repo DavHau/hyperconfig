@@ -137,6 +137,9 @@ in
             browser = {
               cloud_provider = "camofox";
               camofox.managed_persistence = true;
+              # vault secrets never over plain HTTP to a non-loopback host
+              # (camofox plugin 1.2.x allow_insecure_transport)
+              camofox.allow_insecure_transport = false;
               command_timeout = 65;
             };
             plugins = {

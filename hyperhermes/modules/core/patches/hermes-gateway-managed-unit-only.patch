@@ -56,10 +56,10 @@ Applied with fuzz 0 (../package.nix): a moved anchor fails the build.
 v1.0.2 port: rebased: upstream still discovers only hermes-gateway[-<profile>].service units; hooks moved next to run_gateway's new listen/sessions_only guards and start_gateway's _refuse_profile_run_elsewhere.
 
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index cfafc61d91..f9a2d8c6aa 100644
+index 7097be419c..7614a0b4c1 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -956,6 +956,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
+@@ -1038,6 +1038,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
          os,
          threading,
      )
@@ -74,10 +74,10 @@ index cfafc61d91..f9a2d8c6aa 100644
      _start_gateway_own_process_env()
      from hermes_cli.update_proxy_env import restore_user_proxy_env
 diff --git a/hermes_cli/gateway.py b/hermes_cli/gateway.py
-index 54739fcf82..c797661728 100644
+index 6be64339d5..762a4d5a68 100644
 --- a/hermes_cli/gateway.py
 +++ b/hermes_cli/gateway.py
-@@ -4404,6 +4404,11 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
+@@ -4363,6 +4363,11 @@ def run_gateway(verbose: int = 0, quiet: bool = False, replace: bool = False, fo
      kill an existing instance first (avoids systemd restart loops); force: skip the supervised guard;
      idle_exit: a client auto-started this unsupervised gateway, so it exits once idle
      (``gateway.unmanaged_idle_exit_seconds``); sessions_only: no bots, no cron ticker (gateway.run_sessions_only)."""
@@ -266,10 +266,10 @@ index 0000000000..e768225719
 +            return self._state
 +        return None
 diff --git a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
-index 5610712b83..10e67d9275 100644
+index 9db3197315..b16630c12b 100644
 --- a/hermes_cli/gateway_runtime.py
 +++ b/hermes_cli/gateway_runtime.py
-@@ -500,6 +500,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
+@@ -555,6 +555,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
          start_existing_gateway_service,
      )
      from hermes_constants import get_default_hermes_root, get_process_hermes_home
@@ -277,15 +277,15 @@ index 5610712b83..10e67d9275 100644
  
      from hermes_cli.gateway_launchd_runtime import GatewayJob
      from hermes_cli.gateway_runtime_progress import StartRunway
-@@ -516,6 +517,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
+@@ -571,6 +572,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
      retiring = False
-     replaced: set[Path] = set()
+     replaced: set[Path] | None = set() if replace_existing else None
      delay = 0.025
 +    serving_unit, unit_watch = unit_serving_home(home), StoppedUnitWatch()
      try:
          while True:
              # The install-root marker also covers profiles.
-@@ -569,6 +571,16 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
+@@ -624,6 +626,16 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None,
              if reserved is not None:
                  requested = True
                  waiting[reserved] = None

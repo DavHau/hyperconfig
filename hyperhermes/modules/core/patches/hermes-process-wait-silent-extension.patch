@@ -19,20 +19,22 @@ it. Short waits, processes that print progress, and callers that are
 notified keep the old window. Subagent liveness is unaffected: the tool
 activity heartbeat ticks every 30 s while a tool runs.
 
+v1.0.8 port: rebased: process_registry_wait.py also holds upstream's ProcessLingerMixin now.
+
 diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
-index 6d9acc4e..cd080112 100644
+index e1d2732d22..d87cc3fc10 100644
 --- a/terminal_backends/process_registry.py
 +++ b/terminal_backends/process_registry.py
-@@ -43,7 +43,7 @@ from terminal_backends.process_registry_results import load_completed_results, o
+@@ -44,7 +44,7 @@ from terminal_backends.process_registry_results import (
  from terminal_backends.process_registry_env_log import (
      fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
  from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
--from terminal_backends.process_registry_wait import max_wait_timeout
-+from terminal_backends.process_registry_wait import max_wait_timeout, silent_extension
+-from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
++from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout, silent_extension
  from tools.process_registry_stdin import send_pty_eof, write_pty
  
  logger = logging.getLogger(__name__)
-@@ -1668,8 +1668,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1599,8 +1599,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          session = self.get(session_id)
          if session is None:
              return _not_found(session_id)
@@ -56,7 +58,7 @@ index 6d9acc4e..cd080112 100644
              session = self._refresh_detached_session(session)
              if session is None:
                  return _not_found(session_id)
-@@ -1705,8 +1718,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+@@ -1636,8 +1649,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                  return result
              remaining = deadline - time.monotonic()
              if remaining <= 0:
@@ -72,13 +74,13 @@ index 6d9acc4e..cd080112 100644
              "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
              # Not a failure — models re-issued identical waits after misreading this as an error.
 diff --git a/terminal_backends/process_registry_wait.py b/terminal_backends/process_registry_wait.py
-index 70bf77ae..871f839a 100644
+index 3833b89610..8771db8a83 100644
 --- a/terminal_backends/process_registry_wait.py
 +++ b/terminal_backends/process_registry_wait.py
-@@ -3,26 +3,70 @@
- Shared by :meth:`ProcessRegistry.wait`, which enforces the window, and by the tool's
- ``deadline_floor`` declaration, which lets the generic tool deadline clear that same window
- instead of cutting the wait short (see ``ToolEntry.deadline_floor``).
+@@ -5,6 +5,15 @@
+ declaration, which lets the generic tool deadline clear that same window instead of cutting the
+ wait short (see ``ToolEntry.deadline_floor``). :class:`ProcessLingerMixin` is a one-shot run's wait
+ for its ``notify_on_complete`` processes.
 +
 +hyperhermes: where no completion notice can reach the caller (a delegated subagent, a finite
 +``chat -q``/``-z`` turn, notifications off), a wait is the only way to learn that a process
@@ -90,7 +92,10 @@ index 70bf77ae..871f839a 100644
 +start) and processes that print progress keep the requested window.
  """
  
- import os
+ from contextlib import suppress
+@@ -18,22 +27,57 @@ from tools.context import is_interrupted
+ 
+ logger = logging.getLogger("terminal_backends.process_registry")
  
 +SILENT_EXTEND_MIN_REQUEST = 100
 +_SILENT_MAX_DEFAULT = 1800
@@ -152,7 +157,7 @@ index 70bf77ae..871f839a 100644
      try:
 diff --git a/tests/tools/test_process_wait_silent_extension.py b/tests/tools/test_process_wait_silent_extension.py
 new file mode 100644
-index 00000000..0cc4e682
+index 0000000000..0cc4e68205
 --- /dev/null
 +++ b/tests/tools/test_process_wait_silent_extension.py
 @@ -0,0 +1,130 @@
@@ -287,7 +292,7 @@ index 00000000..0cc4e682
 +    finally:
 +        registry.kill_process(s.id)
 diff --git a/tools/process_manage_tool.py b/tools/process_manage_tool.py
-index 26e95545..8bc3e057 100644
+index 0deb7a514a..368813e25c 100644
 --- a/tools/process_manage_tool.py
 +++ b/tools/process_manage_tool.py
 @@ -17,7 +17,9 @@ PROCESS_SCHEMA = {

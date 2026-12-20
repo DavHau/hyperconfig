@@ -32,10 +32,10 @@ bypass, the hermes_tools stub sending country).
 v1.0.2 port: rebased: v1.0 added website-policy blocks before the extract cache (kept: a policy block still short-circuits); country only bypasses the cache; execute_code stub passes country only when set (upstream's RPC test pins the arg set).
 
 diff --git a/tools/code_execution_tool.py b/tools/code_execution_tool.py
-index 4e7ed43dc4..d955f6466a 100644
+index c01eb634c5..89c40b3e5c 100644
 --- a/tools/code_execution_tool.py
 +++ b/tools/code_execution_tool.py
-@@ -128,9 +128,9 @@ _TOOL_STUBS = {
+@@ -129,9 +129,9 @@ _TOOL_STUBS = {
      "web_search": ("query: str, limit: int = 5",
          '"""Search the web. Returns dict with data.web list of {url, title, description}."""',
          '{"query": query, "limit": limit}'),
@@ -48,7 +48,7 @@ index 4e7ed43dc4..d955f6466a 100644
      "read_file": ("path: str, offset: int = 1, limit: int = 2000",
          '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines"."""',
          '{"path": path, "offset": offset, "limit": limit}'),
-@@ -851,9 +851,10 @@ def _get_execution_mode() -> str:
+@@ -852,9 +852,10 @@ def _get_execution_mode() -> str:
  _TOOL_DOC_LINES = [
      ("web_search", "  web_search(query: str, limit: int = 5)\n"
       "    Returns {\"data\": {\"web\": [{\"url\", \"title\", \"description\"}, ...]}}"),

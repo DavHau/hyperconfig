@@ -18,7 +18,7 @@ hyperhermes: windows a page opens, and the page after a navigation race.
 - browser_navigate: the server's own reason on failure (network_error:
   the site could not be reached) instead of requests' URL text.
 diff --git a/__init__.py b/__init__.py
-index 05dbbe8..f940ab1 100644
+index 05dbbe8c00..f940ab1e94 100644
 --- a/__init__.py
 +++ b/__init__.py
 @@ -81,6 +81,9 @@ def register(ctx) -> None:
@@ -32,7 +32,7 @@ index 05dbbe8..f940ab1 100644
      ctx.register_tool(name=s.BROWSER_IMPORT_COOKIES["name"], toolset=TOOLSET, schema=s.BROWSER_IMPORT_COOKIES,
                        handler=t.handle_import_cookies, check_fn=t.check_cookie_import_available, emoji="🍪")
 diff --git a/camofox_schemas.py b/camofox_schemas.py
-index fc8c66e..f9c9a44 100644
+index fc8c66eb1d..f9c9a44e86 100644
 --- a/camofox_schemas.py
 +++ b/camofox_schemas.py
 @@ -142,6 +142,19 @@ BROWSER_CONSOLE = {
@@ -56,10 +56,10 @@ index fc8c66e..f9c9a44 100644
      "name": "browser_import_cookies",
      "description": "Import cookies from a Netscape-format cookies.txt file into the current browser session. Use to authenticate to sites without interactive login. Files must live under browser.camofox.cookies_dir (default ~/.camofox/cookies/). Requires CAMOFOX_API_KEY for bearer-token authentication.",
 diff --git a/camofox_tools.py b/camofox_tools.py
-index 37e7e33..f193ab6 100644
+index 025e3d64d2..9981d252ec 100644
 --- a/camofox_tools.py
 +++ b/camofox_tools.py
-@@ -85,15 +85,175 @@ def _tab_gone(exc: BaseException) -> bool:
+@@ -105,15 +105,175 @@ def _tab_gone(exc: BaseException) -> bool:
      return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (404, 410)
  
  
@@ -236,7 +236,7 @@ index 37e7e33..f193ab6 100644
          if not client.resync_tab(session):
              return _fail(_TAB_GONE_ERROR)
          if session["tab_id"] == tracked:  # the tab is alive: the 404 was about something else
-@@ -182,6 +342,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+@@ -218,6 +378,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
              result["vnc_url"] = vnc
              result["vnc_hint"] = ("Browser is visible via VNC. "
                                    "Share this link with the user so they can watch the browser live.")
@@ -247,7 +247,7 @@ index 37e7e33..f193ab6 100644
          try:  # a compact snapshot so the model can act immediately
              data = _snapshot_data(session)
              full = policy.redact_text(data.get("snapshot", ""))
-@@ -194,7 +358,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
+@@ -230,7 +394,8 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
              pass  # navigation succeeded; the snapshot is a bonus
          return _dumps(result)
      except requests.HTTPError as e:
@@ -257,7 +257,7 @@ index 37e7e33..f193ab6 100644
      except requests.ConnectionError:
          return _dumps({"success": False, "error": client.connection_error_message()})
      except Exception as e:
-@@ -293,6 +458,12 @@ def _action_with_changes(task_id: Optional[str], suffix: str, body: dict[str, An
+@@ -329,6 +494,12 @@ def _action_with_changes(task_id: Optional[str], suffix: str, body: dict[str, An
                              {"userId": session["user_id"], "timeout": 3000, "waitForNetwork": False}, timeout=10)
              except Exception as exc:  # health: allow BLE001 -- a bonus
                  logger.debug("Camofox settle wait failed: %s", exc)
@@ -270,7 +270,7 @@ index 37e7e33..f193ab6 100644
          out.update(_changes_after_action(session, before))
          return _dumps(out)
      return _with_tab(task_id, run)
-@@ -480,7 +651,12 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
+@@ -516,7 +687,12 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
              return _fail(client.NO_SESSION_ERROR)
  
          def body(sess):
@@ -284,7 +284,7 @@ index 37e7e33..f193ab6 100644
              parsed = _parse_eval_value(resp.get("result") if isinstance(resp, dict) else resp)
              return _dumps({"success": True, "result": policy.redact_output(parsed),
                             "result_type": type(parsed).__name__}, default=str)
-@@ -493,6 +669,26 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
+@@ -529,6 +705,26 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
          return _fail(str(e))
  
  
@@ -311,7 +311,7 @@ index 37e7e33..f193ab6 100644
  def browser_console(expression: Optional[str] = None, task_id: Optional[str] = None) -> str:
      """Evaluate ``expression`` in the page; without one, say console capture is unavailable."""
      if expression is not None:
-@@ -801,3 +997,60 @@ def make_vision_handler(llm_source: Callable[[], Any]) -> Callable[..., str]:
+@@ -987,3 +1183,60 @@ def make_vision_handler(llm_source: Callable[[], Any]) -> Callable[..., str]:
      def handle_vision(args: dict, **kw: Any) -> str:
          return browser_vision(str(args.get("question", "")), task_id=_kw_task(kw), llm=llm_source())
      return handle_vision
@@ -373,10 +373,10 @@ index 37e7e33..f193ab6 100644
 +def handle_tabs(args: dict, **kw: Any) -> str:
 +    return browser_tabs(str(args.get("action") or "list"), args.get("tab"), task_id=_kw_task(kw))
 diff --git a/plugin.yaml b/plugin.yaml
-index 8d6428b..777b1f1 100644
+index ddb361fe47..b2573acfb7 100644
 --- a/plugin.yaml
 +++ b/plugin.yaml
-@@ -27,6 +27,7 @@ provides_tools:
+@@ -28,6 +28,7 @@ provides_tools:
    - browser_import_cookies
    - browser_downloads
    - browser_solve_captcha

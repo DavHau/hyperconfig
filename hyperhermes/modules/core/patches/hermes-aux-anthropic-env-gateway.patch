@@ -35,10 +35,10 @@ main model through the gateway; without this patch 529 and 401 abort).
 v1.0.2 port: rebased (not upstream): ANTHROPIC_BASE_URL exception added to v1.0.2's _is_aux_anthropic_target guard (loopback-proxy aware); regression tests added to tests/agent/test_anthropic_env_base_url_call_sites.py (TestAuxExplicitEnvGateway, fails without the fix).
 
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index e7cde72b06..6e28b37583 100644
+index 12d5ac1c1f..c56d969278 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -2999,9 +2999,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2996,9 +2996,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
      # primary path applies. A foreign host is REFUSED outright rather than silently demoted to
      # the canonical host: continuing would send the explicit credential to a target the caller
      # did not ask for (#121359).
@@ -55,10 +55,10 @@ index e7cde72b06..6e28b37583 100644
                  "Auxiliary client: refusing anthropic explicit base_url %r — not an "
                  "Anthropic-compatible host; no client built and no request sent.", override_url,
 diff --git a/agent/context_compressor.py b/agent/context_compressor.py
-index 6f385edff8..0611ad99e9 100644
+index f4e3ed148d..d10626c2d5 100644
 --- a/agent/context_compressor.py
 +++ b/agent/context_compressor.py
-@@ -2052,6 +2052,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
+@@ -1925,6 +1925,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
  }
  
  
@@ -75,7 +75,7 @@ index 6f385edff8..0611ad99e9 100644
  class ContextCompressor(
      SummaryDispatchMixin, SummaryInputSamplingMixin, PreLlmSkipMixin, CompressionTelemetryMixin, MicroCompactionMixin,
      ProactivePruneMixin, CompactionWindowMixin, DurableStateMixin, ContextEngine,
-@@ -3486,7 +3496,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+@@ -3360,7 +3370,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                  response = call_llm(**call_kwargs)
          finally:
              route_known = bool(_aux_route.get("provider") and _aux_route.get("model"))

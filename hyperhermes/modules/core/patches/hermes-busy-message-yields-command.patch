@@ -25,18 +25,18 @@ host process to adopt and keep the old behaviour.
 v1.0.2 port: rebased: tools/interrupt.py merged into tools/context.py (added is_thread_yield_requested there); gateway busy/priority interrupts now use _busy_interrupt_text, yield inserted before it; test imports updated
 
 diff --git a/agent/interrupt_control.py b/agent/interrupt_control.py
-index 17bcae77f8..02d4fa6b4a 100644
+index 287b73c70b..f857023c61 100644
 --- a/agent/interrupt_control.py
 +++ b/agent/interrupt_control.py
 @@ -9,6 +9,7 @@ import threading
- from typing import Optional
+ from typing import Any, NamedTuple, Optional
  
  from agent.interrupt_compat import request_hard_interrupt
 +from tools.context import is_thread_yield_requested as _is_thread_yield_requested
  from tools.context import request_yield as _request_yield
  from tools.context import set_interrupt as _set_interrupt
  
-@@ -210,6 +211,34 @@ def _drop_pending_steers(agent) -> None:
+@@ -272,6 +273,34 @@ def _drop_pending_steers(agent) -> None:
          _set_steer_parts(agent, [])
  
  
@@ -72,10 +72,10 @@ index 17bcae77f8..02d4fa6b4a 100644
      """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
  
 diff --git a/gateway/run_busy.py b/gateway/run_busy.py
-index fefca489a2..e48991773a 100644
+index 4f3a3eafbf..799a6057c2 100644
 --- a/gateway/run_busy.py
 +++ b/gateway/run_busy.py
-@@ -969,6 +969,10 @@ class GatewayBusySessionMixin:
+@@ -1076,6 +1076,10 @@ class GatewayBusySessionMixin:
          """Interrupt mode: abort in-flight tool calls; the agent loop exits at its next check point.
          The event is already queued: a voice note is transcribed by its follow-up turn, not here."""
          try:
@@ -87,10 +87,10 @@ index fefca489a2..e48991773a 100644
          except Exception:
              pass  # don't let interrupt failure block the ack
 diff --git a/gateway/run_inbound.py b/gateway/run_inbound.py
-index 39a5462d35..afba8b88f1 100644
+index 2fe83d48fe..bc45b795ec 100644
 --- a/gateway/run_inbound.py
 +++ b/gateway/run_inbound.py
-@@ -804,6 +804,10 @@ class GatewayInboundMixin(
+@@ -796,6 +796,10 @@ class GatewayInboundMixin(
              # Queued like the demoted interrupt below: the follow-up turn transcribes it, so the
              # interrupt never waits for STT (#143961).
              self._queue_or_replace_pending_event(_quick_key, event)
@@ -102,10 +102,10 @@ index 39a5462d35..afba8b88f1 100644
  
      def _clarify_takeover(self, event: MessageEvent, _quick_key: str) -> bool:
 diff --git a/gateway/run_turn.py b/gateway/run_turn.py
-index de3c9ebc03..c7abb8f498 100644
+index 9018b549fd..4e7488b9bc 100644
 --- a/gateway/run_turn.py
 +++ b/gateway/run_turn.py
-@@ -1132,6 +1132,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+@@ -1098,6 +1098,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
          _peek_event = adapter._pending_messages.get(session_key)
          pending_text = None if _peek_event is None else (self._busy_interrupt_text(_peek_event) or "")
          log()
@@ -117,10 +117,10 @@ index de3c9ebc03..c7abb8f498 100644
          _interrupt_detected.set()
          # Abort streaming TTS on barge-in.
 diff --git a/hermes_cli/cli_chat_turn_mixin.py b/hermes_cli/cli_chat_turn_mixin.py
-index 251fbd179a..930046cfb2 100644
+index 971813a623..bb67b28375 100644
 --- a/hermes_cli/cli_chat_turn_mixin.py
 +++ b/hermes_cli/cli_chat_turn_mixin.py
-@@ -628,6 +628,13 @@ class CLIChatTurnMixin:
+@@ -672,6 +672,13 @@ class CLIChatTurnMixin:
                  interrupt_msg = None
                  continue
              _cprint(f"\n{t('cli.chat.new_message_interrupting')}")
@@ -266,7 +266,7 @@ index 0000000000..a6a81e4385
 +    assert yield_tool_commands(agent) is False
 +    assert not interrupt_mod.is_thread_yield_requested(12345)
 diff --git a/tools/context.py b/tools/context.py
-index c2dc13f0a1..b2c38e8da1 100644
+index d7c69a94a4..21551ff14c 100644
 --- a/tools/context.py
 +++ b/tools/context.py
 @@ -143,6 +143,14 @@ def request_yield(thread_id: int) -> None:
@@ -285,10 +285,10 @@ index c2dc13f0a1..b2c38e8da1 100644
      """Atomically take the pending yield for *thread_id*; True if one was pending."""
      if thread_id is None:
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 0417d8cd66..599894fd6d 100644
+index 10d8248f5e..6ed4dd6a1b 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
-@@ -378,6 +378,12 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
+@@ -412,6 +412,12 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
  
      def interrupt() -> None:
          try:
@@ -301,7 +301,7 @@ index 0417d8cd66..599894fd6d 100644
              with contextlib.suppress(Exception):
                  agent.interrupt() if use_agent else _get_compute_host_supervisor().interrupt(sid)
          finally:
-@@ -593,6 +599,12 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
+@@ -740,6 +746,12 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
      # pending steer buffer — silently destroying the earlier messages of the burst. See #86134.
      if mode == "interrupt" and not image_paths:
          _interrupt_busy_session(sid, session, agent)

@@ -1,6 +1,6 @@
 # Hermes Desktop (Electron) app build + wrapper.
 #
-# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.0.2;
+# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.0.8;
 # diff against upstream when bumping the input. Upstream now takes the
 # node-pty headers from `electron.headers` itself, which is what lets this
 # copy build against the caller's electron. What differs:
@@ -17,11 +17,8 @@
 #     drive_preview clicks only offer the link, a page's own redirect (or
 #     mailto:/custom scheme) is blocked
 #     (./patches/desktop-links-external.patch);
-#   - the transcript follows new output only while the reader is at the
-#     bottom; any user scroll away from it (scrollbar, keys, wheel) stops
-#     the follow, and what they read stays pinned while rows above/below
-#     change, a finished turn is re-keyed in place instead of remounted,
-#     and PageUp/PageDown work from the composer
+#   - PageUp/PageDown work from the composer (the follow/reading-position
+#     half of the patch is upstream's reader hold since v1.0.8)
 #     (./patches/desktop-thread-reading-anchor.patch);
 #   - the Node REST client asks for and decodes gzip, so the dashboards'
 #     compressed JSON reaches the app 3-7x smaller on a slow link
@@ -30,9 +27,9 @@
 #     API server or a chat platform) opens its platform sections instead
 #     of hiding its whole history behind collapsed headers
 #     (./patches/desktop-messaging-auto-open.patch);
-#   - a streaming answer commits 10x/s instead of 30x/s, a streaming code
-#     card has no infinite glow, and decorative loops sleep while the
-#     window is unfocused (./patches/desktop-streaming-heat.patch);
+#   - a streaming answer commits 10x/s instead of 30x/s and decorative
+#     loops sleep while the window is unfocused
+#     (./patches/desktop-streaming-heat.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -122,8 +119,6 @@ let
         apps/desktop/src/app/shell/model-catalog-menu.test.tsx
       install -m644 ${hermesSrc}/apps/desktop/src/lib/renderer-loop-pause.test.ts \
         apps/desktop/src/lib/renderer-loop-pause.test.ts
-      install -m644 ${hermesSrc}/apps/desktop/src/components/assistant-ui/thread/list-restore-composer-resize.test.tsx \
-        apps/desktop/src/components/assistant-ui/thread/list-restore-composer-resize.test.tsx
       for t in stream-flush delta-flush; do
         install -m644 ${hermesSrc}/apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx \
           apps/desktop/src/app/session/hooks/use-message-stream/$t.test.tsx
@@ -214,13 +209,6 @@ let
         node node_modules/vitest/vitest.mjs run --project ui \
           src/store/connections-oauth-first-login.test.ts \
           src/store/preview-links-external.test.ts
-        # ./patches/desktop-thread-reading-anchor.patch's follow state
-        # machine, anchor correction, and find-in-page's re-apply not
-        # pausing the anchor (turn keys across persistence are upstream's
-        # TranscriptRowKeys since v1.0).
-        node node_modules/vitest/vitest.mjs run --project ui \
-          src/components/assistant-ui/thread/reading-anchor.test.ts \
-          src/lib/find-in-page-reapply.test.ts
         # ./patches/desktop-messaging-auto-open.patch: platform sections open
         # when the scope has no local recents, collapse sticks.
         node node_modules/vitest/vitest.mjs run --project ui \

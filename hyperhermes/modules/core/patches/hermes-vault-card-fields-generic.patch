@@ -71,10 +71,10 @@ Not upstream.
 v1.0.2 port: rewritten: generic card detection (group/text/attrs/any https frame) and agent field targets ported onto v1.0.2's per-nonce stamps, pinned channel and isolated-world writes. _inspect_page takes targets and returns (raw, classified, types, frames); per-token routing (_route_card_tokens) keeps every field with the number's document; consent names unknown frame origins with their fields and agent-chosen fields; amount re-checked before the write; split-number pieces never go to the global scrub (no redaction oracle). Rich inspection also for enter_code. Camofox ref marks (data-hermes-vault-target) are removed by build_unstamp_js, not the fill script (v1.0.2 fill scripts remove nothing). optionMatches extended in the shared helper so read-back agrees with 2-digit years. Tests: harness adapted to v1.0.2 (pinned supervisor, CheckedPage, read-back/unstamp answers); fill-script fake DOM gains FocusEvent.
 
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index 19ba43db4c..d9b63bee0a 100644
+index fdebe59a81..e16eb0a4f6 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -59,3 +59,10 @@ class BrowserPageBackend(ProviderBase):
+@@ -85,3 +85,10 @@ class BrowserPageBackend(ProviderBase):
          isolation rules as :meth:`evaluate`, for every script (core decides on a frame from what it reads
          there), and the same rule on returning the value unresolved."""
          raise NotImplementedError("this browser does not reach iframes")
@@ -1480,10 +1480,10 @@ index 2165832103..62667cfd9f 100644
          return value
      base64_flagged = value.get("base64Encoded") is True
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 961142c8f7..9771c8862f 100644
+index c0e78712e4..2228760deb 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -198,7 +198,7 @@ def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
+@@ -204,7 +204,7 @@ def _holds_checked_session(task_id: str, checked: Optional[str]) -> bool:
  
  
  @contextmanager
@@ -1492,7 +1492,7 @@ index 961142c8f7..9771c8862f 100644
      """Remove the stamps of the inspection ``nonce`` on every exit of the operation that made them.
  
      Each operation stamps under its own attribute name, so nothing else ever removes them, and a
-@@ -215,9 +215,9 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
+@@ -221,9 +221,9 @@ def _stamps_removed(task_id: str, nonce: str) -> Generator[None, None, None]:
          yield
      finally:
          _frame_stamps.reset(token)
@@ -1504,7 +1504,7 @@ index 961142c8f7..9771c8862f 100644
  
  
  @contextmanager
-@@ -483,7 +483,10 @@ _PAYMENT_FRAME_SELECTOR = ", ".join(f'iframe[src^="{o}/"]' for o in sorted(PAYME
+@@ -489,7 +489,10 @@ _PAYMENT_FRAME_SELECTOR = ", ".join(f'iframe[src^="{o}/"]' for o in sorted(PAYME
  # Per kind: a JS probe that is truthy on a tab holding the form this kind fills.
  _TAB_PROBES = {
      "login": _deep_probe("input[type=password]"),
@@ -1515,7 +1515,7 @@ index 961142c8f7..9771c8862f 100644
                             + _PAYMENT_FRAME_SELECTOR),
      "address": _deep_probe("input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"),
  }
-@@ -521,7 +524,7 @@ _FRAME_CONTEXT_JS = ('(() => { "use strict"; const l = window.location, a = l.an
+@@ -527,7 +530,7 @@ _FRAME_CONTEXT_JS = ('(() => { "use strict"; const l = window.location, a = l.an
  
  
  def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
@@ -1524,7 +1524,7 @@ index 961142c8f7..9771c8862f 100644
      checked page on ``page_origin``. Ownership comes from the page's own DOM; the iframe's origin and
      ancestry are read from inside the iframe. Empty when there is no supervisor or no such iframe."""
      from agent.vault_store import VaultError
-@@ -549,21 +552,41 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
+@@ -555,21 +558,41 @@ def _payment_frames(task_id: str, page_origin: str) -> list[tuple[str, str]]:
      out = []
      for frame in (listed.get("frames") or [])[:40]:
          url = str(frame.get("url") or "")
@@ -1573,7 +1573,7 @@ index 961142c8f7..9771c8862f 100644
  def _guard_frame_ancestry(expression: str, page_origin: str) -> str:
      """Wrap a frame script so it does nothing unless the iframe is still a direct child of ``page_origin``
      (checked inside the iframe, synchronously before the script runs).
-@@ -1137,10 +1160,16 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
+@@ -1143,10 +1166,16 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                                                classify_otp_controls)
  
      site = origin.split("://", 1)[-1]
@@ -1591,7 +1591,7 @@ index 961142c8f7..9771c8862f 100644
      otp_controls = classify_otp_controls([LoginControl.from_dict(r) for r in (raw_controls or []) if isinstance(r, dict)])
      if not otp_controls:
          return json.dumps({"success": False, "error_type": "no_code_field",
-@@ -1191,9 +1220,15 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
+@@ -1197,9 +1226,15 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
  
  
  @plugin_errors_as_refusal
@@ -1608,7 +1608,7 @@ index 961142c8f7..9771c8862f 100644
      The identifier is typed as trusted browser input: a normal input tool writes the value into
      the DOM without React/Vue/MUI accepting it, and the page then re-renders the field empty. The
      password goes by the guarded JS write on its stamped control (never a keystroke, which lands
-@@ -1233,7 +1268,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1239,7 +1274,17 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
      page = _bound_page_origin(effective_task_id, meta, meta.kind)
      if isinstance(page, dict):
          return json.dumps(page)
@@ -1626,7 +1626,7 @@ index 961142c8f7..9771c8862f 100644
      if meta.kind in ("payment", "address"):
          # Ask only when this page can take the item: a checkout whose card inputs sit in a processor's
          # cross-origin frame would otherwise prompt for a fill that cannot happen. This inspection runs on
-@@ -1241,20 +1286,23 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1247,20 +1292,23 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          # consent and only that inspection's controls are written. hyperhermes: cards and addresses fill
          # on any site, so every fill is confirmed (once, never remembered) naming the page origin the
          # write is then pinned to and the processor frame origin(s).
@@ -1655,7 +1655,7 @@ index 961142c8f7..9771c8862f 100644
          what = "payment card" if meta.kind == "payment" else "address"
          if decision == "cancel":
              # Nobody answered in time (approvals.timeout) or the prompt was withdrawn: not a refusal.
-@@ -1275,7 +1323,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -1281,7 +1329,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
          nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
          with _stamps_removed(effective_task_id, nonce):
              return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
@@ -1665,7 +1665,7 @@ index 961142c8f7..9771c8862f 100644
  
  
  def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
-@@ -1657,15 +1706,22 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1656,15 +1705,22 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      return {"success": True, "landed": landed}
  
  
@@ -1693,7 +1693,7 @@ index 961142c8f7..9771c8862f 100644
          LoginControl,
          build_inspection_js,
          classify_checkout_control,
-@@ -1673,43 +1729,224 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
+@@ -1672,43 +1728,224 @@ def _inspect_page(task_id: str, kind: str, nonce: str, page_origin: str = ""
          classify_new_password_control,
      )
  
@@ -1940,7 +1940,7 @@ index 961142c8f7..9771c8862f 100644
  # Card number layouts other than plain groups of four, by length: Amex 4-6-5, Diners 4-6-4, 19-digit
  # (UnionPay, Maestro) 6-13 next to the 4-4-4-4-3 the groups of four give.
  _CARD_LAYOUTS = {14: [(4, 6, 4)], 15: [(4, 6, 5)], 19: [(6, 13)]}
-@@ -1756,44 +1993,137 @@ _FrameTarget = tuple[str, str, str, list]
+@@ -1755,44 +1992,137 @@ _FrameTarget = tuple[str, str, str, list]
  _FrameFill = tuple[str, str, str, list[dict[str, Any]]]
  
  
@@ -2090,7 +2090,7 @@ index 961142c8f7..9771c8862f 100644
  def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret: dict, filled: int) -> Optional[dict]:
      """Write one card frame's fields: the fill script bound to the frame's origin, wrapped in a re-check
      (inside the frame, same script) that the bound page is still its only ancestor. None when it wrote,
-@@ -1831,7 +2161,8 @@ def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret:
+@@ -1830,7 +2160,8 @@ def _frame_write(task_id: str, frame_fill: _FrameFill, page_origin: str, secret:
  
  def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
                       nonce: str, with_identifier: bool = False, *,
@@ -2100,7 +2100,7 @@ index 961142c8f7..9771c8862f 100644
      """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
      the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
      login's (non-secret) identifier. A card goes only into processor frames the user consented to
-@@ -1841,14 +2172,19 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1840,14 +2171,19 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
      from agent.vault_backends import UnlockRequired
      from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS
  
@@ -2122,7 +2122,7 @@ index 961142c8f7..9771c8862f 100644
  
      # ── Resolve secret and fill (secret never enters any logged string) ─────
      identifier_fill: list[dict[str, Any]] = []
-@@ -1884,6 +2220,15 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1883,6 +2219,15 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
          # expiry combined ("12/34", what a cc-exp field holds).
          for value in _grouped_card_numbers(secret.get("card_number")) + _combined_expiries(secret):
              register_vault_redaction_value(value)
@@ -2138,7 +2138,7 @@ index 961142c8f7..9771c8862f 100644
  
      # Trusted typing (CDP ``Input.insertText``) types the identifier when the task's CDP supervisor
      # is available: a controlled input (React/Vue/MUI) accepts a trusted input event and rejects a
-@@ -1941,7 +2286,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1937,7 +2282,9 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
          out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
      if meta.kind != "login":
          # which controls were targeted, never the values
@@ -2149,7 +2149,7 @@ index 961142c8f7..9771c8862f 100644
          if frame_fills:
              out["frames"] = sorted({frame_origin for _, frame_origin, _, _ in frame_fills})
      return json.dumps(out)
-@@ -1965,7 +2312,8 @@ def _approval_timeout_text() -> str:
+@@ -1961,7 +2308,8 @@ def _approval_timeout_text() -> str:
  
  
  def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[str]] = None, *, kind: str = "payment",
@@ -2159,7 +2159,7 @@ index 961142c8f7..9771c8862f 100644
      """Human confirmation before a card (or address) is written into a page: a prompt injection that reaches
      a checkout must not be able to spend. Routes through the approval surface of the active session (gateway
      button round-trip or CLI panel); headless sessions cannot confirm and the fill is refused. Names the payment
-@@ -1980,8 +2328,20 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
+@@ -1976,8 +2324,20 @@ def _confirm_payment_fill(label: str, origin: str, frame_origins: Optional[list[
      ``approvals.timeout``, or the prompt was withdrawn), so the caller can tell the agent to ask again."""
      from approval.prompt import request_elicitation_consent
  
@@ -2182,7 +2182,7 @@ index 961142c8f7..9771c8862f 100644
      hint = ""
      others = [o for o in (saved_for or []) if o != origin]
      if others:
-@@ -2070,7 +2430,9 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+@@ -2066,7 +2426,9 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
          "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
          "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
          "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
@@ -2193,7 +2193,7 @@ index 961142c8f7..9771c8862f 100644
      ),
      "parameters": {
          "type": "object",
-@@ -2080,6 +2442,11 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
+@@ -2076,6 +2438,11 @@ BROWSER_VAULT_SCHEMA: dict[str, Any] = {
              "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
              "identifier": {"type": "string", "description": "create_login only: the email or username the account is registered with."},
              "label": {"type": "string", "description": "create_login / save_login: short site name (default: the host)."},
@@ -2205,7 +2205,7 @@ index 961142c8f7..9771c8862f 100644
              "target": {"type": "string", "enum": ["browser", "preview"],
                         "description": "fill / create_login / save_login / enter_code: 'preview' = the Desktop in-app browser "
                                        "page beside the chat, 'browser' = the managed automation browser."},
-@@ -2117,7 +2484,7 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
+@@ -2113,7 +2480,7 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
      if action == "unlock":
          return browser_vault_unlock(str(args.get("backend") or ""))
      page_ops = {

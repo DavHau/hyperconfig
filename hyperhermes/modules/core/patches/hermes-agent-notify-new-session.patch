@@ -21,7 +21,7 @@ tui_gateway/agent_notify.py (resume-long-sessions); last in the list.
   first turn cannot start is archived and its slot given back.
 
 diff --git a/tui_gateway/agent_notify.py b/tui_gateway/agent_notify.py
-index 59c027fa..2cc44b95 100644
+index 59c027fa00..2cc44b9568 100644
 --- a/tui_gateway/agent_notify.py
 +++ b/tui_gateway/agent_notify.py
 @@ -6,8 +6,15 @@ CLI: one JSON request line, one JSON answer line. Only uid 0 is served (SO_PEERC

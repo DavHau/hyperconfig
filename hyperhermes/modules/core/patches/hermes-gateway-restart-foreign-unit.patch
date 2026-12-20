@@ -40,10 +40,10 @@ The regression test fails before this change: stop and stop/restart
 --all never exit non-zero (stop SIGTERMs, restart --all spawns).
 
 diff --git a/hermes_cli/gateway.py b/hermes_cli/gateway.py
-index 35f854b125..54739fcf82 100644
+index ee0419cb2d..6be64339d5 100644
 --- a/hermes_cli/gateway.py
 +++ b/hermes_cli/gateway.py
-@@ -5190,6 +5190,9 @@ def _cmd_stop(args):
+@@ -5149,6 +5149,9 @@ def _cmd_stop(args):
          return
      if not stop_all and _dispatch_via_service_manager_if_s6("stop"):
          return
@@ -53,7 +53,7 @@ index 35f854b125..54739fcf82 100644
  
      if stop_all:
          # Stop the HOST's installed service (a bare pkill under a supervisor is a restart, not a
-@@ -5306,6 +5309,9 @@ def _cmd_restart(args):
+@@ -5265,6 +5268,9 @@ def _cmd_restart(args):
      if not restart_all and _dispatch_via_service_manager_if_s6("restart"):
          return
      if restart_all:

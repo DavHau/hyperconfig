@@ -134,10 +134,10 @@ index 0000000000..b5941c1b77
 +    monkeypatch.delenv("HERMES_SUDO_PROMPT", raising=False)
 +    assert not sudo._sudo_prompt_disabled()
 diff --git a/tools/terminal_tool_result.py b/tools/terminal_tool_result.py
-index 4f681bfd20..0aee37bb3c 100644
+index a1ec6d60fe..ba69798776 100644
 --- a/tools/terminal_tool_result.py
 +++ b/tools/terminal_tool_result.py
-@@ -135,7 +135,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
+@@ -138,7 +138,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
      import tools.terminal_tool as tt
      from terminal_backends.sudo import (
          _handle_sudo_failure, _invalidate_cached_sudo_on_auth_failure, _no_sudo_user,
@@ -146,7 +146,7 @@ index 4f681bfd20..0aee37bb3c 100644
      )
      from utils import env_var_enabled
      evidence = "\n".join([output, *raw_signals])
-@@ -144,7 +144,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
+@@ -147,7 +147,7 @@ def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: lis
      cache_cleared = _invalidate_cached_sudo_on_auth_failure(command, evidence)
      can_reprompt = cache_cleared and (
          tt._get_sudo_password_callback() is not None or env_var_enabled("HERMES_INTERACTIVE")

@@ -153,10 +153,10 @@ index 0000000000..0431224723
 +    assert out["error_type"] == "no_payment_fields"
 +    assert page.events == ["inspect", "prompt", "inspect"] and page.writes == []
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 55f6da4ef1..a3775f4c84 100644
+index aafca30a31..693139f98a 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -886,9 +886,22 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
+@@ -892,9 +892,22 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
      page = _bound_page_origin(effective_task_id, meta, meta.kind)
      if isinstance(page, dict):
          return json.dumps(page)
@@ -182,7 +182,7 @@ index 55f6da4ef1..a3775f4c84 100644
  
      with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
          refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
-@@ -1257,42 +1270,31 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
+@@ -1256,42 +1269,31 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
      return {"success": True, "landed": landed}
  
  
@@ -233,7 +233,7 @@ index 55f6da4ef1..a3775f4c84 100644
      classified: list[ClassifiedLoginControl] = []
      # Every inspected control's type, classified or not: the identifier fallback picks an
      # unclassified text box, and it is typed like any other text field.
-@@ -1305,8 +1307,30 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
+@@ -1304,8 +1306,30 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
          result = classify(control)
          if result is not None:
              classified.append(result)
