@@ -730,6 +730,9 @@ in
         # browser with "Showing 4K in the browser is switched off". A
         # browser that can't gets the transcode or the download as before.
         PASSTHROUGH_VIDEO_CODECS = "hevc";
+        # One account (Dave, the admin, via pocket-id): no 24 h freeze before
+        # a Vault pledge can be removed (web-ui's vault-pledge-freeze-period).
+        VAULT_PLEDGE_FREEZE_PERIOD = "0s";
       }
       // transcodeEnv
       // cfg.seederEnv

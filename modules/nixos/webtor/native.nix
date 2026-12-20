@@ -355,6 +355,8 @@ let
     WEB_PORT = toString p.web-ui;
     TORRENT_HTTP_PROXY_SERVICE_HOST = lo;
     TORRENT_HTTP_PROXY_SERVICE_PORT = toString cfg.backendPort;
+    # one account, the admin: no 24 h freeze on Vault pledges (see default.nix)
+    VAULT_PLEDGE_FREEZE_PERIOD = "0s";
   };
   webUiFiles = [
     internalEnv
