@@ -115,6 +115,21 @@ stream list has "‹ Back to Discover" to the exact view, also after Save to
 Vault. Tested in headless Chromium in `checks.webtor-native`
 (`modules/nixos/webtor/discover-browser-test.py`).
 
+**Stream filter chips** (`web-ui-filters.patch`): above a title's stream
+list, after the quality chips (4K, HDR, DV, ...), a **Remux** chip (Blu-ray
+and UHD Blu-ray remuxes by name: REMUX, BDRemux, BD-Remux, "UHD Remux",
+"Blu-ray Remux"; not Remastered, not DVD remuxes) and the size chips
+**0–6 GB, 6–12 GB, 12–25 GB, 25 GB+** (GB = 1024³ bytes, as the rows print
+sizes; lower bound inclusive). Only chips the list has are shown. Several
+size chips together mean "any of these"; every chip group combines with
+the others (4K + HDR + 6–12 GB = 4K HDR releases of 6 to 12 GB). A release
+whose size is unknown is hidden while a size chip is on. Choices are kept
+in the browser (`discover-prefs` in local storage), like the other chips.
+Indexer stream names say "Remux" (also in Nuvio/Stremio). Discover's
+indexer list keeps, on top of the per-resolution caps, the best seeded 3
+of every resolution × size × Remux × HDR combination, so a filtered view
+is not empty just because bigger, better seeded releases took the cap.
+
 ## Limits
 
 - **One shared library:** without Webtor's own accounts, every pocket-id

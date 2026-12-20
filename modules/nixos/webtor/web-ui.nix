@@ -67,6 +67,17 @@
 #       lookup rest-api cannot answer (500, timeout) is no verdict, stores
 #       run detached and shared per hash (a second click joins); the dead
 #       card is not replayed to the next click.
+#   - ./web-ui-filters.patch (Dave 2026-12-20): Discover's stream list gets a
+#     "Remux" chip (Blu-ray remuxes by name: REMUX, BDRemux, BD-Remux, UHD /
+#     Blu-ray Remux; not Remastered, not DVD) and size chips 0–6, 6–12,
+#     12–25, 25 GB+ (GB = 1024^3, as the titles print sizes; several OR'd,
+#     unknown size hidden while one is on), AND'd with the label chips and
+#     stored in discover-prefs (lib/discover/release-filter.js); indexer
+#     stream names say "Remux" (add-on lists too). Discover's indexer list
+#     keeps, besides the per-resolution caps, the best 3 of every chip cell
+#     (resolution x size chip x Remux x HDR) so a "4K + 6–12 GB" pick finds
+#     the small UHD releases bigger remuxes outranked; the add-on's lists
+#     keep the per-resolution caps alone (one search shared by both).
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -102,6 +113,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-vault-catalog.patch
     ./web-ui-discover.patch
     ./web-ui-latency.patch
+    ./web-ui-filters.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";

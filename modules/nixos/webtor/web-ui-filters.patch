@@ -1,0 +1,944 @@
+diff --git a/assets/src/js/lib/discover/components/StreamModal.filters.test.js b/assets/src/js/lib/discover/components/StreamModal.filters.test.js
+new file mode 100644
+index 0000000..941ba70
+--- /dev/null
++++ b/assets/src/js/lib/discover/components/StreamModal.filters.test.js
+@@ -0,0 +1,153 @@
++// The stream modal's Remux and size chips (lib/discover/release-filter.js)
++// with the label chips, rendered; setup copied from StreamModal.switches.test.js.
++//
++// The real StreamModal in jsdom, through preact; the <dialog>'s
++// showModal/close are faked (jsdom lacks them), t() answers with the key.
++
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { JSDOM } from 'jsdom';
++
++const dom = new JSDOM('<!doctype html><html lang="en"><body><div id="root"></div></body></html>', {
++    url: 'https://webtor.io/discover',
++    pretendToBeVisual: true,
++});
++globalThis.window = dom.window;
++globalThis.document = dom.window.document;
++Object.defineProperty(globalThis, 'navigator', { configurable: true, value: dom.window.navigator });
++globalThis.HTMLElement = dom.window.HTMLElement;
++globalThis.Event = dom.window.Event;
++globalThis.CustomEvent = dom.window.CustomEvent;
++globalThis.MouseEvent = dom.window.MouseEvent;
++globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
++globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
++globalThis.localStorage = dom.window.localStorage;
++globalThis.__SUPPORTED_LOCALES__ = ['en'];
++dom.window.HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
++dom.window.HTMLDialogElement.prototype.close = function close() { this.open = false; };
++// The filter chips ask a canvas whether flags render (lang.js); jsdom has no
++// 2D context and would say so on the console. No context is an answer that
++// code already handles.
++dom.window.HTMLCanvasElement.prototype.getContext = () => null;
++
++const { h, render } = await import('preact');
++const { init } = await import('../i18n.js');
++const { StreamModal } = await import('./StreamModal.jsx');
++await init();
++
++const HEVC = ['hevc8', 'hevc10', 'hevc8-2160', 'hevc10-2160'];
++const EVERYTHING = [...HEVC, 'hevc-high', 'hdr-pq'];
++
++let n = 0;
++// stream: a release as an addon sends it; the hash only has to be unique.
++const stream = (name, title) => ({
++    name,
++    title,
++    infoHash: (++n).toString(16).padStart(40, '0'),
++});
++
++
++const settle = () => new Promise((r) => setTimeout(r, 30));
++const ALL = { caps: 'on', decodes: EVERYTHING, part: true, declared: EVERYTHING };
++
++async function mount(streams, prefs) {
++    const root = document.getElementById('root');
++    render(null, root);
++    localStorage.clear();
++    if (prefs) localStorage.setItem('discover-prefs', JSON.stringify(prefs));
++    window.umami = { track: () => {} };
++    render(h(StreamModal, {
++        modal: { view: 'streams', title: 'Dune', streams },
++        onClose: () => {}, onStreamClick: () => {}, hasCustomAddons: true, playback: ALL,
++    }), root);
++    await settle();
++    return root;
++}
++const ix = (label, title, size) => stream(`bitmagnet\n${label}`, size ? `${title}\n👤 9 💾 ${size}` : title);
++const list = () => [
++    ix('2160p DV HDR Remux', 'Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR', '64.29 GB'),
++    ix('2160p HDR', 'Dune.Part.Two.2024.2160p.WEB-DL.HDR.H.265-A', '9.10 GB'),
++    ix('2160p HDR', 'Dune.Part.Two.2024.2160p.BluRay.HDR.x265-B', '18.00 GB'),
++    ix('2160p', 'Dune.Part.Two.2024.2160p.WEB-DL.H.265-C', '4.20 GB'),
++    ix('1080p Remux', 'Dune.Part.Two.2024.1080p.BluRay.REMUX.AVC-D', '30.00 GB'),
++    ix('1080p', 'Dune.Part.Two.2024.1080p.Remastered.BluRay.x264-E', '6.00 GB'),
++    ix('2160p HDR', 'Dune.Part.Two.2024.2160p.WEB-DL.HDR.H.265-NOSIZE'),
++];
++const chip = (root, key) => root.querySelector(`[data-chip="${key}"]`);
++const labelChip = (root, text) => [...root.querySelectorAll('button')].find((b) => b.textContent.trim() === text);
++const click = async (el) => { el.click(); await settle(); };
++const groups = (root) => [...root.querySelectorAll('.cursor-pointer.flex.items-center.gap-3')]
++    .map((r) => r.querySelector('.text-xs.text-w-sub').textContent.replace(/^Dune\.Part\.Two\.2024\..*-/, ''));
++const prefs = () => JSON.parse(localStorage.getItem('discover-prefs') || '{}');
++
++test('the chips: Remux once, only the size ranges the list has, no label chip "Remux"', async () => {
++    const root = await mount(list());
++    assert.ok(chip(root, 'remux'));
++    assert.deepEqual([...root.querySelectorAll('[data-chip^="size-"]')].map((b) => b.textContent.trim()),
++        ['0–6 GB', '6–12 GB', '12–25 GB', '25 GB+']);
++    assert.equal([...root.querySelectorAll('button')].filter((b) => b.textContent.trim() === 'Remux').length, 1);
++    const root2 = await mount([ix('1080p', 'Dune.Part.Two.2024.1080p.WEB.x264-Z', '3 GB')]);
++    assert.equal(chip(root2, 'remux'), null, 'no remux in the list: no chip');
++    assert.deepEqual([...root2.querySelectorAll('[data-chip^="size-"]')].map((b) => b.dataset.chip), ['size-0-6']);
++});
++
++test('Remux shows the remuxes only (not Remastered), and is stored', async () => {
++    const root = await mount(list());
++    await click(chip(root, 'remux'));
++    assert.deepEqual(groups(root), ['FraMeSToR', 'D']);
++    assert.equal(prefs().remux, true);
++    await click(chip(root, 'remux'));
++    assert.equal(groups(root).length, 7);
++    assert.equal(prefs().remux, false);
++});
++
++test('size chips: several are OR, a size hides the unknown-size release, stored in order', async () => {
++    const root = await mount(list());
++    await click(chip(root, 'size-6-12'));
++    assert.deepEqual(groups(root), ['A', 'E'], '6.00 GB is in 6–12 (lower bound inclusive)');
++    await click(chip(root, 'size-0-6'));
++    assert.deepEqual(groups(root), ['A', 'C', 'E']);
++    assert.deepEqual(prefs().sizes, ['0-6', '6-12']);
++    assert.ok(!groups(root).includes('NOSIZE'));
++    await click(chip(root, 'size-0-6'));
++    await click(chip(root, 'size-6-12'));
++    assert.ok(groups(root).includes('NOSIZE'), 'no size chip: unknown sizes are back');
++});
++
++test('AND with the label chips: 4K + HDR + 6–12 GB, 4K + Remux + 25 GB+, nothing left says so', async () => {
++    const root = await mount(list());
++    await click(labelChip(root, '4K'));
++    await click(labelChip(root, 'HDR'));
++    assert.deepEqual(groups(root), ['FraMeSToR', 'A', 'B', 'NOSIZE']);
++    await click(chip(root, 'size-6-12'));
++    assert.deepEqual(groups(root), ['A']);
++    await click(chip(root, 'size-6-12'));
++    await click(chip(root, 'remux'));
++    await click(chip(root, 'size-25+'));
++    assert.deepEqual(groups(root), ['FraMeSToR']);
++    await click(chip(root, 'size-0-6'));
++    await click(chip(root, 'size-25+'));
++    assert.deepEqual(groups(root), []);
++    assert.match(root.textContent, /discover\.noFilterMatch/);
++});
++
++test('stored chips come back on the next list, sizes the list lacks are not applied', async () => {
++    const root = await mount(list(), { remux: true, sizes: ['25+', '12-25'] });
++    assert.deepEqual(groups(root), ['FraMeSToR', 'D']);
++    const root2 = await mount([ix('1080p', 'Dune.Part.Two.2024.1080p.WEB.x264-Z', '3 GB')], { remux: true, sizes: ['25+'] });
++    assert.deepEqual(groups(root2), ['Z'], 'a chip that is not offered filters nothing');
++});
++
++test('a picked chip stays when the other chips leave nothing it fits', async () => {
++    const root = await mount([
++        ix('2160p HDR Remux', 'Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR.HEVC-R', '60 GB'),
++        ix('1080p', 'Dune.Part.Two.2024.1080p.WEB.x264-F', '3 GB'),
++    ], undefined);
++    await click(chip(root, 'remux'));
++    assert.deepEqual(groups(root), ['R']);
++    await click(chip(root, 'size-0-6'));
++    assert.deepEqual(groups(root), []);
++    assert.ok(chip(root, 'remux') && chip(root, 'size-0-6'), 'both chips still there to undo');
++    await click(chip(root, 'remux'));
++    assert.deepEqual(groups(root), ['F']);
++});
+diff --git a/assets/src/js/lib/discover/components/StreamModal.jsx b/assets/src/js/lib/discover/components/StreamModal.jsx
+index ced8b78..dc605c7 100644
+--- a/assets/src/js/lib/discover/components/StreamModal.jsx
++++ b/assets/src/js/lib/discover/components/StreamModal.jsx
+@@ -12,6 +12,7 @@ import { SubscribeButton, OnAirDot } from './SubscribeButton';
+ import { isSeasonUnfinished } from '../seasonStatus';
+ import { getStreamPrefs, noneMatchPrefs } from '../streamPrefs';
+ import { releaseText, releaseVideo } from '../release-video';
++import { releaseFacts, matchesRelease, SIZE_BUCKETS } from '../release-filter';
+ import { switchStates, switchCounts, hiddenBy, emptyStateKey, browserDecodesHevc, browserDecodesPq } from '../playback';
+ import { rememberRelease } from '../release-check';
+ import { StarIcon } from './StarIcon';
+@@ -530,10 +531,16 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+ 
+     // What each release's name says about its video, and whether it is 4K
+     // (the 4K chip, as before).
+-    const rows = useMemo(() => streams.map((s, i) => ({
+-        video: releaseVideo(releaseText(s)),
+-        uhd: is4kStream(parsed[i]),
+-    })), [streams, parsed]);
++    // Its Remux and size facts feed the Remux and size chips
++    // (lib/discover/release-filter.js).
++    const rows = useMemo(() => streams.map((s, i) => {
++        const text = releaseText(s);
++        return {
++            video: releaseVideo(text),
++            uhd: is4kStream(parsed[i]),
++            ...releaseFacts(s, text),
++        };
++    }), [streams, parsed]);
+ 
+     // How many releases each switch is about, before any filtering (the 4K
+     // switch's depends on whether 4K plays here).
+@@ -597,6 +604,8 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+             }
+             for (const lbl of info.labels) {
+                 const lower = lbl.toLowerCase();
++                // the Remux chip has its own rule (name, title, file name)
++                if (lower === 'remux') continue;
+                 if (!seenLabelsLower[lower]) {
+                     seenLabelsLower[lower] = true;
+                     labels.push(lbl);
+@@ -616,6 +625,14 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+         return { allSources: sources, allLabels: labels, allLangs: langs };
+     }, [baseParsed, baseStreams]);
+ 
++    // The Remux chip where a release is one; the size chips whose range
++    // holds a release (lib/discover/release-filter.js).
++    const anyRemux = useMemo(() => baseRows.some(r => r.remux), [baseRows]);
++    const allSizes = useMemo(
++        () => SIZE_BUCKETS.filter(b => baseRows.some(r => r.size === b.key)),
++        [baseRows],
++    );
++
+     const [activeSources, setActiveSources] = useState(() => {
+         const prefs = loadPrefs();
+         if (!prefs.sources) return {};
+@@ -642,12 +659,27 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+         return allLangs.some(l => l.name === prefs.lang) ? prefs.lang : null;
+     });
+ 
+-    const hasFilters = allSources.length > 1 || allLabels.length > 0 || allLangs.length > 1;
++    // Remux: on or off. Sizes: any number of the size chips, OR'd; a release
++    // of unknown size is hidden while one is on. Stored like the others.
++    const [activeRemux, setActiveRemux] = useState(() => loadPrefs().remux === true && anyRemux);
++    const [activeSizes, setActiveSizes] = useState(() => {
++        const prefs = loadPrefs();
++        if (!Array.isArray(prefs.sizes)) return [];
++        return SIZE_BUCKETS.map(b => b.key).filter(k => prefs.sizes.includes(k) && allSizes.some(b => b.key === k));
++    });
++
++    // A picked chip stays on screen while it filters, also when a switch or
++    // a new list leaves no release it fits: its off button must not vanish.
++    const remuxChip = anyRemux || activeRemux;
++    const sizeChips = SIZE_BUCKETS.filter(b => allSizes.includes(b) || activeSizes.includes(b.key));
++
++    const hasFilters = allSources.length > 1 || allLabels.length > 0 || allLangs.length > 1 || remuxChip || sizeChips.length > 0;
+ 
+     const filteredStreams = useMemo(() => {
+         const activeSrcKeys = Object.keys(activeSources);
+         const activeLblKeys = Object.keys(activeLabels);
+-        if (!activeSrcKeys.length && !activeLblKeys.length && !activeLang) {
++        const release = { remux: activeRemux, sizes: activeSizes };
++        if (!activeSrcKeys.length && !activeLblKeys.length && !activeLang && !activeRemux && !activeSizes.length) {
+             return baseStreams.map((s, i) => ({ stream: s, parsed: baseParsed[i], video: baseRows[i].video, langs: baseLangs[i], visible: true }));
+         }
+         return baseStreams.map((s, i) => {
+@@ -658,12 +690,13 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+                 if (!activeLblKeys.every(k => lblLower.includes(k.toLowerCase()))) show = false;
+             }
+             if (show && activeLang && !baseLangs[i].includes(activeLang)) show = false;
++            if (show && !matchesRelease(baseRows[i], release)) show = false;
+             return { stream: s, parsed: baseParsed[i], video: baseRows[i].video, langs: baseLangs[i], visible: show };
+         });
+-    }, [baseStreams, baseParsed, baseLangs, baseRows, activeSources, activeLabels, activeLang]);
++    }, [baseStreams, baseParsed, baseLangs, baseRows, activeSources, activeLabels, activeLang, activeRemux, activeSizes]);
+ 
+     const visibleCount = filteredStreams.filter(s => s.visible).length;
+-    const hasActiveFilters = Object.keys(activeSources).length > 0 || Object.keys(activeLabels).length > 0 || activeLang;
++    const hasActiveFilters = Object.keys(activeSources).length > 0 || Object.keys(activeLabels).length > 0 || activeLang || activeRemux || activeSizes.length > 0;
+ 
+     // trackSwitch: the switch's Umami event. HEVC and HDR say what the
+     // browser answered; the 4K events stay as they were.
+@@ -734,6 +767,22 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+         });
+     }, []);
+ 
++    const toggleRemux = useCallback(() => {
++        setActiveRemux(prev => {
++            savePrefs({ remux: !prev });
++            return !prev;
++        });
++    }, []);
++
++    const toggleSize = useCallback((key) => {
++        setActiveSizes(prev => {
++            const on = prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key];
++            const next = SIZE_BUCKETS.map(b => b.key).filter(k => on.includes(k));
++            savePrefs({ sizes: next });
++            return next;
++        });
++    }, []);
++
+     const toggleLang = useCallback((langName) => {
+         setActiveLang(prev => {
+             const next = prev === langName ? null : langName;
+@@ -877,6 +926,12 @@ function StreamContent({ modal, onStreamClick, hasCustomAddons, onSetupAddons, o
+                     onToggleSource={toggleSource}
+                     onToggleLabel={toggleLabel}
+                     onToggleLang={toggleLang}
++                    anyRemux={remuxChip}
++                    activeRemux={activeRemux}
++                    onToggleRemux={toggleRemux}
++                    allSizes={sizeChips}
++                    activeSizes={activeSizes}
++                    onToggleSize={toggleSize}
+                 />
+             )}
+ 
+@@ -1008,7 +1063,7 @@ function sourcesOf(stream, info) {
+     return out;
+ }
+ 
+-function FilterChips({ allSources, allLabels, allLangs, activeSources, activeLabels, activeLang, onToggleSource, onToggleLabel, onToggleLang }) {
++function FilterChips({ allSources, allLabels, allLangs, activeSources, activeLabels, activeLang, onToggleSource, onToggleLabel, onToggleLang, anyRemux, activeRemux, onToggleRemux, allSizes = [], activeSizes = [], onToggleSize }) {
+     // Windows renders flag emoji as bare letter pairs ("RU") — drop the
+     // flag there and let the language name carry the chip.
+     const showFlags = supportsFlagEmoji();
+@@ -1032,6 +1087,29 @@ function FilterChips({ allSources, allLabels, allLangs, activeSources, activeLab
+                     {lbl}
+                 </button>
+             ))}
++            {/* Remux (Blu-ray remuxes by name) and the size ranges, after
++                the quality labels: AND'd with every other chip; several size
++                chips are OR'd (lib/discover/release-filter.js). */}
++            {anyRemux && (
++                <button
++                    key="remux"
++                    class={chipClass(activeRemux, 'xs')}
++                    onClick={onToggleRemux}
++                    data-chip="remux"
++                >
++                    Remux
++                </button>
++            )}
++            {allSizes.map(b => (
++                <button
++                    key={`size-${b.key}`}
++                    class={chipClass(activeSizes.includes(b.key), 'xs')}
++                    onClick={() => onToggleSize(b.key)}
++                    data-chip={`size-${b.key}`}
++                >
++                    {b.label}
++                </button>
++            ))}
+             {allLangs.map(lang => (
+                 <button
+                     key={`lang-${lang.name}`}
+diff --git a/assets/src/js/lib/discover/release-filter.js b/assets/src/js/lib/discover/release-filter.js
+new file mode 100644
+index 0000000..205607e
+--- /dev/null
++++ b/assets/src/js/lib/discover/release-filter.js
+@@ -0,0 +1,79 @@
++// Discover's Remux and size chips: what a release's name and size say, read
++// the same way for addon and indexer streams.
++//
++// The Remux rule is services/stremio/release_filter.go's isRemux (the
++// indexer streams' name says "Remux" by it); keep both in sync. A remux here
++// is a Blu-ray / UHD Blu-ray one: REMUX, BDRemux, BD-Remux, "UHD Remux",
++// "Blu-ray Remux" as a whole word, case-insensitive -- not "Remastered", not
++// "REMUXGROUP", not a DVD remux.
++//
++// Sizes: the stream title's "💾 64.29 GB" (Webtor's indexer rows and most
++// addons) or the addon's behaviorHints.videoSize in bytes. The titles' units
++// are binary (Webtor's humanizeBytes: 1 GB = 1024^3 bytes), so the buckets
++// are too: [0,6), [6,12), [12,25), [25,inf) GB of 1024^3 bytes.
++
++const SEP = '(?:^|[^a-z0-9])';
++const END = '(?=$|[^a-z0-9])';
++
++export const REMUX_RE = new RegExp(`${SEP}(?:bd[ ._-]?)?remux${END}`, 'i');
++export const DVD_REMUX_RE = new RegExp(`${SEP}dvd[ ._-]?remux${END}`, 'i');
++
++export function isRemux(text) {
++    const s = String(text || '');
++    return REMUX_RE.test(s) && !DVD_REMUX_RE.test(s);
++}
++
++const GB = 1024 ** 3;
++const UNITS = { B: 1, KB: 1024, MB: 1024 ** 2, GB, TB: 1024 ** 4 };
++// "💾 64.29 GB", "💾 700 MB", also a decimal comma ("1,5 GB")
++// (GiB/MiB spellings too)
++const SIZE_RE = /💾\s*([0-9]+(?:[.,][0-9]+)?)\s*(T|G|M|K)?i?B\b/i;
++
++// streamSize: the release's size in bytes, or null when nothing says it.
++export function streamSize(stream) {
++    if (!stream || typeof stream !== 'object') return null;
++    const hinted = stream.behaviorHints && Number(stream.behaviorHints.videoSize);
++    if (hinted > 0 && Number.isFinite(hinted)) return hinted;
++    for (const field of [stream.title, stream.description, stream.name]) {
++        if (typeof field !== 'string') continue;
++        const m = field.match(SIZE_RE);
++        if (m) {
++            const n = parseFloat(m[1].replace(',', '.'));
++            if (n > 0) return n * UNITS[`${(m[2] || '').toUpperCase()}B`];
++        }
++    }
++    return null;
++}
++
++// The size chips, in display order. key is what is stored (prefs.sizes).
++export const SIZE_BUCKETS = [
++    { key: '0-6', label: '0–6 GB', min: 0, max: 6 * GB },
++    { key: '6-12', label: '6–12 GB', min: 6 * GB, max: 12 * GB },
++    { key: '12-25', label: '12–25 GB', min: 12 * GB, max: 25 * GB },
++    { key: '25+', label: '25 GB+', min: 25 * GB, max: Infinity },
++];
++
++// sizeBucket: the chip key a size falls in (lower bound inclusive), or null
++// for an unknown size.
++export function sizeBucket(bytes) {
++    if (bytes == null || !(bytes > 0)) return null;
++    for (const b of SIZE_BUCKETS) {
++        if (bytes >= b.min && bytes < b.max) return b.key;
++    }
++    return null;
++}
++
++// matchesRelease: whether a row passes the Remux chip and the size chips.
++// row = { remux: bool, size: bucket key | null }. Several size chips are
++// OR'd; an unknown size never passes while any size chip is on. The other
++// chips (labels, source, language) are AND'd with this by the caller.
++export function matchesRelease(row, { remux = false, sizes = [] } = {}) {
++    if (remux && !row.remux) return false;
++    if (sizes.length > 0 && !(row.size && sizes.includes(row.size))) return false;
++    return true;
++}
++
++// releaseFacts: the row facts of one stream (name, title, filename hint).
++export function releaseFacts(stream, text) {
++    return { remux: isRemux(text), size: sizeBucket(streamSize(stream)) };
++}
+diff --git a/assets/src/js/lib/discover/release-filter.test.js b/assets/src/js/lib/discover/release-filter.test.js
+new file mode 100644
+index 0000000..edabd08
+--- /dev/null
++++ b/assets/src/js/lib/discover/release-filter.test.js
+@@ -0,0 +1,75 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { isRemux, streamSize, sizeBucket, matchesRelease, releaseFacts, SIZE_BUCKETS } from './release-filter.js';
++
++const GB = 1024 ** 3;
++
++test('Blu-ray remuxes by name, whole word, any case', () => {
++    for (const name of [
++        'Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR',
++        'Movie.2008.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP',
++        'Movie 2008 1080p BDRemux',
++        'Movie.2008.1080p.BD-Remux.x264',
++        'Movie (2008) UHD Remux 2160p',
++        'Movie 2008 Blu-ray Remux 1080p',
++        '[Grp] Movie [BDRemux 1080p]',
++        'movie_2008_remux_1080p',
++        'bitmagnet\n2160p DV HDR Remux',
++    ]) assert.equal(isRemux(name), true, name);
++});
++
++test('not remuxes: Remastered, encodes, DVD remuxes, the word inside another', () => {
++    for (const name of [
++        'Movie.2008.Remastered.1080p.BluRay.x264',
++        'Movie.2008.REMASTERED.2160p.UHD.BluRay.x265-GRP',
++        'Movie.2008.1080p.BluRay.x264',
++        'Movie.2008.DVDRemux.x264',
++        'Movie.2008.DVD.Remux',
++        'Remuxed.Movie.2008.1080p',
++        'Movie.2008.1080p.REMUXGROUP',
++        '',
++        null,
++    ]) assert.equal(isRemux(name), false, String(name));
++});
++
++test('size from the title (binary units, decimal comma), the hint first, unknown is null', () => {
++    assert.equal(streamSize({ title: 'Dune\n👤 37 💾 64.29 GB ⚙️ bitmagnet' }), 64.29 * GB);
++    assert.equal(streamSize({ title: 'x\n💾 700 MB' }), 700 * 1024 ** 2);
++    assert.equal(streamSize({ title: 'x\n💾 1,5 TB' }), 1.5 * 1024 ** 4);
++    assert.equal(streamSize({ title: 'x 💾 8.5 GiB' }), 8.5 * GB);
++    assert.equal(streamSize({ title: 'x 💾 900 MiB' }), 900 * 1024 ** 2);
++    assert.equal(streamSize({ title: 'x 💾 9 GB', behaviorHints: { videoSize: 123 } }), 123);
++    assert.equal(streamSize({ title: 'Movie.2008.1080p 64 GB' }), null, 'only the 💾 field');
++    assert.equal(streamSize({ title: 'Movie' }), null);
++    assert.equal(streamSize(null), null);
++});
++
++test('size buckets: [0,6) [6,12) [12,25) [25,∞) GB, lower bound inclusive', () => {
++    assert.deepEqual(SIZE_BUCKETS.map((b) => b.label), ['0–6 GB', '6–12 GB', '12–25 GB', '25 GB+']);
++    assert.equal(sizeBucket(null), null);
++    assert.equal(sizeBucket(0), null);
++    assert.equal(sizeBucket(1), '0-6');
++    assert.equal(sizeBucket(6 * GB - 1), '0-6');
++    assert.equal(sizeBucket(6 * GB), '6-12');
++    assert.equal(sizeBucket(11.99 * GB), '6-12');
++    assert.equal(sizeBucket(12 * GB), '12-25');
++    assert.equal(sizeBucket(25 * GB - 1), '12-25');
++    assert.equal(sizeBucket(25 * GB), '25+');
++    assert.equal(sizeBucket(64.29 * GB), '25+');
++});
++
++test('matching: Remux AND sizes; several sizes OR; unknown size hidden once a size is on', () => {
++    const remux64 = { remux: true, size: '25+' };
++    const enc9 = { remux: false, size: '6-12' };
++    const unknown = { remux: true, size: null };
++    assert.equal(matchesRelease(unknown, {}), true, 'no chip: everything');
++    assert.equal(matchesRelease(remux64, { remux: true }), true);
++    assert.equal(matchesRelease(enc9, { remux: true }), false);
++    assert.equal(matchesRelease(unknown, { remux: true }), true, 'Remux alone does not need a size');
++    assert.equal(matchesRelease(enc9, { sizes: ['6-12'] }), true);
++    assert.equal(matchesRelease(remux64, { sizes: ['6-12'] }), false);
++    assert.equal(matchesRelease(remux64, { sizes: ['6-12', '25+'] }), true, 'OR within the sizes');
++    assert.equal(matchesRelease(unknown, { sizes: ['0-6', '6-12', '12-25', '25+'] }), false);
++    assert.equal(matchesRelease(remux64, { remux: true, sizes: ['12-25'] }), false, 'AND across groups');
++    assert.deepEqual(releaseFacts({ title: 'x\n💾 30 GB' }, 'Film.REMUX'), { remux: true, size: '25+' });
++});
+diff --git a/services/stremio/builder.go b/services/stremio/builder.go
+index 2052cdf..a4b0c11 100644
+--- a/services/stremio/builder.go
++++ b/services/stremio/builder.go
+@@ -126,7 +126,7 @@ func (s *Builder) BuildTorznabStreamsService(ctx context.Context, u *auth.User)
+ 	if db == nil {
+ 		return nil, errors.New("database not initialized")
+ 	}
+-	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale)
++	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, true)
+ }
+ 
+ // BuildPollStreamsService builds the pipeline the release-subscription
+@@ -167,7 +167,7 @@ func (s *Builder) BuildPollStreamsService(ctx context.Context, u *auth.User) (St
+ 	services = append(services, acs)
+ 
+ 	if s.tn != nil {
+-		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, nil)
++		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, nil, false)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -209,7 +209,7 @@ func (s *Builder) BuildStreamsService(ctx context.Context, u *auth.User, lr *lr.
+ 		// keeps the first stream per infohash, and an addon result carries
+ 		// a file index the indexer has no way of knowing.
+ 		if s.tn != nil {
+-			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale)
++			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, false)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+diff --git a/services/stremio/release_filter.go b/services/stremio/release_filter.go
+new file mode 100644
+index 0000000..1644e1f
+--- /dev/null
++++ b/services/stremio/release_filter.go
+@@ -0,0 +1,62 @@
++package stremio
++
++import (
++	"regexp"
++	"strings"
++)
++
++// Discover's Remux and size chips (assets/src/js/lib/discover/release-filter.js
++// is the same rule in the browser; keep both in sync).
++
++// remuxPattern: a Blu-ray / UHD Blu-ray remux by name, as a whole word:
++// REMUX, BDRemux, BD-Remux, "UHD Remux", "Blu-ray Remux". Not Remastered,
++// not a DVD remux (dvdRemuxPattern).
++var (
++	remuxPattern    = regexp.MustCompile(`(?i)(^|[^a-z0-9])(bd[ ._-]?)?remux([^a-z0-9]|$)`)
++	dvdRemuxPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])dvd[ ._-]?remux([^a-z0-9]|$)`)
++)
++
++// isRemux says whether a release name is a Blu-ray remux.
++func isRemux(name string) bool {
++	return remuxPattern.MatchString(name) && !dvdRemuxPattern.MatchString(name)
++}
++
++// gib is the unit of the size chips: the stream titles' sizes are binary
++// (humanizeBytes: "64.29 GB" is 64.29 x 1024^3 bytes), so the chips are too.
++const gib = 1 << 30
++
++// sizeBucket is the size chip a release falls in: "0-6", "6-12", "12-25",
++// "25+" (GiB, lower bound inclusive), "" for an unknown size.
++func sizeBucket(size uint64) string {
++	switch {
++	case size == 0:
++		return ""
++	case size < 6*gib:
++		return "0-6"
++	case size < 12*gib:
++		return "6-12"
++	case size < 25*gib:
++		return "12-25"
++	}
++	return "25+"
++}
++
++// discoverCell is the cap cell of Discover's list: resolution x size chip x
++// Remux x HDR. Capping per cell instead of per resolution keeps the best
++// seeded few of every chip combination, so "4K + 6-12 GB" still finds the
++// small UHD releases that eight bigger, better seeded remuxes pushed out.
++func discoverCell(r resultFacts) string {
++	return strings.Join([]string{r.res, r.size, boolKey(r.remux), boolKey(r.hdr)}, "|")
++}
++
++type resultFacts struct {
++	res, size  string
++	remux, hdr bool
++}
++
++func boolKey(b bool) string {
++	if b {
++		return "1"
++	}
++	return "0"
++}
+diff --git a/services/stremio/release_filter_test.go b/services/stremio/release_filter_test.go
+new file mode 100644
+index 0000000..e218754
+--- /dev/null
++++ b/services/stremio/release_filter_test.go
+@@ -0,0 +1,146 @@
++package stremio
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	uuid "github.com/satori/go.uuid"
++	"github.com/webtor-io/lazymap"
++	"github.com/webtor-io/web-ui/models"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++func TestIsRemux(t *testing.T) {
++	for name, want := range map[string]bool{
++		"Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR": true,
++		"Movie.2008.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP":                          true,
++		"Movie 2008 1080p BDRemux":                                                     true,
++		"Movie.2008.1080p.BD-Remux.x264":                                               true,
++		"Movie (2008) UHD Remux 2160p":                                                 true,
++		"Movie 2008 Blu-ray Remux 1080p":                                               true,
++		"[Grp] Movie [BDRemux 1080p]":                                                  true,
++		"Movie.2008.Remastered.1080p.BluRay.x264":                                      false,
++		"Movie.2008.1080p.BluRay.x264":                                                 false,
++		"Movie.2008.DVDRemux.x264":                                                     false,
++		"Movie.2008.DVD.Remux":                                                         false,
++		"Remuxed.Movie.2008.1080p":                                                     false,
++		"Movie.2008.1080p.REMUXGROUP":                                                  false,
++	} {
++		if got := isRemux(name); got != want {
++			t.Errorf("isRemux(%q) = %v, want %v", name, got, want)
++		}
++	}
++}
++
++func TestSizeBucket(t *testing.T) {
++	for _, c := range []struct {
++		size uint64
++		want string
++	}{
++		{0, ""},
++		{1, "0-6"},
++		{6*gib - 1, "0-6"},
++		{6 * gib, "6-12"},
++		{12*gib - 1, "6-12"},
++		{12 * gib, "12-25"},
++		{25*gib - 1, "12-25"},
++		{25 * gib, "25+"},
++		{64 * gib, "25+"},
++	} {
++		if got := sizeBucket(c.size); got != c.want {
++			t.Errorf("sizeBucket(%d) = %q, want %q", c.size, got, c.want)
++		}
++	}
++}
++
++func TestStreamNameSaysRemux(t *testing.T) {
++	s := NewTorznabStream(nil, models.TorznabIndexer{Name: strp("bitmagnet")}, nil, nil, nil)
++	if got := s.makeStreamName(tn.Result{Title: "Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR"}); got != "bitmagnet\n2160p DV HDR Remux" {
++		t.Errorf("name = %q", got)
++	}
++	if got := s.makeStreamName(tn.Result{Title: "Film.2024.Remastered.1080p.BluRay.x264"}); got != "bitmagnet\n1080p" {
++		t.Errorf("name = %q", got)
++	}
++}
++
++// Forty well-seeded big UHD remuxes, then small UHD releases with fewer
++// seeders: the add-on's list keeps the 4K cap (8), Discover's also keeps
++// the small 4K ones (its "4K + 6-12 GB" chips), from one shared search.
++func TestDiscoverKeepsEveryChipCell(t *testing.T) {
++	var b strings.Builder
++	b.WriteString(`<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`)
++	item := func(title string, seeders int, size uint64, n int) {
++		fmt.Fprintf(&b, `<item><title>%s</title><size>%d</size><torznab:attr name="seeders" value="%d"/><torznab:attr name="infohash" value="%040x"/></item>`, title, size, seeders, n)
++	}
++	n := 0
++	for i := 0; i < 40; i++ {
++		n++
++		item(fmt.Sprintf("Film.2024.2160p.UHD.BluRay.REMUX.DV.HEVC-R%d", i), 500-i, 60*gib, n)
++	}
++	for i := 0; i < 3; i++ {
++		n++
++		item(fmt.Sprintf("Film.2024.2160p.WEB-DL.HDR.x265-S%d", i), 20-i, 9*gib, n)
++	}
++	for i := 0; i < 20; i++ {
++		n++
++		item(fmt.Sprintf("Film.2024.1080p.WEB.x264-F%d", i), 300-i, 3*gib, n)
++	}
++	b.WriteString(`</channel></rss>`)
++	feed := b.String()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = w.Write([]byte(feed))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{MovieParams: []string{"q", "imdbid"}, Categories: []int{2000}}
++	cl := tn.NewWithOptions(tn.Options{AllowPrivateNetwork: true, Timeout: 5 * time.Second})
++	idx := models.TorznabIndexer{ID: uuid.NewV4(), Url: srv.URL, Name: strp("bitmagnet"), Caps: caps}
++	cache := lazymap.New[*StreamsResponse](&lazymap.Config{Expire: time.Minute})
++
++	count := func(resp *StreamsResponse) (uhd, small, remux, fhd int) {
++		for _, st := range resp.Streams {
++			switch ResolutionBucket(st.Name) {
++			case "4k":
++				uhd++
++				if strings.Contains(st.Title, "-S") {
++					small++
++				}
++				if strings.HasSuffix(st.Name, " Remux") {
++					remux++
++				}
++			case "1080p":
++				fhd++
++			}
++		}
++		return
++	}
++
++	addon := NewTorznabStream(cl, idx, &fakeTitles{}, cache, nil)
++	resp, err := addon.GetStreams(context.Background(), "movie", "tt1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if uhd, small, _, fhd := count(resp); uhd != 8 || small != 0 || fhd != 8 {
++		t.Errorf("add-on: %d 4K (%d small), %d 1080p; want 8 (0), 8", uhd, small, fhd)
++	}
++
++	disc := NewTorznabStream(cl, idx, &fakeTitles{}, cache, nil).SetDiscover()
++	resp, err = disc.GetStreams(context.Background(), "movie", "tt1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	uhd, small, remux, fhd := count(resp)
++	if small != 3 {
++		t.Errorf("discover: %d small 4K releases, want all 3", small)
++	}
++	if remux != 8 || uhd != 11 {
++		t.Errorf("discover: %d 4K (%d remux), want 11 (8)", uhd, remux)
++	}
++	if fhd != 8 {
++		t.Errorf("discover: %d 1080p, want 8", fhd)
++	}
++}
+diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
+index f5d9f1e..c53820a 100644
+--- a/services/stremio/torznab_stream.go
++++ b/services/stremio/torznab_stream.go
+@@ -50,6 +50,9 @@ type TorznabStream struct {
+ 	// fullWait: wait the whole search budget and serve no last answer
+ 	// (the release poller: nobody waits, a stale list is no news).
+ 	fullWait bool
++	// discover: Discover's list (SetDiscover), capped per chip cell rather
++	// than per resolution.
++	discover bool
+ }
+ 
+ // trackerNameStore persists the display name an indexer's own results carry.
+@@ -104,6 +107,27 @@ func (s *TorznabStream) SetFullWait() *TorznabStream {
+ 	return s
+ }
+ 
++// SetDiscover gives the stream Discover's caps: every result kept for any
++// chip cell (discoverCell), not only the resolution's best few, so its
++// Remux and size chips combined with 4K/HDR find what the indexer has.
++// The search and its caches are shared with the add-on's lists, which keep
++// the per-resolution caps (view).
++func (s *TorznabStream) SetDiscover() *TorznabStream {
++	s.discover = true
++	return s
++}
++
++// view is this caller's cut of a search's answer: Discover takes every
++// stream the search kept, the add-on's lists the per-resolution caps.
++func (s *TorznabStream) view(r *StreamsResponse) *StreamsResponse {
++	if r == nil || s.discover {
++		return r
++	}
++	out := *r
++	out.Streams = capItemsPerResolution(r.Streams)
++	return &out
++}
++
+ // SetStale gives the stream the shared last-good answers (StaleStreams).
+ func (s *TorznabStream) SetStale(st *StaleStreams) *TorznabStream {
+ 	s.stale = st
+@@ -140,17 +164,17 @@ func (s *TorznabStream) GetStreams(ctx context.Context, contentType, contentID s
+ 			if st := s.stale.Get(cacheKey); st != nil {
+ 				log.WithError(a.err).WithField("indexer", s.indexer.GetName()).
+ 					Info("torznab search failed, serving its last answer")
+-				return st, nil
++				return s.view(st), nil
+ 			}
+ 		}
+-		return a.r, a.err
++		return s.view(a.r), a.err
+ 	case <-ctx.Done():
+ 		// The search goes on in the background (above) and refreshes the
+ 		// last answer; this list takes the last answer meanwhile.
+ 		if st := s.stale.Get(cacheKey); st != nil {
+ 			log.WithField("indexer", s.indexer.GetName()).
+ 				Debug("torznab search still running, serving its last answer")
+-			return st, nil
++			return s.view(st), nil
+ 		}
+ 		return nil, ctx.Err()
+ 	}
+@@ -233,7 +257,9 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 		}
+ 	}
+ 
+-	results = capPerResolution(results)
++	// what either list keeps (the add-on's per-resolution caps, Discover's
++	// per-cell ones); view cuts each caller's list from it
++	results = capForLists(results)
+ 
+ 	return &StreamsResponse{Streams: s.toStreamItems(ctx, results)}, nil
+ }
+@@ -244,18 +270,61 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ // list; per bucket, each resolution keeps its best few.
+ var resolutionCaps = map[string]int{"4k": 8, "1080p": 8, "720p": 4, "other": 4}
+ 
+-// capPerResolution keeps the first resolutionCaps[bucket] results of each
+-// resolution bucket, in the incoming (seeders) order.
+-func capPerResolution(results []tn.Result) []tn.Result {
+-	seen := map[string]int{}
++// discoverCellCap is how many results each Discover chip cell (resolution x
++// size chip x Remux x HDR, discoverCell) keeps, best seeded first, on top of
++// the per-resolution caps.
++const discoverCellCap = 3
++
++// capForLists keeps, in the incoming (seeders) order, every result either
++// list wants: the first resolutionCaps[bucket] of each resolution bucket
++// (the add-on's lists) and the first discoverCellCap of each Discover cell.
++func capForLists(results []tn.Result) []tn.Result {
++	perRes := map[string]int{}
++	perCell := map[string]int{}
+ 	out := make([]tn.Result, 0, len(results))
+ 	for _, r := range results {
+-		b := ResolutionBucket(r.Title)
++		f := factsOf(r)
++		cell := discoverCell(f)
++		keep := false
++		if perRes[f.res] < resolutionCaps[f.res] {
++			perRes[f.res]++
++			keep = true
++		}
++		if perCell[cell] < discoverCellCap {
++			perCell[cell]++
++			keep = true
++		}
++		if keep {
++			out = append(out, r)
++		}
++	}
++	return out
++}
++
++func factsOf(r tn.Result) resultFacts {
++	return resultFacts{
++		res:   ResolutionBucket(r.Title),
++		size:  sizeBucket(r.Size),
++		remux: isRemux(r.Title),
++		hdr:   strings.Contains(" "+dynamicRange(r.Title)+" ", " HDR "),
++	}
++}
++
++// capItemsPerResolution is the add-on's cut: the first resolutionCaps[bucket]
++// streams of each resolution bucket, in order.
++func capItemsPerResolution(items []StreamItem) []StreamItem {
++	seen := map[string]int{}
++	out := make([]StreamItem, 0, len(items))
++	for _, it := range items {
++		// the title's first line is the release name (makeStreamTitle):
++		// the same bucket capForLists counted
++		release, _, _ := strings.Cut(it.Title, "\n")
++		b := ResolutionBucket(release)
+ 		if seen[b] >= resolutionCaps[b] {
+ 			continue
+ 		}
+ 		seen[b]++
+-		out = append(out, r)
++		out = append(out, it)
+ 	}
+ 	return out
+ }
+@@ -587,6 +656,11 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+ 	if dr := dynamicRange(r.Title); dr != "" {
+ 		label = strings.TrimSpace(label + " " + dr)
+ 	}
++	// Discover's Remux chip (release-filter.js reads the name too), and
++	// what a player's list should say about a 60 GB file
++	if isRemux(r.Title) {
++		label = strings.TrimSpace(label + " Remux")
++	}
+ 	if label != "" {
+ 		return name + "\n" + label
+ 	}
+@@ -664,7 +738,9 @@ func parseContentID(contentID string) (string, *int, *int) {
+ //
+ // stale nil: the poller's shape, every search waited for in full and no
+ // last answer served (SetFullWait).
+-func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse], stale *StaleStreams) (*CompositeStream, error) {
++//
++// discover: Discover's caps (SetDiscover).
++func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse], stale *StaleStreams, discover bool) (*CompositeStream, error) {
+ 	indexers, err := models.GetUserTorznabIndexers(ctx, db, userID)
+ 	if err != nil {
+ 		return nil, errors.Wrap(err, "failed to get user torznab indexers")
+@@ -673,6 +749,9 @@ func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.C
+ 	services := make([]StreamsService, 0, len(indexers))
+ 	for _, indexer := range indexers {
+ 		ts := NewTorznabStream(cl, indexer, titles, cache, names)
++		if discover {
++			ts.SetDiscover()
++		}
+ 		if stale == nil {
+ 			ts.SetFullWait()
+ 		} else {
+diff --git a/services/stremio/torznab_stream_test.go b/services/stremio/torznab_stream_test.go
+index 2843c2c..9cbb3e7 100644
+--- a/services/stremio/torznab_stream_test.go
++++ b/services/stremio/torznab_stream_test.go
+@@ -949,8 +949,8 @@ func TestTorznabStreamPagesToSecondPageRelease(t *testing.T) {
+ 	if got == nil {
+ 		t.Fatalf("the page-two remux is not in the %d streams (offsets asked: %v)", len(resp.Streams), offsets)
+ 	}
+-	if got.Name != "bitmagnet\n2160p DV HDR" {
+-		t.Errorf("name = %q, want 2160p DV HDR", got.Name)
++	if got.Name != "bitmagnet\n2160p DV HDR Remux" {
++		t.Errorf("name = %q, want 2160p DV HDR Remux", got.Name)
+ 	}
+ 	if ResolutionBucket(got.Name) != "4k" {
+ 		t.Errorf("bucket = %q, want 4k", ResolutionBucket(got.Name))
