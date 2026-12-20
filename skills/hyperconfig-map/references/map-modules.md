@@ -380,6 +380,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/mullvad-egress/portforward-test.nix — ./portforward.nix and the per-tunnel resolver (./dns.nix `resolver`) against a fake provider: <- flake.nix
 - modules/nixos/mullvad-egress/portforward.nix — NAT-PMP port forwarding of a tunnel's provider (`tunnels.<name>.portForward`, ./egress.nix), e.g. <- m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/portforward-test.nix
 - modules/nixos/mullvad-egress/portforward.sh — One round of ./portforward.nix: <- m/mullvad-egress/portforward.nix
+- modules/nixos/mullvad-egress/proton-servers.py — !/usr/bin/env python3
 - modules/nixos/mullvad-egress/register.sh — !/usr/bin/env bash Usage (repo root, logged-in Mullvad app on this machine): <- m/mullvad-egress/failover-test.nix
 - modules/nixos/mullvad-egress/rules-check.sh — Usage: mullvad-egress-rules-check IFACE EXPECTED Checks that every routing rule ./egress.nix gives IFACE is in the kern… <- m/mullvad-egress/egress.nix
 - modules/nixos/mullvad-egress/test.nix — ./egress.nix and ./dns.nix against a fake Mullvad relay. <- flake.nix

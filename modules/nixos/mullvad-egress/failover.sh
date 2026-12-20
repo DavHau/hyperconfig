@@ -37,6 +37,17 @@
 # unit left failed is a no-op for `try-restart`, so it leaves the marker
 # on that next run; recovering it is up to its own Restart=, and it shows
 # in `systemctl --failed`).
+#
+# Fallback (FAILOVER_TABLE set: the tunnel has `fallback`, ./egress.nix):
+# when no relay of the list answered in a run, the tunnel's default
+# routes are deleted from its table FAILOVER_TABLE, so its users' lookups
+# fall through to the 6002 rules into the fallback tunnel's table (another
+# tunnel; the kill switch lets them out through either interface, never
+# the uplink). The state file `fallback` marks it; restore re-applies it
+# after networkd put the routes back. The peer keeps cycling through the
+# list (its handshakes go over the uplink, not through the table): the
+# first run that sees one answer puts the routes back and clears the
+# mark. Both directions restart RESTART_UNITS (the exit changed).
 mode=$1
 iface=$2
 restart_units=$3
@@ -56,7 +67,51 @@ saved="$state/relay"
 dead="$state/dead"
 dead_ttl=${FAILOVER_DEAD_TTL:-10800}
 wait_s=${FAILOVER_WAIT:-15}
+# a handshake older than this: the relay is gone (tests shorten it)
+max_age=${FAILOVER_MAX_AGE:-300}
 restore_wait=${FAILOVER_RESTORE_WAIT:-30}
+table=${FAILOVER_TABLE:-}
+fallback_name=${FAILOVER_FALLBACK:-the fallback tunnel}
+fallback_mark="$state/fallback"
+
+# The tunnel's default routes out of its table: its users go on to the
+# fallback tunnel's rules. Idempotent (networkd may have put them back).
+fallback_on() {
+  ip -4 route del default dev "$iface" table "$table" 2>/dev/null || true
+  ip -6 route del default dev "$iface" table "$table" 2>/dev/null || true
+  if [ ! -e "$fallback_mark" ]; then
+    date +%s >"$fallback_mark"
+    echo "<3>no relay answers: users of $iface moved to $fallback_name"
+    return 0
+  fi
+  return 1
+}
+
+# Back on the tunnel: its default routes (networkd's own, proto static);
+# IPv6 only if the tunnel has an IPv6 address.
+fallback_off() {
+  ip -4 route replace default dev "$iface" table "$table" proto static scope link
+  # (captured, not `| grep -q`: pipefail and an early-exiting grep)
+  if [[ $(ip -6 addr show dev "$iface" scope global 2>/dev/null || true) == *inet6* ]]; then
+    ip -6 route replace default dev "$iface" table "$table" proto static metric 1024
+  fi
+  rm -f "$fallback_mark"
+  echo "users of $iface back on it (off $fallback_name)"
+}
+
+in_fallback() { [ -n "$table" ] && [ -e "$fallback_mark" ]; }
+
+# A relay answers: if the users were on the fallback, bring them back and
+# restart the units (their exit changed).
+leave_fallback() {
+  if in_fallback; then
+    fallback_off
+    if [ -n "$restart_units" ]; then
+      # shellcheck disable=SC2086 # word splitting intended: one unit per word
+      write_pending $restart_units
+    fi
+  fi
+}
 
 index_of() {
   local i
@@ -146,6 +201,16 @@ restart_after_exit_change() {
 
 restore() {
   local key i n limit
+  if in_fallback; then
+    # networkd (re)configured the link and its peer route; the users stay
+    # on the fallback until a check run sees a relay answer. Its route may
+    # come after this; then the next check run removes it.
+    for ((n = 0; n < restore_wait; n++)); do
+      [ -z "$(ip -4 route show default dev "$iface" table "$table" 2>/dev/null || true)" ] || break
+      sleep 1
+    done
+    fallback_on || echo "still on $fallback_name: default routes of $iface removed again"
+  fi
   [ -s "$saved" ] || exit 0
   key=$(<"$saved")
   if ! i=$(index_of "$key"); then
@@ -200,6 +265,12 @@ check) flock 9 ;;
 esac
 
 current="" handshake=0
+# On the fallback, a networkd reconfigure may have put the tunnel's routes
+# back meanwhile: out again at once (the users stay on the fallback until
+# a relay answers, below).
+if in_fallback; then
+  fallback_on || true
+fi
 read -r current handshake < <(wg show "$iface" latest-handshakes) || true
 # A peer set moments ago (restore, a networkd restart) has no handshake
 # yet: give it one wait before calling it dead.
@@ -211,9 +282,10 @@ if [ -n "$current" ] && [ "$handshake" -eq 0 ]; then
   read -r current handshake < <(wg show "$iface" latest-handshakes) || true
 fi
 age=$(($(date +%s) - handshake))
-if [ "$handshake" -ne 0 ] && [ "$age" -lt 300 ]; then
+if [ "$handshake" -ne 0 ] && [ "$age" -lt "$max_age" ]; then
   save_relay "$current"
   set_dead "$current" clear
+  leave_fallback
   restart_after_exit_change
   exit 0
 fi
@@ -245,13 +317,34 @@ for ((n = 1; n <= ${#keys[@]}; n++)); do
   fi
 done
 order=("${fresh[@]}" "${stale[@]}" "${shared[@]}")
+
+# No relay answered (or none to try): the users go to the fallback tunnel,
+# restarted there once (the exit changed); a run already on it changes
+# nothing for them.
+no_relay() {
+  if [ -n "$table" ]; then
+    if fallback_on; then
+      if [ -n "$restart_units" ]; then
+        # shellcheck disable=SC2086 # word splitting intended: one unit per word
+        write_pending $restart_units
+      fi
+      restart_after_exit_change
+    fi
+  elif [ -s "$pending" ]; then
+    echo "no relay answered; restart pending: $(paste -sd' ' "$pending")"
+  fi
+}
+
 if ((${#order[@]} == 0)); then
   echo "no other relay to try" >&2
+  no_relay
   exit 0
 fi
 
 echo "no recent handshake with ${current:-any peer}; trying ${#order[@]} relays (${#stale[@]} recently dead for this key, ${#shared[@]} in use by another tunnel, tried last)"
-if [ -n "$restart_units" ]; then
+# On the fallback the users' exit changes only when a relay answers
+# (leave_fallback marks the restarts then).
+if [ -n "$restart_units" ] && ! in_fallback; then
   # shellcheck disable=SC2086 # word splitting intended: one unit per word
   write_pending $restart_units
 fi
@@ -267,6 +360,7 @@ for i in "${order[@]}"; do
       echo "${endpoints[$i]} answered"
       save_relay "${keys[$i]}"
       set_dead "${keys[$i]}" clear
+      leave_fallback
       restart_after_exit_change
       exit 0
     fi
@@ -275,6 +369,4 @@ for i in "${order[@]}"; do
   echo "${endpoints[$i]} did not answer within $wait_s s"
   set_dead "${keys[$i]}" mark
 done
-if [ -s "$pending" ]; then
-  echo "no relay answered; restart pending: $(paste -sd' ' "$pending")"
-fi
+no_relay

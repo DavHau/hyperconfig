@@ -143,6 +143,7 @@ in
             (lib.concatMapStringsSep " " (u: "${u}.service") t.portForward.restartUnits)
             t.interface
             (toString retryFor)
+            (lib.optionalString (t.fallback != null) "/var/lib/mullvad-egress-${name}-failover/fallback")
           ];
           RuntimeDirectory = "mullvad-egress-${name}-portforward";
           RuntimeDirectoryMode = "0755";

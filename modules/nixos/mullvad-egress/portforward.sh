@@ -8,6 +8,13 @@ portfile=$4
 read -r -a units <<<"${5:-}"
 iface=$6
 retryFor=$7
+# the failover's mark while the tunnel's users are on its fallback tunnel
+# (./failover.sh): no mapping to renew then, the gateway is unreachable
+fallbackMark=${8:-}
+if [ -n "$fallbackMark" ] && [ -e "$fallbackMark" ]; then
+  echo "users of $iface are on the fallback tunnel; no mapping until a relay answers"
+  exit 0
+fi
 
 current=$(cat "$portfile" 2>/dev/null || true)
 [[ $current =~ ^[1-9][0-9]{0,4}$ ]] || current=

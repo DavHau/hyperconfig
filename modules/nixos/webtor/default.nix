@@ -132,6 +132,8 @@ let
   # `tunnel`'s interface and resolver
   tunnel = egress.tunnels.${cfg.tunnel};
   tunnelIface = tunnel.interface;
+  # its own and its fallback's (../mullvad-egress `fallback`)
+  tunnelIfaces = lib.concatMapStringsSep ", " (i: ''"${i}"'') (tunnel.egressInterfaces or [ tunnelIface ]);
   tunnelDns = tunnel.dnsAddress;
   # The tunnel's forwarded port (../mullvad-egress/portforward.nix), when
   # its provider forwards one: torrent-web-seeder listens on it.
@@ -950,7 +952,7 @@ in
           meta skuid ${toString uid} jump webtor
         }
         chain webtor {
-          oifname "${tunnelIface}" accept
+          oifname { ${tunnelIfaces} } accept
           ct state established,related accept
           ip daddr ${tunnelDns} meta l4proto { tcp, udp } th dport 53 accept
           ${lib.optionalString cfg.native ''

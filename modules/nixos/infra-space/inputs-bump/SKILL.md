@@ -95,6 +95,15 @@ when), fix that, e.g. delete a workaround nixpkgs made obsolete.
 `inputs-bump-pins audit` must pass: a new fetcher in the repo gets a
 `pins.json` entry, followed or frozen with its reason.
 
+VPN server lists pinned as data (not fetchers): run
+`python3 modules/nixos/mullvad-egress/proton-servers.py refresh` (ProtonVPN
+P2P servers of som's torrent tunnel: rewrites endpoints/keys that moved,
+drops servers gone upstream, keeps the measured order; refuses below two).
+A dropped server gets a replacement only by measurement from som
+(`proton-servers.py candidates`, the header of `../mullvad-egress/default.nix`):
+note it in the run's report instead of adding one blind. One commit
+`mullvad-egress: refresh Proton servers`; `checks.mullvad-egress-portforward`.
+
 ## 3. Read what moved
 
 For each moved input and pin, what changed upstream:

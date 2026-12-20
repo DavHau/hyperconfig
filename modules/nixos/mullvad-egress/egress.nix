@@ -57,6 +57,28 @@
 # table). A restart that fails, or a run killed mid-way, leaves the units
 # not yet restarted in the marker, and the next run restarts those.
 #
+# `fallback` (a tunnel's last resort, e.g. ProtonVPN -> the Mullvad
+# crawler): the fallback tunnel's link carries a third rule per user of
+# the falling-back tunnel,
+#   6002  uid X  lookup <fallback's table>
+# which applies only while the user's own table (6001) has no default
+# route. The failover removes those routes when no relay of the list
+# answered in a run (and keeps them out after networkd restores them:
+# failover-restore and every check run), and puts them back once one
+# answers; both directions restart the resolver and restartOnExitChange.
+# The kill switch lets the users out through either tunnel's interface
+# (and to either tunnel's relays for the handshakes), never the uplink;
+# their resolver gets the fallback's in-tunnel resolver as a second
+# upstream, each reachable only through its own tunnel. Inbound
+# (portForward) exists only on the tunnel itself: its rounds skip while
+# on the fallback. With both links down nothing leaves. Known limits: on
+# the fallback the users' packet rate counts against the fallback's key
+# (Mullvad refuses keys for high rates: the crawler tunnel exists for
+# that rate anyway), and a failover of the fallback tunnel itself does not
+# restart this tunnel's resolver and restartOnExitChange (the resolver
+# retries its upstream within minutes; the next return to this tunnel
+# restarts them).
+#
 # `sources` (interfaces, e.g. a container's host-side veth) do the same for
 # traffic this host forwards: the same two rules with `iif <interface>`
 # instead of `uid X` (6000/6001), and the forward chain is their kill
@@ -85,8 +107,11 @@ let
   cfg = config.hyper.mullvadEgress;
   opts = options.hyper.mullvadEgress;
 
-  # A tunnel is set up once it has users or sources.
-  active = lib.filterAttrs (_: t: t.users != [ ] || t.sources != [ ]) cfg.tunnels;
+  # A tunnel is set up once it has users or sources, or is the `fallback`
+  # of such a tunnel (its link must be up to take them over).
+  used = lib.filterAttrs (_: t: t.users != [ ] || t.sources != [ ]) cfg.tunnels;
+  fallbackTargets = lib.filter (f: f != null) (map (t: t.fallback) (lib.attrValues used));
+  active = lib.filterAttrs (n: t: t.users != [ ] || t.sources != [ ] || lib.elem n fallbackTargets) cfg.tunnels;
   allUsers = lib.concatMap (t: t.users) (lib.attrValues active);
   allUids = map (name: config.users.users.${name}.uid) allUsers;
 
@@ -176,6 +201,7 @@ let
       pkgs.wireguard-tools
       pkgs.gawk
       pkgs.gnugrep
+      pkgs.iproute2
       pkgs.util-linux
       config.systemd.package
     ];
@@ -279,14 +305,21 @@ let
       gw4 = lib.filter (a: !lib.hasInfix ":" a) t.gateways;
       gw6 = lib.filter (lib.hasInfix ":") t.gateways;
 
-      relayEndpoints = map (
-        r:
-        let
-          m = builtins.match "([0-9.]+):([0-9]+)" r.endpoint;
-        in
-        assert lib.assertMsg (m != null) "hyper.mullvadEgress.tunnels.${name}.relays: ${r.endpoint} is not IPv4 host:port";
-        "${lib.elemAt m 0} . ${lib.elemAt m 1}"
-      ) t.relays;
+      endpointsOf =
+        n: tt:
+        map (
+          r:
+          let
+            m = builtins.match "([0-9.]+):([0-9]+)" r.endpoint;
+          in
+          assert lib.assertMsg (m != null) "hyper.mullvadEgress.tunnels.${n}.relays: ${r.endpoint} is not IPv4 host:port";
+          "${lib.elemAt m 0} . ${lib.elemAt m 1}"
+        ) tt.relays;
+      # with a fallback, its relays too: the fallback's encrypted packets
+      # may carry this tunnel's users' uids just the same
+      relayEndpoints = lib.unique (
+        endpointsOf name t ++ lib.optionals (t.fallback != null) (endpointsOf t.fallback cfg.tunnels.${t.fallback})
+      );
 
       # The rules below as `ip rule show` filters, one per line:
       # <family> <priority> <selector...> table <table> <suppress 0|->.
@@ -301,13 +334,34 @@ let
         in
         map (p: "${if lib.hasInfix ":" p then "-6" else "-4"} 5999 to ${p} table main -") prefixes
         ++ lib.concatMap (uid: pair "uidrange ${toString uid}-${toString uid}") uids
-        ++ lib.concatMap (i: pair "iif ${i}") t.sources;
+        ++ lib.concatMap (i: pair "iif ${i}") t.sources
+        ++ lib.concatMap (uid: both "uidrange ${toString uid}-${toString uid}" 6002 (toString table) "-") fallbackUids;
       expectedRules = pkgs.writeText "mullvad-egress${sfx}-rules" (lib.concatLines ruleLines);
 
-      # the failover's restarts: the shared resolver rides the default tunnel
+      # Users of the tunnels whose `fallback` this one is: their 6002 rules
+      # hang off this link (they point into this table) and are looked up
+      # only once their own table has no default route (./failover.sh).
+      fallbackUids = lib.concatMap (s: map (u: config.users.users.${u}.uid) s.users) (
+        lib.attrValues (lib.filterAttrs (_: s: s.fallback == name) used)
+      );
+      # this tunnel's own fallback, if any
+      fb = if t.fallback != null then cfg.tunnels.${t.fallback} else null;
+      # the interfaces this tunnel's users may leave through
+      egressIfaces = [ iface ] ++ lib.optional (fb != null) fb.interface;
+      egressIfaceSet = lib.concatMapStringsSep ", " (i: ''"${i}"'') egressIfaces;
+      # the fallback's in-tunnel resolver (./dns.nix adds it to this
+      # tunnel's own resolver as a second upstream)
+      fbUpstream = cfg.fallbackUpstreamOf.${name} or [ ];
+      fbUpstream4 = lib.filter (a: !lib.hasInfix ":" a) fbUpstream;
+      fbUpstream6 = lib.filter (lib.hasInfix ":") fbUpstream;
+
+      # the failover's restarts: the tunnel's resolver first (the shared
+      # one rides the default tunnel), then restartOnExitChange
       restartUnits =
         lib.optional (name == "default" && config.systemd.services ? mullvad-egress-dns) "mullvad-egress-dns"
+        ++ lib.optional (config.systemd.services ? "mullvad-egress-${name}-dns") "mullvad-egress-${name}-dns"
         ++ t.restartOnExitChange;
+      hasFailover = registered && (lib.length t.relays > 1 || fb != null);
 
       # ./failover.sh's two modes share the state directory: the relay
       # last seen answering and the relays recently dead for this key.
@@ -331,6 +385,12 @@ let
       failoverService = {
         Type = "oneshot";
         StateDirectory = unit "failover";
+        # ./failover.sh's fallback: this table loses its default routes
+        # while no relay answers
+        Environment = lib.optionals (fb != null) [
+          "FAILOVER_TABLE=${toString table}"
+          "FAILOVER_FALLBACK=${fb.interface}"
+        ];
       };
     in
     {
@@ -338,6 +398,18 @@ let
           {
             assertion = t.table != null && t.interface != null && lib.stringLength t.interface <= 15;
             message = "hyper.mullvadEgress.tunnels.${name}: needs `table` and an `interface` of at most 15 characters.";
+          }
+          {
+            assertion =
+              t.fallback == null
+              || (
+                t.fallback != name
+                && cfg.tunnels ? ${t.fallback}
+                && cfg.tunnels.${t.fallback}.fallback == null
+                && cfg.tunnels.${t.fallback}.addresses != [ ]
+                && t.sources == [ ]
+              );
+            message = "hyper.mullvadEgress.tunnels.${name}.fallback: must name another registered tunnel without a fallback of its own, and the tunnel may have no `sources`.";
           }
         ]
         ++ map (interface: {
@@ -377,9 +449,16 @@ let
                 # 100.100.100.100 would answer over the host's path. Before
                 # the loopback accept; through ${iface} (unbound's own
                 # forwards, a tunneled dig @1.1.1.1) is the tunnel, untouched.
-                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != "${iface}" ip daddr != ${t.dnsAddress} reject with icmpx port-unreachable
-                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != "${iface}" meta nfproto ipv6 reject with icmpx port-unreachable
-                oifname { "lo", "${iface}" } accept
+                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != { ${egressIfaceSet} } ip daddr != ${t.dnsAddress} reject with icmpx port-unreachable
+                meta l4proto { tcp, udp } th dport { 53, 853 } oifname != { ${egressIfaceSet} } meta nfproto ipv6 reject with icmpx port-unreachable
+                ${lib.optionalString (fb != null) ''
+                  # the fallback's resolver only through the fallback (and
+                  # this tunnel's through this one: the gateways chain), so
+                  # the resolver's other upstream fails at once
+                  ${lib.optionalString (fbUpstream4 != [ ]) ''ip daddr { ${lib.concatStringsSep ", " fbUpstream4} } oifname "${iface}" reject with icmpx no-route''}
+                  ${lib.optionalString (fbUpstream6 != [ ]) ''ip6 daddr { ${lib.concatStringsSep ", " fbUpstream6} } oifname "${iface}" reject with icmpx no-route''}
+                ''}
+                oifname { "lo", ${egressIfaceSet} } accept
                 ip daddr . udp dport { ${lib.concatStringsSep ", " relayEndpoints} } accept
                 ip daddr { ${lib.concatStringsSep ", " direct4} } accept
                 ip6 daddr { ${lib.concatStringsSep ", " direct6} } accept
@@ -488,7 +567,15 @@ let
                 Priority = 6001;
                 Family = "both";
               }
-            ]) t.sources;
+            ]) t.sources
+            # the users of tunnels falling back to this one, after their
+            # own 6001 (looked up only while their table has no route)
+            ++ map (uid: {
+              User = uid;
+              Table = table;
+              Priority = 6002;
+              Family = "both";
+            }) fallbackUids;
         }; };
 
         # Replies inside the tunnel come from internet addresses that the
@@ -532,7 +619,7 @@ let
             ];
           };
         };
-        } // lib.optionalAttrs (registered && lib.length t.relays > 1) {
+        } // lib.optionalAttrs hasFailover {
         ${unit "failover"} = {
           description = "Switch the Mullvad tunnel ${iface} to the next relay when the current one is dead";
           after = [ "systemd-networkd.service" ];
@@ -577,7 +664,7 @@ let
             OnUnitActiveSec = "3min";
           };
         };
-        } // lib.optionalAttrs (registered && lib.length t.relays > 1) {
+        } // lib.optionalAttrs hasFailover {
         ${unit "failover"} = {
           wantedBy = [ "timers.target" ];
           timerConfig = {
@@ -641,6 +728,25 @@ in
                 readOnly = true;
                 default = if tcfg.resolver != null then tcfg.resolver.address else "127.0.0.153";
                 description = "The resolver this tunnel's users ask (loopback, port 53).";
+              };
+              fallback = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+                example = "crawler";
+                description = ''
+                  Another tunnel this one's users move to while none of its
+                  relays answers (./failover.sh): its table loses its
+                  default routes, so their 6002 rules into the fallback's
+                  table apply; the kill switch lets them out through either
+                  interface, never the uplink. Back as soon as a relay
+                  answers. Inbound (portForward) only on this tunnel.
+                '';
+              };
+              egressInterfaces = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                readOnly = true;
+                default = [ tcfg.interface ] ++ lib.optional (tcfg.fallback != null) cfg.tunnels.${tcfg.fallback}.interface;
+                description = "The interfaces this tunnel's users may leave through: its own and its fallback's (for consumers' own egress filters).";
               };
               portForward = lib.mkOption {
                 default = { };
@@ -754,6 +860,25 @@ in
       internal = true;
       default = map (t: t.interface) (lib.attrValues active);
       description = "Every active tunnel's interface (for ./dns.nix).";
+    };
+    fallbackUpstreamOf = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.listOf lib.types.str);
+      readOnly = true;
+      internal = true;
+      default = lib.mapAttrs (
+        _: t:
+        let
+          fb = cfg.tunnels.${t.fallback};
+        in
+        if fb.resolver != null then
+          fb.gateways
+        else
+          [
+            cfg.dns.upstream.v4
+            cfg.dns.upstream.v6
+          ]
+      ) (lib.filterAttrs (_: t: t.fallback != null) used);
+      description = "Per tunnel with a `fallback`: the fallback's in-tunnel resolver, a second upstream of the tunnel's own resolver (./dns.nix).";
     };
   };
 

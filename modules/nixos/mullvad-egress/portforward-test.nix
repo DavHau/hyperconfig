@@ -10,6 +10,13 @@
 # ready yet right after the tunnel came up). The client's `seeder` unit (a tunnel user) listens on the
 # forwarded port it reads at start; the port forwarder must publish the
 # port, open exactly it on wg-proton and restart the seeder when it changes.
+# Failover and fallback (./failover.sh): `proton2` is a second server of the
+# same provider (same client key, as Proton's keys are account-wide; its
+# NAT-PMP hands out 43000), `relaymv` a Mullvad relay of the `crawler`
+# tunnel, proton's `fallback`. When proton stops answering the tunnel moves
+# to proton2 and the port follows; when no server answers its users leave
+# through relaymv (still a tunnel, never the uplink, no inbound port) and
+# come back once a server answers.
 { pkgs }:
 let
   marker = "marker.example.net";
@@ -19,6 +26,70 @@ let
   serverKey = pkgs.writeText "server.key" "EJI6HBbdnope4OYeIWH24MLGfOYkxPe9cRzaZHmG40E=";
   serverPub = "brG6NaMb5h/iC8RwTcGQ7sXKr6kL9N0gaPUOnrZisgI=";
   portFile = "/run/mullvad-egress-proton-portforward/port";
+  # Test-only keys: the Mullvad relay and the client's Mullvad device.
+  mvServerKey = pkgs.writeText "mv-server.key" "0NNDul0wXsScFs28i/TQtLOr2QQ0GYMSJj2H2l8VjVA=";
+  mvServerPub = "W/+ZP9ilxhgHiIneUnSAW0yKNBGO9CC3w2bCnBJZWQg=";
+  mvClientKey = pkgs.writeText "mv-client.key" "kF89UJQh0XMhaMqDz2SjpONrXNQpeV7e/nhRcHA+13o=";
+  mvClientPub = "5fb+F2hZ/qFYfhW6xQNpSxwtblE4rZybEiADI2PQgGE=";
+  proton2Key = pkgs.writeText "proton2.key" "GIgOJ+DpIhDKjudjHzwUCHBjkeDhJPu0S3mUZwFpwko=";
+  proton2Pub = "/r/9t1Tlj9mf9hoQ0cMXMHv7a/KsqtDjxSB3RE3cMwk=";
+  # node numbers follow the sorted names: client .1, proton .2 (also the
+  # client's gateway), proton2 .3, relaymv .4
+  proton2Endpoint = "192.168.1.3:51820";
+  mvEndpoint = "192.168.1.4:51820";
+
+  # another WireGuard server: "the internet" (203.0.113.10 says `tag` and
+  # the client address it saw) and a resolver (marker -> `dnsAnswer`)
+  # inside the tunnel at `gateway`
+  server =
+    {
+      key,
+      peer,
+      peerIp,
+      gateway,
+      tag,
+      dnsAnswer,
+    }:
+    {
+      networking.firewall.enable = false;
+      networking.wireguard.interfaces.wg0 = {
+        ips = [
+          "${gateway}/32"
+          "203.0.113.10/32"
+        ];
+        listenPort = 51820;
+        privateKeyFile = "${key}";
+        peers = [
+          {
+            publicKey = peer;
+            allowedIPs = [ "${peerIp}/32" ];
+          }
+        ];
+      };
+      services.nginx = {
+        enable = true;
+        virtualHosts.whoami = {
+          default = true;
+          locations."/".return = ''200 "${tag} $remote_addr\n"'';
+        };
+      };
+      services.unbound = {
+        enable = true;
+        resolveLocalQueries = false;
+        enableRootTrustAnchor = false;
+        settings.server = {
+          interface = [ gateway ];
+          ip-freebind = true;
+          access-control = [ "0.0.0.0/0 allow" ];
+          local-zone = ''"${marker}." static'';
+          local-data = ''"${marker}. A ${dnsAnswer}"'';
+        };
+      };
+      environment.systemPackages = [
+        pkgs.netcat
+        pkgs.wireguard-tools
+      ];
+    };
 
   natpmpd = pkgs.writeText "natpmpd.py" ''
     import socket, struct, time
@@ -149,6 +220,37 @@ pkgs.testers.runNixOSTest {
     ];
   };
 
+  containers.proton2 = {
+    imports = [
+      (server {
+        key = proton2Key;
+        peer = clientPub;
+        peerIp = "10.2.0.2";
+        gateway = "10.2.0.1";
+        tag = "proton2";
+        dnsAnswer = "203.0.113.52";
+      })
+    ];
+    systemd.services.natpmpd = {
+      wantedBy = [ "multi-user.target" ];
+      preStart = "echo 43000 > /tmp/natpmp-port";
+      serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${natpmpd}";
+    };
+  };
+
+  containers.relaymv = {
+    imports = [
+      (server {
+        key = mvServerKey;
+        peer = mvClientPub;
+        peerIp = "10.64.0.3";
+        gateway = "10.64.0.1";
+        tag = "mullvad";
+        dnsAnswer = "203.0.113.64";
+      })
+    ];
+  };
+
   containers.client =
     { lib, pkgs, ... }:
     {
@@ -217,7 +319,12 @@ pkgs.testers.runNixOSTest {
               endpoint = "192.0.2.2:51820";
               publicKey = serverPub;
             }
+            {
+              endpoint = proton2Endpoint;
+              publicKey = proton2Pub;
+            }
           ];
+          fallback = "crawler";
           users = [
             "protonvpn"
             "torrent"
@@ -234,10 +341,25 @@ pkgs.testers.runNixOSTest {
             restartUnits = [ "seeder" ];
           };
         };
+        # only proton's fallback: no users of its own
+        tunnels.crawler = {
+          interface = "wg-mv-crawler";
+          table = 51831;
+          privateKeyFile = "${mvClientKey}";
+          addresses = [ "10.64.0.3/32" ];
+          relays = [
+            {
+              endpoint = mvEndpoint;
+              publicKey = mvServerPub;
+            }
+          ];
+        };
       };
       # the test runs the rounds itself
       systemd.timers.mullvad-egress-proton-portforward.enable = false;
       systemd.timers.mullvad-egress-proton-rules-check.enable = false;
+      systemd.timers.mullvad-egress-proton-failover.enable = false;
+      systemd.timers.mullvad-egress-crawler-rules-check.enable = false;
 
       environment.systemPackages = [
         pkgs.curl
@@ -262,6 +384,11 @@ pkgs.testers.runNixOSTest {
     proton.wait_for_unit("natpmpd.service", timeout=120)
     proton.wait_for_unit("unbound.service", timeout=120)
     proton.wait_for_unit("nginx.service", timeout=120)
+    for m in (proton2, relaymv):
+        m.wait_for_unit("wireguard-wg0.service", timeout=120)
+        m.wait_for_unit("nginx.service", timeout=120)
+        m.wait_for_unit("unbound.service", timeout=120)
+    proton2.wait_for_unit("natpmpd.service", timeout=120)
     client.wait_until_succeeds("ip route show table 51832 | grep -q 'default dev wg-proton'", timeout=90)
     client.wait_until_succeeds("ss -lnu | grep -q '127.0.0.154:53 '", timeout=60)
 
@@ -338,7 +465,105 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds("ss -ltn | grep -q ':42000 '", timeout=30)
         proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 42000 | grep -qx seeder", timeout=30)
 
+    def failover(**env):
+        if "FAILOVER_MAX_AGE" in env:
+            # the last handshake must be older than the test's max age
+            client.wait_until_succeeds("wg show wg-proton latest-handshakes | awk -v now=$(date +%s) '{ exit !(now - $2 >= 3) }'", timeout=30)
+        for k, v in env.items():
+            client.succeed(f"systemctl set-environment {k}={v}")
+        client.succeed("journalctl --rotate; journalctl --vacuum-time=1s >/dev/null 2>&1 || true")
+        since = client.succeed("date '+%Y-%m-%d %H:%M:%S'").strip()
+        print(client.succeed("date +%s; wg show wg-proton latest-handshakes; wg show wg-proton endpoints"))
+        rc, out = client.execute("systemctl start mullvad-egress-proton-failover.service")
+        for k in env:
+            client.succeed(f"systemctl unset-environment {k}")
+        log = client.succeed(f"journalctl -u mullvad-egress-proton-failover --since '{since}' --no-pager -o cat")
+        print(log)
+        assert rc == 0, f"failover run failed: {log}"
+        return log
+
+    def exit_of(cmd="curl -sS --max-time 3 http://203.0.113.10/"):
+        rc, out = as_torrent(cmd)
+        return out.strip() if rc == 0 else f"rc={rc}"
+
+    with subtest("failover: a dead server moves the tunnel to the next, the port follows"):
+        client.wait_until_succeeds("ss -ltn | grep -q ':42000 '", timeout=30)
+        # proton stops answering this device (as US-UT#43 did)
+        proton.succeed("wg set wg0 peer ${clientPub} remove")
+        inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=10)
+        client.succeed("wg show wg-proton endpoints | grep -qF '${proton2Endpoint}'")
+        client.succeed("grep -qxF '${proton2Pub}' /var/lib/mullvad-egress-proton-failover/relay")
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
+        # the tunnel's own resolver restarted (it marked the dead path down)
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() != inv
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 'proton2 10.2.0.2'", timeout=30)
+        client.wait_until_succeeds("runuser -u torrent -- dig +short +time=3 +tries=1 @127.0.0.154 ${marker} | grep -qx 203.0.113.52", timeout=30)
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "43000"
+        client.wait_until_succeeds("ss -ltn | grep -q ':43000 '", timeout=30)
+        proton2.wait_until_succeeds("echo | nc -w 3 10.2.0.2 43000 | grep -qx seeder", timeout=30)
+        client.fail("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 42000")
+
+    with subtest("fallback: no server answers, the users leave through Mullvad, never the uplink"):
+        proton2.succeed("wg set wg0 peer ${clientPub} remove")
+        inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        log = failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=5)
+        assert "moved to wg-mv-crawler" in log, log
+        client.succeed("test -e /var/lib/mullvad-egress-proton-failover/fallback")
+        client.fail("ip route show table 51832 | grep -q default")
+        assert exit_of() == "mullvad 10.64.0.3", exit_of()
+        # DNS: the resolver restarted onto Mullvad's in-tunnel resolver
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() != inv
+        client.wait_until_succeeds("runuser -u torrent -- dig +short +time=3 +tries=1 @127.0.0.154 ${marker} | grep -qx 203.0.113.64", timeout=60)
+        rc, out = as_torrent("dig +short +time=2 +tries=1 @192.168.1.2 ${marker}")
+        assert rc != 0 or out.strip() == "", f"the uplink resolver answered on the fallback: {out}"
+        # Proton's gateway is not reached through the fallback
+        rc, out = as_torrent("curl -sS --max-time 3 http://10.2.0.1/")
+        assert rc != 0, f"10.2.0.1 through the fallback: {out}"
+        # no port forwarding on the fallback: a round skips, nothing comes in
+        pf_round()
+        client.succeed("journalctl -u mullvad-egress-proton-portforward --no-pager -o cat | grep -q 'on the fallback tunnel'")
+        relaymv.fail("nc -z -w 3 10.64.0.3 43000")
+        # a second run on the fallback: routes stay out, no new restart
+        inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=2)
+        client.fail("ip route show table 51832 | grep -q default")
+        assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() == inv
+        assert exit_of() == "mullvad 10.64.0.3", exit_of()
+        # networkd puts the routes back (as at its restart, a deploy):
+        # restore takes them out again
+        client.succeed("ip route replace default dev wg-proton table 51832 proto static scope link")
+        client.succeed("systemctl restart mullvad-egress-proton-failover-restore.service")
+        client.fail("ip route show table 51832 | grep -q default")
+        assert exit_of() == "mullvad 10.64.0.3", exit_of()
+
+    with subtest("fallback, Mullvad down too: nothing leaves at all"):
+        client.succeed("ip link set wg-mv-crawler down")
+        rc, out = as_torrent("curl -sS --max-time 3 http://203.0.113.10/")
+        assert rc == 7, f"both tunnels down: curl exited {rc}: {out}"
+        client.succeed("ip link set wg-mv-crawler up")
+        client.wait_until_succeeds("ip route show table 51831 | grep -q 'default dev wg-mv-crawler'", timeout=60)
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 'mullvad 10.64.0.3'", timeout=60)
+
+    with subtest("back: a Proton server answers again, the users return and get a port"):
+        proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32")
+        # the next run finds it (whichever peer the last run left)
+        log = failover(FAILOVER_WAIT=10)
+        assert "back on it" in log, log
+        client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
+        client.succeed("ip route show table 51832 | grep -q 'default dev wg-proton'")
+        client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.2.0.2", timeout=30)
+        client.wait_until_succeeds("runuser -u torrent -- dig +short +time=3 +tries=1 @127.0.0.154 ${marker} | grep -qx 203.0.113.53", timeout=60)
+        pf_round()
+        assert client.succeed("cat ${portFile}").strip() == "42000"
+        client.wait_until_succeeds("ss -ltn | grep -q ':42000 '", timeout=30)
+        proton.wait_until_succeeds("echo | nc -w 3 10.2.0.2 42000 | grep -qx seeder", timeout=30)
+
     with subtest("tunnel down: no traffic leaves, the gateway is not reached off the tunnel"):
+        # both links: with only wg-proton down its users would take the
+        # fallback (its 6002 rules hang off the crawler's link)
+        client.succeed("ip link set wg-mv-crawler down")
         client.succeed("ip link set wg-proton down")
         rc, out = as_torrent("curl -sS --max-time 3 http://203.0.113.10/")
         assert rc == 7, f"tunnel down: curl exited {rc} (7 = refused at once): {out}"

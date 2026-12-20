@@ -272,7 +272,11 @@ in
           after = [ "network.target" ];
           serviceConfig = resolverService {
             conf = mkUnboundConf "mullvad-egress-${tname}-dns" t.resolver.address (
-              lib.filter (a: !lib.hasInfix ":" a) t.gateways ++ lib.filter (lib.hasInfix ":") t.gateways
+              lib.filter (a: !lib.hasInfix ":" a) t.gateways
+              ++ lib.filter (lib.hasInfix ":") t.gateways
+              # with a `fallback`: its resolver too, reachable only while the
+              # users are on it (./egress.nix rejects each off its tunnel)
+              ++ (cfg.fallbackUpstreamOf.${tname} or [ ])
             );
             inherit (t.resolver) user;
           };

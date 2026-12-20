@@ -47,6 +47,13 @@ let
     esac
   '';
   fakeSystemctl = pkgs.writeShellScript "systemctl" ''echo "systemctl $*" >>"$FAKE_WG/log"'';
+  # logs route changes; `ip -6 addr show` reports a global address
+  fakeIp = pkgs.writeShellScript "ip" ''
+    case "$*" in
+    "-6 addr show"*) echo "    inet6 2001:db8::2/128 scope global" ;;
+    *) echo "ip $*" >>"$FAKE_WG/log" ;;
+    esac
+  '';
   fakeSleep = pkgs.writeShellScript "sleep" "true";
 in
 pkgs.runCommand "mullvad-egress-failover-test"
@@ -58,6 +65,7 @@ pkgs.runCommand "mullvad-egress-failover-test"
     mkdir -p fake
     ln -s ${fakeWg} fake/wg
     ln -s ${fakeSystemctl} fake/systemctl
+    ln -s ${fakeIp} fake/ip
     ln -s ${fakeSleep} fake/sleep
     export PATH="$PWD/fake:${
       pkgs.lib.makeBinPath [
@@ -161,6 +169,64 @@ pkgs.runCommand "mullvad-egress-failover-test"
     echo "$C" >"$STATE_DIRECTORY/relay"
     run restore
     expect_sets "" "restore keeps an untouched saved relay"
+
+    # Fallback (FAILOVER_TABLE): no relay answers -> the table's default
+    # routes go, the units restart once; again -> no second restart; a
+    # relay answers -> routes back, units restart; restore on the fallback
+    # removes the routes networkd put back.
+    export FAILOVER_TABLE=51832 FAILOVER_FALLBACK=wg-mv
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    run check
+    expect_sets "b:1 c:1 d:1" "fallback: every other relay tried first"
+    [ -e "$STATE_DIRECTORY/fallback" ]
+    grep -q "ip -4 route del default dev wg0 table 51832" "$FAKE_WG/log"
+    grep -q "ip -6 route del default dev wg0 table 51832" "$FAKE_WG/log"
+    grep -q "moved to wg-mv" out
+    [ "$(grep -c 'systemctl try-restart -- u1.service' "$FAKE_WG/log")" = 1 ]
+    [ ! -e "$RUNTIME_DIRECTORY/restart-pending" ]
+    echo "ok: fallback on, units restarted once"
+
+    : >"$FAKE_WG/log"
+    run check
+    grep -q "ip -4 route del default dev wg0 table 51832" "$FAKE_WG/log"
+    ! grep -q "systemctl try-restart" "$FAKE_WG/log" || { echo "FAIL: restarted again while on the fallback"; cat "$FAKE_WG/log"; exit 1; }
+    [ ! -e "$RUNTIME_DIRECTORY/restart-pending" ]
+    ! grep -q "route replace" "$FAKE_WG/log"
+    echo "ok: still on the fallback, routes removed again, no restart"
+
+    : >"$FAKE_WG/log"
+    run restore
+    grep -q "ip -4 route del default dev wg0 table 51832" "$FAKE_WG/log"
+    [ -e "$STATE_DIRECTORY/fallback" ]
+    echo "ok: restore on the fallback removes the routes again"
+
+    : >"$FAKE_WG/log"
+    # (the fake answers at `wg set`: the peer left on C stays silent, A answers)
+    echo "wg0 $A" >"$FAKE_WG/alive"
+    run check
+    grep -q "ip -4 route replace default dev wg0 table 51832" "$FAKE_WG/log"
+    grep -q "ip -6 route replace default dev wg0 table 51832" "$FAKE_WG/log"
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    grep -q "systemctl try-restart -- u1.service" "$FAKE_WG/log"
+    grep -q "systemctl try-restart -- u2.service" "$FAKE_WG/log"
+    [ ! -e "$RUNTIME_DIRECTORY/restart-pending" ]
+    [ "$(cat "$STATE_DIRECTORY/relay")" = "$A" ]
+    echo "ok: a relay answers: off the fallback, units restarted"
+
+    : >"$FAKE_WG/log"
+    run check
+    ! grep -q "route" "$FAKE_WG/log" || { echo "FAIL: touched routes on a live relay"; cat "$FAKE_WG/log"; exit 1; }
+    echo "ok: live relay, nothing touched"
+
+    # Without FAILOVER_TABLE nothing touches routes (Mullvad tunnels).
+    unset FAILOVER_TABLE FAILOVER_FALLBACK
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    run check
+    ! grep -q "^ip " "$FAKE_WG/log"
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    echo "ok: no fallback configured, routes untouched"
 
     touch $out
   ''

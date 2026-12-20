@@ -1,0 +1,13 @@
+{
+  "_doc": "ProtonVPN P2P WireGuard servers (NAT-PMP port forwarding) for som's torrent tunnel, in failover order (./default.nix reads it). Chosen by measurement from som on 2026-12-20 (handshake with the device's key, rtt to 10.2.0.1, NAT-PMP UDP+TCP mapping, throughput as 4 parallel downloads from Singapore CDNs; Mullvad SG crawler the same minute: ~450): all exit in Singapore (MY#10 and PH#1 too) but MY#45 (Kuala Lumpur, last), alternating hosting ranges so a failover also leaves the provider. Endpoints and keys refreshed by ./proton-servers.py refresh (source: github.com/qdm12/gluetun-servers, Proton's own API needs a signed-in session); adding a server is a measured choice (proton-servers.py candidates).",
+  "upstreamTimestamp": 1796411572,
+  "servers": [
+    { "name": "SG#69", "endpoint": "37.19.201.130:51820", "publicKey": "rKXFNhvVY+l4GE0STa1u3Yn/2hptVI6Dms/brS341zg=", "measured": "rtt 36-40 ms, 465 Mbit/s" },
+    { "name": "SG#100", "endpoint": "149.50.211.165:51820", "publicKey": "nwlXvRGPmqXIlMFt5MAO6KoVHmgTk2AZbPMXXkDaxQM=", "measured": "rtt 36-37 ms, 452 Mbit/s" },
+    { "name": "MY#10", "endpoint": "45.83.126.1:51820", "publicKey": "JMGP8LdMl8N5Q8lXt25cPpvMcWvzoVjP/bAZ+88LUCM=", "measured": "rtt 36-39 ms, 462 Mbit/s, exit Singapore" },
+    { "name": "SG#87", "endpoint": "146.70.29.194:51820", "publicKey": "WFvkM9OCh1IFqlTgxy/mxcw/PRVxKS9T9JxkMxi+yiI=", "measured": "rtt 36-40 ms, 447 Mbit/s" },
+    { "name": "PH#1", "endpoint": "188.214.125.162:51820", "publicKey": "YHiExIkSK5Jqk/P6zO3UIDmf4B5NgClT2hqOXYCxD0g=", "measured": "rtt 38 ms, 440 Mbit/s, exit Singapore" },
+    { "name": "SG#219", "endpoint": "149.50.211.169:51820", "publicKey": "TrhdyC23yM5oNjMN1YCDdqrgrQZpT0ZqFBU4yU8l3D4=", "measured": "rtt 36-38 ms, 439 Mbit/s" },
+    { "name": "MY#45", "endpoint": "152.233.3.194:51820", "publicKey": "/8wR7w0HYpKUCjwTABtlMqyXkHvxQD9l5kq7Wi8FG1Y=", "measured": "rtt 41-44 ms, 457 Mbit/s, exit Kuala Lumpur" }
+  ]
+}

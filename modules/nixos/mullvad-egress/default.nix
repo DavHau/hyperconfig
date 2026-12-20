@@ -16,12 +16,23 @@
 #   default tunnel's resolver (./dns.nix: one unbound, egress over
 #   wg-mullvad); crawler users lose DNS when the default tunnel is down,
 #   but never leak (the kill switch holds per tunnel).
-# ProtonVPN (wg-proton, table 51832, generator protonvpn-wg): one P2P
-# server with NAT-PMP port forwarding, for the BitTorrent clients
-# (`torrent` = "proton": bitmagnet, tribler, webtor; each module's
-# `tunnel` overrides it). Its own resolver (127.0.0.154 -> 10.2.0.1, in
-# the tunnel) and port forwarder (./portforward.nix: one port, TCP and UDP
-# alike, which Webtor's torrent-web-seeder listens on) run as `protonvpn`.
+# ProtonVPN (wg-proton, table 51832, generator protonvpn-wg): P2P servers
+# with NAT-PMP port forwarding, for the BitTorrent clients (`torrent` =
+# "proton": bitmagnet, tribler, webtor, jackett; each module's `tunnel`
+# overrides it). One device key, valid on every Proton server (measured
+# 2026-12-20: the same key handshook and got a NAT-PMP mapping on all 40
+# P2P servers in SE/E Asia). The servers are pinned in
+# ./proton-servers.json, in failover order (measured from som; refreshed
+# by ./proton-servers.py, from gluetun's server list: Proton's own API
+# needs a signed-in session). The failover (./failover.sh) moves the peer
+# on when the server stops answering; while none answers, the tunnel's
+# users fall back to the Mullvad crawler tunnel (`fallback`: still a VPN,
+# never the uplink; no inbound port there) and come back once a Proton
+# server answers. Its own resolver (127.0.0.154 -> 10.2.0.1 in the
+# tunnel, Mullvad's 10.64.0.1 while on the fallback) and port forwarder
+# (./portforward.nix: one port, TCP and UDP alike, which Webtor's
+# torrent-web-seeder listens on; a new server = a new port, Webtor
+# restarts on it) run as `protonvpn`.
 # Measured on US-UT#43: a request for private port 0 gets one port, the
 # same for UDP and TCP, forwarded unchanged and stable while renewed;
 # further TCP mappings get other public ports (public != private), a
@@ -107,6 +118,7 @@ let
   # of the tunnel itself (../vault-ids.nix ladder).
   protonUser = "protonvpn";
   protonUid = 1231;
+  protonServers = (lib.importJSON ./proton-servers.json).servers;
 in
 {
   imports = [
@@ -119,7 +131,8 @@ in
   clan.core.vars.generators.mullvad-egress-crawler = deviceGenerator;
 
   # The ProtonVPN device's key, from the provider's WireGuard config file
-  # (the rest of that file is public and below). Set with
+  # (the rest of that file is public: the servers in ./proton-servers.json).
+  # Proton registers it account-wide, so it works on every server. Set with
   # `sed -n 's/^PrivateKey *= *//p' <file> | clan vars set som protonvpn-wg/key`.
   clan.core.vars.generators.protonvpn-wg = {
     prompts.key = {
@@ -140,20 +153,17 @@ in
     inherit relays;
     crawler = "crawler";
     # BitTorrent clients through ProtonVPN, for its forwarded port; back to
-    # Mullvad: remove this line (or set a client's own `tunnel`). The
-    # crawler device stays registered for that, without users (no rules).
-    # Off while Proton's US-UT#43 stopped answering handshakes (2026-12-14
-    # 01:51); set back to "proton" once a working server/key is configured.
-    # torrent = "proton";
+    # Mullvad only: remove this line (or set a client's own `tunnel`). The
+    # crawler device stays registered for that and as the fallback.
+    torrent = "proton";
     tunnels.crawler = device "mullvad-egress-crawler" // {
       interface = "wg-mv-crawler";
       table = 51831;
       relays = rotated;
     };
-    # ProtonVPN, P2P server US-UT#43 (NetShield off, Moderate NAT,
-    # NAT-PMP port forwarding): for the torrent clients that want inbound
-    # peers (their modules' `tunnel` option). One device, one server: no
-    # failover. Its exit address (74.63.204.213) differs from the endpoint.
+    # ProtonVPN P2P servers near som (NetShield off, Moderate NAT, NAT-PMP
+    # port forwarding: the device's settings), failover order from
+    # ./proton-servers.json; the exit address differs from the endpoint.
     tunnels.proton = {
       interface = "wg-proton";
       table = 51832;
@@ -162,12 +172,9 @@ in
         "10.2.0.2/32"
         "2a07:b944::2:2/128"
       ];
-      relays = [
-        {
-          endpoint = "74.63.204.210:51820";
-          publicKey = "fDSDNxB7yfHbaemo7cAFMWBsEm31bVAAradL4hbBEG0=";
-        }
-      ];
+      relays = map (s: { inherit (s) endpoint publicKey; }) protonServers;
+      # none of them answers: the Mullvad crawler tunnel, never clear text
+      fallback = "crawler";
       users = [ protonUser ];
       # Proton's in-tunnel resolver and NAT-PMP gateway. Reached only
       # through wg-proton by everyone (som has no 10.2.0.0/16 route).
