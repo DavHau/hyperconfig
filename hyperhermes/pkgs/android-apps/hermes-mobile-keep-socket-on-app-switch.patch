@@ -1,4 +1,4 @@
-From df381e02641c92eb6ccb44f9f525a14a0d4c5f4d Mon Sep 17 00:00:00 2001
+From 5ad0bedc092c8693a6191e81e06fc40c92b255e1 Mon Sep 17 00:00:00 2001
 From: infra <infra@davhau.com>
 Date: Fri, 20 Nov 2026 16:16:56 +0700
 Subject: [PATCH] fix(ws): keep the socket and the composer across a quick app
@@ -17,10 +17,12 @@ the composer disabled (enabled = isConnected) until it finished.
 - ChatComposer: the text field stays editable while reconnecting; only
   Send waits for the connection.
 
-v5.1.0 port: applies unchanged (3-way cherry-pick from v4.7.0, no
-conflict; upstream left WsTransport, HermesWsClient and their tests
-untouched and only added the prompt-history list above the text field in
-ChatComposer).
+v5.2.1 port: applies unchanged (git am -3 on v5.2.1, no conflict;
+upstream only added voice-call parameters to WsTransport's prompt submit,
+test-hook lines above in HermesWsClient and live-call/voice-note props
+in ChatComposer; the idle-background policy, the backoff redial and the
+composer's enabled = isConnected are as in v5.1.0, so the fix is still
+needed). v5.1.0 port: 3-way cherry-pick from v4.7.0, no conflict.
 ---
  .../hermescontrol/data/ws/HermesWsClient.kt   |  3 +
  .../m57/hermescontrol/data/ws/WsTransport.kt  | 72 ++++++++++++++++++-
@@ -31,10 +33,10 @@ ChatComposer).
  6 files changed, 153 insertions(+), 3 deletions(-)
 
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-index 6012e9c7..de47233a 100644
+index c8dd35d1..5d736069 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/HermesWsClient.kt
-@@ -666,6 +666,9 @@ object HermesWsClient {
+@@ -691,6 +691,9 @@ object HermesWsClient {
      @VisibleForTesting
      internal fun setReconnectBackoffForTest(initialMillis: Long) = transport.setReconnectBackoffForTest(initialMillis)
  
@@ -45,7 +47,7 @@ index 6012e9c7..de47233a 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) = transport.setConnectionStatusForTest(status)
  
 diff --git a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
-index 03f5f2d2..d54bf15e 100644
+index 0567457a..6c9ed77f 100644
 --- a/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/data/ws/WsTransport.kt
 @@ -66,8 +66,14 @@ internal class WsTransport(
@@ -147,7 +149,7 @@ index 03f5f2d2..d54bf15e 100644
              if (!appInForeground.get() &&
                  !externalActivityConnectionLease.get() &&
                  !backgroundConnectionLease.get() &&
-@@ -988,6 +1051,11 @@ internal class WsTransport(
+@@ -994,6 +1057,11 @@ internal class WsTransport(
          owner: DataScope? = null,
      ): WebSocketListener = WsListenerImpl(generation, owner)
  
@@ -160,10 +162,10 @@ index 03f5f2d2..d54bf15e 100644
      internal fun setConnectionStatusForTest(status: ConnectionStatus) {
          _connectionStatus.value = status
 diff --git a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-index d6cfbe9a..1e7672d4 100644
+index 8b592db4..6ba1cd95 100644
 --- a/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
 +++ b/app/src/main/java/com/m57/hermescontrol/ui/chat/components/ChatComposer.kt
-@@ -467,7 +467,10 @@ fun ChatInputBar(
+@@ -481,7 +481,10 @@ fun ChatInputBar(
                                                  Modifier
                                              },
                                          ),
