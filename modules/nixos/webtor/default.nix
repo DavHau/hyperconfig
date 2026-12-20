@@ -688,6 +688,12 @@ in
         # s6's with-contenv hands these to every service; common.env
         # only defaults DEFAULT_TRACKERS, the seeder's flags read theirs.
         DEFAULT_TRACKERS = lib.concatStringsSep "," cfg.trackers;
+        # content-transcoder hands HEVC (4K, HDR10) to a browser that
+        # declares it decodes it, as it is (docs/session-transcoding.md
+        # "Capability"); empty (upstream's default) refuses 4K in the
+        # browser with "Showing 4K in the browser is switched off". A
+        # browser that can't gets the transcode or the download as before.
+        PASSTHROUGH_VIDEO_CODECS = "hevc";
       }
       // cfg.seederEnv
       // torznabEnv
