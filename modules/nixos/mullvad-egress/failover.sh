@@ -67,9 +67,11 @@
 # every run fetches the URLs as root through the tunnel (bound to IFACE;
 # ./egress.nix routes root's packets bound to it through its probe table,
 # which keeps its default routes while the users are on the fallback). A
-# family passes when any URL answers (any HTTP status), two passes over
-# the list: one target or one lost packet never fails it. The relay's
-# grade: 2 both families, 1 one of them, 0 none.
+# family passes when any URL answers (any HTTP status), retried for
+# FAILOVER_PROBE_BUDGET (15 s, at least two passes over the list): one
+# target, one lost packet or a server still warming up after the
+# switch (probe_family) never fails it. The
+# relay's grade: 2 both families, 1 one of them, 0 none.
 # - A search after a dead handshake (above) accepts the first relay with
 #   grade 2. A relay that answers with less is marked `degraded` (grade 1,
 #   FAILOVER_DEGRADED_TTL, 6 h) or dead (grade 0) and the search goes on;
@@ -121,6 +123,11 @@ fallback_mark="$state/fallback"
 probe4=${FAILOVER_PROBE4:-}
 probe6=${FAILOVER_PROBE6:-}
 probe_table=${FAILOVER_PROBE_TABLE:-}
+# seconds a family keeps being retried before it fails (probe_family)
+probe_budget=${FAILOVER_PROBE_BUDGET:-15}
+[[ $probe_budget =~ ^[0-9]+$ ]] && [ "$probe_budget" -ge 2 ] || probe_budget=15
+# (base 10: a leading zero must not read as octal in $((...)))
+probe_budget=$((10#$probe_budget))
 # of RESTART_UNITS, the tunnel's resolver(s): restarted after a search
 # that moved the peer and came back (unbound marks a dead upstream down)
 resolver_units=${FAILOVER_RESOLVER_UNITS:-}
@@ -240,11 +247,23 @@ has_v6() {
   [[ $(ip -6 addr show dev "$iface" scope global 2>/dev/null || true) == *inet6* ]]
 }
 
-# probe_family 4|6 URL...: any URL answers through the tunnel, two passes
+# probe_family 4|6 URL...: any URL answers through the tunnel. Passes over
+# the list, a second apart, until one answers; a family fails only after
+# at least two passes AND FAILOVER_PROBE_BUDGET (15) seconds, so no early
+# failure alone fails it. Right after a new handshake ProtonVPN servers
+# accept TCP but close every TLS session before the ServerHello for ~4 s
+# (som, 2026-12-20, tcpdump: SYN-ACK as fast as later, server FIN ~0.3 s
+# after the ClientHello, 4-6 curls in a row, then steady): two quick
+# passes there called SG#69, SG#100 and PH#1 "no IPv4" 4 s after the
+# switch. (A TCP connect alone is no pass: the server may accept it
+# itself, before its upstream works.) A dead family that times out costs
+# about as much as before (two passes of timeouts already outlast the
+# budget); one refused at once now costs the budget instead of ~2 s.
 probe_family() {
-  local fam=$1 u
+  local fam=$1 u pass deadline
   shift
-  for _ in 1 2; do
+  deadline=$((SECONDS + probe_budget))
+  for ((pass = 1; ; pass++)); do
     for u in "$@"; do
       # -k: the path is the question, not the certificate (a wrong
       # clock at boot must not fail every relay)
@@ -252,8 +271,12 @@ probe_family() {
         return 0
       fi
     done
+    # (the pass count only bounds a clock that stands still)
+    if [ "$pass" -ge "$probe_budget" ] || { [ "$pass" -ge 2 ] && [ "$SECONDS" -ge "$deadline" ]; }; then
+      return 1
+    fi
+    sleep 1
   done
-  return 1
 }
 
 # Sets `grade` (0-2) and `missing` (the failed families) of the current

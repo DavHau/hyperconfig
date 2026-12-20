@@ -16,7 +16,10 @@
 # tunnel, proton's `fallback`. When proton stops answering the tunnel moves
 # to proton2 and the port follows; when no server answers its users leave
 # through relaymv (still a tunnel, never the uplink, no inbound port) and
-# come back once a server answers.
+# come back once a server answers. proton2 can be told to reset every
+# connection for a few seconds from the client's first one on (`warmup`,
+# as Proton servers do after a new session): the failover's probe must
+# ride it out.
 { pkgs }:
 let
   marker = "marker.example.net";
@@ -131,6 +134,38 @@ let
             with open("/tmp/natpmp.log", "a") as f:
                 f.write(f"{a[0]} op={op} internal={internal} life={life} -> {port}\n")
             s.sendto(struct.pack("!BBHIHHI", 0, 128 + op, 0, epoch, internal, port, min(life, 60)), a)
+  '';
+
+  # like a ProtonVPN server right after a new session (som, 2026-12-20):
+  # TCP to "the internet" is reset from the client's first connection on
+  # for `$1` more seconds (Proton closed every TLS session for ~4 s after
+  # a new handshake), then passes. Armed before the switch (no client
+  # traffic reaches this server before it); logs how many it reset.
+  warmup = pkgs.writeShellScript "warmup" ''
+    set -eu
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        pkgs.nftables
+        pkgs.coreutils
+        pkgs.gawk
+      ]
+    }
+    resets() { nft list chain inet warmup input | awk '{ for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1) }'; }
+    nft -f - <<'EOF'
+    table inet warmup {
+      chain input {
+        type filter hook input priority 0; policy accept;
+        iifname "wg0" tcp dport 80 counter reject with tcp reset
+      }
+    }
+    EOF
+    echo "armed" >/tmp/warmup.log
+    until [ "$(resets)" -gt 0 ]; do sleep 0.2; done
+    echo "warming up from $(date +%s.%N)" >>/tmp/warmup.log
+    for _ in $(seq "$1"); do sleep 1; done
+    echo "reset packets $(resets)" >>/tmp/warmup.log
+    nft delete table inet warmup
+    echo "warm from $(date +%s.%N)" >>/tmp/warmup.log
   '';
 
   # tcp + udp on the forwarded port; answers "seeder"
@@ -508,6 +543,9 @@ pkgs.testers.runNixOSTest {
         rc, out = client.execute("systemctl start mullvad-egress-proton-failover.service")
         for k in env:
             client.succeed(f"systemctl unset-environment {k}")
+        # the run's lines reach the journal asynchronously: read once its
+        # end is in (a 15 s probe run once came back with "Starting" only)
+        client.wait_until_succeeds(f"journalctl -u mullvad-egress-proton-failover --since '{since}' --no-pager -o cat | grep -qE '^(Finished|mullvad-egress-proton-failover.service: Failed)'", timeout=15)
         log = client.succeed(f"journalctl -u mullvad-egress-proton-failover --since '{since}' --no-pager -o cat")
         print(log)
         assert rc == 0, f"failover run failed: {log}"
@@ -614,9 +652,21 @@ pkgs.testers.runNixOSTest {
         assert "passes no IPv6" in log and "1 run(s) in a row" in log, log
         client.succeed("wg show wg-proton endpoints | grep -qF '192.0.2.2:51820'")
         assert client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip() == dns_inv
-        # the second run in a row searches and moves to proton2
+        # the second run in a row searches and moves to proton2, which
+        # resets every connection for 6 s after the client's handshake
+        # (Proton's warm-up): the probe rides it out, no "no IPv4"
+        proton2.succeed("systemd-run --unit=warmup ${warmup} 6")
+        proton2.wait_until_succeeds("grep -qx armed /tmp/warmup.log", timeout=10)
         log = failover(FAILOVER_WAIT=10)
         assert "passes the data-path check" in log and "moved to ${proton2Endpoint}" in log, log
+        assert "passes no IPv4" not in log, log
+        rc, warm = proton2.execute("cat /tmp/warmup.log")
+        if "warm from" not in warm:
+            print(proton2.execute("systemctl status warmup --no-pager; nft list table inet warmup")[1])
+        assert "warm from" in warm, warm
+        # the warm-up really reset the probe's first connections
+        resets = [int(l.split()[2]) for l in warm.splitlines() if l.startswith("reset packets ")]
+        assert resets and resets[0] > 0, warm
         client.succeed("wg show wg-proton endpoints | grep -qF '${proton2Endpoint}'")
         client.succeed("grep -qxF '${proton2Pub}' /var/lib/mullvad-egress-proton-failover/relay")
         client.succeed("grep -qF '${serverPub}' /var/lib/mullvad-egress-proton-failover/degraded")

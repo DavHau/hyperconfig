@@ -16,7 +16,18 @@ let
     show)
       case $3 in
       peers) cut -d' ' -f1 "$d/peers" ;;
-      latest-handshakes) awk '{ printf "%s\t%s\n", $1, $2 }' "$d/peers" ;;
+      latest-handshakes)
+        if [ -s "$d/slow" ]; then
+          n=$(cat "$d/slow")
+          if [ "$n" -gt 1 ]; then
+            echo $((n - 1)) >"$d/slow"
+          else
+            rm -f "$d/slow"
+            awk -v now="$(date +%s)" '{ $2 = now; print }' "$d/peers" >"$d/peers.tmp"
+            mv "$d/peers.tmp" "$d/peers"
+          fi
+        fi
+        awk '{ printf "%s\t%s\n", $1, $2 }' "$d/peers" ;;
       endpoints) awk '{ printf "%s\t%s\n", $1, $3 }' "$d/peers" ;;
       esac
       ;;
@@ -40,6 +51,19 @@ let
         done
         hs=0
         if grep -qxF -- "$iface $k" "$FAKE_WG/alive" 2>/dev/null; then hs=$(date +%s); fi
+        # a slow relay ("<iface> <key> <polls>" in $FAKE_WG/slow): its
+        # handshake shows only after that many `latest-handshakes` polls
+        slow=$(awk -v i="$iface" -v k="$k" '$1 == i && $2 == k { print $3 }' "$FAKE_WG/slow" 2>/dev/null)
+        if [ -n "$slow" ] && [ "$hs" != 0 ]; then
+          hs=0
+          echo "$slow" >"$d/slow"
+        else
+          rm -f "$d/slow"
+        fi
+        # a relay warming up ("<iface> <key> <n>" in $FAKE_WG/warmup): its
+        # first n probes after the switch fail (as Proton's TLS right
+        # after a new handshake, som 2026-12-20)
+        awk -v i="$iface" -v k="$k" '$1 == i && $2 == k { print $3 }' "$FAKE_WG/warmup" 2>/dev/null >"$d/warmup" || true
         # answers once only: off the alive list after this set
         if grep -qxF -- "$iface $k" "$FAKE_WG/once" 2>/dev/null; then
           grep -vxF -- "$iface $k" "$FAKE_WG/alive" >"$FAKE_WG/alive.tmp" || true
@@ -67,6 +91,15 @@ let
     done
     k=$(cut -d' ' -f1 "$FAKE_WG/$iface/peers" | head -n 1)
     echo "curl -$fam $k" >>"$FAKE_WG/probes"
+    # no handshake yet: nothing gets through
+    hs=$(cut -d' ' -f2 "$FAKE_WG/$iface/peers" | head -n 1)
+    [ "''${hs:-0}" != 0 ] || exit 28
+    # warming up: this probe fails (TLS closed by the server: curl 35)
+    w=$(cat "$FAKE_WG/$iface/warmup" 2>/dev/null || true)
+    if [ -n "$w" ] && [ "$w" -gt 0 ]; then
+      echo $((w - 1)) >"$FAKE_WG/$iface/warmup"
+      exit 35
+    fi
     # a target that never answers, whatever the relay
     [[ $url != *fail* ]] || exit 7
     p=$(awk -v i="$iface" -v k="$k" '$1 == i && $2 == k { print $3 }' "$FAKE_WG/path" 2>/dev/null)
@@ -309,6 +342,40 @@ pkgs.runCommand "mullvad-egress-failover-test"
     echo "ok: no probe URLs, no probes"
 
     export FAILOVER_PROBE4="https://p4a/ https://p4b/" FAILOVER_PROBE6="https://p6a/ https://p6b/"
+    # (the fake sleep returns at once, so the clock stands still and the
+    # pass count bounds a family: 2 passes, as the budget's minimum)
+    export FAILOVER_PROBE_BUDGET=2
+
+    # D0. Regression (som 2026-12-20): right after the switch a relay's
+    #     handshake comes late and then its first probes fail (Proton
+    #     closes TLS for ~4 s after a new handshake). No probe runs before
+    #     the handshake, and early failures within the budget do not fail
+    #     a family: C (slow, warming up for 3 passes of IPv4) is taken,
+    #     not marked degraded or dead.
+    reset
+    echo "$B 0 b:1" >"$FAKE_WG/wg0/peers"
+    echo "$C" >"$STATE_DIRECTORY/relay"
+    echo "wg0 $C" >"$FAKE_WG/alive"
+    echo "wg0 $C 2" >"$FAKE_WG/slow"
+    echo "wg0 $C 6" >"$FAKE_WG/warmup"
+    : >out
+    FAILOVER_PROBE_BUDGET=15 run check
+    expect_sets "c:1" "a slow, warming-up relay is taken"
+    expect_file "$STATE_DIRECTORY/relay" "$C" "the warming-up relay is saved"
+    grep -q "c:1 answered and passes the data-path check" out
+    ! grep -q "^$C " "$STATE_DIRECTORY/degraded" "$STATE_DIRECTORY/dead" 2>/dev/null || { echo "FAIL: warming-up relay marked"; exit 1; }
+    [ "$(grep -c "curl -4 $C" "$FAKE_WG/probes")" = 7 ] || { echo "FAIL: want 6 failed + 1 good IPv4 probe"; cat "$FAKE_WG/probes"; exit 1; }
+    echo "ok: probes wait for the handshake and ride out the warm-up"
+    # the same warm-up with only two quick passes (the old probe): degraded
+    reset
+    echo "$B 0 b:1" >"$FAKE_WG/wg0/peers"
+    echo "$C" >"$STATE_DIRECTORY/relay"
+    echo "wg0 $C" >"$FAKE_WG/alive"
+    echo "wg0 $C 6" >"$FAKE_WG/warmup"
+    : >out
+    run check
+    grep -q "c:1 answered but passes no IPv4" out || { echo "FAIL: the fixture does not reproduce the bug"; cat out; exit 1; }
+    echo "ok: the fixture reproduces the misjudgement with two quick passes"
 
     # D1. The current relay is dead; B answers but drops IPv6 (MY#10's
     #     shape), C passes both: the search goes on to C.
