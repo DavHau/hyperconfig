@@ -443,7 +443,7 @@ index fc2d8a0..99def83 100644
  // (see stremio.StreamItem.FileIdxUnknown), the two things that do not depend
  // on which file it is: whether this user gets a Webtor-served link at all,
 diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
-index dedc6fd..37b8c62 100644
+index dedc6fd..8fd90e8 100644
 --- a/services/stremio/torznab_stream.go
 +++ b/services/stremio/torznab_stream.go
 @@ -4,6 +4,7 @@ import (
@@ -478,7 +478,7 @@ index dedc6fd..37b8c62 100644
  		}
  	}
  	if len(results) == 0 {
-@@ -148,16 +158,76 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -148,16 +158,102 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
  
  	s.learnTrackerName(ctx, results)
  
@@ -533,20 +533,46 @@ index dedc6fd..37b8c62 100644
 +	dvPattern     = regexp.MustCompile(`(?i)(^|[^a-z0-9])(dv|dovi|dolby[ ._-]?vision)([^a-z0-9]|$)`)
 +	hdr10pPattern = regexp.MustCompile(`(?i)hdr10(\+|plus)`)
 +	hdrPattern    = regexp.MustCompile(`(?i)(^|[^a-z0-9])hdr(10)?([^a-z0-9]|$)`)
++	// the words Discover's release-video.js reads for its DV5 rule
++	pqWordPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])(hdr|hdr10(\+|p|plus)?|hdrp)([^a-z0-9]|$)`)
++	hlgPattern    = regexp.MustCompile(`(?i)(^|[^a-z0-9])hlg([^a-z0-9]|$)`)
++	dvProfPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])(dv|dovi)?[ ._-]?p([578])(\.\d)?([^a-z0-9]|$)`)
++	webPattern    = regexp.MustCompile(`(?i)(^|[^a-z0-9])web([ ._-]?(dl|rip))?([^a-z0-9]|$)`)
++	hybridPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])hybrid([^a-z0-9]|$)`)
 +)
 +
-+// dynamicRange names a release's HDR format ("DV", "HDR10+", "HDR", "DV
-+// HDR"), or "" for SDR: players list the stream name, and a UHD release
-+// without it reads the same as any other.
++// isDV5 is release-video.js's Dolby Vision profile 5 guess, on the release
++// name: the profile named outright (P5), or DV with no HDR/HLG word from a
++// WEB source that is not a HYBRID (the streaming services' DV5). Profile 5
++// has no HDR10 layer, so it is not HDR for a player without Dolby Vision.
++func isDV5(name string) bool {
++	if m := dvProfPattern.FindStringSubmatch(name); m != nil {
++		return m[3] == "5"
++	}
++	return !pqWordPattern.MatchString(name) && !hlgPattern.MatchString(name) &&
++		webPattern.MatchString(name) && !hybridPattern.MatchString(name)
++}
++
++// dynamicRange names a release's HDR format, or "" for SDR: players list the
++// stream name, and a UHD release without it reads the same as any other.
++// Every HDR10-playable format also says "HDR": Discover's label chips match
++// whole words, and with "4K" + "HDR" picked a UHD Blu-ray remux named only
++// "DV" (Dune Part Two's FraMeSToR: profile 7/8, HDR10 base layer) or only
++// "HDR10+" was hidden. So "DV HDR", "HDR10+ HDR", "DV HDR10+ HDR", "HDR".
++// Dolby Vision profile 5 by name (isDV5) stays "DV": it has no HDR10 layer,
++// and Discover's DV5 rule reads this name, where an added HDR word would
++// turn its DV5 guess off (wrong colours in the browser).
 +func dynamicRange(name string) string {
 +	var parts []string
-+	if dvPattern.MatchString(name) {
++	dv := dvPattern.MatchString(name)
++	if dv {
 +		parts = append(parts, "DV")
 +	}
-+	switch {
-+	case hdr10pPattern.MatchString(name):
++	hdr10p := hdr10pPattern.MatchString(name)
++	if hdr10p {
 +		parts = append(parts, "HDR10+")
-+	case hdrPattern.MatchString(name):
++	}
++	if hdr10p || hdrPattern.MatchString(name) || (dv && !isDV5(name)) {
 +		parts = append(parts, "HDR")
 +	}
 +	return strings.Join(parts, " ")
@@ -555,7 +581,7 @@ index dedc6fd..37b8c62 100644
  // learnTrackerName records the name a feed gives itself, so the profile row,
  // the Discover chip and the stream label all read "RuTracker.org" rather than
  // the "rutracker" slug the feed URL happens to carry.
-@@ -303,6 +373,63 @@ func (s *TorznabStream) buildTitleQuery(ctx context.Context, contentType, imdbID
+@@ -303,6 +399,63 @@ func (s *TorznabStream) buildTitleQuery(ctx context.Context, contentType, imdbID
  	return &tn.Query{Type: searchType, Q: q}
  }
  
@@ -619,7 +645,7 @@ index dedc6fd..37b8c62 100644
  func isSeriesQuery(contentType string, season, episode *int) bool {
  	return contentType == "series" && season != nil && episode != nil
  }
-@@ -375,8 +502,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
+@@ -375,8 +528,12 @@ func (s *TorznabStream) makeStreamName(r tn.Result) string {
  	if t := strings.TrimSpace(r.Tracker); t != "" {
  		name = t
  	}
@@ -635,7 +661,7 @@ index dedc6fd..37b8c62 100644
  	return name
  }
 diff --git a/services/stremio/torznab_stream_test.go b/services/stremio/torznab_stream_test.go
-index 1e29009..8eb6f83 100644
+index 1e29009..2843c2c 100644
 --- a/services/stremio/torznab_stream_test.go
 +++ b/services/stremio/torznab_stream_test.go
 @@ -2,6 +2,7 @@ package stremio
@@ -646,7 +672,7 @@ index 1e29009..8eb6f83 100644
  	"net/http"
  	"net/http/httptest"
  	"net/url"
-@@ -818,3 +819,67 @@ func TestIndexerStreamsAreLabelledWT(t *testing.T) {
+@@ -818,3 +819,173 @@ func TestIndexerStreamsAreLabelledWT(t *testing.T) {
  		})
  	}
  }
@@ -697,7 +723,7 @@ index 1e29009..8eb6f83 100644
 +	if fhd != resolutionCaps["1080p"] {
 +		t.Errorf("got %d 1080p streams, want the cap %d", fhd, resolutionCaps["1080p"])
 +	}
-+	want := map[string]bool{"bitmagnet\n2160p DV HDR": false, "bitmagnet\n2160p HDR10+": false}
++	want := map[string]bool{"bitmagnet\n2160p DV HDR": false, "bitmagnet\n2160p HDR10+ HDR": false}
 +	for _, n := range names {
 +		if _, ok := want[n]; ok {
 +			want[n] = true
@@ -712,6 +738,112 @@ index 1e29009..8eb6f83 100644
 +	// decode HEVC/HDR), first.
 +	if p := models.GetDefaultStremioSettings().PreferredResolutions; p[0].Resolution != "4k" || !p[0].Enabled {
 +		t.Errorf("default resolutions = %+v, want 4k enabled first", p)
++	}
++}
++
++// bitmagnet answers 100 items a page, newest first. Dune Part Two's
++// FraMeSToR remux (37 seeders, name says DV, not HDR) sat on page two, and
++// page one alone also held more than 30 better-seeded releases: it must now
++// reach the stream list, labelled so the 4K + HDR chips keep it.
++func TestTorznabStreamPagesToSecondPageRelease(t *testing.T) {
++	const target = "47aa6ec310f691d6a5db6c994229a5a9c79a5dde"
++	type rel struct {
++		title   string
++		seeders int
++		hash    string
++	}
++	var rels []rel
++	for i := 0; i < 260; i++ {
++		r := rel{fmt.Sprintf("Dune.Part.Two.2024.1080p.WEB.x264-G%d", i), 40 + i%200, fmt.Sprintf("%040x", i+1)}
++		switch {
++		case i%20 == 3:
++			// some UHD releases, fewer seeders than the remux
++			r.title = fmt.Sprintf("Dune.Part.Two.2024.2160p.WEB-DL.x265-U%d", i)
++			r.seeders = 5 + i%20
++		case i == 142:
++			r = rel{"Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR", 37, target}
++		}
++		rels = append(rels, r)
++	}
++	var offsets []string
++	var mu sync.Mutex
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		q := r.URL.Query()
++		if q.Get("t") == "caps" {
++			_, _ = w.Write([]byte(`<caps><limits max="100" default="100"/></caps>`))
++			return
++		}
++		mu.Lock()
++		offsets = append(offsets, q.Get("offset"))
++		mu.Unlock()
++		off, _ := strconv.Atoi(q.Get("offset"))
++		var b strings.Builder
++		b.WriteString(`<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`)
++		for i := off; i < off+100 && i < len(rels); i++ {
++			fmt.Fprintf(&b, `<item><title>%s</title><torznab:attr name="seeders" value="%d"/><torznab:attr name="infohash" value="%s"/></item>`, rels[i].title, rels[i].seeders, rels[i].hash)
++		}
++		b.WriteString(`</channel></rss>`)
++		_, _ = w.Write([]byte(b.String()))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{MovieParams: []string{"q", "imdbid"}, Categories: []int{2000}}
++	s := NewTorznabStream(
++		// MaxResults left at its default, as on som
++		tn.NewWithOptions(tn.Options{AllowPrivateNetwork: true, Timeout: 5 * time.Second}),
++		models.TorznabIndexer{ID: uuid.NewV4(), Url: srv.URL, Name: strp("bitmagnet"), Caps: caps},
++		&fakeTitles{}, lazymap.New[*StreamsResponse](&lazymap.Config{Expire: time.Minute}), nil,
++	)
++	resp, err := s.GetStreams(context.Background(), "movie", "tt15239678")
++	if err != nil {
++		t.Fatalf("GetStreams() error = %v", err)
++	}
++	var got *StreamItem
++	for i := range resp.Streams {
++		if resp.Streams[i].InfoHash == target {
++			got = &resp.Streams[i]
++		}
++	}
++	if got == nil {
++		t.Fatalf("the page-two remux is not in the %d streams (offsets asked: %v)", len(resp.Streams), offsets)
++	}
++	if got.Name != "bitmagnet\n2160p DV HDR" {
++		t.Errorf("name = %q, want 2160p DV HDR", got.Name)
++	}
++	if ResolutionBucket(got.Name) != "4k" {
++		t.Errorf("bucket = %q, want 4k", ResolutionBucket(got.Name))
++	}
++}
++
++// Every HDR10-playable format a release names carries the word HDR
++// (Discover's chip), Dolby Vision alone and HDR10+ alone included; DV
++// profile 5 by name (release-video.js's rule) does not; SDR and rips carry
++// none.
++func TestDynamicRange(t *testing.T) {
++	for name, want := range map[string]string{
++		"Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR": "DV HDR",
++		"Dune.Part.Two.2024.2160p.WEB-DL.DV.HDR.H.265-X":                               "DV HDR",
++		"Film.2024.2160p.WEB-DL.DDP5.1.HDR10+.HEVC-X":                                  "HDR10+ HDR",
++		"Film.2024.2160p.HDR10Plus.HEVC-X":                                             "HDR10+ HDR",
++		"Film 2024 UHD BluRay 2160p DV HEVC HDR10+ TrueHD":                             "DV HDR10+ HDR",
++		"Film.2024.2160p.WEB-DL.DD+5.1.HDR.DoVi.HEVC-BZ":                               "DV HDR",
++		"Film (2024) [2160p HDR10 Dolby Vision H.265]":                                 "DV HDR",
++		"Film.2024.2160p.BluRay.HDR10.x265-X":                                          "HDR",
++		"Film.2024.2160p.BluRay.HDR.x265-X":                                            "HDR",
++		"Film.2024.2160p.UHD.BluRay.x265-X":                                            "",
++		"Film.2024.1080p.HDRip.x264-X":                                                 "",
++		"Film.2024.DVDRip.x264-X":                                                      "",
++		"Film.2024.1080p.BluRay.x264-DVD":                                              "",
++		// Dolby Vision profile 5 by name: no HDR10 layer, stays "DV"
++		"Show.S01E01.2160p.NF.WEB-DL.DDP5.1.DV.H.265-GRP": "DV",
++		"Film.2024.2160p.WEB-DL.DV.P5.HEVC-X":             "DV",
++		"Film.2024.2160p.BluRay.DV.P5.HEVC-X":             "DV",
++		"Film.2024.2160p.WEB-DL.DDP5.1.Hybrid.DV.HEVC-X":  "DV HDR",
++		"Film.2024.2160p.WEB-DL.DoVi.P8.HEVC-X":           "DV HDR",
++		"Film.2024.2160p.WEB-DL.DV.HDR10.HEVC-X":          "DV HDR",
++	} {
++		if got := dynamicRange(name); got != want {
++			t.Errorf("dynamicRange(%q) = %q, want %q", name, got, want)
++		}
 +	}
 +}
 diff --git a/services/stremio/episode_filter.go b/services/stremio/episode_filter.go
@@ -2585,3 +2717,633 @@ index 0000000..54322ef
 +		t.Error("OpenInstance false without WEBTOR_EXTERNAL_AUTH: banner gone")
 +	}
 +}
+diff --git a/services/torznab/paging.go b/services/torznab/paging.go
+new file mode 100644
+index 0000000..b042030
+--- /dev/null
++++ b/services/torznab/paging.go
+@@ -0,0 +1,293 @@
++package torznab
++
++import (
++	"context"
++	"net/url"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++// Paging. A Torznab answer is one page: bitmagnet caps every response at
++// 100 items (<limits max="100" default="100">, limit=200 still gives 100)
++// ordered by when it last saw a torrent, not by seeders; a film it knows 260
++// torrents of had its best UHD remux on page two, and a client reading page
++// one only never saw it. So Search reads further pages (offset=) until one
++// comes back short, the indexer repeats itself, maxPagedResults is reached
++// or the paging share of the deadline is spent.
++
++// maxPagedResults bounds what one query may collect over all its pages.
++const maxPagedResults = 1000
++
++// pageConcurrency is how many further pages are fetched at once, once the
++// first page shows the indexer has more.
++const pageConcurrency = 4
++
++// pagingShare is the part of the time left after the first page that the
++// further pages may use: the rest stays for the infohash downloads and the
++// filters after them, and a slow later page never costs the first page's
++// results (later pages that miss it are dropped, not an error).
++const pagingShare = 0.5
++
++// capsTTL is how long an endpoint's advertised page size is remembered.
++const capsTTL = time.Hour
++
++// capsWait is how long the first page's answer waits for a caps probe that
++// is still running before it guesses the page size from the page itself.
++const capsWait = time.Second
++
++// minGuessedPage: a first page shorter than this is the whole answer.
++const minGuessedPage = 25
++
++type pageSizeEntry struct {
++	size int // default page size the indexer advertises, 0 = unknown
++	at   time.Time
++}
++
++// pageSizes caches each endpoint's advertised default page size, and the
++// probes in flight, so concurrent searches share one.
++type pageSizes struct {
++	mu       sync.Mutex
++	m        map[string]pageSizeEntry
++	inflight map[string]chan struct{}
++}
++
++func (p *pageSizes) get(key string) (int, bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e, ok := p.m[key]
++	if !ok || time.Since(e.at) > capsTTL {
++		return 0, false
++	}
++	return e.size, true
++}
++
++// pageSizeAsync delivers the endpoint's default page size from its caps
++// (<limits default=..>, else max=), 0 when unknown. Cached per URL, a
++// failed probe as unknown too (one probe an hour for a feed without caps,
++// not one per search); concurrent callers share one probe. The probe has
++// its own budget and outlives the search that started it, so its answer is
++// cached even when that one stops waiting.
++func (c *Client) pageSizeAsync(ep Endpoint) <-chan int {
++	ch := make(chan int, 1)
++	key := strings.TrimSpace(ep.URL)
++	p := &c.pages
++	p.mu.Lock()
++	if e, ok := p.m[key]; ok && time.Since(e.at) <= capsTTL {
++		p.mu.Unlock()
++		ch <- e.size
++		return ch
++	}
++	done, running := p.inflight[key]
++	if !running {
++		done = make(chan struct{})
++		if p.inflight == nil {
++			p.inflight = map[string]chan struct{}{}
++		}
++		p.inflight[key] = done
++		go func() {
++			ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
++			defer cancel()
++			n := 0
++			if caps, err := c.Caps(ctx, ep); err == nil {
++				n = atoiOrZero(caps.Limits.Default)
++				if n <= 0 {
++					n = atoiOrZero(caps.Limits.Max)
++				}
++			}
++			p.mu.Lock()
++			if p.m == nil {
++				p.m = map[string]pageSizeEntry{}
++			}
++			p.m[key] = pageSizeEntry{size: n, at: time.Now()}
++			delete(p.inflight, key)
++			p.mu.Unlock()
++			close(done)
++		}()
++	}
++	p.mu.Unlock()
++	go func() {
++		<-done
++		n, _ := p.get(key)
++		ch <- n
++	}()
++	return ch
++}
++
++// withOffset is the endpoint asking for the page at offset. go-jackett
++// leaves offset and limit of a feed URL alone (they are not its search
++// parameters), so the offset rides on the URL.
++func withOffset(ep Endpoint, offset int) (Endpoint, error) {
++	u, err := url.Parse(strings.TrimSpace(ep.URL))
++	if err != nil {
++		return ep, err
++	}
++	q := u.Query()
++	q.Set("offset", strconv.Itoa(offset))
++	u.RawQuery = q.Encode()
++	ep.URL = u.String()
++	return ep, nil
++}
++
++// resultKey identifies a torrent across pages: its infohash where the feed
++// gives one (attribute or magnet), else its guid or link; "" = no key.
++func resultKey(r *Result) string {
++	if h := normalizeInfoHash(r.InfoHash); h != "" {
++		return h
++	}
++	if h := infoHashFromMagnet(r.MagnetURI); h != "" {
++		return h
++	}
++	if h := infoHashFromMagnet(r.Link); h != "" {
++		return h
++	}
++	if r.ID != "" {
++		return "guid:" + r.ID
++	}
++	if r.Link != "" {
++		return "link:" + r.Link
++	}
++	return ""
++}
++
++// dedupeResults drops results whose key is in seen and records the others'
++// (results without a key stay); fresh counts the keyed ones it kept.
++func dedupeResults(rs []Result, seen map[string]bool) ([]Result, int) {
++	out := rs[:0:0]
++	fresh := 0
++	for i := range rs {
++		k := resultKey(&rs[i])
++		if k != "" {
++			if seen[k] {
++				continue
++			}
++			seen[k] = true
++			fresh++
++		}
++		out = append(out, rs[i])
++	}
++	return out, fresh
++}
++
++// fetchPages runs the query page by page. fetch reads one page from an
++// endpoint. The first page's error is the query's error; a later page's is
++// logged and ends the paging with what was collected.
++func (c *Client) fetchPages(ctx context.Context, ep Endpoint, fetch func(context.Context, Endpoint) ([]Result, error)) ([]Result, error) {
++	first, err := fetch(ctx, ep)
++	if err != nil {
++		return nil, err
++	}
++	// the first page as the indexer sent it; later pages add only torrents
++	// it (or an earlier page) does not have
++	seen := map[string]bool{}
++	for i := range first {
++		if k := resultKey(&first[i]); k != "" {
++			seen[k] = true
++		}
++	}
++	all := first
++	n1 := len(first)
++	if n1 == 0 {
++		return all, nil
++	}
++
++	// A short first page is all there is (Torznab servers page by 25, 50,
++	// 100 or more), and costs nothing further, not even a caps probe. The
++	// page size is what the indexer advertises (no limit= is sent, so its
++	// default; cached per endpoint); unknown, the first page's own length
++	// stands in for it.
++	if n1 < minGuessedPage {
++		return all, nil
++	}
++	size := 0
++	select {
++	case size = <-c.pageSizeAsync(ep):
++	case <-time.After(capsWait):
++	case <-ctx.Done():
++	}
++	if size > 0 && n1 < size {
++		return all, nil
++	}
++	// A guessed page size (caps unknown or slow) goes one page at a time
++	// until a page comes back full: an aggregate feed that answered
++	// everything at once (Jackett: 150 of an advertised 1000) costs one
++	// empty request then, not a batch.
++	width := pageConcurrency
++	if size <= 0 {
++		width = 1
++	}
++	if size <= 0 || n1 > size {
++		size = n1
++	}
++
++	// later pages get a share of the time left
++	pctx := ctx
++	if dl, ok := ctx.Deadline(); ok {
++		left := time.Until(dl)
++		if left <= 0 {
++			return all, nil
++		}
++		var cancel context.CancelFunc
++		pctx, cancel = context.WithTimeout(ctx, time.Duration(float64(left)*pagingShare))
++		defer cancel()
++	}
++
++	offset := n1
++	for len(all) < maxPagedResults && pctx.Err() == nil {
++		batch := 0
++		for b := 0; b < width && offset+b*size < maxPagedResults; b++ {
++			batch++
++		}
++		if batch == 0 {
++			break
++		}
++		pages := make([][]Result, batch)
++		errs := make([]error, batch)
++		var wg sync.WaitGroup
++		for b := 0; b < batch; b++ {
++			wg.Add(1)
++			go func(b int) {
++				defer wg.Done()
++				pep, err := withOffset(ep, offset+b*size)
++				if err != nil {
++					errs[b] = err
++					return
++				}
++				pages[b], errs[b] = fetch(pctx, pep)
++			}(b)
++		}
++		wg.Wait()
++		done := false
++		for b := 0; b < batch && !done; b++ {
++			if errs[b] != nil {
++				log.WithError(errs[b]).
++					WithField("indexer", ep.Name).
++					WithField("offset", offset+b*size).
++					Debug("torznab page failed; keeping the pages before it")
++				done = true
++				break
++			}
++			var fresh int
++			var kept []Result
++			kept, fresh = dedupeResults(pages[b], seen)
++			all = append(all, kept...)
++			// short page = the last one; nothing new = the indexer
++			// ignores offset and answered page one again
++			if len(pages[b]) < size || fresh == 0 {
++				done = true
++			}
++		}
++		if done {
++			break
++		}
++		offset += batch * size
++		width = pageConcurrency
++	}
++	if len(all) > maxPagedResults {
++		all = all[:maxPagedResults]
++	}
++	return all, nil
++}
+diff --git a/services/torznab/paging_test.go b/services/torznab/paging_test.go
+new file mode 100644
+index 0000000..095d208
+--- /dev/null
++++ b/services/torznab/paging_test.go
+@@ -0,0 +1,250 @@
++package torznab
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// fakeIndexer serves a Torznab feed of total items, pageSize per page
++// (offset honoured unless ignoreOffset), and caps advertising capsLimit
++// (0: caps answer 404). slowFrom delays pages at that offset or later.
++type fakeIndexer struct {
++	total, pageSize, capsLimit int
++	ignoreOffset               bool
++	slowFrom                   int
++	slow                       time.Duration
++	searches, caps             atomic.Int32
++	mu                         sync.Mutex
++	offsets                    []int
++}
++
++func hashOf(i int) string { return fmt.Sprintf("%040x", i+1) }
++
++func (f *fakeIndexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	if q.Get("t") == "caps" {
++		f.caps.Add(1)
++		if f.capsLimit == 0 {
++			http.NotFound(w, r)
++			return
++		}
++		fmt.Fprintf(w, `<?xml version="1.0"?><caps><server title="fake"/><limits max="%d" default="%d"/><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q,imdbid"/></searching></caps>`, f.capsLimit, f.capsLimit)
++		return
++	}
++	f.searches.Add(1)
++	off, _ := strconv.Atoi(q.Get("offset"))
++	f.mu.Lock()
++	f.offsets = append(f.offsets, off)
++	f.mu.Unlock()
++	if f.ignoreOffset {
++		off = 0
++	}
++	if f.slow > 0 && off >= f.slowFrom && off > 0 {
++		select {
++		case <-time.After(f.slow):
++		case <-r.Context().Done():
++			return
++		}
++	}
++	var b strings.Builder
++	b.WriteString(`<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>`)
++	for i := off; i < off+f.pageSize && i < f.total; i++ {
++		title := fmt.Sprintf("Film.2024.1080p.WEB-G%d", i)
++		if i == 142 {
++			title = "Dune.Part.Two.2024.UHD.BluRay.2160p.TrueHD.Atmos.7.1.DV.HEVC.REMUX-FraMeSToR"
++		}
++		fmt.Fprintf(&b, `<item><title>%s</title><guid>%s</guid><torznab:attr name="seeders" value="%d"/><torznab:attr name="infohash" value="%s"/></item>`, title, hashOf(i), 1000-i, hashOf(i))
++	}
++	b.WriteString(`</channel></rss>`)
++	_, _ = w.Write([]byte(b.String()))
++}
++
++func search(t *testing.T, f *fakeIndexer, timeout time.Duration) ([]Result, time.Duration) {
++	t.Helper()
++	srv := httptest.NewServer(f)
++	t.Cleanup(srv.Close)
++	c := NewWithOptions(Options{AllowPrivateNetwork: true, Timeout: timeout})
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	start := time.Now()
++	rs, err := c.Search(ctx, Endpoint{URL: srv.URL + "/torznab/api"}, Query{Type: SearchTypeMovie, IMDBID: "tt15239678"})
++	if err != nil {
++		t.Fatalf("Search() error = %v", err)
++	}
++	return rs, time.Since(start)
++}
++
++func hasHash(rs []Result, h string) bool {
++	for _, r := range rs {
++		if r.InfoHash == h {
++			return true
++		}
++	}
++	return false
++}
++
++// bitmagnet's shape: 100 per page, 260 results; the remux sits on page two.
++func TestSearchReadsEveryPage(t *testing.T) {
++	f := &fakeIndexer{total: 260, pageSize: 100, capsLimit: 100}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 260 {
++		t.Errorf("got %d results, want all 260 of the three pages", len(rs))
++	}
++	if !hasHash(rs, hashOf(142)) {
++		t.Errorf("the page-two release is missing")
++	}
++	seen := map[string]bool{}
++	for _, r := range rs {
++		if seen[r.InfoHash] {
++			t.Errorf("duplicate %s", r.InfoHash)
++		}
++		seen[r.InfoHash] = true
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	for _, want := range []int{0, 100, 200} {
++		found := false
++		for _, o := range f.offsets {
++			found = found || o == want
++		}
++		if !found {
++			t.Errorf("offset %d never asked: %v", want, f.offsets)
++		}
++	}
++}
++
++// Without caps the first page's length stands in for the page size.
++func TestSearchPagesWithoutCaps(t *testing.T) {
++	f := &fakeIndexer{total: 260, pageSize: 100}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 260 || !hasHash(rs, hashOf(142)) {
++		t.Errorf("got %d results (page-two release: %v), want 260", len(rs), hasHash(rs, hashOf(142)))
++	}
++}
++
++// A short first page is the whole answer: no further page, no caps probe.
++func TestSearchShortFirstPageIsAll(t *testing.T) {
++	f := &fakeIndexer{total: 12, pageSize: 100, capsLimit: 100}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 12 {
++		t.Errorf("got %d results, want 12", len(rs))
++	}
++	if n := f.searches.Load(); n != 1 {
++		t.Errorf("made %d searches, want 1", n)
++	}
++	if n := f.caps.Load(); n != 0 {
++		t.Errorf("made %d caps probes, want 0", n)
++	}
++}
++
++// Jackett's shape: it advertises 1000, answers 150 at once: no paging.
++func TestSearchFullAnswerUnderAdvertisedLimit(t *testing.T) {
++	f := &fakeIndexer{total: 150, pageSize: 1000, capsLimit: 1000}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 150 {
++		t.Errorf("got %d results, want 150", len(rs))
++	}
++	if n := f.searches.Load(); n != 1 {
++		t.Errorf("made %d searches, want 1", n)
++	}
++}
++
++// An indexer that ignores offset answers page one again: kept once, and
++// the paging stops after that batch.
++func TestSearchStopsOnRepeatedPage(t *testing.T) {
++	f := &fakeIndexer{total: 500, pageSize: 100, capsLimit: 100, ignoreOffset: true}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 100 {
++		t.Errorf("got %d results, want the 100 distinct ones", len(rs))
++	}
++	if n := f.searches.Load(); n > 1+pageConcurrency {
++		t.Errorf("made %d searches, want at most one batch after page one", n)
++	}
++}
++
++// Later pages that miss their share of the deadline cost the first page
++// nothing: its results come back in time, without an error.
++func TestSearchSlowLaterPagesKeepFirstPage(t *testing.T) {
++	f := &fakeIndexer{total: 300, pageSize: 100, capsLimit: 100, slowFrom: 100, slow: 10 * time.Second}
++	rs, took := search(t, f, 2*time.Second)
++	if len(rs) != 100 {
++		t.Errorf("got %d results, want page one's 100", len(rs))
++	}
++	if took > 1900*time.Millisecond {
++		t.Errorf("took %v, want the paging cut at about half of the 2s budget, well before the 10s page", took)
++	}
++}
++
++// The total is bounded however many pages an indexer has.
++func TestSearchBoundsTotal(t *testing.T) {
++	f := &fakeIndexer{total: 5000, pageSize: 100, capsLimit: 100}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != maxPagedResults {
++		t.Errorf("got %d results, want the bound %d", len(rs), maxPagedResults)
++	}
++	if n := int(f.searches.Load()); n > maxPagedResults/100+pageConcurrency {
++		t.Errorf("made %d searches, want about %d", n, maxPagedResults/100)
++	}
++}
++
++// The advertised page size is probed once per endpoint, not per search.
++func TestSearchCachesPageSize(t *testing.T) {
++	f := &fakeIndexer{total: 150, pageSize: 100, capsLimit: 100}
++	srv := httptest.NewServer(f)
++	defer srv.Close()
++	c := NewWithOptions(Options{AllowPrivateNetwork: true, Timeout: 5 * time.Second})
++	for i := 0; i < 3; i++ {
++		rs, err := c.Search(context.Background(), Endpoint{URL: srv.URL}, Query{Type: SearchTypeMovie, IMDBID: "tt1"})
++		if err != nil || len(rs) != 150 {
++			t.Fatalf("search %d: %d results, err %v", i, len(rs), err)
++		}
++	}
++	if n := f.caps.Load(); n != 1 {
++		t.Errorf("made %d caps probes, want 1", n)
++	}
++}
++
++// Without caps an aggregate answer that came in one go (150 items, no
++// advertised page size) costs one more request, not a batch.
++func TestSearchGuessedPageSizeProbesOnePage(t *testing.T) {
++	f := &fakeIndexer{total: 150, pageSize: 1000}
++	rs, _ := search(t, f, 5*time.Second)
++	if len(rs) != 150 {
++		t.Errorf("got %d results, want 150", len(rs))
++	}
++	if n := f.searches.Load(); n != 2 {
++		t.Errorf("made %d searches, want 2 (page one, one empty page)", n)
++	}
++}
++
++// Concurrent searches on an endpoint whose page size is not known yet
++// share one caps probe.
++func TestSearchSharesCapsProbe(t *testing.T) {
++	f := &fakeIndexer{total: 150, pageSize: 100, capsLimit: 100}
++	srv := httptest.NewServer(f)
++	defer srv.Close()
++	c := NewWithOptions(Options{AllowPrivateNetwork: true, Timeout: 5 * time.Second})
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			rs, err := c.Search(context.Background(), Endpoint{URL: srv.URL}, Query{Type: SearchTypeMovie, IMDBID: "tt1"})
++			if err != nil || len(rs) != 150 {
++				t.Errorf("%d results, err %v", len(rs), err)
++			}
++		}()
++	}
++	wg.Wait()
++	if n := f.caps.Load(); n != 1 {
++		t.Errorf("made %d caps probes, want 1", n)
++	}
++}
+diff --git a/services/torznab/client.go b/services/torznab/client.go
+index 67ae48a..1f52e43 100644
+--- a/services/torznab/client.go
++++ b/services/torznab/client.go
+@@ -44,6 +44,7 @@ type Client struct {
+ 	maxResults   int
+ 	proxied      bool
+ 	allowPrivate bool
++	pages        pageSizes
+ }
+ 
+ // Options is the client configuration, separated from the cli.Context so
+@@ -76,7 +77,7 @@ func NewWithOptions(o Options) *Client {
+ 		o.Timeout = DefaultTimeout
+ 	}
+ 	if o.MaxResults <= 0 {
+-		o.MaxResults = 30
++		o.MaxResults = maxPagedResults
+ 	}
+ 	return &Client{
+ 		cl:           newHTTPClient(o.AllowPrivateNetwork, o.Timeout, false, o.Proxy),
+@@ -219,24 +220,30 @@ func (c *Client) Caps(ctx context.Context, ep Endpoint) (*jackett.IndexerCaps, e
+ 	return &caps, nil
+ }
+ 
+-// Search runs one query and returns results sorted by seeders, capped at
+-// MaxResults.
++// Search runs one query over all its pages (paging.go) and returns the
++// results sorted by seeders, capped at MaxResults.
+ //
+ // Capability validation is skipped: TorznabStream already picks the query
+ // shape from the caps snapshot it persisted at add time, and letting
+ // go-jackett re-check would add a caps round-trip to every search.
+ func (c *Client) Search(ctx context.Context, ep Endpoint, q Query) ([]Result, error) {
+-	j, err := c.jackettClient(ep)
+-	if err != nil {
+-		return nil, err
+-	}
+ 	fr, err := q.fetchRequest()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	results, err := j.Fetch(ctx, fr, jackett.WithoutCapsValidation())
++	results, err := c.fetchPages(ctx, ep, func(ctx context.Context, pep Endpoint) ([]Result, error) {
++		j, err := c.jackettClient(pep)
++		if err != nil {
++			return nil, err
++		}
++		r, err := j.Fetch(ctx, fr, jackett.WithoutCapsValidation())
++		if err != nil {
++			return nil, errors.Wrap(RedactError(err), "indexer search failed")
++		}
++		return r, nil
++	})
+ 	if err != nil {
+-		return nil, errors.Wrap(RedactError(err), "indexer search failed")
++		return nil, err
+ 	}
+ 	for i := range results {
+ 		// Tracker is deliberately left as the feed set it. It used to be
+diff --git a/services/torznab/flags.go b/services/torznab/flags.go
+index e5ede26..50eedf4 100644
+--- a/services/torznab/flags.go
++++ b/services/torznab/flags.go
+@@ -30,8 +30,8 @@ func RegisterFlags(f []cli.Flag) []cli.Flag {
+ 		},
+ 		cli.IntFlag{
+ 			Name:   MaxResultsFlag,
+-			Usage:  "max results kept per Torznab indexer per query (highest seeded first)",
+-			Value:  30,
++			Usage:  "max results kept per Torznab indexer per query (highest seeded first); the stream list caps them per resolution afterwards",
++			Value:  maxPagedResults,
+ 			EnvVar: "TORZNAB_MAX_RESULTS",
+ 		},
+ 		cli.StringFlag{

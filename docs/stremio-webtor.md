@@ -138,9 +138,15 @@ Vault. Tested in headless Chromium in `checks.webtor-native`
   upstream fixes the order.
 - A stream list starts fetching the metadata of its first five indexer
   results right away, and a tap's fetch keeps going when the player gives
-  up, so a second tap finds it. Indexer results are kept per resolution
-  (4K 8, 1080p 8, 720p 4, other 4, best seeded first); the stream name
-  shows the resolution and HDR10+/HDR/DV.
+  up, so a second tap finds it. An indexer search reads every page of
+  the answer (bitmagnet gives 100 per page, newest first, so a film with
+  260 torrents had its best remux on page two; at most 1000 results, the
+  later pages within half the time left), then results are kept per
+  resolution (4K 8, 1080p 8, 720p 4, other 4, best seeded first); the
+  stream name shows the resolution and DV/HDR10+/HDR, and Dolby Vision or
+  HDR10+ alone also says HDR, so Discover's 4K + HDR chips keep it (not
+  DV profile 5 by name, e.g. a WEB release saying only DV: it has no HDR10
+  layer, and Discover's DV5 warning reads that name).
 - Jackett's sites search by title, so their answers hold anything
   sharing a word ("Master of the House" for "Master Eder and His
   Pumuckl"). A stream list keeps a title-searched result only when its

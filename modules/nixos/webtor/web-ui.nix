@@ -9,9 +9,17 @@
 #     fetch, its retry finds the torrent; /resolve waits at most 25 s;
 #   - a stream list starts the metadata fetch of its first 5 uncached
 #     indexer results, so the one picked is usually there already;
+#   - a Torznab search reads every page (offset=, page size from the feed's
+#     caps, 4 pages at a time (one first when the size is guessed), at most
+#     1000 results, later pages within half the time left, deduped by
+#     infohash): bitmagnet answers 100 per page, newest first, and a film's
+#     best remux sat on page two; the old cap of 30 by seeders before the
+#     resolution caps is gone (default 1000);
 #   - Torznab results are capped per resolution (4k 8, 1080p 8, 720p 4,
 #     other 4) instead of 30 by seeders (1080p pushed every UHD release
-#     out), the stream name carries HDR/DV, and the default resolution
+#     out), the stream name carries HDR/DV (Dolby Vision or HDR10+ alone
+#     also says "HDR" for Discover's 4K + HDR chips, except DV profile 5 by
+#     Discover's own name rule: no HDR10 layer), and the default resolution
 #     preferences keep 4k (the add-on's players decode HEVC/HDR);
 #   - an episode request keeps only results naming that episode (S01E02,
 #     1x02, "Season 1 Episode 2", ranges like S01E01-E03) or none (packs:
@@ -144,7 +152,8 @@ buildGoModule (finalAttrs: {
   # The patched packages' tests, the regression tests among them (vault
   # catalogs: grouping, ids, posters, empty vault, vault-first streams; unknown
   # torrent stored before its listing, store outlives a cancelled request,
-  # UHD kept, other episodes and other works dropped, Wikidata names, no open-instance banner with
+  # every Torznab page read (page two's release kept, dedupe, slow pages cut),
+  # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names, no open-instance banner with
   # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
   # packages are not ours to gate.
   checkPhase = ''
