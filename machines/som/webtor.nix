@@ -65,10 +65,10 @@
           categories = [ 2000 5000 ];
         };
       };
-      # a list waits 3 s per indexer; a slower search runs on for 30 s and
+      # a list waits 5 s per indexer; a slower search runs on for 30 s and
       # its answer serves the next lists (web-ui-latency.patch)
       timeout = "30s";
-      wait = "3s";
+      wait = "5s";
       loopbackPorts = [ config.hyper.bitmagnet.port config.hyper.jackett.port ];
     };
     # the add-on's "Webtor vault" rows: vault torrents' IMDb ids from
