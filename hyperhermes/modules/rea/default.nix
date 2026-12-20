@@ -8,7 +8,7 @@
 #
 # Tools (REA's version pins checked in its source; overrides in
 # ../../pkgs/rea-agents where nixpkgs differs):
-#   - Ghidra 12.2 (REA's verified release; 7.1.0 refuses 12.1.x, its
+#   - Ghidra 12.2 (REA's verified release; 7.1.0+ refuses 12.1.x, its
 #     bridge needs 12.2's API) on JDK 25: the native analysis provider
 #     (open_binary, decompile, xrefs, ...), pinned with
 #     REA_ANALYSIS_PROVIDER since `auto` refuses two usable providers;
@@ -112,7 +112,7 @@ let
     REA_BROWSER_NO_SANDBOX = "true";
     REA_ILSPY_CMD_PATH = lib.getExe pkgs.ilspycmd;
     REA_YARA_COMMAND = lib.getExe pkgs.yara;
-    # 7.1.0 asks the npm registry for a newer release once a day; the
+    # 7.1.0+ asks the npm registry for a newer release once a day; the
     # version is nix's, so the notice is noise and the request unwanted.
     NO_UPDATE_NOTIFIER = "1";
   };
@@ -163,7 +163,7 @@ in
     rea.package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ../../pkgs/rea-agents { };
-      defaultText = lib.literalMD "rea-agents 7.1.0 (../../pkgs/rea-agents)";
+      defaultText = lib.literalMD "rea-agents 7.2.0 (../../pkgs/rea-agents)";
       description = "The rea-agents package (the `rea` CLI and MCP server).";
     };
 
