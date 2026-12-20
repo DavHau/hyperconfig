@@ -1,0 +1,93 @@
+diff --git a/internal/web/remote_test.go b/internal/web/remote_test.go
+index b6591e7..f053f19 100644
+--- a/internal/web/remote_test.go
++++ b/internal/web/remote_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 	"testing"
+ 	"testing/synctest"
++	"time"
+ 
+ 	"agave/api"
+ 	"agave/internal/store"
+@@ -67,7 +68,7 @@ func TestRemoteConnectCheckAndDisconnect(t *testing.T) {
+ 		}
+ 		return false
+ 	})
+-	for _, want := range []string{"[platform]", `0123456 "media: add jellyfin" ("Anna")`, `"machines/media/configuration.nix"`, "No computer was updated."} {
++	for _, want := range []string{"[platform]", `0123456 "media: add jellyfin" ("Anna")`, `"machines/media/configuration.nix"`, "No computer was updated by Agave."} {
+ 		if !strings.Contains(notice, want) {
+ 			t.Errorf("notice %q lacks %q", notice, want)
+ 		}
+@@ -407,3 +408,71 @@ func testRemoteWritesAnswerAtTheSeqOfTheirFrame(t *testing.T) {
+ 		t.Errorf("disconnect answers %+v", gone)
+ 	}
+ }
++
++// A turn that only waits on a member's card holds no sync back: the card
++// may stay open for days, and the fleet would not follow the repository
++// meanwhile. A turn that works holds it back, as before.
++func TestRemoteSyncsWhileTheAgentWaitsOnACard(t *testing.T) {
++	confirm := `{"type":"host_tool_call","id":"host-1","toolCallId":"c-host-1","toolName":"confirm_action","arguments":` +
++		`{"title":"Update the computers","action":"Update"}}`
++	heard := `{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"[from alice] update them"}]}}`
++	agent := newOmp(`case $l in *'"type":"prompt"'*'update them'*) echo '` + heard + `'; echo '` + confirm + `' ;; esac`)
++	fixture := newEnv(t, agent.launch)
++	cookie := fixture.session("alice")
++	if resp, b := fixture.doFrom(fixture.httpServer.URL, "POST", "/api/remote", cookie, api.RemoteConnect{
++		URL: "git@github.com:anna/agave.git",
++	}); resp.StatusCode != http.StatusOK {
++		t.Fatalf("connect: %d %s", resp.StatusCode, b)
++	}
++	fixture.priv.mu.Lock()
++	fixture.priv.remoteSync = `{"head":"abc","pulled":[],"files":[],"pushed":false,"conflict":false,"busy":false,"unrelated":false}`
++	fixture.priv.mu.Unlock()
++	if resp, b := fixture.doFrom(fixture.httpServer.URL, "POST", "/api/remote/sync", cookie, nil); resp.StatusCode != http.StatusOK {
++		t.Fatalf("check: %d %s", resp.StatusCode, b)
++	}
++	ws := fixture.dial(cookie)
++	read(t, ws)
++	write(t, ws, api.WSIn{Type: api.FramePrompt, Text: "update them"})
++	if ev := chat(t, ws, "pick"); ev.ID != "host-1" {
++		t.Fatalf("the pick is %q, want host-1", ev.ID)
++	}
++	if !fixture.hub.Busy() || !fixture.hub.AwaitsMember() {
++		t.Fatalf("busy %v, awaits a member %v: want a turn that waits on the card", fixture.hub.Busy(), fixture.hub.AwaitsMember())
++	}
++	before := fixture.priv.count("remote-sync")
++	fixture.server.kickRemote()
++	for end := time.Now().Add(failsafe); fixture.priv.count("remote-sync") == before; time.Sleep(10 * time.Millisecond) {
++		if time.Now().After(end) {
++			t.Fatalf("no remote sync while the agent waits on a card (%d syncs)", before)
++		}
++	}
++}
++
++// A turn at work (no card open) still holds the sync back.
++func TestRemoteSyncWaitsForAWorkingTurn(t *testing.T) {
++	agent := newOmp("")
++	fixture := newEnv(t, agent.launch)
++	cookie := fixture.session("alice")
++	if resp, b := fixture.doFrom(fixture.httpServer.URL, "POST", "/api/remote", cookie, api.RemoteConnect{
++		URL: "git@github.com:anna/agave.git",
++	}); resp.StatusCode != http.StatusOK {
++		t.Fatalf("connect: %d %s", resp.StatusCode, b)
++	}
++	fixture.priv.mu.Lock()
++	fixture.priv.remoteSync = `{"head":"abc","pulled":[],"files":[],"pushed":false,"conflict":false,"busy":false,"unrelated":false}`
++	fixture.priv.mu.Unlock()
++	fixture.doFrom(fixture.httpServer.URL, "POST", "/api/remote/sync", cookie, nil)
++	ws := fixture.dial(cookie)
++	read(t, ws)
++	write(t, ws, api.WSIn{Type: api.FramePrompt, Text: "work on it"})
++	agent.await(t, "the prompt", func() bool { return len(agent.prompts()) > 0 })
++	if !fixture.hub.Busy() || fixture.hub.AwaitsMember() {
++		t.Fatalf("busy %v, awaits a member %v: want a working turn", fixture.hub.Busy(), fixture.hub.AwaitsMember())
++	}
++	before := fixture.priv.count("remote-sync")
++	fixture.server.kickRemote()
++	time.Sleep(300 * time.Millisecond)
++	if n := fixture.priv.count("remote-sync"); n != before {
++		t.Errorf("a remote sync ran during a working turn (%d, was %d)", n, before)
++	}
++}

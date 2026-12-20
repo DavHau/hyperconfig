@@ -217,8 +217,35 @@ let
   knownHosts = pkgs.writeText "github-known-hosts" (
     lib.concatMapStrings (k: "github.com ${k}\n") githubHostKeys
   );
+  fleetMachines = import ../infra-space/auto-deploy/machines.nix;
+  # Which machines a deploy of main would change (skills/fleet-deploy,
+  # "After a merge"): before Agave offers a deploy on its own.
+  behind = pkgs.writeShellApplication {
+    name = "agave-fleet-behind";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+      config.nix.package
+    ];
+    bashOptions = [ ];
+    text = builtins.replaceStrings [ "@machines@" ] [ (lib.concatStringsSep " " fleetMachines) ] (
+      builtins.readFile ./agave-fleet-behind.sh
+    );
+  };
+  # A fleet machine whose tunnel is down has no socket, so Agave's
+  # `Match exec "test -S ..."` block does not apply and ssh would look the
+  # bare name up in DNS ("Could not resolve hostname vit", 2026-12-18,
+  # while som's reboot had dropped every tunnel). Say what it is instead.
+  notConnected = pkgs.writeShellScript "agave-fleet-not-connected" ''
+    echo "$1: not connected to Agave right now (its tunnel is down: asleep, rebooting or offline; No route to host); try again later" >&2
+    exit 1
+  '';
   # ~/.ssh/config.d/github (agave-tenant-keys below)
   sshConfig = pkgs.writeText "agave-fleet-ssh-github" ''
+    Host ${lib.concatStringsSep " " fleetMachines}
+      ProxyCommand ${notConnected} %n
+
     Host github-secrets
       HostName github.com
       User git
@@ -239,6 +266,7 @@ in
     secretsSync
     autoDeploy
     followMain
+    behind
   ];
   programs.ssh.knownHosts = lib.listToAttrs (
     lib.imap0 (

@@ -9,7 +9,17 @@
 #  - an own commit that conflicts with the new main: nothing changes, the
 #    gate stays closed with a note;
 #  - the deploy pushes the working copy's own commits to main first
-#    (fast-forward) and refuses uncommitted changes and a diverged copy.
+#    (fast-forward) and refuses uncommitted changes and a diverged copy;
+#  - a deploy of what a machine already runs is a clean no-op before any
+#    copy, claim or write (a newer main there: before the lock; this main
+#    running with the same secrets: after the build): a stale confirm card
+#    changes nothing; a reboot owed, a rotated secret, a machine behind or
+#    unreachable still go the full way;
+#  - agave-fleet-behind lists exactly the machines a deploy of main would
+#    change (behind, reboot pending, unknown);
+#  - the sync probe (alert "Agave sync stale") measures how long main had
+#    a commit the working copy lacks, sees a closed gate, fails without
+#    GitHub, and never moves the tracking ref.
 { pkgs }:
 pkgs.runCommand "agave-fleet-sync-test"
   {
@@ -24,6 +34,9 @@ pkgs.runCommand "agave-fleet-sync-test"
     gate = ./agave-fleet-gate.sh;
     follow = ./agave-fleet-follow-main.sh;
     deploy = ./agave-fleet-deploy.sh;
+    autoDeploy = ../infra-space/auto-deploy/auto-deploy.sh;
+    behind = ./agave-fleet-behind.sh;
+    syncMetrics = ./agave-fleet-sync-metrics.sh;
   }
   ''
     set +e -uo pipefail
@@ -128,6 +141,118 @@ $said2"
     c $f "agave: diverged" >/dev/null
     said=$(bash $deploy sgp 2>&1) && fail "deployed a diverged copy: $said"
     echo "$said" | grep -q diverged || fail "no diverged message: $said"
+
+    # 5. a deploy of what a machine already runs is a clean no-op before
+    # any copy, claim or write (a stale confirm card, a deploy of commits
+    # Hermes' nightly run shipped): a newer main there = SKIPPED-NEWER
+    # before the lock; this main running with the same secrets =
+    # UP-TO-DATE after the build. The real auto-deploy.sh; nix, clan and
+    # ssh stubbed (each machine's answers in $TMPDIR/m-<machine>/).
+    rm -rf $f; git clone -q -o remote up2.git $f
+    old=$(git -C $f rev-parse remote/main~1) cur=$(git -C $f rev-parse remote/main)
+    newer=$(c s2 "newer, not deployed yet"); git -C s2 push -q origin main
+    git -C $f fetch -q remote
+    sed -e "s|@repo@|$f|; s|@remote@|remote|; s|@hostSuffix@||; s|@holder@|agave|" \
+      -e "s|@lock@|$TMPDIR/deploy.lock|; s|@nix@|$PWD/bin/nix|; s|@machines@|amy bam edi nas sgp vit|; s|@steps@|$TMPDIR/steps|" \
+      -e "s|@clan@|$PWD/bin/clan|; s|@agentJobs@||; s|@restartNeeded@|/dev/null|; s|@canAutoUnlock@|/dev/null|; s|@verifyClosure@|/dev/null|" \
+      $autoDeploy > ad.sh
+    top=/nix/store/00000000000000000000000000000000-nixos-system-x
+    # nix: the build answers $top, the secret location /etc/secret-vars
+    printf '%s\n' '#!/bin/sh' 'case "$*" in' \
+      "  *\" build \"*) echo $top ;;" \
+      "  *amy.config.system.build.toplevel*) exit 1 ;;" \
+      "  *toplevel.outPath*) echo $top ;;" \
+      '  *secretLocation*) echo /etc/secret-vars ;;' \
+      '  *) exit 1 ;;' 'esac' > bin/nix
+    # clan vars upload M --directory D: this run's secrets for M
+    printf '%s\n' '#!/bin/sh' 'mkdir -p "$5"; echo "secret of $3 v''${VARS_GEN:-1}" > "$5/key"' > bin/clan
+    # ssh MACHINE: guard status, facts, the vars' hash, from $TMPDIR/m-<machine>
+    printf '%s\n' '#!/bin/sh' \
+      'while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done' \
+      'm=$1 d=$TMPDIR/m-$1; shift; [ -d "$d" ] || { cat >/dev/null; exit 255; }' \
+      'in="$(cat) $*"' \
+      'case $in in' \
+      '  *boot_id*) cat "$d/facts" ;;' \
+      '  *sha256sum*) cd "$d/vars" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
+      '  *same-boot-parts*) cat "$d/cb" ;;' \
+      '  *--why*) [ -e "$d/boot-same" ] && exit 1; echo kernel ;;' \
+      '  *status*) cat "$d/status" ;;' \
+      '  *) echo "UNEXPECTED WRITE on $m" >> "$TMPDIR/writes"; exit 1 ;;' \
+      'esac' > bin/ssh
+    chmod +x bin/nix bin/clan bin/ssh
+    mach() { # machine high-water current booted
+      mkdir -p $TMPDIR/m-$1/vars
+      echo "high-water=$2" > $TMPDIR/m-$1/status
+      printf 'current=%s\nbooted=%s\nprofile=%s\nkernel=x\nboot_id=1\nstate=running\nfailed=\n' "$3" "$4" "''${5:-$3}" > $TMPDIR/m-$1/facts
+      echo "secret of $1 v1" > $TMPDIR/m-$1/vars/key
+      echo "$3 $4" > $TMPDIR/m-$1/cb
+    }
+    mach sgp "$newer" $top $top          # runs main, booted it
+    mach bam "$newer" $top /nix/store/old # runs main, booted an older one
+    mach vit "$cur" /nix/store/old /nix/store/old  # one commit behind
+    mach edi "$newer" $top /nix/store/old; touch $TMPDIR/m-edi/boot-same  # booted older, same boot parts
+    echo same-boot-parts >> $TMPDIR/m-edi/cb
+    mach nas "$newer" $top $top /nix/store/next  # runs main, next boot is another system
+    ad() { rm -f $TMPDIR/writes; bash ad.sh apply "$@" 2>&1; }
+    said=$(ad sgp switch); rc=$?
+    [ $rc = 10 ] && echo "$said" | grep -q "UP-TO-DATE sgp" || fail "runs main: rc=$rc $said"
+    [ ! -e $TMPDIR/writes ] || fail "the no-op wrote: $(cat $TMPDIR/writes)"
+    said=$(AUTO_DEPLOY_REV=$old ad sgp switch); rc=$?
+    [ $rc = 10 ] && echo "$said" | grep -q "SKIPPED-NEWER sgp" || fail "older rev than the machine's: rc=$rc $said"
+    echo "$said" | grep -q "^rev " && fail "SKIPPED-NEWER after the worktree, not before the lock: $said"
+    said=$(ad edi switch); [ $? = 10 ] || fail "switch of a machine running main, same boot parts: $said"
+    # not a no-op: a reboot owed (switch or reboot), a rotated secret, a
+    # machine behind, one unreachable, a forced repair (each goes on to
+    # the copy, which the stubs refuse)
+    said=$(ad bam switch); [ $? != 10 ] || fail "switch with a reboot owed skipped: $said"
+    said=$(ad nas switch); [ $? != 10 ] || fail "another system as the next boot, skipped: $said"
+    said=$(ad bam reboot); [ $? != 10 ] || fail "reboot owed but skipped: $said"
+    said=$(AUTO_DEPLOY_FORCE=1 ad sgp switch); [ $? != 10 ] || fail "forced repair skipped: $said"
+    said=$(AUTO_DEPLOY_FORCE=1 AUTO_DEPLOY_REV=$old ad sgp switch); echo "$said" | grep -q SKIPPED-NEWER && fail "forced: $said"
+    said=$(VARS_GEN=2 ad sgp switch); [ $? != 10 ] || fail "rotated secret skipped: $said"
+    said=$(ad vit switch); [ $? != 10 ] || fail "a machine behind main skipped: $said"
+    said=$(ad amy switch); [ $? != 10 ] || fail "an unreachable machine skipped: $said"
+    # through Agave's deploy: a clear message, exit 0
+    printf '#!/bin/sh\nexec bash %s "$@"\n' "$PWD/ad.sh" > bin/auto-deploy; chmod +x bin/auto-deploy
+    said=$(bash $deploy sgp 2>&1) || fail "agave deploy of an up-to-date machine failed: $said"
+    echo "$said" | grep -q "sgp already runs this main or a newer one" || fail "no clear message: $said"
+
+    # 6. agave-fleet-behind: main's system vs what each machine runs
+    mach joy "$newer" $top /nix/store/old   # a laptop that runs main, booted older
+    sed "s|@machines@|amy bam edi joy sgp vit|" $behind > behind.sh
+    said=$(AGAVE_FLEET_NIX=$PWD/bin/nix bash behind.sh 2>&1); rc=$?
+    [ $rc = 1 ] || fail "behind: rc=$rc $said"
+    echo "$said" | grep -qx "sgp up-to-date" || fail "behind: sgp: $said"
+    echo "$said" | grep -q "^bam reboot-pending" || fail "behind: bam: $said"
+    echo "$said" | grep -q "^vit behind" || fail "behind: vit: $said"
+    echo "$said" | grep -q "^amy unknown" || fail "behind: amy: $said"
+    echo "$said" | grep -q "^edi up-to-date" || fail "behind: edi (same boot parts): $said"
+    echo "$said" | grep -q "^joy reboot-pending (a laptop" || fail "behind: joy: $said"
+    echo "$said" | grep -qx "behind: amy bam vit" || fail "behind list: $said"
+    said=$(AGAVE_FLEET_NIX=$PWD/bin/nix bash behind.sh -oProxyCommand=x 2>&1); echo "$said" | grep -q "not a fleet machine" || fail "behind took an option as a machine: $said"
+    said=$(AGAVE_FLEET_NIX=$PWD/bin/nix bash behind.sh sgp 2>&1) || fail "behind sgp alone: $said"
+    git -C $f worktree list | grep -q agave-fleet-behind && fail "behind left its worktree"
+
+    # 7. the sync probe: lag 0 when the working copy has main; a commit it
+    # lacks counts from when the probe first saw it; the gate's marker
+    sed "s|@knownHosts@|/dev/null|" $syncMetrics > sm.sh
+    sm() { AGAVE_FLEET_HOME=$HOME AGAVE_FLEET_MAIN_URL=$PWD/up2.git AGAVE_FLEET_SSH=true bash sm.sh; }
+    git -C $f merge -q --ff-only remote/main
+    said=$(sm) || fail "probe: $said"
+    echo "$said" | grep -qx "agave_fleet_sync_lag_seconds 0" || fail "probe lag: $said"
+    echo "$said" | grep -qx "agave_fleet_gate_closed 0" || fail "probe gate: $said"
+    [ "$(git -C $f rev-parse refs/remotes/remote/main)" = "$newer" ] || fail "probe moved the tracking ref"
+    c s2 "a commit Agave's sync never brought" >/dev/null; git -C s2 push -q origin main
+    said=$(sm); echo "$said" | grep -qx "agave_fleet_sync_missing_commits 1" || fail "probe missing: $said"
+    om=$HOME/.cache/agave-fleet-sync-metrics/oldest-missing
+    read -r h at < $om; echo "$h $((at - 7200))" > $om   # first seen 2 h ago
+    said=$(sm); lag=$(echo "$said" | sed -n 's/^agave_fleet_sync_lag_seconds //p')
+    [ "$lag" -ge 7200 ] || fail "probe lag after 2 h: $said"
+    [ "$(git -C $f rev-parse refs/remotes/remote/main)" = "$newer" ] || fail "probe moved the tracking ref"
+    mkdir -p $HOME/.cache/agave-fleet-gate; touch -d '2 hours ago' $HOME/.cache/agave-fleet-gate/force-pushed
+    said=$(sm); echo "$said" | grep -qx "agave_fleet_gate_closed 1" || fail "probe gate closed: $said"
+    secs=$(echo "$said" | sed -n 's/^agave_fleet_gate_closed_seconds //p'); [ "$secs" -ge 7000 ] || fail "gate seconds: $said"
+    mv up2.git up2.away; sm >/dev/null 2>&1 && fail "probe succeeded without GitHub"; mv up2.away up2.git
     echo ALL-OK
     touch $out
   ''

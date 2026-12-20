@@ -1,0 +1,61 @@
+diff --git a/internal/agent/hub.go b/internal/agent/hub.go
+index 63ee6b8..5ab2d47 100644
+--- a/internal/agent/hub.go
++++ b/internal/agent/hub.go
+@@ -458,6 +458,27 @@ func (h *Hub) Busy() bool {
+ 	return h.agent.proc != nil && h.agent.streaming
+ }
+ 
++// AwaitsMember is whether the agent's turn waits on the members: a card
++// is open and no answer to one is on its way. Such a turn may wait for
++// days, so work that waits for the end of a turn need not wait for it
++// all that time. It reads only the cards: a tool or a subagent may still
++// run beside an open card, so what such work changes must stay safe
++// against edits under way (the repository sync merges into no file the
++// agent changed and stops when git refuses).
++func (h *Hub) AwaitsMember() bool {
++	h.agent.mu.Lock()
++	defer h.agent.mu.Unlock()
++	if h.agent.proc == nil || !h.agent.streaming || len(h.agent.picks) == 0 {
++		return false
++	}
++	for _, p := range h.agent.picks {
++		if p.busy {
++			return false
++		}
++	}
++	return true
++}
++
+ // Settled is how many of the agent's turns ended with every message
+ // members sent it taken into the conversation. A refused prompt ends no
+ // turn here. A count read after a message was sent grows only once a
+diff --git a/internal/web/remote.go b/internal/web/remote.go
+index c36cbfe..edfb139 100644
+--- a/internal/web/remote.go
++++ b/internal/web/remote.go
+@@ -318,7 +318,11 @@ func (s *Server) syncRemoteLocked(ctx context.Context, asked bool) (*api.Remote,
+ 		log.Printf("remote sync: %v", err)
+ 		return nil, 0
+ 	}
+-	if s.hub.Busy() || (remote.SyncedAt == nil && !asked) {
++	// A turn that only waits on a member's card is no edit under way: it
++	// may wait for days, and the fleet would fall that far behind. The
++	// sync merges nothing into the agent's uncommitted files (remote-sync
++	// answers Busy), and the notice of what came in waits behind the turn.
++	if (s.hub.Busy() && !s.hub.AwaitsMember()) || (remote.SyncedAt == nil && !asked) {
+ 		return nil, 0
+ 	}
+ 	out, err := s.priv.Run(ctx, nil, "remote-sync")
+@@ -415,7 +419,10 @@ func pulledNotice(remote api.Remote, res api.RemoteSync) string {
+ 			"so ask a member through `confirm_action`, naming each key, before you run `clan vars fix <computer>` for every computer and commit.\n",
+ 			strings.Join(keys, ", "))
+ 	}
+-	text.WriteString("No computer was updated. Tell the person in one sentence what changed, and offer to update the computers it touches. Update them only once they approve it through `confirm_action`.")
++	text.WriteString("No computer was updated by Agave. Tell the person in one sentence what changed. " +
++		"If the repository's AGENTS.md or skills say how its commits reach the computers, follow them: " +
++		"another deployer may already ship these commits, and a computer that has them needs no update. " +
++		"Otherwise offer to update the computers it touches. Update them only once they approve it through `confirm_action`.")
+ 	return text.String()
+ }
+ 

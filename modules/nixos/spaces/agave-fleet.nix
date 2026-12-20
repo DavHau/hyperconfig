@@ -1,7 +1,8 @@
 /*
   The agave-fleet space: Dave's self-hosted Agave (docs/agave.md), the
   upstream server (`services.agave`, the flake input `agave`'s
-  nixosModules.default, unpatched) in a named space on som, at
+  nixosModules.default; its server with one patch, ./agave-fleet-patches)
+  in a named space on som, at
   https://agave.davhau.com. The fleet's machines dial it through their
   tunnels (../agave-tunnel.nix).
 
@@ -105,6 +106,24 @@ let
     "oat01"
     ""
   ];
+  # the guest's probe for the sync alert (below)
+  syncMetrics = pkgs.writeShellApplication {
+    name = "agave-fleet-sync-metrics";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.git
+      pkgs.openssh
+    ];
+    bashOptions = [ ];
+    text =
+      builtins.replaceStrings [ "@knownHosts@" ]
+        [
+          "${pkgs.writeText "github-known-hosts" (
+            lib.concatMapStrings (k: "github.com ${k}\n") (import ../../github-host-keys.nix)
+          )}"
+        ]
+        (builtins.readFile ./agave-fleet-sync-metrics.sh);
+  };
 in
 {
   config = lib.mkMerge [
@@ -141,6 +160,13 @@ in
             {
               services.agave = {
                 enable = true;
+                # upstream with our patches (./agave-fleet-patches: the
+                # repository sync while a card waits, the merge notice)
+                package =
+                  (import ./agave-fleet-patches {
+                    inherit inputs;
+                    inherit (pkgs.stdenv.hostPlatform) system;
+                  }).package;
                 inherit host;
                 name = "hyperconfig";
                 tunnelTls = true;
@@ -296,6 +322,44 @@ in
           hyper.porkbunRecords.records = lib.genAttrs hostnames (_: {
             A = config.services.hyperhermes.exposure.publicIPv4;
           });
+        })
+        # Agave's sync with GitHub's main and its force-push gate, for the
+        # alert "Agave sync stale" (../monitoring-alerts.nix): its working
+        # copy stopped following main for two days unseen (2026-12-18, an
+        # unanswered card held the sync; ./agave-fleet-patches). The probe
+        # (./agave-fleet-sync-metrics.sh) runs in the guest as the tenant;
+        # here only its well-formed agave_fleet_* lines are kept, so this
+        # host reads no file the tenant controls.
+        (lib.optionalAttrs (options ? hyper.textfileMetrics) {
+          hyper.textfileMetrics.agave-fleet-sync = {
+            unit = "agave-fleet-sync-metrics";
+            interval = "5min";
+            onBoot = "10min";
+            keep = "agave_fleet_.*";
+            service = {
+              description = "Agave's sync with GitHub's main and its force-push gate, for Alloy";
+              after = [ containerUnit ];
+              path = [
+                config.systemd.package
+                pkgs.gnugrep
+                pkgs.coreutils
+              ];
+            };
+            files = [
+              {
+                file = "agave-fleet-sync.prom";
+                command = ''
+                  {
+                    systemd-run -M ${name} --wait --pipe --quiet --uid=${tenant} -p RuntimeMaxSec=150 \
+                      ${lib.getExe syncMetrics} </dev/null |
+                      grep -E '^(# TYPE agave_fleet_[a-z_]+ gauge|agave_fleet_[a-z_]+ [0-9]+)$' ||
+                      exit 1 # the last good file stays; its timestamp goes stale
+                    echo "# TYPE agave_fleet_sync_probe_last_run_timestamp_seconds gauge"
+                    echo "agave_fleet_sync_probe_last_run_timestamp_seconds $(date +%s)"
+                  }'';
+              }
+            ];
+          };
         })
       ]
     ))

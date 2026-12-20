@@ -161,7 +161,8 @@
     nix-housing.url = "git+https://codeberg.org/decentstates/nix-housing?ref=latest";
     nix-housing.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Dave's self-hosted Agave (docs/agave.md): upstream agave, unpatched,
+    # Dave's self-hosted Agave (docs/agave.md): upstream agave (one patch:
+    # modules/nixos/spaces/agave-fleet-patches),
     # from its public read-only mirror of `main` (no key needed: every
     # evaluator, joy's clone included, fetches it). The lock pins the
     # commit; the weekly inputs bump moves it
@@ -609,6 +610,13 @@
           agave-fleet-sync = import ./modules/nixos/spaces/agave-fleet-sync-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # Our patches on upstream Agave, by upstream's own remote tests
+          # (the sync while a card waits, the merge notice).
+          agave-patches =
+            (import ./modules/nixos/spaces/agave-fleet-patches {
+              inherit inputs;
+              system = "x86_64-linux";
+            }).check;
           # Agave's root through its tunnel only, key-only localhost logins
           # (Roman's LAN password intact), the guard as a real pre-switch
           # check (VM).

@@ -15,7 +15,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/afk.nix — afk: the omp-based harness (profile + patchset) from the local ../afk flake checkout. Default package is the non-sandbo… <- m/afk-user-skills-test.nix, m/afk-worktree-age-out/default.nix, m/dave.nix, m/spaces/afk.nix
 - modules/nixos/agave-root-access.nix — Root for Dave's Agave (docs/agave.md, "Two deployers"; <- m/agave-tunnel.nix, m/fleet-deploy-guard/access-test.nix, m/infra-space/fleet-access.nix, m/spaces/agave-fleet.nix
 - modules/nixos/agave-tunnel.nix — Agave's tunnel on every fleet machine but the installer (the `agave-tunnel` importer instance in modules/flake-parts/ni… <- modules/flake-parts/nixosConfigurations.nix, m/agave-root-access.nix, m/ipv4-forward.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
-- modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix
+- modules/nixos/agent-user.nix — Fleet-wide `agent` user. <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/fleet-access.nix, m/sbox-age.nix
 - modules/nixos/alacritty.nix — Alacritty terminal, wrapped with FiraCode Nerd Font at size 14. <- m/dave.nix
 - modules/nixos/all-hardware.nix — Enables hardware.enableAllHardware (plus the x86 vmd initrd module) for broad hardware support. <- m/common.nix
 - modules/nixos/amd-powersave-limits.nix — Tighter SoC power limits and GPU/panel savings while power-profiles-daemon is in `power-saver`, for the Framework 13 AM… <- amy
@@ -133,7 +133,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/powersave-panel-refresh.nix — Drop the built-in laptop panel (eDP-*) to its lowest refresh rate at the current resolution while power-profiles-daemon… <- amy
 - modules/nixos/printing.nix — CUPS printing, with debug logging. <- m/dave.nix
 - modules/nixos/proton-vpn.nix — NetworkManager OpenVPN plugin, for Proton VPN connections. <- m/dave.nix
-- modules/nixos/provider-keys.nix — Provider keys for Dave's harnesses (afk, omp, pi): <- m/dave.nix, m/noctalia-anthropic-usage/default.nix, m/spaces/afk.nix, m/teamclaude-gateway/default.nix
+- modules/nixos/provider-keys.nix — Provider keys for Dave's harnesses (afk, omp, pi): <- m/dave.nix, m/noctalia-anthropic-usage/default.nix, m/sbox-age.nix, m/spaces/afk.nix, m/teamclaude-gateway/default.nix
 - modules/nixos/prune-gcroots.nix — CLI to prune stale auto GC roots (nix-direnv devshells and old result links). <- m/common-tools.nix
 - modules/nixos/prune-gcroots.sh — - <- m/prune-gcroots.nix
 - modules/nixos/public-ipv6-token.nix — A stable, hand-picked IPv6 suffix on the LAN uplink, so the host has a predictable public address in whatever /64 the A… <- som
@@ -319,7 +319,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/infra-space/auto-deploy/collect-test.nix — auto-deploy.sh's detached som deploy, with ssh stubbed: <- flake.nix
 - modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/package.nix — The `auto-deploy` tool (./auto-deploy.sh) for one deployer. <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
@@ -493,10 +493,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/space-gui/hermes-app.nix — The hermes desktop app as a space-gui command (./default.nix): <- m/dave-desktop/isolated-apps.nix
 - modules/nixos/space-gui/test.nix — space-gui (./default.nix) on one machine: <- flake.nix, m/space-gui/default.nix
 - modules/nixos/spaces/afk.nix — afk in a space's guest, for Dave's interactive sessions: <- m/afk-worktree-age-out/default.nix, m/spaces/instance.nix
+- modules/nixos/spaces/agave-fleet-behind.sh — agave-fleet-behind [MACHINE...]: <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/spaces/agave-fleet-deploy.nix — Agave deploys the fleet (docs/agave.md, "Two deployers"): <- m/fleet-deploy-guard/default.nix, m/spaces/agave-fleet.nix
 - modules/nixos/spaces/agave-fleet-deploy.sh — agave-fleet-deploy MACHINE...: <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/spaces/agave-fleet-follow-main.sh — agave-fleet-follow-main: after a force-push of GitHub's main (detected by ./agave-fleet-gate.sh, which leaves ~/.cache/… <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/spaces/agave-fleet-gate.sh — agave-fleet-gate HOST PORT: <- m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/spaces/agave-fleet-sync-metrics.sh — agave-fleet-sync-metrics: <- m/spaces/agave-fleet-sync-test.nix, m/spaces/agave-fleet.nix
 - modules/nixos/spaces/agave-fleet-sync-test.nix — Agave's force-push handling (./agave-fleet-gate.sh, ./agave-fleet-follow-main.sh) and its deploy's "only main" step (./… <- flake.nix
 - modules/nixos/spaces/agave-fleet.nix — The agave-fleet space: Dave's self-hosted Agave (docs/agave.md), the upstream server (`services.agave`, the flake input… <- m/agave-tunnel.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/default.nix
 - modules/nixos/spaces/blocked-destinations.nix — What a confined space's guest may not reach (./host.nix `confine`): <- m/dave-desktop/isolated-apps.nix, m/dubbing/worker.nix, m/spaces/default.nix
@@ -526,6 +528,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/spaces/test.nix — The named spaces (./default.nix) on one host beside infra-space, and Dave's side of them (./client.nix) on the same hos… <- flake.nix, m/herdr-omp-resume/default.nix
 - modules/nixos/spaces/usb-ports.nix — USB ports of this host handed to a space container (hyper.spaces.<name>.usbPorts): <- m/spaces/default.nix
 - modules/nixos/spaces/usb-ports.py — - <- m/spaces/usb-ports.nix
+- modules/nixos/spaces/agave-fleet-patches/default.nix — Our patches on upstream Agave (the flake input `agave`, docs/agave.md "Upstream, as pinned"), each with the upstream te… <- flake.nix, m/spaces/agave-fleet.nix
 - modules/nixos/spaces/forge-prs-skill/SKILL.md — > <- m/spaces/forges.nix
 - modules/nixos/spaces/publish-skill/SKILL.md — >
 - modules/nixos/subtitle-ai/default.nix — subtitle-ai: a Stremio/Nuvio subtitles add-on that makes Thai subtitles on the fly by translating the English OpenSubti… <- machines/som/webtor.nix, m/subtitle-ai/test.nix

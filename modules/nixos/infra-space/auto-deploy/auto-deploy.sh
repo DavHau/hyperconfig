@@ -102,6 +102,48 @@ cleanup() {
   [ -z "$wt" ] || { git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
 }
 trap cleanup EXIT
+# newer_there MACHINE: exit 10 (the caller's "nothing to do"), before the
+# lock, a build or any write, when MACHINE's guard high-water mark is a
+# revision on main that contains, and is newer than, the one this run
+# would deploy: another deployer (or an earlier run) shipped more already,
+# and the guard's claim would refuse this run anyway. A stale request (an
+# old confirm card) ends here. Anything unsure (no guard, unreachable, a
+# revision not on main) returns: the full apply decides. The same
+# revision is judged after the build (UP-TO-DATE, below): secrets may have
+# changed without a commit, so only the system plus its vars prove it.
+newer_there() {
+  local m=$1 want hw
+  [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] || return 0
+  git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" 2>/dev/null || return 0
+  want=$(git -C "$repo" rev-parse -q --verify "refs/remotes/$gitremote/main^{commit}") || return 0
+  if [ -n "${AUTO_DEPLOY_REV:-}" ]; then
+    want=$(git -C "$repo" rev-parse -q --verify "$AUTO_DEPLOY_REV^{commit}") || return 0
+  fi
+  hw=$(T=30 r "$m" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] || exit 1; "$g" status' 2>/dev/null | sed -n 's/^high-water=//p')
+  [[ $hw =~ ^[0-9a-f]{40}$ ]] && [ "$hw" != "$want" ] || return 0
+  git -C "$repo" merge-base --is-ancestor "$hw" "refs/remotes/$gitremote/main" 2>/dev/null || return 0
+  git -C "$repo" merge-base --is-ancestor "$want" "$hw" 2>/dev/null || return 0
+  echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m" >&2
+  exit 10
+}
+# vars_same MACHINE: MACHINE's secret vars are exactly what this run would
+# upload (clan's own `vars upload --directory` output vs the target's
+# secret location, by names and contents). Read-only on the target.
+vars_same() {
+  local m=$1 d loc mine theirs
+  loc=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.clan.core.vars.age.secretLocation" 2>/dev/null) || return 1
+  case "$loc" in /etc/?*) ;; *) return 1 ;; esac
+  d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 1
+  vd=$d
+  if (cd "$wt" && "$clan" vars upload "$m" --directory "$d/v") >"$d.log" 2>&1 && [ -d "$d/v" ]; then
+    mine=$(cd "$d/v" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d' ' -f1)
+  fi
+  rm -rf "$d" "$d.log"
+  vd=''
+  [ -n "${mine:-}" ] || return 1
+  theirs=$(T=60 r "$m" "$loc" <<<'cd "$1" 2>/dev/null || exit 1; find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1') || return 1
+  [ "$mine" = "$theirs" ]
+}
 worktree() { # origin/main in a throwaway worktree: sets wt and rev
   git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" || die "git fetch failed"
   rev=$(git -C "$repo" rev-parse "refs/remotes/$gitremote/main") || die "no $gitremote/main"
@@ -118,7 +160,7 @@ worktree() { # origin/main in a throwaway worktree: sets wt and rev
 
 # Read-only facts on the target.
 facts='cur=$(readlink -f /run/current-system); boot=$(readlink -f /run/booted-system)
-echo "current=$cur"; echo "booted=$boot"; echo "kernel=$(uname -r)"
+echo "current=$cur"; echo "booted=$boot"; echo "profile=$(readlink -f /nix/var/nix/profiles/system)"; echo "kernel=$(uname -r)"
 echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 echo "state=$(systemctl is-system-running 2>/dev/null)"
 echo "failed=$(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d" " -f1 | sort | tr "\n" " ")"
@@ -416,6 +458,8 @@ case "$cmd" in
     if [ "$action" = reboot ] && is_laptop "$m"; then
       die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed"
     fi
+    # A newer main already there (newer_there): exit 10 before the lock.
+    newer_there "$m"
     if [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ]; then
       # deploy-parallel.sh holds the lock and passes its descriptor: flock
       # on that same open file succeeds at once (on any other it would
@@ -437,6 +481,24 @@ case "$cmd" in
     fi
     out=$(build "$m") || exit 1
     echo "toplevel=$out"
+    # Nothing to do: main's system is already the running one and the
+    # next boot's (the system profile), no reboot is owed (a server:
+    # booted it too, or its booted boot parts equal main's; a reboot:
+    # booted it), and the machine holds exactly the
+    # secrets this run would upload (a rotated var changes no system).
+    # Exit 10, before any copy, claim or write: a stale request (an old
+    # confirm card, a deploy of commits the nightly run already shipped)
+    # is a clean no-op. AUTO_DEPLOY_FORCE=1 deploys anyway (a repair:
+    # re-run the activation of the same system).
+    cur_sys=$(echo "$before" | sed -n 's/^current=//p') boot_sys=$(echo "$before" | sed -n 's/^booted=//p')
+    if [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] && [ "$cur_sys" = "$out" ] &&
+      [ "$(echo "$before" | sed -n 's/^profile=//p')" = "$out" ] &&
+      { [ "$boot_sys" = "$out" ] ||
+        { [ "$action" = switch ] && { is_laptop "$m" || [ -z "$(boot_changes "$m" "$out")" ]; }; }; } &&
+      vars_same "$m"; then
+      echo "auto-deploy: UP-TO-DATE $m: it already runs main ${rev:0:12} ($out) with the same secrets; nothing to deploy, nothing changed on $m" >&2
+      exit 10
+    fi
     if NIX_SSHOPTS="${ssh_opts[*]}" timeout 14400 "${nixc[@]}" copy --substitute-on-destination --no-check-sigs \
       --to "ssh-ng://root@$m$hs?compress=true" "$out" >"$steps/copy-$m.log" 2>&1; then :; else
       tail -n 20 "$steps/copy-$m.log" >&2; die "copying the closure to $m failed: nothing changed on $m"

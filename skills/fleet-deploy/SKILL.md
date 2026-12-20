@@ -67,7 +67,7 @@ Per machine, from `auto-deploy` (the platform shows the same):
 | outcome | meaning | what you do |
 |---|---|---|
 | `done` | switched (or rebooted) to main | nothing |
-| `already has a newer main` | the other agent deployed newer first | nothing: it is fine |
+| `already runs this main or a newer one` | that machine already has it (the other agent or the nightly deploy was first); nothing was touched | nothing: it is fine |
 | `is being deployed by another deployer` | Hermes holds it right now | the deploy waits up to 1 h, then fails: try later |
 | `REBOOT-NEEDED-MANUAL` | needs a reboot but would wait for a passphrase, or its Tang peer is busy | tell Dave; never force |
 | `laptop ... held` | a laptop change that needs Dave's restart | tell Dave |
@@ -79,8 +79,8 @@ guard. A machine's own state: `ssh <m> fleet-deploy-guard status`.
 ## Working on the repository
 
 - Agave syncs this working copy with GitHub's main every 2 minutes and
-  before each message: it merges, never rebases, and pushes without
-  force. Hermes pushes to the same main (fast-forward only), and the
+  before each message (also while a card of yours waits for Dave): it
+  merges, never rebases, and pushes without force. Hermes pushes to the same main (fast-forward only), and the
   nightly bumps push there too. A conflict Agave can't merge waits for
   you: resolve it, commit, and the next sync pushes.
 - Commit messages: `<area>: <what>` (<= ~60 chars), why in the body.
@@ -101,9 +101,44 @@ main, the note in that error says so: rebase them yourself
 the note), then `rm ~/.cache/agave-fleet-gate/force-pushed`. Never push
 the old main's commits back.
 
+## After a merge (commits others pushed)
+
+When the platform tells you "Commits made in the repository ... were
+merged into the fleet", those commits came from Hermes or Dave, not
+from you. **Hermes ships main to every machine itself**: its nightly
+`auto-deploy` (04:30 Asia/Bangkok) and its interactive deploys deploy
+whatever is on main, its own commits and the nightly bumps' included.
+So:
+
+- Tell Dave in one sentence what changed. Do **not** offer to deploy
+  it, and never open a `confirm_action` for it on your own.
+- When you do consider an offer of your own (a fix Dave waits for that
+  the nightly deploy would only bring tomorrow), first run
+  `agave-fleet-behind` (a few minutes: it evaluates main for each
+  machine): it compares main's system with what each machine runs and
+  lists `behind`, `reboot-pending` and `unknown` (offline; asleep
+  laptops always are) machines. Offer only those; an `up-to-date`
+  machine needs nothing.
+- **Dave asks for a deploy: deploy exactly the machines he names**,
+  never second-guess the list. The deploy itself answers `already runs
+  this main or a newer one, nothing changed` for a machine that needs
+  nothing.
+- Your own commits: you deploy them yourself, as before (rule 3,
+  `confirm_action` first).
+- A card you opened earlier may be stale by the time Dave answers:
+  deploying it is still safe (machines that have it answer as above and
+  are not touched). Say so plainly, never retry.
+- A repair that must re-run the same system on a machine (activation
+  after a hand change, after a self-heal rollback): `AUTO_DEPLOY_FORCE=1
+  clan machines update <m>`, only when Dave asks for it.
+
 ## Reaching a machine
 
 `ssh <machine>` (som, vit, bam, nas, edi, sgp, cm-pi, amy, joy): you are
-root there, through the machine's tunnel. Root's shell is fish: run
-scripts as `ssh <m> bash -s < script`. Changes go through the repo and
-a deploy, never by hand on the machine (the next deploy would undo them).
+root there, through the machine's tunnel. A machine whose tunnel is not
+connected right now (asleep laptop, rebooting server, the minutes after
+som rebooted) answers `<m>: not connected to Agave right now (its
+tunnel is down)`: it is offline, not misnamed; try again later. Root's
+shell is fish: run scripts as `ssh <m> bash -s < script`. Changes go
+through the repo and a deploy, never by hand on the machine (the next
+deploy would undo them).

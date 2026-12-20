@@ -89,9 +89,12 @@ when one gets stuck. Your last message is the report.
    runs `selfheal confirm`. Exit codes: 3 refused live switch, 4 not
    back / unreachable, 5 runs another generation (self-heal fell back),
    6 new failed units, 7 would not unlock on its own (nothing changed),
-   10 `SKIPPED-NEWER`: Dave's Agave (the fleet's second deployer,
-   hyperconfig docs/agave.md) already put a newer main there: done, not
-   a failure; 75 `BUSY`: Agave is deploying that machine right now: try
+   10 `SKIPPED-NEWER` / `UP-TO-DATE`: nothing to deploy, done, not a
+   failure (Dave's Agave, the fleet's second deployer, hyperconfig
+   docs/agave.md, already put a newer main there; or the machine already
+   runs this main, boots it next and has the same secrets; nothing was
+   touched). `AUTO_DEPLOY_FORCE=1` deploys anyway (a repair that must
+   re-run the same system); 75 `BUSY`: Agave is deploying that machine right now: try
    it again after the others,
    8 a hermes agent process still runs the old package (`STALE <unit>`
    lines: `systemctl restart` each, then `hermes-runtime-check` on the

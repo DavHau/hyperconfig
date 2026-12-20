@@ -16,8 +16,8 @@ the rules below keep them from undoing each other.
 This replaces the first setup (space `agave-host`, input pinned to our
 integration branch `davhau/self-hosted` with PRs A1-A8, W1-W2, its own
 GitHub write key, a tenant key that was root on every machine). That
-setup was never used and is gone: this one is built from upstream only,
-unpatched.
+setup was never used and is gone: this one is built from upstream, with
+one small patch of ours ("Upstream, as pinned").
 
 ## Sign-in security and recovery
 
@@ -56,7 +56,19 @@ github.com:DavHau/hyperconfig `main` and nothing else.
   always). The nightly bumps push there too.
 - Agave: its working copy syncs with `main` every 2 minutes and before
   each message (upstream: fetch, merge, push, never force, never
-  rebase). Its deploy pushes its own commits first (fast-forward).
+  rebase), also while a card waits for Dave (our patch, below). Its
+  deploy pushes its own commits first (fast-forward).
+- **Who deploys what.** Hermes' nightly `auto-deploy` (04:30) and its
+  interactive deploys ship main, whoever wrote it, to every machine.
+  Agave deploys its own commits (and whatever Dave asks it to); it does
+  not offer deploys of commits it merely merged in from others
+  (`skills/fleet-deploy`, "After a merge"; upstream's merge notice says
+  to, our patch defers it to the repository's rules). Before any offer
+  it asks `agave-fleet-behind` which machines lack the commit (their
+  guard's high-water mark). A deploy of a machine that already runs
+  that main or a newer one is a no-op before any lock, build or write
+  (`auto-deploy`'s `UP-TO-DATE` / `SKIPPED-NEWER`, exit 10), so a stale
+  confirm card changes nothing.
 - Why not a branch `agave` that Dave merges: Dave wants Agave to deploy
   directly, and a deploy may only ship what is on main (below); a
   second branch would only add merges he must make by hand.
@@ -143,7 +155,14 @@ as infra-space's (its skill, "Secrets store conflict").
 Agave `main` at 2ec52ecc (2026-12-16), from the public read-only mirror
 https://git.geninf.io/agave/agave.git (no key needed). No releases or
 tags exist upstream: the lock pins the commit and the weekly inputs bump
-moves it. Sources: `SELF-HOSTING.md`, `module.nix`,
+moves it. Patched in one place (`modules/nixos/spaces/agave-fleet-patches`,
+the server package of agave-fleet; check `agave-patches` runs upstream's
+remote tests on it): the repository sync no longer waits for a turn that
+only waits on a member's card (one unanswered confirm card stopped the
+sync from 2026-12-18 03:40 for two days), and the merged-commits notice
+defers deploy offers to the repository's rules. A bump that conflicts
+with the patch fails the build: re-cut or drop it (upstream may have
+fixed it). Sources: `SELF-HOSTING.md`, `module.nix`,
 `template/modules/agave-tunnel.nix`, `internal/priv/remote.go`,
 `internal/priv/remotecode.go`, `internal/priv/fleetmachines.go`,
 `docs/specs/2026-10-26-editing-the-fleet-outside-agave.md` (Decisions,
@@ -192,7 +211,7 @@ What upstream gives a self-hoster now:
 | Requirement | Upstream feature | Gap | How we close it |
 |---|---|---|---|
 | Self-hosted, our primitives | NixOS module | uids 90000/90001 don't exist in a space's own user namespace (64k ids) | config: `mkForce` 59000/59001 (agave-fleet.nix) |
-| Pinned upstream, unpatched | public mirror, flake input | none | input `git+https://git.geninf.io/agave/agave.git`, locked rev; no patch |
+| Pinned upstream, minimal patches | public mirror, flake input | a pending card held the repository sync | input `git+https://git.geninf.io/agave/agave.git`, locked rev; one patch (agave-fleet-patches) |
 | Dave signs in, nobody else | atproto, `signup = "allowlist"`, `admins` | none | his did:web on his PDS (`machines/som/atproto-pds.nix`) |
 | Agave works on hyperconfig | Settings > Code + Use this repository's code | needs a deploy key Dave would add on GitHub | the existing write deploy key (var infra-space-github), put in place by agave-fleet-remote-key |
 | Agave sees every machine online | computers from `machines/`, tunnel keys from vars | none | upstream tunnel module on every machine (`modules/nixos/agave-tunnel.nix`) |
@@ -269,11 +288,22 @@ role stays for now; moving its nightly jobs to Agave routines is open.
 - deploys: `modules/nixos/spaces/agave-fleet-deploy.nix` (+ `-deploy.sh`,
   `-gate.sh`, `-follow-main.sh`), the guard
   `modules/nixos/fleet-deploy-guard`, root `modules/nixos/agave-root-access.nix`,
-  Agave's skill `skills/fleet-deploy`.
+  Agave's skill `skills/fleet-deploy`, which machines lack a commit
+  `agave-fleet-behind` (`-behind.sh`).
+- upstream patches: `modules/nixos/spaces/agave-fleet-patches`.
+- sync alert: probe `modules/nixos/spaces/agave-fleet-sync-metrics.sh`
+  (in the guest, as the tenant; som's `agave-fleet-sync-metrics` timer,
+  every 5 min), rule `agave-fleet-sync-stale` in
+  `modules/nixos/monitoring-alerts.nix` (critical: main has a commit the
+  working copy lacked for an hour, the force-push gate closed for an
+  hour, or the probe stale for 30 min).
 - tests: `checks.x86_64-linux.spaces` (Agave answers HTTPS and the
   tunnel's ssh through the SNI front, keys root-only, the tenant key
   from the clan var), `fleet-deploy-guard` (claims, leases, older
   revisions, force-push), `agave-fleet-access` (VM: root from the tunnel
   only, localhost key-only with Roman's LAN password intact, the guard as
   a real pre-switch check), `agave-fleet-sync` (force-push gate,
-  follow-main, the deploy's push-first step).
+  follow-main, the deploy's push-first step, the no-op deploy of a
+  machine that has main, `agave-fleet-behind`, the sync probe),
+  `agave-patches` (upstream's remote tests on the patched server: sync
+  while a card waits, not while the agent works).

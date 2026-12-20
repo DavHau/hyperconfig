@@ -12,7 +12,10 @@
 #    on its own, else REBOOT-NEEDED-MANUAL; laptops (amy, joy) only switch;
 #    som last, detached (its activation restarts this container).
 #    A machine another deployer holds right now waits (up to 1 h); one that
-#    already got a newer main is skipped and counts as done.
+#    already runs this main or got a newer one is skipped (auto-deploy's
+#    exit 10, before any lock, build or write) and counts as done: a stale
+#    confirm card or a deploy of commits Hermes' nightly run already
+#    shipped is a clean no-op.
 # Exit: 0 every machine done (or skipped as newer), else the first
 # failure's code. Machine names: any of the fleet's, in any order.
 fleet=${AGAVE_FLEET_DIR:-$HOME/fleet}
@@ -129,7 +132,7 @@ for m in "${ordered[@]}"; do
   fi
   case $rc in
     0) echo "agave-fleet-deploy: $m done" ;;
-    10) echo "agave-fleet-deploy: $m already has a newer main (another deployer was first): nothing to do"; rc=0 ;;
+    10) echo "agave-fleet-deploy: $m already runs this main or a newer one (deployed by Agave or Hermes' nightly deploy): nothing to do, nothing changed"; rc=0 ;;
     7) echo "agave-fleet-deploy: $m REBOOT-NEEDED-MANUAL: its disk would wait for a passphrase or its Tang peer is busy; nothing changed. Tell Dave." ;;
     *) echo "agave-fleet-deploy: $m failed (auto-deploy exit $rc: 4 not back, 5 other generation, 6 new failed units, 9 corrupt store paths, 75 still busy)" ;;
   esac

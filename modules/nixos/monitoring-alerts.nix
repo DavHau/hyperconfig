@@ -43,6 +43,9 @@
 #     for 10 min, or its probe stale (critical; ./voice-sophon deviceMac)
 #   - TeamClaude subscription OAuth expiring or rejected (warning); stale
 #     OAuth status is a separate gateway-level warning, not a re-login
+#   - Dave's Agave not following GitHub's main for an hour, its force-push
+#     gate closed for an hour, or its probe stale (critical;
+#     ./spaces/agave-fleet.nix)
 # ZFS is judged per pool from ./monitoring-zfs-pools.nix (pool health and the
 # root dataset's used/avail) plus per-dataset quota usage from the same
 # exporter; per-dataset filesystem series are skipped.
@@ -662,6 +665,30 @@ in
                 for = "10m";
                 severity = "critical";
                 summary = "Voice PE ({{ .Labels.instance }}): {{ .Labels.why }}; its LED blinks red. Check its address against hyper.voiceSophon.deviceListener.allowedSources (DHCP reservation `voice-pe` in home-networks/sites.nix, `nix run .#home-dhcp-apply -- --dry-run`) and journalctl -u voice-sophon-device";
+              })
+              # Dave's Agave (docs/agave.md, "Two deployers") must follow
+              # GitHub's main: its working copy stopped for two days unseen
+              # (2026-12-18). Its probe on som
+              # (./spaces/agave-fleet-sync-metrics.sh): main has a commit
+              # the working copy lacked for over an hour, the force-push
+              # gate closed for over an hour (a conflict waits on the
+              # agent), or the probe not run for 30 min.
+              (rule {
+                uid = "agave-fleet-sync-stale";
+                title = "Agave sync stale";
+                expr = lib.concatStringsSep " or " [
+                  ''label_replace(agave_fleet_sync_lag_seconds > 3600, "why", "its working copy lacks a commit of GitHub's main for over an hour (agave_fleet_sync_missing_commits says how many)", "", "")''
+                  ''label_replace(agave_fleet_gate_closed * agave_fleet_gate_closed_seconds > 3600, "why", "its force-push gate is closed for over an hour (a conflict waits: ~/.cache/agave-fleet-gate/note)", "", "")''
+                  ''label_replace(time() - agave_fleet_sync_probe_last_run_timestamp_seconds > 1800, "why", "the probe has not run for 30 min (journalctl -u agave-fleet-sync-metrics)", "", "")''
+                  # its file is under /run: after som's reboot a failing
+                  # probe leaves no series at all
+                  ''label_replace(label_replace(absent_over_time(agave_fleet_sync_probe_last_run_timestamp_seconds[45m]), "instance", "som", "", ""), "why", "the probe has reported nothing for 45 min (journalctl -u agave-fleet-sync-metrics on som)", "", "")''
+                ];
+                # a working turn holds the sync by design (a long deploy):
+                # 15 min more before it pages
+                for = "15m";
+                severity = "critical";
+                summary = "Agave (agave-fleet on {{ .Labels.instance }}) does not follow GitHub's main: {{ .Labels.why }}. Its sync: journalctl -M agave-fleet -t sudo | grep remote-sync; docs/agave.md, \"Two deployers\"";
               })
               (rule {
                 uid = "recurring-task-stale";
