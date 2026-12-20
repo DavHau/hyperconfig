@@ -1,8 +1,8 @@
 diff --git a/src/main/ipc/register.ts b/src/main/ipc/register.ts
-index 7c58d5e..2979635 100644
+index cba25ff..8de6634 100644
 --- a/src/main/ipc/register.ts
 +++ b/src/main/ipc/register.ts
-@@ -265,7 +265,10 @@ import {
+@@ -293,7 +293,10 @@ import {
    remoteUpdateSessionTitle,
    type RemoteSessionConfig,
  } from "../remote-sessions";
@@ -14,7 +14,7 @@ index 7c58d5e..2979635 100644
  import {
    remoteGetHermesHome,
    remoteGetHermesVersion,
-@@ -2676,6 +2679,19 @@ export function registerIpcHandlers(context: IpcContext): void {
+@@ -2786,6 +2789,19 @@ export function registerIpcHandlers(context: IpcContext): void {
        return remoteGetSessionUsage(conn, sessionId, activeSshProfile(profile));
      },
    );
@@ -97,10 +97,10 @@ index e3037ca..7b2c86d 100644
 +  }
 +}
 diff --git a/src/preload/index.d.ts b/src/preload/index.d.ts
-index 40e1b64..415721c 100644
+index c8d8c13..7c3f9ca 100644
 --- a/src/preload/index.d.ts
 +++ b/src/preload/index.d.ts
-@@ -720,6 +720,11 @@ interface HermesAPI {
+@@ -791,6 +791,11 @@ interface HermesAPI {
      cacheReadTokens?: number;
      cacheWriteTokens?: number;
    } | null>;
@@ -113,10 +113,10 @@ index 40e1b64..415721c 100644
      sessionId: string,
      connectionId?: string,
 diff --git a/src/preload/index.ts b/src/preload/index.ts
-index ee20217..ad3de68 100644
+index e29c713..f92be1a 100644
 --- a/src/preload/index.ts
 +++ b/src/preload/index.ts
-@@ -1033,6 +1033,18 @@ const hermesAPI = {
+@@ -1134,6 +1134,18 @@ const hermesAPI = {
    } | null> =>
      ipcRenderer.invoke("get-session-usage", sessionId, connectionId, profile),
  
@@ -136,12 +136,12 @@ index ee20217..ad3de68 100644
      sessionId: string,
      connectionId?: string,
 diff --git a/src/renderer/src/screens/Chat/Chat.connection-config.test.tsx b/src/renderer/src/screens/Chat/Chat.connection-config.test.tsx
-index 9d9e7d7..eadfdf8 100644
+index 5b791cd..47ad9e5 100644
 --- a/src/renderer/src/screens/Chat/Chat.connection-config.test.tsx
 +++ b/src/renderer/src/screens/Chat/Chat.connection-config.test.tsx
-@@ -1262,3 +1262,47 @@ it("actual Chat observes its transcript and exposes Jump to latest only while re
-   expect(observer.disconnected).toBe(true);
-   vi.unstubAllGlobals();
+@@ -1488,3 +1488,47 @@ it("copies the original bubble as raw Markdown after scrolling and discards stal
+   copy();
+   expect(api.copyToClipboard).toHaveBeenCalledTimes(2);
  });
 +
 +it("shows and keeps an existing session's own model, not the profile default", async () => {
@@ -188,11 +188,11 @@ index 9d9e7d7..eadfdf8 100644
 +  );
 +});
 diff --git a/src/renderer/src/screens/Chat/Chat.tsx b/src/renderer/src/screens/Chat/Chat.tsx
-index 7f09bd7..72e2ee6 100644
+index 6394a8b..d46e91d 100644
 --- a/src/renderer/src/screens/Chat/Chat.tsx
 +++ b/src/renderer/src/screens/Chat/Chat.tsx
-@@ -480,16 +480,52 @@ function Chat({
-     );
+@@ -500,16 +500,52 @@ function Chat({
+   );
    const modelConfig = useModelConfig(profile);
    const { reload: reloadModelConfig, selectModel } = modelConfig;
 -  const chatCurrentModel =
@@ -250,7 +250,7 @@ index 7f09bd7..72e2ee6 100644
    // Restore the model/provider linked to a resumed session. The saved value is
    // applied only to this chat's local picker state (`persist:false`) so it never
    // rewrites the global config.yaml default.
-@@ -749,6 +785,8 @@ function Chat({
+@@ -819,6 +855,8 @@ function Chat({
      // Clearing the conversation reverts to the global default model — the
      // session-scoped pick belongs to the conversation being cleared (#688).
      setSessionModelOverride(undefined);
@@ -259,7 +259,7 @@ index 7f09bd7..72e2ee6 100644
      void reloadModelConfig();
      activeTurnRef.current = null;
      setUsage(null);
-@@ -805,6 +843,21 @@ function Chat({
+@@ -864,6 +902,21 @@ function Chat({
      [connectionId, profile, runId],
    );
  
@@ -281,15 +281,16 @@ index 7f09bd7..72e2ee6 100644
    const dashboardTransport = useDashboardChatTransport({
      activeTurnRef,
      getConnectionAuthority,
-@@ -816,10 +869,15 @@ function Chat({
+@@ -875,11 +928,16 @@ function Chat({
      fallbackOnUnavailable: chatTransportPreference === "auto",
      hermesSessionId,
      messagesRef,
 -    model: chatCurrentModel,
--    modelBaseUrl: chatCurrentBaseUrl,
 +    // Only an explicit, not yet applied pick: sending in (or reopening) an
 +    // existing chat never switches it to a model the app has cached.
 +    model: pendingModelPick?.model,
+     reasoningEffort: selectedReasoningEffort,
+-    modelBaseUrl: chatCurrentBaseUrl,
 +    modelBaseUrl: pendingModelPick?.baseUrl,
      profile,
 -    provider: chatCurrentProvider,
@@ -300,7 +301,7 @@ index 7f09bd7..72e2ee6 100644
      setHermesSessionId,
      setIsLoading,
      setMessages,
-@@ -1134,15 +1192,16 @@ function Chat({
+@@ -1290,15 +1348,16 @@ function Chat({
        // Carry the full identity (not just the model name) so a cross-provider
        // switch reaches the right backend. Mirror the baseUrl rule selectModel
        // applies so they can't drift.
@@ -327,10 +328,10 @@ index 7f09bd7..72e2ee6 100644
      [selectModel],
    );
 diff --git a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.test.tsx b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.test.tsx
-index 21e6d07..de45aee 100644
+index 70696d7..7d6d9c4 100644
 --- a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.test.tsx
 +++ b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.test.tsx
-@@ -178,8 +178,18 @@ function Harness({
+@@ -187,8 +187,18 @@ function Harness({
    onDashboardUnavailable,
    onPetEvent,
    onPetFailure,
@@ -349,7 +350,7 @@ index 21e6d07..de45aee 100644
    api: HarnessApi;
    connectionId?: string;
    connectionRevision?: number;
-@@ -203,8 +213,8 @@ function Harness({
+@@ -213,8 +223,8 @@ function Harness({
      },
    ]);
    const [isLoading, setIsLoading] = useState(false);
@@ -360,7 +361,7 @@ index 21e6d07..de45aee 100644
    const [connectionMode, setConnectionMode] = useState<
      "local" | "remote" | "ssh"
    >(initialConnectionMode);
-@@ -230,6 +240,9 @@ function Harness({
+@@ -241,6 +251,9 @@ function Harness({
      onDashboardUnavailable,
      onPetEvent,
      onPetFailure,
@@ -370,16 +371,17 @@ index 21e6d07..de45aee 100644
    });
  
    useEffect(() => {
-@@ -825,7 +838,7 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -1961,8 +1974,7 @@ describe("useDashboardChatTransport recovery", () => {
      expect(dashboardMock.connect).toHaveBeenCalledWith("ws://fresh-dashboard");
    });
  
+-  // @lat: [[model-selection#Live model reconciliation#Matching runtime preserves the no-op path]]
 -  it("does not request model.options twice when no model switch runs", async () => {
 +  it("does not switch a session that already runs the pick", async () => {
      dashboardMock.request.mockImplementation(async (method) => {
        if (method === "session.create") {
          return { session_id: "live", stored_session_id: "stored" };
-@@ -844,9 +857,10 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -1989,9 +2001,10 @@ describe("useDashboardChatTransport recovery", () => {
      });
  
      const methods = dashboardMock.request.mock.calls.map(([method]) => method);
@@ -392,7 +394,59 @@ index 21e6d07..de45aee 100644
      );
    });
  
-@@ -969,56 +983,420 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -2010,7 +2023,7 @@ describe("useDashboardChatTransport recovery", () => {
+           return { session_id: "live", stored_session_id: "stored" };
+         if (method === "model.options")
+           return { provider: liveProvider, model: liveModel, providers: [] };
+-        if (method === "slash.exec") {
++        if (method === "config.set") {
+           liveProvider = "bad-provider";
+           liveModel = "bad-model";
+         }
+@@ -2038,14 +2051,17 @@ describe("useDashboardChatTransport recovery", () => {
+       expect(
+         dashboardMock.request.mock.calls.map(([method]) => method),
+       ).toEqual([
++        "approval.pending",
+         "model.options",
+-        "slash.exec",
++        "config.set",
+         "model.options",
+         "prompt.submit",
+       ]);
+-      expect(dashboardMock.request).toHaveBeenCalledWith("slash.exec", {
++      // session-model.patch: the switch goes through config.set model.
++      expect(dashboardMock.request).toHaveBeenCalledWith("config.set", {
+         session_id: "live",
+-        command: "/model bad-model --provider bad-provider",
++        key: "model",
++        value: "bad-model --provider bad-provider",
+       });
+       expect(dashboardMock.request).toHaveBeenLastCalledWith("prompt.submit", {
+         session_id: "live",
+@@ -2067,7 +2083,7 @@ describe("useDashboardChatTransport recovery", () => {
+           return drifted
+             ? { provider: "fallback-provider", model: "fallback-model" }
+             : { provider: "bad-provider", model: "bad-model" };
+-        if (method === "slash.exec" && drifted) {
++        if (method === "config.set" && drifted) {
+           if (refusal === "busy") throw new Error("session busy");
+           return {
+             warning: "Switch deferred until the running turn completes",
+@@ -2093,9 +2109,10 @@ describe("useDashboardChatTransport recovery", () => {
+         await api.send?.("second");
+       });
+ 
+-      expect(dashboardMock.request).toHaveBeenCalledWith("slash.exec", {
++      expect(dashboardMock.request).toHaveBeenCalledWith("config.set", {
+         session_id: "live",
+-        command: "/model bad-model --provider bad-provider",
++        key: "model",
++        value: "bad-model --provider bad-provider",
+       });
+       const methods = dashboardMock.request.mock.calls.map(
+         ([method]) => method,
+@@ -2237,56 +2254,420 @@ describe("useDashboardChatTransport recovery", () => {
      },
    );
  
@@ -837,7 +891,7 @@ index 21e6d07..de45aee 100644
    // @lat: [[chat-commands#Busy refusal preserves conversation#Busy refusal never interrupts shared work]]
    it("does not interrupt busy upstream work when expiring a displayed approval", async () => {
      let rejectSubmit: ((reason: Error) => void) | undefined;
-@@ -1066,7 +1444,7 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -2334,7 +2715,7 @@ describe("useDashboardChatTransport recovery", () => {
      expect(api.isLoading).toBe(false);
    });
  
@@ -846,7 +900,7 @@ index 21e6d07..de45aee 100644
      const requests: Array<{ method: string; params: unknown }> = [];
      let liveModel = "bad-model";
      let liveProvider = "bad-provider";
-@@ -1078,12 +1456,12 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -2346,12 +2727,12 @@ describe("useDashboardChatTransport recovery", () => {
        if (method === "session.resume") {
          return { session_id: "live-recovery", resumed: "stored-chat" };
        }
@@ -864,7 +918,7 @@ index 21e6d07..de45aee 100644
          if (match) {
            liveModel = match[1];
            liveProvider = match[2];
-@@ -1135,16 +1513,22 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -2403,16 +2784,22 @@ describe("useDashboardChatTransport recovery", () => {
        await api.send?.("recovery turn");
      });
  
@@ -892,7 +946,7 @@ index 21e6d07..de45aee 100644
      expect(requests).not.toContainEqual({
        method: "session.create",
        params: {
-@@ -1162,13 +1546,8 @@ describe("useDashboardChatTransport recovery", () => {
+@@ -2430,13 +2817,8 @@ describe("useDashboardChatTransport recovery", () => {
          userContent: "bad provider turn",
        },
      );
@@ -909,11 +963,11 @@ index 21e6d07..de45aee 100644
  
    it("discards an in-flight dashboard client after the connection mode changes", async () => {
 diff --git a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
-index eeb3bfd..820bdf7 100644
+index 80cb778..e44a8a4 100644
 --- a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
 +++ b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
-@@ -55,9 +55,36 @@ interface ModelOptionProvider {
-   slug: string;
+@@ -72,9 +72,36 @@ interface ModelSelectionResponse {
+   confirm_message?: string;
  }
  
 -interface SlashExecResponse {
@@ -951,7 +1005,7 @@ index eeb3bfd..820bdf7 100644
  }
  
  interface ImageAttachBytesResponse {
-@@ -113,10 +140,20 @@ interface UseDashboardChatTransportArgs {
+@@ -134,12 +161,22 @@ interface UseDashboardChatTransportArgs {
     *  source of truth this hook applies stream deltas to. Must be the same ref
     *  the provided `setMessages` maintains, or coalesced deltas can be lost. */
    messagesRef: React.MutableRefObject<ChatMessage[]>;
@@ -962,6 +1016,8 @@ index eeb3bfd..820bdf7 100644
    modelBaseUrl?: string;
    profile?: string;
    provider?: string;
+   /** Only a user choice in this conversation may replace a resumed session's pin. */
+   reasoningEffort?: ReasoningEffort;
 +  /** The pick above is live on the session; the caller should drop it so a
 +   *  later open/reconnect never switches the session back to it. */
 +  onModelPickApplied?: (applied: DashboardRuntimeModel) => void;
@@ -972,7 +1028,7 @@ index eeb3bfd..820bdf7 100644
    setHermesSessionId: (id: string) => void;
    setIsLoading: (loading: boolean) => void;
    setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
-@@ -231,6 +268,19 @@ export function isDashboardSessionNotFoundError(err: unknown): boolean {
+@@ -260,6 +297,19 @@ export function isDashboardSessionNotFoundError(err: unknown): boolean {
  }
  
  // @lat: [[chat-commands#Busy refusal preserves conversation]]
@@ -992,17 +1048,17 @@ index eeb3bfd..820bdf7 100644
  function isDashboardSessionBusyError(err: unknown): boolean {
    const message = err instanceof Error ? err.message : String(err);
    return /\bsession (?:is )?busy\b/i.test(message);
-@@ -1036,6 +1086,9 @@ export function useDashboardChatTransport({
-   modelBaseUrl,
+@@ -1179,6 +1229,9 @@ export function useDashboardChatTransport({
    profile,
    provider,
+   reasoningEffort,
 +  onModelPickApplied,
 +  onModelPickRejected,
 +  onRuntimeModel,
    setHermesSessionId,
    setIsLoading,
    setMessages,
-@@ -1045,6 +1098,12 @@ export function useDashboardChatTransport({
+@@ -1188,6 +1241,12 @@ export function useDashboardChatTransport({
    onPetEvent,
    onPetFailure,
  }: UseDashboardChatTransportArgs): UseDashboardChatTransportResult {
@@ -1013,21 +1069,21 @@ index eeb3bfd..820bdf7 100644
 +  const onRuntimeModelRef = useRef(onRuntimeModel);
 +  onRuntimeModelRef.current = onRuntimeModel;
    const clientRef = useRef<DashboardGatewayClient | null>(null);
+   const routingRef = useRef<DashboardRouting | null>(null);
    const connectingRef = useRef<Promise<DashboardGatewayClient> | null>(null);
-   const clientGenerationRef = useRef(0);
-@@ -1317,6 +1376,8 @@ export function useDashboardChatTransport({
-       }
- 
+@@ -1608,6 +1667,8 @@ export function useDashboardChatTransport({
        if (event.type === "session.info") {
+         if (event.session_id)
+           routingRef.current?.update(event.session_id, event.payload);
 +        const live = dashboardRuntimeModelFromInfo(event.payload);
 +        if (live) onRuntimeModelRef.current?.(live);
          const recordRuntimeInfo = window.hermesAPI.recordAgentRuntimeInfo;
          if (typeof recordRuntimeInfo === "function") {
            void recordRuntimeInfo(event.payload, profile, connectionId).catch(
-@@ -1823,6 +1884,10 @@ export function useDashboardChatTransport({
-           storedSessionId: stored,
-         });
-         options.assertCurrent?.();
+@@ -2143,6 +2204,10 @@ export function useDashboardChatTransport({
+           (response.storedSessionId !== stored || !response.snapshot)
+         )
+           throw new Error("Could not resume the original Hermes session");
 +        const resumedModel = dashboardRuntimeModelFromInfo(response.info, {
 +          acceptLazy: true,
 +        });
@@ -1035,10 +1091,23 @@ index eeb3bfd..820bdf7 100644
          const recordRuntimeInfo = window.hermesAPI.recordAgentRuntimeInfo;
          if (typeof recordRuntimeInfo === "function") {
            void recordRuntimeInfo(response.info, profile, connectionId).catch(
-@@ -1898,128 +1963,163 @@ export function useDashboardChatTransport({
+@@ -2409,7 +2474,10 @@ export function useDashboardChatTransport({
      ): Promise<string> => {
        const command = dashboardModelCommand(provider, model);
        if (!command) return sessionId;
+-      if (client.usesSessionAuthority && model) {
++      // An Agent 1.0 shared gateway has its own per-session switch
++      // (`session.model`, upstream 0.8.0); the patch's config.set path below
++      // is for the per-connection gateway.
++      const selectOnSharedSession = async (): Promise<string> => {
+         const before = await client.request<ModelOptionsResponse>(
+           "model.options",
+           { session_id: sessionId },
+@@ -2454,134 +2522,168 @@ export function useDashboardChatTransport({
+         }
+         assertCurrent?.();
+         return sessionId;
+-      }
 -      const resetRuntimeSession = async (
 -        targetSessionId: string,
 -      ): Promise<string> => {
@@ -1046,6 +1115,8 @@ index eeb3bfd..820bdf7 100644
 -        await client
 -          .request("session.close", { session_id: targetSessionId })
 -          .catch(() => undefined);
++      };
++
 +      // With `--provider` the gateway only records a pick on a session whose
 +      // agent is not built yet (tui_gateway/methods_config_set.py), and the
 +      // agent a cold resume is still building comes up on the stored route,
@@ -1164,7 +1235,12 @@ index eeb3bfd..820bdf7 100644
          if (!resolvedCommand) return targetSessionId;
          const key = `${targetSessionId}\n${dashboardProvider}\n${model}`;
 -        let slashResponse: SlashExecResponse | null = null;
--        if (appliedModelRef.current !== key) {
+-        // The runtime can fall back to another model after a successful turn.
+-        // A previous application is reusable only while fresh options agree.
+-        if (
+-          appliedModelRef.current !== key ||
+-          !dashboardModelMatches(dashboardProvider, model, before)
+-        ) {
 -          slashResponse = await client.request<SlashExecResponse>(
 -            "slash.exec",
 -            {
@@ -1262,7 +1338,10 @@ index eeb3bfd..820bdf7 100644
 +      let appliedSessionId: string;
        try {
 -        return await switchAndValidate(sessionId);
-+        appliedSessionId = await switchAndValidate(sessionId);
++        appliedSessionId =
++          client.usesSessionAuthority && model
++            ? await selectOnSharedSession()
++            : await switchAndValidate(sessionId);
        } catch (err) {
 -        assertCurrent?.();
 -        if (!isDashboardSlashWorkerExitError(err)) throw err;
@@ -1284,11 +1363,11 @@ index eeb3bfd..820bdf7 100644
 +    [model, modelBaseUrl, provider, setToolProgress],
    );
  
-   const syncDashboardAttachments = useCallback(
-@@ -2300,9 +2400,14 @@ export function useDashboardChatTransport({
-           return result;
-         },
+   const ensureSelectedReasoning = useCallback(
+@@ -2974,9 +3076,14 @@ export function useDashboardChatTransport({
        };
+       let submitAttempted = false;
+       let routingTicket: string | null = null;
 +      let modelSetupStage = false;
        try {
          let continuationItems: DesktopSessionContinuationItem[] = [];
@@ -1301,7 +1380,7 @@ index eeb3bfd..820bdf7 100644
          if (recreateRuntimeSessionRef.current) {
            continuationItems = dashboardContinuationItemsFromTranscript(
              messagesRef.current,
-@@ -2335,11 +2440,13 @@ export function useDashboardChatTransport({
+@@ -3009,11 +3116,13 @@ export function useDashboardChatTransport({
            continuationItems = [];
          }
          await recordContinuationItems(continuationItems);
@@ -1313,11 +1392,11 @@ index eeb3bfd..820bdf7 100644
          );
 +        modelSetupStage = false;
          assertSubmission();
-         await recordContinuationItems(mergePendingRecoveredContinuation([]));
-         const syncedAttachments = await syncDashboardAttachments(
-@@ -2383,9 +2490,11 @@ export function useDashboardChatTransport({
-       } catch (err) {
-         if (!ownsSubmission()) return retireSupersededSubmission();
+         await ensureSelectedReasoning(submissionClient, selectedSessionId);
+         assertSubmission();
+@@ -3087,9 +3196,11 @@ export function useDashboardChatTransport({
+         )
+           return true;
          appliedModelRef.current = null;
 -        // Busy is an admission refusal, not a failed provider runtime. Keep
 -        // the resumed conversation so a later retry cannot fork its history.

@@ -16,10 +16,10 @@ honours the flag; the named-profile case now expects its second
 provider) and the IPC test's request path.
 
 diff --git a/src/main/remote-models.ipc.test.ts b/src/main/remote-models.ipc.test.ts
-index 69df00a..6898262 100644
+index d9ef0d3..be6923c 100644
 --- a/src/main/remote-models.ipc.test.ts
 +++ b/src/main/remote-models.ipc.test.ts
-@@ -83,7 +83,7 @@ async function gateway(
+@@ -85,7 +85,7 @@ async function gateway(
      });
      // Match the actual raw Agent route contract: /api/model/library is absent;
      // /api/model/options is an authenticated GET and returns picker inventory.
@@ -28,7 +28,7 @@ index 69df00a..6898262 100644
        response.writeHead(404).end("missing");
        return;
      }
-@@ -183,7 +183,7 @@ it("actual Legacy Remote list-models IPC reads the authenticated raw gateway cat
+@@ -254,7 +254,7 @@ it("actual Legacy Remote list-models IPC reads the authenticated raw gateway cat
      fixture.requests.map(({ method, path }) => ({ method, path })),
    ).toEqual([
      { method: "GET", path: "/api/model/library" },

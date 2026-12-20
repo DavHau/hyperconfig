@@ -38,7 +38,8 @@
 #     the slash worker and answered "Model switched"; it is checked against
 #     the live agent afterwards. A custom-provider pick switches the same
 #     way, without upstream's close+resume of the runtime first (extra
-#     agent builds);
+#     agent builds). On an Agent 1.0 shared gateway the pick goes through
+#     upstream's own per-session `session.model` instead (since 0.8.0);
 #   - a refused switch or a failed turn never replaces a saved chat with a
 #     new session (that forked the conversation): the error shows, the
 #     runtime is kept (refused switch) or the same chat is resumed (failed
@@ -59,9 +60,10 @@
 # ./busy-input-steer.patch: a message sent while the agent works goes into
 #   the running turn by the agent's own `display.busy_input_mode`
 #   (`session.steer`/`session.redirect`, as the official Hermes Desktop does),
-#   not into a local queue that only drained after the turn; the local queue
-#   is the fallback for a refusal (also while an approval prompt is pending)
-#   and now always drains. A steered message shows the user's own words,
+#   not into a local queue that only drained after the turn; a refusal (also
+#   while an approval prompt is pending) goes to the Agent 1.0 gateway's own
+#   queue (upstream's, since 0.8.0) for text-only messages, else to the local
+#   queue, which now always drains. A steered message shows the user's own words,
 #   not hermes' marker, after a history reload ("sent while working").
 # ./system-notices.patch: hermes' own agent-facing messages, stored as
 #   role=user (subagent results, background-process exits, the crash-recovery
@@ -111,13 +113,13 @@ let
 in
 buildNpmPackage rec {
   pname = "hermes-one";
-  version = "0.7.9";
+  version = "0.8.0";
 
   src = fetchFromGitHub {
     owner = "fathah";
     repo = "hermes-desktop";
     rev = "v${version}";
-    hash = "sha256-aGCdjaclptbNaaFdNnm5LdFyME0jvaPZUJ/bnWU0XUM=";
+    hash = "sha256-M1UZvEvm7UiPSpZAcSMRAGXI07dsSIPRpvPGR5nfpQI=";
   };
 
   patches = [
@@ -148,7 +150,7 @@ buildNpmPackage rec {
       tests/system-notices-history.test.ts
   '';
 
-  npmDepsHash = "sha256-14ZLGa+Szd41zwRxAn5PIfJLyM6gzyNnTkEFYouvqo0=";
+  npmDepsHash = "sha256-U0m3zjKGGz/RAFCC+4N8IN/QJ6WFRew0GM/aT5sMk30=";
   nodejs = nodejs_22;
 
   # postinstall downloads electron and runs electron-builder; neither here.

@@ -1,5 +1,5 @@
 diff --git a/src/main/app/updater.ts b/src/main/app/updater.ts
-index 27198a2..b74466a 100644
+index 09dbb17..198c73d 100644
 --- a/src/main/app/updater.ts
 +++ b/src/main/app/updater.ts
 @@ -48,8 +48,10 @@ export function setupUpdater({ getMainWindow }: UpdaterDeps): void {
@@ -44,10 +44,10 @@ index 3c0a5ce..5548869 100644
  applyGpuPreferences();
  installGpuCrashGuard();
 diff --git a/src/main/installer.ts b/src/main/installer.ts
-index a43785f..87d348c 100644
+index 64b41ab..2937638 100644
 --- a/src/main/installer.ts
 +++ b/src/main/installer.ts
-@@ -940,6 +940,12 @@ export async function runInstall(
+@@ -946,6 +946,12 @@ export async function runInstall(
    onProgress: (progress: InstallProgress) => void,
    parentWindow?: BrowserWindow | null,
  ): Promise<void> {
@@ -338,7 +338,7 @@ index 0000000..5591fcc
 +  });
 +}
 diff --git a/src/main/remote-oauth.ts b/src/main/remote-oauth.ts
-index d995f8a..769a880 100644
+index 0e39b2f..86f87c6 100644
 --- a/src/main/remote-oauth.ts
 +++ b/src/main/remote-oauth.ts
 @@ -3,10 +3,15 @@ import {
@@ -357,7 +357,7 @@ index d995f8a..769a880 100644
  
  export const REMOTE_OAUTH_PARTITION = "persist:hermes-remote-oauth";
  
-@@ -380,7 +385,37 @@ export async function mintRemoteOAuthWsTicket(
+@@ -385,7 +390,37 @@ export async function mintRemoteOAuthWsTicket(
    return response.ticket;
  }
  
@@ -540,7 +540,7 @@ index 0000000..cbfbc44
 +  });
 +});
 diff --git a/tests/remote-oauth.test.ts b/tests/remote-oauth.test.ts
-index adcfb69..b017c20 100644
+index 31e6538..40acc76 100644
 --- a/tests/remote-oauth.test.ts
 +++ b/tests/remote-oauth.test.ts
 @@ -44,6 +44,13 @@ const mocks = vi.hoisted(() => {

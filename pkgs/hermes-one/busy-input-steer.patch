@@ -333,10 +333,10 @@ index d619f87..040bff4 100644
  // the agent for subagent runs / branches). Each profile can have a different schema.
  function hasParentSessionColumn(db: Database.Database): boolean {
 diff --git a/src/preload/index.d.ts b/src/preload/index.d.ts
-index 8e175d9..40e1b64 100644
+index 789f0a0..c8d8c13 100644
 --- a/src/preload/index.d.ts
 +++ b/src/preload/index.d.ts
-@@ -732,6 +732,7 @@ interface HermesAPI {
+@@ -803,6 +803,7 @@ interface HermesAPI {
            content: string;
            timestamp: number;
            attachments?: Attachment[];
@@ -345,10 +345,10 @@ index 8e175d9..40e1b64 100644
        | {
            kind: "assistant";
 diff --git a/src/renderer/src/assets/main.css b/src/renderer/src/assets/main.css
-index 8e0b872..1cbdaa2 100644
+index fd6fd78..5a3ca8e 100644
 --- a/src/renderer/src/assets/main.css
 +++ b/src/renderer/src/assets/main.css
-@@ -18186,3 +18186,12 @@ body:has(.shell-vibrant),
+@@ -18947,3 +18947,12 @@ body:has(.shell-vibrant),
    padding-left: 8px;
    border-left: 1px solid var(--border, rgba(127, 127, 127, 0.12));
  }
@@ -873,10 +873,10 @@ index 0000000..137ceed
 +  await screen.findByText("chat.steerNotDelivered");
 +});
 diff --git a/src/renderer/src/screens/Chat/Chat.tsx b/src/renderer/src/screens/Chat/Chat.tsx
-index e8cc2e4..7f09bd7 100644
+index 11d349c..6394a8b 100644
 --- a/src/renderer/src/screens/Chat/Chat.tsx
 +++ b/src/renderer/src/screens/Chat/Chat.tsx
-@@ -49,6 +49,7 @@ import {
+@@ -58,6 +58,7 @@ import {
  } from "../Layout/sessionUsage";
  import { contextWindowForModel } from "./contextWindows";
  import { QueuedMessages } from "./QueuedMessages";
@@ -884,10 +884,10 @@ index e8cc2e4..7f09bd7 100644
  import { SubagentSection } from "./SubagentSection";
  import { SLASH_COMMANDS, type SlashCommand } from "./slashCommands";
  import { reconcileSlashCatalog } from "./slash/commandCatalog";
-@@ -301,6 +302,13 @@ function Chat({
-     };
-   }, []);
-   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+@@ -315,6 +316,13 @@ function Chat({
+   const [searchOpen, setSearchOpen] = useState(false);
+   const [searchQuery, setSearchQuery] = useState("");
+   const [searchMatchIndex, setSearchMatchIndex] = useState(0);
 +  // Bumped whenever something lands in the queue while the chat may already
 +  // be idle, so the drain effect below runs even without an isLoading edge.
 +  const [drainTick, setDrainTick] = useState(0);
@@ -898,7 +898,7 @@ index e8cc2e4..7f09bd7 100644
    const activeTurnRef = useRef<ActiveTurn | null>(null);
    const dashboardChatEnabled = dashboardChatEnabledForConnection(
      import.meta.env.VITE_HERMES_DESKTOP_DASHBOARD_CHAT,
-@@ -948,6 +956,7 @@ function Chat({
+@@ -1015,6 +1023,7 @@ function Chat({
      (text: string, attachments: Attachment[] = []) => {
        queueRef.current.push({ text, attachments });
        setQueuedMessages([...queueRef.current]);
@@ -906,7 +906,7 @@ index e8cc2e4..7f09bd7 100644
      },
      [],
    );
-@@ -995,7 +1004,8 @@ function Chat({
+@@ -1062,7 +1071,8 @@ function Chat({
      handleBackgroundRef.current = actions.handleBackground;
    });
  
@@ -914,22 +914,30 @@ index e8cc2e4..7f09bd7 100644
 +  // Drain queued messages one at a time when the agent finishes (and when a
 +  // message is queued after it already finished: drainTick).
    useEffect(() => {
-     if (isLoading) return;
+     if (isLoading || agentQueue.length > 0) return;
      const queue = queueRef.current;
-@@ -1018,7 +1028,7 @@ function Chat({
+@@ -1085,7 +1095,7 @@ function Chat({
          `error: ${error instanceof Error ? error.message : String(error)}`,
        );
      });
--  }, [isLoading, addAgentMessage]);
-+  }, [isLoading, drainTick, addAgentMessage]);
+-  }, [isLoading, agentQueue.length, addAgentMessage]);
++  }, [isLoading, agentQueue.length, drainTick, addAgentMessage]);
  
    const handleRemoveQueued = useCallback((index: number) => {
      queueRef.current.splice(index, 1);
-@@ -1044,14 +1054,57 @@ function Chat({
-         await handleSendRef.current(text, attachments, true);
+@@ -1119,22 +1129,75 @@ function Chat({
+         await handleSendRef.current(text, attachments, true, onDisplayed);
          return;
        }
 -      if (isLoading) {
+-        // Local drafts drain after the Agent queue. Keep their follow-ups
+-        // behind them even when the follow-up itself has no attachments.
+-        if (
+-          queueRef.current.length === 0 &&
+-          attachments.length === 0 &&
+-          (await enqueueOnAgent(text))
+-        )
+-          return;
 -        queueRef.current.push({ text, attachments });
 -        setQueuedMessages([...queueRef.current]);
 +      // A message sent while an earlier busy one is still being routed waits
@@ -963,6 +971,18 @@ index e8cc2e4..7f09bd7 100644
 +              })
 +            : "queue";
 +          if (route === "delivered") return;
++          // Refused (busy_input_mode `queue`, a prompt pending, the turn just
++          // ended): an Agent 1.0 gateway keeps text-only follow-ups in its own
++          // queue (upstream's Agent queue); local drafts still drain after it,
++          // so a follow-up behind them stays local to keep the order.
++          if (
++            queue.length === 0 &&
++            attachments.length === 0 &&
++            queueRef.current === queue &&
++            queueOwnerRef.current === owner &&
++            (await enqueueOnAgent(text))
++          )
++            return;
 +          if (!queueMountedRef.current) return;
 +          // The chat this was typed into was cleared, or moved to another
 +          // profile/connection, while the steer was on its way: never hand
@@ -980,18 +1000,24 @@ index e8cc2e4..7f09bd7 100644
 +        }
          return;
        }
-       await handleSendRef.current(text, attachments);
+       await handleSendRef.current(text, attachments, false, onDisplayed);
      },
--    [isLoading],
-+    [isLoading, dashboardTransport.enabled, dashboardTransport.steerMessage, t],
+-    [isLoading, enqueueOnAgent],
++    [
++      isLoading,
++      enqueueOnAgent,
++      dashboardTransport.enabled,
++      dashboardTransport.steerMessage,
++      t,
++    ],
    );
  
    const handleSuggestion = useCallback((text: string) => {
 diff --git a/src/renderer/src/screens/Chat/MessageRow.tsx b/src/renderer/src/screens/Chat/MessageRow.tsx
-index 562fee0..3e2df82 100644
+index 54345f2..7742f29 100644
 --- a/src/renderer/src/screens/Chat/MessageRow.tsx
 +++ b/src/renderer/src/screens/Chat/MessageRow.tsx
-@@ -334,6 +334,11 @@ export const MessageRow = memo(function MessageRow({
+@@ -335,6 +335,11 @@ export const MessageRow = memo(function MessageRow({
              msg.content
            ))
          )}
@@ -1350,10 +1376,10 @@ index 0000000..7ab8fa6
 +  });
 +});
 diff --git a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
-index 29edbc1..eeb3bfd 100644
+index 57cf843..80cb778 100644
 --- a/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
 +++ b/src/renderer/src/screens/Chat/hooks/useDashboardChatTransport.ts
-@@ -140,6 +140,16 @@ interface UseDashboardChatTransportResult {
+@@ -168,6 +168,16 @@ interface UseDashboardChatTransportResult {
      choice: ApprovalChoice,
    ) => Promise<boolean>;
    sendMessage: (text: string, attachments?: Attachment[]) => Promise<boolean>;
@@ -1370,7 +1396,7 @@ index 29edbc1..eeb3bfd 100644
    /**
     * Run a slash command through the gateway's `slash.exec` pipeline instead of
     * submitting it to the model as a literal prompt. `sys` renders command
-@@ -2399,6 +2409,94 @@ export function useDashboardChatTransport({
+@@ -3104,6 +3114,94 @@ export function useDashboardChatTransport({
      ],
    );
  
@@ -1465,7 +1491,7 @@ index 29edbc1..eeb3bfd 100644
    const respondApproval = useCallback(
      async (requestId: string, choice: ApprovalChoice): Promise<boolean> => {
        const pending = pendingApprovalsRef.current[0];
-@@ -2677,6 +2775,7 @@ export function useDashboardChatTransport({
+@@ -3403,6 +3501,7 @@ export function useDashboardChatTransport({
      respondApproval,
      respondClarify,
      sendMessage,
@@ -1474,7 +1500,7 @@ index 29edbc1..eeb3bfd 100644
      getCommandCatalog,
      runBackground,
 diff --git a/src/renderer/src/screens/Chat/sessionHistory.ts b/src/renderer/src/screens/Chat/sessionHistory.ts
-index faf18cc..9e48e16 100644
+index 56a9726..c44caea 100644
 --- a/src/renderer/src/screens/Chat/sessionHistory.ts
 +++ b/src/renderer/src/screens/Chat/sessionHistory.ts
 @@ -24,6 +24,8 @@ export interface DbHistoryItem {
@@ -1495,7 +1521,7 @@ index faf18cc..9e48e16 100644
          case "assistant":
            return {
 diff --git a/src/renderer/src/screens/Chat/types.ts b/src/renderer/src/screens/Chat/types.ts
-index 2718411..fd517a8 100644
+index f3b3d62..8bcc762 100644
 --- a/src/renderer/src/screens/Chat/types.ts
 +++ b/src/renderer/src/screens/Chat/types.ts
 @@ -29,6 +29,9 @@ export interface ChatBubbleMessage {
@@ -1509,13 +1535,13 @@ index 2718411..fd517a8 100644
  
  /**
 diff --git a/src/shared/i18n/locales/en/chat.ts b/src/shared/i18n/locales/en/chat.ts
-index a405198..fcb513e 100644
+index cce233a..ed6d8e5 100644
 --- a/src/shared/i18n/locales/en/chat.ts
 +++ b/src/shared/i18n/locales/en/chat.ts
-@@ -176,6 +176,9 @@ export default {
-   queuedCount: "{{count}} queued",
-   queuedAttachment: "{{count}} attachment(s)",
+@@ -190,6 +190,9 @@ export default {
+   searchNoMatch: "No matches",
    queuedCancel: "Remove from queue",
+   queuedResume: "Resume Agent queue",
 +  sentWhileWorking: "sent while working",
 +  steerNotDelivered:
 +    "Not sent: this chat changed while the message was on its way.",

@@ -71,10 +71,10 @@ index 040bff4..68135aa 100644
        }
  
 diff --git a/src/preload/index.d.ts b/src/preload/index.d.ts
-index 415721c..5795bf8 100644
+index 7c3f9ca..c2138f6 100644
 --- a/src/preload/index.d.ts
 +++ b/src/preload/index.d.ts
-@@ -738,6 +738,8 @@ interface HermesAPI {
+@@ -809,6 +809,8 @@ interface HermesAPI {
            timestamp: number;
            attachments?: Attachment[];
            steered?: true;
@@ -83,7 +83,7 @@ index 415721c..5795bf8 100644
          }
        | {
            kind: "assistant";
-@@ -746,6 +748,7 @@ interface HermesAPI {
+@@ -817,6 +819,7 @@ interface HermesAPI {
            timestamp: number;
            error?: string;
            attachments?: Attachment[];
@@ -92,10 +92,10 @@ index 415721c..5795bf8 100644
        | {
            kind: "reasoning";
 diff --git a/src/renderer/src/assets/main.css b/src/renderer/src/assets/main.css
-index 1cbdaa2..3ffff90 100644
+index 5a3ca8e..092d1bc 100644
 --- a/src/renderer/src/assets/main.css
 +++ b/src/renderer/src/assets/main.css
-@@ -18195,3 +18195,75 @@ body:has(.shell-vibrant),
+@@ -18956,3 +18956,75 @@ body:has(.shell-vibrant),
    line-height: 1.2;
    opacity: 0.7;
  }
@@ -172,7 +172,7 @@ index 1cbdaa2..3ffff90 100644
 +  color: var(--text-secondary);
 +}
 diff --git a/src/renderer/src/screens/Chat/MessageList.tsx b/src/renderer/src/screens/Chat/MessageList.tsx
-index 4ca7755..ea618d2 100644
+index 84a7ecc..952093a 100644
 --- a/src/renderer/src/screens/Chat/MessageList.tsx
 +++ b/src/renderer/src/screens/Chat/MessageList.tsx
 @@ -19,6 +19,7 @@ import {
@@ -191,7 +191,7 @@ index 4ca7755..ea618d2 100644
  } from "./types";
  
  /**
-@@ -450,6 +452,11 @@ export const MessageList = memo(function MessageList({
+@@ -505,6 +507,11 @@ export const MessageList = memo(function MessageList({
        continue;
      }
  
@@ -337,7 +337,7 @@ index ab94408..a6d7a70 100644
        const finalText = textFromPayload(event.payload, "text", "rendered");
        const finalReasoning = thinkingTextFromPayload(
 diff --git a/src/renderer/src/screens/Chat/sessionHistory.ts b/src/renderer/src/screens/Chat/sessionHistory.ts
-index 9e48e16..af5a7b3 100644
+index c44caea..fe5abcb 100644
 --- a/src/renderer/src/screens/Chat/sessionHistory.ts
 +++ b/src/renderer/src/screens/Chat/sessionHistory.ts
 @@ -6,6 +6,7 @@ import {
@@ -1122,7 +1122,7 @@ index 0000000..11325f0
 +  return fromPrefix(text) ?? { type: "bubble", content: text };
 +}
 diff --git a/src/renderer/src/screens/Chat/types.ts b/src/renderer/src/screens/Chat/types.ts
-index fd517a8..6299263 100644
+index 8bcc762..a93493e 100644
 --- a/src/renderer/src/screens/Chat/types.ts
 +++ b/src/renderer/src/screens/Chat/types.ts
 @@ -107,8 +107,24 @@ export interface ApprovalMessage {

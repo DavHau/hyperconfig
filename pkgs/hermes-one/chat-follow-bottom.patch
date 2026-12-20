@@ -1,25 +1,29 @@
 diff --git a/src/renderer/src/screens/Chat/Chat.tsx b/src/renderer/src/screens/Chat/Chat.tsx
-index 72e2ee6..6c7dc3a 100644
+index d46e91d..226d02a 100644
 --- a/src/renderer/src/screens/Chat/Chat.tsx
 +++ b/src/renderer/src/screens/Chat/Chat.tsx
-@@ -1182,6 +1182,16 @@ function Chat({
+@@ -1339,6 +1339,20 @@ function Chat({
      setContextFolder(null);
    }, []);
  
 +  // Sending always returns to the bottom and resumes following, also when
 +  // the message is queued or steered into a running turn (no new row then).
 +  const handleSubmitAndFollow = useCallback(
-+    (text: string, attachments: Attachment[]): Promise<void> => {
++    (
++      text: string,
++      attachments: Attachment[],
++      onDisplayed: () => void,
++    ): Promise<void> => {
 +      jumpToLatest();
-+      return handleSubmitOrQueue(text, attachments);
++      return handleSubmitOrQueue(text, attachments, onDisplayed);
 +    },
 +    [jumpToLatest, handleSubmitOrQueue],
 +  );
 +
-   // Stable toolbar callbacks so the memoized ModelPicker / ContextFolderChip
-   // don't re-render on every streaming chunk (each chunk re-renders <Chat>).
+   // Keep the memoized ModelPicker stable across streaming chunks.
    const handleSelectModel = useCallback(
-@@ -1488,7 +1498,7 @@ function Chat({
+     (provider: string, model: string, baseUrl: string) => {
+@@ -1683,7 +1697,7 @@ function Chat({
            contextUsage={contextUsage}
            readiness={readiness}
            slashCommands={slashMenuCommands}
@@ -27,7 +31,7 @@ index 72e2ee6..6c7dc3a 100644
 +          onSubmit={handleSubmitAndFollow}
            onQuickAsk={actions.handleQuickAsk}
            onAbort={actions.handleAbort}
-           toolbarExtras={
+           folder={{
 diff --git a/src/renderer/src/screens/Chat/hooks/useChatScroll.follow.test.tsx b/src/renderer/src/screens/Chat/hooks/useChatScroll.follow.test.tsx
 new file mode 100644
 index 0000000..42b8ce9
@@ -369,7 +373,7 @@ index a4b422c..0978a18 100644
    flush();
    expect(top).toBe(400);
 diff --git a/src/renderer/src/screens/Chat/hooks/useChatScroll.ts b/src/renderer/src/screens/Chat/hooks/useChatScroll.ts
-index f80a9b0..b69869d 100644
+index a070594..d115806 100644
 --- a/src/renderer/src/screens/Chat/hooks/useChatScroll.ts
 +++ b/src/renderer/src/screens/Chat/hooks/useChatScroll.ts
 @@ -1,6 +1,10 @@
@@ -383,7 +387,7 @@ index f80a9b0..b69869d 100644
  // @lat: [[chat-performance#Bottom follow ownership]]
  export function useChatScroll(
    messages: ChatMessage[],
-@@ -28,6 +32,14 @@ export function useChatScroll(
+@@ -29,6 +33,14 @@ export function useChatScroll(
    }, []);
    const follow = useCallback((value: boolean) => {
      followingRef.current = value;
@@ -398,10 +402,10 @@ index f80a9b0..b69869d 100644
      setIsFollowing(value);
    }, []);
    const writeBottom = useCallback(() => {
-@@ -48,10 +60,15 @@ export function useChatScroll(
-       if (followingRef.current) writeBottom();
-     });
-   }, [writeBottom]);
+@@ -53,10 +65,15 @@ export function useChatScroll(
+     follow(false);
+     cancelFrame();
+   }, [cancelFrame, follow]);
 -  const jumpToLatest = useCallback(() => {
 +  // Follow and pin now (layout effects and resize callbacks run before
 +  // paint), plus once more next frame for layout that settles after it.
@@ -416,7 +420,7 @@ index f80a9b0..b69869d 100644
  
    useLayoutEffect(() => {
      const container = containerRef.current;
-@@ -72,7 +89,10 @@ export function useChatScroll(
+@@ -74,7 +91,10 @@ export function useChatScroll(
        // Lazy row sizing can clamp scrollTop downward at the actual bottom.
        // That correction is not upward reading; allow subpixel rounding only.
        if (top < previousTopRef.current && bottomDistance >= 1) pause();
@@ -428,7 +432,7 @@ index f80a9b0..b69869d 100644
          follow(true);
        // Height growth alone does not imply a change in the reader's intent.
        previousTopRef.current = top;
-@@ -99,11 +119,19 @@ export function useChatScroll(
+@@ -101,11 +121,19 @@ export function useChatScroll(
      container.addEventListener("wheel", handleWheel, { passive: true });
      container.addEventListener("keydown", handleKey);
      // The viewport alone does not resize when an existing transcript row
@@ -450,16 +454,16 @@ index f80a9b0..b69869d 100644
      observer?.observe(container);
      observer?.observe(content);
      return () => {
-@@ -113,7 +141,7 @@ export function useChatScroll(
+@@ -115,7 +143,7 @@ export function useChatScroll(
        container.removeEventListener("wheel", handleWheel);
        container.removeEventListener("keydown", handleKey);
      };
--  }, [scope, cancelFrame, follow, scheduleFollow]);
-+  }, [scope, cancelFrame, follow, scheduleFollow, writeBottom]);
+-  }, [scope, cancelFrame, follow, scheduleFollow, pauseFollowing]);
++  }, [scope, cancelFrame, follow, scheduleFollow, pauseFollowing, writeBottom]);
  
    useLayoutEffect(() => {
      const prevCount = prevMessageCountRef.current;
-@@ -124,19 +152,23 @@ export function useChatScroll(
+@@ -126,19 +154,23 @@ export function useChatScroll(
      }
      if (!initialScrollDoneRef.current || prevCount === 0) {
        initialScrollDoneRef.current = true;
@@ -488,5 +492,5 @@ index f80a9b0..b69869d 100644
 +    else scheduleFollow();
 +  }, [messages, scope, pinBottom, scheduleFollow]);
  
-   return { containerRef, contentRef, bottomRef, isFollowing, jumpToLatest };
- }
+   return {
+     containerRef,

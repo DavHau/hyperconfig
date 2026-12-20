@@ -1,10 +1,10 @@
 diff --git a/src/renderer/src/assets/main.css b/src/renderer/src/assets/main.css
-index 14abb37..8e0b872 100644
+index a1206ef..fd6fd78 100644
 --- a/src/renderer/src/assets/main.css
 +++ b/src/renderer/src/assets/main.css
-@@ -18163,3 +18163,26 @@ body:has(.shell-vibrant),
-     0 24px 60px -16px rgba(0, 0, 0, 0.6),
-     0 8px 24px -12px rgba(0, 0, 0, 0.45);
+@@ -18924,3 +18924,26 @@ body:has(.shell-vibrant),
+ .chat-search-input:focus-visible {
+   box-shadow: 0 2px var(--text-muted);
  }
 +
 +/* ── Activity run (thoughts + tool calls folded into one row) ────────── */
@@ -461,7 +461,7 @@ index 1627d8e..01f407e 100644
  
    it("resets expansion when the conversation changes", () => {
 diff --git a/src/renderer/src/screens/Chat/MessageList.tsx b/src/renderer/src/screens/Chat/MessageList.tsx
-index b4c1664..4ca7755 100644
+index 56b8f7d..84a7ecc 100644
 --- a/src/renderer/src/screens/Chat/MessageList.tsx
 +++ b/src/renderer/src/screens/Chat/MessageList.tsx
 @@ -10,6 +10,14 @@ import {
@@ -479,7 +479,7 @@ index b4c1664..4ca7755 100644
  import { ClarifyCard } from "./ClarifyCard";
  import { useI18n } from "../../components/useI18n";
  import { ApprovalCard } from "./ApprovalCard";
-@@ -244,8 +252,8 @@ export const MessageList = memo(function MessageList({
+@@ -246,8 +254,8 @@ export const MessageList = memo(function MessageList({
    // "show earlier" button. The cut is clamped so the newest bubble is never
    // sliced out (a long trailing run of reasoning/tool rows must not window
    // away the bubble that owns the approval bar), then nudged back to the
@@ -490,7 +490,7 @@ index b4c1664..4ca7755 100644
    // contiguous tool rows splits at the bound instead of walking the cut all
    // the way back and defeating the windowing cap.
    const windowLimit = TRANSCRIPT_WINDOW + extraRows;
-@@ -254,7 +262,10 @@ export const MessageList = memo(function MessageList({
+@@ -256,7 +264,10 @@ export const MessageList = memo(function MessageList({
      windowStart = lastVisibleBubbleIndex;
    }
    const nudgeFloor = Math.max(0, windowStart - TRANSCRIPT_WINDOW);
@@ -502,7 +502,7 @@ index b4c1664..4ca7755 100644
      windowStart--;
    }
    // Apply pinned boundaries after the tool-run nudge: a boundary already
-@@ -340,10 +351,12 @@ export const MessageList = memo(function MessageList({
+@@ -350,9 +361,10 @@ export const MessageList = memo(function MessageList({
        message.kind === "approval" && !message.resolved && !message.unavailable,
    )?.id;
  
@@ -513,12 +513,18 @@ index b4c1664..4ca7755 100644
 +  // of thought/tool rows folds into one compact ActivityRun (collapsed by
 +  // default). A lone finished step keeps its own ReasoningRow or
 +  // ToolActivityGroup.
+   function renderBubble(
+     msg: ChatMessage,
+     showAvatar: boolean,
+@@ -379,6 +391,7 @@ export const MessageList = memo(function MessageList({
+   // Keep the same keyed row when "Show earlier" brings a preview into
+   // the normal window, so highlighted ranges remain attached.
    const rows: React.JSX.Element[] = [];
 +  const runKeys = new Set<string>();
-   for (let i = 0; i < windowedMessages.length; i++) {
-     const msg = windowedMessages[i];
-     // One avatar per turn: show it only on the first row of a contiguous run
-@@ -354,6 +367,48 @@ export const MessageList = memo(function MessageList({
+   if (preview) rows.push(renderBubble(visibleMessages[matchIndex], true));
+   rows.push(
+     <div
+@@ -409,6 +422,48 @@ export const MessageList = memo(function MessageList({
      const prev = i === 0 ? beforeWindow : windowedMessages[i - 1];
      const showAvatar = !prev || prev.role !== msg.role;
  
@@ -1198,7 +1204,7 @@ index 0000000..f1525e2
 +  return end - start;
 +}
 diff --git a/src/renderer/src/screens/Chat/sessionHistory.ts b/src/renderer/src/screens/Chat/sessionHistory.ts
-index 07fe42f..faf18cc 100644
+index 16ef5ab..56a9726 100644
 --- a/src/renderer/src/screens/Chat/sessionHistory.ts
 +++ b/src/renderer/src/screens/Chat/sessionHistory.ts
 @@ -4,6 +4,7 @@ import {
@@ -1219,7 +1225,7 @@ index 07fe42f..faf18cc 100644
                ? { attachments: it.attachments }
                : {}),
 diff --git a/src/renderer/src/screens/Chat/types.ts b/src/renderer/src/screens/Chat/types.ts
-index 3dce853..2718411 100644
+index b1e7e7c..f3b3d62 100644
 --- a/src/renderer/src/screens/Chat/types.ts
 +++ b/src/renderer/src/screens/Chat/types.ts
 @@ -62,6 +62,9 @@ export interface ToolResultMessage {
@@ -1233,10 +1239,10 @@ index 3dce853..2718411 100644
  
  /**
 diff --git a/src/shared/i18n/locales/en/chat.ts b/src/shared/i18n/locales/en/chat.ts
-index 6fb71f7..a405198 100644
+index 0ee10c4..cce233a 100644
 --- a/src/shared/i18n/locales/en/chat.ts
 +++ b/src/shared/i18n/locales/en/chat.ts
-@@ -72,6 +72,20 @@ export default {
+@@ -74,6 +74,20 @@ export default {
    jumpToLatest: "Jump to latest",
    showEarlierMessages: "Show {{count}} earlier messages",
    thought: "Thought",
