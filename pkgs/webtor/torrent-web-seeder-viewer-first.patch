@@ -1,0 +1,268 @@
+diff --git a/server/configure.go b/server/configure.go
+index f21aa98..33533e4 100644
+--- a/server/configure.go
++++ b/server/configure.go
+@@ -106,8 +106,23 @@ func run(c *cli.Context) error {
+ 	if err != nil {
+ 		return errors.Wrap(err, "failed to parse max readahead flag")
+ 	}
+-	linger := s.NewLinger(c, int64(maxReadahead))
++	// The linger window (linger.go) only has to carry a timed-out client past
++	// its first pieces: capped at 256MB however large the readahead, so a
++	// seeking player does not leave a 1GB window per seek point behind.
++	lingerWindow := int64(maxReadahead)
++	if lingerWindow > 256<<20 {
++		lingerWindow = 256 << 20
++	}
++	linger := s.NewLinger(c, lingerWindow)
+ 	webSeeder := s.NewWebSeeder(torrentMap, fileCacheMap, torrentFileCountMap, touchMap, statWeb, warmup, vault, cl, int64(maxReadahead), linger, c.Duration(s.StreamStallTimeoutFlag))
++	var vaultYield uint64
++	if v := c.String(s.VaultYieldReadaheadFlag); v != "" && v != "0" {
++		vaultYield, err = bytefmt.ToBytes(v)
++		if err != nil {
++			return errors.Wrap(err, "failed to parse vault yield readahead flag")
++		}
++	}
++	webSeeder.SetVaultYieldReadahead(int64(vaultYield))
+ 
+ 	// Setting Web
+ 	web := s.NewWeb(c, webSeeder)
+diff --git a/server/services/viewer_first.go b/server/services/viewer_first.go
+new file mode 100644
+index 0000000..2d359ee
+--- /dev/null
++++ b/server/services/viewer_first.go
+@@ -0,0 +1,62 @@
++package services
++
++import (
++	"sync"
++	"sync/atomic"
++
++	"github.com/anacrolix/torrent"
++)
++
++// Viewer first: a Vault save must not slow down someone watching the same
++// torrent.
++//
++// Every HTTP reader gets the same readahead window, and anacrolix gives all
++// windows the same priority (Readahead), ordering pieces inside it by piece
++// index (request strategy: "reads earlier in a torrent ... starve reads
++// later"). Vault saves a film front to back through its own reader
++// (X-Role vault), so a viewer who seeks past Vault's position gets only
++// what is left after Vault's window: measured on som, three readers of one
++// torrent split 30 / 1.5 / 1.3 Mbit/s. A player's link carries ?download as
++// well (Nuvio's stream links do), so the download flag cannot tell them
++// apart; the role can.
++//
++// While at least one non-Vault reader of the same torrent is open, a Vault
++// read's window shrinks to vaultYield (it keeps its current piece and a
++// little more, so it still progresses); with no viewer it gets the full
++// window again at its next read. The window is re-evaluated on every
++// read (anacrolix calls the ReadaheadFunc on each position change), so the
++// switch takes effect within one read call either way.
++type viewers struct {
++	m sync.Map // infohash -> *atomic.Int32
++}
++
++func (v *viewers) counter(h string) *atomic.Int32 {
++	c, _ := v.m.LoadOrStore(h, new(atomic.Int32))
++	return c.(*atomic.Int32)
++}
++
++// open registers a viewer of h; the returned func unregisters it (once).
++// Counters stay in the map once created: one small entry per torrent key
++// streamed since start (deleting at zero would race a concurrent open).
++func (v *viewers) open(h string) func() {
++	c := v.counter(h)
++	c.Add(1)
++	var once sync.Once
++	return func() { once.Do(func() { c.Add(-1) }) }
++}
++
++func (v *viewers) watching(h string) bool {
++	c, ok := v.m.Load(h)
++	return ok && c.(*atomic.Int32).Load() > 0
++}
++
++// viewerFirstReadahead is a Vault reader's ReadaheadFunc: full while nobody
++// else reads h, vaultYield while someone does. yield <= 0 turns it off.
++func viewerFirstReadahead(v *viewers, h string, full, yield int64) torrent.ReadaheadFunc {
++	return func(torrent.ReadaheadContext) int64 {
++		if yield > 0 && yield < full && v.watching(h) {
++			return yield
++		}
++		return full
++	}
++}
+diff --git a/server/services/viewer_first_test.go b/server/services/viewer_first_test.go
+new file mode 100644
+index 0000000..73fd15e
+--- /dev/null
++++ b/server/services/viewer_first_test.go
+@@ -0,0 +1,62 @@
++package services
++
++import (
++	"testing"
++
++	"github.com/anacrolix/torrent"
++)
++
++// A Vault read gets the full window while nobody else reads the torrent,
++// the small one while a viewer does, and the full one again once the viewer
++// is gone; other torrents' viewers do not count.
++func TestViewerFirst_VaultYieldsOnlyWhileWatched(t *testing.T) {
++	var v viewers
++	ra := viewerFirstReadahead(&v, "a", 1<<30, 16<<20)
++	ctx := torrent.ReadaheadContext{}
++	if got := ra(ctx); got != 1<<30 {
++		t.Fatalf("no viewer: %d, want full", got)
++	}
++	closeB := v.open("b")
++	if got := ra(ctx); got != 1<<30 {
++		t.Fatalf("viewer of another torrent: %d, want full", got)
++	}
++	closeA := v.open("a")
++	closeA2 := v.open("a")
++	if got := ra(ctx); got != 16<<20 {
++		t.Fatalf("watched: %d, want yield", got)
++	}
++	closeA()
++	closeA() // idempotent
++	if got := ra(ctx); got != 16<<20 {
++		t.Fatalf("one of two viewers left: %d, want yield", got)
++	}
++	closeA2()
++	if got := ra(ctx); got != 1<<30 {
++		t.Fatalf("viewers gone: %d, want full", got)
++	}
++	closeB()
++}
++
++func TestViewerFirst_ZeroOrLargeYieldIsOff(t *testing.T) {
++	var v viewers
++	defer v.open("a")()
++	for _, y := range []int64{0, -1, 1 << 30, 2 << 30} {
++		if got := viewerFirstReadahead(&v, "a", 1<<30, y)(torrent.ReadaheadContext{}); got != 1<<30 {
++			t.Fatalf("yield %d: %d, want full", y, got)
++		}
++	}
++}
++
++// closeHook unregisters the viewer when the request's reader closes.
++func TestViewerFirst_CloseHookUnregisters(t *testing.T) {
++	var v viewers
++	r := &closeHook{ReadSeekCloser: &fakeReader{size: 10}, done: v.open("a")}
++	if !v.watching("a") {
++		t.Fatal("not watching after open")
++	}
++	_ = r.Close()
++	_ = r.Close()
++	if v.watching("a") {
++		t.Fatal("still watching after close")
++	}
++}
+diff --git a/server/services/web_seeder.go b/server/services/web_seeder.go
+index dc5f6c1..78d4d66 100644
+--- a/server/services/web_seeder.go
++++ b/server/services/web_seeder.go
+@@ -30,6 +30,9 @@ var sha1R = regexp.MustCompile("^[0-9a-f]{5,40}$")
+ const (
+ 	SourceTorrentPath = "source.torrent"
+ 	MaxReadaheadFlag  = "max-readahead"
++	// VaultYieldReadaheadFlag: Vault's readahead while someone else streams
++	// the same torrent (viewer first, see viewerFirstReadahead).
++	VaultYieldReadaheadFlag = "vault-yield-readahead"
+ )
+ 
+ const StreamStallTimeoutFlag = "stream-stall-timeout"
+@@ -48,6 +51,12 @@ func RegisterWebSeederFlags(f []cli.Flag) []cli.Flag {
+ 			Value:  "20MB",
+ 			EnvVar: "MAX_READAHEAD",
+ 		},
++		cli.StringFlag{
++			Name:   VaultYieldReadaheadFlag,
++			Usage:  "readahead of a Vault read (X-Role vault) while another reader streams the same torrent; 0: no yielding",
++			Value:  "16MB",
++			EnvVar: "VAULT_YIELD_READAHEAD",
++		},
+ 	)
+ }
+ 
+@@ -62,7 +71,10 @@ type WebSeeder struct {
+ 	v            *Vault
+ 	cl           *http.Client
+ 	maxReadahead int64
+-	linger       *Linger
++	// vaultYield and viewers: viewer first (viewer_first.go)
++	vaultYield int64
++	viewers    viewers
++	linger     *Linger
+ 	// storePending holds the hashes whose verdict ran out of time with their
+ 	// Pull still running; see storeVerdict.
+ 	storePending sync.Map
+@@ -353,7 +365,7 @@ func (s *WebSeeder) serveFile(w http.ResponseWriter, r *http.Request, h string,
+ 	// and no data for the piece a read waits on (see waitingReader).
+ 	ctx, cancel := context.WithCancel(r.Context())
+ 	defer cancel()
+-	tw, reader, err := s.getTorrentReader(ctx, w, h, r.Header.Get("X-Uid"), p, !download)
++	tw, reader, err := s.getTorrentReader(ctx, w, h, r.Header.Get("X-Uid"), p, !download, r.Header.Get("X-Role") == "vault")
+ 	if err == nil && reader != nil {
+ 		// The torrent stays loaded for as long as this request reads it.
+ 		defer s.tm.Hold(tw.key)()
+@@ -662,7 +674,7 @@ func samePath(filePath, requested string) bool {
+ // evicted piece the library never requested again. evictPiece now tells the
+ // library the piece is gone (refreshCompletion), and a waiting reader gets an
+ // evicted piece back (TestEvictedPieceRedownload_ReaderNeverSeesHoles).
+-func (s *WebSeeder) getTorrentReader(ctx context.Context, w http.ResponseWriter, h, uid, p string, responsive bool) (*TouchWriter, *waitingReader, error) {
++func (s *WebSeeder) getTorrentReader(ctx context.Context, w http.ResponseWriter, h, uid, p string, responsive, vaultRole bool) (*TouchWriter, *waitingReader, error) {
+ 	t, key, err := s.tm.Get(ctx, h, uid)
+ 	if err != nil {
+ 		return nil, nil, err
+@@ -675,11 +687,21 @@ func (s *WebSeeder) getTorrentReader(ctx context.Context, w http.ResponseWriter,
+ 			if responsive {
+ 				torReader.SetResponsive()
+ 			}
+-			torReader.SetReadaheadFunc(NewReadaheadFunc(s.maxReadahead))
++			// Viewer first (viewer_first.go): Vault's window shrinks while
++			// anyone else reads this torrent; a viewer counts until its
++			// reader closes.
++			var rsc io.ReadSeekCloser
++			if vaultRole {
++				torReader.SetReadaheadFunc(viewerFirstReadahead(&s.viewers, key, s.maxReadahead, s.vaultYield))
++				rsc = s.linger.Wrap(torReader, t, f)
++			} else {
++				torReader.SetReadaheadFunc(NewReadaheadFunc(s.maxReadahead))
++				rsc = &closeHook{ReadSeekCloser: s.linger.Wrap(torReader, t, f), done: s.viewers.open(key)}
++			}
+ 			// Wrapped so the request's end does not drop the pieces this
+ 			// reader was after — see linger.go.
+ 			return NewTouchWriter(w, s.tm, s.tom, h, key), &waitingReader{
+-				ReadSeekCloser: s.linger.Wrap(torReader, t, f),
++				ReadSeekCloser: rsc,
+ 				missing:        t.PieceBytesMissing,
+ 				offset:         f.Offset(),
+ 				length:         f.Length(),
+@@ -690,6 +712,21 @@ func (s *WebSeeder) getTorrentReader(ctx context.Context, w http.ResponseWriter,
+ 	return nil, nil, nil
+ }
+ 
++// closeHook runs done once when the reader closes.
++type closeHook struct {
++	io.ReadSeekCloser
++	done func()
++}
++
++func (c *closeHook) Close() error {
++	defer c.done()
++	return c.ReadSeekCloser.Close()
++}
++
++// SetVaultYieldReadahead sets Vault's window while someone else streams the
++// same torrent (VAULT_YIELD_READAHEAD; 0 turns viewer-first off).
++func (s *WebSeeder) SetVaultYieldReadahead(n int64) { s.vaultYield = n }
++
+ // availableWithoutTorrent checks if the file/directory/root is available via cache or vault,
+ // meaning no torrent download is needed.
+ func (s *WebSeeder) availableWithoutTorrent(ctx context.Context, h string, p string) (bool, error) {

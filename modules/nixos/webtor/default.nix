@@ -495,8 +495,18 @@ in
       # established, 25 half-open per torrent, 100 total, 10 dials/s,
       # high water 500; the seeder's readahead 20MB): a 4K stream got
       # ~0.7 MiB/s with a 20-piece window and idle peers.
+      # MAX_READAHEAD 1GB: ~70 s of a Blu-ray remux at its 120 Mbit/s
+      # peaks (256MB was ~17 s: a seek or a slow minute of the swarm
+      # emptied it). A priority window, not RAM: pieces land on the
+      # disk cache (dataDataset); each seek may fetch up to one window
+      # for READER_LINGER (90 s). MAX_UNVERIFIED_BYTES 512MB: anacrolix's
+      # default 64 MiB in flight is 4-8 pieces of a remux (8-16 MiB).
+      # VAULT_YIELD_READAHEAD (pkgs/webtor viewer-first patch): Vault's
+      # save of a torrent someone is watching keeps only 16MB of window.
       default = {
-        MAX_READAHEAD = "256MB";
+        MAX_READAHEAD = "1GB";
+        MAX_UNVERIFIED_BYTES = "512MB";
+        VAULT_YIELD_READAHEAD = "16MB";
         ESTABLISHED_CONNS_PER_TORRENT = "200";
         HALF_OPEN_CONNS_PER_TORRENT = "100";
         TOTAL_HALF_OPEN_CONNS = "400";

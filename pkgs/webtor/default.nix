@@ -118,10 +118,18 @@ lib.recurseIntoAttrs rec {
   # ./torrent-web-seeder-listen-port.patch: TORRENT_CLIENT_LISTEN_PORT sets
   # the peer listen port (upstream: always the library's 42069), for a port
   # a VPN forwards (../../modules/nixos/mullvad-egress/portforward.nix).
+  # ./torrent-web-seeder-viewer-first.patch: while anyone streams a torrent,
+  # Vault's own read of it (X-Role vault) gets only VAULT_YIELD_READAHEAD
+  # (16MB) of window instead of MAX_READAHEAD, so a viewer who seeks past
+  # Vault's position is not starved by the save (anacrolix serves equal
+  # readahead windows lowest piece index first).
   torrent-web-seeder = component "torrent-web-seeder" {
     subPackage = "server";
     cgo = true;
-    extra.patches = [ ./torrent-web-seeder-listen-port.patch ];
+    extra.patches = [
+      ./torrent-web-seeder-listen-port.patch
+      ./torrent-web-seeder-viewer-first.patch
+    ];
   };
   # The same, linked static like upstream's image build (CGO_LDFLAGS
   # -static on glibc), to be mounted over the all-in-one image's binary

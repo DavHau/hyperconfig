@@ -356,7 +356,7 @@ pkgs.testers.runNixOSTest {
             pid = som.succeed(f"systemctl show -p MainPID --value {u}.service").strip()
             return som.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ")
         e = env("webtor-torrent-web-seeder")
-        for kv in ["MAX_READAHEAD=256MB", "ESTABLISHED_CONNS_PER_TORRENT=200", "DIAL_RATE_LIMIT=60"]:
+        for kv in ["MAX_READAHEAD=1GB", "MAX_UNVERIFIED_BYTES=512MB", "VAULT_YIELD_READAHEAD=16MB", "ESTABLISHED_CONNS_PER_TORRENT=200", "DIAL_RATE_LIMIT=60"]:
             assert kv in e.splitlines(), kv
         for u in ["webtor-torrent-store", "webtor-magnet2torrent"]:
             assert "udp://tracker.bittor.pw:1337/announce" in env(u), u
