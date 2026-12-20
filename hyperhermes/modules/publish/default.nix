@@ -66,6 +66,27 @@
 #   - a Fetch Metadata gate (exposure): another origin (another agent's
 #     page, a public port) cannot post, fetch or open a websocket here with
 #     the visitor's login; links still work.
+#   - Wrong account (./relogin.js): the 403 server's page says "Not
+#     published, or not published for this account." and nothing else
+#     about the host (the same page for a port with an app and without,
+#     for every account), with one button, "Sign in with another passkey".
+#     It POSTs to `<prefix>/switch` on the port's own host, which takes
+#     only a POST whose Origin is that host's own (the gate above already
+#     refuses other sites' posts), drops this host's login cookie and
+#     nothing else (the issuer's session and other hosts' logins stay), and
+#     answers 303 to `<prefix>/reselect`: oauth2-proxy's /start, a fresh
+#     PKCE flow, with prompt=select_account added to the issuer redirect,
+#     so pocket-id shows the signed-in account with "Use a different
+#     account" (its logout, then the passkey picker) instead of signing
+#     the same account in again silently (prompt=login would not: pocket-id
+#     re-uses a passkey tap less than a minute old). The return path rides
+#     along as `rd`: a path on the same host or "/", checked in njs at both
+#     steps and by oauth2-proxy's own redirect check. A button, not an
+#     automatic redirect: with only the wrong passkey at hand an automatic
+#     one would loop between the issuer and this page. Abuse: another page
+#     can at most link to /reselect (a sign-in page the visitor must act
+#     on, as /start already was) and cannot post to /switch, which would
+#     only sign the visitor out of this one host anyway.
 # The session cookie is sealed with one secret for every host: one copied
 # from host A replays on host B, but it is the visitor's own login, and the
 # map still checks the account against B's owner.
@@ -202,7 +223,7 @@ let
       client-id = clientId;
       client-secret-file = "%d/client-secret";
       cookie-secret-file = "%d/cookie-secret";
-      cookie-name = if public then "__Host-hermes_serve" else "_hermes_serve";
+      cookie-name = cookieName;
       cookie-secure = lib.boolToString public;
       cookie-httponly = "true";
       cookie-samesite = "lax";
@@ -223,6 +244,7 @@ let
       insecure-oidc-allow-unverified-email = "true";
       code-challenge-method = "S256";
       skip-provider-button = "true";
+      # No `prompt` here: reselect (reloginLocations) appends its own.
     }
     // lib.optionalAttrs (!public) {
       # dex admits every account to every client (the header).
@@ -240,8 +262,34 @@ let
   '';
 
   # Nothing of the agents listens here; nginx answers 403 from its own
-  # server block, on a socket only nginx reaches.
+  # server block, on a socket only nginx reaches: a page with a button to
+  # sign in with another account (the header, "Wrong account").
   forbiddenSocket = "/run/nginx/hermes-serve-forbidden.sock";
+  cookieName = if public then "__Host-hermes_serve" else "_hermes_serve";
+  # The button's two endpoints, on every private host (spaces' too, through
+  # the readOnly option below). switch: POST from this origin only, drops
+  # the login cookie, 303 to reselect. reselect: oauth2-proxy's /start with
+  # nothing of the request but the cleaned return path, and
+  # prompt=select_account added to its redirect to the issuer.
+  switchLocation = "= ${loginPrefix}/switch";
+  reselectLocation = "= ${loginPrefix}/reselect";
+  reloginLocations = {
+    ${switchLocation}.extraConfig = ''
+      set $hermes_serve_self_origin ${scheme}://${forwardedHost};
+      set $hermes_serve_cookie_name ${cookieName};
+      js_content hermes_serve_relogin.switchAccount;
+    '';
+    ${reselectLocation}.extraConfig = ''
+      limit_except GET {
+        deny all;
+      }
+      proxy_pass http://${login}${loginPrefix}/start?rd=$hermes_serve_reselect_rd;
+      proxy_pass_request_body off;
+      proxy_set_header Content-Length "";
+      proxy_redirect "~^(${lib.escapeRegex sso.authorizationEndpoint}\?.*)$" "$1&prompt=select_account";
+      ${loginHeaders}
+    '';
+  };
 
   # The app's side of every published port, private or public.
   appLocation = backend: {
@@ -368,6 +416,14 @@ in
     cookieSecretFile = lib.mkOption {
       type = lib.types.str;
       description = "Runtime path of oauth2-proxy-serve's cookie secret: 16, 24 or 32 bytes, raw or in URL-safe base64 (oauth2-proxy decodes no other base64).";
+    };
+
+    reloginLocations = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      readOnly = true;
+      internal = true;
+      default = reloginLocations;
+      description = "nginx locations of the 403 page's \"Sign in with another passkey\" button (the header, \"Wrong account\"), for every vhost behind oauth2-proxy-serve (hyperconfig's spaces/publish.nix).";
     };
 
     legacyFrontDoorPorts = lib.mkOption {
@@ -557,6 +613,8 @@ in
           appendHttpConfig = ''
             js_import hermes_serve_cookies from ${./cookies.js};
             js_set $hermes_serve_cookie hermes_serve_cookies.appCookies;
+            js_import hermes_serve_relogin from ${./relogin.js};
+            js_set $hermes_serve_reselect_rd hermes_serve_relogin.reselectTarget;
 
             map $host $hermes_serve_port {
               "~^(?<hermes_serve_port_label>[0-9]+)\." $hermes_serve_port_label;
@@ -609,6 +667,9 @@ in
                         recommendedProxySettings = false;
                         extraConfig = loginHeaders;
                       };
+                      # The 403 page's button (the header, "Wrong account").
+                      locations.${switchLocation} = reloginLocations.${switchLocation};
+                      locations.${reselectLocation} = reloginLocations.${reselectLocation};
                       locations."= /.hermes-serve-auth".extraConfig = ''
                         internal;
                         proxy_pass http://${login}${loginPrefix}/auth;
@@ -662,8 +723,7 @@ in
               hermes-serve-forbidden = {
                 serverName = "_";
                 listen = [ { addr = "unix:${forbiddenSocket}"; } ];
-                locations."/".return = "403 'Not published, or not published for this account.\\n'";
-                extraConfig = "default_type text/plain;";
+                locations."/".extraConfig = "js_content hermes_serve_relogin.forbidden;";
               };
             }
             // lib.optionalAttrs cfg.legacyFrontDoorPorts {

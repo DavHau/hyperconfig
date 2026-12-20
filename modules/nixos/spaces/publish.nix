@@ -22,7 +22,9 @@
     - authorization: a map over "<host> <account>" (the ID token's
       preferred_username) names the backend; the space's owners (the
       `publish.accounts` option, ./registry.nix's `owners`) get the guest,
-      every other account the publish module's 403 server.
+      every other account the publish module's 403 server, whose button
+      ("Sign in with another passkey") uses the publish module's
+      `reloginLocations`, set here too.
     - what reaches the app: hyperhermes' allowlist of cookies (no login
       cookie ever reaches the space), Host 127.0.0.1:<port>, a same-origin
       Origin rewritten to http://127.0.0.1:<port>, X-Forwarded-*, Set-
@@ -56,6 +58,7 @@ let
   # ports' oauth2-proxy and nginx's 403 server.
   login = "unix:/run/oauth2-proxy-serve.sock:";
   forbidden = "unix:/run/nginx/hermes-serve-forbidden.sock";
+  relogin = config.services.hyperhermes.publish.reloginLocations;
 
   spaces = lib.filterAttrs (
     name: _: config.hyper.spaces.${name}.enable && config.hyper.spaces.${name}.publish.enable
@@ -127,6 +130,8 @@ in
             recommendedProxySettings = false;
             extraConfig = loginHeaders;
           };
+          locations."= ${loginPrefix}/switch" = relogin."= ${loginPrefix}/switch";
+          locations."= ${loginPrefix}/reselect" = relogin."= ${loginPrefix}/reselect";
           locations."= /.hermes-serve-auth".extraConfig = ''
             internal;
             proxy_pass http://${login}${loginPrefix}/auth;

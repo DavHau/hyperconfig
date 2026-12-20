@@ -18,7 +18,8 @@
 #   sso.authorizationEndpoint) and ends in bearer tokens,
 # - bob, whom the issuer signs in to every client (dex has no per-client
 #   groups), is refused at alice's dashboard (browser and app), gets the
-#   front door's 403 and the 403 of alice's private port; her public port
+#   front door's 403 and the 403 of alice's private port, whose button
+#   signs him out of that host and in again as alice; her public port
 #   needs no login,
 # - the legacy names answer 301 (dashboards and ports, 80 and 443) and 404
 #   under /.well-known/acme-challenge/; the slot's name on a port host's
@@ -376,6 +377,12 @@ pkgs.testers.runNixOSTest (
           print(client.succeed(
               "${withRoot} ${python}/bin/python3 ${../publish/serve.py} https://${portHost alicePrivate}/ "
               "bob@example.test bob-password forbidden"
+          ))
+          # bob's 403 page, its button, then alice: the page asked for
+          # (__Host- cookie cleared over HTTPS).
+          print(client.succeed(
+              "${withRoot} ${python}/bin/python3 ${../publish/relogin.py} https://${portHost alicePrivate}/q?x=1 "
+              "bob@example.test alice@example.test"
           ))
           client.succeed("curl -sf --cacert ${pebbleRoot} https://${portHost alicePublic}/ | grep -x 'backend ${toString alicePublic}'")
           # The port's old name below the front door, and the slot's name

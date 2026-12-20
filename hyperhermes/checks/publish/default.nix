@@ -13,6 +13,11 @@
 # - bob, signed in, gets 403 on alice's port; his session copied to her
 #   host does not open it; carol, in no agent's group, is refused by the
 #   login itself (dex admits everyone: the proxy's group check),
+# - the 403 page's "Sign in with another passkey": bob, signed in, takes
+#   the button, signs in as alice and lands on the page he asked for (the
+#   issuer redirect asks for prompt=select_account); the page is the same
+#   for every account and port; the button's endpoint takes same-origin
+#   POSTs only, and the return path stays a path on the host,
 # - a public port needs no login; a port under the wrong agent's name is
 #   no server,
 # - no login cookie reaches an app; apps set cookies on their own host
@@ -170,6 +175,7 @@ pkgs.testers.runNixOSTest (
 
     testScript = ''
       import json
+      import urllib.parse
 
       skill_dirs = ${builtins.toJSON nodes.machine.services.hyperhermes.agents.alice.skillDirs}
       dan_skill_dirs = ${builtins.toJSON nodes.machine.services.hyperhermes.agents.dan.skillDirs}
@@ -238,6 +244,64 @@ pkgs.testers.runNixOSTest (
           code, body = curl("${urlOf bobPrivate "bob"}/", f"-H 'Cookie: _hermes_serve={session}'")
           assert code == "403" and "Not published" in body, (code, body)
           serve("${urlOf alicePrivate "alice"}/", "carol", "refused")
+
+      with subtest("wrong account: the 403 page's button signs in with another"):
+          out = machine.succeed("${python}/bin/python3 ${./relogin.py} '${urlOf alicePrivate "alice"}/deep/page?q=1' bob@${domain} alice@${domain}")
+          print(out)
+          assert out.strip().endswith("ok"), out
+
+      with subtest("the 403 page tells nothing about the host"):
+          # bob on a port with an app, on one without, alice on bob's port:
+          # the same page, byte for byte, but for the path in the button.
+          pages = [curl(u, f"-H 'Cookie: _hermes_serve={c}'") for u, c in (
+              ("${urlOf alicePrivate "alice"}/x", bob["_hermes_serve"]),
+              ("${urlOf (alicePrivate + 7) "alice"}/x", bob["_hermes_serve"]),
+              ("${urlOf bobPrivate "bob"}/x", session))]
+          assert all(code == "403" for code, _ in pages), pages
+          assert len({body for _, body in pages}) == 1, pages
+          assert "Sign in with another passkey" in pages[0][1] and "alice" not in pages[0][1] and "bob" not in pages[0][1], pages[0]
+          hdrs = machine.succeed(f"curl -s -D - -o /dev/null -H 'Cookie: _hermes_serve={bob['_hermes_serve']}' ${urlOf alicePrivate "alice"}/x").lower()
+          assert "content-type: text/html" in hdrs and "cache-control: no-store" in hdrs and "frame-ancestors 'none'" in hdrs, hdrs
+          # The request path is escaped into the form, never markup.
+          code, body = curl("${urlOf alicePrivate "alice"}/%22%3E%3Cscript%3E", f"-H 'Cookie: _hermes_serve={bob['_hermes_serve']}'")
+          assert code == "403" and "<script>" not in body, body
+
+      with subtest("switch: same-origin POST only; the return path stays on the host"):
+          own = "${urlOf alicePrivate "alice"}"
+          sw = own + "/.hermes-serve-login/switch"
+          cookie = f"-H 'Cookie: _hermes_serve={bob['_hermes_serve']}'"
+          post = lambda url, *h: location(url, "-X POST", cookie, *[f"-H '{x}'" for x in h])
+          # GET (a link, an image) does nothing.
+          assert curl(sw + "?rd=/", cookie)[0] == "405"
+          hdrs = machine.succeed(f"curl -s -D - -o /dev/null {cookie} '{sw}?rd=/'")
+          assert "set-cookie" not in hdrs.lower(), hdrs
+          # No Origin, another port host's (same site), another site's.
+          assert post(sw + "?rd=/")[0] == "403"
+          assert post(sw + "?rd=/", "Origin: ${urlOf alicePrivate2 "alice"}")[0] == "403"
+          assert post(sw + "?rd=/", "Origin: ${urlOf alicePublic "alice"}", "Sec-Fetch-Site: same-site", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Dest: document")[0] == "403"
+          assert post(sw + "?rd=/", "Origin: https://evil.example", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Dest: document")[0] == "403"
+          # Return paths: only a path on this host survives.
+          for rd, kept in (("%2Fa%2Fb%3Fc%3D1", "/a/b?c=1"),
+                           ("https%3A%2F%2Fevil.example%2F", "/"),
+                           ("%2F%2Fevil.example%2F", "/"),
+                           ("%2F%5Cevil.example", "/"),
+                           ("%2F%09%2Fevil.example", "/"),
+                           ("%2F.hermes-serve-login%2Fsign_out", "/"),
+                           ("%2F%252Ehermes-serve-login%252Fsign_out", "/"),
+                           ("%2F.HERMES-SERVE-LOGIN%2Fsign_out", "/"),
+                           ("javascript%3Aalert(1)", "/"),
+                           ("%E0%A4%A", "/"),
+                           ("", "/")):
+              code, loc = post(sw + "?rd=" + rd, f"Origin: {own}")
+              want = own + "/.hermes-serve-login/reselect?rd=" + urllib.parse.quote(kept, safe="")
+              assert code == "303" and loc == want, (rd, code, loc, want)
+          # reselect checks again (a link straight to it), and so does oauth2-proxy.
+          for rd in ("https%3A%2F%2Fevil.example%2F", "%2F%2Fevil.example", "%2F%5Cevil.example"):
+              code, loc = location(own + "/.hermes-serve-login/reselect?rd=" + rd)
+              assert code == "302" and "prompt=select_account" in loc and "evil" not in urllib.parse.unquote(urllib.parse.unquote(loc)), (rd, code, loc)
+          assert location(own + "/.hermes-serve-login/reselect?rd=%2F", "-X POST")[0] == "403"
+          # bob is still signed in on alice's other port (only this host's login went).
+          assert curl("${urlOf alicePrivate2 "alice"}/", f"-H 'Cookie: _hermes_serve={bob['_hermes_serve']}'")[0] == "403"
 
       with subtest("public port without login; wrong agent's name is no server"):
           code, body = curl("${urlOf alicePublic "alice"}/pub")
