@@ -38,6 +38,15 @@
 # on that next run; recovering it is up to its own Restart=, and it shows
 # in `systemctl --failed`).
 #
+# FAILOVER_PORT_UNITS (space-separated): those of RESTART_UNITS that the
+# tunnel's port forwarder (./portforward.sh) restarts when its forwarded
+# port changes. A move onto a relay (another relay, or back from the
+# fallback) leaves them to it: a new server hands out a new port, and a
+# restart here would come before the port forwarder knew it, so the unit
+# would start on the old port and be restarted again a minute later (a
+# Webtor stream cut twice per switch). Only a move onto the fallback
+# restarts them here (no port forwarding there).
+#
 # Fallback (FAILOVER_TABLE set: the tunnel has `fallback`, ./egress.nix):
 # when no relay of the list answered in a run, the tunnel's default
 # routes are deleted from its table FAILOVER_TABLE, so its users' lookups
@@ -47,7 +56,8 @@
 # after networkd put the routes back. The peer keeps cycling through the
 # list (its handshakes go over the uplink, not through the table): the
 # first run that sees one answer puts the routes back and clears the
-# mark. Both directions restart RESTART_UNITS (the exit changed).
+# mark. Both directions restart RESTART_UNITS (the exit changed; back on
+# a relay without FAILOVER_PORT_UNITS, below).
 mode=$1
 iface=$2
 restart_units=$3
@@ -72,6 +82,7 @@ max_age=${FAILOVER_MAX_AGE:-300}
 restore_wait=${FAILOVER_RESTORE_WAIT:-30}
 table=${FAILOVER_TABLE:-}
 fallback_name=${FAILOVER_FALLBACK:-the fallback tunnel}
+port_units=" ${FAILOVER_PORT_UNITS:-} "
 fallback_mark="$state/fallback"
 
 # The tunnel's default routes out of its table: its users go on to the
@@ -101,15 +112,21 @@ fallback_off() {
 
 in_fallback() { [ -n "$table" ] && [ -e "$fallback_mark" ]; }
 
+# RESTART_UNITS without FAILOVER_PORT_UNITS: what a move onto a relay
+# restarts (the port forwarder restarts the rest on its new port)
+relay_units() {
+  local u
+  for u in $restart_units; do
+    [[ $port_units == *" $u "* ]] || echo "$u"
+  done
+}
+
 # A relay answers: if the users were on the fallback, bring them back and
 # restart the units (their exit changed).
 leave_fallback() {
   if in_fallback; then
     fallback_off
-    if [ -n "$restart_units" ]; then
-      # shellcheck disable=SC2086 # word splitting intended: one unit per word
-      write_pending $restart_units
-    fi
+    add_pending < <(relay_units)
   fi
 }
 
@@ -176,6 +193,27 @@ write_pending() {
     printf '%s\n' "$@" >"$pending.tmp"
     mv "$pending.tmp" "$pending"
   fi
+}
+
+# Adds the units on stdin (one per line) to the marker; an earlier run's
+# restart that failed stays pending. The marker keeps RESTART_UNITS' order
+# (the resolver first), the pending ones not listed there at the end.
+add_pending() {
+  local old=() new=" " units=() u
+  [ ! -s "$pending" ] || mapfile -t old <"$pending"
+  while read -r u; do
+    new+="$u "
+  done
+  for u in $restart_units; do
+    if [[ $new == *" $u "* || " ${old[*]} " == *" $u "* ]]; then
+      units+=("$u")
+    fi
+  done
+  for u in "${old[@]}"; do
+    [ -n "$u" ] || continue
+    [[ " $restart_units " == *" $u "* ]] || units+=("$u")
+  done
+  write_pending "${units[@]}"
 }
 
 restart_after_exit_change() {
@@ -343,10 +381,10 @@ fi
 
 echo "no recent handshake with ${current:-any peer}; trying ${#order[@]} relays (${#stale[@]} recently dead for this key, ${#shared[@]} in use by another tunnel, tried last)"
 # On the fallback the users' exit changes only when a relay answers
-# (leave_fallback marks the restarts then).
-if [ -n "$restart_units" ] && ! in_fallback; then
-  # shellcheck disable=SC2086 # word splitting intended: one unit per word
-  write_pending $restart_units
+# (leave_fallback marks the restarts then). A unit already pending (an
+# earlier run's restart that failed) stays pending.
+if ! in_fallback; then
+  add_pending < <(relay_units)
 fi
 
 # Restart only once the new relay answers: a unit restarted into a dead

@@ -54,7 +54,9 @@
 # dead path's upstream marked down for minutes) and the units in
 # `restartOnExitChange`: software that learned its network from the old
 # exit and does not recover by itself (a DHT crawler's emptied routing
-# table). A restart that fails, or a run killed mid-way, leaves the units
+# table); those also in `portForward.restartUnits` are left to the port
+# forwarder, which restarts them once on the new server's port. A
+# restart that fails, or a run killed mid-way, leaves the units
 # not yet restarted in the marker, and the next run restarts those.
 #
 # `fallback` (a tunnel's last resort, e.g. ProtonVPN -> the Mullvad
@@ -65,7 +67,9 @@
 # route. The failover removes those routes when no relay of the list
 # answered in a run (and keeps them out after networkd restores them:
 # failover-restore and every check run), and puts them back once one
-# answers; both directions restart the resolver and restartOnExitChange.
+# answers; both directions restart the resolver and restartOnExitChange
+# (back onto a relay of a port-forwarding tunnel, the port forwarder
+# restarts its own restartUnits on the new port instead).
 # The kill switch lets the users out through either tunnel's interface
 # (and to either tunnel's relays for the handshakes), never the uplink;
 # their resolver gets the fallback's in-tunnel resolver as a second
@@ -387,10 +391,16 @@ let
         StateDirectory = unit "failover";
         # ./failover.sh's fallback: this table loses its default routes
         # while no relay answers
-        Environment = lib.optionals (fb != null) [
-          "FAILOVER_TABLE=${toString table}"
-          "FAILOVER_FALLBACK=${fb.interface}"
-        ];
+        Environment =
+          lib.optionals (fb != null) [
+            "FAILOVER_TABLE=${toString table}"
+            "FAILOVER_FALLBACK=${fb.interface}"
+          ]
+          # restarted by the port forwarder on its new port instead, when
+          # the tunnel moves onto a relay (./failover.sh)
+          ++ lib.optional (t.portForward.enable && t.portForward.restartUnits != [ ]) "FAILOVER_PORT_UNITS=${
+            lib.concatMapStringsSep " " (u: "${u}.service") t.portForward.restartUnits
+          }";
       };
     in
     {

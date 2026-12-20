@@ -334,6 +334,9 @@ pkgs.testers.runNixOSTest {
             address = "127.0.0.154";
             user = "protonvpn";
           };
+          # som's shape (Webtor): restarted on an exit change and on a new
+          # port; a move between servers leaves it to the port forwarder
+          restartOnExitChange = [ "seeder" ];
           portForward = {
             enable = true;
             gateway = "10.2.0.1";
@@ -447,6 +450,15 @@ pkgs.testers.runNixOSTest {
         pf_round()
         assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == inv
 
+    with subtest("rekey: the kernel's own handshake after 120 s passes the gates"):
+        # (som 2026-12-20: suspected, not the cause; kept as a guard) the
+        # first handshake came from `wg set`/networkd, the rekey from the
+        # kernel on its own; both must get through, and data with them
+        hs0 = int(client.succeed("wg show wg-proton latest-handshakes | cut -f2").strip())
+        client.wait_until_succeeds(f"runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ >/dev/null; [ $(wg show wg-proton latest-handshakes | cut -f2) -gt {hs0} ]", timeout=240)
+        client.succeed("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.2.0.2")
+        pf_round()
+
     with subtest("a new port moves the gate and the seeder"):
         proton.succeed("echo 41000 > /tmp/natpmp-port")
         pf_round()
@@ -491,8 +503,12 @@ pkgs.testers.runNixOSTest {
         # proton stops answering this device (as US-UT#43 did)
         proton.succeed("wg set wg0 peer ${clientPub} remove")
         inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
         failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=10)
         client.succeed("wg show wg-proton endpoints | grep -qF '${proton2Endpoint}'")
+        # the seeder is the port forwarder's to restart (once, on the new
+        # port), not the failover's (it would start on the old port)
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == seeder_inv
         client.succeed("grep -qxF '${proton2Pub}' /var/lib/mullvad-egress-proton-failover/relay")
         client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
         # the tunnel's own resolver restarted (it marked the dead path down)
@@ -501,6 +517,7 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds("runuser -u torrent -- dig +short +time=3 +tries=1 @127.0.0.154 ${marker} | grep -qx 203.0.113.52", timeout=30)
         pf_round()
         assert client.succeed("cat ${portFile}").strip() == "43000"
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() != seeder_inv
         client.wait_until_succeeds("ss -ltn | grep -q ':43000 '", timeout=30)
         proton2.wait_until_succeeds("echo | nc -w 3 10.2.0.2 43000 | grep -qx seeder", timeout=30)
         client.fail("nft list set inet mullvad-egress-proton-inbound forwarded | grep -q 42000")
@@ -508,8 +525,11 @@ pkgs.testers.runNixOSTest {
     with subtest("fallback: no server answers, the users leave through Mullvad, never the uplink"):
         proton2.succeed("wg set wg0 peer ${clientPub} remove")
         inv = client.succeed("systemctl show -p InvocationID --value mullvad-egress-proton-dns.service").strip()
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
         log = failover(FAILOVER_MAX_AGE=1, FAILOVER_WAIT=5)
         assert "moved to wg-mv-crawler" in log, log
+        # onto the fallback (no port forwarding): the failover restarts it
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() != seeder_inv
         client.succeed("test -e /var/lib/mullvad-egress-proton-failover/fallback")
         client.fail("ip route show table 51832 | grep -q default")
         assert exit_of() == "mullvad 10.64.0.3", exit_of()
@@ -549,8 +569,10 @@ pkgs.testers.runNixOSTest {
     with subtest("back: a Proton server answers again, the users return and get a port"):
         proton.succeed("wg set wg0 peer ${clientPub} allowed-ips 10.2.0.2/32")
         # the next run finds it (whichever peer the last run left)
+        seeder_inv = client.succeed("systemctl show -p InvocationID --value seeder.service").strip()
         log = failover(FAILOVER_WAIT=10)
         assert "back on it" in log, log
+        assert client.succeed("systemctl show -p InvocationID --value seeder.service").strip() == seeder_inv
         client.fail("test -e /var/lib/mullvad-egress-proton-failover/fallback")
         client.succeed("ip route show table 51832 | grep -q 'default dev wg-proton'")
         client.wait_until_succeeds("runuser -u torrent -- curl -sS --max-time 3 http://203.0.113.10/ | grep -qx 10.2.0.2", timeout=30)

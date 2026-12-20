@@ -9,27 +9,31 @@
 # - default (wg-mullvad, table 51830, generator mullvad-egress): the
 #   agents, SearXNG and the rest of hyper.mullvadEgress.users.
 # - crawler (wg-mv-crawler, table 51831, generator mullvad-egress-crawler):
-#   the high packet-rate users that follow `crawler` (bitmagnet, tribler,
-#   webtor), so a key Mullvad refuses for their rate cuts only them. Same
-#   relays with the failover order rotated by one, so the two tunnels
-#   don't start on the same relay. Their DNS still goes through the
-#   default tunnel's resolver (./dns.nix: one unbound, egress over
-#   wg-mullvad); crawler users lose DNS when the default tunnel is down,
-#   but never leak (the kill switch holds per tunnel).
+#   the high packet-rate users that follow `crawler` (bitmagnet; the
+#   other BitTorrent clients follow `torrent`, Proton below), so a key
+#   Mullvad refuses for their rate cuts only them. Same relays with the
+#   failover order rotated by one, so the two tunnels don't start on the
+#   same relay. Their DNS still goes through the default tunnel's
+#   resolver (./dns.nix: one unbound, egress over wg-mullvad); crawler
+#   users lose DNS when the default tunnel is down, but never leak (the
+#   kill switch holds per tunnel).
 # ProtonVPN (wg-proton, table 51832, generator protonvpn-wg): P2P servers
 # with NAT-PMP port forwarding, for the BitTorrent clients (`torrent` =
-# "proton": bitmagnet, tribler, webtor, jackett; each module's `tunnel`
-# overrides it). One device key, valid on every Proton server (measured
-# 2026-12-20: the same key handshook and got a NAT-PMP mapping on all 40
-# P2P servers in SE/E Asia). The servers are pinned in
-# ./proton-servers.json, in failover order (measured from som; refreshed
-# by ./proton-servers.py, from gluetun's server list: Proton's own API
-# needs a signed-in session). The failover (./failover.sh) moves the peer
-# on when the server stops answering; while none answers, the tunnel's
-# users fall back to the Mullvad crawler tunnel (`fallback`: still a VPN,
-# never the uplink; no inbound port there) and come back once a Proton
-# server answers. Its own resolver (127.0.0.154 -> 10.2.0.1 in the
-# tunnel, Mullvad's 10.64.0.1 while on the fallback) and port forwarder
+# "proton": tribler, webtor, jackett; each module's `tunnel` overrides
+# it). Not bitmagnet's DHT crawl: its rate got som's address blocked by
+# each Proton server within minutes (../bitmagnet). One device key, valid
+# on every Proton server (measured 2026-12-20: the same key handshook and
+# got a NAT-PMP mapping on all 40 P2P servers in SE/E Asia). The servers
+# are pinned in ./proton-servers.json, in failover order (measured from
+# som; refreshed by ./proton-servers.py, from gluetun's server list:
+# Proton's own API needs a signed-in session). The failover
+# (./failover.sh) moves the peer on when the server stops answering; while
+# none answers, the tunnel's users fall back to the Mullvad crawler tunnel
+# (`fallback`: still a VPN, never the uplink; no inbound port there;
+# shared with bitmagnet's crawl, so a crawler key Mullvad refuses leaves
+# them without internet, never leaking) and come back once a Proton server
+# answers. Its own resolver (127.0.0.154 -> 10.2.0.1 in the tunnel,
+# Mullvad's 10.64.0.1 while on the fallback) and port forwarder
 # (./portforward.nix: one port, TCP and UDP alike, which Webtor's
 # torrent-web-seeder listens on; a new server = a new port, Webtor
 # restarts on it) run as `protonvpn`.
@@ -37,8 +41,8 @@
 # same for UDP and TCP, forwarded unchanged and stable while renewed;
 # further TCP mappings get other public ports (public != private), a
 # second UDP mapping is refused ("out of resources"): one UDP-capable port.
-# So only Webtor gets inbound peers; bitmagnet (DHT crawler) and tribler
-# share the tunnel's exit but take no inbound connections (outbound only).
+# So only Webtor gets inbound peers; tribler shares the tunnel's exit but
+# takes no inbound connections (outbound only).
 { config, lib, ... }:
 let
   # Not generated: a key is only useful once Mullvad knows it, so

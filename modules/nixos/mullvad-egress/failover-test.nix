@@ -219,6 +219,46 @@ pkgs.runCommand "mullvad-egress-failover-test"
     ! grep -q "route" "$FAKE_WG/log" || { echo "FAIL: touched routes on a live relay"; cat "$FAKE_WG/log"; exit 1; }
     echo "ok: live relay, nothing touched"
 
+    # FAILOVER_PORT_UNITS (a port-forwarding tunnel, u2 = Webtor): a move
+    # onto another relay restarts u1 only (u2 follows its new port via the
+    # port forwarder, once); onto the fallback both; back from it u1 only;
+    # a u2 restart left pending by an earlier run stays pending.
+    export FAILOVER_TABLE=51832 FAILOVER_FALLBACK=wg-mv FAILOVER_PORT_UNITS=u2.service
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    echo "wg0 $B" >"$FAKE_WG/alive"
+    run check
+    expect_sets "b:1" "port units: next relay answers"
+    grep -q "systemctl try-restart -- u1.service" "$FAKE_WG/log"
+    ! grep -q "try-restart -- u2.service" "$FAKE_WG/log" || { echo "FAIL: port unit restarted on a relay switch"; cat "$FAKE_WG/log"; exit 1; }
+    [ ! -e "$RUNTIME_DIRECTORY/restart-pending" ]
+    echo "ok: relay switch leaves the port unit to the port forwarder"
+
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    printf '%s\n' u2.service >"$RUNTIME_DIRECTORY/restart-pending"
+    echo "wg0 $B" >"$FAKE_WG/alive"
+    run check
+    [ "$(grep -o 'try-restart -- u[12].service' "$FAKE_WG/log" | paste -sd' ')" = "try-restart -- u1.service try-restart -- u2.service" ] ||
+      { echo "FAIL: pending restarts out of RESTART_UNITS order"; cat "$FAKE_WG/log"; exit 1; }
+    echo "ok: a pending port-unit restart is kept, in RESTART_UNITS order"
+
+    reset
+    echo "$A 0 a:1" >"$FAKE_WG/wg0/peers"
+    run check
+    [ -e "$STATE_DIRECTORY/fallback" ]
+    grep -q "try-restart -- u1.service" "$FAKE_WG/log"
+    grep -q "try-restart -- u2.service" "$FAKE_WG/log"
+    echo "ok: onto the fallback restarts the port unit too"
+    : >"$FAKE_WG/log"
+    echo "wg0 $A" >"$FAKE_WG/alive"
+    run check
+    [ ! -e "$STATE_DIRECTORY/fallback" ]
+    grep -q "try-restart -- u1.service" "$FAKE_WG/log"
+    ! grep -q "try-restart -- u2.service" "$FAKE_WG/log" || { echo "FAIL: port unit restarted back from the fallback"; cat "$FAKE_WG/log"; exit 1; }
+    echo "ok: back from the fallback leaves the port unit to the port forwarder"
+    unset FAILOVER_PORT_UNITS
+
     # Without FAILOVER_TABLE nothing touches routes (Mullvad tunnels).
     unset FAILOVER_TABLE FAILOVER_FALLBACK
     reset
