@@ -66,13 +66,19 @@ let
   # Torznab stub on bitmagnet's port: logs each query's parameters to
   # /tmp/torznab-queries, answers with E01, E02, E05, the season pack and
   # S02E02 (single-episode torrents of one season, as Jackett's sites
-  # return them for an episode request)
+  # return them for an episode request); an id query with ep= gets no
+  # season pack, as bitmagnet answers it: the pack comes only from the
+  # season-only twin, for the provisioned row with its caps NULL like som's
   torznabStub = pkgs.writeText "torznab-stub.py" ''
     import http.server, urllib.parse
     ITEMS = [("S01E01", "1"), ("S01E05", "5"), ("S01E02", "2"), ("Season 1", "f"), ("S02E02", "c")]
-    def feed():
+    def feed(q):
+        p = urllib.parse.parse_qs(q)
+        strict = "imdbid" in p and "ep" in p
         out = ['<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>']
         for n, (tag, h) in enumerate(ITEMS):
+            if strict and tag.startswith("Season"):
+                continue
             out.append(f'<item><title>Nathan for You {tag} 1080p WEB-DL</title><size>1500000000</size>'
                        f'<torznab:attr name="seeders" value="{200 - n}"/>'
                        f'<torznab:attr name="infohash" value="{h * 40}"/></item>')
@@ -122,7 +128,7 @@ let
             q = urllib.parse.urlparse(self.path).query
             with open("/tmp/torznab-queries", "a") as f:
                 f.write(q + "\n")
-            b = feed()
+            b = feed(q)
             self.send_response(200)
             self.send_header("Content-Type", "application/rss+xml")
             self.send_header("Content-Length", str(len(b)))
@@ -591,6 +597,15 @@ pkgs.testers.runNixOSTest {
             assert c.get("s") == 1 and c.get("e") == 2 and "idx" not in c, (s["title"], c)
         q = som.succeed("cat /tmp/torznab-queries")
         assert "season=1" in q and "ep=2" in q, q
+        # the pack came from the season-only twin of the id query (the
+        # stub, like bitmagnet, leaves it out with ep=): bitmagnet's row
+        # is provisioned with caps NULL, as on som (the log also holds the
+        # vault subtest's lists, which run the same path; the pack in the
+        # list above is the proof that stands alone)
+        caps = som.succeed("echo \"SELECT caps IS NULL FROM torznab_indexer WHERE name = 'bitmagnet'\" | runuser -u webtor -- psql -h /run/postgresql -d webtor -tA").strip()
+        assert caps == "t", caps
+        twins = [l for l in q.splitlines() if "imdbid=2297757" in l and "season=1" in l and "ep=" not in l]
+        assert twins, q
 
     with subtest("resolve: links signed with the clan var's SESSION_SECRET"):
         assert code(f"{ph} '{pub}{held}'") == "400"

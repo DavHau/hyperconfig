@@ -700,10 +700,10 @@ index 0000000..e1f11c1
 +}
 diff --git a/services/stremio/pack_files_test.go b/services/stremio/pack_files_test.go
 new file mode 100644
-index 0000000..f092fa9
+index 0000000..fdbc037
 --- /dev/null
 +++ b/services/stremio/pack_files_test.go
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,405 @@
 +package stremio
 +
 +import (
@@ -970,11 +970,22 @@ index 0000000..f092fa9
 +// the series listed either: bitmagnet's tvsearch with ep= keeps no
 +// season-only torrent. The season twin finds the pack, its file list puts
 +// it on the episodes it holds (S02E04-E14, numbered E30-E40), with the
-+// episode's file for /stremio/resolve.
++// episode's file for /stremio/resolve. It runs with bitmagnet's advertised
++// caps and with a nil snapshot: som's row was provisioned by URL alone and
++// its caps stay NULL, the id query goes out regardless, and the twin was
++// skipped for it (the deployed fix listed nothing live).
 +func TestTorznabStreamListsSeasonPacks(t *testing.T) {
++	for name, caps := range map[string]*models.TorznabCaps{
++		"advertised caps": {TVParams: []string{"q", "imdbid", "tmdbid", "season", "ep"}},
++		"nil caps (som's provisioned row)": nil,
++	} {
++		t.Run(name, func(t *testing.T) { testListsSeasonPacks(t, caps) })
++	}
++}
++
++func testListsSeasonPacks(t *testing.T, caps *models.TorznabCaps) {
 +	srv := httptest.NewServer(http.HandlerFunc(bitmagnetFeed))
 +	defer srv.Close()
-+	caps := &models.TorznabCaps{TVParams: []string{"q", "imdbid", "tmdbid", "season", "ep"}}
 +	titles := &fakeTitles{title: &tn.Title{Name: "Master Eder and His Pumuckl", Year: "1982", EpisodeNames: pumucklNames}}
 +	packs := &fakePacks{complete: true, files: map[string][]packFile{
 +		"9d4ee4c5584247fd652dab562c1c889818c52e3b": pack1,
@@ -1099,7 +1110,7 @@ index 0000000..f092fa9
 +	return nil, false, nil
 +}
 diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
-index eb90505..39d7db4 100644
+index eb90505..5fbb3dc 100644
 --- a/services/stremio/torznab_stream.go
 +++ b/services/stremio/torznab_stream.go
 @@ -5,6 +5,7 @@ import (
@@ -1126,20 +1137,18 @@ index eb90505..39d7db4 100644
  }
  
  // trackerNameStore persists the display name an indexer's own results carry.
-@@ -202,11 +212,21 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -202,11 +212,19 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
  
  	if q := s.buildIDQuery(contentType, imdbID, season, episode); q != nil {
  		q.Cats = cats
 +		// an indexer honouring ep strictly answers no season pack for an
 +		// episode: the same query without ep runs beside it, its packs
-+		// join (seasonQuery)
-+		// (only where the caps say ids: a nil caps snapshot may be a
-+		// text-search feed, which returns packs for the episode already)
-+		pq := tn.Query{}
-+		if s.indexer.Caps.SupportsTVIMDB() {
-+			pq = *q
-+		}
-+		packs := s.seasonPacksAsync(ctx, ep, pq)
++		// join (seasonQuery). Whenever the id query goes out, the twin
++		// does too, also for a nil caps snapshot: a row provisioned by URL
++		// alone (som's bitmagnet) keeps caps NULL, is asked by id all the
++		// same, and gated on SupportsTVIMDB its packs never came (live
++		// 2026-12-21: 0 streams for every Pumuckl 1982 episode)
++		packs := s.seasonPacksAsync(ctx, ep, *q)
  		r, err := s.cl.Search(ctx, ep, *q)
  		if err != nil {
  			lastErr = err
@@ -1149,7 +1158,7 @@ index eb90505..39d7db4 100644
  	}
  
  	// byTitle: the results came from the title query, so they are only as
-@@ -218,11 +238,19 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -218,11 +236,19 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
  			q.Cats = cats
  			// the other names of the work load while the site searches
  			aliases := s.aliasesAsync(ctx, imdbID)
@@ -1170,7 +1179,7 @@ index eb90505..39d7db4 100644
  			if len(results) > 0 {
  				byTitle = s.titleWork(ctx, contentType, imdbID, season, <-aliases)
  			}
-@@ -250,18 +278,110 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+@@ -250,18 +276,110 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
  			return &StreamsResponse{Streams: []StreamItem{}}, nil
  		}
  	}
@@ -1282,7 +1291,7 @@ index eb90505..39d7db4 100644
  }
  
  // resolutionCaps is how many results of each resolution bucket a query
-@@ -752,7 +872,7 @@ func parseContentID(contentID string) (string, *int, *int) {
+@@ -752,7 +870,7 @@ func parseContentID(contentID string) (string, *int, *int) {
  // last answer served (SetFullWait).
  //
  // discover: Discover's caps (SetDiscover).
@@ -1291,7 +1300,7 @@ index eb90505..39d7db4 100644
  	indexers, err := models.GetUserTorznabIndexers(ctx, db, userID)
  	if err != nil {
  		return nil, errors.Wrap(err, "failed to get user torznab indexers")
-@@ -760,7 +880,7 @@ func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.C
+@@ -760,7 +878,7 @@ func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.C
  	names := pgTrackerNames{db: db}
  	services := make([]StreamsService, 0, len(indexers))
  	for _, indexer := range indexers {
