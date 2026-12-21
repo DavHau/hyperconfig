@@ -872,7 +872,7 @@ in
                 lib.count (u: fwd.portFor u == fwd.portFor user) (
                   lib.filter fwd.enabledFor (lib.attrNames cfg.agents)
                 ) == 1;
-              message = "services.hyperhermes: the ${name} port of ${user} (${toString (fwd.portFor user)}) collides with another agent's in its 1000-port window; widen the window in lib/core.nix.";
+              message = "services.hyperhermes: the ${name} port of ${user} (${toString (fwd.portFor user)}) collides with another agent's in its 1000-port window; give the new name an entry in portHashSalt in lib/core.nix.";
             }
             {
               # The forward lands on the backend's loopback bind. A

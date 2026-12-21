@@ -164,6 +164,10 @@ let
       uid = 1123;
       profile = "guest";
     };
+    amunsen = {
+      uid = 1126;
+      profile = "guest";
+    };
 
     # Dave's Zulip bot (./davhau-bot.nix): acts on other people's chat.
     davhau-bot = {

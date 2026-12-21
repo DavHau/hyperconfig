@@ -340,7 +340,7 @@ in
         sshKeys = config.services.hyperhermes.agents.daniel.sshKeys;
       };
 
-      # wolfgang, anke: no ssh keys, each uses the dashboard.
+      # wolfgang, anke, amunsen: no ssh keys, each uses the dashboard.
       wolfgang = {
         description = "wolfgang - Wolfgang's hermes agent, no vault access";
         # None: Wolfgang uses the dashboard.
@@ -349,6 +349,11 @@ in
       anke = {
         description = "anke - Anke's hermes agent, no vault access";
         # None: Anke uses the dashboard.
+        sshKeys = [ ];
+      };
+      amunsen = {
+        description = "amunsen - Amunsen's hermes agent, no vault access";
+        # None: Amunsen uses the dashboard.
         sshKeys = [ ];
       };
 

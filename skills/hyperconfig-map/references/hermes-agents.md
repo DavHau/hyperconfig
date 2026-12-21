@@ -31,6 +31,10 @@ it, open only the one entry you copy from.
    into `deniedUsers` (som asserts it) + by hand on bam:
    `setfacl -m u:<uid>:--- /vault`.
 
+If som's eval fails with "the dashboard port of <n> ... collides", the
+name's hash hits another agent's port: add `<n> = "#1";` to
+`portHashSalt` in `hyperhermes/lib/core.nix` (moves only that agent).
+
 Then generate only its generators (`hermes-agent-ssh-<n>`,
 `teamclaude-hermes-<n>`, `oidc-client-hermes-<n>`, `mailgate-imap-<n>`):
 list with `nix eval --json .#nixosConfigurations.som.config.clan.core.vars.generators --apply 'g: builtins.filter (n: builtins.match ".*<n>.*" n != null) (builtins.attrNames g)'`.

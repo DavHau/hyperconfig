@@ -46,7 +46,20 @@ rec {
 
   # A u32 identity from the USERNAME, so the public port is known at eval
   # time without a pinned uid.
-  identityHash = user: lib.fromHexString (builtins.substring 0 8 (builtins.hashString "sha256" user));
+  identityHash =
+    user:
+    lib.fromHexString (
+      builtins.substring 0 8 (builtins.hashString "sha256" (user + (portHashSalt.${user} or "")))
+    );
+
+  # A name whose hash lands on another agent's port in the 1000-port
+  # windows (the core options assert none does) gets a fixed suffix here,
+  # hashed with it. This moves only that agent's ports; widening the
+  # windows would move every agent's. Never change or drop an entry: it
+  # moves that agent's ports on deployed hosts.
+  portHashSalt = {
+    amunsen = "#1"; # "amunsen" alone collides with "j"
+  };
 
   # Root-held 127.0.0.1 port of a user's dashboard. Clients (nginx, the
   # owner) dial it; a per-connection owner-checking forward bridges it to

@@ -46,6 +46,7 @@
     janine = "janine";
     wolfgang = "wolfgang";
     anke = "anke";
+    amunsen = "amunsen";
     wiwo = "wiwo";
     voice = "dave";
     davhau-bot = "dave";
