@@ -332,6 +332,7 @@ in {
                   # Torrent services only (webtor, bitmagnet, tribler, jackett,
                   # subtitles: the lan-front group every account gets); no `hermes`.
                   philon = { displayName = "Philon"; };
+                  hsjobeki = { displayName = "Hsjobeki"; };
                   amunsen = { displayName = "Amunsen"; };
                   # The coding agent's account for end-to-end login tests
                   # (`pocket-id-enroll agent` on edi gives it a one-time
