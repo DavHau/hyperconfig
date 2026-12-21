@@ -279,6 +279,9 @@
         # Offline: a long wait on a silent process blocks until exit/output
         # where no completion notice reaches the caller (subagents).
         process-wait-silent = import ./checks/process-wait-silent { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a filename search for a bare word finds names containing
+        # it; a regex-looking pattern gets a glob hint.
+        search-files-fallback = import ./checks/search-files-fallback { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

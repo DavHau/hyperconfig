@@ -1,0 +1,157 @@
+hermes v1.0.8: a filename search for a bare word that matches nothing retries it
+as a substring; a regex-looking pattern that matches nothing gets a hint.
+
+Symptom (tool-health 2026-12-15 and 2026-12-22): search_files
+target="files" takes a glob, and a bare name matches only a whole file
+name (rg wraps it as *name, suffix only). Models pass a word from the
+name or a regex and get total_count 0 with nothing to act on: one agent
+had 1,184 zero results in a week out of 2,437 file searches, 498 of them
+bare words and 422 regexes, about half followed by another search.
+
+Fix: in _dispatch_search, a zero, error-free result for a pattern with
+no glob metacharacters and no "/" is retried once as *pattern*; if that
+finds something, it is returned with a warning naming the widened
+pattern. A regex-looking pattern (.*, .+, \ ^ $ | ( ) +) with no match
+keeps its zero and gets a warning that the parameter is a glob. Globs,
+exact names that match, and patterns with no match anywhere are
+unchanged. An incomplete search (timeout) is not walked a second time.
+
+--- a/tools/builtin/files/search.py
++++ b/tools/builtin/files/search.py
+@@ -876,9 +876,41 @@
+                          file_glob: Optional[str], limit: int, offset: int,
+                          output_mode: str, context: int, order: str = "discovery") -> SearchResult:
+         if target == "files":
+-            return self._search_files(pattern, path, limit, offset, order)
++            return self._search_files_with_fallback(pattern, path, limit, offset, order)
+         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
+ 
++    # A filename pattern that reads as a regex rather than a glob.
++    _FILENAME_REGEX_RE = re.compile(r"\.\*|\.\+|[\\^$|()+]")
++
++    def _search_files_with_fallback(self, pattern: str, path: str | list[str], limit: int,
++                                    offset: int, order: str = "discovery") -> SearchResult:
++        """Filename search; a zero result from a bare name retries it as a substring.
++
++        ``target="files"`` takes a glob, and a bare name only matches a whole file name
++        (or its suffix). Models often pass a word from the name (``config``) or a regex
++        (``foo.*bar``) and get a bare zero they cannot act on, then guess again. A bare
++        name with no match is retried once as ``*name*``; a regex-looking pattern with no
++        match gets a hint that the parameter is a glob. An incomplete search (timeout,
++        limit) is returned as is: a second walk of the same root would only cost more."""
++        result = self._search_files(pattern, path, limit, offset, order)
++        if result.error or result.total_count or result.files or result.limit_reason:
++            return result
++        if self._FILENAME_REGEX_RE.search(pattern):
++            hint = (f"No file name matches {pattern!r}. target='files' takes a shell glob, not a "
++                    "regex: use e.g. '*part*' or '*.md', or target='content' to search inside files.")
++            result.warning = hint if not result.warning else f"{result.warning} {hint}"
++            return result
++        if "/" in pattern or any(ch in pattern for ch in "*?[") or not pattern.strip():
++            return result
++        substring = f"*{pattern}*"
++        retry = self._search_files(substring, path, limit, offset, order)
++        if retry.error or not (retry.total_count or retry.files):
++            return result
++        note = (f"No file name ends with {pattern!r}; showing names containing it ({substring!r}). "
++                "target='files' takes a glob.")
++        retry.warning = note if not retry.warning else f"{note} {retry.warning}"
++        return retry
++
+     def _path_not_found_result(self, path: str) -> SearchResult:
+         """Error result for a missing search root, with nearby-entry suggestions."""
+         parent = os.path.dirname(path) or "."
+--- /dev/null
++++ b/tests/tools/test_search_filename_substring_fallback.py
+@@ -0,0 +1,91 @@
++"""A filename search for a bare word finds names containing it; a regex gets a glob hint.
++
++``search_files(target="files")`` takes a glob. A bare name matched only a whole file name, so a
++word from the name (``budget``) returned ``total_count: 0`` with nothing to act on, and models
++guessed again (tool-health 2026-12-22: ~1,200 zero results a week on one agent, about half
++followed by another search). Driven through the tool registry on a real local terminal.
++"""
++
++import json
++
++import pytest
++
++from model_tools import handle_function_call
++from terminal_backends.lifecycle import cleanup_vm
++
++pytestmark = pytest.mark.platforms("posix")
++
++_TASK = "search-filename-substring-fallback"
++
++
++def _file_search(pattern, root):
++    args = {"pattern": pattern, "target": "files", "path": str(root)}
++    return json.loads(handle_function_call("search_files", args, task_id=_TASK, session_id=_TASK))
++
++
++@pytest.fixture
++def project(tmp_path, monkeypatch):
++    root = tmp_path / "project"
++    if any(part.startswith(".") for part in (*root.parts, *root.resolve().parts)):
++        pytest.skip(f"the search root {root} has a dot-named ancestor, which hides results")
++    (root / "docs").mkdir(parents=True)
++    (root / "docs" / "budget_2026.md").write_text("x")
++    (root / "docs" / "notes.txt").write_text("x")
++    monkeypatch.setenv("TERMINAL_ENV", "local")
++    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
++    yield root
++    cleanup_vm(_TASK)
++
++
++def test_bare_word_falls_back_to_substring(project):
++    found = _file_search("budget", project)
++    assert found.get("files") == [str(project / "docs" / "budget_2026.md")], found
++    assert "budget" in (found.get("warning") or "") and "glob" in found["warning"], found
++
++
++def test_exact_name_and_globs_are_unchanged(project):
++    found = _file_search("notes.txt", project)
++    assert found.get("files") == [str(project / "docs" / "notes.txt")], found
++    assert not found.get("warning"), found
++    assert _file_search("*.md", project).get("total_count") == 1
++
++
++def test_no_match_anywhere_stays_zero(project):
++    found = _file_search("nothinglikethis", project)
++    assert found.get("total_count") == 0, found
++    assert not found.get("files"), found
++
++
++def test_glob_with_no_match_is_not_widened(project):
++    found = _file_search("budget*.txt", project)
++    assert found.get("total_count") == 0, found
++
++
++def test_regex_pattern_gets_glob_hint(project):
++    found = _file_search("budget.*md", project)
++    assert found.get("total_count") == 0, found
++    assert "not a regex" in (found.get("warning") or ""), found
++
++
++def test_names_with_regex_characters_still_match_plainly(project):
++    for name in ("c++.txt", "file(1).txt"):
++        (project / "docs" / name).write_text("x")
++        found = _file_search(name, project)
++        assert found.get("files") == [str(project / "docs" / name)], found
++        assert not found.get("warning"), found
++
++
++def test_incomplete_search_is_not_retried(project, monkeypatch):
++    from tools.builtin.files import search
++    from tools.builtin.files.models import SearchResult
++
++    calls = []
++
++    def fake(self, pattern, path, limit, offset, order="discovery"):
++        calls.append(pattern)
++        return SearchResult(total_count=0, truncated=True, limit_reason="search_timeout")
++
++    monkeypatch.setattr(search.Searcher, "_search_files", fake)
++    found = _file_search("budget", project)
++    assert calls == ["budget"], calls
++    assert found.get("total_count") == 0, found

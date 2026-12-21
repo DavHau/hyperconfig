@@ -144,5 +144,9 @@
     # interrupted turn (delegation.resume_in_place), no synthetic
     # "you were stopped" turn.
     ./patches/hermes-restart-durability-v2.patch
+    # A filename search for a bare word with no match retries it as
+    # *word*; a regex-looking filename pattern with no match gets a glob
+    # hint. Touches only tools/builtin/files/search.py _dispatch_search.
+    ./patches/hermes-search-files-substring-fallback.patch
   ];
 }
