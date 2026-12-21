@@ -89,6 +89,17 @@
 #     file's size ("💾 64.29 GB", the largest video or the episode's file),
 #     and every vault and indexer stream sets behaviorHints.videoSize
 #     (Nuvio's size chip; Discover's size filter reads it too).
+#   - ./web-ui-packs.patch (Dave 2026-12-21: bitmagnet's two Pumuckl 1982
+#     season packs never listed): an episode list also asks an id-capable
+#     indexer for the season without ep (bitmagnet's tvsearch keeps only
+#     torrents whose parse lists the episode, a pack lists none) and keeps
+#     that answer's packs; each pack's file list (bitmagnet GraphQL, the
+#     vault catalog's bitmagnetUrl, <= 100 files) maps files to episodes by
+#     marker, Cinemeta's episode names or the offset of absolute numbering
+#     ("S02.E30 - Das Segelboot" = S02E04): a complete list holding other
+#     episodes only drops the pack, the file holding it rides to /resolve
+#     as claim fn (and behaviorHints filename/videoSize); unreadable packs
+#     stay listed as before.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -126,6 +137,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-latency.patch
     ./web-ui-filters.patch
     ./web-ui-vault-labels.patch
+    ./web-ui-packs.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -193,6 +205,8 @@ buildGoModule (finalAttrs: {
   # release-name title variants (Dune Part One 2021 -> tt1160419); unknown
   # torrent stored before its listing, store outlives a cancelled request,
   # every Torznab page read (page two's release kept, dedupe, slow pages cut),
+  # season packs in episode lists (Pumuckl's S2_Pack1 on S02E04-E14 only,
+  # by its E30-E40 file names, its file passed to /resolve),
   # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names,
   # a slow indexer's late answer serving the next list, the magnet wait
   # retrying a failed store and finding late metadata, no replayed dead card, no open-instance banner with

@@ -1,0 +1,1415 @@
+diff --git a/handlers/stremio/handler.go b/handlers/stremio/handler.go
+index 76e8e07..9a89576 100644
+--- a/handlers/stremio/handler.go
++++ b/handlers/stremio/handler.go
+@@ -45,7 +45,7 @@ type Handler struct {
+ // resolver is what /resolve needs from the LinkResolver.
+ type resolver interface {
+ 	ResolveLink(ctx context.Context, userID uuid.UUID, apiClaims *api.Claims, userClaims *claims.Data, hash string, fileIdx int, requiresPayment bool) (*co.LinkResult, error)
+-	PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Claims, hash string, season, episode int) (int, error)
++	PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Claims, hash string, season, episode int, name string) (int, error)
+ 	PickPrimaryFileIdx(ctx context.Context, apiClaims *api.Claims, hash string) (int, error)
+ }
+ 
+@@ -329,7 +329,9 @@ func (s *Handler) resolve(c *gin.Context) {
+ 		// The token names the episode the user picked, so the file is
+ 		// chosen by name inside the torrent — the alternative, "the
+ 		// biggest video", plays episode one of every season pack.
+-		fileIdx, err = s.res.PickEpisodeFileIdx(c.Request.Context(), apiClaims, hash, season, episode)
++		// fn: the pack's file of that episode, when the list knew it
++		name, _ := jwtClaims["fn"].(string)
++		fileIdx, err = s.res.PickEpisodeFileIdx(c.Request.Context(), apiClaims, hash, season, episode, name)
+ 		if err != nil {
+ 			log.WithError(err).
+ 				WithField("hash", hash).
+diff --git a/handlers/stremio/paywall_test.go b/handlers/stremio/paywall_test.go
+index 5b5995a..27f39ba 100644
+--- a/handlers/stremio/paywall_test.go
++++ b/handlers/stremio/paywall_test.go
+@@ -44,7 +44,7 @@ func (f *fakeResolver) ResolveLink(context.Context, uuid.UUID, *api.Claims, *cla
+ 	return f.res, f.err
+ }
+ 
+-func (f *fakeResolver) PickEpisodeFileIdx(context.Context, *api.Claims, string, int, int) (int, error) {
++func (f *fakeResolver) PickEpisodeFileIdx(context.Context, *api.Claims, string, int, int, string) (int, error) {
+ 	return 0, errors.New("not expected")
+ }
+ 
+diff --git a/services/link_resolver/link_resolver.go b/services/link_resolver/link_resolver.go
+index 99def83..8c8a565 100644
+--- a/services/link_resolver/link_resolver.go
++++ b/services/link_resolver/link_resolver.go
+@@ -277,16 +277,61 @@ func (s *LinkResolver) ensureResource(ctx context.Context, apiClaims *api.Claims
+ // with season packs at least as often as with single episodes — on RU
+ // trackers that is the normal shape — so "the biggest video" would start
+ // episode one no matter which episode the user picked.
+-func (s *LinkResolver) PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Claims, hash string, season, episode int) (int, error) {
++//
++// name, when set, is the file the stream list found for the episode in the
++// torrent's file list (a season pack numbering its files its own way:
++// "S02.E30 - Das Segelboot" for S02E04): it wins when the torrent has it.
++func (s *LinkResolver) PickEpisodeFileIdx(ctx context.Context, apiClaims *api.Claims, hash string, season, episode int, name string) (int, error) {
+ 	if s.api == nil {
+ 		return 0, errors.New("api service is not configured")
+ 	}
+ 	if err := s.ensureResource(ctx, apiClaims, hash); err != nil {
+ 		return 0, err
+ 	}
++	if m := newNameMatcher(name); m != nil {
++		if idx, err := pickFileIdx(ctx, s.api, apiClaims, hash, m); err == nil && idx >= 0 {
++			if ok, _ := hasFile(ctx, s.api, apiClaims, hash, idx, m); ok {
++				return idx, nil
++			}
++		}
++	}
+ 	return pickFileIdx(ctx, s.api, apiClaims, hash, newEpisodeMatcher(season, episode))
+ }
+ 
++// newNameMatcher matches a file by its path inside the torrent (the
++// listing's path carries the torrent's name in front), nil for no name.
++func newNameMatcher(name string) func(ra.ListItem) bool {
++	name = strings.ToLower(strings.Trim(strings.TrimSpace(name), "/"))
++	if name == "" {
++		return nil
++	}
++	return func(item ra.ListItem) bool {
++		p := strings.ToLower(strings.Trim(item.PathStr, "/"))
++		return p == name || strings.HasSuffix(p, "/"+name)
++	}
++}
++
++// hasFile reports whether the file at idx is a video the predicate accepts
++// (pickFileIdx falls back to the largest video when none is).
++func hasFile(ctx context.Context, lister torrentLister, apiClaims *api.Claims, hash string, idx int, pred func(ra.ListItem) bool) (bool, error) {
++	var offset uint
++	for {
++		resp, err := lister.ListResourceContentCached(ctx, apiClaims, hash, &api.ListResourceContentArgs{Limit: listPageSize, Offset: offset})
++		if err != nil || resp == nil {
++			return false, err
++		}
++		for _, item := range resp.Items {
++			if item.Index == idx && item.MediaFormat == ra.Video && pred(item) {
++				return true, nil
++			}
++		}
++		if len(resp.Items) == 0 || (resp.Count-int(offset)) <= len(resp.Items) {
++			return false, nil
++		}
++		offset += uint(len(resp.Items))
++	}
++}
++
+ // pickFileIdx walks a torrent's listing and returns the index of the video
+ // file to play: the largest one the preferred predicate accepts, or — when
+ // nothing does — the largest video overall.
+diff --git a/services/link_resolver/pick_file_test.go b/services/link_resolver/pick_file_test.go
+index 176c897..6f28049 100644
+--- a/services/link_resolver/pick_file_test.go
++++ b/services/link_resolver/pick_file_test.go
+@@ -202,3 +202,35 @@ func TestEpisodeMatcher(t *testing.T) {
+ 		t.Error("a matcher with no season must be nil, so the caller falls back to the largest video")
+ 	}
+ }
++
++// TestPickByListedName: a season pack numbering its files its own way
++// ("S02.E30 - Das Segelboot" is Cinemeta's S02E04, Meister Eder und sein
++// Pumuckl_S2_Pack1): the stream list found the file in bitmagnet's file
++// list and the token names it; the listing's paths carry the torrent's
++// name in front.
++func TestPickByListedName(t *testing.T) {
++	items := []ra.ListItem{
++		{Index: 0, Size: 366813184, PathStr: "/Meister Eder und sein Pumuckl_S2_Pack1/Meister.Eder.und.sein.Pumuckl.S02.E30.-.Das.Segelboot.avi", MediaFormat: ra.Video},
++		{Index: 1, Size: 366751744, PathStr: "/Meister Eder und sein Pumuckl_S2_Pack1/Meister.Eder.und.sein.Pumuckl.S02.E31.-.Die.Bergtour.avi", MediaFormat: ra.Video},
++		{Index: 2, Size: 367130624, PathStr: "/Meister Eder und sein Pumuckl_S2_Pack1/Meister.Eder.und.sein.Pumuckl.S02.E35.-.Die.geheimnisvolle.Schaukel.avi", MediaFormat: ra.Video},
++	}
++	l := &fakeLister{items: items}
++	m := newNameMatcher("Meister.Eder.und.sein.Pumuckl.S02.E31.-.Die.Bergtour.avi")
++	idx, err := pickFileIdx(context.Background(), l, nil, "hash", m)
++	if err != nil || idx != 1 {
++		t.Fatalf("pick = %d (%v), want 1", idx, err)
++	}
++	if ok, _ := hasFile(context.Background(), l, nil, "hash", idx, m); !ok {
++		t.Error("hasFile = false for the named file")
++	}
++	// a name the torrent lacks: pickFileIdx falls back to the largest, and
++	// hasFile tells the caller it is not the named file
++	gone := newNameMatcher("Other.S02E05.avi")
++	idx, _ = pickFileIdx(context.Background(), l, nil, "hash", gone)
++	if ok, _ := hasFile(context.Background(), l, nil, "hash", idx, gone); ok {
++		t.Error("hasFile = true for a name the torrent lacks")
++	}
++	if newNameMatcher("  ") != nil {
++		t.Error("an empty name must give no matcher")
++	}
++}
+diff --git a/services/stremio/builder.go b/services/stremio/builder.go
+index 3deaa68..c72c946 100644
+--- a/services/stremio/builder.go
++++ b/services/stremio/builder.go
+@@ -32,11 +32,19 @@ type Builder struct {
+ 	tnCache          *lazymap.LazyMap[*StreamsResponse]
+ 	tnStale          *StaleStreams
+ 	vault            *VaultLookup
++	// packs: bitmagnet's torrent file lists (the vault catalog's
++	// bitmagnet URL) for the season-pack check; nil without one
++	packs packFileLister
+ }
+ 
+ func NewBuilder(c *cli.Context, pg *cs.PG, cl *http.Client, rapi *api.Api, requestURLMapper *rum.RequestURLMapper, tnClient *tn.Client, titles tn.TitleResolver) *Builder {
++	var packs packFileLister
++	if p := newBitmagnetPackFiles(c.String(StremioVaultBitmagnetURLFlag), &http.Client{Timeout: 15 * time.Second}); p != nil {
++		packs = p
++	}
+ 	return &Builder{
+-		pg: pg,
++		packs: packs,
++		pg:    pg,
+ 		cache: lazymap.New[*StreamsResponse](&lazymap.Config{
+ 			Expire:      1 * time.Minute,
+ 			ErrorExpire: 10 * time.Second,
+@@ -126,7 +134,7 @@ func (s *Builder) BuildTorznabStreamsService(ctx context.Context, u *auth.User)
+ 	if db == nil {
+ 		return nil, errors.New("database not initialized")
+ 	}
+-	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, true)
++	return NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, true, s.packs)
+ }
+ 
+ // BuildPollStreamsService builds the pipeline the release-subscription
+@@ -167,7 +175,7 @@ func (s *Builder) BuildPollStreamsService(ctx context.Context, u *auth.User) (St
+ 	services = append(services, acs)
+ 
+ 	if s.tn != nil {
+-		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, nil, false)
++		tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, nil, false, s.packs)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -209,7 +217,7 @@ func (s *Builder) BuildStreamsService(ctx context.Context, u *auth.User, lr *lr.
+ 		// keeps the first stream per infohash, and an addon result carries
+ 		// a file index the indexer has no way of knowing.
+ 		if s.tn != nil {
+-			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, false)
++			tcs, err := NewTorznabCompositeStreamsByUserID(ctx, db, s.tn, u.ID, s.titles, s.tnCache, s.tnStale, false, s.packs)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+diff --git a/services/stremio/enrich_stream.go b/services/stremio/enrich_stream.go
+index a172890..71f1ba0 100644
+--- a/services/stremio/enrich_stream.go
++++ b/services/stremio/enrich_stream.go
+@@ -227,6 +227,10 @@ func (s *EnrichStream) generateRedirectURL(stream *StreamItem, contentID string)
+ 		// inside the torrent, not just "the biggest video".
+ 		clms["s"] = season
+ 		clms["e"] = episode
++		// a season pack whose file of this episode is known (pack_files.go)
++		if stream.BehaviorHints != nil && stream.BehaviorHints.Filename != "" {
++			clms["fn"] = stream.BehaviorHints.Filename
++		}
+ 	}
+ 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, clms)
+ 	tokenString, _ := token.SignedString([]byte(s.secret))
+diff --git a/services/stremio/pack_files.go b/services/stremio/pack_files.go
+new file mode 100644
+index 0000000..e1f11c1
+--- /dev/null
++++ b/services/stremio/pack_files.go
+@@ -0,0 +1,483 @@
++package stremio
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net/http"
++	"path"
++	"regexp"
++	"sort"
++	"strings"
++	"time"
++	"unicode"
++
++	log "github.com/sirupsen/logrus"
++	"github.com/webtor-io/lazymap"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++	"golang.org/x/text/unicode/norm"
++)
++
++// Season packs in an episode's stream list (hyperconfig, web-ui-packs.patch).
++//
++// A pack names a season, not an episode ("Meister Eder und sein
++// Pumuckl_S2_Pack1"), so an indexer that honours ep= strictly (bitmagnet's
++// tvsearch keeps only torrents whose own parse lists that episode) never
++// returns it for an episode request. The stream list therefore asks such an
++// indexer once more without ep (seasonQuery) and keeps the packs of that
++// answer. Which episodes a pack really holds is read from its file list
++// (bitmagnet indexes it by infohash, for any indexer's result): a pack whose
++// files provably hold other episodes only is dropped ("Pack1" holds S02E04-
++// E14 under its own numbering S02.E30-E40), one holding the episode carries
++// that file's name to /stremio/resolve (claim "fn"), and one whose files say
++// nothing is kept as before (resolve picks by marker, else the largest).
++
++// packFile is one file of a torrent as the indexer's crawler saw it.
++type packFile struct {
++	Path  string
++	Size  int64
++	Video bool
++}
++
++// packFileLister returns a torrent's files. complete is false when the list
++// is partial or unknown (no verdict may then be drawn from what is missing).
++type packFileLister interface {
++	PackFiles(ctx context.Context, hash string) (files []packFile, complete bool, err error)
++}
++
++// packFilesTimeout bounds one file-list lookup; packChecks the packs looked
++// at per list (the best seeded; the rest stay unchecked, i.e. as before).
++var (
++	packFilesTimeout = 3 * time.Second
++	packChecksWait   = 3 * time.Second
++	packChecks       = 12
++)
++
++const bitmagnetFilesQuery = `query($h:[Hash20!]){ torrentContent { search(input:{infoHashes:$h, limit:1}) { items { torrent { filesStatus filesCount } } } } torrent { files(input:{infoHashes:$h, limit:100, orderBy:[{field:index}]}) { items { path size fileType } } } }`
++
++// bitmagnetPackFiles reads torrent file lists from bitmagnet's GraphQL
++// (the vault catalog's STREMIO_VAULT_BITMAGNET_URL). bitmagnet keeps at most
++// 100 files of a torrent (filesStatus over_threshold beyond); a list is
++// complete only when it holds filesCount files.
++type bitmagnetPackFiles struct {
++	url   string
++	cl    *http.Client
++	cache *lazymap.LazyMap[*packFileList]
++}
++
++type packFileList struct {
++	files    []packFile
++	complete bool
++}
++
++func newBitmagnetPackFiles(url string, cl *http.Client) *bitmagnetPackFiles {
++	if strings.TrimSpace(url) == "" {
++		return nil
++	}
++	if cl == nil {
++		cl = &http.Client{Timeout: 15 * time.Second}
++	}
++	return &bitmagnetPackFiles{
++		url: strings.TrimSpace(url),
++		cl:  cl,
++		cache: lazymap.New[*packFileList](&lazymap.Config{
++			Concurrency: 8,
++			Expire:      6 * time.Hour,
++			StoreErrors: true,
++			ErrorExpire: time.Minute,
++		}),
++	}
++}
++
++func (b *bitmagnetPackFiles) PackFiles(ctx context.Context, hash string) ([]packFile, bool, error) {
++	hash = strings.ToLower(hash)
++	l, err := b.cache.Get(hash, func() (*packFileList, error) {
++		// shared by every list waiting on this hash: not tied to one caller
++		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), packFilesTimeout)
++		defer cancel()
++		return b.fetch(fctx, hash)
++	})
++	if err != nil || l == nil {
++		return nil, false, err
++	}
++	return l.files, l.complete, nil
++}
++
++func (b *bitmagnetPackFiles) fetch(ctx context.Context, hash string) (*packFileList, error) {
++	body, _ := json.Marshal(map[string]any{"query": bitmagnetFilesQuery, "variables": map[string]any{"h": []string{hash}}})
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	var out struct {
++		Data struct {
++			TorrentContent struct {
++				Search struct {
++					Items []struct {
++						Torrent *struct {
++							FilesStatus string `json:"filesStatus"`
++							FilesCount  *int   `json:"filesCount"`
++						} `json:"torrent"`
++					} `json:"items"`
++				} `json:"search"`
++			} `json:"torrentContent"`
++			Torrent struct {
++				Files struct {
++					Items []struct {
++						Path     string  `json:"path"`
++						Size     int64   `json:"size"`
++						FileType *string `json:"fileType"`
++					} `json:"items"`
++				} `json:"files"`
++			} `json:"torrent"`
++		} `json:"data"`
++	}
++	if err := (&VaultLookup{cl: b.cl}).do(req, &out); err != nil {
++		return nil, err
++	}
++	l := &packFileList{}
++	for _, f := range out.Data.Torrent.Files.Items {
++		video := f.FileType != nil && *f.FileType == "video"
++		l.files = append(l.files, packFile{Path: f.Path, Size: f.Size, Video: video})
++	}
++	if items := out.Data.TorrentContent.Search.Items; len(items) > 0 && items[0].Torrent != nil {
++		t := items[0].Torrent
++		l.complete = t.FilesStatus == "multi" && t.FilesCount != nil && *t.FilesCount == len(l.files)
++	}
++	return l, nil
++}
++
++// packVerdict is what a file list says about one episode.
++type packVerdict int
++
++const (
++	packUnknown packVerdict = iota // the files name no episode we can read
++	packHas                        // a file holds it (the returned one)
++	packLacks                      // the files hold other episodes only
++)
++
++var sampleRe = regexp.MustCompile(`(?i)(^|[^a-z0-9])sample([^a-z0-9]|$)`)
++
++// packEpisodeFile finds the file of a pack holding season/episode.
++//
++// A file is mapped to an episode by its SxxEyy marker when Cinemeta's
++// season has that episode (lens and names give the seasons' lengths); else
++// by Cinemeta's episode name in the file name (the longest found, so "Der
++// große Krach und seine Folgen" is E17, not E16 "Der große Krach"; a name
++// in every one of three or more files is the show's, not an episode's);
++// else by its marker shifted by the offset the name-mapped files agree on,
++// or by the episodes of the seasons before when the whole season is
++// numbered past them (absolute numbering: "S02.E30" = Cinemeta's S02E04
++// after S01's 26). A pack merely longer than Cinemeta's season keeps its
++// numbers; a file mapped by a names' offset never beats a direct marker.
++//
++// packLacks needs Cinemeta's names (without them a marker beyond the
++// episode may be absolute numbering), complete (files is the torrent's
++// whole list) and every video file mapped: an unmapped one (a name spelt
++// otherwise, a special) may be the episode. Season 0 is never judged.
++func packEpisodeFile(files []packFile, complete bool, season, episode int, names map[[2]int]string, lens map[int]int) (packFile, packVerdict) {
++	if season <= 0 {
++		// Specials: Cinemeta's season 0 rarely matches a pack's numbering
++		return packFile{}, packUnknown
++	}
++	// every episode Cinemeta lists counts, named or not (an upcoming tail
++	// episode without a name is still in range)
++	seasonLen := map[int]int{}
++	for s, n := range lens {
++		seasonLen[s] = n
++	}
++	for k := range names {
++		seasonLen[k[0]] = max(seasonLen[k[0]], k[1])
++	}
++	inRange := func(s, e int) bool { n, ok := seasonLen[s]; return len(names) == 0 || (ok && e <= n) }
++
++	type fileMap struct {
++		f                 packFile
++		fold              string
++		mSeason, mEp, mTo int // the marker read (mSeason 0: none)
++		season, from, to  int // the episode(s) it holds (season 0: unmapped)
++		byName            bool
++		byOffset          bool // mapped by a numbering offset: weaker
++	}
++	var fs []*fileMap
++	for _, f := range files {
++		base := path.Base(f.Path)
++		if !f.Video || sampleRe.MatchString(base) {
++			continue
++		}
++		m := &fileMap{f: f, fold: foldName(base)}
++		if rs := episodesIn(base); len(rs) > 0 && rs[0].season == rs[0].toSeason {
++			m.mSeason, m.mEp, m.mTo = rs[0].season, rs[0].from, rs[0].to
++		}
++		if m.mSeason > 0 && (m.mSeason != season || inRange(m.mSeason, m.mTo)) {
++			m.season, m.from, m.to = m.mSeason, m.mEp, m.mTo
++		}
++		fs = append(fs, m)
++	}
++
++	// episode names of this season, longest first; a name found in every
++	// one of three or more files names the show
++	type epName struct {
++		ep   int
++		fold string
++	}
++	var eps []epName
++	for k, n := range names {
++		if k[0] != season {
++			continue
++		}
++		fn := foldName(n)
++		if len(fn) < 5 {
++			continue
++		}
++		hits := 0
++		for _, m := range fs {
++			if strings.Contains(m.fold, fn) {
++				hits++
++			}
++		}
++		if len(fs) >= 3 && hits == len(fs) {
++			continue
++		}
++		eps = append(eps, epName{k[1], fn})
++	}
++	sort.Slice(eps, func(i, j int) bool {
++		if len(eps[i].fold) != len(eps[j].fold) {
++			return len(eps[i].fold) > len(eps[j].fold)
++		}
++		return eps[i].ep < eps[j].ep
++	})
++	for _, m := range fs {
++		if m.season != 0 || (m.mSeason != 0 && m.mSeason != season) {
++			continue
++		}
++		for _, n := range eps {
++			if strings.Contains(m.fold, n.fold) {
++				m.season, m.from, m.to, m.byName = season, n.ep, n.ep, true
++				break
++			}
++		}
++	}
++
++	// absolute numbering for the files left
++	offset, ok := 0, false
++	for _, m := range fs {
++		if m.byName && m.mSeason == season {
++			d := m.mEp - m.from
++			if ok && d != offset {
++				ok, offset = false, 0
++				break
++			}
++			offset, ok = d, true
++		}
++	}
++	// the seasons before: absolute numbering only when every marker of
++	// this season lies past the seasons before and some lies past
++	// Cinemeta's end (S02E13-E25 after a 12-episode S01 = S02E01-E13);
++	// then every marker of the season is shifted, in-range ones too. A
++	// pack merely longer than Cinemeta's season keeps its numbers (its
++	// S02E13 is no S02E05).
++	before := 0
++	for s := 1; s < season; s++ {
++		before += seasonLen[s]
++	}
++	minM, past := 0, false
++	for _, m := range fs {
++		if m.mSeason == season && !m.byName {
++			if minM == 0 || m.mEp < minM {
++				minM = m.mEp
++			}
++			if !inRange(season, m.mTo) {
++				past = true
++			}
++		}
++	}
++	absolute := !ok && len(names) > 0 && before > 0 && past && minM > before
++	// a direct reading fits as well (a part-2 pack S02E09-E13 while
++	// Cinemeta lags at 10 episodes): map as absolute, but never drop
++	ambiguous := absolute && inRange(season, minM)
++	direct := !absolute && minM > 0
++	if absolute {
++		offset, ok = before, true
++		for _, m := range fs {
++			if m.mSeason == season && !m.byName {
++				m.season = 0
++			}
++		}
++	}
++	if ok && offset > 0 {
++		for _, m := range fs {
++			if m.season == 0 && m.mSeason == season && m.mEp == m.mTo && inRange(season, m.mEp-offset) && m.mEp > offset {
++				// an offset the names agree on is weaker than a direct
++				// marker; the seasons-before offset of a wholly absolute
++				// season is the season's own numbering
++				m.season, m.from, m.to, m.byOffset = season, m.mEp-offset, m.mEp-offset, !absolute
++			}
++		}
++	}
++	// a pack numbering its season directly (some file in range by marker)
++	// and no offset agreed: its markers past Cinemeta's end are what they
++	// say (Cinemeta lagging behind the release)
++	if direct && !ok {
++		for _, m := range fs {
++			if m.season == 0 && m.mSeason == season {
++				m.season, m.from, m.to = season, m.mEp, m.mTo
++			}
++		}
++	}
++
++	// a marker- or name-mapped file beats an offset-mapped one; the larger
++	// file wins among equals (a re-encode next to the original)
++	var best packFile
++	bestOffset, found, allMapped := false, false, len(fs) > 0
++	for _, m := range fs {
++		if m.season == 0 {
++			allMapped = false
++			continue
++		}
++		r := episodeReading{m.season, m.from, m.season, m.to}
++		if !r.covers(season, episode) {
++			continue
++		}
++		if !found || (bestOffset && !m.byOffset) || (bestOffset == m.byOffset && m.f.Size > best.Size) {
++			best, bestOffset, found = m.f, m.byOffset, true
++		}
++	}
++	switch {
++	case found:
++		return best, packHas
++	case allMapped && complete && len(names) > 0 && !ambiguous:
++		// every video file is accounted for and none is this episode
++		return packFile{}, packLacks
++	}
++	return packFile{}, packUnknown
++}
++
++// foldName is a name reduced for comparison across spellings: lower case,
++// German umlauts and ß as release names write them (ü -> ue), other accents
++// dropped, letters and digits only ("Die Blechbüchsen" = "Die.Blechbuechsen").
++func foldName(s string) string {
++	s = strings.ToLower(s)
++	s = strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss").Replace(s)
++	var b strings.Builder
++	for _, r := range norm.NFD.String(s) {
++		if unicode.Is(unicode.Mn, r) {
++			continue
++		}
++		if unicode.IsLetter(r) || unicode.IsDigit(r) {
++			b.WriteRune(r)
++		}
++	}
++	return b.String()
++}
++
++var hexHashRe = regexp.MustCompile(`(?i)^[0-9a-f]{40}$`)
++var magnetHashRe = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})`)
++
++// resultHash is a result's hex infohash when the feed states it (attribute
++// or magnet), "" otherwise (no download is started for a pack check).
++func resultHash(r tn.Result) string {
++	if h := strings.TrimSpace(r.InfoHash); hexHashRe.MatchString(h) {
++		return strings.ToLower(h)
++	}
++	for _, s := range []string{r.MagnetURI, r.Link} {
++		if m := magnetHashRe.FindStringSubmatch(s); m != nil {
++			return strings.ToLower(m[1])
++		}
++	}
++	return ""
++}
++
++// checkPacks looks into the packs among results (titles naming no episode)
++// for season/episode: drops the ones whose complete file list holds other
++// episodes only and returns the file holding it per infohash.
++func (s *TorznabStream) checkPacks(ctx context.Context, results []tn.Result, imdbID string, season, episode int) ([]tn.Result, map[string]packFile) {
++	if s.packs == nil {
++		return results, nil
++	}
++	type job struct {
++		i    int
++		hash string
++	}
++	var jobs []job
++	for i, r := range results {
++		if len(jobs) >= packChecks {
++			break
++		}
++		if len(episodesIn(r.Title)) > 0 {
++			continue
++		}
++		if h := resultHash(r); h != "" {
++			jobs = append(jobs, job{i, h})
++		}
++	}
++	if len(jobs) == 0 {
++		return results, nil
++	}
++	var names map[[2]int]string
++	var lens map[int]int
++	if s.titles != nil {
++		if t, err := s.titles.Resolve(ctx, "series", imdbID); err == nil && t != nil {
++			names, lens = t.EpisodeNames, t.SeasonEpisodes
++		}
++	}
++	// one deadline for all lookups: a hung bitmagnet costs a list at most
++	// packChecksWait; lookups still running fill the cache for the next
++	type verdict struct {
++		i int
++		f packFile
++		v packVerdict
++	}
++	done := make(chan verdict, len(jobs))
++	sem := make(chan struct{}, 4)
++	for _, j := range jobs {
++		go func(j job) {
++			sem <- struct{}{}
++			defer func() { <-sem }()
++			files, complete, err := s.packs.PackFiles(ctx, j.hash)
++			if err != nil || len(files) == 0 {
++				done <- verdict{i: j.i}
++				return
++			}
++			f, v := packEpisodeFile(files, complete, season, episode, names, lens)
++			done <- verdict{j.i, f, v}
++		}(j)
++	}
++	verdicts := make([]packVerdict, len(results))
++	picks := make([]packFile, len(results))
++	timer := time.NewTimer(packChecksWait)
++	defer timer.Stop()
++wait:
++	for range jobs {
++		select {
++		case d := <-done:
++			verdicts[d.i], picks[d.i] = d.v, d.f
++		case <-timer.C:
++			break wait
++		case <-ctx.Done():
++			break wait
++		}
++	}
++	out := results[:0:0]
++	chosen := map[string]packFile{}
++	dropped := 0
++	for i, r := range results {
++		switch verdicts[i] {
++		case packLacks:
++			dropped++
++			continue
++		case packHas:
++			chosen[resultHash(r)] = picks[i]
++		}
++		out = append(out, r)
++	}
++	if dropped > 0 {
++		log.WithField("indexer", s.indexer.GetName()).
++			WithField("season", season).
++			WithField("episode", episode).
++			WithField("dropped", dropped).
++			Debug("dropped season packs whose files hold other episodes")
++	}
++	return out, chosen
++}
+diff --git a/services/stremio/pack_files_test.go b/services/stremio/pack_files_test.go
+new file mode 100644
+index 0000000..f092fa9
+--- /dev/null
++++ b/services/stremio/pack_files_test.go
+@@ -0,0 +1,394 @@
++package stremio
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/webtor-io/web-ui/models"
++	tn "github.com/webtor-io/web-ui/services/torznab"
++)
++
++// pumucklNames is Cinemeta's tt0082732 (Master Eder and His Pumuckl, 1982)
++// for seasons 1 and 2 (26 episodes each), as of 2026-12, with its typo
++// ("Gechenk") and Cinemeta's "Schlossgespenst".
++var pumucklNames = func() map[[2]int]string {
++	s1 := []string{"Spuk in der Werkstatt", "Das verkaufte Bett", "Das neue Badezimmer", "Das Schlossgespenst",
++		"Die abergläubische Putzfrau", "Pumuckl macht Ferien", "Der Geist des Wassers", "Pumuckl und die Schule",
++		"Pumuckl und der Pudding", "Der rätselhafte Hund", "Pumuckl und der Nikolaus", "Pumuckl auf heißer Spur",
++		"Das Weihnachtsgeschenk", "Der erste Schnee", "Der Wollpullover", "Der große Krach",
++		"Der große Krach und seine Folgen", "Eder bekommt Besuch", "Das Spanferkelessen", "Pumuckl und Puwackl",
++		"Pumuckl und die Angst", "Der verhängnisvolle Schlagrahm", "Pumuckl im Zoo", "Die geheimnisvollen Briefe",
++		"Pumuckl und die Ostereier", "Der erste April"}
++	s2 := []string{"Das Spielzeugauto", "Pumuckl und die Obstbäume", "Pumuckl und die Maus", "Das Segelboot",
++		"Die Bergtour", "Die Blechbüchsen", "Die Schatzsucher", "Das Gespenst im Gartenhäuschen",
++		"Die geheimnisvolle Schaukel", "Pumuckl und die Katze", "Pumuckl und der Schnupfen", "Eders Weihnachtsgechenk",
++		"Pumuckl ist an gar nichts Schuld", "Ein schwieriger Kunde", "Der blutige Daumen",
++		"Pumuckl und die Kopfwehtabletten", "Ein Knüller für die Zeitung", "Pumuckl geht ans Telefon",
++		"Pumuckl will Schreiner werden", "Der silberne Kegel", "Das Spiel mit dem Feuer", "Pumuckl will eine Uhr haben",
++		"Pumuckl und die Plastikente", "Pumuckl auf Hexenjagd", "Hilfe, eine Aushilfe!", "Pumuckl und die Musik"}
++	m := map[[2]int]string{}
++	for i, n := range s1 {
++		m[[2]int{1, i + 1}] = n
++	}
++	for i, n := range s2 {
++		m[[2]int{2, i + 1}] = n
++	}
++	return m
++}()
++
++// pack1 is bitmagnet's file list of 9d4ee4c5... "Meister Eder und sein
++// Pumuckl_S2_Pack1" (3.74 GB): S02.E30-E40 numbered across the whole run,
++// i.e. Cinemeta's S02E04-E14.
++var pack1 = func() []packFile {
++	names := []string{"Das.Segelboot", "Die.Bergtour", "Die.Blechbuechsen", "Die.Schatzsucher",
++		"Das.Gespenst.Im.Gartenhäuschen", "Die.geheimnisvolle.Schaukel", "Pumuckl.Und.Die.Katze",
++		"Pumuckl.Und.Der.Schnupfen", "Eders.Weihnachtsgeschenk", "Pumuckl.Ist.An.Gar.Nichts.Schuld",
++		"Ein.Schwieriger.Kunde"}
++	var fs []packFile
++	for i, n := range names {
++		fs = append(fs, packFile{Path: fmt.Sprintf("Meister.Eder.und.sein.Pumuckl.S02.E%d.-.%s.avi", 30+i, n), Size: int64(366_000_000 + i), Video: true})
++	}
++	return fs
++}()
++
++// f06 is 4cb460ab... "meister-eder-und-sein-pumuckl-s01-f06-serie" (509.98
++// MB): one episode in two containers plus archive.org's extras.
++var f06 = []packFile{
++	{Path: "__ia_thumb.jpg", Size: 11198},
++	{Path: "Meister.Eder.und.sein.Pumuckl.S01E06.German.AC3.1080p.BluRay.x265-FuN.mkv", Size: 391696819, Video: true},
++	{Path: "Meister.Eder.und.sein.Pumuckl.S01E06.German.AC3.1080p.BluRay.x265-FuN.mp4", Size: 143025444, Video: true},
++	{Path: "meister-eder-und-sein-pumuckl-s01-f06-serie_meta.sqlite", Size: 20480},
++	{Path: "meister-eder-und-sein-pumuckl-s01-f06-serie_meta.xml", Size: 962},
++}
++
++// show13 is a normal 13-episode season pack.
++var show13 = func() []packFile {
++	var fs []packFile
++	for e := 1; e <= 13; e++ {
++		fs = append(fs, packFile{Path: fmt.Sprintf("Show.S02E%02d.mkv", e), Size: int64(1000 + e), Video: true})
++	}
++	return fs
++}()
++
++// namesUpTo names episodes 1..n of season s ("Episode title N").
++func namesUpTo(s, n int) map[[2]int]string {
++	m := map[[2]int]string{}
++	for e := 1; e <= n; e++ {
++		m[[2]int{s, e}] = fmt.Sprintf("Episode title %d", e)
++	}
++	return m
++}
++
++// shortNames: Cinemeta lists S01 with 8 episodes and S02 with 10.
++var shortNames = func() map[[2]int]string {
++	m := namesUpTo(1, 8)
++	for k, v := range namesUpTo(2, 10) {
++		m[k] = v
++	}
++	return m
++}()
++
++// absolute13 numbers S02 across the run: S02E13-E25, no titles.
++var absolute13 = func() []packFile {
++	var fs []packFile
++	for e := 13; e <= 25; e++ {
++		fs = append(fs, packFile{Path: fmt.Sprintf("Show.S02E%02d.mkv", e), Size: int64(1000 + e), Video: true})
++	}
++	return fs
++}()
++
++// absolute27 numbers S02 after a 26-episode S01: S02E27-E39, no titles.
++var absolute27 = func() []packFile {
++	var fs []packFile
++	for e := 27; e <= 39; e++ {
++		fs = append(fs, packFile{Path: fmt.Sprintf("Show.S02E%02d.mkv", e), Size: int64(1000 + e), Video: true})
++	}
++	return fs
++}()
++
++// pumucklShort: S1 with 26 episodes, S2 with 13.
++var pumucklShort = func() map[[2]int]string {
++	m := namesUpTo(1, 26)
++	for k, v := range namesUpTo(2, 13) {
++		m[k] = v
++	}
++	return m
++}()
++
++// animeNames: S1 with 12 episodes, S2 with 13.
++var animeNames = func() map[[2]int]string {
++	m := namesUpTo(1, 12)
++	for k, v := range namesUpTo(2, 13) {
++		m[k] = v
++	}
++	return m
++}()
++
++func TestPackEpisodeFile(t *testing.T) {
++	// a pack numbering by episode only, names in German without numbers
++	byName := []packFile{
++		{Path: "Pumuckl/02 Das verkaufte Bett.mp4", Size: 155, Video: true},
++		{Path: "Pumuckl/16 Der große Krach.mp4", Size: 160, Video: true},
++		{Path: "Pumuckl/17 Der große Krach und seine Folgen.mp4", Size: 161, Video: true},
++	}
++	for _, tt := range []struct {
++		name            string
++		files           []packFile
++		complete        bool
++		names           map[[2]int]string
++		lens            map[int]int
++		season, episode int
++		want            packVerdict
++		wantPath        string
++	}{
++		// "S02.E30 - Das Segelboot" is Cinemeta's S02E04
++		{"pack1 S2E4", pack1, true, pumucklNames, nil, 2, 4, packHas, pack1[0].Path},
++		{"pack1 S2E6 ue spelling", pack1, true, pumucklNames, nil, 2, 6, packHas, pack1[2].Path},
++		// the file's "Weihnachtsgeschenk" vs Cinemeta's typo: the offset the
++		// other files agree on (26) maps E38 to E12
++		{"pack1 S2E12 by offset", pack1, true, pumucklNames, nil, 2, 12, packHas, pack1[8].Path},
++		{"pack1 S2E14", pack1, true, pumucklNames, nil, 2, 14, packHas, pack1[10].Path},
++		{"pack1 S2E1 not in it", pack1, true, pumucklNames, nil, 2, 1, packLacks, ""},
++		{"pack1 S2E15 not in it", pack1, true, pumucklNames, nil, 2, 15, packLacks, ""},
++		// a partial list proves nothing about what it misses
++		{"pack1 partial", pack1, false, pumucklNames, nil, 2, 1, packUnknown, ""},
++		// without Cinemeta's names E30 may be absolute numbering: no verdict
++		{"pack1 no names", pack1, true, nil, nil, 2, 1, packUnknown, ""},
++		// the f06 torrent holds S01E06 (the larger file plays), nothing else
++		{"f06 S1E6", f06, true, pumucklNames, nil, 1, 6, packHas, f06[1].Path},
++		{"f06 S1E1", f06, true, pumucklNames, nil, 1, 1, packLacks, ""},
++		{"f06 S1E1 no names", f06, true, nil, nil, 1, 1, packUnknown, ""},
++		// names decide where files carry none; the longest name wins
++		{"by name E17", byName, true, pumucklNames, nil, 1, 17, packHas, byName[2].Path},
++		{"by name E16", byName, true, pumucklNames, nil, 1, 16, packHas, byName[1].Path},
++		{"by name E3", byName, true, pumucklNames, nil, 1, 3, packLacks, ""},
++		// files naming nothing readable: unknown, resolve decides as before
++		{"opaque", []packFile{{Path: "disc1.avi", Size: 1, Video: true}}, true, pumucklNames, nil, 1, 1, packUnknown, ""},
++		// a normal pack
++		{"normal pack", []packFile{
++			{Path: "Show.S03/Show.S03E01.mkv", Size: 1, Video: true},
++			{Path: "Show.S03/Show.S03E02.mkv", Size: 1, Video: true},
++			{Path: "Show.S03/Show.S03E02.sample.mkv", Size: 9, Video: true},
++		}, true, nil, nil, 3, 2, packHas, "Show.S03/Show.S03E02.mkv"},
++		// review cases: a pack longer than Cinemeta's season is not
++		// absolute numbering (its S02E13 is no S02E05)
++		{"longer pack, no offset", show13, true, shortNames, nil, 2, 5, packHas, "Show.S02E05.mkv"},
++		{"longer pack E13", show13, true, shortNames, nil, 2, 13, packHas, "Show.S02E13.mkv"},
++		// Cinemeta names only E01-E11 but lists 13: E12 is in range
++		{"unnamed tail episode", show13, true, namesUpTo(2, 11), map[int]int{2: 13}, 2, 12, packHas, "Show.S02E12.mkv"},
++		// an untitled absolutely numbered pack overlapping Cinemeta's
++		// season (S1 12, S2 13 episodes; files S02E13-E25 = S02E01-E13)
++		{"absolute overlap E1", absolute13, true, animeNames, nil, 2, 1, packHas, "Show.S02E13.mkv"},
++		{"absolute overlap E2", absolute13, true, animeNames, nil, 2, 2, packHas, "Show.S02E14.mkv"},
++		{"absolute overlap E13", absolute13, true, animeNames, nil, 2, 13, packHas, "Show.S02E25.mkv"},
++		// S02E13 would also be in range read directly: no drop on doubt
++		{"absolute overlap E14", absolute13, true, animeNames, map[int]int{2: 14}, 2, 14, packUnknown, ""},
++		// an absolute season wholly past Cinemeta's range read directly
++		// (S1 26, S2 13; files S02E27-E39) is judged
++		{"absolute unambiguous E1", absolute27, true, pumucklShort, nil, 2, 1, packHas, "Show.S02E27.mkv"},
++		{"absolute unambiguous E14", absolute27, true, pumucklShort, map[int]int{2: 14}, 2, 14, packLacks, ""},
++		// specials: never judged
++		{"specials", []packFile{{Path: "Specials/Show.S00E02.mkv", Size: 1, Video: true}, {Path: "Show.S01E01.mkv", Size: 1, Video: true}},
++			true, shortNames, nil, 0, 2, packUnknown, ""},
++		// a file whose name Cinemeta spells otherwise stays unmapped: no
++		// verdict that drops the pack
++		{"unmapped file keeps pack", []packFile{
++			{Path: "01 - Spuk in der Werkstatt.mp4", Size: 1, Video: true},
++			{Path: "02 - Das verkaufte Bett.mp4", Size: 1, Video: true},
++			{Path: "03 - Das neue Bad.mp4", Size: 1, Video: true},
++		}, true, pumucklNames, nil, 1, 3, packUnknown, ""},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			f, v := packEpisodeFile(tt.files, tt.complete, tt.season, tt.episode, tt.names, tt.lens)
++			if v != tt.want || f.Path != tt.wantPath {
++				t.Errorf("got (%q, %v), want (%q, %v)", f.Path, v, tt.wantPath, tt.want)
++			}
++		})
++	}
++}
++
++func TestFoldName(t *testing.T) {
++	if foldName("Die Blechbüchsen") != foldName("Die.Blechbuechsen") {
++		t.Error("ü and ue must compare equal")
++	}
++	if foldName("Das Schloßgespenst") != foldName("Das Schlossgespenst") {
++		t.Error("ß and ss must compare equal")
++	}
++}
++
++type fakePacks struct {
++	files    map[string][]packFile
++	complete bool
++	mu       sync.Mutex
++	asked    []string
++}
++
++func (f *fakePacks) PackFiles(_ context.Context, hash string) ([]packFile, bool, error) {
++	f.mu.Lock()
++	f.asked = append(f.asked, hash)
++	f.mu.Unlock()
++	return f.files[hash], f.complete, nil
++}
++
++// bitmagnetFeed answers like bitmagnet's tvsearch for tt0082732: with ep=
++// only torrents whose parsed episodes hold it (none here: both torrents
++// parse as season-only), without ep the season's torrents.
++func bitmagnetFeed(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	item := func(title, hash string, season int, seeders int) string {
++		return fmt.Sprintf(`<item><title>%s</title><guid>%s</guid><size>4018540544</size>
++		  <torznab:attr name="infohash" value="%s"/><torznab:attr name="seeders" value="%d"/>
++		  <torznab:attr name="season" value="%d"/><torznab:attr name="imdb" value="0082732"/></item>`, title, hash, hash, seeders, season)
++	}
++	var items []string
++	if q.Get("imdbid") == "0082732" && q.Get("ep") == "" {
++		if s := q.Get("season"); s == "" || s == "2" {
++			items = append(items, item("Meister Eder und sein Pumuckl_S2_Pack1", "9d4ee4c5584247fd652dab562c1c889818c52e3b", 2, 0))
++		}
++		if s := q.Get("season"); s == "" || s == "1" {
++			items = append(items, item("meister-eder-und-sein-pumuckl-s01-f06-serie", "4cb460abee36922c0ac3dfb8e6d9300e0dd7f3c9", 1, 1))
++		}
++	}
++	_, _ = w.Write([]byte(`<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>` + strings.Join(items, "") + `</channel></rss>`))
++}
++
++// TestTorznabStreamListsSeasonPacks is Dave's report (2026-12-21): bitmagnet
++// had both Pumuckl 1982 torrents, matched to tt0082732, yet no episode of
++// the series listed either: bitmagnet's tvsearch with ep= keeps no
++// season-only torrent. The season twin finds the pack, its file list puts
++// it on the episodes it holds (S02E04-E14, numbered E30-E40), with the
++// episode's file for /stremio/resolve.
++func TestTorznabStreamListsSeasonPacks(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(bitmagnetFeed))
++	defer srv.Close()
++	caps := &models.TorznabCaps{TVParams: []string{"q", "imdbid", "tmdbid", "season", "ep"}}
++	titles := &fakeTitles{title: &tn.Title{Name: "Master Eder and His Pumuckl", Year: "1982", EpisodeNames: pumucklNames}}
++	packs := &fakePacks{complete: true, files: map[string][]packFile{
++		"9d4ee4c5584247fd652dab562c1c889818c52e3b": pack1,
++		"4cb460abee36922c0ac3dfb8e6d9300e0dd7f3c9": f06,
++	}}
++	list := func(id string) []StreamItem {
++		t.Helper()
++		s := newTestStream(t, srv.URL, caps, titles).SetPacks(packs)
++		resp, err := s.GetStreams(context.Background(), "series", id)
++		if err != nil {
++			t.Fatalf("GetStreams(%s): %v", id, err)
++		}
++		return resp.Streams
++	}
++	for _, tt := range []struct {
++		id       string
++		wantHash string
++		wantFile string
++	}{
++		{"tt0082732:2:4", "9d4ee4c5584247fd652dab562c1c889818c52e3b", pack1[0].Path},
++		{"tt0082732:2:12", "9d4ee4c5584247fd652dab562c1c889818c52e3b", pack1[8].Path},
++		{"tt0082732:2:1", "", ""}, // not in Pack1
++		{"tt0082732:1:6", "4cb460abee36922c0ac3dfb8e6d9300e0dd7f3c9", f06[1].Path},
++		{"tt0082732:1:1", "", ""}, // the f06 torrent holds only S01E06
++	} {
++		st := list(tt.id)
++		if tt.wantHash == "" {
++			if len(st) != 0 {
++				t.Errorf("%s: got %d streams (%q), want none", tt.id, len(st), st[0].Title)
++			}
++			continue
++		}
++		if len(st) != 1 || st[0].InfoHash != tt.wantHash {
++			t.Fatalf("%s: got %+v, want the pack %s", tt.id, st, tt.wantHash)
++		}
++		bh := st[0].BehaviorHints
++		if bh == nil || bh.Filename != tt.wantFile {
++			t.Errorf("%s: behaviorHints = %+v, want filename %q", tt.id, bh, tt.wantFile)
++		}
++		// the episode's file is what /stremio/resolve is told to play
++		es := &EnrichStream{secret: "s", domain: "https://x", token: "t"}
++		url := es.generateRedirectURL(&st[0], tt.id)
++		parts := strings.Split(url, "/")
++		tok, _, err := jwt.NewParser().ParseUnverified(parts[len(parts)-1], jwt.MapClaims{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if c := tok.Claims.(jwt.MapClaims); c["fn"] != tt.wantFile {
++			t.Errorf("%s: claims = %v, want fn %q", tt.id, c, tt.wantFile)
++		}
++	}
++}
++
++// Without a file-list source (no bitmagnet URL) a pack found by the season
++// twin is listed unchecked, as packs always were from text-search feeds.
++func TestTorznabStreamSeasonPacksWithoutFileLists(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(bitmagnetFeed))
++	defer srv.Close()
++	caps := &models.TorznabCaps{TVParams: []string{"q", "imdbid", "season", "ep"}}
++	s := newTestStream(t, srv.URL, caps, &fakeTitles{title: &tn.Title{Name: "Master Eder and His Pumuckl"}})
++	resp, err := s.GetStreams(context.Background(), "series", "tt0082732:2:1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(resp.Streams) != 1 || !strings.HasPrefix(resp.Streams[0].Title, "Meister Eder und sein Pumuckl_S2_Pack1") {
++		t.Fatalf("got %+v, want the S2 pack", resp.Streams)
++	}
++}
++
++// The season twin keeps packs only: its other episodes stay out, and a
++// pack the episode query also returned is listed once.
++func TestMergeSeasonPacks(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		feed := `<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
++		  <item><title>Show S01E02 1080p</title><torznab:attr name="infohash" value="aaaabbbbccccddddeeeeffff0000111122223332"/><torznab:attr name="seeders" value="9"/></item>`
++		if r.URL.Query().Get("ep") == "" {
++			feed += `<item><title>Show S01E03 1080p</title><torznab:attr name="infohash" value="aaaabbbbccccddddeeeeffff0000111122223333"/><torznab:attr name="seeders" value="8"/></item>
++			<item><title>Show Season 1 1080p</title><torznab:attr name="infohash" value="aaaabbbbccccddddeeeeffff000011112222333f"/><torznab:attr name="seeders" value="7"/></item>`
++		}
++		_, _ = w.Write([]byte(feed + `</channel></rss>`))
++	}))
++	defer srv.Close()
++	caps := &models.TorznabCaps{TVParams: []string{"q", "imdbid", "season", "ep"}}
++	s := newTestStream(t, srv.URL, caps, &fakeTitles{title: &tn.Title{Name: "Show"}})
++	resp, err := s.GetStreams(context.Background(), "series", "tt0000001:1:2")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for _, st := range resp.Streams {
++		got = append(got, strings.Split(st.Title, "\n")[0])
++	}
++	if strings.Join(got, "|") != "Show S01E02 1080p|Show Season 1 1080p" {
++		t.Errorf("streams = %q, want the episode and the season pack", got)
++	}
++}
++
++// A hung file-list source costs a list at most packChecksWait: the packs
++// stay listed unchecked.
++func TestCheckPacksDeadline(t *testing.T) {
++	old := packChecksWait
++	packChecksWait = 50 * time.Millisecond
++	defer func() { packChecksWait = old }()
++	block := make(chan struct{})
++	defer close(block)
++	s := newTestStream(t, "http://127.0.0.1:1", nil, &fakeTitles{title: &tn.Title{Name: "Show"}}).SetPacks(blockingPacks{block})
++	results := []tn.Result{{Title: "Show Season 1", InfoHash: "aaaabbbbccccddddeeeeffff000011112222333f"}}
++	start := time.Now()
++	out, picks := s.checkPacks(context.Background(), results, "tt0000001", 1, 2)
++	if d := time.Since(start); d > time.Second || d < packChecksWait {
++		t.Errorf("checkPacks took %s, want about packChecksWait", d)
++	}
++	if len(out) != 1 || len(picks) != 0 {
++		t.Errorf("got %d results, %d picks; want the pack kept unchecked", len(out), len(picks))
++	}
++}
++
++type blockingPacks struct{ c chan struct{} }
++
++func (b blockingPacks) PackFiles(ctx context.Context, _ string) ([]packFile, bool, error) {
++	<-b.c
++	return nil, false, nil
++}
+diff --git a/services/stremio/torznab_stream.go b/services/stremio/torznab_stream.go
+index eb90505..39d7db4 100644
+--- a/services/stremio/torznab_stream.go
++++ b/services/stremio/torznab_stream.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"math"
+ 	"regexp"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -53,6 +54,15 @@ type TorznabStream struct {
+ 	// discover: Discover's list (SetDiscover), capped per chip cell rather
+ 	// than per resolution.
+ 	discover bool
++	// packs: torrent file lists for the season-pack check (pack_files.go);
++	// nil: packs stay unchecked.
++	packs packFileLister
++}
++
++// SetPacks gives the stream a file-list source for season packs.
++func (s *TorznabStream) SetPacks(p packFileLister) *TorznabStream {
++	s.packs = p
++	return s
+ }
+ 
+ // trackerNameStore persists the display name an indexer's own results carry.
+@@ -202,11 +212,21 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 
+ 	if q := s.buildIDQuery(contentType, imdbID, season, episode); q != nil {
+ 		q.Cats = cats
++		// an indexer honouring ep strictly answers no season pack for an
++		// episode: the same query without ep runs beside it, its packs
++		// join (seasonQuery)
++		// (only where the caps say ids: a nil caps snapshot may be a
++		// text-search feed, which returns packs for the episode already)
++		pq := tn.Query{}
++		if s.indexer.Caps.SupportsTVIMDB() {
++			pq = *q
++		}
++		packs := s.seasonPacksAsync(ctx, ep, pq)
+ 		r, err := s.cl.Search(ctx, ep, *q)
+ 		if err != nil {
+ 			lastErr = err
+ 		}
+-		results = r
++		results = mergeResults(r, <-packs)
+ 	}
+ 
+ 	// byTitle: the results came from the title query, so they are only as
+@@ -218,11 +238,19 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 			q.Cats = cats
+ 			// the other names of the work load while the site searches
+ 			aliases := s.aliasesAsync(ctx, imdbID)
++			// the season-pack twin only where ep is honoured strictly
++			// (an indexer that takes ids, i.e. bitmagnet); a text-search
++			// feed returns packs for the episode query already
++			pq := tn.Query{}
++			if s.indexer.Caps.SupportsTVIMDB() {
++				pq = *q
++			}
++			packs := s.seasonPacksAsync(ctx, ep, pq)
+ 			r, err := s.cl.Search(ctx, ep, *q)
+ 			if err != nil {
+ 				lastErr = err
+ 			}
+-			results = r
++			results = mergeResults(r, <-packs)
+ 			if len(results) > 0 {
+ 				byTitle = s.titleWork(ctx, contentType, imdbID, season, <-aliases)
+ 			}
+@@ -250,18 +278,110 @@ func (s *TorznabStream) fetchStreams(ctx context.Context, contentType, contentID
+ 			return &StreamsResponse{Streams: []StreamItem{}}, nil
+ 		}
+ 	}
++	var packFiles map[string]packFile
+ 	if isSeriesQuery(contentType, season, episode) {
+ 		results = filterByEpisode(results, *season, *episode, s.indexer.GetName())
+ 		if len(results) == 0 {
+ 			return &StreamsResponse{Streams: []StreamItem{}}, nil
+ 		}
++		// packs whose files hold other episodes only go, the episode's
++		// file is named for the ones holding it
++		results, packFiles = s.checkPacks(ctx, results, imdbID, *season, *episode)
++		if len(results) == 0 {
++			return &StreamsResponse{Streams: []StreamItem{}}, nil
++		}
+ 	}
+ 
+ 	// what either list keeps (the add-on's per-resolution caps, Discover's
+ 	// per-cell ones); view cuts each caller's list from it
+ 	results = capForLists(results)
+ 
+-	return &StreamsResponse{Streams: s.toStreamItems(ctx, results)}, nil
++	items := s.toStreamItems(ctx, results)
++	for i := range items {
++		if f, ok := packFiles[strings.ToLower(items[i].InfoHash)]; ok {
++			// the pack's file of this episode: /stremio/resolve plays it
++			// (claim fn), players show its size and name it for subtitles
++			if items[i].BehaviorHints == nil {
++				items[i].BehaviorHints = &StreamBehaviorHints{}
++			}
++			items[i].BehaviorHints.Filename = f.Path
++			if f.Size > 0 {
++				items[i].BehaviorHints.VideoSize = f.Size
++			}
++		}
++	}
++	return &StreamsResponse{Streams: items}, nil
++}
++
++// seasonQuery is an episode query's season-only twin, or nil when q asks
++// for no episode. bitmagnet's tvsearch keeps only torrents whose parsed
++// episodes include ep: a season pack (parsed as the season alone, like
++// "Meister Eder und sein Pumuckl_S2_Pack1") answers season=2 but never
++// season=2&ep=4.
++func seasonQuery(q tn.Query) *tn.Query {
++	if q.Type != tn.SearchTypeTV || q.Season == nil || q.Episode == nil {
++		return nil
++	}
++	sq := q
++	sq.Episode = nil
++	return &sq
++}
++
++// seasonPacksAsync runs seasonQuery beside the episode query and delivers
++// its packs (results naming no episode; the episode query has the rest),
++// nil on any failure: the episode query's answer stands alone then.
++func (s *TorznabStream) seasonPacksAsync(ctx context.Context, ep tn.Endpoint, q tn.Query) <-chan []tn.Result {
++	ch := make(chan []tn.Result, 1)
++	sq := seasonQuery(q)
++	if sq == nil {
++		ch <- nil
++		return ch
++	}
++	go func() {
++		r, err := s.cl.Search(ctx, ep, *sq)
++		if err != nil {
++			log.WithError(err).WithField("indexer", s.indexer.GetName()).
++				Debug("season-pack query failed")
++			ch <- nil
++			return
++		}
++		packs := r[:0:0]
++		for _, x := range r {
++			if len(episodesIn(x.Title)) == 0 {
++				packs = append(packs, x)
++			}
++		}
++		ch <- packs
++	}()
++	return ch
++}
++
++// mergeResults appends extra's results not in base (by infohash, else
++// title), best seeded first as the client orders a search.
++func mergeResults(base, extra []tn.Result) []tn.Result {
++	if len(extra) == 0 {
++		return base
++	}
++	key := func(r tn.Result) string {
++		if h := resultHash(r); h != "" {
++			return h
++		}
++		return "t:" + r.Title
++	}
++	seen := make(map[string]bool, len(base))
++	for _, r := range base {
++		seen[key(r)] = true
++	}
++	out := make([]tn.Result, len(base), len(base)+len(extra))
++	copy(out, base)
++	for _, r := range extra {
++		if k := key(r); !seen[k] {
++			seen[k] = true
++			out = append(out, r)
++		}
++	}
++	sort.SliceStable(out, func(i, j int) bool { return out[i].Seeders > out[j].Seeders })
++	return out
+ }
+ 
+ // resolutionCaps is how many results of each resolution bucket a query
+@@ -752,7 +872,7 @@ func parseContentID(contentID string) (string, *int, *int) {
+ // last answer served (SetFullWait).
+ //
+ // discover: Discover's caps (SetDiscover).
+-func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse], stale *StaleStreams, discover bool) (*CompositeStream, error) {
++func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.Client, userID uuid.UUID, titles tn.TitleResolver, cache *lazymap.LazyMap[*StreamsResponse], stale *StaleStreams, discover bool, packs packFileLister) (*CompositeStream, error) {
+ 	indexers, err := models.GetUserTorznabIndexers(ctx, db, userID)
+ 	if err != nil {
+ 		return nil, errors.Wrap(err, "failed to get user torznab indexers")
+@@ -760,7 +880,7 @@ func NewTorznabCompositeStreamsByUserID(ctx context.Context, db *pg.DB, cl *tn.C
+ 	names := pgTrackerNames{db: db}
+ 	services := make([]StreamsService, 0, len(indexers))
+ 	for _, indexer := range indexers {
+-		ts := NewTorznabStream(cl, indexer, titles, cache, names)
++		ts := NewTorznabStream(cl, indexer, titles, cache, names).SetPacks(packs)
+ 		if discover {
+ 			ts.SetDiscover()
+ 		}
+diff --git a/services/stremio/torznab_stream_test.go b/services/stremio/torznab_stream_test.go
+index 4f3eacb..6d7b6db 100644
+--- a/services/stremio/torznab_stream_test.go
++++ b/services/stremio/torznab_stream_test.go
+@@ -144,13 +144,21 @@ func TestTorznabStreamGetStreams(t *testing.T) {
+ 
+ 	mu.Lock()
+ 	defer mu.Unlock()
+-	if len(queries) != 1 {
+-		t.Fatalf("made %d requests, want 1 — the id query answered", len(queries))
++	// the id query and its season-only twin (season packs: an indexer
++	// honouring ep strictly never returns them for the episode query)
++	if len(queries) != 2 {
++		t.Fatalf("made %d requests, want 2 — the id query and its season twin answered", len(queries))
++	}
++	q, twin := queries[0], queries[1]
++	if q.Get("ep") == "" {
++		q, twin = twin, q
+ 	}
+-	q := queries[0]
+ 	if q.Get("t") != "tvsearch" || q.Get("imdbid") != "1839578" || q.Get("season") != "5" || q.Get("ep") != "14" {
+ 		t.Errorf("query = %v, want a tvsearch by imdbid+season+ep", q)
+ 	}
++	if twin.Get("t") != "tvsearch" || twin.Get("imdbid") != "1839578" || twin.Get("season") != "5" || twin.Has("ep") {
++		t.Errorf("twin = %v, want a tvsearch by imdbid+season without ep", twin)
++	}
+ 	if q.Get("cat") != "5000" {
+ 		t.Errorf("cat = %q, want the TV category", q.Get("cat"))
+ 	}
+@@ -165,9 +173,8 @@ func TestTorznabStreamFallsBackToTitleQuery(t *testing.T) {
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		mu.Lock()
+ 		queries = append(queries, r.URL.Query())
+-		n := len(queries)
+ 		mu.Unlock()
+-		if n == 1 {
++		if r.URL.Query().Get("imdbid") != "" {
+ 			// Indexers that advertise imdbid still return nothing for
+ 			// titles they have not tagged — by far the most common way an
+ 			// id query comes back empty.
+@@ -192,9 +199,23 @@ func TestTorznabStreamFallsBackToTitleQuery(t *testing.T) {
+ 
+ 	mu.Lock()
+ 	defer mu.Unlock()
+-	if len(queries) != 2 {
+-		t.Fatalf("made %d requests, want 2", len(queries))
++	// id query + its season twin, then the title query + its twin
++	if len(queries) != 4 {
++		t.Fatalf("made %d requests, want 4", len(queries))
++	}
++	var titleQs []url.Values
++	for _, q := range queries {
++		if q.Get("imdbid") == "" {
++			titleQs = append(titleQs, q)
++		}
++	}
++	if len(titleQs) != 2 {
++		t.Fatalf("title queries = %v, want the title query and its season twin", titleQs)
++	}
++	if titleQs[0].Get("ep") == "" {
++		titleQs[0], titleQs[1] = titleQs[1], titleQs[0]
+ 	}
++	queries = []url.Values{nil, titleQs[0]}
+ 	// Measured against a live Jackett: "Title S05E14" in q returned zero
+ 	// results where title + structured season/ep returned eight. The
+ 	// episode markers belong in the parameters whenever the indexer takes
+diff --git a/services/torznab/title.go b/services/torznab/title.go
+index 4fb44d9..0a690e4 100644
+--- a/services/torznab/title.go
++++ b/services/torznab/title.go
+@@ -36,6 +36,14 @@ type Title struct {
+ 	// EndYear is the last year of a series' run (Cinemeta's releaseInfo
+ 	// "2008-2013"; the current year for "2016-"), 0 for films.
+ 	EndYear int
++	// EpisodeNames is each episode's name by {season, episode} (Cinemeta's
++	// videos): a season pack may number its files its own way ("S02.E30 -
++	// Das Segelboot" for Cinemeta's S02E04) or not at all ("04 Das
++	// Schlossgespenst"), and the name is then what finds the episode.
++	EpisodeNames map[[2]int]string
++	// SeasonEpisodes is each season's highest episode number in Cinemeta,
++	// named or not.
++	SeasonEpisodes map[int]int
+ }
+ 
+ // TitleResolver maps an IMDb id to a searchable title. Torznab indexers that
+@@ -107,6 +115,8 @@ func (s *CinemetaTitles) fetch(ctx context.Context, contentType, imdbID string)
+ 			Country     string `json:"country"`
+ 			Videos      []struct {
+ 				Season   int    `json:"season"`
++				Episode  int    `json:"episode"`
++				Name     string `json:"name"`
+ 				Released string `json:"released"`
+ 			} `json:"videos"`
+ 		} `json:"meta"`
+@@ -124,6 +134,18 @@ func (s *CinemetaTitles) fetch(ctx context.Context, contentType, imdbID string)
+ 		Country: strings.TrimSpace(parsed.Meta.Country),
+ 	}
+ 	for _, v := range parsed.Meta.Videos {
++		if v.Season > 0 && v.Episode > 0 {
++			if t.SeasonEpisodes == nil {
++				t.SeasonEpisodes = map[int]int{}
++			}
++			t.SeasonEpisodes[v.Season] = max(t.SeasonEpisodes[v.Season], v.Episode)
++		}
++		if n := strings.TrimSpace(v.Name); n != "" && v.Season > 0 && v.Episode > 0 {
++			if t.EpisodeNames == nil {
++				t.EpisodeNames = map[[2]int]string{}
++			}
++			t.EpisodeNames[[2]int{v.Season, v.Episode}] = n
++		}
+ 		if len(v.Released) < 4 || v.Season <= 0 {
+ 			continue
+ 		}
