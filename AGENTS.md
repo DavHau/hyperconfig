@@ -15,3 +15,9 @@ agent. Before any deploy, reboot or change of secrets, read
 `skills/fleet-deploy/SKILL.md` (GitHub's main is the one truth; laptops
 never rebooted; vit and som never down together; som last; secrets only
 through clan vars). Agave reads both skills from `.omp/skills`.
+
+## People
+
+### dave
+- Name: Dave
+- Knows a lot about computers; owns this fleet.
