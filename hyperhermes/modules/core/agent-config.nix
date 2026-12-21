@@ -70,11 +70,46 @@ rec {
     // lib.optionalAttrs (acfg.dashboardIdleExit != null) {
       dashboard.idle_exit_seconds = acfg.dashboardIdleExit;
     };
+  # Also under both: a conversation id on every request to an Anthropic
+  # gateway (ANTHROPIC_BASE_URL on another host than api.anthropic.com,
+  # e.g. TeamClaude). hermes sends none by default, so a gateway that pools
+  # several accounts cannot keep a conversation on the account holding its
+  # prompt cache: TeamClaude moved infra's requests to another account on
+  # 3,016 of 5,595 consecutive calls (2026-12-14..21), each move re-writing
+  # the whole prompt (cache read 10k of 100-270k), about 30M excess cache
+  # write tokens a week for infra alone. hermes' opt-in
+  # providers.<name>.session_affinity_header (agent/opencode_affinity.py)
+  # adds the header to every main and auxiliary request sent to the
+  # entry's URL, keyed by the rotation-stable conversation root;
+  # x-claude-code-session-id is the header TeamClaude pins on
+  # (src/server.js clientSessionId, narrowed per conversation by
+  # src/conversation.js). The entry holds no credential: the anthropic
+  # route still resolves to env:ANTHROPIC_TOKEN at the gateway, unchanged.
+  # Side effect: it is listed in /model and doctor as anthropic-gateway, a
+  # keyless route that only gets a 401 when picked (`enabled: false` would
+  # also turn the header off). A host or agent setting of a leaf wins;
+  # `providers.anthropic-gateway = null` drops it. The URL is read in
+  # agentEnv's order (environment, homeEnvironment, the agent's).
+  gatewayAffinityDefaults =
+    acfg:
+    let
+      url = (cfg.environment // cfg.homeEnvironment // acfg.environment).ANTHROPIC_BASE_URL or null;
+      m = if url == null then null else builtins.match "[a-zA-Z]+://([^/:]*).*" url;
+      host = if m == null then null else lib.toLower (lib.head m);
+    in
+    lib.optionalAttrs (url != null && host != "api.anthropic.com") {
+      providers.anthropic-gateway = {
+        base_url = url;
+        session_affinity_header = "x-claude-code-session-id";
+      };
+    };
   settingsFor =
     acfg:
     let
       merged = lib.recursiveUpdate (lib.recursiveUpdate (
-        lib.recursiveUpdate (memoryDefaults acfg) (compactionDefaults acfg)
+        lib.recursiveUpdate (lib.recursiveUpdate (memoryDefaults acfg) (compactionDefaults acfg)) (
+          gatewayAffinityDefaults acfg
+        )
       ) cfg.settings) acfg.settings;
       plugins = lib.unique ((cfg.settings.plugins.enabled or [ ]) ++ (acfg.settings.plugins.enabled or [ ]));
     in

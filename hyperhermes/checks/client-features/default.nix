@@ -184,6 +184,21 @@ let
     }).settingsFor
       (agentCfg sys name);
   compactionOf = sys: name: (settingsOf sys name).auxiliary.compression or null;
+  anthropicDirect = evalWith [
+    self.nixosModules.core
+    withAgents
+    { services.hyperhermes.agents.alice.environment.ANTHROPIC_BASE_URL = "HTTPS://API.Anthropic.com/v1"; }
+  ];
+  affinityOverride = evalWith [
+    self.nixosModules.core
+    withAgents
+    {
+      services.hyperhermes.agents.alice = {
+        environment.ANTHROPIC_BASE_URL = gateway;
+        settings.providers.anthropic-gateway.session_affinity_header = "x-other";
+      };
+    }
+  ];
   compactionOverride = evalWith [
     self.nixosModules.core
     withAgents
@@ -208,6 +223,17 @@ let
     teamclaude-evaluates = evaluates teamclaude && failedAssertions teamclaude == [ ];
     teamclaude-token-from-keyFile = (agentCfg teamclaude "alice").secretEnv.ANTHROPIC_TOKEN == agentsKey;
     teamclaude-base-url = (agentCfg teamclaude "alice").environment.ANTHROPIC_BASE_URL == gateway;
+    # A gateway gets the conversation id hermes otherwise never sends
+    # (agent-config.nix, gatewayAffinityDefaults); api.anthropic.com none.
+    teamclaude-session-affinity =
+      (settingsOf teamclaude "alice").providers.anthropic-gateway == {
+        base_url = gateway;
+        session_affinity_header = "x-claude-code-session-id";
+      };
+    teamclaude-no-affinity-without-gateway = !((settingsOf teamclaude "bob") ? providers.anthropic-gateway);
+    no-affinity-for-anthropic-itself = !((settingsOf anthropicDirect "alice") ? providers.anthropic-gateway);
+    affinity-agent-override-wins =
+      (settingsOf affinityOverride "alice").providers.anthropic-gateway.session_affinity_header == "x-other";
     teamclaude-other-agent-untouched =
       !((agentCfg teamclaude "bob").secretEnv ? ANTHROPIC_TOKEN)
       && !((agentCfg teamclaude "bob").environment ? ANTHROPIC_BASE_URL);
