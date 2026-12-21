@@ -31,10 +31,12 @@ page for friends, with install steps, a copy button, a QR code and an
 
 The add-on is named **Webtor** (option `hyper.nuvioAddon.addonName`; it was
 "Dave's films", which read as if it were only the vault). The manifest id
-stays `com.davhau.nuvio`, so an installed add-on renames itself: NuvioTV
-re-reads manifests at each app start (and every 6 h), NuvioMobile at each
-cold start; a phone signed in to Nuvio sync may keep the old name until the
-add-on is renamed there or reinstalled.
+stays `com.davhau.nuvio`, so an installed add-on renames itself at the
+next cold start of the app (see "Manifest changes" below; NuvioMobile
+likewise); a phone signed in to Nuvio sync may keep the old name until the
+add-on is renamed there or reinstalled. A second add-on on the same
+address, **Local torrent** (`<code>/local`), lists the same releases for
+the device's own torrent engine ("The two ways to stream").
 
 ### How a stream reads in Nuvio
 
@@ -113,25 +115,59 @@ service reads the new token when it restarts).
 
 ## The two ways to stream
 
-| In Nuvio's stream list | Add-on | Who downloads the torrent | What the TV gets |
+Each person's address carries two add-ons (Dave, 2026-12-21: "instead of
+`Comet` and `Dave's Films` ... `webtor` and `local torrent`"). Nuvio groups
+the stream list by add-on (the group label is the manifest's `name`; one
+add-on cannot make two groups), so the two ways are two add-ons:
+
+| Group in Nuvio's stream list | Address | Who downloads the torrent | What the TV gets |
 |---|---|---|---|
-| `Vault · 4K` / `bitmagnet · 1080p` | the person's address (Webtor, `docs/stremio-webtor.md`) | som, behind Mullvad | plain HTTPS from tv.davhau.com |
-| `Comet (bitmagnet)` / `[TORRENT] Comet 1080p` | Comet (`modules/nixos/comet`) | the TV itself (Nuvio's P2P engine) | an infoHash; the TV joins the swarm |
+| `Webtor`: `Vault · 4K DV HDR Remux`, `bitmagnet · 1080p`, `The Pirate Bay · 1080p` | `https://tv.davhau.com/<code>` | som, through its VPN tunnel | plain HTTPS from tv.davhau.com |
+| `Local torrent`: `Local torrent · 4K HDR`, ... | `https://tv.davhau.com/<code>/local` | the TV itself (Nuvio's P2P engine) | an infoHash (+ file index, trackers) |
 
-Both search the same index, som's bitmagnet (Torznab by IMDb id), so they
-list the same releases.
+Both list the same releases: the Local torrent add-on asks the same
+Webtor stream list (vault rows, bitmagnet and Jackett results, in Webtor's
+order) and reads each row's torrent out of Webtor's resolve token (its
+payload names the infohash and, where known, the file). Jackett results
+that only had a .torrent link are in it when Webtor resolved them, which
+it does for every row it lists. The description line says where the
+release was found (`Vault`, the indexer's site), then size, bitrate and
+seeders, from the same code as the Webtor rows.
 
-- **(A) Webtor, server streams.** Works from anywhere. som fetches the
-  torrent through Mullvad and the TV only sees HTTPS. Start-up waits for
-  som to get the first pieces; seeking is served from som's cache. Pick
-  this by default. "P2P streams" stays off for it.
-- **(B) Comet, the TV streams.** LAN only (`http://som.lan:3344/s/<token>/
-  manifest.json`), Dave's TV only, not on the setup page. Nuvio's own
-  torrent engine downloads on the TV; needs "P2P streams" on (Settings >
-  Playback; Nuvio asks once with its P2P consent dialog). **Privacy: the
-  TV joins torrent swarms from the home IP (no Mullvad on the TV).** Dave
-  chose to have this path. Pick it when som/Webtor is busy or down, or
-  for a well-seeded release.
+- **Webtor, server streams.** Works from anywhere; som fetches the
+  torrent through its VPN tunnel and the TV only sees HTTPS. Start-up
+  waits for som to get the first pieces; seeking is served from som's
+  cache. The default; it also carries the catalogues, details,
+  subtitles and dubs.
+- **Local torrent, the TV streams.** Every person, on the setup page
+  under the address (Dave: generic unless privacy/security says
+  otherwise). Streams only (no catalogues, details or subtitles: those
+  come from the Webtor add-on). Nuvio's own torrent engine downloads on
+  the device; Nuvio shows these rows with "P2P streams" off too and asks
+  once with its P2P consent dialog on the first play. **Privacy: the
+  device joins torrent swarms from its own internet connection, without a
+  VPN** (the setup page says so). Pick it when som/Webtor is busy or slow,
+  or for a well-seeded release. Rows: `fileIdx` where Webtor knows the
+  file (vault rows); without one Nuvio's engine plays the largest video
+  file, so for an episode a torrent without a known file is listed only
+  when its release names that one episode (season packs are left out).
+  `sources` = `tracker:` for `hyper.webtor.trackers` (Nuvio adds ~20 of
+  its own) plus `dht:<hash>`; `behaviorHints.videoSize` and `bingeGroup`
+  as usual.
+
+Comet (a LAN-only add-on on som:3344 with bitmagnet only) did the same
+for Dave's TV until 2026-12-21; it was removed on Dave's request (module,
+package, tests, docs). Don't rebuild it: the Local torrent add-on replaces
+it for everyone and lists Jackett and the vault too.
+
+Manifest changes: every manifest.json answers `Cache-Control: no-cache`
+with an ETag (304 on `If-None-Match`). NuvioTV re-fetches an installed
+add-on's manifest only on a cold start of the app (Force stop, or after
+the TV reboots) through its OkHttp cache, so a manifest change (name,
+rows) reaches a TV at the next cold start; bumping `version` forces
+nothing. Reinstalling an add-on moves it to the end of the list. The
+add-on order (Move up/down in Nuvio's Addon Manager) decides the order of
+the stream groups: Webtor first, then Local torrent.
 
 Thai subtitles are translated from the English OpenSubtitles file when
 playback starts (about a minute for a whole film). If one shows
@@ -174,13 +210,10 @@ the address on som itself.
 # ...followed by the body of tv-adb.sh
 ```
 
-Comet's token: `/run/secrets/per-machine/som/comet-addon/env` (line
-`PUBLIC_API_TOKEN=`) on som, or `clan vars get som comet-addon/token`.
-A `stremio://` link becomes `https://`; Comet on the LAN is plain HTTP,
-so it is added in Nuvio's Addons screen instead ("Install addon": the
-`http://som.lan:3344/s/<token>/manifest.json` URL typed with `adb shell
-input text` from a script on som that reads the token there). Either way
-the TV must be free.
+The Local torrent add-on is installed the same way:
+`stremio://tv.davhau.com/<code>/local/manifest.json`, or typed into
+"Install addon" as `https://tv.davhau.com/<code>/local`. Either way the
+TV must be free.
 
 Nuvio stores add-ons in its app data (DataStore, not writable over adb
 without root), so there is no silent pre-seeding.
@@ -189,7 +222,8 @@ without root), so there is no silent pre-seeding.
 
 - The per-person add-on: `checks.x86_64-linux.nuvio-addon` (the page,
   merging, playback with Range, dubs, subtitles, revocation, one backend
-  down, rate limit, no token or code in answers and logs). On som:
+  down, rate limit, no token or code in answers and logs, the Local
+  torrent add-on, manifest ETag/304). On som:
   `curl -s https://tv.davhau.com/<code>/manifest.json | jq '.resources[].name'`
   lists catalog, meta, stream, subtitles; an unknown code is a 404.
 - A: Memento (tt0209144) > Play > a Webtor entry plays
@@ -199,5 +233,6 @@ without root), so there is no silent pre-seeding.
   `modules/nixos/webtor/web-ui-vault-catalog.patch`): after a Webtor image update check
   `curl -s https://webtor.davhau.com/token/<t>/stremio/manifest.json | jq '.catalogs[].name'`
   is not null, else Nuvio refuses the add-on.
-- B: on som, `curl -s http://127.0.0.1:3344/s/<token>/stream/movie/tt0209144.json -H 'Host: som.lan' | jq '.streams[0].infoHash'`;
-  on the TV, a Comet entry plays with P2P on.
+- Local torrent: `curl -s https://tv.davhau.com/<code>/local/stream/movie/tt0209144.json | jq '.streams[] | [.name, .infoHash, .fileIdx]'`
+  lists the same releases as `/<code>/stream/...` (minus dubs); on the TV,
+  a `Local torrent` entry plays after the P2P consent.

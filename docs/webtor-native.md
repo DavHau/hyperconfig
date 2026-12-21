@@ -1,6 +1,6 @@
 # Webtor without podman (native NixOS services)
 
-Dave: "long term we should not use podman". Webtor (and then Comet) move
+Dave: "long term we should not use podman". Webtor moves
 from the rootless podman container to systemd units built from source.
 
 ## Status
@@ -12,13 +12,13 @@ from the rootless podman container to systemd units built from source.
 | 2 | `hyper.webtor.native` (modules/nixos/webtor/native.nix), VM test `checks.webtor-native`; som keeps the container | landed |
 | 2b | parity with `checks.webtor`: account routes, gated non-add-on routes, ungated add-on paths, traversal/path tricks, add-on rate limit, the add-on fixes (./web-ui.nix + resolve patch: detached store, warm-up, UHD caps; eval asserts the native web-ui wraps that build), /resolve links signed with the `webtor-session` var and still valid after a web-ui restart | landed |
 | 3 | cut-over on som (below) | waits for the parent's deploy window |
-| 4 | Comet the same way (Python: buildPythonApplication on nixpkgs' packages plus demagnetize, mediaflow-proxy, torrent-parse-rank) | not started |
-| 5 | drop `virtualisation.podman.enable` on som once nothing uses it | after 3 and 4 |
+| 4 | Comet the same way | dropped: Comet was removed on Dave's request (2026-12-21; nuvio-addon's Local torrent add-on replaced it) |
+| 5 | drop `virtualisation.podman.enable` on som once nothing uses it | after 3 |
 
 ## Other podman/OCI users (not in scope)
 
 - `modules/nixos/virtualisation.nix`: podman on for dave.nix machines (vit
-  ad-hoc use); som's declared users are only Webtor and Comet.
+  ad-hoc use); som's only declared user is Webtor.
 - `guests/bam-inference/*`: vLLM/SGLang CUDA images in bam's inference VM.
 - nas: docker (not podman).
 

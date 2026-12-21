@@ -393,6 +393,132 @@ def present_stream(s: dict, minutes: float | None, episode: bool) -> dict:
     return out
 
 
+# --- the Local torrent add-on: the same releases for the TV's own engine ------
+#
+# Webtor's stream URL ends in a JWT (/stremio/resolve/<jwt>) whose payload
+# names the torrent: {"hash": <infohash>, "idx": <file>} (vault rows, files
+# Webtor knows) or {"hash", "s", "e"} (an indexer result: the file is picked
+# at click time). Webtor itself resolved every indexer result to its
+# infohash (Jackett's .torrent-only results included) and dropped the ones
+# it could not, so reading the payload gives exactly Webtor's list. The
+# payload is not verified here: it comes from our own backend, and an
+# infohash is no secret.
+#
+# NuvioTV's engine (nuvio-engine file_selection.cpp) plays `fileIdx`, else
+# the largest video file: never the requested episode. So an episode
+# request keeps a torrent without a known file only when its release names
+# that one episode (a season pack would play the wrong one). Its sources:
+# only `tracker:` entries are used (on top of ~20 built-in ones); `dht:` is
+# Stremio's spelling for "ask the DHT" and harmless there.
+
+_HASH_RE = re.compile(r"[0-9a-f]{40}")
+LOCAL_NAME = "Local torrent"
+LOCAL_ID_SUFFIX = ".local"
+
+
+def jwt_claims(jwt: str) -> dict | None:
+    """The payload of a JWT (unverified), or None."""
+    if not isinstance(jwt, str) or not JWT_RE.fullmatch(jwt):
+        return None
+    part = jwt.split(".")[1]
+    try:
+        d = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def torrent_of(url: str) -> tuple[str, int | None] | None:
+    """Webtor's /stremio/resolve/<jwt> URL -> (infohash, file index or
+    None), or None when it names no torrent."""
+    if not isinstance(url, str):
+        return None
+    m = re.search(r"/stremio/resolve/(" + JWT_RE.pattern + r")$", url)
+    c = jwt_claims(m.group(1)) if m else None
+    if not c:
+        return None
+    h = str(c.get("hash") or "").lower()
+    if not _HASH_RE.fullmatch(h):
+        return None
+    idx = c.get("idx")
+    if not (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < 100000):
+        idx = None
+    return h, idx
+
+
+def local_stream(raw: dict, minutes: float | None, episode: bool, trackers: list[str] | tuple[str, ...]) -> dict | None:
+    """One of Webtor's streams (as its backend answered, before rewriting)
+    as an infoHash stream for Nuvio's own engine, or None (no torrent, or
+    an episode whose file is unknown inside a pack). Name \"Local torrent ·
+    4K HDR Remux\", description: release, then where it was found, size,
+    bitrate and seeders, from the same code as the Webtor rows."""
+    t = torrent_of(raw.get("url", ""))
+    if t is None:
+        return None
+    ih, idx = t
+    shown = present_stream(raw, minutes, episode)
+    source, labels, _marker, _starred = split_stream_name(raw.get("name", ""))
+    if source.lower() in _VAULT_SOURCES:
+        source = VAULT_LABEL
+    elif source.lower() in _LIBRARY_SOURCES:
+        source = "Library"
+    lines = str(shown.get("description") or "").split("\n")
+    release = lines[0] if lines else ""
+    if idx is None and episode and not _ONE_EPISODE.search(release):
+        return None
+    facts = [x for x in [source] + (lines[1].split(" · ") if len(lines) > 1 else []) if x]
+    desc = "\n".join(x for x in (release, " · ".join(facts)) if x)
+    out = {
+        "name": f"{LOCAL_NAME} · {' '.join(labels)}" if labels else LOCAL_NAME,
+        "title": desc,
+        "description": desc,
+        "infoHash": ih,
+        "sources": [f"tracker:{u}" for u in trackers if isinstance(u, str) and u] + [f"dht:{ih}"],
+        "behaviorHints": {"bingeGroup": "nuvio-local|" + (" ".join(labels) or "other")},
+    }
+    if idx is not None:
+        out["fileIdx"] = idx
+    size = (shown.get("behaviorHints") or {}).get("videoSize")
+    if size:
+        out["behaviorHints"]["videoSize"] = size
+    return out
+
+
+def local_manifest(base_id: str = "com.davhau.nuvio") -> dict:
+    """Streams only: catalogs, details and subtitles stay in the Webtor
+    add-on. Its own id and name, so Nuvio lists it as its own group (it
+    groups streams by add-on name and keys add-ons by their base URL)."""
+    return {
+        "id": base_id + LOCAL_ID_SUFFIX,
+        "version": "1.0.0",
+        "name": LOCAL_NAME,
+        "description": "The same torrents as the Webtor add-on, but your TV downloads them itself, from your own internet connection and without a VPN (Nuvio's P2P streams). Use it when the server is slow; the Webtor add-on streams through Dave's server.",
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt", "wtv:"],
+        "catalogs": [],
+        "resources": [{"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "wtv:"]}],
+        "behaviorHints": {"configurable": False, "configurationRequired": False, "p2p": True},
+    }
+
+
+def etag(body: bytes) -> str:
+    return '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+
+
+def etag_matches(if_none_match: str | None, tag: str) -> bool:
+    if not if_none_match:
+        return False
+    if if_none_match.strip() == "*":
+        return True
+    for t in if_none_match.split(","):
+        t = t.strip()
+        if t.startswith("W/"):
+            t = t[2:]
+        if t == tag:
+            return True
+    return False
+
+
 def _is_lang(s: dict, *codes: str) -> bool:
     return str(s.get("lang", "")).lower() in codes
 

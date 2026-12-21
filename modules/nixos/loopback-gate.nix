@@ -16,7 +16,7 @@
 # (`hyper.monitoringClient.uiUsers`), ./atproto-pds (nginx only),
 # ./jackett, ./headwind-mdm. A service's own backend ports, "only these
 # dial, only its owner answers", are `ownedPortRules` (or its halves
-# `dialRules`/`answerOnlyRules`): ./comet, ./webtor, ./subtitle-ai,
+# `dialRules`/`answerOnlyRules`): ./webtor, ./subtitle-ai,
 # ./nuvio-addon.
 # A plain function (`import ./loopback-gate.nix { inherit lib; }`), no
 # options of its own.

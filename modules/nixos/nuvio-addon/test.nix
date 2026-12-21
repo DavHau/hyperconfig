@@ -79,6 +79,12 @@ let
           enable = lib.mkOption { default = true; };
           publicHost = lib.mkOption { default = webtorHost; };
           backendPort = lib.mkOption { default = 3341; };
+          trackers = lib.mkOption {
+            default = [
+              "udp://tracker.opentrackr.org:1337/announce"
+              "https://tracker.example:443/announce"
+            ];
+          };
         };
         hyper.subtitleAi = {
           enable = lib.mkOption { default = true; };
@@ -222,7 +228,7 @@ pkgs.testers.runNixOSTest {
 
     def req(url, args="", host=sh):
         """status, headers (lower-case keys), body; every answer is kept for the leak check."""
-        out = som.succeed(f"curl -s -D /tmp/h -o /tmp/b -w '%{{http_code}}' {host} {args} '{url}' || true").strip()
+        out = som.succeed(f"rm -f /tmp/h /tmp/b; curl -s -D /tmp/h -o /tmp/b -w '%{{http_code}}' {host} {args} '{url}' || true; touch /tmp/h /tmp/b").strip()
         hdr = som.succeed("cat /tmp/h")
         body = som.succeed("base64 -w0 /tmp/b")
         import base64
@@ -356,6 +362,46 @@ pkgs.testers.runNixOSTest {
         st, _, b = req(f"{local(A)}/stream/movie/tt0000002.json")
         s2 = json.loads(b)["streams"]
         assert st == 200 and s2[0]["description"] == "Some.Film.2160p.REMUX\n💾 64.3 GB", (st, s2[:1])
+
+    with subtest("manifests: always revalidated, ETag and 304"):
+        for path in ["/manifest.json", "/local/manifest.json"]:
+            st, h, b = req(f"{local(A)}{path}")
+            assert st == 200 and h["cache-control"] == "no-cache" and h["etag"].startswith('"'), (path, st, h)
+            tag = h["etag"]
+            st, h2, b2 = req(f"{local(A)}{path}", f"-H 'If-None-Match: {tag}'")
+            assert st == 304 and b2 == b"" and h2["etag"] == tag, (path, st, h2)
+            assert req(f"{local(A)}{path}", "-H 'If-None-Match: \"other\"'")[0] == 200
+        # the rest keeps its caching
+        st, h, _ = req(f"{local(A)}/catalog/movie/webtor-vault.json")
+        assert h["cache-control"] == "private, max-age=600", h
+
+    with subtest("Local torrent: every person, the same releases as infoHash streams"):
+        lt = local(A) + "/local"
+        st, h, b = req(f"{lt}/manifest.json")
+        m = json.loads(b)
+        assert st == 200 and m["name"] == "Local torrent" and m["id"] == "com.davhau.nuvio.local" and m["catalogs"] == [], m
+        assert [r["name"] for r in m["resources"]] == ["stream"]
+        assert req(f"{local(B)}/local/manifest.json")[0] == 200 and req(f"{local(D)}/local/manifest.json")[0] == 200
+        st, _, b = req(f"{lt}/stream/movie/tt0000001.json")
+        ls = json.loads(b)["streams"]
+        # Webtor's rows minus the token-tainted one; no dub, no Webtor link
+        assert [x["name"] for x in ls] == ["Local torrent · 4K DV HDR Remux", "Local torrent · 1080p"], ls
+        assert [x["infoHash"] for x in ls] == ["ab" * 20, "cd" * 20], ls
+        assert ls[0]["fileIdx"] == 0 and "fileIdx" not in ls[1] and all("url" not in x for x in ls)
+        assert ls[0]["description"] == "Some.Film.2160p.REMUX\nVault · 💾 64.3 GB · ~55 Mbit/s", ls[0]
+        assert ls[1]["description"] == "Some.Film.1080p\nbitmagnet · 💾 7.4 GB · ~6.4 Mbit/s · 👤 12", ls[1]
+        assert ls[0]["behaviorHints"]["videoSize"] == 69030000000 and ls[0]["behaviorHints"]["bingeGroup"]
+        assert "tracker:udp://tracker.opentrackr.org:1337/announce" in ls[0]["sources"] and ls[0]["sources"][-1] == "dht:" + "ab" * 20
+        # an episode: the season pack without a known file and the result
+        # without an infohash are left out
+        st, _, b = req(f"{lt}/stream/series/tt0000003:1:2.json")
+        assert [x["infoHash"] for x in json.loads(b)["streams"]] == ["12" * 20], b[:400]
+        # streams only; unknown codes the same 404
+        for p in ["/catalog/movie/webtor-vault.json", "/meta/movie/tt0000001.json", "/subtitles/movie/tt0000001.json", "/stream/movie/tt0000001/x=y.json", "/play/x", ""]:
+            assert req(f"{lt}{p}")[0] == 404, p
+        assert req(f"{short}/abcdefghjkmn/local/manifest.json")[0] == 404
+        assert "locallink" in a_page and "stremio://${host}/" + A.rsplit("/", 1)[1] + "/local/manifest.json" in a_page
+        assert "without a VPN" in a_page
 
     with subtest("playback through the person's path, with Range"):
         st, h, _ = req(play)

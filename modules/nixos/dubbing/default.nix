@@ -328,7 +328,7 @@ in
     ];
     # The tunnelOnly cgroup filter covers every process dubd starts
     # (ffmpeg included); uid dubd runs nothing outside the unit, so no
-    # per-uid egress table like comet's (whose pasta runs outside it).
+    # per-uid egress table (as a podman service's pasta would need).
     hyper.mullvadEgress = lib.mkIf cfg.tunnel {
       users = [ user ];
       dns.services = [ "dubd" ];

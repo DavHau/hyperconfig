@@ -3,7 +3,11 @@
 # its own short address, https://<host>/<code> (tv.davhau.com), the only
 # thing a person types into Nuvio. It serves Webtor's streams and vault
 # rows, the Thai AI subtitles, the AI dubs, OpenSubtitles and Cinemeta's
-# catalogue in one manifest.
+# catalogue in one manifest, and a second add-on under <code>/local
+# ("Local torrent", every person): the same releases as infoHash streams,
+# so the app's own torrent engine downloads them from the person's
+# connection (no VPN) instead of Dave's server streaming them. Nuvio groups
+# the stream list by add-on, hence two add-ons, not one.
 #
 #   - Service: `nuvio-addon` (./app, ./package.nix), a native unit of the
 #     static uid nuvio-addon (../vault-ids.nix), on two unix sockets only
@@ -70,6 +74,9 @@ let
       shortBase = "https://${cfg.host}";
       webtorHost = config.hyper.webtor.publicHost;
       ownHosts = [ config.hyper.subtitleAi.publicHost ];
+      # the Local torrent add-on's stream sources (the same open trackers
+      # Webtor announces to)
+      inherit (config.hyper.webtor) trackers;
       inherit (cfg)
         admins
         cinemetaUrl

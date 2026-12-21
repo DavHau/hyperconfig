@@ -22,7 +22,27 @@ VARS = "/run/test-vars"
 FILE = bytes(range(256)) * 4096  # 1 MiB
 FILE_KEY = "fffffff0-0000-4000-8000-000000000001"
 FILE_TOKEN = "eyJfile.eyJtoken.sig"
-JWT = "eyJhbGciOiJIUzI1NiJ9.eyJoYXNoIjoiYWIifQ.c2ln"
+
+
+def _jwt(claims):
+    import base64
+
+    def enc(o):
+        return base64.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
+
+    return f"{enc({'alg': 'HS256'})}.{enc(claims)}.c2ln"
+
+
+# Webtor's resolve tokens name the torrent (hash) and the file (idx) or the
+# episode (s, e); the Local torrent add-on reads them
+HASH_V, HASH_B, HASH_P, HASH_E = "ab" * 20, "cd" * 20, "ef" * 20, "12" * 20
+JWT = _jwt({"hash": HASH_V, "idx": 0})
+JWT_B = _jwt({"hash": HASH_B})
+JWT_PACK = _jwt({"hash": HASH_P, "s": 1, "e": 2})
+JWT_EP = _jwt({"hash": HASH_E, "s": 1, "e": 2})
+# a result Webtor could not resolve to an infohash (a .torrent-only link)
+JWT_NOHASH = _jwt({"s": 1, "e": 2})
+JWTS = (JWT, JWT_B, JWT_PACK, JWT_EP, JWT_NOHASH)
 JOB = "0123456789abcdef0123456789abcdef"
 
 
@@ -94,11 +114,17 @@ class Webtor(H):
         if r in ("stream/movie/tt0000001.json", "stream/movie/tt0000002.json"):
             return self.send(200, {"streams": [
                 {"name": "⭐ [⚡WT]\nVault\n2160p DV HDR Remux", "title": "Some.Film.2160p.REMUX\n💾 64.29 GB ⚙️ Vault", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}", "behaviorHints": {"bingeGroup": "webtorio|x", "videoSize": 69030000000}},
-                {"name": "[WT]\nbitmagnet\n1080p", "title": "Some.Film.1080p\n👤 12 💾 7.40 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}x"},
-                {"name": "leak", "title": f"x {t}", "url": f"{dom}/token/{t}/stremio/resolve/{JWT}y"},
+                {"name": "[WT]\nbitmagnet\n1080p", "title": "Some.Film.1080p\n👤 12 💾 7.40 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_B}"},
+                {"name": "leak", "title": f"x {t}", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_PACK}"},
                 {"name": "p2p", "infoHash": "ab" * 20},
             ]})
-        if r.startswith(f"resolve/{JWT}"):
+        if r == "stream/series/tt0000003:1:2.json":
+            return self.send(200, {"streams": [
+                {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01.1080p\n💾 30 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_PACK}"},
+                {"name": "[WT]\nThe Pirate Bay\n1080p", "title": "Show.S01E02.1080p\n👤 5 💾 2 GB", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_EP}"},
+                {"name": "[WT]\nYTS\n1080p", "title": "Show.S01E02.REPACK.1080p", "url": f"{dom}/token/{t}/stremio/resolve/{JWT_NOHASH}"},
+            ]})
+        if r.startswith("resolve/") and r[len("resolve/"):] in JWTS:
             return self.send(302, "", "text/plain", {"Location": f"{dom}/torrent-http-proxy/ab12/Some%20Film/film.mkv?api-key={FILE_KEY}&download=true&token={FILE_TOKEN}"})
         if r.startswith("catalog/movie/webtor-vault"):
             return self.send(200, {"metas": [{"id": "tt0000001", "type": "movie", "name": "Some Film", "poster": "https://img.example/p.jpg"}]})

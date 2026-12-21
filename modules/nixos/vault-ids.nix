@@ -103,9 +103,9 @@
 # Mullvad-tunneled rootless Webtor container, webtor/; its subuid/subgid
 # range is 0x70000000 + 65536; not a vault principal). 1228 headwind-mdm
 # (uid and gid; som's Headwind MDM server and its PostgreSQL,
-# headwind-mdm/; not a vault principal). 1229 comet (uid and gid; som's
-# rootless Comet add-on container, comet/; its subuid/subgid range is
-# 0x70010000 + 65536; not a vault principal). 1230 subtitle-ai (uid and
+# headwind-mdm/; not a vault principal). 1229 comet (retired 2026-12-21 with
+# som's Comet add-on; uid, gid and subuid range 0x70010000 + 65536 stay
+# unused). 1230 subtitle-ai (uid and
 # gid; som's Thai subtitle add-on, subtitle-ai/; not a vault principal).
 # 1231 protonvpn (uid and gid; som's ProtonVPN tunnel resolver and NAT-PMP
 # port forwarder, mullvad-egress/; not a vault principal). 1232 dubd (uid

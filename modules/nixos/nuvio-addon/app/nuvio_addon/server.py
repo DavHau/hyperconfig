@@ -8,6 +8,9 @@ page socket only.
 Add-on routes, all under /<code>/ (unknown and revoked codes: the same 404):
   manifest.json, catalog/<type>/<id>[/<extra>].json, meta/<type>/<id>.json,
   stream/<type>/<id>.json, subtitles/<type>/<id>[/<extra>].json
+  local/manifest.json, local/stream/<type>/<id>.json: the "Local torrent"
+                           add-on (Webtor's releases as infoHash streams for
+                           the app's own torrent engine, every person)
   play/<webtor JWT>        -> Webtor's /resolve, then 302 to f/<blob>/<name>
   d/<job>/<playlist>.m3u8  -> a dub playlist, its URLs per person
   sub/<job>.<tha|eng>.srt  -> subtitle-ai's file
@@ -79,6 +82,20 @@ def jresp(obj, cache: str = "no-store") -> web.Response:
     h = dict(JSON_HEADERS)
     h["Cache-Control"] = cache
     return web.json_response(obj, headers=h)
+
+
+def manifest_resp(request: web.Request, obj) -> web.Response:
+    """A manifest: always revalidated (Nuvio's OkHttp cache honours HTTP
+    caching; it re-fetches an installed manifest only on a cold start), with
+    an ETag of the body and 304 on a match."""
+    body = json.dumps(obj).encode()
+    tag = core.etag(body)
+    h = dict(JSON_HEADERS)
+    h["Cache-Control"] = "no-cache"
+    h["ETag"] = tag
+    if core.etag_matches(request.headers.get("If-None-Match"), tag):
+        return web.Response(status=304, headers=h)
+    return web.Response(body=body, content_type="application/json", headers=h)
 
 
 def public_address(addr: str) -> bool:
@@ -269,7 +286,19 @@ class App:
             return web.Response(text=page.open_page(base), content_type="text/html", headers=h)
         if rest == "manifest.json":
             name = self.cfg.get("addonName", core.DEFAULT_NAME)
-            return jresp(core.manifest(name, await self.cinemeta_manifest_catalogs()), "private, max-age=600")
+            return manifest_resp(request, core.manifest(name, await self.cinemeta_manifest_catalogs()))
+        # the Local torrent add-on: its own base (Nuvio keys add-ons by base
+        # URL and groups streams by add-on name), streams only
+        if rest == "local/manifest.json":
+            return manifest_resp(request, core.local_manifest())
+        if rest.startswith("local/"):
+            r = RESOURCE.fullmatch(rest[6:])
+            if not r or r.group("res") != "stream" or r.group("extra") is not None or not core.TYPE_RE.fullmatch(r.group("type")):
+                return not_found()
+            id_ = unquote(r.group("id"))
+            if not core.valid_id(id_) or id_.startswith("wt-"):
+                return not_found()
+            return await self.local_streams(r.group("type"), id_)
         r = RESOURCE.fullmatch(rest)
         if r:
             return await self.resource(rw, r)
@@ -340,21 +369,12 @@ class App:
 
     async def streams(self, rw, type_, id_) -> web.Response:
         qid = quote(id_, safe=":")
-        rt = asyncio.ensure_future(self.runtime(type_, id_))
-        # a strong reference while it runs on past this request
-        self.tasks.add(rt)
-        rt.add_done_callback(lambda t: (self.tasks.discard(t), t.cancelled() or t.exception()))
+        rt = self.runtime_task(type_, id_)
         jobs = [self.fetch("webtor", self.webtor_url(f"stream/{type_}/{qid}.json"), self.t["webtor"])]
         if id_.startswith("tt"):
             jobs.append(self.fetch("dubs", f"{self.gw}/dub/addon/{self.tok_dub}/stream/{type_}/{qid}.json", self.t["dub"]))
         got = await asyncio.gather(*jobs)
-        # the runtime only refines the rows: at most a second past Webtor's
-        # answer (it keeps loading into the cache for the next list)
-        minutes = None
-        if isinstance(got[0], dict) and got[0].get("streams"):
-            done, _ = await asyncio.wait({rt}, timeout=1)
-            if done and not rt.cancelled() and rt.exception() is None:
-                minutes = rt.result()
+        minutes = await self.runtime_for(rt, got[0])
         episode = id_.count(":") == 2
 
         def items(d, fix):
@@ -367,6 +387,46 @@ class App:
         webtor = [core.present_stream(s, minutes, episode) for s in items(got[0], rw.webtor_stream)]
         dubs = items(got[1], rw.dub_stream) if len(got) > 1 else []
         return jresp({"streams": core.merge_streams(webtor, dubs)})
+
+    def runtime_task(self, type_: str, id_: str) -> asyncio.Task:
+        rt = asyncio.ensure_future(self.runtime(type_, id_))
+        # a strong reference while it runs on past this request
+        self.tasks.add(rt)
+        rt.add_done_callback(lambda t: (self.tasks.discard(t), t.cancelled() or t.exception()))
+        return rt
+
+    async def runtime_for(self, rt: asyncio.Task, webtor) -> float | None:
+        """The runtime only refines the rows: at most a second past Webtor's
+        answer (it keeps loading into the cache for the next list)."""
+        if isinstance(webtor, dict) and webtor.get("streams"):
+            done, _ = await asyncio.wait({rt}, timeout=1)
+            if done and not rt.cancelled() and rt.exception() is None:
+                return rt.result()
+        return None
+
+    async def local_streams(self, type_: str, id_: str) -> web.Response:
+        """The Local torrent add-on's list: Webtor's releases (vault rows and
+        indexer results, its order) as infoHash streams for the app's own
+        engine (core.local_stream). Nothing of Webtor's links reaches the
+        app, only infohashes, file indexes and public trackers."""
+        qid = quote(id_, safe=":")
+        rt = self.runtime_task(type_, id_)
+        d = await self.fetch("webtor", self.webtor_url(f"stream/{type_}/{qid}.json"), self.t["webtor"])
+        minutes = await self.runtime_for(rt, d)
+        episode = id_.count(":") == 2
+        rw = core.Rewriter("", self.tok_webtor, self.tok_subs, self.tok_dub)
+        out, seen = [], set()
+        raw = d.get("streams") if isinstance(d, dict) else None
+        for s in raw if isinstance(raw, list) else []:
+            x = core.local_stream(s, minutes, episode, self.cfg.get("trackers", [])) if isinstance(s, dict) else None
+            if x is None or rw.tainted(x):
+                continue
+            key = (x["infoHash"], x.get("fileIdx"))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(x)
+        return jresp({"streams": out})
 
     async def subtitles(self, rw, type_, id_, ext) -> web.Response:
         if not id_.startswith("tt"):

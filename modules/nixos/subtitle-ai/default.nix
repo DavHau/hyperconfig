@@ -41,11 +41,11 @@
 #   - Egress: uid subtitle-ai on the DEFAULT Mullvad tunnel (a few API calls
 #     per film), tunnelOnly: off the tunnel only its own listener and the
 #     tunnel's DNS; the subtitle-ai-egress table refuses it the LAN and the
-#     meshes (as ../comet's). The LLM key is the shared OpenRouter var
+#     meshes. The LLM key is the shared OpenRouter var
 #     (openrouter-api-key/apikey, ../pi-chat-openrouter.nix), handed in as
 #     a systemd credential.
 #   - Loopback: only uid subtitle-ai may answer on `backendPort`, and only
-#     root and nginx may dial it (../comet/native.nix's gate).
+#     root and nginx may dial it (../loopback-gate.nix).
 {
   config,
   lib,

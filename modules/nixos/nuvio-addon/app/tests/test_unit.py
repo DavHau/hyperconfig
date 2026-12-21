@@ -434,3 +434,100 @@ def test_public_resolver_drops_private_answers():
     assert asyncio.run(run(["127.0.0.1", "1.1.1.1", "10.0.0.1"])) == ["1.1.1.1"]
     with pytest.raises(OSError):
         asyncio.run(run(["127.0.0.1", "::1", "192.168.1.5"]))
+
+
+# --- the Local torrent add-on
+
+
+def jwt(claims: dict) -> str:
+    import base64 as b
+
+    def enc(o):
+        return b.urlsafe_b64encode(json.dumps(o).encode()).rstrip(b"=").decode()
+
+    return f"{enc({'alg': 'HS256', 'typ': 'JWT'})}.{enc(claims)}.c2lnbmF0dXJl"
+
+
+H1, H2 = "ab" * 20, "cd" * 20
+TRACKERS = ["udp://tracker.example:1337/announce", "https://t2.example/announce"]
+
+
+def wt_url(claims):
+    return f"https://webtor.example/token/{WT}/stremio/resolve/{jwt(claims)}"
+
+
+def test_torrent_of():
+    assert core.torrent_of(wt_url({"hash": H1, "idx": 3, "exp": 1})) == (H1, 3)
+    assert core.torrent_of(wt_url({"hash": H1.upper(), "s": 1, "e": 2})) == (H1, None)
+    assert core.torrent_of(wt_url({"hash": H1, "idx": True})) == (H1, None)
+    assert core.torrent_of(wt_url({"hash": "x" * 40})) is None
+    assert core.torrent_of(wt_url({"idx": 0})) is None
+    assert core.torrent_of("https://webtor.example/other") is None
+    assert core.torrent_of(f"https://webtor.example/token/{WT}/stremio/resolve/not.a-jwt!") is None
+    assert core.torrent_of(None) is None
+
+
+def test_local_stream_shape():
+    raw = {"name": "⭐ [⚡WT]\nVault\n2160p DV HDR Remux", "title": "Some.Film.2160p.REMUX\n💾 64.29 GB ⚙️ Vault",
+           "url": wt_url({"hash": H1, "idx": 2}), "behaviorHints": {"bingeGroup": "webtorio|x", "videoSize": 69030000000}}
+    s = core.local_stream(raw, 166, False, TRACKERS)
+    assert s["name"] == "Local torrent · 4K DV HDR Remux"
+    assert s["infoHash"] == H1 and s["fileIdx"] == 2 and "url" not in s
+    assert s["sources"] == ["tracker:udp://tracker.example:1337/announce", "tracker:https://t2.example/announce", f"dht:{H1}"]
+    assert s["behaviorHints"] == {"bingeGroup": "nuvio-local|4K DV HDR Remux", "videoSize": 69030000000}
+    assert s["description"] == "Some.Film.2160p.REMUX\nVault · 💾 64.3 GB · ~55 Mbit/s" == s["title"]
+    # the same lines the Webtor row shows (shared code)
+    w = core.present_stream(raw, 166, False)
+    assert w["description"].split("\n")[1] in s["description"]
+    # nothing of Webtor's link or token in the stream
+    assert WT not in json.dumps(s) and "resolve" not in json.dumps(s)
+
+
+def test_local_stream_search_result():
+    raw = {"name": "[WT]\nThe Pirate Bay\n1080p", "title": "Some.Film.1080p\n👤 12 💾 7.40 GB", "url": wt_url({"hash": H2})}
+    s = core.local_stream(raw, 166, False, [])
+    assert s["name"] == "Local torrent · 1080p" and "fileIdx" not in s
+    assert s["description"] == "Some.Film.1080p\nThe Pirate Bay · 💾 7.4 GB · ~6.4 Mbit/s · 👤 12"
+    assert s["sources"] == [f"dht:{H2}"] and s["behaviorHints"]["videoSize"] == 7945689497
+
+
+def test_local_stream_skips():
+    # no infohash in the link (Webtor could not resolve a Jackett
+    # .torrent-only result: it never lists it; nor do we anything else)
+    assert core.local_stream({"name": "[WT]\nYTS\n1080p", "url": wt_url({"s": 1})}, None, False, []) is None
+    assert core.local_stream({"name": "p2p", "infoHash": H1}, None, False, []) is None
+    assert core.local_stream({"name": "dub", "url": "https://webtor.example/dub/addon/x/hls/7/dub-only/master.m3u8"}, None, False, []) is None
+    # an episode: a season pack without a known file would play the
+    # largest file (Nuvio's engine): dropped; one named episode kept
+    pack = {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01.1080p\n💾 30 GB", "url": wt_url({"hash": H1, "s": 1, "e": 2})}
+    one = {"name": "[WT]\nbitmagnet\n1080p", "title": "Show.S01E02.1080p\n💾 2 GB", "url": wt_url({"hash": H2, "s": 1, "e": 2})}
+    known = dict(pack, url=wt_url({"hash": H1, "idx": 1}))
+    assert core.local_stream(pack, 50, True, []) is None
+    assert core.local_stream(one, 50, True, [])["infoHash"] == H2
+    assert core.local_stream(known, 50, True, [])["fileIdx"] == 1
+    # a film: no file index is fine (the largest video is the film)
+    assert core.local_stream(pack, 50, False, []) is not None
+
+
+def test_local_manifest():
+    m = core.local_manifest()
+    assert m["id"] == "com.davhau.nuvio.local" and m["id"] != core.manifest(core.DEFAULT_NAME, None)["id"]
+    assert m["name"] == "Local torrent" and m["name"] != core.DEFAULT_NAME
+    assert m["catalogs"] == [] and [r["name"] for r in m["resources"]] == ["stream"]
+    assert "without a VPN" in m["description"]
+
+
+def test_etag():
+    t = core.etag(b"{}")
+    assert t.startswith('"') and t == core.etag(b"{}") and t != core.etag(b"[]")
+    assert core.etag_matches(t, t) and core.etag_matches(f'"x", W/{t}', t) and core.etag_matches("*", t)
+    assert not core.etag_matches(None, t) and not core.etag_matches('"x"', t)
+
+
+def test_page_local_section():
+    html = page.render({"releases": {}}, "philon", "https://tv.example/abcdefghjkmn", "c" * 64, None)
+    assert "<div class=link id=locallink>https://tv.example/abcdefghjkmn/local</div>" in html
+    assert 'href="stremio://tv.example/abcdefghjkmn/local/manifest.json"' in html
+    assert page.LOCAL_NOTE in html and "without a VPN" in page.LOCAL_NOTE
+    # no address (revoked): no Local torrent either
+    assert "locallink" not in page.render({"releases": {}}, "philon", None, "c", None)

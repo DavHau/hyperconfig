@@ -336,19 +336,9 @@
           nuvio-addon = import ./modules/nixos/nuvio-addon/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
-          # som's Comet add-on: bitmagnet (stub) -> infoHash streams, LAN-only
-          # front with the token prefix.
           # som's Jackett: the real service, key from its var, loopback
           # bind, seeded indexers, the LAN port's Torznab-only allowlist.
           jackett = import ./modules/nixos/jackett/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          };
-          comet = import ./modules/nixos/comet/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          };
-          # The native Comet (hyper.comet.native) in a VM: built from source,
-          # the same front, egress filters and token, loopback answer gate.
-          comet-native = import ./modules/nixos/comet/native-test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
           # som's Thai subtitle add-on: stub OpenSubtitles + LLM, list within

@@ -2,19 +2,18 @@
 # on :3340 (API), people at https://webtor.davhau.com/ behind pocket-id,
 # Nuvio/Stremio through the token-protected add-on. The
 # library (/pgdata, /storage) is backed up, the download cache is not.
-# Comet (../../modules/nixos/comet): the same bitmagnet as a LAN add-on
-# answering torrent streams the TV's own engine plays (docs/nuvio-tv.md).
 # subtitle-ai (../../modules/nixos/subtitle-ai): Thai subtitles for both,
 # translated on the fly from the English OpenSubtitles file.
 # AI dubbing (../../modules/nixos/dubbing, docs/ai-dubbing.md): the "Dub
 # (AI)" button and https://webtor.davhau.com/dub/, the GPU stages on vit.
 # One add-on per person (../../modules/nixos/nuvio-addon): the short link
-# https://tv.davhau.com/<code> and the setup page webtor.davhau.com/setup/.
+# https://tv.davhau.com/<code> and the setup page webtor.davhau.com/setup/;
+# its second add-on <code>/local ("Local torrent") replaced Comet (removed
+# on Dave's request 2026-12-21): the same releases as infoHash streams.
 { config, ... }:
 {
   imports = [
     ../../modules/nixos/webtor
-    ../../modules/nixos/comet
     ../../modules/nixos/subtitle-ai
     ../../modules/nixos/dubbing
     ../../modules/nixos/nuvio-addon
@@ -23,7 +22,6 @@
   hyper.dubbing.enable = true;
   hyper.nuvioAddon.enable = true;
 
-  hyper.comet.enable = true;
   hyper.subtitleAi.enable = true;
 
   hyper.webtor = {

@@ -122,12 +122,13 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
         parts.append("<div class=box><p>Your address is switched off. Ask Dave if you think this is a mistake.</p></div>")
 
     if link:
+        parts.append(local_section(link))
         parts.append(stremio_section(link))
 
     parts.append(
         "<h2>3. Settings that matter</h2><div class=box><ul>"
         "<li>Settings, Playback: <b>Subtitle language</b> Thai (or English). <b>Audio language</b> English.</li>"
-        "<li>Leave <b>P2P streams</b> off. You do not need it.</li>"
+        "<li><b>P2P streams</b>: only needed for the <b>Local torrent</b> add-on. Nuvio asks once when you first play one.</li>"
         "<li>On the TV you may remove the add-ons <b>Cinemeta</b> and <b>OpenSubtitles</b>: your address already "
         "contains both, and without them no row shows up twice.</li></ul></div>"
     )
@@ -186,6 +187,29 @@ def render(cfg: dict, account: str, link: str | None, csrf: str, admin_rows: lis
                      "at their next request. Restore gives them a new address (the old one stays dead).</p></div>")
     parts.append(f"<script>{COPY_JS}</script></main></body></html>")
     return "".join(parts)
+
+
+LOCAL_NOTE = "Your TV downloads the torrent itself from your own internet connection, without a VPN."
+
+
+def local_section(link: str) -> str:
+    """The second add-on, "Local torrent" (<link>/local): the same films as
+    infoHash streams the app downloads itself. Its own address because
+    Nuvio groups sources by add-on."""
+    e = html.escape
+    local = link + "/local"
+    tap = "stremio://" + local.split("://", 1)[1] + "/manifest.json"
+    return (
+        "<h2>Optional: Local torrent</h2><div class=box>"
+        "<p>A second add-on with the same films. In the list of sources they show up as their own group "
+        "<b>Local torrent</b> next to <b>Webtor</b>: Webtor plays through Dave's server, Local torrent lets the "
+        "app download the film itself. Try it when a Webtor source is slow.</p>"
+        f"<p><b>Privacy:</b> {e(LOCAL_NOTE)}</p>"
+        f'<div class=link id=locallink>{e(local)}</div>'
+        '<button type=button data-copy=locallink>Copy</button>'
+        f'<a class=btn href="{e(tap)}">Open in Nuvio</a>'
+        "<p class=muted>Add it like your address above (Install addon). Nuvio asks once to allow P2P streams.</p></div>"
+    )
 
 
 def stremio_section(link: str) -> str:
