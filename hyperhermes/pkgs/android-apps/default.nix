@@ -19,12 +19,12 @@ in
 {
   hermes-mobile = app {
     pname = "hermes-mobile";
-    version = "5.2.1";
+    version = "5.3.0";
     src = fetchFromGitHub {
       owner = "Hy4ri";
       repo = "hermes-mobile";
-      tag = "v5.2.1";
-      hash = "sha256-wl6alrdJb8KqxbgS34yS2A/7JTruDr4cPe6deDeIi+w=";
+      tag = "v5.3.0";
+      hash = "sha256-NvAMwM+1hNWpyxI5jOrplkIJ71O5BXOAfdMdE6703+w=";
     };
     # Release signing is ours (the module); since v4 upstream's release
     # build type signs with nothing (its CI signs outside Gradle).
@@ -32,8 +32,8 @@ in
     jdks = [ jdk21_headless ];
     task = ":app:assembleRelease";
     extraGradleFlags = [
-      "-PversionName=5.2.1"
-      "-PversionCode=50201"
+      "-PversionName=5.3.0"
+      "-PversionCode=50300"
     ];
     apkGlob = "app/build/outputs/apk/release/app-release-unsigned.apk";
     deps = ./deps-hermes-mobile.json;
