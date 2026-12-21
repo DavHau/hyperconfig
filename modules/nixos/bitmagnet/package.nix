@@ -6,10 +6,23 @@
 # too). Webtor's go-jackett parses it as a number and drops the whole
 # response on a label, so Webtor's add-on found no streams. The patch's Go
 # test (a real Torznab feed from the adapter) runs in postCheck.
+#
+# ./dht-short-nodeaddr.patch: CVE-2026-156779 (bitmagnet <= 0.10.0, no
+# release fix yet). NodeAddr.UnmarshalBinary made a slice of len(b)-2
+# without checking len(b) >= 2; bencode re-panics runtime errors, so any
+# host that can send a UDP datagram to the crawler's DHT socket could end
+# the process with one packet (query or reply; an "ip" or "values" entry
+# shorter than 2 bytes). Now an error,
+# the datagram is dropped. Drop the patch once nixpkgs' bitmagnet has the
+# length check (internal/protocol/dht/nodeaddr.go).
 { pkgs }:
 pkgs.bitmagnet.overrideAttrs (old: {
-  patches = (old.patches or [ ]) ++ [ ./torznab-numeric-category.patch ];
+  patches = (old.patches or [ ]) ++ [
+    ./torznab-numeric-category.patch
+    ./dht-short-nodeaddr.patch
+  ];
   postCheck = (old.postCheck or "") + ''
     go test github.com/bitmagnet-io/bitmagnet/internal/torznab/adapter -run TestItemCategoryIsNumeric -v
+    go test github.com/bitmagnet-io/bitmagnet/internal/protocol/dht -run TestNodeAddrShortIsError -v
   '';
 })
