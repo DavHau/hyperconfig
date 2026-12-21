@@ -151,6 +151,15 @@ pkgs.testers.runNixOSTest {
               assert f"STALE {unit}" in out, out
           machine.fail("systemctl start hermes-runtime-check.service")
           machine.succeed("systemctl is-failed hermes-runtime-check.service")
+          # while a switch runs, the timer's service skips; a direct call still checks
+          machine.succeed("mkdir -p /tmp/s/bin && printf '#!/bin/sh\\n${pkgs.coreutils}/bin/sleep 600\\n' > /tmp/s/bin/switch-to-configuration && chmod +x /tmp/s/bin/switch-to-configuration")
+          machine.succeed("systemd-run --unit fake-switch /tmp/s/bin/switch-to-configuration")
+          machine.wait_until_succeeds("pgrep -f '/bin/switch-to-configuration( |$)'", timeout=30)
+          machine.succeed("systemctl reset-failed hermes-runtime-check.service")
+          machine.succeed("systemctl start hermes-runtime-check.service")
+          machine.fail("hermes-runtime-check")
+          machine.succeed("systemctl stop fake-switch")
+          machine.fail("systemctl start hermes-runtime-check.service")
 
       with subtest("back on the base package"):
           switch(base)

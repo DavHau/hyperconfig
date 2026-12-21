@@ -13,7 +13,9 @@
 # every 15 min too, and a stale process leaves the service failed, which
 # the fleet's failed-unit alert reports. Fix: `systemctl restart <unit>`.
 # Units not active (stopped, paused, an on-demand dashboard that exited
-# idle, one mid-restart) are skipped.
+# idle, one mid-restart) are skipped; the timer's run skips entirely
+# while a switch-to-configuration is still going (it may not have
+# restarted the agents yet).
 {
   config,
   lib,
@@ -37,6 +39,20 @@ let
     ];
     text = ''
       [ "$(id -u)" = 0 ] || { echo "hermes-runtime-check: run as root (reads other users' process environment)" >&2; exit 2; }
+      # Mid-switch the units already point at the new package (after the
+      # daemon-reload) while the switch has not restarted the agents yet:
+      # every agent looks stale for a minute or two. Only the timer's
+      # service skips then (HERMES_RUNTIME_CHECK_TIMER=1); the deploy
+      # tools call it after the switch returns and always get the check.
+      # (2026-12-21: the timer fired at 08:49:52 inside som's
+      # 08:49:10-08:52:19 switch, failed the unit, and auto-deploy-collect
+      # counted it as a new failed unit.) Only looked at, never locked:
+      # holding switch-to-configuration.lock would fail a switch starting
+      # meanwhile.
+      if [ "''${HERMES_RUNTIME_CHECK_TIMER:-}" = 1 ] && pgrep -f '/bin/switch-to-configuration( |$)' >/dev/null; then
+        echo "hermes-runtime-check: a switch-to-configuration is running; not checked (the deploy checks after it, the next tick too)"
+        exit 0
+      fi
       want=${lib.escapeShellArg "${cfg.package.hermesVenv}/bin/python3"}
       stale=0
       for unit in ${lib.escapeShellArgs units}; do
@@ -72,6 +88,7 @@ in
     environment.systemPackages = [ check ];
     systemd.services.hermes-runtime-check = {
       description = "Check that every hermes agent process runs this system's hermes";
+      environment.HERMES_RUNTIME_CHECK_TIMER = "1";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = lib.getExe check;
