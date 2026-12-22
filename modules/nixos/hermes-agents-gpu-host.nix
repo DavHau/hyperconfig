@@ -53,12 +53,15 @@ let
       file = "key.pub";
     };
 
+  # The same import as ./dubbing/worker.nix, without `cudaSupport`: with it
+  # torch-bin's libnvshmem (and ucx, openmpi, ... below it, which the cache
+  # only has without CUDA) is a second build next to the dubbing stages'.
+  # Whatever needs CUDA asks for it itself (torch-bin always, numba below).
   pkgsCuda = import pkgs.path {
     inherit (pkgs.stdenv.hostPlatform) system;
     inherit (pkgs) overlays;
     config = pkgs.config // {
       allowUnfree = true;
-      cudaSupport = true;
       # vit's RTX 5080 only (compute 12.0): one arch instead of nixpkgs'
       # default list, a fraction of nvcc's time and /build size.
       cudaCapabilities = [ "12.0" ];
@@ -70,7 +73,11 @@ let
   # agents' torch is the same wheel the dubbing stages run.
   python = pkgsCuda.python3.override {
     self = python;
-    packageOverrides = final: _: { torch = final.torch-bin; };
+    packageOverrides = final: prev: {
+      torch = final.torch-bin;
+      # the one other package of the agents' set with a CUDA switch
+      numba = prev.numba.override { cudaSupport = true; };
+    };
   };
   pythonVenv = inputs.hyperhermes.lib.pythonVenv pkgs;
   venvOf =

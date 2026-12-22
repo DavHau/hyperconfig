@@ -34,7 +34,7 @@ let
     file = "address";
   };
 
-  # Same import as ./hermes-agents-gpu-host.nix, so both share one llama-cpp
+  # Same import as ./ocr-server, so both share one llama-cpp
   # CUDA build.
   pkgsCuda = import pkgs.path {
     inherit (pkgs.stdenv.hostPlatform) system;
