@@ -45,7 +45,7 @@ message: `nix run .#hermes-onboard -- som <name>` (tools/hermes-onboard).
 
 - Per-agent default model: `agents.<n>.initialModel` (seed-once, overrides
   the host-wide p0 Qwen of `hermes-inference.nix`; e.g. janine:
-  `anthropic`/`claude-opus-5-5`); thinking level: `settings.agent.reasoning_effort`.
+  `anthropic`/`claude-opus-5-6`, earlier seeds listed in `supersedes` move to it once); thinking level: `settings.agent.reasoning_effort`.
 - LAN: every profile has `lan = false` -> `hyper.ztEuLanGuard.noLan` on
   som and vit (only dave-hermes overrides it). A needed LAN destination is
   a narrow `hyper.ztEuLanGuard.noLan.allow.<agent>` (address + TCP ports)

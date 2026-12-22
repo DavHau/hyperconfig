@@ -29,7 +29,7 @@ has no announce path, so reminders go to the phone.
 
 Curation (skills and memory): a declared cron job of the voice agent,
 `voice-curator` (hyperhermes `cronJobs`, 03:30 daily), pinned to
-anthropic `claude-opus-5-5`, reasoning medium, runs the skill
+anthropic `claude-opus-5-6`, reasoning medium, runs the skill
 `voice-gateway/skills/voice-curator` over the last day's sessions with
 the toolsets memory, skills, session_search. hermes' own background
 review, curator and nudges are off for this agent, so the Qwen turn model

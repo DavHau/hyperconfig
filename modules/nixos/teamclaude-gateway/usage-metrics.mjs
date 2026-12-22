@@ -38,7 +38,7 @@ const KINDS = ['input', 'cache_read', 'cache_write', 'output'];
 const FAMILY = [
   ['fable', 'claude-fable-5-1'],
   ['mythos', 'claude-mythos-5-1'],
-  ['opus', 'claude-opus-5-5'],
+  ['opus', 'claude-opus-5-6'],
   ['sonnet', 'claude-sonnet-5-5'],
   ['haiku', 'claude-haiku-5-5'],
 ];

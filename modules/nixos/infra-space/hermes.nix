@@ -77,7 +77,7 @@
       build performance) and job-doctor (./job-doctor.nix: failed
       scheduled jobs repaired, on failure and daily at 07:00).
 
-  Inference: Claude Opus 5.5 through TeamClaude (the model) with
+  Inference: Claude Opus 5.6 through TeamClaude (the model) with
   its own client key `infra-space` (./default.nix, not the shared `hyperconfig`),
   and p0's Qwen as a provider (machines/som/hermes-inference.nix) for
   titles and as the vision describer for text-only models. Both keys arrive as the host's credentials
@@ -475,12 +475,12 @@ in
         };
         settings.sessions.auto_prune = false;
         settings.skills.disabled = disabledSkills;
-        # The model: Claude Opus 5.5 via the anthropic provider (TeamClaude,
+        # The model: Claude Opus 5.6 via the anthropic provider (TeamClaude,
         # below). lockedConfig writes it as config.yaml's model on every
         # start, so this is the model, not just a seed.
         initialModel = {
           provider = "anthropic";
-          default = "claude-opus-5-5";
+          default = "claude-opus-5-6";
         };
 
         agents.${user} = {
@@ -537,11 +537,11 @@ in
             # one-shot runs (decisions-curate, no delegation toolset) are
             # not affected; the security nights use it like the bump.
             delegation.oneshot_max_children = 0;
-            # Subagents run on Opus 5.5 at medium effort whatever model the
-            # launching session uses (Dave, 2026-12-14, until he says
-            # otherwise): without the pin a child inherits its parent's
-            # model and effort.
-            delegation.model = "claude-opus-5-5";
+            # Subagents run on Opus (5.6 since Dave's 2026-12-22 switch) at
+            # medium effort whatever model the launching session uses (Dave,
+            # 2026-12-14, until he says otherwise): without the pin a child
+            # inherits its parent's model and effort.
+            delegation.model = "claude-opus-5-6";
             delegation.provider = "anthropic";
             delegation.reasoning_effort = "medium";
           };

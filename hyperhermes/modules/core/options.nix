@@ -33,6 +33,20 @@ let
         type = lib.types.str;
         description = "Model id inside that provider.";
       };
+      supersedes = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "claude-opus-5-5" ];
+        description = ''
+          Earlier seeds of this model (ids inside the same provider). The
+          seed writes only once, so an agent seeded before keeps the old
+          id; preStart moves a config.yaml (home and every profile) whose
+          model is one of these on this provider to `default`, once per
+          config and new default (./model-supersede.py). A model the user
+          picked that is not listed is never touched, nor a switch back
+          to the old id after the move.
+        '';
+      };
     };
   };
 
@@ -116,7 +130,7 @@ in
 
       compactionModel = mkOption {
         type = types.nullOr types.str;
-        default = "claude-opus-5-5";
+        default = "claude-opus-5-6";
         description = ''
           Anthropic model that writes the context-compaction summaries
           (auxiliary.compression) of every agent with an Anthropic

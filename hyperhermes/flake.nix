@@ -187,7 +187,7 @@
         # session, steered or as a new turn, never as the owner's.
         agent-notify = import ./checks/agent-notify { inherit pkgs self; };
         # Every agent and later profile gets a real compaction summary:
-        # Opus 5.5 with an Anthropic credential, else the main model.
+        # Opus 5.6 with an Anthropic credential, else the main model.
         compaction = import ./checks/compaction { inherit pkgs self; };
         # services.hyperhermes.hardening, with io_uring off host-wide.
         hardening = import ./checks/hardening { inherit pkgs self; };
@@ -287,6 +287,11 @@
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };
         # The masked secret prompt's answer to a bound caller, not the .env.
         secret-capture-sink = import ./checks/secret-capture-sink { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: Claude Opus 5.6 has mandatory thinking, a price, catalog rows.
+        claude-opus-5-6 = import ./checks/claude-opus-5-6 { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a config still on a superseded seed model moves to the
+        # new initialModel once; the user's own pick stays.
+        model-supersede = import ./checks/model-supersede { inherit pkgs self; };
         # Offline: an on-demand dashboard exits once idle, never mid-work.
         dashboard-idle-exit = import ./checks/dashboard-idle-exit { inherit pkgs hermesPackage hermes-agent; };
         # Offline: restart durability (restart-safe background jobs, subagent

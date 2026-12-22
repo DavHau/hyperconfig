@@ -8,7 +8,7 @@
 #  - alice holds an Anthropic credential (ANTHROPIC_TOKEN +
 #    ANTHROPIC_BASE_URL, as the teamclaude module sets them), her main model
 #    Claude Sonnet: her effective config routes compaction to anthropic /
-#    claude-opus-5-5, the summary comes from Opus through the gateway, with
+#    claude-opus-5-6, the summary comes from Opus through the gateway, with
 #    her credential; the same in a profile created after the start;
 #  - with Opus failing (429 rate limit, 529 overloaded, 401), her summary
 #    still comes from her session's main model through the gateway (hermes'
@@ -136,13 +136,13 @@ pkgs.testers.runNixOSTest {
     for user in ("alice", "bob"):
         machine.wait_for_unit(f"hermes-agent-{user}.service")
 
-    with subtest("alice (Anthropic credential): Opus 5.5 writes the summary, with her credential"):
+    with subtest("alice (Anthropic credential): Opus 5.6 writes the summary, with her credential"):
         n = len(records())
         r = compact("alice", "${homeOf "alice"}", "anthropic", "claude-sonnet-5-5")
-        assert r["route"] == {"provider": "anthropic", "model": "claude-opus-5-5"}, r
+        assert r["route"] == {"provider": "anthropic", "model": "claude-opus-5-6"}, r
         assert r["llm_summary"] and r["error"] is None and r["after"] < r["before"], r
         calls = summary_calls(n)
-        assert [c["model"] for c in calls] == ["claude-opus-5-5"], calls
+        assert [c["model"] for c in calls] == ["claude-opus-5-6"], calls
         assert all(c["path"] == "/gateway/v1/messages" and c["auth"] for c in calls), calls
 
     with subtest("a profile alice creates later gets the same route and summary"):
@@ -151,14 +151,14 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(f"grep -q '^ANTHROPIC_TOKEN=' {home}/.env", timeout=30)
         n = len(records())
         r = compact("alice", home, "anthropic", "claude-sonnet-5-5")
-        assert r["route"] == {"provider": "anthropic", "model": "claude-opus-5-5"}, r
+        assert r["route"] == {"provider": "anthropic", "model": "claude-opus-5-6"}, r
         assert r["llm_summary"] and r["error"] is None, r
-        assert [c["model"] for c in summary_calls(n)] == ["claude-opus-5-5"], records()[n:]
+        assert [c["model"] for c in summary_calls(n)] == ["claude-opus-5-6"], records()[n:]
 
     # 401 last: it may mark alice's credential exhausted in her pool.
     for status in (429, 529, 401):
         with subtest(f"Opus fails with {status}: the summary comes from the session's main model"):
-            machine.succeed(f"echo 'claude-opus-5-5 {status}' > ${failModels}")
+            machine.succeed(f"echo 'claude-opus-5-6 {status}' > ${failModels}")
             n = len(records())
             r = compact("alice", "${homeOf "alice"}", "anthropic", "claude-sonnet-5-5")
             machine.succeed("rm ${failModels}")
@@ -167,7 +167,7 @@ pkgs.testers.runNixOSTest {
             machine.succeed("cd / && runuser -u alice -- hermes auth reset anthropic")
             assert r["llm_summary"] and r["error"] is None, r
             calls = summary_calls(n)
-            assert calls[0]["model"] == "claude-opus-5-5" and calls[-1]["model"] == "claude-sonnet-5-5", calls
+            assert calls[0]["model"] == "claude-opus-5-6" and calls[-1]["model"] == "claude-sonnet-5-5", calls
             assert all(c["path"] == "/gateway/v1/messages" for c in calls), calls
 
     with subtest("bob (no Anthropic credential): no anthropic route, his own main model summarizes"):

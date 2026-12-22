@@ -42,7 +42,7 @@ let
   vaultReaders = with' "vault";
   # Agents with an account on vit.
   gpuUsers = with' "gpu";
-  # Agents seeded with Claude Opus 5.5 through TeamClaude (the mkMerge
+  # Agents seeded with Claude Opus 5.6 through TeamClaude (the mkMerge
   # below): every TeamClaude agent but voice (spoken replies) and b3x
   # (Codex).
   opusAgents = lib.attrNames (
@@ -181,15 +181,16 @@ in
       stefan = 1536; # 1.2 GB
       davhau-bot = 1280; # 0.9 GB
     })
-    # Claude Opus 5.5 through TeamClaude, thinking at medium, as the
+    # Claude Opus 5.6 through TeamClaude, thinking at medium, as the
     # seed-once default (opusAgents). initialModel seeds only a config
     # without a model (it replaces p0's Qwen seed, ./hermes-inference.nix);
-    # agents that already had one were switched once by hand in their
-    # state config.yaml (`model:` = anthropic/claude-opus-5-5).
+    # configs still on the previous seed, Opus 5.5, move to 5.6 once at
+    # the next start (`supersedes`), a model picked by hand stays.
     (lib.genAttrs opusAgents (_: {
       initialModel = {
         provider = "anthropic";
-        default = "claude-opus-5-5";
+        default = "claude-opus-5-6";
+        supersedes = [ "claude-opus-5-5" ];
       };
       settings.agent.reasoning_effort = "medium";
     }))

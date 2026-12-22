@@ -239,11 +239,11 @@ let
       && !((agentCfg teamclaude "bob").environment ? ANTHROPIC_BASE_URL);
     compaction-opus-with-anthropic = compactionOf teamclaude "alice" == {
       provider = "anthropic";
-      model = "claude-opus-5-5";
+      model = "claude-opus-5-6";
     };
     compaction-auto-without-anthropic = compactionOf teamclaude "bob" == null;
     # An own auxiliary.compression (agent or host) replaces the default
-    # whole: no claude-opus-5-5 model leaf left under another provider.
+    # whole: no claude-opus-5-6 model leaf left under another provider.
     compaction-agent-override-whole = compactionOf compactionOverride "alice" == {
       provider = "p0";
       timeout = 600;

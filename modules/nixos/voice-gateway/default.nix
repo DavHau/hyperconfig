@@ -130,7 +130,7 @@ let
   # Model id from hermes' catalog (hermes_cli/models_catalog_static.py).
   curatorModel = {
     provider = "anthropic";
-    model = "claude-opus-5-5";
+    model = "claude-opus-5-6";
     reasoningEffort = "medium";
   };
   python = pkgs.python3.withPackages (ps: [

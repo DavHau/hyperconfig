@@ -33,6 +33,10 @@ const rows = () => {
 
 // Opus 5.5: 1000 in * $4 + 1M cache reads * $0.2 + 1M out * $20, per 1M.
 assert.equal(rowCost('claude-opus-5-5', { input: 1000, cache_read: 1e6, cache_write: 0, output: 1e6 }).usd.toFixed(6), '20.204000');
+// Opus 5.6 (the fleet's default, ./pricing-opus-5-6.patch) at its own row, not by family.
+const o56 = rowCost('claude-opus-5-6', { input: 1000, cache_read: 1e6, cache_write: 0, output: 1e6 });
+assert.equal(o56.usd.toFixed(6), '20.204000');
+assert.equal(o56.byFamily, false);
 // A model missing from the table is priced as its family, and flagged.
 const fam = rowCost('claude-opus-5-9', { input: 0, cache_read: 0, cache_write: 0, output: 1e6 });
 assert.equal(fam.usd, 20);

@@ -350,7 +350,13 @@ in
     services.teamclaude = {
       enable = true;
       package = (pkgs.callPackage "${inputs.teamclaude}/nix/package.nix" { }).overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [ ./oauth-safety.patch ];
+        patches = (old.patches or [ ]) ++ [
+          ./oauth-safety.patch
+          # Opus 5.6 (the fleet's default model) in the price table, which
+          # predates it: else credit ledgers and usage-metrics.mjs book it
+          # as unpriced.
+          ./pricing-opus-5-6.patch
+        ];
       });
       # Disable the upstream unlocked seed copy; our preStart uses seedFile
       # under the same lock as the merge and the runtime writers.

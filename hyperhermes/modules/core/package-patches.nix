@@ -148,5 +148,9 @@
     # *word*; a regex-looking filename pattern with no match gets a glob
     # hint. Touches only tools/builtin/files/search.py _dispatch_search.
     ./patches/hermes-search-files-substring-fallback.patch
+    # Claude Opus 5.6 (the fleet's default model) known like Opus 5.5:
+    # mandatory thinking, a price, catalog rows. Order-free: touches only
+    # anthropic_adapter.py, usage_pricing.py, models_catalog_static.py.
+    ./patches/hermes-claude-opus-5-6.patch
   ];
 }

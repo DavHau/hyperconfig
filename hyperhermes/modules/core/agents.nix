@@ -418,6 +418,7 @@ let
         } >> "$env_file"
         ${ac.envRewriteScript stateDir}
         ${ac.modelSeedScript ucfg stateDir}
+        ${ac.modelSupersedeScript ucfg stateDir}
         ${pruneMovedBundledSkills} ${ac.hermesPackage}/share/hermes-agent/skills ${hermesHome}/skills
         ${replayMemoryPending}
       '';

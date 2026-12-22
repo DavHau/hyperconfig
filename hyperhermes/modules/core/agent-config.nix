@@ -476,6 +476,26 @@ rec {
       fi
     '';
 
+  # The seed writes once, so a new initialModel would reach only new agents:
+  # configs (home and profiles) still on one of its `supersedes` ids move to
+  # it, once per config and new default (./model-supersede.py).
+  modelSupersede = pkgs.writers.writePython3 "hermes-model-supersede" {
+    libraries = [ pkgs.python3Packages.ruamel-yaml ];
+    flakeIgnore = [ "E501" ];
+  } (builtins.readFile ./model-supersede.py);
+  modelSupersedeScript =
+    acfg: stateDir:
+    let
+      m = initialModelFor acfg;
+    in
+    lib.optionalString (m != null && m.supersedes != [ ]) ''
+      ${modelSupersede} ${lib.escapeShellArgs [
+        m.provider
+        m.default
+        (lib.concatStringsSep "," m.supersedes)
+      ]} ${stateDir}/.hermes/config.yaml ${stateDir}/.hermes/profiles/*/config.yaml || true
+    '';
+
   # Strip interpreter-hijacking keys from the writable .env. The gateway
   # imports .env into its process env, and every subprocess inherits it. A
   # persisted PYTHONPATH shadows the venv with the gateway's sealed cp312
