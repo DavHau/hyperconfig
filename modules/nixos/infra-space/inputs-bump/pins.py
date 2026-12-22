@@ -38,7 +38,8 @@ and rewrites; the agent decides.
                         drvPath) differs between two log dirs: what to build
 
 ROOT is the flake's root (default: cwd). Network: `git ls-remote` and
-treeless `git fetch` (no API rate limit), npm's and PyPI's JSON, `nix flake
+treeless `git fetch` (no API rate limit; nixpkgs' ancestry: GitHub's
+compare API, two calls a node), npm's and PyPI's JSON, `nix flake
 prefetch` / `nix store prefetch-file`. Every outside call goes through the
 `Net` class, which the tests (./test_pins.py) replace.
 """
@@ -362,6 +363,14 @@ def tarball_ok(original_url, locked_url):
     return False
 
 
+# Repositories whose ancestry GitHub's compare API answers (Clones.fetch):
+# nixpkgs' history is over a million commits, and fetching it took the
+# guard 30 min a run, or its timeout.
+COMPARED = {
+    "https://github.com/NixOS/nixpkgs.git": "NixOS/nixpkgs",
+    "https://github.com/NixOS/nixpkgs": "NixOS/nixpkgs",  # a `git` lock (nixos-images')
+}
+
 REV = re.compile(r"[0-9a-f]{40}")
 REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]{0,127}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -385,13 +394,45 @@ def git_url(original):
 
 
 class Clones:
-    """Treeless clones (commits only) of inputs, cached across runs."""
+    """Treeless clones (commits only) of inputs, cached across runs; for
+    a COMPARED repository GitHub's compare API instead (the check
+    ../nixpkgs-bump/guard.sh makes), the clone only when that fails."""
 
     def __init__(self, net, cache):
         self.net, self.cache = net, cache
         self.tip_source = {}  # clone dir -> (url, refspec) of its refs/tip
+        self.compared = {}  # handle -> clone() arguments, for the fallback
 
     def fetch(self, original, revs=(), since=None):
+        """(handle for is_ancestor, tip rev) of the input's ref."""
+        url = git_url(original)
+        if url not in COMPARED:
+            return self.clone(original, revs, since)
+        ref = original.get("ref")
+        if ref is not None and (not REF.fullmatch(ref) or ".." in ref):
+            raise Fail(f"odd ref {ref!r}")
+        names = [f"refs/heads/{ref}", f"refs/tags/{ref}"] if ref else ["HEAD"]
+        for name in names:
+            tip = self.net.ls_remote(url, name).get(name)
+            if tip:
+                if not REV.fullmatch(tip):
+                    raise Fail(f"odd tip {tip!r}")
+                handle = f"{url} {ref or 'HEAD'}"
+                self.compared[handle] = (original, tuple(revs), since)
+                return handle, tip
+        raise Fail(f"no ref {ref or 'HEAD'} on {url}")
+
+    def compare(self, handle, a, b):
+        """GitHub's answer to "is a an ancestor of b" (True/False); None
+        when it gives none (unreachable, rate limit)."""
+        repo = COMPARED[git_url(self.compared[handle][0])]
+        try:
+            status = self.net.http_json(f"https://api.github.com/repos/{repo}/compare/{a}...{b}?per_page=1")["status"]
+            return {"ahead": True, "identical": True, "behind": False, "diverged": False}.get(status)
+        except Exception:
+            return None
+
+    def clone(self, original, revs=(), since=None):
         """A bare treeless clone of the input's ref (refs/tip), back to
         `since` (unix time; a week of slack) when given: nixpkgs-sized
         histories stay small. Each rev in `revs` fetched too."""
@@ -427,6 +468,12 @@ class Clones:
         history (treeless, so commits only; one ref) and asks again."""
         if not (REV.fullmatch(a) and REV.fullmatch(b)):
             return False
+        if d in self.compared:
+            answer = self.compare(d, a, b)
+            if answer is not None:
+                return answer
+            original, revs, since = self.compared[d]
+            d, _ = self.clone(original, revs, since)
         for attempt in (0, 1):
             try:
                 self.net.git("merge-base", "--is-ancestor", a, b, cwd=d)
@@ -492,9 +539,14 @@ def check_node(label, a, b, messages, clones, node, pinned_rev_ok):
     except Fail as e:
         return [f"{label}: cannot fetch its history: {e}"], []
     where = original.get("ref") or "its default branch"
-    if not clones.is_ancestor(d, rev, tip):
+    try:
+        on_ref = clones.is_ancestor(d, rev, tip)
+        descends = not old_rev or clones.is_ancestor(d, old_rev, rev)
+    except Fail as e:
+        return [f"{label}: cannot check its history: {e}"], []
+    if not on_ref:
         bad.append(f"{label}: {rev} is not on {where} (tip {tip[:8]}): a fork's commit?")
-    elif old_rev and not clones.is_ancestor(d, old_rev, rev) and not named(messages, node):
+    elif not descends and not named(messages, node):
         bad.append(f"{label}: {rev[:8]} does not descend from main@origin's {old_rev[:8]} (a rewritten branch needs 'flake.lock: node {node}: <why>')")
     elif a is None:
         ok.append(f"{label}: NEW node {json.dumps(b.get('original'), sort_keys=True)} at {rev[:8]} on {where}")
@@ -683,7 +735,7 @@ def log_input(net, cache, root, name, old_rev=None, new_rev=None):
     new_rev = new_rev or new["nodes"][node]["locked"].get("rev")
     original = new["nodes"][node]["original"]
     c = Clones(net, cache)
-    d, _ = c.fetch(original, revs=(old_rev, new_rev), since=since)
+    d, _ = c.clone(original, revs=(old_rev, new_rev), since=since)
     if not d:
         raise Fail(f"{name}: no git history ({original.get('type')})")
     rng = f"{old_rev}..{new_rev}" if old_rev else new_rev

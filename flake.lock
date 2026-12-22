@@ -1479,22 +1479,6 @@
         "type": "github"
       }
     },
-    "nixpkgs-php": {
-      "locked": {
-        "lastModified": 1797751765,
-        "narHash": "sha256-Bg8qmLvw00A6dMzt44dwdG/0Nr1nVMW2+Om4p7WqGJs=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "27748b90c0047314fd8dd831b553d6c313ac44ea",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixos-unstable-small",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
     "nixpkgs-regression": {
       "locked": {
         "lastModified": 1643052045,
@@ -1854,7 +1838,6 @@
         "nixos-images": "nixos-images",
         "nixpkgs": "nixpkgs_6",
         "nixpkgs-llama-cpp": "nixpkgs-llama-cpp",
-        "nixpkgs-php": "nixpkgs-php",
         "nixpkgs-riscv": [
           "nixpkgs"
         ],

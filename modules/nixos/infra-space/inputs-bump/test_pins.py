@@ -518,5 +518,70 @@ class Clones(unittest.TestCase):
         self.assertEqual(out.split(), ["c2", "c1"])
 
 
+class Compared(unittest.TestCase):
+    """nixpkgs' ancestry: GitHub's compare API, the clone as fallback."""
+
+    URL = "https://github.com/NixOS/nixpkgs.git"
+    ORIG = {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixpkgs-unstable"}
+
+    def clones(self, status):
+        api = "https://api.github.com/repos/NixOS/nixpkgs/compare/%s...%s?per_page=1"
+        http = {api % (A, B): {"status": status}} if status else {}
+        c = pins.Clones(StubNet(refs={self.URL: {"refs/heads/nixpkgs-unstable": B}}, http=http), "/nonexistent")
+        c.cloned = []
+
+        def clone(original, revs=(), since=None):
+            c.cloned.append((original, revs, since))
+            raise pins.Fail("cloned")
+        c.clone = clone
+        return c
+
+    def test_status(self):
+        for status, want in (("ahead", True), ("identical", True), ("behind", False), ("diverged", False)):
+            c = self.clones(status)
+            d, tip = c.fetch(self.ORIG, revs=(A,), since=1000)
+            self.assertEqual(tip, B)
+            self.assertIs(c.is_ancestor(d, A, tip), want, status)
+            self.assertEqual(c.cloned, [])
+
+    def test_no_or_odd_answer_falls_back_to_the_clone(self):
+        for status in (None, "surprise", ["ahead"]):
+            c = self.clones(status)
+            d, tip = c.fetch(self.ORIG, revs=(A,), since=1000)
+            with self.assertRaises(pins.Fail):
+                c.is_ancestor(d, A, tip)
+            self.assertEqual(c.cloned, [(self.ORIG, (A,), 1000)])
+
+    def test_missing_ref_and_odd_values(self):
+        c = self.clones("ahead")
+        with self.assertRaises(pins.Fail):
+            c.fetch(dict(self.ORIG, ref="gone"))
+        with self.assertRaises(pins.Fail):
+            c.fetch(dict(self.ORIG, ref="../x"))
+        d, tip = c.fetch(self.ORIG)
+        self.assertFalse(c.is_ancestor(d, "main", tip))
+
+    def test_git_lock_of_the_same_repository(self):
+        c = self.clones("ahead")
+        url = "https://github.com/NixOS/nixpkgs"
+        c.net.refs[url] = {"refs/heads/nixos-26.11": B}
+        d, tip = c.fetch({"type": "git", "url": url, "ref": "nixos-26.11", "shallow": True}, revs=(A,))
+        self.assertTrue(c.is_ancestor(d, A, tip))
+        self.assertEqual(c.cloned, [])
+
+    def test_failed_fallback_is_a_guard_failure_not_a_crash(self):
+        c = self.clones(None)
+        bad, ok = pins.check_node("n", gh("NixOS", "nixpkgs", A, "nixpkgs-unstable"),
+                                  gh("NixOS", "nixpkgs", B, "nixpkgs-unstable"), "", c, "n", False)
+        self.assertTrue(any("cannot check its history" in b for b in bad), bad)
+        self.assertEqual(ok, [])
+
+    def test_other_repositories_are_cloned(self):
+        c = self.clones("ahead")
+        with self.assertRaises(pins.Fail):
+            c.fetch({"type": "github", "owner": "x", "repo": "nixpkgs"})
+        self.assertEqual(len(c.cloned), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
