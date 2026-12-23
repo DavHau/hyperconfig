@@ -75,6 +75,9 @@ let
       proxy_set_header X-Forwarded-Host $host;
       proxy_set_header X-Forwarded-Prefix "";
       proxy_set_header Forwarded "";
+      # hermes never compresses by itself; compressedJson below decides
+      # (BREACH; hyperhermes/modules/dashboards).
+      proxy_set_header Accept-Encoding "";
       proxy_set_header Cookie $infra_space_dashboard_cookie;
       proxy_cookie_domain ~.+ $host;
       proxy_read_timeout 1h;

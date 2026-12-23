@@ -482,6 +482,10 @@ in
                     proxy_set_header X-Forwarded-Host $host;
                     proxy_set_header X-Forwarded-Prefix "";
                     proxy_set_header Forwarded "";
+                    # hermes v1.1.0 gzips every JSON answer from 1 KiB up by
+                    # itself; which ones are compressed is decided below
+                    # (BREACH), so it is never asked to.
+                    proxy_set_header Accept-Encoding "";
                     proxy_set_header Cookie $hermes_dashboard_cookie;
                     proxy_cookie_domain ~.+ $host;
                     proxy_read_timeout 1h;

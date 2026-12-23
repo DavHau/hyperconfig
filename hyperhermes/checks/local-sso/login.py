@@ -159,7 +159,12 @@ if check_gzip:
     sidebar.json()
     me = s.get(f"{origin}/api/auth/me", headers={"Accept-Encoding": "gzip"})
     assert "Content-Encoding" not in me.headers, dict(me.headers)
-    print("gzip: /api/sessions and the sidebar compressed, /api/auth/me not")
+    # hermes v1.1.0 compresses any JSON from 1 KiB up when asked; nginx must
+    # not let it outside the locations that refuse other sites.
+    conf = s.get(f"{origin}/api/config", headers={"Accept-Encoding": "gzip"})
+    assert conf.status_code == 200 and len(conf.content) > 1024, (conf.status_code, len(conf.content))
+    assert "Content-Encoding" not in conf.headers, dict(conf.headers)
+    print("gzip: /api/sessions and the sidebar compressed, /api/auth/me and /api/config not")
     # The history page revalidates through the gzip: a weak ETag survives
     # it, and If-None-Match with it gets a bodiless 304 (core's
     # hermes-dashboard-messages-etag patch). The caller seeded etag-chat.
