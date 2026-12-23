@@ -1,8 +1,8 @@
 diff --git a/internal/agent/hub.go b/internal/agent/hub.go
-index 63ee6b8..5ab2d47 100644
+index 580ec06..2fd4326 100644
 --- a/internal/agent/hub.go
 +++ b/internal/agent/hub.go
-@@ -458,6 +458,27 @@ func (h *Hub) Busy() bool {
+@@ -356,6 +356,27 @@ func (h *Hub) Busy() bool {
  	return h.agent.proc != nil && h.agent.streaming
  }
  
@@ -27,14 +27,14 @@ index 63ee6b8..5ab2d47 100644
 +	return true
 +}
 +
- // Settled is how many of the agent's turns ended with every message
- // members sent it taken into the conversation. A refused prompt ends no
- // turn here. A count read after a message was sent grows only once a
+ func (h *Hub) Settled() uint64 {
+ 	h.agent.mu.Lock()
+ 	defer h.agent.mu.Unlock()
 diff --git a/internal/web/remote.go b/internal/web/remote.go
-index c36cbfe..edfb139 100644
+index ab4cd22..05e7535 100644
 --- a/internal/web/remote.go
 +++ b/internal/web/remote.go
-@@ -318,7 +318,11 @@ func (s *Server) syncRemoteLocked(ctx context.Context, asked bool) (*api.Remote,
+@@ -275,7 +275,11 @@ func (s *Server) syncRemoteLocked(ctx context.Context, asked bool) (*api.Remote,
  		log.Printf("remote sync: %v", err)
  		return nil, 0
  	}
@@ -47,7 +47,7 @@ index c36cbfe..edfb139 100644
  		return nil, 0
  	}
  	out, err := s.priv.Run(ctx, nil, "remote-sync")
-@@ -415,7 +419,10 @@ func pulledNotice(remote api.Remote, res api.RemoteSync) string {
+@@ -364,7 +368,10 @@ func pulledNotice(remote api.Remote, res api.RemoteSync) string {
  			"so ask a member through `confirm_action`, naming each key, before you run `clan vars fix <computer>` for every computer and commit.\n",
  			strings.Join(keys, ", "))
  	}
