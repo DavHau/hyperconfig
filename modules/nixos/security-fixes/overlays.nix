@@ -74,4 +74,36 @@
           };
         };
   })
+
+  # grafana 13.4.1 (edi, public at stats.davhau.com): CVE-2026-130389 (a
+  # crafted Explore link runs JavaScript in a signed-in user's session),
+  # CVE-2026-142621 (SQL expressions memory corruption, Viewer role),
+  # CVE-2026-130388, CVE-2026-119063, CVE-2026-110329, CVE-2026-130404,
+  # CVE-2026-111006. Same version/hashes as upstream
+  # nixpkgs, whose package.nix differs from 13.4.0 only in those.
+  # Drop once nixpkgs grafana >= 13.4.1.
+  (final: prev: {
+    grafana =
+      if prev.lib.versionAtLeast prev.grafana.version "13.4.1" then
+        prev.grafana
+      else
+        prev.grafana.overrideAttrs (
+          finalAttrs: _: {
+            version = "13.4.1";
+            src = prev.fetchFromGitHub {
+              owner = "grafana";
+              repo = "grafana";
+              rev = "v${finalAttrs.version}";
+              hash = "sha256-bwd9UwflirlsMDSHE7EauL3AVqGA88TrW4xxOZC8FKE=";
+            };
+            pnpmDeps = prev.buildPackages.fetchPnpmDeps {
+              inherit (finalAttrs) pname version src;
+              pnpm = prev.pnpm_12;
+              fetcherVersion = 4;
+              hash = "sha256-0fj/ZJSZiwkwnWzEmYb963seqyyBbSERd/N2c0foJIk=";
+            };
+            vendorHash = "sha256-uRUvRxNArdcOJnhR+bVwetCZsy0RFY7qnGjW0iZi6JU=";
+          }
+        );
+  })
 ]
