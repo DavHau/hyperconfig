@@ -1,5 +1,5 @@
 diff --git a/services/hls.go b/services/hls.go
-index a6d462a..28a10e7 100644
+index fe4ee76..b850fd2 100644
 --- a/services/hls.go
 +++ b/services/hls.go
 @@ -19,6 +19,8 @@ const (
@@ -26,17 +26,17 @@ index a6d462a..28a10e7 100644
  	})
  }
  
-@@ -194,6 +204,9 @@ type ParamOptions struct {
- 	// completed run, no restart), so it is set only for a source that
- 	// failed on timestamps (see timestampsFailure).
- 	Lenient bool
+@@ -202,6 +212,9 @@ type ParamOptions struct {
+ 	// only (startLocked): a packet the filter cannot parse is an error,
+ 	// fatal under the -xerror of a run from 0, where the copy passed it on.
+ 	NormalizeH264 bool
 +	// Software encodes the video with libx264 although the transcoder has
 +	// a VAAPI device: set after a run on the GPU failed (vaapiFailure).
 +	Software bool
  }
  
  func (h *HLS) GetFFmpegParams(out string) ([]string, error) {
-@@ -223,7 +236,7 @@ func (h *HLS) contentError() error {
+@@ -231,7 +244,7 @@ func (h *HLS) contentError() error {
  			if h.cfg.disableVideoTranscoding {
  				return ErrTranscodingDisabled
  			}
@@ -45,7 +45,7 @@ index a6d462a..28a10e7 100644
  				return ErrResolutionNotSupported
  			}
  		}
-@@ -262,6 +275,9 @@ func (h *HLS) ffmpegParamsFor(out string, opts ParamOptions, gen string) ([]stri
+@@ -270,6 +283,9 @@ func (h *HLS) ffmpegParamsFor(out string, opts ParamOptions, gen string) ([]stri
  	// Reconnect a dropped source connection (resuming with a Range request)
  	// instead of failing: a run pacing holds frozen leaves its connection
  	// idle, and torrent-http-proxy retries a lost seeder on another pod.
@@ -53,9 +53,9 @@ index a6d462a..28a10e7 100644
 +		params = append(params, vaapiInputParams(h.cfg.vaapiDevice)...)
 +	}
  	params = append(params,
+ 		"-format_whitelist", inputFormats,
  		"-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "5",
- 		"-fix_sub_duration",
-@@ -369,6 +385,9 @@ func (h *HLSStream) codecParams(opts ParamOptions) []string {
+@@ -378,6 +394,9 @@ func (h *HLSStream) codecParams(opts ParamOptions) []string {
  		// hev1, which Apple players refuse.
  		return append(params, "copy", "-bsf:v", "hevc_mp4toannexb", "-tag:v", "hvc1")
  	}
@@ -65,7 +65,7 @@ index a6d462a..28a10e7 100644
  	if h.st == Video && (h.force || h.s.GetCodecName() != "h264") {
  		params = append(
  			params,
-@@ -588,7 +607,7 @@ func NewHLS(in string, probe *cp.ProbeReply, cfg *HLSConfig) *HLS {
+@@ -601,7 +620,7 @@ func NewHLS(in string, probe *cp.ProbeReply, cfg *HLSConfig) *HLS {
  	for _, s := range probe.GetStreams() {
  		if s.GetCodecType() == "video" && s.GetCodecName() != "mjpeg" && s.GetCodecName() != "png" && vi < 1 {
  			if cfg.sm == Online {
@@ -74,7 +74,7 @@ index a6d462a..28a10e7 100644
  			} else if cfg.sm == MultiBitrate {
  				rs := h.getRenditions(uint(s.GetHeight()))
  				for ri := range rs {
-@@ -682,6 +701,8 @@ type HLSBuilder struct {
+@@ -695,6 +714,8 @@ type HLSBuilder struct {
  	disableVideoTranscoding bool
  	threads                 int
  	paceLead                time.Duration
@@ -83,7 +83,7 @@ index a6d462a..28a10e7 100644
  	// passthrough is the capability "which source video codecs are handed
  	// over as they are"; nil passes none.
  	passthrough *passthroughCapabilitySource
-@@ -697,6 +718,12 @@ type HLSConfig struct {
+@@ -710,6 +731,12 @@ type HLSConfig struct {
  	// paceLead is how far ahead of its viewers a run may get (pacing.go);
  	// 0 disables pacing.
  	paceLead time.Duration
@@ -96,7 +96,7 @@ index a6d462a..28a10e7 100644
  }
  
  func NewHLSBuilder(c *cli.Context) *HLSBuilder {
-@@ -707,11 +734,17 @@ func NewHLSBuilder(c *cli.Context) *HLSBuilder {
+@@ -720,11 +747,17 @@ func NewHLSBuilder(c *cli.Context) *HLSBuilder {
  	log.WithField("threads", threads).Info("hls: FFmpeg threads per decoder/encoder (0 = FFmpeg decides)")
  	paceLead := c.Duration(PaceLeadFlag)
  	logPaceConfig(paceLead)
@@ -114,7 +114,7 @@ index a6d462a..28a10e7 100644
  		passthrough:             newPassthroughCapabilitySource(c.String(PassthroughVideoCodecsFlag), c.String(PassthroughVideoCodecsFileFlag)),
  	}
  }
-@@ -729,6 +762,8 @@ func (s *HLSBuilder) Build(in string, probe *cp.ProbeReply) *HLS {
+@@ -742,6 +775,8 @@ func (s *HLSBuilder) Build(in string, probe *cp.ProbeReply) *HLS {
  		disableVideoTranscoding: s.disableVideoTranscoding,
  		threads:                 s.threads,
  		paceLead:                s.paceLead,
@@ -124,10 +124,10 @@ index a6d462a..28a10e7 100644
  }
  
 diff --git a/services/transcode_run.go b/services/transcode_run.go
-index c60c4dd..ac0cd67 100644
+index 3d722fe..45fdd90 100644
 --- a/services/transcode_run.go
 +++ b/services/transcode_run.go
-@@ -579,6 +579,12 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
+@@ -584,6 +584,12 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
  			r.fallbacks.EncodeAudio = true
  			r.fallbacks.Lenient = true
  		}
@@ -140,11 +140,11 @@ index c60c4dd..ac0cd67 100644
  		// Seek runs never have -xerror, so for them there is nothing to drop.
  		if r.seekTime == 0 && timestampsFailure(tail) {
  			r.fallbacks.Lenient = true
-@@ -589,6 +595,7 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
- 			r.logger.WithFields(log.Fields{
- 				"encodeAudio": after.EncodeAudio,
- 				"lenient":     after.Lenient,
-+				"software":    after.Software,
+@@ -602,6 +608,7 @@ func (r *TranscodeRun) reapProcess(closers ...io.Closer) {
+ 				"encodeAudio":   after.EncodeAudio,
+ 				"lenient":       after.Lenient,
+ 				"normalizeH264": after.NormalizeH264,
++				"software":      after.Software,
  			}).Warn("run: switching FFmpeg options for this source from the next start")
  			if r.onFallbacks != nil {
  				r.onFallbacks(fallbackKey(r.hashDir, r.h), after)
@@ -393,7 +393,7 @@ index 0000000..ddaf034
 +	}
 +	joined := strings.Join(p, " ")
 +	for _, want := range []string{
-+		"-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -reconnect",
++		"-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -format_whitelist " + inputFormats + " -reconnect",
 +		"-c:v h264_vaapi -vf format=nv12|p010le|vaapi,hwupload,scale_vaapi=w=-2:h=1080:format=nv12:out_color_matrix=bt709",
 +		"-b:v 8000K -maxrate 10400K -bufsize 12000K",
 +	} {

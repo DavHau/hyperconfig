@@ -121,7 +121,7 @@ buildGoModule (finalAttrs: {
   pname = "webtor-web-ui";
   version = "0-unstable-2026-11-25";
 
-  # ghcr.io/webtor-io/web-ui:main@sha256:08f0a64f... in self-hosted v2.2.3's
+  # ghcr.io/webtor-io/web-ui:main@sha256:08f0a64f... in self-hosted v2.2.4's
   # Dockerfile; the binary's module list matches this commit's go.mod.
   src = fetchFromGitHub {
     owner = "webtor-io";
@@ -143,7 +143,7 @@ buildGoModule (finalAttrs: {
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
 
   # the self-hosted image (pin `webtor`) whose web-ui this is
-  passthru.forImage = "sha256:0aa8bff5ca4b7ef13290e87d3c45f442e56ecc6074350271ff60441afe56bfc0";
+  passthru.forImage = "sha256:86ba8f83b6d19cc499db955adfdc956ad2f07b2cdffca075d2fb41bdf1d48083";
   passthru.templates =
     runCommand "webtor-web-ui-templates"
       {

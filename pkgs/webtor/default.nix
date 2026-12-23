@@ -105,9 +105,9 @@ let
   config = fetchFromGitHub {
     owner = "webtor-io";
     repo = "self-hosted";
-    # tag v2.2.3, the image's revision label
-    rev = "cf1065efa99b61eaa86baab77ec9ca06b4b3adee";
-    hash = "sha256-qnmK3OVQXBegErgN9eMAILXtUBADcMk3GFidRQh0zJk=";
+    # tag v2.2.4, the image's revision label
+    rev = "c49a71f3c569decb7f0806dab3ba5f3c4e981f8a";
+    hash = "sha256-7JlS2Ok2OaOYE25f/WsoqPwfB0xYF0iYQwBlHI4KAyI=";
   };
 in
 lib.recurseIntoAttrs rec {
@@ -167,7 +167,7 @@ lib.recurseIntoAttrs rec {
       nativeCheckInputs = [ ffmpeg-headless ];
       checkPhase = ''
         runHook preCheck
-        UHD_REAL_FFMPEG=1 go test github.com/webtor-io/content-transcoder/services -run 'TestMaxHeight|TestVAAPI|TestUsableVAAPI|TestUHD_RealFFmpeg|TestLegacyPlaylist_Unsupported|TestSessionPlaylist_Unsupported|TestSourceProbe|TestSourceProber|TestParseSourceProbe|TestVideoRoute' -v
+        UHD_REAL_FFMPEG=1 go test github.com/webtor-io/content-transcoder/services -run 'TestMaxHeight|TestVAAPI|TestUsableVAAPI|TestUHD_RealFFmpeg|TestLegacyPlaylist_Unsupported|TestSessionPlaylist_Unsupported|TestSourceProbe|TestSourceProber|TestParseSourceProbe|TestVideoRoute|TestNormalizeH264|TestInputsRefusePlaylists' -v
         runHook postCheck
       '';
       postFixup = ''

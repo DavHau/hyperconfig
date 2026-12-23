@@ -25,12 +25,12 @@ let
   # the image ./default.nix pins (inputs bump: move hash with the digest)
   imageFile = pkgs.dockerTools.pullImage {
     imageName = "ghcr.io/webtor-io/self-hosted";
-    imageDigest = "sha256:0aa8bff5ca4b7ef13290e87d3c45f442e56ecc6074350271ff60441afe56bfc0";
+    imageDigest = "sha256:86ba8f83b6d19cc499db955adfdc956ad2f07b2cdffca075d2fb41bdf1d48083";
     finalImageName = "ghcr.io/webtor-io/self-hosted";
     finalImageTag = "test";
     os = "linux";
     arch = "amd64";
-    hash = "sha256-H4pd8MecBjVtZwKjD7VJ01F4bJ7hJzAvYSUKinpe5vU=";
+    hash = "sha256-3YYRWs8or8u/K9AkbP2CZSA0Zm+tUENVUUYwHTIdd/M=";
   };
   stubOptions = import ./test-stub-options.nix { inherit pkgs; };
   # 3 s of 2160p HEVC Main10, PQ/BT.2020 in the bitstream, with AAC

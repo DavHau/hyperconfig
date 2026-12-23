@@ -359,7 +359,7 @@ in
     image = lib.mkOption {
       type = lib.types.str;
       # inputs bump: pins.json `webtor`
-      default = "ghcr.io/webtor-io/self-hosted:2.2.3@sha256:0aa8bff5ca4b7ef13290e87d3c45f442e56ecc6074350271ff60441afe56bfc0";
+      default = "ghcr.io/webtor-io/self-hosted:2.2.4@sha256:86ba8f83b6d19cc499db955adfdc956ad2f07b2cdffca075d2fb41bdf1d48083";
       description = "Image reference, tag and digest (the digest decides).";
     };
     home = lib.mkOption {

@@ -1,12 +1,12 @@
 {
   "content-prober": {
-    "rev": "273fb9939c3dd0a0f2835f3f28711e5a7dcdfcd0",
-    "hash": "sha256-o/C8gLIlGTpS12ASJ73a9iNFJAuXWI+M36gbdkvmSN4=",
+    "rev": "c377287f48d22684a2686aa77bf5fe4074b7a671",
+    "hash": "sha256-URsPkPBZQnGTP9NR5kzIbTsisIawDOdl9twrkgvSdHY=",
     "vendorHash": "sha256-/zajBLh4Re5HeKq2LxJ/EOSM1r0+lolKDmygsh1oAko="
   },
   "content-transcoder": {
-    "rev": "ca64a8094b41bb8bc689d67754d0b6a1c1ecfa2d",
-    "hash": "sha256-luqe4w6m/aAFx+F3QCg2HnJDOGvMu9Oa6lcPbBNYKoU=",
+    "rev": "bf7d409bcc50e1648ab6f4facbbe7b928c70c7b4",
+    "hash": "sha256-IiO8ZjytEGnmmdGN2oR2yxZAZq8HI9MLdktcB8KvEUM=",
     "vendorHash": "sha256-R/zMD/8ITtybB7/3lpwsN5E9sGC8bQR6ly2WW/n/DzM="
   },
   "external-proxy": {

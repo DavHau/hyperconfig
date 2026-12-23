@@ -18,7 +18,7 @@
 { pkgs }:
 let
   inherit (pkgs) lib;
-  # Webtor's image (2.2.3) ships versitygw v1.7.0 (build 8a3dbcf9)
+  # Webtor's image (2.2.4) ships versitygw v1.7.0 (build 8a3dbcf9)
   versitygw = pkgs.versitygw.overrideAttrs (_: {
     version = "1.7.0";
     src = pkgs.fetchFromGitHub {
