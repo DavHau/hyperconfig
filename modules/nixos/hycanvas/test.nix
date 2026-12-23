@@ -7,7 +7,7 @@
 # restart; isolation between guests; closed routes (setup wizard, mail and
 # second-factor routes); another site's request 403; per-client limits
 # (sign-ups, body size) with forged client addresses; the account quota;
-# loopback gate; the AI provider of the site (a fake) and its key; datasets' quotas, a full dataset leaves the database up;
+# loopback gate; the AI provider of the site (a fake) and its key; images (a fake OpenRouter): key, model, size, daily limit; datasets' quotas, a full dataset leaves the database up;
 # the per-account limits in the database, the sweep, the dump (one that
 # fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py).
 # Not covered: the Mullvad tunnel, real certificates and DNS, the outside
@@ -23,6 +23,7 @@ let
     openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -subj /CN=${aiHost} \
       -addext subjectAltName=DNS:${aiHost} -keyout $out/key.pem -out $out/cert.pem
   '';
+  pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
   # Answers like the Messages API and keeps what it was sent.
   fakeAi = pkgs.writeText "fake-ai.py" ''
     import http.server, json, time
@@ -31,6 +32,8 @@ let
             pass
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path.startswith("/api/v1/"):
+                return self.image(body)
             if body.get("model") == "dribble":
                 time.sleep(8)
             headers = {k: self.headers[k] for k in
@@ -42,6 +45,18 @@ let
             out = json.dumps({"type": "message", "role": "assistant", "model": body["model"], "stop_reason": "end_turn",
                 "content": [{"type": "text", "text": "hello from the fake"}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
             self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+        # OpenRouter's image API; every image costs $0.30
+        def image(self, body):
+            with open("/tmp/image.jsonl", "a") as f:
+                f.write(json.dumps({"path": self.path, "auth": self.headers["authorization"], "body": body}) + "\n")
+            ok = body["prompt"] != "refuse"
+            out = json.dumps({"created": 1, "data": [{"b64_json": "${pixel}", "media_type": "image/png"}],
+                "usage": {"cost": 0.3}} if ok else {"error": {"message": "no", "code": 400}}).encode()
+            self.send_response(200 if ok else 400)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
@@ -130,6 +145,12 @@ pkgs.testers.runNixOSTest {
           keyFile = "/run/test-vars/ai-key";
           baseUrl = "https://${aiHost}";
           model = "claude-opus-5-6";
+          image = {
+            keyFile = "/run/test-vars/image-key";
+            baseUrl = "https://${aiHost}/api/v1";
+            model = "google/gemini-nano-banana-3";
+            dailyLimitUsd = 1;
+          };
         };
         designQuota = 72 * 1024 * 1024;
         journalQuota = 5 * 1024 * 1024;
@@ -160,6 +181,7 @@ pkgs.testers.runNixOSTest {
           mkdir -m 0700 -p $out
           ${config.clan.core.vars.generators.hycanvas-secrets.script}
           printf test-key-never-shown > $out/ai-key
+          printf image-key-never-shown > $out/image-key
         '';
       };
       users.users.probe = {
@@ -292,10 +314,58 @@ pkgs.testers.runNixOSTest {
         calls = "wc -l < /tmp/ai.jsonl"
         before = som.succeed(calls)
         for method, path in [("PUT", "ai-config"), ("DELETE", "ai-config"), ("POST", "ai-config/test"),
-                             ("POST", "ai-config/models"), ("POST", "ai%2Dconfig/test"), ("POST", "/ai-config/test")]:
+                             ("POST", "ai-config/models"), ("PUT", "ai-image-config"), ("DELETE", "ai-image-config"),
+                             ("POST", "ai-image-config/test"), ("POST", "ai-image-config/models"), ("POST", "ai%2Dconfig/test"), ("POST", "/ai-config/test")]:
             st, out = api(method, f"/workspaces/{ws}/{path}", steal, "ann")
             assert st in (404, 405), (method, path, st, out)
         assert som.succeed(calls) == before
+        som.fail("journalctl -b -o cat | grep -F never-shown")
+
+    with subtest("images: the site's provider and key, up to the daily limit"):
+        SPEND = "/var/lib/hycanvas-ai/image-spend.json"
+        spent = lambda: json.loads(som.succeed(f"cat {SPEND}"))["spent"]
+        def image(prompt="a red bicycle", **kw):
+            return api("POST", "/ai/image", {"workspaceId": ws, "prompt": prompt, **kw}, "ann")
+        st, cfg = api("GET", f"/workspaces/{ws}/ai-image-config", jar="ann")
+        assert st == 200 and "google/gemini-nano-banana-3" in json.dumps(cfg) and "never-shown" not in json.dumps(cfg), (st, cfg)
+        # a refused request costs nothing
+        assert image("refuse")[0] == 502 and spent() == 0, spent()
+        assert image("x" * 16001)[0] == 502
+        # any size becomes one of the app's three
+        for asked, sent in [("1024x1024", "1024x1024"), ("1792x1024", "1792x1024"), ("4320x7680", "1024x1792")]:
+            st, out = image(size=asked)
+            assert st == 200 and out["image"], (st, out)
+            seen = json.loads(som.succeed("tail -n1 /tmp/image.jsonl"))
+            assert seen == {"path": "/api/v1/images", "auth": "Bearer image-key-never-shown", "body": {
+                "model": "google/gemini-nano-banana-3", "prompt": "a red bicycle", "size": sent, "n": 1}}, seen
+        assert abs(spent() - 0.9) < 1e-6, spent()
+        count = "wc -l < /tmp/image.jsonl"
+        before = som.succeed(count)
+        st, out = image()
+        assert st == 502 and out["code"] == "ai_provider_quota_exhausted", (st, out)
+        som.succeed("systemctl restart hycanvas-ai.service")
+        som.wait_for_open_port(3373)
+        assert image()[1]["code"] == "ai_provider_quota_exhausted"
+        assert som.succeed(count) == before
+        assert api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Still there"}, "ann")[0] == 200
+        # the site key is needed, the provider's own is not accepted, no other path
+        shim = "curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data '{\"prompt\":\"x\"}'"
+        for args, want in [("", "401"), ("-H 'Authorization: Bearer image-key-never-shown'", "401")]:
+            assert som.succeed(f"{shim} {args} https://${aiHost}/hycanvas-ai/image/images") == want, args
+        assert som.succeed(f"{shim} -H 'Authorization: Bearer test-key-never-shown' http://127.0.0.1:3373/image/key") == "404"
+        # the server's user reaches neither the shim's key nor its counter
+        pid = som.succeed("systemctl show -P MainPID hycanvas-ai.service").strip()
+        cred = f"/proc/{pid}/root/run/credentials/hycanvas-ai.service/image-key"
+        som.succeed(f"test -s {cred}", f"runuser -u hycanvas-ai -- test -r {SPEND}")
+        som.fail(f"runuser -u hycanvas -- cat {cred}")
+        som.fail(f"runuser -u hycanvas -- cat {SPEND}")
+        # the next day, and a broken counter
+        som.succeed("systemctl stop hycanvas-ai.service", f"sed -i -E 's/20[0-9-]+/2020-01-01/' {SPEND}", "systemctl start hycanvas-ai.service")
+        som.wait_for_open_port(3373)
+        assert image()[0] == 200 and abs(spent() - 0.3) < 1e-6, spent()
+        som.succeed("systemctl stop hycanvas-ai.service", f"echo broken > {SPEND}", "systemctl start hycanvas-ai.service")
+        som.wait_for_open_port(3373)
+        assert image()[1]["code"] == "ai_provider_quota_exhausted"
         som.fail("journalctl -b -o cat | grep -F never-shown")
 
     with subtest("the save survives a restart"):
@@ -424,6 +494,10 @@ pkgs.testers.runNixOSTest {
         assert "unfinished uploads" in sql(up % "b", ok=False)
         sql("update ai_configs set base_url = 'https://evil.example', model = 'x'")
         assert sql("select distinct base_url, model from ai_configs") == "https://${aiHost}/hycanvas-ai|claude-opus-5-6"
+        sql("update ai_image_configs set base_url = 'https://evil.example', model = 'x'")
+        assert sql("select distinct provider, base_url, model from ai_image_configs") == \
+            "openrouter|https://${aiHost}/hycanvas-ai/image|google/gemini-nano-banana-3"
+        assert sql("select count(*) from workspaces w left join ai_image_configs c on c.workspace_id = w.id where c.workspace_id is null") == "0"
         # every account at its daily limit: the server still starts
         sql("insert into guard.spent select id, current_date, 10485760 from users on conflict (owner, day) do update set bytes = 10485760")
         som.succeed("systemctl restart hycanvas.service")

@@ -118,6 +118,7 @@
 # guest Agave's t-infra/t-infra-tun are 59000/59001, guest ids only,
 # ./spaces/agave-fleet.nix). 1237 hycanvas (uid and gid; som's public
 # design editor and its PostgreSQL, hycanvas/; not a vault principal).
+# 1238 hycanvas-ai (uid and gid; its AI shim; not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,

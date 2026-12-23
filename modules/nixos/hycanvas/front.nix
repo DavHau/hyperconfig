@@ -135,10 +135,10 @@ in
       if ($request_method = POST) { return 404; }
     '';
 
-    # The workspace's AI provider holds the site's own key (./default.nix
+    # The workspace's AI and image provider hold the site's own key (./default.nix
     # `ai`), and upstream's connection test sends the stored key to any
     # address the caller names: read only.
-    "~ ^/api/v1/workspaces/[^/]+/ai-config(/|$)" = {
+    "~ ^/api/v1/workspaces/[^/]+/ai-(image-)?config(/|$)" = {
       priority = 900;
     }
     // to ''

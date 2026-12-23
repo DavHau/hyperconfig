@@ -8,6 +8,10 @@
 # Every request must carry the site's AI key (systemd credential `ai-key`,
 # checked before the body is read), so the public nginx path cannot be used
 # as an anonymous proxy or to exhaust the shim.
+# Images (optional, HYCANVAS_IMAGE_*): POST /image/images is OpenRouter's image
+# API with the same site key. The provider's key (credential `image-key`) is
+# added here and known to nobody else. Model, size and prompt length are ours,
+# not the guest's, and ./image_budget.py stops at the day's spending limit.
 # Usage: ai_proxy.py <listen port> <upstream base url> <claude code version> [key file]
 import hmac
 import http.client
@@ -15,15 +19,18 @@ import http.server
 import json
 import logging
 import os
+import re
 import socket
 import socketserver
 import ssl
 import sys
 import threading
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import anthropic_billing_bypass as bypass
+import image_budget
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +79,25 @@ READ_TIMEOUT = 50.0
 # the VM test exercise the deadline in seconds.
 UPSTREAM_TOTAL_TIMEOUT = float(os.environ.get("HYCANVAS_AI_TOTAL_TIMEOUT", "55"))
 
+IMAGE_UPSTREAM = os.environ.get("HYCANVAS_IMAGE_UPSTREAM", "").rstrip("/")
+IMAGE_MODEL = os.environ.get("HYCANVAS_IMAGE_MODEL", "")
+# HyCanvas gives up on an image at 180s.
+IMAGE_TIMEOUT = 170.0
+IMAGE_MAX_BODY = 512 * 1024
+IMAGE_MAX_PROMPT = 16000  # characters; input is billed too
+IMAGE_MAX_RESPONSE = 25 * 1024 * 1024  # HyCanvas' own limit
+
+
+def image_size(size):
+    """The app's size class of the same shape: a bigger size costs more."""
+    match = re.fullmatch(r"([0-9]{1,5})x([0-9]{1,5})", str(size))
+    width, height = map(int, match.groups()) if match else (1, 1)
+    if width > height * 1.3:
+        return "1792x1024"
+    if height > width * 1.3:
+        return "1024x1792"
+    return "1024x1024"
+
 
 def read_expected_key():
     """The gateway key HyCanvas sends (systemd LoadCredential `ai-key`)."""
@@ -87,6 +113,17 @@ def read_expected_key():
 
 
 EXPECTED_KEY = read_expected_key().encode("utf-8")
+IMAGE_KEY = ""
+IMAGE_BUDGET = None
+if IMAGE_UPSTREAM:
+    with open(
+        os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "image-key"), encoding="utf-8"
+    ) as key_file:
+        IMAGE_KEY = key_file.read().strip()
+    IMAGE_BUDGET = image_budget.Budget(
+        os.path.join(os.environ["STATE_DIRECTORY"], "image-spend.json"),
+        float(os.environ["HYCANVAS_IMAGE_DAILY_USD"]),
+    )
 
 
 def request_headers(client_headers, extra_headers):
@@ -178,7 +215,7 @@ class IPv4HTTPSConnection(http.client.HTTPSConnection):
                 self.sock = self._context.wrap_socket(
                     sock, server_hostname=self.host
                 )
-                self.sock.settimeout(READ_TIMEOUT)
+                self.sock.settimeout(self.timeout)
                 self._deadline_sock = self.sock
                 if getattr(self, "_aborted", False):
                     self.abort()
@@ -204,7 +241,15 @@ class IPv4HTTPSConnection(http.client.HTTPSConnection):
                 pass
 
 
-def upstream_request(method, url, headers, data):
+def upstream_request(
+    method,
+    url,
+    headers,
+    data,
+    read_timeout=READ_TIMEOUT,
+    total_timeout=UPSTREAM_TOTAL_TIMEOUT,
+    max_response=None,
+):
     """Send one request to the upstream URL; returns (status, content-type, body)."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
@@ -217,19 +262,21 @@ def upstream_request(method, url, headers, data):
     conn = IPv4HTTPSConnection(
         parts.hostname,
         parts.port or 443,
-        timeout=READ_TIMEOUT,
+        timeout=read_timeout,
         context=ssl.create_default_context(),
     )
     conn._aborted = False
     # Hard total deadline: HyCanvas gives up at 60s, and socket timeouts
     # alone bound each operation, not the whole request.
-    watchdog = threading.Timer(UPSTREAM_TOTAL_TIMEOUT, conn.abort)
+    watchdog = threading.Timer(total_timeout, conn.abort)
     watchdog.daemon = True
     watchdog.start()
     try:
         conn.request(method, target, body=data, headers=outer)
         res = conn.getresponse()
-        body = res.read()
+        body = res.read() if max_response is None else res.read(max_response + 1)
+        if max_response is not None and len(body) > max_response:
+            raise ValueError("response too large")
         return res.status, res.getheader("content-type", "application/json"), body
     finally:
         watchdog.cancel()
@@ -241,6 +288,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
     slots = threading.BoundedSemaphore(4)
+    # apart from text: an image takes 20s and more
+    image_slots = threading.BoundedSemaphore(8)
     budget_lock = threading.Lock()
     inflight_bytes = 0
 
@@ -257,7 +306,96 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def refuse(self, status, message):
+        self.reply(status, json.dumps({"error": {"message": message}}).encode("utf-8"))
+
+    def handle_image(self):
+        """One image from the image provider, within the day's limit."""
+        scheme, _, provided = (self.headers.get("authorization") or "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            provided.strip().encode("utf-8"), EXPECTED_KEY
+        ):
+            self.refuse(401, "invalid API key")
+            return
+        if self.command != "POST" or self.path != "/image/images":
+            self.refuse(404, "not found")
+            return
+        length = self.headers.get("content-length") or ""
+        if self.headers.get("transfer-encoding") or not re.fullmatch("[0-9]{1,9}", length):
+            self.refuse(411, "length required")
+            return
+        if int(length) > IMAGE_MAX_BODY:
+            self.refuse(413, "request too large")
+            return
+        if not Handler.image_slots.acquire(blocking=False):
+            self.refuse(503, "busy")
+            return
+        try:
+            self.generate_image(self.rfile.read(int(length)))
+        finally:
+            Handler.image_slots.release()
+
+    def generate_image(self, raw):
+        try:
+            asked = json.loads(raw)
+            prompt, size = asked["prompt"], asked.get("size")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            prompt, size = None, None
+        if not isinstance(prompt, str) or not 0 < len(prompt) <= IMAGE_MAX_PROMPT:
+            self.refuse(400, "a prompt of up to %d characters is needed" % IMAGE_MAX_PROMPT)
+            return
+        body = {"model": IMAGE_MODEL, "prompt": prompt, "size": image_size(size), "n": 1}
+        try:
+            booked = IMAGE_BUDGET.reserve()
+        except OSError as exc:
+            log.error("image spend cannot be stored: %s", exc)
+            self.refuse(503, "image budget unavailable")
+            return
+        if booked is None:
+            log.warning("image refused: daily limit of $%.2f reached", IMAGE_BUDGET.limit)
+            # HyCanvas shows 402 as "out of credit"
+            self.refuse(402, "this site's daily image budget is used up; it resets at 00:00 UTC")
+            return
+        cost = None  # unknown, e.g. after a timeout: the reserve stays booked
+        started = time.monotonic()
+        try:
+            status, ctype, out = upstream_request(
+                "POST",
+                IMAGE_UPSTREAM + "/images",
+                {"authorization": "Bearer " + IMAGE_KEY, "content-type": "application/json"},
+                json.dumps(body).encode("utf-8"),
+                read_timeout=IMAGE_TIMEOUT,
+                total_timeout=IMAGE_TIMEOUT,
+                max_response=IMAGE_MAX_RESPONSE,
+            )
+            try:
+                cost = image_budget.reported_cost(json.loads(out))
+            except ValueError:
+                pass
+            # refused, so not billed; a failure on their side (5xx) may be
+            if cost is None and 400 <= status < 500:
+                cost = 0.0
+        except Exception as exc:  # noqa: BLE001 (relay as a 502)
+            log.warning("image request failed: %s: %s", type(exc).__name__, exc)
+            self.refuse(502, "image provider unreachable")
+            return
+        finally:
+            try:
+                spent = IMAGE_BUDGET.settle(booked, cost)
+            except OSError as exc:  # the reserve stays booked
+                log.error("image spend cannot be stored: %s", exc)
+                spent = IMAGE_BUDGET.spent
+        log.info(
+            "image %s: status %d, %.1fs, cost %s, today $%.4f of $%.2f",
+            body["size"], status, time.monotonic() - started,
+            "unknown" if cost is None else "$%.4f" % cost, spent, IMAGE_BUDGET.limit,
+        )
+        self.reply(status, out, ctype)
+
     def handle_any(self):
+        if IMAGE_BUDGET is not None and self.path.startswith("/image/"):
+            self.handle_image()
+            return
         if not Handler.slots.acquire(blocking=False):
             self.reply(
                 503,

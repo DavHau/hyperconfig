@@ -34,7 +34,13 @@
 #     the same Claude Code wire bypass as hyperhermes' claude-auth patch.
 #     The shim authenticates hycanvas's own key (credential ai-key) before it
 #     reads a body; nginx reaches it through /<proxyPath>/ on the baseUrl host.
-#     No limit on AI use yet: a login is to come first.
+#     No limit on text AI use yet: a login is to come first.
+#   - Images: with `ai.image.keyFile` every workspace's image provider is the
+#     same shim, which adds the provider's key (HyCanvas never has it), fixes
+#     model and size and stops at `ai.image.dailyLimitUsd` (./image_budget.py,
+#     counted from the cost reported per image). The shim is a user of its
+#     own: the server, which decodes strangers' files, could read the
+#     credentials of a process of its own user.
 #   - Loopback: only this user answers on `port`, only nginx and root dial it.
 # Test: ./test.nix (checks.x86_64-linux.hycanvas).
 {
@@ -48,6 +54,8 @@ let
   exposure = config.services.hyperhermes.exposure;
   user = "hycanvas";
   uid = 1237; # ../vault-ids.nix ladder
+  aiUser = "hycanvas-ai";
+  aiUid = 1238;
   dataDir = "/var/lib/hycanvas";
   pgDir = "/var/lib/hycanvas-pg";
   dumpDir = "/var/lib/hycanvas-dump";
@@ -93,9 +101,11 @@ let
   # the loopback shim, which forwards to the configured upstream baseUrl.
   aiHost = builtins.elemAt (builtins.match "https://([^/:]+).*" cfg.ai.baseUrl) 0;
   aiBaseUrl = "${lib.removeSuffix "/" cfg.ai.baseUrl}/${cfg.ai.proxyPath}";
+  images = cfg.ai.image.keyFile != null;
   aiProxy = pkgs.runCommand "hycanvas-ai-proxy" { } ''
     mkdir -p $out
     cp ${./ai-proxy.py} $out/ai_proxy.py
+    cp ${./image_budget.py} $out/image_budget.py
     cp ${../../../hyperhermes/modules/claude-auth/anthropic_billing_bypass.py} $out/anthropic_billing_bypass.py
   '';
   bytes = default: description: lib.mkOption {
@@ -225,6 +235,33 @@ in
         defaultText = lib.literalMD "the version in `hyperhermes/modules/claude-auth/claude-code-version` (2.1.311)";
         description = "Claude Code version the shim advertises in the billing header, the user-agent and Anthropic's minimum-version check.";
       };
+      image = {
+        keyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime path of the image provider's API key, read by the shim only; null: no images. Needs `ai.keyFile`.";
+        };
+        provider = lib.mkOption {
+          type = lib.types.enum [ "openrouter" ];
+          default = "openrouter";
+          description = "Provider id of upstream's registry; the shim speaks OpenRouter's image API.";
+        };
+        baseUrl = lib.mkOption {
+          type = lib.types.strMatching "https://.+[^/]";
+          default = "https://openrouter.ai/api/v1";
+          description = "API root of the image provider; images are made at `baseUrl`/images.";
+        };
+        model = lib.mkOption {
+          type = lib.types.str;
+          example = "google/gemini-nano-banana-3";
+          description = "Image model id.";
+        };
+        dailyLimitUsd = lib.mkOption {
+          type = lib.types.numbers.positive;
+          default = 10;
+          description = "US dollars all guests together may spend on images per UTC day; then image requests are refused.";
+        };
+      };
     };
     tunnel = lib.mkOption {
       type = lib.types.str;
@@ -244,6 +281,10 @@ in
         assertion = cfg.ai.keyFile == null || cfg.ai.provider == "anthropic";
         message = "hyper.hycanvas.ai: the wire shim speaks the Anthropic Messages API; provider must be anthropic when keyFile is set.";
       }
+      {
+        assertion = images -> cfg.ai.keyFile != null;
+        message = "hyper.hycanvas.ai.image: images go through the shim of hyper.hycanvas.ai, which needs ai.keyFile.";
+      }
     ];
 
     users.users.${user} = {
@@ -252,6 +293,12 @@ in
       group = user;
     };
     users.groups.${user}.gid = uid;
+    users.users.${aiUser} = lib.mkIf (cfg.ai.keyFile != null) {
+      uid = aiUid;
+      isSystemUser = true;
+      group = aiUser;
+    };
+    users.groups.${aiUser} = lib.mkIf (cfg.ai.keyFile != null) { gid = aiUid; };
 
     # A new jwt-secret only ends sessions (the guests' browsers sign in
     # again); a new ai-secret makes the stored AI provider keys unreadable.
@@ -399,7 +446,10 @@ in
             {
               cat ${guard}
               ${lib.optionalString (cfg.ai.keyFile != null) "${aiPython}/bin/python3 ${./ai-default.py} ${
-                lib.escapeShellArgs [ cfg.ai.provider cfg.ai.model aiBaseUrl ]
+                lib.escapeShellArgs (
+                  [ cfg.ai.provider cfg.ai.model aiBaseUrl ]
+                  ++ lib.optionals images [ cfg.ai.image.provider cfg.ai.image.model "${aiBaseUrl}/image" ]
+                )
               }"}
             } > "$TMPDIR/guard.sql"
             ${psql} -1 -f "$TMPDIR/guard.sql"
@@ -446,14 +496,28 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
-      environment.PYTHONDONTWRITEBYTECODE = "1";
+      environment = {
+        PYTHONDONTWRITEBYTECODE = "1";
+      }
+      // lib.optionalAttrs images {
+        HYCANVAS_IMAGE_UPSTREAM = cfg.ai.image.baseUrl;
+        HYCANVAS_IMAGE_MODEL = cfg.ai.image.model;
+        HYCANVAS_IMAGE_DAILY_USD = toString cfg.ai.image.dailyLimitUsd;
+      };
       script = ''
         exec ${aiPython}/bin/python3 ${aiProxy}/ai_proxy.py ${toString cfg.ai.proxyPort} ${
           lib.escapeShellArg cfg.ai.baseUrl
         } ${lib.escapeShellArg cfg.ai.claudeCodeVersion}
       '';
       serviceConfig = hardening // {
-        LoadCredential = [ "ai-key:${cfg.ai.keyFile}" ];
+        User = aiUser;
+        Group = aiUser;
+        LoadCredential = [
+          "ai-key:${cfg.ai.keyFile}"
+        ]
+        ++ lib.optional images "image-key:${cfg.ai.image.keyFile}";
+        StateDirectory = "hycanvas-ai"; # the day's image spend
+        StateDirectoryMode = "0700";
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
@@ -461,7 +525,8 @@ in
         ];
         Restart = "always";
         RestartSec = 5;
-        MemoryMax = "640M";
+        # text up to 360M, eight images of up to 25M held about three times
+        MemoryMax = "1G";
         CPUWeight = 20;
         Nice = 10;
       };
@@ -577,7 +642,7 @@ in
     };
 
     hyper.mullvadEgress = {
-      tunnels.${cfg.tunnel}.users = [ user ];
+      tunnels.${cfg.tunnel}.users = [ user ] ++ lib.optional (cfg.ai.keyFile != null) aiUser;
       dns.services = [ "hycanvas" ] ++ lib.optional (cfg.ai.keyFile != null) "hycanvas-ai";
       tunnelOnly = {
         hycanvas = [ backend ];
@@ -605,7 +670,7 @@ in
               inherit config;
               where = "hyper.hycanvas.ai";
               portList = [ cfg.ai.proxyPort ];
-              owner = user;
+              owner = aiUser;
               dialers = [ config.services.nginx.user ];
             }
           )

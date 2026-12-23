@@ -56,7 +56,7 @@ DO $$
 DECLARE t text;
 BEGIN
   FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-    AND tablename NOT IN ('sessions', '_oc_migrations', 'ai_configs') LOOP
+    AND tablename NOT IN ('sessions', '_oc_migrations', 'ai_configs', 'ai_image_configs') LOOP
     EXECUTE format('CREATE OR REPLACE TRIGGER guard_database BEFORE INSERT ON %I
       FOR EACH STATEMENT EXECUTE FUNCTION guard_database()', t);
     -- the others have limits of their own below
@@ -207,14 +207,20 @@ CREATE OR REPLACE TRIGGER guard_asset BEFORE INSERT OR UPDATE OF thumbnail, file
 -- every workspace has it, and its row always reads so. A guest is admin of
 -- their own workspace and could else keep the stored key and point the
 -- address at a host of their own. ./front.nix closes the routes as well.
--- No storage limit on this table: its rows are ours, and a full database or
+-- The same for the image provider (`ai.image`) in ai_image_configs.
+-- No storage limit on these tables: their rows are ours, and a full database or
 -- account must not keep the server from starting.
 DROP TRIGGER IF EXISTS guard_database ON ai_configs;
 DROP TRIGGER IF EXISTS guard_rows ON ai_configs;
 DROP TRIGGER IF EXISTS guard_growth ON ai_configs;
+DROP TRIGGER IF EXISTS guard_database ON ai_image_configs;
+DROP TRIGGER IF EXISTS guard_rows ON ai_image_configs;
+DROP TRIGGER IF EXISTS guard_growth ON ai_image_configs;
 CREATE TABLE IF NOT EXISTS guard.ai_default (
   provider text, model text, base_url text, key_cipher text, key_iv text, key_tag text);
 DELETE FROM guard.ai_default;
+CREATE TABLE IF NOT EXISTS guard.ai_image_default (LIKE guard.ai_default);
+DELETE FROM guard.ai_image_default;
 
 CREATE OR REPLACE FUNCTION guard_ai_config() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE d guard.ai_default;
@@ -231,10 +237,26 @@ END $$;
 CREATE OR REPLACE TRIGGER guard_ai_config BEFORE INSERT OR UPDATE ON ai_configs
   FOR EACH ROW EXECUTE FUNCTION guard_ai_config();
 
+CREATE OR REPLACE FUNCTION guard_ai_image_config() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE d guard.ai_image_default;
+BEGIN
+  SELECT * INTO d FROM guard.ai_image_default;
+  IF FOUND THEN
+    NEW.provider := d.provider; NEW.model := d.model; NEW.base_url := d.base_url;
+    NEW.key_cipher := d.key_cipher; NEW.key_iv := d.key_iv; NEW.key_tag := d.key_tag;
+    NEW.secret_cipher := NULL; NEW.secret_iv := NULL; NEW.secret_tag := NULL;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER guard_ai_image_config BEFORE INSERT OR UPDATE ON ai_image_configs
+  FOR EACH ROW EXECUTE FUNCTION guard_ai_image_config();
+
 CREATE OR REPLACE FUNCTION guard_ai_workspace() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO ai_configs (workspace_id, provider, updated_at)
     SELECT NEW.id, '', now() FROM guard.ai_default ON CONFLICT DO NOTHING;
+  INSERT INTO ai_image_configs (workspace_id, provider, updated_at)
+    SELECT NEW.id, '', now() FROM guard.ai_image_default ON CONFLICT DO NOTHING;
   RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER guard_ai_workspace AFTER INSERT ON workspaces

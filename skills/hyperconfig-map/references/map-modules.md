@@ -281,11 +281,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
-- modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, the key encryp… <- m/hycanvas/default.nix
+- modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, and with a sec… <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/ai-proxy.py — Loopback HTTP shim in front of the instance's Anthropic provider (./default.nix `ai`): <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/browser-test.py — ./test.nix's browser part: <- m/hycanvas/test.nix
 - modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix
 - modules/nixos/hycanvas/front.nix — nginx of ./default.nix: the public virtual host of the design editor. <- m/hycanvas/default.nix
+- modules/nixos/hycanvas/image_budget.py — The day's spend on images (./ai-proxy.py), kept in a file so a restart does not reset it. <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/test.nix — ./default.nix as som runs it, in a VM (checks.x86_64-linux.hycanvas): <- flake.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix

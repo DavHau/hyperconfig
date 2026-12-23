@@ -15,7 +15,14 @@
       keyFile = config.clan.core.vars.generators.teamclaude-hycanvas.files.key.path;
       baseUrl = "https://teamclaude.davhau.com";
       model = "claude-opus-5-6";
+      # the fleet's OpenRouter key; the limit until the site has a login
+      image = {
+        keyFile = config.clan.core.vars.generators.openrouter-api-key.files.apikey.path;
+        model = "google/gemini-nano-banana-3";
+        dailyLimitUsd = 10;
+      };
     };
   };
+  clan.core.vars.generators.openrouter-api-key.files.apikey.restartUnits = [ "hycanvas-ai.service" ];
   hyper.teamclaudeGateway.generatedClients = [ "hycanvas" ];
 }
