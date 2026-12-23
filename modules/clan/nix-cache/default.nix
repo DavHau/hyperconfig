@@ -163,6 +163,11 @@
                     # 5 s race timeout; after it fails it sits out the
                     # cooldown below.
                     narinfo_timeout = "1s";
+                    # A sleeping peer (a laptop) must not turn a miss into
+                    # ncro's 502 ("some cache did not answer", its default
+                    # "fail"), which makes nix retry and back off; only the
+                    # public caches' silence means that.
+                    on_unavailable = "skip";
                   }) peers
                   ++ map (url: {
                     inherit url;
