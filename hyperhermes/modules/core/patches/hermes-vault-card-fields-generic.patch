@@ -71,10 +71,10 @@ Not upstream.
 v1.0.2 port: rewritten: generic card detection (group/text/attrs/any https frame) and agent field targets ported onto v1.0.2's per-nonce stamps, pinned channel and isolated-world writes. _inspect_page takes targets and returns (raw, classified, types, frames); per-token routing (_route_card_tokens) keeps every field with the number's document; consent names unknown frame origins with their fields and agent-chosen fields; amount re-checked before the write; split-number pieces never go to the global scrub (no redaction oracle). Rich inspection also for enter_code. Camofox ref marks (data-hermes-vault-target) are removed by build_unstamp_js, not the fill script (v1.0.2 fill scripts remove nothing). optionMatches extended in the shared helper so read-back agrees with 2-digit years. Tests: harness adapted to v1.0.2 (pinned supervisor, CheckedPage, read-back/unstamp answers); fill-script fake DOM gains FocusEvent.
 
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index fdebe59a81..e16eb0a4f6 100644
+index fb896e1488..9a89c6ac88 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -85,3 +85,10 @@ class BrowserPageBackend(ProviderBase):
+@@ -93,3 +93,10 @@ class BrowserPageBackend(ProviderBase):
          isolation rules as :meth:`evaluate`, for every script (core decides on a frame from what it reads
          there), and the same rule on returning the value unresolved."""
          raise NotImplementedError("this browser does not reach iframes")

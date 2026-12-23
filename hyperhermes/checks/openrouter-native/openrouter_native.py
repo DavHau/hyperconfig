@@ -241,8 +241,8 @@ for mid, want in [
     ("anthropic/claude-sonnet-4.6:extended", ("claude-sonnet-4-6", {})),
     ("anthropic/claude-opus-5-fast", ("claude-opus-5", {"speed": "fast"})),
     ("anthropic/claude-opus-4.8-fast", ("claude-opus-4-8", {"speed": "fast"})),
-    ("~anthropic/claude-opus-latest", ("claude-opus-5-5", {})),
-    ("~anthropic/claude-sonnet-latest", ("claude-sonnet-5-5", {})),
+    ("~anthropic/claude-opus-latest", ("claude-opus-5-6", {})),
+    ("~anthropic/claude-sonnet-latest", ("claude-sonnet-5-6", {})),
     ("anthropic/claude-sonnet-4", ("claude-sonnet-4-20250514", {})),
     ("anthropic/claude-haiku-4.5", ("claude-haiku-4-5-20251001", {})),
     ("anthropic/claude-3-7-sonnet", ("claude-3-7-sonnet", {})),  # not listed: base mapping, logged
@@ -292,7 +292,7 @@ check("stray speed on a non-Anthropic route is never sent", "speed" in effective
 for mid, want, speed in [
     ("anthropic/claude-opus-5-fast", "claude-opus-5", "fast"),
     ("anthropic/claude-opus-5.5:thinking", "claude-opus-5-5", None),
-    ("~anthropic/claude-opus-latest", "claude-opus-5-5", None),
+    ("~anthropic/claude-opus-latest", "claude-opus-5-6", None),
     ("anthropic/claude-sonnet-4", "claude-sonnet-4-20250514", None),
     ("claude-sonnet-4", "claude-sonnet-4-20250514", None),
     ("claude-opus-5-5", "claude-opus-5-5", None),

@@ -85,10 +85,10 @@ v1.0.2 port: rewritten, partly upstream (delegation.auto_resume #154163 #154353 
 v1.0.8 port: rebased: the stored-steer branch follows upstream's new stop re-check/unavailable refusal.
 
 diff --git a/agent/delegation_provider.py b/agent/delegation_provider.py
-index 7b75fa11b5..a49a292065 100644
+index 4a4f8c20b7..db4e86cd5d 100644
 --- a/agent/delegation_provider.py
 +++ b/agent/delegation_provider.py
-@@ -55,6 +55,7 @@ from agent.provider_base import ProviderBase
+@@ -56,6 +56,7 @@ from agent.provider_base import ProviderBase
  RESERVED_TASK_PARAMETERS = frozenset({
      "goal", "context", "index", "output_schema", "images", "group", "role", "toolsets",
      "acp_command", "acp_args", "provider", "model", "base_url", "api_key", "api_mode",
@@ -219,7 +219,7 @@ index 3afb53a348..208459d9e2 100644
          return tool_error(
              f"No live subagent '{sid}' in this conversation's spawn tree. It "
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index ff26fedbae..6dc92cc3f0 100644
+index cc54258399..0d0dc10292 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -326,6 +326,7 @@ def record_start(run: Any) -> None:
@@ -321,7 +321,7 @@ index 0000000000..fe84a5c6b3
 +        with _active_subagents_lock:
 +            _active_subagents.pop("sa-live", None)
 diff --git a/tools/delegate_task_tool.py b/tools/delegate_task_tool.py
-index 20076fe022..082c35b95a 100644
+index b450840c2b..157d075251 100644
 --- a/tools/delegate_task_tool.py
 +++ b/tools/delegate_task_tool.py
 @@ -173,6 +173,13 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {

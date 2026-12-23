@@ -42,12 +42,13 @@ here, still names the former).
 
 v1.0.2 port: rewritten (v1.0.2 still opens web links in the in-app Browser; openLink, the context menu's "Open in in-app browser" items (now via openUrlInNewBrowserTab) and the agent's preview.open are re-pointed as before; the new redesign click paths (overview-pane and chat-items-pane file rows) use openPreviewFromClick; the external-links toggle is hidden in both layouts via NATIVE_CONTROL_OFFERED; the openExternal permission deny is dropped: v1.0.2's preview-guest-permissions.ts (cd3cb53ca3) denies every non-allowlisted permission on every preview partition; new test gets the jsdom directive. Upstream tests that assert in-app browsing (preview.test.ts, external-link.test.tsx, app-context-menu.test.tsx, preview-guest-preload.test.ts) contradict this patch by design and are not run, as before)
 v1.0.8 port: rebased: the blank Browser's typed address goes to the system browser before v1.0.8's steered navigation (navigateTo(url, 'address'|'target')); a target load keeps upstream's path (an http(s) tab never opens, see openPreview). The context menu's v1.0.8 'Open in in-app browser' items (image, link, composer link) are removed as before.
+v1.1.0 port: rebased: upstream opens a directory target in the file manager first; everything else still goes through openPreviewFromClick. actOnActivePreview passes upstream's new mayStart on.
 
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index ff33c700c0..ba145c388b 100644
+index ac757e85bf..7ad5ea71b2 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -11354,6 +11354,22 @@ function installPreviewGuestPreload() {
+@@ -11180,6 +11180,22 @@ function installPreviewGuestPreload() {
          installPreviewFileScope(session.fromPartition(p))
        )
      })
@@ -350,10 +351,10 @@ index 623f60e258..7533eb0333 100644
    }
  
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-act.ts b/apps/desktop/src/app/chat/right-rail/preview-act.ts
-index 4310eaa4c5..3f4098a1db 100644
+index 451faca308..f18e29587d 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-act.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-act.ts
-@@ -41,7 +41,7 @@ import {
+@@ -43,7 +43,7 @@ import {
    typeText,
    wheelBy
  } from './preview-drive'
@@ -362,16 +363,16 @@ index 4310eaa4c5..3f4098a1db 100644
  import { activePreviewNav, type PreviewNavHandle } from './preview-nav'
  import { activePreviewScriptRunner, type PreviewScriptRunner } from './preview-script-runner'
  
-@@ -786,6 +786,21 @@ export async function actOnActivePreview(
-   action: Omit<PreviewActAction, 'kind'> & { kind: string },
+@@ -798,6 +798,22 @@ export async function actOnActivePreview(
    signal?: AbortSignal,
-   owner?: PreviewOwner
+   owner?: PreviewOwner,
+   mayStart: () => boolean = () => true
 +): Promise<PreviewActResult> {
 +  // Nix: links this action hits are offered, not opened (preview-input.ts).
 +  const endAgentAction = beginAgentPreviewAction()
 +
 +  try {
-+    return await actOnActivePreviewInner(action, signal, owner)
++    return await actOnActivePreviewInner(action, signal, owner, mayStart)
 +  } finally {
 +    endAgentAction()
 +  }
@@ -380,12 +381,13 @@ index 4310eaa4c5..3f4098a1db 100644
 +async function actOnActivePreviewInner(
 +  action: Omit<PreviewActAction, 'kind'> & { kind: string },
 +  signal?: AbortSignal,
-+  owner?: PreviewOwner
++  owner?: PreviewOwner,
++  mayStart: () => boolean = () => true
  ): Promise<PreviewActResult> {
    const nav = NAV_ACTIONS.find(verb => verb === action.kind)
  
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts b/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
-index 6a2e0648d9..a9cb23492a 100644
+index 13b7070a9b..b2fae400fd 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-drive-channels.ts
 @@ -9,7 +9,12 @@ import { type RefObject, useEffect } from 'react'
@@ -402,7 +404,7 @@ index 6a2e0648d9..a9cb23492a 100644
  import { type PreviewScriptRunner, registerPreviewScriptRunner } from './preview-script-runner'
  
  export type PreviewDriveGuest = HTMLElement & {
-@@ -195,6 +200,8 @@ export function usePreviewDriveChannels(
+@@ -220,6 +225,8 @@ export function usePreviewDriveChannels(
            throw new Error('preview webview cannot take input events')
          }
  
@@ -434,10 +436,10 @@ index 30b06381f6..796d1e6f9a 100644
  }
  
 diff --git a/apps/desktop/src/app/chat/right-rail/preview-input.ts b/apps/desktop/src/app/chat/right-rail/preview-input.ts
-index eca5b4e061..c477d931b2 100644
+index bd6b90d247..754596a361 100644
 --- a/apps/desktop/src/app/chat/right-rail/preview-input.ts
 +++ b/apps/desktop/src/app/chat/right-rail/preview-input.ts
-@@ -46,6 +46,40 @@ export function toWebviewInputSpace(event: PreviewInputEvent, zoomFactor: number
+@@ -48,6 +48,40 @@ export function toWebviewInputSpace(event: PreviewInputEvent, zoomFactor: number
    return { ...event, x: Math.round(event.x * zoomFactor), y: Math.round(event.y * zoomFactor) }
  }
  
@@ -735,11 +737,11 @@ index c2b33f3da5..8c73894fa0 100644
    disableF12: nativeControl(() => Boolean(window.hermesDesktop?.setDisableF12)),
    /** The power-save blocker lives in the main process, likewise. */
 diff --git a/apps/desktop/src/components/chat/preview-attachment.tsx b/apps/desktop/src/components/chat/preview-attachment.tsx
-index c7619d0c35..ee20c62697 100644
+index 2450017aaf..6fe166a7ee 100644
 --- a/apps/desktop/src/components/chat/preview-attachment.tsx
 +++ b/apps/desktop/src/components/chat/preview-attachment.tsx
 @@ -9,7 +9,7 @@ import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
- import { downloadGatewayMediaFile } from '@/lib/media'
+ import { deferNetworkPreview, downloadGatewayMediaFile } from '@/lib/media'
  import { previewName } from '@/lib/preview-targets'
  import { notifyError } from '@/store/notifications'
 -import { $previewTabSources, closePreviewForSource, openPreview } from '@/store/preview'
@@ -747,8 +749,8 @@ index c7619d0c35..ee20c62697 100644
  
  /** What the Electron main process said about this target's LOCAL filesystem
   * state (#101683). `null` keeps the stock card — remote-backend targets keep
-@@ -176,7 +176,7 @@ export function PreviewAttachment({ target }: { target: string }) {
-         throw new Error(`Could not open preview target: ${requestTarget}`)
+@@ -194,7 +194,7 @@ export function PreviewAttachment({ target }: { target: string }) {
+         return
        }
  
 -      openPreview(preview)
@@ -757,10 +759,10 @@ index c7619d0c35..ee20c62697 100644
        if (
          !mountedRef.current ||
 diff --git a/apps/desktop/src/i18n/en.ts b/apps/desktop/src/i18n/en.ts
-index fcf9257b55..a1cc3c7df1 100644
+index 22644c1ed6..da599da458 100644
 --- a/apps/desktop/src/i18n/en.ts
 +++ b/apps/desktop/src/i18n/en.ts
-@@ -4727,6 +4727,8 @@ export const en: Translations = {
+@@ -4750,6 +4750,8 @@ export const en: Translations = {
      unavailable: 'Preview unavailable',
      missingTarget: 'That path does not exist on this computer',
      missingTitle: 'File no longer exists',
@@ -770,10 +772,10 @@ index fcf9257b55..a1cc3c7df1 100644
        `${label} was deleted, moved, or its temporary location was cleared. This tab will not be restored on the next launch.`,
      opening: 'Opening...',
 diff --git a/apps/desktop/src/i18n/types.ts b/apps/desktop/src/i18n/types.ts
-index 4366511208..8f8cb3d509 100644
+index e3590e370d..b4d1e1d140 100644
 --- a/apps/desktop/src/i18n/types.ts
 +++ b/apps/desktop/src/i18n/types.ts
-@@ -4098,6 +4098,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
+@@ -4123,6 +4123,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
      unavailable: string
      missingTarget: string
      missingTitle: string
@@ -1004,7 +1006,7 @@ index 0000000000..440f7eb53f
 +  })
 +})
 diff --git a/apps/desktop/src/store/preview.ts b/apps/desktop/src/store/preview.ts
-index 0075c4c1b8..bdcf904f1d 100644
+index 4a5a31f01f..4700497af6 100644
 --- a/apps/desktop/src/store/preview.ts
 +++ b/apps/desktop/src/store/preview.ts
 @@ -10,6 +10,7 @@ import {
@@ -1023,7 +1025,7 @@ index 0075c4c1b8..bdcf904f1d 100644
  import { $rightRailActiveTabId, fileBrowserSide, type RightRailTabId, selectRightRailTab } from './layout'
  import { $dirtyPreviewUrls } from './preview-edit'
  import { clearExplicitPreviewOpen, noteExplicitPreviewOpen, PREVIEW_TILE_PREFIX } from './preview-explicit'
-@@ -188,6 +190,8 @@ function parseTabList(parsed: unknown): PreviewTab[] {
+@@ -195,6 +197,8 @@ function parseTabList(parsed: unknown): PreviewTab[] {
      // Drop tombstoned file tabs (a previous session confirmed the file is
      // gone). Keeping them would re-probe a known-dead path on every boot.
      .filter(tab => !tab.target.missing)
@@ -1032,7 +1034,7 @@ index 0075c4c1b8..bdcf904f1d 100644
  
    // Legacy rows (written before session scoping) have no owner and no way to
    // recover one — keep them as workspace-pinned rather than dropping them or
-@@ -1423,6 +1427,38 @@ function trackedPreviewTabMeta(
+@@ -1494,6 +1498,38 @@ function trackedPreviewTabMeta(
    }
  }
  
@@ -1071,7 +1073,7 @@ index 0075c4c1b8..bdcf904f1d 100644
  /** Open (or re-front) the tab for `target`. Re-opening an existing tab refreshes
   *  its target so a stale label/path can't outlive the thing it points at. The
   *  only way anything reaches a preview.
-@@ -1448,6 +1484,16 @@ export function openPreview(
+@@ -1519,6 +1555,16 @@ export function openPreview(
     *  whose stored session id has not bound yet). */
    ownerConnectionId?: null | string
  ) {

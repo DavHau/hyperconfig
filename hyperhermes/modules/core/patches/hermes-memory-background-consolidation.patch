@@ -48,12 +48,13 @@ hyperhermes calls it from the agent unit's preStart
 (../replay-memory-pending.py, under one 30 s timeout for all homes).
 
 Tests: tests/tools/test_memory_background_consolidation.py.
+v1.1.0 port: the removal cap's projection passes v1.1.0's new _apply_batch_op(singleton=) and merges equal entries as the store's write now does; without it every unattended consolidation raised TypeError.
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 52e4e4cc1b..bf996674c1 100644
+index 4cce3fff4c..f4fcb9650d 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1258,6 +1258,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1254,6 +1254,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # true = foreground writes prompt inline; background writes are staged (/memory
          # pending|approve <id>|reject <id>). To disable memory: memory_enabled.
          "write_approval": False,
@@ -360,10 +361,10 @@ index 0000000000..3d1f65b3d2
 +    assert replay_background_pending(store) == {"applied": 0, "dropped": 0, "kept": 1}
 +    assert len(_pending()) == 1
 diff --git a/tools/memory_tool.py b/tools/memory_tool.py
-index 4de9814df1..7bd17ac308 100644
+index fec1e1906b..34e4bff9fb 100644
 --- a/tools/memory_tool.py
 +++ b/tools/memory_tool.py
-@@ -193,6 +193,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
+@@ -194,6 +194,8 @@ def _background_delete_gate(store, action, operations, target="memory", content=
                 {"action": action, "target": target, "content": content, "old_text": old_text})
      if not destructive_ops(payload):
          return None
@@ -372,7 +373,7 @@ index 4de9814df1..7bd17ac308 100644
      detail = ("; ".join(_batch_op_line(op) for op in operations) if operations is not None
                else _batch_op_line({"action": action, "content": content, "old_text": old_text}))
      try:
-@@ -219,6 +221,244 @@ def _background_delete_gate(store, action, operations, target="memory", content=
+@@ -220,6 +222,246 @@ def _background_delete_gate(store, action, operations, target="memory", content=
              "batch); 'add' is still available.", success=False)
  
  
@@ -480,7 +481,7 @@ index 4de9814df1..7bd17ac308 100644
 +    payload onto the store file as it is now: over the cap when it removes more than
 +    MAX_REMOVED_ENTRIES of the entries or shrinks the file by more than MAX_SHRINK_CHARS of its
 +    characters. An op that no longer applies is left to the real write to report (None)."""
-+    from tools.memory_tool_store import ENTRY_DELIMITER as delim
++    from tools.memory_tool_store import ENTRY_DELIMITER as delim, _final_entries
 +    target = payload.get("target", "memory")
 +    raw, read_ok = MemoryStore._read_raw_checked(MemoryStore._path_for(target))
 +    if not read_ok:
@@ -494,9 +495,11 @@ index 4de9814df1..7bd17ac308 100644
 +        content, old_text = op.get("content") or op.get("new_text") or "", op.get("old_text") or ""
 +        if act != "patch":
 +            content, old_text = content.strip(), old_text.strip()
-+        msg, *_ = MemoryStore._apply_batch_op(working, act, content, old_text, "op", op.get("matched_entry"))
++        msg, *_ = MemoryStore._apply_batch_op(working, act, content, old_text, "op", op.get("matched_entry"),
++                                              singleton=len(ops) == 1)
 +        if msg:
 +            return None
++    working = _final_entries(working)  # what the write saves: entries that became equal are merged
 +    removed = sum(1 for op in ops if (op or {}).get("action") == "remove")
 +    chars_before, chars_after = len(delim.join(before)), len(delim.join(working))
 +    if before and removed > MAX_REMOVED_ENTRIES * len(before):
@@ -617,7 +620,7 @@ index 4de9814df1..7bd17ac308 100644
  def memory_tool(action: str | None = None, target: str = "memory", content: str | None = None, old_text: str | None = None,
                  new_text: str | None = None, operations: Optional[list[dict[str, Any]]] = None,
                  store: Optional[MemoryStore] = None) -> str:
-@@ -242,6 +482,16 @@ def _applied(result: dict[str, Any]) -> tuple[str, str]:
+@@ -243,6 +485,16 @@ def _applied(result: dict[str, Any]) -> tuple[str, str]:
      return ("success" if result.get("success") else "failed"), json.dumps(result, ensure_ascii=False)
  
  
@@ -634,7 +637,7 @@ index 4de9814df1..7bd17ac308 100644
  def _invalid(message: str) -> tuple[str, str]:
      FAILURE_CLASS.set("invalid_args")
      return "rejected", tool_error(message, success=False)
-@@ -262,7 +512,7 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
+@@ -263,7 +515,7 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
              return _invalid(_REPLACE_REMOVED)
          denied = _background_delete_gate(store, action, operations, target)
          if denied is not None:
@@ -643,7 +646,7 @@ index 4de9814df1..7bd17ac308 100644
          # Approval gate: stages (background/gateway) or prompts inline (CLI); off by default.
          gate_result = _apply_write_gate(store, "batch", target, None, None, operations)
          if gate_result is not None:
-@@ -285,7 +535,7 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
+@@ -286,7 +538,7 @@ def _memory_tool(action, target, content, old_text, new_text, operations, store)
                 or _background_delete_gate(store, action, None, target, content, old_text)
                 or _apply_write_gate(store, action, target, content, old_text))
      if invalid is not None:

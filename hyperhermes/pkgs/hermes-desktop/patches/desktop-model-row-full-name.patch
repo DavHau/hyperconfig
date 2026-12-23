@@ -18,6 +18,7 @@ the name span by `.truncate`, which this patch removes: it now selects
 `[data-model-menu-row-name]` (also run by the checkPhase).
 
 v1.0.2 port: rewritten (v1.0.2's #163623/#163445 gave the name a min-w-28 floor beside a wrapping right-hand facts column, but the name still truncates; the facts column (reset badge stays on the row) becomes the name's second line again; the classic composer popover gets the wider width, the redesigned (portal) shell already sizes it to 21-26rem in portal-floating.css; upstream's two layout tests in model-catalog-menu.test.tsx select the name by data-model-menu-row-name)
+v1.1.0 port: rebased: tests only (upstream dropped one assertion and moved the pricing tests).
 
 diff --git a/apps/desktop/src/app/chat/composer/model-pill.tsx b/apps/desktop/src/app/chat/composer/model-pill.tsx
 index 8cfd09f670..1da2873020 100644
@@ -133,12 +134,12 @@ index 0000000000..224edd0e02
 +  expect(row.querySelector(`[title="${id}"]`)).toBeTruthy()
 +})
 diff --git a/apps/desktop/src/app/shell/model-catalog-menu.test.tsx b/apps/desktop/src/app/shell/model-catalog-menu.test.tsx
-index e89f0a95c4..c6c147d9a8 100644
+index f8ab195b57..2170a76c3c 100644
 --- a/apps/desktop/src/app/shell/model-catalog-menu.test.tsx
 +++ b/apps/desktop/src/app/shell/model-catalog-menu.test.tsx
-@@ -260,12 +260,15 @@ describe('the reasoning-effort badge (#51833)', () => {
+@@ -259,11 +259,15 @@ describe('the reasoning-effort badge (#51833)', () => {
+ 
      expect(badge.textContent).toBe('High')
-     expect(badge.getAttribute('data-slot')).toBe('badge')
  
 -    // …as a SIBLING of the truncating model-name span, so it can never read as
 +    // …as a SIBLING of the model-name span, so it can never read as
@@ -150,43 +151,12 @@ index e89f0a95c4..c6c147d9a8 100644
 +    // the name is found in the row by its data attribute.)
 +    const nameSpan = badge.closest('[role="menuitem"]')?.querySelector('[data-model-menu-row-name]')
  
--    expect(nameSpan?.className).toContain('truncate')
 +    expect(nameSpan).toBeTruthy()
      expect(nameSpan?.contains(badge)).toBe(false)
      expect(nameSpan?.textContent?.toLowerCase()).toContain('gemini 2.5')
      expect(nameSpan?.textContent?.toLowerCase()).not.toContain('flash')
-@@ -1169,7 +1172,7 @@ describe('model rows give the name the free space', () => {
-     renderMenu()
- 
-     const row = (await screen.findByText('Sonnet 5')).closest('[role="menuitem"]')!
--    const name = row.querySelector('span.min-w-0.truncate')
-+    const name = row.querySelector('[data-model-menu-row-name]')
-     const nameGroup = name?.parentElement
-     const price = row.querySelector('[data-slot="model-price"]')
- 
-@@ -1179,8 +1182,9 @@ describe('model rows give the name the free space', () => {
-     // The name sizes to its text so the variant tag and row badge stay snug
-     // against it; only a genuinely narrow row shrinks it.
-     expect(name?.className).not.toContain('flex-1')
--    expect(nameGroup?.className).toContain('min-w-28')
--    expect(nameGroup?.className).toContain('flex-1')
-+    // (hyperhermes desktop-model-row-full-name.patch: the name line sits in
-+    // a flex-1 column whose second line holds the price.)
-+    expect(nameGroup?.parentElement?.className).toContain('flex-1')
-     expect(price?.parentElement?.className).toContain('flex-wrap')
-     expect(price?.parentElement?.contains(name)).toBe(false)
-   })
-@@ -1189,7 +1193,7 @@ describe('model rows give the name the free space', () => {
-     renderMenu()
- 
-     const row = (await screen.findByText('Gemini 2.5')).closest('[role="menuitem"]')!
--    const name = row.querySelector('span.min-w-0.truncate')
-+    const name = row.querySelector('[data-model-menu-row-name]')
-     const tag = name?.nextElementSibling as HTMLElement | null
- 
-     expect(tag?.textContent).toBe('Flash')
 diff --git a/apps/desktop/src/app/shell/model-catalog-menu.tsx b/apps/desktop/src/app/shell/model-catalog-menu.tsx
-index 930b61ba8d..5c12fab540 100644
+index 27aeab9fe5..f9b0d929de 100644
 --- a/apps/desktop/src/app/shell/model-catalog-menu.tsx
 +++ b/apps/desktop/src/app/shell/model-catalog-menu.tsx
 @@ -135,7 +135,7 @@ function ModelPrice({ pricing }: { pricing: ModelPricing }) {
@@ -207,7 +177,7 @@ index 930b61ba8d..5c12fab540 100644
        data-slot="model-price"
        title={copy.priceTitle(input ?? '—', output ?? '—', cache ?? '')}
      >
-@@ -1144,11 +1144,9 @@ function ModelFamilyRow({
+@@ -1146,11 +1146,9 @@ function ModelFamilyRow({
      Boolean(pricing?.free || pricing?.input || pricing?.output) &&
      !(windowPlan && pricing?.free)
  
@@ -222,7 +192,7 @@ index 930b61ba8d..5c12fab540 100644
  
    // Clicking the row commits the model and closes; the edit submenu
    // (reasoning/fast) is reached by HOVER, so you can tweak those without
-@@ -1224,45 +1222,47 @@ function ModelFamilyRow({
+@@ -1226,45 +1224,47 @@ function ModelFamilyRow({
              <Codicon name={favorite ? 'star-full' : 'star-empty'} size="0.75rem" />
            </button>
          </Tip>

@@ -30,10 +30,10 @@ Not upstream yet (to propose on #136981 / #140788).
 v1.0.2 port: rebased: plugin-backend frame listing/eval goes through v1.0.2's pinned channel (_eval_channel), frame read-back and stamp cleanup on the backend too; secret wrapper uses the null-prototype failure literal.
 
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index 252ad7a3ba..e0f97b8971 100644
+index e29ae87fb8..bee1a6f355 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -66,3 +66,18 @@ class BrowserPageBackend(ProviderBase):
+@@ -74,3 +74,18 @@ class BrowserPageBackend(ProviderBase):
          null-prototype object, so a transport that awaits still gets the script's verdict, but a
          non-null-prototype value it awaited would be resolved through the page's
          ``Object.prototype.then``, i.e. answered by the page."""

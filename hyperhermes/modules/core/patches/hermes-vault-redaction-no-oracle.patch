@@ -39,7 +39,7 @@ hermes-vault-card-fields-generic.patch (edits its fill hunk and tests).
 v1.0.2 port: rebased onto the moved registry: v1.0.2 moved the vault-value registry to agent/redact_vault_values.py (48ce11e894), so the scrubbable gate (8+ chars without separators, 12+ if digits only) lives there and agent/redact re-exports vault_redaction_value_is_scrubbable. Card fills register only the number and its layouts; _combined_expiries dropped. Not upstream in v1.0.2 (it still scrubs every card value).
 
 diff --git a/agent/redact.py b/agent/redact.py
-index 522bc8889e..2d633c3813 100644
+index 74dce45dda..3e09d95f4e 100644
 --- a/agent/redact.py
 +++ b/agent/redact.py
 @@ -42,6 +42,7 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro

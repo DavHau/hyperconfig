@@ -31,12 +31,13 @@ reachable only over the dashboard's /api/ws with an owner login.
 - hermes_cli/web_server.py: start the listener after the bind.
 
 v1.0.8 port: rebased (not upstream): prompt_builder.py already imports re.
+v1.1.0 port: rebased: agent/system_prompt.py's import list gained the cron guidance names.
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index 3d28473bec..b63d76d6e8 100644
+index a2d885f1bf..14ebca2c89 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
-@@ -573,11 +573,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
+@@ -615,11 +615,55 @@ GOOGLE_MODEL_OPERATIONAL_GUIDANCE = (
  CONTROL_FRAME_OPENERS = (
      "/?OUT-OF-BAND USER MESSAGE", "CONTEXT COMPACTION", "CONTEXT SUMMARY]", "PRIOR CONTEXT", "Runtime note:",
      "System note:", "System:", "SYSTEM]", "IMPORTANT:", "Planning state preserved", "ASYNC DELEGATION",
@@ -94,19 +95,19 @@ index 3d28473bec..b63d76d6e8 100644
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 06d5a3d61b..45f37a7ba0 100644
+index c57dd4b047..e8be95fdc6 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -23,7 +23,7 @@ from agent.prompt_builder import (
+@@ -24,7 +24,7 @@ from agent.prompt_builder import (
      DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
-     HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE,
+     HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS, KANBAN_GUIDANCE, CRON_PROACTIVE_GUIDANCE, CRON_PROACTIVE_GUIDANCE_GRANTED,
      PARALLEL_TOOL_CALL_GUIDANCE, PLATFORM_HINTS, SESSION_SEARCH_GUIDANCE,
 -    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
 +    SKILLS_GUIDANCE, STEER_CHANNEL_NOTE, AGENT_NOTICE_NOTE, TASK_COMPLETION_GUIDANCE, TELEGRAM_RICH_MESSAGES_HINT,
      TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
  )
  from agent import prompt_builder as _pb
-@@ -635,6 +635,7 @@ def _guidance_parts(agent: Any) -> list[str]:
+@@ -677,6 +677,7 @@ def _guidance_parts(agent: Any) -> list[str]:
      from agent.oneshot_footprint import agent_is_oneshot
      if getattr(agent, "platform", None) != "cron" and not agent_is_oneshot(agent):
          parts.append(STEER_CHANNEL_NOTE)
@@ -115,10 +116,10 @@ index 06d5a3d61b..45f37a7ba0 100644
      # matches the hardcoded model lists; true/false force; a list gives custom
      # model-name substrings.  Execution guidance is an independent gate so
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 49ef0560e6..e652b9ce39 100644
+index de82fbea73..026c435765 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1454,6 +1454,15 @@ def _on_server_started(
+@@ -1522,6 +1522,15 @@ def _on_server_started(
  
      _best_effort("startup auto-continue", _startup_resume)
  

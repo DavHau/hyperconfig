@@ -145,10 +145,10 @@ index 40f3ba9702..fa7f933949 100644
 +            kw["issuer"], kw["client_id"], kw["scopes"], bool(kw["client_secret"]), kw["id_token_leeway"],
 +            kw["allowed_groups"])  # never log the secret itself
 diff --git a/tests/plugins/dashboard_auth/test_self_hosted_provider.py b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
-index d794d67a3d..50a011b707 100644
+index 7ceda64eea..7a1c921dd8 100644
 --- a/tests/plugins/dashboard_auth/test_self_hosted_provider.py
 +++ b/tests/plugins/dashboard_auth/test_self_hosted_provider.py
-@@ -130,6 +130,7 @@ def _make_provider(
+@@ -129,6 +129,7 @@ def _make_provider(
      *,
      scopes: str | None = None,
      client_secret: str | None = None,
@@ -156,7 +156,7 @@ index d794d67a3d..50a011b707 100644
      auth_methods: Any = "__unset__",
  ):
      """Construct a provider with discovery + JWKS stubbed (no network).
-@@ -144,6 +145,8 @@ def _make_provider(
+@@ -143,6 +144,8 @@ def _make_provider(
          kwargs["scopes"] = scopes
      if client_secret is not None:
          kwargs["client_secret"] = client_secret
@@ -165,7 +165,7 @@ index d794d67a3d..50a011b707 100644
      p = oidc_plugin.SelfHostedOIDCProvider(**kwargs)
      # Pre-seed discovery so nothing hits the network.
      disco = dict(_DISCOVERY_DOC)
-@@ -758,6 +761,62 @@ class TestVerifySession:
+@@ -715,6 +718,62 @@ class TestVerifySession:
  
  
  
@@ -228,7 +228,7 @@ index d794d67a3d..50a011b707 100644
  # ---------------------------------------------------------------------------
  # Plugin entry point: env + config.yaml precedence
  # ---------------------------------------------------------------------------
-@@ -771,6 +830,7 @@ class TestPluginRegister:
+@@ -728,6 +787,7 @@ class TestPluginRegister:
              "HERMES_DASHBOARD_OIDC_CLIENT_ID",
              "HERMES_DASHBOARD_OIDC_SCOPES",
              "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
@@ -236,7 +236,7 @@ index d794d67a3d..50a011b707 100644
          ):
              monkeypatch.delenv(var, raising=False)
  
-@@ -836,6 +896,16 @@ class TestPluginRegister:
+@@ -793,6 +853,16 @@ class TestPluginRegister:
          ctx.register_dashboard_auth_provider.assert_not_called()
  
  

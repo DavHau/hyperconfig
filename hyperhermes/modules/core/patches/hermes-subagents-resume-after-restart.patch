@@ -122,10 +122,10 @@ index 8ec5fd618e..a813b29a82 100644
  
  
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 41b4b1a568..42c6a5ad78 100644
+index 224abd90d8..878fddb87b 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -1256,12 +1256,21 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
+@@ -1261,12 +1261,21 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
                       "result lost: %s", record.get("delegation_id"), exc)
          return
      evt, result, silent = completion_event(record, result, status)
@@ -147,7 +147,7 @@ index 41b4b1a568..42c6a5ad78 100644
      if silent:
          logger.info("Async delegation %s: every child waits on an automatic resume; no completion delivered",
                      record.get("delegation_id"))
-@@ -1513,6 +1522,17 @@ def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str,
+@@ -1518,6 +1527,17 @@ def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str,
      return count
  
  
@@ -166,7 +166,7 @@ index 41b4b1a568..42c6a5ad78 100644
      """Signal every running async delegation to stop (``/stop``, shutdown). Returns how
      many. The child still emits a completion event (status='interrupted') via the
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 2b249c4c00..ff26fedbae 100644
+index ddf1e7c06c..cc54258399 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -250,6 +250,11 @@ def endpoint_identity(provider: Any, base_url: Any) -> tuple[Any, Optional[str]]
@@ -193,10 +193,10 @@ index 2b249c4c00..ff26fedbae 100644
              # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
              # must not hand its tree to the sweep. Bounded by the same TTL.
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index a178254590..680042ab6b 100644
+index 824f5d7c7f..4f666a911b 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1460,6 +1460,19 @@ def _on_server_started(
+@@ -1528,6 +1528,19 @@ def _on_server_started(
  
          _schedule_startup_auto_continue()
  
@@ -408,7 +408,7 @@ index b9a7b0476c..28621466fe 100644
 +    assert _ledger(parent, unit) == ("unknown", "delivered")  # silent: no generic "outcome unknown" wake
 +    assert _events(unit) == []
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index f377f7c102..10d8248f5e 100644
+index 7f7708fcd2..804eaa401f 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -197,7 +197,7 @@ def _startup_resume_targets(home) -> list:
@@ -421,7 +421,7 @@ index f377f7c102..10d8248f5e 100644
          except Exception:
              logger.debug("startup resume: delegation recovery failed for %s", home, exc_info=True)
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 59db90e56e..6d454ed6ec 100644
+index 410f4e3b92..dece7b521d 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -128,6 +128,12 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:

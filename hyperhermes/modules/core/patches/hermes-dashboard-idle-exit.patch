@@ -39,10 +39,10 @@ Tests: tests/hermes_cli/test_dashboard_idle_exit_on_demand.py.
 v1.0.2 port: rebased: _build_uvicorn_server gained external_supervisor (dependency watchdog, wraps after ours); background_work imports terminal_backends.process_registry (tools.process_registry is now an ImportError shim).
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 64d063b57e..929e04b0aa 100644
+index 0f52d85e52..1043655556 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -986,6 +986,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -982,6 +982,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # auxiliary calls, retries, fallbacks and cache writes are missed, so the total can be
          # 10x-100x under the provider bill.
          "show_token_analytics": False,
@@ -55,10 +55,10 @@ index 64d063b57e..929e04b0aa 100644
          # always trusted; wildcards and /0 rejected (spoofing guard).
          "trusted_proxies": [],
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 680042ab6b..6442d71458 100644
+index 4f666a911b..35ea5061f9 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1115,6 +1115,14 @@ def _configure_auth_gate(
+@@ -1182,6 +1182,14 @@ def _configure_auth_gate(
              _log.warning("%s", multi_account_warning(multi_account))
  
  
@@ -73,7 +73,7 @@ index 680042ab6b..6442d71458 100644
  def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, external_supervisor: bool = False):
      """Build the uvicorn ``Config`` + ``Server`` for this bind (reads ``app.state.auth_required``).
  
-@@ -1158,6 +1166,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
+@@ -1225,6 +1233,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
          app.state.ssh_isolated_clients = IdleClientTracker()
          served_app = wrap_asgi_with_ws_tracking(app, app.state.ssh_isolated_clients)
          ping_interval, ping_timeout = TUNNEL_WS_PING_INTERVAL_S, TUNNEL_WS_PING_TIMEOUT_S
@@ -86,7 +86,7 @@ index 680042ab6b..6442d71458 100644
      if external_supervisor:
          # The dependency-generation watchdog never retires the dashboard under an open connection.
          from hermes_cli.web_server_idle_exit import IdleClientTracker, wrap_asgi_with_ws_tracking
-@@ -1409,6 +1423,14 @@ def _on_server_started(
+@@ -1477,6 +1491,14 @@ def _on_server_started(
          except (TypeError, ValueError):
              grace = DEFAULT_IDLE_GRACE_S
          start_idle_watchdog(server, app.state.ssh_isolated_clients, grace_s=grace)
@@ -101,7 +101,7 @@ index 680042ab6b..6442d71458 100644
      if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
          # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
          # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
-@@ -1759,3 +1781,6 @@ def _start_server_runtime(
+@@ -1827,3 +1849,6 @@ def _start_server_runtime(
                  await server.shutdown()
  
      _run_serve(_serve, config, host, port, headless=headless)

@@ -22,12 +22,13 @@ that rejects the new fields at admission gets the old request.
 Gateway side: hermes-rewind-guard.patch (wheel).
 Test: src/app/session/hooks/use-prompt-actions/restore-target.test.tsx.
 v1.0.8 port: rebased: v1.0.8 added an attachmentRefs argument to runRewindSubmit and its callers; every call passes it in the slot the patch left undefined, before guard/onRewindReceipt; restore/edit still never pre-confirm (false).
+v1.1.0 port: rebased: isVisibleUserMessage is imported again (upstream's rewind.ts no longer uses it); upstream's confirmIfDeepCut now also counts delivered results as turns.
 
 diff --git a/apps/desktop/src/api/canonical-protocol.ts b/apps/desktop/src/api/canonical-protocol.ts
-index 45bfd745b6..aa97d3f01b 100644
+index 629f95af69..b341a1240a 100644
 --- a/apps/desktop/src/api/canonical-protocol.ts
 +++ b/apps/desktop/src/api/canonical-protocol.ts
-@@ -159,8 +159,11 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
+@@ -165,8 +165,11 @@ function canonicalBotDelivery(params: Record<string, unknown>): Record<string, u
  // keys: the cut is a revision-fenced `rewind` mutation on the user row, then a plain submit. The
  // deep-cut confirm (#133716) guards the legacy sidecar's implicit cut; the owner's rewind names its
  // row explicitly and the user already confirmed before Desktop sent it, so it is dropped here too.
@@ -214,10 +215,10 @@ index f7c330810a..aee93a4ed3 100644
          } else if ((await confirmDeep()) && runtimeIdRef.current === sessionId) {
            // Re-run from the top: the session is re-read and re-validated after this wait. The answer
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
-index 675ee62596..ae17e63f2a 100644
+index c45e31c59d..28fdc54331 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
-@@ -3212,8 +3212,8 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3126,8 +3126,8 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -228,7 +229,7 @@ index 675ee62596..ae17e63f2a 100644
        },
        1_800_000
      )
-@@ -3282,8 +3282,8 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3196,8 +3196,8 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -239,7 +240,7 @@ index 675ee62596..ae17e63f2a 100644
        },
        1_800_000
      )
-@@ -3303,7 +3303,10 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3217,7 +3217,10 @@ describe('usePromptActions restoreToMessage', () => {
      expect(requestGateway).not.toHaveBeenCalled()
    })
  
@@ -251,7 +252,7 @@ index 675ee62596..ae17e63f2a 100644
      const requestGateway = vi.fn(async () => ({}) as never)
  
      let lastState: Record<string, unknown> = {}
-@@ -3320,7 +3323,7 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3234,7 +3237,7 @@ describe('usePromptActions restoreToMessage', () => {
  
      await handle!.restoreToMessage('runtime-user-id-not-in-store', {
        text: 'first prompt',
@@ -260,7 +261,7 @@ index 675ee62596..ae17e63f2a 100644
      })
  
      expect(requestGateway).toHaveBeenCalledWith(
-@@ -3330,12 +3333,17 @@ describe('usePromptActions restoreToMessage', () => {
+@@ -3244,12 +3247,17 @@ describe('usePromptActions restoreToMessage', () => {
          text: 'first prompt',
          confirm_truncate: true,
          truncate_before_message_id: 'u1',
@@ -830,18 +831,21 @@ index 0000000000..e3e6c21e2c
 +  })
 +})
 diff --git a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
-index 69363f05ad..17d230468b 100644
+index 31d4cd2e7b..81a628e984 100644
 --- a/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
 +++ b/apps/desktop/src/app/session/hooks/use-prompt-actions/rewind.ts
-@@ -43,7 +43,6 @@ import {
-   isVisibleUserMessage,
+@@ -40,9 +40,9 @@ import {
+   isAdmittedFailedTurn,
+   isFailedUserTurn,
+   isSessionBusyError,
++  isVisibleUserMessage,
    readImageForRemoteAttach,
    submitWithAgentNoteFallback,
 -  visibleUserIndexAtOrdinal,
    visibleUserMessageIndices,
    visibleUserOrdinal,
    withSessionBusyRetry,
-@@ -184,11 +183,23 @@ export function isSyntheticRendererId(messageId: string | undefined): boolean {
+@@ -183,11 +183,23 @@ export function isSyntheticRendererId(messageId: string | undefined): boolean {
   * user turns (restore/edit an older turn, confirmed deep regenerate) also
   * needs `confirm_deep_truncate` (#133716).
   */
@@ -866,7 +870,7 @@ index 69363f05ad..17d230468b 100644
  ): Record<string, unknown> {
    const hasOrdinal = typeof truncateOrdinal === 'number' && Number.isInteger(truncateOrdinal) && truncateOrdinal >= 0
    const hasRowId = typeof truncateRowId === 'number' && Number.isInteger(truncateRowId)
-@@ -206,7 +217,12 @@ export function truncateSubmitParams(
+@@ -205,7 +217,12 @@ export function truncateSubmitParams(
      ...(hasMessageId ? { truncate_before_message_id: truncateMessageId } : {}),
      ...(hasRowId ? { truncate_before_row_id: truncateRowId } : {}),
      ...(truncateOrdinal === 0 ? { confirm_empty_truncate: true } : {}),
@@ -880,7 +884,7 @@ index 69363f05ad..17d230468b 100644
    }
  }
  
-@@ -396,7 +412,7 @@ async function stageLegacyImage(requestGateway: RequestGateway, sessionId: strin
+@@ -395,7 +412,7 @@ async function stageLegacyImage(requestGateway: RequestGateway, sessionId: strin
  function rejectedPreAdmissionField(
    error: unknown,
    params: Record<string, unknown>
@@ -889,7 +893,7 @@ index 69363f05ad..17d230468b 100644
    if (!(error instanceof JsonRpcGatewayError) || error.code !== 4000) {
      return null
    }
-@@ -416,6 +432,15 @@ function rejectedPreAdmissionField(
+@@ -415,6 +432,15 @@ function rejectedPreAdmissionField(
      return 'confirm_deep_truncate'
    }
  
@@ -905,7 +909,7 @@ index 69363f05ad..17d230468b 100644
    return null
  }
  
-@@ -444,7 +469,12 @@ export async function runRewindSubmit(
+@@ -443,7 +469,12 @@ export async function runRewindSubmit(
    // confirmed deep regenerate pass true; tail regenerate passes false (#133716).
    confirmDeepTruncate?: boolean,
    submissionId?: string,
@@ -919,7 +923,7 @@ index 69363f05ad..17d230468b 100644
  ): Promise<SurvivorUserRowIds | undefined> {
    // Recovery may rebind the live id mid-flight; interrupt/submit must both
    // follow it rather than pinning the dead one.
-@@ -539,6 +569,21 @@ export async function runRewindSubmit(
+@@ -538,6 +569,21 @@ export async function runRewindSubmit(
      resolvedMessageId = undefined
    }
  
@@ -941,7 +945,7 @@ index 69363f05ad..17d230468b 100644
    const interrupt = async () => {
      try {
        await requestGateway('session.interrupt', { session_id: liveSessionId })
-@@ -550,6 +595,11 @@ export async function runRewindSubmit(
+@@ -549,6 +595,11 @@ export async function runRewindSubmit(
    // Set once a backend rejected confirm_deep_truncate: the later sends of this submit (busy retries,
    // a resumed runtime) leave it out instead of paying a rejected round trip each.
    let deepConfirmUnsupported = false
@@ -953,7 +957,7 @@ index 69363f05ad..17d230468b 100644
    // A legacy peer refuses `submission_id` at contract admission (4000, handler
    // never ran). The retry drops it — and the canonical image fields with it.
    let submissionIdUnsupported = false
-@@ -575,7 +625,8 @@ export async function runRewindSubmit(
+@@ -574,7 +625,8 @@ export async function runRewindSubmit(
            resolvedOrdinal,
            resolvedMessageId,
            resolvedRowId,
@@ -963,7 +967,7 @@ index 69363f05ad..17d230468b 100644
          ),
          // A first-turn rewind resolves to an empty transcript, which the
          // gateway additionally gates behind confirm_empty_truncate. In
-@@ -615,6 +666,26 @@ export async function runRewindSubmit(
+@@ -614,6 +666,26 @@ export async function runRewindSubmit(
            continue
          }
  
@@ -990,7 +994,7 @@ index 69363f05ad..17d230468b 100644
          throw error
        }
      }
-@@ -635,6 +706,11 @@ export async function runRewindSubmit(
+@@ -634,6 +706,11 @@ export async function runRewindSubmit(
      )
  
      liveSessionId = usedId
@@ -1002,7 +1006,7 @@ index 69363f05ad..17d230468b 100644
  
      return survivorRowIdsFrom(result)
    }
-@@ -869,6 +945,111 @@ export const deepCutConfirmRequest = (copy: {
+@@ -890,6 +967,111 @@ export const deepCutConfirmRequest = (copy: {
    title: copy.restoreTitle
  })
  
@@ -1114,7 +1118,7 @@ index 69363f05ad..17d230468b 100644
  /**
   * Regenerate's target comes from the bound message scope, which can go stale
   * and name a turn hours back — the planner trusted it and the submit silently
-@@ -950,6 +1131,8 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
+@@ -972,6 +1154,8 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
  export interface RestoreTarget {
    text?: string
    userOrdinal?: null | number
@@ -1123,7 +1127,7 @@ index 69363f05ad..17d230468b 100644
  }
  
  export interface RestorePlan {
-@@ -962,22 +1145,37 @@ export interface RestorePlan {
+@@ -984,22 +1168,37 @@ export interface RestorePlan {
    truncateOrdinal: number | undefined
    truncateMessageId?: string
    truncateRowId?: number
@@ -1167,7 +1171,7 @@ index 69363f05ad..17d230468b 100644
    const source = messages[sourceIndex]
  
    if (!source || source.role !== 'user') {
-@@ -996,10 +1194,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+@@ -1018,10 +1217,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
    // truncation address would mis-aim (#86573/#86623) — resubmit plainly.
    const isFailedTurn = isFailedUserTurn(messages, sourceIndex)
  
@@ -1181,7 +1185,7 @@ index 69363f05ad..17d230468b 100644
  
    return {
      ...sourceAttachmentRefs(source),
-@@ -1008,7 +1205,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
+@@ -1030,7 +1228,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
      text,
      truncateOrdinal: isFailedTurn ? undefined : truncateOrdinal,
      truncateMessageId: isFailedTurn ? undefined : source.id,
@@ -1196,10 +1200,10 @@ index 69363f05ad..17d230468b 100644
  }
  
 diff --git a/apps/desktop/src/components/assistant-ui/thread/index.tsx b/apps/desktop/src/components/assistant-ui/thread/index.tsx
-index a3121f371f..25bdda57f2 100644
+index ff72907071..c9e943c77d 100644
 --- a/apps/desktop/src/components/assistant-ui/thread/index.tsx
 +++ b/apps/desktop/src/components/assistant-ui/thread/index.tsx
-@@ -124,10 +124,10 @@ export const Thread = memo(function Thread({
+@@ -120,10 +120,10 @@ export const Thread = memo(function Thread({
        throw new Error('Restore is unavailable for this message.')
      }
  
@@ -1225,10 +1229,10 @@ index 0add8b5f8c..b7cb464538 100644
 +  rowId?: number
  }
 diff --git a/apps/desktop/src/components/assistant-ui/thread/user-message.tsx b/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
-index 48814b57c5..9120876564 100644
+index 4ec38eddec..04003ee24f 100644
 --- a/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
 +++ b/apps/desktop/src/components/assistant-ui/thread/user-message.tsx
-@@ -288,6 +288,7 @@ interface UserBubbleActionsProps {
+@@ -286,6 +286,7 @@ interface UserBubbleActionsProps {
    onReply?: () => void
    onRequestRestoreConfirm?: (messageId: string, target: RestoreMessageTarget) => void
    runtimeUserOrdinal: RestoreMessageTarget['userOrdinal']
@@ -1236,7 +1240,7 @@ index 48814b57c5..9120876564 100644
    showRestore: boolean
    showStop: boolean
    touch: boolean
-@@ -303,6 +304,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
+@@ -301,6 +302,7 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
    onReply,
    onRequestRestoreConfirm,
    runtimeUserOrdinal,
@@ -1244,7 +1248,7 @@ index 48814b57c5..9120876564 100644
    showRestore,
    showStop,
    touch
-@@ -349,7 +351,8 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
+@@ -347,7 +349,8 @@ const UserBubbleActions: FC<UserBubbleActionsProps> = ({
                triggerHaptic('selection')
                onRequestRestoreConfirm?.(messageId, {
                  text: fullText,
@@ -1254,7 +1258,7 @@ index 48814b57c5..9120876564 100644
                })
              }}
              onPointerDown={event => {
-@@ -620,6 +623,14 @@ export const UserMessage: FC<{
+@@ -661,6 +664,14 @@ export const UserMessage: FC<{
  
    const runtimeUserOrdinal = useAuiState(s => threadUserOrdinal(s.thread.messages, s.message.id))
  
@@ -1269,7 +1273,7 @@ index 48814b57c5..9120876564 100644
    const attachmentRefs = useAuiState(s => {
      const custom = (s.message.metadata?.custom ?? {}) as { attachmentRefs?: unknown }
  
-@@ -858,6 +869,7 @@ export const UserMessage: FC<{
+@@ -879,6 +890,7 @@ export const UserMessage: FC<{
                    onCancel={onCancel}
                    onReply={onReply}
                    onRequestRestoreConfirm={onRequestRestoreConfirm}

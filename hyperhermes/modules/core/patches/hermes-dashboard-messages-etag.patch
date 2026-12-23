@@ -21,33 +21,8 @@ Tests: tests/hermes_cli/test_session_messages_etag.py.
 
 v1.0.2 port: rewritten: upstream #165247 added ETag/304 to the session LIST routes only (_conditional_list_response); the messages page now reuses that helper (strong tag over the exact body, W/ echo matches). Test ported to the storage interface.
 v1.0.8 port: rebased: upstream added the request parameter to the messages route itself; the signature hunk is dropped, the conditional response kept.
+v1.1.0 port: code dropped: upstream #174694 (0ec2665849) returns the messages page through _conditional_list_response itself. Only the regression tests stay.
 
-diff --git a/hermes_cli/web_routers/sessions.py b/hermes_cli/web_routers/sessions.py
-index 483847b310..0096d100e0 100644
---- a/hermes_cli/web_routers/sessions.py
-+++ b/hermes_cli/web_routers/sessions.py
-@@ -1116,7 +1116,7 @@ async def get_session_messages(
-     if latest_page:
-         pagination["has_more"] = has_more
-         pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
--    return {
-+    payload = {
-         "session_id": sid,
-         # The same stamp list rows carry, so the Desktop keys a page under the
-         # owner it already routes the session by.
-@@ -1124,6 +1124,12 @@ async def get_session_messages(
-         "messages": projected_messages,
-         "pagination": pagination,
-     }
-+    # hyperhermes: the page revalidates like the session lists (ETag over the exact body, 304 on
-+    # If-None-Match). Clients re-read an open chat's tail on every sessions.changed tick; an
-+    # unchanged page now costs no transfer. Direct Python callers (no Request) get the dict.
-+    if request is None:
-+        return payload
-+    return _conditional_list_response(request, payload)
- 
- 
- def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
 diff --git a/tests/hermes_cli/test_session_messages_etag.py b/tests/hermes_cli/test_session_messages_etag.py
 new file mode 100644
 index 0000000000..04ef615390

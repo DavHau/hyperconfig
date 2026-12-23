@@ -72,10 +72,10 @@ index 0000000000..2781fef4d7
 +    sc.write_cache_entry("srv", "fp", tools=[{"name": "t"}], ttl_ms=meta["ttl_ms"])
 +    assert sc.get_cached_entry("srv", "fp") is None
 diff --git a/tools/mcp/connection.py b/tools/mcp/connection.py
-index 8b54538f93..ebff867dbf 100644
+index fd78e6cecc..6202cc61a9 100644
 --- a/tools/mcp/connection.py
 +++ b/tools/mcp/connection.py
-@@ -1570,6 +1570,12 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
+@@ -1571,6 +1571,12 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
          if cache_meta_out is not None and not items:
              for key, snake, camel in (("ttl_ms", "ttl_ms", "ttlMs"), ("cache_scope", "cache_scope", "cacheScope")):
                  hint = mcp_field(result, snake, camel)

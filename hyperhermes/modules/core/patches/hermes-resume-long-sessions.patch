@@ -214,7 +214,7 @@ index e8b4bb7e68..59c027fa00 100644
          try:
              resp = S.handle_request({"jsonrpc": "2.0", "id": f"agent-notify-resume-{key}",
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 6ed4dd6a1b..18b27ca78a 100644
+index 8e4c36e691..c53865e335 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -60,6 +60,12 @@ def _shutdown_keeps_marker(session: dict, status: str | None = None) -> bool:

@@ -48,12 +48,13 @@ modules/core/package.nix applied.
 
 v1.0.2 port: rewritten: full pool rejects in agent/subagents/batch.py; _RESUME_META bypass dropped, detached_only (auto_resume) keeps upstream's transient 'capacity' refusal; inline note renamed not_accepted
 v1.0.8 port: rewritten: v1.0.8 moved admission into _register_dispatch and the first-unit refusal into _refused_call; the capacity refusal is tagged there and _refused_call rejects it (reports_full and retiring keep upstream's inline runs).
+v1.1.0 port: rebased: config comment context. The rejection carries reason=at_capacity and releases v1.1.0's dispatch receipt (agent/subagents/dispatch_receipts.py), so the same call resent later runs instead of replaying the refusal.
 
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 42c6a5ad78..e45a855900 100644
+index 878fddb87b..7359ba9ad6 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
-@@ -956,7 +956,7 @@ def _register_dispatch(
+@@ -959,7 +959,7 @@ def _register_dispatch(
              active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values()
                              if r.get("status") in _ACTIVE_STATES}
              if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
@@ -63,10 +64,10 @@ index 42c6a5ad78..e45a855900 100644
              live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
          _persist_dispatch(*records)
 diff --git a/agent/subagents/batch.py b/agent/subagents/batch.py
-index aac7431de1..b67e1450b0 100644
+index ed90218b39..95abd6b059 100644
 --- a/agent/subagents/batch.py
 +++ b/agent/subagents/batch.py
-@@ -294,10 +294,9 @@ _SYNC_FALLBACK_NOTES = {
+@@ -296,10 +296,9 @@ _SYNC_FALLBACK_NOTES = {
          "job, a Kanban worker, or a stateless HTTP endpoint). The subagent(s) ran SYNCHRONOUSLY and the result is included above."
      ),
      RETIRING: "The backend is retiring, so the subagent(s) ran SYNCHRONOUSLY instead of in the background.",
@@ -80,7 +81,7 @@ index aac7431de1..b67e1450b0 100644
      ),
      REPORTS_FULL: (
          "This profile has reached its limit for outstanding background reports, including work still running "
-@@ -306,6 +305,26 @@ _SYNC_FALLBACK_NOTES = {
+@@ -308,6 +307,27 @@ _SYNC_FALLBACK_NOTES = {
      ),
  }
  
@@ -102,12 +103,13 @@ index aac7431de1..b67e1450b0 100644
 +    from agent.subagents.live_log import update_manifest_statuses
 +    update_manifest_statuses(batch.live_deleg_id, entries, home=batch.live_home)
 +    finish_delegation_unit(batch.task_list, entries, background=True)
-+    return tool_error(error, status="rejected")
++    # The reason lets the dispatch receipt release its claim (dispatch_receipts.py): a resend may run later.
++    return tool_error(error, status="rejected", reason="at_capacity")
 +
  def _run_sync_with_note(batch: _Batch, reason: str) -> str:
      """Inline fallback: run the batch now and explain why it was not detached."""
      result = _execute_and_aggregate(batch)
-@@ -503,7 +522,7 @@ def _dispatch_background(batch: _Batch) -> str:
+@@ -505,7 +525,7 @@ def _dispatch_background(batch: _Batch) -> str:
      """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
      of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. Falls back to
      running synchronously (with an explanatory ``note``) when the session cannot receive detached completions or the
@@ -116,7 +118,7 @@ index aac7431de1..b67e1450b0 100644
      wake_sid = _resolve_async_wake_sid(
          batch.origin_wake_sid, batch.origin_session_history_delivery,
          oneshot_session=getattr(batch.parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
-@@ -621,8 +640,12 @@ def _refused_call(batch: _Batch, units: list[_Batch], refusal: dict) -> str:
+@@ -636,8 +656,12 @@ def _refused_call(batch: _Batch, units: list[_Batch], refusal: dict) -> str:
      if reason == RETIRING:
          logger.info("delegate_task: backend is retiring; running the whole batch synchronously instead.")
          return _run_sync_with_note(batch, RETIRING)
@@ -131,10 +133,10 @@ index aac7431de1..b67e1450b0 100644
      return _run_sync_with_note(batch, note)
  
 diff --git a/agent/subagents/config.py b/agent/subagents/config.py
-index a77e1856ae..431c44fc27 100644
+index 871c2a0a49..4c51f5953d 100644
 --- a/agent/subagents/config.py
 +++ b/agent/subagents/config.py
-@@ -168,7 +168,7 @@ def _get_worktree_isolation() -> bool:
+@@ -172,7 +172,7 @@ def _get_worktree_isolation() -> bool:
  def _get_max_async_children() -> int:
      """Concurrency cap for background delegations == delegation.max_concurrent_children. At capacity a new async
      dispatch is REJECTED (not queued) so a runaway model can't pile up unbounded background work; the caller then
@@ -143,19 +145,54 @@ index a77e1856ae..431c44fc27 100644
      if _load_config().get("max_async_children") is not None:
          _warn_once(
              "_LEGACY_MAX_ASYNC_WARNED", "delegation.max_async_children is deprecated and ignored; "
+diff --git a/agent/subagents/dispatch_receipts.py b/agent/subagents/dispatch_receipts.py
+index a455cfc479..c219e6ca5d 100644
+--- a/agent/subagents/dispatch_receipts.py
++++ b/agent/subagents/dispatch_receipts.py
+@@ -176,7 +176,8 @@ def _is_whole_call_admission_rejected(result: str) -> bool:
+     return (
+         isinstance(data, dict)
+         and data.get("status") == "rejected"
+-        and data.get("reason") == "admission_failed"
++        # hyperhermes: a full pool rejects the whole call with nothing started (batch._reject_at_capacity)
++        and data.get("reason") in ("admission_failed", "at_capacity")
+         and "delegation_id" not in data
+         and "results" not in data
+     )
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index bf996674c1..da78efa17b 100644
+index f4fcb9650d..5d1d916a71 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1315,7 +1315,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1311,7 +1311,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
          "child_timeout_seconds": 0,
          # Subagent effort: "ultra" | "max" | "xhigh" | "high" | "medium" | "low" | "minimal" | "none" (empty = inherit)
          "reasoning_effort": "",
 -        # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
 +        # Max parallel children per batch AND concurrent background units (async beyond it is rejected). Floor 1.
          "max_concurrent_children": 10,
-         "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
+         "prefix_stagger_seconds": 0,  # max s a cache group waits for its 1st child's 1st chunk; 0 = off
          # Background fan-outs return as ONE message when the whole call finishes. true = each task
+diff --git a/tests/agent/subagents/test_dispatch_request_identity.py b/tests/agent/subagents/test_dispatch_request_identity.py
+index 9edd0683ab..b3de94ae5b 100644
+--- a/tests/agent/subagents/test_dispatch_request_identity.py
++++ b/tests/agent/subagents/test_dispatch_request_identity.py
+@@ -563,3 +563,16 @@ def test_repair_turn_tool_ids_terminates_on_persistent_lineage_failure():
+     assert effective != "call_1" and effective.startswith("call_1_")
+     assert codex_tc.call_id == effective
+     assert codex_tc.id == f"{effective}|fc_item_99"
++
++
++def test_a_capacity_rejection_holds_no_receipt_so_the_resent_call_runs(spawns, monkeypatch):
++    """hyperhermes: a full pool rejects the call with nothing started; replaying that answer would refuse the
++    same request for as long as the receipt lives, though the pool has room again."""
++    parent, accept = _parent(), __import__("agent.subagents.batch", fromlist=["_hand_off"])._hand_off
++    monkeypatch.setattr("agent.subagents.batch._hand_off",
++                        lambda *a, **kw: {"status": "rejected", "error": "full", "reason": "at_capacity"})
++    first = _delegate(parent, "call_A")
++    assert first["status"] == "rejected" and first["reason"] == "at_capacity" and spawns["units"] == []
++    monkeypatch.setattr("agent.subagents.batch._hand_off", accept)
++    again = _delegate(parent, "call_A")
++    assert again["status"] == "dispatched" and "replayed" not in again and len(spawns["units"]) == 1
 diff --git a/tests/tools/test_delegate_capacity_interrupt.py b/tests/tools/test_delegate_capacity_interrupt.py
 index b10b82d2d4..4da7db7928 100644
 --- a/tests/tools/test_delegate_capacity_interrupt.py

@@ -131,10 +131,10 @@ index 617d713606..1b189c532c 100644
      focused = true
      window.dispatchEvent(new Event('focus'))
 diff --git a/apps/desktop/src/lib/renderer-loop-pause.ts b/apps/desktop/src/lib/renderer-loop-pause.ts
-index 0ff1c2ee25..0bbdb52388 100644
+index f7d67f2d2f..0e585a535b 100644
 --- a/apps/desktop/src/lib/renderer-loop-pause.ts
 +++ b/apps/desktop/src/lib/renderer-loop-pause.ts
-@@ -65,7 +65,10 @@ export function installRendererAnimationPauseState(): () => void {
+@@ -69,7 +69,10 @@ export function installRendererAnimationPauseState(): () => void {
  
    const sync = () => root.toggleAttribute(RENDERER_ANIMATIONS_PAUSED_ATTRIBUTE, controller.isPaused())
  
@@ -147,7 +147,7 @@ index 0ff1c2ee25..0bbdb52388 100644
  
    return () => {
 diff --git a/apps/desktop/src/styles.css b/apps/desktop/src/styles.css
-index fb8516f1e2..0eafc676ca 100644
+index f7df1f55e3..6e5a2f47a5 100644
 --- a/apps/desktop/src/styles.css
 +++ b/apps/desktop/src/styles.css
 @@ -76,8 +76,9 @@

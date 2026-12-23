@@ -27,10 +27,10 @@ hunk below. desktop.nix no longer runs reading-anchor.test.ts /
 find-in-page-reapply.test.ts (removed with the controller).
 
 diff --git a/apps/desktop/src/app/chat/composer/index.tsx b/apps/desktop/src/app/chat/composer/index.tsx
-index 62699509b0..f676251a22 100644
+index 98c2aa7aa8..6391fd99d2 100644
 --- a/apps/desktop/src/app/chat/composer/index.tsx
 +++ b/apps/desktop/src/app/chat/composer/index.tsx
-@@ -40,14 +40,16 @@ import {
+@@ -42,14 +42,16 @@ import {
  import { POPOUT_WIDTH_REM } from '@/store/composer-popout'
  import { parkQueuedPrompts } from '@/store/composer-queue'
  import { $hudMode } from '@/store/hud'
@@ -48,7 +48,7 @@ index 62699509b0..f676251a22 100644
  import { $autoSpeakReplies } from '@/store/voice-prefs'
  import { useTheme } from '@/themes'
  
-@@ -1065,6 +1067,21 @@ export function ChatBar({
+@@ -1099,6 +1101,21 @@ export const ChatBar = memo(function ChatBar({
      // explicit, focused-transcript page instead.
      if (event.key === 'PageUp' || event.key === 'PageDown') {
        event.preventDefault()

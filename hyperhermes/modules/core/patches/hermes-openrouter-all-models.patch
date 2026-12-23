@@ -38,10 +38,10 @@ Upstream status: not reported; hyperhermes-only option.
 v1.0.8 port: rewritten: upstream replaced the in-process picker slots with a manifest-stamped disk snapshot (_OpenRouterSnapshot, stale-while-revalidate). The snapshot now records all_models and a copy of the other shape is refetched like a replaced manifest; the fingerprint hunk is unchanged. Test adapted (manifest stamp and SWR stubbed, no in-process slots).
 
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 26af08ce17..52e4e4cc1b 100644
+index 92203a82cc..4cce3fff4c 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1980,6 +1980,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1976,6 +1976,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # (If-None-Match); nothing refreshes on a timer. Network failures silently use the stale
          # cache. Legacy `ttl_hours` is honoured if set.
          "ttl_minutes": 20,
@@ -74,10 +74,10 @@ index 53bae85501..df6566f440 100644
      """Return the configured catalog TTL in seconds (also the OpenRouter curated list's disk TTL)."""
      return max(60.0, _load_catalog_config()["ttl_hours"] * 3600.0)
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index a6ac5ea8e8..d80de9797e 100644
+index 74c9facb3d..938300fd7b 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -159,6 +159,19 @@ class _OpenRouterSnapshot(NamedTuple):
+@@ -160,6 +160,19 @@ class _OpenRouterSnapshot(NamedTuple):
      curated: list[tuple[str, str]]
      in_ttl: bool
      matches_manifest: bool
@@ -97,7 +97,7 @@ index a6ac5ea8e8..d80de9797e 100644
  
  
  def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
-@@ -175,14 +188,17 @@ def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
+@@ -176,14 +189,17 @@ def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
          in_ttl = time.time() - float(obj.get("fetched_at", 0)) <= _openrouter_catalog_disk_ttl()
      except (TypeError, ValueError):
          in_ttl = False
@@ -118,7 +118,7 @@ index a6ac5ea8e8..d80de9797e 100644
      except Exception as exc:
          logger.debug("openrouter curated catalog disk write failed: %s", exc)
  _ai_gateway_catalog_cache: list[tuple[str, str]] | None = None
-@@ -650,9 +666,12 @@ def fetch_openrouter_models(
+@@ -651,9 +667,12 @@ def fetch_openrouter_models(
      """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
  
      A list from the current manifest refreshes in the background on expiry. ``cache_only``
@@ -133,7 +133,7 @@ index a6ac5ea8e8..d80de9797e 100644
          if not snapshot.in_ttl:
              _spawn_swr_refresh("openrouter")
          return list(snapshot.curated)
-@@ -695,11 +714,22 @@ def fetch_openrouter_models(
+@@ -696,11 +715,22 @@ def fetch_openrouter_models(
              desc = "free" if _openrouter_model_is_free(live_item.get("pricing")) else ""
          curated.append((preferred_id, desc))
  

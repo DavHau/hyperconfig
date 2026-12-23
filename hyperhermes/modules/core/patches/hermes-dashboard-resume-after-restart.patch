@@ -67,10 +67,10 @@ request_hard_interrupt in session_lifecycle._interrupt_session_turn; the
 shutdown label rides request_hard_interrupt's tool_reason alone.
 
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index f2d7786197..49ef0560e6 100644
+index 7afeb9947d..de82fbea73 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1182,7 +1182,77 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
+@@ -1250,7 +1250,77 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
          # leaves room for lifespan shutdown + cron_stop before the kill.
          timeout_graceful_shutdown=3,
      )
@@ -149,7 +149,7 @@ index f2d7786197..49ef0560e6 100644
  
  
  def _best_effort(what: str, fn) -> None:
-@@ -1375,6 +1445,15 @@ def _on_server_started(
+@@ -1443,6 +1513,15 @@ def _on_server_started(
  
      _best_effort("process-identity registration", _register_identity)
  
@@ -166,7 +166,7 @@ index f2d7786197..49ef0560e6 100644
      # for any profile find this process and attach instead of binding a second port. Published
      # after the bind so the record carries the real port, and beside — not instead of — the
 diff --git a/tui_gateway/prompt_turn.py b/tui_gateway/prompt_turn.py
-index 24552abf09..70c5619d76 100644
+index f6238bdea7..f80525b239 100644
 --- a/tui_gateway/prompt_turn.py
 +++ b/tui_gateway/prompt_turn.py
 @@ -230,7 +230,7 @@ def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
@@ -178,7 +178,7 @@ index 24552abf09..70c5619d76 100644
              clear_turn_marker(marker_home, marker_key)
      return marker_key
  
-@@ -1188,7 +1188,7 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
+@@ -1195,7 +1195,7 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
              "text": raw if isinstance(raw, str) else str(raw),
              **({"error": str(error_value or raw)} if status == "error" else {})})
          st.receipt_committed = True
@@ -187,7 +187,7 @@ index 24552abf09..70c5619d76 100644
          _retire_turn_marker(session, st.marker_key)
      return payload, raw, status
  
-@@ -1217,7 +1217,8 @@ def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseExcept
+@@ -1224,7 +1224,8 @@ def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseExcept
              logger.exception("hosted room terminal receipt commit failed")
      try:
          # Same terminal error frame shape as the returned-error path.
@@ -197,7 +197,7 @@ index 24552abf09..70c5619d76 100644
          st.error_retained = True
          st.error_detail = _turn_failure_detail(e, error_type_name(e), st.prompt_text)
      except Exception as emit_exc:
-@@ -1422,7 +1423,7 @@ def _run_prompt_submit(
+@@ -1429,7 +1430,7 @@ def _run_prompt_submit(
                      status, st.error_retained, time.monotonic() - _turn_started_monotonic,
                      st.error_detail)
                  # Backstop for turns that never reached a terminal frame.
@@ -207,7 +207,7 @@ index 24552abf09..70c5619d76 100644
                      with session["history_lock"]:
                          if session.get("_active_turn_marker_key") == st.marker_key:
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index fa15e91a42..f377f7c102 100644
+index 1be89c7c7e..7f7708fcd2 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -52,6 +52,14 @@ def _retire_turn_marker(session: dict, *keys: str) -> None:
@@ -367,10 +367,10 @@ index fa15e91a42..f377f7c102 100644
      turn = session.get("inflight_turn")
      return str(turn.get("user") or "").strip() if isinstance(turn, dict) else ""
 diff --git a/tui_gateway/session_lifecycle.py b/tui_gateway/session_lifecycle.py
-index 7dad86f675..1ac8e1c2cc 100644
+index b33378b525..f8f0b5457c 100644
 --- a/tui_gateway/session_lifecycle.py
 +++ b/tui_gateway/session_lifecycle.py
-@@ -906,7 +906,10 @@ def _interrupt_session_turn(
+@@ -908,7 +908,10 @@ def _interrupt_session_turn(
      if not use_compute_host:
          if should_interrupt:
              from agent.interrupt_compat import request_hard_interrupt
@@ -383,7 +383,7 @@ index 7dad86f675..1ac8e1c2cc 100644
              with session["history_lock"]:
                  if session.get("running"):
 diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
-index 7d3ea91221..7002c26ff4 100644
+index b1cd2165ff..79c8d27532 100644
 --- a/tui_gateway/session_notifications.py
 +++ b/tui_gateway/session_notifications.py
 @@ -106,7 +106,10 @@ def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool
@@ -398,7 +398,7 @@ index 7d3ea91221..7002c26ff4 100644
                       or (_stdio_is_rpc_channel and session.get("transport") is _stdio_transport))):
          return False
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 1fefd1e9fa..59db90e56e 100644
+index 934fd2e385..410f4e3b92 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -132,6 +132,10 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:

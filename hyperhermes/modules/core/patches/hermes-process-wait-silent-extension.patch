@@ -22,7 +22,7 @@ activity heartbeat ticks every 30 s while a tool runs.
 v1.0.8 port: rebased: process_registry_wait.py also holds upstream's ProcessLingerMixin now.
 
 diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
-index e1d2732d22..d87cc3fc10 100644
+index 630be973df..a473e95264 100644
 --- a/terminal_backends/process_registry.py
 +++ b/terminal_backends/process_registry.py
 @@ -44,7 +44,7 @@ from terminal_backends.process_registry_results import (

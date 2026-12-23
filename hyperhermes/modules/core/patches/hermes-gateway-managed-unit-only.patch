@@ -56,10 +56,10 @@ Applied with fuzz 0 (../package.nix): a moved anchor fails the build.
 v1.0.2 port: rebased: upstream still discovers only hermes-gateway[-<profile>].service units; hooks moved next to run_gateway's new listen/sessions_only guards and start_gateway's _refuse_profile_run_elsewhere.
 
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index 7097be419c..7614a0b4c1 100644
+index bdd36c7237..1142924f6d 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -1038,6 +1038,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
+@@ -1057,6 +1057,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
          os,
          threading,
      )

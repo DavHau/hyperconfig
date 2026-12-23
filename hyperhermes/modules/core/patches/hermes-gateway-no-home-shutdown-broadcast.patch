@@ -109,10 +109,10 @@ index e6a7e6756d..5cfb99c859 100644
 +    assert r._profile_adapters["sec"][Platform.TELEGRAM].sent == []
 +    assert r._profile_adapters["quiet"][Platform.DISCORD].sent == []
 diff --git a/tests/gateway/test_restart_notification.py b/tests/gateway/test_restart_notification.py
-index b2278f9a3b..f626a82aa1 100644
+index 9fc15c8f4d..10713fcb2e 100644
 --- a/tests/gateway/test_restart_notification.py
 +++ b/tests/gateway/test_restart_notification.py
-@@ -341,10 +341,10 @@ async def test_shutdown_notifications_use_cached_live_thread_source_when_origin_
+@@ -325,10 +325,10 @@ async def test_shutdown_notifications_use_cached_live_thread_source_when_origin_
  
  
  @pytest.mark.asyncio
@@ -127,7 +127,7 @@ index b2278f9a3b..f626a82aa1 100644
      runner, adapter = make_restart_runner()
      source = make_restart_source(chat_id="active-42", chat_type="dm")
      session_key = build_session_key(source)
-@@ -361,7 +361,7 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
+@@ -345,7 +345,7 @@ async def test_shutdown_home_channel_broadcast_carries_interim_marker():
      await runner._notify_active_sessions_of_shutdown()
  
      targets = [c.args[0] for c in adapter.send.await_args_list]
@@ -137,10 +137,10 @@ index b2278f9a3b..f626a82aa1 100644
          assert call.kwargs["metadata"]["_interim_send"] is True
  
 diff --git a/tests/gateway/test_restart_resume_pending.py b/tests/gateway/test_restart_resume_pending.py
-index 5dd7398aad..aa902c62a6 100644
+index 79b85b1041..51bd0d1d1d 100644
 --- a/tests/gateway/test_restart_resume_pending.py
 +++ b/tests/gateway/test_restart_resume_pending.py
-@@ -1258,9 +1258,10 @@ async def test_warmup_disabled_by_nonpositive_timeout(monkeypatch):
+@@ -1010,9 +1010,10 @@ async def test_warmup_disabled_by_nonpositive_timeout(monkeypatch):
  
  
  @pytest.mark.asyncio
@@ -153,7 +153,7 @@ index 5dd7398aad..aa902c62a6 100644
      runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
          platform=Platform.TELEGRAM,
          chat_id="home-42",
-@@ -1269,14 +1270,12 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
+@@ -1021,14 +1022,12 @@ async def test_restart_notifies_home_channel_even_without_active_sessions():
  
      await runner._notify_active_sessions_of_shutdown()
  
@@ -170,7 +170,7 @@ index 5dd7398aad..aa902c62a6 100644
      session_key = "agent:main:telegram:group:999"
      runner.session_store._entries[session_key] = MagicMock(
          origin=SessionSource(
-@@ -1290,15 +1289,15 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
+@@ -1042,15 +1041,15 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
      runner._running_agents[session_key] = MagicMock()
      runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
          platform=Platform.TELEGRAM,

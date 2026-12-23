@@ -33,12 +33,13 @@ Test: hyperhermes checks.compaction (Opus 429, 529 and 401 fall back to the
 main model through the gateway; without this patch 529 and 401 abort).
 
 v1.0.2 port: rebased (not upstream): ANTHROPIC_BASE_URL exception added to v1.0.2's _is_aux_anthropic_target guard (loopback-proxy aware); regression tests added to tests/agent/test_anthropic_env_base_url_call_sites.py (TestAuxExplicitEnvGateway, fails without the fix).
+v1.1.0 port: rebased: tests only (upstream removed the neighbouring test).
 
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 12d5ac1c1f..c56d969278 100644
+index 99fffd8ff7..f557c4a4ab 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
-@@ -2996,9 +2996,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
+@@ -2997,9 +2997,14 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
      # primary path applies. A foreign host is REFUSED outright rather than silently demoted to
      # the canonical host: continuing would send the explicit credential to a target the caller
      # did not ask for (#121359).
@@ -55,10 +56,10 @@ index 12d5ac1c1f..c56d969278 100644
                  "Auxiliary client: refusing anthropic explicit base_url %r — not an "
                  "Anthropic-compatible host; no client built and no request sent.", override_url,
 diff --git a/agent/context_compressor.py b/agent/context_compressor.py
-index f4e3ed148d..d10626c2d5 100644
+index 104eedebc7..6107da3e88 100644
 --- a/agent/context_compressor.py
 +++ b/agent/context_compressor.py
-@@ -1925,6 +1925,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
+@@ -1897,6 +1897,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
  }
  
  
@@ -75,7 +76,7 @@ index f4e3ed148d..d10626c2d5 100644
  class ContextCompressor(
      SummaryDispatchMixin, SummaryInputSamplingMixin, PreLlmSkipMixin, CompressionTelemetryMixin, MicroCompactionMixin,
      ProactivePruneMixin, CompactionWindowMixin, DurableStateMixin, ContextEngine,
-@@ -3360,7 +3370,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
+@@ -3330,7 +3340,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                  response = call_llm(**call_kwargs)
          finally:
              route_known = bool(_aux_route.get("provider") and _aux_route.get("model"))
@@ -133,13 +134,13 @@ index 8823d3968c..9189df2715 100644
 +        client, _url = self._try(tmp_path, monkeypatch, GATEWAY)
 +        assert client is None
 diff --git a/tests/agent/test_compression_auto_summary_fallback.py b/tests/agent/test_compression_auto_summary_fallback.py
-index 7d3643ddc6..6a1479326a 100644
+index b0f692a31b..b947d279aa 100644
 --- a/tests/agent/test_compression_auto_summary_fallback.py
 +++ b/tests/agent/test_compression_auto_summary_fallback.py
-@@ -55,3 +55,34 @@ def test_fallback_records_the_explicit_failed_model():
-     assert c.summary_model == ""  # empty = use the main model
-     assert c._summary_model_fallen_back is True
-     assert c._last_aux_model_failure_model == "bad/route"
+@@ -44,3 +44,34 @@ def test_auto_resolved_summary_model_falls_back_to_main_on_empty_content():
+     assert result is not None and "summary via main model" in result
+     # The model that actually failed (the auto-resolved one) is recorded for the user warning.
+     assert c._last_aux_model_failure_model == "z-ai/glm-5.3"
 +
 +
 +def test_configured_route_without_client_falls_back_to_main():

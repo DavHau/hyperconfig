@@ -48,12 +48,13 @@ Apply last (after every other patch; extends hermes-restart-durability-v1.patch'
 session_reaper.py hunks and hermes-subagents-resume-after-restart.patch's continuation).
 
 v1.0.8 port: rebased: the foreground hand-over wraps bash -c only for a plain host launch; a plugin backend's _launch_prefix (v1.0.8 HostLaunch) keeps upstream's spawn.
+v1.1.0 port: merged with upstream's effect fence (agent/subagents/effect_fence.py, RUN-036: a resumed child's identical repeat of a call without a conclusive result is refused): the in-place resume carries the fence's sentence in its note row, and process_manage list/poll/log/wait and delegate_task list count as reads, or a child could never repeat the wait on its re-adopted job. Upstream's CPU priority prefix (nice) goes before the hand-over's wrapping shell. _conversation(repair=) is upstream's now.
 
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
-index fc0bca0e6e..ca38022d73 100644
+index acceae5f18..4bb1777b3e 100644
 --- a/agent/subagents/child_run.py
 +++ b/agent/subagents/child_run.py
-@@ -1125,6 +1125,11 @@ class _ChildRun:
+@@ -1161,6 +1161,11 @@ class _ChildRun:
          _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
          task_text = self.goal if resume else _brief
          user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
@@ -66,36 +67,26 @@ index fc0bca0e6e..ca38022d73 100644
          def _run_with_thread_capture():
              worker_thread_holder["t"] = threading.current_thread()
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 68a9ab0888..30a70770b2 100644
+index 391ca5ea04..9e010d99c3 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
-@@ -79,11 +79,12 @@ def _transcript_store(parent_agent: Any) -> Iterator[Any]:
-         yield store
- 
- 
--def _conversation(store: Any, session_id: str) -> list[dict[str, Any]]:
--    """The child's saved transcript as the conversation its next turn replays (a user;user wedge healed)."""
-+def _conversation(store: Any, session_id: str, *, repair: bool = True) -> list[dict[str, Any]]:
-+    """The child's saved transcript as the conversation its next turn replays (a user;user wedge healed).
-+    hyperhermes: ``repair=False`` reads the rows as stored (resume_in_place answers a dangling tool call itself)."""
-     from persistence.conversation.messages import ConversationRequest
-     return [m.as_openai_message() for m in store.messages.read_conversation(
--        session_id, ConversationRequest(repair_alternation=True))]
-+        session_id, ConversationRequest(repair_alternation=repair))]
- 
- 
- def _refusal(parent_agent: Any) -> Optional[str]:
-@@ -187,6 +188,7 @@ def _start(
-         if err:
-             return None, err
+@@ -201,16 +201,32 @@ def _start(
+             owner = durable_owner_id(getattr(parent_agent, "session_id", None), parent_agent, store=db, strict=True)
+         except Exception:  # health: allow BLE001 -- fail closed before persisting an unverified fence owner
+             return None, "Could not verify conversation lineage to reconcile subagent effects. Retry once storage is available."
+-        message += effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
++        fenced = effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
++        message += fenced
+         from agent.subagents.resumable import hold_claim, last_workspace
          task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
 +        note = ""
          if record is not None:
              # hyperhermes: tell the resumed child what the restart did to its background processes and which of
              # its own subagents wait to be continued (agent/subagents/resumable.py restart_note).
-@@ -194,6 +196,18 @@ def _start(
+             from agent.subagents.resumable import _db_path_for, restart_note
              with contextlib.suppress(Exception):
-                 if note := restart_note(record, _db_path_for(parent_agent)):
+-                if note := restart_note(record, _db_path_for(parent_agent)):
++                if note := restart_note(record, _db_path_for(parent_agent)) or "":
                      task_list = [{"goal": message + note}]
 +        # hyperhermes: an automatic resume continues the child's interrupted turn itself, no new user turn
 +        # (agent/subagents/resume_in_place.py).
@@ -106,13 +97,15 @@ index 68a9ab0888..30a70770b2 100644
 +                from agent.subagents.auto_resume import _steers_text
 +                # the raw rows: the alternation repair prunes the very tool call the stop left unanswered
 +                raw = _conversation(db, session_id, repair=False)
-+                in_place = resume_in_place.plan(raw, resume_in_place.note_row(_steers_text(record), note or ""))
++                # the continue message is not sent, so the effect fence's sentence goes into the note row
++                news = "\n\n".join(p for p in (note.strip(), f"[System note:{fenced}]" if fenced else "") if p)
++                in_place = resume_in_place.plan(raw, resume_in_place.note_row(_steers_text(record), news))
 +                if in_place is not None:
 +                    task_list = [{"goal": "[continuing the run a Hermes restart interrupted]"}]
          live_home = _parent_live_home(parent_agent)
          live_id, writers, paths = create_live_transcripts(
              task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
-@@ -215,6 +229,13 @@ def _start(
+@@ -240,6 +256,13 @@ def _start(
          if delegated_from := db.sessions.get(session_id).model_config.get("_delegate_from"):
              children[0][2]._session_init_model_config["_delegate_from"] = delegated_from
          children[0][2]._delegate_continue_history = history
@@ -124,8 +117,34 @@ index 68a9ab0888..30a70770b2 100644
 +            children[0][2]._resume_in_place = {"user": in_place["user"], "tail": in_place["tail"],
 +                                               "note": in_place["note"]}
          children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
-         from agent.subagents.resumable import hold_claim, last_workspace
-         children[0][2]._delegate_continue_workspace = last_workspace(parent_agent, sid)
+         children[0][2]._delegate_continue_workspace = workspace
+         if record is not None:  # a run that fails before it records itself hands the claim back
+diff --git a/agent/subagents/effect_fence.py b/agent/subagents/effect_fence.py
+index c61f47da56..25d1c0e6fc 100644
+--- a/agent/subagents/effect_fence.py
++++ b/agent/subagents/effect_fence.py
+@@ -29,6 +29,12 @@ READ_ONLY_TOOLS = frozenset({
+     "read_file", "search_files", "session_search", "skill_view", "skills_list", "vision_analyze", "web_extract",
+     "web_search",
+ })
++# hyperhermes: calls of a mixed tool that only read. A child stopped in (or timed out of) a wait on its background
++# job must repeat exactly that wait after the restart: the job itself outlives it (process_registry_restart.py).
++READ_ONLY_ACTIONS = {
++    "process_manage": frozenset({"list", "poll", "log", "wait"}),
++    "delegate_task": frozenset({"list"}),
++}
+ ABSENT, PRESENT, UNRESOLVED, APPROVED = "absent", "present", "unresolved", "approved"
+ _FENCED = (PRESENT, UNRESOLVED)
+ 
+@@ -105,7 +111,7 @@ def uncertain_calls(history: list[dict[str, Any]]) -> list[tuple[str, dict[str,
+     for call, uid in pending_calls(history):
+         tool = (call.get("function") or {}).get("name") or ""
+         for index, (name, args) in enumerate(_underlying(tool, _args(call))):
+-            if name and name not in READ_ONLY_TOOLS:
++            if name and name not in READ_ONLY_TOOLS and str(args.get("action")) not in READ_ONLY_ACTIONS.get(name, ()):
+                 out.append((name, args, f"{uid}:{index}"))
+     return out
+ 
 diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
 new file mode 100644
 index 0000000000..056a824059
@@ -299,10 +318,10 @@ index 0000000000..056a824059
 +        child._gateway_turn_context_notes = f"{prior}\n\n{resume['note']}" if prior else resume["note"]
 +    return {"conversation_history": resume["history"]}, resume["user"].get("content")
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 7283b82e13..d628482adf 100644
+index 2135fcab7a..1a3d4c1c78 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
-@@ -1431,10 +1431,18 @@ def build_turn_context(
+@@ -1607,10 +1607,18 @@ def build_turn_context(
      _hydrate_from_history(agent, conversation_history)
      # Every estimator this turn prices images at the cost learned from this model's real usage.
      bind_image_token_cost(agent)
@@ -322,7 +341,7 @@ index 7283b82e13..d628482adf 100644
      agent._user_turn_count += 1
      # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index bfecaf3d15..01ac3951c1 100644
+index 8f9adb442f..717aa2be3f 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
 @@ -1200,8 +1200,16 @@ class GatewayStartupMixin:
@@ -354,10 +373,10 @@ index bfecaf3d15..01ac3951c1 100644
                  logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
          return recovered
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 1d2e7720ed..9ece160fa4 100644
+index 30ec8c99fb..361711f2a6 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
-@@ -1354,6 +1354,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
+@@ -1350,6 +1350,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
          # suppressed. auto_resume: opt-in (spends tokens unattended), gives up with one failure after the deadline.
          "surface_child_process_notifications": False,
          "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
@@ -367,10 +386,10 @@ index 1d2e7720ed..9ece160fa4 100644
      # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
      # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
 diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
-index ecb0597227..fa1c325f3a 100644
+index dc04a242c2..91c68e4cef 100644
 --- a/terminal_backends/environment.py
 +++ b/terminal_backends/environment.py
-@@ -559,6 +559,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+@@ -565,6 +565,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                  trace.iterations += 1
                  if is_interrupted() or is_thread_interrupted(watch_interrupt_tid):
                      trace.interrupted()
@@ -413,22 +432,23 @@ index 6da4c1ba42..e870a820b3 100644
              if not now:
                  token = _quiet_start_graceful(env, proc)
 diff --git a/terminal_backends/local.py b/terminal_backends/local.py
-index 954750f292..9fe8702b81 100644
+index de291ad2f0..52fa55227a 100644
 --- a/terminal_backends/local.py
 +++ b/terminal_backends/local.py
-@@ -1664,13 +1664,24 @@ class LocalEnvironment(BaseEnvironment):
+@@ -1693,13 +1693,25 @@ class LocalEnvironment(HostEnvShell):
                  command_file, cmd_string = _stage_bash_command(cmd_string, self.get_temp_dir())
              spawn_cwd = self._spawn_cwd()
              launch = HostLaunch(spawn_cwd, "login" if login else "command", secret_fd >= 0)
--            args = [*self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
+-            args = [*agent_job_prefix(cmd_string), *self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
 +            prefix = self._launch_prefix(launch)
-+            args = [*prefix, bash, *(["-l"] if login else []), "-c", cmd_string]
++            nice = agent_job_prefix(cmd_string)
++            args = [*nice, *prefix, bash, *(["-l"] if login else []), "-c", cmd_string]
 +            # hyperhermes: on a restart-safe host the command runs in a scope of its own with its output teed to a
 +            # log, so a restart hands it over instead of killing it (terminal_backends/process_registry_restart.py).
 +            # Only a plain host launch (no plugin launch prefix): the hand-over wraps ``bash -c`` itself.
 +            from terminal_backends.process_registry_restart import prepare_foreground
 +            handover = (None if _IS_WINDOWS or prefix
-+                        else prepare_foreground(args, run_env, login=login, stdin_data=stdin_data))
++                        else prepare_foreground(args[len(nice):], run_env, login=login, stdin_data=stdin_data, nice=nice))
              # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
              # its group to the owner-death supervisor and _wait_for_process releases it.
              # Foreground parity with the background scope: an OOM/limit breach inside the
@@ -443,7 +463,7 @@ index 954750f292..9fe8702b81 100644
              proc = subprocess.Popen(
                  scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-@@ -1690,13 +1701,19 @@ class LocalEnvironment(BaseEnvironment):
+@@ -1719,13 +1731,19 @@ class LocalEnvironment(HostEnvShell):
                      os.close(fd)  # the child holds its copy; the reader sees EOF once it is gone
          proc._hermes_command_file = command_file
          proc._hermes_secret_reader = secret_reader
@@ -465,7 +485,7 @@ index 954750f292..9fe8702b81 100644
              # Record the group leader's start-time fingerprint so _kill_process can
              # detect PID/PGID recycling before signalling the group (#43044). The
              # psutil fallback in get_process_start_time captures a baseline on every
-@@ -1728,6 +1745,11 @@ class LocalEnvironment(BaseEnvironment):
+@@ -1757,6 +1775,11 @@ class LocalEnvironment(HostEnvShell):
              if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                  proc._hermes_owned_pgid = None
                  release_process_groups([owned_pgid])
@@ -491,7 +511,7 @@ index 9b6ce233c3..c9e456836e 100644
      return directory / f"{session_id}.log"
  
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
-index 4bb4e83802..9f207d8dae 100644
+index 4bb4e83802..accfcc2edf 100644
 --- a/terminal_backends/process_registry_restart.py
 +++ b/terminal_backends/process_registry_restart.py
 @@ -116,6 +116,8 @@ def recover_dashboard_jobs(registry: Any) -> int:
@@ -503,7 +523,7 @@ index 4bb4e83802..9f207d8dae 100644
              with registry._lock:
                  adopted = [s for sid, s in (*registry._running.items(), *registry._finished.items())
                             if sid not in before]
-@@ -228,3 +230,281 @@ def survives(registry: Any, process: Any, source: str) -> bool:
+@@ -228,3 +230,283 @@ def survives(registry: Any, process: Any, source: str) -> bool:
          return True
      # A finished subagent's own jobs still go with it (upstream contract); only a session's re-adopted job stays.
      return bool(get("detached", False)) and not str(get("owner_task_id", "") or "").startswith("sa-")
@@ -565,9 +585,11 @@ index 4bb4e83802..9f207d8dae 100644
 +    return log.with_name(log.stem + FOREGROUND_SIDECAR)
 +
 +
-+def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_data: Any) -> Optional[tuple[list[str], dict]]:
++def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_data: Any,
++                       nice: Optional[list[str]] = None) -> Optional[tuple[list[str], dict]]:
 +    """``(scoped argv, handover info)`` for a foreground command this host can hand over at shutdown, else None
-+    (then upstream's spawn runs unchanged)."""
++    (then upstream's spawn runs unchanged). ``args`` starts with the shell; ``nice`` is upstream's CPU priority
++    prefix (``agent_job_prefix``), put before the wrapping shell so the whole command inherits it."""
 +    owner = _foreground_owner.get()
 +    if owner is None or login or stdin_data is not None:
 +        return None
@@ -595,7 +617,7 @@ index 4bb4e83802..9f207d8dae 100644
 +        wrapper = record_exit_command(
 +            log, f"{inner} > >(exec {shlex.quote(tee)} -p -a {shlex.quote(str(log))}) 2>&1; exit $?")
 +        own_bus = run_env.get("DBUS_SESSION_BUS_ADDRESS")
-+        shell = [args[0], "-c", wrapper]
++        shell = [*(nice or []), args[0], "-c", wrapper]
 +        if own_bus and own_bus != bus_env["DBUS_SESSION_BUS_ADDRESS"]:
 +            shell = ["env", f"DBUS_SESSION_BUS_ADDRESS={own_bus}", *shell]
 +        scoped = systemd_scope._build_systemd_scope_argv(shell, unit_suffix=proc_id, memory_max=False)
@@ -787,10 +809,10 @@ index 4bb4e83802..9f207d8dae 100644
 +    return session
 diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
 new file mode 100644
-index 0000000000..4ed5be4aae
+index 0000000000..f7931f1cf3
 --- /dev/null
 +++ b/tests/tools/test_restart_durability_v2.py
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,268 @@
 +"""hyperhermes: hermes-restart-durability-v2 (restart = no lost work, no synthetic "you were stopped" turn).
 +
 +1. A foreground ``terminal`` command running when its host shuts down is handed over, still running, as a
@@ -1021,11 +1043,49 @@ index 0000000000..4ed5be4aae
 +    from agent import turn_context
 +    src = inspect.getsource(turn_context.build_turn_context)
 +    assert "_resume_in_place" in src and "messages.extend" in src
++
++
++def test_a_resumed_child_may_repeat_its_wait_but_not_an_uncertain_command(tmp_path, monkeypatch):
++    """1.1.0's effect fence refuses an identical repeat of every call without a conclusive result. A wait on a
++    background job is such a call after every restart, and the restart notes tell the child to make it again: a
++    process_manage read is never fenced; a command whose effect is unknown still is."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from agent.subagents import effect_fence
++
++    def call(cid, name, **args):
++        return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
++
++    wait = {"action": "wait", "session_id": "proc_1"}
++    kill = {"action": "kill", "session_id": "proc_1"}
++    history = [{"role": "user", "content": "go"},
++               {"role": "assistant", "content": "", "tool_calls": [
++                   call("c1", "process_manage", **wait), call("c2", "process_manage", **kill),
++                   call("c3", "terminal", command="./deploy")]},
++               {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"status": "interrupted", "output": ""})}]
++    try:
++        fenced = effect_fence.reconcile("sa-x", "owner", "child-x", history)
++        assert sorted(o["tool"] for o in fenced) == ["process_manage", "terminal"]
++        assert effect_fence.refusal("child-x", "process_manage", wait) is None
++        assert effect_fence.refusal("child-x", "process_manage", kill)
++        assert effect_fence.refusal("child-x", "terminal", {"command": "./deploy"})
++    finally:
++        effect_fence.release("child-x")
++
++
++@pytest.mark.platforms("linux")
++def test_the_handed_over_command_keeps_upstreams_cpu_priority_prefix(tmp_path, monkeypatch):
++    """``nice`` goes before the wrapping shell: the wrapper is run by the shell, never by ``nice -c``."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    with rs.foreground_owner(command="x", cwd=str(tmp_path), task_id="s", owner_task_id="s", session_key="k"):
++        argv, info = rs.prepare_foreground(["bash", "-c", "true"], dict(os.environ), login=False, stdin_data=None,
++                                           nice=["nice", "-n", "10"])
++    assert argv[:7] == ["env", "env", argv[2], "nice", "-n", "10", "bash"] or argv[1:5] == ["nice", "-n", "10", "bash"], argv
++    assert info["id"]
 diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
-index af8989581f..c4493953f2 100644
+index f242cbb0f7..3d09e6bde9 100644
 --- a/tools/terminal_tool.py
 +++ b/tools/terminal_tool.py
-@@ -1565,12 +1565,16 @@ def _run_foreground(
+@@ -1593,12 +1593,16 @@ def _run_foreground(
              # internal env.execute() consumers stay unbounded.
              # Only the session's inherited cwd may fall back (the result tells the model); a
              # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
@@ -1048,7 +1108,7 @@ index af8989581f..c4493953f2 100644
              break
          except Exception as e:
              # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
-@@ -1589,10 +1593,13 @@ def _run_foreground(
+@@ -1617,10 +1621,13 @@ def _run_foreground(
              return _error_json(_redact_terminal_error_text(f"Command execution failed: {type(e).__name__}: {e}"))
  
      if result.get("yielded_session_id"):  # handed to the background: no exit status yet
@@ -1084,7 +1144,7 @@ index 26e987e505..f8e5179ee9 100644
              proc, command=command, cwd=cwd, task_id=effective_task_id,
              owner_task_id=task_id or effective_task_id, session_key=session_key,
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index b23a4be970..7d032590d1 100644
+index 2a5aa0badb..70f92a0968 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -128,19 +128,20 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:

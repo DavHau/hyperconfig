@@ -57,10 +57,10 @@ v1.0.2 port: partly upstream (v1.0.2 already makes the top-level fill/verify/foc
 v1.0.8 port: rebased (typed _page_eval signature, TYPE_CHECKING import, VaultItemMeta test import kept).
 
 diff --git a/agent/browser_page_backend.py b/agent/browser_page_backend.py
-index e0f97b8971..fdebe59a81 100644
+index bee1a6f355..fb896e1488 100644
 --- a/agent/browser_page_backend.py
 +++ b/agent/browser_page_backend.py
-@@ -60,6 +60,9 @@ class BrowserPageBackend(ProviderBase):
+@@ -68,6 +68,9 @@ class BrowserPageBackend(ProviderBase):
          Never open a tab. With ``secret=True`` the expression embeds a credential: send it only over a
          transport that keeps it out of argv and off the network in clear text (loopback or HTTPS), never
          follow a redirect with it, and never log it. Exception text on that path is discarded by core.
@@ -70,7 +70,7 @@ index e0f97b8971..fdebe59a81 100644
  
          Return the expression's own value as plain JSON data (:data:`PageValue`); core refuses anything
          else. Do not resolve it as a promise or thenable. Every vault script answers synchronously with a
-@@ -78,6 +81,7 @@ class BrowserPageBackend(ProviderBase):
+@@ -86,6 +89,7 @@ class BrowserPageBackend(ProviderBase):
  
      def evaluate_in_frame(self, task_id: str, frame_id: str, expression: str, *, secret: bool) -> Any:
          """Evaluate ``expression`` inside one frame listed by :meth:`child_frames`; raise on failure,
@@ -162,10 +162,10 @@ index 6e7e9e7702..fd6ca6c962 100644
          """Out-of-process iframes embedded DIRECTLY in the focused page's top document.
  
 diff --git a/tests/bots/desktop/test_bot_desktop_browser_fence.py b/tests/bots/desktop/test_bot_desktop_browser_fence.py
-index 9438edea2a..097837c527 100644
+index a0bd9f0986..1cedaf05bc 100644
 --- a/tests/bots/desktop/test_bot_desktop_browser_fence.py
 +++ b/tests/bots/desktop/test_bot_desktop_browser_fence.py
-@@ -148,9 +148,15 @@ def test_secret_write_re_admits_after_a_takeover_during_the_code_prompt(monkeypa
+@@ -149,9 +149,15 @@ def test_secret_write_re_admits_after_a_takeover_during_the_code_prompt(monkeypa
              evaluated.append(expr)
              return {"ok": True, "result": "{}"}
  

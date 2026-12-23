@@ -3,7 +3,7 @@
 # own tests (../../checks/patch-tests.nix).
 {
   hermesWheelPatches = [
-    # In the order of the v1.0.8 port's commits: the patches apply with
+    # In the order of the v1.1.0 port's commits: the patches apply with
     # fuzz 0 in exactly this order. "After X" notes name what a patch
     # builds on.
     ./patches/hermes-gateway-restart-foreign-unit.patch
@@ -76,9 +76,9 @@
     # auxiliary call (compaction's main-model fallback, the auto route)
     # reaches the TeamClaude gateway the credential is paired with.
     ./patches/hermes-aux-anthropic-env-gateway.patch
-    # The history page answers If-None-Match with 304 (an unchanged open
-    # chat is revalidated, not re-downloaded, on every sessions tick).
-    # Order-free: touches only sessions.py's messages route.
+    # Tests only since hermes v1.1.0, which revalidates the history page
+    # itself (If-None-Match -> 304; an unchanged open chat is not
+    # re-downloaded on every sessions tick): kept as the regression check.
     ./patches/hermes-dashboard-messages-etag.patch
     # `lazy: true` MCP servers start on first use instead of at every
     # startup (mcp 2.x reports an absent ttlMs as 0 = expired cache).
@@ -148,9 +148,8 @@
     # *word*; a regex-looking filename pattern with no match gets a glob
     # hint. Touches only tools/builtin/files/search.py _dispatch_search.
     ./patches/hermes-search-files-substring-fallback.patch
-    # Claude Opus 5.6 (the fleet's default model) known like Opus 5.5:
-    # mandatory thinking, a price, catalog rows. Order-free: touches only
-    # anthropic_adapter.py, usage_pricing.py, models_catalog_static.py.
+    # Tests only since hermes v1.1.0, which knows Claude Opus 5.6 (the
+    # fleet's default model) itself: mandatory thinking, price, catalogs.
     ./patches/hermes-claude-opus-5-6.patch
   ];
 }

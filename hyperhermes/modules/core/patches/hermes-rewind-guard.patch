@@ -36,6 +36,7 @@ This patch:
   with the same message_uid) are skipped; --expect/--dry-run.
 Tests: tests/tui_gateway/test_rewind_guard.py,
 tests/persistence_sqlite/conversation_store/test_rewind_undo.py.
+v1.1.0 port: rebased: replace_transcript writes upstream's `durable` rows (projected orphans left out); the test hunk of a test upstream removed is dropped.
 
 diff --git a/hermes_cli/sessions_cmd.py b/hermes_cli/sessions_cmd.py
 index 8e77c215fb..f928107bfc 100644
@@ -136,7 +137,7 @@ index 0000000000..5cc4b7b25d
 +    parser.add_argument("--expect", type=int, help="Refuse unless exactly this many rows come back")
 +    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Only count")
 diff --git a/hermes_cli/subcommands/sessions.py b/hermes_cli/subcommands/sessions.py
-index 91e939d945..56344abe78 100644
+index b4c2e7352b..9d5acac7af 100644
 --- a/hermes_cli/subcommands/sessions.py
 +++ b/hermes_cli/subcommands/sessions.py
 @@ -28,6 +28,8 @@ def _add_rename_and_discard(sessions_subparsers) -> None:
@@ -149,7 +150,7 @@ index 91e939d945..56344abe78 100644
  
  def _add_refresh_prompts(sessions_subparsers) -> None:
 diff --git a/persistence/conversation/messages.py b/persistence/conversation/messages.py
-index 1719affcb0..e78481aa83 100644
+index f0a66150b0..e22f6fe4db 100644
 --- a/persistence/conversation/messages.py
 +++ b/persistence/conversation/messages.py
 @@ -435,6 +435,8 @@ class ReplaceResult:
@@ -177,10 +178,10 @@ index 1719affcb0..e78481aa83 100644
  
      def clear_transcript(self, session_id: SessionId) -> None:
 diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
-index 94f34a4c59..d43f88b702 100644
+index b018f61436..1139582ae4 100644
 --- a/persistence/sqlite/conversation/_store/messages.py
 +++ b/persistence/sqlite/conversation/_store/messages.py
-@@ -634,7 +634,8 @@ def _drop_shadowed_checkpoint_rows(holder: StoreHolder, conn, session_id: str, c
+@@ -636,7 +636,8 @@ def _drop_shadowed_checkpoint_rows(holder: StoreHolder, conn, session_id: str, c
  
  
  def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
@@ -190,7 +191,7 @@ index 94f34a4c59..d43f88b702 100644
      """Atomically replace a session's messages (/retry, /undo, /compress). DESTRUCTIVE by default (rows
      DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction).
      ``archive_dropped`` SOFT-archives live rows rewind-style: what rewind/edit/regenerate must use, since
-@@ -654,10 +655,10 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
+@@ -656,10 +657,10 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
      of the dropped turns differs.
      """
      def _do(conn):
@@ -204,7 +205,7 @@ index 94f34a4c59..d43f88b702 100644
  
  
  def clear_messages(holder: StoreHolder, session_id: str) -> None:
-@@ -671,10 +672,13 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
+@@ -673,10 +674,13 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
  def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                                      active_only: bool = False, archive_dropped: bool = False,
                                      reject_active_turn_lease: bool = False,
@@ -220,7 +221,7 @@ index 94f34a4c59..d43f88b702 100644
      from persistence.sqlite._state.errors import CompressionSessionClosedError
      if reject_active_turn_lease:
          _check_transcript_write_guards(holder,
-@@ -686,6 +690,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
+@@ -688,6 +692,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
          raise RuntimeError("active transcript changed before the rewrite could be persisted")
      links = snapshot_display_links(conn, session_id) if active_only or archive_dropped else {}
      kept = kept_tool_calls = 0
@@ -228,7 +229,7 @@ index 94f34a4c59..d43f88b702 100644
      if archive_dropped:
          # Only the first len(messages)+1 live rows matter: the prefix to match plus the row whose
          # id anchors the archive UPDATE (which itself covers every later row via `id >= ?`).
-@@ -694,8 +699,14 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
+@@ -696,8 +701,14 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
          kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
          if kept < len(live):
              # FTS triggers don't fire on `active`: replaced turns stay searchable (include_inactive=True).
@@ -243,7 +244,7 @@ index 94f34a4c59..d43f88b702 100644
      else:
          conn.execute(f"DELETE FROM messages WHERE session_id = ?{' AND active = 1' if active_only else ''}", (session_id,))
      inserted, inserted_tool_calls = _insert_message_rows(holder, conn, session_id, messages[kept:])
-@@ -704,6 +715,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
+@@ -706,6 +717,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str,
      link_legacy_display_copies(conn, session_id, (links, []))
      conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
                   (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
@@ -478,7 +479,7 @@ index 0000000000..6edc50af15
 +
 +    return holder._execute_write(_do)
 diff --git a/persistence/sqlite/conversation/messages.py b/persistence/sqlite/conversation/messages.py
-index d648cbba5f..5028d933ed 100644
+index 4874ed0807..1a21e6bd03 100644
 --- a/persistence/sqlite/conversation/messages.py
 +++ b/persistence/sqlite/conversation/messages.py
 @@ -407,19 +407,29 @@ class SQLiteMessageRepository:
@@ -1049,25 +1050,11 @@ index 33fd1ab402..c6a9dfe714 100644
      import logging
  
      replaced = []
-diff --git a/tests/tui_gateway/test_tui_gateway_server_history_guards.py b/tests/tui_gateway/test_tui_gateway_server_history_guards.py
-index c31c4dcaf3..1276e4ce03 100644
---- a/tests/tui_gateway/test_tui_gateway_server_history_guards.py
-+++ b/tests/tui_gateway/test_tui_gateway_server_history_guards.py
-@@ -776,6 +776,9 @@ def test_prompt_submit_truncate_ordinal_skips_display_kind_rows(monkeypatch):
-     filter, a trailing marker shifts the ordinal so the wrong message is
-     targeted for truncation.
-     """
-+    # hyperhermes rewind guard: the trailing completion row is an agent-started turn the cut also
-+    # removes (a deep cut that asks); this test is about the ordinal, so it runs the pre-guard path.
-+    monkeypatch.setattr(server, "DEEP_TRUNCATE_ENFORCED", False)
- 
-     seen = {}
- 
 diff --git a/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py b/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
-index 9450f03180..ec71c497a1 100644
+index 9e3baa6cf0..11bbb88444 100644
 --- a/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
 +++ b/tests/tui_gateway/test_tui_gateway_server_rewind_and_profile_paths.py
-@@ -193,6 +193,9 @@ def test_prompt_submit_row_id_real_sessiondb_resolve_without_memory_stamps(
+@@ -138,6 +138,9 @@ def test_prompt_submit_row_id_real_sessiondb_resolve_without_memory_stamps(
      No hand-seeded ids and no MagicMock state manager — the contract that
      #82766 review said unit fixtures must exercise.
      """
@@ -1112,7 +1099,7 @@ index b1a236883f..b7c9a4692d 100644
  
  
 diff --git a/tui_gateway/contracts/prompt_voice.py b/tui_gateway/contracts/prompt_voice.py
-index 25730bb314..25ff249e48 100644
+index 0d896e889a..453cbfad4d 100644
 --- a/tui_gateway/contracts/prompt_voice.py
 +++ b/tui_gateway/contracts/prompt_voice.py
 @@ -50,7 +50,12 @@ class PromptSubmitParams(SessionParams):
@@ -1139,19 +1126,19 @@ index 25730bb314..25ff249e48 100644
      # RT-37: the gateway's durable ledger held work for this session, so the prompt was admitted into
      # the OWNER's FIFO (``status: queued``) and runs there after the current turn; nothing runs here.
 diff --git a/tui_gateway/methods_prompt.py b/tui_gateway/methods_prompt.py
-index 51d0732f55..d55a3af821 100644
+index c473041209..a23c973196 100644
 --- a/tui_gateway/methods_prompt.py
 +++ b/tui_gateway/methods_prompt.py
 @@ -6,6 +6,8 @@ method_ctx.bind_module), so they reference server.py globals bare.
  
- from typing import Any
+ from typing import TYPE_CHECKING, Any
  import contextlib
 +import json
 +import os
  
  from tui_gateway import user_device_sidecar
  
-@@ -455,7 +457,108 @@ def _row_ids_of(messages) -> set:
+@@ -463,7 +465,108 @@ def _row_ids_of(messages) -> set:
  # Rollout (#133716, maintainer decision G15-B): one release warn-only, so an older Desktop or a
  # third-party client that predates confirm_deep_truncate keeps working while upgraded clients ask
  # before a deep cut on their own. The next release flips this to refuse with 4033.
@@ -1261,7 +1248,7 @@ index 51d0732f55..d55a3af821 100644
  
  
  def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
-@@ -496,6 +599,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+@@ -504,6 +607,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
      if err is not None:
          return err, {}
      durable_prefix = resolved[3] if len(resolved) > 3 else None
@@ -1270,7 +1257,7 @@ index 51d0732f55..d55a3af821 100644
      from session_rules.turns import history_before_user_originated_turn
      if durable_prefix is not None:
          # Durable-boundary cut: the target row is physically present but merged into
-@@ -518,10 +623,15 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+@@ -526,10 +631,15 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
      # Depth gate: a valid anchor can still name a stale row; tail regenerate / edit-last
      # drop exactly one user turn, deeper cuts need confirm_deep_truncate.
      archived_user_turns = _archived_user_turns(session, sid, history, cut_index, _row_ids_of(truncated))
@@ -1290,7 +1277,7 @@ index 51d0732f55..d55a3af821 100644
          logger.warning(
              "prompt.submit: %s unconfirmed deep truncation of session %s (%d messages / %d user "
              "turns; ordinal=%d).",
-@@ -530,10 +640,11 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+@@ -538,10 +648,11 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
          if DEEP_TRUNCATE_ENFORCED:
              return _err(
                  rid, 4033,
@@ -1305,7 +1292,7 @@ index 51d0732f55..d55a3af821 100644
      log_fn = logger.warning if not truncated else logger.info
      log_fn(
          "prompt.submit: truncating session %s history %d -> %d messages (ordinal=%d)",
-@@ -543,6 +654,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+@@ -551,6 +662,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
      # Writes through _session_db (profile sessions own their state.db).
      fields: dict[str, Any] = {}
      from persistence.conversation.messages import ReplaceMode
@@ -1314,10 +1301,10 @@ index 51d0732f55..d55a3af821 100644
      with _session_db(session) as db, _persistence_for(db) as persistence:
          if persistence is not None:
              try:
-@@ -574,7 +687,14 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
+@@ -584,7 +697,14 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                  # rows) on every edit.  Archived, not deleted: a mis-aimed cut stays recoverable.
                  replaced = persistence.messages.replace_transcript(
-                     truncation_key, [_new_message(message) for message in truncated], ReplaceMode.ARCHIVE_DROPPED,
+                     truncation_key, [_new_message(message) for message in durable], ReplaceMode.ARCHIVE_DROPPED,
 -                    reject_active_turn_lease=True)
 +                    reject_active_turn_lease=True,
 +                    **({"rewind_receipt": receipt} if _takes_rewind_receipt(persistence.messages) else {}))
@@ -1329,9 +1316,9 @@ index 51d0732f55..d55a3af821 100644
 +                        **_deep_cut_summary(history, cut_index)}
                  # The row state the write gave each message: a kept row only its id and uid, an inserted row
                  # its stored timestamp, ownership version and tool-call uids as well.
-                 for message, row in zip(truncated, replaced.rows):
+                 for message, row in zip(durable, replaced.rows):
 diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
-index 833bc90b58..5b6250b1b8 100644
+index d6f3ada563..fae5dcc202 100644
 --- a/tui_gateway/methods_session.py
 +++ b/tui_gateway/methods_session.py
 @@ -1241,6 +1241,33 @@ def _(rid, params: dict, session: dict) -> dict:

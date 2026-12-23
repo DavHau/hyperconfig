@@ -664,8 +664,9 @@ in
         # wrapped call and a chance to pick a wrong name. An explicit list
         # REPLACES hermes' curated default (tools/tool_search.py,
         # hermes_cli/config_defaults.py tools.tool_search.defer), so this
-        # is that default of hermes v0.23.0 minus process_manage: recheck
-        # it on a hermes bump (a tool hermes adds to its default list
+        # is that default of hermes v1.1.0 minus process_manage and
+        # text_to_speech (direct here since before upstream deferred it):
+        # recheck it on a hermes bump (a tool hermes adds to its default list
         # stays direct here until added). Plugin and MCP tools (browser_*)
         # defer regardless of this list.
         tools.tool_search.defer = lib.mkDefault [
@@ -808,7 +809,7 @@ in
         # stats?" strip, the TUI). Every surface reads consent_state
         # (hermes_cli/observability/shared_metrics_consent.py) from the raw
         # config.yaml: answered once enabled or send is written, but an
-        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 to v1.0.8) is
+        # "off" without offer_version == OFFER_VERSION (2 in v0.23.0 to v1.1.0) is
         # asked again; recheck it on a hermes bump. enabled is also the
         # only collection gate (relay_shared_metrics.py, enabled).
         # hermes 1.0 installs the catalog's `default: true` plugins into
@@ -833,6 +834,12 @@ in
         # default): one extra request on the session's model after every
         # turn, for composer ghost text; off.
         display.prompt_suggestions = lib.mkDefault false;
+        # v1.1.0's cron.proactive (on by default) has the model propose
+        # scheduled jobs nobody asked for; off, jobs come only on request.
+        # The "Schedule this job?" card that release adds is separate and
+        # has no switch: approvals.mode = off does not skip it (it does not
+        # appear where nobody can answer: cron, -q, the API server).
+        cron.proactive = lib.mkDefault false;
 
         telemetry.shared_metrics = {
           enabled = lib.mkDefault false;

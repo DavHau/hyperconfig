@@ -75,9 +75,10 @@ Generated against v0.23.0 with every earlier patch of
 modules/core/package.nix applied.
 
 v1.0.2 port: rebased: delegate_task collapse/note/index mapping moved into agent/subagents/spawn.py (before refuse_waiting_duplicates, so waiting-goal copies collapse to one refused entry); tests moved to tests/agent/subagents/. The _RESUME_META skip and its test are dropped: restart resume is now upstream delegation.auto_resume via delegate_task(action='continue'), which never reaches the tasks normalization.
+v1.1.0 port: rebased: the spawn path moved from delegate_task into _spawn (run once per request id, dispatch receipts); the collapse sits inside it, so a receipt's payload digest is the model's own array.
 
 diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
-index 7812d64938..2ef217c3f5 100644
+index 289f0bb895..32dbb6cdaf 100644
 --- a/agent/subagents/spawn.py
 +++ b/agent/subagents/spawn.py
 @@ -11,6 +11,7 @@ the delegation call and the summary result, never the child's intermediate
@@ -88,7 +89,7 @@ index 7812d64938..2ef217c3f5 100644
  import logging
  import time
  import weakref
-@@ -49,7 +50,8 @@ from agent.subagents.registry import (
+@@ -52,7 +53,8 @@ from agent.subagents.registry import (
      steer_subagent,
  )
  from tools.delegate_tool_tasks import (
@@ -98,7 +99,7 @@ index 7812d64938..2ef217c3f5 100644
  )
  from agent.subagents.resumable import refused_start
  from agent.subagents.tuning import pin_child_service_tier
-@@ -683,6 +685,15 @@ def delegate_task(
+@@ -705,6 +707,15 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
              max_iterations, default_max_iter,
          )
      max_children = _get_max_concurrent_children()
@@ -114,13 +115,12 @@ index 7812d64938..2ef217c3f5 100644
      task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
      if not err:
          task_schemas, err = _coerce_task_schemas(task_list, output_schema)
-@@ -695,21 +706,24 @@ def delegate_task(
+@@ -717,20 +728,23 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
          routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
      if err:
 -        return tool_error(err)
 +        return _fail(err)
-     from agent.subagents.auto_resume import refuse_waiting_duplicates
      routes = refuse_waiting_duplicates(task_list, routes, parent_agent)
      # Fail closed per task: a task its backend cannot route is refused alone (its entry carries the error); the call
      # is a tool error only when no task can run.
@@ -143,16 +143,18 @@ index 7812d64938..2ef217c3f5 100644
  
      overall_start = time.monotonic()
      # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message
-@@ -741,10 +755,24 @@ def delegate_task(
+@@ -761,7 +775,7 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
      )
      if err:
 -        return tool_error(err)
 +        return _fail(err)
-     batch = _Batch(
-         task_list, children, parent_agent, creds, context, top_role, max_children,
+     if admission is not None:  # from here on children may start: a lost reply must not respawn them
+         try:
+             admission.note_delegation(live_deleg_id)
+@@ -779,4 +793,18 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
          live_deleg_id, live_writers, live_paths, *origin, overall_start,
-         live_home=_live_home, refused=refused,
+         live_home=_live_home, refused=refused, admission=admission,
      )
 -    return _run_batch(batch, background)
 +    return _with_dedup_note(_run_batch(batch, background), dedup_note)
@@ -171,7 +173,7 @@ index 7812d64938..2ef217c3f5 100644
 +    payload["note"] = f"{note} {payload['note']}" if payload.get("note") else note
 +    return json.dumps(payload, ensure_ascii=False)
 diff --git a/tests/agent/subagents/test_delegate_batch_validation.py b/tests/agent/subagents/test_delegate_batch_validation.py
-index 7fe143c6aa..5be42b1b76 100644
+index c3d111bb6f..633988f908 100644
 --- a/tests/agent/subagents/test_delegate_batch_validation.py
 +++ b/tests/agent/subagents/test_delegate_batch_validation.py
 @@ -51,22 +51,22 @@ GOOD_B = "Write regression tests for the session expiry watcher"
@@ -202,8 +204,8 @@ index 7fe143c6aa..5be42b1b76 100644
 +        self.assertEqual(len(result["results"]), 1)
 +        self.assertIn("dropped Task 1 (same task as Task 0)", result["note"])
  
-     def test_case_whitespace_variant_duplicates_accepted(self):
-         with patch("agent.subagents.spawn._run_single_child") as mock_run:
+ 
+ class TestBatchPlaceholderGoals(unittest.TestCase):
 diff --git a/tests/agent/subagents/test_delegate_task_dedup.py b/tests/agent/subagents/test_delegate_task_dedup.py
 new file mode 100644
 index 0000000000..2c0ccc6220

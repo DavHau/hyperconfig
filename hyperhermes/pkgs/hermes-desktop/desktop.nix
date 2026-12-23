@@ -1,6 +1,6 @@
 # Hermes Desktop (Electron) app build + wrapper.
 #
-# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.0.8;
+# Vendored from hermes-agent nix/desktop.nix, last diffed at v1.1.0;
 # diff against upstream when bumping the input. Upstream now takes the
 # node-pty headers from `electron.headers` itself, which is what lets this
 # copy build against the caller's electron. What differs:
@@ -20,9 +20,9 @@
 #   - PageUp/PageDown work from the composer (the follow/reading-position
 #     half of the patch is upstream's reader hold since v1.0.8)
 #     (./patches/desktop-thread-reading-anchor.patch);
-#   - the Node REST client asks for and decodes gzip, so the dashboards'
-#     compressed JSON reaches the app 3-7x smaller on a slow link
-#     (./patches/desktop-gzip-json.patch);
+#   - the JSON bodies upstream holds for revalidation (it does gzip and
+#     ETags itself since v1.1.0) are dropped on sign-out
+#     (./patches/desktop-messages-revalidate.patch);
 #   - a profile with no local recents (an agent reached only through its
 #     API server or a chat platform) opens its platform sections instead
 #     of hiding its whole history behind collapsed headers
@@ -90,6 +90,7 @@ let
     dirs = [
       "apps/desktop"
       "apps/shared"
+      "pm/lock.json"
       "scripts/build/desktop.mjs"
       "scripts/build/freshness.mjs"
       "scripts/build/frontend-common.mjs"
@@ -142,8 +143,6 @@ let
       ./patches/desktop-oauth-first-login.patch
       ./patches/desktop-links-external.patch
       ./patches/desktop-thread-reading-anchor.patch
-      ./patches/desktop-gzip-json.patch
-      ./patches/desktop-messages-revalidate.patch
       # Large attachments stream to the dashboard's upload route (1 GiB).
       ./patches/desktop-chat-upload-1g.patch
       # API-only agents (voice) show their conversations without a click.
@@ -155,6 +154,7 @@ let
       # ordinal); a deeper cut asks with the gateway's numbers; Undo toast.
       # Gateway half: ../../modules/core/patches/hermes-rewind-guard.patch.
       ./patches/desktop-rewind-target.patch
+      ./patches/desktop-messages-revalidate.patch
     ];
 
     buildPhase = ''
@@ -231,7 +231,6 @@ let
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \
           electron/preview-guest-links-external.test.ts \
-          electron/api-transport-gzip.test.ts \
           electron/json-revalidation.test.ts
 
         # validate staged node-pty native binary is present.

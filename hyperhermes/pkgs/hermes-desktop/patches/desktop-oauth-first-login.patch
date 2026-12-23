@@ -206,7 +206,7 @@ index 0000000000..498c89b148
 +  })
 +})
 diff --git a/apps/desktop/src/store/connections.ts b/apps/desktop/src/store/connections.ts
-index 522a67c8cd..d48f6ba3b5 100644
+index c6549ac332..bbcee51d6e 100644
 --- a/apps/desktop/src/store/connections.ts
 +++ b/apps/desktop/src/store/connections.ts
 @@ -1,6 +1,7 @@
@@ -217,7 +217,7 @@ index 522a67c8cd..d48f6ba3b5 100644
  import type { DesktopConnectionsRegistry } from '@/global'
  import { browserDraftOwnerFromHash } from '@/lib/browser-session-url'
  import { traceIdentityChange } from '@/lib/identity-trace'
-@@ -849,17 +850,61 @@ export async function selectConnection(connectionId: string, options: SelectConn
+@@ -851,17 +852,61 @@ export async function selectConnection(connectionId: string, options: SelectConn
  
    try {
      const timeoutMessage = `Timed out connecting to "${targetConnection.label}".`

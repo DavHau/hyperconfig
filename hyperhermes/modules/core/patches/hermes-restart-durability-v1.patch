@@ -114,9 +114,10 @@ continue; after SIGKILL the follow-up waits for /discard); `hermes chat
 Generated on top of hermes-v1's ported patch stack (applied last).
 
 v1.0.8 port: rewritten in gateway/run_startup.py and run_restored_delivery.py onto v1.0.8's resumable()/claims refactor: open-status admissions (held_statuses) go to resumable() and to startup_resume_superseded's dispatch-time re-check (else the re-check cancels a continue held only by settled rows); the defer of a continue behind queued turns runs before that filter; only_session passes through the new candidates/started arguments.
+v1.1.0 port: rebased: gateway/systemd_scope.py's new memory bound and OOM preference, process_registry's agent_job_prefix (CPU priority) and gateway_agent's steer notice are kept beside ours.
 
 diff --git a/agent/client_lifecycle.py b/agent/client_lifecycle.py
-index 444a6dcb0e..ddb7a014f2 100644
+index 6f15872cb4..b012288b93 100644
 --- a/agent/client_lifecycle.py
 +++ b/agent/client_lifecycle.py
 @@ -193,6 +193,11 @@ class ClientLifecycleMixin:
@@ -132,12 +133,12 @@ index 444a6dcb0e..ddb7a014f2 100644
                          process["session_id"], source="agent_close", consume_output=True,
                      )
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 636e5907cf..68a9ab0888 100644
+index 0132edac13..391ca5ea04 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
-@@ -187,6 +187,13 @@ def _start(
-         if err:
-             return None, err
+@@ -204,6 +204,13 @@ def _start(
+         message += effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
+         from agent.subagents.resumable import hold_claim, last_workspace
          task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
 +        if record is not None:
 +            # hyperhermes: tell the resumed child what the restart did to its background processes and which of
@@ -150,7 +151,7 @@ index 636e5907cf..68a9ab0888 100644
          live_id, writers, paths = create_live_transcripts(
              task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 6dc92cc3f0..dd86c769c0 100644
+index 0d0dc10292..a53e74557f 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -298,7 +298,9 @@ def record_start(run: Any) -> None:
@@ -490,10 +491,10 @@ index 0000000000..4c284e84de
 +                        entry.session_key)
 +    return resolved
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index 7614a0b4c1..2f7e3c261f 100644
+index 1142924f6d..21904efedb 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -280,6 +280,14 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
+@@ -289,6 +289,14 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
              # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
              # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
              runner._stop_requested_by_signal = True
@@ -630,7 +631,7 @@ index 36f4b5006e..0862dab9b2 100644
              if _sk not in self._running_agents:
                  try:
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index c4afff57dd..bfecaf3d15 100644
+index cba5508d78..8f9adb442f 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
 @@ -616,9 +616,11 @@ class GatewayStartupMixin:
@@ -750,10 +751,10 @@ index f6d1dfbf97..11e6b131d1 100644
          if not getattr(authority, 'retiring', False):
              raise
 diff --git a/gateway/session_settlement_recovery.py b/gateway/session_settlement_recovery.py
-index 4c986c2648..015598b2f2 100644
+index 6618c51c9b..d0d9fba7a6 100644
 --- a/gateway/session_settlement_recovery.py
 +++ b/gateway/session_settlement_recovery.py
-@@ -165,6 +165,11 @@ def owner_stop_notice(captured, outcome, row=None):
+@@ -166,6 +166,11 @@ def owner_stop_notice(captured, outcome, row=None):
          if is_unattended(row):
              from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
              return AUTOMATION_INTERRUPTED_NOTICE
@@ -766,11 +767,11 @@ index 4c986c2648..015598b2f2 100644
  
  
 diff --git a/gateway/systemd_scope.py b/gateway/systemd_scope.py
-index 86305cc5b6..6a4b837d54 100644
+index e5892d174e..e1b01b0df6 100644
 --- a/gateway/systemd_scope.py
 +++ b/gateway/systemd_scope.py
-@@ -99,14 +99,16 @@ def _worker_memory_max_bytes() -> int:
-     return min(override_bound, safe_bound) if override_bound else safe_bound
+@@ -138,14 +138,16 @@ def _worker_memory_max_bytes() -> int:
+     return min([*(candidates or [_DEFAULT_WORKER_MEMORY_MAX_BYTES]), *_memory_overrides()])
  
  
 -def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
@@ -789,17 +790,17 @@ index 86305cc5b6..6a4b837d54 100644
      return [
          binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
          "--property", "MemoryAccounting=yes", *limit,
-@@ -252,7 +254,7 @@ def _is_supervised_gateway_process() -> bool:
+@@ -304,7 +306,7 @@ def _is_supervised_gateway_process() -> bool:
  
  
  def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
 -                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
 +                              prefix: str = "hermes-worker", memory_max: "bool | int" = True) -> list[str]:
      """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
-     memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
- 
+     memory accounting, so an OOM in the worker cannot kill the gateway cgroup, and make it
+     the kernel's preferred victim when the whole host runs out (``_OOM_PREFERENCE_PREFIX``).
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 929e04b0aa..dd6694fcfe 100644
+index 1043655556..67030a67e5 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
 @@ -105,6 +105,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
@@ -816,19 +817,19 @@ index 929e04b0aa..dd6694fcfe 100644
          # metadata, skills scan) before failing visibly. The prompt is delivered as soon as the
          # build completes (progress notice past 30s), so this only fires on a hung build. Raise for
 diff --git a/hermes_cli/gateway_agent.py b/hermes_cli/gateway_agent.py
-index 86f5fc15c3..06b36cd043 100644
+index 9fdc124f17..6c739bbb1b 100644
 --- a/hermes_cli/gateway_agent.py
 +++ b/hermes_cli/gateway_agent.py
-@@ -1484,6 +1484,9 @@ class GatewayAgent:
-         if status in {"interrupted", "cancelled"} or (complete or {}).get("outcome") == "cancelled":
-             out["interrupted"] = True
-             out["completed"] = False
+@@ -1624,6 +1624,9 @@ class GatewayAgent:
+             # say what its delivery reached instead of a bare interrupted turn inviting a resend.
+             from agent.turn_liveness import steer_evidence_notice
+             out["steer_notice"] = steer_evidence_notice(receipt.get("steer_evidence"))
 +            from hermes_cli.restart_drop import interrupted_by_gateway_stop
 +            if interrupted_by_gateway_stop(complete):  # hyperhermes: exit 75, not 130
 +                out["failure_reason"] = "gateway_restart"
          elif status in {"error", "failed"} and not stored:
              out.update(failed=True, completed=False)
-         suffix = stored.get("messages") if isinstance(stored.get("messages"), list) else None
+         streamed = out.get("pre_transform_response") if out.get("response_transformed") else out.get("final_response")
 diff --git a/hermes_cli/oneshot.py b/hermes_cli/oneshot.py
 index df9eb651c2..6a17383402 100644
 --- a/hermes_cli/oneshot.py
@@ -898,10 +899,10 @@ index 6c145d0195..52e399f692 100644
          return 130
      if not (result.get("failed") or result.get("partial") or result.get("completed") is False):
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 6442d71458..282887222c 100644
+index 35ea5061f9..3686ab46e6 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1206,9 +1206,34 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
+@@ -1274,9 +1274,34 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
      )
      server = uvicorn.Server(config)
      _install_shutdown_drain(server, _dash_cfg)
@@ -936,7 +937,7 @@ index 6442d71458..282887222c 100644
  def _turns_still_working() -> bool:
      """A running in-process turn is mid tool call (a running turn without one is between steps or in a
      model call, which the resumed turn repeats at no loss)."""
-@@ -1495,6 +1520,20 @@ def _on_server_started(
+@@ -1563,6 +1588,20 @@ def _on_server_started(
  
      _best_effort("subagent auto-resume scheduler", _subagent_auto_resume)
  
@@ -958,7 +959,7 @@ index 6442d71458..282887222c 100644
  
      # Messages from another agent into a chat session (hyperhermes, tui_gateway/agent_notify.py):
 diff --git a/terminal_backends/process_registry.py b/terminal_backends/process_registry.py
-index f81ba77844..e1d2732d22 100644
+index cc68d261fa..630be973df 100644
 --- a/terminal_backends/process_registry.py
 +++ b/terminal_backends/process_registry.py
 @@ -53,7 +53,9 @@ def _checkpoint_path() -> Path:
@@ -1001,7 +1002,7 @@ index f81ba77844..e1d2732d22 100644
      for f in ProcessSession.__dataclass_fields__.values()
 @@ -712,10 +718,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
          gateway and its messaging control plane)."""
-         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+         argv = [*agent_job_prefix(safe_command), _find_shell(), "-lic", f"set +m; {safe_command}"]
          # This applies to both pipe mode and the PTY path above. See #70716.
 -        in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
 +        # hyperhermes: a restart-safe job of a dashboard host runs in a scope too (outside the dashboard's cgroup).
@@ -2486,7 +2487,7 @@ index 03dcdc5785..26e987e505 100644
              if is_delegated_child_context():
                  result_data["notify_on_complete"] = False
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index 18b27ca78a..5107905fa9 100644
+index c53865e335..d78a3fc5b2 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -225,6 +225,16 @@ def _startup_resume_targets(home) -> list:
@@ -2507,7 +2508,7 @@ index 18b27ca78a..5107905fa9 100644
  
  
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 6d454ed6ec..b23a4be970 100644
+index dece7b521d..2a5aa0badb 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -134,6 +134,13 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:

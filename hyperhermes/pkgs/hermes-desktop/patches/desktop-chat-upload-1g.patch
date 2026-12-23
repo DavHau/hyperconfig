@@ -22,12 +22,13 @@ redeems the upload's staged_upload receipt):
 
 v1.0.2 port: rebased (v1.0.2 still sends a remote attachment as one base64 frame; the OAuth bearer-path multipart hunk is dropped: v1.0.2's backend-json-fetch.ts (createBackendJsonFetcher) already passes uploads on the bearer leg; hermes:api keeps its withCloudSignInSentinel wrapper; the streamed upload is routed by the submission's owner route / captured source (v1.0.2 SubmissionDestination); the Webapp's 1 GiB stage now keeps images at 16 MiB as the header says (the old port raised them too). Upstream tests that assert the 16 MiB file cap (browser-uploads.test.ts x3, terminal-drop.test.ts x1) contradict this patch by design and are not run)
 v1.0.8 port: rebased: the streamed file's Content-Length joins v1.0.8's split request; formatApiRequestFailure is upstream's now (desktop-log-line.ts), our duplicate is dropped; a streamed receipt attaches through v1.0.8's attachFileWithLocalReadFallback as stagedUpload (no local-read fallback for it); the browser transport refuses a path upload before v1.0.8's transfer-target check.
+v1.1.0 port: rebased: fetchJson now builds requestHeaders before the request; the streamed body's Content-Length is set there.
 
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 6587a75b0a..626cbc610c 100644
+index 7ad5ea71b2..0866233529 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -5009,6 +5009,24 @@ function multipartBody(upload) {
+@@ -4995,6 +4995,24 @@ function multipartBody(upload) {
    const boundary = `----hermes-${crypto.randomBytes(12).toString('hex')}`
    const filename = String(upload.filename || 'file').replace(/["\r\n]/g, '_')
  
@@ -52,7 +53,7 @@ index 6587a75b0a..626cbc610c 100644
    const body = Buffer.concat([
      Buffer.from(
        `--${boundary}\r\n` +
-@@ -5041,11 +5059,12 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5017,11 +5035,12 @@ function fetchJson(url, token, options: any = {}) {
          : null
  
        return new Promise((resolve, reject) => {
@@ -67,15 +68,17 @@ index 6587a75b0a..626cbc610c 100644
              }
  
          const parsed = new URL(url)
-@@ -5074,6 +5093,7 @@ function fetchJson(url, token, options: any = {}) {
-             // no cookie involved.
-             ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
-             ...(body ? { 'Content-Length': String(body.length) } : {}),
-+            ...(fileBody ? { 'Content-Length': String(fileBody.length) } : {}),
-             ...(sentTag ? { 'If-None-Match': sentTag } : {})
-           })
-         })
-@@ -5170,6 +5190,16 @@ function fetchJson(url, token, options: any = {}) {
+@@ -5047,7 +5066,8 @@ function fetchJson(url, token, options: any = {}) {
+           // the gateway's OAuth gate verifies it via the provider stack with
+           // no cookie involved.
+           ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
+-          ...(body ? { 'Content-Length': String(body.length) } : {})
++          ...(body ? { 'Content-Length': String(body.length) } : {}),
++          ...(fileBody ? { 'Content-Length': String(fileBody.length) } : {})
+         }
+ 
+         const conditional = prepareConditionalHeaders(
+@@ -5083,6 +5103,16 @@ function fetchJson(url, token, options: any = {}) {
          // not be retried past this point.
          requestState.bodySent = true
  
@@ -92,7 +95,7 @@ index 6587a75b0a..626cbc610c 100644
          if (body) {
            req.write(body)
          }
-@@ -15282,7 +15312,11 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
+@@ -15065,7 +15095,11 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
    return response
  }
  
@@ -105,7 +108,7 @@ index 6587a75b0a..626cbc610c 100644
    // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
    // renderer reconnect entering ensureBackend() mid-mutation would otherwise
    // respawn the old-name backend and recreate its HERMES_HOME (#45474).
-@@ -15420,6 +15454,26 @@ ipcMain.handle('hermes:readFileDataUrl', async (_event, filePath) => {
+@@ -15204,6 +15238,26 @@ ipcMain.handle('hermes:readFileDataUrl', async (_event, filePath, mode) => {
    }
  })
  
@@ -264,10 +267,10 @@ index 0000000000..c539179011
 +  return result?.staged_upload?.path ? result.staged_upload : undefined
 +}
 diff --git a/apps/desktop/src/global.d.ts b/apps/desktop/src/global.d.ts
-index d7cb064a96..396dc99fcd 100644
+index 8dfb68b7c7..9537e4d307 100644
 --- a/apps/desktop/src/global.d.ts
 +++ b/apps/desktop/src/global.d.ts
-@@ -1860,7 +1860,8 @@ export interface HermesApiRequest {
+@@ -1871,7 +1871,8 @@ export interface HermesApiRequest {
    // Single-file multipart upload (FastAPI UploadFile endpoints). Mutually
    // exclusive with `body`; bytes transfer over IPC as a structured-clone
    // ArrayBuffer. Token-mode backends only.

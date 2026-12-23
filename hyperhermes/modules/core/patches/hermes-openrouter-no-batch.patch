@@ -29,7 +29,7 @@ Upstream status: not reported; hyperhermes-only.
 v1.0.2 port: rebased (not upstream; applied cleanly): the fallback unbatch now sits in v1.0.2's resolve_route_entry_client, so bind_route_entry and 'hermes fallback check --live' both see the plain id.
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 940ca744b4..52b277da67 100644
+index d339287ce7..c05dabb94c 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
 @@ -2057,6 +2057,9 @@ def init_agent(
@@ -43,10 +43,10 @@ index 940ca744b4..52b277da67 100644
      _params = locals()
      for _name in _PASSTHROUGH_PARAMS:
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index 4bd7a10324..8704ee20b4 100644
+index 3ca189f9b8..210e0ba089 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
-@@ -1918,6 +1918,8 @@ def switch_model(
+@@ -1901,6 +1901,8 @@ def switch_model(
          api_key, base_url, api_mode = _rt.get("api_key") or "", _rt.get("base_url") or "", _rt.get("api_mode") or ""
      elif (_fixed := native_id_fixup(new_provider, new_model)) is not None:
          new_model, _native_overrides = _fixed
@@ -56,7 +56,7 @@ index 4bd7a10324..8704ee20b4 100644
      old_provider = agent.provider
      # ── Reload credential pool for the new provider (issue #52727) ── Without this,
 diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
-index 76180a6158..12d5ac1c1f 100644
+index 63ab717ad0..99fffd8ff7 100644
 --- a/agent/auxiliary_client.py
 +++ b/agent/auxiliary_client.py
 @@ -5180,6 +5180,8 @@ def resolve_provider_client(
@@ -69,7 +69,7 @@ index 76180a6158..12d5ac1c1f 100644
      # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
      # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.
 diff --git a/agent/route_binding.py b/agent/route_binding.py
-index 40186d4e55..3b1ddfed8b 100644
+index 9f08ba223a..d3dcd431b3 100644
 --- a/agent/route_binding.py
 +++ b/agent/route_binding.py
 @@ -43,6 +43,9 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
@@ -114,10 +114,10 @@ index ba42e30f17..520c5cd3e1 100644
          if fail is not None:
              return fail
 diff --git a/hermes_cli/models.py b/hermes_cli/models.py
-index ba416dd8f1..ceb7968eed 100644
+index f6f3d4b90f..98fc8b4d82 100644
 --- a/hermes_cli/models.py
 +++ b/hermes_cli/models.py
-@@ -665,7 +665,8 @@ def fetch_openrouter_models(
+@@ -666,7 +666,8 @@ def fetch_openrouter_models(
      timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
      """The OpenRouter picker list without the vendors ``model_catalog.openrouter_exclude_native`` serves natively."""
      from hermes_cli.openrouter_native import filter_catalog

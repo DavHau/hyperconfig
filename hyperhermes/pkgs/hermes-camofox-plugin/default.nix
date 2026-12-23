@@ -1,6 +1,6 @@
 # hermes' Camofox browser backend, a hermes plugin since hermes v0.23.0
 # (Camofox left core, NousResearch/hermes-agent#143146): upstream's
-# official `camofox` plugin at the commit hermes v1.0.8's catalog pins
+# official `camofox` plugin at the commit hermes v1.1.0's catalog pins
 # (plugin-catalog/camofox.yaml, version 1.2.3), plus hyperhermes' two tools in the
 # plugin's `camofox` toolset (./camofox_extras.py, registered by
 # ./register-extras.patch):

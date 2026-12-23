@@ -16,51 +16,9 @@ keeps its zero and gets a warning that the parameter is a glob. Globs,
 exact names that match, and patterns with no match anywhere are
 unchanged. An incomplete search (timeout) is not walked a second time.
 
---- a/tools/builtin/files/search.py
-+++ b/tools/builtin/files/search.py
-@@ -876,9 +876,41 @@
-                          file_glob: Optional[str], limit: int, offset: int,
-                          output_mode: str, context: int, order: str = "discovery") -> SearchResult:
-         if target == "files":
--            return self._search_files(pattern, path, limit, offset, order)
-+            return self._search_files_with_fallback(pattern, path, limit, offset, order)
-         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
- 
-+    # A filename pattern that reads as a regex rather than a glob.
-+    _FILENAME_REGEX_RE = re.compile(r"\.\*|\.\+|[\\^$|()+]")
-+
-+    def _search_files_with_fallback(self, pattern: str, path: str | list[str], limit: int,
-+                                    offset: int, order: str = "discovery") -> SearchResult:
-+        """Filename search; a zero result from a bare name retries it as a substring.
-+
-+        ``target="files"`` takes a glob, and a bare name only matches a whole file name
-+        (or its suffix). Models often pass a word from the name (``config``) or a regex
-+        (``foo.*bar``) and get a bare zero they cannot act on, then guess again. A bare
-+        name with no match is retried once as ``*name*``; a regex-looking pattern with no
-+        match gets a hint that the parameter is a glob. An incomplete search (timeout,
-+        limit) is returned as is: a second walk of the same root would only cost more."""
-+        result = self._search_files(pattern, path, limit, offset, order)
-+        if result.error or result.total_count or result.files or result.limit_reason:
-+            return result
-+        if self._FILENAME_REGEX_RE.search(pattern):
-+            hint = (f"No file name matches {pattern!r}. target='files' takes a shell glob, not a "
-+                    "regex: use e.g. '*part*' or '*.md', or target='content' to search inside files.")
-+            result.warning = hint if not result.warning else f"{result.warning} {hint}"
-+            return result
-+        if "/" in pattern or any(ch in pattern for ch in "*?[") or not pattern.strip():
-+            return result
-+        substring = f"*{pattern}*"
-+        retry = self._search_files(substring, path, limit, offset, order)
-+        if retry.error or not (retry.total_count or retry.files):
-+            return result
-+        note = (f"No file name ends with {pattern!r}; showing names containing it ({substring!r}). "
-+                "target='files' takes a glob.")
-+        retry.warning = note if not retry.warning else f"{note} {retry.warning}"
-+        return retry
-+
-     def _path_not_found_result(self, path: str) -> SearchResult:
-         """Error result for a missing search root, with nearby-entry suggestions."""
-         parent = os.path.dirname(path) or "."
+diff --git a/tests/tools/test_search_filename_substring_fallback.py b/tests/tools/test_search_filename_substring_fallback.py
+new file mode 100644
+index 0000000000..3fa0afce3a
 --- /dev/null
 +++ b/tests/tools/test_search_filename_substring_fallback.py
 @@ -0,0 +1,91 @@
@@ -155,3 +113,50 @@ unchanged. An incomplete search (timeout) is not walked a second time.
 +    found = _file_search("budget", project)
 +    assert calls == ["budget"], calls
 +    assert found.get("total_count") == 0, found
+diff --git a/tools/builtin/files/search.py b/tools/builtin/files/search.py
+index a8155a2c67..2949fa61ce 100644
+--- a/tools/builtin/files/search.py
++++ b/tools/builtin/files/search.py
+@@ -885,9 +885,41 @@ class Searcher:
+                          file_glob: Optional[str], limit: int, offset: int,
+                          output_mode: str, context: int, order: str = "discovery") -> SearchResult:
+         if target == "files":
+-            return self._search_files(pattern, path, limit, offset, order)
++            return self._search_files_with_fallback(pattern, path, limit, offset, order)
+         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
+ 
++    # A filename pattern that reads as a regex rather than a glob.
++    _FILENAME_REGEX_RE = re.compile(r"\.\*|\.\+|[\\^$|()+]")
++
++    def _search_files_with_fallback(self, pattern: str, path: str | list[str], limit: int,
++                                    offset: int, order: str = "discovery") -> SearchResult:
++        """Filename search; a zero result from a bare name retries it as a substring.
++
++        ``target="files"`` takes a glob, and a bare name only matches a whole file name
++        (or its suffix). Models often pass a word from the name (``config``) or a regex
++        (``foo.*bar``) and get a bare zero they cannot act on, then guess again. A bare
++        name with no match is retried once as ``*name*``; a regex-looking pattern with no
++        match gets a hint that the parameter is a glob. An incomplete search (timeout,
++        limit) is returned as is: a second walk of the same root would only cost more."""
++        result = self._search_files(pattern, path, limit, offset, order)
++        if result.error or result.total_count or result.files or result.limit_reason:
++            return result
++        if self._FILENAME_REGEX_RE.search(pattern):
++            hint = (f"No file name matches {pattern!r}. target='files' takes a shell glob, not a "
++                    "regex: use e.g. '*part*' or '*.md', or target='content' to search inside files.")
++            result.warning = hint if not result.warning else f"{result.warning} {hint}"
++            return result
++        if "/" in pattern or any(ch in pattern for ch in "*?[") or not pattern.strip():
++            return result
++        substring = f"*{pattern}*"
++        retry = self._search_files(substring, path, limit, offset, order)
++        if retry.error or not (retry.total_count or retry.files):
++            return result
++        note = (f"No file name ends with {pattern!r}; showing names containing it ({substring!r}). "
++                "target='files' takes a glob.")
++        retry.warning = note if not retry.warning else f"{note} {retry.warning}"
++        return retry
++
+     def _path_not_found_result(self, path: str) -> SearchResult:
+         """Error result for a missing search root, with nearby-entry suggestions."""
+         parent = os.path.dirname(path) or "."

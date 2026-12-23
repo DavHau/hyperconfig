@@ -29,10 +29,10 @@ user manager answers `show` for a unit it does not have with defaults
 cgroup (no /user.slice/) now asks the system manager first.
 
 diff --git a/gateway/run_bootstrap.py b/gateway/run_bootstrap.py
-index 2f7e3c261f..2bca17d6aa 100644
+index 21904efedb..a2dade48fa 100644
 --- a/gateway/run_bootstrap.py
 +++ b/gateway/run_bootstrap.py
-@@ -280,6 +280,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
+@@ -289,6 +289,18 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
              # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
              # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
              runner._stop_requested_by_signal = True
@@ -158,10 +158,10 @@ index 0000000000..ccb7f50268
 +        return None
 +    return max(MIN_BUDGET_S, budget)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 282887222c..d0fd88f4b3 100644
+index 3686ab46e6..e054a366ef 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
-@@ -1274,12 +1274,22 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+@@ -1342,12 +1342,22 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
          if not busy:
              return original(sig, frame)
          draining.set()
@@ -186,7 +186,7 @@ index 282887222c..d0fd88f4b3 100644
              idle_since = None
              while time.monotonic() < deadline:
                  try:
-@@ -1294,7 +1304,7 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
+@@ -1362,7 +1372,7 @@ def _install_shutdown_drain(server, dash_cfg: dict) -> None:
                      break
                  time.sleep(0.2)
              else:
