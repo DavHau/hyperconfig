@@ -1,10 +1,13 @@
-# Camoufox (anti-detect Firefox) from its official release zip, so no
-# library (camoufox Python, camofox-browser) downloads a browser. Layout is
-# kept flat in one directory: the libraries read fontconfig/, fonts/,
-# properties.json and version.json beside the executable they are given.
+# Camoucat (anti-detect Firefox, Camoufox until 2026-12) from its official
+# release zip, so no library (camoucat Python, camofox-browser) downloads a
+# browser. Layout is kept flat in one directory: the libraries read
+# fontconfig/, fonts/, properties.json and version.json beside the
+# executable they are given.
 #
-# The default is the build camoufox 0.5.9 pins (browser-pin.json);
-# consumers pinned to another build override version and hash.
+# The default is the build camoucat 0.5.12 pins (camoucat_pin/browser-pin.json);
+# consumers pinned to another build override version and hash, and for one
+# from before the rename (up to 158) name = "camoufox": the repository, zip,
+# executable and lib/<name>/ directory are called that.
 {
   lib,
   stdenv,
@@ -20,19 +23,20 @@
   libva,
   libxtst,
   pciutils,
-  version ? "158.0.1-beta.41",
-  hash ? "sha256-Py6x0EUfpY5F5D5V9eYYFWUGl5GuYMBXTwzrHwE0HDM=",
+  name ? "camoucat",
+  version ? "159.0-beta.48",
+  hash ? "sha256-cS5rHHSF4ECsErN0RHMMWWI7eSdiYLmbt8dylaxtFws=",
 }:
 let
-  # "158.0.1-beta.41" -> 158.0.1, beta.41
+  # "159.0-beta.48" -> 159.0, beta.48
   parts = lib.splitString "-" version;
 in
 stdenv.mkDerivation (finalAttrs: {
-  pname = "camoufox";
+  pname = name;
   inherit version;
 
   src = fetchurl {
-    url = "https://github.com/daijro/camoufox/releases/download/v${finalAttrs.version}/camoufox-${finalAttrs.version}-lin.x86_64.zip";
+    url = "https://github.com/daijro/${name}/releases/download/v${finalAttrs.version}/${name}-${finalAttrs.version}-lin.x86_64.zip";
     inherit hash;
   };
   # bsdtar, not unzip: font file names in the zip are UTF-8 without the flag.
@@ -66,29 +70,29 @@ stdenv.mkDerivation (finalAttrs: {
   dontWrapGApps = true;
   installPhase = ''
     runHook preInstall
-    mkdir -p $out/lib/camoufox
-    cp -r . $out/lib/camoufox
+    mkdir -p $out/lib/${name}
+    cp -r . $out/lib/${name}
     # What `camoufox fetch` records; the libraries check it against their
     # supported range. camoufox-js reads `release` and downloads a browser
     # when it finds none; the Python library reads either key.
-    cat > $out/lib/camoufox/version.json <<EOF
+    cat > $out/lib/${name}/version.json <<EOF
     {"version": "${lib.elemAt parts 0}", "build": "${lib.elemAt parts 1}", "release": "${lib.elemAt parts 1}", "interface": 1}
     EOF
     runHook postInstall
   '';
   # Wrap in place: the library resolves its data files beside this path.
   postFixup = ''
-    wrapGApp $out/lib/camoufox/camoufox --set MOZ_CRASHREPORTER_DISABLE 1
+    wrapGApp $out/lib/${name}/${name} --set MOZ_CRASHREPORTER_DISABLE 1
     mkdir -p $out/bin
-    ln -s $out/lib/camoufox/camoufox $out/bin/camoufox
+    ln -s $out/lib/${name}/${name} $out/bin/${name}
   '';
 
   meta = {
     description = "Anti-detect Firefox build (binary release)";
-    homepage = "https://github.com/daijro/camoufox";
+    homepage = "https://github.com/daijro/camoucat";
     license = lib.licenses.mpl20;
     sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
     platforms = [ "x86_64-linux" ];
-    mainProgram = "camoufox";
+    mainProgram = name;
   };
 })

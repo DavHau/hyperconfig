@@ -21,7 +21,7 @@ without its advice, for the plugin to name the next step itself.
 The fetch impersonates Chrome's TLS/HTTP2 fingerprint (curl_cffi);
 trafilatura keeps the main content of HTML, pymupdf reads PDFs. A page
 that comes back blocked or JavaScript-only is loaded once more in a
-headless Camoufox (anti-detect Firefox) behind a guard proxy, and the
+headless Camoucat (anti-detect Firefox) behind a guard proxy, and the
 rendered DOM goes through the same extraction. Errors say why a page
 failed (blocked, rate limited, needs JavaScript, missing, network), so
 the agent can pick the next step instead of retrying.
@@ -57,7 +57,7 @@ RESIDENTIAL_RENDER_MAX_BYTES = 10 * 1024 * 1024
 # interstitial or a JavaScript app.
 THIN_TEXT = 300
 
-CAMOUFOX = "@camoufox@"
+CAMOUCAT = "@camoucat@"
 
 # The residential exit of this run (main), or None for the direct one.
 RESIDENTIAL = None  # (proxy host, port, proxy username)
@@ -532,31 +532,34 @@ def click_turnstile(page, box):
 
 
 def render(url, deadline):
-    """Load the page in a headless Camoufox with a fresh profile (in the
+    """Load the page in a headless Camoucat with a fresh profile (in the
     worker's temp dir, gone afterwards), every connection through a
     GuardProxy. Returns (final_url, status, html)."""
-    from camoufox import DefaultAddons
-    from camoufox.sync_api import NewBrowser
-    from camoufox.utils import launch_options
+    from camoucat import DefaultAddons
+    from camoucat.sync_api import NewBrowser
+    from camoucat.utils import launch_options
     from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
     def left_ms():
         return max(1, int((deadline - time.monotonic()) * 1000))
 
+    # Draw in software, as before 0.5.12: by itself the library now picks the
+    # host's GPU for a headless launch, and fails on a host with several.
+    os.environ["CAMOUCAT_GPU"] = "software"
     guard, statuses, documents = GuardProxy(), [], set()
     options = launch_options(
-        executable_path=CAMOUFOX, headless=True, os="linux", locale="en-US", humanize=True,
+        executable_path=CAMOUCAT, headless=True, os="linux", locale="en-US",
         # A mouse click reaches Turnstile's cross-origin frame only with
         # Firefox's COOP handling off.
         disable_coop=True, i_know_what_im_doing=True,
-        # The default uBlock would be downloaded from addons.mozilla.org.
+        # No uBlock (the browser bundles one): sites see a stock Firefox.
         exclude_addons=[DefaultAddons.UBO], pin_cpu_cores=False,
         # WebRTC's UDP would reach private addresses past the proxy.
         block_webrtc=True,
-        # camoufox 0.5.9's default (None) may add canvas/WebGL readback noise
-        # when the identity's GPU differs from the host's; off, as in 0.5.8.
-        # It still probes the host GPU (a short extra launch on about:blank)
-        # and claims it when fpgen knows it; a software renderer changes nothing.
+        # The default (None) adds canvas/WebGL readback noise when the
+        # identity's GPU differs from the host's; off. The host GPU is still
+        # probed (a short extra launch on about:blank) and claimed when fpgen
+        # knows it, a software renderer (llvmpipe) included.
         canvas_noise=False,
         firefox_user_prefs={
             # Firefox sends loopback past any proxy unless told otherwise.
@@ -566,11 +569,14 @@ def render(url, deadline):
             "network.http.http3.enable": False,
         },
     )
-    # Playwright's own proxy option; camoufox's would also look up the exit IP.
+    # Playwright's own proxy option; camoucat's would also look up the exit IP.
     options["proxy"] = {"server": guard.server}
     options["timeout"] = left_ms()
     with sync_playwright() as pw:
-        browser = NewBrowser(pw, from_options=options)
+        # humanize belongs here, not in launch_options: since 0.5.12 this
+        # process draws the mouse paths, the browser none. telemetry is off
+        # in our build whatever is passed (pkgs/camoufox/python.nix).
+        browser = NewBrowser(pw, from_options=options, humanize=True, telemetry=False)
         try:
             page = browser.new_page()
 

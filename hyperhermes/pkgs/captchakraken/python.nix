@@ -38,16 +38,17 @@ let
     pythonImportsCheck = [ "cursory" ];
   };
   # Human mouse paths and keystroke timing on top of cursory (LGPL-3.0-or-later).
-  # Pure computation: no I/O beyond its bundled data files.
+  # Pure computation: no I/O beyond its bundled data files. The version
+  # camoucore pins exactly (../camoufox/python.nix uses this build).
   myuri = buildPythonPackage rec {
     pname = "myuri";
-    version = "5.1.0";
+    version = "5.1.1";
     format = "wheel";
     src = fetchPypi {
       inherit pname version format;
       dist = "py3";
       python = "py3";
-      hash = "sha256-pmdOxAPgBssCs8nOOjG3BDk1VR4wxD5PwWkGyH7uom8=";
+      hash = "sha256-CvdAk/f/iGbzPzQr7ZV5H7ecat7jqcaShW5c6B8vK1Y=";
     };
     dependencies = [ cursory ];
     pythonImportsCheck = [ "myuri" ];
@@ -107,6 +108,8 @@ buildPythonPackage rec {
     "captchakraken.page_solver"
     "captchakraken.solver"
   ];
+
+  passthru = { inherit cursory myuri; };
 
   meta = {
     description = "Captcha-solving engine for a self-hosted CaptchaKraken model";

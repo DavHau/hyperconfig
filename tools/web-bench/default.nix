@@ -4,8 +4,8 @@
   chromium,
   xvfb-run,
   # hyperhermes' builds (modules/flake-parts/web-bench.nix).
-  camoufox,
-  camoufox-python,
+  camoucat,
+  camoucat-python,
   captchakraken-python,
 }:
 python3Packages.buildPythonApplication {
@@ -26,12 +26,12 @@ python3Packages.buildPythonApplication {
   dependencies = with python3Packages; [
     requests
     curl-cffi
-    playwright
-    camoufox-python
+    camoucat-python.playwright # the release camoucat supports, not nixpkgs'
+    camoucat-python
     captchakraken-python
   ];
 
-  # Browsers come from Nix, never from a Playwright/Camoufox download.
+  # Browsers come from Nix, never from a Playwright/Camoucat download.
   # WEB_BENCH_BIN lets `launch` hand systemd-run this exact store path.
   # CaptchaKraken talks to llama-server on vit
   # (modules/nixos/captchakraken-server.nix); VLLM_BASE_URL overrides it.
@@ -39,7 +39,7 @@ python3Packages.buildPythonApplication {
   # not word-split.
   makeWrapperArgs = [
     "--set" "WEB_BENCH_CHROMIUM" (lib.getExe chromium)
-    "--set" "WEB_BENCH_CAMOUFOX" "${camoufox}/lib/camoufox/camoufox"
+    "--set" "WEB_BENCH_CAMOUFOX" "${camoucat}/lib/camoucat/camoucat"
     "--set" "WEB_BENCH_BIN" "${placeholder "out"}/bin/web-bench"
     "--set" "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD" "1"
     "--set-default" "VLLM_BASE_URL" "http://vit.d:8096/v1"

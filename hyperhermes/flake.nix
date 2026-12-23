@@ -121,12 +121,14 @@
       packages.${system} = {
         tcp-owner-bridge = import ./pkgs/tcp-owner-bridge { inherit pkgs; };
         # The browser feature's own builds (the module calls them with the
-        # host's pkgs): Camoufox, camofox-browser with its captcha plugin,
-        # and the two Python libraries a consumer's own browser tooling
+        # host's pkgs): Camoucat, camofox-browser with its captcha plugin
+        # and the older Camoufox it drives, and the two Python libraries a consumer's own browser tooling
         # needs, built for pkgs.python3.
-        camoufox = pkgs.callPackage ./pkgs/camoufox/browser.nix { };
+        camoucat = pkgs.callPackage ./pkgs/camoufox/browser.nix { };
+        camoufox = pkgs.callPackage ./pkgs/camofox-browser/camoufox.nix { };
         camofox-browser = pkgs.callPackage ./pkgs/camofox-browser { };
-        camoufox-python = pkgs.python3Packages.callPackage ./pkgs/camoufox/python.nix { };
+        camoucat-python = pkgs.python3Packages.callPackage ./pkgs/camoufox/python.nix { };
+        camoufox-python = self.packages.${system}.camoucat-python.camoufox; # the old import name
         captchakraken-python = pkgs.python3Packages.callPackage ./pkgs/captchakraken/python.nix { };
         hermes-desktop = import ./pkgs/hermes-desktop { inherit pkgs hermes-agent; };
         # REA, the CLI and MCP server of nixosModules.rea (which calls it
@@ -218,6 +220,9 @@
         publish = import ./checks/publish { inherit pkgs self; };
 
         browser = import ./checks/browser { inherit pkgs self; };
+        # The headless browser retry of web_extract for real: library,
+        # Playwright and browser build together, and no other host dialled.
+        camoucat = import ./checks/camoucat { inherit pkgs; };
         wallet = import ./checks/wallet { inherit pkgs self; };
         # nixosModules.android-apps: signs at runtime, serves /apps/
         # without the host's sign-in.

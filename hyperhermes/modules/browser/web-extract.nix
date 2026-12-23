@@ -4,8 +4,8 @@
 # tree, as the agent's uid; the extraction libraries live in their own
 # interpreter, outside the sealed hermes venv. A page that the plain
 # fetch finds blocked or JavaScript-only is rendered once more in a
-# headless Camoufox, the build the camoufox library pins. On hosts with a
-# residential proxy (./residential-proxy.nix) a page blocked from this
+# headless Camoucat (formerly Camoufox), the build the camoucat library
+# pins. On hosts with a residential proxy (./residential-proxy.nix) a page blocked from this
 # host's IP is fetched once more through it by itself, and web_extract's
 # `country` (core patch hermes-web-extract-country.patch) asks for it;
 # ./web-extract/__init__.py has the rules and caps.
@@ -19,7 +19,7 @@ let
   cfg = config.services.hyperhermes;
   hlib = import ../../lib/core.nix { inherit lib; };
 
-  camoufox = pkgs.callPackage ../../pkgs/camoufox/browser.nix { };
+  camoucat = pkgs.callPackage ../../pkgs/camoufox/browser.nix { };
   python = pkgs.python3.withPackages (ps: [
     ps.curl-cffi
     ps.trafilatura
@@ -40,7 +40,7 @@ let
     cp -r ${src} $out
     chmod -R u+w $out
     substituteInPlace $out/__init__.py --replace-fail '@python@' '${python}/bin/python3'
-    substituteInPlace $out/fetch.py --replace-fail '@camoufox@' '${camoufox}/lib/camoufox/camoufox'
+    substituteInPlace $out/fetch.py --replace-fail '@camoucat@' '${camoucat}/lib/camoucat/camoucat'
   '';
   browserAgents = lib.filterAttrs (_: a: a.browser.enable) cfg.agents;
 in

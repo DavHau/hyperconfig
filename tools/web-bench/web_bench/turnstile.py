@@ -8,8 +8,8 @@ another closed shadow root. CSS/Playwright selectors (CaptchaKraken's
 frame tree does: `page.frames` lists the frame, `frame_element()` hands back
 its host <iframe>, and its bounding box says where to click on screen.
 
-The click itself is a plain mouse gesture at page coordinates (Camoufox's
-`humanize` shapes the cursor path). Firefox must run with
+The click itself is a plain mouse gesture at page coordinates (camoucat's
+`humanize`, attached by the caller, shapes the cursor path). Firefox must run with
 `browser.tabs.remote.useCrossOriginOpenerPolicy=false` (Camoufox
 `disable_coop=True`) for the click to reach the cross-origin frame.
 """
@@ -90,7 +90,7 @@ def _checkbox_point(page, box: dict) -> tuple[float, float, str]:
 
 
 def _click(page, x: float, y: float) -> None:
-    page.mouse.move(x, y)  # Camoufox humanize draws the path
+    page.mouse.move(x, y)  # humanize draws the path
     time.sleep(random.uniform(0.15, 0.45))
     page.mouse.down()
     time.sleep(random.uniform(0.06, 0.16))

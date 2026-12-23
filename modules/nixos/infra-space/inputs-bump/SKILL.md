@@ -85,7 +85,7 @@ Pins (one commit per pin or `group`):
 `set` prints `next:` lines (a lock update, the build to refresh a
 vendor hash: the placeholder fails with `got: sha256-...`, put that in)
 and the pin's `recipe:` (patches to rebase, coupled pins that move with
-it, e.g. hermes-agent's camofox plugin, camoufox's browser build, REA's
+it, e.g. hermes-agent's camofox plugin, camoucat's browser build, REA's
 exact tool versions). Follow the recipe; the hermes-agent pin follows
 `fleet-change-delegation`'s `references/hermes-updates.md` procedure.
 Pins of one `group` move together. A frozen pin (`list` shows why) is

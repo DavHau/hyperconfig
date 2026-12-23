@@ -56,13 +56,13 @@ let
   hlib = import ../../lib/core.nix { inherit lib; };
   lim = cfg.browser.limits;
 
-  # The default build (pkgs/camoufox/browser.nix), as web-extract uses.
+  # Its own build, older than web-extract's (the file says why).
   # camofox-browser 1.19.0 downloads 152.0.4-beta.30 for itself
   # (lib/camoufox-download.js), but its camoufox-js 0.11.5 runs 156 as
   # well, and 152 can drop a humanized mouse event on the content's top
   # row and then hold every later mouse event of the browser behind it
   # (Camoufox #751/#752, fixed in 156.0.1-beta.36).
-  camoufox = pkgs.callPackage ../../pkgs/camoufox/browser.nix { };
+  camoufox = pkgs.callPackage ../../pkgs/camofox-browser/camoufox.nix { };
   camofox = pkgs.callPackage ../../pkgs/camofox-browser { };
   plugin = pkgs.callPackage ../../pkgs/hermes-camofox-plugin { };
   # Seconds a navigation waits for a challenge interstitial to clear,

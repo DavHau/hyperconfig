@@ -261,10 +261,19 @@ _CAPTCHA_FORM_SUBMIT = ("form:has([name='h-captcha-response'], [name='g-recaptch
                         ":is(input[type=submit], button[type=submit])")
 
 
+def _humanize(page) -> None:
+    """Human mouse paths for our own clicks on this page's context: camoucat draws them in this
+    process, the browser (since 159) none. Only where we click: CaptchaKraken plays its own paths
+    and, on top of these, would have every sample of them redrawn."""
+    from camoucat.humanize import attach
+    attach(page.context, True, "linux")
+
+
 def _turnstile_then_captchakraken(page, capture=None) -> dict:
     """Cloudflare's checkbox by its frame box (turnstile.py); any other vendor's widget by
     CaptchaKraken, then the form around it submitted."""
     if turnstile.is_interstitial(page) or turnstile.challenge_frames(page):
+        _humanize(page)
         out = turnstile.solve(page, TURNSTILE_BUDGET_S, capture)
         out["via"] = "turnstile"
         return out
@@ -274,9 +283,10 @@ def _turnstile_then_captchakraken(page, capture=None) -> dict:
         try:
             submit = page.locator(_CAPTCHA_FORM_SUBMIT).first
             if submit.is_visible():
+                _humanize(page)
                 time.sleep(random.uniform(0.5, 1.5))
                 with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_S * 1000):
-                    submit.click()  # Camoufox humanize draws the cursor path
+                    submit.click()  # humanized (_humanize)
                 out["submitted"] = True
                 if capture:
                     capture("submitted")
@@ -292,21 +302,24 @@ def _chromium(headless: bool) -> Callable[[], dict]:
 
 
 def _camoufox(headless: bool, disable_coop: bool = False) -> Callable[[], dict]:
-    """Camoufox launch options; every call draws a fresh fpgen identity."""
+    """Camoucat launch options (formerly Camoufox; the setups keep that name, so results stay
+    comparable); every call draws a fresh fpgen identity."""
     def options() -> dict:
-        from camoufox import DefaultAddons
-        from camoufox.utils import STOCK_MEDIA_DEFAULTS, launch_options, spoofs_window_dimensions
+        from camoucat import DefaultAddons
+        from camoucat.utils import STOCK_MEDIA_DEFAULTS, launch_options, spoofs_window_dimensions
+        # Headless draws in software (no host GPU picked), as web_extract's browser retry does.
+        os.environ["CAMOUCAT_GPU"] = "software"
         opts = launch_options(
             executable_path=os.environ["WEB_BENCH_CAMOUFOX"], headless=headless,
-            os="linux", locale="en-US", humanize=True,  # Linux persona: coherent with the host's TLS/fonts/X
-            exclude_addons=[DefaultAddons.UBO],  # it would be fetched from addons.mozilla.org per launch
+            os="linux", locale="en-US",  # Linux persona: coherent with the host's TLS/fonts/X
+            exclude_addons=[DefaultAddons.UBO],  # the browser bundles it
             # Lets a mouse click reach Turnstile's cross-origin frame (Firefox pref
-            # browser.tabs.remote.useCrossOriginOpenerPolicy=false); camoufox warns about it as a leak.
+            # browser.tabs.remote.useCrossOriginOpenerPolicy=false); camoucat warns about it as a leak.
             disable_coop=disable_coop, i_know_what_im_doing=disable_coop or None,
-            # camoufox 0.5.9: no canvas/WebGL readback noise, as in 0.5.8 (the host-GPU probe still runs).
+            # No canvas/WebGL readback noise (the host-GPU probe still runs).
             canvas_noise=False,
         )
-        # What camoufox.sync_api.NewBrowser adds for a persistent context:
+        # What camoucat.sync_api.NewBrowser adds for a persistent context:
         # Playwright's default viewport deadlocks Juggler on a spoofed window,
         # and its default media emulation overrides the host's answers.
         if spoofs_window_dimensions(opts):
