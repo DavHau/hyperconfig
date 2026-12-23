@@ -17,6 +17,7 @@ let
   inherit (pkgs) lib;
   host = "canvas.example";
   aiHost = "ai.example";
+  ccVersion = lib.fileContents ../../../hyperhermes/modules/claude-auth/claude-code-version;
   aiCert = pkgs.runCommand "ai-cert" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     mkdir $out
     openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -subj /CN=${aiHost} \
@@ -24,12 +25,20 @@ let
   '';
   # Answers like the Messages API and keeps what it was sent.
   fakeAi = pkgs.writeText "fake-ai.py" ''
-    import http.server, json
+    import http.server, json, time
     class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if body.get("model") == "dribble":
+                time.sleep(8)
+            headers = {k: self.headers[k] for k in
+                ("user-agent", "x-app", "anthropic-beta", "x-stainless-lang", "x-claude-code-session-id")
+                if self.headers.get(k) is not None}
             with open("/tmp/ai.jsonl", "a") as f:
-                f.write(json.dumps({"path": self.path, "key": self.headers["x-api-key"], "body": body}) + "\n")
+                f.write(json.dumps({"path": self.path, "key": self.headers["x-api-key"], "body": body,
+                    "headers": headers}) + "\n")
             out = json.dumps({"type": "message", "role": "assistant", "model": body["model"], "stop_reason": "end_turn",
                 "content": [{"type": "text", "text": "hello from the fake"}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
             self.send_response(200)
@@ -37,7 +46,7 @@ let
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
-    http.server.HTTPServer(("127.0.0.1", 8111), H).serve_forever()
+    http.server.ThreadingHTTPServer(("127.0.0.1", 8111), H).serve_forever()
   '';
   python = pkgs.python3.withPackages (ps: [ ps.playwright ]);
   browsers = pkgs.playwright-driver.browsers.override {
@@ -107,6 +116,7 @@ pkgs.testers.runNixOSTest {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${fakeAi}";
       };
+      systemd.services.hycanvas-ai.environment.HYCANVAS_AI_TOTAL_TIMEOUT = "3";
       hyper.hycanvas = {
         enable = true;
         inherit host;
@@ -163,7 +173,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = { nodes, ... }: ''
-    import json
+    import json, time
 
     som.wait_for_unit("nginx.service")
     som.wait_for_unit("hycanvas.service")
@@ -240,8 +250,41 @@ pkgs.testers.runNixOSTest {
         st, out = api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Say hello"}, "ann")
         assert st == 200 and out["text"] == "hello from the fake", (st, out)
         seen = json.loads(som.succeed("tail -n1 /tmp/ai.jsonl"))
-        assert seen["path"] == "/v1/messages" and seen["key"] == "test-key-never-shown", seen
+        assert seen["path"] == "/v1/messages?beta=true" and seen["key"] == "test-key-never-shown", seen
         assert seen["body"]["model"] == "claude-opus-5-6", seen
+        blocks = seen["body"]["system"]
+        assert blocks[0]["text"].startswith("x-anthropic-billing-header: cc_version=${ccVersion}."), blocks
+        assert any(b.get("text", "").startswith("You are Claude Code, Anthropic's official CLI for Claude.") for b in blocks), blocks
+        hdr = seen["headers"]
+        assert hdr["x-app"] == "cli" and hdr["user-agent"] == "claude-cli/${ccVersion} (external, sdk-cli)", hdr
+        assert "claude-code-20250219" in hdr["anthropic-beta"] and "oauth-2025-04-20" in hdr["anthropic-beta"], hdr
+        # the shim moves a system prompt into the first user message
+        shim_body = {"model": "claude-opus-5-6", "max_tokens": 16, "system": "be brief",
+                     "messages": [{"role": "user", "content": "hi"}],
+                     "tools": [{"name": "emit_result", "input_schema": {"type": "object"}}],
+                     "tool_choice": {"type": "tool", "name": "emit_result"}}
+        som.succeed("printf '%s' '" + json.dumps(shim_body) + "' > /tmp/ai-shim.json")
+        shim_st = som.succeed("curl -s -o /tmp/shim.out -w '%{http_code}' -H 'content-type: application/json' "
+                              "-H 'x-api-key: test-key-never-shown' --data @/tmp/ai-shim.json "
+                              "http://127.0.0.1:3373/v1/messages")
+        assert shim_st == "200" and "hello from the fake" in som.succeed("cat /tmp/shim.out"), shim_st
+        seen = json.loads(som.succeed("tail -n1 /tmp/ai.jsonl"))
+        assert seen["path"] == "/v1/messages?beta=true", seen
+        assert seen["body"]["tool_choice"]["name"] == "mcp__hermes__Emit_result", seen
+        first_user = seen["body"]["messages"][0]["content"]
+        assert first_user[0]["text"].startswith("<system-reminder>\nbe brief\n</system-reminder>\n\nhi"), first_user
+        keyless = som.succeed("curl -s -o /tmp/shim401.out -w '%{http_code}' -H 'content-type: application/json' "
+                              "--data @/tmp/ai-shim.json http://127.0.0.1:3373/v1/messages")
+        assert keyless == "401", keyless
+        # a slow upstream is cut off at the configured total deadline (3s here)
+        dribble = json.dumps({**shim_body, "model": "dribble"})
+        som.succeed("printf '%s' '" + dribble + "' > /tmp/ai-dribble.json")
+        started = time.time()
+        deadline_status = som.succeed("curl -s -o /tmp/shimdribble.out -w '%{http_code}' -H 'content-type: application/json' "
+                                      "-H 'x-api-key: test-key-never-shown' --data @/tmp/ai-dribble.json "
+                                      "http://127.0.0.1:3373/v1/messages")
+        elapsed = time.time() - started
+        assert deadline_status == "502" and elapsed < 6, (deadline_status, elapsed)
         st, cfg = api("GET", f"/workspaces/{ws}/ai-config", jar="ann")
         assert st == 200 and cfg["hasKey"] and "never-shown" not in json.dumps(cfg), (st, cfg)
         # keep the stored key, another address
@@ -296,7 +339,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("only nginx reaches the server"):
         som.succeed("ss -ltnH 'sport = :3372' | grep -F 127.0.0.1:3372")
+        som.succeed("ss -ltnH 'sport = :3373' | grep -F 127.0.0.1:3373")
         som.fail("runuser -u probe -- curl -s -m 5 http://127.0.0.1:3372/healthz")
+        som.fail("runuser -u probe -- curl -s -m 5 http://127.0.0.1:3373/v1/messages")
         som.fail("runuser -u probe -- ls /run/hycanvas-pg")
 
     with subtest("quotas: a full dataset leaves the rest working"):
@@ -378,7 +423,7 @@ pkgs.testers.runNixOSTest {
         sql(up % "a")
         assert "unfinished uploads" in sql(up % "b", ok=False)
         sql("update ai_configs set base_url = 'https://evil.example', model = 'x'")
-        assert sql("select distinct base_url, model from ai_configs") == "https://${aiHost}|claude-opus-5-6"
+        assert sql("select distinct base_url, model from ai_configs") == "https://${aiHost}/hycanvas-ai|claude-opus-5-6"
         # every account at its daily limit: the server still starts
         sql("insert into guard.spent select id, current_date, 10485760 from users on conflict (owner, day) do update set bytes = 10485760")
         som.succeed("systemctl restart hycanvas.service")

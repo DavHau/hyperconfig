@@ -28,6 +28,12 @@
 #   - AI: with `ai.keyFile`, every workspace uses that provider and key. The
 #     key stays on the server, encrypted with ai-secret in the database;
 #     guests can neither read nor redirect it (./guard.sql, ./front.nix).
+#     HyCanvas speaks the plain Messages API, which Anthropic answers with a
+#     headerless 429 on subscription-backed credentials, so its requests pass
+#     through a loopback shim (./ai-proxy.py, unit hycanvas-ai) that applies
+#     the same Claude Code wire bypass as hyperhermes' claude-auth patch.
+#     The shim authenticates hycanvas's own key (credential ai-key) before it
+#     reads a body; nginx reaches it through /<proxyPath>/ on the baseUrl host.
 #     No limit on AI use yet: a login is to come first.
 #   - Loopback: only this user answers on `port`, only nginx and root dial it.
 # Test: ./test.nix (checks.x86_64-linux.hycanvas).
@@ -82,6 +88,16 @@ let
     '';
   };
   aiPython = pkgs.python3.withPackages (ps: [ ps.cryptography ]);
+  # The provider URL stored in the database is the public gateway host plus
+  # the shim's path prefix; nginx strips the prefix and hands the request to
+  # the loopback shim, which forwards to the configured upstream baseUrl.
+  aiHost = builtins.elemAt (builtins.match "https://([^/:]+).*" cfg.ai.baseUrl) 0;
+  aiBaseUrl = "${lib.removeSuffix "/" cfg.ai.baseUrl}/${cfg.ai.proxyPath}";
+  aiProxy = pkgs.runCommand "hycanvas-ai-proxy" { } ''
+    mkdir -p $out
+    cp ${./ai-proxy.py} $out/ai_proxy.py
+    cp ${../../../hyperhermes/modules/claude-auth/anthropic_billing_bypass.py} $out/anthropic_billing_bypass.py
+  '';
   bytes = default: description: lib.mkOption {
     type = lib.types.ints.positive;
     inherit default description;
@@ -186,12 +202,28 @@ in
       baseUrl = lib.mkOption {
         type = lib.types.strMatching "https://.+[^/]";
         example = "https://gateway.example.com";
-        description = "Address of the provider; guests can see it.";
+        description = "Address of the provider; requests reach the shim at `baseUrl`/`proxyPath`.";
       };
       model = lib.mkOption {
         type = lib.types.str;
         example = "claude-opus-5-6";
         description = "Model id.";
+      };
+      proxyPort = lib.mkOption {
+        type = lib.types.port;
+        default = 3373;
+        description = "Loopback port of the Claude Code wire shim (./ai-proxy.py) in front of `baseUrl`.";
+      };
+      proxyPath = lib.mkOption {
+        type = lib.types.strMatching "[A-Za-z0-9._-]+";
+        default = "hycanvas-ai";
+        description = "Path on the `baseUrl` host that nginx routes to the shim.";
+      };
+      claudeCodeVersion = lib.mkOption {
+        type = lib.types.strMatching "[0-9]+\\.[0-9]+\\.[0-9]+";
+        default = lib.fileContents ../../../hyperhermes/modules/claude-auth/claude-code-version;
+        defaultText = lib.literalMD "the version in `hyperhermes/modules/claude-auth/claude-code-version` (2.1.311)";
+        description = "Claude Code version the shim advertises in the billing header, the user-agent and Anthropic's minimum-version check.";
       };
     };
     tunnel = lib.mkOption {
@@ -207,6 +239,10 @@ in
       {
         assertion = exposure.enable && exposure.mode == "public";
         message = "hyper.hycanvas needs services.hyperhermes.exposure in public mode (TLS, DNS).";
+      }
+      {
+        assertion = cfg.ai.keyFile == null || cfg.ai.provider == "anthropic";
+        message = "hyper.hycanvas.ai: the wire shim speaks the Anthropic Messages API; provider must be anthropic when keyFile is set.";
       }
     ];
 
@@ -315,12 +351,13 @@ in
     systemd.services.hycanvas = {
       description = "Design editor (HyCanvas)";
       wantedBy = [ "multi-user.target" ];
-      wants = [ "network-online.target" ];
+      wants = [ "network-online.target" ] ++ lib.optional (cfg.ai.keyFile != null) "hycanvas-ai.service";
       requires = [ "hycanvas-postgres.service" ];
       after = [
         "hycanvas-postgres.service"
         "network-online.target"
-      ];
+      ]
+      ++ lib.optional (cfg.ai.keyFile != null) "hycanvas-ai.service";
       path = [
         ffmpeg
         (lib.getBin pkgs.ffmpeg-headless) # ffprobe
@@ -362,7 +399,7 @@ in
             {
               cat ${guard}
               ${lib.optionalString (cfg.ai.keyFile != null) "${aiPython}/bin/python3 ${./ai-default.py} ${
-                lib.escapeShellArgs [ cfg.ai.provider cfg.ai.model cfg.ai.baseUrl ]
+                lib.escapeShellArgs [ cfg.ai.provider cfg.ai.model aiBaseUrl ]
               }"}
             } > "$TMPDIR/guard.sql"
             ${psql} -1 -f "$TMPDIR/guard.sql"
@@ -400,6 +437,32 @@ in
         TasksMax = 1024;
         CPUWeight = 20;
         IOWeight = 20;
+        Nice = 10;
+      };
+    };
+
+    systemd.services.hycanvas-ai = lib.mkIf (cfg.ai.keyFile != null) {
+      description = "Design editor: Claude Code wire shim for AI";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      environment.PYTHONDONTWRITEBYTECODE = "1";
+      script = ''
+        exec ${aiPython}/bin/python3 ${aiProxy}/ai_proxy.py ${toString cfg.ai.proxyPort} ${
+          lib.escapeShellArg cfg.ai.baseUrl
+        } ${lib.escapeShellArg cfg.ai.claudeCodeVersion}
+      '';
+      serviceConfig = hardening // {
+        LoadCredential = [ "ai-key:${cfg.ai.keyFile}" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+        Restart = "always";
+        RestartSec = 5;
+        MemoryMax = "640M";
+        CPUWeight = 20;
         Nice = 10;
       };
     };
@@ -515,8 +578,12 @@ in
 
     hyper.mullvadEgress = {
       tunnels.${cfg.tunnel}.users = [ user ];
-      dns.services = [ "hycanvas" ];
-      tunnelOnly.hycanvas = [ backend ];
+      dns.services = [ "hycanvas" ] ++ lib.optional (cfg.ai.keyFile != null) "hycanvas-ai";
+      tunnelOnly = {
+        hycanvas = [ backend ];
+      } // lib.optionalAttrs (cfg.ai.keyFile != null) {
+        hycanvas-ai = [ "127.0.0.1:${toString cfg.ai.proxyPort}" ];
+      };
     };
 
     networking.nftables.enable = true;
@@ -533,6 +600,15 @@ in
             owner = user;
             dialers = [ config.services.nginx.user ];
           }
+          ++ lib.optionals (cfg.ai.keyFile != null) (
+            (import ../loopback-gate.nix { inherit lib; }).ownedPortRules {
+              inherit config;
+              where = "hyper.hycanvas.ai";
+              portList = [ cfg.ai.proxyPort ];
+              owner = user;
+              dialers = [ config.services.nginx.user ];
+            }
+          )
         )}}
       '';
     };
@@ -542,10 +618,28 @@ in
     # nginx's default of 512 connections is shared by all sites of the host
     services.nginx.eventsConfig = "worker_connections 8192;";
     services.nginx.appendConfig = "worker_rlimit_nofile 32768;";
-    services.nginx.virtualHosts.hycanvas = exposure.virtualHost cfg.host // {
-      serverName = cfg.host;
-      inherit (front) extraConfig locations;
-    };
+    services.nginx.virtualHosts = lib.mkMerge [
+      {
+        hycanvas = exposure.virtualHost cfg.host // {
+          serverName = cfg.host;
+          inherit (front) extraConfig locations;
+        };
+      }
+      # The wire shim lives behind a path on the provider host (the gateway
+      # vhost, or the test's fake provider): the server finds it through the
+      # configured baseUrl, with a URL isSafeBaseURL accepts.
+      (lib.mkIf (cfg.ai.keyFile != null) {
+        ${aiHost}.locations."^~ /${cfg.ai.proxyPath}/" = {
+          proxyPass = "http://127.0.0.1:${toString cfg.ai.proxyPort}/";
+          extraConfig = ''
+            client_max_body_size 32m;
+            proxy_read_timeout 300s;
+            proxy_request_buffering off;
+            proxy_set_header Connection "";
+          '';
+        };
+      })
+    ];
     # another site's page must not drive a visitor's guest account
     services.hyperhermes.exposure.fetchMetadataGate.virtualHosts = [ "hycanvas" ];
     security.acme.certs.${cfg.host} = exposure.acmeCert cfg.host;

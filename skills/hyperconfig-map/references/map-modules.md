@@ -282,6 +282,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
 - modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, the key encryp… <- m/hycanvas/default.nix
+- modules/nixos/hycanvas/ai-proxy.py — Loopback HTTP shim in front of the instance's Anthropic provider (./default.nix `ai`): <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/browser-test.py — ./test.nix's browser part: <- m/hycanvas/test.nix
 - modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix
 - modules/nixos/hycanvas/front.nix — nginx of ./default.nix: the public virtual host of the design editor. <- m/hycanvas/default.nix
@@ -726,7 +727,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/browser/web-extract/__init__.py — - <- hyperhermes/modules/browser/web-extract.nix
 - hyperhermes/modules/browser/web-extract/fetch.py — - <- hyperhermes/modules/browser/web-extract.nix, m/residential-proxy/test.nix
 - hyperhermes/modules/claude-auth/_hermes_claude_auth_bootstrap.py — Vendored from https://github.com/kristianvast/hermes-claude-auth commit 6525928e13a2771ca0fcf0539ea286150e83c421 (2026-… <- hyperhermes/modules/claude-auth/default.nix
-- hyperhermes/modules/claude-auth/anthropic_billing_bypass.py — Vendored from https://github.com/kristianvast/hermes-claude-auth commit 6525928e13a2771ca0fcf0539ea286150e83c421 (2026-… <- hyperhermes/modules/claude-auth/default.nix
+- hyperhermes/modules/claude-auth/anthropic_billing_bypass.py — Vendored from https://github.com/kristianvast/hermes-claude-auth commit 6525928e13a2771ca0fcf0539ea286150e83c421 (2026-… <- hyperhermes/modules/claude-auth/default.nix, m/hycanvas/default.nix
 - hyperhermes/modules/claude-auth/default.nix — hermes-claude-auth (github.com/kristianvast/hermes-claude-auth) for every hermes agent on this host (`services.hyperher…
 - hyperhermes/modules/claude-auth/sitecustomize.py — hermes-claude-auth managed — NixOS loader (replaces upstream's .pth shim) <- hyperhermes/modules/claude-auth/default.nix
 - hyperhermes/modules/claude-auth/update-claude-code-version.sh — !/usr/bin/env nix-shell !nix-shell -i bash -p curl jq Pin ./claude-code-version to the latest @anthropic-ai/claude-code…
