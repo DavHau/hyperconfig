@@ -36,11 +36,11 @@
         "tranquil-pds": []
       },
       "locked": {
-        "lastModified": 1797739704,
-        "narHash": "sha256-WtzZmIAjdBjU9Gx6ryR2KVM/fqqB1E+YXaSLlQXhA1M=",
+        "lastModified": 1797999418,
+        "narHash": "sha256-aOlew0oJXsipKoCHxCpX1mCz1jcMFZbPfCccap+mA5Q=",
         "ref": "refs/heads/main",
-        "rev": "ad86c23c1109eae3ea427f85d2c24842915b85a4",
-        "revCount": 4150,
+        "rev": "48d751a1eaafce3d85b6d93b861804b2638e6060",
+        "revCount": 4337,
         "type": "git",
         "url": "https://git.geninf.io/agave/agave.git"
       },
@@ -52,11 +52,11 @@
     "agave-assets": {
       "flake": false,
       "locked": {
-        "lastModified": 1796916372,
-        "narHash": "sha256-GrQ4MtrmKIcqF01l0hmd4808Cn8Tq5Wadc9tgclRSxg=",
+        "lastModified": 1797591976,
+        "narHash": "sha256-paKjhR2hMKqhFCnkMGuf2FBwqD1z85IqU6CwKMAbGSo=",
         "ref": "refs/heads/main",
-        "rev": "48e04da368e204d0748bd38da58baa113b3e5937",
-        "revCount": 10,
+        "rev": "11b5d1dbbda7f25d987af3104f4c59ec65252896",
+        "revCount": 12,
         "type": "git",
         "url": "https://git.geninf.io/agave/agave-assets.git"
       },
@@ -392,11 +392,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797487853,
-        "narHash": "sha256-VIwO+hqaTPucB9gInsZNw3VCpLr+irPc+nq6IVZhpAc=",
+        "lastModified": 1797949780,
+        "narHash": "sha256-XwF3dhY89Ztg4EbR8qpMmMKSh+DkQxdv7xvbB/QtM/w=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "a4a30114d91417e1cb2e211418eb8a952cbfd760",
+        "rev": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
         "type": "github"
       },
       "original": {
@@ -925,11 +925,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797815796,
-        "narHash": "sha256-DVhh6FBWhNCP/NzgtHKktI8FXm163JDjpX1DCwShFcg=",
+        "lastModified": 1798047849,
+        "narHash": "sha256-2i31FPtlkkKcV4AMkHLDzn9FttfS43mB614vQ1CWMcY=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "1292bd7ad19090ec8257dbbc5ad5eda19e065f0a",
+        "rev": "ed41c13dd52700787c21d860c1a916e142d2bd44",
         "type": "github"
       },
       "original": {
@@ -1071,11 +1071,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797198213,
-        "narHash": "sha256-1DxQEE8/Oz1kXK/0/KzMOiic5qoXS31smFMggvhwYUM=",
+        "lastModified": 1797997532,
+        "narHash": "sha256-7uQTN40Qap6ta7Yhj2VTCM+POIYOrnqxpReW7p7WA8w=",
         "owner": "manic-systems",
         "repo": "ncro",
-        "rev": "36ac0cf849fd88c965d03a0a5359c95e222609e3",
+        "rev": "9ea6ee834ae43b96c29c4d9fc93fa6516100318e",
         "type": "github"
       },
       "original": {
@@ -1352,11 +1352,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797081500,
-        "narHash": "sha256-9IrIkP24q8lL2Qz/8d5hYRzlhDS9XdkPXGpvbwTc368=",
+        "lastModified": 1797933450,
+        "narHash": "sha256-xjuiIqhOLyxfK163UxnnctDbedzKKRkDQzD9FY74Fig=",
         "owner": "nixos",
         "repo": "nixos-hardware",
-        "rev": "30df15cf202a5afb53eb10139ae6b8dc7ab2c920",
+        "rev": "aad6797258890a23f1199530403b552d09c75ac6",
         "type": "github"
       },
       "original": {
@@ -1599,11 +1599,11 @@
         "systems": "systems_7"
       },
       "locked": {
-        "lastModified": 1796767873,
-        "narHash": "sha256-x3cu6AZKei3BG8NfQTQ0jX06tDyxgHGB1hl9WzNx1ug=",
+        "lastModified": 1798047562,
+        "narHash": "sha256-sEwuYSlubCO4eXdYEY+uysM3dIaKHN8bCd1wSF6P1SM=",
         "owner": "nix-community",
         "repo": "nixvim",
-        "rev": "7a670a66c735f4d27b61975625582d535ae85644",
+        "rev": "073d2ee99c5de9550b2b9ee597abf9dd7eadefca",
         "type": "github"
       },
       "original": {
@@ -2204,11 +2204,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797655474,
-        "narHash": "sha256-HGzht0g68Tema5K6q1zyghidW/4A/vO4JvEXUnj08Oo=",
+        "lastModified": 1797947476,
+        "narHash": "sha256-ZkSn6VSbdWtfCdz6dp335JWVXIeUdpw2MeGSy16gQRA=",
         "owner": "KarpelesLab",
         "repo": "teamclaude",
-        "rev": "eac8cf41f6d3d6cf6c7416b4b11cac17aefaf8c3",
+        "rev": "644ab8d4348d1e00e521ce33a12e9549de5c4fe9",
         "type": "github"
       },
       "original": {
