@@ -7,7 +7,7 @@
 # restart; isolation between guests; closed routes (setup wizard, mail and
 # second-factor routes); another site's request 403; per-client limits
 # (sign-ups, body size) with forged client addresses; the account quota;
-# loopback gate; the AI provider of the site (a fake) and its key; images (a fake OpenRouter): key, model, size, daily limit; datasets' quotas, a full dataset leaves the database up;
+# loopback gate; the AI provider of the site (a fake) and its key; images (a fake OpenRouter): key, model, size, daily limit, outages, a broken counter; datasets' quotas, a full dataset leaves the database up;
 # the per-account limits in the database, the sweep, the dump (one that
 # fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py).
 # Not covered: the Mullvad tunnel, real certificates and DNS, the outside
@@ -53,6 +53,18 @@ let
         def image(self, body):
             with open("/tmp/image.jsonl", "a") as f:
                 f.write(json.dumps({"path": self.path, "auth": self.headers["authorization"], "body": body}) + "\n")
+            # an outage: [status, answer], or null to hang up
+            if body["prompt"].startswith("["):
+                status, answer = json.loads(body["prompt"])
+                if answer is None:
+                    self.close_connection = True
+                    return
+                out = json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
             ok = body["prompt"] != "refuse"
             out = json.dumps({"created": 1, "data": [{"b64_json": "${pixel}", "media_type": "image/png"}],
                 "usage": {"cost": 0.3}} if ok else {"error": {"message": "no", "code": 400}}).encode()
@@ -63,6 +75,59 @@ let
             self.wfile.write(out)
     http.server.ThreadingHTTPServer(("127.0.0.1", 8111), H).serve_forever()
   '';
+  # In nginx's place on 443: `tls` fails the handshake, `cut` hangs up after
+  # it has read the request.
+  brokenAi = pkgs.writeText "broken-ai.py" ''
+    import socket, ssl, sys
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("${aiCert}/cert.pem", "${aiCert}/key.pem")
+    listener = socket.create_server(("127.0.0.1", 443))
+    while True:
+        conn, _ = listener.accept()
+        try:
+            if sys.argv[1] == "cut":
+                conn = tls.wrap_socket(conn, server_side=True)
+                got = b""
+                while b'"prompt"' not in got:
+                    got += conn.recv(65536) or sys.exit("no request")
+                print("request read", flush=True)
+        except OSError as exc:
+            print(exc, flush=True)
+        conn.close()
+  '';
+  # A broken counter is over with the UTC day, not before.
+  budgetTest = pkgs.writeText "budget-test.py" ''
+    import pathlib, sys, tempfile
+    sys.path.insert(0, "${budgetDir}")
+    import image_budget as b
+    path = pathlib.Path(tempfile.mkdtemp()) / "spend.json"
+    for text in ["", "broken", "[]", '{"day": "x", "spent": 0}', '{"day": 1, "spent": 0}',
+                 '{"day": "2030-01-02", "spent": -1}', '{"day": "2030-01-02", "spent": 1' + "0" * 400 + "}"]:
+        path.write_text(text)
+        b.today = lambda: "2030-01-02"
+        budget = b.Budget(str(path), 1)
+        for day in ["2030-01-02", "2030-01-01"]:
+            b.today = lambda: day
+            try:
+                raise SystemExit(f"booked {budget.reserve()} with {text[:40]!r}")
+            except OSError:
+                assert path.read_text() == text
+        b.today = lambda: "2030-01-03"
+        try:
+            raise SystemExit(f"booked {b.Budget(str(path), 1).reserve()} after a restart")
+        except OSError:
+            pass
+        assert budget.reserve() == "2030-01-03" and budget.spent == b.RESERVE
+        assert b.Budget(str(path), 1).spent == b.RESERVE
+    error = b'{"error": {"code": 502}}'
+    for status, body, cost in [(502, error, 0), (429, b"", 0), (521, b"<html>", 0), (502, b"<html>", None),
+                               (504, error, None), (408, error, None), (524, b"", None), (200, error, None),
+                               (500, b'{"error": {}, "usage": {"cost": 0.1}}', 0.1), (500, b'{"error": {}, "usage": {}}', None),
+                               (400, b'{"error": {}, "usage": {"cost": 0.1, "is_byok": true}}', None),
+                               (200, b'{"usage": {"cost": 0.1, "is_byok": true}}', None)]:
+        assert b.billed(status, body) == cost, (status, body, b.billed(status, body))
+  '';
+  budgetDir = pkgs.runCommand "image-budget" { } "install -D ${./image_budget.py} $out/image_budget.py";
   python = pkgs.python3.withPackages (ps: [ ps.playwright ]);
   browsers = pkgs.playwright-driver.browsers.override {
     withFirefox = false;
@@ -363,9 +428,57 @@ pkgs.testers.runNixOSTest {
         som.succeed("systemctl stop hycanvas-ai.service", f"sed -i -E 's/20[0-9-]+/2020-01-01/' {SPEND}", "systemctl start hycanvas-ai.service")
         som.wait_for_open_port(3373)
         assert image()[0] == 200 and abs(spent() - 0.3) < 1e-6, spent()
-        som.succeed("systemctl stop hycanvas-ai.service", f"echo broken > {SPEND}", "systemctl start hycanvas-ai.service")
-        som.wait_for_open_port(3373)
-        assert image()[1]["code"] == "ai_provider_quota_exhausted"
+
+    with subtest("images: an outage does not use up the limit, an unknown cost does"):
+        def direct(prompt="x"):
+            """the shim itself, also while nginx is down"""
+            som.succeed("cat > /tmp/image-body <<'END'\n" + json.dumps({"prompt": prompt}) + "\nEND")
+            out = som.succeed("curl -s -w '\\n%{http_code}' -H 'content-type: application/json' --data @/tmp/image-body "
+                              "-H 'Authorization: Bearer test-key-never-shown' http://127.0.0.1:3373/image/images")
+            body, status = out.rsplit("\n", 1)
+            return int(status), body
+        def costs(prompt, status, usd, times=1):
+            before = spent()
+            for _ in range(times):
+                st, out = direct(prompt)
+                assert st == status, (prompt, st, out)
+            assert abs(spent() - before - usd) < 1e-6, (prompt, before, spent())
+        som.succeed("${pkgs.python3}/bin/python3 ${budgetTest}")
+        error = {"error": {"message": "down", "code": 503}}
+        # five bookings would pass the limit of $1
+        costs(json.dumps([503, error]), 503, 0, times=5)
+        costs(json.dumps([500, {**error, "usage": {"cost": 0.1}}]), 500, 0.1)
+        som.succeed("systemctl stop nginx.service")
+        costs("nothing listens", 502, 0, times=5)
+        broken = "systemd-run --unit=broken-ai --collect ${pkgs.python3}/bin/python3 ${brokenAi}"
+        som.succeed(f"{broken} tls")
+        som.wait_for_open_port(443)
+        costs("no handshake", 502, 0, times=5)
+        som.succeed("systemctl stop broken-ai.service", f"{broken} cut")
+        som.wait_for_open_port(443)
+        costs("cut after the request", 502, 0.25)
+        som.succeed("journalctl -u broken-ai -o cat | grep -F 'request read'")
+        som.succeed("systemctl stop broken-ai.service", "systemctl start nginx.service")
+        som.wait_for_open_port(443)
+        # nginx's own 502 for the connection the provider cut
+        costs(json.dumps([0, None]), 502, 0.25)
+        assert image()[1]["code"] == "ai_provider_quota_exhausted", spent()
+
+    with subtest("a broken image counter: no images, text works"):
+        before = som.succeed(count)
+        for damage in [f"echo broken > {SPEND}", f"chmod 000 {SPEND}"]:
+            som.succeed("systemctl stop hycanvas-ai.service", damage, "systemctl start hycanvas-ai.service")
+            som.wait_for_open_port(3373)
+            kept = som.succeed(f"cat {SPEND}")
+            st, out = direct()
+            assert st == 503 and "image budget cannot be checked" in out, (st, out)
+            assert image()[0] >= 500
+            assert api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Still there"}, "ann")[0] == 200
+            assert som.succeed(f"cat {SPEND}") == kept
+            assert som.succeed("systemctl show -P NRestarts hycanvas-ai.service").strip() == "0"
+        assert som.succeed(count) == before
+        for why in ["JSONDecodeError", "PermissionError"]:
+            som.succeed(f"journalctl -u hycanvas-ai -o cat | grep -F 'text is not affected' | grep -F {why}")
         som.fail("journalctl -b -o cat | grep -F never-shown")
 
     with subtest("the save survives a restart"):

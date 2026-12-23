@@ -69,8 +69,8 @@ HOP_BY_HOP = frozenset(
 
 MAX_BODY = 32 * 1024 * 1024
 # Measured peak RSS is ~4.5x the in-flight body bytes (up to ~360 MiB for a
-# 31 MiB body); 32 MiB across all concurrent requests with MemoryMax=640M
-# keeps a guest flood from OOMing it.
+# 31 MiB body); 32 MiB across all concurrent requests with the unit's
+# MemoryMax keeps a guest flood from OOMing it.
 MAX_TOTAL_BODY = 32 * 1024 * 1024
 CONNECT_TIMEOUT = 5.0
 READ_TIMEOUT = 50.0
@@ -119,11 +119,20 @@ if IMAGE_UPSTREAM:
     with open(
         os.path.join(os.environ["CREDENTIALS_DIRECTORY"], "image-key"), encoding="utf-8"
     ) as key_file:
-        IMAGE_KEY = key_file.read().strip()
+        # no inner newline: http.client would put the key into its error text
+        IMAGE_KEY = "".join(key_file.read().split())
     IMAGE_BUDGET = image_budget.Budget(
         os.path.join(os.environ["STATE_DIRECTORY"], "image-spend.json"),
         float(os.environ["HYCANVAS_IMAGE_DAILY_USD"]),
     )
+    if IMAGE_BUDGET.broken:
+        log.error(
+            "images are off until 00:00 UTC (a restart after that begins another day) or until this file"
+            " is repaired and the unit restarted, text is not affected: today's spend is unknown: %s",
+            IMAGE_BUDGET.broken,
+        )
+    else:
+        log.info("images: $%.4f spent on %s", IMAGE_BUDGET.spent, IMAGE_BUDGET.day)
 
 
 def request_headers(client_headers, extra_headers):
@@ -232,13 +241,19 @@ class IPv4HTTPSConnection(http.client.HTTPSConnection):
         sock = getattr(self, "_deadline_sock", None)
         if sock is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                # not SSLSocket.shutdown: it drops TLS first, and the request's
+                # thread could then send or read in the clear
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
             except OSError:
                 pass
             try:
                 sock.close()
             except OSError:
                 pass
+
+
+class NotSent(OSError):
+    """No connection (DNS, TCP, TLS): the upstream never saw the request."""
 
 
 def upstream_request(
@@ -272,6 +287,10 @@ def upstream_request(
     watchdog.daemon = True
     watchdog.start()
     try:
+        try:
+            conn.connect()
+        except OSError as exc:
+            raise NotSent(f"{type(exc).__name__}: {exc}") from exc
         conn.request(method, target, body=data, headers=outer)
         res = conn.getresponse()
         body = res.read() if max_response is None else res.read(max_response + 1)
@@ -348,8 +367,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             booked = IMAGE_BUDGET.reserve()
         except OSError as exc:
-            log.error("image spend cannot be stored: %s", exc)
-            self.refuse(503, "image budget unavailable")
+            log.error("image refused, the day's spend cannot be read or stored: %s", exc)
+            self.refuse(503, "images are unavailable: the site's image budget cannot be checked")
             return
         if booked is None:
             log.warning("image refused: daily limit of $%.2f reached", IMAGE_BUDGET.limit)
@@ -368,14 +387,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 total_timeout=IMAGE_TIMEOUT,
                 max_response=IMAGE_MAX_RESPONSE,
             )
-            try:
-                cost = image_budget.reported_cost(json.loads(out))
-            except ValueError:
-                pass
-            # refused, so not billed; a failure on their side (5xx) may be
-            if cost is None and 400 <= status < 500:
-                cost = 0.0
+            cost = image_budget.billed(status, out)
         except Exception as exc:  # noqa: BLE001 (relay as a 502)
+            if isinstance(exc, NotSent):
+                cost = 0.0
             log.warning("image request failed: %s: %s", type(exc).__name__, exc)
             self.refuse(502, "image provider unreachable")
             return

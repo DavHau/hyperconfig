@@ -525,8 +525,9 @@ in
         ];
         Restart = "always";
         RestartSec = 5;
-        # text up to 360M, eight images of up to 25M held about three times
-        MemoryMax = "1G";
+        # text up to 360M, eight images of up to 25M held about three times,
+        # and room: running out would take text down with the images
+        MemoryMax = "1536M";
         CPUWeight = 20;
         Nice = 10;
       };
