@@ -376,26 +376,26 @@
    "module": "sha256-d2OaCwUeIlELrZOv/OoOvXge8SS/m3YhqVdJk3vPzf0=",
    "pom": "sha256-dIo0610T0Z0Yet7K6oJmf97V8bC5imVeE+0uSos9iuY="
   },
-  "dl/android/maven2/androidx/core#core-ktx/1.19.1": {
-   "module": "sha256-WAtupqztFgUgSZYC3EJjQnegstvBzKsYEFQI3qKksgI=",
-   "pom": "sha256-3379DGIfqH0j4CtDVPxA6Ck1rjt0a1qiRsx0qERyo7o="
+  "dl/android/maven2/androidx/core#core-ktx/1.20.0": {
+   "module": "sha256-C1gAmtiPdLZio+Dclw8IFsGU42B1sgInHKCqHFI+Mwg=",
+   "pom": "sha256-DEaBp4AxZQwPbvvWqc7gGQLFN+Opj0HGBqnyULxgCZI="
   },
   "dl/android/maven2/androidx/core#core-viewtree/1.0.0": {
    "module": "sha256-EThs+kbLv922pAWfFDVMAGkc9l09Y8NhiBioMybvPH8=",
    "pom": "sha256-1PLtEXb6jFYSuA90yVKoeZFCqe02AioaI4/eWxQFgNk="
   },
-  "dl/android/maven2/androidx/core#core/1.19.1": {
-   "module": "sha256-DYynKOU+G2lLmhTwtogkCFkZUAvBI2hHRvH0Pp9+qM0=",
-   "pom": "sha256-cTQc1MTY07UMiQhSus03PZzjGbX5wFqivXpbVhDzPWs="
+  "dl/android/maven2/androidx/core#core/1.20.0": {
+   "module": "sha256-EiSd+8bIZkabVU5i6kRrCJzsZ4+Kf3vR4gKJHPLmyK8=",
+   "pom": "sha256-QOpB0YRH9TWE2c72K3rR5zMVY+RwPPYQCaEEJ34nCzQ="
   },
-  "dl/android/maven2/androidx/core/core-ktx/1.19.1/core-ktx-1.19.1": {
-   "aar": "sha256-mj4pGeZAJq0YtCv5kx6P6pCmpw6V4TomUZhB6Sb+WRM="
+  "dl/android/maven2/androidx/core/core-ktx/1.20.0/core-ktx-1.20.0": {
+   "aar": "sha256-mzfasdJaa/HjAHQL3ody7P2i1F/fvHI4Kx4DF7S1e40="
   },
   "dl/android/maven2/androidx/core/core-viewtree/1.0.0/core-viewtree-1.0.0": {
    "aar": "sha256-3BtnjVjrzyv6FYe+aP+CZpTOPSISUbnvMNTUs2KX5t4="
   },
-  "dl/android/maven2/androidx/core/core/1.19.1/core-1.19.1": {
-   "aar": "sha256-CBCOp4AgW9VGAwiKYqbdU3j2O9JVQmdL4kzUzbgZGgk="
+  "dl/android/maven2/androidx/core/core/1.20.0/core-1.20.0": {
+   "aar": "sha256-sURMZUvHaNtxRh7FqedmWRHPF+PGgYykoiUFekl/J6c="
   },
   "dl/android/maven2/androidx/customview#customview-poolingcontainer/1.0.0": {
    "module": "sha256-kDA01RUt0uAWKxRo6iWiLhyjhABrPSgtWhQ8x2AyGgE=",
@@ -1194,7 +1194,7 @@
    "xml": "sha256-5V93pznrkji6Rjd4CKc1QolNCVchSgEjABtiah31ZCc="
   },
   "androidx/media3/group-index": {
-   "xml": "sha256-Wafy9afiJSww/w23D7e2/CCTQT6YYe/BWVMJa91dzbQ="
+   "xml": "sha256-Nr7/1XAvkGRLftw0HlAKjKXvYTpYjCAVWWbt9DJEElE="
   },
   "androidx/navigation3/group-index": {
    "xml": "sha256-jCefKJbvfD6+qoiByNVhuIJ3c806Ii4gqULlGRCWsu0="
@@ -1224,7 +1224,7 @@
    "xml": "sha256-SUBKarupA62e6sdt8Dnqor/hDpDkpIaVzFdj0ZSiPmI="
   },
   "master-index": {
-   "xml": "sha256-MrOfEyHzPTG7vSt7VpYjWX3QpQiWVmtN0S91ToVaZNc="
+   "xml": "sha256-AfT+0loI0QBWvubVXkzM+3YUqz1cE+brnhA1JUlNRqc="
   }
  },
  "https://plugins.gradle.org/m2/org/gradle": {
@@ -1303,32 +1303,32 @@
    "jar": "sha256-8d0j+K40qOkTZnI5kerQ1kmdGj6RY85VDCALAtdqhys=",
    "pom": "sha256-JlupWajhPDoGEz8EtTkWnBAY2v/U0z9TxFOrTLOG9XA="
   },
-  "com/google/devtools/ksp#com.google.devtools.ksp.gradle.plugin/2.3.15": {
-   "pom": "sha256-rdafXny7VGKSnetdctpNbxu9gLqTG1mnKukkOVPzbec="
+  "com/google/devtools/ksp#com.google.devtools.ksp.gradle.plugin/2.3.16": {
+   "pom": "sha256-gnbwoNwdfaveQgVYJEA4u1l+5TmclSOnfR0x2g6XKUg="
   },
-  "com/google/devtools/ksp#symbol-processing-aa-embeddable/2.3.15": {
-   "jar": "sha256-MTa0dLzjaejOWChQuhVk9Ltpvn5IT4T27fIvk8n+a2w=",
-   "pom": "sha256-iBYWtqjb8qyozZQohaE/Xj5nvapCzqjhhr1CdVOlMWQ="
+  "com/google/devtools/ksp#symbol-processing-aa-embeddable/2.3.16": {
+   "jar": "sha256-oGyYUsS/+P/MQ1MtDo8ud/Teo7KgOOqzZBHhq4Z9+y4=",
+   "pom": "sha256-j/5V/5B6jbJ3i5bKb1mak5y+0DomYjRzE2MjBlK8pw4="
   },
   "com/google/devtools/ksp#symbol-processing-api/2.0.10-1.0.24": {
    "jar": "sha256-3X3eBwvlTeZse91N4ExD+0KeDGK7EypkSM+jNlOvsik=",
    "module": "sha256-v8OiFHE2oHw5IP2mGeugc8uTgcVlf++xYc/ViZSPmVI=",
    "pom": "sha256-RSj+eY/v7sCVpz6GHBIG+oJUlqDntlInL0D/yWCBTmI="
   },
-  "com/google/devtools/ksp#symbol-processing-api/2.3.15": {
-   "jar": "sha256-4WPWBtlCo3NHwd2anMxl5q7tu8PeUsGeLNk6OUuUygI=",
-   "module": "sha256-Yg/hI6lSvq4JxZtcjALuanQGLqFaQUNK8X7OimcYHMk=",
-   "pom": "sha256-bPfSUEFqqwVQhqTzZV4s/OmJtWkfL93Lk81ksVrPAqo="
+  "com/google/devtools/ksp#symbol-processing-api/2.3.16": {
+   "jar": "sha256-6mPS63RpRRrcNDach0LKebkfwPYTlcOUKe+RSmQB3EE=",
+   "module": "sha256-jgWqYxKyJY18qkwVV8X3VK9znEdWjmLaBt3z+BW5LIc=",
+   "pom": "sha256-DUhJgOO2XZUu4m1L6uUOoKswLg2AN8FvHc6RvgmhCo0="
   },
-  "com/google/devtools/ksp#symbol-processing-common-deps/2.3.15": {
+  "com/google/devtools/ksp#symbol-processing-common-deps/2.3.16": {
    "jar": "sha256-7Uzfpqnw9LvMg+nC4RVkchGK0sruCVRk+rOy+981H4c=",
-   "module": "sha256-VMdY6bpDDpW7P0aqU5xs+cB6BkXZessQ1e3uQjz4cwA=",
-   "pom": "sha256-KXKyO+6Nb32zxmkheJVdOP263ZQNm3zOHmyTAajIXx0="
+   "module": "sha256-IATOIZxsA2tP2L6UfrrrCEpe9aQNAidYtPhS247SzWA=",
+   "pom": "sha256-vDoZJaQDzO2PHWS5AHRiN/qHy6eT7ADOPyrX0e4kL70="
   },
-  "com/google/devtools/ksp#symbol-processing-gradle-plugin/2.3.15": {
-   "jar": "sha256-/J2HdQbJYPApCzTJTwh1r01JA/dWdzWGMf3tpR+5SBc=",
-   "module": "sha256-h80zLimRRFlm9Z9jrtP/ssyWu8YsRYKPaRCgpGbjfaw=",
-   "pom": "sha256-rGNK0IA5zNWNkeQrJDTMR9LAG7Zoy9wP1HqEmVRO2K0="
+  "com/google/devtools/ksp#symbol-processing-gradle-plugin/2.3.16": {
+   "jar": "sha256-Pj2SCpu6LelKq4Eu9oo5erjn59Xi5/t0ybVSyVsDnJI=",
+   "module": "sha256-DRz0hEmWFdgJ0Pk9ctSAAro5m1O12y+Xd9hZMcELHms=",
+   "pom": "sha256-mYHOhBiSzIu6lDl7Ik9X5Rpv+EsBMupLFbB6jzq0It4="
   },
   "com/google/errorprone#error_prone_annotations/2.18.0": {
    "pom": "sha256-kgE1eX3MpZF7WlwBdkKljTQKTNG80S9W+JKlZjvXvdw="
@@ -1701,12 +1701,12 @@
    "jar": "sha256-8mTdn3mh/eEM5ezFMiHv8kvkyTMcgwt9UvLwintjPeI=",
    "pom": "sha256-Mc5gb06VGJNimbsNJ8l4+mHhhf0d58mHT+lZpT40poU="
   },
-  "net/zetetic#sqlcipher-android/4.21.0": {
-   "module": "sha256-t9I/OtAURAomD2fQEK28paqaJ36sm/cGuf7K+e7cKic=",
-   "pom": "sha256-+ko6LvabXvvvlbb3S7pEk8dgfJHwQY4jbNwg67k4E1o="
+  "net/zetetic#sqlcipher-android/4.22.0": {
+   "module": "sha256-djSuYuiIkOfRBQwy+LaW4TE4mBQUkAwyFB7+Rx0T2Nc=",
+   "pom": "sha256-nXzbXK33vUgZ5cL2M0rCT2Oj4BzKDxPBe3vsBx9uX/E="
   },
-  "net/zetetic/sqlcipher-android/4.21.0/sqlcipher-android-4.21.0": {
-   "aar": "sha256-rZWAg7qLgVGlMjzqOOvpZVNyZP6G3nRDIHYJEN2kzJo="
+  "net/zetetic/sqlcipher-android/4.22.0/sqlcipher-android-4.22.0": {
+   "aar": "sha256-o+enuFNDb7ABFLJ+PmFySx/o3GegPNwk9iBH0jWDlhU="
   },
   "org/apache#apache/13": {
    "pom": "sha256-/1E9sDYf1BI3vvR4SWi8FarkeNTsCpSW+BEHLMrzhB0="
