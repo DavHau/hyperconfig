@@ -18,8 +18,13 @@
 # sharing with an address; share links work); second factors (a guest never
 # sees its password, so one could only lock it out); the render.* images no
 # page of the app uses, whose size a visitor picks.
+#
+# With `images` the text provider is reported as able to make images: the
+# editor asks only that one and ignores the image provider next to it (its
+# server does not), so it would refuse to make any. Corrected here because
+# the app stays unmodified (../../../pkgs/hycanvas).
 { lib, runCommand, jq, writeText }:
-{ backend, frontend }:
+{ backend, frontend, images }:
 let
   guestPage = "${./guest.html}";
   redirect = writeText "to-login.js" ''
@@ -138,12 +143,17 @@ in
     # The workspace's AI and image provider hold the site's own key (./default.nix
     # `ai`), and upstream's connection test sends the stored key to any
     # address the caller names: read only.
-    "~ ^/api/v1/workspaces/[^/]+/ai-(image-)?config(/|$)" = {
+    "~ ^/api/v1/workspaces/[^/]+/ai-((image-)?config|effective)(/|$)" = {
       priority = 900;
     }
-    // to ''
+    // to (''
       if ($request_method !~ ^(GET|HEAD)$) { return 404; }
-    '';
+    '' + lib.optionalString images ''
+      proxy_set_header Accept-Encoding "";
+      sub_filter_types application/json;
+      sub_filter_once off;
+      sub_filter '"capabilities":{"text":true,"image":false,' '"capabilities":{"text":true,"image":true,';
+    '');
     # an experimental branch lives in the edit journal only, which is limited
     "~ ^/api/v1/designs/[^/]+/crdt-branches/?$" = to ''
       if ($request_method = POST) { return 404; }

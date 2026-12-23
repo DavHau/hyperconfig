@@ -113,7 +113,7 @@ let
     inherit default description;
   };
   front = pkgs.callPackage ./front.nix { } {
-    inherit backend;
+    inherit backend images;
     inherit (package) frontend;
   };
   hardening = {

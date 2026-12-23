@@ -9,7 +9,7 @@
 # (sign-ups, body size) with forged client addresses; the account quota;
 # loopback gate; the AI provider of the site (a fake) and its key; images (a fake OpenRouter): key, model, size, daily limit, outages, a broken counter; datasets' quotas, a full dataset leaves the database up;
 # the per-account limits in the database, the sweep, the dump (one that
-# fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py).
+# fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py), where a guest has a deck with a generated picture made.
 # Not covered: the Mullvad tunnel, real certificates and DNS, the outside
 # services (Openverse, Iconify, the real AI gateway).
 { pkgs }:
@@ -42,8 +42,23 @@ let
             with open("/tmp/ai.jsonl", "a") as f:
                 f.write(json.dumps({"path": self.path, "key": self.headers["x-api-key"], "body": body,
                     "headers": headers}) + "\n")
+            asked, text = json.dumps(body), "hello from the fake"
+            if "Tool catalog:" in asked and "lighthouse" in asked:
+                text = json.dumps({"reply": "Here.", "plan": [{"action": "generateImage", "args": {"prompt": "a lighthouse"}}]})
+            elif "Tool catalog:" in asked:
+                text = json.dumps({"reply": "On it.", "plan": [{"action": "generateDesign",
+                    "args": {"prompt": "a deck on bicycles", "designType": "deck"}}]})
+            elif "You plan a deck the way a designer does" in asked:
+                # like the real model: a page that can show a photo only when told to
+                photo = "In a deck only two forms show a photo" in asked
+                picture = {"subject": "a red touring bicycle leaning on a stone wall beside a quiet mountain road", "treatment": "photo"}
+                text = json.dumps({"title": "Bicycles", "pages": [
+                    {"id": "p1", "archetype": "cover", "visualRole": "cover", "title": "Bicycles", "points": [], "image": picture},
+                    {"id": "p2", "archetype": "imageCaption" if photo else "statement", "visualRole": "content",
+                        "title": "On the road", "points": [], "image": picture},
+                    {"id": "p3", "archetype": "closing", "visualRole": "closing", "title": "Ride along", "points": [], "image": picture}]})
             out = json.dumps({"type": "message", "role": "assistant", "model": body["model"], "stop_reason": "end_turn",
-                "content": [{"type": "text", "text": "hello from the fake"}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+                "content": [{"type": "text", "text": text}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
@@ -374,6 +389,10 @@ pkgs.testers.runNixOSTest {
         assert deadline_status == "502" and elapsed < 6, (deadline_status, elapsed)
         st, cfg = api("GET", f"/workspaces/{ws}/ai-config", jar="ann")
         assert st == 200 and cfg["hasKey"] and "never-shown" not in json.dumps(cfg), (st, cfg)
+        # the editor asks the text provider whether images can be made (./front.nix)
+        eff = api("GET", f"/workspaces/{ws}/ai-effective", jar="ann")[1]
+        for caps in [cfg["capabilities"], eff["config"]["capabilities"]]:
+            assert caps["image"] and not caps["editImage"], (cfg, eff)
         # keep the stored key, another address
         steal = {"provider": "anthropic", "baseUrl": "https://${host}", "model": "x"}
         calls = "wc -l < /tmp/ai.jsonl"
@@ -634,7 +653,10 @@ pkgs.testers.runNixOSTest {
         assert v6[0] == 201 and 429 in v6, v6
 
     with subtest("browsers"):
-        # a fresh sign-up budget
+        # a fresh image budget and sign-up budget
+        som.succeed("systemctl stop hycanvas-ai.service", f"rm {SPEND}", "systemctl start hycanvas-ai.service")
+        som.wait_for_open_port(3373)
+        before = int(som.succeed(count))
         som.succeed("systemctl restart nginx.service", "mkdir -p /tmp/shots")
         som.wait_for_open_port(443)
         try:
@@ -643,6 +665,9 @@ pkgs.testers.runNixOSTest {
                 "${python}/bin/python3 ${./browser-test.py} https://${host} /tmp/shots 2>&1"))
         finally:
             som.copy_from_machine("/tmp/shots")
+        assert int(som.succeed(count)) == before + 2, "one for the deck, one from the chat"
+        made = som.succeed("tail -n2 /tmp/image.jsonl").splitlines()
+        assert "a red touring bicycle" in made[0] and "a lighthouse" in made[1], made
 
     print(som.succeed("systemd-analyze security hycanvas.service hycanvas-postgres.service --no-pager | tail -3"))
     print(som.succeed("journalctl -u hycanvas -o cat | grep -E '\"level\":\"(WARN|ERROR)\"' | tail -20 || true"))

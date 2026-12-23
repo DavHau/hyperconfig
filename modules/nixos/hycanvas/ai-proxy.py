@@ -88,6 +88,18 @@ IMAGE_MAX_PROMPT = 16000  # characters; input is billed too
 IMAGE_MAX_RESPONSE = 25 * 1024 * 1024  # HyCanvas' own limit
 
 
+# A 16:9 deck has room for a photo only on some page forms, never on cover,
+# section and closing, which HyCanvas' prompt for the outline does not say: most
+# decks came out without one. The sentence names the two safest forms (there are
+# a few more); the marker is that prompt's own sentence on photos.
+OUTLINE_MARKER = "a page with an 'image' of treatment 'photo' gets a photograph instead"
+OUTLINE_PHOTOS = (
+    "In a deck only two forms show a photo: 'imageCaption', and 'bullets' with at most 3 points. "
+    "Use them for two or three pages of every deck of 4 or more pages (one page in a shorter deck), "
+    "each with an 'image' of treatment 'photo'; an 'image' on any other form is drawn as an illustration."
+)
+
+
 def image_size(size):
     """The app's size class of the same shape: a bigger size costs more."""
     match = re.fullmatch(r"([0-9]{1,5})x([0-9]{1,5})", str(size))
@@ -178,6 +190,9 @@ def transform_messages(raw):
     # could otherwise inject arbitrary upstream headers through the body.
     payload.pop("extra_headers", None)
     payload.pop("extra_query", None)
+    system = payload.get("system")
+    if IMAGE_UPSTREAM and isinstance(system, list) and OUTLINE_MARKER in json.dumps(system):
+        system.append({"type": "text", "text": OUTLINE_PHOTOS})
     bypass.apply_claude_code_bypass(payload, VERSION, context_management=False)
     extra_headers = payload.pop("extra_headers", None)
     extra_query = payload.pop("extra_query", None)

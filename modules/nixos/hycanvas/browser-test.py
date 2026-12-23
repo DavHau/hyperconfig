@@ -2,7 +2,8 @@
 # virtual host, on a desktop and as a phone with touch. A first visit lands
 # in a workspace without a login; a new design opens in the editor and is
 # there after a reload; signing out, or losing the session cookies, leads
-# back to the same workspace; another browser gets another one.
+# back to the same workspace; another browser gets another one. The assistant
+# makes a deck with a generated picture and adds one (test.nix's fake providers).
 import asyncio
 import re
 import sys
@@ -74,10 +75,59 @@ async def visit(browser, name, **device):
     return ctx, page, user, ids[0]
 
 
+async def pictures(page, design):
+    """URLs of the generated pictures in the saved design."""
+    return await page.evaluate("""async id => {
+        const f = await (await fetch(`/api/v1/designs/${id}/file`)).json();
+        return f.pages.flatMap(p => p.children).filter(n => n.type === 'image')
+            .map(n => f.assets.find(a => a.id === n.source.assetId)?.url);
+    }""", design)
+
+
+async def saved_pictures(page, design, count):
+    for _ in range(150):
+        urls = await pictures(page, design)
+        if len(urls) == count:
+            break
+        await page.wait_for_timeout(200)
+    assert len(urls) == count and all(u and "/assets/" in u for u in urls), urls
+
+
+async def assistant(page):
+    """A brief becomes a deck with a picture; the chat adds another one."""
+    await page.goto(BASE + "/new/?kind=presentation")
+    await page.wait_for_url(re.compile(r"/editor.*id="), timeout=90000)
+    design = re.search(r"[?&]id=([^&]+)", page.url).group(1)
+    await page.goto(f"{BASE}/editor/?id={design}&ai=Make+a+deck+on+bicycles")
+    try:
+        generate = page.get_by_role("button", name="Generate with this outline")
+        await expect(generate).to_be_visible(timeout=90000)
+        await expect(page.get_by_text("This provider is text-only")).to_have_count(0)
+        async with page.expect_response(re.compile(r"/ai/image$"), timeout=90000) as made:
+            await generate.click()
+        assert (await made.value).status == 200, await (await made.value).text()
+        await saved_pictures(page, design, 1)
+        await page.screenshot(path=f"{OUT}/deck.png")
+
+        # only this one asks whether the provider can make images
+        chat = page.get_by_placeholder("Ask anything")
+        await expect(chat).to_be_enabled(timeout=30000)
+        await chat.fill("Add a picture of a lighthouse")
+        async with page.expect_response(re.compile(r"/ai/image$"), timeout=90000) as made:
+            await chat.press("Enter")
+        assert (await made.value).status == 200, await (await made.value).text()
+        await saved_pictures(page, design, 2)
+    finally:
+        await page.screenshot(path=f"{OUT}/assistant.png")
+    print("assistant, a deck with pictures: ok")
+
+
 async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(args=["--ignore-certificate-errors", "--no-sandbox"])
         ctx, page, user, design = await visit(browser, "desktop", viewport={"width": 1280, "height": 800})
+
+        await assistant(page)
 
         # "Sign out" ends on the login route, inside the app
         await enter(page, "/dashboard/")
