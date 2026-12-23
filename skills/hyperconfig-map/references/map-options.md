@@ -56,6 +56,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.headwindMdm.agent.package: modules/nixos/headwind-mdm/agent-sign.nix
 - hyper.hermesForges: modules/nixos/hermes-agent-forges.nix
 - hyper.homePrinterHost: modules/nixos/home-printer-host.nix
+- hyper.hycanvas: modules/nixos/hycanvas/default.nix
 - hyper.infraSpace: modules/nixos/infra-space/default.nix
 - hyper.infraSpace.agentTools.browser: modules/nixos/infra-space/agent-tools.nix
 - hyper.infraSpace.dashboard: modules/nixos/infra-space/dashboard.nix
@@ -226,6 +227,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ha-rack-plug-token: machines/som/dave-hermes-ha.nix
 - headwind-mdm: modules/nixos/headwind-mdm/server.nix
 - headwind-mdm-agent: modules/nixos/headwind-mdm/agent-sign.nix
+- hycanvas-secrets: modules/nixos/hycanvas/default.nix, modules/nixos/hycanvas/test.nix
 - inference-api-key: modules/nixos/provider-keys.nix
 - infra-space-brief: modules/nixos/infra-space/default.nix
 - initrd-ssh: modules/nixos/initrd-ssh.nix

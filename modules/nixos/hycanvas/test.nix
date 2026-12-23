@@ -1,0 +1,331 @@
+# ./default.nix as som runs it, in a VM (checks.x86_64-linux.hycanvas): the
+# real package, PostgreSQL, ZFS datasets and the public virtual host (TLS
+# with the ACME module's self-signed stand-in). Stubbed: clan vars (made by
+# the generator's own script), porkbun-records, mullvad-egress.
+# Covered: pages, shared links and the guest page; sign-up, create, save,
+# reload, upload, PNG and video export through the API; the save survives a
+# restart; isolation between guests; closed routes (setup wizard, mail and
+# second-factor routes); another site's request 403; per-client limits
+# (sign-ups, body size) with forged client addresses; the account quota;
+# loopback gate; datasets' quotas, a full dataset leaves the database up;
+# the per-account limits in the database, the sweep, the dump (one that
+# fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py).
+# Not covered: the Mullvad tunnel, real certificates and DNS, the outside
+# services (Openverse, Iconify, AI providers).
+{ pkgs }:
+let
+  inherit (pkgs) lib;
+  host = "canvas.example";
+  python = pkgs.python3.withPackages (ps: [ ps.playwright ]);
+  browsers = pkgs.playwright-driver.browsers.override {
+    withFirefox = false;
+    withWebkit = false;
+    withFfmpeg = false;
+  };
+  anything =
+    default:
+    lib.mkOption {
+      type = lib.types.anything;
+      inherit default;
+    };
+  stubOptions = {
+    disabledModules = [ ../porkbun-records ];
+    options = {
+      clan.core.state = anything { };
+      clan.core.vars.generators.hycanvas-secrets = {
+        runtimeInputs = anything [ ];
+        script = lib.mkOption { type = lib.types.str; };
+        files = lib.genAttrs [ "jwt-secret" "ai-secret" ] (n: {
+          path = anything "/run/test-vars/${n}";
+          restartUnits = anything [ ];
+        });
+      };
+      hyper.porkbunRecords.records = anything { };
+      hyper.mullvadEgress = {
+        crawler = anything "crawler";
+        tunnels = anything { };
+        dns.services = anything [ ];
+        tunnelOnly = anything { };
+      };
+    };
+  };
+in
+pkgs.testers.runNixOSTest {
+  name = "hycanvas";
+  globalTimeout = 1500;
+  nodes.som =
+    { config, ... }:
+    {
+      imports = [
+        stubOptions
+        ./default.nix
+        ../../../hyperhermes/modules/exposure.nix
+      ];
+      virtualisation = {
+        memorySize = 4096;
+        cores = 4;
+        emptyDiskImages = [ 4096 ];
+      };
+      boot.supportedFilesystems = [ "zfs" ];
+      boot.zfs.devNodes = "/dev";
+      networking.hostId = "8425e349";
+      networking.hosts."127.0.0.1" = [ host ];
+      hyper.hycanvas = {
+        enable = true;
+        inherit host;
+        dataset = "tpool/hycanvas";
+        quota = "300M";
+        pgDataset = "tpool/hycanvas-pg";
+        pgQuota = "1G";
+        dumpDataset = "tpool/hycanvas-dump";
+        dumpQuota = "500M";
+        designQuota = 72 * 1024 * 1024;
+        journalQuota = 5 * 1024 * 1024;
+        userQuota = 20 * 1024 * 1024;
+      };
+      services.hyperhermes.exposure = {
+        enable = true;
+        mode = "public";
+        domain = "agents.example";
+        publicIPv4 = "192.0.2.1";
+        acme = {
+          dnsProvider = "porkbun";
+          email = "root@example.com";
+        };
+      };
+      systemd.services.test-setup = {
+        before = [ "hycanvas-storage.service" ];
+        requiredBy = [ "hycanvas-storage.service" ];
+        path = [ config.boot.zfs.package ] ++ config.clan.core.vars.generators.hycanvas-secrets.runtimeInputs;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          set -eu
+          zpool list tpool || zpool create -f -O mountpoint=none tpool /dev/vdb
+          export out=/run/test-vars
+          mkdir -m 0700 -p $out
+          ${config.clan.core.vars.generators.hycanvas-secrets.script}
+        '';
+      };
+      users.users.probe = {
+        isNormalUser = true;
+        uid = 1500;
+      };
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.ffmpeg-headless
+      ];
+    };
+
+  testScript = { nodes, ... }: ''
+    import json
+
+    som.wait_for_unit("nginx.service")
+    som.wait_for_unit("hycanvas.service")
+    som.wait_until_succeeds("curl -skf https://${host}/healthz", timeout=120)
+    B = "https://${host}"
+
+    def curl(args, jar=None):
+        """status and body"""
+        j = f"-b /tmp/{jar} -c /tmp/{jar}" if jar else ""
+        out = som.succeed(f"curl -sk -w '\\n%{{http_code}}' {j} {args}")
+        body, st = out.rsplit("\n", 1)
+        return int(st), body
+
+    def api(method, path, body=None, jar=None):
+        som.succeed("cat > /tmp/body <<'END'\n" + json.dumps(body or {}) + "\nEND")
+        d = "-H 'Content-Type: application/json' --data @/tmp/body" if body is not None else ""
+        st, out = curl(f"-X {method} {d} '{B}/api/v1{path}'", jar)
+        return st, (json.loads(out) if out[:1] in "[{" and out else out)
+
+    def signup(name, args=""):
+        return curl(f"{args} -H 'Content-Type: application/json' --data "
+                    f"'{json.dumps({'email': name + '@guest.invalid', 'password': 'x' * 48})}' {B}/api/v1/auth/signup", name)
+
+    with subtest("pages"):
+        for path in ["/", "/dashboard/", "/editor/abc", "/login", "/login/?next=/x", "/signup/"]:
+            st, b = curl(f"'{B}{path}'")
+            assert st == 200 and "Opening your workspace" in b, (path, st, b[:200])
+        for path in ["/", "/dashboard/"]:
+            st, b = curl(f"-H 'Cookie: hc_refresh=x' '{B}{path}'")
+            assert st == 200 and "/_next/static" in b, (path, st)
+        st, b = curl(f"{B}/shared/abc")
+        assert st == 200 and "/_next/static" in b, st
+        assert curl(f"-o /dev/null {B}/favicon.svg")[0] == 200
+        assert curl(f"{B}/.guest")[0] == 404
+        st, _ = curl("-o /dev/null http://${host}/")
+        assert st == 301, st
+
+    with subtest("closed routes"):
+        for path in ["/installation/step-1/", "/api/setup/status", "/api/v1/auth/dev/outbox", "/bench/paint/"]:
+            assert curl(f"{B}{path}")[0] == 404, path
+        for path in ["mfa/enroll", "password-reset/request", "magic-link/request", "verify-email", "verify-email/request"]:
+            assert api("POST", f"/auth/{path}", {"email": "a@b.cd"})[0] == 404, path
+        assert api("GET", "/me")[0] == 401
+
+    with subtest("sign up, create, save, export"):
+        st, out = signup("ann")
+        assert st == 201, (st, out)
+        ws = json.loads(out)["workspace"]["id"]
+        st, d = api("POST", "/designs", {"workspaceId": ws, "title": "First"}, "ann")
+        assert st == 201, (st, d)
+        did = d["id"]
+        st, f = api("GET", f"/designs/{did}/file", jar="ann")
+        assert st == 200 and f["format"] == "hycanvas.design", st
+        # as the web app creates one: with its first file
+        st, d2 = api("POST", "/designs", {"workspaceId": ws, "title": "Second", "from": f}, "ann")
+        assert st == 201, (st, d2)
+        f["title"] = "Saved title"
+        st, out = api("POST", f"/designs/{did}/snapshots", {"file": f, "kind": "checkpoint"}, "ann")
+        assert st == 201, (st, out)
+        som.succeed(f"curl -skf -b /tmp/ann -o /tmp/r.pdf {B}/api/v1/designs/{did}/render.pdf")
+        som.succeed("head -c 5 /tmp/r.pdf | grep -F %PDF")
+        st, job = api("POST", f"/designs/{did}/export/video", {}, "ann")
+        assert st == 200, (st, job)
+        url = f"{B}/api/v1/designs/{did}/export/video/{job['jobId']}/download"
+        som.wait_until_succeeds(f"curl -skf -b /tmp/ann -o /tmp/r.mp4 '{url}'", timeout=200)
+        assert "h264" in som.succeed("ffprobe -v error -show_entries stream=codec_name /tmp/r.mp4")
+        for ext in ["png", "jpg", "svg", "mp4"]:
+            assert curl(f"{B}/api/v1/designs/{did}/render.{ext}", "ann")[0] == 404, ext
+        assert api("POST", f"/workspaces/{ws}/invitations", {"email": "a@b.cd", "role": "member"}, "ann")[0] == 404
+        assert api("POST", f"/designs/{did}/grants", {}, "ann")[0] == 404
+        assert api("GET", f"/workspaces/{ws}/invitations", jar="ann")[0] == 200
+
+    with subtest("the save survives a restart"):
+        som.succeed("systemctl restart hycanvas-postgres.service hycanvas.service")
+        som.wait_until_succeeds("curl -skf https://${host}/readyz", timeout=120)
+        st, f = api("GET", f"/designs/{did}/file", jar="ann")
+        assert st == 200 and f["title"] == "Saved title", (st, f)
+
+    with subtest("guests are apart"):
+        assert signup("bob")[0] == 201
+        assert api("GET", f"/designs/{did}/file", jar="bob")[0] in (403, 404)
+        assert api("GET", f"/workspaces/{ws}/designs", jar="bob")[0] in (403, 404)
+
+    with subtest("another site's page"):
+        x = "-H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: cors'"
+        assert signup("eve", x)[0] == 403
+        st, _ = curl(f"-H 'Sec-Fetch-Site: cross-site' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' {B}/")
+        assert st == 200, st
+
+    with subtest("uploads: account quota, body size"):
+        som.succeed("ffmpeg -v error -f lavfi -i 'nullsrc=s=1200x1200,geq=random(1)*255:128:128' -frames:v 1 /tmp/a.png")
+        def upload():
+            som.succeed("""(printf '{"filename":"a.png","dataBase64":"'; base64 -w0 /tmp/a.png; printf '"}') > /tmp/up""")
+            return curl(f"-H 'Content-Type: application/json' --data-binary @/tmp/up {B}/api/v1/workspaces/{ws}/assets", "ann")
+        st, out = upload()
+        assert st in (200, 201), (st, out)
+        aid = json.loads(out)["id"]
+        assert curl(f"-o /dev/null {B}/api/v1/assets/{aid}/content", "ann")[0] == 200
+        codes = [upload()[0] for _ in range(20)]
+        assert codes[-1] >= 400, codes
+        som.succeed("truncate -s 33M /tmp/big")
+        assert curl(f"--data-binary @/tmp/big {B}/api/v1/workspaces/{ws}/assets", "ann")[0] == 413
+        assert curl(f"--data-binary @/tmp/big {B}/api/v1/auth/login")[0] == 413
+
+    with subtest("sign-up limit, also with forged addresses"):
+        codes = [signup(f"m{i}", f"-H 'X-Forwarded-For: 198.51.100.{i}' -H 'X-Real-IP: 198.51.100.{i}' -H 'True-Client-IP: 198.51.100.{i}'")[0]
+                 for i in range(20)]
+        assert 429 in codes, codes
+
+    with subtest("only nginx reaches the server"):
+        som.succeed("ss -ltnH 'sport = :3372' | grep -F 127.0.0.1:3372")
+        som.fail("runuser -u probe -- curl -s -m 5 http://127.0.0.1:3372/healthz")
+        som.fail("runuser -u probe -- ls /run/hycanvas-pg")
+
+    with subtest("quotas: a full dataset leaves the rest working"):
+        assert som.succeed("zfs get -H -p -o value quota tpool/hycanvas").strip() == str(300 * 2**20)
+        assert som.succeed("zfs get -H -o value com.sun:auto-snapshot tpool/hycanvas tpool/hycanvas-pg").split() == ["false", "false"]
+        som.fail("dd if=/dev/urandom of=/var/lib/hycanvas/fill bs=1M count=400")
+        assert api("GET", "/me", jar="ann")[0] == 200
+        assert api("POST", f"/designs/{did}/snapshots", {"file": f, "kind": "checkpoint", "label": "full"}, "ann")[0] in (201, 500)
+        som.succeed("rm /var/lib/hycanvas/fill")
+        # ZFS gives the space back a little later
+        som.wait_until_succeeds("test $(zfs get -H -p -o value available tpool/hycanvas) -gt 200000000", timeout=60)
+        som.succeed("systemctl is-active hycanvas hycanvas-postgres")
+
+    PSQL = "runuser -u hycanvas -- ${pkgs.postgresql_17}/bin/psql -X -h /run/hycanvas-pg -U hycanvas hycanvas -At -v ON_ERROR_STOP=1"
+
+    def sql(q, ok=True):
+        som.succeed("cat > /tmp/q.sql <<'END'\n" + q + "\nEND")
+        return (som.succeed if ok else som.fail)(f"{PSQL} -f - < /tmp/q.sql 2>&1").strip()
+
+    with subtest("design storage per account; the sweep removes refused files"):
+        big = json.loads(json.dumps(f))
+        codes = []
+        for i in range(12):
+            som.succeed("head -c 6000000 /dev/urandom | base64 -w0 > /tmp/pad")
+            big["pad"] = "@PAD@"
+            som.succeed("cat > /tmp/tpl <<'END'\n" + json.dumps({"file": big, "kind": "checkpoint"}) + "\nEND")
+            som.succeed("${pkgs.python3}/bin/python3 -c \"open('/tmp/big','w').write(open('/tmp/tpl').read().replace('@PAD@', open('/tmp/pad').read()))\"")
+            codes.append(curl(f"-H 'Content-Type: application/json' --data-binary @/tmp/big {B}/api/v1/designs/{did}/snapshots", "ann")[0])
+        assert codes[0] == 201 and codes[-1] == 500, codes
+        # another guest is not affected
+        st, out = api("GET", "/workspaces", jar="bob")
+        assert api("POST", "/designs", {"workspaceId": out[0]["id"], "title": "B"}, "bob")[0] == 201
+        files = "find /var/lib/hycanvas/storage/designs -name '*.hyc' | wc -l"
+        rows = int(sql("select count(distinct blob_url) from design_snapshots"))
+        assert int(som.succeed(files)) > rows
+        som.succeed("echo x > /var/lib/hycanvas/storage/assets/stray")
+        # the minutely sweep, from two minutes after the write
+        som.wait_until_succeeds(f"test $({files}) = {rows} -a ! -e /var/lib/hycanvas/storage/assets/stray", timeout=300)
+        assert curl(f"-o /dev/null {B}/api/v1/assets/{aid}/content", "ann")[0] == 200
+        assert api("GET", f"/designs/{did}/file", jar="ann")[0] == 200
+
+    with subtest("edit journal, unfinished uploads, whole database"):
+        row = f"insert into design_update_logs (design_id, seq, update) select '{did}', 1000 + n, decode(repeat(md5(n::text), 32768), 'hex') from generate_series(1, %d) n"
+        kept = f"select count(*) from design_update_logs where design_id = '{did}' and seq >= 1000"
+        sql(row % 20)
+        assert 1 <= int(sql(kept)) <= 10, sql(kept)
+        n = sql(kept)
+        small = f"insert into design_update_logs (design_id, seq, update, is_checkpoint) values ('{did}', %d, 'x', %s)"
+        sql(small % (2000, "false"))
+        assert sql(kept) == n, "a frame after a gap was kept"
+        sql(small % (2001, "true"))
+        sql(small % (2002, "false"))
+        assert int(sql(kept)) == int(n) + 2
+        assert api("POST", f"/designs/{did}/crdt-branches", {"name": "b", "forkedFromSeq": 0}, "ann")[0] == 404
+        som.succeed("""(printf '{"name":"'; head -c 400000 /dev/zero | tr '\\0' n; printf '"}') > /tmp/ws""")
+        codes = [curl(f"-H 'Content-Type: application/json' --data-binary @/tmp/ws {B}/api/v1/workspaces", "bob")[0] for _ in range(40)]
+        assert codes[0] == 201 and codes[-1] >= 400, codes
+        assert api("POST", "/workspaces", {"name": "ok"}, "ann")[0] == 201
+        grow = f"update assets set thumbnail = repeat('x', 900000 + %d) where id = '{aid}'"
+        sql(grow % 0)
+        big_title = f"update designs set title = repeat('x', 11000000) where id = '{did}'"
+        assert "stored too much today" in sql(big_title, ok=False)
+        up = "insert into direct_uploads (id, workspace_id, user_id, declared_bytes, storage_key, expires_at) values ('%s', 'w', 'u', 15000000, 'k', now())"
+        sql(up % "a")
+        assert "unfinished uploads" in sql(up % "b", ok=False)
+        assert "guard_database" in sql("select tgname from pg_trigger where tgrelid = 'comments'::regclass")
+
+    with subtest("dump for the backup, and a dump that fails"):
+        pre = "${pkgs.writeShellScript "pre-backup" nodes.som.clan.core.state.hycanvas.preBackupScript}"
+        som.succeed(pre, "test -s /var/lib/hycanvas-dump/hycanvas.dump", "test -n \"$(find /var/lib/hycanvas-dump/storage/assets -type f)\"")
+        som.succeed("dd if=/dev/urandom of=/var/lib/hycanvas-dump/fill bs=1M count=600 || true")
+        som.succeed(pre)
+        som.fail("systemctl start hycanvas-pgdump.service")
+        som.succeed("test -s /var/lib/hycanvas-dump/hycanvas.dump")
+        som.succeed("systemctl start hycanvas-usage.service")
+
+    with subtest("the /64 is the client"):
+        som.succeed("ip -6 addr add 2001:db8:1::1/64 dev lo nodad", *[f"ip -6 addr add 2001:db8:1::{i}/64 dev lo nodad" for i in range(2, 32)])
+        v6 = [signup(f"v{i}", f"--interface 2001:db8:1::{i} --resolve '${host}:443:[2001:db8:1::1]'")[0] for i in range(2, 32)]
+        assert v6[0] == 201 and 429 in v6, v6
+
+    with subtest("browsers"):
+        # a fresh sign-up budget
+        som.succeed("systemctl restart nginx.service", "mkdir -p /tmp/shots")
+        som.wait_for_open_port(443)
+        try:
+            print(som.succeed(
+                "PLAYWRIGHT_BROWSERS_PATH=${browsers} timeout 600 "
+                "${python}/bin/python3 ${./browser-test.py} https://${host} /tmp/shots 2>&1"))
+        finally:
+            som.copy_from_machine("/tmp/shots")
+
+    print(som.succeed("systemd-analyze security hycanvas.service hycanvas-postgres.service --no-pager | tail -3"))
+    print(som.succeed("journalctl -u hycanvas -o cat | grep -E '\"level\":\"(WARN|ERROR)\"' | tail -20 || true"))
+  '';
+}

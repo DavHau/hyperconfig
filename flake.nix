@@ -351,6 +351,11 @@
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
             agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
           };
+          # som's public design editor: guest accounts without a login, save,
+          # export, limits, quotas; desktop and phone browser.
+          hycanvas = import ./modules/nixos/hycanvas/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          };
           # som's residential proxy gateway (Evomi) behind Mullvad.
           residential-proxy = import ./modules/nixos/residential-proxy/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

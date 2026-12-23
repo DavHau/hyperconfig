@@ -17,6 +17,18 @@
       "reason": "web-ui rebuilt from the commit the pinned self-hosted image carries (pin webtor) with the add-on resolve patch: it moves only with that image (default.nix asserts the image digest is web-ui.nix's forImage; set rev, hash, vendorHash and forImage to the new image's web-ui commit, or drop the patch once upstream has the fix)"
     },
     {
+      "id": "hycanvas",
+      "file": "pkgs/hycanvas/default.nix",
+      "follow": true,
+      "version": "^  version = \"(?P<v>[^\"]+)\";",
+      "upstream": {"type": "github-tag", "repo": "hyscaler/HyCanvas", "tag": "^v(?P<v>\\d+\\.\\d+\\.\\d+)$"},
+      "fetch": {"type": "github", "repo": "hyscaler/HyCanvas", "ref": "v{v}"},
+      "hash": "tag = \"v\\$\\{version\\}\";\\n\\s*hash = \"(?P<h>[^\"]+)\";",
+      "derived": ["npmDepsHash = \"(?P<h>[^\"]+)\";", "vendorHash = \"(?P<h>[^\"]+)\";"],
+      "checks": ["checks.x86_64-linux.hycanvas"],
+      "recipe": "a public service without a login: read the release notes for new env variables, setup or auth routes (modules/nixos/hycanvas/front.nix closes some) and for new page routes (its session-less page list); the build's Google font request must still match pkgs/hycanvas/google-font-responses.js."
+    },
+    {
       "id": "headwind-mdm-server",
       "file": "modules/nixos/headwind-mdm/server.nix",
       "follow": false,

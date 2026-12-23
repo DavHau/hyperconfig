@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="robots" content="noindex">
+<title>Canvas</title>
+<style>
+  :root { --bg: #16131a; --fg: #ece8f0; --dim: #a79fb0; }
+  @media (prefers-color-scheme: light) { :root { --bg: #faf8fb; --fg: #221c28; --dim: #6a6272; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 26rem; padding: 1.5rem; text-align: center; }
+  small, a { color: var(--dim); }
+  button { font: inherit; padding: .7rem 1.4rem; border-radius: .6rem; border: 1px solid var(--dim); background: none; color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <p id="msg">Opening your workspace&hellip;</p>
+  <p id="again" hidden><button type="button" onclick="location.reload()">Try again</button></p>
+  <noscript><p>This design editor needs JavaScript.</p></noscript>
+  <small>Powered by <a href="https://github.com/hyscaler/HyCanvas">HyCanvas</a> (AGPL-3.0)</small>
+</main>
+<script>
+// No login here: every browser gets its own random guest account on its
+// first visit (./default.nix). Its credentials stay in this browser and
+// open the same workspace again once the session cookie has expired.
+(async () => {
+  const KEY = "guest.account", TRIES = "guest.tries";
+  const post = (path, body) => fetch("/api/v1/auth/" + path, {
+    method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const hex = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const load = (s, k) => { try { return JSON.parse(s().getItem(k)); } catch { return null; } };
+  const save = (s, k, v) => { try { s().setItem(k, JSON.stringify(v)); } catch { /* storage off */ } };
+  const local = () => window.localStorage, session = () => window.sessionStorage;
+  const fail = (text) => {
+    document.getElementById("msg").textContent = text;
+    document.getElementById("again").hidden = false;
+  };
+
+  async function enter() {
+    const known = load(local, KEY);
+    if (known) {
+      const r = await post("login", { email: known.email, password: known.password });
+      if (r.ok) return;
+      // Only "no such account" makes a new one; never on a server error,
+      // which would drop the way back to the old workspace.
+      if (r.status !== 401) throw r;
+    }
+    // Saved before the request: a tab closed meanwhile loses nothing, the
+    // next visit signs in with it or, if it never arrived, signs it up.
+    const fresh = known || { email: "guest-" + hex(12) + "@guest.invalid", password: hex(24) };
+    save(local, KEY, fresh);
+    const r = await post("signup", { ...fresh, name: "Guest" });
+    if (!r.ok) throw r;
+  }
+
+  // This page answers any app page opened without a session; a browser that
+  // drops our cookies would come back here forever.
+  const now = Date.now();
+  const tries = (load(session, TRIES) || []).filter((t) => now - t < 30000);
+  if (tries.length >= 3) {
+    save(session, TRIES, []);
+    return fail("Your browser does not keep this site's cookies, which the editor needs.");
+  }
+  save(session, TRIES, [...tries, now]);
+
+  try {
+    // one account even when several tabs open at once
+    if (navigator.locks) await navigator.locks.request("guest", enter); else await enter();
+  } catch (e) {
+    return fail(e && e.status === 429
+      ? "Too many new visitors right now. Please try again in a minute."
+      : "The editor is not reachable right now.");
+  }
+  if (!/^\/(login|signup)\/?$/.test(location.pathname)) return location.reload();
+  let to = "/dashboard/";
+  try {
+    const u = new URL(new URLSearchParams(location.search).get("next") || to, location.origin);
+    if (u.origin === location.origin && !/^\/(login|signup)\/?$/.test(u.pathname)) to = u.pathname + u.search + u.hash;
+  } catch { /* keep the dashboard */ }
+  location.replace(location.origin + to);
+})();
+</script>
+</body>
+</html>

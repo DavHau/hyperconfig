@@ -83,7 +83,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/llama-swap-qwen36-amy.nix — Qwen3.6-35B-A3B (unsloth dynamic quants, MTP variant) for llama-swap, tuned for amy: <- amy
 - modules/nixos/llama-swap.nix — Extra llama-swap config for hyperconfig machines. <- amy
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
-- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/nuvio-addon/default.nix, m/ollama.nix, m/subtitle-ai/default.nix, +2
+- modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/hycanvas/default.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/nuvio-addon/default.nix, m/ollama.nix, +3
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
 - modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/telegram-send/default.nix, m/voice-sophon/default.nix
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
@@ -281,6 +281,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
+- modules/nixos/hycanvas/browser-test.py — ./test.nix's browser part: <- m/hycanvas/test.nix
+- modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix
+- modules/nixos/hycanvas/front.nix — nginx of ./default.nix: the public virtual host of the design editor. <- m/hycanvas/default.nix
+- modules/nixos/hycanvas/test.nix — ./default.nix as som runs it, in a VM (checks.x86_64-linux.hycanvas): <- flake.nix
 - modules/nixos/infra-space/age-recipients.nix — The clan vars' age recipients (vars.settings.recipients.default in ../../flake-parts/nixosConfigurations.nix): <- modules/flake-parts/nixosConfigurations.nix, m/infra-space/default.nix, m/infra-space/guest.nix, m/spaces/agave-fleet-deploy.nix, m/spaces/agave-fleet.nix, m/spaces/default.nix
 - modules/nixos/infra-space/agent-job-follow.sh — <job>-follow <session-id> <log>: <- m/infra-space/agent-job.nix, m/infra-space/nixpkgs-bump.nix
 - modules/nixos/infra-space/agent-job-interrupted.sh — <job>-interrupted: was this agent job's last run (./agent-job.nix) cut off by a container restart or reboot, and which… <- m/infra-space/agent-job-resume-test.nix, m/infra-space/agent-job.nix
@@ -369,7 +373,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/monitoring-teamclaude/test_ledger.py — - <- m/monitoring-teamclaude/test.nix
 - modules/nixos/monitoring-teamclaude/test_oauth_rules.py — - <- m/monitoring-teamclaude/test.nix
 - modules/nixos/monitoring-teamclaude/test_upstream_rule.py — - <- m/monitoring-teamclaude/test.nix
-- modules/nixos/mullvad-egress/default.nix — Mullvad egress for hyper.mullvadEgress.users (mechanism in ./egress.nix, their DNS in ./dns.nix), exiting in Singapore. <- som, m/bitmagnet/default.nix, m/dubbing/default.nix, m/nuvio-addon/default.nix, m/tribler/default.nix, m/webtor/default.nix
+- modules/nixos/mullvad-egress/default.nix — Mullvad egress for hyper.mullvadEgress.users (mechanism in ./egress.nix, their DNS in ./dns.nix), exiting in Singapore. <- som, m/bitmagnet/default.nix, m/dubbing/default.nix, m/hycanvas/default.nix, m/nuvio-addon/default.nix, m/tribler/default.nix, m/webtor/default.nix
 - modules/nixos/mullvad-egress/dns.nix — DNS of the tunneled users (./egress.nix) through the tunnel too, so the names they look up do not reach the host's reso… <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/egress.nix, m/mullvad-egress/portforward-test.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
 - modules/nixos/mullvad-egress/egress.nix — Selected users reach the internet only through a Mullvad WireGuard tunnel; <- m/infra-space/agent-tools-test.nix, m/mullvad-egress/default.nix, m/mullvad-egress/portforward-test.nix, m/mullvad-egress/test.nix, m/residential-proxy/test.nix
 - modules/nixos/mullvad-egress/failover-test.nix — ./failover.sh's decisions without a VM: <- flake.nix
@@ -426,7 +430,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix
-- modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, machines/nas/slot-web.nix, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
+- modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, machines/nas/slot-web.nix, m/hycanvas/default.nix, m/hycanvas/test.nix, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
 - modules/nixos/porkbun-records/ipv6-on-link.py — ipv6-on-link <interface> <suffix> [expected-prefix] <- m/porkbun-records/default.nix
 - modules/nixos/porkbun-records/stub.py — A stand-in for porkbun's JSON API v3, for the VM tests: <- m/porkbun-records/test.nix
 - modules/nixos/porkbun-records/sync.sh — porkbun-records-sync [--dry-run] <config.json> <- m/porkbun-records/default.nix
@@ -702,7 +706,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
-- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/jackett/test.nix, m/nuvio-addon/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, m/webtor/test.nix
+- hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/hycanvas/test.nix, m/jackett/test.nix, m/nuvio-addon/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1
 - hyperhermes/modules/ssh-keepalive.nix — The ssh client's keepalive default, a last `Host *` block in /etc/ssh/ssh_config (nixosModules.ssh-keepalive) with Serv… <- hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/slot/default.nix, modules/flake-parts/nixosConfigurations.nix, m/dave-desktop/isolated-apps.nix, m/spaces/guest-base.nix
 - hyperhermes/modules/sso.nix — Who may sign in to which agent's web surfaces.
 - hyperhermes/modules/teamclaude.nix — Route an agent's Anthropic provider through a TeamClaude gateway (github.com/KarpelesLab/teamclaude) instead of a Claud…

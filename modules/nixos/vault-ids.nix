@@ -116,7 +116,8 @@
 # 1235 agave-fleet and 1236 agave-fleet-ssh (the agave-fleet space's user
 # and sshd forwarder, as 1205/1206 above; not vault principals; inside its
 # guest Agave's t-infra/t-infra-tun are 59000/59001, guest ids only,
-# ./spaces/agave-fleet.nix).
+# ./spaces/agave-fleet.nix). 1237 hycanvas (uid and gid; som's public
+# design editor and its PostgreSQL, hycanvas/; not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,
