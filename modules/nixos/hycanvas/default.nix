@@ -442,7 +442,7 @@ in
         ${psql} -At -c 'SELECT blob_url FROM design_snapshots UNION SELECT storage_key FROM assets
           UNION SELECT storage_key FROM direct_uploads' | sort > /tmp/used
         comm -23 /tmp/files /tmp/used | while IFS= read -r f; do
-          find "$f" -cmin +2 -delete
+          find "$f" -cmin +2 -delete || [ ! -e "$f" ]
         done
         find designs assets -mindepth 1 -type d -empty -mmin +10 -delete
         size=$(${psql} -At -c 'SELECT pg_database_size(current_database())')

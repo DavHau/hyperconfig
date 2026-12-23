@@ -14,18 +14,21 @@ BEGIN
 END $$;
 
 -- Everything else an account writes (comments, AI chats, brand kits, names):
--- @dailyRows@ bytes a day, counted here, and what rows grow by when changed.
+-- @dailyRows@ bytes a day, counted here, and every changed value over 1000 bytes: a
+-- rewrite costs space even at the same length.
 CREATE SCHEMA IF NOT EXISTS guard;
 CREATE TABLE IF NOT EXISTS guard.spent (
   owner uuid, day date, bytes bigint NOT NULL, PRIMARY KEY (owner, day));
 
+-- BEFORE triggers: a row refused after it was written would still take space.
 CREATE OR REPLACE FUNCTION guard_rows() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE r jsonb := to_jsonb(NEW); who uuid; total bigint; n int := octet_length(to_jsonb(NEW)::text);
+DECLARE r jsonb := to_jsonb(NEW); o jsonb := to_jsonb(OLD); who uuid; total bigint; n int := octet_length(to_jsonb(NEW)::text);
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    n := n - octet_length(to_jsonb(OLD)::text);
-    IF n <= 0 THEN RETURN NULL; END IF;
-    IF n > 1000 AND pg_database_size(current_database()) > @databaseLimit@ THEN
+    SELECT coalesce(sum(octet_length(c.value)), 0) INTO n FROM jsonb_each_text(r) c
+      WHERE c.value IS DISTINCT FROM o->>c.key;
+    IF n <= 1000 THEN RETURN NEW; END IF;
+    IF pg_database_size(current_database()) > @databaseLimit@ THEN
       RAISE EXCEPTION 'guard: database is full';
     END IF;
   END IF;
@@ -39,14 +42,14 @@ BEGIN
       WHERE k.id::text = r->>'brand_kit_id'),
     (r->>'user_id')::uuid, (r->>'owner_id')::uuid,
     CASE WHEN TG_TABLE_NAME = 'users' THEN (r->>'id')::uuid END);
-  IF who IS NULL THEN RETURN NULL; END IF;
+  IF who IS NULL THEN RETURN NEW; END IF;
   INSERT INTO guard.spent AS s VALUES (who, current_date, n)
     ON CONFLICT (owner, day) DO UPDATE SET bytes = s.bytes + excluded.bytes
     RETURNING bytes INTO total;
   IF total > @dailyRows@ THEN
     RAISE EXCEPTION 'guard: this account stored too much today';
   END IF;
-  RETURN NULL;
+  RETURN NEW;
 END $$;
 
 DO $$
@@ -59,11 +62,11 @@ BEGIN
     -- the others have limits of their own below
     IF t NOT IN ('users', 'designs', 'design_snapshots', 'design_versions',
         'design_update_logs', 'templates', 'assets', 'direct_uploads') THEN
-      EXECUTE format('CREATE OR REPLACE TRIGGER guard_rows AFTER INSERT ON %I
+      EXECUTE format('CREATE OR REPLACE TRIGGER guard_rows BEFORE INSERT ON %I
         FOR EACH ROW EXECUTE FUNCTION guard_rows()', t);
     END IF;
     IF t NOT IN ('design_snapshots', 'design_update_logs', 'direct_uploads') THEN
-      EXECUTE format('CREATE OR REPLACE TRIGGER guard_growth AFTER UPDATE ON %I
+      EXECUTE format('CREATE OR REPLACE TRIGGER guard_growth BEFORE UPDATE ON %I
         FOR EACH ROW EXECUTE FUNCTION guard_rows()', t);
     END IF;
   END LOOP;
@@ -85,7 +88,6 @@ BEGIN
   IF guard_design_bytes(NEW.workspace_id) > @designQuota@ - 33554432 THEN
     RAISE EXCEPTION 'guard: design storage of this account is full';
   END IF;
-  NEW.title := left(NEW.title, 1000);
   RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER guard_design BEFORE INSERT ON designs
@@ -101,6 +103,15 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER guard_snapshot BEFORE INSERT ON design_snapshots
   FOR EACH ROW EXECUTE FUNCTION guard_snapshot();
+
+CREATE OR REPLACE FUNCTION guard_design_text() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.title := left(NEW.title, 1000);
+  NEW.doc_kind := left(NEW.doc_kind, 100);
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER guard_design_text BEFORE INSERT OR UPDATE OF title, doc_kind ON designs
+  FOR EACH ROW EXECUTE FUNCTION guard_design_text();
 
 CREATE OR REPLACE FUNCTION guard_version() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

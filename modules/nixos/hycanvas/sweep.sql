@@ -24,6 +24,7 @@ WHERE u.email LIKE 'guest-%@guest.invalid'
   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.owner_id = u.id AND (
     EXISTS (SELECT 1 FROM designs d WHERE d.workspace_id = w.id)
     OR EXISTS (SELECT 1 FROM assets a WHERE a.workspace_id = w.id)
+    OR EXISTS (SELECT 1 FROM brand_kits k WHERE k.workspace_id = w.id)
     OR EXISTS (SELECT 1 FROM templates t WHERE t.workspace_id = w.id)
     OR EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = w.id AND m.user_id <> u.id)))
 LIMIT 5000;

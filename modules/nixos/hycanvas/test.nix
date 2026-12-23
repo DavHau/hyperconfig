@@ -357,8 +357,23 @@ pkgs.testers.runNixOSTest {
         assert api("POST", "/workspaces", {"name": "ok"}, "ann")[0] == 201
         grow = f"update assets set thumbnail = repeat('x', 900000 + %d) where id = '{aid}'"
         sql(grow % 0)
-        big_title = f"update designs set title = repeat('x', 11000000) where id = '{did}'"
-        assert "stored too much today" in sql(big_title, ok=False)
+        # a rename: cut; other values: every rewrite counts, also at one length
+        title = f"update designs set title = repeat('x', 500000) where id = '{did}' returning length(title)"
+        assert sql(title).startswith("1000")
+        name = "update workspaces set name = repeat('%s', 4000000) where id = '" + ws + "'"
+        sql(name % "a")
+        sql(name % "b")
+        assert "stored too much today" in sql(name % "c", ok=False)
+        # refused before anything is written: random text, which can't be compressed
+        rnd = ("update workspaces set name = (select string_agg(md5(random()::text), ${"''"}) from generate_series(1, 100000)) "
+               f"where id = '{ws}'")
+        size = lambda: int(sql("select pg_database_size(current_database())"))
+        before = size()
+        for _ in range(5):
+            assert "stored too much today" in sql(rnd, ok=False)
+        assert size() - before < 1000000, (before, size())
+        sql("delete from guard.spent")
+        sql(f"update workspaces set name = 'ok' where id = '{ws}'")
         up = "insert into direct_uploads (id, workspace_id, user_id, declared_bytes, storage_key, expires_at) values ('%s', 'w', 'u', 15000000, 'k', now())"
         sql(up % "a")
         assert "unfinished uploads" in sql(up % "b", ok=False)
