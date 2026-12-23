@@ -281,6 +281,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/herdr-omp-resume/test_omp_resume.py — - <- m/herdr-omp-resume/package.nix
 - modules/nixos/hermes-agents-backup/default.nix — Nightly off-host backup of som's hermes agents to nas, through the clan `dave-backup` borgbackup instance (som is a cli… <- machines/som/hermes-agents.nix
 - modules/nixos/hermes-agents-backup/state-dump.py — - <- m/hermes-agents-backup/default.nix
+- modules/nixos/hycanvas/ai-default.py — Prints the SQL that stores the instance's AI provider (./default.nix `ai`) for ./guard.sql's ai_default, the key encryp… <- m/hycanvas/default.nix
 - modules/nixos/hycanvas/browser-test.py — ./test.nix's browser part: <- m/hycanvas/test.nix
 - modules/nixos/hycanvas/default.nix — HyCanvas (design editor: posts, slides, whiteboards, docs, video) as a public service without a login: upstream's unmod… <- machines/som/hycanvas.nix, m/hycanvas/test.nix
 - modules/nixos/hycanvas/front.nix — nginx of ./default.nix: the public virtual host of the design editor. <- m/hycanvas/default.nix

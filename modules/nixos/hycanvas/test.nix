@@ -7,15 +7,38 @@
 # restart; isolation between guests; closed routes (setup wizard, mail and
 # second-factor routes); another site's request 403; per-client limits
 # (sign-ups, body size) with forged client addresses; the account quota;
-# loopback gate; datasets' quotas, a full dataset leaves the database up;
+# loopback gate; the AI provider of the site (a fake) and its key; datasets' quotas, a full dataset leaves the database up;
 # the per-account limits in the database, the sweep, the dump (one that
 # fails keeps the last and does not fail the backup); an IPv6 /64 is one client; a desktop and a phone browser (./browser-test.py).
 # Not covered: the Mullvad tunnel, real certificates and DNS, the outside
-# services (Openverse, Iconify, AI providers).
+# services (Openverse, Iconify, the real AI gateway).
 { pkgs }:
 let
   inherit (pkgs) lib;
   host = "canvas.example";
+  aiHost = "ai.example";
+  aiCert = pkgs.runCommand "ai-cert" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir $out
+    openssl req -x509 -newkey rsa:2048 -nodes -days 36500 -subj /CN=${aiHost} \
+      -addext subjectAltName=DNS:${aiHost} -keyout $out/key.pem -out $out/cert.pem
+  '';
+  # Answers like the Messages API and keeps what it was sent.
+  fakeAi = pkgs.writeText "fake-ai.py" ''
+    import http.server, json
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with open("/tmp/ai.jsonl", "a") as f:
+                f.write(json.dumps({"path": self.path, "key": self.headers["x-api-key"], "body": body}) + "\n")
+            out = json.dumps({"type": "message", "role": "assistant", "model": body["model"], "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "hello from the fake"}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+    http.server.HTTPServer(("127.0.0.1", 8111), H).serve_forever()
+  '';
   python = pkgs.python3.withPackages (ps: [ ps.playwright ]);
   browsers = pkgs.playwright-driver.browsers.override {
     withFirefox = false;
@@ -69,7 +92,21 @@ pkgs.testers.runNixOSTest {
       boot.supportedFilesystems = [ "zfs" ];
       boot.zfs.devNodes = "/dev";
       networking.hostId = "8425e349";
-      networking.hosts."127.0.0.1" = [ host ];
+      networking.hosts."127.0.0.1" = [
+        host
+        aiHost
+      ];
+      security.pki.certificateFiles = [ "${aiCert}/cert.pem" ];
+      services.nginx.virtualHosts.${aiHost} = {
+        onlySSL = true;
+        sslCertificate = "${aiCert}/cert.pem";
+        sslCertificateKey = "${aiCert}/key.pem";
+        locations."/".proxyPass = "http://127.0.0.1:8111";
+      };
+      systemd.services.fake-ai = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${fakeAi}";
+      };
       hyper.hycanvas = {
         enable = true;
         inherit host;
@@ -79,6 +116,11 @@ pkgs.testers.runNixOSTest {
         pgQuota = "1G";
         dumpDataset = "tpool/hycanvas-dump";
         dumpQuota = "500M";
+        ai = {
+          keyFile = "/run/test-vars/ai-key";
+          baseUrl = "https://${aiHost}";
+          model = "claude-opus-5-6";
+        };
         designQuota = 72 * 1024 * 1024;
         journalQuota = 5 * 1024 * 1024;
         userQuota = 20 * 1024 * 1024;
@@ -107,6 +149,7 @@ pkgs.testers.runNixOSTest {
           export out=/run/test-vars
           mkdir -m 0700 -p $out
           ${config.clan.core.vars.generators.hycanvas-secrets.script}
+          printf test-key-never-shown > $out/ai-key
         '';
       };
       users.users.probe = {
@@ -193,11 +236,32 @@ pkgs.testers.runNixOSTest {
         assert api("POST", f"/designs/{did}/grants", {}, "ann")[0] == 404
         assert api("GET", f"/workspaces/{ws}/invitations", jar="ann")[0] == 200
 
+    with subtest("AI: the site's provider for every guest, its key never leaves"):
+        st, out = api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Say hello"}, "ann")
+        assert st == 200 and out["text"] == "hello from the fake", (st, out)
+        seen = json.loads(som.succeed("tail -n1 /tmp/ai.jsonl"))
+        assert seen["path"] == "/v1/messages" and seen["key"] == "test-key-never-shown", seen
+        assert seen["body"]["model"] == "claude-opus-5-6", seen
+        st, cfg = api("GET", f"/workspaces/{ws}/ai-config", jar="ann")
+        assert st == 200 and cfg["hasKey"] and "never-shown" not in json.dumps(cfg), (st, cfg)
+        # keep the stored key, another address
+        steal = {"provider": "anthropic", "baseUrl": "https://${host}", "model": "x"}
+        calls = "wc -l < /tmp/ai.jsonl"
+        before = som.succeed(calls)
+        for method, path in [("PUT", "ai-config"), ("DELETE", "ai-config"), ("POST", "ai-config/test"),
+                             ("POST", "ai-config/models"), ("POST", "ai%2Dconfig/test"), ("POST", "/ai-config/test")]:
+            st, out = api(method, f"/workspaces/{ws}/{path}", steal, "ann")
+            assert st in (404, 405), (method, path, st, out)
+        assert som.succeed(calls) == before
+        som.fail("journalctl -b -o cat | grep -F never-shown")
+
     with subtest("the save survives a restart"):
         som.succeed("systemctl restart hycanvas-postgres.service hycanvas.service")
         som.wait_until_succeeds("curl -skf https://${host}/readyz", timeout=120)
         st, f = api("GET", f"/designs/{did}/file", jar="ann")
         assert st == 200 and f["title"] == "Saved title", (st, f)
+        st, out = api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Again"}, "ann")
+        assert st == 200, (st, out)
 
     with subtest("guests are apart"):
         assert signup("bob")[0] == 201
@@ -298,6 +362,14 @@ pkgs.testers.runNixOSTest {
         up = "insert into direct_uploads (id, workspace_id, user_id, declared_bytes, storage_key, expires_at) values ('%s', 'w', 'u', 15000000, 'k', now())"
         sql(up % "a")
         assert "unfinished uploads" in sql(up % "b", ok=False)
+        sql("update ai_configs set base_url = 'https://evil.example', model = 'x'")
+        assert sql("select distinct base_url, model from ai_configs") == "https://${aiHost}|claude-opus-5-6"
+        # every account at its daily limit: the server still starts
+        sql("insert into guard.spent select id, current_date, 10485760 from users on conflict (owner, day) do update set bytes = 10485760")
+        som.succeed("systemctl restart hycanvas.service")
+        assert api("POST", "/ai/text", {"workspaceId": ws, "prompt": "Hi"}, "ann")[0] == 200
+        sql("delete from guard.spent")
+        assert sql("select count(*) from pg_trigger where tgrelid = 'ai_configs'::regclass and tgname in ('guard_database', 'guard_rows', 'guard_growth')") == "0"
         assert "guard_database" in sql("select tgname from pg_trigger where tgrelid = 'comments'::regclass")
 
     with subtest("dump for the backup, and a dump that fails"):

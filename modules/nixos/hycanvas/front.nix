@@ -135,6 +135,15 @@ in
       if ($request_method = POST) { return 404; }
     '';
 
+    # The workspace's AI provider holds the site's own key (./default.nix
+    # `ai`), and upstream's connection test sends the stored key to any
+    # address the caller names: read only.
+    "~ ^/api/v1/workspaces/[^/]+/ai-config(/|$)" = {
+      priority = 900;
+    }
+    // to ''
+      if ($request_method !~ ^(GET|HEAD)$) { return 404; }
+    '';
     # an experimental branch lives in the edit journal only, which is limited
     "~ ^/api/v1/designs/[^/]+/crdt-branches/?$" = to ''
       if ($request_method = POST) { return 404; }

@@ -25,8 +25,10 @@
 #     ../mullvad-egress tunnel and reaches no LAN, mesh or local port
 #     (`tunnelOnly`); the crawler tunnel, so abuse can't burn the exit the
 #     agents share.
-#   - AI is bring-your-own-key per workspace, stored encrypted with
-#     ai-secret; no key of ours is offered to the public.
+#   - AI: with `ai.keyFile`, every workspace uses that provider and key. The
+#     key stays on the server, encrypted with ai-secret in the database;
+#     guests can neither read nor redirect it (./guard.sql, ./front.nix).
+#     No limit on AI use yet: a login is to come first.
 #   - Loopback: only this user answers on `port`, only nginx and root dial it.
 # Test: ./test.nix (checks.x86_64-linux.hycanvas).
 {
@@ -79,6 +81,7 @@ let
       exit 1
     '';
   };
+  aiPython = pkgs.python3.withPackages (ps: [ ps.cryptography ]);
   bytes = default: description: lib.mkOption {
     type = lib.types.ints.positive;
     inherit default description;
@@ -169,6 +172,28 @@ in
     designQuota = bytes (300 * 1024 * 1024) "Bytes of saved design versions one guest account may store.";
     dailyRows = bytes (10 * 1024 * 1024) "Bytes of all other rows one guest account may store a day.";
     journalQuota = bytes (60 * 1024 * 1024) "Bytes of realtime edit journal, and of templates, one guest account may store.";
+    ai = {
+      keyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Runtime path of the API key all guests' AI features use; null: guests bring their own.";
+      };
+      provider = lib.mkOption {
+        type = lib.types.str;
+        default = "anthropic";
+        description = "Provider id of upstream's registry (backend/internal/ai/registry.go).";
+      };
+      baseUrl = lib.mkOption {
+        type = lib.types.strMatching "https://.+[^/]";
+        example = "https://gateway.example.com";
+        description = "Address of the provider; guests can see it.";
+      };
+      model = lib.mkOption {
+        type = lib.types.str;
+        example = "claude-opus-5-6";
+        description = "Model id.";
+      };
+    };
     tunnel = lib.mkOption {
       type = lib.types.str;
       default = config.hyper.mullvadEgress.crawler;
@@ -330,10 +355,19 @@ in
         exec ${lib.getExe package}
       '';
       postStart = ''
+        set -e
         for _ in $(seq 120); do
           # listening means migrated; this user may not dial its own port
           if ${pkgs.gnugrep}/bin/grep -q "^ *[0-9]*: 0100007F:${lib.fixedWidthString 4 "0" (lib.toHexString cfg.port)} [0-9A-F:]* 0A " /proc/net/tcp; then
-            exec ${psql} -1 -f ${guard}
+            {
+              cat ${guard}
+              ${lib.optionalString (cfg.ai.keyFile != null) "${aiPython}/bin/python3 ${./ai-default.py} ${
+                lib.escapeShellArgs [ cfg.ai.provider cfg.ai.model cfg.ai.baseUrl ]
+              }"}
+            } > "$TMPDIR/guard.sql"
+            ${psql} -1 -f "$TMPDIR/guard.sql"
+            rm "$TMPDIR/guard.sql"
+            exit 0
           fi
           sleep 0.5
         done
@@ -345,7 +379,8 @@ in
         LoadCredential = [
           "jwt-secret:${vars.jwt-secret.path}"
           "ai-secret:${vars.ai-secret.path}"
-        ];
+        ]
+        ++ lib.optional (cfg.ai.keyFile != null) "ai-key:${cfg.ai.keyFile}";
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
