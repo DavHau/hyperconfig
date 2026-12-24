@@ -421,7 +421,7 @@ pkgs.testers.runNixOSTest {
             for f, t in [("camoufox-bin", "camoufox"), ("fontconfig", "fontconfig"), ("properties.json", "properties.json")]:
                 machine.succeed(f"runuser -u alice -- ln -s {old}/{t} {cache}/{f}")
             machine.succeed("systemctl start hermes-camofox-alice.service")
-            machine.wait_until_succeeds(run_log + " | grep -q 'browser pre-warmed'", timeout=120)
+            machine.wait_until_succeeds(run_log + " | grep 'browser pre-warmed' >/dev/null", timeout=120)
             h = json.loads(machine.succeed(health))
             assert h.get("ok") and h.get("browserRunning"), h
             assert machine.succeed(tabs + f"-H 'Authorization: Bearer {key}' http://127.0.0.1:${port}/tabs").strip() == "200"
@@ -430,7 +430,7 @@ pkgs.testers.runNixOSTest {
             machine.succeed(f"cmp {cache}/version.json {bundle}/version.json")
             for f in ["camoufox-bin", "fontconfig", "properties.json"]:
                 machine.succeed(f"test -L {cache}/{f} && readlink {cache}/{f} | grep -q '^{bundle.split('/lib/')[0]}/'")
-            machine.fail(run_log + " | grep -q 'Existing cache'")
+            assert "Existing cache" not in machine.succeed(run_log)
             machine.succeed("systemctl stop hermes-camofox-alice.service")
 
     with subtest("a browser that cannot start says why, and its unit fails instead of staying active"):
@@ -476,7 +476,8 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop hermes-camofox-alice.service")
         # Stopping saves the profiles' cookies, owner-only.
         machine.succeed("test \"$(stat -c '%a %U' ${dir}/profiles/*/storage-state.json | sort -u)\" = '600 alice'")
-        machine.fail("journalctl -u hermes-camofox-alice --no-pager | grep -q 'failed to persist'")
+        # Not `machine.fail(... | grep -q ...)`: under pipefail a match can fail the pipe too (SIGPIPE).
+        assert "failed to persist" not in machine.succeed("journalctl -u hermes-camofox-alice --no-pager")
         machine.succeed("systemd-run --uid=bob --unit=squat ${pkgs.python3}/bin/python3 -m http.server ${backend} --bind 127.0.0.1")
         # root may dial any gated port; bob's own dial is rejected too.
         machine.wait_until_succeeds("curl -sf -o /dev/null http://127.0.0.1:${backend}/", timeout=60)
@@ -486,6 +487,8 @@ pkgs.testers.runNixOSTest {
         before = machine.succeed(served).strip()
         machine.fail(f"runuser -u alice -- curl -sf --max-time 30 -H 'Authorization: Bearer {key}' 'http://127.0.0.1:${port}/tabs?userId=a'")
         assert machine.succeed(served).strip() == before
-        machine.wait_until_succeeds("journalctl --no-pager | grep -q 'refusing: backend 127.0.0.1:${backend} is owned by uid 1001'", timeout=60)
+        # grep without -q: the driver runs commands under pipefail, and grep -q leaves at the first match, so
+        # journalctl dies of SIGPIPE (141) on the lines after it and the pipe never succeeds.
+        machine.wait_until_succeeds("journalctl --no-pager -t hermes-tcp-owner-bridge | grep 'refusing: backend 127.0.0.1:${backend} is owned by uid 1001' >/dev/null", timeout=60)
   '';
 }
