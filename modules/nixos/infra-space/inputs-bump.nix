@@ -132,7 +132,13 @@ let
       "cve-watch.service"
     ];
     sharedLock = lock;
-    timeout = "16h";
+    # 16 h cut off two runs that were nearly done (2026-12-21, 2026-12-24: a
+    # hermes minor's patch port alone took 5.7 h). 21 h from Thursday 03:30
+    # (+15 min jitter), when it starts on time (After= may delay it), ends
+    # before Friday's 01:30 nixpkgs bump, and within the 24 h in which
+    # ./agent-job.nix resumes a cut-off run. The run SLO in
+    # ../recurring-tasks/registry.nix follows it.
+    timeout = "21h";
     maxTurns = 3000;
     resumeNote = " Never deploy.";
   };

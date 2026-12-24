@@ -87,7 +87,9 @@ in
   # how long ago a run last landed (or how long it has been held back).
   inputs-bump = infraSpace // {
     unit = "inputs-bump.service";
-    runSlo = d 7 + h 14;
+    # A week, plus its 21 h timeout, plus 1 h for the timer's jitter (not
+    # for a start delayed by After= the nixpkgs bump and cve-watch).
+    runSlo = d 7 + h 21 + h 1;
     result = {
       command = lockAge "home-manager";
       slo = d 21;

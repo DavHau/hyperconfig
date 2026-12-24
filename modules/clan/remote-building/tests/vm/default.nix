@@ -93,8 +93,10 @@
     client1.succeed("mkdir -p /root/.ssh && ssh-keyscan builder1 >> /root/.ssh/known_hosts")
 
     # 3. ssh auth purely from deployed vars
+    # -n: the test shell's stdin is the driver's command channel; an ssh
+    # that reads it can swallow the driver's next line, and the test hangs.
     ssh_key = client1.succeed("awk '{print $3}' /etc/nix/machines").strip()
-    client1.succeed(f"ssh -o BatchMode=yes -i {ssh_key} nixremote@builder1 true")
+    client1.succeed(f"ssh -n -o BatchMode=yes -i {ssh_key} nixremote@builder1 true")
 
     # 4. e2e: dep built LOCALLY first (signed on registration by
     # secret-key-files), then top forced remote — the builder must accept
@@ -131,7 +133,7 @@
 
     # 6. external client: not in the clan, keys from settings.externalClients
     external1.succeed("mkdir -p /root/.ssh && ssh-keyscan builder1 >> /root/.ssh/known_hosts")
-    external1.succeed("ssh -o BatchMode=yes -i /etc/ssh/external1.key nixremote@builder1 true")
+    external1.succeed("ssh -n -o BatchMode=yes -i /etc/ssh/external1.key nixremote@builder1 true")
     external1.succeed(f"nix build --builders ''' --expr '{dep_expr}' --out-link /tmp/dep")
     ext_dep = external1.succeed("readlink -f /tmp/dep").strip()
     assert "external1-test-1:" in external1.succeed(f"nix path-info --sigs {ext_dep}")
