@@ -194,8 +194,12 @@ pkgs.testers.runNixOSTest {
           # certificate), readable by `agave`.
           agave-fleet.guestModules = [
             (
-              { pkgs, ... }:
+              { lib, pkgs, ... }:
               {
+                # clones the secrets store from GitHub: offline it fails, and
+                # with it every switch of the guest
+                systemd.services.agave-fleet-clone-secrets.wantedBy = lib.mkForce [ ];
+                systemd.timers.agave-fleet-clone-secrets.wantedBy = lib.mkForce [ ];
                 services.agave.sslCertificate = "/var/lib/agave-test-cert/cert.pem";
                 services.agave.sslCertificateKey = "/var/lib/agave-test-cert/key.pem";
                 systemd.services.agave-test-cert = {
@@ -297,7 +301,8 @@ pkgs.testers.runNixOSTest {
       clan.core.vars.generators.openrouter-api-key.files.apikey = { };
       environment.etc = {
         "test-vars/infra-space-ssh/id_ed25519" = secret (isKeys + "/infra-space");
-        "test-vars/infra-space-github/id_ed25519" = fake "infra-space-github";
+        # a real key: Agave's tenant derives its public half
+        "test-vars/infra-space-github/id_ed25519" = secret (keys + "/tenant-agave-fleet");
         "test-vars/infra-space-secrets-github/id_ed25519" = fake "infra-space-secrets-github";
         "test-vars/agave-geninf-ro/id_ed25519" = fake "agave-geninf-ro";
         "test-vars/infra-space-hostkey/ssh_host_ed25519_key" = secret (isKeys + "/hostkey-memberA");
@@ -318,6 +323,10 @@ pkgs.testers.runNixOSTest {
         "test-vars/space-agave-fleet-hostkey/ssh_host_ed25519_key" = secret (keys + "/hostkey-agave-fleet");
         "test-vars/space-agave-fleet-teamclaude/key" = fake "agave-fleet-teamclaude";
         "test-vars/space-agave-fleet-tenant-ssh/id_ed25519" = secret (keys + "/tenant-agave-fleet");
+        # a real identity, made in the build: the tenant's clan reads it
+        "test-vars/space-agave-fleet-tenant-age/identity" = secret (
+          pkgs.runCommand "test-tenant-age" { nativeBuildInputs = [ pkgs.age ]; } "age-keygen -pq=false -o $out"
+        );
         "dave-ssh/id_ed25519" = {
           source = keys + "/admin";
           mode = "0400";
@@ -565,7 +574,7 @@ pkgs.testers.runNixOSTest {
           out = space_root(name, "grep -i '^AllowUsers' /etc/ssh/sshd_config").split()
           assert sorted(out[1:]) == ["agave-fleet", "t-infra-tun"], out
           # Agave's keys: root's system credentials only, never the login user's
-          for cred in ("teamclaude-key", "tenant-ssh"):
+          for cred in ("teamclaude-key", "tenant-ssh", "tenant-age", "github", "secrets-github"):
               space_root(name, f"test -s /run/credentials/@system/{cred}")
               space_fails(name, f"cat /run/credentials/@system/{cred}")
               space_root(name, f"test ! -e /run/{name}/secrets/{cred}")
