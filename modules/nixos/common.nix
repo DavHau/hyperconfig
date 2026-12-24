@@ -65,6 +65,13 @@
   # PasswordAuthentication) it would admit a password for every user.
   services.openssh.settings.KbdInteractiveAuthentication = lib.mkDefault false;
 
+  # No Multipath TCP: nothing here uses it, but Go services listen with it
+  # by default, so remote peers reach that kernel code before any login
+  # (CVE-2026-146285 and others, memory exhaustion). Only sockets opened
+  # after the change follow it; Go falls back to plain TCP.
+  # Per network namespace: containers with their own keep the default (on).
+  boot.kernel.sysctl."net.mptcp.enabled" = lib.mkDefault 0;
+
   services.zerotierone.enable = lib.mkDefault true;
   services.zerotierone.joinNetworks = [
     "af415e486f4514ce" # home
