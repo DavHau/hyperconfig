@@ -265,6 +265,7 @@ let
     let
       home = config.users.users.${user}.home;
       rt = ac.runtime user home ucfg;
+      userManager = "user@${toString ucfg.uid}.service";
       inherit (rt) stateDir;
       hermesHome = rt.env.HERMES_HOME;
       workspace = hlib.workspace user;
@@ -597,6 +598,16 @@ let
             "hermes-firewall.service"
             "${venv.unitName}.service"
             "hermes-skills-${user}.service"
+            # Commands and background jobs run in scopes of the owner's
+            # user manager. Started before the gateway (the dashboard
+            # looks for the user bus once, at its start) and, the point,
+            # stopped after it: unordered, a shutdown of the host or the
+            # container stopped both at once. The manager killed the
+            # running commands before hermes knew of the stop, so a turn
+            # read "terminated by signal 15" as the command's own result,
+            # went on and got "Failed to connect to user scope bus" for
+            # the next one, instead of being continued after the boot.
+            userManager
           ];
           # Wants, never Requires or PartOf: rerunning hermes-skills-<agent>
           # after a skill edit must not restart the gateway.
@@ -604,7 +615,9 @@ let
             "network-online.target"
             "${venv.unitName}.service"
             "hermes-skills-${user}.service"
-          ];
+          ]
+          # A paused agent's manager stays down (./paused.nix).
+          ++ lib.optional (!ucfg.paused) userManager;
           unitConfig = {
             RequiresMountsFor = mounts;
             # What this catches is the attach loop: a gateway that exits
@@ -720,12 +733,15 @@ let
             "${venv.unitName}.service"
             "hermes-skills-${user}.service"
             "hermes-agent-${user}.service"
+            # as the gateway's above
+            userManager
           ];
           wants = [
             "network-online.target"
             "hermes-skills-${user}.service"
             "hermes-agent-${user}.service"
-          ];
+          ]
+          ++ lib.optional (!ucfg.paused) userManager;
           unitConfig.RequiresMountsFor = mounts;
           environment = unitEnv;
           path = rt.path;

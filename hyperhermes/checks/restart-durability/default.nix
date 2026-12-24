@@ -28,6 +28,9 @@
 #      die with it): each child resumes from its transcript after the boot,
 #      learns its command was killed, checks the side effect instead of
 #      repeating it, and finishes (patches/hermes-restart-durability-v2.patch).
+#      The gateway stops before the agent's user manager (agents.nix), so
+#      no command is killed, or refused by a dead user bus, under a child
+#      that does not know of the shutdown.
 # The unit's drain is shortened to 10 s (deployed: 90 s).
 { pkgs, self }:
 let
@@ -379,7 +382,12 @@ pkgs.testers.runNixOSTest {
         # the commands die with the container; Hermes reports them killed and never re-runs them by itself.
         # The scripted model then checks the side effect before doing the rest (`grep -qx || echo`): this
         # proves Hermes repeated nothing silently, not what a real model would decide.
-        stopped0, notices0, _, started_at, _ = run_two_workers("ct", container_restart)
+        assert "user@${toString uid}.service" in machine.succeed(f"systemctl show -P After {unit}").split()
+        stopped0, notices0, _, started_at, handed0 = run_two_workers("ct", container_restart)
+        # The gateway was told first and handed both commands over; the user manager killed them after it.
+        assert handed_count() == handed0 + 2, (handed0, handed_count())
+        for lost in ("terminated by signal 15", "Failed to connect to user scope bus"):
+            assert child_rows(lost) == 0, f"a child took the shutdown for its command's own result: {lost}"
         machine.succeed("touch ${llmDir}/release-fg")
         assert_workers_done(stopped0, notices0, started_at)
   '';
