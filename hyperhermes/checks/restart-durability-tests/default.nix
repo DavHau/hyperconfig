@@ -25,6 +25,11 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/hermes_cli/test_oneshot_restart_durable.py"
     # hermes-restart-durability-v2.patch
     "tests/tools/test_restart_durability_v2.py"
+    # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
+    "tests/neutral/test_neutral_helpers.py"
+    "tests/persistence_sqlite/coordination/test_lease_pid_namespace.py"
+    "tests/tui_gateway/test_auto_continue.py"
+    "tests/tui_gateway/test_notification_turn_release.py"
   ];
   # The boot-time check that starts an on-demand dashboard for left work: its stale-checkpoint guard.
   extra = ''

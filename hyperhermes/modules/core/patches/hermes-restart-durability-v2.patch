@@ -49,6 +49,10 @@ session_reaper.py hunks and hermes-subagents-resume-after-restart.patch's contin
 
 v1.0.8 port: rebased: the foreground hand-over wraps bash -c only for a plain host launch; a plugin backend's _launch_prefix (v1.0.8 HostLaunch) keeps upstream's spawn.
 v1.1.0 port: merged with upstream's effect fence (agent/subagents/effect_fence.py, RUN-036: a resumed child's identical repeat of a call without a conclusive result is refused): the in-place resume carries the fence's sentence in its note row, and process_manage list/poll/log/wait and delegate_task list count as reads, or a child could never repeat the wait on its re-adopted job. Upstream's CPU priority prefix (nice) goes before the hand-over's wrapping shell. _conversation(repair=) is upstream's now.
+2026-12-24, after a reboot or container restart:
+- A stop of a command's scope no longer records a false exit status (record_exit_command, used by background jobs too): the EXIT trap wrote the status of the last finished command, usually 0, so a killed command was reported "completed normally"; and a background job's interactive shell ignored the SIGTERM and ran on with the rest of its command. The next host now reports the job lost (or 143).
+- A turn or compression lease names the machine and boot of its holder (process_identity.py). A restarted container has a new PID namespace, so the interrupted turn's own lease read as a live foreign one and its continuation waited up to 300 s for the expiry.
+- The interrupted turn continues before any notification turn (tui_gateway _auto_continue_pending). The notice of the command the reboot killed took the reopened session first, which cancelled the continuation and overwrote the prompt to continue.
 
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
 index acceae5f18..4bb1777b3e 100644
@@ -385,6 +389,66 @@ index 30ec8c99fb..361711f2a6 100644
      },
      # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
      # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
+diff --git a/process_identity.py b/process_identity.py
+index 8acb7e903c..ecb1283756 100644
+--- a/process_identity.py
++++ b/process_identity.py
+@@ -92,13 +92,43 @@ def pid_namespace_id() -> Optional[str]:
+     return _local_pid_namespace().id
+ 
+ 
++_BOOT_TOKEN_RE = re.compile(r"(?:^|:)boot=([0-9a-f]+)\.([0-9a-f]+)(?::|$)")
++_LOCAL_BOOT: Optional[tuple[str, str]] = None
++
++
++def _local_boot() -> Optional[tuple[str, str]]:
++    """hyperhermes: ``(hashed machine id, boot id)`` of this machine or booted container; None when unreadable."""
++    global _LOCAL_BOOT
++    if _LOCAL_BOOT is None and sys.platform == "linux":
++        import hashlib
++        try:
++            with open("/etc/machine-id", encoding="ascii") as f:
++                machine = f.read().strip()
++            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
++                boot = f.read().strip().replace("-", "")
++        except (OSError, ValueError):
++            return None
++        if re.fullmatch(r"[0-9a-f]{32}", machine) and re.fullmatch(r"[0-9a-f]{32}", boot):
++            _LOCAL_BOOT = (hashlib.sha256(machine.encode()).hexdigest()[:16], boot)
++    return _LOCAL_BOOT
++
++
++def _holder_from_earlier_boot(holder: str) -> bool:
++    """hyperhermes: the holder ran on this machine under another boot, so it is gone whatever its pid reads as now.
++    A restarted container has a new PID namespace: without this its own dead turn read as a foreign live one and
++    the continued turn waited out the lease (300 s). Siblings on one volume differ in machine id, or (containers
++    without an init) share the host's boot id: neither matches."""
++    match, local = _BOOT_TOKEN_RE.search(holder or ""), _local_boot()
++    return bool(match and local and match.group(1) == local[0] and match.group(2) != local[1])
++
++
+ def holder_namespace_token() -> str:
+-    """The ``:pidns=<id>`` fragment to append to a new holder string, or ``""``.
++    """The ``:pidns=<id>[:boot=<machine>.<boot>]`` fragment to append to a new holder string, or ``""``.
+ 
+     Callers build ``f"pid={os.getpid()}{holder_namespace_token()}:turn=…"``.
+     """
+-    ns = pid_namespace_id()
+-    return f":pidns={ns}" if ns else ""
++    ns, boot = pid_namespace_id(), _local_boot()
++    return (f":pidns={ns}" if ns else "") + (f":boot={boot[0]}.{boot[1]}" if boot else "")
+ 
+ 
+ def _recorded_namespace(holder: str) -> Optional[str]:
+@@ -150,6 +180,8 @@ def holder_process_is_dead(holder: str) -> bool:
+     Foreign/unstamped PID namespaces defer to TTL: see :func:`holder_pid_checkable`."""
+     match = re.search(r"(?:^|:)pid=(\d+)(?::|$)", holder or "")
+     pid = int(match.group(1)) if match else 0
++    if pid > 0 and _holder_from_earlier_boot(holder):
++        return True  # before the own-pid test: pids repeat across boots
+     if pid <= 0 or pid == os.getpid():
+         return False
+     if not holder_pid_checkable(holder):
 diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
 index dc04a242c2..91c68e4cef 100644
 --- a/terminal_backends/environment.py
@@ -498,7 +562,7 @@ index de291ad2f0..52fa55227a 100644
      def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
          """A long-lived process on this host: the same run environment as a command, owned so it and
 diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
-index 9b6ce233c3..c9e456836e 100644
+index 9b6ce233c3..fe18387fb5 100644
 --- a/terminal_backends/process_registry_output_log.py
 +++ b/terminal_backends/process_registry_output_log.py
 @@ -49,6 +49,8 @@ def prepare_output_log(session_id: str) -> Path:
@@ -510,6 +574,25 @@ index 9b6ce233c3..c9e456836e 100644
                  exited.unlink()
      return directory / f"{session_id}.log"
  
+@@ -70,10 +72,16 @@ def _exit_path(log) -> Path:
+ 
+ def record_exit_command(log: Path, command: str) -> str:
+     """Prefix ``command`` so the shell writes its exit status beside the log: an interpreter
+-    that adopts the process after the spawner exited has no Popen to wait on."""
++    that adopts the process after the spawner exited has no Popen to wait on.
++
++    hyperhermes: a stop of its scope (SIGTERM: a container restart, a reboot) records nothing, so the adopter
++    reports ``lost`` (or 143, when the signal reached the command before this shell). The EXIT trap alone wrote the status of the last finished command, usually 0, and an
++    interactive shell (``-lic``) ignored the signal and went on with the rest of the command: a killed job was
++    reported as completed."""
+     import shlex
+     target = shlex.quote(_exit_path(log).as_posix())
+-    return f"__hermes_exit_file={target}; trap 'printf \"%s\\n\" \"$?\" > \"$__hermes_exit_file\"' EXIT\n{command}"
++    return (f"__hermes_exit_file={target}; trap 'printf \"%s\\n\" \"$?\" > \"$__hermes_exit_file\"' EXIT\n"
++            f"trap 'trap - EXIT TERM; kill -TERM \"$$\"; exit 143' TERM\n{command}")
+ 
+ 
+ def recorded_exit_code(log) -> Optional[int]:
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
 index 4bb4e83802..accfcc2edf 100644
 --- a/terminal_backends/process_registry_restart.py
@@ -809,10 +892,10 @@ index 4bb4e83802..accfcc2edf 100644
 +    return session
 diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
 new file mode 100644
-index 0000000000..f7931f1cf3
+index 0000000000..425a5006a4
 --- /dev/null
 +++ b/tests/tools/test_restart_durability_v2.py
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,330 @@
 +"""hyperhermes: hermes-restart-durability-v2 (restart = no lost work, no synthetic "you were stopped" turn).
 +
 +1. A foreground ``terminal`` command running when its host shuts down is handed over, still running, as a
@@ -974,6 +1057,68 @@ index 0000000000..f7931f1cf3
 +    s = reg.get("proc_crashed00001")
 +    assert _wait(lambda: s.exited, timeout=20) and s.exit_code == 2 and "crash-out" in s.output_buffer
 +    assert rs.adopt_foreground_sidecars(pr.ProcessRegistry()) == 0, "adopted once"
++
++
++@pytest.mark.platforms("linux")
++@pytest.mark.parametrize("shell", (["bash", "-c"], ["bash", "-lic"]), ids=("foreground", "background"))
++def test_a_command_its_scope_stop_killed_records_no_exit(tmp_path, monkeypatch, shell):
++    """A reboot stops the scope with SIGTERM: no exit is recorded (the next host reports ``lost``), the rest of the
++    command does not run. A command that ends by itself still records its status."""
++    import signal
++    import subprocess
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from terminal_backends.process_registry_output_log import prepare_output_log, record_exit_command, recorded_exit_code
++    log, up, rest = prepare_output_log("proc_scopestop001"), tmp_path / "up", tmp_path / "rest"
++    proc = subprocess.Popen([*shell, record_exit_command(log, f"touch {up}; sleep 30; touch {rest}")],
++                            start_new_session=True, stdin=subprocess.DEVNULL)
++    assert _wait(up.exists)
++    time.sleep(0.5)  # the shell is in `sleep`
++    os.killpg(proc.pid, signal.SIGTERM)
++    assert proc.wait(10) == -signal.SIGTERM
++    assert recorded_exit_code(log) is None and not rest.exists()
++    log = prepare_output_log("proc_scopestop002")
++    assert subprocess.run([*shell, record_exit_command(log, "exit 5")], stdin=subprocess.DEVNULL).returncode == 5
++    assert recorded_exit_code(log) == 5
++
++
++@pytest.mark.platforms("linux")
++def test_a_holder_from_an_earlier_boot_of_this_machine_is_dead(monkeypatch):
++    """A container restart gives a new PID namespace: the interrupted turn's own lease must not read as a live
++    foreign one (its continuation waited for the 300 s expiry). Any other machine, or this boot, stays unprobed."""
++    import process_identity as pi
++    me, before, now = "a" * 16, "1" * 32, "2" * 32
++    monkeypatch.setattr(pi, "_LOCAL_BOOT", (me, now))
++    dead = lambda boot, pid=os.getpid(): pi.holder_process_is_dead(f"pid={pid}:pidns=1{boot}:turn=t:platform=tui")
++    assert dead(f":boot={me}.{before}")  # even where the pid is this process's own again
++    assert dead(f":boot={me}.{before}", 1)
++    assert not dead(f":boot={me}.{now}", 1)
++    assert not dead(f":boot={'b' * 16}.{before}", 1)
++    assert not dead("", 1)
++    assert pi.holder_namespace_token().endswith(f":boot={me}.{now}")
++    assert not pi.holder_process_is_dead(f"pid={os.getpid()}{pi.holder_namespace_token()}:turn=t")
++
++
++def test_an_interrupted_turn_continues_before_a_notice_takes_the_session(monkeypatch, tmp_path):
++    """The notice of the command a reboot killed is ready when the chat reopens. Taking the session first, it
++    cancelled the continuation and wrote itself over the interrupted prompt."""
++    from tui_gateway import server
++    from tui_gateway.turn_marker import record_turn_start
++    monkeypatch.setattr(server, "_hermes_home", tmp_path)
++    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
++    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
++    monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *a, **k: None)
++    built, ran = threading.Event(), []
++    monkeypatch.setattr(server, "_wait_agent", lambda *a, **k: None if built.wait(20) else {"error": {}})
++    monkeypatch.setattr(server, "_run_prompt_submit", lambda _r, _s, _ss, text, **k: ran.append((text, k)))
++    record_turn_start(tmp_path, "key", "the interrupted request")
++    session = {"agent": None, "session_key": "key", "history": [], "history_lock": threading.RLock(), "running": False}
++    assert server._maybe_schedule_auto_continue("sid", session, "key") is not None
++    assert server._notif_claim_turn(session) is False and session["running"] is False
++    built.set()
++    assert _wait(lambda: ran and not session["_auto_continue_pending"])
++    assert "the interrupted request" in ran[0][0] and ran[0][1]["display_kind"] == "auto_continue"
++    session["running"] = False  # the continued turn ended
++    assert server._notif_claim_turn(session) is True
 +
 +
 +def _history():
@@ -1143,6 +1288,69 @@ index 26e987e505..f8e5179ee9 100644
          session = process_registry.adopt_local(
              proc, command=command, cwd=cwd, task_id=effective_task_id,
              owner_task_id=task_id or effective_task_id, session_key=session_key,
+diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
+index fae5dcc202..79327dfbbc 100644
+--- a/tui_gateway/methods_session.py
++++ b/tui_gateway/methods_session.py
+@@ -840,7 +840,9 @@ def _resume_deferred(ctx: _Resume) -> dict:
+         overrides = _stored_session_runtime_overrides(ctx.found)
+     record = ctx.record(source, cwd, [], overrides,
+                         todo_state=_todo_state_from_db(ctx.db, ctx.target))
+-    record.update(resume_history_ready=threading.Event(), resume_hydrating=True,
++    # hyperhermes: from its registration on, no notification turn before the hydration worker has looked for an
++    # interrupted one (_notif_claim_turn).
++    record.update(resume_history_ready=threading.Event(), resume_hydrating=True, _auto_continue_pending=True,
+                   resume_message_count=int(ctx.found.get("message_count") or 0))
+     if (reused := ctx.claim(sid, record)) is not None:
+         return reused
+diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
+index d78a3fc5b2..66487f50cd 100644
+--- a/tui_gateway/session_auto_continue.py
++++ b/tui_gateway/session_auto_continue.py
+@@ -107,9 +107,18 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
+     if session.get("_auto_continue_scheduled"):
+         return None
+     session["_auto_continue_scheduled"] = True
++    # hyperhermes: holds notification turns back (_notif_claim_turn) until the kickoff has dispatched or given up;
++    # ``_auto_continue_scheduled`` can outlive a refused dispatch.
++    session["_auto_continue_pending"] = True
+     attempt, text = marker["attempts"] + 1, _auto_continue_note(marker["prompt"])
+ 
+     def kickoff() -> None:
++        try:
++            _kickoff()
++        finally:
++            session["_auto_continue_pending"] = False
++
++    def _kickoff() -> None:
+         rid = f"__auto_continue__{int(time.time() * 1000)}"
+         try:
+             _start_agent_build(sid, session)
+@@ -155,7 +164,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
+             _notif_log_failure("auto-continue dispatch failed", exc)
+             _notif_release_claim(session, claim)  # a user turn admitted after a refusal keeps its ``running``
+     if _start_session_work(kickoff, name=f"auto-continue-{sid}") is None:
+-        session["_auto_continue_scheduled"] = False
++        session["_auto_continue_scheduled"] = session["_auto_continue_pending"] = False
+         return None
+     logger.info("auto-continue scheduled for session %s (attempt %d, interrupted %.0fs ago, writer pid %s: %s, "
+                 "reader pid %s)", session_key, attempt, age, marker.get("writer_pid"), writer_state, os.getpid())
+diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
+index ff90e8f3bd..f77db11cc7 100644
+--- a/tui_gateway/session_notifications.py
++++ b/tui_gateway/session_notifications.py
+@@ -182,6 +182,11 @@ def _notif_claim_turn(session: dict) -> bool:
+     with _session_turn_admission(session) as admitted:
+         if not admitted or session.get("running") or session.get("_turn_cancel_requested"):
+             return False
++        # hyperhermes: an interrupted turn is about to continue; it goes first. A notice (typically of the command
++        # that turn was running) taking the idle session meanwhile cancelled the continuation and wrote its own
++        # text over the marker's prompt.
++        if session.get("_auto_continue_pending"):
++            return False
+         session["running"] = True
+         session["_notif_turn_claim"] = object()  # this claim's identity; every release of it pops the token
+         return True
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
 index 2a5aa0badb..70f92a0968 100644
 --- a/tui_gateway/session_reaper.py
@@ -1175,3 +1383,17 @@ index 2a5aa0badb..70f92a0968 100644
      with _sessions_lock:
          running = [(sid, s) for sid, s in _sessions.items() if s.get("running")]
      threads = []
+diff --git a/tui_gateway/session_registry.py b/tui_gateway/session_registry.py
+index 63da749d14..ec7a7e4d54 100644
+--- a/tui_gateway/session_registry.py
++++ b/tui_gateway/session_registry.py
+@@ -642,7 +642,8 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =
+             session["resume_history_ready"].set()
+             _emit("session.resume_progress", sid,
+                   {"message_count": session["resume_message_count"], "phase": "history", "status": "complete"})
+-            _maybe_schedule_auto_continue(sid, session, stored_id)
++            if _maybe_schedule_auto_continue(sid, session, stored_id) is None:
++                session["_auto_continue_pending"] = False  # hyperhermes: no turn to continue (_resume_deferred)
+             _start_agent_build(sid, session)
+         except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- reported as the resume failure
+             if _sessions.get(sid) is not session:
