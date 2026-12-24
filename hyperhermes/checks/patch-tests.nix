@@ -41,7 +41,9 @@ let
     import agent.vault_store as vault_store
 
     vault_store.BROKER_DIR = "/nonexistent/hermes-vault"
-    sys.exit(pytest.main(sys.argv[1:]))
+    # A test's multiprocessing "spawn" child imports this file again: it must not run the suite.
+    if __name__ == "__main__":
+        sys.exit(pytest.main(sys.argv[1:]))
   '';
 in
 pkgs.runCommand name

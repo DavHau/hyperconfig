@@ -1862,7 +1862,7 @@ index 0000000000..784a36fe72
 +    import os
 +    import signal
 +    os.killpg(os.getpgid(s.pid), signal.SIGKILL)  # no EXIT trap runs: nothing recorded beside the log
-+    assert _wait(lambda: s.exited)
++    assert _wait(s._completion_event.is_set)  # past the old registry's last checkpoint write
 +    (tmp_path / "processes.json").write_text(left)
 +    new = pr.ProcessRegistry()
 +    new.recover_from_checkpoint()
