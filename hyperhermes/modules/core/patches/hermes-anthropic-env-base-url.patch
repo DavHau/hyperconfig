@@ -48,6 +48,7 @@ read calls api.anthropic.com with the gateway token.
 v1.0.2 port: partly upstream (doctor probes ANTHROPIC_BASE_URL / the runtime's endpoint: 757f17f552, b02de3d46d; doctor hunk dropped, its test adapted): runtime, aux, catalog (via anthropic_catalog_route) and OAuth-usage guard rebased onto the Foundry/owned-URL and usage-401-refresh code.
 v1.0.8 port: rebased: account_usage.py imports the token resolver from agent.allowance.anthropic now; the direct-api.anthropic.com guard sits before upstream's _UsageAttempt.
 v1.1.0 port: rebased: import context in agent/anthropic_credentials.py.
+v1.1.0: the new sign-in health probe (hermes_cli/provider_auth_health.py, the Refresh button after a 401) sent the pool's token to api.anthropic.com/v1/models whatever ANTHROPIC_BASE_URL says; it is skipped behind a gateway.
 
 diff --git a/agent/account_usage.py b/agent/account_usage.py
 index b81a28499e..1f9056bd19 100644
@@ -159,6 +160,23 @@ index 2326b99c8d..f79761b97a 100644
      # A caller-supplied endpoint (fallback_providers entry, custom_providers entry) wins over
      # both the pool row and config.yaml, under the same Anthropic-compatible host rule the
      # primary path applies. A foreign host is REFUSED outright rather than silently demoted to
+diff --git a/hermes_cli/provider_auth_health.py b/hermes_cli/provider_auth_health.py
+index be0cc3a566..b7256a68b6 100644
+--- a/hermes_cli/provider_auth_health.py
++++ b/hermes_cli/provider_auth_health.py
+@@ -290,7 +290,12 @@ def _is_terminal_anthropic_error(exc: Exception) -> bool:
+ 
+ def _probe_anthropic_active(access_token: str, _base_url: str = "") -> tuple[ProbeOutcome, str]:
+     from agent.anthropic_adapter import _OAUTH_ONLY_BETAS
++    from agent.anthropic_credentials import anthropic_env_base_url, is_stock_anthropic_base_url
+ 
++    # The credential belongs to the gateway ANTHROPIC_BASE_URL names: never show it to Anthropic.
++    gateway = anthropic_env_base_url()
++    if gateway and not is_stock_anthropic_base_url(gateway):
++        return "unknown", "Not verified: Anthropic requests go through the endpoint in ANTHROPIC_BASE_URL."
+     return _probe_oauth_endpoint(
+         "Anthropic",
+         "https://api.anthropic.com/v1/models",
 diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
 index 52303a4a9d..dd81e43394 100644
 --- a/hermes_cli/runtime_provider.py
@@ -364,6 +382,38 @@ index 0000000000..8823d3968c
 +        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
 +        _snapshot, calls = self._fetch(monkeypatch)
 +        assert calls == ["https://api.anthropic.com/api/oauth/usage"]
+diff --git a/tests/hermes_cli/test_provider_auth_health_gateway.py b/tests/hermes_cli/test_provider_auth_health_gateway.py
+new file mode 100644
+index 0000000000..0535180af3
+--- /dev/null
++++ b/tests/hermes_cli/test_provider_auth_health_gateway.py
+@@ -0,0 +1,26 @@
++"""The sign-in health probe never shows a gateway's credential (ANTHROPIC_BASE_URL) to api.anthropic.com."""
++import pytest
++
++TOKEN = "gateway-client-key"
++
++
++@pytest.fixture
++def gateway_env(monkeypatch):
++    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://teamclaude.example.org")
++
++
++class TestAuthHealthProbe:
++    @staticmethod
++    def _probe(monkeypatch):
++        from hermes_cli import provider_auth_health
++        calls = []
++        monkeypatch.setattr(provider_auth_health, "_probe_oauth_endpoint",
++                            lambda label, url, headers, **k: calls.append(url) or ("accepted", ""))
++        return provider_auth_health._probe_anthropic_active(TOKEN)[0], calls
++
++    def test_gateway_token_is_not_probed_at_anthropic(self, gateway_env, monkeypatch):
++        assert self._probe(monkeypatch) == ("unknown", [])
++
++    def test_direct_login_is_still_probed(self, monkeypatch):
++        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
++        assert self._probe(monkeypatch) == ("accepted", ["https://api.anthropic.com/v1/models"])
 diff --git a/tests/hermes_cli/test_runtime_provider_anthropic_env_base_url.py b/tests/hermes_cli/test_runtime_provider_anthropic_env_base_url.py
 new file mode 100644
 index 0000000000..31ef011f9a

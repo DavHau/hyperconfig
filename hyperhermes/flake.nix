@@ -276,6 +276,8 @@
         # Offline: memory.background_consolidation "auto" applies the
         # background review's patch/remove with a snapshot; "stage" stages.
         memory-consolidation = import ./checks/memory-consolidation { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a gateway's credential never reaches api.anthropic.com.
+        anthropic-env-base-url = import ./checks/anthropic-env-base-url { inherit pkgs hermesPackage hermes-agent; };
         # Offline: the history page revalidates (ETag, 304 when unchanged).
         messages-etag = import ./checks/messages-etag { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a restore cuts only the chosen row, a deep cut asks with

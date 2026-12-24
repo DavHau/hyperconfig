@@ -31,6 +31,7 @@ let
     pp.pytest
     pp.pytest-asyncio
     pp.pytest-timeout
+    pp.hypothesis
   ];
   patches = (import ../modules/core/package-patches.nix).hermesWheelPatches;
   runner = pkgs.writeText "run-pytest.py" ''
