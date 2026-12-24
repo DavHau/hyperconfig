@@ -839,6 +839,9 @@ in
         # The "Schedule this job?" card that release adds is separate and
         # has no switch: approvals.mode = off does not skip it (it does not
         # appear where nobody can answer: cron, -q, the API server).
+        # Also since v1.1.0: a job created without named toolsets that only
+        # messages the user gets read-only toolsets (tools/cronjob_consent.py);
+        # one that needs the terminal has to name it.
         cron.proactive = lib.mkDefault false;
 
         telemetry.shared_metrics = {

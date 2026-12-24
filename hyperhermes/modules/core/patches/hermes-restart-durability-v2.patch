@@ -54,6 +54,8 @@ v1.1.0 port: merged with upstream's effect fence (agent/subagents/effect_fence.p
 - A turn or compression lease names the machine and boot of its holder (process_identity.py). A restarted container has a new PID namespace, so the interrupted turn's own lease read as a live foreign one and its continuation waited up to 300 s for the expiry.
 - The interrupted turn continues before any notification turn (tui_gateway _auto_continue_pending). The notice of the command the reboot killed took the reopened session first, which cancelled the continuation and overwrote the prompt to continue.
 
+The effect fence and the notice of an unanswered call agree: a resumed child told to run a read-only call again (browser_snapshot, browser_get_images, read_terminal, read_window_below, kanban reads) is no longer refused it; browser_console, which can run page JavaScript, stays fenced and is announced as UNKNOWN.
+
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
 index acceae5f18..4bb1777b3e 100644
 --- a/agent/subagents/child_run.py
@@ -124,12 +126,17 @@ index 391ca5ea04..9e010d99c3 100644
          children[0][2]._delegate_continue_workspace = workspace
          if record is not None:  # a run that fails before it records itself hands the claim back
 diff --git a/agent/subagents/effect_fence.py b/agent/subagents/effect_fence.py
-index c61f47da56..25d1c0e6fc 100644
+index c61f47da56..dae7d6069d 100644
 --- a/agent/subagents/effect_fence.py
 +++ b/agent/subagents/effect_fence.py
-@@ -29,6 +29,12 @@ READ_ONLY_TOOLS = frozenset({
+@@ -28,7 +28,17 @@ logger = logging.getLogger(__name__)
+ READ_ONLY_TOOLS = frozenset({
      "read_file", "search_files", "session_search", "skill_view", "skills_list", "vision_analyze", "web_extract",
      "web_search",
++    # hyperhermes: the other pure reads of session_rules.recovery.NO_EFFECT_TOOL_NAMES: a resumed child is told to
++    # make such a call again. Not browser_console, which can run JavaScript in the page.
++    "browser_snapshot", "browser_get_images", "read_terminal", "read_window_below",
++    "kanban_show", "kanban_list", "kanban_attachments",
  })
 +# hyperhermes: calls of a mixed tool that only read. A child stopped in (or timed out of) a wait on its background
 +# job must repeat exactly that wait after the restart: the job itself outlives it (process_registry_restart.py).
@@ -140,21 +147,33 @@ index c61f47da56..25d1c0e6fc 100644
  ABSENT, PRESENT, UNRESOLVED, APPROVED = "absent", "present", "unresolved", "approved"
  _FENCED = (PRESENT, UNRESOLVED)
  
-@@ -105,7 +111,7 @@ def uncertain_calls(history: list[dict[str, Any]]) -> list[tuple[str, dict[str,
+@@ -97,6 +107,11 @@ def _underlying(name: str, args: dict[str, Any]) -> list[tuple[str, dict[str, An
+     return out
+ 
+ 
++def only_reads(name: str, args: dict[str, Any]) -> bool:
++    """hyperhermes: whether the fence lets a call without a recorded result be made again."""
++    return name in READ_ONLY_TOOLS or str(args.get("action")) in READ_ONLY_ACTIONS.get(name, ())
++
++
+ def uncertain_calls(history: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any], str]]:
+     """Unresolved mutations, distinguishing repeated calls within a single bridge batch."""
+     from agent.subagents.effect_occurrences import pending_calls
+@@ -105,7 +120,7 @@ def uncertain_calls(history: list[dict[str, Any]]) -> list[tuple[str, dict[str,
      for call, uid in pending_calls(history):
          tool = (call.get("function") or {}).get("name") or ""
          for index, (name, args) in enumerate(_underlying(tool, _args(call))):
 -            if name and name not in READ_ONLY_TOOLS:
-+            if name and name not in READ_ONLY_TOOLS and str(args.get("action")) not in READ_ONLY_ACTIONS.get(name, ()):
++            if name and not only_reads(name, args):
                  out.append((name, args, f"{uid}:{index}"))
      return out
  
 diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
 new file mode 100644
-index 0000000000..056a824059
+index 0000000000..619c04864f
 --- /dev/null
 +++ b/agent/subagents/resume_in_place.py
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,168 @@
 +"""hyperhermes: a subagent a restart stopped continues its OWN run, not a new turn about the restart.
 +
 +``delegation.resume_in_place`` (default off upstream; hyperhermes turns it on). Upstream's automatic resume
@@ -226,6 +245,7 @@ index 0000000000..056a824059
 +def _missing_results(tail: list[dict[str, Any]]) -> list[dict[str, Any]]:
 +    """Results for the calls of the last tool-calling assistant row that have none after it."""
 +    from agent.tool_dispatch_helpers import _normalize_tool_call_id, make_tool_result_message
++    from agent.subagents import effect_fence
 +    from tools.results import tool_may_have_side_effect
 +    last = next((i for i in range(len(tail) - 1, -1, -1)
 +                 if tail[i].get("role") == "assistant" and tail[i].get("tool_calls")), None)
@@ -239,7 +259,8 @@ index 0000000000..056a824059
 +        if not cid or _normalize_tool_call_id(cid) in answered:
 +            continue
 +        name = _call_name(call) or "unknown"
-+        effect = tool_may_have_side_effect(name)
++        # "Run it again" only for a call the effect fence lets through.
++        effect = tool_may_have_side_effect(name) or not effect_fence.only_reads(name, effect_fence._args(call))
 +        text = UNKNOWN_EFFECT if effect else NO_EFFECT
 +        # A foreground command the restart handed over (or left to the next start) has a record by its call id.
 +        try:
@@ -892,10 +913,10 @@ index 4bb4e83802..accfcc2edf 100644
 +    return session
 diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
 new file mode 100644
-index 0000000000..425a5006a4
+index 0000000000..2af4b30578
 --- /dev/null
 +++ b/tests/tools/test_restart_durability_v2.py
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,348 @@
 +"""hyperhermes: hermes-restart-durability-v2 (restart = no lost work, no synthetic "you were stopped" turn).
 +
 +1. A foreground ``terminal`` command running when its host shuts down is handed over, still running, as a
@@ -1215,6 +1236,24 @@ index 0000000000..425a5006a4
 +        assert effect_fence.refusal("child-x", "terminal", {"command": "./deploy"})
 +    finally:
 +        effect_fence.release("child-x")
++
++
++def test_a_call_the_child_is_told_to_run_again_is_never_fenced(tmp_path, monkeypatch):
++    """Two lists decide about an unanswered call: its notice (NO_EFFECT_TOOL_NAMES) and the fence (READ_ONLY_TOOLS).
++    A browser_snapshot was announced as "Run it again" and then refused as BLOCKED for the rest of the run."""
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    from agent.subagents import effect_fence
++    from agent.subagents.resume_in_place import NO_EFFECT, UNKNOWN_EFFECT, plan
++    from session_rules.recovery import NO_EFFECT_TOOL_NAMES
++    told = {}
++    for name in sorted(NO_EFFECT_TOOL_NAMES | {"terminal"}):
++        history = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [
++            {"id": "c1", "type": "function", "function": {"name": name, "arguments": "{}"}}]}]
++        text = plan(history)["tail"][-1]["content"]
++        told[name] = NO_EFFECT in text
++        assert told[name] or UNKNOWN_EFFECT in text
++        assert told[name] is not bool(effect_fence.uncertain_calls(history)), name
++    assert told["browser_snapshot"] and told["read_file"] and not told["browser_console"] and not told["terminal"]
 +
 +
 +@pytest.mark.platforms("linux")

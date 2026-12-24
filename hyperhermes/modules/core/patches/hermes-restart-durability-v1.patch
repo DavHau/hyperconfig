@@ -1384,9 +1384,9 @@ index 0000000000..4bb4e83802
 +
 +
 +def scope_memory_max(session: Any) -> "bool | int":
-+    """The ``MemoryMax`` of a job's worker scope. Upstream caps every worker at min(the gateway's cgroup limit, half
-+    the RAM, 4 GiB). A restart-safe job is the long build or test run a deploy must not cut short; hermes 0.23 ran
-+    it uncapped (the scope sits under the agent user's user@<uid>.service, whose limits still apply), and 4 GiB
++    """The ``MemoryMax`` of a job's worker scope. Upstream caps every worker (4 GiB at most up to v1.0.8, since then
++    RAM minus a reserve). A restart-safe job is the long build or test run a deploy must not cut short; hermes 0.23 ran
++    it uncapped (the scope sits under the agent user's user@<uid>.service, whose limits still apply), and a cap
 +    OOM-kills a big nix build. So: no cap, unless ``TERMINAL_LOCAL_MEMORY_MAX_MB`` sets one (exactly that)."""
 +    if not getattr(session, "restart_safe", False):
 +        return True
