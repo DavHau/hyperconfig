@@ -813,7 +813,15 @@ in
         # writeForward first: every podman call of the unit (the pg
         # migration too) reads CONTAINERS_CONF_OVERRIDE and fails without it
         ExecStartPre = lib.mkBefore (
-          lib.optional forwardPort "${writeForward}" ++ lib.optional pgSplit "${migratePg}"
+          lib.optional forwardPort "${writeForward}"
+          # Podman's pause process outlives the unit and keeps the mount
+          # namespace, so the resolv.conf, of the unit that started it: an
+          # image pull after the tunnel's resolver changed asked the old
+          # one, which the kill switch refuses (som 2026-12-24: 2.2.4 not
+          # pulled, Webtor down). End it (the container is stopped here);
+          # the next podman call starts one in this unit's namespace.
+          ++ [ "-${lib.getExe podman} system migrate" ]
+          ++ lib.optional pgSplit "${migratePg}"
         );
         # stopInside (postgres' checkpoint, up to 100 s), then podman stop
         TimeoutStopSec = lib.mkForce 180;

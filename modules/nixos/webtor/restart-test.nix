@@ -204,6 +204,15 @@ pkgs.testers.runNixOSTest {
         assert "moving the database cluster" in log, log[-3000:]
         assert "database system was shut down at" in log, log[-3000:]
 
+    with subtest("a restart ends podman's old pause process (its stale resolv.conf breaks image pulls)"):
+        pause = "cat /run/user/1227/libpod/tmp/pause.pid"
+        old = som.succeed(pause).strip()
+        som.succeed("systemctl restart podman-webtor.service")
+        wait_200(60)
+        new = som.succeed(pause).strip()
+        assert old != new, old
+        som.fail(f"test -e /proc/{old}")
+
     with subtest("restart: clean postgres shutdown, 200 again within 60 s"):
         for _ in range(2):
             c = cursor()
