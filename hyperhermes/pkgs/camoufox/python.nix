@@ -173,6 +173,10 @@ let
       substituteInPlace core/src/launcher/host_rendering.py --replace-fail \
         "filter(None, (str(holder), child_env.get('PYTHONPATH')))" \
         "filter(None, (str(holder), *sys.path))"
+      # `python -m` would import from the working directory first, which may
+      # be a checkout or workspace someone else writes.
+      substituteInPlace core/src/launcher/host_rendering.py --replace-fail \
+        "[sys.executable, '-m', module]" "[sys.executable, '-P', '-m', module]"
     '';
     pythonImportsCheck = [ "camoucore.camoucat" ];
     postInstallCheck = ''

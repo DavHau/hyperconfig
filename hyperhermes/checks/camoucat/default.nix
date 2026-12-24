@@ -16,10 +16,23 @@ in
 pkgs.runCommand "hyperhermes-camoucat-check" { nativeBuildInputs = [ pkgs.strace ]; } ''
   export HOME=$TMPDIR/home LANG=C.UTF-8 CAMOUCAT_TELEMETRY=1 DO_NOT_TRACK=0
   mkdir -p $HOME
-  timeout 300 strace -f -qq -s 80 -e trace=connect,sendto,sendmsg,sendmmsg -o net.strace \
+  # Modules planted in the working directory must never be imported, the
+  # GPU probe's own interpreter included.
+  mkdir planted
+  for m in json platformdirs typing_extensions numpy; do
+    echo "open('$PWD/imported', 'a').write('$m\n'); raise ImportError('planted')" > planted/$m.py
+  done
+  top=$PWD
+  cd planted
+  timeout 300 strace -f -qq -s 80 -e trace=connect,sendto,sendmsg,sendmmsg -o $top/net.strace \
     ${python}/bin/python3 ${./render.py} \
-    ${../../modules/browser/web-extract/fetch.py} ${camoucat}/lib/camoucat/camoucat 2>&1 | tee log
+    ${../../modules/browser/web-extract/fetch.py} ${camoucat}/lib/camoucat/camoucat 2>&1 | tee $top/log
   [ "''${PIPESTATUS[0]}" = 0 ]
+  cd $top
+  if [ -e imported ]; then
+    echo "imported from the working directory: $(cat imported)" >&2
+    exit 1
+  fi
   grep -oE 'sa_family=AF_INET6?,[^}]*' net.strace | sort | uniq -c | tee inet
   # The trace saw the browser's own connections, and only loopback, no DNS.
   grep -q 'inet_addr("127.0.0.1")' inet

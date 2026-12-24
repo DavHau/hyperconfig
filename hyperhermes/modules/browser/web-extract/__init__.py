@@ -334,6 +334,9 @@ async def _extract_in_worker(url: str, fmt: str, deadline: float, country: Optio
     tmp = tempfile.mkdtemp(prefix="local-extract-")
     try:
         env = {"HOME": tmp, "LANG": "C.UTF-8", "PATH": "/nonexistent", "TMPDIR": tmp,
+               # Nothing importable from where the gateway stands (cwd below): the agent's workspace, which its
+               # sandboxed shell can write.
+               "PYTHONSAFEPATH": "1",
                "LOCAL_EXTRACT_BUDGET": str(budget)}
         args = [url, fmt]
         if country:
@@ -346,7 +349,7 @@ async def _extract_in_worker(url: str, fmt: str, deadline: float, country: Optio
         proc = await asyncio.create_subprocess_exec(
             PYTHON, SCRIPT, *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            env=env, start_new_session=True,
+            env=env, cwd=tmp, start_new_session=True,
         )
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=max(stop_at - time.monotonic(), 1))
