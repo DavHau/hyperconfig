@@ -74,8 +74,11 @@ pkgs.testers.runNixOSTest {
 
           with subtest(f"{m.name}: alice's skill roots carry getting-software"):
               conf = m.succeed("cat ${self.lib.stateDir "alice"}/.hermes/config.yaml")
-              assert "${skill}/share/skills" in conf, conf
-              m.succeed("grep -q '^name: getting-software$' ${skill}/share/skills/getting-software/SKILL.md")
+              # root's copy of the skill (core/agent-config.nix skillCopies)
+              root = "${self.lib.skillsDir "alice"}/agent-skill-getting-software"
+              assert root in conf, conf
+              m.succeed(f"diff -r {root} ${skill}/share/skills")
+              m.succeed(f"grep -q '^name: getting-software$' {root}/getting-software/SKILL.md")
 
           with subtest(f"{m.name}: registries local, nixpkgs pinned"):
               assert m.succeed("nix config show flake-registry").strip().startswith("/nix/store/")
