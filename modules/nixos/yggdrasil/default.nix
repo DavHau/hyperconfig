@@ -182,9 +182,10 @@ in
           < ${./ironwood-resume.patch}
       '';
     });
-    # Plain TCP listeners: 6443 is open to the internet on edi and sgp (why:
-    # ../common.nix, net.mptcp.enabled). Set here too so that a live switch
-    # restarts yggdrasil without Multipath TCP, whatever the sysctl's timing.
+    # Plain TCP listeners: 6443 is open to the internet on edi and, through
+    # sgp's IPv4 forward (../ipv4-forward.nix), on som (why: ../common.nix,
+    # net.mptcp.enabled). Set here too so that a live switch restarts
+    # yggdrasil without Multipath TCP, whatever the sysctl's timing.
     systemd.services.yggdrasil.environment.GODEBUG = "multipathtcp=0";
     services.yggdrasil.settings = lib.mkMerge [
       (lib.mkIf cfg.noTransit { NoTransit = true; })
