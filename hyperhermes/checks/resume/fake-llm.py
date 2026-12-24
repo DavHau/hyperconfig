@@ -15,6 +15,12 @@ step), so the test can count the model calls of each turn.
   its next user turn: it runs its original command again (taken from its
   first user turn), recorded as step "resume-tool-call" under its own
   scenario: only its own conversation's history holds that first turn.
+  With delegation.resume_in_place (hyperhermes' default) there is no such
+  message: the child's transcript ends in the result of the command the
+  restart handed over (still running, as a background process), maybe
+  followed by one row of news (a steer, the restart note). It waits for
+  that process (process_manage), recorded as step "wait-handed-over", and
+  answers DONE-<scenario> once it has its result.
   "BG-TEST <command>": start the command as a background terminal job
   (notify_on_complete), then answer DONE-BG-TEST. A background process
   notice (an "[IMPORTANT: Background process" message, one or a batch) is
@@ -26,9 +32,9 @@ step), so the test can count the model calls of each turn.
   <text> for the subagent that ran that task of the session's FIRST
   dispatch (its subagent_ids), then answer DONE-STEER-TEST.
   A child request whose messages carry a "STEERMARK-<n>" also records
-  scenario STEER-SEEN, step "resume-<n>" (in the resume message: a steer
-  stored while the child waited) or "live-<n>" (delivered to the running
-  child after a tool result).
+  scenario STEER-SEEN, step "resume-<n>" (in the resume message or beside
+  the restart note: a steer stored while the child waited) or "live-<n>"
+  (delivered to the running child after a tool result).
 """
 
 import json
@@ -43,6 +49,12 @@ MODEL = "fake-model"
 NOTE = "previous turn was interrupted mid-run"
 # agent/subagents/auto_resume.py resume_message
 RESUME = "Your run was stopped by"
+# agent/subagents/resumable.py restart_note, and the effect fence's sentence (continuation.py): news to a child
+# resumed in place, no turn of their own.
+RESTART_NOTE = "[System note on the restart:"
+NEWS = (RESTART_NOTE, "[System note: These calls may already")
+# terminal_backends/process_registry_restart.py HANDOVER_NOTE and handover_result_text
+HANDED_OVER = ("It was NOT killed: it keeps running", "it was not killed and still runs")
 
 
 def text_of(content):
@@ -54,7 +66,9 @@ def text_of(content):
 def plan(messages):
     """(reply text, tool call or None, scenario, step)."""
     # A steer reaches a running child as a user row after its tool result: plan as if it were not there.
-    while (messages and messages[-1].get("role") == "user" and "STEERMARK-" in text_of(messages[-1].get("content"))
+    # So does the news row of a child resumed in place.
+    while (messages and messages[-1].get("role") == "user"
+           and any(mark in text_of(messages[-1].get("content")) for mark in ("STEERMARK-", *NEWS))
            and "STEER-TEST" not in text_of(messages[-1].get("content"))
            and RESUME not in text_of(messages[-1].get("content"))):
         messages = messages[:-1]
@@ -67,15 +81,21 @@ def plan(messages):
     # The newest user turn without the auto-resume message that names a scenario (a continued child's: its
     # original task; a transcript repair may have merged the two into one row, then the part before it).
     user = next((t for t in (text_of(m.get("content")).split(RESUME)[0] for m in reversed(messages)
-                             if m.get("role") == "user") if "-TEST" in t), "")
+                             if m.get("role") == "user") if "-TEST" in t and RESTART_NOTE not in t), "")
     words = [w for w in user.replace("\n", " ").split(" ") if w]
     scenario = next((w for w in words if w.endswith("-TEST")), "NONE")
     if NOTE in user and last.get("role") == "user":
         return f"RESUMED-{scenario}", None, scenario, "resume"
+    call_id = f"call_{int(time.time() * 1000)}"
     if last.get("role") == "tool":
+        handed = re.search(r"proc_[0-9a-f]{12}", last_text) if any(h in last_text for h in HANDED_OVER) else None
+        if handed:
+            args = {"action": "wait", "session_id": handed.group(0), "timeout": 170}
+            call = {"id": call_id, "type": "function",
+                    "function": {"name": "process_manage", "arguments": json.dumps(args)}}
+            return "", call, scenario, "wait-handed-over"
         return f"DONE-{scenario}", None, scenario, "after-tool"
     command = user.split(scenario, 1)[1].strip() if scenario in user else "true"
-    call_id = f"call_{int(time.time() * 1000)}"
     if scenario == "STEER-TEST":
         number, text = command.split(" ", 1)
         first = next(text_of(m.get("content")) for m in messages
@@ -111,7 +131,7 @@ def steer_marks(messages, scenario):
         if m.get("role") == "system":
             continue
         text = text_of(m.get("content"))
-        where = "resume" if RESUME in text else "live"
+        where = "resume" if RESUME in text or RESTART_NOTE in text else "live"
         found += [(where, n) for n in re.findall(r"STEERMARK-(\d+)", text)]
     return sorted(set(found))
 
