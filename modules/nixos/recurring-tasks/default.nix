@@ -15,7 +15,7 @@
   ./test_recurring_tasks.py):
     - recurring-tasks-probe, hourly, DynamicUser with network: each
       task's `result.command` (prints the unix time the current result
-      was made: main's nixpkgs lastModified from GitHub, ...) into
+      was made: when main's nixpkgs fell behind its channel, ...) into
       /run/recurring-tasks-probe/results.json.
     - recurring-tasks-metrics, every 5 min, root (it reads the journal and
       the agents' cron state): last successful run per unit from PID 1's

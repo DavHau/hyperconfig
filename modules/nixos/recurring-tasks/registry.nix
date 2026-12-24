@@ -29,6 +29,25 @@ let
   # node named after it: a dependency's nixpkgs may hold that name
   # (afk's nixos-unstable tarball did, main's own was nixpkgs_5).
   lockAge = input: "${mainLock} | jq -er '.nodes[.nodes[.root].inputs.\"${input}\"].locked.lastModified'";
+  # When main's nixpkgs fell behind its channel: the push that moved the
+  # channel off main's commit (GitHub's push log of the branch), or now while
+  # main has the channel's head. Not the commit's own age: the channel can
+  # stall (2026-12-17 to at least 12-24: no push, the nightly bump healthy
+  # with nothing to take). The commit's age still counts when the
+  # push log is unreadable or lacks the commit, and once it is over 21 days,
+  # so a long stall is not silent.
+  nixpkgsBehindSince = ''
+    node=$(${mainLock} | jq -ec '.nodes[.nodes[.root].inputs.nixpkgs]')
+    made=$(printf '%s' "$node" | jq -er .locked.lastModified)
+    rev=$(printf '%s' "$node" | jq -er .locked.rev)
+    ref=$(printf '%s' "$node" | jq -er .original.ref)
+    since=$(curl -fsS --max-time 30 "https://api.github.com/repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&per_page=100" |
+      jq -er --argjson made "$made" --arg rev "$rev" '
+        if now - $made > 21 * 86400 then $made
+        elif .[0].after == $rev then now | floor
+        else [.[] | select(.before == $rev) | .timestamp | fromdate][0] // $made
+        end') || since=$made
+    echo "$since"'';
   infraSpace = {
     host = "som";
     container = "infra-space";
@@ -47,7 +66,7 @@ in
   };
 
   # The nightly agent run (../infra-space/nixpkgs-bump.nix) and what it is
-  # for: main's nixpkgs no older than a week.
+  # for: main's nixpkgs no more than a week behind its channel.
   nixpkgs-bump = infraSpace // {
     unit = "nixpkgs-bump.service";
     # A run may take up to its 16 h timeout (2026-12-11 01:32 to
@@ -55,7 +74,7 @@ in
     # that timeout, plus the timer's 15 min jitter.
     runSlo = h 24 + h 16 + h 1;
     result = {
-      command = lockAge "nixpkgs";
+      command = nixpkgsBehindSince;
       slo = d 7;
       what = "main's nixpkgs";
     };
