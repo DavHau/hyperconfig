@@ -91,14 +91,9 @@
 
   # One systemd: link these against the module's patched systemd.package
   # instead of building the unpatched pkgs.systemd as well.
-  # nixpkgs 2026-11 renamed dbus-broker's input systemd -> systemdLibs.
-  services.dbus.brokerPackage = pkgs.dbus-broker.override (
-    if lib.functionArgs pkgs.dbus-broker.override ? systemdLibs then
-      { systemdLibs = config.systemd.package; }
-    else
-      { systemd = config.systemd.package; }
-  );
-  services.zram-generator.package = pkgs.zram-generator.override { systemd = config.systemd.package; };
+  # (their input is systemdLibs since nixpkgs 2026-11 and 2026-12).
+  services.dbus.brokerPackage = pkgs.dbus-broker.override { systemdLibs = config.systemd.package; };
+  services.zram-generator.package = pkgs.zram-generator.override { systemdLibs = config.systemd.package; };
 
   # Headless: no docs, man pages or default packages (perl, strace);
   # less to cross-compile.
