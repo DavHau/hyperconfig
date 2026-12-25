@@ -1,7 +1,9 @@
 # The secrets mirror (./clan-secrets-mirror.nix) against a local bare repo
 # standing in for GitHub: an empty remote is fine, then the first clone, a
-# fast-forward, a force push (old tip kept under refs/backup/, main follows)
-# and an unreachable remote (unit fails, mirror untouched).
+# fast-forward, a force push (old tip kept under refs/backup/, main follows),
+# a remote that becomes reachable late (as at boot: the run waits and
+# succeeds) and one that stays unreachable (unit fails after the retries,
+# later runs after one try, also when the first was killed; mirror untouched).
 #
 # A container test (systemd-nspawn, no VM): git, a timer and a bare repo
 # need no kernel of their own.
@@ -74,15 +76,60 @@ pkgs.testers.runNixOSTest {
         assert target == second, backups
         assert re.fullmatch(r"refs/backup/[0-9]{8}T[0-9]{6}Z", name), name
 
-    with subtest("an unreachable remote fails the unit, the mirror stays"):
+    def show(prop):
+        return machine.succeed(f"systemctl show -p {prop} --value clan-secrets-mirror.service").strip()
+
+    with subtest("a remote reachable only later is no failure"):
+        third = push("echo 3 > f", "git commit -qam 3", "git push -q origin main")
         machine.succeed("mv /srv/remote.git /srv/gone.git")
-        machine.fail("systemctl start clan-secrets-mirror.service")
-        machine.succeed("systemctl is-failed clan-secrets-mirror.service")
-        assert mirror_main() == rewritten
+        # Starts this close together hit systemd's start limit (reset-failed
+        # clears the count); the timer's never do.
+        machine.succeed("systemctl reset-failed clan-secrets-mirror.service")
+        machine.succeed("systemctl start --no-block clan-secrets-mirror.service")
+        machine.wait_until_succeeds(
+            "journalctl -u clan-secrets-mirror.service | grep 'not readable yet.*/srv/remote.git'"
+        )
+        # Still waiting after a few tries.
+        machine.succeed("sleep 3")
+        assert show("ActiveState") == "activating", show("ActiveState")
+        invocation = show("InvocationID")
         machine.succeed("mv /srv/gone.git /srv/remote.git")
-        # Starts this close together hit systemd's start limit; the timer's
-        # never do.
+        machine.wait_until_succeeds(
+            "systemctl show -p ActiveState clan-secrets-mirror.service | grep -x ActiveState=inactive",
+            timeout=30,
+        )
+        # The same run, not a later one.
+        assert show("InvocationID") == invocation
+        assert show("Result") == "success", show("Result")
+        assert mirror_main() == third
+
+    with subtest("a remote that stays unreachable fails the unit, the mirror stays"):
+        machine.succeed("mv /srv/remote.git /srv/gone.git")
+        machine.succeed("systemctl reset-failed clan-secrets-mirror.service")
+        # `timeout` exits 124 if the retries did not end.
+        status, _ = machine.execute("timeout 180 systemctl start clan-secrets-mirror.service", timeout=200)
+        assert status == 1, status
+        machine.succeed("systemctl is-failed clan-secrets-mirror.service")
+        assert mirror_main() == third
+
+    with subtest("the next run fails after one try: no gap in `failed` for the alert"):
+        status, _ = machine.execute("timeout 10 systemctl start clan-secrets-mirror.service")
+        assert status == 1, status
+        machine.succeed("systemctl is-failed clan-secrets-mirror.service")
+
+    with subtest("back again: success, the marker is gone"):
+        machine.succeed("mv /srv/gone.git /srv/remote.git")
         machine.succeed("systemctl reset-failed clan-secrets-mirror.service")
         machine.succeed("systemctl start clan-secrets-mirror.service")
+        assert show("Result") == "success", show("Result")
+        machine.fail("test -e /run/clan-secrets-mirror/unread")
+
+    with subtest("a run killed while waiting is not followed by another wait"):
+        machine.succeed("mv /srv/remote.git /srv/gone.git")
+        machine.succeed("systemctl start --no-block clan-secrets-mirror.service")
+        machine.wait_until_succeeds("test -e /run/clan-secrets-mirror/unread", timeout=30)
+        machine.succeed("systemctl stop clan-secrets-mirror.service")
+        status, _ = machine.execute("timeout 10 systemctl start clan-secrets-mirror.service")
+        assert status == 1, status
   '';
 }
