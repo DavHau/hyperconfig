@@ -21,6 +21,10 @@
     # models were dropped); kept for the next one. Lock: llama-cpp 0.4.1
     # (b10964).
     nixpkgs-llama-cpp.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Newer nixpkgs ONLY for the kernel (security fixes the fleet nixpkgs
+    # doesn't have yet; modules/nixos/security-fixes/kernel.nix): a
+    # nixos-unstable-small commit, pinned by rev.
+    nixpkgs-kernel.url = "github:NixOS/nixpkgs/6303457f2fb12eb269851596f8f82b0a5997de1d";
 
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";

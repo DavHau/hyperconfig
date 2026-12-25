@@ -470,6 +470,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/searxng-canary/default.nix — searxng-canary: is web_search's SearXNG (../../../hyperhermes/modules/ browser/searxng.nix, 127.0.0.1:8890) still answe… <- machines/som/hermes-agents.nix
 - modules/nixos/searxng-canary/package.nix — The canary script (./canary.py) as a command, for ./default.nix (som's 10-min timer) and ./candidate.nix (the nightly b… <- m/searxng-canary/candidate.nix, m/searxng-canary/default.nix, m/searxng-canary/test.nix
 - modules/nixos/searxng-canary/test.nix — The canary's verdict on recorded SearXNG answers (no network), the flake check `searxng-canary`: <- flake.nix
+- modules/nixos/security-fixes/kernel.nix — Overlay: the kernels of a pinned newer nixpkgs (flake input `nixpkgs-kernel`), only while they are newer than the fleet… <- m/security-fixes.nix
 - modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine): <- m/security-fixes.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix

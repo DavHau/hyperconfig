@@ -1,8 +1,12 @@
 # Fleet-wide package security overrides (a CVE fix before nixpkgs has
 # it): the overlay list ./security-fixes/overlays.nix and patch files next
-# to it (./security-fixes/<name>.patch), applied on every machine. Used by
-# the security nights (infra-space/security-jobs.nix) and by hand.
-{ ... }:
+# to it (./security-fixes/<name>.patch), and newer kernels
+# (./security-fixes/kernel.nix), applied on every machine but the
+# installer. Used by the security nights (infra-space/security-jobs.nix)
+# and by hand.
+{ inputs, ... }:
 {
-  nixpkgs.overlays = import ./security-fixes/overlays.nix;
+  nixpkgs.overlays = import ./security-fixes/overlays.nix ++ [
+    (import ./security-fixes/kernel.nix inputs.nixpkgs-kernel)
+  ];
 }
