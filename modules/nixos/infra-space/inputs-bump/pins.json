@@ -302,7 +302,7 @@
     { "id": "rea-wakaru", "file": "hyperhermes/pkgs/rea-agents/wakaru.nix", "follow": false,
       "reason": "the release REA verified (header); moves with rea-agents" },
     { "id": "rea-nodejs", "file": "hyperhermes/pkgs/rea-agents/nodejs.nix", "follow": false,
-      "reason": "REA's engine floor until nixpkgs' nodejs_24 has it, then deleted (header)" },
+      "reason": "REA's engine floor, used only where nixpkgs' nodejs_24 is older; deleted once hyperhermes' own lock has it (header)" },
     { "id": "rea-jadx", "file": "hyperhermes/modules/rea/default.nix", "follow": false,
       "reason": "REA's pinned jadx-headless-mcp jar (header); moves with rea-agents" },
     { "id": "phoenixd-patchelf", "file": "hyperhermes/modules/wallet/phoenixd.nix", "follow": false,
