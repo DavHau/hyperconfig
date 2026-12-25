@@ -20,7 +20,6 @@
   fetchPnpmDeps,
   pnpmConfigHook,
   pnpmBuildHook,
-  nixosTests,
   versionCheckHook,
 }:
 buildGoModule (finalAttrs: {
@@ -96,12 +95,6 @@ buildGoModule (finalAttrs: {
 
       runHook postInstall
     '';
-  };
-
-  passthru = {
-    tests = {
-      inherit (nixosTests) pocket-id;
-    };
   };
 
   meta = {

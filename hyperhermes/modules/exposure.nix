@@ -332,7 +332,8 @@ in
           # like) are set or cleared by each location itself.
           "proxy_set_header_redefinition"
           # `return` runs before auth_request: wanted for the refusal below
-          # and for redirects, which serve nothing.
+          # and for redirects, which serve nothing. The skip is for the
+          # whole host: never `return` content from behind auth_request.
           "return_bypasses_allow_deny"
         ]
       );
