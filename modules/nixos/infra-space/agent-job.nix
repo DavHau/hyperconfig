@@ -63,8 +63,8 @@
   deploy; never held off for a running job, Dave 2026-12-20) is resumed
   when the container is back: the run keeps a marker <logDir>/.running
   while its prompt is out (removed when it ends, or when the unit is
-  stopped outside a shutdown), `<name>-resume.service` starts the unit at
-  boot when the marker is there, and the run then continues the cut-off
+  stopped outside a shutdown), `<name>-resume.service` starts the unit
+  once the boot has finished when the marker is there, and the run then continues the cut-off
   session through the follower (./agent-job-interrupted.sh decides which
   session; at most 3 container-level resumes per run, then it fails) into
   the same log, holding its shared lock again. Nothing else re-runs it:
@@ -479,14 +479,27 @@ in
   };
 
   # At the container's start: a run the restart or reboot cut off goes on
-  # (header, Restarts). --no-block: the unit runs for hours.
+  # (header, Restarts), but only once the guest has finished booting. The
+  # guest's systemd reports READY to the host when its job queue is empty,
+  # and a running oneshot is a queued job, --no-block or not: started
+  # during the boot, the run (hours) kept container@infra-space
+  # "activating" until its TimeoutStartSec (5 min), which killed the
+  # container and the run, three boots in a row (2026-12-25 03:09-03:24).
+  # Type=exec, so that this wait is no queued job itself.
   systemd.services."${name}-resume" = {
     description = "Resume ${name} if a restart cut its last run off";
     wantedBy = [ "multi-user.target" ];
     unitConfig.ConditionPathExists = marker;
     serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${config.systemd.package}/bin/systemctl start --no-block ${name}.service";
+      Type = "exec";
+      ExecStart = pkgs.writeShellScript "${name}-resume" ''
+        # non-zero when some unit failed (degraded): booted all the same
+        # (a wait that itself failed starts the run early, better than never)
+        ${config.systemd.package}/bin/systemctl is-system-running --wait || true
+        # the job's own timer may have run it meanwhile
+        [ -e ${marker} ] || exit 0
+        exec ${config.systemd.package}/bin/systemctl start --no-block ${name}.service
+      '';
     };
   };
 

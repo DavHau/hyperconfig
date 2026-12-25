@@ -1354,10 +1354,24 @@ pkgs.testers.runNixOSTest {
           assert guest_pid("hermes-dashboard-infra.service") == dashboard
           assert session_ids() >= sessions, (sessions, session_ids())
           guest(memberA, "hermes chat -Q -q ping")
-          # the host's side of the container: a restart, as before
+          # the host's side of the container: a restart, as before. An
+          # agent job's run it cut off (./agent-job.nix, Restarts) goes on
+          # after it and must not hold the guest's boot, so the container's
+          # start on the host: the container is up while the run still goes
+          # (its follower first gives the restarted gateway 120 s)
+          guest(m, "mkdir -p /home/infra/hyperconfig /home/infra/cve-watch")
+          guest(m, "echo 'session_id: cut-off-run' > /home/infra/cve-watch/cut.log")
+          guest(m, "printf 'start=%s\\nlog=%s\\nresumes=0\\n' $(date +%s) /home/infra/cve-watch/cut.log > /home/infra/cve-watch/.running")
           out = switch("host-change")
           print(out)
           m.wait_for_unit("container@infra-space.service")
+          m.wait_until_succeeds(
+              "nixos-container run infra-space -- systemctl show -p ActiveState --value cve-watch.service | grep -qx activating", timeout=60)
+          m.wait_until_succeeds(
+              "nixos-container run infra-space -- grep -q 'resuming session cut-off-run' /home/infra/cve-watch/cut.log", timeout=30)
+          guest_root(m, "systemctl stop cve-watch.service")
+          guest_root(m, "systemctl reset-failed cve-watch.service || true")
+          guest(m, "rm -r /home/infra/hyperconfig /home/infra/cve-watch")
           m.wait_until_succeeds("nixos-container run infra-space -- systemctl is-active multi-user.target", timeout=120)
           assert leader() != before
           m.fail("nixos-container run infra-space -- systemctl is-active session-marker.service")
