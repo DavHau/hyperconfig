@@ -265,6 +265,9 @@ in
 
             services.pocket-id = {
               enable = true;
+              # 2.x until its migration to 3 (the package's header). Below
+              # mkDefault: ./test.nix wraps it.
+              package = lib.mkOverride 1400 (pkgs.callPackage ../../../pkgs/pocket-id_2 { });
               settings = {
                 APP_URL = settings.appUrl;
                 TRUST_PROXY = true;

@@ -67,7 +67,7 @@ let
       ${pkgs.coreutils}/bin/sleep 12
       ${pkgs.coreutils}/bin/touch warm
     fi
-    exec ${lib.getExe pkgs.pocket-id} "$@"
+    exec ${lib.getExe (pkgs.callPackage ../../../pkgs/pocket-id_2 { })} "$@"
   '';
 
   # What the deploy tool reads on a machine to find its failed units.
