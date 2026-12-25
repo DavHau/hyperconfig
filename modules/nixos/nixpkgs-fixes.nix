@@ -11,6 +11,9 @@
       final: prev:
       let
         inherit (prev) lib;
+        shadercFlag = lib.cmakeFeature "GGML_VULKAN_SHADERC_SOURCE_DIR" (
+          toString (final.callPackage ../../pkgs/ggml-shaderc-sources { })
+        );
       in
       {
         # python 3.14.11's Doc/conf.py names its search scorer relative to
@@ -107,6 +110,34 @@
             })
           else
             prev.gnustep-base;
+
+        # The Vulkan backend of these llama.cpp versions downloads Shaderc in
+        # its build (../../pkgs/ggml-shaderc-sources):
+        # https://github.com/NixOS/nixpkgs/pull/606755
+        ollama-vulkan =
+          if prev.ollama-vulkan.version == "0.40.25" then
+            prev.ollama-vulkan.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [ final.python3 ];
+              cmakeFlags = (old.cmakeFlags or [ ]) ++ [ shadercFlag ];
+            })
+          else
+            prev.ollama-vulkan;
+        # https://github.com/NixOS/nixpkgs/pull/605331. Only a build with
+        # `vulkanSupport` (an `.override` of this) changes.
+        llama-cpp =
+          if prev.llama-cpp.version == "1.2.0" then
+            prev.llama-cpp.overrideAttrs (
+              old:
+              let
+                vulkan = lib.elem (lib.cmakeBool "GGML_VULKAN" true) old.cmakeFlags;
+              in
+              {
+                nativeBuildInputs = old.nativeBuildInputs ++ lib.optional vulkan final.python3;
+                cmakeFlags = old.cmakeFlags ++ lib.optional vulkan shadercFlag;
+              }
+            )
+          else
+            prev.llama-cpp;
       }
     )
   ];
