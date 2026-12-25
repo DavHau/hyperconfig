@@ -112,6 +112,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-ssh-client.nix — Unified ssh client key for the nix daemon. <- m/dave.nix
 - modules/nixos/nix.nix — The nix package on Dave's desktops: <- m/dave.nix
 - modules/nixos/nixpkgs-config.nix — nixpkgs `config` for the whole fleet (imported, not a module): <- modules/flake-parts/nixosConfigurations.nix, m/dave.nix
+- modules/nixos/nixpkgs-fixes.nix — Build fixes for packages the current nixpkgs-unstable ships broken, until nixpkgs has them (security fixes: <- m/common.nix, m/spaces/host.nix
 - modules/nixos/no-ca-derivations.nix — Keeps nix's experimental `ca-derivations` feature off on every machine (imported by ./common.nix), see docs/security/ni… <- m/common.nix
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
 - modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix
@@ -396,6 +397,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-daemon-reaper/default.nix — Safety net for nix-daemon (every machine, ../common.nix): <- m/common.nix, m/fast-nix-gc/default.nix, m/nix-daemon-reaper/test.nix
 - modules/nixos/nix-daemon-reaper/reaper.py — Reaps nix-daemon workers whose client is gone and writes worker/gc.lock metrics (./default.nix). <- m/nix-daemon-reaper/default.nix
 - modules/nixos/nix-daemon-reaper/test.nix — VM test of ./default.nix (check nix-daemon-reaper) and of the free-space GC in ../fast-nix-gc, on one machine with its… <- flake.nix
+- modules/nixos/nixpkgs-fixes/mupdf-clang-cindex.py — clang >= 22 (the bindings these scripts expect are older): <- m/nixpkgs-fixes.nix
 - modules/nixos/noctalia/default.nix — Noctalia v5 (native C++ shell, pkgs.noctalia) as a per-user systemd service. <- m/niri-spaces/desktop-profile.nix, m/restart-needed/default.nix
 - modules/nixos/noctalia/layout.nix — The bar layout and theme, ported from the v4 settings.json on amy (spaces' managed center section + the user's left/rig… <- m/dave-desktop/idle.nix, m/niri-spaces/desktop-profile.nix
 - modules/nixos/noctalia-anthropic-usage/default.nix — Usage mini-bars in the noctalia bar, one per Claude account pooled in our TeamClaude gateway: <- amy, m/noctalia-anthropic-usage/test.nix
