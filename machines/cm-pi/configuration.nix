@@ -85,6 +85,11 @@
       ];
     });
 
+    # leancrypto (ML-KEM and ML-DSA, in nixpkgs' gnutls since 2026-12) does
+    # not cross-build in this nixpkgs. Delete this once nixpkgs-unstable has
+    # https://github.com/NixOS/nixpkgs/pull/607043 (merged 2026-12-25).
+    gnutls = ifCross super.gnutls (p: p.override { withLeancrypto = false; });
+
     # Cross builds run no tests, but home-assistant's `requirementsTest`
     # (a structured attr, kept with doCheck = false) still makes the test
     # deps inputs: hassfest among them, whose cross build fails its
