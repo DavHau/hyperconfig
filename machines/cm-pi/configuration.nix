@@ -69,6 +69,10 @@
       frontend = self.pkgsBuildBuild.grafana-alloy.frontend;
     });
 
+    # valgrind 3.28's configure runs a test program, which a cross build
+    # cannot; libdrm wants it only for debugging annotations.
+    libdrm = ifCross super.libdrm (p: p.override { withValgrind = false; });
+
     # Cross builds run no tests, but home-assistant's `requirementsTest`
     # (a structured attr, kept with doCheck = false) still makes the test
     # deps inputs: hassfest among them, whose cross build fails its
@@ -90,8 +94,8 @@
   })];
 
   # One systemd: link these against the module's patched systemd.package
-  # instead of building the unpatched pkgs.systemd as well.
-  # (their input is systemdLibs since nixpkgs 2026-11 and 2026-12).
+  # instead of building the unpatched pkgs.systemd as well (their input is
+  # systemdLibs since nixpkgs 2026-11 and 2026-12).
   services.dbus.brokerPackage = pkgs.dbus-broker.override { systemdLibs = config.systemd.package; };
   services.zram-generator.package = pkgs.zram-generator.override { systemdLibs = config.systemd.package; };
 
