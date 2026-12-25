@@ -108,7 +108,8 @@ in
     # Anywhere in the path, any case: Webtor strips a language prefix
     # (/ru/profile/export is /profile/export to it) and serves its routes
     # under /token/<token>/ too (and /ru/token/<token>/...).
-    "~* /(profile/(password|delete|email|export)|stremio/url/)".return = "403";
+    # `[\s\S]`, not `.`: that stops at a newline (%0A).
+    "~* ^[\\s\\S]*/(profile/(password|delete|email|export)|stremio/url/)".return = "403";
   };
 
   lanLocations = {

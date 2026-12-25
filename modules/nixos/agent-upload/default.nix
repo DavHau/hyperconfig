@@ -218,8 +218,8 @@ in
       services.nginx.virtualHosts.infra-space-dashboard.locations = {
         "= /uploads".extraConfig = "return 301 /uploads/;";
         "= /uploads/" = {
-          root = "/";
-          tryFiles = "${./page.html} =404";
+          root = pkgs.linkFarm "agent-upload-page" { "page.html" = ./page.html; };
+          tryFiles = "/page.html =404";
           extraConfig = auth + ''
             add_header Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" always;
             default_type text/html;

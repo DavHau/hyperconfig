@@ -1,5 +1,5 @@
 # edi's public reverse proxies.
-{ ... }:
+{ options, ... }:
 let
   # Roman's two Home Assistant instances (../../home-assistant/hosts.nix),
   # over the old zerotier "home" net at their 6plane addresses (fixed: the
@@ -32,6 +32,13 @@ in
 {
   networking.firewall.allowedTCPPorts = [ 80 443 ];
   services.nginx.enable = true;
+  # nixpkgs' check of nginx.conf (gixy).
+  services.nginx.checkConfig.skips = options.services.nginx.checkConfig.skips.default ++ [
+    # the backends' names (*.d) are fixed yggdrasil addresses in /etc/hosts
+    "stale_dns_cache"
+    # a location that sets proxy headers sets every one its backend reads
+    "proxy_set_header_redefinition"
+  ];
   services.nginx.virtualHosts."bearhouse.davhau.com" = {
     forceSSL = true;
     enableACME = true;

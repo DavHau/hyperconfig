@@ -59,6 +59,7 @@
 #   into a GET.
 {
   config,
+  options,
   lib,
   ...
 }:
@@ -318,6 +319,21 @@ in
           locations."/".return = "404";
         };
       };
+    })
+
+    # nixpkgs' check of nginx.conf (gixy; the option exists since 2026-12).
+    (lib.optionalAttrs (options.services.nginx ? checkConfig) {
+      services.nginx.checkConfig.skips = lib.mkIf cfg.enable (
+        options.services.nginx.checkConfig.skips.default
+        ++ [
+          # A location that sets proxy headers sets every one its backend
+          # reads; the dropped rest of recommendedProxySettings is meant.
+          "proxy_set_header_redefinition"
+          # `return` runs before auth_request: wanted for the refusal below
+          # and for redirects, which serve nothing.
+          "return_bypasses_allow_deny"
+        ]
+      );
     })
 
     (lib.mkIf (cfg.enable && cfg.fetchMetadataGate.virtualHosts != [ ]) {

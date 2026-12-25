@@ -613,7 +613,7 @@ in
             js_set $hermes_serve_reselect_rd hermes_serve_relogin.reselectTarget;
 
             map $host $hermes_serve_port {
-              "~^(?<hermes_serve_port_label>[0-9]+)\." $hermes_serve_port_label;
+              "~^(?<hermes_serve_port_label>[0-9]+)\..*$" $hermes_serve_port_label;
             }
 
             # Same-origin Origin -> the loopback origin the app sees (the
