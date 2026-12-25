@@ -73,6 +73,18 @@
     # cannot; libdrm wants it only for debugging annotations.
     libdrm = ifCross super.libdrm (p: p.override { withValgrind = false; });
 
+    # nano 9.4's gnulib does not declare close() where it replaces open(), as
+    # it does in a cross build: https://github.com/NixOS/nixpkgs/pull/607261
+    nano = ifCross super.nano (p: if p.version != "9.4" || (p.patches or [ ]) != [ ] then p else p.overrideAttrs {
+      patches = [
+        (self.fetchpatch {
+          url = "https://github.com/coreutils/gnulib/commit/c73ea2687f88759a7f68f6f8a881b458b85520bd.patch";
+          includes = [ "lib/open.c" ];
+          hash = "sha256-Ncrg7cMrudB7D2OsGuKuQZ15PN3FgO6UVPU9CXHgqAY=";
+        })
+      ];
+    });
+
     # Cross builds run no tests, but home-assistant's `requirementsTest`
     # (a structured attr, kept with doCheck = false) still makes the test
     # deps inputs: hassfest among them, whose cross build fails its
