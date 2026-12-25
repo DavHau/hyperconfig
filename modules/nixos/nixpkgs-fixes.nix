@@ -75,6 +75,21 @@
                 else
                   pyPrev.pymupdf;
             }
+            # The CUDA wheels' own version is `2.15.0+cu132`, which nixpkgs'
+            # new metadata check does not take for its 2.15.0.
+            //
+              lib.mapAttrs
+                (
+                  name: version:
+                  if pyPrev.${name}.version == version then
+                    pyPrev.${name}.overridePythonAttrs { dontCheckPythonMetadata = true; }
+                  else
+                    pyPrev.${name}
+                )
+                {
+                  torch-bin = "2.15.0";
+                  torchaudio-bin = "2.11.1";
+                }
           )
         ];
 
