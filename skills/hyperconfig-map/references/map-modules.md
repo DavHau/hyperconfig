@@ -430,6 +430,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/location_api/__init__.py — -
 - modules/nixos/owntracks/location_api/config_flow.py — -
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
+- modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix

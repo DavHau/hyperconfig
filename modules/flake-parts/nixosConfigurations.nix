@@ -432,6 +432,8 @@ in {
               module.name = "p2p-ssh-iroh";
               module.input = "clan-core";
               roles.server.tags.all = {};
+              # A dumbpipe that keeps listening.
+              roles.server.extraModules = [ ../nixos/p2p-ssh-iroh ];
             };
 
             # VPNs

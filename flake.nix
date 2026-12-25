@@ -368,6 +368,13 @@
           v6-fallback = import ./modules/nixos/v6-fallback/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # The fallback SSH route (dumbpipe) keeps listening after packets it
+          # can't accept; runs edi's serviceConfig.
+          p2p-ssh-iroh = import ./modules/nixos/p2p-ssh-iroh/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            unit =
+              self.nixosConfigurations.edi.config.systemd.services.p2p-ssh-iroh-p2p-ssh-iroh.serviceConfig;
+          };
           # Patched yggdrasil: a no-transit node carries only its own traffic.
           yggdrasil-no-transit = import ./modules/nixos/yggdrasil/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

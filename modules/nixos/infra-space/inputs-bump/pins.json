@@ -381,6 +381,12 @@
       "file": "pkgs/dub-stages/default.nix",
       "follow": false,
       "reason": "the AI-dubbing recipe the A/B on vit picked (header): transformers per environment, omnivoice, voxcpm, Confucius4/BandIt/seed-tts-eval at pinned commits; a move changes the dubbed output and is a measured step on vit, not unattended"
+    },
+    {
+      "id": "dumbpipe",
+      "file": "modules/nixos/p2p-ssh-iroh/default.nix",
+      "follow": false,
+      "reason": "fallback ssh route: the release that fixes the listener's exits and GHSA-58v7-prvq-5462, ahead of nixpkgs; a no-op once nixpkgs has it, then drop the module"
     }
   ],
   "ignore": {
