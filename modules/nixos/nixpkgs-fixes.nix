@@ -59,6 +59,22 @@
                 else
                   pyPrev.webargs;
             }
+            // {
+              # mupdf 1.28.5's bindings generator reads clang's Python
+              # bindings as they were before clang 22; nixpkgs has 23. Only
+              # the mupdf pymupdf builds for itself has bindings.
+              pymupdf =
+                if prev.mupdf.version == "1.28.5" then
+                  pyPrev.pymupdf.override {
+                    mupdf = final.mupdf.overrideAttrs (old: {
+                      postPatch = old.postPatch + ''
+                        cat ${./nixpkgs-fixes/mupdf-clang-cindex.py} >> scripts/wrap/state.py
+                      '';
+                    });
+                  }
+                else
+                  pyPrev.pymupdf;
+            }
           )
         ];
 
