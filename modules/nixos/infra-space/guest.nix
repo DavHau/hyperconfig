@@ -350,11 +350,9 @@ in
       type = lib.types.package;
       # clan puts its own nix first on its PATH: make that the slotted one.
       # age-plugin-tpm (secrets.age.plugins) bundled too: clan-cli resolves
-      # a plugin it does not bundle from its own nixpkgs by name, i.e.
-      # nixpkgs' unpatched one (../../../pkgs/age-plugin-tpm says why ours).
+      # a plugin it does not bundle from its own nixpkgs by name.
       default = inputs.clan-core.packages.${pkgs.stdenv.hostPlatform.system}.clan-cli.override {
         nix = slotNix;
-        age-plugin-tpm = pkgs.callPackage ../../../pkgs/age-plugin-tpm { };
         includedRuntimeDeps = [
           "age"
           "git"
@@ -362,7 +360,7 @@ in
           "age-plugin-tpm"
         ];
       };
-      defaultText = lib.literalExpression "inputs.clan-core.packages.\${system}.clan-cli.override { nix = config.infraSpace.slotNix; age-plugin-tpm = <../../../pkgs/age-plugin-tpm>; includedRuntimeDeps = [ \"age\" \"git\" \"nix\" \"age-plugin-tpm\" ]; }";
+      defaultText = lib.literalExpression "inputs.clan-core.packages.\${system}.clan-cli.override { nix = config.infraSpace.slotNix; includedRuntimeDeps = [ \"age\" \"git\" \"nix\" \"age-plugin-tpm\" ]; }";
       description = "The real clan-cli the `clan` wrapper runs (a stub in ./test.nix).";
     };
     slotNix = lib.mkOption {

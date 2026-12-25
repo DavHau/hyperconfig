@@ -78,9 +78,8 @@ let
 
   # as infra-space's (../infra-space/guest.nix clanPackage): the vars'
   # recipients include the members' TPM identities, which age encrypts to
-  # through our age-plugin-tpm
+  # through age-plugin-tpm
   realClan = inputs.clan-core.packages.${pkgs.stdenv.hostPlatform.system}.clan-cli.override {
-    age-plugin-tpm = pkgs.callPackage ../../../pkgs/age-plugin-tpm { };
     includedRuntimeDeps = [
       "age"
       "git"

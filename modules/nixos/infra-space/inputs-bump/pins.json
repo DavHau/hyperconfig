@@ -311,8 +311,6 @@
       "reason": "CVE overlays of the security nights; each dropped once nixpkgs has the fix (cve-watch's)" },
     { "id": "security-kernel", "file": "modules/nixos/security-fixes/kernel.nix", "follow": false,
       "reason": "version and hash come from flake input nixpkgs-kernel, pinned by rev in flake.nix; moved for a kernel CVE only (cve-watch's), a no-op once nixpkgs' kernel is as new" },
-    { "id": "age-plugin-tpm", "file": "pkgs/age-plugin-tpm/default.nix", "follow": false,
-      "reason": "an open upstream PR on 1.0.1 (header); dropped once nixpkgs ships a fixed release" },
     { "id": "pebble-sdk-core", "file": "modules/nixos/voice-gateway/pebble/package.nix", "follow": false,
       "reason": "the Voice Unlock watchapp's Pebble SDK (sdk-core by version from sdk.repebble.com, no release feed this tool follows): moved by hand together with a run of its ./test-emulator.sh" },
     { "id": "ik-llama-cpp", "file": "guests/bam-inference/ik-llama-cpp.nix", "follow": false,
