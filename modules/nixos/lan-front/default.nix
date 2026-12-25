@@ -43,10 +43,12 @@
   config,
   lib,
   pkgs,
+  inputs,
   ...
 }:
 let
   cfg = config.hyper.lanFront;
+  inherit (inputs.hyperhermes.lib.sso) retryIssuerUnit;
   exposure = config.services.hyperhermes.exposure;
   homeLan = (import ../../../home-networks/sites.nix).sites.home.lan.ipv4;
   publicHosts = import ./public-hosts.nix;
@@ -257,16 +259,14 @@ in
             "network-online.target"
             "oauth2-proxy-lan-front.socket"
           ];
-          unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          inherit (retryIssuerUnit) unitConfig;
+          serviceConfig = retryIssuerUnit.serviceConfig // {
             ExecStart = "${lib.getExe pkgs.oauth2-proxy} ${args}";
             DynamicUser = true;
             LoadCredential = [
               "client-secret:${config.hyper.oidc.clients.${clientId}.secretFile}"
               "cookie-secret:${config.clan.core.vars.generators.lan-front-oauth2-proxy.files.cookie-secret.path}"
             ];
-            Restart = "always";
-            RestartSec = "5s";
             UMask = "0077";
             NoNewPrivileges = true;
             ProtectSystem = "strict";

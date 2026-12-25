@@ -323,7 +323,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- modules/clan/oidc/test.nix, m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/infra-space/auto-deploy/collect-test.nix — auto-deploy.sh's detached som deploy, with ssh stubbed: <- flake.nix
 - modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/package.nix — The `auto-deploy` tool (./auto-deploy.sh) for one deployer. <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
@@ -640,7 +640,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/wyoming-local-speech/stt.py — -
 - modules/nixos/wyoming-local-speech/translate.py — -
 - modules/nixos/wyoming-local-speech/tts.py — -
-- modules/nixos/wyoming-local-speech/voices-sso.nix — vit's TTS voice picker (./tts.py's HTTP API: <- edi
+- modules/nixos/wyoming-local-speech/voices-sso.nix — vit's TTS voice picker (./tts.py's HTTP API: <- edi, modules/clan/oidc/test.nix
 - modules/nixos/yggdrasil/allowed-keys.nix — Inbound peerings only from fleet machines (security-audit 2026-12-13). <- m/yggdrasil/default.nix
 - modules/nixos/yggdrasil/default.nix — yggdrasil patched with a no-transit switch (`hyper.yggdrasil.noTransit`) and a longer peer timeout (`hyper.yggdrasil.pe… <- modules/flake-parts/nixosConfigurations.nix, m/yggdrasil/test-one-peering.nix, m/yggdrasil/test-peer-timeout.nix, m/yggdrasil/test-resume.nix, m/yggdrasil/test.nix
 - modules/nixos/yggdrasil/multicast-interfaces.nix — The fleet's yggdrasil MulticastInterfaces (clan's yggdrasil service setting `multicastInterfaces`, set in modules/flake… <- modules/flake-parts/nixosConfigurations.nix
@@ -667,9 +667,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 ### modules/clan
 - modules/clan/cctl/default.nix — - <- modules/flake-parts/nixosConfigurations.nix
 - modules/clan/nix-cache/default.nix — Machines substitute from each other before building. <- modules/flake-parts/nixosConfigurations.nix
-- modules/clan/oidc/default.nix — Pocket ID as the clan's OpenID Connect provider. <- modules/flake-parts/nixosConfigurations.nix
+- modules/clan/oidc/default.nix — Pocket ID as the clan's OpenID Connect provider. <- modules/clan/oidc/test.nix, modules/flake-parts/nixosConfigurations.nix
 - modules/clan/oidc/pocket-id-enroll.sh — pocket-id-enroll <username/email> <- modules/clan/oidc/default.nix
 - modules/clan/oidc/pocket-id-reconcile.py — - <- modules/clan/oidc/default.nix
+- modules/clan/oidc/test.nix — A login service (edi's real oauth2-proxy unit, ../../nixos/wyoming-local-speech/voices-sso.nix) next to the real pocket… <- flake.nix
 - modules/clan/remote-building/default.nix — Distributed nix builds between clan machines. <- modules/flake-parts/clan-tests.nix, modules/flake-parts/nixosConfigurations.nix
 - modules/clan/wireguard/default.nix — There are two roles: peers and controllers: - Every controller has an endpoint set - There can be multiple peers - Ther… <- modules/clan/wireguard/flake-module.nix, modules/flake-parts/nixosConfigurations.nix
 - modules/clan/wireguard/flake-module.nix — -

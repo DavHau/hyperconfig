@@ -165,12 +165,30 @@ worktree() { # origin/main in a throwaway worktree: sets wt and rev
   echo "rev $rev"
 }
 
-# Read-only facts on the target.
-facts='cur=$(readlink -f /run/current-system); boot=$(readlink -f /run/booted-system)
+# Read-only facts on the target. failed= also lists a login proxy that
+# cannot start: it retries every 5 s forever (hyperhermes/lib/sso.nix
+# retryIssuerUnit), so systemd never calls it failed. Counted when it is
+# waiting for its next try or came back under 35 s ago (a try can hang in
+# a 30 s dial timeout); $1 = seconds it gets to settle first (the verdict
+# only: the other callers just look). A very first try that hangs is not
+# seen here, only by the sso-unit-restart-loop alert.
+# Only these units: others without a start limit (agave-tunnel) flap for
+# minutes after a boot and would stop every rollout.
+facts='looping() {
+  systemctl list-units --all --plain --no-legend "oauth2-proxy*.service" 2>/dev/null | cut -d" " -f1 | while read -r u; do
+    [ "$(systemctl show "$u" -p NRestarts --value)" != 0 ] || [ "$(systemctl show "$u" -p SubState --value)" = auto-restart ] || continue
+    s=$(systemctl show "$u" -p ExecMainStartTimestampMonotonic --value); up=$(cut -d. -f1 /proc/uptime)
+    case $(systemctl show "$u" -p SubState --value) in running) [ $((up - s / 1000000)) -lt 35 ] || continue ;; dead|failed) continue ;; esac
+    echo "$u"
+  done
+}
+loop=$(looping)
+while [ -n "$loop" ] && [ "$SECONDS" -lt "${1:-0}" ]; do sleep 1; loop=$(looping); done
+cur=$(readlink -f /run/current-system); boot=$(readlink -f /run/booted-system)
 echo "current=$cur"; echo "booted=$boot"; echo "profile=$(readlink -f /nix/var/nix/profiles/system)"; echo "kernel=$(uname -r)"
 echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 echo "state=$(systemctl is-system-running 2>/dev/null)"
-echo "failed=$(systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d" " -f1 | sort | tr "\n" " ")"
+echo "failed=$({ systemctl list-units --failed --plain --no-legend 2>/dev/null | cut -d" " -f1; echo "$loop"; } | grep . | sort -u | tr "\n" " ")"
 echo "localtime=$(date "+%F %H:%M %Z")"; echo "hour=$(date +%H)"
 loginctl list-sessions --no-legend 2>/dev/null | while read -r s _; do
   t=$(loginctl show-session "$s" -p Type --value 2>/dev/null)
@@ -301,7 +319,7 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
 # units, 8 stale hermes processes).
 verify_after() {
   local m=$1 out=$2 action=$3 before=$4 after cur new_failed stale
-  after=$(T=60 r "$m" <<<"$facts") || { echo "auto-deploy: $m unreachable after the $action (its deploy guard rolls back within ~15 min)" >&2; return 4; }
+  after=$(T=120 r "$m" 60 <<<"$facts") || { echo "auto-deploy: $m unreachable after the $action (its deploy guard rolls back within ~15 min)" >&2; return 4; }
   echo "$after" | grep -E '^(current|booted|kernel|state|failed)='
   cur=$(echo "$after" | sed -n 's/^current=//p')
   [ "$cur" = "$out" ] || { echo "auto-deploy: $m runs $cur, not $out" >&2; return 5; }

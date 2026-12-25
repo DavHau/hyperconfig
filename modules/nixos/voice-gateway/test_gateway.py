@@ -7,6 +7,7 @@ import json
 import re
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import gateway as g
@@ -460,6 +461,45 @@ def test_codes_are_fresh_and_uniform(env):
             env.gw.requests.clear()
             seen.add((await request(env)).code)
         assert len(seen) >= 38
+    run(t())
+
+
+def test_login_waits_for_the_issuer(env):
+    """The issuer answers 502 at first: the login page says so (503, no flow
+    started), discovery keeps trying, and the login works once it answers."""
+    async def t():
+        up, hits = False, 0
+
+        async def well_known(req):
+            nonlocal hits
+            hits += 1
+            if not up:
+                return web.Response(status=502, text="{}", content_type="application/json")
+            return web.json_response({"authorization_endpoint": "https://id.example/a",
+                                      "token_endpoint": "https://id.example/t",
+                                      "jwks_uri": "https://id.example/j"})
+
+        app = web.Application()
+        app.router.add_get("/.well-known/openid-configuration", well_known)
+        async with TestServer(app) as idp, TestClient(TestServer(g.web_app(env.gw))) as c:
+            o = env.gw.cfg["oidc"]
+            del o["authorizationEndpoint"]
+            o["issuer"] = str(idp.make_url("")).rstrip("/")
+            task = asyncio.ensure_future(g.discover_until_found(env.gw.cfg, delay=0.01))
+            while hits < 40:
+                await asyncio.sleep(0.01)
+            rid = (await request(env)).rid
+            for path in ("/keys", f"/unlock/{rid}"):
+                r = await c.get(path, allow_redirects=False)
+                assert r.status == 503 and not env.gw.flows
+            up = True
+            await asyncio.wait_for(task, 10)
+            # the unlock link is still good, once
+            for path, status in (("/keys", 302), (f"/unlock/{rid}", 302), (f"/unlock/{rid}", 410)):
+                r = await c.get(path, allow_redirects=False)
+                assert r.status == status, (path, r.status)
+                if status == 302:
+                    assert r.headers["Location"].startswith("https://id.example/a?")
     run(t())
 
 

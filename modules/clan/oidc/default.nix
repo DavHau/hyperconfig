@@ -288,10 +288,26 @@ in
               };
             };
 
+            # Started = answering: pocket-id reports readiness once its HTTP
+            # server runs, several seconds after the exec on a cold boot, so
+            # units ordered after it find a working issuer. The timeout leaves
+            # room for a database migration (it runs before READY=1; systemd's
+            # 90s would kill a longer one again and again). It also bounds a
+            # boot or switch with a pocket-id that never gets ready: these 5
+            # min plus the reconciler's 1 min, then the rest starts anyway.
+            systemd.services.pocket-id.serviceConfig = {
+              Type = lib.mkForce "notify";
+              TimeoutStartSec = "5min";
+            };
+
             systemd.services.pocket-id-reconcile = {
               description = "Reconcile pocket-id with the declared users, groups and clients";
               after = [ "pocket-id.service" ];
-              requires = [ "pocket-id.service" ];
+              # Not `requires`: a first start of pocket-id that fails would
+              # drop this job silently and nothing would run it once the
+              # restarted pocket-id is up. It waits for /healthz itself and
+              # fails visibly.
+              wants = [ "pocket-id.service" ];
               wantedBy = [ "multi-user.target" ];
               restartTriggers = [
                 desiredState

@@ -25,6 +25,21 @@ rec {
   publishClientId = "hermes-serve";
   publishLoginPrefix = "/.hermes-serve-login";
 
+  # Merged into the unit of every service that exits when the issuer does
+  # not answer its OIDC discovery at start (oauth2-proxy): retry every 5s,
+  # indefinitely. With systemd's defaults (100ms, 5 starts in 10s) an
+  # issuer that comes up a few seconds later, or a name that does not
+  # resolve yet, leaves the login down for good. A boot or switch does not
+  # wait for the retries. A unit that keeps retrying is `activating`, never
+  # `failed`: monitoring has to look at that.
+  retryIssuerUnit = {
+    unitConfig.StartLimitIntervalSec = 0;
+    serviceConfig = {
+      Restart = "always";
+      RestartSec = "5s";
+    };
+  };
+
   # An agent's owning accounts as a list, whether `accounts` gives one
   # account or several.
   ownersOf = account: lib.unique (lib.toList account);

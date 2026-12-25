@@ -367,18 +367,14 @@ in
           SocketMode = "0660";
         };
       };
-      # OIDC discovery needs DNS for the issuer, and network-online.target
-      # promises nothing where the wait-online services are masked. The
-      # stock Restart=always at 100ms burnt the start limit within a second
-      # of boot and left the front door down; retry every 5s, indefinitely,
-      # until the issuer resolves and answers. Requests wait on the socket
-      # meanwhile.
-      systemd.services.oauth2-proxy = {
-        requires = [ "oauth2-proxy.socket" ];
-        after = [ "oauth2-proxy.socket" ];
-        serviceConfig.RestartSec = "5s";
-        unitConfig.StartLimitIntervalSec = 0;
-      };
+      # Requests wait on the socket while the proxy waits for the issuer.
+      systemd.services.oauth2-proxy = lib.mkMerge [
+        ssoLib.retryIssuerUnit
+        {
+          requires = [ "oauth2-proxy.socket" ];
+          after = [ "oauth2-proxy.socket" ];
+        }
+      ];
     })
 
     (lib.mkIf (cfg.enable && frontDoor != null && !local) {

@@ -8,6 +8,8 @@
 #   - filesystem 85-95 % used and projected to fill within 6 h (critical)
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
+#   - a sign-in unit (oauth2-proxy*, pocket-id) unable to start for 10 min
+#     (critical): retrying in a loop, which never counts as failed, or failed
 #   - ZFS pool not ONLINE (critical)
 #   - memory thrash: all non-idle tasks stalled on memory (PSI "full")
 #     > 20 % of the time over 5 min, held 10 min (critical); the OOM
@@ -464,6 +466,24 @@ in
                 for = "15m";
                 severity = "warning";
                 summary = "{{ .Labels.name }} on {{ .Labels.instance }} has failed";
+              })
+              # A login proxy that can't reach its issuer retries forever
+              # (hyperhermes/lib/sso.nix retryIssuerUnit), and a pocket-id
+              # that never gets ready is restarted at each start timeout:
+              # both are `activating`, never `failed`, so the rule above
+              # misses them. A pocket-id that exits at once does end up
+              # `failed`; every sign-in depends on it, so that pages too.
+              # Fires when every 5 min window of the last 10 min (20 samples
+              # each) saw such a state: one restart, or an outage under
+              # ~5 min, does not.
+              (rule {
+                uid = "sso-unit-restart-loop";
+                title = "Sign-in service cannot start";
+                expr = ''sum without (state) (avg_over_time(node_systemd_unit_state{state=~"activating|failed", name=~"(oauth2-proxy.*|pocket-id)[.]service"}[5m]))'';
+                threshold = 0.04;
+                for = "10m";
+                severity = "critical";
+                summary = "{{ .Labels.name }} on {{ .Labels.instance }} has not been able to start for 10 min: sign-ins through it are down (journalctl -u {{ .Labels.name }}; is pocket-id on edi answering?)";
               })
               (rule {
                 uid = "fleet-zpool-unhealthy";

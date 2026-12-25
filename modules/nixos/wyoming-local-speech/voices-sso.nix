@@ -64,6 +64,19 @@ in
     };
   };
 
+  # The issuer runs on this machine, behind its nginx: start once both
+  # answer (pocket-id is Type=notify, modules/clan/oidc), and keep retrying
+  # when it is away anyway.
+  systemd.services.oauth2-proxy = lib.mkMerge [
+    inputs.hyperhermes.lib.sso.retryIssuerUnit
+    {
+      after = [
+        "pocket-id.service"
+        "nginx.service"
+      ];
+    }
+  ];
+
   services.nginx.virtualHosts.${host} = {
     forceSSL = true;
     enableACME = true;

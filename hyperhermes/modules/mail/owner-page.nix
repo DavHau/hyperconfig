@@ -46,7 +46,8 @@ let
   exposure = config.services.hyperhermes.exposure;
   host = cfg.ownerPage.host;
   # The front door's client (../../lib/sso.nix).
-  clientId = (import ../../lib/sso.nix { inherit lib; }).frontDoorClientId;
+  ssoLib = import ../../lib/sso.nix { inherit lib; };
+  clientId = ssoLib.frontDoorClientId;
   socket = "/run/oauth2-proxy-mailgate.sock";
   address = "unix:${socket}:";
   sessionLifetime = "30m";
@@ -94,18 +95,14 @@ in
         "network-online.target"
         "oauth2-proxy-mailgate.socket"
       ];
-      # Like the dashboards' instance: OIDC discovery needs the issuer, so
-      # retry every 5s, indefinitely, until it answers.
-      unitConfig.StartLimitIntervalSec = 0;
-      serviceConfig = {
+      inherit (ssoLib.retryIssuerUnit) unitConfig;
+      serviceConfig = ssoLib.retryIssuerUnit.serviceConfig // {
         ExecStart = "${lib.getExe pkgs.oauth2-proxy} ${args}";
         DynamicUser = true;
         LoadCredential = [
           "client-secret:${sso.clients.${clientId}.secretFile}"
           "cookie-secret:${cfg.ownerPage.cookieSecretFile}"
         ];
-        Restart = "always";
-        RestartSec = "5s";
         UMask = "0077";
         NoNewPrivileges = true;
         ProtectSystem = "strict";

@@ -557,18 +557,14 @@ in
             "network-online.target"
             "oauth2-proxy-serve.socket"
           ];
-          # OIDC discovery needs the issuer: retry every 5s, indefinitely,
-          # until it answers (as the front door's instance).
-          unitConfig.StartLimitIntervalSec = 0;
-          serviceConfig = {
+          inherit (ssoLib.retryIssuerUnit) unitConfig;
+          serviceConfig = ssoLib.retryIssuerUnit.serviceConfig // {
             ExecStart = "${lib.getExe pkgs.oauth2-proxy} ${loginArgs}";
             DynamicUser = true;
             LoadCredential = [
               "client-secret:${sso.clients.${clientId}.secretFile}"
               "cookie-secret:${cfg.cookieSecretFile}"
             ];
-            Restart = "always";
-            RestartSec = "5s";
             UMask = "0077";
             NoNewPrivileges = true;
             ProtectSystem = "strict";

@@ -416,6 +416,11 @@
           porkbun-records = import ./modules/nixos/porkbun-records/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;
           };
+          # edi's login proxy and pocket-id: slow, restarting, down, broken.
+          oidc-issuer-outage = import ./modules/clan/oidc/test.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            inherit (inputs) hyperhermes;
+          };
           # Dave's PDS on som: accounts, did:web, password var, port gate.
           atproto-pds = import ./modules/nixos/atproto-pds/test.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

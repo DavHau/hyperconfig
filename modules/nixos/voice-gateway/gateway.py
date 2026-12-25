@@ -1216,7 +1216,15 @@ def web_app(gw: Gateway) -> web.Application:
     app = web.Application(client_max_size=32 * 1024)
     cookie = "__Host-vg_state"
 
+    def issuer_away() -> Optional[web.Response]:
+        if "authorizationEndpoint" in gw.cfg["oidc"]:
+            return None
+        return web.Response(status=503, text="The sign-in service is not reachable yet, try again in a moment.",
+                            headers={"Retry-After": "10", **HEADERS})
+
     def redirect_to_login(intent: str) -> web.Response:
+        if away := issuer_away():
+            return away
         state, url = gw.oidc_start(intent)
         r = web.Response(status=302, headers={"Location": url, **HEADERS})
         r.set_cookie(cookie, state, max_age=300, secure=True, httponly=True, samesite="Lax", path="/")
@@ -1238,6 +1246,8 @@ def web_app(gw: Gateway) -> web.Application:
 
     async def unlock(req):
         rid = req.match_info["uid"]
+        if away := issuer_away():
+            return away  # before the single-use link is spent
         if not gw.begin_unlock(rid):
             return page("<h1>Expired</h1><p>This unlock link is used or expired. Say “unlock” again.</p>", 410)
         return redirect_to_login(f"unlock:{rid}")
@@ -1570,10 +1580,24 @@ async def discover(cfg: dict) -> None:
     o = cfg["oidc"]
     async with ClientSession(timeout=ClientTimeout(total=20)) as s:
         async with s.get(o["issuer"] + "/.well-known/openid-configuration") as r:
+            r.raise_for_status()
             d = await r.json()
-    o.setdefault("authorizationEndpoint", d["authorization_endpoint"])
-    o.setdefault("tokenEndpoint", d["token_endpoint"])
-    o.setdefault("jwksUri", d["jwks_uri"])
+    found = {"authorizationEndpoint": d["authorization_endpoint"],
+             "tokenEndpoint": d["token_endpoint"], "jwksUri": d["jwks_uri"]}
+    for k, v in found.items():  # all or none
+        o.setdefault(k, v)
+
+
+async def discover_until_found(cfg: dict, delay: float = 10) -> None:
+    """Retries for as long as the issuer is away. Runs beside the servers:
+    voice needs no login, and the login pages answer 503 until this is done."""
+    while True:
+        try:
+            await discover(cfg)
+            return
+        except Exception as e:
+            log.warning("OIDC discovery failed (%s), retrying", e)
+            await asyncio.sleep(delay)
 
 
 async def make_weather(gw: "Gateway", wc: dict) -> None:
@@ -1607,14 +1631,8 @@ async def make_weather(gw: "Gateway", wc: dict) -> None:
 
 async def main(cfg_path: str) -> None:
     cfg = json.loads(Path(cfg_path).read_text())
-    for attempt in range(30):
-        try:
-            await discover(cfg)
-            break
-        except Exception as e:
-            log.warning("OIDC discovery failed (%s), retrying", e)
-            await asyncio.sleep(10)
     gw = Gateway(cfg)
+    gw._spawn(discover_until_found(cfg))
     gw.changed = asyncio.Event()
     if cfg.get("weather"):
         await make_weather(gw, cfg["weather"])
