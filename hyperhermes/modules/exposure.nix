@@ -326,8 +326,10 @@ in
       services.nginx.checkConfig.skips = lib.mkIf cfg.enable (
         options.services.nginx.checkConfig.skips.default
         ++ [
-          # A location that sets proxy headers sets every one its backend
-          # reads; the dropped rest of recommendedProxySettings is meant.
+          # It wants every http-level header repeated in each location that
+          # sets one; many here drop some of recommendedProxySettings. The
+          # identity headers a backend trusts (X-Hermes-Account and the
+          # like) are set or cleared by each location itself.
           "proxy_set_header_redefinition"
           # `return` runs before auth_request: wanted for the refusal below
           # and for redirects, which serve nothing.

@@ -23,6 +23,8 @@ let
     proxy_set_header Host $host:$server_port;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
+    # Jackett builds links with it: never a client's own
+    proxy_set_header X-Forwarded-Host $host:$server_port;
   '';
   noTraversal = ''
     if ($request_uri ~* "(%2e|%2f|%5c|/\.\.?(/|$|\?))") {

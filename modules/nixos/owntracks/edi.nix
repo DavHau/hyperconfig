@@ -93,8 +93,11 @@ in
         proxy_set_header Authorization "";
         proxy_set_header Cookie "";
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        # HA trusts edi as a proxy: never pass a client's own through
+        proxy_set_header X-Forwarded-Host $host;
         proxy_read_timeout 30s;
         include ${gen.files.proxy-pass.path};
       '';

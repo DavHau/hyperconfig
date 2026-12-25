@@ -36,7 +36,9 @@ in
   services.nginx.checkConfig.skips = options.services.nginx.checkConfig.skips.default ++ [
     # the backends' names (*.d) are fixed yggdrasil addresses in /etc/hosts
     "stale_dns_cache"
-    # a location that sets proxy headers sets every one its backend reads
+    # It wants every http-level header repeated in each location that sets
+    # one, X-Forwarded-Server included, which no backend here reads. The
+    # client-address and host headers are set in every such location.
     "proxy_set_header_redefinition"
   ];
   services.nginx.virtualHosts."bearhouse.davhau.com" = {

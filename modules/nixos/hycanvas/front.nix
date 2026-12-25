@@ -57,6 +57,7 @@ let
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host $host;
     # the app believes this one before X-Real-IP
     proxy_set_header True-Client-IP "";
   '';
