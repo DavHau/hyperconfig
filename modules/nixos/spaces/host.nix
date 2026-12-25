@@ -403,14 +403,13 @@ lib.mkMerge [
       ++ [ "--bind=${homeDir}:${guestHome}${idmap}" ]
       ++ lib.optional helper "--bind-ro=${immutableDir}:/run/space-immutable:idmap";
     inherit specialArgs;
-    config =
-      if hostNixDaemon then
+    config = {
+      imports = [
         guestConfig
-      else
-        {
-          imports = [ guestConfig ];
-          nix.enable = false;
-        };
+        ../nixpkgs-fixes.nix
+      ];
+    }
+    // lib.optionalAttrs (!hostNixDaemon) { nix.enable = false; };
   };
 
   networking.nat = {

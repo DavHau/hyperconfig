@@ -1,0 +1,113 @@
+# Build fixes for packages the current nixpkgs-unstable ships broken, until
+# nixpkgs has them (security fixes: ./security-fixes.nix). On every machine
+# but the installer (./common.nix) and in every space's guest
+# (./spaces/host.nix), whose nixpkgs is evaluated without the host's
+# overlays. Each fix applies only while its condition holds, so a bump past
+# it needs no edit here; delete an entry once it no longer applies.
+{ ... }:
+{
+  nixpkgs.overlays = [
+    (
+      final: prev:
+      let
+        inherit (prev) lib;
+      in
+      {
+        # python 3.14.11's Doc/conf.py names its search scorer relative to
+        # Doc/, nixpkgs' sphinx hook builds from the source root
+        # (https://github.com/NixOS/nixpkgs/issues/607229). `doc` is only a
+        # passthru: python itself is not rebuilt. In every system path with
+        # python3 in it (NixOS installs `doc` outputs).
+        python314 =
+          if prev.python314.version == "3.14.11" then
+            prev.python314.overrideAttrs (old: {
+              passthru = old.passthru // {
+                doc = old.passthru.doc.overrideAttrs {
+                  preBuildSphinx = ''
+                    [ -e tools ] || ln -s Doc/tools tools
+                  '';
+                };
+              };
+            })
+          else
+            prev.python314;
+
+        # These two pin flit_core<4, nixpkgs' flit-core is 4.x
+        # (https://github.com/NixOS/nixpkgs/issues/607150). marshmallow 3 is
+        # made by platformio's own override of marshmallow 4, which itself
+        # builds with flit-core 4 and stays as it is.
+        pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+          (
+            pyFinal: pyPrev:
+            lib.optionalAttrs (pyPrev ? flit-core_3) {
+              marshmallow = pyPrev.marshmallow // {
+                overridePythonAttrs =
+                  f:
+                  (pyPrev.marshmallow.overridePythonAttrs f).overridePythonAttrs (
+                    old:
+                    lib.optionalAttrs (lib.versionOlder old.version "4") {
+                      build-system = [ pyFinal.flit-core_3 ];
+                    }
+                  );
+              };
+              webargs =
+                if pyPrev.webargs.version == "8.7.1" then
+                  pyPrev.webargs.overridePythonAttrs { build-system = [ pyFinal.flit-core_3 ]; }
+                else
+                  pyPrev.webargs;
+            }
+          )
+        ];
+
+        # nixpkgs' new pythonMetadataCheckPhase wants pname to be the Python
+        # project's name.
+        # https://github.com/NixOS/nixpkgs/pull/607276
+        deluge =
+          if prev.deluge.pname == "deluge-gtk" then
+            prev.deluge.overridePythonAttrs { pname = "deluge"; }
+          else
+            prev.deluge;
+        # https://github.com/NixOS/nixpkgs/pull/607165
+        ranger =
+          if prev.ranger.pname == "ranger" then
+            prev.ranger.overridePythonAttrs { pname = "ranger-fm"; }
+          else
+            prev.ranger;
+        # The project is proton-vpn-gtk-app:
+        # https://github.com/NixOS/nixpkgs/pull/607213
+        proton-vpn =
+          if prev.proton-vpn.version == "4.22.0" then
+            prev.proton-vpn.overrideAttrs { dontCheckPythonMetadata = true; }
+          else
+            prev.proton-vpn;
+        # python3Packages.uefi-firmware (checked under that name) renamed
+        # for the application; binwalk's dependency.
+        uefi-firmware-parser =
+          if prev.uefi-firmware-parser.version == "1.17" then
+            prev.uefi-firmware-parser.overrideAttrs { dontCheckPythonMetadata = true; }
+          else
+            prev.uefi-firmware-parser;
+
+        # clang 23: https://github.com/NixOS/nixpkgs/pull/607236 (merged
+        # 2026-12-25, not in nixpkgs-unstable yet), its two upstream patches.
+        # For unar (unblob, REA's tools).
+        gnustep-base =
+          if prev.gnustep-base.version == "1.29.0" && lib.length prev.gnustep-base.patches == 4 then
+            prev.gnustep-base.overrideAttrs (old: {
+              patches = old.patches ++ [
+                (final.fetchpatch {
+                  url = "https://github.com/gnustep/libs-base/commit/bace6f54fd5fb882cb3adc79c87cc82d5c6d9c70.patch";
+                  hash = "sha256-+dYOpMulyB2A4O2yILrE0EhrerEmhmN1jY4xwgdxcYo=";
+                })
+                (final.fetchpatch {
+                  url = "https://github.com/gnustep/libs-base/commit/4a61eee44f537e5f83f68d447c29a6e5b6e40fdc.patch";
+                  hash = "sha256-f3v4JxHnUnIoyfecXx4B051OKyWXLLpHrUZbP9N4WYI=";
+                })
+              ];
+            })
+          else
+            prev.gnustep-base;
+      }
+    )
+  ];
+}

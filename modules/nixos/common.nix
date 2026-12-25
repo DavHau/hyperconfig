@@ -16,6 +16,8 @@
     ./ghostty-terminfo.nix
     ./no-ca-derivations.nix
     ./security-fixes.nix
+    # build fixes for what nixpkgs-unstable ships broken
+    ./nixpkgs-fixes.nix
     ./self-heal
     # no deploy rolls back a newer one, whoever deploys (docs/agave.md)
     ./fleet-deploy-guard
