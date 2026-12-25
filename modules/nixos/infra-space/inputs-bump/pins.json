@@ -306,7 +306,7 @@
     { "id": "rea-jadx", "file": "hyperhermes/modules/rea/default.nix", "follow": false,
       "reason": "REA's pinned jadx-headless-mcp jar (header); moves with rea-agents" },
     { "id": "phoenixd-patchelf", "file": "hyperhermes/modules/wallet/phoenixd.nix", "follow": false,
-      "reason": "patchelf 0.15.2 on purpose (every release from 0.18 lays out phoenixd wrong, header); deleted once nixpkgs' patchelf is fixed" },
+      "reason": "patchelf 0.15.2 on purpose (0.18.0 to 0.19.2 lay out phoenixd wrong, header); deleted once hyperhermes' own nixpkgs lock has 0.19.3" },
     { "id": "security-overlays", "file": "modules/nixos/security-fixes/overlays.nix", "follow": false,
       "reason": "CVE overlays of the security nights; each dropped once nixpkgs has the fix (cve-watch's)" },
     { "id": "security-kernel", "file": "modules/nixos/security-fixes/kernel.nix", "follow": false,

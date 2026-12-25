@@ -3,16 +3,17 @@
 # then lays out a read-only LOAD segment over the one holding .dynamic, so
 # ld.so faults writing DT_DEBUG (https://github.com/NixOS/patchelf/issues/674,
 # tracking https://github.com/NixOS/nixpkgs/issues/577387). The upstream fix
-# (https://github.com/NixOS/patchelf/pull/672) is merged but unreleased.
+# (https://github.com/NixOS/patchelf/pull/672) is in patchelf 0.19.3.
 # Same workaround nixpkgs applies to other autoPatchelfHook users (rgp,
-# cudaPackages): patch with patchelf 0.15.2. The bug is in every release
-# from 0.18 on (0.18.0 to 0.19.x), so the workaround stays for any
-# pkgs.patchelf >= 0.18; nixpkgs-unstable reverted patchelf to 0.15.2 (by
-# 2026-11-12), where plain pkgs.phoenixd works. Once the fleet's nixpkgs
-# has a patchelf below 0.18 or one with #672 released, default
+# cudaPackages): patch with patchelf 0.15.2, for a pkgs.patchelf from 0.18.0
+# to 0.19.2 (this flake's own nixpkgs lock); plain pkgs.phoenixd works on
+# every other. Once this flake's lock has 0.19.3 too, default
 # services.hyperhermes.wallet.package to pkgs.phoenixd and delete this file.
 pkgs:
-if pkgs.lib.versionOlder pkgs.patchelf.version "0.18" then
+if
+  pkgs.lib.versionOlder pkgs.patchelf.version "0.18"
+  || pkgs.lib.versionAtLeast pkgs.patchelf.version "0.19.3"
+then
   pkgs.phoenixd
 else
   pkgs.phoenixd.overrideAttrs (old: {

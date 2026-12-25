@@ -11,15 +11,10 @@
 #
 # The other pm packages (ffmpeg, ripgrep, uv, python) are patched with
 # upstream's `patchelfFixed`: pkgs.patchelf plus the patchelf#672 fix, a
-# patch written against 0.19.2. The bug is in every release from 0.18 on
-# (0.18.0 to 0.19.x), so upstream's patchelfFixed stays for any
-# pkgs.patchelf >= 0.18 (should its patch stop applying there, the build
-# fails loudly). nixpkgs-unstable reverted patchelf to 0.15.2 (by
-# 2026-11-12), which predates the bug and on which the patch does not
-# apply; below 0.18 they get plain pkgs.patchelf. Same condition as
-# ../modules/wallet/phoenixd.nix. Once the fleet's nixpkgs has a patchelf
-# below 0.18 or one with #672 released, drop `plainPatchelf` (and upstream
-# will have dropped its patch).
+# patch written against 0.19.2. The bug is in 0.18.0 to 0.19.2; 0.15.2
+# predates it and 0.19.3 has the fix, and the patch applies to neither, so
+# there they get plain pkgs.patchelf. Drop `plainPatchelf` once upstream has
+# dropped its patch.
 #
 # `hermesPackage` is upstream's `packages.<system>.default` (a callPackage
 # result); `pkgs` provides nodejs_26 and patchelf.
@@ -34,7 +29,13 @@ let
       ) old.nativeBuildInputs;
     });
   pmPatchelf =
-    pm: if lib.versionOlder pkgs.patchelf.version "0.18" then lib.mapAttrs (_: plainPatchelf) pm else pm;
+    pm:
+    if
+      lib.versionOlder pkgs.patchelf.version "0.18" || lib.versionAtLeast pkgs.patchelf.version "0.19.3"
+    then
+      lib.mapAttrs (_: plainPatchelf) pm
+    else
+      pm;
 in
 hermesPackage.override (prev: {
   pmPackages = pmPatchelf prev.pmPackages // {
