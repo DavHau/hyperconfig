@@ -445,6 +445,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
 - modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix
+- modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix
 - modules/nixos/pebble-link/android/package.nix — The phone app of the Pebble link, unsigned and zip-aligned: <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/voice-gateway/pebble/package.nix
 - modules/nixos/pebble-link/apps/default.nix — Faces and apps for the watch, as .pbw packages; <- modules/flake-parts/pebble-link.nix

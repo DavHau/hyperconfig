@@ -22,6 +22,8 @@
       packages = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
         pebble-link-apk = androidPkgs.callPackage ../nixos/pebble-link/android/package.nix {
           inherit (androidPkgs.callPackage "${inputs.hyperhermes}/pkgs/android-apps/builder.nix" { }) app;
+          # The Android pin's rsync 3.5.0 fails below a directory it cannot list.
+          inherit (pkgs) rsync;
         };
         pebble-watch = pkgs.writeText "pebble-watch.json" (
           builtins.toJSON (import ../../machines/som/pebble-watch.nix { apps = pebble-apps; })

@@ -212,6 +212,10 @@ in
     # Signed with the clan key and listed at https://hermes.davhau.com/apps/;
     # the certificate and host name it carries are no secrets.
     services.hyperhermes.androidApps.apps.pebble-link = apk;
+    # The app's build continues from this tree (./android/package.nix). Nothing
+    # refers to it at runtime, so the store GC would drop it within hours and the
+    # next app change would build all of upstream again. 1.2 GiB.
+    system.extraDependencies = [ unstamped.base ];
 
     environment.systemPackages = [ pebblectl ];
     hyper.infraSpace.agentTools.sockets.pebble-link = {

@@ -100,6 +100,15 @@ the watch. A busy or refusing watch is an error, once the phone passes its answe
 `settings_blob_db.c`) take raw bytes: `pebblectl settings speakerVolume=hex:32`. What is not in that list (Bluetooth
 pairing, debug switches, text style, time source) is watch-only and needs patched firmware.
 
+## Changing the app
+
+- Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle
+  tree outside the sandbox (`android/dev.sh`), builds only what changed and prints the APK for `e2e/run.py --apk`.
+- For the phone: raise `versionCode`, `nix build .#pebble-link-apk`, run the end-to-end test on that APK, land, deploy.
+  A change in `android/link` continues from the prebuilt upstream tree (`pebble-link-apk.base`); a change to the patches,
+  the lock or `android/link/build.gradle.kts` builds that again first. `pebble-link-apk.scratch` builds all in one go and
+  must give the same APK, byte for byte.
+
 ## Updating Gravel
 
 In a clone: `git am` the patches on the new tag, `git format-patch` them back, change `gravel` and the hash in
