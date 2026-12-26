@@ -583,6 +583,12 @@
           restart-needed = import ./modules/nixos/restart-needed/test.nix {
             pkgs = checkPkgs;
           };
+          # The Pebble phone app signed without a deploy: only commits of
+          # main, no lower versionCode, a deploy never undoes it (VM).
+          pebble-release = import ./modules/nixos/pebble-link/test.nix {
+            pkgs = checkPkgs;
+            unstamped = self.packages.x86_64-linux.pebble-link-apk;
+          };
           # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
           # The fleet deploy guard (docs/agave.md, "Two deployers"): claims,
           # leases, older revisions and force-pushes against a local main.

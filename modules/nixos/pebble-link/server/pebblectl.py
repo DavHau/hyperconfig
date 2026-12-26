@@ -7,18 +7,21 @@ Prints JSON on stdout, progress on stderr; exit 1 with a message when something 
 import argparse
 import contextlib
 import datetime
+import hashlib
 import http.client
 import json
 import os
 import socket
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import declared
 
 SOCKET = os.environ.get("PEBBLE_LINK_SOCKET", "/run/pebble-link/control/control.sock")
+RELEASE_SOCKET = os.environ.get("PEBBLE_RELEASE_SOCKET", "/run/pebble-release/release.sock")
 
 
 class Connection(http.client.HTTPConnection):
@@ -213,6 +216,62 @@ def touch(a):
     return remote_input("touch", struct.pack(">BhhhhH", 3, a.x, a.y, a.x, a.y, a.hold), a.hold)
 
 
+def signed_app(commit, out):
+    """Has the app of a commit on main (default: its tip) built and signed (../release.nix); writes it to `out`."""
+    if commit and not (len(commit) == 40 and set(commit) <= set("0123456789abcdef")):
+        sys.exit(f"{commit}: give the full commit id")
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(RELEASE_SOCKET)
+            s.sendall(commit.encode() + b"\n")
+            with s.makefile("rb") as f:
+                for line in f:
+                    event = json.loads(line)
+                    if event.pop("type") == "progress":
+                        say(event["text"])
+                        continue
+                    if not event.pop("ok"):
+                        sys.exit(f"not released: {event['error']}")
+                    data = f.read(event["size"])
+                    if hashlib.sha256(data).hexdigest() != event["sha256"]:
+                        sys.exit("the signed app did not arrive whole; ask again")
+                    out.write(data)
+                    out.flush()
+                    return event
+        except OSError as e:
+            sys.exit(f"the release service at {RELEASE_SOCKET}: {e}")
+    sys.exit("the release service closed the connection; it may still be working: ask again, a finished build is reused")
+
+
+def release_app(a):
+    with open(a.output, "wb") if a.output else tempfile.NamedTemporaryFile(suffix=".apk") as f:
+        result = signed_app(a.commit, f)
+        if a.sign_only:
+            return result
+        code = result["versionCode"]
+        before = call("status", wait=180)["phone"]["versionCode"]
+        if before > code:
+            sys.exit(f"the phone already has versionCode {before}, newer than {code}")
+        if before < code:
+            say(f"updating the phone from versionCode {before} to {code}")
+            call("app.update", timeout=600, blob=upload(f.name))
+    # The new app connects to us first and then to the watch.
+    end = time.monotonic() + 180
+    while True:
+        status = call("status", wait=180)
+        now = status["phone"]["versionCode"]
+        connected = any(w["state"] == "connected" for w in status["watches"])
+        if now == code and connected or time.monotonic() > end:
+            break
+        time.sleep(1)
+    if now != code:
+        sys.exit(f"the phone still runs versionCode {now}, not {code}")
+    if not connected:
+        a.code = 1
+        say("the phone app is updated, but the watch is not connected")
+    return {**result, "before": before, "phone": now, "watchConnected": connected}
+
+
 def private(a):
     if not a.file:
         return api("GET", "/private")
@@ -368,6 +427,11 @@ def main():
         lambda a: adb_recovery(a.state), arg("state", nargs="?", choices=["on", "off", "now"]))
     cmd("update-app", "update the phone app itself from an APK signed with its key",
         lambda a: call("app.update", timeout=600, blob=upload(a.apk)), arg("apk"))
+
+    cmd("release-app", "build, sign and install the phone app of a commit on main, without a deploy", release_app,
+        arg("commit", nargs="?", default="", help="full commit id; default: main's tip"),
+        arg("--sign-only", action="store_true", help="leave the phone alone"),
+        arg("--output", metavar="FILE", help="keep the signed APK"))
 
     file = arg("file", nargs="?", default=os.environ.get("PEBBLE_WATCH"), help="default: the deployed one")
     overwrite = arg("--overwrite", action="append", default=[], metavar="ITEM",

@@ -57,6 +57,12 @@ pkgs.runCommand "fleet-deploy-guard-test"
     want 0 g check $T3 switch
     # an unpushed tree never gets on
     want 4 g claim $T4 $rx hermes
+    want 4 g on-main $rx
+    want 2 g on-main main
+    want 0 g on-main $r1
+    [ "$said" = "$r1" ] || { echo "FAIL: on-main says $said"; exit 1; }
+    want 0 g on-main
+    [ "$said" = "$r3" ] || { echo "FAIL: the tip is $said"; exit 1; }
     # looking is free; the running system too
     want 0 g check $T1 dry-activate
     rm current; ln -s $T1 current

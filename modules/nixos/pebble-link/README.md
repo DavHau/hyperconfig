@@ -10,6 +10,7 @@ The phone app dials out and stays connected, so nothing on the phone listens. `p
   all of our code. Upstream code is patched only where the module cannot reach.
 - `apps/`: faces and apps for the watch, built from pinned sources.
 - `stamp-apk.sh`: puts host and certificate into the built APK, so the tested code is the shipped code.
+- `release.nix`, `release/`: signs the app of a commit on main without a deploy; `test.nix` is its VM test.
 - `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI. `e2e/adb.py`: the same phone,
   on Android 17, for "adb after a restart".
 
@@ -160,10 +161,29 @@ Needs our PebbleOS build with the interval log (`activity_hrv.c`) and is off unt
 
 - Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle
   tree outside the sandbox (`android/dev.sh`), builds only what changed and prints the APK for `e2e/run.py --apk`.
-- For the phone: raise `versionCode`, `nix build .#pebble-link-apk`, run the end-to-end test on that APK, land, deploy.
+- For the phone: raise `versionCode`, `nix build .#pebble-link-apk`, run the end-to-end test on that APK, land, then
+  `pebblectl release-app` (next section); no deploy needed.
   A change in `android/link` continues from the prebuilt upstream tree (`pebble-link-apk.base`); a change to the patches,
   the lock or `android/link/build.gradle.kts` builds that again first. `pebble-link-apk.scratch` builds all in one go and
   must give the same APK, byte for byte.
+
+## Releasing the app without a deploy
+
+    pebblectl release-app [COMMIT]                    # default: main's tip; --sign-only leaves the phone alone
+
+som (`release.nix`) checks that the commit is on GitHub's main, builds the attribute a deploy would sign, checks the APK,
+signs it with the unit a deploy uses, and answers with the signed file; then the phone updates itself and the command
+waits until it reports the new versionCode and the watch is connected. Asking again is safe and continues where it was.
+
+- The caller chooses a commit of main and nothing else. Refused: another applicationId, another server address or
+  certificate than the deployed one (that takes a deploy, with a raised versionCode), a lower versionCode, a used
+  versionCode with other contents. The key stays in `android-apps-sign.service`.
+- A deploy and a release give the same file. Whichever has the higher versionCode stays, so a deploy of an older commit
+  does not bring the older app back. Bad version out: raise `versionCode` on the fix or the revert, as Android wants anyway.
+- A release that cannot be signed is dropped, and the version before it stays. The deployed system's own app, or one that
+  was signed before, makes the unit fail instead; what is served stays.
+- What the server needs from a deploy (daemon, CLI, nginx) is not part of it: an app that needs a new server waits for one.
+- Log: `journalctl -u 'pebble-release@*'` on som. Releases: `/nix/var/nix/gcroots/android-apps/pebble-link/<versionCode>`.
 
 ## Updating Gravel
 

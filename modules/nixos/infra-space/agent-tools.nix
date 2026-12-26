@@ -203,7 +203,7 @@ in
         options = {
           port = lib.mkOption {
             type = lib.types.port;
-            description = "Port on the veth address between the two; next free after 9145.";
+            description = "Port on the veth address between the two; next free after 9146.";
           };
           user = lib.mkOption {
             type = lib.types.str;

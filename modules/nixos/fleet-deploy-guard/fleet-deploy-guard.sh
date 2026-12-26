@@ -27,6 +27,9 @@
 #   fleet-deploy-guard allow TOPLEVEL REASON
 #       a person's deliberate deploy of TOPLEVEL that no claim covers (a
 #       rollback): valid for one hour.
+#   fleet-deploy-guard on-main [REV]
+#       prints REV if it is on GitHub's main (exit 4: it is not), without REV
+#       main's tip. Claims nothing (../pebble-link/release.nix uses it).
 #   fleet-deploy-guard status
 #
 # Not a boundary against a deployer that means harm: both are root on
@@ -129,6 +132,18 @@ case $cmd in
     fi
     printf '%s %s hold -\n' "$holder" "$((now + ttl))" >"$run/lease.tmp" && mv "$run/lease.tmp" "$run/lease"
     echo "held by $holder"
+    ;;
+  on-main)
+    [ $# -le 1 ] || die "usage: on-main [REV]"
+    [ $# = 0 ] || is_rev "$1" || die "not a full commit id: $1"
+    install -d -m 0700 "$state" "$run"
+    exec 9>"$run/lock"
+    flock -w 60 9 || die "the guard's own lock is busy" 75
+    tip=$(fetch_main) || die "reading $remote $branch failed (offline?)" 4
+    rev=${1:-$tip}
+    g merge-base --is-ancestor "$rev" "$tip" 2>/dev/null ||
+      die "$rev is not on $branch of $remote (tip $tip)" 4
+    echo "$rev"
     ;;
   check)
     top=$(readlink -f "${1:-}") action=${2:-}

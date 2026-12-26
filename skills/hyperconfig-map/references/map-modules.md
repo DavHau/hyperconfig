@@ -263,7 +263,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/firefox-translations/webgpu.nix — Firefox prefs that turn on WebGPU (`navigator.gpu`) in Dave's Firefox. <- modules/home-manager/firefox.nix, m/firefox-translations/check.nix, m/firefox-translations/default.nix
 - modules/nixos/firefox-translations/webgpu_check.py — Behaviour check for ./webgpu.nix: <- m/firefox-translations/check.nix
 - modules/nixos/fleet-deploy-guard/access-test.nix — VM test (check agave-fleet-access) of what Agave's deploy role puts on every machine: <- flake.nix
-- modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/spaces/agave-fleet.nix
+- modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/pebble-link/test.nix, m/spaces/agave-fleet.nix
 - modules/nixos/fleet-deploy-guard/fleet-deploy-guard.sh — !/usr/bin/env bash fleet-deploy-guard: <- m/fleet-deploy-guard/default.nix, m/fleet-deploy-guard/test.nix
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
@@ -443,8 +443,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
-- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix
-- modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix
+- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix
+- modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix, m/pebble-link/test.nix
+- modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
+- modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
 - modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix
 - modules/nixos/pebble-link/android/package.nix — The phone app of the Pebble link, unsigned and zip-aligned: <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/android/link/src/test/resources/hrv_reference.py — -
@@ -453,12 +455,16 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix
 - modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
+- modules/nixos/pebble-link/release/inspect_apk.py — - <- m/pebble-link/release.nix
+- modules/nixos/pebble-link/release/release.py — -
+- modules/nixos/pebble-link/release/test_release.py — -
 - modules/nixos/pebble-link/server/adb_recover.py — -
 - modules/nixos/pebble-link/server/declared.py — -
 - modules/nixos/pebble-link/server/pebble_linkd.py — -
 - modules/nixos/pebble-link/server/pebblectl.py — -
 - modules/nixos/pebble-link/server/test_declared.py — -
 - modules/nixos/pebble-link/server/test_linkd.py — -
+- modules/nixos/pebble-link/server/test_release_app.py — -
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix
@@ -738,7 +744,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/flake-parts/devShells/esphome-fhs.sh — - <- modules/flake-parts/devShells/default.nix
 - modules/flake-parts/nixvim/default.nix — -
 ### hyperhermes/modules
-- hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at…
+- hyperhermes/modules/android-apps.nix — Dave's builds of the two Hermes phone apps (../pkgs/android-apps), signed with our own key and served for Obtainium at… <- m/pebble-link/test.nix
 - hyperhermes/modules/clan.nix — Secrets of hyperhermes from clan vars, for a host in a clan (https://clan.lol).
 - hyperhermes/modules/container-slots.nix — Container slots: NixOS containers that behave like small VMs owned by another repo. This host declares only the shell o… <- hyperhermes/modules/slots/default.nix
 - hyperhermes/modules/exposure.nix — How the agents' web surfaces are reached: <- m/bitmagnet/test.nix, m/dubbing/test.nix, m/hycanvas/test.nix, m/jackett/test.nix, m/nuvio-addon/test.nix, m/subtitle-ai/test.nix, m/tribler/test.nix, m/webtor/native-test.nix, +1

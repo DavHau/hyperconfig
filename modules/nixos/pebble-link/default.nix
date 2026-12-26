@@ -43,6 +43,7 @@ let
     cp ${./server}/*.py .
     python3 -W ignore test_linkd.py
     python3 test_declared.py
+    python3 test_release_app.py
     install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py adb_recover.py
   '';
   pebblectl = pkgs.writeShellScriptBin "pebblectl" ''
@@ -51,17 +52,21 @@ let
   '';
 
   unstamped = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-link-apk;
+  stamp = {
+    inherit (cfg) host;
+    port = 443;
+    certificates = [ tls."cert.pem".value ];
+  };
   apk =
     pkgs.runCommand "pebble-link-stamped"
       {
         nativeBuildInputs = [ pkgs.zip ];
         inherit (unstamped) pname version;
-        config = builtins.toJSON {
-          inherit (cfg) host;
-          port = 443;
-          certificates = [ tls."cert.pem".value ];
+        config = builtins.toJSON stamp;
+        passthru = {
+          inherit (unstamped) apk versionCode;
+          inherit stamp;
         };
-        passthru.apk = unstamped.apk;
       }
       ''
         mkdir $out
@@ -70,6 +75,8 @@ let
       '';
 in
 {
+  imports = [ ./release.nix ];
+
   options.hyper.pebbleLink = {
     enable = lib.mkEnableOption "the server end of the Pebble watch link";
     host = lib.mkOption {
@@ -309,6 +316,13 @@ in
       hostSocket = "${run}/control/control.sock";
       guestSocket = "${run}/control/control.sock";
       packages = [ pebblectl ];
+    };
+    # `pebblectl release-app` (./release.nix)
+    hyper.infraSpace.agentTools.sockets.pebble-release = {
+      port = 9146;
+      user = "infra";
+      hostSocket = "/run/pebble-release/release.sock";
+      guestSocket = "/run/pebble-release/release.sock";
     };
   };
 }

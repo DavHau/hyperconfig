@@ -124,6 +124,6 @@ scratch.overrideAttrs (o: {
   postPatch = "rm -r link\n" + o.postPatch;
   preBuild = "";
   passthru = o.passthru // {
-    inherit base scratch dev;
+    inherit base scratch dev versionCode;
   };
 })

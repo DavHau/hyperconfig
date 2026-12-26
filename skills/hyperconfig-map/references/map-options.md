@@ -89,6 +89,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
 - hyper.pebbleLink: modules/nixos/pebble-link/default.nix
+- hyper.pebbleLink.enable: modules/nixos/pebble-link/test.nix
+- hyper.pebbleLink.release.signer: modules/nixos/pebble-link/release.nix
 - hyper.perUserTmp.enable: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
