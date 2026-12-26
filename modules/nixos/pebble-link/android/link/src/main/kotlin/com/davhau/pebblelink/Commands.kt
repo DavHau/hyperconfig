@@ -119,6 +119,7 @@ class Commands(private val ctx: Context, private val link: Link) {
         "notification.apps" -> notificationApps(a)
         "protocol" -> protocol(a)
         "app.update" -> update(a, progress)
+        "adb.recovery" -> link.adb.command(a)
         else -> error("unknown command $cmd (the phone app may be older than the server)")
     }
 

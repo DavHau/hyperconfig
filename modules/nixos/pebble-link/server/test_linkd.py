@@ -2,7 +2,9 @@
 
 import asyncio
 import datetime
+import ipaddress
 import json
+import socket
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+import adb_recover
 import pebble_linkd as linkd
 
 HERE = Path(__file__).parent
@@ -44,7 +47,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
     def start(self, d):
         class Args:
-            state, phone_socket, control_socket = d, d / "p", d / "c"
+            state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
 
         self.task = asyncio.create_task(linkd.serve(Args))
 
@@ -211,6 +214,76 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "result", "id": msg["id"], "ok": False, "error": "no watch"})
         code, _, err = await ctl
         self.assertEqual((code, err), (1, "status: no watch\n"))
+
+    async def test_adb_report(self):
+        await self.approve()
+        ws = await self.phone()
+        report = {"type": "adb", "addresses": ["10.0.0.1"], "port": 40000, "nonce": "0" * 32}
+
+        await ws.send_json({**report, "extra": "x"})
+        self.assertFalse((await ws.receive_json())["ok"])  # nobody listens
+
+        async def service(reader, writer):
+            self.assertEqual(json.loads(await reader.readline()), {k: report[k] for k in ("addresses", "port", "nonce")})
+            writer.write(b'{"ok": true, "text": "open", "time": 1}\n')
+            writer.close()
+
+        async with await asyncio.start_unix_server(service, Path(self.tmp.name) / "a"):
+            await ws.send_json(report)
+            answer = await ws.receive_json()
+        self.assertEqual(answer, {"type": "adb-done", "nonce": "0" * 32, "ok": True, "text": "open"})
+        ctl = asyncio.create_task(self.ctl("adb-recovery", "on"))
+        msg = await ws.receive_json()
+        self.assertEqual((msg["cmd"], msg["args"]), ("adb.recovery", {"enabled": True}))
+        await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {"enabled": True}})
+        self.assertEqual((await ctl)[1], {"phone": {"enabled": True}, "server": {"ok": True, "text": "open", "time": 1}})
+
+
+class AdbReportTest(unittest.TestCase):
+    nets = [ipaddress.ip_network("10.194.0.0/24"), ipaddress.ip_network("fd00::/64")]
+
+    def check(self, **change):
+        report = {"addresses": ["192.168.1.2", "10.194.0.201", "fd00::1"], "port": 40000, "nonce": "a" * 32, **change}
+        return adb_recover.parse(json.dumps(report), self.nets)
+
+    def test_only_known_networks(self):
+        self.assertEqual(self.check(), (["10.194.0.201", "fd00::1"], 40000, "a" * 32))
+
+    def test_junk(self):
+        for change in (
+            {"addresses": ["127.0.0.1"]}, {"addresses": ["8.8.8.8"]}, {"addresses": ["10.194.0.201;id"]}, {"addresses": ["fd00::1%-x"]},
+            {"addresses": "10.194.0.201"}, {"addresses": [184680649]}, {"addresses": []}, {"addresses": ["10.194.0.201"] * 9},
+            {"addresses": ["::ffff:10.194.0.201"]}, {"addresses": ["-s"]}, {"addresses": ["phone.example"]},
+            {"port": "40000"}, {"port": 80}, {"port": 70000}, {"port": True}, {"port": 5555}, {"port": 4e4},
+            {"nonce": ""}, {"nonce": "a" * 31 + "\n"}, {"nonce": None}, {"nonce": "A" * 32},
+        ):
+            with self.subTest(change), self.assertRaises(adb_recover.Refused):
+                self.check(**change)
+        for line in ("", "[]", "null", "{}", "{"):
+            with self.subTest(line), self.assertRaises(adb_recover.Refused):
+                adb_recover.parse(line, self.nets)
+
+    def test_only_tls_reaches_adb(self):
+        """An end that asks for the old signature gets none: adb does not see the question."""
+        for first, passed in ((b"STLS", True), (b"AUTH", False), (b"CNXN", False)):
+            with self.subTest(first), socket.create_server(("127.0.0.1", 0)) as phone:
+                link = adb_recover.TlsOnly(*phone.getsockname())
+                host, port = link.serial.split(":")
+                with socket.create_connection((host, int(port)), 5) as adb:
+                    adb.sendall(b"hello")
+                    far = phone.accept()[0]
+                    with far:
+                        self.assertEqual(adb_recover.read(far, 5), b"hello")
+                        far.sendall(first + b"." * 20 + b"rest")
+                        if passed:
+                            self.assertEqual(adb_recover.read(adb, 28), first + b"." * 20 + b"rest")
+                        else:
+                            self.assertEqual(adb.recv(1), b"")
+                    # One connection only, and nobody else can take the port over.
+                    with socket.create_connection((host, int(port)), 1) as second, self.assertRaises(TimeoutError):
+                        second.recv(1)
+                    with self.assertRaises(OSError):
+                        socket.create_server((host, int(port)))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@
 #   - the server's certificate is self-signed from clan vars and pinned in the
 #     app, so no CA can stand in for this host. It is not in ACME for that
 #     reason.
+#   - adb (`adb.key`, off by default): a process of its own per report of the
+#     phone, with the key and those networks only; the daemon has neither.
 #   - the control socket is full control of the watch (firmware, health data,
 #     notifications): 0700 directory of the service's user. The infra-space
 #     agent gets it through hyper.infraSpace.agentTools.sockets, root here
@@ -31,6 +33,8 @@ let
   run = "/run/pebble-link";
   tls = config.clan.core.vars.generators.pebble-link-tls.files;
 
+  adb = cfg.adb.key != null;
+
   python = pkgs.python3.withPackages (p: [
     p.aiohttp
     p.cryptography
@@ -39,7 +43,7 @@ let
     cp ${./server}/*.py .
     python3 -W ignore test_linkd.py
     python3 test_declared.py
-    install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py
+    install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py adb_recover.py
   '';
   pebblectl = pkgs.writeShellScriptBin "pebblectl" ''
     ${lib.optionalString (cfg.watch != null) "export PEBBLE_WATCH=\"\${PEBBLE_WATCH-${cfg.watch}}\""}
@@ -82,6 +86,23 @@ in
         it. It also keeps the .pbw files from garbage collection.
       '';
     };
+    adb = {
+      key = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/root/.android/adbkey";
+        description = ''
+          Private adb key of this host that the phone has been paired with. Set: after a restart of the
+          phone, adb on its port 5555 is opened again (./README.md, "adb after a restart").
+        '';
+      };
+      networks = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "10.0.0.0/24" ];
+        description = "Networks the phone may be dialled in; every other address it reports is ignored.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -116,7 +137,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
       serviceConfig = {
-        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock";
+        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}";
         User = user;
         Group = user;
         StateDirectory = "pebble-link";
@@ -175,6 +196,70 @@ in
       timerConfig = {
         OnActiveSec = "5min";
         OnUnitInactiveSec = "10min";
+      };
+    };
+
+    # The daemon has no network: its reports about the phone's adb port go to a process of their own, one
+    # per report, which holds the adb key and reaches nothing but cfg.adb.networks (./server/adb_recover.py).
+    systemd.sockets.pebble-link-adb = lib.mkIf adb {
+      description = "Reports of the phone's adb port";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ "${run}/adb/adb.sock" ];
+      socketConfig = {
+        Accept = true;
+        MaxConnections = 1;
+        SocketUser = user;
+        SocketMode = "0600";
+        DirectoryMode = "0755";
+      };
+    };
+    systemd.services."pebble-link-adb@" = lib.mkIf adb {
+      description = "Open adb on the phone's port 5555 again";
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs (
+          [
+            "${pkgs.python3}/bin/python3"
+            "${server}/lib/adb_recover.py"
+            "--adb"
+            "${pkgs.android-tools}/bin/adb"
+            "--key"
+            "%d/adbkey"
+          ]
+          ++ lib.concatMap (n: [
+            "--network"
+            n
+          ]) cfg.adb.networks
+        );
+        StandardInput = "socket";
+        StandardOutput = "socket";
+        StandardError = "journal";
+        DynamicUser = true;
+        LoadCredential = "adbkey:${cfg.adb.key}";
+        RuntimeMaxSec = 100;
+        MemoryMax = "256M";
+        IPAddressDeny = "any";
+        # loopback: between adb and the TLS check in front of it
+        IPAddressAllow = [ "127.0.0.1" ] ++ cfg.adb.networks;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+        ];
+        UMask = "0077";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectProc = "invisible";
+        LockPersonality = true;
+        RestrictNamespaces = true;
+        SystemCallFilter = [ "@system-service" ];
       };
     };
 

@@ -5,12 +5,13 @@
 The phone app dials out and stays connected, so nothing on the phone listens. `pebblectl --help` lists the commands.
 
 - `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access. som: `machines/som/pebble-link.nix`.
-- `server/`: daemon, CLI, `declared.py` (the declared watch) and their tests (run in the package build).
+- `server/`: daemon, CLI, `adb_recover.py`, `declared.py` (the declared watch) and their tests (run in the package build).
 - `android/package.nix`: Gravel at a release tag + `android/patches` + the gradle module `android/link`, which holds
   all of our code. Upstream code is patched only where the module cannot reach.
 - `apps/`: faces and apps for the watch, built from pinned sources.
 - `stamp-apk.sh`: puts host and certificate into the built APK, so the tested code is the shipped code.
-- `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI.
+- `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI. `e2e/adb.py`: the same phone,
+  on Android 17, for "adb after a restart".
 
 ## Who gets in
 
@@ -93,6 +94,38 @@ after the first unlock.
 PebbleOS 4.48 takes them on endpoint 0xf00d. The hold is capped at 2 s and there are no chords: Back+Select for 5 s restarts
 the watch. A busy or refusing watch is an error, once the phone passes its answer on; until then the output says
 `"confirmed": false`, and `runningApp` and a screenshot show what happened.
+
+## adb after a restart
+
+`adb tcpip 5555` ends with every restart of the phone. With `adb.key` set here, the permission below and the switch on,
+it comes back: after the first unlock, once the phone is on Wi-Fi, the app switches Wireless debugging on and reports
+address and port; `pebble-link-adb@` connects with this host's paired key, runs `tcpip 5555`, checks and disconnects; the
+app switches Wireless debugging off again. Then `adb connect <address>:5555` works on mobile data too, until the next restart.
+
+    adb shell pm grant com.davhau.pebblelink android.permission.WRITE_SECURE_SETTINGS   # once, survives updates
+    pebblectl adb-recovery on | off | now      # without argument: state and last result, phone and server
+
+- Events start it (Wi-Fi joined, link opened), nothing polls. One attempt per Wi-Fi connection and address set, a lost
+  server connection up to three. While 5555 is open, it does nothing.
+- A Wi-Fi network new to Android: the phone asks "Allow wireless debugging on this network?", at every connection until
+  someone says "Always allow" (never while 5555 is open). The app waits 2 minutes. A yes after that can leave the port of
+  Wireless debugging open with the setting off: `pebblectl adb-recovery now` puts that right while 5555 is closed,
+  otherwise switch Wireless debugging on and off by hand.
+- Developer options off: the app does nothing. USB debugging off: Wireless debugging stays on, as switching it off
+  would end adb altogether, 5555 included. Whatever is on after an interrupted attempt goes off at the next event, also if
+  someone switched it on by hand in between.
+- Android forgets an adb key that was not used for 7 days, and with it the pairing; then only pairing again helps. As far as
+  its source tells, a login over Wireless debugging, so a recovery too, does not count as use, a login on 5555 does. Developer
+  options, "Disable adb authorization timeout" (`settings put global adb_allowed_connection_time 0`) ends that for all keys.
+- The server believes no address: it dials only `adb.networks`, logs in only over TLS, and before it changes anything the
+  other end must show the random number that the app sent over the link and that only the phone's adb shell can read.
+
+What it exposes: port 5555 is open on every network the phone joins, for anybody who reaches it. A stranger can make the
+phone ask "Allow USB debugging?", and whoever says yes there gives the phone away; without that yes or a paired key nobody
+can log in. But 5555 is not encrypted: who sits between the phone and a host that is using it can read and take over that
+session, so connect through the mesh, not over a foreign Wi-Fi. Android recognises an allowed Wi-Fi network by its name
+alone. The permission lets the app change any secure setting, and an approved
+app key can make this host dial `adb.networks`, no more. The same holds after a `tcpip 5555` by hand.
 
 ## Settings
 

@@ -222,6 +222,14 @@ def private(a):
     return {k: len(v) for k, v in doc.items()}
 
 
+def adb_recovery(state):
+    args = {"on": {"enabled": True}, "off": {"enabled": False}, "now": {"now": True}}.get(state, {})
+    phone = "not connected"
+    if args or api("GET", "/devices")["connected"]:
+        phone = call("adb.recovery", timeout=300, **args)
+    return {"phone": phone, "server": api("GET", "/adb")}
+
+
 def main():
     p = argparse.ArgumentParser(prog="pebblectl", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -289,6 +297,8 @@ def main():
     cmd("protocol", "send raw Pebble Protocol frames (hex) and print the replies",
         lambda a: call("protocol", timeout=a.seconds + 60, send=a.frames, seconds=a.seconds),
         arg("frames", nargs="+"), arg("--seconds", type=int, default=3))
+    cmd("adb-recovery", "adb on port 5555 back after a phone restart: show state and last result, on, off, try now",
+        lambda a: adb_recovery(a.state), arg("state", nargs="?", choices=["on", "off", "now"]))
     cmd("update-app", "update the phone app itself from an APK signed with its key",
         lambda a: call("app.update", timeout=600, blob=upload(a.apk)), arg("apk"))
 

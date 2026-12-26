@@ -34,6 +34,7 @@ BLOB_TTL = 3600
 PING_SECONDS = 240
 PONG_SECONDS = 60
 ACK_SECONDS = 30
+ADB_SECONDS = 110
 
 
 def fingerprint(header: str) -> str:
@@ -107,7 +108,10 @@ class Blobs:
 
 
 class Server:
-    def __init__(self, state: Path):
+    def __init__(self, state: Path, adb_socket: Path | None = None):
+        self.adb_socket = adb_socket
+        self.adb_file = state / "adb.json"
+        self.adb_task = None
         self.devices_file = state / "devices.json"
         self.devices = json.loads(self.devices_file.read_text()) if self.devices_file.exists() else {}
         self.pending = {}
@@ -212,12 +216,35 @@ class Server:
         kind = msg.get("type")
         if kind == "pong":
             self.pong.set()
+        elif kind == "adb":
+            if self.adb_task is None or self.adb_task.done():
+                self.adb_task = asyncio.create_task(self.adb(msg))
         elif kind in ("ack", "progress", "result"):
             call = self.calls.get(msg.get("id"))
             if call is not None:
                 call.acked.set()
                 if kind != "ack":
                     call.events.put_nowait(msg)
+
+    async def adb(self, msg):
+        """The phone is reachable for adb. This process has no network: another service (adb_recover.py) dials."""
+        try:
+            async with asyncio.timeout(ADB_SECONDS):
+                reader, writer = await asyncio.open_unix_connection(self.adb_socket)
+                try:
+                    writer.write(json.dumps({k: msg.get(k) for k in ("addresses", "port", "nonce")}).encode() + b"\n")
+                    await writer.drain()
+                    result = json.loads(await reader.readline())
+                finally:
+                    writer.close()
+        except (OSError, TypeError, ValueError) as e:
+            result = {"ok": False, "text": f"adb service: {type(e).__name__}", "time": int(time.time())}
+        log.info("adb: %s", result["text"])
+        self.adb_file.write_text(json.dumps(result))
+        # On the current link: the phone may have reconnected meanwhile.
+        if self.socket is not None:
+            with contextlib.suppress(ConnectionError):
+                await self.socket.send_json({"type": "adb-done", "nonce": msg.get("nonce"), "ok": result["ok"], "text": result["text"]})
 
     async def ping(self, ws):
         while True:
@@ -329,6 +356,9 @@ class Server:
             }
         )
 
+    async def control_adb(self, request):
+        return web.json_response(json.loads(self.adb_file.read_text()) if self.adb_file.exists() else None)
+
     async def control_approve(self, request):
         body = await request.json()
         matches = [f for f in self.pending if f.startswith(body["key"])]
@@ -404,7 +434,7 @@ class Server:
 
 
 async def serve(args):
-    server = Server(args.state)
+    server = Server(args.state, args.adb_socket)
     phone = web.Application(client_max_size=MAX_BLOB)
     phone.add_routes(
         [
@@ -418,6 +448,7 @@ async def serve(args):
         [
             web.post("/call", server.control_call),
             web.get("/devices", server.control_devices),
+            web.get("/adb", server.control_adb),
             web.post("/approve", server.control_approve),
             web.post("/revoke", server.control_revoke),
             web.get("/{name:declared|private}", server.control_get_document),
@@ -450,6 +481,7 @@ def main():
     p.add_argument("--state", type=Path, required=True)
     p.add_argument("--phone-socket", type=Path, required=True)
     p.add_argument("--control-socket", type=Path, required=True)
+    p.add_argument("--adb-socket", type=Path, help="where reports for adb_recover.py go")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     asyncio.run(serve(p.parse_args()))
 

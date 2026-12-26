@@ -57,6 +57,8 @@ object Link {
     private lateinit var http: OkHttpClient
     private lateinit var server: ServerConfig
     private lateinit var commands: Commands
+    lateinit var adb: AdbRecovery
+        private set
     private val ledger = Ledger()
     val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e -> Log.e(TAG, "link", e) },
@@ -75,8 +77,10 @@ object Link {
         server = config
         http = httpClient(config)
         commands = Commands(app, this)
+        adb = AdbRecovery(app, scope, { state == "connected" }) { socket?.send(it.toString()) ?: false }
         app.cacheDir.resolve("link").deleteRecursively()
         watchNetwork()
+        adb.start()
         scheduleWatchdog(app)
         scope.launch { loop() }
         scope.launch { commands.connectSingleBondedWatch() }
@@ -88,6 +92,7 @@ object Link {
             appendLine("server: ${server.base}")
             appendLine("key: ${DeviceKey.fingerprint()}")
         }
+        if (::adb.isInitialized) adb.nonce?.let { appendLine("adb nonce: $it") }
         if (lastInbound > 0) appendLine("last message: ${(SystemClock.elapsedRealtime() - lastInbound) / 1000} s ago")
     }
 
@@ -152,6 +157,7 @@ object Link {
                 state = "connected"
                 webSocket.send(hello().toString())
                 LinkService.refresh(app)
+                adb.check()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -199,6 +205,7 @@ object Link {
     private fun handle(ws: WebSocket, msg: JSONObject) {
         when (msg.optString("type")) {
             "ping" -> ws.send("""{"type":"pong"}""")
+            "adb-done" -> adb.onAnswer(msg)
             "call" -> {
                 val id = msg.getString("id")
                 ws.send(JSONObject().put("type", "ack").put("id", id).toString())

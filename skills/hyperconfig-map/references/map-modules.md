@@ -450,7 +450,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/voice-gateway/pebble/package.nix
 - modules/nixos/pebble-link/apps/default.nix — Faces and apps for the watch, as .pbw packages; <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix
+- modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
+- modules/nixos/pebble-link/server/adb_recover.py — -
 - modules/nixos/pebble-link/server/declared.py — -
 - modules/nixos/pebble-link/server/pebble_linkd.py — -
 - modules/nixos/pebble-link/server/pebblectl.py — -
