@@ -519,9 +519,11 @@ collect_one() {
   # switch is scheduled, so a collect right then must not judge the old
   # system); the 1 h window caps it; reboot: a new boot id (its waiter
   # waits up to 10 min for a Tang peer, then 40 min to come back)
+  # (the reboot query ends in `true`: is-active's own exit 4 once the
+  # waiter is gone would read as "unreachable" until the window ends)
   while :; do
     if [ "$action" = reboot ]; then
-      line=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id; systemctl is-active --quiet auto-deploy-reboot.service auto-deploy-reboot.timer && echo waiting' 2>/dev/null) || line=''
+      line=$(T=20 r "$m" <<<'cat /proc/sys/kernel/random/boot_id; systemctl is-active --quiet auto-deploy-reboot.service auto-deploy-reboot.timer && echo waiting; true' 2>/dev/null) || line=''
       case $line in *waiting* | '') ;; *) [ "$line" != "$old_boot" ] && break ;; esac
     else
       line=$(T=20 r "$m" <<<'systemctl is-active --quiet auto-deploy-switch.timer auto-deploy-switch.service && echo waiting; readlink -f /run/current-system' 2>/dev/null) || line=''

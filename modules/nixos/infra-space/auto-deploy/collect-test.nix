@@ -74,7 +74,17 @@ pkgs.runCommand "auto-deploy-collect-test"
           if [ "$(ticks)" -lt 3 ]; then echo waiting; fi
           echo /nix/store/new; return 0 ;;
         *auto-deploy-reboot.service*)
-          if [ "$(ticks)" -lt 3 ]; then echo b1; echo waiting; else echo b2; fi; return 0 ;;
+          # run the real query, so its exit status counts as over ssh:
+          # is-active fails (4) once the waiter is gone (2026-12-26: read
+          # as unreachable, the verdict came only at the window's end)
+          n=$(ticks)
+          [ "$n" -lt 100 ] || { echo "polls on after the reboot" >&2; kill -9 $$; }
+          (
+            cat() { if [ "$n" -lt 3 ]; then echo b1; else echo b2; fi; }
+            systemctl() { [ "$n" -lt 3 ] || return 4; }
+            eval "$in"
+          )
+          return ;;
         *is-system-running*) return 0 ;;
         *selfheal*) echo "confirm=''${CONFIRM:-ok}"; return 0 ;;
         *hermes-runtime-check*) echo hermes-runtime=ok; return 0 ;;
