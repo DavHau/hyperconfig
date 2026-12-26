@@ -5,8 +5,10 @@ HOURS from NVD (CVE API 2.0) and GitHub's global advisory database (GHSA,
 reviewed + unreviewed), and matches them against the fleet's inventory:
 the package names and versions in each machine's system closure (files
 from `sec-collect inventory`) plus a watchlist of upstreams that are not
-plain nixpkgs packages (./watchlist.json). Prints candidates as JSON; the
-agent judges each (version affected? exposed? fixed version?).
+plain nixpkgs packages (./watchlist.json). For the watchlist's `repos` it
+also reads the project's own advisories: many never get a CVE nor reach the
+global database, or days later (Discourse's SQL injection of 2026-12-22,
+OpenWrt's uhttpd root bug). Prints candidates as JSON; the agent judges each (version affected? exposed? fixed version?).
 
     sec-cve-feeds --inventory DIR [--hours 48] [--out FILE]
 
@@ -14,7 +16,8 @@ DIR holds <machine>.pkgs (one `pname<TAB>version` per line) and
 <machine>.vulnix.json (vulnix -j). A candidate is:
   - an advisory in the window whose CPE product (NVD) or package (GHSA)
     names a package some machine runs, or a watchlist entry; or
-  - a vulnix hit whose CVE is in the window.
+  - a vulnix hit whose CVE is in the window; or
+  - an advisory of a watchlist repository, unless one of the above has it.
 Network: services.nvd.nist.gov, api.github.com (unauthenticated: NVD 5
 requests per 30 s, GitHub 60 per hour; paced and capped). Untrusted
 text: descriptions are cut to 600 characters and stripped of control
@@ -130,6 +133,43 @@ def ghsa(start):
     return out
 
 
+def repo_advisories(repos, start):
+    """The advisories each repository published or changed since start. One
+    try each; an outage or the rate limit ends the loop, one bad answer only
+    costs that repository."""
+    since, out, errors = start.strftime("%Y-%m-%dT%H:%M:%SZ"), [], []
+    for repo in repos:
+        url = f"https://api.github.com/repos/{repo}/security-advisories?per_page=100&sort=updated&direction=desc"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as r:
+                d = json.load(r)
+            found = []
+            for a in d:
+                if max(a.get("updated_at") or "", a.get("published_at") or "") < since:
+                    continue
+                found.append({"id": clean(a["ghsa_id"], 40), "cve": a.get("cve_id"), "source": "repo", "repo": repo,
+                              "severity": a.get("severity"), "score": (a.get("cvss") or {}).get("score"),
+                              "published": a.get("published_at"), "modified": a.get("updated_at"),
+                              "packages": [{"name": clean((v.get("package") or {}).get("name"), 200),
+                                            "vulnerable": clean(v.get("vulnerable_version_range"), 200),
+                                            "fixed": clean(v.get("patched_versions"), 200)}
+                                           for v in a.get("vulnerabilities") or []],
+                              "summary": clean(f"{a.get('summary')}: {a.get('description') or ''}")})
+            out += found
+        except urllib.error.HTTPError as e:
+            errors.append(f"{repo}: HTTP {e.code}")
+            if e.code in (403, 429) or e.code >= 500:
+                errors.append(f"stopped at {repo}: the repositories after it were not read")
+                break
+        except OSError as e:  # URLError, timeouts, resets
+            errors.append(f"stopped at {repo}: {type(e).__name__}: {e}; the repositories after it were not read")
+            break
+        except Exception as e:  # noqa: BLE001 - an answer of another shape
+            errors.append(f"{repo}: {type(e).__name__}: {e}")
+        time.sleep(1)
+    return out, errors
+
+
 def load_inventory(d):
     pkgs, vulnix = {}, {}
     for fn in sorted(os.listdir(d)):
@@ -167,6 +207,9 @@ def main():
     except Exception as e:  # noqa: BLE001
         errors.append(f"ghsa: {type(e).__name__}: {e}")
 
+    ra, repo_errors = repo_advisories([r for w in watch for r in w.get("repos", [])], start)
+    errors += repo_errors
+
     def runs(name):
         return {m: sorted(v) for m, v in pkgs.get(norm(name), {}).items()}
 
@@ -196,6 +239,13 @@ def main():
         w = watched(names)
         if fleet or w:
             cands.append({**g, "fleet": fleet, "watchlist": w})
+    seen = {c["id"] for c in cands} | {c["cve"] for c in cands if c.get("cve")}
+    for r in ra:
+        if r["id"] in seen or r["cve"] in seen:
+            continue
+        w = [x for x in watch if r["repo"] in x.get("repos", [])]
+        fleet = {n: runs(n) for x in w for n in x["names"] if runs(n)}
+        cands.append({**r, "fleet": fleet, "watchlist": [x["id"] for x in w]})
     vx = []
     for m, hits in vulnix.items():
         for h in hits:
@@ -204,13 +254,15 @@ def main():
                 vx.append({"machine": m, "package": h.get("name"), "cves": new,
                            "scores": {c: h.get("cvssv3_basescore", {}).get(c) for c in new}})
     res = {"window": [start.isoformat(), end.isoformat()], "errors": errors,
-           "counts": {"nvd": len(nv), "ghsa": len(gh), "candidates": len(cands), "vulnix_in_window": len(vx)},
+           "counts": {"nvd": len(nv), "ghsa": len(gh), "repos": len(ra), "candidates": len(cands), "vulnix_in_window": len(vx)},
            "candidates": cands, "vulnix_in_window": vx}
     text = json.dumps(res, indent=1, sort_keys=True)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             f.write(text + "\n")
         print(json.dumps(res["counts"]), "errors:", len(errors))
+        for e in errors:
+            print("  " + clean(e, 300))
     else:
         print(text)
     return 1 if errors and not (nv or gh) else 0

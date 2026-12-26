@@ -57,7 +57,7 @@ themselves (fix + land + deploy via `deploy-parallel.sh`, disable, or
 ignore) and file one `decision notice` per fixed/stopped/broken thing.
 Helpers on PATH: `sec-collect inventory|exposure|snapshot DIR`
 (`security-jobs/collect.sh`, fleet ssh, read-only), `sec-cve-feeds`
-(NVD + GHSA, `watchlist.json`). Notes across nights:
+(NVD + GHSA + the repos in `watchlist.json`). Notes across nights:
 `~/security-night/notes.md`. Package CVE fixes:
 `modules/nixos/security-fixes/overlays.nix` (+ `.patch` files),
 applied fleet-wide by `security-fixes.nix`. Kernel fixes nixpkgs

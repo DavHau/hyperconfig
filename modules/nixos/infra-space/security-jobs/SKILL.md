@@ -70,8 +70,12 @@ write those hosts' names or addresses into it, a commit message included.
   machine's running system: packages, `vulnix`; the other clans' hosts:
   packages), then
   `sec-cve-feeds --inventory $TMPDIR/inv --hours 48 --out $TMPDIR/feeds.json`
-  (NVD + GHSA + a watchlist of non-nixpkgs upstreams; name matching is
-  coarse, most hits are noise). Judge: same software, running version
+  (NVD + GHSA + a watchlist of non-nixpkgs upstreams, for its `repos` the
+  projects' own advisories too; name matching is coarse, most hits are
+  noise). A service the other clans start to run gets a watchlist entry.
+  Read the subjects of oss-security's last days as well (local roots, router
+  firmware and Wi-Fi drivers show up there first), and hold them against the
+  site routers (`home-networks/sites.nix`), which no inventory lists. Judge: same software, running version
   affected, reachable from where (`sec-collect exposure $TMPDIR/exp`),
   fixed version available. For each local-root or remote bug, look up
   whether an exploit is public, by its number AND by name (a named bug's

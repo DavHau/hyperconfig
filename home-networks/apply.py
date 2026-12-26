@@ -38,6 +38,7 @@ Per router, in this order:
      an fw3 include run on every firewall reload, DNATs the listed TCP
      ports of the router's own global v6 addresses (any prefix) to a LAN
      host's ULA; kept over upgrades; fails unless the rules are in place.
+  8. uhttpd's own /ubus endpoint off, on every router (ensure_no_ubus).
 
 A revert still pending from an interrupted run fails the router before
 anything else (it would undo this run's result, and arming again would
@@ -649,6 +650,48 @@ def ensure_ipv6_forwards(router, dry_run):
     return changes
 
 
+# --- uhttpd's /ubus endpoint --------------------------------------------
+
+UBUS_LIST = '{"jsonrpc":"2.0","id":1,"method":"list","params":[]}'
+
+
+def ensure_no_ubus(router, dry_run):
+    """Take uhttpd's /ubus endpoint (uhttpd-mod-ubus) away.
+
+    GHSA-788h-w5m4-j5xv: its `list` method corrupts the heap without a
+    login, root for anyone on the LAN. Fixed in OpenWrt 25.12.7; the
+    routers run 21.02 (GL.iNet) and 23.05. LuCI keeps working: its luci.js
+    falls back to its own /cgi-bin/luci/admin/ubus when /ubus is not a 200.
+    The running uhttpd is asked every time, not only uci. A firmware
+    upgrade brings ubus_prefix back (uci-defaults): run this again after one.
+    """
+    port = "$(uci get uhttpd.main.listen_http | cut -d' ' -f1 | sed 's/.*://')"
+    post = f"curl -s -m 10 -o /dev/null -w '%{{http_code}}' -H 'Content-Type: application/json' -d {shlex.quote(UBUS_LIST)}"
+
+    def answers():
+        return router.run(
+            f"p={port}; {post} http://127.0.0.1:$p/ubus; echo; {post} http://127.0.0.1:$p/cgi-bin/luci/admin/ubus",
+            check=False,
+        ).stdout.split()
+
+    want = ["404", "200"]
+    configured = uci_show(router, "uhttpd").get("main", {}).get("ubus_prefix")
+    if not configured and answers() == want:
+        return []
+    if not dry_run:
+        if configured:
+            router.run("uci delete uhttpd.main.ubus_prefix && uci commit uhttpd")
+        router.run("/etc/init.d/uhttpd restart")
+        for _ in range(20):
+            got = answers()
+            if got == want:
+                break
+            time.sleep(1)
+        else:
+            raise Failed(f"{router.name}: uhttpd after the restart: /ubus and LuCI's admin/ubus answer {got}, want {want}")
+    return ["uhttpd: /ubus off"]
+
+
 def check_pending(router):
     """Fail if an interrupted run left a revert armed.
 
@@ -772,6 +815,7 @@ def apply(state, dry_run, revert_after, log):
     changes += ensure_dns_guard(router, dry_run)
     changes += ensure_hw_nat(router, dry_run)
     changes += ensure_ipv6_forwards(router, dry_run)
+    changes += ensure_no_ubus(router, dry_run)
     return changes
 
 
