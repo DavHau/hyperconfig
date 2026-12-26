@@ -148,6 +148,7 @@ let
       imports = [
         clanStub
         ./default.nix
+        ../textfile-metrics.nix # patch-watch's exporter
         # an idmappable store for the guest's own user namespace
         daemonTest.hostModule
       ];
@@ -207,6 +208,13 @@ let
           space.decisions.ediHost = "managed";
           # the stub model's failed runs must not start real repair runs
           infraSpace.jobDoctor.maxStartsPerDay = 0;
+          # the kernel check, with managed as its one host (by the fleet's key)
+          infraSpace.patchWatch = {
+            machines = [ "managed" ];
+            suffix = "";
+            laptops = [ ];
+            spaces = { };
+          };
         }
         ++ [
           (
@@ -1248,6 +1256,57 @@ pkgs.testers.runNixOSTest {
           guest(memberA, "rm -r /home/infra/hyperconfig /home/infra/cve-watch")
           guest_root(memberA, "systemctl reset-failed cve-watch.service")
           guest_root(memberA, "systemctl start nixpkgs-bump.timer")
+
+      with subtest("the kernel check starts the security run by itself (./patch-watch.nix)"):
+          memberB.fail("nixos-container run infra-space -- systemctl cat patch-watch.timer")
+          guest_root(memberA, "systemctl is-active patch-watch.timer")
+          memberA.fail("nixos-container run infra-space -- systemctl cat patch-alarm.timer")
+          after = guest_root(memberA, "systemctl show -p After --value patch-alarm.service")
+          assert "nixpkgs-bump.service" not in after, after
+          guest_root(memberA, "systemctl stop patch-watch.timer")
+          kernel = guest(memberA, "ssh managed uname -r").strip()
+          parts = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", kernel)
+          assert parts is not None, kernel
+          major, minor, patch = parts.groups("0")
+          series, now = f"{major}.{minor}", int(memberA.succeed("date +%s"))
+          # no network here: the feeds' cache says a newer release is three
+          # days old (what a check with network leaves behind)
+          def feeds(latest):
+              return json.dumps({
+                  "ok": {}, "exploited": {}, "records": {}, "channels": {}, "posts": [], "hot": [], "wanted": [], "seen": {},
+                  "nvd_until": now, "oss_until": now,
+                  "series": {series: {"latest": [int(major), int(minor), latest], "eol": False}},
+                  "dates": {f"{series}.{int(patch) + 1}": now - 3 * 86400}})
+          guest(memberA, "mkdir -p /home/infra/hyperconfig /home/infra/patch-watch")
+          # up to date: silent
+          guest(memberA, f"echo '{feeds(int(patch))}' > /home/infra/patch-watch/feeds.json")
+          guest_root(memberA, "systemctl start patch-watch.service")
+          st = guest(memberA, "patch-watch status")
+          assert f"managed  {kernel}" in st and "behind:" not in st, st
+          assert not guest(memberA, "ls /home/infra/patch-alarm 2>/dev/null || true").strip()
+          # behind: the unit, as infra, starts the run (polkit), whose prompt has the finding
+          guest(memberA, f"echo '{feeds(int(patch) + 1)}' > /home/infra/patch-watch/feeds.json")
+          guest_root(memberA, "systemctl start patch-watch.service")
+          st = guest(memberA, "patch-watch status")
+          assert "behind:managed" in st, st
+          memberA.wait_until_succeeds("nixos-container run infra-space -- grep -q 'behind:managed' /home/infra/patch-alarm/last-prompt", timeout=120)
+          prompt = guest(memberA, "cat /home/infra/patch-alarm/last-prompt")
+          assert "JOB=patch-alarm TAG=PATCH-ALARM" in prompt and "TASK_FAILED" not in prompt, prompt
+          memberA.wait_until_succeeds("nixos-container run infra-space -- systemctl show -p ActiveState --value patch-alarm.service | grep -qx failed", timeout=180)
+          script = exec_script(guest_root(memberA, "systemctl cat patch-alarm.service"))
+          assert "-s security-night " in script, script
+          # the stub model's run failed: the finding stays, and right after
+          # the start nothing is started twice
+          guest_root(memberA, "systemctl start patch-watch.service")
+          assert "none due" in guest_root(memberA, "journalctl -u patch-watch.service -n 20")
+          assert '"behind its series"' in guest(memberA, "patch-watch metrics")
+          # the host's exporter reads it (./default.nix)
+          memberA.succeed("systemctl start patch-watch-metrics.service")
+          out = memberA.succeed("cat /run/patch-watch/patch-watch.prom")
+          assert 'host="managed",bug="behind its series"' in out, out
+          guest(memberA, "rm -r /home/infra/hyperconfig /home/infra/patch-alarm /home/infra/patch-watch")
+          guest_root(memberA, "systemctl reset-failed patch-alarm.service")
+          guest(memberA, "decision notice --sent $(decision notice --list | grep -o 'N[0-9]*')")
 
       with subtest("the nightly bump's nix: its own cores and jobs, from an untrusted client"):
           busybox = "${pkgs.pkgsStatic.busybox}"

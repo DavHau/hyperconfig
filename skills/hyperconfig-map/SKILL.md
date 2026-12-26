@@ -139,6 +139,12 @@ the named owner and leave the copies to their unification.
   `infra-space/security-jobs{.nix,/}`, as infra, one skill `SKILL.md`
   (decide and act: fix + deploy, disable, or ignore; report only that);
   package CVE overlays `modules/nixos/security-fixes/overlays.nix`.
+- kernel check of every host we operate, half-hourly, no LLM (KEV, public
+  exploits, series lag, stuck channel, unreachable hosts):
+  `infra-space/patch-watch{.nix,/}` (`patch-watch status`; state
+  `~/patch-watch/`), starts the agent job `patch-alarm` (skill
+  `security-night`), pages through `monitoring-alerts.nix`. Other clans'
+  hosts: from inside the space that operates them (`spaces` option).
 - weekly reviews (process-review Mon, tool-health Tue, build-perf Wed,
   03:30 Asia/Bangkok, after the bump and cve-watch; share
   `/run/agent-jobs/review.lock`): `infra-space/review-jobs{.nix,/}`, as

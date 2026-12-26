@@ -330,6 +330,9 @@ class Lock(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertTrue(any(line.startswith("disko:") for line in ok), ok)
 
+    def test_the_nightly_bumps_kernel_pin_is_not_ours(self):
+        self.assertIn("nixpkgs-kernel", pins.NOT_OURS)
+
     def test_nixpkgs_or_searxng_moving_fails(self):
         for name, node in (("nixpkgs_5", gh("NixOS", "nixpkgs", B, "nixpkgs-unstable")), ("searxng", gh("searxng", "searxng", B))):
             new = self.base()

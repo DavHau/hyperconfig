@@ -27,6 +27,10 @@
 #   - a recurring task (./recurring-tasks: registry, exporter) past its SLO:
 #     no successful run in time, or its result too old (warning, held
 #     15 min); one generic rule, the SLOs come with the metrics
+#   - a host we operate still running a kernel with a known exploit after
+#     12 h, or any other finding of ./infra-space/patch-watch.nix after
+#     48 h (critical); one being worked on (warning); the check not run
+#     for 2 h (critical)
 #   - a machine's deploy guard rolled back a live switch (critical, while
 #     its rollback flag is set: ./self-heal/deploy-guard.nix)
 #   - the runtime watchdog rebooted a cut-off machine (critical, 2 h); it
@@ -257,6 +261,7 @@ let
   telegram = config.clan.core.vars.generators.grafana-telegram.files;
 
   recurring = import ./recurring-tasks/promql.nix { inherit lib; };
+  patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
   # 5 min exporter timer; use its payload timestamp (Alloy can still scrape
@@ -718,6 +723,43 @@ in
                 for = "15m";
                 severity = "warning";
                 summary = "Recurring task {{ .Labels.task }} ({{ .Labels.instance }}): {{ .Labels.why }}";
+              })
+              # The hourly kernel check (./infra-space/patch-watch.nix). It
+              # starts its own repair runs; these fire when those did not
+              # get it done in time, or when nothing checks any more.
+              (rule {
+                uid = "patch-overdue";
+                title = "Host not patched in time";
+                expr = patchWatch.overdue;
+                for = "5m";
+                severity = "critical";
+                summary = "{{ .Labels.host }} (running {{ .Labels.running }}): {{ .Labels.bug }} is still open and the automatic runs did not fix it. What blocks it: {{ .Labels.blocked }}. In infra-space: patch-watch status, ~/patch-alarm/*.log";
+              })
+              (rule {
+                uid = "patch-open";
+                title = "Host not patched yet";
+                expr = patchWatch.open;
+                for = "3h";
+                severity = "warning";
+                summary = "{{ .Labels.host }} (running {{ .Labels.running }}): {{ .Labels.bug }}, {{ .Labels.severity }}, being fixed by the automatic runs (mitigated: {{ .Labels.mitigated }})";
+              })
+              (rule {
+                uid = "patch-host-unseen";
+                title = "Kernel unknown for a week";
+                expr = patchWatch.unseen;
+                for = "1h";
+                severity = "warning";
+                summary = "{{ .Labels.host }} has not been reachable for a week: whether its kernel is patched is unknown";
+              })
+              (rule {
+                uid = "patch-watch-blind";
+                title = "Kernel check is dead";
+                expr = patchWatch.blind;
+                # after a deploy that brings it, or a reboot, the first
+                # check has come long before
+                for = "30m";
+                severity = "critical";
+                summary = "nothing has checked our hosts' kernels for over 2 h (infra-space on {{ .Labels.instance }}): journalctl -M infra-space -u patch-watch; journalctl -u patch-watch-metrics";
               })
               # Dave: sessions, subagents and jobs continue by themselves
               # after any restart; one that did not is a bug to fix now

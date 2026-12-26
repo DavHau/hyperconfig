@@ -61,7 +61,9 @@ Helpers on PATH: `sec-collect inventory|exposure|snapshot DIR`
 `~/security-night/notes.md`. Package CVE fixes:
 `modules/nixos/security-fixes/overlays.nix` (+ `.patch` files),
 applied fleet-wide by `security-fixes.nix`. Kernel fixes nixpkgs
-lacks: move the rev of input `nixpkgs-kernel` (`security-fixes/kernel.nix`).
+lacks: input `nixpkgs-kernel` (`security-fixes/kernel.nix`), moved nightly by
+`nixpkgs-bump-kernel` (the bump's; `nixpkgs-bump-kernel master` for a fix no
+channel has yet).
 
 ## Weekly reviews: `modules/nixos/infra-space/review-jobs.nix`
 Three agent jobs on the same runner (`agent-job.nix`), as `infra`, one

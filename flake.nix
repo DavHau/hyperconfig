@@ -13,9 +13,9 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     nixpkgs-riscv.follows = "nixpkgs";
     # Newer nixpkgs ONLY for the kernel (security fixes the fleet nixpkgs
-    # doesn't have yet; modules/nixos/security-fixes/kernel.nix): a
-    # nixos-unstable-small commit, pinned by rev.
-    nixpkgs-kernel.url = "github:NixOS/nixpkgs/6303457f2fb12eb269851596f8f82b0a5997de1d";
+    # doesn't have yet; modules/nixos/security-fixes/kernel.nix). Moved by
+    # the nightly bump (nixpkgs-bump-kernel) when it brings a newer kernel.
+    nixpkgs-kernel.url = "github:NixOS/nixpkgs/nixos-unstable-small";
 
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
@@ -706,6 +706,18 @@
           # The nightly bump's pre-push guard in a scratch repo, with stubs
           # for GitHub and the prefetch (no network).
           nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
+            pkgs = checkPkgs;
+          };
+          # The kernel pin's nightly mover, with recorded kernels-org.json.
+          nixpkgs-bump-kernel = import ./modules/nixos/infra-space/nixpkgs-bump/kernel-test.nix {
+            pkgs = checkPkgs;
+          };
+          # The alerts of the kernel check, on test series; the check's own
+          # replay of December 2026 runs when its package is built.
+          patch-watch-promql = import ./modules/nixos/infra-space/patch-watch/promql-test.nix {
+            pkgs = checkPkgs;
+          };
+          patch-watch = import ./modules/nixos/infra-space/patch-watch/package.nix {
             pkgs = checkPkgs;
           };
           # nix-daemon workers whose client is gone are reaped, live ones

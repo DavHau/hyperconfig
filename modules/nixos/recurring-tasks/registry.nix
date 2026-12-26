@@ -32,10 +32,11 @@ let
   # When main's nixpkgs fell behind its channel: the push that moved the
   # channel off main's commit (GitHub's push log of the branch), or now while
   # main has the channel's head. Not the commit's own age: the channel can
-  # stall (2026-12-17 to at least 12-24: no push, the nightly bump healthy
-  # with nothing to take). The commit's age still counts when the
-  # push log is unreadable or lacks the commit, and once it is over 21 days,
-  # so a long stall is not silent.
+  # stall (2026-12-17 to 12-25: no push, the nightly bump healthy with
+  # nothing to take). A stalled channel is no fault of the bump's, but it is
+  # an alarm of its own: patch-watch's, after 72 h (../infra-space/patch-watch.nix).
+  # The commit's age still counts when the push log is unreadable or lacks
+  # the commit.
   nixpkgsBehindSince = ''
     node=$(${mainLock} | jq -ec '.nodes[.nodes[.root].inputs.nixpkgs]')
     made=$(printf '%s' "$node" | jq -er .locked.lastModified)
@@ -43,8 +44,7 @@ let
     ref=$(printf '%s' "$node" | jq -er .original.ref)
     since=$(curl -fsS --max-time 30 "https://api.github.com/repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&per_page=100" |
       jq -er --argjson made "$made" --arg rev "$rev" '
-        if now - $made > 21 * 86400 then $made
-        elif .[0].after == $rev then now | floor
+        if .[0].after == $rev then now | floor
         else [.[] | select(.before == $rev) | .timestamp | fromdate][0] // $made
         end') || since=$made
     echo "$since"'';
@@ -116,6 +116,12 @@ in
     # started 05:43, 27.1 h after the previous success, both healthy): a
     # day plus that wait, plus 2 h for its own run.
     runSlo = h 24 + h 16 + h 2;
+  };
+  # The half-hourly kernel check of every host (../infra-space/patch-watch.nix);
+  # past 2 h without a check Grafana pages by itself.
+  patch-watch = infraSpace // {
+    unit = "patch-watch.service";
+    runSlo = h 3;
   };
   hygiene-report = infraSpace // {
     unit = "hygiene-report.service";

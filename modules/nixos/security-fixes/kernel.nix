@@ -11,9 +11,11 @@
 # CVE-2026-146299, CVE-2026-157519, CVE-2026-157697
 # (local: use-after-free, missing permission checks).
 #
-# For the next one: change the rev in flake.nix, then `nix flake lock` (pick
-# a rev whose kernels are on cache.nixos.org). A no-op once nixpkgs has
-# these versions or newer.
+# The nightly bump moves the pin when it brings a newer kernel
+# (`nixpkgs-bump-kernel`, ../infra-space/nixpkgs-bump/kernel.sh), so a stuck
+# nixpkgs channel never holds a kernel back; ../infra-space/patch-watch.nix
+# alarms when a host lags anyway. A no-op once nixpkgs has these versions or
+# newer.
 nixpkgs-kernel: final: prev:
 let
   inherit (prev) lib;
@@ -63,9 +65,15 @@ in
     kernels =
       prev.linuxKernel.kernels
       # A series nixpkgs has dropped stays dropped.
-      // builtins.intersectAttrs prev.linuxKernel.kernels {
-        linux_6_18 = pick "6.18" prev.linuxKernel.kernels.linux_6_18;
-        linux_7_3 = pick "7.3" prev.linuxKernel.kernels.linux_7_3;
-      };
+      # Every series, so the next one a machine moves to is covered too.
+      // builtins.intersectAttrs prev.linuxKernel.kernels (
+        lib.mapAttrs' (
+          branch: _:
+          let
+            name = "linux_" + lib.replaceStrings [ "." ] [ "_" ] branch;
+          in
+          lib.nameValuePair name (pick branch prev.linuxKernel.kernels.${name})
+        ) (removeAttrs newer [ "testing" ])
+      );
   };
 }

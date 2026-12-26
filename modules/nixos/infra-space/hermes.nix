@@ -76,6 +76,8 @@
       weekly reviews (./review-jobs.nix: process review, tool health,
       build performance) and job-doctor (./job-doctor.nix: failed
       scheduled jobs repaired, on failure and daily at 07:00).
+      ./patch-watch.nix: every host's running kernel checked half-hourly,
+      its alarms start a security run.
 
   Inference: Claude Opus 5.6 through TeamClaude (the model) with
   its own client key `infra-space` (./default.nix, not the shared `hyperconfig`),
@@ -365,6 +367,7 @@ in
     ./security-jobs.nix
     ./review-jobs.nix
     ./job-doctor.nix
+    ./patch-watch.nix
   ];
 
   # For ./test.nix, which checks hermes' own view against them.

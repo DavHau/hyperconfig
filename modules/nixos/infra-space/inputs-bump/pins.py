@@ -55,7 +55,7 @@ import urllib.request
 PLACEHOLDER = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 REGISTRY = "modules/nixos/infra-space/inputs-bump/pins.json"
 # the nightly nixpkgs bump's inputs (../nixpkgs-bump/SKILL.md)
-NOT_OURS = ("nixpkgs", "searxng")
+NOT_OURS = ("nixpkgs", "searxng", "nixpkgs-kernel")
 FETCHER = re.compile(
     r"\b(fetchFromGitHub|fetchFromGitLab|fetchFromGitea|fetchFromCodeberg|fetchFromSourcehut"
     r"|fetchurl|fetchzip|fetchgit|fetchPypi|fetchNpmDeps|fetchPnpmDeps|fetchYarnDeps"

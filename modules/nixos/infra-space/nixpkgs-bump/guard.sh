@@ -13,7 +13,11 @@
 #   prefetch` of that rev says;
 # - the root `searxng` input (SearXNG at upstream master, moved every
 #   night), if it moved: the same on github:searxng/searxng master;
-# - either of the two that did not move: its lock node unchanged;
+# - the root `nixpkgs-kernel` input (the kernel's own nixpkgs), if it moved:
+#   it follows nixos-unstable-small, and its new rev is on NixOS/nixpkgs
+#   master (that channel's commits all are; a kernel the channel does not
+#   have yet is taken from master itself: ./kernel.sh);
+# - any of the three that did not move: its lock node unchanged;
 # - no other input changed: every other lock node is main@origin's,
 #   byte for byte (a new rev is new source too, and no reviewer can judge
 #   a 40-hex rev by reading it), and no node is new, unless a commit
@@ -77,9 +81,11 @@ node_of() { # lock input: the root input's node name; a follows list is refused
 }
 nixpkgs=$(node_of new nixpkgs)
 searxng=$(node_of new searxng)
+kernel=$(node_of new nixpkgs-kernel)
 [ -n "$nixpkgs" ] || die "flake.lock: no root nixpkgs input"
-[ "$(node_of old searxng)" = "$searxng" ] && [ "$(node_of old nixpkgs)" = "$nixpkgs" ] ||
-  die "flake.lock: the root nixpkgs or searxng input points at another node than on main@origin"
+[ "$(node_of old searxng)" = "$searxng" ] && [ "$(node_of old nixpkgs)" = "$nixpkgs" ] &&
+  [ "$(node_of old nixpkgs-kernel)" = "$kernel" ] ||
+  die "flake.lock: the root nixpkgs, searxng or nixpkgs-kernel input points at another node than on main@origin"
 node() { jq -cS --arg n "$2" '.nodes[$n]' "$tmp/$1.json"; }
 named() { # node: a line `flake.lock: node <node>: <why>` in a commit message
   local line
@@ -88,14 +94,14 @@ named() { # node: a line `flake.lock: node <node>: <why>` in a commit message
   done <<<"$messages"
   return 1
 }
-# root itself: its inputs but nixpkgs and searxng (repointing one at
+# root itself: its inputs but those three (repointing one at
 # another node already in the lock is a change too)
-root_inputs() { jq -cS '.nodes.root.inputs | del(.nixpkgs, .searxng)' "$tmp/$1.json"; }
+root_inputs() { jq -cS '.nodes.root.inputs | del(.nixpkgs, .searxng, .["nixpkgs-kernel"])' "$tmp/$1.json"; }
 if [ "$(root_inputs old)" != "$(root_inputs new)" ] && ! named root; then
   fail "flake.lock: the root's inputs changed and no commit message has a line 'flake.lock: node root: <why>'"
 fi
 while IFS= read -r n; do
-  case "$n" in root | "$nixpkgs" | "$searxng") continue ;; esac
+  case "$n" in root | "$nixpkgs" | "$searxng" | "$kernel") continue ;; esac
   [ "$(node old "$n")" != "$(node new "$n")" ] || continue
   if named "$n"; then
     ok "flake.lock: input node $n changed, explained by a commit message"
@@ -155,6 +161,7 @@ check_moved() { # input node owner repo ref(the lock's, may be empty) branch
 }
 check_moved nixpkgs "$nixpkgs" NixOS nixpkgs nixpkgs-unstable nixpkgs-unstable
 [ -z "$searxng" ] || check_moved searxng "$searxng" searxng searxng "" master
+[ -z "$kernel" ] || check_moved nixpkgs-kernel "$kernel" NixOS nixpkgs nixos-unstable-small master
 
 if [ "$failed" != 0 ]; then
   echo "nixpkgs-bump-guard: push nothing" >&2

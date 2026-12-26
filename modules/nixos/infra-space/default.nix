@@ -415,6 +415,31 @@ in
     )
   ))
   (lib.mkIf cfg.hermes (
+    # The guest's kernel check (./patch-watch.nix) for the alerts
+    # (../monitoring-alerts.nix): its state read as its own user, checked
+    # and turned into metrics here. A failed read keeps the last file,
+    # whose check time then ages into the "check is dead" alert.
+    lib.optionalAttrs (options.hyper ? textfileMetrics) {
+      hyper.textfileMetrics.patch-watch = {
+        unit = "patch-watch-metrics";
+        onBoot = "5min";
+        interval = "5min";
+        keep = "patch_watch_.*";
+        service = {
+          description = "Write the kernel check's findings for Alloy";
+          path = [ config.systemd.package ];
+          serviceConfig.TimeoutStartSec = "2min";
+        };
+        files = [
+          {
+            file = "patch-watch.prom";
+            command = "systemd-run -M ${name} -q --wait --pipe --collect --uid=infra -p RuntimeMaxSec=60 /run/current-system/sw/bin/patch-watch metrics | ${lib.getExe (import ./patch-watch/package.nix { inherit pkgs; })} export";
+          }
+        ];
+      };
+    }
+  ))
+  (lib.mkIf cfg.hermes (
     lib.optionalAttrs (options.hyper ? recurringTasks) {
       hyper.recurringTasks.guestHermesHomes = lib.genAttrs [ "infra" ] (a: {
         machine = name;

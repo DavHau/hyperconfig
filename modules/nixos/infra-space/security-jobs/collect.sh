@@ -4,6 +4,8 @@
 # (evaluation uses it).
 #
 #   sec-collect inventory DIR [MACHINE...]   packages + vulnix per machine
+#                                            (no MACHINE: also the hosts the spaces
+#                                            operate, by `patch-watch packages`)
 #   sec-collect exposure DIR [MACHINE...]    listeners, nft, declared firewall
 #   sec-collect snapshot DIR [MACHINE...]    tripwire state (current system,
 #                                            authorized keys, nft hashes)
@@ -39,7 +41,8 @@ die() {
 cmd=$1
 out=$2
 shift 2
-[ $# -gt 0 ] && machines=("$@")
+all=1
+[ $# -gt 0 ] && machines=("$@") && all=
 [ -f flake.nix ] || die "run it at a hyperconfig checkout's root"
 mkdir -p -- "$out" || die "mkdir $out failed"
 
@@ -120,7 +123,11 @@ snapshot() {
 }
 
 case "$cmd" in
-  inventory) for m in "${machines[@]}"; do inventory "$m"; done ;;
+  inventory)
+    for m in "${machines[@]}"; do inventory "$m"; done
+    # the other clans' hosts we operate: names and versions, no vulnix
+    [ -z "$all" ] || patch-watch packages "$out" || echo "patch-watch packages: FAIL, some hosts are missing above"
+    ;;
   exposure) for m in "${machines[@]}"; do exposure "$m"; done ;;
   snapshot)
     : >"$out/snapshot"

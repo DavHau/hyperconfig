@@ -34,6 +34,10 @@
     (~7 GB, som's).
   - nixpkgs-bump-guard: the lock-integrity check before the push
     (./nixpkgs-bump/guard.sh), tested by ./nixpkgs-bump/guard-test.nix.
+  - nixpkgs-bump-kernel: moves the kernels' own nixpkgs (input
+    nixpkgs-kernel, ../security-fixes/kernel.nix) by its own channel, so
+    a stuck nixpkgs-unstable never holds a kernel fix back; tested by
+    ./nixpkgs-bump/kernel-test.nix.
   - nixpkgs-bump-searxng-canary: the moved SearXNG run in som's sandbox
     (../searxng-canary/candidate.nix) with the search canary; one build
     the som gate makes anyway plus a few minutes.
@@ -78,6 +82,8 @@ let
   bumpNix = pkgs.writeShellScriptBin "nixpkgs-bump-nix" ''
     exec ${config.infraSpace.slotNix}/bin/nix --max-jobs ${toString maxJobs} --cores ${toString cores} "$@"
   '';
+
+  kernelPin = import ./nixpkgs-bump/kernel.nix { inherit pkgs bumpNix; };
 
   evalGate = pkgs.writeShellApplication {
     name = "nixpkgs-bump-eval";
@@ -216,6 +222,7 @@ lib.mkMerge [
       bumpNix
       evalGate
       canary
+      kernelPin
       busy
     ];
   }

@@ -14,6 +14,9 @@
   untrusted text is data, a review per fix) and the deploy script's
   shared lock.
 
+  A fourth job runs the same skill on demand: patch-alarm, started by the
+  half-hourly kernel check of every host we operate (./patch-watch.nix).
+
   Plain helpers on PATH, run by the agent itself:
     sec-collect   inventory / exposure / snapshot of the fleet over ssh
                   (./security-jobs/collect.sh)

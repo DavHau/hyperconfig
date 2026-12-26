@@ -13,7 +13,8 @@
     name         unit name; also the skill's verdict prefix's default
     skill        the skill preloaded with -s
     description  the unit's
-    calendar     OnCalendar, with an explicit time zone (the guest is UTC)
+    calendar     OnCalendar, with an explicit time zone (the guest is UTC);
+                 null: no timer, another unit starts it (./patch-watch.nix)
     prompt       text of the query
     promptHook   shell run before the query is written; may append lines
                  to "$query" (the bump's CM_PI_BUILD)
@@ -503,7 +504,7 @@ in
     };
   };
 
-  systemd.timers.${name} = {
+  systemd.timers.${name} = lib.mkIf (calendar != null) {
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = calendar;

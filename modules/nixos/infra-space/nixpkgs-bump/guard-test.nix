@@ -51,13 +51,19 @@ pkgs.runCommand "nixpkgs-bump-guard-test"
 
     old=1111111111111111111111111111111111111111
     new=2222222222222222222222222222222222222222
+    kold=7777777777777777777777777777777777777777
+    knew=8888888888888888888888888888888888888888
     sxold=5555555555555555555555555555555555555555
     sxnew=6666666666666666666666666666666666666666
     hash="sha256-$(printf 'A%.0s' {1..43})="
     lock() { # nixpkgs rev, searxng rev
       jq -n --arg rev "$1" --arg sxrev "$2" --arg hash "$hash" '{
         nodes: {
-          root: {inputs: {nixpkgs: "nixpkgs_4", disko: "disko", searxng: "searxng"}},
+          root: {inputs: {nixpkgs: "nixpkgs_4", disko: "disko", searxng: "searxng", "nixpkgs-kernel": "nk"}},
+          nk: {
+            locked: {lastModified: 100, narHash: $hash,
+              owner: "NixOS", repo: "nixpkgs", rev: ("7" * 40), type: "github"},
+            original: {owner: "NixOS", ref: "nixos-unstable-small", repo: "nixpkgs", type: "github"}},
           searxng: {flake: false,
             locked: {lastModified: 100, narHash: $hash,
               owner: "searxng", repo: "searxng", rev: $sxrev, type: "github"},
@@ -79,7 +85,9 @@ pkgs.runCommand "nixpkgs-bump-guard-test"
       echo ahead >"$STUB/compare/NixOS/nixpkgs/$old...$new"
       echo identical >"$STUB/compare/searxng/searxng/$sxnew...master"
       echo ahead >"$STUB/compare/searxng/searxng/$sxold...$sxnew"
-      for r in $new $sxnew; do
+      echo ahead >"$STUB/compare/NixOS/nixpkgs/$knew...master"
+      echo ahead >"$STUB/compare/NixOS/nixpkgs/$kold...$knew"
+      for r in $new $sxnew $knew; do
         jq -n --arg hash "$hash" '{hash: $hash, locked: {lastModified: 100}}' >"$STUB/prefetch/$r"
       done
     }
@@ -130,6 +138,15 @@ pkgs.runCommand "nixpkgs-bump-guard-test"
 
     run pass "nixpkgs moved" "" bump
     run pass "nixpkgs and searxng moved" "" both
+    # the kernel's own nixpkgs, alone (nixpkgs' channel stuck)
+    kernel() { lock $old $sxold | jq --arg r "$knew" "''${1:-.} | .nodes.nk.locked.rev = \$r" >flake.lock; }
+    run pass "nixpkgs-kernel moved alone" "" kernel
+    run fail "nixpkgs-kernel follows something else" "nixpkgs-kernel no longer follows" \
+      kernel '.nodes.nk.original.ref = "evil"'
+    kernel_off() { kernel; echo diverged >"$STUB/compare/NixOS/nixpkgs/$knew...master"; }
+    run fail "nixpkgs-kernel on a fork's commit" "nixpkgs-kernel $knew is not on NixOS/nixpkgs master" kernel_off
+    kernel_back() { kernel; echo behind >"$STUB/compare/NixOS/nixpkgs/$kold...$knew"; }
+    run fail "nixpkgs-kernel moved back" "does not descend from" kernel_back
     # code is the reviews' business: any file may change
     code() { bump; echo y >vars/shared/value; echo '{ x = 1; }' >flake.nix; }
     run pass "a fix in vars/ and flake.nix" "" code

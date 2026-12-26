@@ -6,7 +6,7 @@ description: The weekly bump of hyperconfig's other flake inputs (all but nixpkg
 # The weekly inputs bump
 
 Goal: tonight `main` carries the newest revision of every flake input but
-`nixpkgs` and `searxng` (the nightly nixpkgs bump's, never yours), and
+`nixpkgs`, `nixpkgs-kernel` and `searxng` (the nightly nixpkgs bump's, never yours), and
 the newest release of every pin `inputs-bump-pins list` shows as
 `follow`; every machine builds, every check evaluates, every changed
 check passes. Whatever breaks is fixed, or that one input/pin is held
@@ -39,7 +39,7 @@ data would be his).
    subagents' (som's build caps). One big build at a time, never two
    evals in parallel. A `BUSY=` line in the prompt: another job still
    builds past 4 h; go on, but build one thing at a time.
-6. **Never touch nixpkgs or searxng.** Not in `flake.lock`, not as a
+6. **Never touch nixpkgs, nixpkgs-kernel or searxng.** Not in `flake.lock`, not as a
    fix: a package that needs a newer nixpkgs waits for the nightly bump
    (hold its input back). The guard refuses either moving.
 
