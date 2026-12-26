@@ -175,9 +175,9 @@ viewport, re-created fields, back/forward, a page stripping the mask refused; th
 real values still reach the processor on submit).
 - Consent is enforced in the gateway, not the broker.
 - Root reads everything (backups included).
-- The OLD key and ciphertext stay readable by the agent in som's ZFS
-  snapshots (`/.zfs/snapshot/...`, auto-snapshots up to monthly) until
-  they expire. Items saved before the migration (dave-hermes: two cards;
+- The OLD key and ciphertext were readable by the agent in som's ZFS
+  snapshots (`/.zfs/snapshot/...`) until 2026-12-27, when `/.zfs` was
+  turned off on som's root dataset. Items saved before the migration (dave-hermes: two cards;
   thaigersprint's items) must be treated as exposed: replace the cards,
   rotate saved passwords, or accept it. New items are safe.
 - Fills from processes other than the gateway/dashboard main process are

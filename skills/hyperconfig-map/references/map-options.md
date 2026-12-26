@@ -36,6 +36,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.agaveRootAccess.key: modules/nixos/agave-root-access.nix
 - hyper.agentUser.enable: modules/nixos/agent-user.nix
 - hyper.atprotoPds: modules/nixos/atproto-pds/default.nix
+- hyper.backupDumps: modules/clan/oidc/test.nix, modules/nixos/backup-dumps.nix
 - hyper.bandwidthSaver: modules/nixos/bandwidth-saver/default.nix
 - hyper.bitmagnet: modules/nixos/bitmagnet/default.nix
 - hyper.borgbackupResume: modules/nixos/borgbackup-resume/default.nix

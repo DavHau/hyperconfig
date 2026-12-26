@@ -40,5 +40,10 @@ in {
 
   systemd.services.vikunja.serviceConfig.LoadCredential = [ "oidc_client_secret:${oidc.secretFile}" ];
 
+  hyper.backupDumps.vikunja = {
+    sqlite = "/var/lib/private/vikunja/vikunja.db";
+    folders = [ "/var/lib/private/vikunja/files" ];
+  };
+
   networking.firewall.interfaces.ygg.allowedTCPPorts = [ config.services.vikunja.port ];
 }

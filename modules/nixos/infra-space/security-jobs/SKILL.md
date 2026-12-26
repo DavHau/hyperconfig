@@ -95,7 +95,9 @@ write those hosts' names or addresses into it, a commit message included.
   every exposed service (unauthenticated GET only), secrets' modes and
   deploy flags (names, never contents), container/agent isolation,
   sudo/polkit/wheel, ssh keys, stale accounts, TLS expiry, backups,
-  monitoring gaps. `sec-collect snapshot` before and after: anything
+  monitoring gaps. The other clans' hosts too (ssh from their space):
+  `~/.ssh/authorized_keys` files their repo does not declare, ports open
+  from outside, backups off the host. `sec-collect snapshot` before and after: anything
   that changed that you did not change is a finding.
 
 ## Decide and act

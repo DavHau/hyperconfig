@@ -10,12 +10,16 @@
 # give every ring an explicit address; interface lookup is then skipped.
 # (dskit rejects loopback interfaces, so instance_interface_names = [ "lo" ]
 # does not work.)
-{ config, ... }:
+{ config, lib, ... }:
 let
   retention = "30d";
   addr = "127.0.0.1";
 in
 {
+  # 30 days of metrics and logs, rewritten all the time: borg would fail on
+  # files changing under it. Grafana's own database is backed up.
+  clan.core.state.monitoring.folders = lib.mkForce [ ];
+
   services.mimir.configuration = {
     limits.compactor_blocks_retention_period = retention;
 

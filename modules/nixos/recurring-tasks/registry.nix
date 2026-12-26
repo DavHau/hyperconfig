@@ -189,6 +189,20 @@ in
     owner = "infra";
   };
 
+  # edi's and bam's service data to nas (../backup-dumps.nix).
+  edi-backup = {
+    host = "edi";
+    unit = "borgbackup-job-nas.service";
+    runSlo = h 26;
+    owner = "infra";
+  };
+  bam-backup = {
+    host = "bam";
+    unit = "borgbackup-job-nas.service";
+    runSlo = h 26;
+    owner = "infra";
+  };
+
   # bam's daily pull into /vault/parquet (../storagebox-sync.nix).
   storagebox-sync = {
     host = "bam";

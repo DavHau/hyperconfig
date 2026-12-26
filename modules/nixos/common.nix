@@ -16,6 +16,8 @@
     ./ghostty-terminfo.nix
     ./no-ca-derivations.nix
     ./security-fixes.nix
+    # hyper.backupDumps: database copies for the borg backup
+    ./backup-dumps.nix
     # build fixes for what nixpkgs-unstable ships broken
     ./nixpkgs-fixes.nix
     ./self-heal
@@ -66,6 +68,10 @@
   # on a machine that turns pam_unix on for sshd (nas, for one user's
   # PasswordAuthentication) it would admit a password for every user.
   services.openssh.settings.KbdInteractiveAuthentication = lib.mkDefault false;
+  # Only keys this repo declares (/etc/ssh/authorized_keys.d): a key someone
+  # or something put into a ~/.ssh/authorized_keys logs in nowhere (edi had
+  # such a root key for months, security-audit 2026-12-20).
+  services.openssh.authorizedKeysInHomedir = lib.mkDefault false;
 
   # No Multipath TCP: nothing here uses it, but Go services listen with it
   # by default, so remote peers reach that kernel code before any login

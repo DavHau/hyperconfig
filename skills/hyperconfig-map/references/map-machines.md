@@ -18,7 +18,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - header: -
 - own files: benchmark-filesystems.txt, disko-ext4.nix, disko-xfs.nix, disko-zfs-defaults.nix, disko-zfs-enc-lz4.nix, disko-zfs-enc-zstd.nix, disko-zfs-enc.nix, inference-handoff.md, inference-host.nix, inference-net.nix, inference-vm.nix, kv-offload-research-2026-07-27.md, nextcloud.nix, oc.txt, printer.nix, vikunja.nix, zfs.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/storagebox-sync.nix, m/vault-nfs-server.nix, m/webtor/vault-server.nix, m/rgb-off.nix, m/monitoring-lan-dns.nix
-- vars generated: agave-tunnel nix-cache-nix-cache openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-keys-wg-vault wireguard-keys-wireguard wireguard-network-wg-edi wireguard-network-wg-vault wireguard-network-wireguard yggdrasil
+- vars generated: agave-tunnel borgbackup nix-cache-nix-cache openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-keys-wg-vault wireguard-keys-wireguard wireguard-network-wg-edi wireguard-network-wg-vault wireguard-network-wireguard yggdrasil
 
 ### cm-pi
 - header: -
@@ -31,7 +31,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - own files: disko.nix, nginx-file-server.nix, reverse-proxy-maker.nix, reverse-proxy.nix, users.nix
 - imports: m/common-tools.nix, m/sbox.nix, m/common.nix, m/dyndns-porkbun.nix, m/nix-gc-server.nix, m/monitoring-grafana-sso.nix, m/wyoming-local-speech/voices-sso.nix, m/voice-gateway/edi.nix, m/owntracks/edi.nix
 - input modules: srvos.nixosModules.mixins-cloud-init
-- vars generated: agave-tunnel grafana-admin openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-keys-wireguard wireguard-network-wg-edi wireguard-network-wireguard yggdrasil
+- vars generated: agave-tunnel borgbackup grafana-admin openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-keys-wireguard wireguard-network-wg-edi wireguard-network-wireguard yggdrasil
 
 ### installer
 - header: -

@@ -44,6 +44,11 @@ in {
     };
   };
 
+  hyper.backupDumps.nextcloud = {
+    postgres = "nextcloud";
+    folders = [ "/var/lib/nextcloud/config" "/var/lib/nextcloud/data" ];
+  };
+
   services.nginx.virtualHosts.${config.services.nextcloud.hostName}.listen = [
     {
       addr = "0.0.0.0";

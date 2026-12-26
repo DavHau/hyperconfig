@@ -85,9 +85,10 @@ let
         (roleModule "client")
         ../../nixos/wyoming-local-speech/voices-sso.nix
       ];
-      # Not under test: DNS records. clan's vars: each generator's script is
-      # run at boot.
+      # Not under test: DNS records, the backup. clan's vars: each
+      # generator's script is run at boot.
       options.services.porkbun = lib.mkOption { type = lib.types.anything; };
+      options.hyper.backupDumps = lib.mkOption { type = lib.types.anything; };
       options.clan.core = {
         settings.directory = lib.mkOption { default = null; };
         vars.generators = lib.mkOption {

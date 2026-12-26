@@ -257,7 +257,16 @@ in {
               # som: the hermes agents' homes and state, nightly
               # (modules/nixos/hermes-agents-backup).
               roles.client.machines.som = {};
-              roles.client.settings.exclude = import ../backup-exclude.nix;
+              # edi: the login accounts and passkeys (pocket-id), Grafana's
+              # database, the zerotier controller. bam: Vikunja, Nextcloud.
+              # Their databases: ../nixos/backup-dumps.nix.
+              roles.client.machines.edi = {};
+              roles.client.machines.bam = {};
+              roles.client.settings.exclude = import ../backup-exclude.nix ++ [
+                # rewritten every few seconds; borg fails on a file that
+                # changes under it
+                "/var/lib/zerotier-one/metrics.prom"
+              ];
               roles.server.settings.directory = "/pool11/enc/clan-backup";
             };
             sshd = {

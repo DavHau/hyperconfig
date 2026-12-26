@@ -18,6 +18,13 @@
 {
   # mullvad
   services.mullvad-vpn.enable = true;
+  # The app's control socket is open to every local user by default; vit has
+  # tenants' accounts, and one `mullvad connect` or lockdown reroutes or cuts
+  # the whole machine's network.
+  # (som turns the app off: machines/som/egress.nix.)
+  systemd.services.mullvad-daemon = lib.mkIf config.services.mullvad-vpn.enable {
+    environment.MULLVAD_MANAGEMENT_SOCKET_GROUP = "wheel";
+  };
   networking.firewall.checkReversePath = "loose";
 
   services.zerotierone.enable = true;

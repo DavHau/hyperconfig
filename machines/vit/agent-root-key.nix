@@ -10,8 +10,8 @@
   #
   # NOTE: sshd here reads ONLY /etc/ssh/authorized_keys.d/%u — spaces'
   # modules/nixos/default.nix (in the spaces input) mkForces services.openssh.authorizedKeysFiles
-  # to that single path (authorizedKeysInHomedir itself is still true, but
-  # its "%h/.ssh/authorized_keys" entry is overridden away). A key
+  # to that single path, and common.nix turns authorizedKeysInHomedir off
+  # on every machine. A key
   # hand-appended to /root/.ssh/authorized_keys is silently ignored.
   #
   # The key itself comes from its registry, modules/nixos/users/agent-keys.nix.

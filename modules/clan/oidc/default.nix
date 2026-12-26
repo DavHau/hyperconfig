@@ -291,6 +291,12 @@ in
               };
             };
 
+            # Users and their passkeys exist only here.
+            hyper.backupDumps.pocket-id = {
+              sqlite = "${config.services.pocket-id.dataDir}/data/pocket-id.db";
+              folders = [ "${config.services.pocket-id.dataDir}/data/uploads" ];
+            };
+
             # Started = answering: pocket-id reports readiness once its HTTP
             # server runs, several seconds after the exec on a cold boot, so
             # units ordered after it find a working issuer. The timeout leaves

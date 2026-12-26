@@ -22,6 +22,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/amd-pstate-resume-fix.nix — Workaround for amd-pstate-epp (active / EPP mode) failing to restore the upper CPU frequency cap after s2idle resume on… <- m/dave.nix
 - modules/nixos/amdgpu.nix — Links libdrm to /opt/amdgpu, where ROCm/amdgpu userspace tools look for their ids file (amy, som). <- amy, som
 - modules/nixos/audio.nix — PipeWire audio (ALSA, PulseAudio and JACK shims) started with the graphical session. <- m/dave.nix
+- modules/nixos/backup-dumps.nix — Consistent copies of a service's database for the machine's backup (hyper.backupDumps.<name>): <- m/common.nix
 - modules/nixos/bitwarden.nix — Bitwarden CLI (`bw`), with a curses pinentry from ./pinentry.nix. <- m/dave.nix
 - modules/nixos/bluetooth-resume-fix.nix — Workaround for Intel AX210 (USB id 8087:0032) Bluetooth controller: <- amy
 - modules/nixos/bluetooth.nix — Enables Bluetooth (hardware.bluetooth). <- m/dave.nix
