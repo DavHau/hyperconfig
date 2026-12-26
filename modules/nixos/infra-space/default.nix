@@ -197,6 +197,12 @@ in
       description = "Run the guest in its own user namespace (../spaces/host.nix, privateUsers); false is the rollback.";
     };
 
+    kvm = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Bind this host's /dev/kvm into the guest, for emulators in its tests (../spaces/host.nix, kvm).";
+    };
+
     buildOnHost = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -466,7 +472,7 @@ in
       stateDir = "/var/lib/infra-space";
       guestHome = "/home/infra";
       inherit (self) address sshPort;
-      inherit (cfg) meshInterface privateUsers credentials;
+      inherit (cfg) meshInterface privateUsers credentials kvm;
       tpm = true;
       hostKeyGenerator = "infra-space-hostkey";
       authorizedKeys = [ cfg.sshPublicKey ] ++ lib.attrValues cfg.adminKeys;

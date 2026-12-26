@@ -10,6 +10,9 @@
   # Its deploys build here, on som, and upload the closures to the
   # targets (som offloads nothing: no nix.buildMachines).
   hyper.infraSpace.buildOnHost = true;
+  # the emulated phone of the companion-app tests needs hardware
+  # virtualisation
+  hyper.infraSpace.kvm = true;
 
   # geninf-space's keys are the gi-infra and agave spaces' (renamed, not
   # regenerated); agave-fleet is Dave's Agave at https://agave.davhau.com;

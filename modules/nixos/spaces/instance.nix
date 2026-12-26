@@ -60,6 +60,7 @@ in
   sshPort,
   meshInterface,
   tpm,
+  kvm ? false,
   privateUsers,
   credentials,
   # system credentials of the guest only (root's), not installed for `user`
@@ -162,6 +163,7 @@ lib.mkMerge [
       sshPort
       meshInterface
       tpm
+      kvm
       privateUsers
       immutableHelper
       toGuestRules

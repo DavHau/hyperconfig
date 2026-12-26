@@ -51,6 +51,10 @@
       `space-home-migrate <name>` moves an existing home onto it.
     - `tpm`: /dev/tpmrm0 bound in, a POSIX ACL for the guest's uid set at
       every container start.
+    - `kvm` (default off): /dev/kvm bound in, for emulators in the guest.
+      The node is 0666 (udev), so it needs no ACL. The guest gets this
+      host kernel's KVM interface as attack surface: only for a trusted
+      guest.
     - `credentials` (name -> host path, the ssh host key's included) as
       systemd credentials (nspawn --load-credential), copied in at start.
     - `hostNixDaemon` false (../dave-desktop/isolated-apps.nix): the guest gets
@@ -133,6 +137,7 @@
   sshPort ? null,
   meshInterface ? null,
   tpm,
+  kvm ? false,
   credentials,
   hostNixDaemon ? true,
   privateUsers ? true,
@@ -381,12 +386,19 @@ lib.mkMerge [
       hostPath = "/dev/tpmrm0";
       isReadOnly = false;
     };
-    allowedDevices = lib.mkIf tpm [
-      {
+    bindMounts."/dev/kvm" = lib.mkIf kvm {
+      hostPath = "/dev/kvm";
+      isReadOnly = false;
+    };
+    allowedDevices =
+      lib.optional tpm {
         node = "/dev/tpmrm0";
         modifier = "rw";
       }
-    ];
+      ++ lib.optional kvm {
+        node = "/dev/kvm";
+        modifier = "rw";
+      };
     extraFlags =
       lib.mapAttrsToList (n: path: "--load-credential=${n}:${path}") credentials
       ++ lib.optional (!hostNixDaemon) "--inaccessible=/nix/var/nix/daemon-socket"
