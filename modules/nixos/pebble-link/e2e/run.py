@@ -12,8 +12,11 @@ import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -42,6 +45,7 @@ GRANTS = [
     f"pm grant {PKG} android.permission.health.WRITE_SLEEP",
     f"pm grant {PKG} android.permission.health.WRITE_EXERCISE",
     f"pm grant {PKG} android.permission.health.WRITE_EXERCISE_ROUTE",
+    f"pm grant {PKG} android.permission.health.WRITE_HEART_RATE_VARIABILITY",
 ]
 
 
@@ -482,6 +486,80 @@ def test(e):
             assert got[4] >= 1 and got[5] >= 2, got
         return f"{got[1]} steps in {got[0]} rows, {got[2]} heart rates, {got[4]} sleep session, {got[5]} stages; the export has {want}"
 
+    def beats(stop):
+        """900 and 940 ms in turn, as they would come from a wrist: RMSSD 40 ms. One artifact a minute."""
+        due, n = time.monotonic(), 0
+        while not stop.is_set():
+            rr = [900, 940, 900, 940]
+            n += 1
+            if n % 16 == 0:
+                rr = [900, 940 + 900, 940]  # a missed beat
+            payload = struct.pack(">b4H" if len(rr) == 4 else ">b3H", 90, *rr)
+            with socket.create_connection(("127.0.0.1", WATCH_PORT), timeout=5) as s:
+                s.sendall(struct.pack(">HHH", 0xFEED, 200, len(payload)) + payload + b"\xbe\xef")
+                time.sleep(0.1)
+            due += sum(rr) / 1000
+            stop.wait(max(0, due - time.monotonic()))
+
+    def hrv():
+        """Needs WATCH_IMAGES of our firmware with the interval log."""
+        assert e.ctl("hrv", "schedule")["mode"] == "off"
+        assert e.ctl("hrv", "show")["measurements"] == []
+        stop = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            sender = pool.submit(beats, stop)
+            try:
+                return spot_and_night()
+            finally:
+                stop.set()
+                sender.result()
+                e.ctl("hrv", "rules", *(f"{x}=default" for x in ("windowSeconds", "minCoveredSeconds", "minNightWindows")))
+                e.ctl("hrv", "schedule", "off")
+
+    def spot_and_night():
+        spot = e.ctl("hrv", "measure", "5", "--wait", timeout=700)
+        assert spot["ended"] == "complete" and spot["lostRecords"] == 0, spot
+        assert [(w["valid"], w["rmssd"]) for w in spot["windows"]] == [(True, 40.0)], spot
+        assert spot["windows"][0]["rejected"] >= 3, spot
+
+        # A night in short: windows of a minute, two are enough
+        e.ctl("hrv", "rules", "windowSeconds=60", "minCoveredSeconds=40", "minNightWindows=2")
+        e.ctl("hrv", "schedule", "windows", "--start", "00:00", "--end", "00:00", "--window", "3", "--every", "30")
+        console = e.dir / "watch/console.log"
+        ended = lambda: console.read_text(errors="replace").count("HRV window ended: 1,")
+        before = ended()
+        until("scheduled window", 90, lambda: "HRV window: 3 min\n" in console.read_text(errors="replace").replace("\r", ""))
+        # Without the phone: the watch keeps the records
+        e.ctl("disconnect")
+        until("window over", 260, lambda: ended() > before)
+        e.ctl("connect")
+
+        def arrived():
+            ms = [m for m in e.ctl("hrv", "show")["measurements"] if not m["requested"]]
+            return ms if ms and ms[-1]["ended"] == "complete" else None
+
+        night = until("scheduled window on the phone", 60, arrived)[-1]
+        assert night["lostRecords"] == 0 and sum(w["valid"] for w in night["windows"]) >= 2, night
+        path = e.ctl("hrv", "export", str(e.dir / "hrv.jsonl"))["file"]
+        raw = [json.loads(x) for x in open(path)]
+        assert {r for x in raw for r in x["rr"]} == {900, 940, 1840}, raw[:3]
+
+        db = "/data/system_ce/0/healthconnect/healthconnect.db"
+        rows = lambda: e.shell(f"sqlite3 -cmd \".timeout 20000\" {db} 'SELECT heart_rate_variability_millis FROM heart_rate_variability_rmssd_record_table'").split()
+        assert rows() == [], "written before the night was over"
+        # The next day: one record, and still one after writing it again
+        now = int(e.shell("date +%s"))
+        e.shell("settings put global auto_time 0")
+        try:
+            e.shell(f"date @{now + 86400}")
+            nights = e.ctl("hrv", "show", "--start", "3d")["nights"]
+            assert [n["rmssd"] for n in nights] == [40.0] and nights[0]["inHealthConnect"] == 40.0, nights
+            e.ctl("health-connect", "resend")
+            assert [float(x) for x in rows()] == [40.0], rows()
+        finally:
+            e.shell(f"date @{int(time.time())}; settings put global auto_time 1")
+        return f"RMSSD {rows()[0]} ms in Health Connect, {sum(len(x['rr']) for x in raw)} raw intervals"
+
     def declare(name="watch.json", **changes):
         """Two faces, one with settings of its own (TimeStyle: colours it takes by app message)."""
         doc = {
@@ -645,6 +723,10 @@ def test(e):
     step("app in background", e.background)
     step("health tracking on, Health Connect on", health)
     step("steps, heart rate and sleep reach Health Connect", health_connect)
+    if e.a.hrv:
+        step("beat intervals become one value in Health Connect", hrv)
+        print(f"{len(results)} steps passed")
+        return
     step("declared: applied", declared_apply)
     step("declared: nothing left to apply", declared_again)
     step("declared: changes by hand are kept", declared_drift)
@@ -679,6 +761,7 @@ def main():
     p.add_argument("--state", required=True)
     p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
     p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
+    p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 12 minutes, our firmware")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

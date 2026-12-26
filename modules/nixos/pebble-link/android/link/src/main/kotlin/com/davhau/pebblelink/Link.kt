@@ -107,6 +107,7 @@ object Link {
             s.cancel()
         }
         poke.trySend(Unit)
+        scope.launch { commands.processHrv() }
     }
 
     private fun watchNetwork() {

@@ -1,0 +1,61 @@
+From e3d643fc26faf82cf3e471af8563ede789965a2d Mon Sep 17 00:00:00 2001
+From: infra-space <infra-space@som.d>
+Date: Sat, 26 Dec 2026 20:17:43 +0700
+Subject: [PATCH] Beat intervals of our firmware go to the remote link before
+ they are confirmed
+
+---
+ .../io/rebble/libpebblecommon/datalogging/Datalogging.kt | 7 +++++++
+ .../libpebblecommon/services/DataLoggingService.kt       | 9 +++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/datalogging/Datalogging.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/datalogging/Datalogging.kt
+index b6f19f6de..eefab2df9 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/datalogging/Datalogging.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/datalogging/Datalogging.kt
+@@ -6,6 +6,13 @@ import io.rebble.libpebblecommon.connection.WebServices
+ import io.rebble.libpebblecommon.services.WatchInfo
+ import kotlin.uuid.Uuid
+ 
++/** Beat intervals of our firmware's activity_hrv.c ("HRV"). */
++const val HRV_TAG: UInt = 0x485256u
++
++/** Set by the remote link, which stores the records. False: not stored, the watch has to send them again. */
++@kotlin.concurrent.Volatile
++var hrvSink: ((ByteArray) -> Boolean)? = null
++
+ class Datalogging(
+     private val webServices: WebServices,
+     private val healthDataProcessor: HealthDataProcessor,
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/DataLoggingService.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/DataLoggingService.kt
+index 55b28085f..f22393765 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/DataLoggingService.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/services/DataLoggingService.kt
+@@ -1,8 +1,11 @@
+ package io.rebble.libpebblecommon.services
+ 
+ import co.touchlab.kermit.Logger
++import io.rebble.libpebblecommon.SystemAppIDs.SYSTEM_APP_UUID
+ import io.rebble.libpebblecommon.connection.PebbleProtocolHandler
+ import io.rebble.libpebblecommon.datalogging.Datalogging
++import io.rebble.libpebblecommon.datalogging.HRV_TAG
++import io.rebble.libpebblecommon.datalogging.hrvSink
+ import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
+ import io.rebble.libpebblecommon.packets.DataLoggingIncomingPacket
+ import io.rebble.libpebblecommon.packets.DataLoggingOutgoingPacket
+@@ -63,6 +66,12 @@ class DataLoggingService(
+                         logger.e { "Session not found: $id" }
+                         return@onEach
+                     }
++                    if (acceptSessions && session.tag == HRV_TAG && session.uuid == SYSTEM_APP_UUID) {
++                        // Stored before it is confirmed: the watch deletes what is. No answer if nobody did or it
++                        // failed, it tries again later; after 20 NACKs it would drop everything.
++                        if (hrvSink?.invoke(it.payload.get().toByteArray()) == true) sendAckNack(id)
++                        return@onEach
++                    }
+                     sendAckNack(id)
+                     val info = watchInfo
+                     if (info == null) {
+-- 
+2.56.1
+

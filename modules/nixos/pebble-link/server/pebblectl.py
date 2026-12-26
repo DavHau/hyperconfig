@@ -230,6 +230,49 @@ def adb_recovery(state):
     return {"phone": phone, "server": api("GET", "/adb")}
 
 
+def minute_of_day(text):
+    try:
+        t = datetime.time.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text} is not a time like 23:00") from None
+    return t.hour * 60 + t.minute
+
+
+def hrv_schedule(a):
+    """Shows or sets when the watch records beat intervals by itself."""
+    if a.mode is None:
+        s = call("hrv.schedule")
+    elif a.mode == "off":
+        s = call("hrv.schedule", mode="off", startMinute=a.start, endMinute=a.end, windowMinutes=5, periodMinutes=15, minBattery=a.min_battery)
+    else:
+        window, period = a.window, a.every
+        if a.mode == "continuous":
+            # One window as long as the range; the phone cuts it up
+            window = period = (a.end - a.start) % 1440 or 1440
+        s = call("hrv.schedule", mode="asleep" if a.asleep else "on", startMinute=a.start, endMinute=a.end,
+                 windowMinutes=window, periodMinutes=period, minBattery=a.min_battery)
+    for key in ("start", "end"):
+        if (m := s.pop(f"{key}Minute", None)) is not None:
+            s[key] = f"{m // 60:02}:{m % 60:02}"
+    return s
+
+
+def hrv_measure(a):
+    """One window now. With --wait: until its last record is on the phone."""
+    sent = call("hrv.measure", minutes=a.minutes)
+    if not a.wait or not a.minutes:
+        return sent
+    say(f"measuring for {a.minutes} min and 20 s of warm-up: watch on, arm still")
+    end = time.monotonic() + a.minutes * 60 + 20 + 180
+    while time.monotonic() < end:
+        # The window carries the watch's clock, which may be a little off
+        for m in call("hrv.show", start=sent["requested"] - 60)["measurements"]:
+            if m["requested"] and m["start"] >= sent["requested"] - 5 and m["ended"] != "running":
+                return m
+        time.sleep(10)
+    sys.exit("no result: is the watch worn, connected and not charging? `pebblectl hrv show` has what arrived")
+
+
 def main():
     p = argparse.ArgumentParser(prog="pebblectl", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -277,6 +320,30 @@ def main():
         arg("output"), arg("--start", default="7d", help="epoch, ISO time, or 12h / 7d ago"), arg("--end", default="0h"),
         arg("--full", action="store_true", help="ask the watch for everything it still has"),
         arg("--cached", action="store_true", help="only what the phone already has"))
+    hrv = sub.add_parser("hrv", help="heart rate variability: schedule, spot measurement, results, raw beat intervals")
+    kinds = hrv.add_subparsers(dest="kind", required=True, metavar="kind")
+
+    def hrv_cmd(name, help_, run, *arguments):
+        s = kinds.add_parser(name, help=help_)
+        for flags, options in arguments:
+            s.add_argument(*flags, **options)
+        s.set_defaults(run=run)
+
+    hrv_cmd("schedule", "when the watch records: show, off, continuous (whole range) or windows (5 of every 15 min)", hrv_schedule,
+            arg("mode", nargs="?", choices=["off", "continuous", "windows"]),
+            arg("--start", type=minute_of_day, default="23:00"), arg("--end", type=minute_of_day, default="07:00"),
+            arg("--window", type=number(1, 1440), default=5, metavar="MIN"), arg("--every", type=number(1, 1440), default=15, metavar="MIN"),
+            arg("--min-battery", type=number(0, 100), default=20, metavar="PERCENT"),
+            arg("--asleep", action="store_true", help="only while the watch thinks its wearer sleeps; it notices about an hour late"))
+    hrv_cmd("measure", "one window now; 0 stops it", hrv_measure, arg("minutes", type=number(0, 60)),
+            arg("--wait", action="store_true", help="until the result is there"))
+    hrv_cmd("show", "windows with quality and RMSSD, nights, trend", lambda a: call("hrv.show", start=when(a.start), end=when(a.end)),
+            arg("--start", default="24h", help="epoch, ISO time, or 12h / 7d ago"), arg("--end", default="0h"))
+    hrv_cmd("export", "every beat interval as recorded, JSON lines",
+            lambda a: fetch(call("hrv.export", timeout=300, start=when(a.start), end=when(a.end)), a.output),
+            arg("output"), arg("--start", default="7d"), arg("--end", default="0h"))
+    hrv_cmd("rules", "how the phone computes: show, or set name=value ... (default resets); applies to all stored nights",
+            lambda a: call("hrv.rules", timeout=600, values=pairs(a.values)), arg("values", nargs="*", metavar="name=value"))
     cmd("health-connect", "export into the phone's Health Connect: show, on, off, resend everything",
         lambda a: call("health.connect", timeout=600, **({"resend": True} if a.state == "resend" else {"enabled": a.state == "on"} if a.state else {})),
         arg("state", nargs="?", choices=["on", "off", "resend"]))

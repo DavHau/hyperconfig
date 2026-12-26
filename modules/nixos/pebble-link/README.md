@@ -133,6 +133,29 @@ app key can make this host dial `adb.networks`, no more. The same holds after a 
 `settings_blob_db.c`) take raw bytes: `pebblectl settings speakerVolume=hex:32`. What is not in that list (Bluetooth
 pairing, debug switches, text style, time source) is watch-only and needs patched firmware.
 
+## Heart rate variability
+
+    watch: every beat interval -> data logging (tag 0x485256) -> phone: raw store -> RMSSD per window -> one value per night -> Health Connect
+
+Needs our PebbleOS build with the interval log (`activity_hrv.c`) and is off until a schedule is set:
+
+    pebblectl hrv schedule continuous --start 23:00 --end 07:00    # the sensor stays on; no SpO2 in that time
+    pebblectl hrv schedule windows --window 5 --every 15           # or: off
+    pebblectl hrv measure 5 --wait                                 # one window now, with its quality
+    pebblectl hrv show --start 7d                                  # windows, nights, trend
+    pebblectl hrv export FILE                                      # raw intervals: health data, keep it private
+    pebblectl hrv rules minCoveredSeconds=200                      # recomputes every stored night
+
+- **Order:** update the phone app before switching this on. An app without it confirms the records and drops them.
+- The watch computes nothing and measures nothing off the wrist, on the charger, at low battery or with heart rate
+  monitoring off. It keeps up to 256 KB for an absent phone, then stops measuring. The phone confirms after storing.
+- `Hrv.kt` holds the whole computation: artifacts after Lipponen & Tarvainen 2019 (compared with NeuroKit2 in the tests),
+  differences only between neighbouring good beats, a window needs 240 of 300 s, a night 20 windows. A rhythm that looks
+  irregular gives no value; that is a filter, not a diagnosis. Confidence and motion are stored but decide nothing yet.
+- Health Connect gets one record per night, because readers average all records of a day. It needs
+  `WRITE_HEART_RATE_VARIABILITY` (in `GRANTS`) and `pebblectl health-connect on`.
+- Test: `e2e/run.py --hrv`, with images of that firmware.
+
 ## Changing the app
 
 - Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle

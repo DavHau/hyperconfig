@@ -31,6 +31,9 @@ dependencies {
     implementation(libs.compose.ui)
     implementation(libs.androidx.core.ktx)
     implementation(libs.ktor.client.okhttp)
+    // health-kmp has no HRV record. It brings this same version and its dependencies through :pebble,
+    // so only the classes are named here and deps.json stays as it is.
+    implementation("androidx.health.connect:connect-client:1.1.0") { isTransitive = false }
     testImplementation(libs.kotlin.test)
     testImplementation(libs.kotlin.test.junit)
 }

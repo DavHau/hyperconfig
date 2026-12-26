@@ -37,6 +37,7 @@ import io.rebble.libpebblecommon.database.entity.RAW_PREF_PREFIX
 import io.rebble.libpebblecommon.database.entity.WatchPref
 import io.rebble.libpebblecommon.database.entity.WatchPrefItem
 import io.rebble.libpebblecommon.database.entity.rawPrefBytes
+import io.rebble.libpebblecommon.datalogging.hrvSink
 import io.rebble.libpebblecommon.health.parsers.spo2Sink
 import io.rebble.libpebblecommon.database.entity.buildTimelineNotification
 import io.rebble.libpebblecommon.di.LibPebbleKoinComponent
@@ -85,8 +86,11 @@ class Commands(private val ctx: Context, private val link: Link) {
     private val adopted = java.io.File(ctx.noBackupFilesDir, "pebble-link-adopted")
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
 
+    private val hrv = HrvLog(ctx) { KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value }
+
     init {
         spo2Sink = spo2::add
+        hrvSink = hrv::add
     }
 
     /** Installs, flashes and screenshots share the watch's one transfer channel. */
@@ -109,6 +113,11 @@ class Commands(private val ctx: Context, private val link: Link) {
         "health.settings" -> healthSettings(a.optJSONObject("values"))
         "health.connect" -> healthConnect(a)
         "health.export" -> healthExport(a)
+        "hrv.schedule" -> hrvSchedule(a)
+        "hrv.measure" -> hrvMeasure(a.getInt("minutes"))
+        "hrv.show" -> hrvShow(a)
+        "hrv.export" -> hrvExport(a)
+        "hrv.rules" -> hrv.rules(a.optJSONObject("values"))
         "config" -> config(a.optJSONObject("values"))
         "screenshot" -> transfer.withLock { screenshot() }
         "logs" -> transfer.withLock { logs() }
@@ -475,6 +484,57 @@ class Commands(private val ctx: Context, private val link: Link) {
         answered
     }
 
+    /** With the watchdog: a night is over some time after its last window. */
+    suspend fun processHrv() = hrv.process()
+
+    private suspend fun hrvSchedule(a: JSONObject): JSONObject {
+        if (a.has("mode")) {
+            val new = HrvSchedule(
+                a.getString("mode"), a.getInt("startMinute"), a.getInt("endMinute"),
+                a.getInt("windowMinutes"), a.getInt("periodMinutes"), a.getInt("minBattery"),
+            )
+            setHrvPref(HrvSchedule.ID, new.hex())
+        }
+        val stored = koin.get<WatchPrefRealDao>().getAllFlow().first().firstOrNull { it.id == HrvSchedule.ID }?.value
+        val s = stored?.removePrefix(RAW_PREF_PREFIX)?.let(HrvSchedule::parse) ?: return JSONObject().put("mode", "off")
+        return JSONObject().put("mode", s.mode).put("startMinute", s.start).put("endMinute", s.end)
+            .put("windowMinutes", s.window).put("periodMinutes", s.period).put("minBattery", s.minBattery)
+    }
+
+    private suspend fun hrvMeasure(minutes: Int): JSONObject {
+        // The watch ignores a request that comes late, so it has to be there now
+        connected()
+        val now = System.currentTimeMillis() / 1000
+        setHrvPref(HrvRequest.ID, HrvRequest.hex(now, minutes))
+        return JSONObject().put("requested", now).put("minutes", minutes)
+    }
+
+    private suspend fun setHrvPref(id: String, hex: String) {
+        val r = setSettings(JSONObject().put(id, RAW_PREF_PREFIX + hex))
+        check(r.getBoolean("onWatch")) { "the watch did not take it: not connected, or a firmware without the interval log" }
+    }
+
+    private suspend fun hrvShow(a: JSONObject): JSONObject {
+        val now = System.currentTimeMillis() / 1000
+        val start = a.optLong("start", now - TimeUnit.DAYS.toSeconds(1))
+        val end = a.optLong("end", now)
+        // The watch sends what it has with its health data
+        libPebble.watches.value.filterIsInstance<ConnectedPebbleDevice>().firstOrNull()?.let { syncHealth(it, false) }
+        val sleep = libPebble.getSleepEntries(start - TimeUnit.DAYS.toSeconds(1), end)
+        return hrv.show(start, end) { from, to -> sleep.any { it.startTime < to && it.startTime + it.duration > from } }
+    }
+
+    private suspend fun hrvExport(a: JSONObject): JSONObject {
+        val now = System.currentTimeMillis() / 1000
+        val file = link.tempFile()
+        try {
+            val intervals = hrv.export(a.optLong("start", 0), a.optLong("end", now), file)
+            return JSONObject().put("blob", link.upload(file, "hrv.jsonl")).put("intervals", intervals)
+        } finally {
+            file.delete()
+        }
+    }
+
     /** Export into Health Connect, where other apps on the phone read it. Its permissions come from adb or a tap. */
     private suspend fun healthConnect(a: JSONObject): JSONObject {
         val sync: PlatformHealthSync = KoinPlatform.getKoin().get()
@@ -491,6 +551,7 @@ class Commands(private val ctx: Context, private val link: Link) {
             tracker.lastSyncedStepsTimestamp = 0
             tracker.lastSyncedOverlayTimestamp = 0
             sync.sync()
+            hrv.resend()
         }
         return JSONObject().put("available", sync.isAvailable()).put("permission", sync.hasPermission())
             .put("enabled", tracker.enabled.value)
