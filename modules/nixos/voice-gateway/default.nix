@@ -647,7 +647,16 @@ in
       content = ''
         chain output {
           type filter hook output priority filter; policy accept;
-          ip6 daddr ${somYgg} tcp dport { ${toString cfg.haPort}, ${toString cfg.webPort}, ${toString cfg.deskPort} } ct state new meta skuid != 0 reject with tcp reset
+          ${
+            (import ../loopback-gate.nix { inherit lib; }).rootOnlyRule {
+              address = somYgg;
+              portList = [
+                cfg.haPort
+                cfg.webPort
+                cfg.deskPort
+              ];
+            }
+          }
         }
       '';
     };

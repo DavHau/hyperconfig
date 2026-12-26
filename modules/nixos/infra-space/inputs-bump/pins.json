@@ -320,7 +320,7 @@
     { "id": "ik-llama-cpp", "file": "guests/bam-inference/ik-llama-cpp.nix", "follow": false,
       "reason": "bam's inference guest is no flake output (deployed by hand from guests/bam-inference): no build here could verify a move" },
     { "id": "llama-k2-horizon", "file": "modules/nixos/llama-swap-k2-horizon-amy.nix", "follow": false,
-      "reason": "model files at measured revisions; the llama.cpp override retires itself once pkgs.llama-cpp >= 0.7.0 (versionAtLeast)" },
+      "reason": "model files at measured revisions" },
     { "id": "llama-qwen36", "file": "modules/nixos/llama-swap-qwen36-amy.nix", "follow": false,
       "reason": "model files chosen and measured on amy (a new upload changes outputs, not followed)" },
     { "id": "captchakraken-model", "file": "modules/nixos/captchakraken-server.nix", "follow": false,

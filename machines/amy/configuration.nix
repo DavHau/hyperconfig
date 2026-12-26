@@ -6,9 +6,6 @@
     # breaks aggregateModules (no .ko.cer, nixpkgs#575192).
     { hardware.framework.enableKmod = false; }
     inputs.home-manager.nixosModules.home-manager
-    # inputs.nixos-hardware.nixosModules.framework-13-7040-amd
-    # inputs.nixos-hardware.nixosModules.lenovo-yoga-7-14ARH7-amdgpu
-    # inputs.nixos-hardware.nixosModules.tuxedo-pulse-14-gen3
     ../../modules/nixos/dave.nix
     ../../modules/nixos/laptop.nix
     ../../modules/nixos/user-grmpf.nix

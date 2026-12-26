@@ -17,7 +17,9 @@
 # ./jackett, ./headwind-mdm. A service's own backend ports, "only these
 # dial, only its owner answers", are `ownedPortRules` (or its halves
 # `dialRules`/`answerOnlyRules`): ./webtor, ./subtitle-ai,
-# ./nuvio-addon.
+# ./nuvio-addon, ./hycanvas.
+# Ports on a veth or mesh address, for clients off this host and local root
+# only, are `rootOnlyRule`: ./infra-space/agent-tools.nix, ./voice-gateway.
 # A plain function (`import ./loopback-gate.nix { inherit lib; }`), no
 # options of its own.
 { lib }:
@@ -104,6 +106,16 @@ rec {
       "ip daddr 127.0.0.0/8 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
       "ip6 daddr ::1 tcp dport ${toString port} meta skuid != { ${uids} } reject with tcp reset"
     ];
+
+  # Output-chain rule: of this host's sockets, only root's may open
+  # `portList` on `address` (IPv4 or IPv6), an address of this host whose
+  # listeners serve a container or another machine. Local users would reach
+  # it over lo, past the input rules that admit those clients.
+  rootOnlyRule =
+    { address, portList }:
+    "${if lib.hasInfix ":" address then "ip6" else "ip"} daddr ${address} tcp dport { ${
+      lib.concatMapStringsSep ", " toString portList
+    } } ct state new meta skuid != 0 reject with tcp reset";
 
   # Output-chain rules for loopback `portList` a service owns, in two halves
   # (`ownedPortRules` = both): `dialRules`, only root and `dialers` may

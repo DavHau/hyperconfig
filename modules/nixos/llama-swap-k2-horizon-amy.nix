@@ -29,10 +29,7 @@
 #     counts), so drafting stays greedy.
 #   - Engine: llama.cpp >= b11454 (K2 Horizon arch, tokenizer, chat
 #     parser; DSpark speculators conversion with d2t is in v0.7.0 =
-#     b11669). Fleet pkgs.llama-cpp is 0.6.0 (b11429) and the
-#     nixpkgs-llama-cpp pin is 0.4.1, so the fleet package is bumped
-#     to v0.7.0 here (same package.nix, only src/npm deps/build number
-#     differ) until the fleet catches up. Vulkan build as in
+#     b11669): the fleet's pkgs.llama-cpp, Vulkan build as in
 #     llama-swap-qwen36-amy.nix.
 #   - KV: 36 layers x 8 KV heads x 128 dim (GQA 4:1) = 144 KiB/token in
 #     f16, ~77 KiB at q8_0 -> 128K ctx = 9.6 GiB (log: 9792 MiB). Kept
@@ -99,7 +96,7 @@ let
       mkdir draft
       ln -s ${dsparkConfig} draft/config.json
       ln -s ${dsparkWeights} draft/model.safetensors
-      python ${llama-cpp-k2.src}/convert_hf_to_gguf.py draft \
+      python ${llama-cpp-vulkan.src}/convert_hf_to_gguf.py draft \
         --target-model-dir ${targetDir} --outtype q8_0 --outfile $out
     '';
 
@@ -108,36 +105,11 @@ let
     cudaSupport = false;
     rocmSupport = false;
   };
-  llama-cpp-k2 =
-    if lib.versionAtLeast llama-cpp-vulkan.version "0.7.0" then
-      llama-cpp-vulkan
-    else
-      llama-cpp-vulkan.overrideAttrs (finalAttrs: old: {
-        version = "0.7.0";
-        src = pkgs.fetchFromGitHub {
-          owner = "ggml-org";
-          repo = "llama.cpp";
-          tag = "v${finalAttrs.version}";
-          hash = "sha256-pEDYgI3AMTU+cekvRX7NNt5wddznydQSNuerswvEpsA=";
-        };
-        # 0.6.0's only patch (ggml-org/llama.cpp#30034) is in 0.7.0.
-        patches = [ ];
-        npmDepsHash = "sha256-hqYzdp1FwPhYkBP278fQXgY9NCKB6Q3P6Gko7BfP0m0=";
-        preConfigure =
-          builtins.replaceStrings [ "LLAMA_BUILD_NUMBER=11429" ] [ "LLAMA_BUILD_NUMBER=11669" ] old.preConfigure;
-        cmakeFlags = map
-          (builtins.replaceStrings
-            [ "LLAMA_BUILD_NUMBER:STRING=11429" "LLAMA_BUILD_COMMIT:STRING=d812350" ]
-            [ "LLAMA_BUILD_NUMBER:STRING=11669" "LLAMA_BUILD_COMMIT:STRING=620d222" ])
-          old.cmakeFlags;
-        # As nixpkgs' 0.7.0 package.
-        disabledTests = old.disabledTests ++ [ "test-llama-context-model" ];
-      });
 in
 {
   services.llama-swap.settings.models = {
     "k2-horizon:3.7b-q4_k_l".cmd = lib.concatStringsSep " " [
-      (lib.getExe' llama-cpp-k2 "llama-server")
+      (lib.getExe' llama-cpp-vulkan "llama-server")
       "-m ${q4kl}"
       "--port \${PORT}"
       "--jinja"

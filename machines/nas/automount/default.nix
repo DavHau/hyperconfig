@@ -96,7 +96,6 @@ in
     docs = "machines/nas/automount/default.nix in hyperconfig";
     # The borg repos below /pool11/enc (clan borgbackup server role,
     # dave-backup) are gated by enc-guard.nix itself.
-    # ../sync-from-manu.nix registers its own.
     services = {
       filebrowser-manu = [ config.users.users.manu.home ];
       filebrowser-roman = [ config.users.users.roman.home ];

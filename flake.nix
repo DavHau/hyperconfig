@@ -2,8 +2,6 @@
   description = "nas home server";
 
   inputs = {
-    systems.url = "path:./flake.systems.nix";
-    systems.flake = false;
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
     flake-compat = {
@@ -14,13 +12,6 @@
     # our schedule. spaces keeps its own pin for its own outputs.
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     nixpkgs-riscv.follows = "nixpkgs";
-    # Newer nixpkgs ONLY for llama-cpp: the fleet nixpkgs lags
-    # the llama.cpp release train, and inference modules that need a recent
-    # arch/spec-decode fix pull their engine from here instead of forcing a
-    # fleet-wide bump. No consumer at the moment (amy's nanbeige and ling
-    # models were dropped); kept for the next one. Lock: llama-cpp 0.4.1
-    # (b10964).
-    nixpkgs-llama-cpp.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # Newer nixpkgs ONLY for the kernel (security fixes the fleet nixpkgs
     # doesn't have yet; modules/nixos/security-fixes/kernel.nix): a
     # nixos-unstable-small commit, pinned by rev.
@@ -28,9 +19,6 @@
 
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
-
-    nixos-generators.url = "github:nix-community/nixos-generators";
-    nixos-generators.inputs.nixpkgs.follows = "nixpkgs";
 
     nixos-hardware.url = "github:nixos/nixos-hardware";
     nixos-hardware.inputs.nixpkgs.follows = "nixpkgs";
@@ -60,31 +48,12 @@
 
     nixos-images.url = "github:nix-community/nixos-images";
 
-    envfs.url = "github:Mic92/envfs";
-    envfs.inputs.nixpkgs.follows = "nixpkgs";
-    envfs.inputs.flake-parts.follows = "flake-parts";
-
-    nix-heuristic-gc.url = "github:risicle/nix-heuristic-gc";
-    nix-heuristic-gc.inputs.nixpkgs.follows = "nixpkgs";
-
     srvos.url = "github:nix-community/srvos";
     srvos.inputs.nixpkgs.follows = "nixpkgs";
 
     nixvim.url = "github:nix-community/nixvim";
     nixvim.inputs.nixpkgs.follows = "nixpkgs";
     nixvim.inputs.flake-parts.follows = "flake-parts";
-
-    buildbot-nix.url = "github:nix-community/buildbot-nix";
-    buildbot-nix.inputs.nixpkgs.follows = "nixpkgs";
-
-    stylix.url = "github:nix-community/stylix";
-    stylix.inputs.nixpkgs.follows = "nixpkgs";
-    stylix.inputs.flake-parts.follows = "flake-parts";
-    # stylix pins base16-fish to the head of an unmerged PR
-    # (tomyun/base16-fish#16, a fork's commit not on any branch); keep
-    # upstream's default branch until that PR merges, then drop this line.
-    stylix.inputs.base16-fish.url = "github:tomyun/base16-fish";
-    stylix.inputs.base16-fish.flake = false;
 
     nixvirt.url = "github:AshleyYakeley/NixVirt";
     nixvirt.inputs.nixpkgs.follows = "nixpkgs";

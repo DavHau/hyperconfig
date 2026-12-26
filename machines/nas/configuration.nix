@@ -18,7 +18,6 @@
       ./automount
       ./hardware-configuration.nix
       ./smokeping.nix
-      # ./sync-from-manu.nix
       ./users.nix
       ./roman-agent-ssh.nix
       ./container-slots.nix

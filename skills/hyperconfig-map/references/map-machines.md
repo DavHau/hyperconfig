@@ -11,7 +11,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - header: -
 - own files: disko.nix
 - imports: m/dave.nix, m/laptop.nix, m/user-grmpf.nix, m/home-printer.nix, m/amdgpu.nix, m/llama-swap.nix, m/llama-swap-qwen36-amy.nix, m/llama-swap-k2-horizon-amy.nix, m/bluetooth-resume-fix.nix, m/power-key-lock.nix, m/iwlwifi-ax210-firmware.nix, m/resume-stall-probe.nix, m/noctalia-anthropic-usage/default.nix, m/voice-gateway/desk.nix, m/ha-climate/default.nix, m/fw-fanctrl.nix, m/amd-powersave-limits.nix, m/powersave-panel-refresh.nix, m/chores-on-ac.nix, m/ledger-live-password.nix, m/vault-nfs-client.nix, m/router-ais.nix, m/router-cm-beryl.nix, m/router-playa-isp.nix, m/esphome-secrets.nix, m/agent-upload/default.nix, m/disk-hygiene/default.nix, m/rust-build-cache.nix, m/cloudflare-warp/default.nix, m/v6-fallback/default.nix, m/bandwidth-saver/default.nix, m/houses-grmpf.nix, m/kernel-latest-zfs.nix, m/oomd.nix, m/t3code.nix, m/infra-space/default.nix, m/spaces/default.nix, m/user-dave.nix, m/users/roman-keys.nix
-- input modules: home-manager.nixosModules.home-manager, nixos-hardware.nixosModules.framework-13-7040-amd, nixos-hardware.nixosModules.framework-amd-ai-300-series, nixos-hardware.nixosModules.lenovo-yoga-7-14ARH7-amdgpu, nixos-hardware.nixosModules.tuxedo-pulse-14-gen3
+- input modules: home-manager.nixosModules.home-manager, nixos-hardware.nixosModules.framework-amd-ai-300-series
 - vars generated: agave-tunnel agent-upload-wolfgang-ssh borgbackup infra-space-hostkey nix-cache-nix-cache openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh remote-building-remote-building space-geninf-space-hostkey state-version wireguard-keys-wg-edi wireguard-keys-wg-vault wireguard-network-wg-edi wireguard-network-wg-vault yggdrasil
 
 ### bam
@@ -22,7 +22,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### cm-pi
 - header: -
-- own files: esphome/.gitignore, esphome/aircon_bed_room.yaml, esphome/aircon_common.yaml, esphome/aircon_living_room.yaml, esphome/chris.yaml, esphome/misubishi.yaml, esphome/mitsubishi_1.yaml, esphome/mitsubishi_2.yaml, esphome/mitsubishi_3.yaml, esphome/mitsubishi_4.yaml, esphome/mitsubishi_5.yaml, esphome/mitsubishi_common.yaml, hardware-configuration.nix, home-assistant.nix, odoo.nix
+- own files: esphome/.gitignore, esphome/aircon_bed_room.yaml, esphome/aircon_common.yaml, esphome/aircon_living_room.yaml, esphome/chris.yaml, esphome/misubishi.yaml, esphome/mitsubishi_1.yaml, esphome/mitsubishi_2.yaml, esphome/mitsubishi_3.yaml, esphome/mitsubishi_4.yaml, esphome/mitsubishi_5.yaml, esphome/mitsubishi_common.yaml, hardware-configuration.nix, home-assistant.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/riscv64.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/cm-pi.nix, m/owntracks/home-assistant.nix
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh state-version wireguard-keys-wg-edi wireguard-network-wg-edi yggdrasil
 
@@ -49,7 +49,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 
 ### nas
 - header: Edit this configuration file to define what should be installed on your system.
-- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, container-slots-data.nix, container-slots.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh-keys.nix, roman-agent-ssh.nix, self-heal.nix, slot-web.nix, slots/roman/configuration.nix, slots/roman/flake.nix, smokeping.nix, sync-from-manu.nix, users.nix
+- own files: automount/default.nix, automount/enc-guard.nix, automount/snapshots.nix, automount/tang-bind.nix, automount/test.nix, container-slots-data.nix, container-slots.nix, file-browser-roman.nix, firewall.nix, hardware-configuration.nix, notes.md, porkbun.nix, roman-agent-ssh-keys.nix, roman-agent-ssh.nix, self-heal.nix, slot-web.nix, slots/roman/configuration.nix, slots/roman/flake.nix, smokeping.nix, users.nix
 - imports: m/common.nix, m/common-tools.nix, m/sbox.nix, m/role-parasit.nix, m/role-sshuttle-server/default.nix, m/role-iodine/default.nix
 - input modules: srvos.nixosModules.mixins-systemd-boot
 - vars generated: agave-tunnel openssh openssh-cert p2p-ssh-iroh-p2p-ssh-iroh roman-slot-ssh-host state-version wireguard-keys-wg-casa wireguard-keys-wg-edi wireguard-network-wg-casa wireguard-network-wg-edi yggdrasil zfs-tang

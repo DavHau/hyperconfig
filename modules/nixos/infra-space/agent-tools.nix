@@ -79,7 +79,6 @@ let
     imapPort
   ]
   ++ lib.optional cfg.browser browserPort;
-  portSet = "{ ${lib.concatMapStringsSep ", " toString ports} }";
 
   vitYgg = inputs.clan-core.clanLib.getPublicValue {
     flake = config.clan.core.settings.directory;
@@ -245,7 +244,12 @@ in
           chain output {
             type filter hook output priority filter; policy accept;
             # These ports serve the container only; on this host root alone.
-            ip daddr ${vethHost} tcp dport ${portSet} ct state new meta skuid != 0 reject with tcp reset
+            ${
+              (import ../loopback-gate.nix { inherit lib; }).rootOnlyRule {
+                address = vethHost;
+                portList = ports;
+              }
+            }
             ${lib.optionalString cfg.browser "meta skuid ${toString browserUid} jump browser"}
           }
           ${lib.optionalString cfg.browser browserChain}

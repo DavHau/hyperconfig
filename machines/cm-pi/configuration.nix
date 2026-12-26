@@ -12,7 +12,6 @@
     ../../modules/nixos/voice-gateway/cm-pi.nix
     # OwnTracks from Dave's phone, and his location for two agents.
     ../../modules/nixos/owntracks/home-assistant.nix
-    # ./odoo.nix
   ];
 
   # TODO: remove this once fixed in nixpkgs
