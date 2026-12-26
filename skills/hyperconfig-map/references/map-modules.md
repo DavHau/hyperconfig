@@ -112,7 +112,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/nix-ssh-client.nix — Unified ssh client key for the nix daemon. <- m/dave.nix
 - modules/nixos/nix.nix — The nix package on Dave's desktops: <- m/dave.nix
 - modules/nixos/nixpkgs-config.nix — nixpkgs `config` for the whole fleet (imported, not a module): <- modules/flake-parts/nixosConfigurations.nix, m/dave.nix
-- modules/nixos/nixpkgs-fixes.nix — Build fixes for packages the current nixpkgs-unstable ships broken, until nixpkgs has them (security fixes: <- m/common.nix, m/spaces/host.nix
+- modules/nixos/nixpkgs-fixes.nix — Build fixes for packages the current nixpkgs-unstable ships broken, until nixpkgs has them (security fixes: <- flake.nix, m/common.nix, m/spaces/host.nix
 - modules/nixos/no-ca-derivations.nix — Keeps nix's experimental `ca-derivations` feature off on every machine (imported by ./common.nix), see docs/security/ni… <- m/common.nix
 - modules/nixos/ntop.nix — ntop: nix-native htop from the local ../ntop checkout (input in flake.nix). One TUI for live builds, substituter transf… <- m/dave.nix
 - modules/nixos/nvidia-patchelf-split.nix — nvidia-smi, nvidia-powerd and nvidia-cuda-mps-* segfault in ld.so before main: <- m/nvidia.nix

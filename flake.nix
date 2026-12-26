@@ -169,6 +169,10 @@
       inherit (nixpkgs.lib)
         genAttrs
         ;
+      # The checks' nixpkgs, with the fleet's build fixes.
+      checkPkgs = nixpkgs.legacyPackages.x86_64-linux.appendOverlays (
+        (import ./modules/nixos/nixpkgs-fixes.nix { }).nixpkgs.overlays
+      );
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
 
@@ -212,7 +216,7 @@
         // nixpkgs.lib.mapAttrs' (
           host: _:
           nixpkgs.lib.nameValuePair "eval-${host}" (
-            nixpkgs.legacyPackages.x86_64-linux.writeText "eval-${host}" (
+            checkPkgs.writeText "eval-${host}" (
               builtins.unsafeDiscardStringContext
                 self.nixosConfigurations.${host}.config.system.build.toplevel.drvPath
             )
@@ -220,150 +224,150 @@
         ) (genAttrs [ "som" "vit" "edi" "sgp" "joy" "installer" ] (_: null))
         // {
           ssh-tpm-confirm-cache = import ./modules/nixos/ssh-tpm-agent-confirm-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Sandboxed GTK dialog test; its $out also holds the screenshots.
           ssh-tpm-confirm-dialog = import ./modules/nixos/ssh-tpm-confirm-dialog-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # greetd's idle restart decision against mocked systemctl/loginctl.
           greetd-idle-restart = import ./modules/nixos/greetd-idle-restart-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit (self.nixosConfigurations.amy.config.systemd) units;
           };
           # Dave's Firefox (amy's package, headless, offline) offers Thai->English
           # translation on a late-rendering page; amy's and joy's prefs carry it.
           firefox-translations = import ./modules/nixos/firefox-translations/check.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             amy = self.nixosConfigurations.amy;
             joy = self.nixosConfigurations.joy;
           };
           niri-terminal-cwd = import ./modules/nixos/niri-terminal-cwd-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # amy's Chromium wrapper carries the WebGPU flag (./modules/nixos/packages.nix).
           chromium-webgpu = import ./modules/nixos/chromium-webgpu-check.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             amy = self.nixosConfigurations.amy;
           };
           mullvad-egress = import ./modules/nixos/mullvad-egress/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # NAT-PMP port forwarding and a tunnel's own resolver, fake provider.
           mullvad-egress-portforward = import ./modules/nixos/mullvad-egress/portforward-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # mullvad-egress failover script: relay order and restore, fake `wg`, no VM.
           mullvad-egress-failover = import ./modules/nixos/mullvad-egress/failover-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's bitmagnet front (modules/nixos/lan-front): Host allowlist, JSON-only
           # GraphQL, the public vhost behind pocket-id.
           bitmagnet = import ./modules/nixos/bitmagnet/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's Webtor front: app behind pocket-id, ungated Stremio add-on
           # and signed file links, API-only LAN port.
           webtor = import ./modules/nixos/webtor/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Webtor's services built from source (pkgs/webtor), the native
           # module's packages: every component builds.
           webtor-packages =
             let
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
               webtor = pkgs.callPackage ./pkgs/webtor { };
             in
             pkgs.linkFarm "webtor-packages" (nixpkgs.lib.filterAttrs (_: nixpkgs.lib.isDerivation) webtor);
           # Discover's JS (modules/nixos/webtor/web-ui-discover.patch) and
           # upstream's own JS tests, on the patched web-ui tree
-          webtor-web-ui-js = (nixpkgs.legacyPackages.x86_64-linux.callPackage ./pkgs/webtor { }).web-ui.tests.npm;
+          webtor-web-ui-js = (checkPkgs.callPackage ./pkgs/webtor { }).web-ui.tests.npm;
           # The podman Webtor in a VM: the database in its own dataset, a
           # restart stops postgres cleanly and answers 200 within 60 s.
           webtor-restart = import ./modules/nixos/webtor/restart-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The vault's bucket on bam's NFS share (hyper.webtor.vaultRemote,
           # hyper.webtorVaultServer): 2 GB multipart through the mount as a
           # block clone on the server, unmounted/dead-server behaviour, sweep.
           webtor-vault-remote = import ./modules/nixos/webtor/vault-remote-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The native Webtor (hyper.webtor.native) in a VM: every service
           # from source, provision, API/add-on through the front, loopback gate.
           webtor-native = import ./modules/nixos/webtor/native-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # AI dubbing: dubd (som) behind Webtor's front + the stub GPU worker
           # (vit): button endpoint, growing HLS, ENDLIST, auth, GPU yield.
           dubbing = import ./modules/nixos/dubbing/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # One Nuvio add-on per person (som): setup page behind pocket-id,
           # short links, merged answers, per-person playback, revocation.
           nuvio-addon = import ./modules/nixos/nuvio-addon/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's Jackett: the real service, key from its var, loopback
           # bind, seeded indexers, the LAN port's Torznab-only allowlist.
           jackett = import ./modules/nixos/jackett/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's Thai subtitle add-on: stub OpenSubtitles + LLM, list within
           # 2 s, partial then complete .srt, cache, front and egress rules.
           subtitle-ai = import ./modules/nixos/subtitle-ai/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's Tribler front: read/search allowlist, server-side API key.
           tribler = import ./modules/nixos/tribler/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's Headwind MDM: vars admin login, pocket-id gate on the admin
           # UI, the signed device API and agent APK without it.
           headwind-mdm = import ./modules/nixos/headwind-mdm/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             agentApk = self.packages.x86_64-linux.headwind-mdm-agent-apk;
           };
           # som's public design editor: guest accounts without a login, save,
           # export, limits, quotas; desktop and phone browser.
           hycanvas = import ./modules/nixos/hycanvas/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's residential proxy gateway (Evomi) behind Mullvad.
           residential-proxy = import ./modules/nixos/residential-proxy/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # amy's IPv6 through som over yggdrasil on v4-only networks.
           v6-fallback = import ./modules/nixos/v6-fallback/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The fallback SSH route (dumbpipe) keeps listening after packets it
           # can't accept; runs edi's serviceConfig.
           p2p-ssh-iroh = import ./modules/nixos/p2p-ssh-iroh/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             unit =
               self.nixosConfigurations.edi.config.systemd.services.p2p-ssh-iroh-p2p-ssh-iroh.serviceConfig;
           };
           # Patched yggdrasil: a no-transit node carries only its own traffic.
           yggdrasil-no-transit = import ./modules/nixos/yggdrasil/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Patched yggdrasil: peerings survive a lossy high-latency link.
           yggdrasil-peer-timeout = import ./modules/nixos/yggdrasil/test-peer-timeout.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Patched yggdrasil: a laptop reaches the mesh right after a resume.
           yggdrasil-resume = import ./modules/nixos/yggdrasil/test-resume.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Patched yggdrasil: one peering per neighbour and underlay.
           yggdrasil-one-peering = import ./modules/nixos/yggdrasil/test-one-peering.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # edi's zt-eu member API (unit test against a stub controller).
           zt-member-api =
             let
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
             in
             pkgs.runCommand "zt-member-api-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               cp ${./modules/nixos/zt-member-api/server.py} server.py
@@ -373,11 +377,11 @@
             '';
           # som's agents kept off Roman's site LANs.
           zt-eu-lan-guard = import ./modules/nixos/zt-eu-lan-guard/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # TeamClaude usage pages: som's exporter and edi's ledger.
           monitoring-teamclaude = import ./modules/nixos/monitoring-teamclaude/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit (self.nixosConfigurations.som.config.services.teamclaude) package;
             teamclaudeRules = builtins.filter (r: nixpkgs.lib.hasPrefix "teamclaude-" r.uid) (
               nixpkgs.lib.concatMap (
@@ -387,76 +391,76 @@
           };
           # OwnTracks reports into HA and the agents' location endpoint.
           owntracks = import ./modules/nixos/owntracks/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           porkbun-records = import ./modules/nixos/porkbun-records/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # edi's login proxy and pocket-id: slow, restarting, down, broken.
           oidc-issuer-outage = import ./modules/clan/oidc/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit (inputs) hyperhermes;
           };
           # Dave's PDS on som: accounts, did:web, password var, port gate.
           atproto-pds = import ./modules/nixos/atproto-pds/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som's loopback gates on ollama and Alloy (per owner uid).
           ollama-loopback-gate = import ./modules/nixos/ollama-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             alloyGate = self.nixosConfigurations.som.config.networking.nftables.tables.alloy-gate.content;
           };
           per-user-tmp = import ./modules/nixos/per-user-tmp/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # LAN scan page (eSCL pull, OCR deu+eng+tha, vault delivery) and
           # the shared USB print queue, against a fake ipp-usb device.
           scan-trigger = import ./modules/nixos/scan-trigger/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # A space home moving onto its scratch dataset.
           space-home-migrate = import ./modules/nixos/spaces/home-migrate-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           entity-storage = import ./modules/nixos/entity-storage/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # scratchDirs (vit): idle entries go, used or read ones stay.
           scratch-dirs-age-out = import ./modules/nixos/entity-storage/dirs-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The ext4 backend (vit): project quotas switched on in the
           # initrd, homes tagged in place, limits, first age-out.
           entity-storage-ext4 = import ./modules/nixos/entity-storage/ext4-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Space containers' GUI apps on a Wayland session.
           space-gui = import ./modules/nixos/space-gui/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # A live switch that cuts the machine off is restored, then rolled
           # back with a reboot (systemd-boot VM); good switches confirmed.
           self-heal-deploy-guard = import ./modules/nixos/self-heal/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # systemd-boot boot counting with the local health gate: a generation
           # that never boots healthy reboots itself twice, then the last good
           # entry boots and stays.
           self-heal-boot-counting = import ./modules/nixos/self-heal/boot-counting-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The boot gate needs real reachability (core units, mesh, an
           # anchor): a generation with broken D-Bus falls back to the last
           # blessed one; a corrupt closure gets no boot entry; a roaming
           # laptop offline is still blessed.
           self-heal-boot-reach = import ./modules/nixos/self-heal/reach-gate-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The runtime watchdog: no action on an upstream outage, staged
           # repair and one reboot on a local fault, the seat warning, the tang
           # peer gate, report-only laptops.
           self-heal-net-watchdog = import ./modules/nixos/self-heal/watchdog-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # som reboots fast: every hermes gateway and dashboard unit writes
           # the shutdown budget on stop (hyperhermes shutdownStopBudget),
@@ -464,7 +468,7 @@
           # (modules/nixos/container-stop.nix). Evaluated from som's config.
           som-stop-bounds =
             let
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
               c = self.nixosConfigurations.som.config;
               svc = c.systemd.services;
               lib = nixpkgs.lib;
@@ -495,13 +499,13 @@
           # the unprivileged service at SIGTERM during a reboot, absent on a
           # plain restart (hyperhermes/checks/shutdown-marker).
           hermes-shutdown-marker = import "${inputs.hyperhermes}/checks/shutdown-marker" {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             marker = nixpkgs.lib.removePrefix "+" self.nixosConfigurations.som.config.systemd.services.hermes-agent-stefan.serviceConfig.ExecStop;
           };
           # Unit tests of the watchdog's tang peer override gate (D19).
           self-heal-peer-gate =
             let
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
             in
             pkgs.runCommand "self-heal-peer-gate" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               cp ${./modules/nixos/self-heal/selfheal.py} selfheal.py
@@ -511,35 +515,35 @@
             '';
           # A hung PID 1 gets the VM reset by its (virtual) hardware watchdog.
           self-heal-hardware-watchdog = import ./modules/nixos/self-heal/hardware-watchdog-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Emergency/rescue mode: a failing mount reboots after the console
           # countdown; deliberate use (kernel command line, console login,
           # hold) doesn't; the initrd emergency shell takes root's password.
           self-heal-emergency = import ./modules/nixos/self-heal/emergency-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           user-manager-restart = import ./modules/nixos/user-manager-restart/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           zfs-keylocation-sync = import ./modules/nixos/zfs-keylocation-sync/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # A non-legacy ZFS data pool survives a switch that re-runs its
           # import; nas' former duplicate fileSystems entry entered emergency.
           zfs-double-mount = import ./modules/nixos/zfs-mount-guard/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # nas: clevis/tang unlock of pool11/enc and rpool/enc, and nothing
           # writes under them unless mounted (machines/nas/automount).
           nas-enc-guard = import ./machines/nas/automount/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # nas' real zfs-tang generator binds offline, without a
           # prompt, against the pinned advertisement of the casa tang.
           nas-zfs-tang-bind =
             let
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
               gen = self.nixosConfigurations.nas.config.clan.core.vars.generators.zfs-tang;
             in
             pkgs.runCommand "nas-zfs-tang-bind" { nativeBuildInputs = gen.runtimeInputs; } ''
@@ -552,43 +556,43 @@
             '';
           # The fleet's mirror of the clan secrets repo.
           clan-secrets-mirror = import ./modules/nixos/clan-secrets-mirror-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # restartUnits of clan vars with the age backend, in real switches.
           clan-vars-restart-units = import ./modules/nixos/clan-vars-restart-units-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           noctalia-anthropic-usage = import ./modules/nixos/noctalia-anthropic-usage/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Voice Unlock phone app's signed payloads/push vs the gateway's.
           voice-unlock-protocol = import ./modules/nixos/voice-gateway/android/protocol-test {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The voice unlock code on the desktop bar: poller + bar plugin.
           voice-unlock-desk = import ./modules/nixos/voice-gateway/test-desk.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The voice bench's deterministic part (cases, Thai numbers, mock
           # HA + aircon script, the voice guards, the brain baseline's loop); the model suite is
           # the app voice-bench (tools/voice-bench).
           voice-bench = (import ./tools/voice-bench {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           }).check;
           # The taskbar's reboot-owed check (booted vs current kernel/initrd/modules).
           restart-needed = import ./modules/nixos/restart-needed/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # auto-deploy's reboot guard: own pending reboot ok, Tang peer's not.
           # The fleet deploy guard (docs/agave.md, "Two deployers"): claims,
           # leases, older revisions and force-pushes against a local main.
           fleet-deploy-guard = import ./modules/nixos/fleet-deploy-guard/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Agave's working copy after a force-push of main (gate,
           # follow-main) and its deploy's push-first step.
           agave-fleet-sync = import ./modules/nixos/spaces/agave-fleet-sync-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Our patches on upstream Agave, by upstream's own remote tests
           # (the sync while a card waits, the merge notice).
@@ -601,43 +605,43 @@
           # (Roman's LAN password intact), the guard as a real pre-switch
           # check (VM).
           agave-fleet-access = import ./modules/nixos/fleet-deploy-guard/access-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           auto-deploy-unlock = import ./modules/nixos/infra-space/auto-deploy/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # A detached som deploy's verdict, collected once, after the
           # switch that restarts the container that started it.
           auto-deploy-collect = import ./modules/nixos/infra-space/auto-deploy/collect-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # An agent job cut off by a container restart or reboot (a som
           # deploy, never held off for it) resumes its own session.
           agent-job-resume = import ./modules/nixos/infra-space/agent-job-resume-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Recurring tasks' freshness exporter (host + nspawn guest) and
           # the alert rule's PromQL against a local Prometheus.
           recurring-tasks = import ./modules/nixos/recurring-tasks/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The laptops' bandwidth-saving mode (units held, yggdrasil cut to
           # edi and back).
           bandwidth-saver = import ./modules/nixos/bandwidth-saver/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # bam's storagebox automount errors out instead of hanging.
           storagebox = import ./modules/nixos/storagebox-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # Borg backups resume after a client or target reboot/crash;
           # stale repo and cache locks are broken only when nothing holds them.
           borgbackup-resume = import ./modules/nixos/borgbackup-resume/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # ipv4-forward's return path into hyperhermes' container slots.
           ipv4-forward-slots = import ./modules/nixos/ipv4-forward-slots-test {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit (inputs) hyperhermes;
           };
           # som's agents see images whatever the model: hyperhermes' vision
@@ -648,7 +652,7 @@
               hyperhermes = self.nixosConfigurations.som.config.services.hyperhermes;
             in
             import "${inputs.hyperhermes}/checks/vision" {
-              pkgs = nixpkgs.legacyPackages.x86_64-linux;
+              pkgs = checkPkgs;
               hermesPackage = hyperhermes.package;
               settings = { inherit (hyperhermes.settings) providers auxiliary; };
             };
@@ -656,73 +660,73 @@
           # check on som's hermes package, so a hermes bump that moves the
           # patch's code paths fails here.
           hermes-managed-unit = import "${inputs.hyperhermes}/checks/managed-unit" {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             hermesPackage = self.nixosConfigurations.som.config.services.hyperhermes.package;
           };
           # hyperhermes' wheel-libs container check with som's own nix
           # (input `nix`, its own nixpkgs): an agent's terminal runs it,
           # which the venv's wheel libraries in the environment broke.
           hermes-wheel-libs = import "${inputs.hyperhermes}/checks/wheel-libs" {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             self = inputs.hyperhermes;
             nixPackage = self.nixosConfigurations.som.config.nix.package;
           };
           # Idle afk worktrees deleted daily, git metadata pruned, fresh and
           # owned ones kept, symlinks not followed.
           afk-worktree-age-out = import ./modules/nixos/afk-worktree-age-out/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # A user's own skill in ~/.agents/skills survives relinks and
           # switches and afk lists it, on the host and inside sbox.
           afk-user-skills = import ./modules/nixos/afk-user-skills-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit inputs;
           };
           # infra-space's containers on two members, root on a third machine.
           infra-space = import ./modules/nixos/infra-space/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit inputs;
           };
           # The infra agent's mailbox and browser on som's host side.
           infra-space-agent-tools = import ./modules/nixos/infra-space/agent-tools-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit inputs;
           };
           # The named agent spaces beside infra-space on one host (amy), and
           # Dave's herdr machines for them.
           spaces = import ./modules/nixos/spaces/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit inputs;
           };
           # The search canary's verdict on a recorded junk and good SearXNG
           # answer (no network).
           searxng-canary = import ./modules/nixos/searxng-canary/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The nightly bump's pre-push guard in a scratch repo, with stubs
           # for GitHub and the prefetch (no network).
           nixpkgs-bump-guard = import ./modules/nixos/infra-space/nixpkgs-bump/guard-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # nix-daemon workers whose client is gone are reaped, live ones
           # kept; the free-space GC (modules/nixos/fast-nix-gc) collects.
           nix-daemon-reaper = import ./modules/nixos/nix-daemon-reaper/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             inherit inputs;
           };
           # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The bump's no-overlap check against a scratch state.db.
           nixpkgs-bump-busy = import ./modules/nixos/infra-space/nixpkgs-bump/busy-test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
           };
           # The weekly inputs bump's pin helper: its unit tests (stubbed
           # network) and its registry against this tree (every fetcher
           # registered, every regex matching once).
           inputs-bump-pins = import ./modules/nixos/infra-space/inputs-bump/test.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            pkgs = checkPkgs;
             src = ./.;
           };
         };

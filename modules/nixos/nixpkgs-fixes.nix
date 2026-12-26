@@ -1,9 +1,10 @@
 # Build fixes for packages the current nixpkgs-unstable ships broken, until
 # nixpkgs has them (security fixes: ./security-fixes.nix). On every machine
-# but the installer (./common.nix) and in every space's guest
+# but the installer (./common.nix), in every space's guest
 # (./spaces/host.nix), whose nixpkgs is evaluated without the host's
-# overlays. Each fix applies only while its condition holds, so a bump past
-# it needs no edit here; delete an entry once it no longer applies.
+# overlays, and in the checks ../../flake.nix defines (`checkPkgs`). Each
+# fix applies only while its condition holds, so a bump past it needs no
+# edit here; delete an entry once it no longer applies.
 { ... }:
 {
   nixpkgs.overlays = [
@@ -141,6 +142,20 @@
             })
           else
             prev.gnustep-base;
+
+        # vmTools' initrd copies kmod but not the zlib it links since
+        # nixpkgs c6886d43, so insmod dies and no disk image builds (the VM
+        # tests with useBootLoader). Its modules are .ko.xz: a kmod without
+        # zlib does. For vmTools only.
+        vmTools =
+          if prev.kmod.version == "34.2" then
+            prev.vmTools.override {
+              kmod = prev.kmod.overrideAttrs (old: {
+                mesonFlags = old.mesonFlags ++ [ (lib.mesonEnable "zlib" false) ];
+              });
+            }
+          else
+            prev.vmTools;
 
         # The Vulkan backend of these llama.cpp versions downloads Shaderc in
         # its build (../../pkgs/ggml-shaderc-sources):
