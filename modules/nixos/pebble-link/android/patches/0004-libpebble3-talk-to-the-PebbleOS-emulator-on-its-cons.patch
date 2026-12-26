@@ -1,0 +1,547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Migicovsky <ericmigi@gmail.com>
+Date: Tue, 15 Dec 2026 09:51:26 -0800
+Subject: [PATCH] libpebble3: talk to the PebbleOS emulator on its console port
+ (#424)
+
+* libpebble3: talk to the PebbleOS emulator on its console port
+
+PebbleOS 94339d39d1 removed the emulator's 0xFEED Pebble protocol
+transport; hosts now open a Pebble protocol session on the serial console
+(channel P frames, ESC _ ... ESC \, see docs/subsystems/console.md).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* libpebble3: keep the QEMU framing file names; leave the iOS comment
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+* libpebble3: QEMU transport review fixes
+
+Drop sendLock (sendAcked has one caller, the writeLoop collect) and the
+cleanedUp guard (cleanup() is already idempotent). Send CLOSE before the
+first OPEN: OPEN on an open console session does nothing, so a client
+killed without CLOSE left its session, and any half-received message,
+for the next connect to reuse. Fix the port in the iOS launch comment.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../coreapp/debug/QemuSetupReceiver.kt        |   4 +-
+ iosApp/iosApp/AppDelegate.swift               |   2 +-
+ .../connection/qemu/QemuFraming.kt            | 126 ++++++++-------
+ .../connection/qemu/QemuTransport.kt          | 143 ++++++++++++++----
+ .../connection/qemu/QemuFramingTest.kt        |  72 +++------
+ 5 files changed, 213 insertions(+), 134 deletions(-)
+
+diff --git a/composeApp/src/androidMain/kotlin/coredevices/coreapp/debug/QemuSetupReceiver.kt b/composeApp/src/androidMain/kotlin/coredevices/coreapp/debug/QemuSetupReceiver.kt
+index c25f1dd80..2360eb9d6 100644
+--- a/composeApp/src/androidMain/kotlin/coredevices/coreapp/debug/QemuSetupReceiver.kt
++++ b/composeApp/src/androidMain/kotlin/coredevices/coreapp/debug/QemuSetupReceiver.kt
+@@ -13,7 +13,7 @@ import org.koin.core.component.inject
+  *
+  *     adb shell am broadcast -a coredevices.coreapp.ADD_QEMU_WATCH \
+  *       -n coredevices.coreapp/coredevices.coreapp.debug.QemuSetupReceiver \
+- *       --es host 127.0.0.1 --ei port 12344
++ *       --es host 127.0.0.1 --ei port 12345
+  *
+  * Guarded by android.permission.DUMP in the manifest, which only adb/shell and system hold, so no
+  * installed app can reach it — safe to keep in release builds for CI.
+@@ -32,6 +32,6 @@ class QemuSetupReceiver : BroadcastReceiver(), KoinComponent {
+ 
+     companion object {
+         private const val DEFAULT_HOST = "127.0.0.1"
+-        private const val DEFAULT_PORT = 12344
++        private const val DEFAULT_PORT = 12345
+     }
+ }
+diff --git a/iosApp/iosApp/AppDelegate.swift b/iosApp/iosApp/AppDelegate.swift
+index c8363f861..d59595f72 100644
+--- a/iosApp/iosApp/AppDelegate.swift
++++ b/iosApp/iosApp/AppDelegate.swift
+@@ -39,7 +39,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
+         SpeechAnalyzerBridge.register()
+         UNUserNotificationCenter.current().delegate = self
+         // Attaches a QEMU emulator watch for automated testing:
+-        //   xcrun simctl launch booted coredevices.coreapp -qemu 127.0.0.1:12344
++        //   xcrun simctl launch booted coredevices.coreapp -qemu 127.0.0.1:12345
+         // Launch arguments can only be set by simctl/Xcode, never by another app or a web link,
+         // so this is safe to keep in release builds for CI.
+         if let qemuAddress = UserDefaults.standard.string(forKey: "qemu") {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFraming.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFraming.kt
+index 26367dc17..e61d68204 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFraming.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFraming.kt
+@@ -1,80 +1,104 @@
+ package io.rebble.libpebblecommon.connection.qemu
+ 
++import kotlin.io.encoding.Base64
++
+ /**
+- * Framing for the QEMU serial channel: FE ED | protocol | length | payload | BE EF, big-endian.
+- * See PebbleOS src/fw/drivers/qemu/qemu_serial_private.h.
++ * Binary frames on the PebbleOS serial console, between its text lines:
++ * `ESC _ <channel> <base64(seq, payload, crc32 LE)> ESC \`.
++ * See PebbleOS docs/subsystems/console.md and tools/libs/pbl-console.
+  */
+ internal object QemuFraming {
+-    const val HEADER_SIGNATURE = 0xFEED
+-    const val FOOTER_SIGNATURE = 0xBEEF
+-    const val MAX_DATA_LEN = 2048
++    const val CHANNEL_ACK = 'A'
++    const val CHANNEL_PP = 'P'
++    const val MTU = 512
+ 
+-    /** Carries raw Pebble Protocol. Other ids carry taps, battery, button presses etc. */
+-    const val PROTOCOL_SPP = 1
+-    const val PROTOCOL_BLUETOOTH_CONNECTION = 3
++    const val PP_DATA: Byte = 1
++    const val PP_OPEN: Byte = 2
++    const val PP_CLOSE: Byte = 3
+ 
+-    fun frame(protocol: Int, payload: ByteArray): ByteArray {
+-        val out = ByteArray(payload.size + 8)
+-        out.putUShort(0, HEADER_SIGNATURE)
+-        out.putUShort(2, protocol)
+-        out.putUShort(4, payload.size)
+-        payload.copyInto(out, 6)
+-        out.putUShort(6 + payload.size, FOOTER_SIGNATURE)
+-        return out
+-    }
++    internal val START = byteArrayOf(0x1b, '_'.code.toByte())
++    internal val END = byteArrayOf(0x1b, '\\'.code.toByte())
+ 
+-    private fun ByteArray.putUShort(offset: Int, value: Int) {
+-        this[offset] = (value ushr 8).toByte()
+-        this[offset + 1] = value.toByte()
++    fun frame(channel: Char, seq: Int, payload: ByteArray): ByteArray {
++        val body = byteArrayOf(seq.toByte()) + payload
++        val crc = crc32(body, crc32(byteArrayOf(channel.code.toByte())))
++        val encoded = Base64.encodeToByteArray(body + ByteArray(4) { (crc ushr (8 * it)).toByte() })
++        return START + byteArrayOf(channel.code.toByte()) + encoded + END
+     }
+-}
+ 
+-internal data class QemuFrame(val protocol: Int, val payload: ByteArray) {
+-    override fun equals(other: Any?): Boolean =
+-        other is QemuFrame && protocol == other.protocol && payload.contentEquals(other.payload)
++    private val crcTable = IntArray(256) { n ->
++        var c = n
++        repeat(8) { c = if (c and 1 != 0) (c ushr 1) xor 0xEDB88320.toInt() else c ushr 1 }
++        c
++    }
+ 
+-    override fun hashCode(): Int = 31 * protocol + payload.contentHashCode()
++    /** zlib's CRC-32, continuing from [crc]. */
++    fun crc32(bytes: ByteArray, crc: Int = 0): Int {
++        var c = crc.inv()
++        for (b in bytes) c = crcTable[(c xor b.toInt()) and 0xFF] xor (c ushr 8)
++        return c.inv()
++    }
+ }
+ 
+-/**
+- * Reassembles frames from a byte stream. The emulator splits the Pebble Protocol stream across
+- * frames arbitrarily, so a frame is not a message and reads do not align to frame boundaries.
+- */
++internal class QemuFrame(val channel: Char, val seq: Int, val payload: ByteArray)
++
++/** Picks frames out of the console byte stream, dropping log text and damaged frames. */
+ internal class QemuFrameParser {
+-    private val buffer = mutableListOf<Byte>()
++    private var buffer = ByteArray(0)
+ 
+     fun feed(bytes: ByteArray): List<QemuFrame> {
+-        buffer.addAll(bytes.asList())
++        buffer += bytes
+         val frames = mutableListOf<QemuFrame>()
+         while (true) {
+-            val start = indexOfHeader() ?: run {
+-                // A header can straddle two reads, so keep the last byte.
+-                if (buffer.size > 1) buffer.subList(0, buffer.size - 1).clear()
++            val start = buffer.indexOf(QemuFraming.START)
++            if (start < 0) {
++                // A trailing ESC may start a frame.
++                buffer = if (buffer.lastOrNull() == QemuFraming.START[0]) byteArrayOf(0x1b) else ByteArray(0)
+                 return frames
+             }
+-            if (start > 0) buffer.subList(0, start).clear()
+-            if (buffer.size < 6) return frames
+-            val protocol = readUShort(2)
+-            val length = readUShort(4)
+-            if (length > QemuFraming.MAX_DATA_LEN) {
+-                buffer.subList(0, 2).clear()
++            buffer = buffer.copyOfRange(start, buffer.size)
++            val end = buffer.indexOf(QemuFraming.END, from = QemuFraming.START.size)
++            // A new frame starting first means this one was cut short.
++            val nextStart = buffer.indexOf(QemuFraming.START, from = QemuFraming.START.size)
++            if (nextStart >= 0 && (end < 0 || nextStart < end)) {
++                buffer = buffer.copyOfRange(nextStart, buffer.size)
+                 continue
+             }
+-            val end = 6 + length + 2
+-            if (buffer.size < end) return frames
+-            val payload = ByteArray(length) { buffer[6 + it] }
+-            buffer.subList(0, end).clear()
+-            frames.add(QemuFrame(protocol, payload))
++            if (end < 0) {
++                if (buffer.size > MAX_FRAME) {
++                    buffer = buffer.copyOfRange(QemuFraming.START.size, buffer.size)
++                    continue
++                }
++                return frames
++            }
++            decode(buffer.copyOfRange(QemuFraming.START.size, end))?.let { frames.add(it) }
++            buffer = buffer.copyOfRange(end + QemuFraming.END.size, buffer.size)
+         }
+     }
+ 
+-    private fun indexOfHeader(): Int? {
+-        for (i in 0 until buffer.size - 1) {
+-            if (buffer[i] == 0xFE.toByte() && buffer[i + 1] == 0xED.toByte()) return i
++    private fun decode(frame: ByteArray): QemuFrame? {
++        if (frame.isEmpty()) return null
++        val channel = frame[0].toInt().toChar()
++        val raw = try {
++            Base64.decode(frame, startIndex = 1)
++        } catch (e: IllegalArgumentException) {
++            return null
+         }
+-        return null
++        if (raw.size < 5) return null
++        val body = raw.copyOfRange(0, raw.size - 4)
++        val crc = (0 until 4).fold(0) { acc, i -> acc or ((raw[raw.size - 4 + i].toInt() and 0xFF) shl (8 * i)) }
++        if (crc != QemuFraming.crc32(body, QemuFraming.crc32(byteArrayOf(frame[0])))) return null
++        return QemuFrame(channel, body[0].toInt() and 0xFF, body.copyOfRange(1, body.size))
+     }
+ 
+-    private fun readUShort(offset: Int): Int =
+-        ((buffer[offset].toInt() and 0xFF) shl 8) or (buffer[offset + 1].toInt() and 0xFF)
++    private fun ByteArray.indexOf(needle: ByteArray, from: Int = 0): Int {
++        for (i in from..size - needle.size) {
++            if (needle.indices.all { this[i + it] == needle[it] }) return i
++        }
++        return -1
++    }
++
++    private companion object {
++        val MAX_FRAME = QemuFraming.START.size + 1 + (1 + QemuFraming.MTU + 4 + 2) / 3 * 4 + QemuFraming.END.size
++    }
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuTransport.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuTransport.kt
+index 8a46d9161..cdb003e17 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuTransport.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuTransport.kt
+@@ -23,18 +23,21 @@ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.Deferred
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.consumeAsFlow
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withTimeoutOrNull
+ import kotlinx.coroutines.withContext
++import kotlin.time.Duration.Companion.seconds
+ 
+ /**
+- * Talks Pebble Protocol to a PebbleOS QEMU emulator over TCP, in place of a watch.
+- *
+- * The emulator has no Bluetooth stack — its BT driver is a stub that hands bytes straight to
+- * comm_session — so this speaks the QEMU serial framing directly, the same way the legacy Android
+- * app's QemuDeviceConnector did.
++ * Talks Pebble Protocol to a PebbleOS QEMU emulator over TCP, in place of a watch: a session on
++ * the emulator's serial console port, in [QemuFraming] frames on channel P.
+  */
+-class QemuTransport(
++internal class QemuTransport(
+     private val identifier: PebbleSocketIdentifier,
+     private val pebbleProtocolStreams: PebbleProtocolStreams,
+     private val connectionCoroutineScope: ConnectionCoroutineScope,
+@@ -43,6 +46,12 @@ class QemuTransport(
+     private val _disconnected = CompletableDeferred<ConnectionFailureReason>()
+     private var socket: Socket? = null
+     private var selector: SelectorManager? = null
++    private var write: ByteWriteChannel? = null
++    private val writeLock = Mutex()
++    private val opened = CompletableDeferred<Unit>()
++    private val acked = MutableStateFlow<Int?>(null)
++    private var seq = 0
++    private var lastReceivedSeq: Int? = null
+ 
+     override suspend fun connect(
+         knownWatchProperties: KnownWatchProperties?,
+@@ -59,7 +68,7 @@ class QemuTransport(
+         selector = selectorManager
+         val connected = try {
+             withContext(Dispatchers.Default) {
+-                aSocket(selectorManager).tcp().connect(host, port)
++                aSocket(selectorManager).tcp().connect(host, port) { noDelay = true }
+             }
+         } catch (e: CancellationException) {
+             throw e
+@@ -69,15 +78,31 @@ class QemuTransport(
+             return PebbleConnectionResult.Failed(ConnectionFailureReason.SocketConnectionFailed)
+         }
+         socket = connected
++        write = connected.openWriteChannel(autoFlush = false)
++        connectionCoroutineScope.launch { readLoop(connected.openReadChannel()) }
+ 
+-        val read = connected.openReadChannel()
+-        val write = connected.openWriteChannel(autoFlush = false)
+-
+-        // The firmware discards SPP data unless a CommSession is open.
+-        write.writeFrame(QemuFraming.PROTOCOL_BLUETOOTH_CONNECTION, byteArrayOf(1))
+-
+-        connectionCoroutineScope.launch { readLoop(read) }
+-        connectionCoroutineScope.launch { writeLoop(write) }
++        val open = try {
++            // OPEN on an open session does nothing, so end any session a killed client left behind.
++            writeFrame(QemuFraming.CHANNEL_PP, 0, byteArrayOf(QemuFraming.PP_CLOSE))
++            // Repeats are harmless (seq 0), and so the answer can get lost too.
++            withTimeoutOrNull(OPEN_TIMEOUT) {
++                while (!opened.isCompleted) {
++                    writeFrame(QemuFraming.CHANNEL_PP, 0, byteArrayOf(QemuFraming.PP_OPEN))
++                    withTimeoutOrNull(RESEND_INTERVAL) { opened.await() }
++                }
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.w(e) { "session open failed" }
++            null
++        }
++        if (open == null) {
++            logger.w { "no answer to the session open" }
++            cleanup()
++            return PebbleConnectionResult.Failed(ConnectionFailureReason.SocketConnectionFailed)
++        }
++        connectionCoroutineScope.launch { writeLoop() }
+         return PebbleConnectionResult.Success(null)
+     }
+ 
+@@ -90,9 +115,10 @@ class QemuTransport(
+                 if (count < 0) break
+                 if (count == 0) continue
+                 for (frame in parser.feed(buffer.copyOf(count))) {
+-                    if (frame.protocol != QemuFraming.PROTOCOL_SPP) continue
+-                    pebbleProtocolStreams.inboundPPBytes.writeByteArray(frame.payload)
+-                    pebbleProtocolStreams.inboundPPBytes.flush()
++                    when (frame.channel) {
++                        QemuFraming.CHANNEL_ACK -> frame.payload.firstOrNull()?.let { acked.value = it.toInt() and 0xFF }
++                        QemuFraming.CHANNEL_PP -> if (!handlePebbleProtocol(frame)) return
++                    }
+                 }
+             }
+         } catch (e: CancellationException) {
+@@ -104,13 +130,37 @@ class QemuTransport(
+         }
+     }
+ 
+-    private suspend fun writeLoop(write: ByteWriteChannel) {
++    /** Returns false once the firmware has closed the session. */
++    private suspend fun handlePebbleProtocol(frame: QemuFrame): Boolean {
++        // Leftovers of an earlier client's session.
++        if (!opened.isCompleted && frame.payload.firstOrNull() != QemuFraming.PP_OPEN) return true
++        if (frame.seq != 0) {
++            writeFrame(QemuFraming.CHANNEL_ACK, 0, byteArrayOf(frame.seq.toByte()))
++            // A lost acknowledgment gets the frame repeated.
++            if (frame.seq == lastReceivedSeq) return true
++            lastReceivedSeq = frame.seq
++        }
++        when (frame.payload.firstOrNull()) {
++            QemuFraming.PP_OPEN -> opened.complete(Unit)
++            QemuFraming.PP_DATA -> {
++                pebbleProtocolStreams.inboundPPBytes.writeByteArray(frame.payload.copyOfRange(1, frame.payload.size))
++                pebbleProtocolStreams.inboundPPBytes.flush()
++            }
++            QemuFraming.PP_CLOSE -> {
++                logger.i { "the firmware ended the session" }
++                return false
++            }
++        }
++        return true
++    }
++
++    private suspend fun writeLoop() {
+         try {
+             pebbleProtocolStreams.outboundPPBytes.consumeAsFlow().collect { bytes ->
+                 var offset = 0
+                 while (offset < bytes.size) {
+-                    val end = minOf(offset + QemuFraming.MAX_DATA_LEN, bytes.size)
+-                    write.writeFrame(QemuFraming.PROTOCOL_SPP, bytes.copyOfRange(offset, end))
++                    val end = minOf(offset + QemuFraming.MTU - 1, bytes.size)
++                    sendAcked(byteArrayOf(QemuFraming.PP_DATA) + bytes.copyOfRange(offset, end))
+                     offset = end
+                 }
+             }
+@@ -123,9 +173,24 @@ class QemuTransport(
+         }
+     }
+ 
+-    private suspend fun ByteWriteChannel.writeFrame(protocol: Int, payload: ByteArray) {
+-        writeFully(QemuFraming.frame(protocol, payload))
+-        flush()
++    /** The firmware takes one frame at a time: send, and repeat until acknowledged. */
++    private suspend fun sendAcked(payload: ByteArray) {
++        seq = seq % 255 + 1
++        val frameSeq = seq
++        acked.value = null
++        val done = withTimeoutOrNull(SEND_TIMEOUT) {
++            while (true) {
++                writeFrame(QemuFraming.CHANNEL_PP, frameSeq, payload)
++                if (withTimeoutOrNull(RESEND_INTERVAL) { acked.first { it == frameSeq } } != null) break
++            }
++        }
++        if (done == null) throw IllegalStateException("frame $frameSeq not acknowledged")
++    }
++
++    private suspend fun writeFrame(channel: Char, seq: Int, payload: ByteArray) = writeLock.withLock {
++        val channelOut = write ?: throw IllegalStateException("socket closed")
++        channelOut.writeFully(QemuFraming.frame(channel, seq, payload))
++        channelOut.flush()
+     }
+ 
+     /**
+@@ -133,14 +198,34 @@ class QemuTransport(
+      * scope is cancelled instead, so whichever of the two loops ends first closes it.
+      */
+     private fun cleanup() {
++        write = null
++        runCatching { socket?.takeIf { !it.isClosed }?.close() }
++        runCatching { selector?.close() }
++        // Last, so a reconnect doesn't find the single-client console still taken.
+         _disconnected.complete(ConnectionFailureReason.SocketDisconnected)
+-        socket?.takeIf { !it.isClosed }?.close()
+-        socket = null
+-        selector?.close()
+-        selector = null
+     }
+ 
+-    override suspend fun disconnect() = cleanup()
++    override suspend fun disconnect() {
++        try {
++            if (opened.isCompleted) {
++                withTimeoutOrNull(RESEND_INTERVAL) {
++                    writeFrame(QemuFraming.CHANNEL_PP, 0, byteArrayOf(QemuFraming.PP_CLOSE))
++                }
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.d(e) { "session close not sent" }
++        } finally {
++            cleanup()
++        }
++    }
+ 
+     override val disconnected: Deferred<ConnectionFailureReason> = _disconnected
++
++    private companion object {
++        val OPEN_TIMEOUT = 10.seconds
++        val RESEND_INTERVAL = 1.seconds
++        val SEND_TIMEOUT = 20.seconds
++    }
+ }
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFramingTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFramingTest.kt
+index cfd75092e..73cb86fc9 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFramingTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/qemu/QemuFramingTest.kt
+@@ -5,71 +5,41 @@ import kotlin.test.assertContentEquals
+ import kotlin.test.assertEquals
+ 
+ class QemuFramingTest {
+-    @Test
+-    fun frameHasTheWireLayoutTheFirmwareExpects() {
+-        assertContentEquals(
+-            byteArrayOf(0xFE.toByte(), 0xED.toByte(), 0, 1, 0, 2, 'h'.code.toByte(), 'i'.code.toByte(), 0xBE.toByte(), 0xEF.toByte()),
+-            QemuFraming.frame(QemuFraming.PROTOCOL_SPP, "hi".encodeToByteArray()),
+-        )
+-    }
+-
+-    @Test
+-    fun roundTripsAFrame() {
+-        val frames = QemuFrameParser().feed(QemuFraming.frame(1, "hello".encodeToByteArray()))
+-        assertEquals(listOf(QemuFrame(1, "hello".encodeToByteArray())), frames)
+-    }
+-
+-    @Test
+-    fun reassemblesAFrameSplitAcrossEveryPossibleReadBoundary() {
+-        val raw = QemuFraming.frame(1, "abcdef".encodeToByteArray())
+-        for (split in 1 until raw.size) {
+-            val parser = QemuFrameParser()
+-            val got = parser.feed(raw.copyOfRange(0, split)) + parser.feed(raw.copyOfRange(split, raw.size))
+-            assertEquals(listOf(QemuFrame(1, "abcdef".encodeToByteArray())), got, "split at $split")
+-        }
+-    }
++    // From PebbleOS tools/libs/pbl-console/pblconsole/link.py encode_frame().
++    private val openFrame = "\u001b_PAAKOlvN9\u001b\\".encodeToByteArray()
++    private val dataFrame = "\u001b_PBwFoZWxsbx+Qzc4=\u001b\\".encodeToByteArray()
+ 
+     @Test
+-    fun readsSeveralFramesFromOneChunk() {
+-        val raw = QemuFraming.frame(1, "aa".encodeToByteArray()) +
+-                QemuFraming.frame(3, byteArrayOf(1)) +
+-                QemuFraming.frame(1, "bb".encodeToByteArray())
+-        assertEquals(
+-            listOf(
+-                QemuFrame(1, "aa".encodeToByteArray()),
+-                QemuFrame(3, byteArrayOf(1)),
+-                QemuFrame(1, "bb".encodeToByteArray()),
+-            ),
+-            QemuFrameParser().feed(raw),
+-        )
++    fun crcIsZlibs() {
++        assertEquals(0xCBF43926.toInt(), QemuFraming.crc32("123456789".encodeToByteArray()))
+     }
+ 
+     @Test
+-    fun resyncsPastGarbage() {
+-        val raw = byteArrayOf(0x00, 0x11, 0x22) + QemuFraming.frame(1, "ok".encodeToByteArray())
+-        assertEquals(listOf(QemuFrame(1, "ok".encodeToByteArray())), QemuFrameParser().feed(raw))
++    fun encodesLikePblConsole() {
++        assertContentEquals(openFrame, QemuFraming.frame('P', 0, byteArrayOf(QemuFraming.PP_OPEN)))
++        assertContentEquals(dataFrame, QemuFraming.frame('P', 7, byteArrayOf(1) + "hello".encodeToByteArray()))
+     }
+ 
+     @Test
+-    fun keepsAHeaderSignatureThatStraddlesTwoReads() {
+-        val raw = QemuFraming.frame(1, "x".encodeToByteArray())
++    fun parsesFramesBetweenLogTextAcrossReads() {
++        val stream = "D app 12:00 foo.c:1> hi\r\n".encodeToByteArray() + dataFrame + "pbl> ".encodeToByteArray() + openFrame
+         val parser = QemuFrameParser()
+-        assertEquals(emptyList(), parser.feed(raw.copyOfRange(0, 1)))
+-        assertEquals(listOf(QemuFrame(1, "x".encodeToByteArray())), parser.feed(raw.copyOfRange(1, raw.size)))
++        val frames = stream.toList().chunked(3).flatMap { parser.feed(it.toByteArray()) }
++        assertEquals(listOf('P', 'P'), frames.map { it.channel })
++        assertEquals(7, frames[0].seq)
++        assertContentEquals(byteArrayOf(1) + "hello".encodeToByteArray(), frames[0].payload)
++        assertContentEquals(byteArrayOf(QemuFraming.PP_OPEN), frames[1].payload)
+     }
+ 
+     @Test
+-    fun handlesAnEmptyPayload() {
+-        assertEquals(listOf(QemuFrame(7, ByteArray(0))), QemuFrameParser().feed(QemuFraming.frame(7, ByteArray(0))))
++    fun dropsDamagedFrame() {
++        val damaged = dataFrame.copyOf().also { it[5] = 'A'.code.toByte() }
++        assertEquals(listOf(0), QemuFrameParser().feed(damaged + openFrame).map { it.seq })
+     }
+ 
+     @Test
+-    fun aFrameIsNotAMessagePayloadsConcatenateIntoOneStream() {
+-        // The firmware splits the Pebble Protocol stream across frames arbitrarily.
+-        val message = ByteArray(100) { it.toByte() }
+-        val raw = QemuFraming.frame(1, message.copyOfRange(0, 30)) +
+-                QemuFraming.frame(1, message.copyOfRange(30, 100))
+-        val payloads = QemuFrameParser().feed(raw).flatMap { it.payload.asList() }
+-        assertContentEquals(message.asList(), payloads)
++    fun cutShortFrameDoesNotSwallowTheNext() {
++        val cut = dataFrame.copyOfRange(0, 8)
++        assertEquals(listOf(0), QemuFrameParser().feed(cut + openFrame).map { it.seq })
+     }
+ }

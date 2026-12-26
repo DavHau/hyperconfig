@@ -1,0 +1,2086 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Steve Penna <steve@penna.org.uk>
+Date: Thu, 5 Nov 2026 15:19:44 -0500
+Subject: [PATCH] Recovery route from upstream 5f24440b, link seams
+
+---
+ androidApp/build.gradle.kts                   |   3 +-
+ .../ui/screens/WatchOnboardingScreen.kt       |   1 +
+ .../DevConnectionTransport.android.kt         |   4 +-
+ .../connection/FakeLibPebble.kt               |  13 +-
+ .../libpebblecommon/connection/LibPebble.kt   |   7 +-
+ .../connection/PebbleDevice.kt                |   8 +-
+ .../connection/RealPebbleDevice.kt            |   8 +-
+ .../devconnection/ClientMessageType.kt        |   3 +-
+ .../DevConnectionCloudpebbleProxy.kt          |  18 +-
+ .../devconnection/DevConnectionLANServer.kt   |  13 +-
+ .../devconnection/DevConnectionManager.kt     |  35 +-
+ .../devconnection/DevConnectionTransport.kt   | 122 ++++++-
+ .../endpointmanager/FirmwareBootOrder.kt      |  76 ++++
+ .../endpointmanager/FirmwareUpdater.kt        | 343 +++++++++++-------
+ .../LastFirmwareUpdateStates.kt               |  25 ++
+ .../database/entity/WatchPrefEntity.kt        |  23 +-
+ .../libpebblecommon/di/LibPebbleModule.kt     |   7 +-
+ .../health/parsers/HealthDataParser.kt        |  15 +
+ .../web/FirmwareUpdateManager.kt              |  13 +-
+ .../endpointmanager/FirmwareBootOrderTest.kt  | 143 ++++++++
+ .../endpointmanager/FirmwareDowngradeTest.kt  |  87 -----
+ .../DevConnectionTransport.ios.kt             |   4 +-
+ .../connection/WatchManagerTest.kt            |   5 +-
+ .../firmware/VerifiedFirmwareInstallerTest.kt |  20 +-
+ .../firmware/FirmwareSideloadReceiver.kt      |  59 ---
+ .../pebble/PebbleDeepLinkHandler.kt           |   2 +-
+ .../coredevices/pebble/firmware/Cohorts.kt    |   2 +
+ .../pebble/firmware/GithubReleases.kt         |   2 +
+ .../firmware/VerifiedFirmwareInstaller.kt     |   8 +-
+ .../coredevices/pebble/services/EngDashOta.kt |   3 +-
+ .../pebble/ui/DebugFirmwareSideload.kt        |   3 +-
+ .../coredevices/pebble/ui/WatchesScreen.kt    |  15 +-
+ .../FirmwareUpdateNotificationBodyTest.kt     |   1 +
+ settings.gradle.kts                           |   2 +
+ 34 files changed, 729 insertions(+), 364 deletions(-)
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrder.kt
+ create mode 100644 libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/LastFirmwareUpdateStates.kt
+ create mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrderTest.kt
+ delete mode 100644 libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareDowngradeTest.kt
+ delete mode 100644 pebble/src/androidMain/kotlin/coredevices/pebble/firmware/FirmwareSideloadReceiver.kt
+
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index 09942b789..99891beb4 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -76,7 +76,7 @@ android {
+         // Fork identity: the installed package is Gravel's. The Kotlin namespace above
+         // deliberately stays "coredevices.coreapp" so source packages match upstream and
+         // merges stay cheap; only the applicationId is rebranded.
+-        applicationId = "com.anopticlabs.gravel"
++        applicationId = "com.davhau.pebblelink"
+         minSdk = libs.versions.android.minSdk.get().toInt()
+         targetSdk = libs.versions.android.targetSdk.get().toInt()
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+@@ -151,6 +151,7 @@ configurations.matching {
+ 
+ dependencies {
+     implementation(project(":composeApp"))
++    implementation(project(":link"))
+     // Components this module's manifest declares, so lint can resolve them.
+     implementation(project(":util"))
+     // Gravel: the Notebook's receivers, which the merged manifest declares.
+diff --git a/composeApp/src/commonMain/kotlin/coredevices/coreapp/ui/screens/WatchOnboardingScreen.kt b/composeApp/src/commonMain/kotlin/coredevices/coreapp/ui/screens/WatchOnboardingScreen.kt
+index bfb8764f1..3fb8d83e4 100644
+--- a/composeApp/src/commonMain/kotlin/coredevices/coreapp/ui/screens/WatchOnboardingScreen.kt
++++ b/composeApp/src/commonMain/kotlin/coredevices/coreapp/ui/screens/WatchOnboardingScreen.kt
+@@ -97,6 +97,7 @@ import io.rebble.libpebblecommon.connection.ConnectedPebbleDevice
+ import io.rebble.libpebblecommon.connection.ConnectedPebbleDeviceInRecovery
+ import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+ import io.rebble.libpebblecommon.connection.LibPebble
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
+ import io.rebble.libpebblecommon.connection.endpointmanager.installing
+diff --git a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.android.kt b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.android.kt
+index 4bb633115..df41a0ce4 100644
+--- a/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.android.kt
++++ b/libpebble3/src/androidMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.android.kt
+@@ -5,10 +5,10 @@ import io.rebble.libpebblecommon.di.LibPebbleKoinComponent
+ import kotlinx.io.files.Path
+ import java.util.UUID
+ 
+-internal actual fun getTempPbwPath(): Path {
++internal actual fun getTempPath(extension: String): Path {
+     val koin = object: LibPebbleKoinComponent {}.getKoin()
+     val context: Context = koin.get()
+     val cacheDir = context.cacheDir
+     val uuid = UUID.randomUUID().toString()
+-    return Path(cacheDir.absolutePath, "devconn-$uuid.pbw")
++    return Path(cacheDir.absolutePath, "devconn-$uuid.$extension")
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
+index 89dd41b81..cd4fda6f1 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/FakeLibPebble.kt
+@@ -10,6 +10,7 @@ import io.rebble.libpebblecommon.calendar.NewCalendarEvent
+ import io.rebble.libpebblecommon.calls.Call
+ import io.rebble.libpebblecommon.connection.bt.BluetoothState
+ import io.rebble.libpebblecommon.connection.bt.ble.pebble.ReversePpogVersion
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.InstalledLanguagePack
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
+@@ -602,8 +603,9 @@ fun fakeWatch(connected: Boolean = Random.nextBoolean()): PebbleDevice {
+                 )!!,
+                 url = "",
+                 notes = "v4.9.9-core1 is great",
++                installsDirectly = true,
+             )
+-            FirmwareUpdater.FirmwareUpdateStatus.InProgress(fakeUpdate, MutableStateFlow(0.47f))
++            FirmwareUpdater.FirmwareUpdateStatus.InProgress(fakeUpdate, MutableStateFlow(0.47f), FirmwareUpdateTrigger.Ui)
+         } else {
+             FirmwareUpdater.FirmwareUpdateStatus.NotInProgress.Idle()
+         }
+@@ -619,6 +621,7 @@ fun fakeWatch(connected: Boolean = Random.nextBoolean()): PebbleDevice {
+                 )!!,
+                 url = "http://something",
+                 notes = "update!!",
++                installsDirectly = true,
+             )
+         } else {
+             null
+@@ -690,9 +693,9 @@ class FakeConnectedDevice(
+     override val inboundMessages: Flow<PebblePacket> = MutableSharedFlow()
+     override val rawInboundMessages: Flow<ByteArray> = MutableSharedFlow()
+ 
+-    override fun sideloadFirmware(path: Path) {}
++    override fun sideloadFirmware(path: Path, trigger: FirmwareUpdateTrigger) {}
+ 
+-    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate) {}
++    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate, trigger: FirmwareUpdateTrigger) {}
+ 
+     override fun checkforFirmwareUpdate(force: Boolean) {}
+ 
+@@ -832,9 +835,9 @@ class FakeConnectedDeviceInRecovery(
+     override fun disconnect() {}
+     override val reversePpogVersion: ReversePpogVersion? = null
+ 
+-    override fun sideloadFirmware(path: Path) {}
++    override fun sideloadFirmware(path: Path, trigger: FirmwareUpdateTrigger) {}
+ 
+-    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate) {}
++    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate, trigger: FirmwareUpdateTrigger) {}
+ 
+     override fun checkforFirmwareUpdate(force: Boolean) {}
+ 
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+index f9217cdd2..730ba20d1 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/LibPebble.kt
+@@ -267,11 +267,8 @@ sealed class FirmwareUpdateCheckResult {
+         val version: FirmwareVersion,
+         val url: String,
+         val notes: String,
+-        /**
+-         * Whether installing this over a higher version is intended: the update server flagged it
+-         * as a downgrade, or the user picked the file themselves.
+-         */
+-        val canDowngrade: Boolean = false,
++        /** Whether the watch boots this after a normal install, rather than going through recovery. */
++        val installsDirectly: Boolean,
+     ) : FirmwareUpdateCheckResult()
+ 
+     data object FoundNoUpdate : FirmwareUpdateCheckResult()
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleDevice.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleDevice.kt
+index 721cc252e..d0bd67b61 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleDevice.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleDevice.kt
+@@ -4,6 +4,7 @@ import androidx.compose.runtime.Stable
+ import androidx.compose.ui.graphics.ImageBitmap
+ import io.rebble.libpebblecommon.connection.bt.ble.pebble.PebbleLeScanRecord
+ import io.rebble.libpebblecommon.connection.bt.ble.pebble.ReversePpogVersion
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.InstalledLanguagePack
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
+@@ -85,7 +86,8 @@ interface DisconnectingKnownPebbleDevice : DisconnectingPebbleDevice, KnownPebbl
+ 
+ interface ConnectingPebbleDevice : PebbleDevice, ActiveDevice {
+     val negotiating: Boolean
+-    val rebootingAfterFirmwareUpdate: Boolean
++    /** Set while reconnecting after the watch rebooted for a firmware update. */
++    val rebootingForFirmwareUpdate: FirmwareUpdater.FirmwareUpdateStatus.WaitingForReboot?
+ }
+ interface ConnectingKnownPebbleDevice : ConnectingPebbleDevice, KnownPebbleDevice
+ 
+@@ -163,8 +165,8 @@ object ConnectedPebble {
+     }
+ 
+     interface FirmwareUpdate {
+-        fun sideloadFirmware(path: Path)
+-        fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate)
++        fun sideloadFirmware(path: Path, trigger: FirmwareUpdateTrigger)
++        fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate, trigger: FirmwareUpdateTrigger)
+         fun checkforFirmwareUpdate(force: Boolean)
+     }
+ 
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/RealPebbleDevice.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/RealPebbleDevice.kt
+index 3068b5acf..5c7b3b0c7 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/RealPebbleDevice.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/RealPebbleDevice.kt
+@@ -112,14 +112,14 @@ class PebbleDeviceFactory {
+                     pebbleDevice = pebbleDevice,
+                     activeDevice = RealActiveDevice(identifier, watchConnector, usingBtClassic, reversePpogVersion),
+                     negotiating = state is ConnectingPebbleState.Negotiating,
+-                    rebootingAfterFirmwareUpdate = lastFirmwareUpdateState is FirmwareUpdateStatus.WaitingForReboot
++                    rebootingForFirmwareUpdate = lastFirmwareUpdateState as? FirmwareUpdateStatus.WaitingForReboot
+                 )
+ 
+                 else -> RealConnectingKnownPebbleDevice(
+                     knownDevice = knownDevice,
+                     activeDevice = RealActiveDevice(identifier, watchConnector, usingBtClassic, reversePpogVersion),
+                     negotiating = state is ConnectingPebbleState.Negotiating,
+-                    rebootingAfterFirmwareUpdate = lastFirmwareUpdateState is FirmwareUpdateStatus.WaitingForReboot
++                    rebootingForFirmwareUpdate = lastFirmwareUpdateState as? FirmwareUpdateStatus.WaitingForReboot
+                 )
+             }
+ 
+@@ -225,7 +225,7 @@ internal class RealConnectingPebbleDevice(
+     private val pebbleDevice: PebbleDevice,
+     private val activeDevice: ActiveDevice,
+     override val negotiating: Boolean,
+-    override val rebootingAfterFirmwareUpdate: Boolean,
++    override val rebootingForFirmwareUpdate: FirmwareUpdateStatus.WaitingForReboot?,
+ ) :
+     PebbleDevice by pebbleDevice, ConnectingPebbleDevice, ActiveDevice by activeDevice {
+     override fun toString(): String = "ConnectingPebbleDevice: $pebbleDevice reversePpogVersion=$reversePpogVersion"
+@@ -235,7 +235,7 @@ internal class RealConnectingKnownPebbleDevice(
+     private val knownDevice: KnownPebbleDevice,
+     private val activeDevice: ActiveDevice,
+     override val negotiating: Boolean,
+-    override val rebootingAfterFirmwareUpdate: Boolean,
++    override val rebootingForFirmwareUpdate: FirmwareUpdateStatus.WaitingForReboot?,
+ ) : ConnectingKnownPebbleDevice, ActiveDevice by activeDevice, KnownPebbleDevice by knownDevice {
+     override fun toString(): String = "ConnectingKnownPebbleDevice: $knownDevice reversePpogVersion=$reversePpogVersion"
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/ClientMessageType.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/ClientMessageType.kt
+index c34870971..ea065d551 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/ClientMessageType.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/ClientMessageType.kt
+@@ -8,7 +8,8 @@ enum class ClientMessageType(val value: Byte) {
+     //ProxyAuthenticationRequest(0x09),
+     //PhonesimAppConfig(0x0A),
+     //RelayQemu(0x0B),
+-    TimelinePin(0x0C);
++    TimelinePin(0x0C),
++    InstallFirmware(0x0D);
+ 
+     companion object {
+         fun fromValue(value: Byte): ClientMessageType? {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionCloudpebbleProxy.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionCloudpebbleProxy.kt
+index eed0f19f7..4a222e1d5 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionCloudpebbleProxy.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionCloudpebbleProxy.kt
+@@ -11,6 +11,7 @@ import io.ktor.websocket.close
+ import io.ktor.websocket.send
+ import io.rebble.libpebblecommon.connection.LibPebble
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.LastFirmwareUpdateStates
+ import io.rebble.libpebblecommon.di.LibPebbleCoroutineScope
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Job
+@@ -33,11 +34,12 @@ enum class CloudpebbleProxyProtocolVersion {
+ 
+ class DevConnectionCloudpebbleProxy(
+     libPebble: LibPebble,
++    lastStates: LastFirmwareUpdateStates,
+     private val url: String,
+     private val protocolVersion: CloudpebbleProxyProtocolVersion,
+     private val scope: LibPebbleCoroutineScope,
+     private val token: StateFlow<String?>
+-): DevConnectionTransport(libPebble) {
++): DevConnectionTransport(libPebble, lastStates) {
+     private val client = HttpClient {
+         install(WebSockets)
+     }
+@@ -57,7 +59,7 @@ class DevConnectionCloudpebbleProxy(
+             while (true) {
+                 val currentToken = token.filterNotNull().first()
+                 try {
+-                    runSession(currentToken, inboundPKJSLogs, inboundDeviceMessages, outboundDeviceMessages)
++                    runSession(identifier, currentToken, inboundPKJSLogs, inboundDeviceMessages, outboundDeviceMessages)
+                 } catch (e: CancellationException) {
+                     throw e
+                 } catch (e: Exception) {
+@@ -72,6 +74,7 @@ class DevConnectionCloudpebbleProxy(
+     }
+ 
+     private suspend fun runSession(
++        identifier: PebbleIdentifier,
+         currentToken: String,
+         inboundPKJSLogs: Flow<String>,
+         inboundDeviceMessages: Flow<ByteArray>,
+@@ -113,6 +116,7 @@ class DevConnectionCloudpebbleProxy(
+                         }
+                     },
+                 )
++                var reporter: Job? = null
+                 try {
+                     for (frame in incoming) {
+                         when (frame) {
+@@ -135,6 +139,10 @@ class DevConnectionCloudpebbleProxy(
+                                         logger.d { "Received InstallBundle message with payload size ${payload.size}" }
+                                         send(InstallStatusMessage(installPBW(payload)))
+                                     }
++                                    ClientMessageType.InstallFirmware -> {
++                                        logger.d { "Received InstallFirmware message with payload size ${payload.size}" }
++                                        installFirmware(identifier, payload, { send(PhoneAppLogMessage(it)) }, { send(InstallStatusMessage(it)) })
++                                    }
+                                     // Handle other message types as needed
+                                     ClientMessageType.TimelinePin -> {
+                                         logger.d { "Received TimelinePin message with payload size ${payload.size}" }
+@@ -145,6 +153,11 @@ class DevConnectionCloudpebbleProxy(
+                                     ClientMessageType.ConnectionStatus -> {
+                                         val connected = payload.getOrNull(0)?.toInt() != 0
+                                         logger.i { "Client connection status changed: ${if (connected) "Connected" else "Disconnected"}" }
++                                        if (connected && reporter?.isActive != true) {
++                                            reporter = launch {
++                                                reportFirmwareInstall(identifier, { send(PhoneAppLogMessage(it)) }, { send(InstallStatusMessage(it)) })
++                                            }
++                                        }
+                                     }
+                                     null -> {
+                                         logger.w { "Received unsupported or unknown message type: ${data[0]}" }
+@@ -161,6 +174,7 @@ class DevConnectionCloudpebbleProxy(
+                     }
+                 } finally {
+                     relays.forEach { it.cancel() }
++                    reporter?.cancel()
+                 }
+             }
+         }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
+index 149a0fb62..be1911c3d 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionLANServer.kt
+@@ -20,6 +20,7 @@ import io.ktor.websocket.send
+ import io.rebble.libpebblecommon.connection.ConnectedPebble
+ import io.rebble.libpebblecommon.connection.LibPebble
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.LastFirmwareUpdateStates
+ import io.rebble.libpebblecommon.structmapper.SByte
+ import io.rebble.libpebblecommon.structmapper.SFixedString
+ import io.rebble.libpebblecommon.structmapper.SUByte
+@@ -48,7 +49,10 @@ import kotlinx.io.buffered
+ import kotlinx.io.files.Path
+ import kotlinx.io.files.SystemFileSystem
+ 
+-class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebble) {
++class DevConnectionServer(
++    libPebble: LibPebble,
++    lastStates: LastFirmwareUpdateStates,
++): DevConnectionTransport(libPebble, lastStates) {
+     companion object {
+         const val PORT = 9000
+         private val logger = Logger.withTag("DevConnectionServer")
+@@ -87,6 +91,9 @@ class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebbl
+                                 send(PhoneAppLogMessage(it))
+                             }
+                         }
++                        launch {
++                            reportFirmwareInstall(identifier, { send(PhoneAppLogMessage(it)) }, { send(InstallStatusMessage(it)) })
++                        }
+                         delay(10) //XXX: Give the client a moment to set up the connection
+                         for (frame in incoming) {
+                             when (frame) {
+@@ -108,6 +115,10 @@ class DevConnectionServer(libPebble: LibPebble): DevConnectionTransport(libPebbl
+                                             logger.d { "Received InstallBundle message with payload size ${payload.size}" }
+                                             send(InstallStatusMessage(installPBW(payload)))
+                                         }
++                                        ClientMessageType.InstallFirmware -> {
++                                            logger.d { "Received InstallFirmware message with payload size ${payload.size}" }
++                                            installFirmware(identifier, payload, { send(PhoneAppLogMessage(it)) }, { send(InstallStatusMessage(it)) })
++                                        }
+                                         // Handle other message types as needed
+                                         ClientMessageType.TimelinePin -> {
+                                             logger.d { "Received TimelinePin message with payload size ${payload.size}" }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionManager.kt
+index b12025f67..9fd3a0ab8 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionManager.kt
+@@ -1,5 +1,6 @@
+ package io.rebble.libpebblecommon.connection.devconnection
+ 
++import co.touchlab.kermit.Logger
+ import io.rebble.libpebblecommon.connection.ConnectedPebble
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
+ import io.rebble.libpebblecommon.connection.PebbleProtocolHandler
+@@ -27,6 +28,7 @@ class DevConnectionManager(
+     private val companionAppLifecycleManager: CompanionAppLifecycleManager,
+     private val scope: ConnectionCoroutineScope
+ ): ConnectedPebble.DevConnection {
++    private val logger = Logger.withTag("DevConnectionManager")
+     private val job: MutableStateFlow<Job?> = MutableStateFlow(null)
+     override val devConnectionActive: StateFlow<Boolean> =
+         job.map { it?.isActive == true }.stateIn(
+@@ -35,36 +37,9 @@ class DevConnectionManager(
+             false
+         )
+     override suspend fun startDevConnection(forceLan: Boolean) {
+-        // Must never complete: onCompletion below stops the transport, so a finite flow would
+-        // tear the server down as soon as it emitted.
+-        val transport = if (forceLan) MutableStateFlow(lanServer) else transport
+-        val inboundPKJSLogs = companionAppLifecycleManager.currentPKJSSession.flatMapLatest { it?.logMessages?.receiveAsFlow() ?: emptyFlow() }
+-        job.value = scope.launch {
+-            var last: DevConnectionTransport? = null
+-            try {
+-                transport.onCompletion {
+-                    last?.stop()
+-                }.collectLatest {
+-                    last?.stop()
+-                    // Assign before start(): start() suspends until cancelled, so the finally
+-                    // below would otherwise always see `last` as null.
+-                    last = it
+-                    it.start(identifier, inboundPKJSLogs, protocolHandler.rawInboundMessages) { message ->
+-                        protocolHandler.send(
+-                            message
+-                        )
+-                    }
+-                }
+-            } finally {
+-                // The LAN server is a process-wide singleton; coroutine cancellation alone won't
+-                // release its socket, so stop() explicitly to free port 9000.
+-                last?.stop()
+-            }
+-        }.apply {
+-            invokeOnCompletion {
+-                job.value = null
+-            }
+-        }
++        // Off in this fork: the LAN server on port 9000 has no authentication and listens on every
++        // interface, the proxy hands the watch to a third party. The remote link replaces both.
++        logger.w { "developer connection is disabled" }
+     }
+ 
+     override suspend fun stopDevConnection() {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.kt
+index a17a6cc72..801710c28 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.kt
+@@ -3,19 +3,29 @@ package io.rebble.libpebblecommon.connection.devconnection
+ import co.touchlab.kermit.Logger
+ import io.ktor.utils.io.CancellationException
+ import io.ktor.utils.io.core.writeFully
++import io.rebble.libpebblecommon.connection.ConnectedPebble
+ import io.rebble.libpebblecommon.connection.LibPebble
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.LastFirmwareUpdateStates
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateErrorStarting
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater.FirmwareUpdateStatus
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.flow.transformLatest
+ import kotlinx.coroutines.withContext
+ import kotlinx.io.buffered
+ import kotlinx.io.files.Path
+ import kotlinx.io.files.SystemFileSystem
+ import kotlinx.coroutines.IO
+ 
+-internal expect fun getTempPbwPath(): Path
++internal expect fun getTempPath(extension: String): Path
+ 
+-abstract class DevConnectionTransport(private val libPebble: LibPebble) {
++abstract class DevConnectionTransport(
++    private val libPebble: LibPebble,
++    private val lastStates: LastFirmwareUpdateStates,
++) {
+     companion object {
+         private val logger = Logger.withTag("DevConnectionTransport")
+     }
+@@ -32,16 +42,19 @@ abstract class DevConnectionTransport(private val libPebble: LibPebble) {
+     )
+     abstract suspend fun stop()
+ 
++    private suspend fun writeTempFile(payload: ByteArray, extension: String): Path {
++        val path = getTempPath(extension)
++        withContext(Dispatchers.IO) {
++            SystemFileSystem.sink(path).buffered().use {
++                it.writeFully(payload)
++            }
++        }
++        return path
++    }
++
+     protected suspend fun installPBW(payload: ByteArray): Boolean {
+         try {
+-            val path = getTempPbwPath()
+-
+-            withContext(Dispatchers.IO) {
+-                SystemFileSystem.sink(path).buffered().use {
+-                    it.writeFully(payload)
+-                }
+-            }
+-            return libPebble.sideloadApp(path)
++            return libPebble.sideloadApp(writeTempFile(payload, "pbw"))
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Exception) {
+@@ -49,4 +62,93 @@ abstract class DevConnectionTransport(private val libPebble: LibPebble) {
+             return false
+         }
+     }
++
++    /** Installs a firmware bundle (pbz) with the firmware updater, reporting to this client. */
++    protected suspend fun installFirmware(
++        identifier: PebbleIdentifier,
++        payload: ByteArray,
++        log: suspend (String) -> Unit,
++        sendStatus: suspend (Boolean) -> Unit,
++    ) {
++        suspend fun fail(reason: String) {
++            log("Firmware install failed: $reason")
++            sendStatus(false)
++        }
++        val watch = libPebble.watches.value.firstOrNull { it.identifier == identifier } as? ConnectedPebble.Firmware
++        if (watch == null) return fail("the watch is not connected")
++        if (watch.firmwareUpdateState !is FirmwareUpdateStatus.NotInProgress) {
++            return fail("a firmware update is already in progress")
++        }
++        val path = try {
++            writeTempFile(payload, "pbz")
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            logger.e(e) { "Failed to save firmware: ${e.message}" }
++            return fail("couldn't save the bundle")
++        }
++        lastStates.clear(identifier)
++        watch.sideloadFirmware(path, FirmwareUpdateTrigger.DevConnection)
++        reportUntilFinished(identifier, log, sendStatus)
++    }
++
++    /**
++     * Reports a firmware install a client asked for that hasn't been reported yet, to a client that
++     * connects mid-install (e.g. after the watch rebooted into recovery) or after it finished.
++     */
++    protected suspend fun reportFirmwareInstall(
++        identifier: PebbleIdentifier,
++        log: suspend (String) -> Unit,
++        sendStatus: suspend (Boolean) -> Unit,
++    ) {
++        if (lastStates.state(identifier).first()?.trigger != FirmwareUpdateTrigger.DevConnection) return
++        reportUntilFinished(identifier, log, sendStatus)
++    }
++
++    private suspend fun reportUntilFinished(
++        identifier: PebbleIdentifier,
++        log: suspend (String) -> Unit,
++        sendStatus: suspend (Boolean) -> Unit,
++    ) {
++        var reportedPercent = -1
++        var reportedPrf = false
++        val end = lastStates.state(identifier).transformLatest { state ->
++            if (state is FirmwareUpdateStatus.InProgress) {
++                state.progress.collect {
++                    val percent = (it * 100).toInt() / 10 * 10
++                    if (percent > reportedPercent) {
++                        reportedPercent = percent
++                        log("Firmware install: $percent%")
++                    }
++                }
++            } else {
++                emit(state)
++            }
++        }.first { state ->
++            when (state) {
++                is FirmwareUpdateStatus.WaitingForReboot -> {
++                    if (state.viaPrf && !reportedPrf) {
++                        reportedPrf = true
++                        log("Rebooting the watch into recovery to install the firmware")
++                    }
++                    !state.viaPrf
++                }
++                is FirmwareUpdateStatus.NotInProgress -> true
++                is FirmwareUpdateStatus.Active, null -> false
++            }
++        }
++        when (end) {
++            is FirmwareUpdateStatus.NotInProgress.ErrorStarting -> log(
++                "Firmware install failed: " + when (end.error) {
++                    FirmwareUpdateErrorStarting.ErrorDownloading -> "the firmware couldn't be downloaded"
++                    FirmwareUpdateErrorStarting.ErrorParsingPbz -> "the bundle has no firmware this watch can install"
++                }
++            )
++            is FirmwareUpdateStatus.NotInProgress.Idle ->
++                log("Firmware install failed: ${end.lastFailure?.let { it.message ?: it.toString() }}")
++            else -> Unit
++        }
++        lastStates.clear(identifier)
++        sendStatus(end is FirmwareUpdateStatus.WaitingForReboot)
++    }
+ }
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrder.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrder.kt
+new file mode 100644
+index 000000000..eda13eb94
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrder.kt
+@@ -0,0 +1,76 @@
++package io.rebble.libpebblecommon.connection.endpointmanager
++
++import io.rebble.libpebblecommon.metadata.pbz.manifest.PbzManifestWrapper
++import io.rebble.libpebblecommon.services.FirmwareVersion
++
++// The build tooling (pebbleos tools/pblboot.py) treats exactly these tags as releases.
++private val RELEASE_TAG = Regex("^v?\\d+(?:\\.\\d+)?(?:\\.\\d+)?(?:-(?:beta|rc)\\d+)?$")
++
++internal val FirmwareVersion.isRelease: Boolean get() = RELEASE_TAG.matches(stringVersion)
++
++/** Some firmware reports its tag without the leading v. */
++internal fun FirmwareVersion.isSameBuildAs(other: FirmwareVersion): Boolean =
++    stringVersion.removePrefix("v") == other.stringVersion.removePrefix("v")
++
++/**
++ * Whether a dual-slot watch boots [target] once it's installed into the other slot. Of two valid
++ * slots, pblboot boots the higher priority: any dev build outranks any release, releases rank by
++ * version, and dev builds by when they were built - assumed here to be in the order they arrive.
++ */
++internal fun bootsAfterDirectInstall(running: FirmwareVersion, target: FirmwareVersion): Boolean = when {
++    !target.isRelease -> true
++    !running.isRelease -> false
++    else -> !target.lowerVersionNumberThan(running)
++}
++
++/**
++ * Whether the watch boots [target] after a normal install, rather than going through recovery: not
++ * if it already kept booting its previous build when [target] was installed directly ([pending]).
++ */
++internal fun installsDirectly(
++    running: FirmwareVersion,
++    target: FirmwareVersion,
++    pending: PendingFirmwareInstalls.Pending?,
++): Boolean {
++    val didNotBoot = pending?.takeIf { it.reason == PendingFirmwareInstalls.Reason.DidNotBoot }?.install?.update?.version
++    return (!running.isDualSlot || running.isRecovery || bootsAfterDirectInstall(running, target)) &&
++        didNotBoot?.isSameBuildAs(target) != true
++}
++
++/** Ignores the timestamp, which is a placeholder on versions that came from an update check. */
++private fun FirmwareVersion.lowerVersionNumberThan(other: FirmwareVersion): Boolean =
++    compareValuesBy(this, other, { it.major }, { it.minor }, { it.patch }) < 0
++
++internal sealed class InstallRoute(val manifest: PbzManifestWrapper) {
++    class Direct(manifest: PbzManifestWrapper) : InstallRoute(manifest)
++
++    /** Recovery installs [manifest] (always the slot 0 build) after the watch reboots into it. */
++    class ViaPrf(manifest: PbzManifestWrapper) : InstallRoute(manifest)
++}
++
++/** How a bundle with [manifests] can be installed; null if it can't. */
++internal fun installRoute(
++    manifests: List<PbzManifestWrapper>,
++    running: FirmwareVersion,
++    updateToSlot: Int?,
++    bootsDirectly: (FirmwareVersion) -> Boolean,
++): InstallRoute? {
++    val slot0 = manifests.find { it.manifest.firmware.slot == 0 }
++    return when {
++        // A bad recovery image leaves a sealed watch without a way back: never installed, by any path.
++        manifests.any { it.manifest.firmware.type != "normal" } -> null
++        running.isRecovery ->
++            (slot0 ?: manifests.singleOrNull()?.takeIf { it.manifest.firmware.slot == null })
++                ?.let { InstallRoute.Direct(it) }
++        updateToSlot == null -> manifests.singleOrNull()?.let { InstallRoute.Direct(it) }
++        else -> {
++            val other = manifests.find { it.manifest.firmware.slot == updateToSlot }
++            when {
++                other != null && other.manifest.asFirmwareVersion()?.let(bootsDirectly) == true ->
++                    InstallRoute.Direct(other)
++                slot0 != null -> InstallRoute.ViaPrf(slot0)
++                else -> null
++            }
++        }
++    }
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
+index 1c3340c8c..d45ead852 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
+@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.onCompletion
++import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+@@ -34,7 +35,6 @@ import kotlinx.io.RawSource
+ import kotlinx.io.Source
+ import kotlinx.io.buffered
+ import kotlinx.io.files.Path
+-import kotlin.concurrent.atomics.AtomicReference
+ import kotlin.time.Instant
+ 
+ sealed class FirmwareUpdateException(message: String, cause: Throwable? = null) :
+@@ -44,6 +44,21 @@ sealed class FirmwareUpdateException(message: String, cause: Throwable? = null)
+         FirmwareUpdateException(message, cause)
+ }
+ 
++/** What started a firmware update. */
++enum class FirmwareUpdateTrigger {
++    AutoUpdate,
++    Ui,
++    Sideload,
++    DevConnection,
++}
++
++/** One firmware install: the update, its downloaded or sideloaded bundle, and what started it. */
++data class FirmwareInstall(
++    val update: FirmwareUpdateCheckResult.FoundUpdate,
++    val path: Path,
++    val trigger: FirmwareUpdateTrigger,
++)
++
+ enum class FirmwareUpdateErrorStarting {
+     ErrorDownloading,
+     ErrorParsingPbz,
+@@ -59,26 +74,44 @@ interface FirmwareUpdater : ConnectedPebble.FirmwareUpdate {
+     )
+ 
+     sealed class FirmwareUpdateStatus {
++        /** What started the update; null on an [NotInProgress.Idle] with no update behind it. */
++        abstract val trigger: FirmwareUpdateTrigger?
++
+         sealed class NotInProgress : FirmwareUpdateStatus() {
+-           data class Idle(val lastFailure: Exception? = null) : NotInProgress()
+-            data class ErrorStarting(val error: FirmwareUpdateErrorStarting) : NotInProgress()
++            data class Idle(
++                val lastFailure: Exception? = null,
++                override val trigger: FirmwareUpdateTrigger? = null,
++            ) : NotInProgress()
++            data class ErrorStarting(
++                val error: FirmwareUpdateErrorStarting,
++                override val trigger: FirmwareUpdateTrigger,
++            ) : NotInProgress()
+         }
+ 
+         sealed class Active : FirmwareUpdateStatus() {
+             abstract val update: FirmwareUpdateCheckResult.FoundUpdate
++            abstract override val trigger: FirmwareUpdateTrigger
+         }
+ 
+-        data class WaitingToStart(override val update: FirmwareUpdateCheckResult.FoundUpdate) : Active()
++        data class WaitingToStart(
++            override val update: FirmwareUpdateCheckResult.FoundUpdate,
++            override val trigger: FirmwareUpdateTrigger,
++        ) : Active()
+         data class InProgress(
+             override val update: FirmwareUpdateCheckResult.FoundUpdate,
+             val progress: StateFlow<Float>,
++            override val trigger: FirmwareUpdateTrigger,
+         ) : Active()
+ 
+         /**
+          * Won't be in this state for long (we'll be disconnected very soon, at which point no-one
+-         * is looking at this state).
++         * is looking at this state). [viaPrf]: rebooting into recovery, which installs the update.
+          */
+-        data class WaitingForReboot(override val update: FirmwareUpdateCheckResult.FoundUpdate) : Active()
++        data class WaitingForReboot(
++            override val update: FirmwareUpdateCheckResult.FoundUpdate,
++            override val trigger: FirmwareUpdateTrigger,
++            val viaPrf: Boolean = false,
++        ) : Active()
+     }
+ }
+ 
+@@ -90,36 +123,34 @@ private data class FwupProperties(
+ )
+ 
+ /**
+- * Remembers a firmware update which was interrupted by disconnection, so it can be auto-resumed on
+- * the next connection. In-memory only: an app restart loses it, but a manual retry still resumes
+- * (the watch owns the transfer state).
++ * A firmware install that continues on the watch's next connection. In-memory only: an app restart
++ * loses it, but a manual retry still resumes (the watch owns the transfer state).
+  */
+-class InterruptedFirmwareUpdates {
+-    data class Interrupted(
+-        val identifier: PebbleIdentifier,
+-        val update: FirmwareUpdateCheckResult.FoundUpdate,
+-        val path: Path,
+-    )
++class PendingFirmwareInstalls {
++    enum class Reason {
++        /** A disconnection interrupted it: auto-resumed. */
++        Interrupted,
+ 
+-    private val interrupted = AtomicReference<Interrupted?>(null)
++        /** Waiting for the watch to reboot into PRF, which installs it. */
++        ViaPrf,
+ 
+-    fun record(
+-        identifier: PebbleIdentifier,
+-        update: FirmwareUpdateCheckResult.FoundUpdate,
+-        path: Path,
+-    ) {
+-        interrupted.store(Interrupted(identifier, update, path))
+-    }
++        /** Installed directly: the next connection shows whether the watch booted it. */
++        AwaitingBoot,
+ 
+-    fun clear(identifier: PebbleIdentifier) {
+-        val current = interrupted.load()
+-        if (current?.identifier == identifier) {
+-            interrupted.compareAndSet(current, null)
+-        }
++        /** Installed directly, but the watch kept booting its previous build: not tried directly again. */
++        DidNotBoot,
+     }
+ 
+-    fun get(identifier: PebbleIdentifier): Interrupted? =
+-        interrupted.load()?.takeIf { it.identifier == identifier }
++    data class Pending(val install: FirmwareInstall, val reason: Reason)
++
++    private val pending = MutableStateFlow<Map<PebbleIdentifier, Pending>>(emptyMap())
++
++    fun record(identifier: PebbleIdentifier, install: FirmwareInstall, reason: Reason = Reason.Interrupted) =
++        pending.update { it + (identifier to Pending(install, reason)) }
++
++    fun clear(identifier: PebbleIdentifier) = pending.update { it - identifier }
++
++    fun get(identifier: PebbleIdentifier): Pending? = pending.value[identifier]
+ }
+ 
+ private data class ResumeOffsets(
+@@ -136,7 +167,8 @@ class RealFirmwareUpdater(
+     private val firmwareDownloader: FirmwareDownloader,
+     private val connectionCoroutineScope: ConnectionCoroutineScope,
+     private val firmwareUpdateManager: FirmwareUpdateManager,
+-    private val interruptedUpdates: InterruptedFirmwareUpdates,
++    private val pendingInstalls: PendingFirmwareInstalls,
++    private val lastStates: LastFirmwareUpdateStates,
+     private val watchConfig: WatchConfigFlow,
+ ) : FirmwareUpdater {
+     private val logger = Logger.withTag("FWUpdate-$identifier")
+@@ -158,7 +190,69 @@ class RealFirmwareUpdater(
+             else -> null
+         }
+         props = FwupProperties(watchPlatform, updateToSlot, supportsResume, runningFwVersion)
+-        maybeAutoResume(runningFwVersion)
++        connectionCoroutineScope.launch {
++            _firmwareUpdateState.collect {
++                if (it != FirmwareUpdateStatus.NotInProgress.Idle()) lastStates.update(identifier, it)
++            }
++        }
++        if (!continuePending(runningFwVersion)) maybeAutoResume(runningFwVersion)
++    }
++
++    /** Picks up an install that was waiting for this connection; false if it leaves room to auto-resume. */
++    private fun continuePending(runningFwVersion: FirmwareVersion): Boolean {
++        val pending = pendingInstalls.get(identifier)
++        when (pending?.reason) {
++            PendingFirmwareInstalls.Reason.ViaPrf -> {
++                pendingInstalls.clear(identifier)
++                if (runningFwVersion.isRecovery) {
++                    continueInPrf(pending.install)
++                } else {
++                    _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(
++                        IllegalStateException("The watch didn't reboot into recovery to install the update"),
++                        pending.install.trigger,
++                    )
++                }
++                return true
++            }
++            PendingFirmwareInstalls.Reason.AwaitingBoot -> {
++                val target = pending.install.update.version
++                if (!runningFwVersion.isRecovery && !runningFwVersion.isSameBuildAs(target)) {
++                    logger.w { "Watch didn't boot ${target.stringVersion}; won't install it directly again" }
++                    pendingInstalls.record(identifier, pending.install, PendingFirmwareInstalls.Reason.DidNotBoot)
++                } else {
++                    pendingInstalls.clear(identifier)
++                }
++            }
++            PendingFirmwareInstalls.Reason.Interrupted, PendingFirmwareInstalls.Reason.DidNotBoot, null -> Unit
++        }
++        return false
++    }
++
++    private fun routeFor(pbz: PbzFirmware, fwupProps: FwupProperties): InstallRoute? = try {
++        installRoute(pbz.manifests, fwupProps.runningFwVersion, fwupProps.updateToSlot) {
++            installsDirectly(fwupProps.runningFwVersion, it, pendingInstalls.get(identifier))
++        }
++    } catch (e: CancellationException) {
++        throw e
++    } catch (e: Exception) {
++        logger.w(e) { "Failed to read firmware bundle: ${e.message}" }
++        null
++    }
++
++    private fun continueInPrf(install: FirmwareInstall) {
++        connectionCoroutineScope.launch {
++            val fwupProps = props ?: return@launch
++            if (!tryStartUpdateMutex(install.update, install.trigger)) return@launch
++            val route = routeFor(PbzFirmware(install.path), fwupProps)
++            if (route !is InstallRoute.Direct) {
++                _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
++                    FirmwareUpdateErrorStarting.ErrorParsingPbz, install.trigger)
++                return@launch
++            }
++            logger.i { "Installing ${install.update.version.stringVersion} from PRF" }
++            pendingInstalls.record(identifier, install)
++            beginFirmwareUpdate(route.manifest, install, fwupProps)
++        }
+     }
+ 
+     /**
+@@ -168,11 +262,12 @@ class RealFirmwareUpdater(
+      */
+     private fun maybeAutoResume(runningFwVersion: FirmwareVersion) {
+         val fwupProps = props ?: return
+-        val interrupted = interruptedUpdates.get(identifier) ?: return
++        val interrupted = pendingInstalls.get(identifier)
++            ?.takeIf { it.reason == PendingFirmwareInstalls.Reason.Interrupted }?.install ?: return
+         if (!watchConfig.value.autoResumeFirmwareUpdate || !fwupProps.supportsResume) return
+         if (runningFwVersion >= interrupted.update.version) {
+             logger.d { "Not auto-resuming: watch already running ${runningFwVersion.stringVersion}" }
+-            interruptedUpdates.clear(identifier)
++            pendingInstalls.clear(identifier)
+             return
+         }
+         connectionCoroutineScope.launch {
+@@ -181,11 +276,11 @@ class RealFirmwareUpdater(
+                     (status.firmwareBytesWritten.get() > 0u || status.resourcesBytesWritten.get() > 0u)
+             if (!watchResumable) {
+                 logger.d { "Not auto-resuming: watch has no resumable update state" }
+-                interruptedUpdates.clear(identifier)
++                pendingInstalls.clear(identifier)
+                 return@launch
+             }
+             logger.i { "Auto-resuming interrupted firmware update to ${interrupted.update.version.stringVersion}" }
+-            startUpdate(interrupted.update, requireResume = true)
++            startUpdate(interrupted.update, interrupted.trigger, requireResume = true)
+         }
+     }
+ 
+@@ -193,10 +288,9 @@ class RealFirmwareUpdater(
+         val watchPlatform = fwupProps.watchPlatform
+         val firmware = manifest.manifest.firmware
+         val resources = manifest.manifest.resources
+-        val isRecoveryFirmware = firmware.type == "recovery"
+         when {
+-            firmware.type != "normal" && !isRecoveryFirmware ->
+-                throw FirmwareUpdateException.SafetyCheckFailed("Invalid firmware type: ${firmware.type}")
++            firmware.type != "normal" ->
++                throw FirmwareUpdateException.SafetyCheckFailed("Refusing firmware type: ${firmware.type}")
+ 
+             firmware.crc <= 0L ->
+                 throw FirmwareUpdateException.SafetyCheckFailed("Invalid firmware CRC: ${firmware.crc}")
+@@ -213,7 +307,7 @@ class RealFirmwareUpdater(
+             watchPlatform != firmware.hwRev ->
+                 throw FirmwareUpdateException.SafetyCheckFailed("Firmware board does not match watch board: ${firmware.hwRev} != $watchPlatform")
+ 
+-            fwupProps.updateToSlot != null && fwupProps.updateToSlot != firmware.slot && !isRecoveryFirmware ->
++            fwupProps.updateToSlot != null && fwupProps.updateToSlot != firmware.slot ->
+                 throw FirmwareUpdateException.SafetyCheckFailed("Firmware slot (${firmware.slot}) does not match watch slot: (${fwupProps.updateToSlot})")
+         }
+         checkCrc("Firmware", manifest.getFirmware(), firmware.size, firmware.crc)
+@@ -232,8 +326,9 @@ class RealFirmwareUpdater(
+     private suspend fun sendFirmwareParts(
+         manifest: PbzManifestWrapper,
+         resume: ResumeOffsets,
+-        update: FirmwareUpdateCheckResult.FoundUpdate,
++        install: FirmwareInstall,
+     ) {
++        val (update, _, trigger) = install
+         var totalSent = resume.total
+         val firmware = manifest.manifest.firmware
+         val resources = manifest.manifest.resources
+@@ -245,7 +340,7 @@ class RealFirmwareUpdater(
+                     is PutBytesSession.SessionState.Open -> {
+                         logger.d { "PutBytes session opened for firmware" }
+                         _firmwareUpdateState.value =
+-                            FirmwareUpdateStatus.InProgress(update, progessFlow)
++                            FirmwareUpdateStatus.InProgress(update, progessFlow, trigger)
+                     }
+ 
+                     is PutBytesSession.SessionState.Sending -> {
+@@ -316,120 +411,132 @@ class RealFirmwareUpdater(
+         resourcesCookie?.let { putBytesSession.sendInstall(it) }
+     }
+ 
+-    private suspend fun tryStartUpdateMutex(update: FirmwareUpdateCheckResult.FoundUpdate): Boolean {
++    private suspend fun tryStartUpdateMutex(
++        update: FirmwareUpdateCheckResult.FoundUpdate,
++        trigger: FirmwareUpdateTrigger,
++    ): Boolean {
+         startMutex.withLock {
+             if (_firmwareUpdateState.value !is FirmwareUpdateStatus.NotInProgress) {
+                 logger.w { "Firmware update already in progress!" }
+                 return false
+             }
+-            _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingToStart(update)
++            _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingToStart(update, trigger)
+             return true
+         }
+     }
+ 
+-    override fun sideloadFirmware(path: Path) {
++    override fun sideloadFirmware(path: Path, trigger: FirmwareUpdateTrigger) {
+         connectionCoroutineScope.launch {
+             val fwupProps = props
+             if (fwupProps == null) {
+                 throw FirmwareUpdateException.SafetyCheckFailed("FirmwareUpdater not initialized")
+             }
+-            val pbz = PbzFirmware(path)
+-            val manifest = try {
+-                 pbz.findManifestFor(fwupProps.updateToSlot)
+-            } catch (e: CancellationException) {
+-                throw e
+-            } catch (e: Exception) {
+-                logger.w(e) { "Failed to find manifest for slot ${fwupProps.updateToSlot}" }
+-                _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-                    FirmwareUpdateErrorStarting.ErrorParsingPbz)
+-                return@launch
+-            }
+-            val updateToVersion = manifest.manifest.asFirmwareVersion()
++            val route = routeFor(PbzFirmware(path), fwupProps)
++            val updateToVersion = route?.manifest?.manifest?.asFirmwareVersion()
+             if (updateToVersion == null) {
+-                logger.w { "Failed to parse firmware version to sideload from $manifest" }
++                logger.w { "No firmware this watch can install in $path" }
+                 _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-                    FirmwareUpdateErrorStarting.ErrorParsingPbz)
++                    FirmwareUpdateErrorStarting.ErrorParsingPbz, trigger)
+                 return@launch
+             }
+             val update = FirmwareUpdateCheckResult.FoundUpdate(
+                 version = updateToVersion,
+                 url = "",
+                 notes = "Sideloaded",
+-                canDowngrade = true,
++                installsDirectly = route is InstallRoute.Direct,
+             )
+             logger.d { "sideloadFirmware path: $path" }
+-            if (!tryStartUpdateMutex(update)) {
++            if (!tryStartUpdateMutex(update, trigger)) {
+                 return@launch
+             }
+-            if (needsPrfToDowngrade(update, fwupProps.runningFwVersion)) {
+-                rebootIntoPrfForDowngrade(update)
+-                return@launch
+-            }
+-            beginFirmwareUpdate(pbz, update, fwupProps)
++            install(route, FirmwareInstall(update, path, trigger), fwupProps)
+         }
+     }
+ 
+-    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate) {
+-        startUpdate(update, requireResume = false)
++    override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate, trigger: FirmwareUpdateTrigger) {
++        startUpdate(update, trigger, requireResume = false)
+     }
+ 
+-    private fun startUpdate(update: FirmwareUpdateCheckResult.FoundUpdate, requireResume: Boolean) {
++    private fun startUpdate(
++        update: FirmwareUpdateCheckResult.FoundUpdate,
++        trigger: FirmwareUpdateTrigger,
++        requireResume: Boolean,
++    ) {
+         connectionCoroutineScope.launch {
+             logger.d { "updateFirmware: $update" }
+             val fwupProps = props
+             if (fwupProps == null) {
+                 throw FirmwareUpdateException.SafetyCheckFailed("FirmwareUpdater not initialized")
+             }
+-            if (!tryStartUpdateMutex(update)) {
+-                return@launch
+-            }
+-            if (needsPrfToDowngrade(update, fwupProps.runningFwVersion)) {
+-                rebootIntoPrfForDowngrade(update)
++            if (!tryStartUpdateMutex(update, trigger)) {
+                 return@launch
+             }
+-            val pbz = reusableDownloadedPbz(update) ?: run {
++            val path = reusableDownloadedPbz(update) ?: run {
+                 val path = firmwareDownloader.downloadFirmware(update.url, "pbz")
+                 if (path == null) {
+                     _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-                        FirmwareUpdateErrorStarting.ErrorDownloading)
++                        FirmwareUpdateErrorStarting.ErrorDownloading, trigger)
+                     return@launch
+                 }
+-                val pbz = try {
+-                    PbzFirmware(path).apply { manifests }
++                try {
++                    PbzFirmware(path).manifests
+                 } catch (e: CancellationException) {
+                     throw e
+                 } catch (e: Exception) {
+                     logger.w(e) { "Failed to parse firmware: ${e.message}" }
+                     _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-                        FirmwareUpdateErrorStarting.ErrorParsingPbz)
++                        FirmwareUpdateErrorStarting.ErrorParsingPbz, trigger)
+                     return@launch
+                 }
+                 // Remember the attempt (only once the file is downloaded and parseable, so a
+                 // failed download doesn't trigger a retry on the next connection). Cleared when
+                 // the update completes; anything interrupting it can auto-resume on reconnect.
+-                interruptedUpdates.record(identifier, update, path)
+-                pbz
++                pendingInstalls.record(identifier, FirmwareInstall(update, path, trigger))
++                path
+             }
+-            beginFirmwareUpdate(pbz, update, fwupProps, requireResume)
++            val route = routeFor(PbzFirmware(path), fwupProps)
++            if (route == null) {
++                _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
++                    FirmwareUpdateErrorStarting.ErrorParsingPbz, trigger)
++                return@launch
++            }
++            if (requireResume && route !is InstallRoute.Direct) {
++                logger.i { "Not auto-resuming: the update now needs PRF" }
++                pendingInstalls.clear(identifier)
++                _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle()
++                return@launch
++            }
++            install(route, FirmwareInstall(update, path, trigger), fwupProps, requireResume)
+         }
+     }
+ 
++    private suspend fun install(
++        route: InstallRoute,
++        install: FirmwareInstall,
++        fwupProps: FwupProperties,
++        requireResume: Boolean = false,
++    ) = when (route) {
++        is InstallRoute.Direct -> beginFirmwareUpdate(route.manifest, install, fwupProps, requireResume)
++        is InstallRoute.ViaPrf -> rebootIntoPrfToInstall(install)
++    }
++
+     /**
+-     * The pbz from an interrupted attempt at the same update, if it's still on disk and really
+-     * contains the expected version - so a resume doesn't re-download it.
++     * The pbz from an earlier attempt at the same build, if it's still on disk and really contains
++     * the expected version - so a resume or retry doesn't re-download it.
+      */
+-    private fun reusableDownloadedPbz(update: FirmwareUpdateCheckResult.FoundUpdate): PbzFirmware? {
+-        val recorded = interruptedUpdates.get(identifier)?.takeIf { it.update == update } ?: return null
++    private fun reusableDownloadedPbz(update: FirmwareUpdateCheckResult.FoundUpdate): Path? {
++        // By build: each update check returns a newly signed URL for the same update.
++        val recorded = pendingInstalls.get(identifier)?.install
++            ?.takeIf { it.update.version.isSameBuildAs(update.version) } ?: return null
+         return try {
+-            val pbz = PbzFirmware(recorded.path)
+-            val versions = pbz.manifests.map { it.manifest.asFirmwareVersion() }
++            val versions = PbzFirmware(recorded.path).manifests.map { it.manifest.asFirmwareVersion() }
+             // Not equals(): the update-check version has a placeholder timestamp
+             if (versions.isEmpty() || versions.any { it == null || !it.sameVersionNumberAs(update.version) }) {
+                 logger.w { "Previously-downloaded pbz isn't ${update.version.stringVersion} (contains ${versions.map { it?.stringVersion }}); re-downloading" }
+                 return null
+             }
+             logger.d { "Reusing already-downloaded pbz: ${recorded.path}" }
+-            pbz
++            recorded.path
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Exception) {
+@@ -438,11 +545,11 @@ class RealFirmwareUpdater(
+         }
+     }
+ 
+-    /** Nothing is transferred: the update is installed from the normal PRF flow after reconnect. */
+-    private fun rebootIntoPrfForDowngrade(update: FirmwareUpdateCheckResult.FoundUpdate) {
+-        logger.i { "Downgrade to ${update.version.stringVersion}: rebooting watch into PRF" }
+-        interruptedUpdates.clear(identifier)
+-        _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingForReboot(update)
++    /** Nothing is transferred yet: [continueInPrf] installs it once the watch reconnects in PRF. */
++    private fun rebootIntoPrfToInstall(install: FirmwareInstall) {
++        logger.i { "Installing ${install.update.version.stringVersion} from PRF: rebooting watch into PRF" }
++        pendingInstalls.record(identifier, install, PendingFirmwareInstalls.Reason.ViaPrf)
++        _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingForReboot(install.update, install.trigger, viaPrf = true)
+         systemService.resetIntoPrf()
+     }
+ 
+@@ -453,14 +560,14 @@ class RealFirmwareUpdater(
+     private val startMutex = Mutex()
+ 
+     private suspend fun beginFirmwareUpdate(
+-        pbzFw: PbzFirmware,
+-        update: FirmwareUpdateCheckResult.FoundUpdate,
++        manifest: PbzManifestWrapper,
++        install: FirmwareInstall,
+         fwupProps: FwupProperties,
+         requireResume: Boolean = false,
+     ) {
+         logger.d { "beginFirmwareUpdate" }
++        val (update, _, trigger) = install
+         try {
+-            val manifest = pbzFw.findManifestFor(fwupProps.updateToSlot)
+             val totalBytes = manifest.manifest.firmware.size + (manifest.manifest.resources?.size ?: 0)
+             logger.d { "Loading firmware for slot ${fwupProps.updateToSlot}" }
+             require(totalBytes > 0) { "Firmware size is 0" }
+@@ -472,7 +579,7 @@ class RealFirmwareUpdater(
+             }
+             if (requireResume && resume.total == 0u) {
+                 logger.i { "Not auto-resuming: watch state doesn't match this update" }
+-                interruptedUpdates.clear(identifier)
++                pendingInstalls.clear(identifier)
+                 _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle()
+                 return
+             }
+@@ -483,31 +590,36 @@ class RealFirmwareUpdater(
+             if (result != SystemMessage.FirmwareUpdateStartStatus.Started) {
+                 error("Failed to start firmware update: $result")
+             }
+-            sendFirmwareParts(manifest, resume, update)
++            sendFirmwareParts(manifest, resume, install)
+             logger.d { "Firmware update completed, waiting for reboot" }
+-            interruptedUpdates.clear(identifier)
+-            _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingForReboot(update)
++            val running = fwupProps.runningFwVersion
++            if (running.isDualSlot && !running.isRecovery) {
++                pendingInstalls.record(identifier, install, PendingFirmwareInstalls.Reason.AwaitingBoot)
++            } else {
++                pendingInstalls.clear(identifier)
++            }
++            _firmwareUpdateState.value = FirmwareUpdateStatus.WaitingForReboot(update, trigger)
+             systemService.sendFirmwareUpdateComplete()
+             return
+         } catch (e: IllegalArgumentException) {
+             logger.e(e) { "Firmware update failed: ${e.message}" }
+-           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e)
++           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, trigger)
+         } catch (e: PutBytesService.PutBytesException) {
+             logger.e(e) { "Firmware update failed: ${e.message}" }
+-           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e)
++           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, trigger)
+         } catch (e: FirmwareUpdateException) {
+             logger.e(e) { "Firmware update failed: ${e.message}" }
+-           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e)
++           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, trigger)
+         } catch (e: CancellationException) {
+            _firmwareUpdateState.value =
+-              FirmwareUpdateStatus.NotInProgress.ErrorStarting(FirmwareUpdateErrorStarting.ErrorDownloading)
++              FirmwareUpdateStatus.NotInProgress.ErrorStarting(FirmwareUpdateErrorStarting.ErrorDownloading, trigger)
+            throw e
+         } catch (e: IllegalStateException) {
+             logger.e(e) { "Firmware update failed: ${e.message}" }
+-           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e)
++           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, trigger)
+         } catch (e: Exception) {
+             logger.e(e) { "Firmware update failed (unknown): ${e.message}" }
+-           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e)
++           _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, trigger)
+         }
+     }
+ 
+@@ -553,7 +665,6 @@ class RealFirmwareUpdater(
+             size = firmware.size.toUInt(),
+             type = when (firmware.type) {
+                 "normal" -> ObjectType.FIRMWARE
+-                "recovery" -> ObjectType.RECOVERY
+                 else -> error("Unknown firmware type: ${firmware.type}")
+             },
+             bank = 0u,
+@@ -616,22 +727,6 @@ internal fun validatedResumeOffset(
+ private fun FirmwareVersion.sameVersionNumberAs(other: FirmwareVersion): Boolean =
+     major == other.major && minor == other.minor && patch == other.patch
+ 
+-/** Ignores the timestamp, which is a placeholder on versions that came from an update check. */
+-private fun FirmwareVersion.lowerVersionNumberThan(other: FirmwareVersion): Boolean =
+-    compareValuesBy(this, other, { it.major }, { it.minor }, { it.patch }) < 0
+-
+-/**
+- * Dual-slot firmware refuses to install a version lower than the one running; PRF doesn't. This
+- * trick is only for the normal slot: a recovery image writes the recovery slot, which the watch
+- * only permits from normal firmware, so rebooting into PRF to install it can never succeed.
+- */
+-internal fun needsPrfToDowngrade(
+-    update: FirmwareUpdateCheckResult.FoundUpdate,
+-    running: FirmwareVersion,
+-): Boolean = update.canDowngrade && running.isDualSlot && !running.isRecovery &&
+-        !update.version.isRecovery &&
+-        update.version.lowerVersionNumberThan(running)
+-
+ fun PbzManifest.asFirmwareVersion(): FirmwareVersion? {
+     val versionTag = firmware.versionTag
+     if (versionTag == null) {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/LastFirmwareUpdateStates.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/LastFirmwareUpdateStates.kt
+new file mode 100644
+index 000000000..3a50d4743
+--- /dev/null
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/LastFirmwareUpdateStates.kt
+@@ -0,0 +1,25 @@
++package io.rebble.libpebblecommon.connection.endpointmanager
++
++import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater.FirmwareUpdateStatus
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.flow.update
++
++/**
++ * Each watch's latest firmware update state, kept across reconnections: one that goes through
++ * recovery finishes on a later connection than the one it started on.
++ */
++class LastFirmwareUpdateStates {
++    private val states = MutableStateFlow<Map<PebbleIdentifier, FirmwareUpdateStatus>>(emptyMap())
++
++    fun state(identifier: PebbleIdentifier): Flow<FirmwareUpdateStatus?> =
++        states.map { it[identifier] }.distinctUntilChanged()
++
++    fun clear(identifier: PebbleIdentifier) = states.update { it - identifier }
++
++    internal fun update(identifier: PebbleIdentifier, state: FirmwareUpdateStatus) =
++        states.update { it + (identifier to state) }
++}
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
+index fe53088c9..c3aa71b2b 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/database/entity/WatchPrefEntity.kt
+@@ -66,8 +66,11 @@ data class WatchPrefItem(
+         }
+         val type = WatchPref.from(id)
+         if (type == null) {
+-            logger.w { "Don't know how to encode watch pref key: $id" }
+-            return null
++            // Settings the firmware knows and this app does not: bytes as hex, set by the remote link.
++            return rawPrefBytes(value) ?: run {
++                logger.w { "Don't know how to encode watch pref key: $id" }
++                null
++            }
+         }
+         logger.v { "trying to insert watch pref to watch blobdb: $id / $value" }
+         val bytes = try {
+@@ -865,13 +868,25 @@ enum class ColorWatchPref(
+ 
+ private val logger = Logger.withTag("WatchPrefItem")
+ 
++const val RAW_PREF_PREFIX = "hex:"
++
++fun rawPrefBytes(value: String): UByteArray? = value.takeIf { it.startsWith(RAW_PREF_PREFIX) }
++    ?.removePrefix(RAW_PREF_PREFIX)
++    ?.takeIf { it.isNotEmpty() && it.length % 2 == 0 }
++    ?.chunked(2)
++    ?.map { it.toUByteOrNull(16) ?: return null }
++    ?.toUByteArray()
++
+ fun DbWrite.asWatchPrefItem(params: ValueParams): WatchPrefItem? {
+     try {
+         val id = key.asByteArray().decodeToString().trimEnd('\u0000')
+         val type = WatchPref.from(id)
+         if (type == null) {
+-            logger.w("Unknown watch pref type from blobdb: $id")
+-            return null
++            return WatchPrefItem(
++                id = id,
++                value = RAW_PREF_PREFIX + value.joinToString("") { it.toString(16).padStart(2, '0') },
++                timestamp = Instant.fromEpochSeconds(timestamp.toLong()).asMillisecond(),
++            )
+         }
+         val strValue = try {
+             when (type.type) {
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+index a2b1136b5..3552c0026 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+@@ -84,7 +84,8 @@ import io.rebble.libpebblecommon.connection.endpointmanager.CompanionAppLifecycl
+ import io.rebble.libpebblecommon.connection.endpointmanager.DebugPebbleProtocolSender
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstaller
+-import io.rebble.libpebblecommon.connection.endpointmanager.InterruptedFirmwareUpdates
++import io.rebble.libpebblecommon.connection.endpointmanager.LastFirmwareUpdateStates
++import io.rebble.libpebblecommon.connection.endpointmanager.PendingFirmwareInstalls
+ import io.rebble.libpebblecommon.connection.endpointmanager.RealFirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.RealLanguagePackInstaller
+ import io.rebble.libpebblecommon.connection.endpointmanager.audio.VoiceSessionManager
+@@ -441,6 +442,7 @@ fun initKoin(
+                 single {
+                     DevConnectionCloudpebbleProxy(
+                         libPebble = get(),
++                        lastStates = get(),
+                         url = "wss://cloudpebble-proxy.repebble.com/device-v2",
+                         protocolVersion = CloudpebbleProxyProtocolVersion.V2,
+                         scope = get(),
+@@ -456,7 +458,8 @@ fun initKoin(
+                 singleOf(::PhoneCalendarSyncer)
+                 singleOf(::MissedCallSyncer)
+                 singleOf(::FirmwareDownloader)
+-                singleOf(::InterruptedFirmwareUpdates)
++                singleOf(::PendingFirmwareInstalls)
++                singleOf(::LastFirmwareUpdateStates)
+                 singleOf(::JsTokenUtil)
+                 singleOf(::Datalogging)
+                 singleOf(::Health)
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+index 63136fda7..83991425f 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+@@ -9,6 +9,15 @@ import io.rebble.libpebblecommon.util.Endian
+ 
+ private val logger = Logger.withTag("HealthDataParser")
+ 
++/** Minute records from here on carry SpO2 percent and quality. */
++private val VERSION_FW_SPO2: UShort = 14u
++
++data class Spo2Sample(val timestamp: Long, val percent: Int, val quality: Int)
++
++/** Set by the remote link, which stores the samples: no column here, so the schema stays upstream's. */
++@kotlin.concurrent.Volatile
++var spo2Sink: ((Spo2Sample) -> Unit)? = null
++
+ /**
+  * Parses step/movement data from the watch's health payload.
+  *
+@@ -106,6 +115,12 @@ fun parseStepsData(payload: ByteArray, itemSize: UShort): List<HealthDataEntity>
+                 heartRateZone = buffer.getUByte().toInt()
+             }
+ 
++            if (version >= VERSION_FW_SPO2 && sampleSize - (buffer.readPosition - sampleStart) >= 2) {
++                val percent = buffer.getUByte().toInt()
++                val quality = buffer.getUByte().toInt()
++                if (percent > 0) spo2Sink?.invoke(Spo2Sample(currentTimestamp.toLong(), percent, quality))
++            }
++
+             // Newer versions append fields to each sample
+             val unread = sampleSize - (buffer.readPosition - sampleStart)
+             if (unread > 0) buffer.getBytes(unread)
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/web/FirmwareUpdateManager.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/web/FirmwareUpdateManager.kt
+index c861e9983..fac7ef589 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/web/FirmwareUpdateManager.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/web/FirmwareUpdateManager.kt
+@@ -1,8 +1,12 @@
+ package io.rebble.libpebblecommon.web
+ 
+ import co.touchlab.kermit.Logger
++import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+ import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckState
++import io.rebble.libpebblecommon.connection.PebbleIdentifier
+ import io.rebble.libpebblecommon.connection.WebServices
++import io.rebble.libpebblecommon.connection.endpointmanager.PendingFirmwareInstalls
++import io.rebble.libpebblecommon.connection.endpointmanager.installsDirectly
+ import io.rebble.libpebblecommon.di.ConnectionCoroutineScope
+ import io.rebble.libpebblecommon.services.WatchInfo
+ import kotlinx.coroutines.delay
+@@ -23,6 +27,8 @@ interface FirmwareUpdateManager {
+ class RealFirmwareUpdateManager(
+     private val webServices: WebServices,
+     private val connectionCoroutineScope: ConnectionCoroutineScope,
++    private val identifier: PebbleIdentifier,
++    private val pendingInstalls: PendingFirmwareInstalls,
+ ) : FirmwareUpdateManager {
+     private val _availableUpdates = MutableStateFlow<FirmwareUpdateCheckState>(
+         FirmwareUpdateCheckState(checkingForUpdates = false, result = null)
+@@ -61,7 +67,12 @@ class RealFirmwareUpdateManager(
+         }
+         logger.d { "doUpdateCheck" }
+         _availableUpdates.value = _availableUpdates.value.copy(checkingForUpdates = true)
+-        val firmwareUpdateAvailable = webServices.checkForFirmwareUpdate(watch, force)
++        val firmwareUpdateAvailable = when (val result = webServices.checkForFirmwareUpdate(watch, force)) {
++            is FirmwareUpdateCheckResult.FoundUpdate -> result.copy(
++                installsDirectly = installsDirectly(watch.runningFwVersion, result.version, pendingInstalls.get(identifier)),
++            )
++            else -> result
++        }
+         logger.d { "firmwareUpdateAvailable = $firmwareUpdateAvailable" }
+         _availableUpdates.value = FirmwareUpdateCheckState(checkingForUpdates = false, result = firmwareUpdateAvailable)
+     }
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrderTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrderTest.kt
+new file mode 100644
+index 000000000..2ef4affcd
+--- /dev/null
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareBootOrderTest.kt
+@@ -0,0 +1,143 @@
++package io.rebble.libpebblecommon.connection.endpointmanager
++
++import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
++import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform
++import io.rebble.libpebblecommon.metadata.pbz.manifest.PbzManifest
++import io.rebble.libpebblecommon.metadata.pbz.manifest.PbzManifestFirmware
++import io.rebble.libpebblecommon.metadata.pbz.manifest.PbzManifestWrapper
++import io.rebble.libpebblecommon.services.FirmwareVersion
++import kotlinx.io.files.Path
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertIs
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++import kotlin.time.Instant
++
++class FirmwareBootOrderTest {
++    private fun version(tag: String, isDualSlot: Boolean = true, isRecovery: Boolean = false) =
++        FirmwareVersion.from(
++            tag = tag,
++            isRecovery = isRecovery,
++            gitHash = "",
++            timestamp = Instant.fromEpochSeconds(1_792_000_000),
++            isDualSlot = isDualSlot,
++            isSlot0 = true,
++        )!!
++
++    private fun manifest(tag: String, slot: Int?, type: String = "normal") = PbzManifestWrapper(
++        manifest = PbzManifest(
++            manifestVersion = 2,
++            generatedAt = 0,
++            firmware = PbzManifestFirmware(
++                name = "pebbleos.bin",
++                type = type,
++                timestamp = 1_792_000_000_000,
++                commit = "",
++                hwRev = WatchHardwarePlatform.UNKNOWN,
++                size = 1,
++                crc = 1,
++                versionTag = tag,
++                slot = slot,
++            ),
++            type = "firmware",
++        ),
++        zipPath = Path("unused.pbz"),
++        manifestPath = Path(""),
++    )
++
++    private val release = version("v4.45.0")
++    private val nightly = version("v4.45.0-11-g7bf58aca1")
++
++    /** A dual-slot bundle of [tag], for a watch running [running] that updates slot 0. */
++    private fun routeDualSlot(running: FirmwareVersion, tag: String) = installRoute(
++        listOf(manifest(tag, slot = 0), manifest(tag, slot = 1)), running, updateToSlot = 0,
++    ) { bootsAfterDirectInstall(running, it) }
++
++    @Test
++    fun releasesBootInVersionOrder() {
++        assertTrue(bootsAfterDirectInstall(release, version("v4.46.0")))
++        assertTrue(bootsAfterDirectInstall(version("v4.45.0-beta2"), release))
++        assertFalse(bootsAfterDirectInstall(release, version("v4.44.9")))
++    }
++
++    @Test
++    fun devBuildsOutrankReleases() {
++        assertTrue(bootsAfterDirectInstall(release, nightly))
++        assertFalse(bootsAfterDirectInstall(nightly, version("v4.46.0")))
++        assertFalse(bootsAfterDirectInstall(version("v4.45.0-dirty"), version("v4.46.0")))
++    }
++
++    @Test
++    fun devBuildsAreAssumedNewer() {
++        assertTrue(bootsAfterDirectInstall(nightly, version("v4.45.0-12-gabc1234")))
++        assertTrue(bootsAfterDirectInstall(version("v4.45.0-3-gdef5678-dirty"), nightly))
++    }
++
++    @Test
++    fun aBuildThatBootsInstallsIntoTheOtherSlot() {
++        val route = routeDualSlot(release, "v4.46.0")
++        assertIs<InstallRoute.Direct>(route)
++        assertEquals(0, route.manifest.manifest.firmware.slot)
++    }
++
++    @Test
++    fun aBuildThatWouldNotBootGoesThroughRecoveryWithSlot0() {
++        for ((running, tag) in listOf(release to "v4.44.9", nightly to "v4.46.0")) {
++            val route = routeDualSlot(running, tag)
++            assertIs<InstallRoute.ViaPrf>(route)
++            assertEquals(0, route.manifest.manifest.firmware.slot)
++        }
++    }
++
++    @Test
++    fun aBuildOnlyForTheRunningSlotGoesThroughRecovery() {
++        val route = installRoute(listOf(manifest("v4.46.0", slot = 0)), release, updateToSlot = 1) { true }
++        assertIs<InstallRoute.ViaPrf>(route)
++    }
++
++    @Test
++    fun aBuildOnlyForSlot1ThatCantGoDirectHasNoRoute() {
++        assertNull(installRoute(listOf(manifest("v4.44.9", slot = 1)), release, updateToSlot = 1) { false })
++    }
++
++    @Test
++    fun recoveryInstallsTheSlot0BuildDirectly() {
++        val prf = version("v4.9.142", isRecovery = true)
++        val route = installRoute(
++            listOf(manifest("v4.46.0", slot = 0), manifest("v4.46.0", slot = 1)), prf, updateToSlot = null,
++        ) { false }
++        assertIs<InstallRoute.Direct>(route)
++        assertEquals(0, route.manifest.manifest.firmware.slot)
++        assertNull(installRoute(listOf(manifest("v4.46.0", slot = 1)), prf, updateToSlot = null) { false })
++    }
++
++    @Test
++    fun singleSlotWatchesInstallDirectlyAndRecoveryImagesNever() {
++        val singleSlot = version("v4.45.0", isDualSlot = false)
++        assertIs<InstallRoute.Direct>(installRoute(listOf(manifest("v4.44.0", slot = null)), singleSlot, null) { false })
++        for (running in listOf(release, singleSlot, version("v4.9.142", isRecovery = true))) {
++            assertNull(installRoute(listOf(manifest("v4.9.150", slot = null, type = "recovery")), running, 1) { true })
++        }
++        assertNull(
++            installRoute(listOf(manifest("v4.46.0", slot = 0), manifest("v4.9.150", slot = 1, type = "recovery")), release, 0) { true }
++        )
++    }
++
++    @Test
++    fun aDirectInstallTheWatchDidNotBootIsNotRetriedDirectly() {
++        val newer = version("v4.45.0-12-gabc1234")
++        val install = FirmwareInstall(
++            FirmwareUpdateCheckResult.FoundUpdate(newer, url = "", notes = "", installsDirectly = true),
++            Path("update.pbz"),
++            FirmwareUpdateTrigger.AutoUpdate,
++        )
++        val awaiting = PendingFirmwareInstalls.Pending(install, PendingFirmwareInstalls.Reason.AwaitingBoot)
++        val didNotBoot = PendingFirmwareInstalls.Pending(install, PendingFirmwareInstalls.Reason.DidNotBoot)
++        assertTrue(installsDirectly(nightly, newer, awaiting))
++        assertFalse(installsDirectly(nightly, newer, didNotBoot))
++        assertFalse(installsDirectly(nightly, version("4.45.0-12-gabc1234"), didNotBoot))
++        assertTrue(installsDirectly(nightly, version("v4.45.0-13-g1234567"), didNotBoot))
++    }
++}
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareDowngradeTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareDowngradeTest.kt
+deleted file mode 100644
+index fb7b959ec..000000000
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareDowngradeTest.kt
++++ /dev/null
+@@ -1,87 +0,0 @@
+-package io.rebble.libpebblecommon.connection.endpointmanager
+-
+-import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+-import io.rebble.libpebblecommon.services.FirmwareVersion
+-import kotlin.test.Test
+-import kotlin.test.assertFalse
+-import kotlin.test.assertTrue
+-import kotlin.time.Instant
+-
+-class FirmwareDowngradeTest {
+-    private fun version(
+-        tag: String,
+-        isDualSlot: Boolean = true,
+-        isRecovery: Boolean = false,
+-        timestamp: Instant = Instant.DISTANT_PAST,
+-    ) = FirmwareVersion.from(
+-        tag = tag,
+-        isRecovery = isRecovery,
+-        gitHash = "",
+-        timestamp = timestamp,
+-        isDualSlot = isDualSlot,
+-        isSlot0 = true,
+-    )!!
+-
+-    private fun update(tag: String, canDowngrade: Boolean = true, isRecovery: Boolean = false) =
+-        FirmwareUpdateCheckResult.FoundUpdate(
+-            version = version(tag, isRecovery = isRecovery),
+-            url = "",
+-            notes = "",
+-            canDowngrade = canDowngrade,
+-        )
+-
+-    @Test
+-    fun dualSlotDowngradeNeedsPrf() {
+-        assertTrue(needsPrfToDowngrade(update("v4.30.1"), version("v4.31.1")))
+-    }
+-
+-    @Test
+-    fun downgradeNotAllowedDoesNot() {
+-        assertFalse(
+-            needsPrfToDowngrade(update("v4.30.1", canDowngrade = false), version("v4.31.1"))
+-        )
+-    }
+-
+-    @Test
+-    fun singleSlotDoesNot() {
+-        assertFalse(
+-            needsPrfToDowngrade(update("v4.30.1"), version("v4.31.1", isDualSlot = false))
+-        )
+-    }
+-
+-    @Test
+-    fun alreadyInRecoveryDoesNot() {
+-        assertFalse(needsPrfToDowngrade(update("v4.30.1"), version("v4.31.1", isRecovery = true)))
+-    }
+-
+-    /** A recovery image writes the recovery slot, which is only writable from normal firmware. */
+-    @Test
+-    fun recoveryImageDowngradeDoesNot() {
+-        assertFalse(
+-            needsPrfToDowngrade(update("v4.30.1", isRecovery = true), version("v4.31.1"))
+-        )
+-    }
+-
+-    /** A server claiming a downgrade that isn't one must not push a healthy watch into recovery. */
+-    @Test
+-    fun upgradeAndSameVersionDoNot() {
+-        assertFalse(needsPrfToDowngrade(update("v4.31.1"), version("v4.30.1")))
+-        assertFalse(needsPrfToDowngrade(update("v4.31.1"), version("v4.31.1")))
+-    }
+-
+-    /** Update-check versions carry a placeholder timestamp, so only the numbers may be compared. */
+-    @Test
+-    fun timestampIsIgnored() {
+-        assertFalse(
+-            needsPrfToDowngrade(
+-                update("v4.31.1"),
+-                version("v4.31.1", timestamp = Instant.fromEpochSeconds(1_700_000_000)),
+-            )
+-        )
+-    }
+-
+-    @Test
+-    fun dirtyBuildComparesOnVersionNumber() {
+-        assertTrue(needsPrfToDowngrade(update("v4.30.1"), version("v4.31.0-4-gecada632b-dirty")))
+-    }
+-}
+diff --git a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.ios.kt b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.ios.kt
+index eeb704cee..d3da40e24 100644
+--- a/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.ios.kt
++++ b/libpebble3/src/iosMain/kotlin/io/rebble/libpebblecommon/connection/devconnection/DevConnectionTransport.ios.kt
+@@ -7,11 +7,11 @@ import platform.Foundation.NSURL
+ import platform.Foundation.NSUUID
+ import platform.Foundation.NSUserDomainMask
+ 
+-internal actual fun getTempPbwPath(): Path {
++internal actual fun getTempPath(extension: String): Path {
+     val cacheURL = NSFileManager.defaultManager
+         .URLsForDirectory(NSCachesDirectory, NSUserDomainMask)
+         .firstOrNull() as NSURL
+     val cacheDir = cacheURL.path!!
+     val uuid = NSUUID.UUID().UUIDString
+-    return Path(cacheDir, "devconn-$uuid.pbw")
++    return Path(cacheDir, "devconn-$uuid.$extension")
+ }
+\ No newline at end of file
+diff --git a/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/WatchManagerTest.kt b/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/WatchManagerTest.kt
+index 06669b295..27bbabb62 100644
+--- a/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/WatchManagerTest.kt
++++ b/libpebble3/src/jvmTest/kotlin/io/rebble/libpebblecommon/connection/WatchManagerTest.kt
+@@ -7,6 +7,7 @@ import io.rebble.libpebblecommon.connection.bt.BluetoothState
+ import io.rebble.libpebblecommon.connection.bt.BluetoothStateProvider
+ import io.rebble.libpebblecommon.connection.bt.ble.BlePlatformConfig
+ import io.rebble.libpebblecommon.connection.bt.ble.pebble.BatteryWatcher
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstaller
+@@ -172,9 +173,9 @@ class WatchManagerTest {
+         ) {
+         }
+ 
+-        override fun sideloadFirmware(path: Path) {}
++        override fun sideloadFirmware(path: Path, trigger: FirmwareUpdateTrigger) {}
+ 
+-        override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate) {}
++        override fun updateFirmware(update: FirmwareUpdateCheckResult.FoundUpdate, trigger: FirmwareUpdateTrigger) {}
+ 
+         override fun checkforFirmwareUpdate(force: Boolean) {}
+     }
+diff --git a/pebble/src/androidHostTest/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstallerTest.kt b/pebble/src/androidHostTest/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstallerTest.kt
+index 52a3b8e9c..f5eada9f8 100644
+--- a/pebble/src/androidHostTest/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstallerTest.kt
++++ b/pebble/src/androidHostTest/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstallerTest.kt
+@@ -13,6 +13,7 @@ import io.ktor.utils.io.ByteReadChannel
+ import io.ktor.utils.io.writeFully
+ import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateErrorStarting
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater.FirmwareUpdateStatus
+ import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform
+ import io.rebble.libpebblecommon.util.Crc32Calculator
+@@ -176,6 +177,7 @@ class VerifiedFirmwareInstallerTest {
+         version = testFwVersion(tag),
+         url = url,
+         notes = "",
++        installsDirectly = true,
+     )
+ 
+     private suspend fun record(pbz: ByteArray, tag: String = "v4.31.1", sha256: String = sha256Hex(pbz), size: Long? = pbz.size.toLong()) {
+@@ -190,7 +192,7 @@ class VerifiedFirmwareInstallerTest {
+ 
+     private fun handoffSucceeds() {
+         onSideload = {
+-            watchStates.value = FirmwareUpdateStatus.WaitingForReboot(update())
++            watchStates.value = FirmwareUpdateStatus.WaitingForReboot(update(), FirmwareUpdateTrigger.Ui)
+         }
+     }
+ 
+@@ -238,7 +240,7 @@ class VerifiedFirmwareInstallerTest {
+         val installer = installer(backgroundScope, serving(pbz))
+         installer.runInstall(
+             target(),
+-            FirmwareUpdateCheckResult.FoundUpdate(testFwVersion("v4.31.1"), httpUrl, ""),
++            FirmwareUpdateCheckResult.FoundUpdate(testFwVersion("v4.31.1"), httpUrl, "", installsDirectly = true),
+         )
+         val state = assertIs<ForkFirmwareInstallState.Failed>(installer.stateValueFor("watch1"))
+         assertContains(state.reason, "non-https")
+@@ -251,7 +253,7 @@ class VerifiedFirmwareInstallerTest {
+         record(pbz)
+         // The gate reads the live per-watch state flow, so an update that
+         // started after the device snapshot was taken still blocks.
+-        watchStates.value = FirmwareUpdateStatus.WaitingToStart(update())
++        watchStates.value = FirmwareUpdateStatus.WaitingToStart(update(), FirmwareUpdateTrigger.Ui)
+         val installer = installer(backgroundScope, serving(pbz))
+         installer.runInstall(target(), update())
+         val state = assertIs<ForkFirmwareInstallState.Failed>(installer.stateValueFor("watch1"))
+@@ -520,7 +522,7 @@ class VerifiedFirmwareInstallerTest {
+         record(pbz)
+         onSideload = {
+             watchStates.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-                FirmwareUpdateErrorStarting.ErrorParsingPbz,
++                FirmwareUpdateErrorStarting.ErrorParsingPbz, FirmwareUpdateTrigger.Ui,
+             )
+         }
+         val installer = installer(backgroundScope, serving(pbz))
+@@ -588,7 +590,7 @@ class VerifiedFirmwareInstallerTest {
+         val pbz = singleSlotPbz()
+         record(pbz)
+         watchStates.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-            FirmwareUpdateErrorStarting.ErrorParsingPbz,
++            FirmwareUpdateErrorStarting.ErrorParsingPbz, FirmwareUpdateTrigger.Ui,
+         )
+         val sideloadStarted = CompletableDeferred<Unit>()
+         onSideload = { sideloadStarted.complete(Unit) } // upstream parse still running
+@@ -601,8 +603,8 @@ class VerifiedFirmwareInstallerTest {
+         assertEquals(1, forkFilesLeft().size, "file must survive while the sideload parse runs")
+         assertEquals(ForkFirmwareInstallState.HandedOff, installer.stateValueFor("watch1"))
+         // The retry's parse succeeds and the transfer runs to completion.
+-        watchStates.value = FirmwareUpdateStatus.WaitingToStart(update())
+-        watchStates.value = FirmwareUpdateStatus.WaitingForReboot(update())
++        watchStates.value = FirmwareUpdateStatus.WaitingToStart(update(), FirmwareUpdateTrigger.Ui)
++        watchStates.value = FirmwareUpdateStatus.WaitingForReboot(update(), FirmwareUpdateTrigger.Ui)
+         install.join()
+         assertEquals(ForkFirmwareInstallState.Idle, installer.stateValueFor("watch1"))
+         assertTrue(forkFilesLeft().isEmpty())
+@@ -617,7 +619,7 @@ class VerifiedFirmwareInstallerTest {
+         val pbz = singleSlotPbz()
+         record(pbz)
+         watchStates.value = FirmwareUpdateStatus.NotInProgress.ErrorStarting(
+-            FirmwareUpdateErrorStarting.ErrorParsingPbz,
++            FirmwareUpdateErrorStarting.ErrorParsingPbz, FirmwareUpdateTrigger.Ui,
+         )
+         onSideload = {} // upstream re-fails identically: no state change at all
+         val installer = installer(backgroundScope, serving(pbz))
+@@ -636,7 +638,7 @@ class VerifiedFirmwareInstallerTest {
+         // file in the next process instead.
+         val pbz = singleSlotPbz()
+         record(pbz)
+-        onSideload = { watchStates.value = FirmwareUpdateStatus.WaitingToStart(update()) }
++        onSideload = { watchStates.value = FirmwareUpdateStatus.WaitingToStart(update(), FirmwareUpdateTrigger.Ui) }
+         val installer = installer(backgroundScope, serving(pbz))
+         installer.runInstall(target(), update())
+         assertEquals(1, forkFilesLeft().size, "file must outlive a transfer that is still running")
+diff --git a/pebble/src/androidMain/kotlin/coredevices/pebble/firmware/FirmwareSideloadReceiver.kt b/pebble/src/androidMain/kotlin/coredevices/pebble/firmware/FirmwareSideloadReceiver.kt
+deleted file mode 100644
+index d14ef552b..000000000
+--- a/pebble/src/androidMain/kotlin/coredevices/pebble/firmware/FirmwareSideloadReceiver.kt
++++ /dev/null
+@@ -1,59 +0,0 @@
+-package coredevices.pebble.firmware
+-
+-import android.content.BroadcastReceiver
+-import android.content.Context
+-import android.content.Intent
+-import co.touchlab.kermit.Logger
+-import com.russhwolf.settings.Settings
+-import coredevices.pebble.PebbleDeepLinkHandler
+-import coredevices.pebble.ui.showDebugOptions
+-import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.GlobalScope
+-import kotlinx.coroutines.launch
+-import kotlinx.io.files.Path
+-import org.koin.core.component.KoinComponent
+-import org.koin.core.component.get
+-import java.io.File
+-
+-private const val ACTION_SIDELOAD_FIRMWARE = "coredevices.pebble.SIDELOAD_FIRMWARE"
+-private const val EXTRA_PATH = "path"
+-
+-class FirmwareSideloadReceiver : BroadcastReceiver(), KoinComponent {
+-    private val logger = Logger.withTag("FirmwareSideloadReceiver")
+-
+-    override fun onReceive(context: Context, intent: Intent) {
+-        if (intent.action != ACTION_SIDELOAD_FIRMWARE) {
+-            return
+-        }
+-        val pathExtra = intent.getStringExtra(EXTRA_PATH)
+-        if (pathExtra == null) {
+-            logger.w { "Ignoring sideload broadcast: missing \"$EXTRA_PATH\" extra" }
+-            return
+-        }
+-        val pendingResult = goAsync()
+-        GlobalScope.launch(Dispatchers.IO) {
+-            try {
+-                if (!get<Settings>().showDebugOptions()) {
+-                    logger.w { "Ignoring sideload broadcast: debug options are disabled" }
+-                    get<PebbleDeepLinkHandler>().showMessage(
+-                        "Sideload ignored: turn on Show debug options in settings first"
+-                    )
+-                    return@launch
+-                }
+-                val file = if (pathExtra.startsWith("/")) {
+-                    File(pathExtra)
+-                } else {
+-                    File(context.externalCacheDir, pathExtra)
+-                }
+-                if (!file.isFile) {
+-                    logger.w { "Ignoring sideload broadcast: ${file.absolutePath} not found" }
+-                    return@launch
+-                }
+-                logger.i { "Sideload broadcast for ${file.absolutePath}" }
+-                get<PebbleDeepLinkHandler>().sideloadFirmware(Path(file.absolutePath))
+-            } finally {
+-                pendingResult.finish()
+-            }
+-        }
+-    }
+-}
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
+index 44eeda2d1..ff94344ec 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
+@@ -252,7 +252,7 @@ class RealPebbleDeepLinkHandler(
+             navigateToTab(PebbleNavBarRoutes.WatchesRoute)
+             _snackBarMessages.tryEmit("Sideloading firmware...")
+             watches.forEach {
+-                it.sideloadFirmware(file)
++                it.sideloadFirmware(file, FirmwareUpdateTrigger.Sideload)
+             }
+         }
+     }
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/Cohorts.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/Cohorts.kt
+index 300e58b1d..5d8061254 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/Cohorts.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/Cohorts.kt
+@@ -81,6 +81,8 @@ class Cohorts(
+                 version = latestFwVersion,
+                 url = normalFw.url,
+                 notes = normalFw.notes.orEmpty(),
++                // Set by FirmwareUpdateManager, which knows what the watch is running.
++                installsDirectly = false,
+             )
+         } else {
+             return FirmwareUpdateCheckResult.FoundNoUpdate
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
+index 8f053791b..5afc2f5fb 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/GithubReleases.kt
+@@ -192,6 +192,8 @@ class GithubReleases(
+             // Release bodies are empty upstream; the picker and notification
+             // already carry the version string.
+             notes = "",
++            // Set by FirmwareUpdateManager, which knows what the watch is running.
++            installsDirectly = false,
+         )
+     }
+ 
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstaller.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstaller.kt
+index 500c437d6..117aa4237 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstaller.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/firmware/VerifiedFirmwareInstaller.kt
+@@ -10,6 +10,7 @@ import io.ktor.utils.io.readAvailable
+ import io.rebble.libpebblecommon.connection.CommonConnectedDevice
+ import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater.FirmwareUpdateStatus
+ import io.rebble.libpebblecommon.disk.pbz.PbzFirmware
+ import io.rebble.libpebblecommon.metadata.WatchHardwarePlatform
+@@ -136,7 +137,7 @@ class VerifiedFirmwareInstaller(
+         val target = InstallTarget(
+             identifierKey = device.identifier.asString,
+             platform = device.watchInfo.platform,
+-            sideload = device::sideloadFirmware,
++            sideload = { device.sideloadFirmware(it, FirmwareUpdateTrigger.Ui) },
+         )
+         scope.launch { runInstall(target, update) }
+     }
+@@ -419,7 +420,10 @@ class VerifiedFirmwareInstaller(
+                             it is FirmwareUpdateStatus.WaitingForReboot
+                     }
+                 }
+-                if (terminal == null) {
++                // Going through recovery, the file is read only after the watch reconnects.
++                val viaPrf = (started as? FirmwareUpdateStatus.WaitingForReboot)?.viaPrf == true ||
++                    (terminal as? FirmwareUpdateStatus.WaitingForReboot)?.viaPrf == true
++                if (terminal == null || viaPrf) {
+                     HandoffOutcome.TransferStillRunning
+                 } else {
+                     HandoffOutcome.FileReleased
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/services/EngDashOta.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/services/EngDashOta.kt
+index 6ef027bc9..47d3497d7 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/services/EngDashOta.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/services/EngDashOta.kt
+@@ -67,7 +67,8 @@ class EngDashOta(
+                         version = fwVersion,
+                         notes = result.notes.orEmpty(),
+                         url = result.artifacts.first().url,
+-                        canDowngrade = result.isDowngrade,
++                        // Set by FirmwareUpdateManager, which knows what the watch is running.
++                        installsDirectly = false,
+                     )
+                 }
+             } catch (e: NoTransformationFoundException) {
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/DebugFirmwareSideload.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/DebugFirmwareSideload.kt
+index fe8369c65..7a1b626cc 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/DebugFirmwareSideload.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/DebugFirmwareSideload.kt
+@@ -45,6 +45,7 @@ import io.rebble.libpebblecommon.connection.ConnectedPebbleDeviceInRecovery
+ import io.rebble.libpebblecommon.connection.FirmwareUpdateCheckResult
+ import io.rebble.libpebblecommon.connection.LibPebble
+ import io.rebble.libpebblecommon.connection.PebbleIdentifier
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.forDevice
+ import kotlinx.coroutines.Job
+@@ -200,7 +201,7 @@ fun DebugFirmwareSideload(watchIdentifier: String, coreNav: CoreNav) {
+                     }
+                     doFirmwareUpdate {
+                         logger.d { "doFirmwareUpdate: $tempFwPath" }
+-                        sideloadFirmware(tempFwPath)
++                        sideloadFirmware(tempFwPath, FirmwareUpdateTrigger.Sideload)
+                     }
+                 }
+             }
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
+index 208b22b6e..d3d8629bb 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/ui/WatchesScreen.kt
+@@ -181,6 +181,7 @@ import io.rebble.libpebblecommon.connection.bt.BluetoothState
+ import io.rebble.libpebblecommon.connection.bt.ble.pebble.ReversePpogVersion
+ import io.rebble.libpebblecommon.connection.color
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateErrorStarting
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater
+ import io.rebble.libpebblecommon.connection.endpointmanager.LanguagePackInstallState
+ import io.rebble.libpebblecommon.database.entity.buildTimelineNotification
+@@ -1210,7 +1211,11 @@ fun PebbleDevice.stateText(
+             is LanguagePackInstallState.Idle -> ""
+             is LanguagePackInstallState.Downloading -> " - downloading language pack: ${languagePackInstallState.language}"
+         }
+-        is FirmwareUpdater.FirmwareUpdateStatus.WaitingForReboot -> " - Rebooting watch to finish update to ${firmwareUpdateState.update.version.stringVersion}"
++        is FirmwareUpdater.FirmwareUpdateStatus.WaitingForReboot -> if (firmwareUpdateState.viaPrf) {
++            " - Rebooting watch into recovery to install ${firmwareUpdateState.update.version.stringVersion}"
++        } else {
++            " - Rebooting watch to finish update to ${firmwareUpdateState.update.version.stringVersion}"
++        }
+         is FirmwareUpdater.FirmwareUpdateStatus.WaitingToStart -> " - Updating to PebbleOS ${firmwareUpdateState.update.version.stringVersion}"
+     }
+     val reversePpogState = when {
+@@ -1222,12 +1227,12 @@ fun PebbleDevice.stateText(
+         is ConnectedPebbleDevice -> "Connected$reversePpogState$installingState"
+         is ConnectedPebbleDeviceInRecovery -> "Connected (Factory)$reversePpogState$installingState"
+         is ConnectingPebbleDevice -> {
++            val reboot = rebootingForFirmwareUpdate
+             val connectingState =
+                 when {
+-                rebootingAfterFirmwareUpdate -> if (negotiating) {
+-                    "Rebooting after update - Negotiating"
+-                } else {
+-                    "Rebooting after update - Waiting"
++                reboot != null -> {
++                    val rebooting = if (reboot.viaPrf) "Rebooting into recovery to update" else "Rebooting after update"
++                    "$rebooting - ${if (negotiating) "Negotiating" else "Waiting"}"
+                 }
+ 
+                 negotiating -> "Negotiating"
+diff --git a/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/FirmwareUpdateNotificationBodyTest.kt b/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/FirmwareUpdateNotificationBodyTest.kt
+index bd6bd70bd..8ca361401 100644
+--- a/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/FirmwareUpdateNotificationBodyTest.kt
++++ b/pebble/src/commonTest/kotlin/com/anopticlabs/gravel/firmware/FirmwareUpdateNotificationBodyTest.kt
+@@ -12,6 +12,7 @@ class FirmwareUpdateNotificationBodyTest {
+         version = testFwVersion("v4.38.1"),
+         url = "https://github.com/coredevices/PebbleOS/releases/download/v4.38.1/normal_obelix_pvt_v4.38.1.pbz",
+         notes = notes,
++        installsDirectly = true,
+     )
+ 
+     @Test
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 52a8a9c2f..905a6897d 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -50,6 +50,8 @@ include(":llm")
+ include(":llm-native")
+ // Gravel module: the Pebble Index 01 ring client.
+ include(":ring")
++// Remote link to our server, see modules/nixos/pebble-link.
++include(":link")
+ include(":libindex")
+ // :experimental (the Ring/Index feature module) is unplugged from the fork's
+ // build: it carries firebase-auth/firestore/storage, the googleServices

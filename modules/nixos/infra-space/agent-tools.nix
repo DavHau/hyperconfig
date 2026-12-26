@@ -46,6 +46,9 @@
     - no wallet: unlike som's agents, infra gets no access to the shared
       Lightning wallet (Dave's decision): no proxy to phoenixd, no
       credential, no lnwallet.
+    - sockets.<name>: a Unix socket of another module's service, dialed as
+      that service's user and offered to infra as a Unix socket in the
+      guest, as the mail one is (../pebble-link: control of Dave's watch).
     - Who dials these ports: the container through the veth (the firewall
       opens them on ve-infra-space only), and on this host root alone (the
       output gate below; lo is otherwise open to every uid, and other
@@ -78,7 +81,8 @@ let
     mailPort
     imapPort
   ]
-  ++ lib.optional cfg.browser browserPort;
+  ++ lib.optional cfg.browser browserPort
+  ++ lib.mapAttrsToList (_: s: s.port) cfg.sockets;
 
   vitYgg = inputs.clan-core.clanLib.getPublicValue {
     flake = config.clan.core.settings.directory;
@@ -170,7 +174,14 @@ let
       port = imapPort;
       to = "127.0.0.1:143";
     } mailUser)
-  ];
+  ]
+  ++ lib.mapAttrsToList (
+    name: s:
+    proxy name "${name}'s control socket for the container" {
+      inherit (s) port;
+      to = s.hostSocket;
+    } s.user
+  ) cfg.sockets;
 in
 {
   options.hyper.infraSpace.agentTools.browser = lib.mkOption {
@@ -182,6 +193,32 @@ in
       camofox plugin and toolset). Off: none of it exists, on either side.
       Web pages are prompt injection aimed at an agent holding fleet root.
     '';
+  };
+
+  options.hyper.infraSpace.agentTools.sockets = lib.mkOption {
+    default = { };
+    description = "Unix sockets on this host that the infra agent may use in the container (see the header).";
+    type = lib.types.attrsOf (
+      lib.types.submodule {
+        options = {
+          port = lib.mkOption {
+            type = lib.types.port;
+            description = "Port on the veth address between the two; next free after 9145.";
+          };
+          user = lib.mkOption {
+            type = lib.types.str;
+            description = "Account here that may open hostSocket.";
+          };
+          hostSocket = lib.mkOption { type = lib.types.str; };
+          guestSocket = lib.mkOption { type = lib.types.str; };
+          packages = lib.mkOption {
+            type = lib.types.listOf lib.types.package;
+            default = [ ];
+            description = "Tools the agent gets for it.";
+          };
+        };
+      }
+    );
   };
 
   config = lib.mkMerge [
@@ -221,6 +258,7 @@ in
           infraSpace.agentTools = {
             enable = true;
             browser = cfg.browser;
+            sockets = lib.mapAttrs (_: s: { inherit (s) port guestSocket packages; }) cfg.sockets;
             inherit
               vethHost
               mailPort

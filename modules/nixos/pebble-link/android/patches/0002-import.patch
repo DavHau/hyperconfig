@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sat, 26 Dec 2026 16:05:55 +0700
+Subject: [PATCH] import
+
+---
+ .../kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt           | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
+index ff94344ec..15ddbc776 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/PebbleDeepLinkHandler.kt
+@@ -24,6 +24,7 @@ import coredevices.pebble.ui.PebbleNavBarRoutes
+ import io.rebble.libpebblecommon.connection.AppContext
+ import io.rebble.libpebblecommon.connection.ConnectedPebble
+ import io.rebble.libpebblecommon.connection.LibPebble
++import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
+ import kotlinx.coroutines.GlobalScope
+ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.MutableStateFlow

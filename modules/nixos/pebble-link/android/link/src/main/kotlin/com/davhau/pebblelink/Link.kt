@@ -1,0 +1,333 @@
+package com.davhau.pebblelink
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+
+const val TAG = "PebbleLink"
+private const val PROTOCOL = 1
+
+/** Longer than two server pings (240 s): silence beyond it means the socket is dead. */
+private const val SILENCE_LIMIT_MS = 9 * 60_000L
+private const val WATCHDOG_MS = 10 * 60_000L
+
+/**
+ * The connection loop. The server pings (an incoming packet wakes a sleeping phone, a timer here
+ * would not run); this side only notices silence, from the watchdog alarm and network changes.
+ */
+object Link {
+    @Volatile var state: String = "starting"
+        private set
+    @Volatile var refused = false
+        private set
+    @Volatile private var lastInbound = 0L
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var network: Network? = null
+    private val instance = UUID.randomUUID().toString()
+    private val startedAt = SystemClock.elapsedRealtime()
+    private val poke = Channel<Unit>(Channel.CONFLATED)
+    private var started = false
+    private lateinit var app: Context
+    private lateinit var http: OkHttpClient
+    private lateinit var server: ServerConfig
+    private lateinit var commands: Commands
+    private val ledger = Ledger()
+    val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e -> Log.e(TAG, "link", e) },
+    )
+
+    @Synchronized
+    fun start(ctx: Context) {
+        if (started) return
+        started = true
+        app = ctx.applicationContext
+        val config = ServerConfig.load(app)
+        if (config == null) {
+            state = "no server configured in this build"
+            return
+        }
+        server = config
+        http = httpClient(config)
+        commands = Commands(app, this)
+        app.cacheDir.resolve("link").deleteRecursively()
+        watchNetwork()
+        scheduleWatchdog(app)
+        scope.launch { loop() }
+        scope.launch { commands.connectSingleBondedWatch() }
+    }
+
+    fun describe(): String = buildString {
+        appendLine("state: $state")
+        if (::server.isInitialized) {
+            appendLine("server: ${server.base}")
+            appendLine("key: ${DeviceKey.fingerprint()}")
+        }
+        if (lastInbound > 0) appendLine("last message: ${(SystemClock.elapsedRealtime() - lastInbound) / 1000} s ago")
+    }
+
+    /** The watchdog alarm: also the retry clock while the phone sleeps and coroutine delays stand still. */
+    fun onWatchdog() {
+        scheduleWatchdog(app)
+        val s = socket
+        if (s != null && SystemClock.elapsedRealtime() - lastInbound > SILENCE_LIMIT_MS) {
+            Log.i(TAG, "silent link, reconnecting")
+            s.cancel()
+        }
+        if (s == null) hold(30_000)
+        poke.trySend(Unit)
+    }
+
+    private fun watchNetwork() {
+        app.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(n: Network) {
+                    if (network != n) socket?.cancel()
+                    network = n
+                    poke.trySend(Unit)
+                }
+
+                override fun onLost(n: Network) {
+                    if (network == n) network = null
+                    socket?.cancel()
+                }
+            },
+        )
+    }
+
+    private suspend fun loop() {
+        var backoff = 1_000L
+        while (true) {
+            // One attempt per wake-up is already pending in the channel at most; start clean.
+            poke.tryReceive()
+            val opened = session()
+            backoff = when {
+                opened -> 1_000L
+                refused -> if (SystemClock.elapsedRealtime() - startedAt < 15 * 60_000) 15_000L else 300_000L
+                else -> (backoff * 2).coerceAtMost(300_000L)
+            }
+            withTimeoutOrNull(backoff) { poke.receive() }
+        }
+    }
+
+    /** One WebSocket from connect to close; true when the server had accepted it. */
+    private suspend fun session(): Boolean {
+        val closed = CompletableDeferred<Unit>()
+        var opened = false
+        state = "connecting"
+        val request = Request.Builder().url("${server.base}/v1/link").build()
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                opened = true
+                refused = false
+                lastInbound = SystemClock.elapsedRealtime()
+                state = "connected"
+                webSocket.send(hello().toString())
+                LinkService.refresh(app)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                lastInbound = SystemClock.elapsedRealtime()
+                hold(5_000)
+                handle(webSocket, JSONObject(text))
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                closed.complete(Unit)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                closed.complete(Unit)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                refused = response?.code == 403
+                state = if (refused) "waiting for approval" else "offline: ${t.message}"
+                closed.complete(Unit)
+            }
+        }
+        val s = http.newBuilder().readTimeout(0, TimeUnit.SECONDS).build().newWebSocket(request, listener)
+        socket = s
+        try {
+            closed.await()
+        } finally {
+            socket = null
+            s.cancel()
+        }
+        if (opened) state = "disconnected"
+        LinkService.refresh(app)
+        return opened
+    }
+
+    private fun hello() = JSONObject()
+        .put("type", "hello")
+        .put("protocol", PROTOCOL)
+        .put("instance", instance)
+        .put("phone", commands.phoneInfo())
+
+    private fun handle(ws: WebSocket, msg: JSONObject) {
+        when (msg.optString("type")) {
+            "ping" -> ws.send("""{"type":"pong"}""")
+            "call" -> {
+                val id = msg.getString("id")
+                ws.send(JSONObject().put("type", "ack").put("id", id).toString())
+                // The server repeats a call after a reconnect; it must not run twice.
+                val entry = ledger.enter(id)
+                if (!entry.first) {
+                    entry.result?.let { reply(it) }
+                    return
+                }
+                scope.launch {
+                    val lock = wakeLock("call")
+                    lock.acquire(msg.optLong("timeout", 600) * 1000 + 60_000)
+                    try {
+                        val result = run(msg)
+                        ledger.finish(id, result)
+                        reply(result)
+                    } finally {
+                        if (lock.isHeld) lock.release()
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun run(msg: JSONObject): JSONObject {
+        val out = JSONObject().put("type", "result").put("id", msg.getString("id"))
+        return try {
+            val progress = { text: String ->
+                reply(JSONObject().put("type", "progress").put("id", msg.getString("id")).put("text", text))
+            }
+            val value = commands.run(msg.getString("cmd"), msg.optJSONObject("args") ?: JSONObject(), progress)
+            out.put("ok", true).put("result", value)
+        } catch (e: Throwable) {
+            Log.w(TAG, "call ${msg.optString("cmd")} failed", e)
+            out.put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** On whatever socket is current: a result that misses one is repeated from the ledger. */
+    private fun reply(msg: JSONObject) {
+        socket?.send(msg.toString())
+    }
+
+    fun download(blob: JSONObject, limit: Long): File {
+        val size = blob.getLong("size")
+        require(size in 1..limit) { "file too large: $size bytes" }
+        val file = tempFile()
+        val request = Request.Builder().url("${server.base}/v1/blob/${blob.getString("id")}").build()
+        http.newCall(request).execute().use { r ->
+            check(r.isSuccessful) { "download failed: HTTP ${r.code}" }
+            file.outputStream().use { out -> r.body.byteStream().copyToLimited(out, size) }
+        }
+        val digest = file.sha256()
+        if (digest != blob.getString("sha256")) {
+            file.delete()
+            error("download corrupted: SHA-256 differs")
+        }
+        return file
+    }
+
+    fun upload(file: File, name: String): JSONObject {
+        val request = Request.Builder().url("${server.base}/v1/blob")
+            .post(file.asRequestBody("application/octet-stream".toMediaType())).build()
+        return http.newCall(request).execute().use { r ->
+            check(r.isSuccessful) { "upload failed: HTTP ${r.code}" }
+            val stored = JSONObject(r.body.string())
+            check(stored.getString("sha256") == file.sha256()) { "upload corrupted" }
+            stored.put("name", name)
+        }
+    }
+
+    fun tempFile(): File = app.cacheDir.resolve("link").run {
+        mkdirs()
+        resolve(UUID.randomUUID().toString())
+    }
+
+    private fun wakeLock(name: String) = app.getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pebble-link:$name").apply { setReferenceCounted(false) }
+
+    private val handling by lazy { wakeLock("message") }
+    private fun hold(ms: Long) = handling.acquire(ms)
+
+    private fun scheduleWatchdog(ctx: Context) {
+        val intent = PendingIntent.getBroadcast(
+            ctx, 0, Intent(ctx, WakeReceiver::class.java).setAction(WakeReceiver.WATCHDOG),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        ctx.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WATCHDOG_MS, intent,
+        )
+    }
+}
+
+/** Calls seen by this process, so a repeated one returns its first result. */
+class Ledger(private val keep: Int = 64) {
+    class Entry(val first: Boolean, val result: JSONObject?)
+
+    private val results = object : LinkedHashMap<String, JSONObject?>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JSONObject?>) = size > keep
+    }
+
+    @Synchronized
+    fun enter(id: String): Entry {
+        if (id in results) return Entry(false, results[id])
+        results[id] = null
+        return Entry(true, null)
+    }
+
+    @Synchronized
+    fun finish(id: String, result: JSONObject) {
+        results[id] = result
+    }
+}
+
+fun java.io.InputStream.copyToLimited(out: java.io.OutputStream, limit: Long) {
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val n = read(buffer)
+        if (n < 0) return
+        total += n
+        check(total <= limit) { "more data than announced" }
+        out.write(buffer, 0, n)
+    }
+}
+
+fun File.sha256(): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            digest.update(buffer, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}

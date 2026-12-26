@@ -59,7 +59,7 @@
     ../../modules/nixos/tv-kodi-web.nix
     ../../modules/nixos/bitmagnet
     ../../modules/nixos/tribler
-    ./webtor.nix ./headwind-mdm.nix ./jackett.nix ./hycanvas.nix
+    ./webtor.nix ./headwind-mdm.nix ./jackett.nix ./hycanvas.nix ./pebble-link.nix
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
     ../../modules/nixos/rgb-off.nix

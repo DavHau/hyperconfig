@@ -1,0 +1,64 @@
+package com.davhau.pebblelink
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Installs an update of this app. Android asks nobody when an app updates itself, holds
+ * UPDATE_PACKAGES_WITHOUT_USER_ACTION and the update targets a recent SDK (API 31+). The platform
+ * enforces our signature and refuses an older versionCode.
+ */
+object SelfUpdate {
+    internal var outcome = CompletableDeferred<String>()
+
+    suspend fun install(ctx: Context, apk: File): String {
+        val info = ctx.packageManager.getPackageArchiveInfo(apk.path, 0) ?: error("not an APK")
+        require(info.packageName == ctx.packageName) { "the APK is ${info.packageName}, not this app" }
+        outcome = CompletableDeferred()
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(ctx.packageName)
+            setSize(apk.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+            setInstallReason(PackageManager.INSTALL_REASON_USER)
+        }
+        val id = installer.createSession(params)
+        installer.openSession(id).use { session ->
+            session.openWrite("base.apk", 0, apk.length()).use { out ->
+                apk.inputStream().use { it.copyTo(out) }
+                session.fsync(out)
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            session.commit(
+                PendingIntent.getBroadcast(ctx, id, Intent(ctx, UpdateReceiver::class.java), flags).intentSender,
+            )
+        }
+        // On success Android kills this process before the outcome arrives.
+        return withTimeoutOrNull(120_000) { outcome.await() } ?: "no answer from the package installer"
+    }
+}
+
+class UpdateReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val message = when (status) {
+            PackageInstaller.STATUS_SUCCESS -> "installed"
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> "refused: Android wants a confirmation on the phone"
+            else -> "failed: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}"
+        }
+        Log.i(TAG, "update: $message")
+        SelfUpdate.outcome.complete(message)
+    }
+}

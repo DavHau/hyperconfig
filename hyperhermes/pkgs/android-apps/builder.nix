@@ -4,7 +4,10 @@
 # out UNSIGNED and zip-aligned; ../../modules/android-apps.nix signs it.
 #
 # app { pname; version; src; patches ? [ ]; jdks; task; apkGlob; deps;
-#       extraGradleFlags ? [ ]; }
+#       extraGradleFlags ? [ ]; native ? false; postPatch ? ""; }
+# native: the app compiles C/C++ (adds the NDK and CMake to the SDK).
+# Keep additions conditional: an app whose derivation changes is rebuilt,
+# and its lock may name Google index files that have moved on since.
 {
   lib,
   stdenv,
@@ -12,10 +15,12 @@
   jdk21_headless,
   androidenv,
   git,
+  which,
 }:
 let
-  sdk =
-    (androidenv.composeAndroidPackages {
+  mkSdk =
+    native:
+    (androidenv.composeAndroidPackages ({
       platformToolsVersion = "37.0.1";
       buildToolsVersions = [
         "36.0.0"
@@ -29,9 +34,14 @@ let
       ];
       includeEmulator = false;
       includeSystemImages = false;
-      includeNDK = false;
-    }).androidsdk;
-  androidHome = "${sdk}/libexec/android-sdk";
+      includeNDK = native;
+    }
+    // lib.optionalAttrs native {
+      ndkVersions = [ "28.2.13676358" ];
+      cmakeVersions = [ "3.22.1" ];
+    })).androidsdk;
+  homeOf = sdk: "${sdk}/libexec/android-sdk";
+  sdk = mkSdk false;
 
   app =
     {
@@ -44,8 +54,13 @@ let
       apkGlob,
       deps,
       extraGradleFlags ? [ ],
+      native ? false,
+      postPatch ? "",
     }:
-    stdenv.mkDerivation (finalAttrs: {
+    let
+      androidHome = homeOf (mkSdk native);
+    in
+    stdenv.mkDerivation (finalAttrs: lib.optionalAttrs (postPatch != "") { inherit postPatch; } // {
       inherit
         pname
         version
@@ -56,7 +71,8 @@ let
         gradle_9
         jdk21_headless
         git
-      ];
+      ]
+      ++ lib.optional native which;
       mitmCache = gradle_9.fetchDeps {
         pkg = finalAttrs.finalPackage;
         data = deps;
@@ -97,9 +113,11 @@ let
       '';
       dontFixup = true;
       passthru.apk = "${pname}-${version}-unsigned.apk";
+      passthru.buildTools = "${androidHome}/build-tools/37.0.0";
       meta.platforms = [ "x86_64-linux" ];
     });
 in
 {
-  inherit app sdk androidHome;
+  inherit app sdk;
+  androidHome = homeOf sdk;
 }

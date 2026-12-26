@@ -1,0 +1,387 @@
+"""The server end of the Pebble link.
+
+Two Unix sockets:
+  phone socket    behind nginx, which terminates TLS and has made the client prove its key
+                  (ssl_verify_client optional_no_ca). The certificate's public key is the identity;
+                  only approved keys get past 403.
+  control socket  for pebblectl. Whoever can open it controls the watch: file permissions decide.
+"""
+
+import argparse
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import secrets
+import time
+import urllib.parse
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+log = logging.getLogger("pebble-link")
+
+MAX_BLOB = 400 * 1024 * 1024
+MAX_PENDING = 20
+BLOB_TTL = 3600
+# An incoming packet wakes a dozing phone, its own timers do not run. The app gives up on a silent
+# link after 9 minutes (Link.kt), so this must stay below half of that.
+PING_SECONDS = 240
+PONG_SECONDS = 60
+ACK_SECONDS = 30
+
+
+def fingerprint(header: str) -> str:
+    cert = x509.load_pem_x509_certificate(urllib.parse.unquote(header).encode())
+    return hashlib.sha256(
+        cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    ).hexdigest()
+
+
+class CallError(Exception):
+    pass
+
+
+class Call:
+    def __init__(self, cmd, args, timeout):
+        self.id = secrets.token_hex(16)
+        self.message = {"type": "call", "id": self.id, "cmd": cmd, "args": args, "timeout": timeout}
+        self.cmd = cmd
+        self.instance = None
+        self.acked = asyncio.Event()
+        self.events = asyncio.Queue()
+
+
+class Blobs:
+    def __init__(self, directory: Path):
+        self.dir = directory
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Files of an earlier run have no owner any more.
+        for f in self.dir.iterdir():
+            f.unlink()
+        self.meta = {}
+
+    async def receive(self, request, direction):
+        self.expire()
+        if sum(m["size"] for m in self.meta.values()) > 2 * MAX_BLOB:
+            raise web.HTTPInsufficientStorage(text="too many files in transit")
+        blob_id = secrets.token_hex(16)
+        path = self.dir / blob_id
+        digest, size = hashlib.sha256(), 0
+        try:
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                async for chunk in request.content.iter_chunked(1 << 16):
+                    size += len(chunk)
+                    if size > MAX_BLOB:
+                        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BLOB, actual_size=size)
+                    digest.update(chunk)
+                    f.write(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        self.meta[blob_id] = {"direction": direction, "size": size, "time": time.monotonic()}
+        return {"id": blob_id, "size": size, "sha256": digest.hexdigest()}
+
+    def path(self, blob_id, direction):
+        self.expire()
+        if self.meta.get(blob_id, {}).get("direction") != direction:
+            raise web.HTTPNotFound(text="no such file")
+        return self.dir / blob_id
+
+    def expire(self):
+        for blob_id in [b for b, m in self.meta.items() if time.monotonic() - m["time"] > BLOB_TTL]:
+            del self.meta[blob_id]
+            (self.dir / blob_id).unlink(missing_ok=True)
+
+
+class Server:
+    def __init__(self, state: Path):
+        self.devices_file = state / "devices.json"
+        self.devices = json.loads(self.devices_file.read_text()) if self.devices_file.exists() else {}
+        self.pending = {}
+        self.blobs = Blobs(state / "blobs")
+        self.socket = None
+        self.fpr = None
+        self.hello = None
+        self.connected = asyncio.Condition()
+        self.calls = {}
+        self.pong = asyncio.Event()
+
+    def save(self):
+        tmp = self.devices_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.devices, indent=1))
+        tmp.chmod(0o600)
+        tmp.replace(self.devices_file)
+
+    # --- phone side
+
+    def authenticate(self, request):
+        header = request.headers.get("X-Client-Cert", "")
+        try:
+            fpr = fingerprint(header)
+        except ValueError:
+            raise web.HTTPForbidden(text="no client certificate")
+        if fpr not in self.devices:
+            if fpr in self.pending or len(self.pending) < MAX_PENDING:
+                if fpr not in self.pending:
+                    log.info("unknown key %s", fpr)
+                self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time())}
+            raise web.HTTPForbidden(text="key not approved")
+        return fpr
+
+    async def phone_link(self, request):
+        fpr = self.authenticate(request)
+        ws = web.WebSocketResponse(max_msg_size=8 << 20)
+        await ws.prepare(request)
+        ws["transport"] = request.transport
+        try:
+            first = await asyncio.wait_for(ws.receive(), 30)
+            hello = json.loads(first.data) if first.type == WSMsgType.TEXT else {}
+        except (TimeoutError, ValueError):
+            hello = {}
+        if hello.get("type") != "hello" or hello.get("protocol") != 1:
+            await ws.close(code=4000, message=b"bad hello")
+            return ws
+        old, self.socket = self.socket, ws
+        self.fpr, self.hello = fpr, hello
+        self.devices[fpr]["lastSeen"] = int(time.time())
+        self.save()
+        log.info("connected: %s %s", self.devices[fpr]["name"], hello.get("phone", {}).get("version"))
+        if old is not None:
+            # Not awaited: the old socket is usually dead and its close would block.
+            asyncio.create_task(old.close(code=4001, message=b"replaced"))
+        async with self.connected:
+            self.connected.notify_all()
+        pinger = asyncio.create_task(self.ping(ws))
+        try:
+            await self.resend(ws)
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    self.incoming(json.loads(msg.data))
+        except (ValueError, KeyError, ConnectionError) as e:
+            log.warning("link dropped: %r", e)
+        finally:
+            pinger.cancel()
+            if self.socket is ws:
+                self.socket = None
+                log.info("disconnected")
+            if fpr in self.devices:
+                self.devices[fpr]["lastSeen"] = int(time.time())
+                self.save()
+        return ws
+
+    async def resend(self, ws):
+        """A call the phone may have missed goes out again under its id; the app runs an id once."""
+        for call in list(self.calls.values()):
+            if call.instance in (None, self.hello["instance"]):
+                await self.deliver(call, ws)
+            else:
+                # Another app process: whether the call took effect is unknown, so it is not repeated.
+                call.events.put_nowait({"type": "restarted"})
+                call.acked.set()
+
+    async def deliver(self, call, ws):
+        call.instance = self.hello["instance"]
+        with contextlib.suppress(ConnectionError):
+            await ws.send_json(call.message)
+
+    def incoming(self, msg):
+        kind = msg.get("type")
+        if kind == "pong":
+            self.pong.set()
+        elif kind in ("ack", "progress", "result"):
+            call = self.calls.get(msg.get("id"))
+            if call is not None:
+                call.acked.set()
+                if kind != "ack":
+                    call.events.put_nowait(msg)
+
+    async def ping(self, ws):
+        while True:
+            await asyncio.sleep(PING_SECONDS)
+            await self.probe(ws, PONG_SECONDS)
+
+    async def probe(self, ws, seconds):
+        self.pong.clear()
+        try:
+            await ws.send_json({"type": "ping"})
+            await asyncio.wait_for(self.pong.wait(), seconds)
+            return True
+        except (TimeoutError, ConnectionError):
+            log.info("no answer to a ping, dropping the link")
+            # A close handshake would wait for the dead peer.
+            if (transport := ws.get("transport")) is not None:
+                transport.abort()
+            return False
+
+    async def phone_get_blob(self, request):
+        self.authenticate(request)
+        return web.FileResponse(self.blobs.path(request.match_info["id"], "to-phone"))
+
+    async def phone_put_blob(self, request):
+        self.authenticate(request)
+        return web.json_response(await self.blobs.receive(request, "from-phone"))
+
+    # --- control side
+
+    async def call(self, cmd, args, timeout, wait):
+        """Yields progress messages, then one result."""
+        if not self.devices:
+            raise CallError("no phone approved yet: pebblectl devices, then pebblectl approve")
+        call = Call(cmd, args, timeout)
+        deadline = asyncio.get_running_loop().time() + wait
+        self.calls[call.id] = call
+        try:
+            while not call.acked.is_set():
+                remaining = deadline - asyncio.get_running_loop().time()
+                if self.socket is None:
+                    try:
+                        async with self.connected:
+                            await asyncio.wait_for(
+                                self.connected.wait_for(lambda: self.socket is not None), max(remaining, 0.01)
+                            )
+                    except TimeoutError:
+                        raise CallError(f"the phone is not connected ({self.last_seen()})")
+                ws = self.socket
+                if ws is not None and call.instance is None:
+                    await self.deliver(call, ws)
+                try:
+                    await asyncio.wait_for(call.acked.wait(), ACK_SECONDS)
+                except TimeoutError:
+                    # A dead socket looks open until something is unanswered.
+                    if ws is not None and self.socket is ws:
+                        if not await self.probe(ws, 10) and self.socket is ws:
+                            self.socket = None
+                    if remaining <= 0:
+                        raise CallError("the phone does not answer")
+            end = asyncio.get_running_loop().time() + timeout
+            while True:
+                try:
+                    event = await asyncio.wait_for(call.events.get(), max(end - asyncio.get_running_loop().time(), 0.01))
+                except TimeoutError:
+                    raise CallError(f"no result after {timeout} s; the phone may still be working on it")
+                if event["type"] == "restarted":
+                    if cmd == "app.update":
+                        yield {"type": "result", "ok": True, "result": {"outcome": "restarted", "phone": self.hello["phone"]}}
+                        return
+                    raise CallError("the phone app restarted during the call; check the state before repeating it")
+                yield event
+                if event["type"] == "result":
+                    return
+        finally:
+            del self.calls[call.id]
+
+    def last_seen(self):
+        seen = max((d.get("lastSeen", 0) for d in self.devices.values()), default=0)
+        return "never seen" if not seen else f"last seen {int(time.time()) - seen} s ago"
+
+    async def control_call(self, request):
+        body = await request.json()
+        response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+        await response.prepare(request)
+
+        async def send(obj):
+            await response.write(json.dumps(obj).encode() + b"\n")
+
+        log.info("call %s", body["cmd"])
+        try:
+            async for event in self.call(
+                body["cmd"], body.get("args", {}), float(body.get("timeout", 120)), float(body.get("wait", 60))
+            ):
+                event.pop("id", None)
+                await send(event)
+        except CallError as e:
+            await send({"type": "result", "ok": False, "error": str(e)})
+        await response.write_eof()
+        return response
+
+    async def control_devices(self, request):
+        return web.json_response(
+            {
+                "connected": self.socket is not None,
+                "phone": self.hello and self.hello.get("phone"),
+                "approved": self.devices,
+                "pending": self.pending,
+            }
+        )
+
+    async def control_approve(self, request):
+        body = await request.json()
+        matches = [f for f in self.pending if f.startswith(body["key"])]
+        if len(body["key"]) < 16 or len(matches) != 1:
+            raise web.HTTPBadRequest(text="give at least 16 digits of a pending key")
+        self.pending.pop(matches[0])
+        self.devices[matches[0]] = {"name": body["name"], "approved": int(time.time())}
+        self.save()
+        return web.json_response({"approved": matches[0]})
+
+    async def control_revoke(self, request):
+        body = await request.json()
+        matches = [f for f in self.devices if f.startswith(body["key"])]
+        if len(body["key"]) < 16 or len(matches) != 1:
+            raise web.HTTPBadRequest(text="give at least 16 digits of an approved key")
+        del self.devices[matches[0]]
+        self.save()
+        if self.fpr == matches[0] and self.socket is not None:
+            await self.socket.close(code=4003, message=b"revoked")
+        return web.json_response({"revoked": matches[0]})
+
+    async def control_put_blob(self, request):
+        return web.json_response(await self.blobs.receive(request, "to-phone"))
+
+    async def control_get_blob(self, request):
+        return web.FileResponse(self.blobs.path(request.match_info["id"], "from-phone"))
+
+
+async def serve(args):
+    server = Server(args.state)
+    phone = web.Application(client_max_size=MAX_BLOB)
+    phone.add_routes(
+        [
+            web.get("/v1/link", server.phone_link),
+            web.get("/v1/blob/{id:[0-9a-f]{32}}", server.phone_get_blob),
+            web.post("/v1/blob", server.phone_put_blob),
+        ]
+    )
+    control = web.Application(client_max_size=MAX_BLOB)
+    control.add_routes(
+        [
+            web.post("/call", server.control_call),
+            web.get("/devices", server.control_devices),
+            web.post("/approve", server.control_approve),
+            web.post("/revoke", server.control_revoke),
+            web.post("/blob", server.control_put_blob),
+            web.get("/blob/{id:[0-9a-f]{32}}", server.control_get_blob),
+        ]
+    )
+    runners = []
+    for app, path in ((phone, args.phone_socket), (control, args.control_socket)):
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+        runners.append(runner)
+        await runner.setup()
+        path.unlink(missing_ok=True)
+        await web.UnixSite(runner, str(path)).start()
+        # The directories decide who gets this far (default.nix).
+        path.chmod(0o666)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--phone-socket", type=Path, required=True)
+    p.add_argument("--control-socket", type=Path, required=True)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    asyncio.run(serve(p.parse_args()))
+
+
+if __name__ == "__main__":
+    main()

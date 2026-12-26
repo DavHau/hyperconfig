@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sat, 26 Dec 2026 16:06:51 +0700
+Subject: [PATCH] libpebble3's object graph is reachable from the link module
+
+---
+ .../kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt      | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+index 3552c0026..0629f3e81 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/di/LibPebbleModule.kt
+@@ -315,7 +315,7 @@ private object LibPebbleKoinContext {
+     val koin = koinApp.koin
+ }
+ 
+-internal interface LibPebbleKoinComponent : KoinComponent {
++interface LibPebbleKoinComponent : KoinComponent {
+     override fun getKoin(): Koin = LibPebbleKoinContext.koin
+ }
+ 

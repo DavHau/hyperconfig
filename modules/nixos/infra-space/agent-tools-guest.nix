@@ -77,6 +77,7 @@ let
       cfg.imapPort
     ]
     ++ lib.optional cfg.browser cfg.browserPort
+    ++ lib.mapAttrsToList (_: s: s.port) cfg.sockets
   );
 in
 {
@@ -94,6 +95,11 @@ in
     himalaya = lib.mkOption { type = lib.types.package; };
     mailSkill = lib.mkOption { type = lib.types.package; };
     camofoxPlugin = lib.mkOption { type = lib.types.package; };
+    sockets = lib.mkOption {
+      type = lib.types.attrsOf lib.types.raw;
+      default = { };
+      description = "The host's hyper.infraSpace.agentTools.sockets: port, guestSocket, packages.";
+    };
     browser = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -180,6 +186,37 @@ in
           };
         };
 
+      }
+      {
+        services.hyperhermes.agents.${user}.extraPackages = lib.concatMap (s: s.packages) (
+          lib.attrValues cfg.sockets
+        );
+        systemd.sockets = lib.mapAttrs' (
+          name: s:
+          lib.nameValuePair "infra-${name}" {
+            description = "${name}'s control socket (the host's, for infra)";
+            wantedBy = [ "sockets.target" ];
+            listenStreams = [ s.guestSocket ];
+            socketConfig = {
+              SocketUser = user;
+              SocketMode = "0600";
+              DirectoryMode = "0755";
+            };
+          }
+        ) cfg.sockets;
+        systemd.services = lib.mapAttrs' (
+          name: s:
+          lib.nameValuePair "infra-${name}" {
+            description = "Forward infra's ${name} socket to the host";
+            serviceConfig = {
+              ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd ${cfg.vethHost}:${toString s.port}";
+              User = user;
+              PrivateTmp = true;
+            };
+          }
+        ) cfg.sockets;
+      }
+      {
         # Only infra and root dial the host's tool ports.
         systemd.services.infra-agent-tools-firewall = {
           description = "Only infra and root reach the host's agent tools";

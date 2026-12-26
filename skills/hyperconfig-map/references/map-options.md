@@ -60,6 +60,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.hycanvas: modules/nixos/hycanvas/default.nix
 - hyper.infraSpace: modules/nixos/infra-space/default.nix
 - hyper.infraSpace.agentTools.browser: modules/nixos/infra-space/agent-tools.nix
+- hyper.infraSpace.agentTools.sockets: modules/nixos/infra-space/agent-tools.nix
 - hyper.infraSpace.dashboard: modules/nixos/infra-space/dashboard.nix
 - hyper.infraSpace.fleetAccess.extraKeyFiles: modules/nixos/infra-space/fleet-access.nix
 - hyper.infraSpace.fleetAccess.keyFile: modules/nixos/infra-space/fleet-access.nix
@@ -87,6 +88,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
+- hyper.pebbleLink: modules/nixos/pebble-link/default.nix
 - hyper.perUserTmp.enable: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
@@ -252,6 +254,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - openrouter-api-key: modules/nixos/pi-chat-openrouter.nix
 - owntracks-phone: modules/nixos/owntracks/edi.nix
 - owntracks-secrets: modules/nixos/owntracks/vars.nix
+- pebble-link-tls: modules/nixos/pebble-link/default.nix
 - porkbun-api: modules/nixos/dyndns-porkbun.nix, modules/nixos/porkbun-records/default.nix
 - protonvpn-wg: modules/nixos/mullvad-egress/default.nix
 - remote-building-${instanceName}: modules/clan/remote-building/default.nix

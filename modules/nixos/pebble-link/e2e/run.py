@@ -1,0 +1,511 @@
+"""End-to-end test: the release APK on an emulated phone, an emulated Pebble Time 2, our nginx rules
+and daemon, all driven through pebblectl.
+
+Not covered, because the emulated phone reaches the watch by TCP (libpebble3's QemuTransport):
+Bluetooth pairing, bonding, GATT, PPoG and the radio. Everything above the byte stream is the real code.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+PKG = "com.davhau.pebblelink"
+SERVICE = f"{PKG}/com.davhau.pebblelink.LinkService"
+E = os.environ
+SDK = Path(E["ANDROID_SDK"])
+IMAGE = Path("system-images/android-36/google_apis/x86_64")
+TLS_PORT, WATCH_PORT, EMU_PORT, ADB_PORT = 18443, 18444, 5680, 15037
+
+# What the parent runs once on the real phone, besides installing the APK (README.md).
+GRANTS = [
+    f"pm grant {PKG} android.permission.BLUETOOTH_CONNECT",
+    f"pm grant {PKG} android.permission.BLUETOOTH_SCAN",
+    f"pm grant {PKG} android.permission.ACCESS_FINE_LOCATION",
+    f"pm grant {PKG} android.permission.ACCESS_BACKGROUND_LOCATION",
+    f"pm grant {PKG} android.permission.POST_NOTIFICATIONS",
+    f"dumpsys deviceidle whitelist +{PKG}",
+    f"cmd appops set {PKG} REQUEST_INSTALL_PACKAGES allow",
+    f"cmd notification allow_listener {PKG}/io.rebble.libpebblecommon.notification.LibPebbleNotificationListener",
+    f"pm grant {PKG} android.permission.health.WRITE_STEPS",
+    f"pm grant {PKG} android.permission.health.WRITE_HEART_RATE",
+    f"pm grant {PKG} android.permission.health.WRITE_SLEEP",
+    f"pm grant {PKG} android.permission.health.WRITE_EXERCISE",
+    f"pm grant {PKG} android.permission.health.WRITE_EXERCISE_ROUTE",
+]
+
+
+def sh(*cmd, check=True, timeout=300, **kw):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout, **kw)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(map(str, cmd))[:300]}: exit {r.returncode}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
+    return r
+
+
+def until(what, seconds, probe):
+    end = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < end:
+        try:
+            value = probe()
+            if value:
+                return value
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+            last = e
+        time.sleep(0.5)
+    raise RuntimeError(f"timed out after {seconds} s: {what} ({last})")
+
+
+class Env:
+    def __init__(self, a):
+        self.a = a
+        self.dir = Path(a.state)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.children = []
+        self.env = {
+            **E, "HOME": str(self.dir), "ANDROID_HOME": str(SDK), "ANDROID_SDK_ROOT": str(SDK),
+            "ANDROID_USER_HOME": str(self.dir / "android"), "ANDROID_AVD_HOME": str(self.dir / "avd"),
+            "ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "PEBBLE_EMU_STATE": str(self.dir / "watch"),
+            "PEBBLE_EMU_PORT_BASE": str(WATCH_PORT), "PEBBLE_LINK_SOCKET": str(self.dir / "ctl/sock"),
+        }
+
+    def spawn(self, name, *cmd):
+        with open(self.dir / f"{name}.log", "ab") as log:
+            p = subprocess.Popen([str(c) for c in cmd], stdout=log, stderr=log, env=self.env, cwd=self.dir)
+        self.children.append((name, p))
+        return p
+
+    def adb(self, *args, **kw):
+        return sh(SDK / "platform-tools/adb", "-s", f"emulator-{EMU_PORT}", *args, env=self.env, **kw).stdout
+
+    def shell(self, command, **kw):
+        return self.adb("shell", command, **kw).strip()
+
+    def watch(self, *args, **kw):
+        return sh("pebble-emu", *args, env=self.env, **kw).stdout
+
+    def ctl(self, *args, fail=False, timeout=400):
+        r = sh(sys.executable, E["PEBBLECTL"], *args, env=self.env, check=not fail, timeout=timeout)
+        if fail:
+            assert r.returncode, f"{args} should have failed: {r.stdout}"
+            return r.stderr.strip()
+        return json.loads(r.stdout)
+
+    # --- setup
+
+    def tls(self):
+        sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "30",
+           "-subj", "/CN=pebble-link", "-keyout", self.dir / "tls.key", "-out", self.dir / "tls.crt")
+
+    def nginx_start(self):
+        (self.dir / "nginx.conf").write_text(f"""
+daemon off; pid {self.dir}/nginx.pid; error_log stderr info;
+events {{}}
+http {{
+  access_log off;
+  client_body_temp_path {self.dir}/b; proxy_temp_path {self.dir}/p; fastcgi_temp_path {self.dir}/f; uwsgi_temp_path {self.dir}/u; scgi_temp_path {self.dir}/s;
+  map $http_upgrade $pebble_link_connection {{ default upgrade; "" close; }}
+  upstream pebble-link {{ server unix:{self.dir}/phone/sock; }}
+  server {{
+    listen 127.0.0.1:{TLS_PORT} ssl;
+    ssl_certificate {self.dir}/tls.crt; ssl_certificate_key {self.dir}/tls.key;
+    ssl_protocols TLSv1.3; ssl_verify_client optional_no_ca;
+    location / {{ include {E["PROXY_CONF"]}; }}
+  }}
+}}
+""")
+        return self.spawn("nginx", "nginx", "-e", "stderr", "-p", self.dir, "-c", self.dir / "nginx.conf")
+
+    def linkd_start(self):
+        for d in ("phone", "ctl", "linkd"):
+            (self.dir / d).mkdir(exist_ok=True)
+        return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd",
+                          "--phone-socket", self.dir / "phone/sock", "--control-socket", self.dir / "ctl/sock")
+
+    def apk(self):
+        config = {"host": "10.0.2.2", "port": TLS_PORT, "certificates": [(self.dir / "tls.crt").read_text()]}
+        sh(E["STAMP_APK"], self.a.apk, self.dir / "unsigned.apk", input=json.dumps(config))
+        ks = self.dir / "test.p12"
+        if not ks.exists():
+            sh("keytool", "-genkeypair", "-keystore", ks, "-storetype", "PKCS12", "-storepass", "testtest", "-alias", "hermes",
+               "-keyalg", "EC", "-groupname", "secp256r1", "-validity", "100", "-dname", "CN=e2e")
+        sh("apksigner", "sign", "--ks", ks, "--ks-pass", "pass:testtest", "--ks-key-alias", "hermes", "--out", self.dir / "app.apk", self.dir / "unsigned.apk")
+        return self.dir / "app.apk"
+
+    def phone_start(self, fresh=True):
+        avd = self.dir / "avd/e2e.avd"
+        if fresh:
+            shutil.rmtree(self.dir / "avd", ignore_errors=True)
+            avd.mkdir(parents=True)
+            (self.dir / "android").mkdir(exist_ok=True)
+            (self.dir / "avd/e2e.ini").write_text(f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-36\n")
+            (avd / "config.ini").write_text("\n".join([
+                "abi.type=x86_64", "hw.cpu.arch=x86_64", f"image.sysdir.1={IMAGE}/", "tag.id=google_apis", "hw.cpu.ncore=4",
+                "hw.ramSize=3072", "vm.heapSize=512", "disk.dataPartition.size=6G", "hw.lcd.width=720", "hw.lcd.height=1280",
+                "hw.lcd.density=320", "hw.keyboard=yes", "hw.gpu.enabled=yes", "hw.gpu.mode=swiftshader_indirect", "hw.audioInput=no",
+                "hw.audioOutput=no", "hw.camera.back=none", "hw.camera.front=none", "PlayStore.enabled=false", "",
+            ]))
+        self.phone = self.spawn("phone", SDK / "emulator/emulator", "-avd", "e2e", "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot",
+                   "-gpu", "swiftshader_indirect", "-port", EMU_PORT, "-no-metrics", "-accel", "on")
+        self.booted()
+
+    def booted(self):
+        def up():
+            if self.phone.poll() is not None:
+                sys.exit(f"the Android emulator died with {self.phone.returncode}, see phone.log")
+            return self.shell("getprop sys.boot_completed", timeout=10) == "1"
+
+        until("phone boot", 300, up)
+        until("package manager", 60, lambda: "package:android" in self.shell("pm list packages android", timeout=20))
+
+    def tether(self):
+        """The watch over adb, not the phone's network: like Bluetooth, it stays when the network goes."""
+        self.adb("reverse", f"tcp:{WATCH_PORT + 1}", f"tcp:{WATCH_PORT + 1}")
+
+    def close(self):
+        for _, p in reversed(self.children):
+            p.terminate()
+        for _, p in self.children:
+            try:
+                p.wait(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        sh(SDK / "platform-tools/adb", "kill-server", env=self.env, check=False)
+
+    # --- state
+
+    def connected(self):
+        s = self.ctl("status")
+        return s if any(w["state"] == "connected" for w in s["watches"]) else None
+
+    def background(self):
+        self.shell("input keyevent KEYCODE_HOME")
+        until("app in background", 20, lambda: PKG not in self.shell("dumpsys activity activities | grep -E 'ResumedActivity'", check=False))
+
+    def same_picture(self, name):
+        """pebblectl's screenshot against the frame buffer of the emulated watch."""
+        from PIL import Image
+
+        def shot():
+            ours, theirs = self.dir / f"{name}.png", self.dir / f"{name}-watch.png"
+            self.ctl("screenshot", str(ours))
+            self.watch("screenshot", str(theirs))
+            a, b = Image.open(ours).convert("RGB"), Image.open(theirs).convert("RGB")
+            assert a.size == b.size, (a.size, b.size)
+            # The watch corrects colours for its display, the picture from the app does not: compare shapes.
+            pa, pb = list(a.get_flattened_data()), list(b.get_flattened_data())
+            maps = {}
+            for x, y in zip(pa, pb):
+                maps.setdefault(x, {}).setdefault(y, 0)
+                maps[x][y] += 1
+            agree = sum(max(m.values()) for m in maps.values()) / len(pa)
+            return agree if agree > 0.97 and len(maps) > 1 else None
+
+        # The minute can change between the two pictures: try again.
+        return until(f"equal pictures {name}", 60, shot)
+
+
+def test(e):
+    results = []
+
+    def step(name, fn):
+        t = time.monotonic()
+        value = fn()
+        results.append(name)
+        print(f"ok   {name} ({time.monotonic() - t:.1f} s){'' if value is None else f': {value}'}", flush=True)
+
+    def commands(tag):
+        """The five things the agent must always be able to do."""
+        n = int(time.time()) % 50 + 5
+        info = e.ctl("install", E["TEST_PBW"])
+        assert info["running"], info
+        other = next(x for x in e.ctl("apps") if x["type"] == "watchface" and x["uuid"] != info["uuid"])
+        e.ctl("face", other["uuid"])
+        assert e.ctl("status")["activeFace"]["uuid"] == other["uuid"]
+        e.ctl("face", info["uuid"])
+        s = e.ctl("settings", f"lightTimeoutMs={n * 100 + 3000}")
+        assert s["onWatch"], s
+        e.watch("heart-rate", str(60 + n))
+        h = e.ctl("health", str(e.dir / f"health-{tag}.jsonl"))
+        agree = e.same_picture(tag)
+        return f"{info['name']} active, setting on the watch, health synced={h['synced']}, picture {agree:.1%} equal"
+
+    def install():
+        e.adb("install", "-r", e.apk(), timeout=600)
+        for g in GRANTS:
+            out = e.shell(g, check=False)
+            if "xception" in out or "rror" in out:
+                print("     grant:", g, "->", out.splitlines()[0])
+        # The first start of an installed app has to come from outside; later ones are its own.
+        e.shell(f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
+
+    def approve():
+        text = until("link service", 60, lambda: (t := e.shell(f"dumpsys activity service {SERVICE}")) and "key: " in t and t)
+        key = re.search(r"key: ([0-9a-f]{64})", text)[1]
+        until("pending key", 60, lambda: key in e.ctl("devices")["pending"])
+        assert "403" not in text
+        e.ctl("approve", key, "--name", "e2e")
+        until("connected", 60, lambda: e.ctl("devices")["connected"])
+
+    def strangers():
+        url = f"https://127.0.0.1:{TLS_PORT}/v1/link"
+        base = ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}"]
+        assert sh(*base, url).stdout == "403"
+        assert sh(*base, "--cert", e.dir / "tls.crt", "--key", e.dir / "tls.key", url).stdout == "403"
+        assert sh(*base, "-H", "X-Client-Cert: x", url).stdout == "403"
+        # nothing on the phone listens for commands
+        assert "9000" not in e.shell("ss -ltn || netstat -ltn")
+
+    def pair():
+        e.tether()
+        w = e.ctl("add-emulator", f"127.0.0.1:{WATCH_PORT + 1}")
+        assert w["state"] == "connected", w
+        return f"{w['name']} {w['firmware']}, battery {w['battery']}"
+
+    def killed():
+        pid = e.shell(f"pidof {PKG}")
+        e.shell(f"kill -9 {pid}")
+        until("new process", 120, lambda: (p := e.shell(f"pidof {PKG}", check=False)) and p != pid)
+        until("watch back", 240, e.connected)
+        return commands("killed")
+
+    def reboot():
+        e.adb("reboot")
+        time.sleep(1)
+        until("going down", 60, lambda: e.shell("getprop sys.boot_completed", check=False, timeout=10) != "1")
+        e.booted()
+        t = time.monotonic()
+        until("link back", 300, lambda: e.ctl("devices")["connected"])
+        back = time.monotonic() - t
+        e.adb("root", check=False)
+        until("adb root", 60, lambda: e.shell("id -u") == "0")
+        e.tether()
+        until("watch back", 300, e.connected)
+        assert PKG not in e.shell("dumpsys activity activities | grep -E 'ResumedActivity'", check=False), "an activity was opened"
+        return f"link back {back:.0f} s after boot; " + commands("reboot")
+
+    def doze():
+        e.shell("dumpsys battery unplug; input keyevent KEYCODE_SLEEP")
+        e.shell("dumpsys deviceidle enable; dumpsys deviceidle force-idle deep")
+        assert e.shell("dumpsys deviceidle get deep") == "IDLE"
+        try:
+            out = commands("doze")
+            assert e.ctl("status")["phone"]["dozing"], "the phone was not dozing"
+            return out
+        finally:
+            e.shell("dumpsys deviceidle unforce; dumpsys battery reset; input keyevent KEYCODE_WAKEUP")
+
+    def network():
+        e.shell("svc wifi disable; svc data disable")
+        until("phone offline", 30, lambda: sh(SDK / "platform-tools/adb", "-s", f"emulator-{EMU_PORT}", "shell", "ping -c1 -W1 10.0.2.2", env=e.env, check=False).returncode)
+        err = e.ctl("status", fail=True)
+        assert "not connected" in err or "does not answer" in err, err
+        e.shell("svc wifi enable; svc data enable")
+        t = time.monotonic()
+        until("link back", 300, lambda: e.ctl("devices")["connected"] and e.connected())
+        return f"back after {time.monotonic() - t:.0f} s; " + commands("network")
+
+    def servers():
+        name, p = next(c for c in e.children if c[0] == "linkd")
+        p.terminate()
+        p.wait(20)
+        e.children.remove((name, p))
+        e.linkd_start()
+        until("link back", 360, lambda: e.ctl("devices")["connected"] and e.connected())
+
+    def update():
+        before = e.shell(f"pidof {PKG}")
+        out = e.ctl("update-app", str(e.dir / "app.apk"))
+        assert out["outcome"] in ("installed", "restarted"), out
+        until("new process", 60, lambda: (p := e.shell(f"pidof {PKG}", check=False)) and p != before)
+        until("watch back", 240, e.connected)
+        assert PKG not in e.shell("dumpsys activity activities | grep -E 'ResumedActivity'", check=False), "an activity was opened"
+        return out["outcome"]
+
+    def refusals():
+        # An official bundle relabelled as a recovery image; the original is for the real board.
+        recovery = e.dir / "recovery.pbz"
+        with zipfile.ZipFile(E["OTHER_PBZ"]) as src, zipfile.ZipFile(recovery, "w") as dst:
+            for n in src.namelist():
+                data = src.read(n)
+                if n.endswith("manifest.json"):
+                    m = json.loads(data)
+                    m["firmware"]["type"] = "recovery"
+                    data = json.dumps(m).encode()
+                dst.writestr(n, data)
+        for file, reason in ((recovery, "recovery"), (E["OTHER_PBZ"], "built for")):
+            err = e.ctl("flash", str(file), fail=True)
+            assert reason in err, err
+        assert "refused endpoint" in e.ctl("protocol", "0001beef01", fail=True)
+        assert "not one of" in e.ctl("settings", "clock24h=maybe", fail=True)
+
+    def flash():
+        """A bundle for the emulated board through the app's checks and the whole transfer.
+
+        The emulator has no bootloader, so nothing boots the new image: the test ends where the
+        watch has taken every byte, and the app must then notice that the version did not change.
+        """
+        fw, res = b"\x5a" * 300_000, b"\xa5" * 100_000
+
+        def crc(data):  # the STM32 CRC of put_bytes: 32-bit little-endian words
+            c = 0xFFFFFFFF
+            data += b"\0" * (-len(data) % 4)
+            for i in range(0, len(data), 4):
+                c ^= int.from_bytes(data[i:i + 4], "little")
+                for _ in range(32):
+                    c = (c << 1 ^ 0x04C11DB7) & 0xFFFFFFFF if c & 0x80000000 else c << 1
+            return c
+
+        path = e.dir / "test.pbz"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("manifest.json", json.dumps({
+                "manifestVersion": 2, "generatedAt": 1, "generatedBy": "e2e", "debug": {}, "type": "firmware",
+                "firmware": {"name": "fw.bin", "type": "normal", "timestamp": 1, "commit": "e2e", "hwrev": "qemu_emery",
+                             "size": len(fw), "crc": crc(fw), "versionTag": "v99.0.0"},
+                "resources": {"name": "res.pbpack", "timestamp": 1, "size": len(res), "crc": crc(res)},
+            }))
+            z.writestr("fw.bin", fw)
+            z.writestr("res.pbpack", res)
+        e.watch("battery", "20")
+        until("battery level on the phone", 60, lambda: any(w.get("battery") == 20 for w in e.ctl("status")["watches"]))
+        assert "charge it" in e.ctl("flash", str(path), fail=True)
+        e.watch("battery", "90")
+        until("battery level on the phone", 60, lambda: any(w.get("battery") == 90 for w in e.ctl("status")["watches"]))
+        err = e.ctl("flash", str(path), fail=True, timeout=900)
+        assert "95 %" in err or "100 %" in err, err
+        assert "not v99.0.0" in err or "did not reconnect" in err, err
+        return err.splitlines()[-1]
+
+    def settings():
+        rows = e.ctl("settings")
+        assert e.ctl("settings", "clock24h=true", "dndWeekdaySchedule=22:00-07:00", "lightColor=#ff0000")["onWatch"]
+        assert e.ctl("settings", "speakerVolume=hex:32")["onWatch"]
+        return f"{len(rows)} settings"
+
+    def health():
+        # Factory state measures nothing: tracking first, as Dave's watch has it on already.
+        e.ctl("health-settings", "trackingEnabled=true", "hrmEnabled=true", "heightMm=1800", "weightDag=7500", "ageYears=35")
+        e.watch("health", "steps", "4321")
+        e.watch("heart-rate", "72")
+        state = e.ctl("health-connect", "on")
+        assert state["permission"] and state["enabled"], state
+
+    def health_connect():
+        # The test firmware's demo app logs 15 minutes of steps and heart rate and one session of each kind.
+        until("tracking on the watch", 60, lambda: "Activity tracking started" in (e.dir / "watch/console.log").read_text(errors="replace"))
+        time.sleep(1)
+        e.ctl("protocol", "001100340160206d97818b4f4287ae48fde623608d")
+
+        def exported():
+            path = e.ctl("health", str(e.dir / "health.jsonl"))["file"]
+            lines = [json.loads(x) for x in open(path)]
+            return lines if sum(x.get("steps", 0) for x in lines if x["type"] == "minute") >= 105 else None
+
+        lines = until("records on the phone", 60, exported)
+        kinds = {x.get("kind") for x in lines}
+        assert {"Sleep", "DeepSleep", "Walk", "Run"} <= kinds, kinds
+        minutes = [x for x in lines if x["type"] == "minute"]
+        want = [
+            sum(1 for x in minutes if x["steps"]), sum(x["steps"] for x in minutes),
+            sum(1 for x in minutes if x["heartRate"]), sum(x["heartRate"] for x in minutes),
+        ]
+        db = "/data/system_ce/0/healthconnect/healthconnect.db"
+        q = "; ".join((
+            "SELECT count(*), sum(count) FROM steps_record_table",
+            "SELECT count(*), sum(beats_per_minute) FROM heart_rate_record_series_table",
+            "SELECT count(*) FROM sleep_session_record_table", "SELECT count(*) FROM sleep_stages_table",
+        ))
+
+        def rows():
+            return [int(x) for x in re.split(r"[|\s]+", e.shell(f"sqlite3 -cmd \".timeout 20000\" {db} '{q}'"))]
+
+        # Twice: the same records again must not become duplicates.
+        for _ in range(2):
+            e.ctl("health-connect", "resend")
+            got = rows()
+            # A real minute may have been added since the export.
+            assert got[:4] == want or got[0] - want[0] in (0, 1) and got[2] - want[2] in (0, 1), (got, want)
+            assert got[4] >= 1 and got[5] >= 2, got
+        return f"{got[1]} steps in {got[0]} rows, {got[2]} heart rates, {got[4]} sleep session, {got[5]} stages; the export has {want}"
+
+    def soak():
+        e.shell("dumpsys battery unplug; input keyevent KEYCODE_SLEEP; dumpsys deviceidle force-idle deep")
+        for _ in range(e.a.soak * 60):
+            time.sleep(1)
+        assert e.shell("dumpsys deviceidle get deep") == "IDLE"
+        t = time.monotonic()
+        s = e.connected()
+        assert s and s["phone"]["dozing"], s
+        seconds = time.monotonic() - t
+        drops = (e.dir / "linkd.log").read_text().count("no answer to a ping")
+        e.shell("dumpsys deviceidle unforce; dumpsys battery reset; input keyevent KEYCODE_WAKEUP")
+        return f"answered in {seconds:.1f} s after {e.a.soak} min of doze, {drops} dropped links"
+
+    step("server up, strangers refused before enrolment", lambda: (e.tls(), e.linkd_start(), e.nginx_start(), None)[-1])
+    e.spawn("watch", "pebble-emu", "run", "--fresh", "--images", E["WATCH_IMAGES"])
+    e.watch("wait", "--timeout", "120")
+    step("phone boots", e.phone_start)
+    e.adb("root")
+    until("adb root", 60, lambda: e.shell("id -u") == "0")
+    step("app installed, permissions by adb", install)
+    step("key approved", approve)
+    step("strangers refused", strangers)
+    step("watch connected", pair)
+    step("app in background", e.background)
+    step("health tracking on, Health Connect on", health)
+    step("steps, heart rate and sleep reach Health Connect", health_connect)
+    step("commands in background", lambda: commands("background"))
+    step("settings", settings)
+    step("refusals", refusals)
+    step("firmware transfer", flash)
+    until("watch back", 240, e.connected)
+    step("logs", lambda: (e.ctl("logs", str(e.dir / "watch.log"))["file"], f"{(e.dir / 'watch.log').stat().st_size} bytes")[1])
+    step("notification", lambda: (e.ctl("notify", "Hello", "from the server"), e.same_picture("notification"))[1])
+    step("app process killed", killed)
+    step("phone rebooted, app never opened", reboot)
+    step("doze", doze)
+    step("network lost and back", network)
+    step("server restarted", servers)
+    step("app updates itself without a tap", update)
+    if e.a.soak:
+        step("long doze", soak)
+    print(f"{len(results)} steps passed")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--apk", required=True, help="unsigned, unstamped release APK")
+    p.add_argument("--state", required=True)
+    p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
+    p.add_argument("--keep", action="store_true", help="leave everything running until killed")
+    a = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    e = Env(a)
+    try:
+        test(e)
+        code = 0
+    except Exception as err:
+        print(f"FAILED: {err!r}"[:3000], flush=True)
+        import traceback
+        traceback.print_exc()
+        code = 1
+        try:
+            (e.dir / "logcat.txt").write_text(e.adb("logcat", "-d", timeout=60))
+        except Exception:
+            pass
+    if a.keep:
+        print("kept running", flush=True)
+        signal.pause()
+    e.close()
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

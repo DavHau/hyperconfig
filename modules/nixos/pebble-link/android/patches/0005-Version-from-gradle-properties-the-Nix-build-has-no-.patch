@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sat, 26 Dec 2026 16:47:25 +0700
+Subject: [PATCH] Version from gradle properties: the Nix build has no history
+
+---
+ androidApp/build.gradle.kts | 12 ++----------
+ 1 file changed, 2 insertions(+), 10 deletions(-)
+
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index 99891beb4..5d4fd3e6e 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -33,12 +33,7 @@ val releaseKeystore = rootDir.resolve("keystore.jks")
+ val signReleaseWithKeystore = !localReleaseBuild && releaseKeystore.exists()
+ 
+ // Number of commits in the git history, so it always increases on main.
+-val gitVersionCode = providers.exec {
+-    isIgnoreExitValue = true
+-    commandLine("git", "rev-list", "--count", "HEAD")
+-}.standardOutput.asText.map {
+-    it.trim().toIntOrNull() ?: throw GradleException("Error reading current commit count")
+-}
++val gitVersionCode = providers.gradleProperty("versionCode").map { it.toInt() }
+ 
+ // Fork: described from HEAD, so the value is a function of the built commit:
+ // exactly the tag name on a tag checkout, "<tag>-<n>-g<sha>" past one, and
+@@ -52,10 +47,7 @@ val gitVersionCode = providers.exec {
+ // describe gives up after ten candidate tags, so without this a non-tag
+ // build reports the newest upstream tag. A release tag therefore sits on
+ // master's first-parent line, which tagging the release commit gives.
+-val gitVersionName = providers.exec {
+-    isIgnoreExitValue = true
+-    commandLine("git", "describe", "--tags", "--first-parent", "HEAD")
+-}.standardOutput.asText.map { it.trim().ifEmpty { "unknown" } }
++val gitVersionName = providers.gradleProperty("versionName")
+ 
+ android {
+     namespace = "coredevices.coreapp"
