@@ -53,6 +53,11 @@ let
               series = ''patch_watch_host_unknown_since_timestamp_seconds{instance="som",host="lap"}'';
               values = "0x1200";
             }
+            # out of service: never reported as unseen
+            {
+              series = ''patch_watch_host_unknown_since_timestamp_seconds{instance="som",host="joy"}'';
+              values = "0x1200";
+            }
           ];
           alert_rule_test = [
             (at "11h" "overdue" [ ])
