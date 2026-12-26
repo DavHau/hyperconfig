@@ -112,6 +112,8 @@ class Server:
         self.devices = json.loads(self.devices_file.read_text()) if self.devices_file.exists() else {}
         self.pending = {}
         self.blobs = Blobs(state / "blobs")
+        self.state = state
+        self.running = None
         self.socket = None
         self.fpr = None
         self.hello = None
@@ -120,10 +122,14 @@ class Server:
         self.pong = asyncio.Event()
 
     def save(self):
-        tmp = self.devices_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.devices, indent=1))
-        tmp.chmod(0o600)
-        tmp.replace(self.devices_file)
+        self.store(self.devices_file, self.devices)
+
+    @staticmethod
+    def store(path, value):
+        tmp = path.with_suffix(".tmp")
+        tmp.touch(mode=0o600)
+        tmp.write_text(json.dumps(value, indent=1))
+        tmp.replace(path)
 
     # --- phone side
 
@@ -316,6 +322,7 @@ class Server:
         return web.json_response(
             {
                 "connected": self.socket is not None,
+                "key": self.fpr,
                 "phone": self.hello and self.hello.get("phone"),
                 "approved": self.devices,
                 "pending": self.pending,
@@ -345,6 +352,39 @@ class Server:
         if self.fpr == matches[0] and self.socket is not None:
             await self.socket.close(code=4003, message=b"revoked")
         return web.json_response({"revoked": matches[0]})
+
+    def document(self, request):
+        path = self.state / f"{request.match_info['name']}.json"
+        return path, json.loads(path.read_text()) if path.exists() else {}
+
+    async def control_get_document(self, request):
+        """declared: the last `pebblectl apply`. private: what must not be in the public file (declared.py)."""
+        return web.json_response(self.document(request)[1])
+
+    async def control_put_document(self, request):
+        body = await request.json()
+        path, old = self.document(request)
+        if path.name == "declared.json":
+            if body.get("revision", 0) != old.get("revision", 0):
+                raise web.HTTPConflict(text="another apply ran meanwhile; run pebblectl plan")
+            body["revision"] = old.get("revision", 0) + 1
+        self.store(path, body)
+        return web.json_response({"revision": body.get("revision")})
+
+    async def control_lock(self, request):
+        """One apply, reapply or key press at a time. Held as long as the client keeps this request open."""
+        if self.running:
+            raise web.HTTPConflict(text=f"{self.running} is running")
+        self.running = request.query.get("what", "another command")
+        try:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await response.write(b"locked\n")
+            while request.transport is not None and not request.transport.is_closing():
+                await asyncio.sleep(0.1)
+        finally:
+            self.running = None
+        return response
 
     async def control_put_blob(self, request):
         return web.json_response(await self.blobs.receive(request, "to-phone"))
@@ -380,6 +420,9 @@ async def serve(args):
             web.get("/devices", server.control_devices),
             web.post("/approve", server.control_approve),
             web.post("/revoke", server.control_revoke),
+            web.get("/{name:declared|private}", server.control_get_document),
+            web.put("/{name:declared|private}", server.control_put_document),
+            web.post("/lock", server.control_lock),
             web.post("/blob", server.control_put_blob),
             web.get("/blob/{id:[0-9a-f]{32}}", server.control_get_blob),
         ]

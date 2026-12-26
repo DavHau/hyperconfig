@@ -1,16 +1,22 @@
 """pebblectl: control the Pebble watch through the phone app that holds its Bluetooth connection.
 
 Prints JSON on stdout, progress on stderr; exit 1 with a message when something failed.
+`plan` and `apply` also exit with 3 (changed by hand and left alone) and `plan` with 4 (something to apply).
 """
 
 import argparse
+import contextlib
 import datetime
 import http.client
 import json
 import os
 import socket
+import struct
 import sys
+import time
 from pathlib import Path
+
+import declared
 
 SOCKET = os.environ.get("PEBBLE_LINK_SOCKET", "/run/pebble-link/control/control.sock")
 
@@ -101,6 +107,121 @@ def find(name):
     return hits[0]["uuid"]
 
 
+def say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def lock(what, wait):
+    """The daemon's lock, for as long as this connection lives. Yields what else is running, or None."""
+    end = time.monotonic() + wait
+    while True:
+        c = Connection()
+        try:
+            c.request("POST", f"/lock?what={what}")
+            r = c.getresponse()
+        except OSError as e:
+            sys.exit(f"pebble-link is not reachable at {SOCKET}: {e}")
+        if r.status == 200:
+            r.readline()
+            try:
+                yield None
+            finally:
+                r.close()
+                c.close()
+            return
+        other = r.read().decode()
+        c.close()
+        if r.status != 409 or time.monotonic() >= end:
+            yield other
+            return
+        time.sleep(0.5)
+
+
+def watch():
+    return declared.Watch(call, upload, api, say)
+
+
+def on_declared(run, a, **options):
+    """Runs plan or apply and ends with its exit code."""
+    if not a.file:
+        sys.exit("which declaration? give the file (nix build .#pebble-watch)")
+    doc = declared.load(a.file)
+    with lock("apply", 600) if run is declared.apply else contextlib.nullcontext() as other:
+        if other:
+            raise declared.Wrong(other)
+        result, a.code = run(watch(), doc, a.overwrite, **options)
+    return result
+
+
+def reapply(a):
+    with lock("reapply", 0) as other:
+        if other:
+            return {"skipped": other}
+        result, a.code = declared.reapply(watch, api)
+    return result
+
+
+BUTTONS = ("back", "up", "select", "down")
+SWIPES = ("up", "down", "left", "right")
+# Back+Select held 5 s restart the watch, with Up into recovery; Back alone switches it off after 8 s. Far below
+# that, so that not even a finger on another button completes a combination. 2 s still quits any app (Back, 1.5 s).
+MAX_HOLD_MS = 2000
+GAP_MS = 100
+
+
+def number(low, high):
+    def parse(text):
+        n = int(text)
+        if not low <= n <= high:
+            raise argparse.ArgumentTypeError(f"{n} is not in {low}..{high}")
+        return n
+    return parse
+
+
+def remote_input(what, payload, ms):
+    """Injected input (PebbleOS 4.48, endpoint 0xf00d): what was sent, the watch's answer and the app that runs now."""
+    with lock(what, 10) as other:
+        if other:
+            sys.exit(f"{what}: {other}")
+        # Waiting out the whole sequence: a second one meanwhile would be refused.
+        sent = declared.frame(0xF00D, payload)
+        replies = call("protocol", timeout=120, send=[sent.hex()], seconds=ms // 1000 + 1)["replies"]
+        head = f"0002f00d{payload[0]:02x}"
+        ack = next((r[len(head):] for r in replies if r.startswith(head)), None)
+        if ack is not None and ack != "00":
+            reasons = {"01": "the watch is busy with other injected input", "02": "refused as invalid (touch switched off?)"}
+            sys.exit(f"{what}: {reasons.get(ack, f'answer {ack}')}")
+        status = call("status")
+        running = next((w.get("runningApp") for w in status["watches"] if w["state"] == "connected"), None)
+        out = {"sent": what, "confirmed": ack == "00", "runningApp": running}
+    if ack is None:
+        out["note"] = "sent, but whether the watch did it is unknown: this phone app does not pass its answer on. Take a screenshot."
+    return out
+
+
+def press(a):
+    ms = a.times * (a.hold + GAP_MS)
+    return remote_input(f"press-{a.button}", struct.pack(">BBBHH", 0, BUTTONS.index(a.button), a.times, a.hold, GAP_MS), ms)
+
+
+def swipe(a):
+    return remote_input(f"swipe-{a.direction}", struct.pack(">BBH", 1, SWIPES.index(a.direction), 150), 150)
+
+
+def touch(a):
+    return remote_input("touch", struct.pack(">BhhhhH", 3, a.x, a.y, a.x, a.y, a.hold), a.hold)
+
+
+def private(a):
+    if not a.file:
+        return api("GET", "/private")
+    doc = json.loads(sys.stdin.read() if a.file == "-" else Path(a.file).read_text())
+    declared.check_private(doc)
+    api("PUT", "/private", doc)
+    return {k: len(v) for k, v in doc.items()}
+
+
 def main():
     p = argparse.ArgumentParser(prog="pebblectl", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -171,9 +292,33 @@ def main():
     cmd("update-app", "update the phone app itself from an APK signed with its key",
         lambda a: call("app.update", timeout=600, blob=upload(a.apk)), arg("apk"))
 
+    file = arg("file", nargs="?", default=os.environ.get("PEBBLE_WATCH"), help="default: the deployed one")
+    overwrite = arg("--overwrite", action="append", default=[], metavar="ITEM",
+                    help="take back a change made by hand; `all` for every one")
+    cmd("plan", "compare the declared watch with the real one, change nothing", lambda a: on_declared(declared.plan, a), file, overwrite)
+    cmd("apply", "apply the declared watch and read it back",
+        lambda a: on_declared(declared.apply, a, remove_undeclared=a.remove_undeclared, was_reset=a.watch_was_reset), file, overwrite,
+        arg("--watch-was-reset", choices=("yes", "no"), help="only when asked for it: what a look at the watch says"),
+        arg("--remove-undeclared", action="store_true", help="also remove every app the file does not name"))
+    cmd("reapply", "after a reset of the watch: put the last apply back (for the timer)", reapply)
+    cmd("press", "press a button on the watch", press, arg("button", choices=BUTTONS),
+        arg("--times", type=number(1, 20), default=1, metavar="N"),
+        arg("--hold", type=number(20, MAX_HOLD_MS), default=80, metavar="MS", help=f"at most {MAX_HOLD_MS}; 500 is a long press"))
+    cmd("swipe", "swipe across the watch's screen", swipe, arg("direction", choices=SWIPES))
+    cmd("touch", "tap the watch's screen", touch, arg("x", type=number(0, 199)), arg("y", type=number(0, 227)),
+        arg("--hold", type=number(20, MAX_HOLD_MS), default=100, metavar="MS"))
+    cmd("private", "body data and notification apps of the declared watch: show, or replace from a JSON file",
+        private, arg("file", nargs="?", help="{\"health\": {...}, \"notifications\": {\"package\": \"always\"}}, - for stdin"))
+
     a = p.parse_args()
-    json.dump(a.run(a), sys.stdout, indent=2, ensure_ascii=False)
+    a.code = 0
+    try:
+        result = a.run(a)
+    except declared.Wrong as e:
+        sys.exit(f"{a.command}: {e}")
+    json.dump(result, sys.stdout, indent=2, ensure_ascii=False)
     print()
+    sys.exit(a.code)
 
 
 if __name__ == "__main__":

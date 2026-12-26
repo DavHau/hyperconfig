@@ -23,7 +23,9 @@ SERVICE = f"{PKG}/com.davhau.pebblelink.LinkService"
 E = os.environ
 SDK = Path(E["ANDROID_SDK"])
 IMAGE = Path("system-images/android-36/google_apis/x86_64")
-TLS_PORT, WATCH_PORT, EMU_PORT, ADB_PORT = 18443, 18444, 5680, 15037
+# E2E_PORTS=10 lets a second run live next to the first one.
+OFFSET = int(E.get("E2E_PORTS", 0))
+TLS_PORT, WATCH_PORT, EMU_PORT, ADB_PORT = 18443 + OFFSET, 18444 + OFFSET, 5680 - OFFSET, 15037 + OFFSET
 
 # What the parent runs once on the real phone, besides installing the APK (README.md).
 GRANTS = [
@@ -99,6 +101,13 @@ class Env:
             return r.stderr.strip()
         return json.loads(r.stdout)
 
+    def declared(self, *args, code=0):
+        """plan, apply or reapply, which report in JSON and through their exit code."""
+        r = sh(sys.executable, E["PEBBLECTL"], *args, env=self.env, check=False, timeout=900)
+        assert r.returncode == code, f"{args}: exit {r.returncode}, not {code}: {r.stdout}{r.stderr}"
+        out = json.loads(r.stdout)
+        return {i["item"]: i["action"] for i in out["items"]} if "items" in out else out
+
     # --- setup
 
     def tls(self):
@@ -153,8 +162,16 @@ http {{
                 "hw.lcd.density=320", "hw.keyboard=yes", "hw.gpu.enabled=yes", "hw.gpu.mode=swiftshader_indirect", "hw.audioInput=no",
                 "hw.audioOutput=no", "hw.camera.back=none", "hw.camera.front=none", "PlayStore.enabled=false", "",
             ]))
-        self.phone = self.spawn("phone", SDK / "emulator/emulator", "-avd", "e2e", "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot",
-                   "-gpu", "swiftshader_indirect", "-port", EMU_PORT, "-no-metrics", "-accel", "on")
+        # Google's emulator now and then dies of SIGSEGV in its first second, before Android runs.
+        for _ in range(4):
+            self.phone = self.spawn("phone", SDK / "emulator/emulator", "-avd", "e2e", "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot",
+                                    "-gpu", "swiftshader_indirect", "-port", EMU_PORT, "-no-metrics", "-accel", "on")
+            try:
+                code = self.phone.wait(10)
+            except subprocess.TimeoutExpired:
+                break
+            self.children.pop()
+            print(f"     the Android emulator died at launch with {code}, starting it again", flush=True)
         self.booted()
 
     def booted(self):
@@ -175,6 +192,21 @@ http {{
         sh(SDK / "platform-tools/adb", "kill-server", env=self.env, check=False)
         until("adb back", 60, lambda: self.shell("echo up", timeout=10) == "up")
         self.tether()
+
+    def watch_start(self, fresh=True):
+        self.spawn("watch", "pebble-emu", "run", *(["--fresh"] if fresh else []), "--images", E["WATCH_IMAGES"])
+        self.watch("wait", "--timeout", "120")
+
+    def watch_restart(self, fresh):
+        """The watch restarts; fresh: as after a factory reset."""
+        name, p = next(c for c in self.children if c[0] == "watch")
+        p.terminate()
+        p.wait(20)
+        self.children.remove((name, p))
+        before = max(w["lastConnected"] for w in self.ctl("status")["watches"])
+        self.watch_start(fresh)
+        self.drop_watch()
+        until("watch back", 240, lambda: (s := self.connected()) and s["watches"][0]["lastConnected"] > before)
 
     def close(self):
         for _, p in reversed(self.children):
@@ -257,7 +289,7 @@ def test(e):
         text = until("link service", 60, lambda: (t := e.shell(f"dumpsys activity service {SERVICE}")) and "key: " in t and t)
         key = re.search(r"key: ([0-9a-f]{64})", text)[1]
         until("pending key", 60, lambda: key in e.ctl("devices")["pending"])
-        assert "403" not in text
+        assert "403" not in text.replace(key, "")  # the key itself may contain it
         e.ctl("approve", key, "--name", "e2e")
         until("connected", 60, lambda: e.ctl("devices")["connected"])
 
@@ -450,6 +482,144 @@ def test(e):
             assert got[4] >= 1 and got[5] >= 2, got
         return f"{got[1]} steps in {got[0]} rows, {got[2]} heart rates, {got[4]} sleep session, {got[5]} stages; the export has {want}"
 
+    def declare(name="watch.json", **changes):
+        """Two faces, one with settings of its own (TimeStyle: colours it takes by app message)."""
+        doc = {
+            "apps": {
+                "sliding-text": {"pbw": E["TEST_PBW"]},
+                "timestyle": {"pbw": E["SETTINGS_PBW"], "network": False, "settings": {"SettingColorBG": 0xFF0000, "SettingColorSidebar": 0x0000FF}},
+            },
+            "face": "timestyle",
+            "settings": {"clock24h": True, "lightTimeoutMs": 4200, "vibeIntensity": "low", "qlUp": "sliding-text"},
+            "health": {"hrmEnabled": True, "trackingEnabled": True},
+            "healthConnect": True,
+            "phone": {"watch": {"watchConfig": {"calendarPins": False}}},
+            **changes,
+        }
+        (e.dir / name).write_text(json.dumps(doc))
+        return str(e.dir / name)
+
+    def timestyle_uuid():
+        return next(a["uuid"] for a in e.ctl("apps") if a["name"] == "TimeStyle")
+
+    def colours_shown(dismiss):
+        """The declared red and blue cover most of the watch's own frame buffer."""
+        from PIL import Image
+
+        def shot():
+            if dismiss:
+                e.ctl("press", "back")
+            path = e.dir / "colours.png"
+            e.ctl("screenshot", str(path))
+            with Image.open(path) as im:
+                seen = {c: n for n, c in im.convert("RGB").getcolors(1 << 20)}
+            return seen.get((255, 0, 0), 0) > 15000 and seen.get((0, 0, 255), 0) > 3000
+
+        until("the declared colours on the watch", 60, shot)
+
+    def in_place(dismiss=False):
+        s = e.connected()
+        assert s["watches"][0]["runningApp"] == s["activeFace"]["uuid"] == timestyle_uuid(), s
+        colours_shown(dismiss)
+
+    def declared_apply():
+        package = next(a["package"] for a in e.ctl("notification-apps") if a["mute"] == "always")
+        (e.dir / "private.json").write_text(json.dumps({"health": {"heightMm": 1812}, "notifications": {package: "weekends"}}))
+        e.ctl("private", str(e.dir / "private.json"))
+        file = declare()
+        planned = e.declared("plan", file, code=4)
+        assert planned == {k: "change" for k in planned} and "face" in planned, planned
+        assert e.declared("apply", file) == planned
+        assert e.ctl("health-settings")["heightMm"] == 1812
+        assert next(a for a in e.ctl("notification-apps") if a["package"] == package)["mute"] == "weekends"
+        in_place()
+        return f"{len(planned)} items"
+
+    def declared_again():
+        file = str(e.dir / "watch.json")
+        before = e.ctl("status")["watches"][0]
+        assert e.declared("apply", file) == {} == e.declared("plan", file)
+        assert e.ctl("status")["watches"][0]["runningApp"] == before["runningApp"]
+
+    def declared_drift():
+        file = str(e.dir / "watch.json")
+        # On the watch itself, not through the phone: the hardware port sets the time format.
+        e.watch("time-format", "12")
+        until("the phone knows", 60, lambda: next(r for r in e.ctl("settings") if r["id"] == "clock24h")["value"] == "false")
+        e.ctl("face", "Tictoc")
+        assert e.declared("apply", file, code=3) == {"settings.clock24h": "by hand", "face": "by hand"}
+        assert next(r for r in e.ctl("settings") if r["id"] == "clock24h")["value"] == "false"
+        assert e.declared("apply", file, "--overwrite", "face", code=3) == {"settings.clock24h": "by hand", "face": "change"}
+        in_place()
+
+    def declared_restart():
+        """A reboot of the watch is no reset."""
+        out = until("the connection settled", 120, lambda: (r := e.declared("reapply")) != {"skipped": "just connected"} and r)
+        assert "same connection" in out.get("skipped", ""), f"apply is a look too: {out}"
+        e.watch_restart(fresh=False)
+        out = until("a look after the reboot", 180, lambda: (r := e.declared("reapply")) and "skipped" not in r and r)
+        assert out == {"reset": False, "byHand": 1}, out
+
+    def declared_reset():
+        e.watch_restart(fresh=True)
+        assert e.connected()["watches"][0]["runningApp"] != timestyle_uuid(), "the reset left the face"
+        out = until("the reset noticed", 180, lambda: (r := e.declared("reapply")) and "skipped" not in r and r)
+        assert out["reset"] and not out["failed"], out
+        # The notification that tells about it covers the face; a press while it opens is dropped.
+        in_place(dismiss=True)
+        settings = {r["id"]: r["value"] for r in e.ctl("settings")}
+        assert (settings["lightTimeoutMs"], settings["vibeIntensity"]) == ("4200", "Low"), settings
+        assert settings["clock24h"] == "false", "the change made by hand before the reset is gone"
+        assert "skipped" in e.declared("reapply")
+        assert e.declared("plan", str(e.dir / "watch.json"), code=3) == {"settings.clock24h": "by hand"}
+        return f"restored {out['restored']}"
+
+    def declared_errors():
+        file = declare("bad.json", settings={"clock24h": True, "lightTimeoutMs": 99999, "vibeIntensity": "High"})
+        out = e.declared("apply", file, code=1)
+        assert out["settings.lightTimeoutMs"] == "error" and out["settings.vibeIntensity"] == "change", out
+        assert "body data" in e.ctl("plan", declare("private-in-public.json", health={"weightDag": 7000}), fail=True)
+
+    def pressed():
+        """Injected buttons and touch: the running app and the picture change, and Back returns."""
+        def picture(name):
+            e.ctl("screenshot", str(e.dir / f"{name}.png"))
+            return (e.dir / f"{name}.png").read_bytes()
+
+        def app():
+            return e.connected()["watches"][0]["runningApp"]
+
+        face = app()
+        out = e.ctl("press", "select")
+        assert out["confirmed"] or "unknown" in out["note"], out
+        until("an app instead of the face", 20, lambda: app() != face)
+        launcher, first = app(), picture("press-select")
+        e.ctl("press", "down")
+        assert picture("press-down") != first, "Down changed nothing"
+        e.ctl("swipe", "right")
+        until("the face after a swipe", 20, lambda: app() == face)
+        e.ctl("press", "select")
+        until("the launcher", 20, lambda: app() == launcher)
+        e.ctl("touch", "100", "114")
+        until("the touched app", 20, lambda: app() not in (face, launcher))
+        # One at a time: the watch drops a press while it changes the screen.
+        e.ctl("press", "back")
+        until("the launcher again", 20, lambda: app() == launcher)
+        e.ctl("press", "back")
+        until("the face again", 20, lambda: app() == face)
+        return "confirmed by the watch" if out["confirmed"] else "seen on the watch, its answer is not passed on"
+
+    def declared_remove():
+        doc = json.loads((e.dir / "watch.json").read_text())
+        del doc["apps"]["sliding-text"], doc["settings"]
+        (e.dir / "less.json").write_text(json.dumps(doc))
+        e.declared("apply", str(e.dir / "less.json"))
+        assert any(a["name"] == "Sliding Text" for a in e.ctl("apps"))
+        e.declared("apply", str(e.dir / "less.json"), "--remove-undeclared")
+        names = [a["name"] for a in e.ctl("apps")]
+        assert "Sliding Text" not in names and "Tictoc" in names, names
+        in_place()
+
     def soak():
         e.shell("dumpsys battery unplug; input keyevent KEYCODE_SLEEP; dumpsys deviceidle force-idle deep")
         for _ in range(e.a.soak * 60):
@@ -464,11 +634,10 @@ def test(e):
         return f"answered in {seconds:.1f} s after {e.a.soak} min of doze, {drops} dropped links"
 
     step("server up, strangers refused before enrolment", lambda: (e.tls(), e.linkd_start(), e.nginx_start(), None)[-1])
-    e.spawn("watch", "pebble-emu", "run", "--fresh", "--images", E["WATCH_IMAGES"])
-    e.watch("wait", "--timeout", "120")
+    e.watch_start()
     step("phone boots", e.phone_start)
-    e.adb("root")
-    until("adb root", 60, lambda: e.shell("id -u") == "0")
+    # Right after the boot adbd may still drop connections.
+    until("adb root", 60, lambda: (e.adb("root"), e.shell("id -u"))[1] == "0")
     step("app installed, permissions by adb", install)
     step("key approved", approve)
     step("strangers refused", strangers)
@@ -476,6 +645,17 @@ def test(e):
     step("app in background", e.background)
     step("health tracking on, Health Connect on", health)
     step("steps, heart rate and sleep reach Health Connect", health_connect)
+    step("declared: applied", declared_apply)
+    step("declared: nothing left to apply", declared_again)
+    step("declared: changes by hand are kept", declared_drift)
+    step("declared: a reboot is no reset", declared_restart)
+    step("declared: back after a reset", declared_reset)
+    step("declared: one bad item", declared_errors)
+    step("declared: undeclared apps removed on request", declared_remove)
+    step("buttons and touch", pressed)
+    if e.a.declared:
+        print(f"{len(results)} steps passed")
+        return
     step("commands in background", lambda: commands("background"))
     step("settings", settings)
     step("refusals", refusals)
@@ -498,6 +678,7 @@ def main():
     p.add_argument("--apk", required=True, help="unsigned, unstamped release APK")
     p.add_argument("--state", required=True)
     p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
+    p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

@@ -38,9 +38,11 @@ let
   server = pkgs.runCommand "pebble-link-server" { nativeBuildInputs = [ python ]; } ''
     cp ${./server}/*.py .
     python3 -W ignore test_linkd.py
-    install -Dt $out/lib pebble_linkd.py pebblectl.py
+    python3 test_declared.py
+    install -Dt $out/lib pebble_linkd.py pebblectl.py declared.py
   '';
   pebblectl = pkgs.writeShellScriptBin "pebblectl" ''
+    ${lib.optionalString (cfg.watch != null) "export PEBBLE_WATCH=\"\${PEBBLE_WATCH-${cfg.watch}}\""}
     exec ${pkgs.python3}/bin/python3 ${server}/lib/pebblectl.py "$@"
   '';
 
@@ -70,6 +72,15 @@ in
       type = lib.types.str;
       example = "watch.example.com";
       description = "Public name the phone connects to; built into the app.";
+    };
+    watch = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        The declared watch (JSON, format in ./README.md): what `pebblectl
+        plan` and `apply` take without a file name. A deploy does not apply
+        it. It also keeps the .pbw files from garbage collection.
+      '';
     };
   };
 
@@ -133,6 +144,37 @@ in
         LockPersonality = true;
         RestrictNamespaces = true;
         SystemCallFilter = [ "@system-service" ];
+      };
+    };
+
+    # libpebble3 gives a wiped watch its apps and settings back, but not the
+    # face and not the apps' own settings. This does, once per reset
+    # (reapply in ./server/declared.py); at any other time it changes nothing.
+    systemd.services.pebble-link-reapply = {
+      description = "Put the last applied state back after a reset of the watch";
+      after = [ "pebble-link.service" ];
+      environment.PEBBLE_LINK_SOCKET = "${run}/control/control.sock";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe pebblectl} reapply";
+        TimeoutStartSec = "30min";
+        User = user;
+        Group = user;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        RestrictAddressFamilies = "AF_UNIX";
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+      };
+    };
+    systemd.timers.pebble-link-reapply = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "5min";
+        OnUnitInactiveSec = "10min";
       };
     };
 

@@ -137,6 +137,52 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ctl)[0], 0)
         self.assertEqual(shot.read_bytes(), b"png")
 
+    async def test_documents_and_lock(self):
+        control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))
+        self.addAsyncCleanup(control.close)
+        for revision, status in ((0, 200), (0, 409), (1, 200)):
+            async with control.put("http://x/declared", json={"revision": revision}) as r:
+                self.assertEqual(r.status, status)
+        self.assertEqual((await self.ctl("private"))[1], {})
+        good = Path(self.tmp.name) / "private-in.json"
+        good.write_text(json.dumps({"health": {"heightMm": 1}}))
+        self.assertEqual((await self.ctl("private", str(good)))[1], {"health": 1})
+        self.assertEqual((Path(self.tmp.name) / "private.json").stat().st_mode & 0o777, 0o600)
+        async with control.post("http://x/lock?what=first") as held:
+            self.assertEqual(held.status, 200)
+            async with control.post("http://x/lock") as r:
+                self.assertEqual((r.status, await r.text()), (409, "first is running"))
+            self.assertEqual((await self.ctl("reapply"))[1], {"skipped": "first is running"})
+            held.close()
+        for _ in range(50):
+            async with control.post("http://x/lock") as r:
+                if r.status == 200:
+                    r.close()
+                    break
+            await asyncio.sleep(0.1)
+        else:
+            self.fail("the lock outlived its owner")
+
+    async def test_press_reports_what_the_watch_says(self):
+        await self.approve()
+        ws = await self.phone()
+        for answer, code, text in (("00", 0, ""), ("01", 1, "busy"), ("02", 1, "invalid"), (None, 0, "")):
+            ctl = asyncio.create_task(self.ctl("press", "back"))
+            msg = await ws.receive_json()
+            self.assertEqual(msg["args"]["send"], ["0007f00d00000100500064"])
+            replies = [f"0002f00d00{answer}"] if answer else []
+            await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {"replies": replies}})
+            if code == 0:
+                msg = await ws.receive_json()
+                await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {"watches": [{"state": "connected", "runningApp": "x"}]}})
+            got, out, err = await ctl
+            self.assertEqual(got, code, err)
+            self.assertIn(text, err)
+            if code == 0:
+                self.assertEqual((out["confirmed"], "note" in out), (answer == "00", answer is None))
+        for bad in (["back", "--hold", "5000"], ["back", "select"], ["back", "--times", "99"]):
+            self.assertEqual((await self.ctl("press", *bad))[0], 2)
+
     async def test_reconnect_repeats_the_call_once_per_app_process(self):
         await self.approve()
         ws = await self.phone()

@@ -1,0 +1,163 @@
+From 40bc70677278b62817461f11525cd46e1ad0d056 Mon Sep 17 00:00:00 2001
+From: infra <infra@localhost>
+Date: Sat, 26 Dec 2026 15:52:35 +0700
+Subject: [PATCH] show the heart rate
+
+---
+ package.json       |  8 +++--
+ src/sliding_text.c | 77 ++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 3 deletions(-)
+
+diff --git a/package.json b/package.json
+index 5de9fa0..7fce684 100644
+--- a/package.json
++++ b/package.json
+@@ -1,7 +1,7 @@
+ {
+   "name": "Sliding Text",
+   "author": "Pebble Technology",
+-  "version": "1.0.2",
++  "version": "1.0.3",
+   "private": true,
+   "keywords": [
+     "pebble-app"
+@@ -17,7 +17,9 @@
+       "gabbro"
+     ],
+     "enableMultiJS": false,
+-    "capabilities": [],
++    "capabilities": [
++      "health"
++    ],
+     "projectType": "native",
+     "displayName": "Sliding Text",
+     "uuid": "c7a9d535-e9bd-4c36-9c30-b45ad0908634",
+@@ -74,4 +76,4 @@
+       "dummy": 0
+     }
+   }
+-}
++}
+\ No newline at end of file
+diff --git a/src/sliding_text.c b/src/sliding_text.c
+index dc251a7..74bcc68 100644
+--- a/src/sliding_text.c
++++ b/src/sliding_text.c
+@@ -33,6 +33,9 @@ typedef struct {
+ 
+   Window *window;
+   Animation *animation;
++#if defined(PBL_HEALTH)
++  Layer *heart_rate_layer;
++#endif
+ 
+   struct SlidingTextRenderState {
+     // double buffered string storage
+@@ -201,9 +204,69 @@ static void make_animation() {
+ }
+ 
+ static void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed) {
++#if defined(PBL_HEALTH)
++  layer_mark_dirty(s_data->heart_rate_layer);
++#endif
+   make_animation();
+ }
+ 
++#if defined(PBL_HEALTH)
++#define HEART_RATE_HEIGHT 30
++#define HEART_RATE_MAX_AGE_S (15 * SECONDS_PER_MINUTE)
++
++static HealthValue s_live_bpm;
++static time_t s_live_bpm_at;
++
++// The newest reading, else the system's one-minute median; 0 when there is none.
++static HealthValue current_heart_rate(void) {
++  if (s_live_bpm > 0 && time(NULL) - s_live_bpm_at < HEART_RATE_MAX_AGE_S) {
++    return s_live_bpm;
++  }
++  return health_service_peek_current_value(HealthMetricHeartRateBPM);
++}
++
++static GRect heart_rate_frame(GRect bounds) {
++  return GRect(0, bounds.size.h - HEART_RATE_HEIGHT, bounds.size.w, HEART_RATE_HEIGHT);
++}
++
++static void draw_heart(GContext *ctx, GPoint c) {
++  static GPoint s_tip[] = {{-9, 1}, {9, 1}, {0, 10}};
++  static const GPathInfo s_tip_info = {.num_points = ARRAY_LENGTH(s_tip), .points = s_tip};
++  graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorRed, GColorWhite));
++  graphics_fill_circle(ctx, GPoint(c.x - 4, c.y - 2), 5);
++  graphics_fill_circle(ctx, GPoint(c.x + 4, c.y - 2), 5);
++  GPath *tip = gpath_create(&s_tip_info);
++  gpath_move_to(tip, c);
++  gpath_draw_filled(ctx, tip);
++  gpath_destroy(tip);
++}
++
++static void draw_heart_rate(Layer *layer, GContext *ctx) {
++  const GRect bounds = layer_get_bounds(layer);
++  const HealthValue bpm = current_heart_rate();
++  char text[12] = "--";
++  if (bpm > 0) {
++    snprintf(text, sizeof(text), "%d", (int)bpm);
++  }
++  const int16_t x = PBL_IF_ROUND_ELSE(bounds.size.w / 2 - 26, 6);
++  draw_heart(ctx, GPoint(x + 9, bounds.size.h / 2 - 1));
++  graphics_context_set_text_color(ctx, GColorWhite);
++  graphics_draw_text(ctx, text, fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
++                     GRect(x + 25, -2, 60, bounds.size.h), GTextOverflowModeFill,
++                     GTextAlignmentLeft, NULL);
++}
++
++static void handle_health(HealthEventType event, void *context) {
++  if (event == HealthEventHeartRateUpdate) {
++    s_live_bpm = health_service_peek_current_value(HealthMetricHeartRateRawBPM);
++    s_live_bpm_at = time(NULL);
++  }
++  if (event == HealthEventHeartRateUpdate || event == HealthEventSignificantUpdate) {
++    layer_mark_dirty(s_data->heart_rate_layer);
++  }
++}
++#endif
++
+ static void layout_rows(void) {
+   Layer *window_layer = window_get_root_layer(s_data->window);
+   GRect bounds = layer_get_unobstructed_bounds(window_layer);
+@@ -244,6 +307,9 @@ static void layout_rows(void) {
+     s_data->rows[i].left_pos = -width;
+     s_data->rows[i].right_pos = width;
+   }
++#if defined(PBL_HEALTH)
++  layer_set_frame(s_data->heart_rate_layer, heart_rate_frame(bounds));
++#endif
+ }
+ 
+ static void handle_unobstructed_change(AnimationProgress progress, void *context) {
+@@ -254,6 +320,10 @@ static void handle_deinit(void) {
+   tick_timer_service_unsubscribe();
+   unobstructed_area_service_unsubscribe();
+   animation_unschedule(s_data->animation);
++#if defined(PBL_HEALTH)
++  health_service_events_unsubscribe();
++  layer_destroy(s_data->heart_rate_layer);
++#endif
+   for (int i = 0; i < 3; i++) {
+     text_layer_destroy(s_data->rows[i].label);
+   }
+@@ -340,6 +410,13 @@ static void handle_init() {
+   layer_set_hidden(text_layer_get_layer(data->demo_label), true);
+   layer_mark_dirty(window_layer);
+ 
++#if defined(PBL_HEALTH)
++  data->heart_rate_layer = layer_create(heart_rate_frame(layer_get_bounds(window_layer)));
++  layer_set_update_proc(data->heart_rate_layer, draw_heart_rate);
++  layer_add_child(window_layer, data->heart_rate_layer);
++  health_service_events_subscribe(handle_health, NULL);
++#endif
++
+   make_animation();
+ 
+   tick_timer_service_subscribe(MINUTE_UNIT, handle_minute_tick);
+-- 
+2.56.1
+

@@ -5,9 +5,10 @@
 The phone app dials out and stays connected, so nothing on the phone listens. `pebblectl --help` lists the commands.
 
 - `default.nix`: service, nginx, certificate, APK for `/apps/`, the agent's access. som: `machines/som/pebble-link.nix`.
-- `server/`: daemon, CLI and their test (runs in the package build).
+- `server/`: daemon, CLI, `declared.py` (the declared watch) and their tests (run in the package build).
 - `android/package.nix`: Gravel at a release tag + `android/patches` + the gradle module `android/link`, which holds
   all of our code. Upstream code is patched only where the module cannot reach.
+- `apps/`: faces and apps for the watch, built from pinned sources.
 - `stamp-apk.sh`: puts host and certificate into the built APK, so the tested code is the shipped code.
 - `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI.
 
@@ -39,6 +40,59 @@ another installer (Obtainium) is the installer of record.
 Phone off, no network, Bluetooth off: nothing works until that ends; settings are kept and sent later. A force-stop or
 "Restrict" in the battery settings silences the app until someone opens it. After a reboot it starts by itself, but only
 after the first unlock.
+
+## The declared watch
+
+`machines/som/pebble-watch.nix` says what is on the watch; `nix build .#pebble-watch` makes the JSON file.
+
+    pebblectl plan ./result     # shows the differences, changes nothing
+    pebblectl apply ./result    # applies them and reads them back
+
+```nix
+{ apps }:
+{
+  apps.sliding-text.pbw = "${apps.sliding-text}/sliding-text.pbw";
+  apps.timestyle = {
+    pbw = fetchurl { ... };                       # or one of ./apps
+    network = false;                              # of its JavaScript; also `location`
+    settings = { SettingColorBG = 16711680; };    # message keys of its package.json
+  };
+  face = "timestyle";                             # name here, name on the watch, or uuid
+  settings = { clock24h = true; vibeIntensity = "Low"; qlUp = "sliding-text"; };   # pebblectl settings
+  health = { hrmEnabled = true; };                # pebblectl health-settings, without body data
+  healthConnect = true;
+  phone.watch.watchConfig.calendarPins = false;   # pebblectl config
+}
+```
+
+- Every part is optional and only what is named is managed. Undeclared apps are listed; `--remove-undeclared` removes them.
+- **Not in the file, because the repository is public:** body data and notification apps. `pebblectl private FILE` stores
+  `{"health": {"heightMm": ...}, "notifications": {"<package>": "always"}}` on som (`/var/lib/pebble-link/private.json`,
+  0600). `plan` and `apply` include them and print neither values nor packages (`notifications.#1`).
+- **Changed by hand:** what differs from the last apply although the file did not change was changed on the watch or in the
+  app. It is reported and left alone. Put it into the file, or take it back with `--overwrite ITEM` (or `all`).
+- Exit codes: 0 in sync, 1 an item failed (each has its own `error`), 3 only changes by hand are left, 4 (`plan`)
+  something to apply. Going back: check out the older file and apply it. A deploy applies nothing by itself.
+- **After a reset of the watch** the phone sends apps and settings again by itself, the face and the apps' own settings not.
+  The timer `pebble-link-reapply` does that: it looks once per connection (at the latest every 6 hours) whether its marks on
+  the watch are gone, and only then applies the last applied state, changes by hand included, and says so on the watch. At
+  most 3 attempts a day. It knows no firmware command. A change by hand made after the last look and before the reset is lost.
+- `attention` in the output of `plan` says what needs a look: the automatic restore gave up (then `apply` finishes it), or it
+  is unclear whether the watch was reset. In that case `apply` refuses until it is told: `--watch-was-reset yes` or `no`.
+  The timer's unit fails once in both cases and then waits.
+- Only one `apply`, `reapply` or `press` runs at a time.
+- An app's own settings are sent, not read: the watch confirms that the app took them. This works for apps that take
+  settings as app messages (Clay does). Settings that live only in the app's JavaScript on the phone cannot be set yet.
+
+## Buttons and touch
+
+    pebblectl press back|up|select|down [--times N] [--hold MS]
+    pebblectl swipe up|down|left|right
+    pebblectl touch X Y
+
+PebbleOS 4.48 takes them on endpoint 0xf00d. The hold is capped at 2 s and there are no chords: Back+Select for 5 s restarts
+the watch. A busy or refusing watch is an error, once the phone passes its answer on; until then the output says
+`"confirmed": false`, and `runningApp` and a screenshot show what happened.
 
 ## Settings
 

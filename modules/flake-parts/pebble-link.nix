@@ -1,6 +1,8 @@
 # packages.pebble-link-apk: the phone app of ../nixos/pebble-link, unsigned
 # and without a server address, built with hyperhermes' Android builder and
 # SDK (its own pinned nixpkgs), as ./voice-unlock.nix does.
+# legacyPackages.pebble-apps.<name>: the faces and apps for the watch.
+# packages.pebble-watch: the declared watch, for `pebblectl plan|apply`.
 { inputs, ... }:
 {
   perSystem =
@@ -13,12 +15,17 @@
           allowUnfree = true;
         };
       };
+      pebble-apps = pkgs.callPackage ../nixos/pebble-link/apps { };
     in
     {
+      legacyPackages = pkgs.lib.optionalAttrs (system == "x86_64-linux") { inherit pebble-apps; };
       packages = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
         pebble-link-apk = androidPkgs.callPackage ../nixos/pebble-link/android/package.nix {
           inherit (androidPkgs.callPackage "${inputs.hyperhermes}/pkgs/android-apps/builder.nix" { }) app;
         };
+        pebble-watch = pkgs.writeText "pebble-watch.json" (
+          builtins.toJSON (import ../../machines/som/pebble-watch.nix { apps = pebble-apps; })
+        );
       };
     };
 }
