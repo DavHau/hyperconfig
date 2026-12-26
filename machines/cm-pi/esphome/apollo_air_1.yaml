@@ -1,0 +1,14 @@
+# Apollo AIR-1 air sensor: the vendor's factory config (24.10.11.1) minus
+# web_server and captive_portal. On this ESPHome both accept firmware uploads
+# from any web page opened on the LAN (GHSA-9jq7-xf6h-m8ch).
+# Do not add a Wi-Fi network here: the login exists only in the device's flash,
+# and ESPHome looks for it under another key once a network is configured.
+#
+# Build with ESPHome 2024.11.1 (the factory build's):
+#   uv tool run --python 3.12 esphome@2024.11.1 run \
+#     machines/cm-pi/esphome/apollo_air_1.yaml --device 192.168.8.238
+packages:
+  factory: github://ApolloAutomation/AIR-1/Integrations/ESPHome/AIR-1_Factory.yaml@7672ddb94bb67204196463f06768abee243402a8
+
+web_server: !remove
+captive_portal: !remove
