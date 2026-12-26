@@ -16,8 +16,8 @@ The phone app dials out and stays connected, so nothing on the phone listens. `p
 The app accepts one server certificate, byte for byte; no CA counts. The phone's key is made in its Android Keystore and
 cannot be exported. An unknown key gets a 403 and shows up in `pebblectl devices` until someone approves it.
 
-The app itself (not only the CLI) refuses recovery images, a bundle for another board, a watch without recovery firmware,
-and a battery that is unknown or below 30 %. The LAN developer server and the cloud proxy of upstream are off.
+The app itself (not only the CLI) refuses recovery images and a bundle for another board. For a remote flash it also refuses
+a watch without recovery firmware and a battery that is unknown or below 30 %; flashing by hand in its screens skips those two. The LAN developer server and the cloud proxy of upstream are off.
 
 ## Installing on a phone
 

@@ -113,7 +113,8 @@ object FlashRules {
         require(files.all { it.board == board }) { "refused: built for ${files.map { it.board }.distinct()}, the watch is $board" }
         require(inRecovery || recovery != null) { "refused: the watch reports no recovery firmware" }
         // Recovery reports no battery, and a watch stuck there must stay repairable.
-        require(inRecovery || battery != null) { "refused: the watch has not reported its battery yet" }
+        // An emulator has none either: the level comes over Bluetooth. No real watch has a qemu board.
+        require(inRecovery || battery != null || board.startsWith("qemu_")) { "refused: the watch has not reported its battery yet" }
         require(battery == null || battery >= 30) { "refused: watch battery at $battery %, charge it to 30 % first" }
         require(files.all { it.version != null }) { "refused: the file names no version" }
     }

@@ -6,6 +6,7 @@ Bluetooth pairing, bonding, GATT, PPoG and the radio. Everything above the byte 
 """
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -168,6 +169,12 @@ http {{
     def tether(self):
         """The watch over adb, not the phone's network: like Bluetooth, it stays when the network goes."""
         self.adb("reverse", f"tcp:{WATCH_PORT + 1}", f"tcp:{WATCH_PORT + 1}")
+
+    def drop_watch(self):
+        """End the watch's connection as a radio would: QEMU keeps its socket open while the watch reboots."""
+        sh(SDK / "platform-tools/adb", "kill-server", env=self.env, check=False)
+        until("adb back", 60, lambda: self.shell("echo up", timeout=10) == "up")
+        self.tether()
 
     def close(self):
         for _, p in reversed(self.children):
@@ -373,14 +380,22 @@ def test(e):
             }))
             z.writestr("fw.bin", fw)
             z.writestr("res.pbpack", res)
-        e.watch("battery", "20")
-        until("battery level on the phone", 60, lambda: any(w.get("battery") == 20 for w in e.ctl("status")["watches"]))
-        assert "charge it" in e.ctl("flash", str(path), fail=True)
-        e.watch("battery", "90")
-        until("battery level on the phone", 60, lambda: any(w.get("battery") == 90 for w in e.ctl("status")["watches"]))
-        err = e.ctl("flash", str(path), fail=True, timeout=900)
+        before = e.connected()["watches"][0]["lastConnected"]
+        console = e.dir / "watch/console.log"
+        boots = lambda: console.read_text(errors="replace").count("Starting Launcher")
+        booted = boots()
+
+        def reboot_drops_the_link():
+            until("watch reboot", 300, lambda: boots() > booted)
+            e.drop_watch()
+
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            dropped = pool.submit(reboot_drops_the_link)
+            err = e.ctl("flash", str(path), fail=True, timeout=900)
+            dropped.result()
         assert "95 %" in err or "100 %" in err, err
         assert "not v99.0.0" in err or "did not reconnect" in err, err
+        until("new connection", 240, lambda: (s := e.connected()) and s["watches"][0]["lastConnected"] > before)
         return err.splitlines()[-1]
 
     def settings():
@@ -465,7 +480,6 @@ def test(e):
     step("settings", settings)
     step("refusals", refusals)
     step("firmware transfer", flash)
-    until("watch back", 240, e.connected)
     step("logs", lambda: (e.ctl("logs", str(e.dir / "watch.log"))["file"], f"{(e.dir / 'watch.log').stat().st_size} bytes")[1])
     step("notification", lambda: (e.ctl("notify", "Hello", "from the server"), e.same_picture("notification"))[1])
     step("app process killed", killed)

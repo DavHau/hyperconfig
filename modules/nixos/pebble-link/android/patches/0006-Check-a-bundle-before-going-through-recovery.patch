@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sat, 26 Dec 2026 17:31:02 +0700
+Subject: [PATCH] Check a bundle before going through recovery
+
+---
+ .../connection/endpointmanager/FirmwareUpdater.kt     | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
+index d45ead852..8f9233966 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/endpointmanager/FirmwareUpdater.kt
+@@ -517,7 +517,16 @@ class RealFirmwareUpdater(
+         requireResume: Boolean = false,
+     ) = when (route) {
+         is InstallRoute.Direct -> beginFirmwareUpdate(route.manifest, install, fwupProps, requireResume)
+-        is InstallRoute.ViaPrf -> rebootIntoPrfToInstall(install)
++        is InstallRoute.ViaPrf -> try {
++            // Here rather than in recovery, where a bad file would leave the watch stuck. That slot is 0 there.
++            performSafetyChecks(route.manifest, fwupProps.copy(updateToSlot = 0))
++            rebootIntoPrfToInstall(install)
++        } catch (e: Exception) {
++            if (e is CancellationException) throw e
++            logger.e(e) { "Not going through recovery: ${e.message}" }
++            pendingInstalls.clear(identifier)
++            _firmwareUpdateState.value = FirmwareUpdateStatus.NotInProgress.Idle(e, install.trigger)
++        }
+     }
+ 
+     /**

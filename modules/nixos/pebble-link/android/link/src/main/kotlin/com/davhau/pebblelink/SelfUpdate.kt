@@ -18,6 +18,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * enforces our signature and refuses an older versionCode.
  */
 object SelfUpdate {
+    internal const val INSTALLED = "installed"
+    internal const val NEEDS_TAP = "Android wants a confirmation, see the notification on the phone"
     internal var outcome = CompletableDeferred<String>()
 
     suspend fun install(ctx: Context, apk: File): String {
@@ -46,7 +48,13 @@ object SelfUpdate {
             )
         }
         // On success Android kills this process before the outcome arrives.
-        return withTimeoutOrNull(120_000) { outcome.await() } ?: "no answer from the package installer"
+        val result = withTimeoutOrNull(120_000) { outcome.await() } ?: "no answer from the package installer"
+        if (result != INSTALLED) {
+            // A confirmation the phone is showing needs its session.
+            if (result != NEEDS_TAP) runCatching { installer.abandonSession(id) }
+            error("not updated: $result")
+        }
+        return result
     }
 }
 
@@ -54,9 +62,13 @@ class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         val message = when (status) {
-            PackageInstaller.STATUS_SUCCESS -> "installed"
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> "refused: Android wants a confirmation on the phone"
-            else -> "failed: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}"
+            PackageInstaller.STATUS_SUCCESS -> SelfUpdate.INSTALLED
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)?.let { LinkService.askForUpdate(ctx, it) }
+                SelfUpdate.NEEDS_TAP
+            }
+            else -> "${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}"
         }
         Log.i(TAG, "update: $message")
         SelfUpdate.outcome.complete(message)

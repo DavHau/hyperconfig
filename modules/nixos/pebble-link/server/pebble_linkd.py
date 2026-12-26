@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import urllib.parse
@@ -64,14 +65,16 @@ class Blobs:
         for f in self.dir.iterdir():
             f.unlink()
         self.meta = {}
+        self.receiving = 0
 
     async def receive(self, request, direction):
         self.expire()
-        if sum(m["size"] for m in self.meta.values()) > 2 * MAX_BLOB:
+        if sum(m["size"] for m in self.meta.values()) + self.receiving * MAX_BLOB > 2 * MAX_BLOB:
             raise web.HTTPInsufficientStorage(text="too many files in transit")
         blob_id = secrets.token_hex(16)
         path = self.dir / blob_id
         digest, size = hashlib.sha256(), 0
+        self.receiving += 1
         try:
             with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
                 async for chunk in request.content.iter_chunked(1 << 16):
@@ -83,6 +86,8 @@ class Blobs:
         except BaseException:
             path.unlink(missing_ok=True)
             raise
+        finally:
+            self.receiving -= 1
         self.meta[blob_id] = {"direction": direction, "size": size, "time": time.monotonic()}
         return {"id": blob_id, "size": size, "sha256": digest.hexdigest()}
 
@@ -92,10 +97,13 @@ class Blobs:
             raise web.HTTPNotFound(text="no such file")
         return self.dir / blob_id
 
+    def remove(self, blob_id):
+        self.meta.pop(blob_id, None)
+        (self.dir / blob_id).unlink(missing_ok=True)
+
     def expire(self):
         for blob_id in [b for b, m in self.meta.items() if time.monotonic() - m["time"] > BLOB_TTL]:
-            del self.meta[blob_id]
-            (self.dir / blob_id).unlink(missing_ok=True)
+            self.remove(blob_id)
 
 
 class Server:
@@ -126,10 +134,12 @@ class Server:
         except ValueError:
             raise web.HTTPForbidden(text="no client certificate")
         if fpr not in self.devices:
-            if fpr in self.pending or len(self.pending) < MAX_PENDING:
-                if fpr not in self.pending:
-                    log.info("unknown key %s", fpr)
-                self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time())}
+            if fpr not in self.pending:
+                log.info("unknown key %s", fpr)
+            self.pending.pop(fpr, None)
+            self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time())}
+            if len(self.pending) > MAX_PENDING:
+                del self.pending[next(iter(self.pending))]
             raise web.HTTPForbidden(text="key not approved")
         return fpr
 
@@ -145,6 +155,9 @@ class Server:
             hello = {}
         if hello.get("type") != "hello" or hello.get("protocol") != 1:
             await ws.close(code=4000, message=b"bad hello")
+            return ws
+        if fpr not in self.devices:  # revoked while we waited
+            await ws.close(code=4003, message=b"revoked")
             return ws
         old, self.socket = self.socket, ws
         self.fpr, self.hello = fpr, hello
@@ -312,9 +325,12 @@ class Server:
     async def control_approve(self, request):
         body = await request.json()
         matches = [f for f in self.pending if f.startswith(body["key"])]
+        # A whole key needs no pending entry: strangers can push it off that list.
+        if re.fullmatch("[0-9a-f]{64}", body["key"]):
+            matches = [body["key"]]
         if len(body["key"]) < 16 or len(matches) != 1:
-            raise web.HTTPBadRequest(text="give at least 16 digits of a pending key")
-        self.pending.pop(matches[0])
+            raise web.HTTPBadRequest(text="give at least 16 digits of a pending key, or all 64 of any")
+        self.pending.pop(matches[0], None)
         self.devices[matches[0]] = {"name": body["name"], "approved": int(time.time())}
         self.save()
         return web.json_response({"approved": matches[0]})
@@ -334,7 +350,17 @@ class Server:
         return web.json_response(await self.blobs.receive(request, "to-phone"))
 
     async def control_get_blob(self, request):
-        return web.FileResponse(self.blobs.path(request.match_info["id"], "from-phone"))
+        """Once: health data and screenshots do not stay here after they were fetched."""
+        blob_id = request.match_info["id"]
+        with open(self.blobs.path(blob_id, "from-phone"), "rb") as f:
+            response = web.StreamResponse()
+            response.content_length = os.fstat(f.fileno()).st_size
+            await response.prepare(request)
+            while chunk := f.read(1 << 16):
+                await response.write(chunk)
+        await response.write_eof()
+        self.blobs.remove(blob_id)
+        return response
 
 
 async def serve(args):
@@ -368,7 +394,9 @@ async def serve(args):
         # The directories decide who gets this far (default.nix).
         path.chmod(0o666)
     try:
-        await asyncio.Event().wait()
+        while True:
+            await asyncio.sleep(600)
+            server.blobs.expire()
     finally:
         for runner in runners:
             await runner.cleanup()

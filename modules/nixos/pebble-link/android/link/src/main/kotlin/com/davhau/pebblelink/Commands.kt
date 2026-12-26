@@ -55,7 +55,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -78,7 +81,8 @@ class Commands(private val ctx: Context, private val link: Link) {
     private val koin get() = object : LibPebbleKoinComponent {}.getKoin()
     private val spo2 = Spo2Store(ctx)
     private val coreConfig: CoreConfigHolder by lazy { KoinPlatform.getKoin().get() }
-    private val prefs = ctx.getSharedPreferences("pebble-link", Context.MODE_PRIVATE)
+    // Not in the backup: a new phone has to adopt the watch itself.
+    private val adopted = java.io.File(ctx.noBackupFilesDir, "pebble-link-adopted")
     private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
 
     init {
@@ -225,14 +229,14 @@ class Commands(private val ctx: Context, private val link: Link) {
 
     /** Once after installation: a single watch Android already holds a bond with needs no tap. */
     suspend fun connectSingleBondedWatch() {
-        if (prefs.getBoolean("adopted", false)) return
+        if (adopted.exists()) return
         while (true) {
             libPebble.doStuffAfterPermissionsGranted()
             val known = withTimeoutOrNull(1.minutes) { libPebble.watches.first { l -> l.any { it is KnownPebbleDevice } } }
             if (known != null) {
                 val watches = known.filterIsInstance<KnownPebbleDevice>()
                 if (watches.size == 1 && known.none { it is CommonConnectedDevice }) watches.single().connect()
-                prefs.edit().putBoolean("adopted", true).apply()
+                adopted.createNewFile()
                 return
             }
             delay(5.minutes)
@@ -381,10 +385,17 @@ class Commands(private val ctx: Context, private val link: Link) {
     private suspend fun healthSettings(values: JSONObject?): JSONObject {
         val current = libPebble.healthSettings.first()
         if (values == null || values.length() == 0) return HealthValues.show(current)
-        val changed: HealthSettings = HealthValues.merge(current, values)
-        libPebble.updateHealthSettings(changed)
-        withTimeoutOrNull(5.seconds) { libPebble.healthSettings.first { it == changed } } ?: error("health settings were not stored")
-        return HealthValues.show(changed)
+        // On its first connection the watch sends its own values, which can land on top of ours: merge and write again.
+        var changed: HealthSettings = HealthValues.merge(current, values)
+        repeat(4) {
+            libPebble.updateHealthSettings(changed)
+            withTimeoutOrNull(3.seconds) { libPebble.healthSettings.first { it == changed } }
+            delay(1.seconds)
+            val now = libPebble.healthSettings.first()
+            changed = HealthValues.merge(now, values)
+            if (now == changed) return HealthValues.show(now)
+        }
+        error("health settings were not stored")
     }
 
     /** Settings of the phone app itself: libpebble (Bluetooth, sync, notifications) and the app. */
@@ -566,8 +577,14 @@ class Commands(private val ctx: Context, private val link: Link) {
 
     private suspend fun follow(states: LastFirmwareUpdateStates, id: PebbleIdentifier, progress: (String) -> Unit) {
         var shown = -1
+        // libpebble3 loses the outcome when the connection goes: a watch that is gone during the transfer means it failed.
+        val gone = libPebble.watches.map { l -> l.none { it.identifier == id && it is CommonConnectedDevice } }.distinctUntilChanged()
         val end = withTimeoutOrNull(40.minutes) {
-            states.state(id).transformLatest { s ->
+            combine(states.state(id), gone) { s, away -> s to away }.transformLatest { (s, away) ->
+                if (away && s is FirmwareUpdateStatus.InProgress) {
+                    delay(3.seconds)
+                    error("the watch disconnected at $shown %; its running firmware is unchanged, flash again once it is back")
+                }
                 if (s is FirmwareUpdateStatus.InProgress) {
                     s.progress.collect {
                         val percent = (it * 20).toInt() * 5

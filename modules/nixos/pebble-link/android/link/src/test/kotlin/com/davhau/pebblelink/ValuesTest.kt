@@ -36,6 +36,10 @@ class ValuesTest {
         assertFailsWith<IllegalArgumentException> { check(board = "obelix_pvt2") }
         assertFailsWith<IllegalArgumentException> { check(battery = 29) }
         assertFailsWith<IllegalArgumentException> { check(battery = null) }
+        FlashRules.check(listOf(FlashRules.File("normal", "qemu_emery", "v1")), "qemu_emery", "v4.9.9", false, null)
+        assertFailsWith<IllegalArgumentException> {
+            FlashRules.check(listOf(FlashRules.File("normal", "qemu_emery", "v1")), "obelix_pvt", "v4.9.9", false, 80)
+        }
     }
 
     @Test

@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -92,13 +93,14 @@ object Link {
 
     /** The watchdog alarm: also the retry clock while the phone sleeps and coroutine delays stand still. */
     fun onWatchdog() {
+        // Before anything else: once the receiver returns, the CPU may sleep in the middle of a reconnect.
+        hold(30_000)
         scheduleWatchdog(app)
         val s = socket
         if (s != null && SystemClock.elapsedRealtime() - lastInbound > SILENCE_LIMIT_MS) {
             Log.i(TAG, "silent link, reconnecting")
             s.cancel()
         }
-        if (s == null) hold(30_000)
         poke.trySend(Unit)
     }
 
@@ -139,6 +141,8 @@ object Link {
         val closed = CompletableDeferred<Unit>()
         var opened = false
         state = "connecting"
+        // A new attempt gets its own time before the watchdog calls it dead.
+        lastInbound = SystemClock.elapsedRealtime()
         val request = Request.Builder().url("${server.base}/v1/link").build()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -157,6 +161,8 @@ object Link {
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // Another approved phone took over: back off instead of fighting it.
+                if (code == 4001) opened = false
                 webSocket.close(1000, null)
                 closed.complete(Unit)
             }
@@ -223,7 +229,10 @@ object Link {
             val progress = { text: String ->
                 reply(JSONObject().put("type", "progress").put("id", msg.getString("id")).put("text", text))
             }
-            val value = commands.run(msg.getString("cmd"), msg.optJSONObject("args") ?: JSONObject(), progress)
+            // Nothing may hold the watch's transfer channel after the server has given up.
+            val value = withTimeout(msg.optLong("timeout", 600) * 1000) {
+                commands.run(msg.getString("cmd"), msg.optJSONObject("args") ?: JSONObject(), progress)
+            }
             out.put("ok", true).put("result", value)
         } catch (e: Throwable) {
             Log.w(TAG, "call ${msg.optString("cmd")} failed", e)

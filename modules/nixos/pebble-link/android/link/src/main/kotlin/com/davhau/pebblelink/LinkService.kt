@@ -3,6 +3,7 @@ package com.davhau.pebblelink
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ContentProvider
@@ -67,6 +68,19 @@ class LinkService : Service() {
 
         fun refresh(ctx: Context) {
             if (running) ctx.getSystemService(NotificationManager::class.java).notify(ID, notification(ctx))
+        }
+
+        fun askForUpdate(ctx: Context, confirm: Intent) {
+            val manager = ctx.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(NotificationChannel("update", "Updates", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(
+                ctx, 1, confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            manager.notify(
+                ID + 1,
+                Notification.Builder(ctx, "update").setContentTitle("Pebble Link update").setContentText("Tap to install")
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done).setContentIntent(open).setAutoCancel(true).build(),
+            )
         }
 
         private fun notification(ctx: Context): Notification {

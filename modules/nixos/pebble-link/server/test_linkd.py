@@ -100,6 +100,16 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(aiohttp.WSServerHandshakeError):
             await self.phone()
 
+    async def test_strangers_cannot_block_enrolment(self):
+        mine = self.cert
+        for _ in range(linkd.MAX_PENDING + 5):
+            async with self.http.get("http://x/v1/blob/" + "0" * 32, headers=self.headers(certificate())) as r:
+                self.assertEqual(r.status, 403)
+        _, devices, _ = await self.ctl("devices")
+        self.assertEqual(len(devices["pending"]), linkd.MAX_PENDING)
+        self.assertEqual((await self.ctl("approve", linkd.fingerprint(mine)))[0], 0)
+        await self.phone()
+
     async def test_call_and_files(self):
         await self.approve()
         ws = await self.phone()
