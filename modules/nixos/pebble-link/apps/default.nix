@@ -30,7 +30,7 @@ in
   # `location`. MIT; the digits are rendered from Rubik (OFL, Rubik-OFL.txt).
   ahead = buildPebbleApp {
     pname = "ahead";
-    version = "1.0.0";
+    version = "1.0.1";
     file = "ahead.pbw";
     src = ./ahead;
   };

@@ -5,6 +5,7 @@
 #define WEATHER_RETRY (5 * SECONDS_PER_MINUTE)
 #define WEATHER_MAX_AGE (3 * SECONDS_PER_HOUR)
 #define WEATHER_KEY 1
+#define HEART_RATE_KEY 2
 #define WEATHER_VERSION 1
 #define LOW_BATTERY 20
 
@@ -26,13 +27,42 @@ int heart_rate(void) {
   return s_bpm > 0 && age >= 0 && age < HEART_RATE_MAX_AGE ? s_bpm : 0;
 }
 
-// After a start: the newest value of the last minutes, no reading is needed first.
+// After a start (every return from a menu is one): the newest value known, no reading is
+// needed first. The minute history alone is not enough, it can lack the latest reading.
+typedef struct {
+  int32_t bpm;
+  int32_t at;
+} SavedHeartRate;
+
+static void heart_rate_save(void) {
+  const SavedHeartRate saved = {.bpm = s_bpm, .at = (int32_t)s_bpm_at};
+  if (s_bpm > 0) persist_write_data(HEART_RATE_KEY, &saved, sizeof(saved));
+}
+
+static void heart_rate_load(void) {
+  SavedHeartRate saved;
+  if (persist_get_size(HEART_RATE_KEY) == sizeof(saved)) {
+    persist_read_data(HEART_RATE_KEY, &saved, sizeof(saved));
+    s_bpm = saved.bpm;
+    s_bpm_at = saved.at;
+  }
+  // A reading made while another app was open. The system gives no time for it, only 0 after
+  // 15 minutes: count it as the oldest it can be.
+  const int bpm = health_service_peek_current_value(HealthMetricHeartRateBPM);
+  if (bpm > 0 && bpm != s_bpm) {
+    const time_t oldest = time(NULL) - 15 * SECONDS_PER_MINUTE;
+    s_bpm = bpm;
+    if (s_bpm_at < oldest) s_bpm_at = oldest;
+  }
+}
+
 static void heart_rate_from_history(void) {
   static HealthMinuteData minutes[HEART_RATE_MAX_AGE / SECONDS_PER_MINUTE];
   time_t end = time(NULL), start = end - HEART_RATE_MAX_AGE;
   const int n = health_service_get_minute_history(minutes, ARRAY_LENGTH(minutes), &start, &end);
   for (int i = n - 1; i >= 0; i--) {
     if (!minutes[i].is_invalid && minutes[i].heart_rate_bpm > 0) {
+      if (start + i * SECONDS_PER_MINUTE <= s_bpm_at) return;  // the one we have is newer
       s_bpm = minutes[i].heart_rate_bpm;
       s_bpm_at = start + i * SECONDS_PER_MINUTE;
       return;
@@ -268,6 +298,7 @@ int main(void) {
   s_window = window_create();
   s_layer = window_get_root_layer(s_window);
   layer_set_update_proc(s_layer, on_draw);
+  heart_rate_load();
   heart_rate_from_history();
   face_load();
   window_stack_push(s_window, false);
@@ -282,6 +313,7 @@ int main(void) {
 
   app_event_loop();
 
+  heart_rate_save();
   health_service_events_unsubscribe();
   battery_state_service_unsubscribe();
   tick_timer_service_unsubscribe();
