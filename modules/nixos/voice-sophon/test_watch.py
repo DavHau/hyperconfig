@@ -3,6 +3,7 @@ Sophon of test_device.py and a simulated watch behind the phone's relay.
 Run: VOICE_SOPHON_SPEEX=<libspeex.so> python -m pytest test_watch.py"""
 
 import asyncio
+import base64
 import os
 
 import numpy as np
@@ -43,7 +44,8 @@ class Watch(SimWatch):
     def speech(self):
         if not self.level:
             return np.zeros(320, np.float32)
-        return np.frombuffer((td.voice_b if self.voice == "b" else td.noise)(320, self.level), "<i2")
+        x = np.frombuffer((td.voice_b if self.voice == "b" else td.noise)(320, self.level), "<i2")
+        return np.pad(x, (0, 320 - x.size))  # voice_b's very first call is short
 
     async def recv(self):
         async for m in self.ws:
@@ -173,6 +175,108 @@ def test_talking_over_the_reply_flushes_it(tmp_path):
     case(tmp_path, [{"kind": "long", "say": "A long story about the sea."}, {"kind": "direct", "say": "It is 3 pm."}], body, echo=0.1)
 
 
+def test_the_owner_is_heard_however_they_sound(tmp_path):
+    """2026-12-27, the first real conversations: Dave's own next sentences were 'someone else', one was cut in
+    the middle, a quiet one never started a turn."""
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        i = 0
+        for n, (voice, level) in enumerate((("a", 115), ("b", 330), ("a", 600), ("b", 115)), 1):  # Dave: about 330
+            x.voice = voice
+            await x.say(1.0, level)
+            i = await x.until("state", (w.SPEAKING, 0), start=i)
+            assert len(fake.seen["utterances"]) == n
+            i = await x.until("state", (w.LISTENING, 0), start=i)
+
+    case(tmp_path, [{"kind": "direct", "say": f"Answer {n}."} for n in range(4)], body, {"conversationIdle": 6.0})
+
+
+def test_a_sentence_is_not_cut_where_the_voice_changes(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say(1.0, 330)
+        i = await x.until("state", (w.LISTENING, 0), start=await x.until("state", (w.SPEAKING, 0)))
+        before = len(fake.seen["up"])
+        x.level = 330
+        for voice in "abab":
+            x.voice = voice
+            await asyncio.sleep(0.8)
+        x.level = 0
+        await x.until("state", (w.SPEAKING, 0), start=i)
+        sent = b"".join(base64.b64decode(e["audio"]) for e in fake.seen["up"][before:] if "audio" in e)
+        heard = sum(td.rms(sent[k:k + 640]) > 0.01 for k in range(0, len(sent), 640)) * 0.02
+        assert heard >= 3.1, f"{heard:.2f} s of 3.2 s reached Sophon"
+
+    case(tmp_path, [{"kind": "direct", "say": "Yes?"}, {"kind": "direct", "say": "Done."}], body, {"conversationIdle": 6.0})
+
+
+def test_heard_in_the_silent_rest_of_a_reply(tmp_path):
+    """21:41: "The TV is on." came with 19 s of silence; "play some ..." was said into it."""
+    s = w.Stream(1)
+    s.add(np.concatenate([tone(0.5, rate=24000), np.zeros(19 * 24000)]).astype("<i2").tobytes())
+    s.close()
+    assert len(s.frames) <= 25 + w.QUIET_FRAMES + 2
+
+    async def heard(audible):
+        out = await w.Everyone(echo=lambda: audible).process([(tone(0.02, 330), True, None)], playing=True)
+        return np.abs(out[0][0]).max()
+    assert asyncio.run(heard(False)) > 3 * 330 >= asyncio.run(heard(True))
+
+
+def test_an_unreported_question_is_waited_for_and_its_answer_played(tmp_path):
+    """21:42:26: Sophon had not reported his speech; its Thai answer to an English request was dropped and the
+    conversation ended for silence, 17 s after he spoke."""
+    async def t():
+        class Ws:
+            closed, sent = False, []
+
+            async def send_bytes(self, m):
+                self.sent.append(m)
+
+        class Up:
+            closed, sent = False, []
+
+            async def send_json(self, ev):
+                self.sent.append(ev)
+
+        async def slow(*_):
+            await asyncio.sleep(1.2)
+            return "(Say this to the user in English.) On it."
+        bridge = b.Bridge({"tokenFile": "/nonexistent", "upstream": "", "askSocket": ""})
+        bridge.tool_output = slow
+        sock = w.WatchSocket(Ws(), 1)
+        x = w.WatchDevice(bridge, sock, "t", {**FAST, "conversationIdle": 0.5, "tuningFile": "/nonexistent"})
+        x.up, x.conv_open, x.conv_script = Up(), True, "latin"
+        x.arm_quiet()
+        await x.on_upstream({"type": "response.function_call_arguments.done", "call_id": "c", "name": "ask_hermes",
+                             "arguments": '{"task": "use Netflix"}'})
+        await asyncio.sleep(1.5)
+        assert x.conv_open and [e["type"] for e in x.up.sent] == ["session.update", "conversation.item.create"]
+        assert "speaking English" in x.up.sent[0]["session"]["instructions"]
+        await x.on_upstream({"type": "response.created"})
+        await x.on_upstream({"type": "response.output_audio_transcript.delta", "delta": "กำลังเปิด Netflix และปิดเสียงทีวีให้ครับ"})
+        await x.on_upstream({"type": "response.output_audio.delta", "delta": base64.b64encode(td.noise(4800, 3000)).decode()})
+        await x.on_upstream({"type": "response.done"})
+        assert sock.streams and x.conv_open, "the answer was dropped"
+        x.tasks["d"] = '{"task": "aircon to 27"}'
+        await x.up_send({"type": "conversation.item.create",
+                         "item": {"type": "function_call_output", "call_id": "d", "output": td.d.STALE_RESULT}})
+        assert "aircon to 27" in x.up.sent[-2]["session"]["instructions"]
+        await x.end_conversation("stopped")
+    asyncio.run(t())
+
+
+def test_loudness():
+    for level in (0.004, 0.02, 0.1, 0.4):
+        l, rng = w.Loudness(), np.random.default_rng(2)
+        out = [l(rng.normal(0, level * 32768, 320).clip(-32768, 32767).astype(np.float32), True) for _ in range(150)]
+        rms = [float(np.sqrt((f * f).mean())) / 32768 for f in out]
+        assert min(rms) > 0.0125 and max(np.abs(f).max() for f in out) <= 32768
+        assert rms[-1] > min(0.03, 7 * level)
+    room = rng.normal(0, 60, 320).astype(np.float32)
+    assert l(room, False) is room
+
+
 def test_ends_on_silence_and_on_the_watchs_stop(tmp_path):
     async def silence(x, fake, *_):
         await x.until("state", (w.ENDED, w.SILENCE), timeout=5)
@@ -278,7 +382,7 @@ def test_echo_is_removed_wherever_it_plays(gain):
     burst = np.repeat(rng.uniform(0.1, 1, 80), 1600)[: 6 * 16000]
     reply = (rng.normal(0, 3000, 6 * 16000) * burst).astype(np.float32)
     frames = list(reply.reshape(-1, 320))
-    e = w.WatchEcho(w.device.OPTS["echoLate"])
+    e = w.WatchEcho(w.OPTS["echoLate"])
     e.sup.user_floor = 0.02
     out, played, stall = [], 0, range(150, 190)
     for n in range(400):

@@ -24,9 +24,9 @@ on unchanged (Pebble endpoint 0xda1e, PebbleOS voice_link):
         84 END     stream frames:u16
 
 What the hardware changes:
-  - No wake word: the double tap is the wake. Like on the Voice PE the
-    first speech after it names the person the conversation is with (level
-    and voice); no audio of the wake word was ever used for that.
+  - No wake word: the double tap is the wake. It is on its owner's wrist, so
+    outside a reply every voice goes on, at any level (Everyone, classify),
+    and quiet ones are made louder (Loudness).
   - Speex both ways (Bluetooth carries no PCM), 24 -> 16 kHz for the reply.
   - The watch queues 2 s of reply only, so it is paced: AHEAD frames beyond
     what the watch reports as played.
@@ -73,6 +73,8 @@ SPEEX_ENV = "VOICE_SOPHON_SPEEX"
 QUALITY = 8  # 27.8 kbit/s, 70 bytes a frame
 FRAMES_PER_MESSAGE = 8
 AHEAD = 50  # frames sent beyond what was played (1 s; the watch holds 100)
+QUIET_RMS = 0.003 * 32768
+QUIET_FRAMES = 15  # Sophon pads replies with silence (19 s after "The TV is on."): no pause is played longer than this
 CLOSE_AFTER = 0.25  # s without reply audio: this stream ends (the lead-in; the answer is another one)
 LIFE_S = 2.0
 LOST_S = 6.0
@@ -87,11 +89,11 @@ OPTS = {
     "playLatency": 0.5,  # until the first PLAYED corrects it
     "echoLate": 0.05,  # PLAYED is exact to the sample; the Voice PE's queue is a guess
 }
-GAIN = 3.0  # the watch's microphone is quiet; what its own dictation applies
+GAIN = 6.0  # the watch's microphone is quiet (Dave's voice: 0.01 rms); Loudness does the rest
 # The speaker's energy at the microphone (after GAIN) over the reply's, before any echo
-# was heard (26 dB). It falls to the real value in the first second.
+# was heard (32 dB). It falls to the real value in the first second.
 # Too high costs a missed interruption, too low lets Sophon hear itself.
-COUPLING = 400.0
+COUPLING = 1600.0
 
 HERE = ("a speaker in\nhis house in Chiang Mai.", "the watch on\nhis wrist; he may be away from home.")
 
@@ -268,6 +270,10 @@ class WatchEcho(aec.EchoRemover):
     def played(self, at: float, pcm24: bytes) -> None:
         pass  # sent, not played yet
 
+    def audible(self) -> bool:
+        """The reply sounded within the last 0.5 s."""
+        return bool(self.ref.get(self.clock.n / RATE - 0.5, RATE // 2).any())
+
     def flushed(self, now: float) -> None:
         # what the watch plays until the FLUSH arrives is still echo
         self.ref.cut(self.clock.n / RATE + 0.5)
@@ -308,6 +314,7 @@ class Stream:
         self.pcm: list[np.ndarray] = []  # every frame, the echo's reference
         self.frames: list[bytes] = []
         self.sent = self.played = 0
+        self.quiet = 0  # silent frames in a row
         self.closed = False  # complete
         self.end_sent = False
         self.at = self.report = time.monotonic()  # the last audio in; the last PLAYED (or frame sent)
@@ -323,7 +330,11 @@ class Stream:
         n = x.size // SAMPLES
         for k in range(n):
             f = np.clip(x[k * SAMPLES:(k + 1) * SAMPLES], -32768, 32767)
-            self.pcm.append(f)
+            silent = float(np.sqrt((f * f).mean())) < QUIET_RMS
+            self.quiet = self.quiet + 1 if silent else 0
+            if self.quiet > QUIET_FRAMES:
+                continue
+            self.pcm.append(np.zeros_like(f) if silent else f)  # silence makes no echo
             self.frames.append(self.encode(f))
         self.rest = x[n * SAMPLES:]
 
@@ -463,12 +474,6 @@ class WatchSocket:
                 log.warning("%s the watch reports nothing about its speaker: %d of %d frames", self.d.peer, s.played, s.sent)
             self.streams.popleft()
 
-    def playing_now(self) -> Optional[np.ndarray]:
-        """The last 2 s the watch has played of the current reply."""
-        s = self.streams[0] if self.streams else None
-        part = s.pcm[max(0, s.played - 2 * FPS):s.played + 10] if s else []
-        return np.concatenate(part) if len(part) >= FPS // 2 else None
-
     def on_played(self, number: int, frames: int, queued: int, mic_frame: Optional[int],
                   offset: int = 0) -> None:
         s = self.streams[0] if self.streams else None
@@ -491,36 +496,50 @@ class WatchSocket:
 # --- the conversation ---------------------------------------------------------
 
 
-class WatchSpeakers(device.speaker.SpeakerGate):
-    """Over a reply: what the remover leaves of the user's words, with the
-    echo of a speaker this close, no longer resembles them enough for the
-    usual threshold (0.12-0.3 in the bench). What must be kept out there is
-    the reply itself (0.03-0.06), so the segment passes if it is more like
-    the user than like the reply."""
+class Loudness:
+    """The user's words at one level towards Sophon, whose detector starts at
+    0.01 rms: an arm's distance and a soft voice are far apart. Starts high
+    and falls at once, so a soft first word is not lost and a loud one is not
+    clipped; rises slowly. What the noise gate calls room stays as it is.
+    Once the user's level is known the gain stops at what they need, so a
+    television far under them is not made as loud as they are."""
 
-    OVER_REPLY = 0.1
-    reply = staticmethod(lambda: None)  # the last seconds of the reply's audio
+    TARGET = 0.1  # rms of a loud frame
+    MOST = 8.0
+    RISE = 1.012  # per 20 ms of speech: 5 dB/s
+    USUAL = 0.6  # of TARGET: where the user's usual level ends up
 
-    async def _verdict(self, final: bool) -> Optional[bool]:
-        before = self.other_at
-        ok = await super()._verdict(final)
-        secs = len(self.voice) * device.speaker.FRAME / RATE
-        if ok is not False or not self.playing or not self.refs or secs < device.speaker.MIN_S:
-            return ok
-        reply = self.reply()
-        if reply is None:
-            return ok
-        mine = await self._embed(np.concatenate(self.voice) / 32768, self.slow_ms / 1000)
-        its = await self._embed(reply / 32768, self.slow_ms / 1000)
-        if mine is None or its is None:
-            return ok
-        user, echo = max(float(mine @ r) for r in self.refs), float(mine @ its)
-        ok = user >= self.OVER_REPLY and user > echo
-        if ok:
-            self.other_at = before
-        log.info("%s speaker over the reply: like the user %.2f, like the reply %.2f: %s", self.peer, user, echo,
-                 "passed" if ok else "not forwarded")
-        return ok
+    def __init__(self):
+        self.gain = 4.0
+
+    def __call__(self, frame: np.ndarray, speech: bool, usual_db: Optional[float] = None) -> np.ndarray:
+        if not speech or not frame.size:
+            return frame
+        most = self.MOST if usual_db is None else min(self.MOST, max(1.0, self.USUAL * self.TARGET / 10 ** (usual_db / 20)))
+        before = min(self.gain, most)
+        rms, peak = float(np.sqrt((frame * frame).mean())) / 32768, float(np.abs(frame).max()) / 32768
+        self.gain = min(before * self.RISE, most, max(1.0, self.TARGET / max(rms, 1e-6)), max(1.0, 0.9 / max(peak, 1e-6)))
+        return frame * np.linspace(min(before, 0.99 / max(peak, 1e-6)), self.gain, frame.size, dtype=np.float32)
+
+
+class Everyone:
+    """Where Device has the speaker gate: on the owner's wrist, after a
+    double tap, every voice goes on. That gate kept the owner out (0.12-0.34
+    against their own first words) and cut sentences. Over a reply the echo
+    remover alone decides, and nothing is made louder (nor what it left);
+    in the reply's silent parts the user is heard as usual."""
+
+    off, refs = True, ()
+
+    def __init__(self, usual_db=lambda: None, echo=lambda: False):
+        self.louder, self.usual_db, self.echo = Loudness(), usual_db, echo
+
+    def wake(self) -> None:
+        pass
+
+    async def process(self, frames: list, playing: bool = False) -> list:
+        playing = playing and self.echo()
+        return [(f if playing else self.louder(f, speech, self.usual_db()), meta, False) for f, speech, meta in frames]
 
 
 class WatchDevice(device.Device):
@@ -538,15 +557,67 @@ class WatchDevice(device.Device):
         self.seq0: Optional[int] = None  # the first microphone frame's sequence number
         self.next = 0  # the microphone frame expected next, counted from the first
         self.lost = 0
-        self.heard = time.monotonic()
-
-    speaker_gate_type = WatchSpeakers
+        self.heard = self.active_at = time.monotonic()
+        self.tasks: dict[str, str] = {}  # call_id -> what Sophon asked for
+        self.handed_over: list[str] = []  # of these, the ones the user talked over
+        self.language = ""
 
     def new_speaker_gate(self):
-        gate = super().new_speaker_gate()
-        if gate is not None:
-            gate.reply = self.sock.playing_now
-        return gate
+        return Everyone(lambda: self.ref_db, self.echo.audible)
+
+    def wrong_script(self, text: str, min_letters: int = 3) -> bool:
+        """Never a sign of overheard speech here: an answer in the wrong language beats none."""
+        return False
+
+    async def quiet_over(self) -> None:
+        """The silence clock starts when the last work for the user ended, also when Sophon never reported their speech."""
+        now = time.monotonic()
+        if self.busy() or self.replying:
+            self.active_at = now
+        left = max(self.active_at, self.play_end) + self.conv_idle - now
+        if self.conv_open and left > 0:
+            self.timer("quiet", min(left, 1.0), self.quiet_over)
+            return
+        await super().quiet_over()
+
+    async def on_upstream(self, ev: dict) -> None:
+        if ev.get("type") == "response.function_call_arguments.done":
+            self.tasks[str(ev.get("call_id") or "")] = str(ev.get("arguments") or "")[:300]
+        await super().on_upstream(ev)
+
+    async def up_send(self, ev: dict) -> None:
+        """Sophon rewords a result before it speaks it and loses the language on the way, and it asks again for what it
+        was interrupted in. Both go into its instructions, which it does read."""
+        item = ev.get("item") or {}
+        if item.get("type") == "function_call_output":
+            told = (self.language, len(self.handed_over))
+            output, task = str(item.get("output")), self.tasks.pop(str(item.get("call_id")), "")
+            if output == device.STALE_RESULT and task:
+                self.handed_over.append(task)
+            elif m := device.LANG_HINT_RE.match(output):
+                self.language = m.group(1)
+            if told != (self.language, len(self.handed_over)):
+                await super().up_send(self.instruct())
+        await super().up_send(ev)
+
+    def instruct(self) -> dict:
+        note = device.CONVERSATION_NOTE
+        if self.language:
+            note += f"\nThe user is speaking {self.language}: answer in {self.language}, unless they change to another language.\n"
+        if self.handed_over:
+            note += "\nAlready carried out, not to be passed on again with a later request: " + "; ".join(self.handed_over[-4:]) + "\n"
+        ev = self.b.session_update()
+        ev["session"]["instructions"] += note
+        return ev
+
+    def classify(self, start_ms: float, end_ms: float, why: str, learn: bool = True, loudest: bool = False) -> bool:
+        """Nobody is room talk: the arm that was at the mouth hangs down in the next sentence."""
+        lv = self.level_db(start_ms, end_ms, loudest) if learn and not self.over_reply else None
+        if lv is not None:
+            self.ref_hist = ([] if self.ref_db is None else self.ref_hist + [lv])[-5:] or [lv]
+            self.ref_db = self.last_db = float(np.median(self.ref_hist))  # the echo remover's idea of the user's level
+            log.info("%s %s: %.0f dBFS, usually %.0f", self.peer, why, lv, self.ref_db)
+        return True
 
     async def open_upstream(self) -> bool:
         ok = await super().open_upstream()
@@ -696,8 +767,6 @@ async def read(ws: web.WebSocketResponse, d: WatchDevice) -> None:
 def app(bridge, cfg: dict) -> web.Application:
     """GET /v1/watch, on a unix socket (default.nix)."""
     Speex.load()  # a missing library stops the service, not the first conversation
-    if float(cfg.get("speakerGate", device.OPTS["speakerGate"])) >= 0.5:
-        device.speaker.load_model()
     assert HERE[0] in bridge.instructions, "bridge.INSTRUCTIONS changed: say here where the watch is"
     bridge.instructions = bridge.instructions.replace(*HERE)
     a = web.Application(client_max_size=4096)

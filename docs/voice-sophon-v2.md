@@ -654,18 +654,18 @@ The message format is in `watch.py`'s header.
   for the `pebble-link` user only. Like the Voice PE, the watch reaches the
   untrusted agent and nothing else: no trusted mode, no unlock.
 - **What differs from the Voice PE:**
-  - no wake word; the first speech after the double tap says whom the
-    conversation is with, as it does there (its wake word audio is never
-    streamed either);
-  - room talk is what is 20 dB under the user (there 16): an arm moves;
+  - no wake word, and outside a reply every voice is forwarded: the watch is
+    on its owner's wrist, and losing their words is worse than hearing others.
+    So a television nearly as loud as the user is heard too;
+  - quiet speech is made louder: Sophon's detector starts at 0.01 rms and
+    Dave's voice arrives at about that level;
   - audio is Speex wideband, 9.8 kbit/s up and 27.8 down, 16 kHz;
   - the reply is sent at most 1 s ahead of what the watch reports as played;
-  - the watch has no echo canceller and its microphone gets x3 here. The
+  - the watch has no echo canceller and its microphone gets x6 here. The
     echo remover starts from a much louder echo and learns differently, but
-    knows exactly when the reply plays, so it looks in a narrower window;
-  - over a reply the speaker gate asks whether a voice is more like the user
-    than like the reply: what is left of the user's words there no longer
-    reaches the usual threshold.
+    knows exactly when the reply plays, so it looks in a narrower window. The
+    price: talking over a reply rarely gets through at a normal voice; a
+    double tap ends the conversation at any time.
 - **Not recorded:** no audio is stored on phone or server. The listener's
   journal holds what the Voice PE's holds: tool calls and reply texts.
 - Tuning without a deploy: `/var/lib/voice-sophon/watch-tuning.json`, read at
