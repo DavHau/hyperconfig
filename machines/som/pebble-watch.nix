@@ -14,4 +14,5 @@
     location = true;
   };
   face = "ahead";
+  settings.lightTouch = "Tap"; # one tap turns the light on
 }

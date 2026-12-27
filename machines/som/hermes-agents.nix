@@ -101,6 +101,8 @@ in
     ./hermes-inference.nix
     # dave-hermes's HA token for the TV rack plug.
     ./dave-hermes-ha.nix
+    # dave-hermes's access to the Sigma ROX on som's USB.
+    ./dave-hermes-rox.nix
     # dave-hermes works on nmm in the asof-agents slot: `ssh asof-agents` as
     # `agent`, one static skill in its hermes profile `nmm`.
     ./dave-hermes-nmm.nix
