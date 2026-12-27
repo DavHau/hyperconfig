@@ -6,7 +6,7 @@
 #     stored answered 404 "torrent has no video file");
 #   - that store is detached from the request (2 min, coalesced per hash):
 #     a player giving up after a few seconds no longer cancels the metadata
-#     fetch, its retry finds the torrent; /resolve waits at most 25 s;
+#     fetch, its retry finds the torrent (waits: ./web-ui-cold.patch);
 #   - a stream list starts the metadata fetch of its first 5 uncached
 #     indexer results, so the one picked is usually there already;
 #   - a Torznab search reads every page (offset=, page size from the feed's
@@ -100,6 +100,17 @@
 #     episodes only drops the pack, the file holding it rides to /resolve
 #     as claim fn (and behaviorHints filename/videoSize); unreadable packs
 #     stay listed as before.
+#   - ./web-ui-cold.patch (2026-12-28: a torrent Webtor had never seen
+#     answered 404 after 10 s and did not start in Nuvio): a lookup rest-api
+#     could not answer in time goes on to the magnet store instead of
+#     failing /resolve, lookup and store run detached from the request, a
+#     store that failed for a passing reason is tried again (2 min in all);
+#     /resolve holds a request 10 s (Nuvio's player drops it at 15 s), then
+#     503 + Retry-After, which ../nuvio-addon turns into a redirect back to
+#     itself; 404 only when there is nothing to play, 403 for a refusal;
+#     links that name their file take the same path.
+#     Warm-ups: at most 10 fetches at once over all lists, one per torrent,
+#     .torrent files only, and never every store slot.
 # `templates` (passthru): upstream's templates with ./web-ui-dub.patch, the
 # "Dub (AI)" form on a video's file card (../dubbing, docs/ai-dubbing.md),
 # and ./web-ui-landing.patch, Discover's link to the old front page
@@ -138,6 +149,7 @@ buildGoModule (finalAttrs: {
     ./web-ui-filters.patch
     ./web-ui-vault-labels.patch
     ./web-ui-packs.patch
+    ./web-ui-cold.patch
   ];
 
   vendorHash = "sha256-60tbZF2DukYZd2FN8OwuFWY3VwMhPyWqR0luNT+tdWQ=";
@@ -210,7 +222,8 @@ buildGoModule (finalAttrs: {
   # DV/HDR10+ named HDR, UHD kept, other episodes and other works dropped, Wikidata names,
   # a slow indexer's late answer serving the next list, the magnet wait
   # retrying a failed store and finding late metadata, no replayed dead card, no open-instance banner with
-  # WEBTOR_EXTERNAL_AUTH, upstream's own auth tests); upstream's other
+  # WEBTOR_EXTERNAL_AUTH, a cold torrent's first try behind a slow
+  # torrent-store, bounded warm-ups, upstream's own auth tests); upstream's other
   # packages are not ours to gate.
   checkPhase = ''
     runHook preCheck

@@ -11,7 +11,9 @@ Add-on routes, all under /<code>/ (unknown and revoked codes: the same 404):
   local/manifest.json, local/stream/<type>/<id>.json: the "Local torrent"
                            add-on (Webtor's releases as infoHash streams for
                            the app's own torrent engine, every person)
-  play/<webtor JWT>        -> Webtor's /resolve, then 302 to f/<blob>/<name>
+  play/<webtor JWT>        -> Webtor's /resolve, then 302 to f/<blob>/<name>;
+                           while Webtor still fetches the torrent, 302 to
+                           itself (?w=<n>, PLAY_WAITS times, then 404)
   d/<job>/<playlist>.m3u8  -> a dub playlist, its URLs per person
   sub/<job>.<tha|eng>.srt  -> subtitle-ai's file
   f/... and d/<job>/<track>/<segment>: nginx streams them after asking
@@ -117,6 +119,15 @@ def public_address(addr: str) -> bool:
 _EMBEDDED_V4_NETS = tuple(ipaddress.IPv6Network(n) for n in ("::/96", "64:ff9b::/96", "64:ff9b:1::/48"))
 
 
+# How often play/ sends a player back to itself: with Webtor's 10 s per
+# request about 50 s in all. mpv follows 8 redirects, the file link is one.
+# The parameter is not called t, e, token or the like: Nuvio reads those as
+# an expiring link and reloads the stream list.
+PLAY_WAITS = 4
+PLAY_HOLD = 10  # seconds each wait takes at least
+GAVE_UP = 10  # seconds
+
+
 class PublicResolver(aiohttp.abc.AbstractResolver):
     """aiohttp's resolver, keeping only public addresses: a name of an
     internet add-on (or of a redirect, core.redirect_target) that resolves
@@ -161,6 +172,7 @@ class App:
         self.http: aiohttp.ClientSession | None = None
         self.net: aiohttp.ClientSession | None = None
         self.resolved: dict[str, tuple[float, tuple[str, str, str]]] = {}
+        self.gave_up: dict[str, float] = {}  # play/: JWT -> until when
         self.cinemeta_catalogs: tuple[float, list | None] = (0.0, None)
         # Cinemeta's runtime per IMDb id (the bitrate estimate in stream rows)
         self.runtimes: dict[str, tuple[float, float | None]] = {}
@@ -202,6 +214,7 @@ class App:
                 self.misses = 0
             now = time.time()
             self.resolved = {k: v for k, v in self.resolved.items() if v[0] > now}
+            self.gave_up = {k: v for k, v in self.gave_up.items() if v > now}
             self.runtimes = {k: v for k, v in self.runtimes.items() if v[0] > now}
 
     # --- backends -------------------------------------------------------
@@ -309,7 +322,7 @@ class App:
         if s:
             return await self.subfile(s)
         if rest.startswith("play/"):
-            return await self.play(account, nonce, base, rest[5:])
+            return await self.play(account, nonce, base, rest[5:], request.query.get("w", ""))
         return not_found()
 
     async def resource(self, rw: core.Rewriter, r) -> web.Response:
@@ -484,13 +497,34 @@ class App:
         h["Cache-Control"] = "no-store"
         return web.Response(text=out, content_type="application/vnd.apple.mpegurl", headers=h)
 
-    async def play(self, account: str, nonce: str, base: str, jwt: str) -> web.Response:
+    async def play(self, account: str, nonce: str, base: str, jwt: str, waited: str = "") -> web.Response:
+        """A torrent new to Webtor takes seconds to a minute. Nuvio's player
+        drops a request without an answer after 15 s and takes a 404 as
+        final, but follows redirects, each with a fresh 15 s: "not yet"
+        sends it back here. After PLAY_WAITS it is a 404 (a 5xx would make
+        the player start over six times), for GAVE_UP seconds at once: the
+        phone app repeats a 404 too. The fetch goes on in Webtor."""
         if not core.JWT_RE.fullmatch(jwt):
             return not_found()
+
+        start = time.monotonic()
+
+        async def not_yet() -> web.Response:
+            n = int(waited) if re.fullmatch(r"[0-9]", waited) else 0
+            if n >= PLAY_WAITS:
+                log.warning("backend webtor resolve: not ready after %d waits", n)
+                self.gave_up[jwt] = time.time() + GAVE_UP
+                return web.Response(status=404, text="not playable yet\n", headers={"Cache-Control": "no-store"})
+            # an instant "not yet" must not use up the waits at once
+            await asyncio.sleep(max(0, min(PLAY_HOLD, self.t["resolve"]) - (time.monotonic() - start)))
+            return web.Response(status=302, headers={"Location": f"{base}/play/{jwt}?w={n + 1}", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
         now = time.time()
         hit = self.resolved.get(jwt)
         if hit and hit[0] > now:
             link = hit[1]
+        elif not waited and self.gave_up.get(jwt, 0) > now:
+            return web.Response(status=404, text="not playable yet\n", headers={"Cache-Control": "no-store"})
         else:
             link = None
             try:
@@ -503,9 +537,13 @@ class App:
                     if r.status in (301, 302, 303, 307, 308):
                         link = core.split_file_link(loc, self.webtor_host)
                     status = r.status
+            except TimeoutError:
+                return await not_yet()
             except Exception as e:  # noqa: BLE001
                 log.warning("backend webtor resolve: %s", type(e).__name__)
                 return web.Response(status=502, text="not playable now\n", headers={"Cache-Control": "no-store"})
+            if status == 503:
+                return await not_yet()
             if link is None:
                 log.warning("backend webtor resolve: HTTP %d, no file link", status)
                 return web.Response(status=404 if status in (403, 404) else 502, text="not playable now\n", headers={"Cache-Control": "no-store"})

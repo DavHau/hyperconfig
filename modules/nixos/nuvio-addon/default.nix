@@ -87,7 +87,9 @@ let
       fileTtl = 43200;
       timeouts = {
         webtor = 15;
-        resolve = 30;
+        # Webtor answers "not yet" after 10 s; below the 15 s after which
+        # Nuvio's player drops a silent request
+        resolve = 13;
         dub = 4;
         subs = 6;
         subfile = 25;

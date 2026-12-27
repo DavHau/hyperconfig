@@ -531,3 +531,93 @@ def test_page_local_section():
     assert page.LOCAL_NOTE in html and "without a VPN" in page.LOCAL_NOTE
     # no address (revoked): no Local torrent either
     assert "locallink" not in page.render({"releases": {}}, "philon", None, "c", None)
+
+
+# --- play/: a torrent Webtor is still fetching
+
+
+def play_run(answers, waited="", timeout=0.3):
+    """play() against a Webtor whose /resolve gives `answers` in turn (a
+    status, or None: no answer in time); the last one repeats."""
+    import asyncio
+
+    import aiohttp
+    from aiohttp import web
+    from nuvio_addon.server import App
+
+    async def run():
+        asked = []
+
+        async def resolve(request):
+            a = answers[min(len(asked), len(answers) - 1)]
+            asked.append(a)
+            if a is None:
+                await asyncio.sleep(timeout * 3)
+            if a == 302:
+                raise web.HTTPFound("https://webtor.example/torrent-http-proxy/ab12/Some%20Film/film.mkv?token=x")
+            return web.Response(status=a or 500)
+
+        srv = web.Application()
+        srv.router.add_get("/{p:.*}", resolve)
+        runner = web.AppRunner(srv)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        app = App.__new__(App)
+        app.gw, app.tok_webtor, app.webtor_host = f"http://127.0.0.1:{port}", WT, "webtor.example"
+        app.t, app.resolved, app.gave_up, app.cfg, app.blob_key = {"resolve": timeout}, {}, {}, {}, KEY
+        app.http = aiohttp.ClientSession()
+        base, out, w = "https://tv.example/abcdefghjkmn", [], waited
+        try:
+            while True:
+                r = await app.play("philon", "n", base, JWT, w)
+                loc = r.headers.get("Location", "")
+                out.append((r.status, loc))
+                if not loc.startswith(f"{base}/play/{JWT}?w="):
+                    # the phone app repeats a 404 at once: no second round
+                    if r.status == 404 and app.gave_up:
+                        n = len(asked)
+                        assert (await app.play("philon", "n", base, JWT)).status == 404 and len(asked) == n
+                    return out, len(asked)
+                w = loc.rsplit("=", 1)[1]
+        finally:
+            await app.http.close()
+            await runner.cleanup()
+
+    return asyncio.run(run())
+
+
+def test_play_holds_the_player_until_the_torrent_is_there():
+    # "not yet" and a silent Webtor both send the player back, then it plays
+    out, asked = play_run([503, None, 302])
+    assert [s for s, _ in out] == [302, 302, 302] and asked == 3, out
+    assert "/f/" in out[-1][1] and out[-1][1].endswith("/film.mkv"), out
+
+
+def test_play_waits_take_their_time_and_a_known_link_wins():
+    import asyncio
+    import time
+
+    from nuvio_addon.server import App
+
+    t0 = time.monotonic()
+    play_run([503], timeout=0.2)
+    assert time.monotonic() - t0 >= 0.75  # 4 waits, though Webtor answered at once
+    # another request gave up, then the torrent arrived: it plays
+    app = App.__new__(App)
+    app.resolved = {JWT: (time.time() + 60, ("ab12", "film.mkv", "token=x"))}
+    app.gave_up, app.cfg, app.blob_key = {JWT: time.time() + 60}, {}, KEY
+    r = asyncio.run(app.play("philon", "n", "https://tv.example/abcdefghjkmn", JWT))
+    assert r.status == 302 and "/f/" in r.headers["Location"]
+
+
+def test_play_waits_are_bounded_and_answers_stay_final():
+    from nuvio_addon.server import PLAY_WAITS
+
+    out, asked = play_run([503])
+    assert out[-1] == (404, "") and asked == PLAY_WAITS + 1, out
+    assert play_run([503], waited="99999")[1] == PLAY_WAITS + 1  # nonsense counts as none
+    assert play_run([404]) == ([(404, "")], 1)
+    assert play_run([403]) == ([(404, "")], 1)
+    assert play_run([500]) == ([(502, "")], 1)

@@ -148,8 +148,10 @@ is not empty just because bigger, better seeded releases took the cap.
   next lists of that title),
   and on live peers: a torrent without seeders lists but does not play.
 - The first tap on a stream Webtor has never stored fetches the torrent's
-  metadata through Mullvad (a few seconds; the player may give up first
-  and say "link expired": tap again, the fetch keeps going). Webtor 2.2.3 picked
+  metadata through the torrent tunnel (a few seconds). Webtor answers 503
+  with Retry-After after 10 s while the fetch keeps going: Nuvio's personal
+  add-on waits on (docs/nuvio-tv.md), a player on Webtor's own add-on
+  address may give up: tap again. Webtor 2.2.3 picked
   the file before storing the magnet, so every such tap was a 404; som
   runs a patched web-ui (`modules/nixos/webtor/web-ui.nix`) until
   upstream fixes the order.

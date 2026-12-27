@@ -206,7 +206,7 @@ pkgs.testers.runNixOSTest {
         # ${webUi} passed its checkPhase (TestPickPrimaryFileIdxStoresAnUnknownTorrent,
         # TestStoreOutlivesACancelledRequest, TestTorznabStreamKeepsUHD);
         # this is that binary, with the patched code paths in it.
-        for marker in ["failed to register the torrent", "warm-up store failed", "dropped torznab results naming another episode"]:
+        for marker in ["failed to register the torrent", "warm-up store failed", "metadata store failed, trying again", "dropped torznab results naming another episode"]:
             out = som.succeed(f"strings /etc/webtor-web-ui | grep -c '{marker}' || true").strip()
             assert out != "0", (marker, out)
 

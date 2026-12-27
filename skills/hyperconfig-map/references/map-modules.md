@@ -700,6 +700,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/native-test.nix — The native Webtor (./native.nix, `hyper.webtor.native`) in a VM (checks.x86_64-linux.webtor-native): <- flake.nix
 - modules/nixos/webtor/native.nix — Webtor without podman (`hyper.webtor.native`, ./default.nix): <- m/webtor/default.nix
 - modules/nixos/webtor/restart-test.nix — The podman Webtor (./default.nix, container mode, som's shape) in a VM (checks.x86_64-linux.webtor-restart): <- flake.nix
+- modules/nixos/webtor/s3-env.nix — Environment of Webtor's S3 store (versitygw, posix backend), shared by the container (./default.nix) and the native uni… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/native.nix, m/webtor/restart-test.nix
 - modules/nixos/webtor/test-stub-options.nix — Minimal stand-ins for the options ./default.nix sets on other modules (clan vars at /run/test-vars/<generator>/<file>,… <- m/webtor/native-test.nix, m/webtor/restart-test.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
 - modules/nixos/webtor/transcode-env.nix — content-transcoder's 4K and GPU settings, for both variants (./default.nix's container, ./native.nix's unit): <- m/webtor/default.nix, m/webtor/native.nix

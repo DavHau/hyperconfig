@@ -237,6 +237,22 @@ without root), so there is no silent pre-seeding.
   lists the same releases as `/<code>/stream/...` (minus dubs); on the TV,
   a `Local torrent` entry plays after the P2P consent.
 
+## A torrent Webtor has never seen
+
+NuvioTV's player (1.2.0-beta.6, read in its source) drops a request that
+stays silent for 15 s, takes a 404 as final, repeats a 5xx six times and
+follows redirects, each with a fresh 15 s. So Webtor's /resolve holds a
+request for 10 s and then answers 503 while the fetch goes on
+(web-ui-cold.patch), and the add-on's `play/` turns that into a redirect to
+itself, four times: about 50 s for the .torrent to arrive, then 404 (a 5xx
+would start the player over, six times). Webtor's own 404 means there is
+nothing to play in the torrent. The first 5 torrents of a
+delivered list are fetched ahead (.torrent files only, 10 at once in all).
+
+Webtor's S3 store runs without O_TMPFILE (`modules/nixos/webtor/s3-env.nix`):
+on ZFS each save waited for the pool's transaction group and every lookup
+of an unknown torrent waited behind the saves.
+
 ## Started by voice (tv_play)
 
 `modules/nixos/tv-remote/tv_play.py` (HA script `tv_play`) opens Nuvio's
@@ -252,9 +268,9 @@ Playing means: MediaSession PLAYING and a started audio player of the
 app's uid, twice in a row.
 
 Measured on the TV (2026-12-28, request to proven playback): 11-29 s when
-som knows the torrent. A torrent it has never seen often needs longer than
-Webtor's 10 s resolve limit (404, "Source error"); the answer then says
-that nothing plays, and the same request usually works a minute later.
+som knows the torrent. One it has never seen takes as long as its swarm
+needs to hand over the .torrent (som, 49 torrents: half within 5 s, 43
+within 25 s, 5 never); see "A torrent Webtor has never seen".
 Keep Nuvio's stream auto-play and "Reuse last link" off (the defaults):
 with them Nuvio picks the stream itself and `nuvioSources` does not apply.
 A film and a series of exactly the same name: without `kind` the higher

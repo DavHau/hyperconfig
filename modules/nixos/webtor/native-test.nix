@@ -406,6 +406,9 @@ pkgs.testers.runNixOSTest {
         e = env("webtor-content-transcoder").splitlines()
         assert "MAX_TRANSCODE_HEIGHT=1080" in e and not any(l.startswith("VAAPI_DEVICE=") for l in e), e
 
+    with subtest("S3 store: no O_TMPFILE (./s3-env.nix: slow on ZFS)"):
+        assert "VGW_DISABLE_OTMP=true" in env("webtor-s3").splitlines()
+
     with subtest("NATS: stream common and the four consumers"):
         out = som.succeed("nats -s nats://127.0.0.1:3368 consumer ls common -n")
         for c in ["web-ui-resource-vaulted", "web-ui-resource-banned", "web-ui-user-updated", "vault-resource-banned"]:
@@ -658,7 +661,7 @@ pkgs.testers.runNixOSTest {
         # UHD kept per resolution); eval asserts the native package is it.
         exe = som.succeed("systemctl show -P ExecStart webtor-web-ui.service")
         assert "${webtor.web-ui}/bin/web-ui" in exe, exe
-        for marker in ["failed to register the torrent", "warm-up store failed"]:
+        for marker in ["failed to register the torrent", "warm-up store failed", "metadata store failed, trying again"]:
             out = som.succeed(f"strings ${webUiBin}/bin/web-ui | grep -c '{marker}' || true").strip()
             assert out != "0", (marker, out)
         # the "Dub (AI)" form (./web-ui-dub.patch) is in the templates it serves

@@ -192,6 +192,12 @@ pkgs.testers.runNixOSTest {
         som.succeed("test -s /var/lib/webtor/pg/data/PG_VERSION")
         som.fail("test -e /var/lib/webtor/state/pgdata/PG_VERSION")
 
+    with subtest("S3 store: the running versitygw has no O_TMPFILE (./s3-env.nix)"):
+        som.wait_until_succeeds(
+            "tr '\\0' '\\n' < /proc/$(pgrep -f '^/app/versitygw' | head -1)/environ | grep -qx VGW_DISABLE_OTMP=true",
+            timeout=60,
+        )
+
     with subtest("migration: a cluster at the old place moves into pgDataset"):
         som.succeed("systemctl stop podman-webtor.service")
         som.succeed("mv /var/lib/webtor/pg/data /var/lib/webtor/state/pgdata && install -d -o webtor -g webtor -m 0700 /var/lib/webtor/pg/data")

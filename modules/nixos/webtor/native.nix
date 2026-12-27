@@ -518,6 +518,7 @@ in
         };
         webtor-s3 = svc "s3 (versitygw)" {
           exec = "${lib.getExe pkgs.versitygw} --port ${lo}:${toString p.s3} posix ${storageDir}";
+          env = import ./s3-env.nix;
           envFiles = [ internalEnv ];
           rw = [ storageDir ];
           extra.serviceConfig.ExecStartPre = pkgs.writeShellScript "webtor-s3-buckets" ''

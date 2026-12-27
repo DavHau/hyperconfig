@@ -153,6 +153,7 @@ let
   transcoder = (pkgs.callPackage ../../../pkgs/webtor { }).content-transcoder;
   # 4K and the GPU for content-transcoder (./transcode-env.nix)
   transcodeEnv = import ./transcode-env.nix { inherit lib pkgs cfg; };
+  s3Env = import ./s3-env.nix;
   # Written before each container start: pasta forwards the port into the
   # container (TCP and UDP, only from the tunnel address), the seeder
   # listens on it. podman reads CONTAINERS_CONF_OVERRIDE last.
@@ -747,6 +748,7 @@ in
         VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD = "24h";
       }
       // transcodeEnv
+      // s3Env
       // cfg.seederEnv
       // torznabEnv
       // vaultCatalogEnv
