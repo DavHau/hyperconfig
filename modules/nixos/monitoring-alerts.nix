@@ -8,6 +8,8 @@
 #   - filesystem 85-95 % used and projected to fill within 6 h (critical)
 #   - always-on host sent no samples for 15 min (critical), held 15 min
 #   - system service unit failed for 15 min (warning)
+#   - a system service that has kept dying and being restarted for 5 h
+#     (warning; ./unit-restarts): Restart= never counts as failed
 #   - a sign-in unit (oauth2-proxy*, pocket-id) unable to start for 10 min
 #     (critical): retrying in a loop, which never counts as failed, or failed
 #   - ZFS pool not ONLINE (critical)
@@ -482,6 +484,14 @@ in
                 for = "15m";
                 severity = "warning";
                 summary = "{{ .Labels.name }} on {{ .Labels.instance }} has failed";
+              })
+              (rule {
+                uid = "fleet-unit-restart-loop";
+                title = "Systemd unit keeps restarting";
+                expr = (import ./unit-restarts/promql.nix).restartLoop;
+                for = "5h";
+                severity = "warning";
+                summary = "{{ .Labels.name }} on {{ .Labels.instance }} has kept dying and being restarted for hours (journalctl -u {{ .Labels.name }})";
               })
               # A login proxy that can't reach its issuer retries forever
               # (hyperhermes/lib/sso.nix retryIssuerUnit), and a pocket-id

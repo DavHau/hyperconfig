@@ -170,7 +170,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +6
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +7
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -636,6 +636,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/test_tv_play.py — -
 - modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix
 - modules/nixos/tv-remote/tv_play.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix
+- modules/nixos/unit-restarts/default.nix — Pushes how often systemd restarted each system service by itself (systemd_unit_auto_restarts_total, NRestarts), for the… <- modules/flake-parts/nixosConfigurations.nix, m/unit-restarts/test.nix
+- modules/nixos/unit-restarts/promql.nix — The PromQL of fleet-unit-restart-loop, shared by ../monitoring-alerts.nix (held 5 h) and ./test.nix (promtool runs it o… <- m/monitoring-alerts.nix, m/unit-restarts/test.nix
+- modules/nixos/unit-restarts/test.nix — The exporter's generated unit script, with the unit's own PATH, on made-up `systemctl show` output (escaped names, no s… <- flake.nix
+- modules/nixos/unit-restarts/unit-restarts.sh — The system services' automatic restarts as a Prometheus text file. <- m/unit-restarts/default.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
 - modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, machines/vit/agent-root-key.nix, m/agent-user.nix
@@ -846,6 +850,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/runtime-check.nix — Reports an agent process that does not run this system's hermes: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/software.nix — How an agent gets software it lacks, without root: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/tool-sandbox.nix — toolSandbox (services.hyperhermes.agents.<name>.toolSandbox): <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/upkeep.nix — Tells every agent about faults in its own account that nothing else reports (./upkeep.py, every 30 min): <- hyperhermes/modules/core/default.nix
+- hyperhermes/modules/core/upkeep.py — - <- hyperhermes/modules/core/upkeep.nix
+- hyperhermes/modules/core/upkeep_test.py — - <- hyperhermes/modules/core/upkeep.nix
 - hyperhermes/modules/core/vault-broker.nix — The vault broker: an agent's hermes vault (saved logins, cards, addresses) out of the agent's own reach (docs/hermes-va… <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/vault-broker.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault-cli.py — - <- hyperhermes/modules/core/vault-broker.nix

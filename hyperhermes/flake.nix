@@ -196,6 +196,9 @@
         # getting-software: the skill in every agent's roots, and nix
         # shell/run, nix-locate and comma working from an agent, offline.
         software = import ./checks/software { inherit pkgs self; };
+        # An agent's crash-looping unit and unprotected program reach it as
+        # one message each; what a profile holds stays quiet (VM).
+        upkeep = import ./checks/upkeep { inherit pkgs self; };
         # agents.<name>.paused: switches exit 0, the others' user units
         # still reload, a paused agent's units and manager stay down.
         paused = import ./checks/paused { inherit pkgs self; };

@@ -21,7 +21,7 @@
 #
 # Users: ./monitoring-zfs-pools.nix (the reference shape), ./recurring-tasks,
 # ./monitoring-lan-dns.nix, ./searxng-canary, ./teamclaude-gateway/metrics.nix,
-# ./exec-usage, ./restart-needed, ./nix-daemon-reaper, ./voice-sophon,
+# ./exec-usage, ./restart-needed, ./unit-restarts, ./nix-daemon-reaper, ./voice-sophon,
 # ./disk-health, ./entity-storage/ext4.nix, ./self-heal (written by its CLI,
 # no unit). Each
 # imports this file; ./spaces/agave and ./spaces/agave-fleet-sync-metrics.nix set

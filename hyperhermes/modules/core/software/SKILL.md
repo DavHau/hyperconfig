@@ -31,8 +31,27 @@ and start in seconds. A package with an unfree license needs
 
 ## Keep it around
 
+The host deletes everything in /nix/store that no GC root holds, daily and
+whenever the disk runs low. What must still work next week belongs in your
+profile, the only place that holds it for as long as you keep it:
+
 - `nix profile add nixpkgs#<pkg>`: on your PATH from the next shell on
   (`~/.nix-profile/bin`); `nix profile list`, `nix profile remove <name>`.
+  Remove what you no longer need.
+- In a systemd user unit, a cron job or a script that stays, call it by its
+  profile path: `ExecStart=%h/.nix-profile/bin/<cmd>`.
+- Never write a `/nix/store/...` path into a unit or script, and never link
+  to one by hand (`ln -s /nix/store/... ~/.local/bin/x`): neither holds its
+  target. It works today and is gone after a cleanup.
+- `nix build -o <link>` holds its result for a few days only: fine for a
+  running task, not for a service. To keep something you built, add it to
+  the profile: `nix profile add <link or flake reference>`.
+- `nix profile add` fails with "reading symbolic link ~/.nix-profile" when
+  that is a plain directory: `mv ~/.nix-profile ~/nix-profile.old`, then
+  install what it held.
+- The host checks your systemd user units and `~/.local/bin`: a unit that
+  keeps failing, or a program there that is or will be deleted, reaches you
+  as a message from `host-upkeep`. It does not see into scripts.
 - For a project: a `flake.nix` with a devShell (`nix develop -c <cmd>`),
   or a `shell.nix` (`nix-shell --run <cmd>`), so the toolchain is written
   down next to the code.

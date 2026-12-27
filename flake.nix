@@ -592,6 +592,10 @@
           restart-needed = import ./modules/nixos/restart-needed/test.nix {
             pkgs = checkPkgs;
           };
+          # The alert on services that keep dying and being restarted.
+          unit-restarts = import ./modules/nixos/unit-restarts/test.nix {
+            pkgs = checkPkgs;
+          };
           # The Pebble phone app signed without a deploy: only commits of
           # main, no lower versionCode, a deploy never undoes it (VM).
           pebble-release = import ./modules/nixos/pebble-link/test.nix {

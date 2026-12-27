@@ -26,7 +26,9 @@
 #     as never the owner's (agent-notify.nix).
 #
 # Every agent also gets the getting-software skill and the nix setup it
-# relies on (software.nix): software without root.
+# relies on (software.nix): software without root. Its own failing user
+# units and programs the store cleanup will take reach it as a message
+# (upkeep.nix).
 #
 # A switch restarts every agent onto the new package; runtime-check.nix
 # reports a process left on another one.
@@ -58,6 +60,7 @@ in
     ./paused.nix
     ./runtime-check.nix
     ./software.nix
+    ./upkeep.nix
     ./tool-sandbox.nix
     ./cron-jobs.nix
   ];
