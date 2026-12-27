@@ -7,6 +7,8 @@ step), so the test can count the model calls of each turn.
   auto-continue note, which embeds the original prompt): answer RESUMED-<scenario>.
   "<SCENARIO> <shell command>": call the terminal tool with the command,
   then, once its result is back, answer DONE-<scenario>.
+  "SLOWDRAIN-TEST <shell command>": the same, but the answer to the
+  command's result takes SLOW_ANSWER_S.
   "DELEG<x>-TEST <child goal> ||| <child goal> ...": call delegate_task
   with one task per goal (a child's goal is itself "<SCENARIO> <command>"),
   then answer DONE-DELEG<x>-TEST.
@@ -47,6 +49,7 @@ PORT = int(sys.argv[1])
 RECORD = sys.argv[2]
 MODEL = "fake-model"
 NOTE = "previous turn was interrupted mid-run"
+SLOW_ANSWER_S = 15
 # agent/subagents/auto_resume.py resume_message
 RESUME = "Your run was stopped by"
 # agent/subagents/resumable.py restart_note, and the effect fence's sentence (continuation.py): news to a child
@@ -167,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(json.dumps({"scenario": "STEER-SEEN", "step": f"{where}-{n}", "at": time.time()}) + "\n")
         elif call is not None:
             text, call = "title", None
+        if (scenario, step) == ("SLOWDRAIN-TEST", "after-tool") and body.get("tools"):
+            time.sleep(SLOW_ANSWER_S)
         created = int(time.time())
         finish = "tool_calls" if call else "stop"
         usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}

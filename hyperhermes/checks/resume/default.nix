@@ -4,7 +4,8 @@
 # started over the dashboard's chat socket (./client.py) and the client
 # leaves, as a closed browser tab does.
 #  - drain: a restart while the turn runs a short command lets the command
-#    finish and the turn complete in the old process;
+#    finish. The turn completes in the old process, or, when the model's
+#    answer takes longer than the drain waits for one, in the next;
 #  - resume: a stop while the turn runs a long command keeps the turn's
 #    restart marker; the next start continues the turn by itself, with no
 #    client, through hermes' auto-continue note, and the answer is
@@ -178,6 +179,17 @@ pkgs.testers.runNixOSTest {
     config = machine.succeed("cat ${hermesHome}/config.yaml")
     print(config)
 
+    def wait_answer(sid, scenario):
+        # The turn's one answer: DONE- from the process that ran it, RESUMED- from the next one.
+        machine.wait_until_succeeds(
+            "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
+            f"\"select content from messages where session_id='{sid}' and role='assistant'\" | grep -q -- '-{scenario}$'",
+            timeout=120)
+        machine.wait_until_succeeds(f"! grep -q {sid} {markers} 2>/dev/null", timeout=60)
+        answers = [a for a in ("DONE-" + scenario, "RESUMED-" + scenario) if a in rows(sid)]
+        assert len(answers) == 1, rows(sid)
+        return answers[0]
+
     with subtest("the dashboard unit drains: SIGTERM to the main process only, stop timeout above the drain"):
         props = machine.succeed(f"systemctl show -p KillMode -p TimeoutStopUSec {unit}")
         assert "KillMode=mixed" in props, props
@@ -190,11 +202,25 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"systemctl restart {unit}")
         drained = machine.succeed("cat ${workspace}/drain.count").strip()
         assert drained == "ran", repr(drained)
-        assert record("DRAIN-TEST") == ["tool-call", "after-tool"], record("DRAIN-TEST")
-        assert sid not in marker_keys()
-        print(rows(sid))
-        assert "DONE-DRAIN-TEST" in rows(sid)
         wait_dashboard()
+        # The drain waits 1 s for the model's answer. On a loaded host that is too short, and the next start
+        # continues the turn: either way it ends once, with an answer, and the command ran once.
+        wait_answer(sid, "DRAIN-TEST")
+        assert machine.succeed("cat ${workspace}/drain.count").split() == ["ran"]
+
+    with subtest("a turn whose model call outlasts the drain is continued by the next start"):
+        # SLOWDRAIN-TEST: the scripted model answers the command's result only after 15 s.
+        sid = client("start", "SLOWDRAIN-TEST", "sleep 10; echo ran >> ${workspace}/slowdrain.count")
+        wait_step("SLOWDRAIN-TEST", "tool-call")
+        machine.wait_until_succeeds("pgrep -u ${user} -f 'sleep 10'")
+        machine.succeed(f"systemctl restart {unit}")
+        wait_dashboard()
+        assert wait_answer(sid, "SLOWDRAIN-TEST") == "RESUMED-SLOWDRAIN-TEST"
+        assert machine.succeed("cat ${workspace}/slowdrain.count").split() == ["ran"]
+        # Continued once by the next process, the command not run again. Whether the old process still asked for the
+        # answer depends on how late its request went out.
+        steps_seen = [s for s in record("SLOWDRAIN-TEST") if s != "after-tool"]
+        assert steps_seen == ["tool-call", "resume"], record("SLOWDRAIN-TEST")
 
     db = "sqlite3 -readonly 'file:${hermesHome}/state.db?mode=ro' "
     db2 = "sqlite3 -readonly 'file:${hermesHome2}/state.db?mode=ro' "
@@ -204,7 +230,15 @@ pkgs.testers.runNixOSTest {
         sid = client("start", "RESUME-TEST", held(path, "ran"))
         wait_step("RESUME-TEST", "tool-call")
         pid, handed = held_pid(path), handed_over()
+        # Its checkpoint is locked while the exit path hands the command over: the exit must wait for that.
+        machine.succeed(
+            "systemd-run --unit=hold-checkpoint --uid=${user} --setenv=PATH=$PATH ${pkgs.runtimeShell} ${./hold-checkpoint.sh} "
+            "${hermesHome}/processes-dashboard.json ${hermesHome}/logs/agent.log ${workspace}/checkpoint.held")
+        machine.wait_until_succeeds("grep -q held ${workspace}/checkpoint.held", timeout=60)
         machine.succeed(f"systemctl stop {unit}")
+        # The lock was held across the hand-over: not one was done when it was released.
+        released = machine.succeed("cat ${workspace}/checkpoint.held").strip()
+        assert released == f"released {handed}", released
         assert sid in marker_keys(), machine.succeed(f"cat {markers}")
         # The command outlives the dashboard, in its scope under the agent's user manager.
         machine.succeed(f"kill -0 {pid}")

@@ -169,5 +169,9 @@
     # After store-contention (same functions of resumable.py, registry.py):
     # a stop while a subagent's run is ending still reports to its parent.
     ./patches/hermes-subagent-late-stop-report.patch
+    # After restart-durability-v2 (process_registry_restart.py,
+    # session_reaper.py): the exit waits for a running command's hand-over,
+    # and only the kind of host that ran a command adopts it.
+    ./patches/hermes-restart-handover-settle.patch
   ];
 }

@@ -1,0 +1,446 @@
+hermes v1.1.0: a restart waits for the hand-over of a running command on a
+slow disk, and its completion notice reaches the chat that started it.
+
+Cause 1: the dashboard's exit path gives interrupted turns 0.5 s. A hand-over
+needs the interrupted wait's next poll, the checkpoint (a file lock and an
+atomic write) and the sidecar. The process exited before that: the command
+ran on, but no checkpoint named it.
+Cause 2: the next start then finds it by its sidecar. After a reboot gateway
+and dashboard start together and either took any sidecar, so the gateway could
+adopt a dashboard chat's command; the chat never heard of its end.
+
+Fix: while an interrupted command is not handed over yet, the exit waits for
+it, for 20 s at most, 5 s in a system shutdown (wait_for_handovers); with
+nothing to hand over it exits as fast as before. The interrupted turn then
+gets a moment to store the result that names the running command. If even that
+is too short, or nobody interrupted the command (a side agent's), the next
+start adopts it from its sidecar. The sidecar names the kind of host that ran
+the command and only that kind adopts it. A profile whose only trace is a
+sidecar is recovered too.
+
+diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
+index 91c68e4c..494a695d 100644
+--- a/terminal_backends/environment.py
++++ b/terminal_backends/environment.py
+@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable
+ from agent.terminal_env_provider import ShellPolicy
+ from hermes_constants import get_hermes_home
+ from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
+-from tools.context import consume_yield, is_interrupted, is_thread_interrupted
++from tools.context import acting_for_tid, consume_yield, is_interrupted, is_thread_interrupted
+ from terminal_backends.environment_foreground import (
+     _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
+ )
+@@ -556,6 +556,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+             drain_thread.join(timeout=2)
+ 
+         try:
++            if getattr(proc, "_hermes_handover", None):  # hyperhermes: whose interrupt ends this wait (_handover_pending)
++                proc._hermes_wait_tids = (threading.get_ident(), acting_for_tid.get(), watch_interrupt_tid)
+             # Poll every 2 ms for the first 50 ms, then back off toward 200 ms: an exponential
+             # schedule from the start finds a 14 ms command at its 21 ms tick, and the early polls
+             # cost ~25 cheap waitpid calls, while long builds still pay almost no poll CPU.
+@@ -568,6 +570,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+                     # hyperhermes: a restart (not a person) interrupts this wait: the command keeps running as a
+                     # restart-safe job the next host re-adopts (terminal_backends/process_registry_restart.py).
+                     if getattr(proc, "_hermes_handover", None):
++                        proc._hermes_handover_begun = True  # the turn's end may clear the interrupt before it is done
+                         from terminal_backends.process_registry_restart import hand_over_foreground
+                         if drain_stop is not None:
+                             drain_stop.set()
+diff --git a/terminal_backends/local.py b/terminal_backends/local.py
+index 52fa5522..c52c344e 100644
+--- a/terminal_backends/local.py
++++ b/terminal_backends/local.py
+@@ -1770,7 +1770,9 @@ class LocalEnvironment(HostEnvShell):
+             if command_file is not None and proc.poll() is not None:
+                 with contextlib.suppress(OSError):
+                     os.unlink(command_file)
+-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
++            # hyperhermes: no next command follows one handed over at a restart, and the exit waits for this call.
++            if ((reader := getattr(proc, "_hermes_secret_reader", None)) is not None
++                    and not getattr(proc, "_hermes_handover_done", False)):
+                 reader.join(timeout=2)
+             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                 proc._hermes_owned_pgid = None
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+index a90c4a72..cb58b5f2 100644
+--- a/terminal_backends/process_registry_restart.py
++++ b/terminal_backends/process_registry_restart.py
+@@ -103,7 +103,8 @@ def recover_dashboard_jobs(registry: Any) -> int:
+         from hermes_cli.profiles import _get_profiles_root
+         root = Path(_get_profiles_root())
+         if root.resolve() != Path(homes[0]).resolve() and root.is_dir():
+-            homes += [d for d in sorted(root.iterdir()) if (d / DASHBOARD_CHECKPOINT).exists()]
++            homes += [d for d in sorted(root.iterdir()) if (d / DASHBOARD_CHECKPOINT).exists()
++                      or any((d / "logs" / "process-output").glob(f"proc_*{FOREGROUND_SIDECAR}"))]
+     except Exception:
+         logger.debug("profile homes for dashboard job recovery", exc_info=True)
+     recovered = 0
+@@ -284,6 +285,11 @@ def _owner_alive(info: dict) -> bool:
+     return start is None or info.get("owner_start") is None or start == info.get("owner_start")
+ 
+ 
++def _host_kind() -> str:
++    """Which of the two hosts on one home this is. Only the one whose chat ran a command can report it there."""
++    return "dashboard" if is_dashboard_host() else "gateway"
++
++
+ def _sidecar(log: Path) -> Path:
+     return log.with_name(log.stem + FOREGROUND_SIDECAR)
+ 
+@@ -332,7 +338,7 @@ def prepare_foreground(args: list[str], run_env: dict, *, login: bool, stdin_dat
+                 "command": str(owner.get("command") or ""), "cwd": str(owner.get("cwd") or ""),
+                 "task_id": str(owner.get("task_id") or ""), "owner_task_id": str(owner.get("owner_task_id") or ""),
+                 "session_key": str(owner.get("session_key") or ""), "owner_pid": os.getpid(),
+-                "owner_start": _start_time(os.getpid())}
++                "owner_start": _start_time(os.getpid()), "host": _host_kind()}
+         _write_sidecar(log, info)
+         return scoped, {**info, "env": bus_env}
+     except Exception:
+@@ -381,6 +387,7 @@ def hand_over_foreground(proc: Any) -> Optional[dict]:
+     from terminal_backends.process_registry import process_registry
+     if not getattr(process_registry, "_host_shutting_down", False):
+         return None
++    logger.info("handing over foreground command %s (pid %s)", info.get("id"), proc.pid)
+     try:
+         session = adopt_restart_foreground(process_registry, proc, info)
+     except Exception:
+@@ -390,6 +397,8 @@ def hand_over_foreground(proc: Any) -> Optional[dict]:
+     info["handed"] = True
+     with _contextlib.suppress(OSError):
+         _write_sidecar(Path(info["log"]), {**info, "adopted": True})
++    proc._hermes_handover_done = True  # wait_for_handovers
++    process_registry._handed_over_foreground = True  # finish_handovers
+     # Nobody reads the pipe any more: tee keeps writing the log only (-p).
+     with _contextlib.suppress(Exception):
+         proc.stdout.close()
+@@ -416,6 +425,68 @@ def adopt_restart_foreground(registry: Any, proc: Any, info: dict) -> Any:
+     return session
+ 
+ 
++# A full pool under load was seen to stall the two writes for over 5 s. A system shutdown has less time to give.
++HANDOVER_SETTLE_S = 20.0
++HANDOVER_SETTLE_SHUTDOWN_S = 5.0
++
++
++def _handover_budget() -> float:
++    try:
++        from gateway.system_shutdown import system_shutdown_budget
++        return HANDOVER_SETTLE_S if system_shutdown_budget() is None else HANDOVER_SETTLE_SHUTDOWN_S
++    except Exception:
++        return HANDOVER_SETTLE_SHUTDOWN_S
++
++
++_STORE_RESULT_S = 5.0
++
++
++def finish_handovers(threads: list) -> None:
++    """The dashboard's exit: ``wait_for_handovers``, then a moment for the turns to store the result that says so (their
++    continuation reads there that the command still runs). Both within one budget; nothing handed over: no wait."""
++    from terminal_backends.process_registry import process_registry
++    deadline = time.monotonic() + _handover_budget()
++    wait_for_handovers()
++    if getattr(process_registry, "_handed_over_foreground", False):
++        until = min(deadline, time.monotonic() + _STORE_RESULT_S)
++        for thread in threads:
++            thread.join(max(0.0, until - time.monotonic()))
++
++
++def _handover_pending(proc: Any) -> bool:
++    """Its wait was interrupted, or has not started yet, and it is not handed over. A command whose wait nobody
++    interrupted (a side agent's) is not waited for: the next host adopts it from its sidecar."""
++    from tools.context import is_thread_interrupted
++    if (not getattr(proc, "_hermes_handover", None) or getattr(proc, "_hermes_handover_done", False)
++            or proc.poll() is not None):
++        return False
++    tids = getattr(proc, "_hermes_wait_tids", None)
++    return tids is None or getattr(proc, "_hermes_handover_begun", False) or any(map(is_thread_interrupted, tids))
++
++
++def wait_for_handovers(budget_s: Optional[float] = None) -> bool:
++    """The exit path of a dashboard host, its turns interrupted: wait until no running command is left between its
++    interrupted wait and the checkpoint. The hand-over takes a lock and writes two files, which a busy disk stretches
++    past the exit's own 0.5 s; a process gone before that left the command out of the next host's checkpoint. Returns
++    at once when nothing is being handed over. False: the budget ran out; the next host then adopts the command from
++    its sidecar."""
++    budget_s = _handover_budget() if budget_s is None else budget_s
++    from terminal_backends.environment_foreground import _live_foreground, _live_foreground_cond
++    deadline = time.monotonic() + budget_s
++    while True:
++        if _live_foreground_cond.acquire(timeout=max(0.0, deadline - time.monotonic())):
++            try:
++                procs = [proc for _env, proc in _live_foreground.values()]
++            finally:
++                _live_foreground_cond.release()
++            if not any(_handover_pending(p) for p in procs):
++                return True
++        if time.monotonic() >= deadline:
++            logger.warning("exit: a running command was not handed over within %.0f s", budget_s)
++            return False
++        time.sleep(0.02)
++
++
+ def keep_at_exit(proc: Any) -> bool:
+     """The exit-time kill of live foreground commands leaves this one running: it is (or is about to be) handed
+     over, or a crash leaves it to the next host's sidecar adoption."""
+@@ -444,6 +515,10 @@ def adopt_foreground_sidecars(registry: Any) -> int:
+         log = Path(str(info.get("log") or ""))
+         if not sid or sid in known or info.get("adopted") or log.parent != output_dir() or not log.exists():
+             continue
++        # After a reboot both hosts start: this one is the other's. Left alone for good when an agent changes to a
++        # single host meanwhile: the command itself runs on, only its notice is lost.
++        if info.get("host", _host_kind()) != _host_kind():
++            continue
+         if _owner_alive(info):  # another live host on this home (gateway beside dashboard) still runs it
+             continue
+         session = ProcessSession(
+diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
+index 2af4b305..4dd73747 100644
+--- a/tests/tools/test_restart_durability_v2.py
++++ b/tests/tools/test_restart_durability_v2.py
+@@ -89,6 +89,7 @@ def test_foreground_command_is_handed_over_at_shutdown_and_reported_by_the_next_
+     set_interrupt(True, out["tid"])
+     t.join(10)
+     assert not t.is_alive()
++    set_interrupt(False, out["tid"])  # a later test's thread may get the same id
+     res = out["value"]
+     assert res.get("hermes_restart_handover") and res["yielded_session_id"] == sidecar["id"], res
+     assert "part-one" in res["output"]
+@@ -141,6 +142,7 @@ def test_a_person_stop_still_kills_the_foreground_command(tmp_path, monkeypatch)
+         (tmp_path / "logs" / "process-output").glob("proc_*.fg.json")).read_text()).get("pid"))
+     set_interrupt(True, out["tid"])  # no shutdown: a /stop
+     t.join(10)
++    set_interrupt(False, out["tid"])
+     assert out["value"]["returncode"] == 130
+     assert not list((tmp_path / "logs" / "process-output").glob("proc_*")), "a stopped command leaves no files"
+ 
+diff --git a/tests/tools/test_slow_handover_at_exit.py b/tests/tools/test_slow_handover_at_exit.py
+new file mode 100644
+index 00000000..2fc3febc
+--- /dev/null
++++ b/tests/tools/test_slow_handover_at_exit.py
+@@ -0,0 +1,208 @@
++"""hyperhermes: a command handed over at a restart survives a slow disk, and its notice reaches the right host."""
++import fcntl
++import json
++import os
++import signal
++import threading
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from tests.tools.test_restart_durability_v2 import _host, _run_fg, _wait
++
++
++@pytest.fixture(autouse=True)
++def _no_interrupt_left_behind():
++    """An interrupt belongs to a thread id, and a later test's thread may get the same id."""
++    from tools import context
++    real, tids = context.set_interrupt, set()
++
++    def noted(active, thread_id=None):
++        tids.add(thread_id)
++        return real(active, thread_id)
++    context.set_interrupt = noted
++    yield
++    context.set_interrupt = real
++    for tid in tids:
++        real(False, tid)
++
++
++def _sidecar(home):
++    path = next((home / "logs" / "process-output").glob("proc_*.fg.json"), None)
++    return json.loads(path.read_text()) if path else {}
++
++
++@pytest.mark.parametrize("handed", [False, True])
++def test_a_handed_over_command_is_not_waited_for_by_its_secret_reader(monkeypatch, handed):
++    """The reader ends with the command, which runs on: joining it only used up the exit's time."""
++    from terminal_backends import environment
++    from terminal_backends.local import LocalEnvironment
++    monkeypatch.setattr(environment.BaseEnvironment, "_wait_for_process", lambda self, proc, *a, **kw: {"output": ""})
++    joined = []
++    reader = SimpleNamespace(join=lambda timeout=None: joined.append(timeout))
++    proc = SimpleNamespace(pid=0, poll=lambda: None, _hermes_secret_reader=reader, _hermes_handover_done=handed)
++    LocalEnvironment._wait_for_process(object.__new__(LocalEnvironment), proc)
++    assert joined == ([] if handed else [2])
++
++
++@pytest.mark.platforms("linux")
++@pytest.mark.parametrize("has_turn", [True, False], ids=["turn", "background-subagent"])
++@pytest.mark.parametrize("held", [0.0, 7.0], ids=["free", "slow-checkpoint"])
++def test_the_exit_waits_for_a_hand_over_under_way(tmp_path, monkeypatch, held, has_turn):
++    """The checkpoint's own lock is held for *held* s, as another writer or a stalled disk would. The process may go
++    only after the running command is in the checkpoint, whether a chat's turn or a subagent of an idle chat ran it."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends import environment_foreground as fg
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    from tui_gateway import server
++    monkeypatch.setattr(rs, "is_dashboard_host", lambda: True)
++    monkeypatch.setattr(fg, "_exit_fenced", False)
++    out: dict = {}
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    turn = threading.Thread(target=_run_fg, args=(rs, env, "echo up; sleep 60", str(tmp_path), out), daemon=True)
++    turn.start()
++    assert _wait(lambda: _sidecar(tmp_path).get("pid"), timeout=60)
++    pid = _sidecar(tmp_path)["pid"]
++    assert _wait(lambda: any(p.pid == pid and hasattr(p, "_hermes_wait_tids") for _e, p in list(fg._live_foreground.values())),
++                 timeout=60)  # its wait has begun
++    monkeypatch.setattr(server, "_sessions", {"s": {"running": True, "_run_thread": turn}} if has_turn else {})
++    monkeypatch.setattr(server, "_interrupt_session_turn", lambda *a, **kw: set_interrupt(True, out["tid"]))
++    rs.begin_host_shutdown(reg)  # the signal's own checkpoint write is done before the lock is taken
++    lock = open(tmp_path / "processes.json.lock", "a+b")
++    fcntl.flock(lock, fcntl.LOCK_EX)
++    timer = threading.Timer(held, lambda: fcntl.flock(lock, fcntl.LOCK_UN))
++    timer.start()
++    try:
++        if not has_turn:  # the dashboard stops its background subagents before this (``stop_for_shutdown``)
++            set_interrupt(True, out["tid"])
++        # A turn gives up on its tool after some seconds and clears the interrupts it had set as it ends.
++        if held:
++            cleared = threading.Timer(held / 2, lambda: set_interrupt(False, out["tid"]))
++            cleared.start()
++        server._stop_turns_before_exit()
++        # What a process that exits now leaves behind.
++        saved = json.loads((tmp_path / "processes.json").read_text())
++        assert [e["session_id"] for e in saved] == [_sidecar(tmp_path)["id"]], saved
++        assert _sidecar(tmp_path).get("adopted")
++        os.kill(pid, 0)
++        # The call returned within the exit path, so its turn could store the result.
++        assert not has_turn or out["value"]["hermes_restart_handover"]
++    finally:
++        timer.join()
++        turn.join(20)
++        lock.close()
++        os.killpg(pid, signal.SIGKILL)
++
++
++@pytest.mark.platforms("linux")
++def test_an_exit_without_a_hand_over_does_not_wait_for_one(tmp_path, monkeypatch):
++    """A turn that ignores the interrupt, no command running: the exit keeps its short budget."""
++    _pr, rs, _reg = _host(monkeypatch, tmp_path)
++    monkeypatch.setattr(rs, "is_dashboard_host", lambda: True)
++    from terminal_backends import environment_foreground as fg
++    from tui_gateway import server
++    stop = threading.Event()
++    turn = threading.Thread(target=stop.wait, daemon=True)
++    turn.start()
++    monkeypatch.setattr(server, "_sessions", {"s": {"running": True, "_run_thread": turn}})
++    monkeypatch.setattr(server, "_interrupt_session_turn", lambda *a, **kw: None)
++    monkeypatch.setattr(fg, "_exit_fenced", False)
++    server._stop_turns_before_exit()  # untimed: the first call imports
++    started = time.monotonic()
++    server._stop_turns_before_exit()
++    assert time.monotonic() - started < 4
++    stop.set()
++
++
++@pytest.mark.platforms("linux")
++def test_the_exit_does_not_wait_for_a_command_nobody_interrupted(tmp_path, monkeypatch):
++    """A side agent's command: no hand-over will come, the next start adopts it from its sidecar."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    out: dict = {}
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    turn = threading.Thread(target=_run_fg, args=(rs, env, "echo up; sleep 60", str(tmp_path), out), daemon=True)
++    turn.start()
++    assert _wait(lambda: _sidecar(tmp_path).get("pid"), timeout=60)
++    pid = _sidecar(tmp_path)["pid"]
++    from terminal_backends.environment_foreground import _live_foreground
++    assert _wait(lambda: any(p.pid == pid and hasattr(p, "_hermes_wait_tids") for _e, p in list(_live_foreground.values())),
++                 timeout=60)  # its wait has begun
++    rs.begin_host_shutdown(reg)
++    try:
++        assert rs.wait_for_handovers(0.0) is True  # no budget at all: it must not be pending
++        os.kill(pid, 0)
++        assert not _sidecar(tmp_path).get("adopted")
++    finally:
++        set_interrupt(True, out["tid"])
++        turn.join(20)
++        os.killpg(pid, signal.SIGKILL)
++
++
++@pytest.mark.platforms("linux")
++@pytest.mark.parametrize("owner", ["dashboard", "gateway"])
++def test_only_the_kind_of_host_that_ran_a_command_adopts_it(tmp_path, monkeypatch, owner):
++    """Gateway and dashboard start together after a reboot. The one without the chat must leave the command alone, or
++    its notice never reaches the chat."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends.local import LocalEnvironment
++    from tools.context import set_interrupt
++    kind = SimpleNamespace(dashboard=owner == "dashboard")
++    monkeypatch.setattr(rs, "is_dashboard_host", lambda: kind.dashboard)
++    out: dict = {}
++    env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
++    turn = threading.Thread(target=_run_fg, args=(rs, env, "echo up; sleep 60", str(tmp_path), out), daemon=True)
++    turn.start()
++    assert _wait(lambda: _sidecar(tmp_path).get("pid"), timeout=60)
++    pid = _sidecar(tmp_path)["pid"]
++    assert _wait(lambda: os.path.exists(_sidecar(tmp_path)["log"]), timeout=60)  # adoption skips one without a log
++    monkeypatch.setattr(rs, "_owner_alive", lambda info: False)  # that host died before it handed the command over
++    try:
++        kind.dashboard = owner != "dashboard"
++        assert rs.adopt_foreground_sidecars(pr.ProcessRegistry()) == 0
++        kind.dashboard = owner == "dashboard"
++        new = pr.ProcessRegistry()
++        assert rs.adopt_foreground_sidecars(new) == 1 and new.get(_sidecar(tmp_path)["id"])
++    finally:
++        set_interrupt(True, out["tid"])
++        turn.join(20)
++        try:
++            os.killpg(pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++
++
++@pytest.mark.platforms("linux")
++def test_a_turn_stores_the_result_of_a_late_hand_over(tmp_path, monkeypatch):
++    """The hand-over ends after the exit's first wait: the turn still gets a moment to record it."""
++    pr, rs, reg = _host(monkeypatch, tmp_path)
++    from terminal_backends import environment_foreground as fg
++    from tui_gateway import server
++    monkeypatch.setattr(rs, "is_dashboard_host", lambda: True)
++    monkeypatch.setattr(fg, "_exit_fenced", False)
++    handed, stored = threading.Event(), []
++
++    def turn():
++        assert handed.wait(20)
++        time.sleep(0.2)
++        stored.append(True)
++    thread = threading.Thread(target=turn, daemon=True)
++    thread.start()
++    monkeypatch.setattr(server, "_sessions", {"s": {"running": True, "_run_thread": thread}})
++    monkeypatch.setattr(server, "_interrupt_session_turn", lambda *a, **kw: None)
++    monkeypatch.setattr(reg, "_handed_over_foreground", True, raising=False)
++    monkeypatch.setattr(rs, "wait_for_handovers", handed.set)
++    server._stop_turns_before_exit(budget_s=0.1)
++    assert stored
++
++
++def test_a_system_shutdown_gets_the_short_budget(monkeypatch):
++    from gateway import system_shutdown
++    from terminal_backends import process_registry_restart as rs
++    monkeypatch.setattr(system_shutdown, "system_shutdown_budget", lambda *a, **kw: None)
++    assert rs._handover_budget() == rs.HANDOVER_SETTLE_S
++    monkeypatch.setattr(system_shutdown, "system_shutdown_budget", lambda *a, **kw: 20.0)
++    assert rs._handover_budget() == rs.HANDOVER_SETTLE_SHUTDOWN_S
+diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
+index 70f92a09..a8a37970 100644
+--- a/tui_gateway/session_reaper.py
++++ b/tui_gateway/session_reaper.py
+@@ -165,6 +165,10 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
+     from terminal_backends.environment_foreground import kill_live_foreground_processes
+     kill_live_foreground_processes(now=True)
+     _join(deadline)
++    with contextlib.suppress(Exception):  # hyperhermes: a hand-over under way is finished first
++        from terminal_backends import process_registry_restart as rs
++        if rs.is_dashboard_host():  # also without a turn: a background subagent's command
++            rs.finish_handovers(threads)
+ 
+ 
+ _exit_flush_prev_handlers: dict[int, Any] = {}
