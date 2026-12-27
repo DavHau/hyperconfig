@@ -489,6 +489,110 @@ def test(e):
             assert got[4] >= 1 and got[5] >= 2, got
         return f"{got[1]} steps in {got[0]} rows, {got[2]} heart rates, {got[4]} sleep session, {got[5]} stages; the export has {want}"
 
+    def workout():
+        """A real one on the watch with a pause; needs WATCH_IMAGES of our firmware. Then another end by hand."""
+        def nap(seconds):
+            for _ in range(seconds):
+                time.sleep(1)
+
+        def sessions():
+            path = e.ctl("health", str(e.dir / "workout.jsonl"), "--start", "1h")["file"]
+            return [x for x in map(json.loads, open(path)) if x["type"] == "session" and x["kind"] == "OpenWorkout" and x["pauses"]]
+
+        db = "/data/system_ce/0/healthconnect/healthconnect.db"
+
+        def sql(q):
+            return e.shell(f"sqlite3 -cmd \".timeout 20000\" {db} '{q}'").split()
+
+        def in_health_connect(w):
+            rows = [x.split("|") for x in sql("SELECT row_id, start_time, end_time FROM exercise_session_record_table")]
+            mine = [r for r in rows if int(r[1]) == w["time"] * 1000]
+            assert len(mine) == 1, (rows, w)
+            row, start, end = mine[0]
+            assert int(end) == (w["time"] + w["seconds"]) * 1000, (mine, w)
+            parts = [tuple(map(int, x.split("|"))) for x in sql(
+                f"SELECT segment_start_time, segment_end_time, segment_type FROM exercise_segments_table WHERE parent_key = {row} ORDER BY segment_start_time")]
+            # In one piece from start to end
+            assert parts[0][0] == int(start) and parts[-1][1] == int(end), (parts, w)
+            assert all(a[1] == b[0] for a, b in zip(parts, parts[1:])), parts
+            kinds = [p[2] for p in parts]
+            pauses = [p for p in parts if p[2] == kinds[1]]
+            assert kinds[0] != kinds[1] and [(p[0] // 1000, p[1] // 1000) for p in pauses] == [(p["start"], p["end"]) for p in w["pauses"]], (parts, w)
+            return len(parts)
+
+        e.watch("heart-rate", "150")
+        # The Workout app: two tips on its first start, then the choice, one up from Run
+        e.ctl("protocol", "0011003401fef82c8271764e2288de35a3fc18d43f")
+        nap(5)
+
+        def picture():
+            e.watch("screenshot", str(e.dir / "workout.png"))
+            return (e.dir / "workout.png").read_bytes()
+
+        for button in ("select", "select", "up", "select"):
+            before = picture()
+
+            def pressed():
+                """The watch drops a press while it changes the screen."""
+                e.watch("button", button)
+                for _ in range(5):
+                    nap(1)
+                    if picture() != before:
+                        return True
+
+            until(f"another screen after {button}", 40, pressed)
+            nap(1)
+
+        def logged(text):
+            return (e.dir / "watch/console.log").read_text(errors="replace").count(text)
+
+        def toggle():
+            """The watch drops a press while it changes the screen, so the log has to show the pause."""
+            before = logged("Paused a workout")
+
+            def pressed_twice():
+                e.watch("button", "select", "--times", "2")
+                # On a busy host the line comes late, and a second try would undo the first
+                for _ in range(10):
+                    nap(1)
+                    if logged("Paused a workout") > before:
+                        return True
+
+            until("pause or resume", 60, pressed_twice)
+
+        until("the workout running", 30, lambda: logged("Starting a workout"))
+        for seconds in (35, 15, 35):
+            nap(seconds)
+            toggle()
+
+        def finished():
+            for button in ("down", "select"):
+                e.watch("button", button)
+                nap(2)
+            return logged("Stopping a workout")
+
+        until("the workout ended", 30, finished)
+        w = until("the workout on the phone", 180, sessions)[-1]
+        paused = sum(p["end"] - p["start"] for p in w["pauses"])
+        assert len(w["pauses"]) == 1 and 14 <= paused <= 60 and 80 <= w["seconds"] <= 180, w
+        parts = until("the workout in Health Connect", 60, lambda: in_health_connect(w))
+
+        end = w["time"] + w["seconds"]
+        change = ["workout-correct", str(w["time"] + 20), "--end", str(end - 5),
+                  "--pause", str(w["time"] + 10), str(w["time"] + 15), "--pause", str(w["time"] + 30), str(w["time"] + 40)]
+        shown = e.ctl(*change)
+        assert not shown["applied"] and shown["before"]["end"] == end and shown["after"]["end"] == end - 5, shown
+        assert sessions()[-1] == w, "shown only, but changed"
+        assert "outside the workout" in e.ctl(*change[:3], str(end - 5), "--pause", str(end - 9), str(end), fail=True)
+        assert e.ctl(*change, "--apply")["healthConnect"]
+        new = sessions()[-1]
+        assert new["seconds"] == w["seconds"] - 5 and len(new["pauses"]) == 2 and new["steps"] == w["steps"], new
+        in_health_connect(new)
+        # The resend writes the same record, no second one
+        e.ctl("health-connect", "resend")
+        in_health_connect(new)
+        return f"{w['seconds']} s with {paused} s of pause, {parts} segments; corrected to {new['seconds']} s"
+
     def pulse(stop):
         """Light as the sensor sees it, 100 samples a second: beats 900 and 940 ms apart in turn, so RMSSD is 40 ms.
         Every 32nd beat is missing."""
@@ -760,6 +864,10 @@ def test(e):
     step("app in background", e.background)
     step("health tracking on, Health Connect on", health)
     step("steps, heart rate and sleep reach Health Connect", health_connect)
+    if e.a.workout:
+        step("a workout with a pause reaches Health Connect", workout)
+        print(f"{len(results)} steps passed")
+        return
     if e.a.hrv:
         step("heart beats become one value in Health Connect", hrv)
         print(f"{len(results)} steps passed")
@@ -802,6 +910,7 @@ def main():
     p.add_argument("--state", required=True)
     p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
     p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
+    p.add_argument("--workout", action="store_true", help="a workout with a pause instead of the later steps; our firmware")
     p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
     p.add_argument("--voice", action="store_true", help="conversations with a fake assistant instead of the later steps")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")

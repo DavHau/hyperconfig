@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sun, 27 Dec 2026 18:19:14 +0700
+Subject: [PATCH] Workout pauses go to the remote link and into Health Connect
+
+---
+ .../health/parsers/HealthDataParser.kt        | 30 ++++++
+ .../health/parsers/HealthDataParserTest.kt    | 46 ++++++++++
+ .../pebble/health/PlatformHealthSync.kt       | 91 ++++++++++++++-----
+ .../pebble/health/PlatformHealthSyncTest.kt   | 19 ++++
+ 4 files changed, 161 insertions(+), 25 deletions(-)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+index 83991425..d864afb1 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParser.kt
+@@ -18,6 +18,23 @@ data class Spo2Sample(val timestamp: Long, val percent: Int, val quality: Int)
+ @kotlin.concurrent.Volatile
+ var spo2Sink: ((Spo2Sample) -> Unit)? = null
+ 
++/** Session records of our firmware from here on end when the workout ended, and carry its pauses. */
++private val VERSION_FW_PAUSES: UShort = 5u
++private const val PAUSES_OFFSET = 26
++
++/** Pause of a workout, in epoch seconds. */
++data class WorkoutPause(val start: Long, val end: Long)
++
++interface WorkoutPauses {
++    /** From the watch, with the workout's length in seconds. */
++    fun received(type: Int, startTime: Long, duration: Long, pauses: List<WorkoutPause>)
++    suspend fun get(type: Int, startTime: Long): List<WorkoutPause>
++}
++
++/** Set by the remote link, which stores them: no column here, so the schema stays upstream's. */
++@kotlin.concurrent.Volatile
++var workoutPauses: WorkoutPauses? = null
++
+ /**
+  * Parses step/movement data from the watch's health payload.
+  *
+@@ -231,6 +248,19 @@ fun parseOverlayData(payload: ByteArray, itemSize: UShort): List<OverlayDataEnti
+             distanceCm = buffer.getUShort().toInt()
+         }
+ 
++        // From the start of the item: what comes before depends on the type
++        val beforePauses = PAUSES_OFFSET - (buffer.readPosition - itemStart)
++        if (version >= VERSION_FW_PAUSES && beforePauses >= 0 && itemSize.toInt() >= PAUSES_OFFSET + 5) {
++            buffer.getBytes(beforePauses)
++            buffer.getUInt() // their sum, also of pauses that found no room
++            val count = minOf(buffer.getUByte().toInt(), (itemSize.toInt() - PAUSES_OFFSET - 5) / 8)
++            val pauses = List(count) {
++                val start = buffer.getUInt().toLong()
++                WorkoutPause(start, start + buffer.getUInt().toLong())
++            }
++            if (type.value >= OverlayType.Walk.value) workoutPauses?.received(type.value, startTime.toLong(), duration.toLong(), pauses)
++        }
++
+         records.add(
+             OverlayDataEntity(
+                 startTime = startTime.toLong(),
+diff --git a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+index 6a5f2ef6..fd8e139d 100644
+--- a/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
++++ b/libpebble3/src/commonTest/kotlin/io/rebble/libpebblecommon/health/parsers/HealthDataParserTest.kt
+@@ -95,6 +95,52 @@ class HealthDataParserTest {
+         assertTrue(records.all { it.steps == 1200 && it.activeKiloCalories == 40 })
+     }
+ 
++    /** As our firmware sends it: 95 bytes, room for 8 pauses. */
++    private fun workoutItem(type: Int, pauses: List<Pair<Long, Long>>, count: Int = pauses.size): ByteArray {
++        val buffer = DataBuffer(95)
++        buffer.setEndian(Endian.Little)
++        buffer.putUShort(5u)
++        buffer.putUShort(95u)
++        buffer.putUShort(type.toUShort())
++        buffer.putUInt(25200u)
++        buffer.putUInt(1600000000u)
++        buffer.putUInt(7200u)
++        repeat(4) { buffer.putUShort((it + 1).toUShort()) }
++        buffer.putUInt(pauses.sumOf { it.second }.toUInt())
++        buffer.putUByte(count.toUByte())
++        for ((start, length) in pauses) {
++            buffer.putUInt(start.toUInt())
++            buffer.putUInt(length.toUInt())
++        }
++        return buffer.array().toByteArray()
++    }
++
++    @Test
++    fun readsPausesOfEveryWorkoutType() {
++        val seen = mutableListOf<Triple<Int, Long, List<WorkoutPause>>>()
++        workoutPauses = object : WorkoutPauses {
++            override fun received(type: Int, startTime: Long, duration: Long, pauses: List<WorkoutPause>) { seen += Triple(type, startTime, pauses) }
++            override suspend fun get(type: Int, startTime: Long) = emptyList<WorkoutPause>()
++        }
++        try {
++            val payload = workoutItem(7, listOf(1600003000L to 600L)) + workoutItem(6, listOf(1600000100L to 60L, 1600000400L to 30L)) +
++                workoutItem(5, emptyList()) + workoutItem(7, listOf(1600000100L to 60L), count = 200)
++            val records = parseOverlayData(payload, 95u)
++            assertEquals(listOf(7, 6, 5, 7), records.map { it.type })
++            assertTrue(records.all { it.duration == 7200L && it.startTime == 1600000000L })
++            assertEquals(listOf(0, 1, 1, 0), records.map { it.steps })
++            assertEquals(Triple(7, 1600000000L, listOf(WorkoutPause(1600003000, 1600003600))), seen[0])
++            assertEquals(Triple(6, 1600000000L, listOf(WorkoutPause(1600000100, 1600000160), WorkoutPause(1600000400, 1600000430))), seen[1])
++            // A damaged count reads no further than the item
++            assertEquals(4, seen.size)
++            assertEquals(8, seen[3].third.size)
++            // A workout without pauses is reported, too: it may replace one that had some
++            assertEquals(Triple(5, 1600000000L, emptyList()), seen[2])
++        } finally {
++            workoutPauses = null
++        }
++    }
++
+     @Test
+     fun skipsOverlayVersionWithBit0Cleared() {
+         val itemSize = 28
+diff --git a/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt b/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
+index fe00819e..c0559623 100644
+--- a/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
++++ b/pebble/src/commonMain/kotlin/coredevices/pebble/health/PlatformHealthSync.kt
+@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
+ import com.viktormykhailiv.kmp.health.HealthDataType
+ import com.viktormykhailiv.kmp.health.HealthManager
+ import com.viktormykhailiv.kmp.health.HealthRecord
++import com.viktormykhailiv.kmp.health.records.ExerciseSegment
+ import com.viktormykhailiv.kmp.health.records.ExerciseSessionRecord
+ import com.viktormykhailiv.kmp.health.records.ExerciseType
+ import com.viktormykhailiv.kmp.health.records.HeartRateRecord
+@@ -18,6 +19,8 @@ import io.rebble.libpebblecommon.connection.HealthDataApi
+ import io.rebble.libpebblecommon.connection.LibPebble
+ import io.rebble.libpebblecommon.database.entity.OverlayDataEntity
+ import io.rebble.libpebblecommon.health.OverlayType
++import io.rebble.libpebblecommon.health.parsers.WorkoutPause
++import io.rebble.libpebblecommon.health.parsers.workoutPauses
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.GlobalScope
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -221,31 +224,7 @@ class PlatformHealthSync(
+         // Write exercise records separately
+         val exerciseRecords = mutableListOf<HealthRecord>()
+         for (overlay in exerciseOverlays) {
+-            if (overlay.duration <= 0) continue
+-            val startTime = Instant.fromEpochSeconds(overlay.startTime)
+-            val endTime = startTime + overlay.duration.seconds
+-
+-            val overlayType = OverlayType.fromValue(overlay.type) ?: continue
+-            val exerciseType = when (overlayType) {
+-                OverlayType.Walk -> ExerciseType.Walking
+-                OverlayType.Run -> ExerciseType.Running
+-                OverlayType.OpenWorkout -> ExerciseType.OtherWorkout
+-                else -> continue
+-            }
+-
+-            exerciseRecords += ExerciseSessionRecord(
+-                startTime = startTime,
+-                endTime = endTime,
+-                exerciseType = exerciseType,
+-                title = when (overlayType) {
+-                    OverlayType.Walk -> "Walk"
+-                    OverlayType.Run -> "Run"
+-                    OverlayType.OpenWorkout -> "Workout"
+-                    else -> null
+-                },
+-                exerciseRoute = null,
+-                metadata = createMetadata(overlay.startTime, "exercise"),
+-            )
++            exerciseRecords += exerciseRecord(overlay) ?: continue
+         }
+         if (exerciseRecords.isNotEmpty()) {
+             val result = healthManager.writeData(exerciseRecords)
+@@ -264,6 +243,47 @@ class PlatformHealthSync(
+         }
+     }
+ 
++    /** Writes one workout again, after a correction. The caller removes the old record. */
++    suspend fun writeExercise(overlay: OverlayDataEntity) {
++        healthManager.writeData(listOf(requireNotNull(exerciseRecord(overlay)) { "not a workout" })).getOrThrow()
++    }
++
++    private suspend fun exerciseRecord(overlay: OverlayDataEntity): ExerciseSessionRecord? {
++        if (overlay.duration <= 0) return null
++        val startTime = Instant.fromEpochSeconds(overlay.startTime)
++        val endTime = startTime + overlay.duration.seconds
++
++        val overlayType = OverlayType.fromValue(overlay.type) ?: return null
++        val exerciseType = when (overlayType) {
++            OverlayType.Walk -> ExerciseType.Walking
++            OverlayType.Run -> ExerciseType.Running
++            OverlayType.OpenWorkout -> ExerciseType.OtherWorkout
++            else -> return null
++        }
++
++        return ExerciseSessionRecord(
++            startTime = startTime,
++            endTime = endTime,
++            exerciseType = exerciseType,
++            title = when (overlayType) {
++                OverlayType.Walk -> "Walk"
++                OverlayType.Run -> "Run"
++                OverlayType.OpenWorkout -> "Workout"
++                else -> null
++            },
++            segments = exerciseSegments(
++                startTime, endTime, workoutPauses?.get(overlay.type, overlay.startTime).orEmpty(),
++                when (overlayType) {
++                    OverlayType.Walk -> ExerciseSegment.Type.Walking
++                    OverlayType.Run -> ExerciseSegment.Type.Running
++                    else -> ExerciseSegment.Type.OtherWorkout
++                },
++            ),
++            exerciseRoute = null,
++            metadata = createMetadata(overlay.startTime, "exercise"),
++        )
++    }
++
+     private fun buildSleepSessions(overlays: List<OverlayDataEntity>): List<SleepSessionRecord> {
+         if (overlays.isEmpty()) return emptyList()
+ 
+@@ -329,6 +349,27 @@ class PlatformHealthSync(
+     }
+ }
+ 
++/**
++ * The whole workout as active and pause segments, or none without a pause. A segment outside the session
++ * or over another one would make the record throw, and with it every later sync.
++ */
++internal fun exerciseSegments(
++    start: Instant, end: Instant, pauses: List<WorkoutPause>, active: ExerciseSegment.Type,
++): List<ExerciseSegment> {
++    val out = mutableListOf<ExerciseSegment>()
++    var at = start
++    for (p in pauses.sortedBy { it.start }) {
++        val from = maxOf(at, Instant.fromEpochSeconds(p.start))
++        val to = minOf(end, Instant.fromEpochSeconds(p.end))
++        if (from >= to) continue
++        if (at < from) out += ExerciseSegment(at, from, active)
++        out += ExerciseSegment(from, to, ExerciseSegment.Type.Pause)
++        at = to
++    }
++    if (out.isNotEmpty() && at < end) out += ExerciseSegment(at, end, active)
++    return out
++}
++
+ internal data class SleepStageInterval(val startSec: Long, val endSec: Long, val isDeep: Boolean)
+ 
+ // Pebble's overlay model: Sleep/Nap are container overlays spanning the whole session with
+diff --git a/pebble/src/commonTest/kotlin/coredevices/pebble/health/PlatformHealthSyncTest.kt b/pebble/src/commonTest/kotlin/coredevices/pebble/health/PlatformHealthSyncTest.kt
+index e8c52b5b..5b566387 100644
+--- a/pebble/src/commonTest/kotlin/coredevices/pebble/health/PlatformHealthSyncTest.kt
++++ b/pebble/src/commonTest/kotlin/coredevices/pebble/health/PlatformHealthSyncTest.kt
+@@ -1,12 +1,31 @@
+ package coredevices.pebble.health
+ 
+ import io.rebble.libpebblecommon.database.entity.OverlayDataEntity
++import com.viktormykhailiv.kmp.health.records.ExerciseSegment
+ import io.rebble.libpebblecommon.health.OverlayType
++import io.rebble.libpebblecommon.health.parsers.WorkoutPause
+ import kotlin.test.Test
+ import kotlin.test.assertEquals
++import kotlin.time.Instant
+ 
+ class PlatformHealthSyncTest {
+ 
++    private fun segments(vararg pauses: Pair<Long, Long>) = exerciseSegments(
++        Instant.fromEpochSeconds(1000), Instant.fromEpochSeconds(2000),
++        pauses.map { WorkoutPause(it.first, it.second) }, ExerciseSegment.Type.Running,
++    ).map { Triple(it.startTime.epochSeconds, it.endTime.epochSeconds, it.segmentType == ExerciseSegment.Type.Pause) }
++
++    @Test
++    fun pausesCutTheWorkoutIntoSegments() {
++        assertEquals(emptyList(), segments())
++        assertEquals(listOf(Triple(1000L, 1200L, false), Triple(1200L, 1300L, true), Triple(1300L, 2000L, false)), segments(1200L to 1300L))
++        // Unsorted, overlapping, outside, empty: never outside the session nor over each other
++        assertEquals(
++            listOf(Triple(1000L, 1100L, true), Triple(1100L, 1200L, false), Triple(1200L, 1400L, true), Triple(1400L, 1450L, true), Triple(1450L, 1900L, false), Triple(1900L, 2000L, true)),
++            segments(1900L to 5000L, 1300L to 1450L, 1200L to 1400L, 10L to 1100L, 1500L to 1500L, 1600L to 1550L, 3000L to 4000L),
++        )
++    }
++
+     @Test
+     fun sleepContainerWithDeepSubintervals_emitsAlternatingLightAndDeep() {
+         // 8h Sleep container with two DeepSleep periods nested inside (the reporter scenario).

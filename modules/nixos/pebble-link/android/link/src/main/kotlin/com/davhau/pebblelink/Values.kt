@@ -14,6 +14,7 @@ import io.rebble.libpebblecommon.database.entity.RgbColorWatchPref
 import io.rebble.libpebblecommon.database.entity.ScheduleWatchPref
 import io.rebble.libpebblecommon.database.entity.WatchPref
 import io.rebble.libpebblecommon.database.entity.WatchPrefEnum
+import io.rebble.libpebblecommon.health.parsers.WorkoutPause
 import io.rebble.libpebblecommon.health.HealthSettings
 import io.rebble.libpebblecommon.health.OverlayType
 import kotlin.uuid.Uuid
@@ -101,6 +102,22 @@ object HealthValues {
     }
 
     fun sessionKind(type: Int): String = OverlayType.fromValue(type)?.name ?: "type$type"
+}
+
+object WorkoutRules {
+    /** The pauses in order, or an error. */
+    fun check(start: Long, end: Long, now: Long, pauses: List<WorkoutPause>): List<WorkoutPause> {
+        require(end > start) { "the end is not after the start" }
+        require(end <= now) { "the end is in the future" }
+        require(end - start <= 24 * 3600) { "a workout has at most a day" }
+        val sorted = pauses.sortedBy { it.start }
+        var at = start
+        for (p in sorted) {
+            require(p.start >= at && p.end > p.start && p.end <= end) { "pause ${p.start} to ${p.end} is empty, outside the workout or over another one" }
+            at = p.end
+        }
+        return sorted
+    }
 }
 
 /** Refuses what could leave the watch without a way back. */

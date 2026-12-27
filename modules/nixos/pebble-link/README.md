@@ -182,6 +182,24 @@ holds a wake lock for that time and needs no permission it does not have already
   server without voice).
 - Test: `e2e/run.py --voice` with `VOICE_PYTHON` and `VOICE_SOPHON` (header of `e2e/voice.py`).
 
+## Workouts
+
+Our PebbleOS build sends a workout with its real end and up to 8 pauses (session record version 5). Upstream's sends the
+length without the pauses, so the end comes out too early. An app older than versionCode 7 reads the new end and
+drops the pauses. The phone keeps pauses in the link's own database (`ExtraHealthStore.kt`), `pebblectl health` lists them,
+and Health Connect gets them as segments of type pause between active ones.
+
+    pebblectl workout-correct 2026-01-31T09:00 --end 2026-01-31T11:30 --pause 2026-01-31T10:00 2026-01-31T10:20    # shows the change
+    pebblectl workout-correct ... --apply                                                                          # makes it
+
+- It changes end and pauses, here and in Health Connect; steps and calories stay. The start has to match to the minute.
+- The old Health Connect record is deleted by its start time, because health-kmp gives the records no id of ours.
+- When the watch sends the same workout again, the longer one wins with its pauses. So a workout corrected to an earlier
+  end can come back after `pebblectl health --full`; one corrected to a later end stays.
+- Health Connect gets sessions in the order of their start. One that arrives after a later one needs
+  `pebblectl health-connect resend`.
+- Test: `e2e/run.py --workout`, with images of that firmware.
+
 ## Changing the app
 
 - Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle

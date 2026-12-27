@@ -349,6 +349,11 @@ def hrv_measure(a):
     sys.exit("no result: is the watch worn, connected and not charging? `pebblectl hrv show` has what arrived")
 
 
+def workout_correct(a):
+    pauses = [{"start": when(s), "end": when(e)} for s, e in a.pause]
+    return call("workout.correct", start=when(a.start), end=when(a.end), pauses=pauses, apply=a.apply)
+
+
 def main():
     p = argparse.ArgumentParser(prog="pebblectl", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -396,6 +401,10 @@ def main():
         arg("output"), arg("--start", default="7d", help="epoch, ISO time, or 12h / 7d ago"), arg("--end", default="0h"),
         arg("--full", action="store_true", help="ask the watch for everything it still has"),
         arg("--cached", action="store_true", help="only what the phone already has"))
+    cmd("workout-correct", "give a stored workout another end and pauses, on the phone and in Health Connect; shows the change unless --apply",
+        workout_correct, arg("start", help="when it started, to the minute: ISO time or epoch"), arg("--end", required=True),
+        arg("--pause", nargs=2, action="append", default=[], metavar=("FROM", "TO"), help="replaces all stored pauses; may be repeated"),
+        arg("--apply", action="store_true"))
     hrv = sub.add_parser("hrv", help="heart rate variability: schedule, spot measurement, results, raw beat intervals")
     kinds = hrv.add_subparsers(dest="kind", required=True, metavar="kind")
 

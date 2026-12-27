@@ -11,6 +11,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.app.NotificationManagerCompat
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.time.TimeRangeFilter
 import coredevices.pebble.health.HealthSyncTracker
 import coredevices.pebble.health.PlatformHealthSync
 import coredevices.util.CoreConfig
@@ -28,6 +31,7 @@ import io.rebble.libpebblecommon.connection.PebbleIdentifier
 import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdateTrigger
 import io.rebble.libpebblecommon.connection.endpointmanager.FirmwareUpdater.FirmwareUpdateStatus
 import io.rebble.libpebblecommon.connection.endpointmanager.LastFirmwareUpdateStates
+import io.rebble.libpebblecommon.database.dao.HealthDao
 import io.rebble.libpebblecommon.database.dao.WatchPrefRealDao
 import io.rebble.libpebblecommon.database.dao.WatchPreference
 import io.rebble.libpebblecommon.database.entity.LockerAppPermissionType
@@ -38,7 +42,9 @@ import io.rebble.libpebblecommon.database.entity.WatchPref
 import io.rebble.libpebblecommon.database.entity.WatchPrefItem
 import io.rebble.libpebblecommon.database.entity.rawPrefBytes
 import io.rebble.libpebblecommon.datalogging.hrvSink
+import io.rebble.libpebblecommon.health.parsers.WorkoutPause
 import io.rebble.libpebblecommon.health.parsers.spo2Sink
+import io.rebble.libpebblecommon.health.parsers.workoutPauses
 import io.rebble.libpebblecommon.database.entity.buildTimelineNotification
 import io.rebble.libpebblecommon.di.LibPebbleKoinComponent
 import io.rebble.libpebblecommon.disk.pbw.PbwApp
@@ -80,7 +86,7 @@ private const val MAX_APK = 400L * 1024 * 1024
 class Commands(private val ctx: Context, private val link: Link) {
     private val libPebble: LibPebble by lazy { KoinPlatform.getKoin().get() }
     private val koin get() = object : LibPebbleKoinComponent {}.getKoin()
-    private val spo2 = Spo2Store(ctx)
+    private val extra = ExtraHealthStore(ctx)
     private val coreConfig: CoreConfigHolder by lazy { KoinPlatform.getKoin().get() }
     // Not in the backup: a new phone has to adopt the watch itself.
     private val adopted = java.io.File(ctx.noBackupFilesDir, "pebble-link-adopted")
@@ -89,7 +95,8 @@ class Commands(private val ctx: Context, private val link: Link) {
     private val hrv = HrvLog(ctx) { KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value }
 
     init {
-        spo2Sink = spo2::add
+        spo2Sink = extra::add
+        workoutPauses = extra
         hrvSink = hrv::add
     }
 
@@ -113,6 +120,7 @@ class Commands(private val ctx: Context, private val link: Link) {
         "health.settings" -> healthSettings(a.optJSONObject("values"))
         "health.connect" -> healthConnect(a)
         "health.export" -> healthExport(a)
+        "workout.correct" -> correctWorkout(a)
         "hrv.schedule" -> hrvSchedule(a)
         "hrv.measure" -> hrvMeasure(a.getInt("minutes"), a.optBoolean("raw"))
         "hrv.show" -> hrvShow(a)
@@ -450,7 +458,7 @@ class Commands(private val ctx: Context, private val link: Link) {
                             .put("orientation", m.orientation).put("intensity", m.intensity).put("light", m.lightIntensity).toString(),
                     )
                 }
-                for (o in spo2.between(start, end)) {
+                for (o in extra.between(start, end)) {
                     w.appendLine(JSONObject().put("type", "spo2").put("time", o.timestamp).put("percent", o.percent).put("quality", o.quality).toString())
                 }
                 val sessions = libPebble.getSleepEntries(start, end) + libPebble.getActivitySessions(start, end)
@@ -458,7 +466,8 @@ class Commands(private val ctx: Context, private val link: Link) {
                     w.appendLine(
                         JSONObject().put("type", "session").put("kind", HealthValues.sessionKind(s.type)).put("time", s.startTime)
                             .put("seconds", s.duration).put("steps", s.steps).put("distanceCm", s.distanceCm)
-                            .put("activeKiloCalories", s.activeKiloCalories).put("restingKiloCalories", s.restingKiloCalories).toString(),
+                            .put("activeKiloCalories", s.activeKiloCalories).put("restingKiloCalories", s.restingKiloCalories)
+                            .put("pauses", showPauses(extra.get(s.type, s.startTime))).toString(),
                     )
                 }
             }
@@ -550,8 +559,8 @@ class Commands(private val ctx: Context, private val link: Link) {
         }
         if (a.optBoolean("resend")) {
             check(tracker.enabled.value) { "the export is off" }
-            // The export skips what is older than its last write, so late data needs this. Records
-            // have stable ids: Health Connect replaces them.
+            // The export skips what is older than its last write, so late data needs this. Same records
+            // replace each other in Health Connect.
             tracker.lastSyncedStepsTimestamp = 0
             tracker.lastSyncedOverlayTimestamp = 0
             sync.sync()
@@ -560,6 +569,46 @@ class Commands(private val ctx: Context, private val link: Link) {
         return JSONObject().put("available", sync.isAvailable()).put("permission", sync.hasPermission())
             .put("enabled", tracker.enabled.value)
             .put("writtenUntil", tracker.lastSyncedStepsTimestamp).put("sessionsUntil", tracker.lastSyncedOverlayTimestamp)
+    }
+
+    private fun showPauses(pauses: List<WorkoutPause>) =
+        JSONArray(pauses.map { JSONObject().put("start", it.start).put("end", it.end) })
+
+    /** Another end and pauses for a stored workout, here and in Health Connect. Changes nothing without "apply". */
+    private suspend fun correctWorkout(a: JSONObject): JSONObject {
+        val asked = a.getLong("start")
+        val end = a.getLong("end")
+        val dao = koin.get<HealthDao>()
+        val old = libPebble.getActivitySessions(asked - 60, asked + 61).minByOrNull { kotlin.math.abs(it.startTime - asked) }
+            ?: error("no workout starts within a minute of that time")
+        val given = a.getJSONArray("pauses")
+        val pauses = WorkoutRules.check(
+            old.startTime, end, System.currentTimeMillis() / 1000,
+            List(given.length()) { given.getJSONObject(it).run { WorkoutPause(getLong("start"), getLong("end")) } },
+        )
+        val new = old.copy(duration = end - old.startTime)
+        fun show(seconds: Long, p: List<WorkoutPause>) =
+            JSONObject().put("end", old.startTime + seconds).put("seconds", seconds).put("pauses", showPauses(p))
+        val answer = JSONObject().put("kind", HealthValues.sessionKind(old.type)).put("start", old.startTime)
+            .put("before", show(old.duration, extra.get(old.type, old.startTime))).put("after", show(new.duration, pauses))
+        if (!a.optBoolean("apply")) return answer.put("applied", false)
+
+        extra.put(old.type, old.startTime, new.duration, pauses)
+        dao.insertOverlayData(listOf(new))
+        val exported = KoinPlatform.getKoin().get<HealthSyncTracker>().enabled.value
+        if (exported) {
+            // The export's records have no id of ours: another end would be a second workout
+            val start = java.time.Instant.ofEpochSecond(old.startTime)
+            HealthConnectClient.getOrCreate(ctx)
+                .deleteRecords(ExerciseSessionRecord::class, TimeRangeFilter.between(start, start.plusSeconds(1)))
+            val sync = KoinPlatform.getKoin().get<PlatformHealthSync>()
+            try {
+                sync.writeExercise(new)
+            } catch (e: Exception) {
+                error("changed here, but Health Connect has no record of this workout now: repeat the command ($e)")
+            }
+        }
+        return answer.put("applied", true).put("healthConnect", exported)
     }
 
     private suspend fun screenshot(): JSONObject {

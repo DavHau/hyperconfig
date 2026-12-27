@@ -1,6 +1,7 @@
 package com.davhau.pebblelink
 
 import io.rebble.libpebblecommon.database.entity.WatchPref
+import io.rebble.libpebblecommon.health.parsers.WorkoutPause
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -58,5 +59,19 @@ class ValuesTest {
         ledger.enter("b")
         ledger.enter("c")
         assertTrue(ledger.enter("a").first)
+    }
+
+    @Test
+    fun correctedWorkoutsStayPossible() {
+        val a = WorkoutPause(200, 300)
+        val b = WorkoutPause(300, 350)
+        assertEquals(listOf(a, b), WorkoutRules.check(100, 400, 500, listOf(b, a)))
+        assertEquals(emptyList(), WorkoutRules.check(100, 400, 500, emptyList()))
+        for (bad in listOf(listOf(WorkoutPause(50, 150)), listOf(WorkoutPause(350, 401)), listOf(WorkoutPause(200, 200)), listOf(a, WorkoutPause(299, 310)))) {
+            assertFailsWith<IllegalArgumentException> { WorkoutRules.check(100, 400, 500, bad) }
+        }
+        assertFailsWith<IllegalArgumentException> { WorkoutRules.check(100, 100, 500, emptyList()) }
+        assertFailsWith<IllegalArgumentException> { WorkoutRules.check(100, 501, 500, emptyList()) }
+        assertFailsWith<IllegalArgumentException> { WorkoutRules.check(100, 100_000, 200_000, emptyList()) }
     }
 }
