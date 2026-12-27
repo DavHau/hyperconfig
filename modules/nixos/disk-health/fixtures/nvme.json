@@ -1,0 +1,98 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "device": {
+  "name": "/dev/nvme",
+  "info_name": "/dev/nvme",
+  "type": "nvme",
+  "protocol": "NVMe"
+ },
+ "model_name": "SAMSUNG MZVLB256HBHQ-000L2",
+ "smart_support": {
+  "available": true,
+  "enabled": true
+ },
+ "nvme_optional_admin_commands": {
+  "value": 23,
+  "security_send_receive": true,
+  "format_nvm": true,
+  "firmware_download": true,
+  "namespace_management": false,
+  "self_test": true,
+  "directives": false,
+  "mi_send_receive": false,
+  "virtualization_management": false,
+  "doorbell_buffer_config": false,
+  "get_lba_status": false,
+  "command_and_feature_lockdown": false,
+  "other": 0
+ },
+ "temperature": {
+  "op_limit_max": 84,
+  "critical_limit_max": 85,
+  "current": 59
+ },
+ "smart_status": {
+  "passed": true,
+  "nvme": {
+   "value": 0
+  }
+ },
+ "nvme_smart_health_information_log": {
+  "nsid": 1,
+  "critical_warning": 0,
+  "temperature": 59,
+  "available_spare": 100,
+  "available_spare_threshold": 10,
+  "percentage_used": 2,
+  "data_units_read": 47176481,
+  "data_units_written": 21457168,
+  "host_reads": 795621438,
+  "host_writes": 560747444,
+  "controller_busy_time": 1532,
+  "power_cycles": 1474,
+  "power_on_hours": 883,
+  "unsafe_shutdowns": 224,
+  "media_errors": 0,
+  "num_err_log_entries": 3229,
+  "warning_temp_time": 0,
+  "critical_comp_time": 0,
+  "temperature_sensors": [
+   59,
+   67
+  ]
+ },
+ "spare_available": {
+  "current_percent": 100,
+  "threshold_percent": 10
+ },
+ "endurance_used": {
+  "current_percent": 2
+ },
+ "power_on_time": {
+  "hours": 883
+ },
+ "nvme_self_test_log": {
+  "nsid": -1,
+  "current_self_test_operation": {
+   "value": 0,
+   "string": "No self-test in progress"
+  },
+  "table": [
+   {
+    "self_test_code": {
+     "value": 1,
+     "string": "Short"
+    },
+    "self_test_result": {
+     "value": 0,
+     "string": "Completed without error"
+    },
+    "power_on_hours": 235
+   }
+  ]
+ },
+ "serial_number": "NVMETEST1"
+}

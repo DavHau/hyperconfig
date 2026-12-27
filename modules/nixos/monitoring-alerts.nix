@@ -11,6 +11,10 @@
 #   - a sign-in unit (oauth2-proxy*, pocket-id) unable to start for 10 min
 #     (critical): retrying in a loop, which never counts as failed, or failed
 #   - ZFS pool not ONLINE (critical)
+#   - disks (./disk-health/rules.nix): a pool disk not ONLINE, a disk gone,
+#     failing or losing sectors, unrepaired scrub errors (critical); too
+#     hot, worn, many retries, repaired ZFS errors, scrub overdue, disks
+#     not monitored (warning)
 #   - memory thrash: all non-idle tasks stalled on memory (PSI "full")
 #     > 20 % of the time over 5 min, held 10 min (critical); the OOM
 #     killers and per-unit caps should have acted long before
@@ -263,6 +267,7 @@ let
   telegram = config.clan.core.vars.generators.grafana-telegram.files;
 
   recurring = import ./recurring-tasks/promql.nix { inherit lib; };
+  diskHealth = import ./disk-health/rules.nix;
   patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
@@ -495,7 +500,7 @@ in
               (rule {
                 uid = "fleet-zpool-unhealthy";
                 title = "ZFS pool not online";
-                expr = ''node_zfs_zpool_state{state!="online"} == 1'';
+                expr = diskHealth.zpoolUnhealthy;
                 for = "5m";
                 severity = "critical";
                 summary = "ZFS pool {{ .Labels.zpool }} on {{ .Labels.instance }} is {{ .Labels.state }}";
@@ -881,7 +886,8 @@ in
                 severity = "warning";
                 summary = "No fresh TeamClaude OAuth status from som; check the exporter, Alloy and local gateway before attempting any re-login: ${teamclaudeRunbook}";
               })
-            ];
+            ]
+            ++ map rule diskHealth.rules;
           }
         ];
       };

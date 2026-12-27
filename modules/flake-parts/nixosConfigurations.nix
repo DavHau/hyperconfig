@@ -533,7 +533,7 @@ in {
             # (Grafana unified alerting, Telegram) live in monitoring-alerts.nix;
             # clients tune Alloy's uploads (monitoring-client.nix: timeouts,
             # backoff, frugal laptops), add ZFS pool health and capacity for
-            # its pool rules, and the recurring tasks' freshness
+            # its pool rules, disk health (disk-health/), and the recurring tasks' freshness
             # (recurring-tasks/).
             monitoring = {
               module.name = "monitoring";
@@ -542,6 +542,7 @@ in {
               roles.client.extraModules = [
                 ../../modules/nixos/monitoring-client.nix
                 ../../modules/nixos/monitoring-zfs-pools.nix
+                ../../modules/nixos/disk-health
                 ../../modules/nixos/recurring-tasks
               ];
               roles.server.machines.edi.settings.grafana.enable = true;

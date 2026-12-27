@@ -1,0 +1,22 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "device": {
+  "name": "/dev/virtual",
+  "info_name": "/dev/virtual",
+  "type": "scsi",
+  "protocol": "SCSI"
+ },
+ "model_name": "QEMU QEMU HARDDISK",
+ "rotation_rate": 0,
+ "smart_support": {
+  "available": false
+ },
+ "temperature": {
+  "current": 0,
+  "drive_trip": 0
+ },
+ "serial_number": null
+}

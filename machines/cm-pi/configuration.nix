@@ -27,6 +27,7 @@
   # board firmware lives in SPI flash (nixos-hardware's firmware.nix).
   # ../../modules/nixos/firmware-only.nix
   hyper.firmwareOnly = [ ];
+  hyper.diskHealth.enable = false; # an SD card only, no SMART
 
   system.stateVersion = "25.05";
   systemd.tpm2.enable = false;

@@ -86,13 +86,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/hycanvas/default.nix, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/nuvio-addon/default.nix, +5
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/spaces/agave-fleet-sync-metrics.nix, m/spaces/agave/default.nix, m/telegram-send/default.nix, +1
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/spaces/agave-fleet-sync-metrics.nix, m/spaces/agave/default.nix, +2
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
 - modules/nixos/monitoring-lan-dns.nix — Probes a LAN's DNS server from a machine on that LAN, for the lan-dns-down alert in ./monitoring-alerts.nix. <- bam
 - modules/nixos/monitoring-server.nix — Local overrides for the clan-core monitoring server (Mimir + Loki). <- modules/flake-parts/nixosConfigurations.nix
-- modules/nixos/monitoring-zfs-pools.nix — Pushes ZFS pool health and capacity to Mimir for ./monitoring-alerts.nix. <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/monitoring-zfs-pools.nix — Pushes ZFS pool health and capacity to Mimir for ./monitoring-alerts.nix. <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix
 - modules/nixos/nautilus.nix — Nautilus right-click "Open in Ghostty" (folder background and folder items), via the nautilus-open-any-terminal extensi… <- m/dave.nix
 - modules/nixos/networking-desktop.nix — Desktop networking: NetworkManager and the wired link-local address (./wired-link-local.nix). <- m/dave.nix
 - modules/nixos/networkmanager-restart-late.nix — Keep the network up through switch-to-configuration's daemon-reload. <- modules/flake-parts/nixosConfigurations.nix
@@ -170,7 +170,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, +4
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +5
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -231,6 +231,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/dave-desktop/isolated-apps.nix — "Hermes (<label>)": for each app marked `isolated` in ./apps.nix (voice, infra-space), the hermes desktop app run in a… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix, m/dave-desktop/hermes-one.nix, m/dave-desktop/mesh-dashboards.nix, m/spaces/host.nix
 - modules/nixos/dave-desktop/mesh-dashboards.nix — Dave's hermes apps reach the dashboards over yggdrasil, not the public internet: <- m/dave-desktop/default.nix, m/dave-desktop/isolated-apps.nix, m/spaces/host.nix
 - modules/nixos/dave-desktop/shared-app.nix — The shared "Hermes Desktop" app on Dave's desktops (./default.nix) for som's agents (machines/som/hermes-agents.nix), t… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one.nix, m/space-gui/hermes-app.nix
+- modules/nixos/disk-health/default.nix — Disk health for every machine with real disks: <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/vm-test.nix
+- modules/nixos/disk-health/disk-health.py — - <- m/disk-health/default.nix, m/disk-health/package.nix, m/disk-health/test.nix
+- modules/nixos/disk-health/package.nix — The `disk-health` command (./disk-health.py) with the tools it calls. <- m/disk-health/default.nix
+- modules/nixos/disk-health/rules.nix — Alert rules on the metrics of ./disk-health.py, for ../monitoring-alerts.nix (its `rule` function takes these attrsets)… <- m/disk-health/default.nix, m/disk-health/test.nix, m/monitoring-alerts.nix
+- modules/nixos/disk-health/test.nix — checks.x86_64-linux.disk-health: <- flake.nix, m/disk-health/default.nix
+- modules/nixos/disk-health/test_disk_health.py — - <- m/disk-health/test.nix
+- modules/nixos/disk-health/vm-test.nix — checks.x86_64-linux.disk-health-vm: <- flake.nix, m/disk-health/default.nix
 - modules/nixos/disk-hygiene/cargo-build-gc.sh — Delete cargo build dirs (see ../rust-build-cache.nix) that are dead: <- m/disk-hygiene/default.nix
 - modules/nixos/disk-hygiene/default.nix — Keep the disk from filling up (store GC itself: <- amy, som, m/hermes-agents-gpu-host.nix, m/rust-build-cache.nix
 - modules/nixos/dubbing/default.nix — AI dubbing on som (docs/ai-dubbing.md): <- machines/som/webtor.nix, m/dubbing/test.nix, m/nuvio-addon/default.nix

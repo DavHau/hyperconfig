@@ -719,6 +719,15 @@
           nixpkgs-bump-kernel = import ./modules/nixos/infra-space/nixpkgs-bump/kernel-test.nix {
             pkgs = checkPkgs;
           };
+          # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
+          # the self-test scheduler, alert rules (modules/nixos/disk-health).
+          disk-health = import ./modules/nixos/disk-health/test.nix {
+            pkgs = checkPkgs;
+          };
+          # A pool loses disks: the metrics name them by serial.
+          disk-health-vm = import ./modules/nixos/disk-health/vm-test.nix {
+            pkgs = checkPkgs;
+          };
           # The alerts of the kernel check, on test series; the check's own
           # replay of December 2026 runs when its package is built.
           patch-watch-promql = import ./modules/nixos/infra-space/patch-watch/promql-test.nix {

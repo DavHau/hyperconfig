@@ -81,7 +81,7 @@ let
   # Total}_bytes and Swap{Free,Total} (dashboard), node_cpu_seconds_total
   # mode=idle (the dashboard's CPU panel), node_systemd_unit_state for
   # state=failed (the unit-failed alert), nixos_systemd_unit_state (dashboard),
-  # up, and everything of the other *.alloy files (zfs, selfheal,
+  # up, and everything of the other *.alloy files (zfs, disk health, selfheal,
   # exec-usage, recurring tasks).
   dropSeries = lib.concatStringsSep "|" [
     "node_systemd_(socket|timer)_.*"

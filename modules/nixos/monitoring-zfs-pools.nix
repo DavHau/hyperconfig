@@ -12,7 +12,8 @@
 # timer exports each set limit with the usage it is checked against
 # (quota ↔ used, refquota ↔ referenced) from a single `zfs get`.
 #
-# Health: the zfs collector's node_zfs_zpool_state, read from kstat.
+# Health: the zfs collector's node_zfs_zpool_state, read from kstat. Single
+# disks and scrubs: ./disk-health.
 #
 # The timer, the atomic .prom.tmp -> mv write and /etc/alloy/zfs.alloy come
 # from ./textfile-metrics.nix (hyper.textfileMetrics), whose reference

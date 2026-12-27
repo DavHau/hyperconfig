@@ -45,6 +45,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.daveDesktop.hermesOne.package: modules/nixos/dave-desktop/hermes-one.nix
 - hyper.daveDesktop.restrictForwarding: modules/nixos/dave-desktop/isolated-apps.nix
 - hyper.daveDesktop.user: modules/nixos/dave-desktop/default.nix
+- hyper.diskHealth.enable: modules/nixos/disk-health/default.nix
 - hyper.dubWorker: modules/nixos/dubbing/worker.nix
 - hyper.dubbing: modules/nixos/dubbing/default.nix
 - hyper.encryptedDns: modules/nixos/encrypted-dns.nix

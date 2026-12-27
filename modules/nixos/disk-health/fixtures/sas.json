@@ -1,0 +1,241 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "device": {
+  "name": "/dev/sas",
+  "info_name": "/dev/sas",
+  "type": "scsi",
+  "protocol": "SCSI"
+ },
+ "model_name": "IBM-XIV HUS724040ALS61C1",
+ "rotation_rate": 7200,
+ "smart_support": {
+  "available": true,
+  "enabled": true
+ },
+ "smart_status": {
+  "passed": true
+ },
+ "temperature": {
+  "current": 55,
+  "drive_trip": 65
+ },
+ "power_on_time": {
+  "hours": 33061,
+  "minutes": 41
+ },
+ "scsi_grown_defect_list": 0,
+ "scsi_error_counter_log": {
+  "read": {
+   "errors_corrected_by_eccfast": 514272926,
+   "errors_corrected_by_eccdelayed": 184924,
+   "errors_corrected_by_rereads_rewrites": 0,
+   "total_errors_corrected": 514457850,
+   "correction_algorithm_invocations": 104531261,
+   "gigabytes_processed": "1054228.650",
+   "total_uncorrected_errors": 0
+  },
+  "write": {
+   "errors_corrected_by_eccfast": 0,
+   "errors_corrected_by_eccdelayed": 8,
+   "errors_corrected_by_rereads_rewrites": 0,
+   "total_errors_corrected": 8,
+   "correction_algorithm_invocations": 9040188,
+   "gigabytes_processed": "497084.498",
+   "total_uncorrected_errors": 0
+  },
+  "verify": {
+   "errors_corrected_by_eccfast": 80202317,
+   "errors_corrected_by_eccdelayed": 13451,
+   "errors_corrected_by_rereads_rewrites": 0,
+   "total_errors_corrected": 80215768,
+   "correction_algorithm_invocations": 167755354,
+   "gigabytes_processed": "544.350",
+   "total_uncorrected_errors": 0
+  }
+ },
+ "scsi_self_test_0": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 30556,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_1": {
+  "code": {
+   "value": 2,
+   "string": "Background long"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 3515,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_2": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 3505,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_3": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 2366,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_4": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 2366,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_5": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 1925,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_6": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 846,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_7": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 1,
+   "string": "Aborted (by user command)"
+  },
+  "failed_segment": {
+   "value": 1,
+   "aka": "self_test_number"
+  },
+  "power_on_time": {
+   "hours": 81,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_8": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 1,
+   "string": "Aborted (by user command)"
+  },
+  "failed_segment": {
+   "value": 1,
+   "aka": "self_test_number"
+  },
+  "power_on_time": {
+   "hours": 4,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_9": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 3,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_10": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 1,
+   "string": "Aborted (by user command)"
+  },
+  "failed_segment": {
+   "value": 1,
+   "aka": "self_test_number"
+  },
+  "power_on_time": {
+   "hours": 2,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_self_test_11": {
+  "code": {
+   "value": 1,
+   "string": "Background short"
+  },
+  "result": {
+   "value": 0,
+   "string": "Completed"
+  },
+  "power_on_time": {
+   "hours": 1,
+   "aka": "accumulated_power_on_hours"
+  }
+ },
+ "scsi_extended_self_test_seconds": 37038,
+ "serial_number": "SASTEST1"
+}
