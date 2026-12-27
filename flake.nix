@@ -406,6 +406,10 @@
           atproto-pds = import ./modules/nixos/atproto-pds/test.nix {
             pkgs = checkPkgs;
           };
+          # Its pages in Chromium: sign-in, what an app says about itself, CSP.
+          atproto-pds-browser = import ./modules/nixos/atproto-pds/browser-test.nix {
+            pkgs = checkPkgs;
+          };
           # som's loopback gates on ollama and Alloy (per owner uid).
           ollama-loopback-gate = import ./modules/nixos/ollama-test.nix {
             pkgs = checkPkgs;

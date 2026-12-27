@@ -1,0 +1,364 @@
+diff --git a/src/components/dashboard/SecurityContent.svelte b/src/components/dashboard/SecurityContent.svelte
+index d5b3666..cbe7589 100644
+--- a/src/components/dashboard/SecurityContent.svelte
++++ b/src/components/dashboard/SecurityContent.svelte
+@@ -2,6 +2,7 @@
+   import { onMount } from 'svelte'
+   import { api, ApiError } from '../../lib/api'
+   import { _ } from '../../lib/i18n'
++  import { followRedirect } from '../../lib/links'
+   import { formatDate } from '../../lib/date'
+   import type { Session } from '../../lib/types/api'
+   import { toast } from '../../lib/toast.svelte'
+@@ -196,7 +197,7 @@
+     try {
+       const result = await api.initiateSsoLink(session.accessJwt, provider, linkRequestUri)
+       if (result.redirect_url) {
+-        window.location.href = result.redirect_url
++        followRedirect(result.redirect_url)
+         return
+       }
+       toast.error($_('common.error'))
+diff --git a/src/lib/links.ts b/src/lib/links.ts
+new file mode 100644
+index 0000000..41f95f7
+--- /dev/null
++++ b/src/lib/links.ts
+@@ -0,0 +1,39 @@
++const parse = (value: unknown, base?: string): URL | null => {
++  if (typeof value !== "string") return null;
++  try {
++    return new URL(value, base);
++  } catch {
++    return null;
++  }
++};
++
++const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
++
++const isWeb = (url: URL): boolean =>
++  url.protocol === "https:" ||
++  (url.protocol === "http:" && LOOPBACK.includes(url.hostname));
++
++/** An app-supplied link as shown to the user: https, or http to loopback. */
++export function webLink(value: unknown): string | null {
++  const url = parse(value);
++  if (!url) return null;
++  return isWeb(url) ? url.href : null;
++}
++
++/**
++ * Where a sign-in step may send the browser: a page here, a web address, or a native app's
++ * private-use scheme, which is a reversed domain name and so has a dot
++ * (RFC 8252 section 7.1).
++ */
++export function redirectTarget(value: unknown): string | null {
++  const own = typeof value === "string" && value.startsWith("/");
++  const url = parse(value, own ? globalThis.location.origin : undefined);
++  if (!url) return null;
++  return isWeb(url) || url.protocol.includes(".") ? url.href : null;
++}
++
++export function followRedirect(value: unknown): void {
++  globalThis.location.href = redirectTarget(value) ??
++    "/app/oauth/error?error=invalid_request&error_description=" +
++      encodeURIComponent("The app asked for an address that can't be opened.");
++}
+diff --git a/src/routes/ActAs.svelte b/src/routes/ActAs.svelte
+index fe0e6c5..f2618eb 100644
+--- a/src/routes/ActAs.svelte
++++ b/src/routes/ActAs.svelte
+@@ -3,6 +3,7 @@
+   import { navigate } from '../lib/router.svelte'
+   import { generateCodeVerifier, generateCodeChallenge, saveOAuthState, generateState, createDPoPProofForRequest, setDPoPNonce, SCOPES } from '../lib/oauth'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import type { Session, DelegationControlledAccount } from '../lib/types/api'
+   import type { AuthenticatedClient } from '../lib/authenticated-client'
+ 
+@@ -106,7 +107,7 @@
+     const authResponse = await callAuthToken(true)
+     const authData = await authResponse.json()
+     if (authData.success && authData.redirect_uri) {
+-      window.location.href = authData.redirect_uri
++      followRedirect(authData.redirect_uri)
+     } else {
+       error = authData.error || $_('actAs.failedToInitiate')
+       loading = false
+diff --git a/src/routes/OAuthAccounts.svelte b/src/routes/OAuthAccounts.svelte
+index f419790..852f46b 100644
+--- a/src/routes/OAuthAccounts.svelte
++++ b/src/routes/OAuthAccounts.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { navigate, routes } from '../lib/router.svelte'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+ 
+   interface AccountInfo {
+     did: string
+@@ -97,7 +98,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+diff --git a/src/routes/OAuthConsent.svelte b/src/routes/OAuthConsent.svelte
+index a9964e4..4b93704 100644
+--- a/src/routes/OAuthConsent.svelte
++++ b/src/routes/OAuthConsent.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { navigate, routes } from '../lib/router.svelte'
+   import { _ } from '../lib/i18n'
++  import { webLink, followRedirect } from '../lib/links'
+   import ConsentRow from '../components/consent/ConsentRow.svelte'
+   import {
+     groupByPrefix,
+@@ -102,6 +103,8 @@
+   let error = $state<string | null>(null)
+   let submitting = $state(false)
+   let consentData = $state<ConsentData | null>(null)
++  let clientLink = $derived(webLink(consentData?.client_uri))
++  let logoLink = $derived(webLink(consentData?.logo_uri))
+   let scopeSelections = $state<Record<string, boolean>>({})
+   let rememberChoice = $state(false)
+ 
+@@ -218,7 +221,7 @@
+ 
+       const data = await response.json()
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+       } else {
+         console.error('[OAuthConsent] No redirect_uri in response')
+         error = 'Authorization failed - no redirect received'
+@@ -242,9 +245,13 @@
+         body: JSON.stringify({ request_uri: consentData.request_uri })
+       })
+ 
+-      if (response.redirected) {
+-        window.location.href = response.url
++      const data = await response.json()
++      if (response.ok && data.redirect_uri) {
++        followRedirect(data.redirect_uri)
++        return
+       }
++      error = data.error_description || data.error || $_('oauth.error.genericError')
++      submitting = false
+     } catch {
+       error = $_('oauth.error.genericError')
+       submitting = false
+@@ -401,14 +408,14 @@
+     <div class="split-layout sidebar-left">
+       <div class="client-panel">
+         <div class="client-info">
+-          {#if consentData.logo_uri}
+-            <img src={consentData.logo_uri} alt="" class="client-logo" />
++          {#if logoLink}
++            <img src={logoLink} alt="" class="client-logo" />
+           {/if}
+           <h1>{consentData.client_name || $_('oauth.consent.title')}</h1>
+           <p class="subtitle">{$_('oauth.consent.appWantsAccess', { values: { app: '' } })}</p>
+-          {#if consentData.client_uri}
+-            <a href={consentData.client_uri} target="_blank" rel="noopener noreferrer" class="client-link">
+-              {consentData.client_uri}
++          {#if clientLink}
++            <a href={clientLink} target="_blank" rel="noopener noreferrer" class="client-link">
++              {clientLink}
+             </a>
+           {/if}
+         </div>
+diff --git a/src/routes/OAuthDelegation.svelte b/src/routes/OAuthDelegation.svelte
+index 6c2bf0f..4d284d4 100644
+--- a/src/routes/OAuthDelegation.svelte
++++ b/src/routes/OAuthDelegation.svelte
+@@ -1,5 +1,6 @@
+ <script lang="ts">
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+ 
+   let delegatedDid = $state<string | null>(null)
+   let delegatedHandle = $state<string | null>(null)
+@@ -98,7 +99,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+@@ -131,7 +132,7 @@
+ 
+       const data = await response.json()
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+       }
+     } catch {
+       window.history.back()
+diff --git a/src/routes/OAuthLogin.svelte b/src/routes/OAuthLogin.svelte
+index eccb6b3..c6fa6b7 100644
+--- a/src/routes/OAuthLogin.svelte
++++ b/src/routes/OAuthLogin.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { navigate, routes, getFullUrl } from '../lib/router.svelte'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import { startOAuthLogin, ensureRequestUri } from '../lib/oauth'
+   import {
+     prepareRequestOptions,
+@@ -119,7 +120,7 @@
+       }
+ 
+       if (data.redirect_url) {
+-        window.location.href = data.redirect_url
++        followRedirect(data.redirect_url)
+         return
+       }
+ 
+@@ -287,7 +288,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+@@ -356,7 +357,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+diff --git a/src/routes/OAuthPasskey.svelte b/src/routes/OAuthPasskey.svelte
+index 0895753..5cba7ec 100644
+--- a/src/routes/OAuthPasskey.svelte
++++ b/src/routes/OAuthPasskey.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { navigate, routes } from '../lib/router.svelte'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import {
+     prepareRequestOptions,
+     serializeAssertionResponse,
+@@ -84,7 +85,7 @@
+       }
+ 
+       if (finishData.redirect_uri) {
+-        window.location.href = finishData.redirect_uri
++        followRedirect(finishData.redirect_uri)
+         return
+       }
+ 
+diff --git a/src/routes/OAuthVerifyCode.svelte b/src/routes/OAuthVerifyCode.svelte
+index 25c8b76..2c85f35 100644
+--- a/src/routes/OAuthVerifyCode.svelte
++++ b/src/routes/OAuthVerifyCode.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { navigate, routes } from '../lib/router.svelte'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+ 
+   import { getCurrentPath } from '../lib/router.svelte'
+ 
+@@ -64,7 +65,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+diff --git a/src/routes/Register.svelte b/src/routes/Register.svelte
+index ce514c3..054be36 100644
+--- a/src/routes/Register.svelte
++++ b/src/routes/Register.svelte
+@@ -2,6 +2,7 @@
+   import { navigate, routes, getCurrentPath } from '../lib/router.svelte'
+   import { api } from '../lib/api'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import {
+     createRegistrationFlow,
+     restoreRegistrationFlow,
+@@ -254,7 +255,7 @@
+       }
+ 
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+         return
+       }
+ 
+@@ -295,7 +296,7 @@
+ 
+       const data = await response.json()
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+       } else {
+         window.history.back()
+       }
+diff --git a/src/routes/RegisterSso.svelte b/src/routes/RegisterSso.svelte
+index 7277409..a73bde5 100644
+--- a/src/routes/RegisterSso.svelte
++++ b/src/routes/RegisterSso.svelte
+@@ -1,5 +1,6 @@
+ <script lang="ts">
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import { toast } from '../lib/toast.svelte'
+   import AccountTypeSwitcher from '../components/AccountTypeSwitcher.svelte'
+   import SsoIcon from '../components/SsoIcon.svelte'
+@@ -80,7 +81,7 @@
+       }
+ 
+       if (data.redirect_url) {
+-        window.location.href = data.redirect_url
++        followRedirect(data.redirect_url)
+         return
+       }
+ 
+@@ -117,7 +118,7 @@
+ 
+       const data = await response.json()
+       if (data.redirect_uri) {
+-        window.location.href = data.redirect_uri
++        followRedirect(data.redirect_uri)
+       } else {
+         window.history.back()
+       }
+diff --git a/src/routes/SsoRegisterComplete.svelte b/src/routes/SsoRegisterComplete.svelte
+index ed03656..a2261c7 100644
+--- a/src/routes/SsoRegisterComplete.svelte
++++ b/src/routes/SsoRegisterComplete.svelte
+@@ -1,6 +1,7 @@
+ <script lang="ts">
+   import { onMount } from 'svelte'
+   import { _ } from '../lib/i18n'
++  import { followRedirect } from '../lib/links'
+   import { toast } from '../lib/toast.svelte'
+   import SsoIcon from '../components/SsoIcon.svelte'
+   import { api } from '../lib/api'
+@@ -245,7 +246,7 @@
+         window.location.href = url.pathname + url.search
+         return
+       }
+-      window.location.href = registrationResult.redirectUrl
++      followRedirect(registrationResult.redirectUrl)
+     }
+   }
+ 

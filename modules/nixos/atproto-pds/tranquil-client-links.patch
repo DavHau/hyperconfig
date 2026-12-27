@@ -1,0 +1,205 @@
+diff --git a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+index 10b73e7..113c761 100644
+--- a/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
++++ b/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs
+@@ -14,7 +14,7 @@ use tranquil_db_traits::{ScopePreference, WebauthnChallengeType};
+ use tranquil_pds::auth::{BareLoginIdentifier, NormalizedLoginIdentifier};
+ use tranquil_pds::comms::{AccountNotice, TwoFactorCode, notify_account};
+ use tranquil_pds::oauth::{
+-    AuthFlow, AuthStage, DeviceData, DeviceId, OAuthError, Prompt, SessionId,
++    AuthFlow, AuthStage, ClientMetadataCache, DeviceData, DeviceId, OAuthError, Prompt, SessionId,
+     db::should_show_consent,
+ };
+ use tranquil_pds::rate_limit::{
+@@ -376,6 +376,13 @@ pub struct AuthorizeRedirectParams {
+ }
+ 
+ pub async fn authorize_redirect(Query(params): Query<AuthorizeRedirectParams>) -> Response {
++    if !ClientMetadataCache::is_redirect_address(&params.redirect_uri) {
++        return json_error(
++            StatusCode::BAD_REQUEST,
++            "invalid_request",
++            "Invalid redirect_uri",
++        );
++    }
+     let final_url = build_success_redirect(
+         &params.redirect_uri,
+         &params.code,
+diff --git a/crates/tranquil-oauth/src/client.rs b/crates/tranquil-oauth/src/client.rs
+index 52b34fd..ce1c11a 100644
+--- a/crates/tranquil-oauth/src/client.rs
++++ b/crates/tranquil-oauth/src/client.rs
+@@ -11,7 +11,8 @@ use tranquil_infra::cache_keys::{
+ use tranquil_infra::{Cache, cached_json, write_json};
+ use tranquil_scopes::ScopeSet;
+ use tranquil_types::{
+-    ClientId, JwksUri, ReachPolicy, dns_guard, redirect_policy, url_reach_permits,
++    ClientId, JwksUri, ReachPolicy, dns_guard, parse_http_url, redirect_policy,
++    url_reach_permits,
+ };
+ 
+ const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+@@ -132,6 +133,11 @@ impl ClientMetadataCache {
+             redirect_uris.push("http://127.0.0.1/".into());
+             redirect_uris.push("http://[::1]/".into());
+         }
++        if !redirect_uris.iter().all(|uri| is_loopback_redirect(uri)) {
++            return Err(OAuthError::InvalidClient(
++                "a localhost client_id takes only http loopback redirect_uris".to_string(),
++            ));
++        }
+         let scope = match scope {
+             Some(text) => ScopeSet::parse(&text)
+                 .map(|(scopes, _)| scopes)
+@@ -310,6 +316,13 @@ impl ClientMetadataCache {
+             ));
+         }
+         self.validate_metadata(&metadata)?;
++        metadata.client_uri = metadata
++            .client_uri
++            .and_then(|uri| usable_client_uri(client_id, &uri, self.fetch_policy));
++        metadata.logo_uri = metadata
++            .logo_uri
++            .and_then(|uri| usable_link(&uri, self.fetch_policy))
++            .map(String::from);
+         Ok(metadata)
+     }
+ 
+@@ -322,7 +335,7 @@ impl ClientMetadataCache {
+         metadata
+             .redirect_uris
+             .iter()
+-            .try_for_each(|uri| self.validate_redirect_uri_format(uri))?;
++            .try_for_each(|uri| self.validate_redirect_uri_format(metadata, uri))?;
+         if !metadata.grant_types.is_empty()
+             && !metadata
+                 .grant_types
+@@ -342,6 +355,16 @@ impl ClientMetadataCache {
+         Ok(())
+     }
+ 
++    /// The kinds of address `validate_metadata` lets through: https, http to
++    /// loopback, or a native app's private-use scheme.
++    pub fn is_redirect_address(uri: &str) -> bool {
++        reqwest::Url::parse(uri).is_ok_and(|url| match url.scheme() {
++            "https" => true,
++            "http" => is_loopback_redirect(uri),
++            scheme => scheme.contains('.'),
++        })
++    }
++
+     pub fn validate_redirect_uri(
+         &self,
+         metadata: &ClientMetadata,
+@@ -365,7 +388,11 @@ impl ClientMetadataCache {
+         ))
+     }
+ 
+-    fn validate_redirect_uri_format(&self, uri: &str) -> Result<(), OAuthError> {
++    fn validate_redirect_uri_format(
++        &self,
++        metadata: &ClientMetadata,
++        uri: &str,
++    ) -> Result<(), OAuthError> {
+         if uri.contains('#') {
+             return Err(OAuthError::InvalidClient(
+                 "redirect_uri must not contain a fragment".to_string(),
+@@ -381,30 +408,79 @@ impl ClientMetadataCache {
+                     "http redirect_uri only allowed for localhost".to_string(),
+                 ));
+             }
+-        } else if scheme == "https" {
+-        } else if scheme.chars().all(|c| {
+-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '+' || c == '.' || c == '-'
+-        }) {
+-            if !scheme
+-                .chars()
+-                .next()
+-                .is_some_and(|c| c.is_ascii_lowercase())
+-            {
+-                return Err(OAuthError::InvalidClient(format!(
+-                    "Invalid redirect_uri scheme: {}",
+-                    scheme
+-                )));
+-            }
+-        } else {
+-            return Err(OAuthError::InvalidClient(format!(
+-                "Invalid redirect_uri scheme: {}",
+-                scheme
+-            )));
++        } else if scheme != "https" {
++            validate_private_use_redirect_uri(metadata, &parsed)?;
+         }
+         Ok(())
+     }
+ }
+ 
++// RFC 8252 section 7.1 wants private-use schemes to be a domain name the app controls, in
++// reverse order, followed by a single slash. The atproto OAuth spec narrows that to the
++// client_id hostname, and only native clients redirect to anything but a web URL.
++fn validate_private_use_redirect_uri(
++    metadata: &ClientMetadata,
++    uri: &reqwest::Url,
++) -> Result<(), OAuthError> {
++    let scheme = uri.scheme();
++    if !scheme.contains('.') {
++        return Err(OAuthError::InvalidClient(format!(
++            "Invalid redirect_uri scheme: {}",
++            scheme
++        )));
++    }
++    if metadata.application_type.as_deref() != Some("native") {
++        return Err(OAuthError::InvalidClient(
++            "private-use redirect_uri schemes are only allowed for native clients".to_string(),
++        ));
++    }
++    let expected_scheme = reqwest::Url::parse(&metadata.client_id)
++        .ok()
++        .and_then(|client_id| client_id.host_str().map(reverse_domain));
++    if expected_scheme.as_deref() != Some(scheme) {
++        return Err(OAuthError::InvalidClient(
++            "private-use redirect_uri scheme must be the client_id hostname in reverse-domain order"
++                .to_string(),
++        ));
++    }
++    if uri.has_authority() || !uri.path().starts_with('/') {
++        return Err(OAuthError::InvalidClient(
++            "private-use redirect_uri must have a single slash after the scheme".to_string(),
++        ));
++    }
++    Ok(())
++}
++
++fn reverse_domain(domain: &str) -> String {
++    domain.split('.').rev().collect::<Vec<_>>().join(".")
++}
++
++fn is_loopback_redirect(uri: &str) -> bool {
++    !uri.contains('#')
++        && reqwest::Url::parse(uri).is_ok_and(|url| {
++            url.scheme() == "http"
++                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
++        })
++}
++
++/// A link from client metadata, fit to be shown to the user: https, or http
++/// to a host only a development setup (`allow_private_fetch`) may reach.
++fn usable_link(uri: &str, policy: ReachPolicy) -> Option<reqwest::Url> {
++    let link = parse_http_url(uri, policy, true);
++    if link.is_none() {
++        tracing::warn!("discarding unusable link in client metadata");
++    }
++    link
++}
++
++/// The atproto OAuth spec wants `client_uri` on the hostname of the client_id.
++fn usable_client_uri(client_id: &ClientId, uri: &str, policy: ReachPolicy) -> Option<String> {
++    let client = reqwest::Url::parse(client_id).ok()?;
++    usable_link(uri, policy)
++        .filter(|link| link.host_str() == client.host_str())
++        .map(String::from)
++}
++
+ impl ClientMetadata {
+     pub fn requires_dpop(&self) -> bool {
+         self.dpop_bound_access_tokens.unwrap_or(false)

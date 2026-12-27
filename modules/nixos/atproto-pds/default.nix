@@ -73,6 +73,23 @@
 # Not upstream yet (a report to tranquil is pending); drop
 # it once tranquil ships an equivalent, and re-check on every bump.
 #
+# What an app says about itself (its client metadata) is checked before the
+# sign-in pages use it: ./tranquil-client-links.patch keeps client_uri and
+# logo_uri only as https links (client_uri on the client_id's own host) and
+# takes redirect_uris only as the atproto OAuth profile allows them (it
+# includes upstream's commit 2ebda140, after 0.10.0);
+# ./tranquil-frontend-links.patch checks the kind of address again in the
+# pages.
+# tranquil 0.10.0 knows no tos_uri or policy_uri: check them the same way if
+# a bump starts to show them. Drop each part upstream ships.
+#
+# nginx adds the headers tranquil does not send: a Content-Security-Policy
+# (`pageHeaders`; on /xrpc/ the one tranquil gives its blobs, which only
+# matters to someone opening an answer as a page), nosniff and a
+# Referrer-Policy. Scripts run only from the frontend's /assets/ and,
+# by hash, the inline ones of the pages served; the hashes are computed at
+# build time, so a bump carries its own (checks.atproto-pds-browser).
+#
 # `passwordless` accounts have no password at all (users.password_hash NULL,
 # password_required false: what tranquil's own "remove password" writes): a
 # password sign-in (createSession, the OAuth login form) cannot succeed,
@@ -130,6 +147,54 @@ let
       }) cfg.accounts;
     }
   );
+
+  # tranquil's page for iPhones that tests whether cookies are kept
+  # (build_form_redirect_html); the build fails when a bump changes it.
+  cookieTestScript = "document.forms[0].submit()";
+  # map $atproto_pds_csp: the policy of the PDS's own pages. styles are
+  # inline in the pages; images: an app's logo, avatars, QR codes, previews;
+  # public.api.bsky.app: the account search of the page "controllers".
+  pageHeaders =
+    pkgs.runCommand "atproto-pds-csp.conf"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        frontend = pds.settings.frontend.dir;
+        inherit (pds.package) src;
+        inherit cookieTestScript;
+        inherit (cfg) hostname;
+      }
+      ''
+        grep -qF "<script>$cookieTestScript</script>" \
+          "$src/crates/tranquil-oauth-server/src/endpoints/authorize/mod.rs"
+        python3 ${pkgs.writeText "atproto-pds-csp.py" ''
+          import base64, hashlib, os, pathlib, re
+
+          pages = sorted(pathlib.Path(os.environ["frontend"]).glob("*.html"))
+          assert pages, "no pages in the frontend"
+          scripts = {os.environ["cookieTestScript"]}
+          for page in pages:
+              for attrs, body in re.findall(r"<script\b([^>]*)>(.*?)</script>", page.read_text(), re.S):
+                  if "src=" not in attrs:
+                      scripts.add(body)
+          hashes = sorted(
+              "'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'" for s in scripts
+          )
+          assets = f"https://{os.environ['hostname']}/assets/"
+          policy = "; ".join([
+              "default-src 'none'",
+              " ".join(["script-src", assets, *hashes]),
+              f"style-src {assets} 'unsafe-inline'",
+              "img-src 'self' data: blob: https:",
+              "connect-src 'self' https://public.api.bsky.app",
+              "form-action 'self'",
+              "base-uri 'none'",
+              "frame-ancestors 'none'",
+          ])
+          answers = "default-src 'none'; frame-ancestors 'none'; sandbox"
+          # $request_uri, as tranquil gets it: $uri is normalized
+          print(f'map $request_uri $atproto_pds_csp {{ default "{policy}"; "~^/xrpc/" "{answers}"; }}')
+        ''} > $out
+      '';
 in
 {
   options.hyper.atprotoPds = {
@@ -251,9 +316,12 @@ in
 
     services.tranquil-pds = {
       enable = true;
-      # Login CSRF fix, see the header.
+      # Login CSRF fix and checked client links, see the header.
       package = pkgs.tranquil-pds.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [ ./tranquil-sso-browser-binding.patch ];
+        patches = (old.patches or [ ]) ++ [
+          ./tranquil-sso-browser-binding.patch
+          ./tranquil-client-links.patch
+        ];
       });
       database.createLocally = true;
       environmentFiles = [ config.clan.core.vars.generators.atproto-pds-secrets.files.env.path ];
@@ -267,6 +335,9 @@ in
           disable_account_verification_gate = true;
           enable_caddy_on_demand_tls = false;
         };
+        frontend.dir = pkgs.tranquil-pds-frontend.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [ ./tranquil-frontend-links.patch ];
+        });
         firehose.crawlers = [ ];
         cache.ripple.bind_addr = "127.0.0.1:0";
       };
@@ -354,6 +425,7 @@ in
 
     services.nginx = {
       enable = true;
+      appendHttpConfig = "include ${pageHeaders};";
       virtualHosts = {
         ${cfg.hostname} = cfg.tls // {
           # tranquil's Prometheus endpoint (request paths and counts),
@@ -372,6 +444,10 @@ in
               proxy_request_buffering off;
               proxy_read_timeout 1h;
               proxy_send_timeout 1h;
+              add_header Content-Security-Policy $atproto_pds_csp always;
+              add_header Referrer-Policy same-origin always;
+              proxy_hide_header X-Content-Type-Options;
+              add_header X-Content-Type-Options nosniff always;
             '';
           };
         };
