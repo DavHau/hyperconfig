@@ -127,6 +127,23 @@ def test_tv_scripts_semantics():
     assert ha.home["switch.smartplug1"]["state"] == "on"
 
 
+def test_tv_play_mock():
+    ha = m.MockHA()
+    r = json.loads(ha.mcp("script__tv_play", {"title": "Dune", "muted": True}))["result"]  # standby: it wakes the TV
+    tv = ha.home["switch.tv"]
+    assert r == {"playing": True, "title": "Dune", "app": "Nuvio", "year": 1982, "muted": True}
+    assert tv["state"] == "on" and tv["attributes"]["muted"] and tv["attributes"]["playing"]
+    assert json.loads(ha.mcp("script__tv_play", {"kind": "video"}))["result"]["app"] == "SmartTube"
+    tv["attributes"]["play_fails"] = True
+    r = json.loads(ha.mcp("script__tv_play", {"title": "Dune"}))["result"]
+    assert r["playing"] is False and r["tv_shows"]
+    with pytest.raises(m.ToolError):
+        ha.mcp("script__tv_play", {"title": "Dune", "app": "Netflix"})
+    assert "season" in json.loads(ha.mcp("script__tv_play", {"title": "x", "episode": 2, "app": "SmartTube"}))["result"]["error"]
+    r = json.loads(ha.mcp("script__tv_play", {"kind": "video", "app": "Nuvio"}))["result"]
+    assert "SmartTube" in r["error"]
+
+
 def test_tv_boots_after_turn_on():
     ha = m.MockHA()
     ha.home["switch.tv"]["attributes"]["boot_after_on"] = 1

@@ -193,7 +193,8 @@ The TV (`cases/tv.yaml`): the mock answers the `tv_*` scripts like
 template drops non-Latin app names). Extra keys: `start.tv` `app`,
 `input`, `volume`, `muted`, `playing`, `boot_after_on` (script calls that
 still answer "TV not reachable" after switching it on), `paired: false`
-(the adb key not approved); `expect.tv` `app`, `input`, `muted`,
+(the adb key not approved), `play_fails` (tv_play only reaches the stream
+list); `expect.tv` `title` (regex on the title asked for), `app`, `input`, `muted`,
 `playing`, `volume` (`30`, `>20`, `<=15`); `expect.max_calls`
 (`{tv_open_app: 2}`: no retry loop) and `expect.reply_max` (characters of
 the last reply).

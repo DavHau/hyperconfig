@@ -10,15 +10,24 @@
   Beryl) with HA's OWN key (generator tv-remote-adbkey, ./home-assistant.nix),
   driven by ./tv_control.py, which accepts only fixed actions with
   arguments checked against tables (installed launcher apps, the input
-  ids below, a key list). Not HA's `androidtv` integration: its
+  ids below, a key list; tv_play's title is free text that only ever
+  reaches the search endpoints and, reduced to letters, one quoted word).
+  Not HA's `androidtv` integration: its
   `androidtv.adb_command` action runs any shell command on the TV and
   every HA user can call every action (the voice agent's non-admin token
   included); `androidtv_remote` cannot switch inputs or stop apps.
 
+  Playing (./tv_play.py, script tv_play): a spoken title, or something
+  popular without one, starts in Nuvio (films, series) or SmartTube
+  (YouTube) and the answer says whether it really plays. Titles become ids
+  through public search endpoints without a key or account (Cinemeta,
+  YouTube). Jellyfin's app has no way to start a title from outside: it
+  opens at the search result.
+
   HA side (./home-assistant.nix): a package (./home-assistant.nix renders
   it to /var/lib/hass/packages/tv_remote.yaml) with
   `shell_command.tv_control` and the scripts tv_open_app, tv_close_app,
-  tv_switch_input, tv_press_key, tv_set_volume, tv_status, each exposed to
+  tv_switch_input, tv_press_key, tv_set_volume, tv_status, tv_play, each exposed to
   Assist with EN/DE aliases in the Living Room (./ha_seed.py), so
   any Assist-backed agent (the hermes voice agent) sees them as MCP tools, with
   the scripts' own descriptions (no agent skill).
@@ -50,6 +59,7 @@
         their package name.
       '';
       default = {
+        "com.nuvio.tv" = [ "Nuvio" ];
         "com.netflix.ninja" = [ "Netflix" ];
         "com.google.android.youtube.tv" = [ "YouTube" ];
         "org.smarttube.stable" = [ "SmartTube" "Smart Tube" ];
@@ -71,6 +81,15 @@
         "com.tcl.tv" = [ "Live TV" "TV input" "Fernsehen" ];
         "com.tcl.dashboard" = [ "TCL Dashboard" ];
       };
+    };
+    nuvioSources = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "Webtor" ];
+      description = ''
+        Nuvio add-ons (their names in its stream list) tv_play may pick a
+        stream from. Never a torrent add-on ("Local torrent"): those make
+        the TV join swarms from the home connection and ask for consent.
+      '';
     };
     deny = lib.mkOption {
       type = lib.types.listOf lib.types.str;

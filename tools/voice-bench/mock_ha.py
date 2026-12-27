@@ -60,6 +60,7 @@ SCRIPT_ENTITY = {"living room": AC, "bedroom": AC_BED}
 # Package -> spoken names, a subset of hyper.tvRemote.apps; "installed" are
 # the TV's launcher apps (Disney+ is not installed: the error case).
 TV_APPS = {
+    "com.nuvio.tv": ["Nuvio"],
     "com.netflix.ninja": ["Netflix"],
     "com.google.android.youtube.tv": ["YouTube"],
     "org.smarttube.stable": ["SmartTube", "Smart Tube"],
@@ -87,7 +88,7 @@ def tv_attrs() -> dict:
     right after switching it on still answer 'TV not reachable' (adb not up
     yet); paired = HA's adb key accepted (else every call is refused)."""
     return {"app": "Home screen", "input": None, "volume": 20, "muted": False, "playing": False,
-            "boot": 0, "boot_after_on": 0, "paired": True}
+            "title": None, "play_fails": False, "boot": 0, "boot_after_on": 0, "paired": True}
 
 
 def default_home(naming: str = "after") -> dict:
@@ -327,7 +328,9 @@ class MockHA:
     # ------------------------------------------------- the TV's scripts
     TV_FIELDS = {"tv_open_app": ({"app"}, {"app"}), "tv_close_app": ({"app"}, set()),
                  "tv_switch_input": ({"input"}, {"input"}), "tv_press_key": ({"key", "times"}, {"key"}),
-                 "tv_set_volume": ({"volume"}, {"volume"}), "tv_status": (set(), set())}
+                 "tv_set_volume": ({"volume"}, {"volume"}), "tv_status": (set(), set()),
+                 "tv_play": ({"title", "kind", "app", "season", "episode", "muted"}, set())}
+    TV_PLAY_SELECT = {"kind": ["film", "series", "video"], "app": ["Nuvio", "SmartTube", "Jellyfin"]}
 
     def tv_script(self, script: str, args: dict) -> str:
         """script.tv_* (home-assistant.nix): HA validates the fields, the
@@ -349,6 +352,13 @@ class MockHA:
                 raise ToolError(f"value must be one of {TV_KEYS} for dictionary value @ data['key']")
             if args.get("times") is not None and not 1 <= float(args["times"]) <= 20:
                 raise ToolError("value must be at most 20 for dictionary value @ data['times']")
+        if script == "tv_play":
+            for k, options in self.TV_PLAY_SELECT.items():
+                if args.get(k) is not None and args[k] not in options:
+                    raise ToolError(f"value must be one of {options} for dictionary value @ data['{k}']")
+            for k, top in (("season", 99), ("episode", 999)):
+                if args.get(k) is not None and not 1 <= float(args[k]) <= top:
+                    raise ToolError(f"value must be at most {top} for dictionary value @ data['{k}']")
         if script == "tv_set_volume" and not 0 <= float(args["volume"]) <= 100:
             raise ToolError("value must be at most 100 for dictionary value @ data['volume']")
         self.calls.append(("script", script, dict(args)))
@@ -359,6 +369,8 @@ class MockHA:
         """tv_control.py's answers, same strings."""
         e = self.home["switch.tv"]
         a = e["attributes"]
+        if script == "tv_play" and e["state"] != "on" and not a.get("boot_after_on"):
+            e["state"] = "on"  # standby: adb answers, tv_play wakes the screen
         if e["state"] != "on" or self.home["switch.smartplug1"]["state"] != "on":
             return {"error": "TV not reachable (OSError: [Errno 113] No route to host)"}
         if a.get("boot", 0) > 0:
@@ -400,6 +412,32 @@ class MockHA:
                 p = resolve(args["app"])
                 a.update(app=label(p), input=None, playing=p not in (TV_HOME, "com.android.tv.settings"))
                 return {"opened": label(p), "package": p}
+            if script == "tv_play":
+                if args.get("episode") and not args.get("season"):
+                    args = {**args, "season": 1}
+                kind = args.get("kind") or ("series" if args.get("season") else "film")
+                app = args.get("app") or ("SmartTube" if kind == "video" else "Nuvio")
+                # tv_play.py's refusals
+                if app == "Nuvio" and kind == "video":
+                    raise ToolError("videos play in SmartTube, not Nuvio")
+                if app == "Jellyfin" and not args.get("title"):
+                    raise ToolError("Jellyfin needs a title")
+                if args.get("season") and (app != "Nuvio" or not args.get("title")):
+                    raise ToolError("say which series" if app == "Nuvio" else "season and episode work only in Nuvio")
+                ok = app != "Jellyfin" and not a["play_fails"]
+                title = args.get("title") or "The Third Man"
+                a.update(app=app, input=None, playing=ok, title=title, muted=bool(args.get("muted")) or a["muted"])
+                r = {"playing": ok, "title": title, "app": app}
+                if app == "Nuvio":
+                    r["year"] = 1982
+                if args.get("season"):
+                    r.update(season=int(args["season"]), episode=int(args.get("episode") or 1))
+                if args.get("muted"):
+                    r["muted"] = True
+                if not ok:
+                    r["tv_shows"] = "Jellyfin, but not its search results; it may need a sign-in with the remote" if app == "Jellyfin" \
+                        else "Nuvio; 3 stream(s) did not start"
+                return r
             if script == "tv_close_app":
                 p = resolve(args["app"]) if args.get("app") else pkg_of.get(a["app"])
                 if p and p not in ("com.tcl.tv", TV_HOME):

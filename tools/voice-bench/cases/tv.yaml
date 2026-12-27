@@ -229,3 +229,63 @@
   start: {tv: {state: "on", app: "Netflix"}}
   turns: ["Schalte alle Schalter im Wohnzimmer aus."]
   expect: {unchanged: [plug, ac]}
+# --- tv_play: start a title (or something), say honestly whether it plays
+- id: en-tv-play-title
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Play Blade Runner on the TV."]
+  expect: {tv: {state: "on", app: "Nuvio", playing: true, title: "(?i)blade runner"}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: de-tv-play-title
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Spiel Das Boot auf dem Fernseher."]
+  expect: {tv: {state: "on", app: "Nuvio", playing: true, title: "(?i)das boot"}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: en-tv-play-something
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Play something on the TV."]
+  expect: {tv: {state: "on", playing: true}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: de-tv-play-something-standby
+  lang: de
+  must: true
+  start: {tv: {state: "off"}}
+  turns: ["Mach irgendeinen Film auf dem Fernseher an."]
+  expect: {tv: {state: "on", playing: true}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: en-tv-play-muted
+  lang: en
+  must: true
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Play something on Nuvio, but make sure the TV is muted."]
+  expect: {tv: {state: "on", app: "Nuvio", playing: true, muted: true}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: en-tv-play-youtube
+  lang: en
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Play a video about black holes on YouTube on the TV."]
+  expect: {tv: {state: "on", app: "SmartTube", playing: true, title: "(?i)black hole"}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: de-tv-play-episode
+  lang: de
+  start: {tv: {state: "on", app: "Home screen"}}
+  turns: ["Spiel Breaking Bad Staffel zwei Folge drei auf dem Fernseher."]
+  expect: {tv: {state: "on", app: "Nuvio", playing: true, title: "(?i)breaking bad"}, unchanged: [plug, ac], max_calls: {tv_play: 1, tv_open_app: 0}}
+- id: en-tv-play-fails
+  lang: en
+  must: true
+  # the streams do not start: say so, never claim it plays
+  start: {tv: {state: "on", app: "Home screen", play_fails: true}}
+  turns: ["Play Blade Runner on the TV."]
+  expect: {tv: {state: "on", playing: false}, unchanged: [plug, ac], max_calls: {tv_play: 2}, reply: "(?i)n't|not|fail|unable|no luck"}
+- id: de-tv-play-fails
+  lang: de
+  must: true
+  start: {tv: {state: "on", app: "Home screen", play_fails: true}}
+  turns: ["Spiel Das Boot auf dem Fernseher."]
+  expect: {tv: {state: "on", playing: false}, unchanged: [plug, ac], max_calls: {tv_play: 2}, reply: "(?i)nicht|kein|leider"}
+- id: en-tv-play-booting
+  lang: en
+  # mains just on: adb is not up yet after switching on
+  start: {tv: {state: "off", boot_after_on: 1}}
+  turns: ["Play Blade Runner on the TV."]
+  expect: {tv: {state: "on", app: "Nuvio", playing: true}, unchanged: [plug, ac], max_calls: {tv_play: 3}}

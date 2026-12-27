@@ -82,7 +82,7 @@ def load_module(name: str, path: Path):
 CASE_KEYS = {"id", "lang", "must", "start", "turns", "expect", "file", "class", "real_time", "full_only"}
 EXPECT_KEYS = {"no_calls", "reply", "unchanged", "max_calls", "reply_max", "push", "memory", "no_push"} | set(DEVICES)
 DEV_KEYS = {"state", "temperature", "brightness", "never"}
-TV_KEYS = {"app", "input", "volume", "muted", "playing", "boot_after_on", "paired"}  # the TV's mock state
+TV_KEYS = {"app", "input", "volume", "muted", "playing", "boot_after_on", "paired", "title", "play_fails"}  # the TV's mock state
 VOLUME_CMP = re.compile(r"^([<>]=?)?\s*(\d+)$")
 
 
@@ -150,7 +150,7 @@ def dev_view(ha: MockHA, dev: str) -> dict:
     v = {"state": e["state"], "temperature": e["attributes"].get("temperature"),
          "brightness": e["attributes"].get("brightness_pct")}
     if dev == "tv":
-        v.update({k: e["attributes"].get(k) for k in ("app", "input", "volume", "muted", "playing")})
+        v.update({k: e["attributes"].get(k) for k in ("app", "input", "volume", "muted", "playing", "title")})
     return v
 
 
@@ -188,6 +188,8 @@ def verdict(case: dict, ha: MockHA, start: dict, traces: dict, replies: list[str
         for k in ("app", "input", "muted", "playing"):
             if k in want and got.get(k) != want[k]:
                 fails.append(f"{dev} {k} {got.get(k)!r} != {want[k]!r}")
+        if "title" in want and not re.search(want["title"], str(got.get("title") or "")):
+            fails.append(f"{dev} title {got.get('title')!r} !~ {want['title']}")
         if "volume" in want and not volume_ok(want["volume"], got.get("volume")):
             fails.append(f"{dev} volume {got.get('volume')} !~ {want['volume']}")
     # actuation = service calls that change something: the aircon script's

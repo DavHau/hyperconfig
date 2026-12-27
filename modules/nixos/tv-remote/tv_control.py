@@ -7,12 +7,15 @@ Usage:
   tv-control <config.json> input <hdmi1|hdmi2|hdmi3|hdmi4|tv|av>
   tv-control <config.json> key <key> [times]
   tv-control <config.json> volume <0-100>
+  tv-control <config.json> play <base64 of a JSON object>   (./tv_play.py:
+      {"title", "kind", "app", "season", "episode", "muted"}, all optional)
   tv-control <config.json> pair        (only with TV_CONTROL_PAIR=1)
 
 Home Assistant's shell_command runs this for its TV scripts; the untrusted
 voice agent reaches it only through them (and, with its HA token, through
 shell_command.tv_control itself). So every argument is checked here against
-fixed tables: no action runs a command built from caller text. Package
+fixed tables (a title for `play` is free text, see ./tv_play.py for how it
+stays data): no action runs a command built from caller text. Package
 names must match an installed launcher app; keys and inputs come from the
 tables below. Prints one JSON object, {"error": ...} on a refused request
 or an unreachable TV (exit 0, so HA logs no traceback; `pair` exits 1).
@@ -29,13 +32,18 @@ import fcntl
 import json
 import os
 import re
+import signal
 import struct
 import sys
+import time
 
 from adb_shell.adb_device import AdbDeviceTcp
 from adb_shell.auth import keygen
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, utils
+
+import tv_play
+from tv_play import Refused
 
 TCL_PLAYER = "com.tcl.tv/com.tcl.player.TVActivity"
 PASSTHROUGH = "com.tcl.tvinput/.TvPassThroughService/"
@@ -72,15 +80,11 @@ KEYS = {
     "channel_up": "CHANNEL_UP",
     "channel_down": "CHANNEL_DOWN",
 }
-ACTIONS = {"status", "open", "close", "input", "key", "volume", "pair"}
+ACTIONS = {"status", "open", "close", "input", "key", "volume", "play", "pair"}
 # Never force-stopped: closing these means going to the home screen.
 KEEP_RUNNING = {"android", "com.android.systemui", "com.tcl.tv"}
 # No shell metacharacters: these go into `am start -n` on the TV's shell.
 COMPONENT = re.compile(r"^[A-Za-z0-9_.]+/[A-Za-z0-9_.]+$")
-
-
-class Refused(Exception):
-    pass
 
 
 class Signer:
@@ -133,8 +137,20 @@ class TV:
             auth_callback=refuse_pubkey,
         )
 
+    deadline = None  # time.monotonic() no call may pass (`play`)
+
     def sh(self, cmd, timeout=10):
-        return (self.dev.shell(cmd, read_timeout_s=timeout, timeout_s=timeout) or "").strip()
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("out of time")
+        # transport_timeout_s too: a command silent for longer than the
+        # connection's 5 s default would end as "not reachable"
+        try:
+            out = self.dev.shell(cmd, transport_timeout_s=timeout, read_timeout_s=timeout, timeout_s=timeout)
+        except Exception as e:  # adb_shell's many: one kind for the callers
+            raise ConnectionError(f"{type(e).__name__}: {e}") from e
+        return (out or "").strip()
 
     def launcher_apps(self):
         out = self.sh(
@@ -161,6 +177,11 @@ class TV:
         m = re.search(r"inputId: (\S+)", out)
         ids = {v: k for k, v in INPUTS.items()}
         return ids.get(m.group(1)) if m else None
+
+    def muted(self):
+        out = self.sh("dumpsys audio | grep -A2 -e '- STREAM_MUSIC:'")
+        m = re.search(r"Muted: (true|false)", out)
+        return m.group(1) == "true" if m else None
 
     def volume(self):
         out = self.sh("cmd media_session volume --stream 3 --get")
@@ -205,12 +226,60 @@ def resolve_app(cfg, installed, name):
     )
 
 
-def run(cfg, action, args):
+def set_level(tv, want):
+    """Volume index `want`. With the sound on the HDMI-ARC soundbar --set
+    does nothing, the volume keys work: one key first to learn the step,
+    then batches of at most 5. The next keys are sent only once the value
+    stands still, so slow keys never pile up; it stops if it does not, and
+    after 25 s in any case."""
+    end = time.monotonic() + 25
+
+    def level():
+        m = re.search(r"volume is (\d+)", tv.sh("cmd media_session volume --stream 3 --get"))
+        return int(m.group(1)) if m else None
+
+    def settled(expect):
+        """The value at `expect`, or unchanged for 1.5 s; None if neither."""
+        last, same = level(), 0
+        for _ in range(32):
+            if last is None or last == expect or same >= 6:
+                return last
+            if time.monotonic() > end:
+                return None
+            time.sleep(0.25)
+            now = level()
+            same, last = same + 1 if now == last else 0, now
+        return None
+
+    if tv.muted():  # it reads as 0 then, and a volume key would unmute it
+        tv.sh("input keyevent KEYCODE_VOLUME_MUTE")
+        settled(None)
+    was = level()
+    if was is None or was == want:
+        return
+    tv.sh(f"cmd media_session volume --stream 3 --set {want}")
+    now, step, up = settled(want), None, want > was
+    while now is not None and now != want and (want > now) == up and time.monotonic() < end:
+        if step and abs(want - now) < step:
+            return  # as near as its steps allow
+        n = min(5, abs(want - now) // step) if step else 1
+        tv.sh("input keyevent " + " ".join(["KEYCODE_VOLUME_UP" if up else "KEYCODE_VOLUME_DOWN"] * n))
+        new = settled(now + n * step * (1 if up else -1) if step else None)
+        if new is None or new == now:
+            return
+        step, now = step or abs(new - now), new
+
+
+def run(cfg, action, args, plan=None):
     pair = action == "pair"
     if pair and os.environ.get("TV_CONTROL_PAIR") != "1":
         raise Refused("pair runs only from the tv-remote-pair unit")
+    if action == "play" and plan is None:
+        plan = tv_play.plan(cfg, args)  # refuse and look up before touching the TV
     tv = TV(cfg, pair=pair)
     try:
+        if action == "play":
+            return tv_play.play(tv, cfg, plan)
         if action == "pair":
             return {"paired": True, "app": tv.foreground()}
         if action == "status":
@@ -271,11 +340,16 @@ def run(cfg, action, args):
             out = tv.sh("cmd media_session volume --stream 3 --get")
             m = re.search(r"in range \[0\.\.(\d+)\]", out)
             top = int(m.group(1)) if m else 100
-            tv.sh(f"cmd media_session volume --stream 3 --set {round(int(args[0]) * top / 100)}")
+            want = round(int(args[0]) * top / 100)
+            set_level(tv, want)
             return {"volume": tv.volume()}
         raise Refused("unknown action")
     finally:
         tv.dev.close()
+
+
+def out_of_time(*_):
+    raise TimeoutError("out of time")
 
 
 def main(argv):
@@ -286,10 +360,29 @@ def main(argv):
     action, args = argv[2], [a for a in argv[3:] if a != ""]
     if action not in ACTIONS or len(args) > 8:
         raise Refused("actions: " + ", ".join(sorted(ACTIONS - {"pair"})))
-    # One adb session at a time (HA's sensor and a script may overlap).
+    cfg["started"] = time.monotonic()
+    if action == "play":  # adb's timeouts are per read: this one is for everything
+        signal.signal(signal.SIGALRM, out_of_time)
+        signal.setitimer(signal.ITIMER_REAL, tv_play.HARD_END)
+    plan = tv_play.plan(cfg, args) if action == "play" else None
+    # One adb session at a time (HA's sensor and a script may overlap). `play`
+    # holds it for up to a minute: "stop" said meanwhile is refused after a
+    # few seconds instead of hitting whatever is on screen much later.
+    wait = {"play": tv_play.BUDGET - tv_play.NEEDED, "pair": 60}.get(action, 8)
     with open(cfg["lock"], "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return run(cfg, action, args)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() - cfg["started"] > wait:
+                    raise Refused("the TV is busy with another command (starting a title takes up to a "
+                                  "minute); nothing was done, ask again in a moment") from None
+                time.sleep(0.2)
+        try:
+            return run(cfg, action, args, plan)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 if __name__ == "__main__":

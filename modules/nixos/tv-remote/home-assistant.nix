@@ -19,12 +19,19 @@ let
   ]);
   helperConfig = pkgs.writeText "tv-remote.json" (
     builtins.toJSON {
-      inherit (cfg) host apps deny;
+      inherit (cfg) host apps deny nuvioSources;
       inherit key;
       lock = "${configDir}/.tv-remote.lock";
     }
   );
-  tvControl = "${python.interpreter} ${./tv_control.py} ${helperConfig}";
+  helper = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./tv_control.py
+      ./tv_play.py
+    ];
+  };
+  tvControl = "${python.interpreter} ${helper}/tv_control.py ${helperConfig}";
   packageFile = pkgs.writeText "tv_remote.yaml" (builtins.toJSON package);
 
   # Every script calls the one shell command and returns the helper's JSON
@@ -52,17 +59,53 @@ let
     icon = "mdi:television";
   };
   select = options: { select.options = options; };
+  # Free text only as base64 of JSON: nothing in it can split into arguments.
+  playArgs = "{{ {'title': title | default(''), 'kind': kind | default(''), 'app': app | default(''), 'season': season | default(none), 'episode': episode | default(none), 'muted': muted | default(false)} | to_json | base64_encode }}";
 
   package = {
     shell_command.tv_control = "${tvControl} {{ action }} {{ arg | default('') }}";
     script = {
-      tv_open_app = script "TV open app" "Open (start) an app on the living-room TV (Fernseher) by name, e.g. Netflix, YouTube, Kodi, Plex, Jellyfin, Prime Video. tv_status lists the installed apps." {
+      tv_open_app = script "TV open app" "Only open an app on the living-room TV (Fernseher) by name, e.g. YouTube, Netflix, Kodi, Plex, Nuvio, SmartTube: exactly the app that was named (YouTube is not SmartTube). It plays nothing: to play or watch something use tv_play. tv_status lists the installed apps." {
         app = {
           description = "The app's name as spoken, e.g. Netflix";
           required = true;
           selector.text = null;
         };
       } (call "open" "{{ app | regex_replace('[^0-9A-Za-z .+-]', '') }}");
+      # parallel: a second call waits at the helper's lock, whose time
+      # counts, not in HA's queue, where it could pass HA's 60 s
+      tv_play = { mode = "parallel"; } // removeAttrs (script "TV play" "Play a film, a series or a YouTube video on the living-room TV (Fernseher): 'play X', 'play something', 'spiel X', 'mach einen Film an'. Works out the stream itself and switches the screen on. Without title it starts something popular: do not ask which. Takes 10-45 s; call it once. The result says playing true or false, what was started (title, year) and, if not playing, what the TV shows instead: tell exactly that." {
+        title = {
+          description = "The title as spoken, or what to search on YouTube. Leave out for 'something'";
+          selector.text = null;
+        };
+        kind = {
+          description = "film, series or video (YouTube). Always say series for a series";
+          selector = select [ "film" "series" "video" ];
+        };
+        app = {
+          description = "Only if an app was named; default Nuvio for film and series, SmartTube for video";
+          selector = select [ "Nuvio" "SmartTube" "Jellyfin" ];
+        };
+        season = {
+          description = "Season, only if named (series)";
+          selector.number = {
+            min = 1;
+            max = 99;
+          };
+        };
+        episode = {
+          description = "Episode, only if named (series)";
+          selector.number = {
+            min = 1;
+            max = 999;
+          };
+        };
+        muted = {
+          description = "true if the sound should be off";
+          selector.boolean = null;
+        };
+      } (call "play" playArgs)) [ "mode" ];
       tv_close_app = script "TV close app" "Close (force-stop) an app on the living-room TV and go to the home screen. Without app: the app in the foreground." {
         app = {
           description = "The app to close; empty = the one on screen";
@@ -121,6 +164,7 @@ let
         inherit aliases;
       }) {
         tv_open_app = [ "Fernseher App öffnen" "App auf dem Fernseher starten" "open app on the TV" ];
+        tv_play = [ "etwas auf dem Fernseher abspielen" "Film abspielen" "play something on the TV" ];
         tv_close_app = [ "Fernseher App schließen" "App auf dem Fernseher beenden" "close app on the TV" ];
         tv_switch_input = [ "Fernseher Eingang" "Fernseher Quelle" "TV source" "TV input" ];
         tv_press_key = [ "Fernbedienung" "Fernseher Taste" "TV remote" ];

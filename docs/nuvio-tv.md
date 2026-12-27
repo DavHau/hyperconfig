@@ -236,3 +236,28 @@ without root), so there is no silent pre-seeding.
 - Local torrent: `curl -s https://tv.davhau.com/<code>/local/stream/movie/tt0209144.json | jq '.streams[] | [.name, .infoHash, .fileIdx]'`
   lists the same releases as `/<code>/stream/...` (minus dubs); on the TV,
   a `Local torrent` entry plays after the P2P consent.
+
+## Started by voice (tv_play)
+
+`modules/nixos/tv-remote/tv_play.py` (HA script `tv_play`) opens Nuvio's
+stream list of a title with the launcher intent (`nuvio://auth` plus
+`launchMode stream`, `contentId`, `contentType`, `videoId`) or a series'
+page (`nuvio://series/<imdb id>`, whose Play button is the next episode),
+reads the cards with `uiautomator dump` and presses the first fitting one
+of the add-ons in `hyper.tvRemote.nuvioSources`: what Webtor marks as
+already on som (`Vault`, `⚡`) before the rest. A dead stream moves on to
+the next one, without a named title to the next title, for 48 s in all.
+OK is pressed only on a card the screen showed focused just before.
+Playing means: MediaSession PLAYING and a started audio player of the
+app's uid, twice in a row.
+
+Measured on the TV (2026-12-28, request to proven playback): 11-29 s when
+som knows the torrent. A torrent it has never seen often needs longer than
+Webtor's 10 s resolve limit (404, "Source error"); the answer then says
+that nothing plays, and the same request usually works a minute later.
+Keep Nuvio's stream auto-play and "Reuse last link" off (the defaults):
+with them Nuvio picks the stream itself and `nuvioSources` does not apply.
+A film and a series of exactly the same name: without `kind` the higher
+search hit wins, the film on a tie (Westworld is the 1973 film).
+After a Nuvio update check one `tv_play`: the intent extras and the card
+layout are the app's internals.

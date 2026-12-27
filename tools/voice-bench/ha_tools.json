@@ -707,7 +707,7 @@
    "openWorldHint": true,
    "readOnlyHint": false
   },
-  "description": "Open (start) an app on the living-room TV (Fernseher) by name, e.g. Netflix, YouTube, Kodi, Plex, Jellyfin, Prime Video. tv_status lists the installed apps.. Aliases: ['App auf dem Fernseher starten', 'Fernseher App öffnen', 'TV open app', 'open app on the TV']",
+  "description": "Only open an app on the living-room TV (Fernseher) by name, e.g. YouTube, Netflix, Kodi, Plex, Nuvio, SmartTube: exactly the app that was named (YouTube is not SmartTube). It plays nothing: to play or watch something use tv_play. tv_status lists the installed apps.. Aliases: ['App auf dem Fernseher starten', 'Fernseher App öffnen', 'TV open app', 'open app on the TV']",
   "inputSchema": {
    "properties": {
     "app": {
@@ -722,6 +722,60 @@
   },
   "name": "script__tv_open_app",
   "title": "TV open app"
+ },
+ {
+  "annotations": {
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": false
+  },
+  "description": "Play a film, a series or a YouTube video on the living-room TV (Fernseher): 'play X', 'play something', 'spiel X', 'mach einen Film an'. Works out the stream itself and switches the screen on. Without title it starts something popular: do not ask which. Takes 10-45 s; call it once. The result says playing true or false, what was started (title, year) and, if not playing, what the TV shows instead: tell exactly that.. Aliases: ['Film abspielen', 'TV play', 'etwas auf dem Fernseher abspielen', 'play something on the TV']",
+  "inputSchema": {
+   "properties": {
+    "title": {
+     "type": "string",
+     "description": "The title as spoken, or what to search on YouTube. Leave out for 'something'"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "film",
+      "series",
+      "video"
+     ],
+     "description": "film, series or video (YouTube). Always say series for a series"
+    },
+    "app": {
+     "type": "string",
+     "enum": [
+      "Nuvio",
+      "SmartTube",
+      "Jellyfin"
+     ],
+     "description": "Only if an app was named; default Nuvio for film and series, SmartTube for video"
+    },
+    "season": {
+     "type": "number",
+     "minimum": 1.0,
+     "maximum": 99.0,
+     "description": "Season, only if named (series)"
+    },
+    "episode": {
+     "type": "number",
+     "minimum": 1.0,
+     "maximum": 999.0,
+     "description": "Episode, only if named (series)"
+    },
+    "muted": {
+     "type": "boolean",
+     "description": "true if the sound should be off"
+    }
+   },
+   "type": "object"
+  },
+  "name": "script__tv_play",
+  "title": "TV play"
  },
  {
   "annotations": {

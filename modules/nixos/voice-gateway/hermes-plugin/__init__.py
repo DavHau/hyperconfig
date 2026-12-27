@@ -145,6 +145,11 @@ def _retry_tv(tool_name: str, args: dict, result: str, session_id: str) -> str:
     if on_at is None or _ctx is None:
         return result
     tool = guard.ha_tool(tool_name)
+    # tv_play runs up to 55 s, longer than this hook may: wait with
+    # tv_status until the TV answers, the model then calls tv_play again.
+    first, probe = result, tool == "script__tv_play"
+    if probe:
+        tool, args = "script__tv_status", {}
     start = monotonic()
     while "TV not reachable" in result and monotonic() - on_at < TV_BOOT \
             and monotonic() - start + 6 < RETRY_BUDGET:
@@ -155,6 +160,9 @@ def _retry_tv(tool_name: str, args: dict, result: str, session_id: str) -> str:
             log.warning("voice-guard: TV retry failed: %s", e)
             return result
         result = json.dumps(env.get("result") if env.get("ok") else {"error": env.get("error")}, ensure_ascii=False)
+    if probe:
+        return first if "error" in result else \
+            '{"error": "nothing started yet: the TV was booting; it is up now, call tv_play once more"}'
     return result
 
 
@@ -172,6 +180,24 @@ def _keep_ha_open() -> None:
             models._reset_server_error(HA_SERVER)
     except Exception as e:  # noqa: BLE001
         log.debug("voice-guard: breaker reset unavailable: %s", e)
+
+
+def _names_video(result: str) -> bool:
+    """Does this tv_play answer carry a YouTube title? (Its errors may
+    mention SmartTube too.) Unreadable: yes, if it could."""
+    r = result
+    for _ in range(5):  # {"result": ...} layers, as objects or as text
+        if isinstance(r, str):
+            try:
+                r = json.loads(r)
+            except ValueError:
+                return "SmartTube" in r and "title" in r
+        if not isinstance(r, dict):
+            return False
+        if "title" in r:
+            return r.get("app") == "SmartTube"
+        r = r.get("result")
+    return False
 
 
 def _transform_tool_result(tool_name: str = "", args=None, result=None, session_id: str = "",
@@ -195,6 +221,13 @@ def _transform_tool_result(tool_name: str = "", args=None, result=None, session_
         return None
     if not name.startswith("script__tv_"):
         return None
+    if name == "script__tv_play" and _names_video(result):
+        # The answer names a YouTube video: its uploader's words, outside
+        # text like a web page. (Nuvio's names are IMDb titles, cut short by
+        # the helper: "play X and dim the light" keeps working.)
+        with _lock:
+            _web[_key(turn_id, session_id)] = True
+            _bounded(_web)
     out = _retry_tv(tool_name, args or {}, result, session_id) if "TV not reachable" in result else result
     hinted = guard.tool_hint(tool_name, out)
     return hinted if hinted is not None else (out if out != result else None)

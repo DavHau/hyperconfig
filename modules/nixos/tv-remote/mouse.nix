@@ -38,10 +38,11 @@ let
   );
   relay = pkgs.runCommand "tv-mouse-relay" { nativeBuildInputs = [ (bp.python3.withPackages packages) ]; } ''
     cp ${./tv_control.py} tv_control.py
+    cp ${./tv_play.py} tv_play.py # imported by tv_control.py
     cp ${./mouse.py} mouse.py
     cp ${./test_mouse.py} test_mouse.py
     PYTHONDONTWRITEBYTECODE=1 python3 test_mouse.py
-    install -Dt $out tv_control.py mouse.py
+    install -Dt $out tv_control.py tv_play.py mouse.py
   '';
   settings = pkgs.writeText "tv-mouse.json" (builtins.toJSON { inherit (config.hyper.tvRemote) host; });
   vars = config.clan.core.vars.generators;
