@@ -216,6 +216,12 @@ in
         if [ "$(zfs get -H -p -o value quota "$ds")" != "$(numfmt --from=iec ${lib.escapeShellArg cfg.quota})" ]; then
           zfs set quota=${lib.escapeShellArg cfg.quota} "$ds"
         fi
+        # postgres reads 8K pages at random: with ZFS' default 128K records
+        # each miss reads (and caches) up to 16 times that. Counts for files
+        # written from now on; existing ones keep their records.
+        if [ "$(zfs get -H -p -o value recordsize "$ds")" != 16384 ]; then
+          zfs set recordsize=16K "$ds"
+        fi
         if [ "$(zfs get -H -o value mounted "$ds")" != yes ]; then
           zfs mount "$ds"
         fi
