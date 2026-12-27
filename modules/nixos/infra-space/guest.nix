@@ -215,14 +215,16 @@ let
     '';
   };
 
-  # The host's GC roots for this guest's builds (./gcroots.nix): the
-  # guest's own result links are no roots there. Sends `<machine> <drv>`
-  # to the host's root-owned socket, prints its answer, fails unless it
-  # rooted.
+  # The host's GC roots for this guest's builds (./gcroots.nix). A machine:
+  # sends `<machine> <drv>` to the host's root-owned socket, prints its
+  # answer, fails unless it rooted. pin/unpin/list: the guest's own links,
+  # which the host honours by itself (../guest-gcroots); `pin` makes one
+  # that lasts and waits until the host has it.
   gcroot = pkgs.writeShellApplication {
     name = "infra-space-gcroot";
     runtimeInputs = [
       pkgs.coreutils
+      pkgs.jq
       pkgs.socat
       slotNix
     ];
@@ -230,8 +232,53 @@ let
       usage() {
         echo "usage: infra-space-gcroot <machine> [<drv> | <built system or result link>]" >&2
         echo "  without a path: the toplevel of .#nixosConfigurations.<machine> of the flake here" >&2
+        echo "       infra-space-gcroot pin <name> <store path | result link>   keep it for 90 days (again: anew)" >&2
+        echo "       infra-space-gcroot unpin <name>" >&2
+        echo "       infra-space-gcroot list                                    what the host keeps of our links" >&2
         exit 2
       }
+      links=$(dirname ${gcrootSocket})/links.json
+      pins=${home}/gcroots
+      pin_name() {
+        [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "infra-space-gcroot: not a pin name: $1" >&2; exit 2; }
+      }
+      case "''${1:-}" in
+        pin)
+          [ $# = 3 ] || usage
+          pin_name "$2"
+          store=$(readlink -f -- "$3")
+          store=$(cut -d/ -f1-4 <<<"$store")
+          mkdir -p "$pins"
+          since=$(date +%s)
+          nix-store --realise "$store" --add-root "$pins/$2" >/dev/null
+          end=$((SECONDS + 60))
+          status=
+          while [ $SECONDS -lt $end ]; do
+            # registered before `since` = the host has not seen this one yet
+            status=$(jq -r --arg p "$pins/$2" --arg s "$store" --argjson t "$since" \
+              '.[] | select(.path == $p and .store == $s and .registered >= $t - 2) | .status' "$links" 2>/dev/null) || status=
+            [ -z "$status" ] || break
+            sleep 0.5
+          done
+          echo "$pins/$2 -> $store: ''${status:-the host has not taken it up within 60 s}"
+          [ "$status" = kept ]
+          exit
+          ;;
+        unpin)
+          [ $# = 2 ] || usage
+          pin_name "$2"
+          [ -L "$pins/$2" ] || { echo "infra-space-gcroot: no pin $2" >&2; exit 1; }
+          rm "$pins/$2"
+          echo "released $2 (the host drops it before its next GC)"
+          exit
+          ;;
+        list)
+          [ $# = 1 ] || usage
+          jq -r '.[] | [.kind, .status, (if .daysLeft then "\(.daysLeft | floor) d left" else "while active" end),
+            "\((.bytes // 0) / 1048576 | floor) MiB", "\(.path) -> \(.store)"] | @tsv' "$links"
+          exit
+          ;;
+      esac
       [ $# = 1 ] || [ $# = 2 ] || usage
       machine=$1
       if [ $# = 1 ]; then

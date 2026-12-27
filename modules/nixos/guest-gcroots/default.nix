@@ -1,0 +1,297 @@
+/*
+  GC roots that containers register with this host's nix-daemon (imported
+  by ../fast-nix-gc, so every machine has it; idle without containers).
+
+  The problem: a container builds through this host's daemon, and the daemon
+  registers its `nix build -o` links, `nix-store --add-root` links and
+  profiles as indirect roots, gcroots/auto/<hash> -> the path as the guest
+  names it (/home/infra/result). That path does not exist here, so every GC
+  took the root for dangling, dropped it and deleted what it held.
+
+  The fix: guest-gcroots.service looks each such path up in every
+  container's tree on disk and keeps a root of its own for what the link
+  names, /nix/var/nix/gcroots/guest-links/<container>/<hash> -> store path.
+  So ordinary out-links and profiles just work, in every container. It runs
+  when gcroots/auto changes (the path unit) and before both GCs of
+  ../fast-nix-gc; removing the link in the guest releases
+  the path at the next run.
+
+  How long, and how much:
+    - a link counts for `linkDays` from its registration, as on the host
+      (../fast-nix-gc, --delete-older-than); registering it again (the same
+      `nix build -o`) starts anew
+    - a pin, a link in any directory called `gcroots` (~/gcroots/<name>),
+      for `pinDays`
+    - the active generation of a profile for as long as it is active
+    - per container `maxLinks` links and `maxClosure` bytes, for all of them
+      `maxTotalClosure`, counted beyond the running system and with what the
+      GC keeps along (derivers): pins first, then profiles, then the newest
+      links; the smallest user first, so that one container can't take the
+      others' share
+    - with less than `tightFree` free, plain links count for one day only
+  `guest-gcroots list` on the host shows every link and why one is not kept,
+  `guest-gcroots forget <container> <path>|--all` drops it until the guest
+  registers it again. A container with a `statusFile` sees its own list.
+
+  In doubt a link stays: a container's directory that is missing, empty or
+  no longer the mount it was (its dataset not mounted) releases nothing, nor
+  does a container taken out of the configuration, until the days are over;
+  a clock that jumps ages nothing that is known by more than a day; trouble with one
+  container leaves the others alone; roots without a record (state.json
+  lost) stay for another `linkDays`.
+
+  Security: the guest writes everything in its tree, root there included,
+  so host root takes nothing from it but the name of a store path
+  (./guest-gcroots.py, read_link): openat2 resolves the path below the
+  container's directory in one step, through no symlink, magic link or other
+  mount; O_PATH opens no file; the link's text must match a store path, and
+  nix's database must have it. The links here are ours, named by a hash. A
+  guest can only root what is valid in the store already, within its limits.
+  One container can register a path that another one has: that keeps the
+  other's own link, as one of its newest, within the other's limits, before
+  its older plain links but never before its pins and profiles. (The guest's
+  root could always root without a limit in its own gcroots directory,
+  below; these limits are for what happens by itself.)
+
+  Not covered: links below a symlinked directory (`refused` in the list), in
+  a guest's /tmp, /etc, /run or
+  another system directory (SYSTEM_DIRS; so not profiles below the guest's
+  /nix/var), a link in a flood of 100000 newer registrations, and a link to an old path made in the seconds between the
+  run before a GC and that GC's own scan by a client that is gone by then (a
+  connected one holds a temporary root).
+
+  Why not something else: symlinks from the guests' paths to their trees
+  here would have host root follow whatever a guest puts there, without a
+  limit, and two containers' /home/agent collide. Binding each home at the
+  same path on both sides does too. The guests' own gcroots directory
+  (per-container/<name>) belongs to the guest's root, has no limit and no
+  expiry, and no tool writes there. ../infra-space/gcroots.nix stays for the
+  machines' systems (previous one, build closure).
+*/
+{
+  config,
+  options,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.hyper.guestGcroots;
+  gib = 1024 * 1024 * 1024;
+  stateDir = "/var/lib/guest-gcroots";
+  rootsDir = "/nix/var/nix/gcroots/guest-links";
+  autoDir = "/nix/var/nix/gcroots/auto";
+  # as nixpkgs' nixos-containers.nix names it
+  containersDir = "/var/lib/${
+    lib.optionalString (lib.versionAtLeast config.system.stateVersion "22.05") "nixos-"
+  }containers";
+
+  # "--bind=<host>[:<guest>[:<options>]]" -> { host, guest }
+  flagBind =
+    flag:
+    let
+      m = builtins.match "--bind=(/[^:]*)(:(/[^:]*)(:.*)?)?" flag;
+      guest = lib.elemAt m 2;
+    in
+    lib.optional (m != null) {
+      host = lib.elemAt m 0;
+      guest = if guest == null then lib.elemAt m 0 else guest;
+    };
+  # Slots with scratch datasets get those binds at start, not in their config
+  # (hyperhermes' container-slots-storage).
+  slotStorage = config.services.container-slots.storage;
+  slotScratch =
+    name:
+    let
+      slot = config.services.container-slots.slots.${name} or null;
+    in
+    lib.optionals (options.services ? container-slots && slotStorage.enable && slot != null && slot.storage.enable) (
+      map (guest: {
+        host = "${slotStorage.scratchDir}/${name}/${lib.removePrefix "-" (lib.replaceStrings [ "/" ] [ "-" ] guest)}";
+        inherit guest;
+      }) (lib.unique (slotStorage.defaultScratchPaths ++ lib.attrNames slot.storage.scratchPaths))
+    );
+  mountsOf =
+    name: c:
+    [
+      {
+        guest = "/";
+        host = "${containersDir}/${name}";
+      }
+    ]
+    # /tmp here is everyone's; /dev and the store hold no links of a guest
+    ++ lib.filter (m: !lib.any (p: lib.hasPrefix p "${m.host}/") [ "/tmp/" "/dev/" "/nix/" ]) (
+      lib.concatMap flagBind c.extraFlags
+      ++ lib.mapAttrsToList (guest: b: {
+        inherit guest;
+        host = if b.hostPath != null then b.hostPath else guest;
+      }) (lib.filterAttrs (_: b: !b.isReadOnly) c.bindMounts)
+      ++ slotScratch name
+    );
+
+  configFile = pkgs.writeText "guest-gcroots.json" (
+    builtins.toJSON {
+      inherit autoDir rootsDir stateDir;
+      inherit (cfg) linkDays pinDays;
+      tightBytes = cfg.tightFree;
+      # as the GCs read them (nix's defaults)
+      keepDerivations = config.nix.settings.keep-derivations or true;
+      keepOutputs = config.nix.settings.keep-outputs or false;
+      default = {
+        maxBytes = cfg.maxClosure;
+        inherit (cfg) maxLinks;
+      };
+      maxTotalBytes = cfg.maxTotalClosure;
+      containers = lib.mapAttrs (
+        name: c:
+        let
+          own = cfg.containers.${name} or { };
+        in
+        {
+          mounts = mountsOf name c;
+          maxBytes = own.maxClosure or cfg.maxClosure;
+          inherit (cfg) maxLinks;
+          statusFile = own.statusFile or null;
+        }
+      ) config.containers;
+    }
+  );
+  tool = pkgs.writeShellApplication {
+    name = "guest-gcroots";
+    runtimeInputs = [ config.nix.package ];
+    text = ''
+      export GUEST_GCROOTS_CONFIG=${configFile}
+      exec ${pkgs.python3}/bin/python3 -I ${./guest-gcroots.py} "$@"
+    '';
+  };
+in
+{
+  options.hyper.guestGcroots = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = config.containers != { };
+      defaultText = lib.literalMD "whether this host has containers";
+      description = "Honour the GC roots containers register with this host's nix-daemon.";
+    };
+    linkDays = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 7;
+      description = "Days a container's out-link counts from its registration.";
+    };
+    pinDays = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 90;
+      description = "Days a link in a directory called `gcroots` counts from its registration.";
+    };
+    maxLinks = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 500;
+      description = "Links kept per container.";
+    };
+    maxClosure = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 10 * gib;
+      description = "Bytes (NAR size, beyond this host's system) one container's links may keep.";
+    };
+    maxTotalClosure = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 40 * gib;
+      description = "Bytes all containers' links together may keep.";
+    };
+    tightFree = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "Bytes free in the store below which plain links count for one day only (../fast-nix-gc: half its `freeBelow`).";
+    };
+    containers = lib.mkOption {
+      default = { };
+      description = "Per container, where it differs from the above.";
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            maxClosure = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = cfg.maxClosure;
+              defaultText = lib.literalExpression "hyper.guestGcroots.maxClosure";
+              description = "This container's share.";
+            };
+            statusFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Existing file (tmpfiles) in a directory only root writes, bound read-only into the container: its links as JSON.";
+            };
+          };
+        }
+      );
+    };
+  };
+
+  config = lib.mkMerge [
+  # the last container gone: nothing would let go of its roots
+  (lib.mkIf (!cfg.enable) { systemd.tmpfiles.rules = [ "R ${rootsDir} - - - -" ]; })
+  (lib.mkIf cfg.enable {
+    environment.systemPackages = [ tool ];
+
+    systemd.tmpfiles.rules = [
+      "d ${rootsDir} 0755 root root -"
+      "d ${autoDir} 0755 root root -"
+    ];
+
+    systemd.paths.guest-gcroots = {
+      description = "A GC root was registered with the nix-daemon";
+      wantedBy = [ "paths.target" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      pathConfig = {
+        PathChanged = autoDir;
+        # a busy guest must not leave the unit failed
+        TriggerLimitIntervalSec = 0;
+      };
+    };
+    systemd.services.guest-gcroots = {
+      description = "Keep what the containers' GC roots name";
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe tool} sync";
+        StateDirectory = "guest-gcroots";
+        StateDirectoryMode = "0700";
+        # both GCs wait for it, 2 min at most
+        TimeoutStartSec = "5min";
+        Nice = 10;
+        CPUWeight = 20;
+        # a guest registering roots in a loop keeps one core busy at most
+        CPUQuota = "100%";
+        MemoryMax = "1G";
+        ProtectSystem = "strict";
+        ReadWritePaths = [
+          rootsDir
+        ]
+        ++ lib.unique (
+          lib.concatMap (c: lib.optional (c.statusFile != null) "-${dirOf c.statusFile}") (lib.attrValues cfg.containers)
+        );
+        # (a container bound to a directory in there would need it off)
+        ProtectHome = true;
+        ProtectProc = "invisible";
+        ProtectHostname = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        NoNewPrivileges = true;
+        # into the guests' 0700 directories, to read
+        CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        RestrictNamespaces = true;
+        # no RestrictSUIDSGID: it blocks openat2 as a whole
+        LockPersonality = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" ];
+      };
+    };
+  })
+  ];
+}

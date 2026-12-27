@@ -133,7 +133,8 @@ fi
 say "free $avail < $below: collecting until $target is free (keeping the last $keep_recent)"
 out=$dir/last-run.log
 set +e
-fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum 2>&1 | tee "$out"
+# WITH_GUEST_ROOTS (./default.nix): empty without containers
+${WITH_GUEST_ROOTS:+"$WITH_GUEST_ROOTS"} fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum 2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 set -e
 # "<n> store paths deleted, 1.23 GiB freed" (fast-nix-gc's format_size)

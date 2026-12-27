@@ -52,6 +52,17 @@ let
   runDir = "/run/fast-nix-gc";
   lockFile = "${runDir}/lock";
   gib = 1024 * 1024 * 1024;
+  guestRoots = config.hyper.guestGcroots.enable;
+  # The containers' roots (../guest-gcroots) brought up to date, then the
+  # command. Twice: the first start may join a run that read the links before
+  # now. A failure leaves the roots as they were and does not stop the GC.
+  refreshGuestRoots = pkgs.writeShellScript "with-guest-gcroots" ''
+    for _ in 1 2; do
+      ${pkgs.coreutils}/bin/timeout 60 ${config.systemd.package}/bin/systemctl start guest-gcroots.service ||
+        echo "guest-gcroots.service failed or takes long, collecting anyway" >&2
+    done
+    exec "$@"
+  '';
   pressure = pkgs.writeShellApplication {
     name = "fast-nix-gc-pressure";
     runtimeInputs = [
@@ -67,7 +78,11 @@ let
   };
 in
 {
-  imports = [ inputs.fast-nix-gc.nixosModules.default ];
+  imports = [
+    inputs.fast-nix-gc.nixosModules.default
+    # what containers build through this host's daemon
+    ../guest-gcroots
+  ];
 
   options.hyper.fastNixGc = {
     freeBelow = lib.mkOption {
@@ -142,6 +157,7 @@ in
               "${pkgs.util-linux}/bin/flock"
               lockFile
             ]
+            ++ lib.optional guestRoots refreshGuestRoots
             ++ config.services.fast-nix-gc.argv
           )
         );
@@ -159,6 +175,8 @@ in
         # 914cded3's state file (other format), never read
         "r /var/lib/fast-nix-gc-pressure/last"
       ];
+
+      hyper.guestGcroots.tightFree = lib.mkIf (cfg.freeBelow != null) (lib.mkDefault (cfg.freeBelow / 2));
 
       # One collector: nix-collect-garbage would race fast-nix-gc on the same
       # store.
@@ -192,6 +210,7 @@ in
         description = "Collect store garbage when free space runs low";
         # a switch never restarts a running GC
         restartIfChanged = false;
+        environment.WITH_GUEST_ROOTS = lib.optionalString guestRoots refreshGuestRoots;
         serviceConfig = {
           Type = "oneshot";
           StateDirectory = "fast-nix-gc-pressure";

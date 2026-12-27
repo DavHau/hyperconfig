@@ -55,6 +55,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.firmwareOnly: modules/nixos/firmware-only.nix
 - hyper.fleetDeployGuard: modules/nixos/fleet-deploy-guard/default.nix
 - hyper.geninfSpace.ciToken: modules/nixos/spaces/geninf-space.nix
+- hyper.guestGcroots: modules/nixos/guest-gcroots/default.nix
 - hyper.headwindMdm: modules/nixos/headwind-mdm/default.nix, modules/nixos/headwind-mdm/server.nix
 - hyper.headwindMdm.agent.package: modules/nixos/headwind-mdm/agent-sign.nix
 - hyper.hermesForges: modules/nixos/hermes-agent-forges.nix

@@ -3,15 +3,16 @@
   (a host module, imported by ./default.nix; the guest's client is
   `infra-space-gcroot`, ./guest.nix).
 
-  The problem: the guest builds through this host's nix-daemon, and the
-  daemon registers the guest's `nix build` result links as indirect roots
-  in gcroots/auto under the guest's paths (/home/infra/..., /var/lib/...),
-  which do not exist here. Nix's GC and fast-nix-gc (../fast-nix-gc)
-  take those for dangling and delete them: nothing the guest built was
-  protected beyond fast-nix-gc's --keep-recent day. A cross build of cm-pi
-  (~6 h from source) was lost every night.
+  Two kinds. Ordinary links the guest makes (`nix build -o`, `nix-store
+  --add-root`, profiles) are honoured by ../guest-gcroots, for every
+  container of this host, with a limit and an expiry; here only this
+  guest's share and its view of them (`infra-space-gcroot list`, status
+  file links.json next to the socket below). The machines' systems, which
+  such links would keep for a week and without their build closure, get
+  what follows: a cross build of cm-pi (~6 h from source) must outlast the
+  week until its next bump, build-only paths included.
 
-  The fix: a narrow root-owned interface. The guest connects to
+  How: a narrow root-owned interface. The guest connects to
   /run/infra-space-gcroots/socket (its directory bound into the guest
   read-only; the socket is 0660 root:infra-space-gcroot, a host group
   with the guest's infra gid and no members)
@@ -32,20 +33,17 @@
   request takes nix's gc.lock shared (as nix does while adding temp roots),
   so no collection runs between the validity check and the links.
 
-  Why this and not the alternatives: making the guest's root paths
-  resolvable here (symlinks from this host's /home/infra and /var/lib/hermes
-  into the container's tree) would root whatever any guest process links
-  anywhere, with no bound, through host paths a guest user controls, and
-  fast-nix-gc deliberately resolves only one hop; a host timer evaluating
-  main itself would need a checkout, an eval of every machine (~6 GiB per
-  full eval) and would root main before anything is built. Here the guest
-  names a built derivation whose name looks like a known machine's system
-  (the name is all that is checked): at most current+previous per machine
-  and one build closure, of whatever size it built. The worst it can do is
-  replace a machine's roots, which `infra` (root on every fleet machine)
-  could anyway. A flood of connections is bounded by MaxConnections (the
-  socket's trigger limit is off, so it can't leave the socket failed). No global keep-outputs/keep-derivations: that would keep
-  the build closure of every root on this host, tenants' included.
+  Why this and not the alternatives: a host timer evaluating main itself
+  would need a checkout, an eval of every machine (~6 GiB per full eval) and
+  would root main before anything is built. Here the guest names a built
+  derivation whose name looks like a known machine's system (the name is all
+  that is checked): at most current+previous per machine and one build
+  closure, of whatever size it built. The worst it can do is replace a
+  machine's roots, which `infra` (root on every fleet machine) could anyway.
+  A flood of connections is bounded by MaxConnections (the socket's trigger
+  limit is off, so it can't leave the socket failed). No global
+  keep-outputs/keep-derivations: that would keep the build closure of every
+  root on this host, tenants' included.
 
   Disk: per machine its runtime closure twice at most (mostly shared with
   this host's own system), plus cm-pi's build closure, ~64 GiB (14k paths,
@@ -153,6 +151,8 @@ let
   '';
 in
 {
+  imports = [ ../guest-gcroots ];
+
   options.hyper.infraSpace.gcRoots = {
     machines = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[a-z0-9][a-z0-9-]{0,62}");
@@ -185,9 +185,17 @@ in
       }
     ];
 
+    # the guest's ordinary links (../guest-gcroots): firmware and Android
+    # toolchains, more than another container needs
+    hyper.guestGcroots.containers.infra-space = {
+      maxClosure = 20 * 1024 * 1024 * 1024;
+      statusFile = "${socketDir}/links.json";
+    };
+
     systemd.tmpfiles.rules = [
       "d ${rootsDir} 0755 root root -"
       "d ${socketDir} 0755 root root -"
+      "f ${socketDir}/links.json 0640 root ${socketGroup} -"
       # the handler's lock against a collection (nix creates it on first
       # use; the handler's sandbox cannot)
       "f /nix/var/nix/gc.lock 0600 root root -"

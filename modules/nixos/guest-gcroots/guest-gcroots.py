@@ -1,0 +1,621 @@
+"""guest-gcroots: honour the GC roots that containers register with this host's nix-daemon.
+
+  guest-gcroots sync                       (guest-gcroots.service)
+  guest-gcroots list [CONTAINER]
+  guest-gcroots forget CONTAINER PATH|--all
+
+What it does and why: ./default.nix. Everything below a container's directories is written by an
+untrusted guest: it is only ever reached through read_link(), which follows no link, and the only
+thing taken from it is the name of a store path.
+"""
+
+import ctypes
+import errno
+import fcntl
+import hashlib
+import heapq
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import traceback
+
+# exactly a store path, as nix's own root links have it
+STORE_PATH = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[0-9A-Za-z+._?=-]{1,211}")
+GENERATION = re.compile(r"(.+)-[0-9]+-link", re.S)
+DAY = 86400
+ORDER = {"pin": 0, "profile": 1, "link": 2}
+# what one container may cost per run: database rows read, refused links shown
+MAX_ROWS, SMALL_ROWS = 2_000_000, 30_000  # Budget, about 1 s per million
+MAX_REFUSED = 50
+# and what all registrations together may: entries and seconds (twice: to read, to look up)
+MAX_ENTRIES, MAX_PATH, MAX_SECONDS = 100_000, 1024, 20
+# Not a guest's build links: its system's own (/etc/static is that whole system), rooted by its
+# profile already. Another container could register them to use up this one's share.
+SYSTEM_DIRS = ("/nix/", "/etc/", "/bin/", "/lib/", "/lib64/", "/sbin/", "/usr/", "/run/", "/dev/", "/proc/", "/sys/")
+
+SYS_OPENAT2 = 437  # the same number on every architecture
+RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 1, 2, 4, 8
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+class Refused(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    """The container's directory is not there now (dataset not mounted, never started)."""
+
+
+def read_link(dirfd, rel):
+    """The target of the symlink `rel` below dirfd; None if there is no such symlink.
+
+    The kernel resolves it in one step: no symlink on the way, not above dirfd, not into another
+    mount. O_PATH opens nothing (no FIFO or device), and the link is read through the descriptor,
+    so a guest swapping files meanwhile changes nothing but the name we get.
+    """
+    how = OpenHow(
+        os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0,
+        RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    )
+    fd = libc.syscall(SYS_OPENAT2, dirfd, os.fsencode(rel), ctypes.byref(how), ctypes.sizeof(how))
+    if fd < 0:
+        e = ctypes.get_errno()
+        if e in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            return None
+        if e in (errno.ELOOP, errno.EXDEV):
+            raise Refused("below a symlink or another mount")
+        if e in (errno.ENOSYS, errno.EINVAL, errno.E2BIG, errno.EPERM):
+            sys.exit(f"openat2: {os.strerror(e)} (a seccomp filter?); the links stay as they were")
+        raise OSError(e, os.strerror(e), rel)
+    try:
+        if not stat.S_ISLNK(os.fstat(fd).st_mode):
+            return None
+        return os.readlink("", dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+class Container:
+    def __init__(self, name, conf, mounted):
+        self.name, self.conf = name, conf
+        # longest guest prefix first, as mounts cover each other
+        self.mounts = sorted(conf["mounts"], key=lambda m: -len(m["guest"]))
+        self.mounted = mounted  # {host directory: when it was last a mount point}
+        self.fds = {}
+
+    def locate(self, path):
+        for m in self.mounts:
+            prefix = m["guest"].rstrip("/") + "/"
+            if path.startswith(prefix) and len(path) > len(prefix):
+                return m["host"], path[len(prefix):]
+        return None, None
+
+    def open(self, host):
+        """None if the directory is missing, empty, or was a mount point within the last week and
+        is none now: a dataset that isn't mounted says nothing about the links in it."""
+        try:
+            fd = os.open(host, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except (FileNotFoundError, NotADirectoryError):
+            print(f"{self.name}: no directory {host}, its links stay as they are", file=sys.stderr)
+            return None
+        try:
+            usable = self.usable(host, fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        if not usable:
+            print(f"{self.name}: {host} is empty or not mounted, its links stay as they are", file=sys.stderr)
+            os.close(fd)
+            return None
+        return fd
+
+    def usable(self, host, fd):
+        now = time.time()
+        if os.fstat(fd).st_dev != os.stat(os.path.dirname(host)).st_dev:
+            self.mounted[host] = now
+            return True
+        with os.scandir(fd) as entries:  # one entry at most: the guest decides how many there are
+            empty = next(entries, None) is None
+        return not empty and abs(now - self.mounted.get(host, 0)) >= 7 * DAY
+
+    def read(self, path):
+        if not self.mounts:
+            raise Unavailable("not in this host's configuration")
+        host, rel = self.locate(path)
+        if host is None:
+            return None
+        if host not in self.fds:
+            try:
+                self.fds[host] = self.open(host)
+            except OSError as e:
+                print(f"{self.name}: {host}: {e.strerror}", file=sys.stderr)
+                self.fds[host] = None
+        if self.fds[host] is None:
+            raise Unavailable(host)
+        return read_link(self.fds[host], rel)
+
+    def close(self):
+        for fd in self.fds.values():
+            if fd is not None:
+                os.close(fd)
+
+    def kind(self, path):
+        """pin: in a directory called gcroots; profile: the active generation of one; else link."""
+        directory, base = os.path.split(path)
+        if os.path.basename(directory) == "gcroots":
+            return "pin"
+        m = GENERATION.fullmatch(base)
+        if m:
+            try:
+                if self.read(os.path.join(directory, m[1])) in (base, path):
+                    return "profile"
+            except Refused:
+                pass
+        return "link"
+
+
+class TooBig(Exception):
+    pass
+
+
+class TooManyRows(Exception):
+    pass
+
+
+class Store:
+    """Nix's database, read-only. Not the nix commands: those fail as a whole for one odd path."""
+
+    def __init__(self, conf):
+        self.edges = ["select v.id, v.narSize from Refs r join ValidPaths v on v.id = r.reference where r.referrer = ?"]
+        # What else a live path keeps, as the GC has it (keep-outputs, off everywhere here, without
+        # the outputs only a BuildTraceV3 or deriver column names).
+        if conf["keepDerivations"]:
+            self.edges.append("select d.id, d.narSize from ValidPaths v join ValidPaths d on d.path = v.deriver where v.id = ?")
+        if conf["keepOutputs"]:
+            self.edges.append("select o.id, o.narSize from DerivationOutputs x join ValidPaths o on o.path = x.path where x.drv = ?")
+        try:
+            self.connect()
+        except sqlite3.OperationalError:
+            # A GC removed the WAL files, which a reader can't create; the daemon does.
+            subprocess.run(["nix-store", "--check-validity", os.path.realpath("/run/current-system")],
+                           env={**os.environ, "NIX_REMOTE": "daemon"}, timeout=60)
+            self.connect()
+
+    def connect(self):
+        self.db = sqlite3.connect("file:/nix/var/nix/db/db.sqlite?mode=ro", uri=True, timeout=60)
+        self.db.execute("select 1 from ValidPaths limit 1").fetchone()
+
+    def find(self, path):
+        return self.db.execute("select id, narSize from ValidPaths where path = ?", (path,)).fetchone()
+
+    def closure(self, node, without, limit, budget=None):
+        """({ids}, bytes) of what keeping `node` keeps beyond `without`; TooBig past the limit,
+        TooManyRows past what the budget allows."""
+        if node[0] in without:
+            return set(), 0
+        cap = budget.cap() if budget else float("inf")
+        seen, todo, size, rows, kept = {node[0]}, [node[0]], node[1] or 0, 0, False
+        try:
+            while todo:
+                if size > limit:
+                    raise TooBig
+                i = todo.pop()
+                for sql in self.edges:
+                    for child, nar in self.db.execute(sql, (i,)):
+                        rows += 1
+                        if rows > cap:
+                            raise TooManyRows
+                        if child not in seen and child not in without:
+                            seen.add(child)
+                            todo.append(child)
+                            size += nar or 0
+            if size > limit:
+                raise TooBig
+            kept = True
+            return seen, size
+        finally:
+            if budget:
+                budget.charge(rows, kept)
+
+
+class Budget:
+    """Database rows one container may cost, in each of sync()'s two loops: at most 2.5 * MAX_ROWS.
+    Refused links have their own share. Once either is used up, a reserve is left for small links,
+    the smaller the less of it is left, so big ones can't push the rest out."""
+
+    def __init__(self):
+        self.kept, self.refused, self.small = MAX_ROWS, MAX_ROWS // 2, MAX_ROWS // 2
+
+    def cap(self):
+        big = min(self.kept, self.refused)
+        return big if big >= SMALL_ROWS else min(SMALL_ROWS, self.small // 16)
+
+    def charge(self, rows, kept):
+        if min(self.kept, self.refused) < SMALL_ROWS:
+            self.small -= rows
+        elif kept:
+            self.kept -= rows
+        else:
+            self.refused -= rows
+
+
+def write_file(path, data):
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def link_name(path):
+    return hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
+
+
+class Roots:
+    def __init__(self, conf):
+        self.conf = conf
+        self.state_file = os.path.join(conf["stateDir"], "state.json")
+        self.lock = open(os.path.join(conf["stateDir"], "lock"), "w")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        # containers: {name: {guest path: record}}, a record being
+        #   registered  mtime of the daemon's entry (changes when registered again)
+        #   age         seconds since, counted from run to run: a clock that jumps ages nothing
+        #   store, kind, status, bytes; forgotten: the `registered` it was forgotten at
+        self.state = {}
+        try:
+            with open(self.state_file) as f:
+                self.state = json.load(f)
+            if not isinstance(self.state, dict) or not isinstance(self.state.get("containers", {}), dict):
+                raise ValueError
+        except FileNotFoundError:
+            self.state["lost"] = 0
+        except ValueError:
+            # Not "no roots": the links it knew count as unknown now and stay a while (unlink()).
+            print("state.json is damaged, starting anew", file=sys.stderr)
+            os.replace(self.state_file, self.state_file + ".damaged")
+            self.state = {}
+            self.state["lost"] = 0
+        self.records = self.state.setdefault("containers", {})
+        self.known = {n: {link_name(p) for p in r} for n, r in self.records.items()}
+
+    def save(self):
+        write_file(self.state_file, json.dumps(self.state, indent=1))
+
+    def conf_of(self, name):
+        """A container no longer configured has no mounts: its links stay until they expire."""
+        return self.conf["containers"].get(name) or {**self.conf["default"], "mounts": [], "statusFile": None}
+
+    def prune(self, name, keep):
+        r = self.records[name]
+        for p in sorted(r, key=lambda p: (ORDER[r[p].get("kind", "link")], r[p]["age"]))[keep:]:
+            del r[p]
+
+    def registered(self, deadline):
+        """[(mtime, guest path)] of the daemon's indirect roots, the newest MAX_ENTRIES, newest first."""
+
+        def entries():
+            for e in os.scandir(self.conf["autoDir"]):
+                if time.monotonic() > deadline:
+                    print("too many registered roots, not all of them read", file=sys.stderr)
+                    return
+                try:
+                    path, t = os.readlink(e.path), e.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue  # gone meanwhile, or no link
+                if len(path) <= MAX_PATH and path.startswith("/") and not path.startswith(SYSTEM_DIRS) \
+                        and os.path.normpath(path) == path:
+                    yield t, path
+
+        return heapq.nlargest(MAX_ENTRIES, entries())
+
+    def register(self, containers, now, failed):
+        """Take up the daemon's indirect roots. It doesn't say whose one is, so every container is
+        asked for each path, and only one that has such a link gets a record: what others register
+        costs it nothing. Within a time limit, so that a flood can't keep the rest from running."""
+        refused = {c.name: sum(1 for x in self.records[c.name].values() if not x.get("store")) for c in containers}
+        for t, path in self.registered(time.monotonic() + MAX_SECONDS):
+            if time.monotonic() > self.started + 2 * MAX_SECONDS:
+                print("too many registered roots, only the newest looked up", file=sys.stderr)
+                return
+            for c in containers:
+                if c.name in failed:
+                    continue
+                try:
+                    self.register_in(c, path, t, now, refused)
+                except Exception:
+                    traceback.print_exc()
+                    failed.add(c.name)
+
+    def register_in(self, c, path, t, now, refused):
+        records = self.records[c.name]
+        r = records.get(path)
+        if r:
+            if r["registered"] != t:
+                # what it named stays known, should the container not be readable now
+                r.update(registered=t, age=0)
+            return
+        kind = "link"
+        try:
+            target = c.read(path)
+            if not target or not STORE_PATH.fullmatch(target):
+                return
+            try:
+                kind = c.kind(path)
+            except (Unavailable, OSError):
+                pass
+        except Refused:
+            if refused[c.name] >= MAX_REFUSED:
+                return
+            refused[c.name] += 1
+        except (Unavailable, OSError):
+            return
+        records[path] = {"registered": t, "age": max(0, now - t), "kind": kind}
+        if len(records) > 8 * c.conf["maxLinks"]:
+            self.prune(c.name, 4 * c.conf["maxLinks"])
+
+    def age(self, c, step):
+        for r in self.records[c.name].values():
+            r["age"] += step
+
+    def check(self, c):
+        """Read the container's links again; drop what is gone or past its days."""
+        records = self.records[c.name]
+        for path, r in list(records.items()):
+            try:
+                target = c.read(path)
+                if not target or not STORE_PATH.fullmatch(target):
+                    del records[path]
+                    continue
+                r.update(store=target, status=None)
+                r["kind"] = c.kind(path)  # an error here leaves the kind as it was
+            except Refused as e:
+                r.update(store=None, status=f"refused: {e}")
+            except Unavailable:
+                pass  # as it was
+            except OSError as e:
+                r.update(status=f"unreadable: {e.strerror}")
+            days = self.days(r, c.conf)
+            if days and r["age"] > days * DAY:
+                del records[path]
+        self.prune(c.name, 4 * c.conf["maxLinks"])
+
+    def days(self, r, conf):
+        if r.get("kind") == "profile" and conf["mounts"]:
+            return None
+        return self.conf["linkDays"] if r.get("kind", "link") == "link" else self.conf["pinDays"]
+
+    def choose(self, c, store, base, tight):
+        """[(path, record, node)] the container may keep by its own limits, and their bytes."""
+        records, chosen, have, used, budget = self.records[c.name], [], set(base), 0, Budget()
+        for path in sorted(records, key=lambda p: (ORDER[records[p].get("kind", "link")], records[p]["age"])):
+            r = records[path]
+            r["bytes"] = None
+            if not r.get("store"):
+                continue
+            node = store.find(r["store"])
+            if not node:
+                del records[path]
+                continue
+            if r.get("forgotten") == r["registered"]:
+                r["status"] = "forgotten by this host's admin"
+            elif tight and r["kind"] == "link" and r["age"] > DAY:
+                r["status"] = "not kept: this host is short on disk space"
+            elif len(chosen) >= c.conf["maxLinks"]:
+                r["status"] = f"not kept: more than {c.conf['maxLinks']} links"
+            else:
+                try:
+                    new, r["bytes"] = store.closure(node, have, c.conf["maxBytes"] - used, budget)
+                except TooBig:
+                    r["status"] = f"not kept: over this container's {c.conf['maxBytes'] / 2**30:.1f} GiB"
+                    continue
+                except TooManyRows:
+                    r["status"] = "not kept: too many paths to count, with this container's other links"
+                    continue
+                used += r["bytes"]
+                have |= new
+                chosen.append((path, r, node))
+        return chosen, used
+
+    def base(self, store):
+        """What the host's running system keeps anyway, so it counts against nobody."""
+        cache = os.path.join(self.conf["stateDir"], "base.json")
+        system = os.path.realpath("/run/current-system")
+        try:
+            with open(cache) as f:
+                b = json.load(f)
+            if b["system"] == system:
+                return set(b["ids"])
+        except (OSError, ValueError, KeyError):
+            pass
+        node = store.find(system)
+        ids = store.closure(node, set(), float("inf"))[0] if node else set()
+        try:
+            write_file(cache, json.dumps({"system": system, "ids": sorted(ids)}))
+        except OSError as e:
+            print(f"base.json: {e}", file=sys.stderr)  # only a cache
+        return ids
+
+    def sync(self):
+        self.started, now = time.monotonic(), time.time()
+        # at most a day per run: the daily GC runs this
+        step = min(max(0, now - self.state.get("last", now)), DAY)
+        self.state["last"] = now
+        if "lost" in self.state:
+            self.state["lost"] += step
+        fs = os.statvfs("/nix/store")
+        tight = fs.f_bavail * fs.f_frsize < self.conf["tightBytes"]
+        failed = set()
+
+        def each(what, containers):
+            """One container's trouble is its own: the others go on, its roots stay as they are."""
+            for c in containers:
+                if c.name not in failed:
+                    try:
+                        yield c, what(c)
+                    except Exception:
+                        traceback.print_exc()
+                        failed.add(c.name)
+
+        for name in self.conf["containers"]:
+            self.records.setdefault(name, {})
+        mounted = self.state.setdefault("mounted", {})
+        containers = [Container(n, self.conf_of(n), mounted) for n in self.records]
+        try:
+            for _ in each(lambda c: self.age(c, step), containers):
+                pass
+            self.register([c for c in containers if c.mounts], now, failed)
+            for _ in each(self.check, containers):
+                pass
+        finally:
+            for c in containers:
+                c.close()
+        try:
+            self.save()  # what was registered is known from here on, whatever happens below
+        except OSError as e:
+            print(f"state.json: {e}", file=sys.stderr)
+
+        store = Store(self.conf)
+        base = self.base(store)
+        chosen = dict((c, x) for c, x in each(lambda c: self.choose(c, store, base, tight), containers))
+        # All of them up to the host's limit, the smallest user first, so one can't crowd out the
+        # rest. Closures anew: a link refused here leaves its share to the next.
+        keep, total, have = {}, 0, set(base)
+        for c in sorted(chosen, key=lambda c: chosen[c][1]):
+            links, budget = {}, Budget()
+            for path, r, node in chosen[c][0]:
+                try:
+                    new, size = store.closure(node, have, self.conf["maxTotalBytes"] - total, budget)
+                except TooManyRows:
+                    r["status"] = "not kept: too many paths to count, with this container's other links"
+                    continue
+                except TooBig:
+                    r["status"] = f"not kept: over the {self.conf['maxTotalBytes'] / 2**30:.1f} GiB for all containers"
+                    continue
+                total += size
+                have |= new
+                r["status"] = "kept"
+                links[link_name(path)] = r["store"]
+            keep[c.name] = links
+
+        # New links first, then the state, then removals: on a full disk nothing is lost.
+        self.link(keep)
+        self.records = self.state["containers"] = {
+            n: r for n, r in self.records.items() if r or n in self.conf["containers"]
+        }
+        self.save()
+        self.unlink(keep, now)
+        for _ in each(lambda c: self.publish(c.name), [c for c in containers if c.mounts]):
+            pass
+        kept = sum(len(v) for v in keep.values())
+        print(f"{kept} links of {sum(1 for v in keep.values() if v)} containers kept, {total / 2**30:.1f} GiB beyond the system")
+        return not failed
+
+    def link(self, keep):
+        for name, links in keep.items():
+            d = os.path.join(self.conf["rootsDir"], name)
+            if links:
+                os.makedirs(d, 0o755, exist_ok=True)
+            for n, store in links.items():
+                p = os.path.join(d, n)
+                if not os.path.islink(p) or os.readlink(p) != store:
+                    tmp = os.path.join(d, ".new")
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+                    os.symlink(store, tmp)
+                    os.replace(tmp, p)
+
+    def unlink(self, keep, now):
+        """Remove what this run or an earlier one decided to drop. A link no record explains stays
+        as long as an out-link would, from when it was made (the state could not be saved then) or
+        the state was lost (`lost`, counted like an age), whichever is later."""
+        days = self.conf["linkDays"] * DAY
+        expired = self.state.get("lost", float("inf")) > days
+        top = self.conf["rootsDir"]
+        for name in os.listdir(top):
+            if name in self.records and name not in keep:
+                continue  # it failed this time
+            d = os.path.join(top, name)
+            known = self.known.get(name, set()) | {link_name(p) for p in self.records.get(name, {})}
+            left = 0
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if n in keep.get(name, {}):
+                    left += 1
+                elif n in known or (expired and abs(now - os.lstat(p).st_mtime) > days):
+                    os.unlink(p)
+                else:
+                    left += 1
+            if not left:
+                os.rmdir(d)
+
+    def publish(self, name):
+        """The container's own view, where it has one (made by tmpfiles; owner and mode must stay,
+        so it is written in place and a reader may have to try again)."""
+        path = self.conf["containers"][name]["statusFile"]
+        if path and os.path.exists(path):
+            with open(path, "r+") as f:
+                # without the refused ones: those can be paths another container registered
+                f.write(json.dumps([r for r in self.view(name) if r["store"]]) + "\n")
+                f.truncate()
+
+    def view(self, name):
+        rows = []
+        for path, r in sorted(self.records.get(name, {}).items()):
+            days = self.days(r, self.conf_of(name))
+            rows.append({
+                "path": path, "store": r.get("store"), "kind": r.get("kind"), "status": r.get("status"),
+                "bytes": r.get("bytes"), "registered": r["registered"],
+                "daysLeft": round(days - r["age"] / DAY, 1) if days else None,
+            })
+        return rows
+
+
+def main():
+    conf = json.load(open(os.environ["GUEST_GCROOTS_CONFIG"]))
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if cmd == "sync" and not args:
+        # A link registered while this ran: once more, the path unit does not see it.
+        ok = True
+        for _ in range(3):
+            before = os.stat(conf["autoDir"]).st_mtime_ns
+            roots = Roots(conf)
+            ok = roots.sync()
+            roots.lock.close()
+            if os.stat(conf["autoDir"]).st_mtime_ns == before:
+                break
+        sys.exit(0 if ok else 1)
+    elif cmd == "list" and len(args) <= 1:
+        roots = Roots(conf)
+        roots.lock.close()  # a slow reader must not keep the service waiting
+        for name in args or sorted(roots.records):
+            for r in roots.view(name):
+                left = f"{r['daysLeft']:.0f} d left" if r["daysLeft"] is not None else "while active"
+                # !a: a guest's file name must not reach the terminal raw
+                print(f"{name}\t{r['kind']}\t{r['status']}\t{left}\t{(r['bytes'] or 0) / 2**20:.0f} MiB\t{r['path']!a} -> {r['store']}")
+    elif cmd == "forget" and len(args) == 2:
+        roots = Roots(conf)
+        records = roots.records.get(args[0], {})
+        hit = list(records) if args[1] == "--all" else [p for p in records if p == args[1]]
+        for p in hit:
+            records[p]["forgotten"] = records[p]["registered"]
+        roots.save()
+        roots.sync()
+        if not hit:
+            sys.exit(f"{args[0]} has no link {args[1]!a}")
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

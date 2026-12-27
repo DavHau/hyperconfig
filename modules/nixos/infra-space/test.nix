@@ -1480,11 +1480,22 @@ pkgs.testers.runNixOSTest {
           def request(line):
               return guest(m, f"printf '%s\\n' {shlex.quote(line)} | {socat} -t 30 - UNIX-CONNECT:/run/infra-space-gcroots/socket").strip()
 
-          # the problem: the guest's own result link is no root on the host
+          # the guest's own result link and pins count here too
+          # (../guest-gcroots, tested there), until they are gone
           v0, _, _ = build("testbox", "0", link="/home/infra/result-testbox-0")
+          vpin, _, _ = build("testbox", "pin")
+          out = guest(m, f"infra-space-gcroot pin tool {vpin}")
+          assert out.strip().endswith(": kept"), out
+          m.succeed("systemctl start guest-gcroots.service && systemctl start guest-gcroots.service")
           gc()
-          assert not valid(v0), v0
-          guest(m, "rm /home/infra/result-testbox-0")
+          assert valid(v0) and valid(vpin), (v0, vpin)
+          out = guest(m, "infra-space-gcroot list")
+          assert "/home/infra/gcroots/tool -> " + vpin in out and "/home/infra/result-testbox-0 -> " + v0 in out, out
+          guest(m, "rm /home/infra/result-testbox-0 && infra-space-gcroot unpin tool")
+          m.succeed("systemctl start guest-gcroots.service && systemctl start guest-gcroots.service")
+          gc()
+          assert not valid(v0) and not valid(vpin), (v0, vpin)
+          m.fail("runuser -u tenant -- cat /run/infra-space-gcroots/links.json")
 
           # a plain machine: current and previous, its runtime closure only
           b1, _, b1tool = build("testbox", "1")

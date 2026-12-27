@@ -746,6 +746,12 @@
             pkgs = checkPkgs;
             inherit inputs;
           };
+          # Links and pins made in a container survive the host's GCs, within
+          # their limits; hostile links root nothing.
+          guest-gcroots = import ./modules/nixos/guest-gcroots/test.nix {
+            pkgs = checkPkgs;
+            inherit inputs;
+          };
           # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
             pkgs = checkPkgs;

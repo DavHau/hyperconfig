@@ -180,11 +180,18 @@ so you stay free for Dave's next request.
 - Verify on the target: `ssh <m>.d readlink /run/current-system` must
   print the system you built; check the units you changed
   (`ssh <m>.d systemctl --failed`).
-- GC roots on @MEMBER@ (the host's side: `modules/nixos/infra-space/gcroots.nix`): your
-  `result` links and `nix build` roots are NOT GC roots. Builds go
-  through the host's nix-daemon, which drops roots under the container's
-  paths (`/home/infra/...`) as dangling, and the host's daily GC deletes
-  everything not built within the last day. After building or deploying
+- GC roots on @MEMBER@: your out-links (`nix build -o`, `nix-store
+  --add-root`, profiles, `nix develop --profile`) are honoured by the host
+  (`modules/nixos/guest-gcroots`) for 7 days from when they were made, the
+  active generation of a profile for as long as it is active; delete the
+  link to release the path. Not honoured: links below a symlinked directory
+  and in `/tmp` or a system directory. Never run `nix-store --query --roots` on the host: it drops
+  the containers' registrations as dangling. For longer: `infra-space-gcroot pin <name> <path | link>`
+  (`~/gcroots/<name>`, 90 days, run it again to renew), `unpin <name>`;
+  `infra-space-gcroot list` shows what the host keeps, until when, and why
+  something is not kept (20 GiB in total for this container).
+  Machines' systems have their own roots (`modules/nixos/infra-space/gcroots.nix`).
+  After building or deploying
   a machine from main, root it on the host:
   `infra-space-gcroot <m>` in the checkout (evaluates
   `.#nixosConfigurations.<m>`'s toplevel; it must be built), or
