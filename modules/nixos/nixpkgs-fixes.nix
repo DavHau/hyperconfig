@@ -123,26 +123,6 @@
           else
             prev.uefi-firmware-parser;
 
-        # clang 23: https://github.com/NixOS/nixpkgs/pull/607236 (merged
-        # 2026-12-25, not in nixpkgs-unstable yet), its two upstream patches.
-        # For unar (unblob, REA's tools).
-        gnustep-base =
-          if prev.gnustep-base.version == "1.29.0" && lib.length prev.gnustep-base.patches == 4 then
-            prev.gnustep-base.overrideAttrs (old: {
-              patches = old.patches ++ [
-                (final.fetchpatch {
-                  url = "https://github.com/gnustep/libs-base/commit/bace6f54fd5fb882cb3adc79c87cc82d5c6d9c70.patch";
-                  hash = "sha256-+dYOpMulyB2A4O2yILrE0EhrerEmhmN1jY4xwgdxcYo=";
-                })
-                (final.fetchpatch {
-                  url = "https://github.com/gnustep/libs-base/commit/4a61eee44f537e5f83f68d447c29a6e5b6e40fdc.patch";
-                  hash = "sha256-f3v4JxHnUnIoyfecXx4B051OKyWXLLpHrUZbP9N4WYI=";
-                })
-              ];
-            })
-          else
-            prev.gnustep-base;
-
         # vmTools' initrd copies kmod but not the zlib it links since
         # nixpkgs c6886d43, so insmod dies and no disk image builds (the VM
         # tests with useBootLoader). Its modules are .ko.xz: a kmod without
@@ -161,7 +141,7 @@
         # its build (../../pkgs/ggml-shaderc-sources):
         # https://github.com/NixOS/nixpkgs/pull/606755
         ollama-vulkan =
-          if prev.ollama-vulkan.version == "0.40.25" then
+          if prev.ollama-vulkan.version == "0.40.26" then
             prev.ollama-vulkan.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [ final.python3 ];
               cmakeFlags = (old.cmakeFlags or [ ]) ++ [ shadercFlag ];
