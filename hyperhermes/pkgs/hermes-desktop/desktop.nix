@@ -30,6 +30,9 @@
 #   - a streaming answer commits 10x/s instead of 30x/s and decorative
 #     loops sleep while the window is unfocused
 #     (./patches/desktop-streaming-heat.patch);
+#   - after a backend restart the subagent rows of the chat's previous
+#     runtime end with their runs instead of showing as running
+#     (./patches/desktop-superseded-subagents.patch);
 #   - the wrapper symlinks the renderer instead of copying it (below);
 #   - no extraEnv/extraRun: nothing here sets them.
 #
@@ -155,6 +158,8 @@ let
       # Gateway half: ../../modules/core/patches/hermes-rewind-guard.patch.
       ./patches/desktop-rewind-target.patch
       ./patches/desktop-messages-revalidate.patch
+      # Finished subagents leave the panel after a backend restart.
+      ./patches/desktop-superseded-subagents.patch
     ];
 
     buildPhase = ''
@@ -227,6 +232,11 @@ let
           src/lib/renderer-loop-pause.test.ts \
           src/app/session/hooks/use-message-stream/delta-flush.test.tsx \
           src/app/session/hooks/use-message-stream/stream-flush.test.tsx
+        # ./patches/desktop-superseded-subagents.patch: rows of a chat's
+        # previous runtime end with their runs, other owners' never.
+        node node_modules/vitest/vitest.mjs run --project ui \
+          src/store/superseded-subagents.test.ts \
+          src/app/chat/composer/status-stack/superseded-subagents.test.tsx
         # ./patches/desktop-links-external.patch's guest-click rule. Setting
         # HERMES_PYTHON skips the project's interpreter lookup (unused here).
         HERMES_PYTHON=false node node_modules/vitest/vitest.mjs run --project electron \

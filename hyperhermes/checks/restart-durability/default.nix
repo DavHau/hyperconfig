@@ -149,6 +149,17 @@ pkgs.testers.runNixOSTest {
     def llm_count(needle):
         return int(machine.succeed(f"grep -c '{needle}' {llm_log} || true").strip() or 0)
 
+    def titled(goal):
+        # completion messages of a continued child (a unit of its own) that carry its original goal as the title
+        return int(machine.succeed(
+            db + f"\"select count(*) from messages where role = 'user' and content like '%TASK 1/1: {goal}%'\"").strip() or 0)
+
+    def untitled():
+        # the title resumed runs once had, in any conversation or live transcript
+        rows = int(machine.succeed(db + "\"select count(*) from messages where content like '%[continuing the run%'\"").strip() or 0)
+        return rows + int(machine.succeed(
+            "{ grep -rlF '[continuing the run' ${hermesHome}/cache/delegation/live || true; } | wc -l").strip())
+
     def bg_pid():
         return machine.succeed("pgrep -u ${user} -xf 'sleep 150'").split()[0]
 
@@ -205,6 +216,10 @@ pkgs.testers.runNixOSTest {
         wait_reply("ASYNC DELEGATION BATCH COMPLETE", timeout=180)
         machine.wait_until_succeeds(
             db + "\"select group_concat(state) from resumable_subagents\" | grep -qx completed", timeout=120)
+        # titled by its task in the message and in the live transcript of the continued run
+        assert titled("CHILD-SLOW: wait for release") == 1
+        logs = machine.succeed("grep -rh '^goal: ' ${hermesHome}/cache/delegation/live").splitlines()
+        assert len(logs) == 2 and all("CHILD-SLOW: wait for release" in line for line in logs), logs
 
     with subtest("(c) the background job's output is delivered"):
         wait_reply("saw BGOUT-42", timeout=240)
@@ -352,7 +367,9 @@ pkgs.testers.runNixOSTest {
                      f"and m.session_id in (select m2.session_id from messages m2 where m2.tool_calls like '%side-{n} >> %'"
                      f" and m2.timestamp > {started_at})\"").strip() or 0)
             assert briefs == 1, (n, briefs)
-        assert child_rows("[continuing the run") == 0, "the continue's placeholder goal was written as a user row"
+            # its result is titled by its task, not by the fact that a restart interrupted it
+            assert titled(f"WORKER-{n}: run the long command") == notices0[n] + 1, n
+        assert untitled() == 0, "a resumed subagent lost its title"
 
     with subtest("(g) gateway restart: both children's long commands keep running and their results come back"):
         def gateway_restart():

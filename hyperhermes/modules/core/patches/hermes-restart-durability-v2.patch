@@ -56,13 +56,141 @@ v1.1.0 port: merged with upstream's effect fence (agent/subagents/effect_fence.p
 
 The effect fence and the notice of an unanswered call agree: a resumed child told to run a read-only call again (browser_snapshot, browser_get_images, read_terminal, read_window_below, kanban reads) is no longer refused it; browser_console, which can run page JavaScript, stays fenced and is announced as UNKNOWN.
 
+2026-12-27, titles: a resumed child is titled by its original goal everywhere (Desktop panel, action='list', live transcript, completion message), not "[continuing the run a Hermes restart interrupted]"; a parent's action='continue' keeps it too, with the follow-up as detail. The run's next user turn travels on the child (_delegate_continue_message), apart from its goal, so the goal is never sent again. That the run was continued is one "continue" line in its transcript. A unit stored with the old title is reported with the goal of its subagent's record (resumable.with_original_goal). Tests: tests/tools/test_resumed_subagent_titles.py.
+
+diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
+index 61096e69..737cd848 100644
+--- a/agent/subagents/auto_resume.py
++++ b/agent/subagents/auto_resume.py
+@@ -471,7 +471,8 @@ def _gave_up_completion(record: dict[str, Any], reason: str, row: dict[str, Any]
+     from agent.subagents.background import _ROUTING_KEYS, completion_event
+     from agent.subagents.recovery_hints import transcript_tails
+     sid = record["subagent_id"]
+-    task, prior = row.get("task") or {}, row.get("result") or {}
++    from agent.subagents.resumable import with_original_goal
++    task, prior = with_original_goal(row.get("task") or {}, goal=record.get("goal")), row.get("result") or {}
+     last = next((r for r in (prior.get("results") or [prior]) if r.get("subagent_id") == sid), {})
+     index = last.get("task_index", record.get("task_index"))
+     if not isinstance(index, int):
+@@ -587,7 +588,7 @@ def _live_resumed(parent_agent: Any) -> list[tuple[str, str]]:
+     from agent.subagents.registry import _active_subagents, _active_subagents_lock, _owns_subagent_record
+     with _active_subagents_lock:
+         records = list(_active_subagents.values())
+-    # The registry's goal of a continued run is its resume message: the task's goal is the one it was built from.
++    # The goal the child was built from: the registry's may carry a worktree or other note.
+     return [(str(r.get("subagent_id")), str((getattr(r.get("agent"), "_delegate_resume", None) or {}).get("goal")
+                                             or r.get("goal") or "").strip()) for r in records
+             if getattr(r.get("agent"), "_delegate_run_origin", None) == "auto" and _owns_subagent_record(r, parent_agent)]
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index 7359ba9a..411fdc7d 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -298,7 +298,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+     is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``)."""
+     from persistence import DelegationId
+     from persistence.authority.coordination import DelegationRecovery
+-    from agent.subagents.resumable import continuable_of
++    from agent.subagents.resumable import continuable_of, with_original_goal
+     now = time.time()
+     recoveries, promised_ids = [], set()
+     # Expiry ends manual continuation, not the scheduler's obligation to report once.
+@@ -332,6 +332,7 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+         silent = False
+         promised = {}
+         if records := continuable_of(ledger, delegation_id, recovered):
++            task = with_original_goal(task, goal=next(iter(records.values())).get("goal"))  # hyperhermes
+             continuable = list(records)
+             diagnostics["resumable_subagent_ids"] = continuable
+             from agent.subagents.auto_resume import boot_notice
+@@ -405,10 +406,11 @@ def restore_undelivered_completions(target_queue) -> int:
+         if not reader.coordination.has_replayable_completions():
+             return 0
+     with _DB_LOCK, _ledger() as store:
+-        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True)
++        return _offer_pending(store.coordination.take_replayable_completions(), target_queue, startup=True,
++                              ledger=store.coordination)
+ 
+ 
+-def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
++def _offer_pending(completions, target_queue, *, startup: bool = False, ledger: Any = None) -> int:
+     """Put each pending completion's event on ``target_queue`` stamped ``restored``.
+ 
+     Records the offer so the orphan sweep skips the row until the copy is handed back (``return_completion_offer``).
+@@ -423,7 +425,8 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
+                 continue
+         evt = completion.event
+         if isinstance(evt, dict):
+-            evt = redact_completion_event(evt)
++            from agent.subagents.resumable import with_original_goal
++            evt = redact_completion_event(with_original_goal(evt, ledger=ledger))  # hyperhermes
+         with _orphan_lock:
+             if startup:
+                 _startup_replayed.add(delegation_id)
+@@ -560,7 +563,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) ->
+         reoffered = [item.delegation_id for item in orphans if item.delegation_id in lost]
+         if reoffered:
+             _note_reoffers(home, reoffered, now)
+-        restored = _offer_pending(orphans, target_queue)
++        restored = _offer_pending(orphans, target_queue, ledger=store.coordination)
+         store.coordination.sweep_orphaned_completions(**sweep)
+         return restored
+ 
+@@ -659,7 +662,7 @@ def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
+         if admitted is not None:
+             with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
+                 _startup_replayed.discard(delegation_id)
+-            offered = _offer_pending((admitted,), target_queue)
++            offered = _offer_pending((admitted,), target_queue, ledger=store.coordination)
+         reopened = store.coordination.reopen_admitted_completion(delegation_id=delegation_id)
+         return reopened is not None and offered == 1
+ 
+@@ -726,10 +729,13 @@ def failed_delegations_for_session(
+     with _DB_LOCK, _ledger() as store:
+         rows = store.coordination.list_finished_delegations(
+             origin_ui_session_id=origin_ui_session_id, parent_session_id=parent_session_id, limit=limit, now=now)
++        from agent.subagents.resumable import with_original_goal
++        tasks_of = {row.delegation_id: with_original_goal(row.task, ledger=store.coordination, result=row.result)
++                    for row in rows}  # hyperhermes
+     failed: list[dict[str, Any]] = []
+     for row in rows:
+         delegation_id, state, dispatched_at, completed_at = row.delegation_id, row.state, row.dispatched_at, row.completed_at
+-        task, result = row.task, redact_child_result(row.result)
++        task, result = tasks_of[delegation_id], redact_child_result(row.result)
+         goals = task.get("goals") if isinstance(task.get("goals"), list) and task["goals"] else [task.get("goal") or ""]
+         tasks = result["results"] if isinstance(result.get("results"), list) else [] if task.get("is_batch") else [result]
+         if waiting_on_resume(result):  # every child waits on its automatic resume (or its one give-up failure)
 diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
-index acceae5f18..4bb1777b3e 100644
+index acceae5f..070a3c29 100644
 --- a/agent/subagents/child_run.py
 +++ b/agent/subagents/child_run.py
-@@ -1161,6 +1161,11 @@ class _ChildRun:
+@@ -1064,7 +1064,10 @@ class _ChildRun:
+             # The child's context is already built; carry the isolation contract on
+             # the goal message instead (same turn, no system-prompt mutation).
+             from agent.subagents.worktree import build_worktree_context_note
+-            self.goal = self.goal + build_worktree_context_note(self.worktree_info)
++            worktree_note = build_worktree_context_note(self.worktree_info)
++            self.goal = self.goal + worktree_note
++            if isinstance(follow_up := getattr(self.child, "_delegate_continue_message", None), str):
++                self.child._delegate_continue_message = follow_up + worktree_note  # hyperhermes: its next turn
+         self.wall_start = time.time()
+         self.parent_reads_snapshot = list(file_state.known_reads(self.parent_task_id)) if self.parent_task_id else []
+         with _quiet("Durable subagent record failed: %s"):
+@@ -1152,15 +1155,21 @@ class _ChildRun:
+         worker_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
+         # Resolved after seed_workspace so a multimodal goal's text part carries the worktree note too.
+         _images = list(getattr(child, "_delegate_images", None) or [])
+-        # action='continue': the child's saved transcript, so ``self.goal`` (the follow-up) is its next turn,
+-        # sent bare. Building the brief still registers its context prefix: the saved first turn starts with
++        # action='continue': the child's saved transcript, so the follow-up (hyperhermes: carried apart from
++        # ``self.goal``, which stays the original goal, the run's title) is its next turn, sent bare. Building the brief still registers its context prefix: the saved first turn starts with
+         # it, so the rebuilt child keeps the cache breakpoint its first run wrote.
+         _history = getattr(child, "_delegate_continue_history", None)
+         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
+         from agent.subagents.progress import child_task_message
          _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
-         task_text = self.goal if resume else _brief
+-        task_text = self.goal if resume else _brief
++        _follow_up = getattr(child, "_delegate_continue_message", None)
++        task_text = (_follow_up if isinstance(_follow_up, str) else self.goal) if resume else _brief
          user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
 +        # hyperhermes: an in-place resume replays the interrupted turn's own user row (resume_in_place.py).
 +        _in_place = getattr(child, "_resume_in_place", None)
@@ -73,18 +201,21 @@ index acceae5f18..4bb1777b3e 100644
          def _run_with_thread_capture():
              worker_thread_holder["t"] = threading.current_thread()
 diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
-index 391ca5ea04..9e010d99c3 100644
+index 391ca5ea..7b0549ee 100644
 --- a/agent/subagents/continuation.py
 +++ b/agent/subagents/continuation.py
-@@ -201,16 +201,32 @@ def _start(
+@@ -201,20 +201,39 @@ def _start(
              owner = durable_owner_id(getattr(parent_agent, "session_id", None), parent_agent, store=db, strict=True)
          except Exception:  # health: allow BLE001 -- fail closed before persisting an unverified fence owner
              return None, "Could not verify conversation lineage to reconcile subagent effects. Retry once storage is available."
 -        message += effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
 +        fenced = effect_fence_note(db, sid, owner, session_id, home=profile_home(parent_agent, store=db))
-+        message += fenced
++        follow_up, message = message, message + fenced
          from agent.subagents.resumable import hold_claim, last_workspace
-         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
+-        task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
++        # hyperhermes: the run is titled by the child's original goal everywhere (panel, list, completion, transcript);
++        # its user turn is ``message``, carried on the child (_delegate_continue_message).
++        task_list = [{"goal": spec["goal"]}]
 +        note = ""
          if record is not None:
              # hyperhermes: tell the resumed child what the restart did to its background processes and which of
@@ -92,8 +223,9 @@ index 391ca5ea04..9e010d99c3 100644
              from agent.subagents.resumable import _db_path_for, restart_note
              with contextlib.suppress(Exception):
 -                if note := restart_note(record, _db_path_for(parent_agent)):
-+                if note := restart_note(record, _db_path_for(parent_agent)) or "":
-                     task_list = [{"goal": message + note}]
+-                    task_list = [{"goal": message + note}]
++                note = restart_note(record, _db_path_for(parent_agent)) or ""
++                message += note
 +        # hyperhermes: an automatic resume continues the child's interrupted turn itself, no new user turn
 +        # (agent/subagents/resume_in_place.py).
 +        in_place = None
@@ -106,15 +238,21 @@ index 391ca5ea04..9e010d99c3 100644
 +                # the continue message is not sent, so the effect fence's sentence goes into the note row
 +                news = "\n\n".join(p for p in (note.strip(), f"[System note:{fenced}]" if fenced else "") if p)
 +                in_place = resume_in_place.plan(raw, resume_in_place.note_row(_steers_text(record), news))
-+                if in_place is not None:
-+                    task_list = [{"goal": "[continuing the run a Hermes restart interrupted]"}]
          live_home = _parent_live_home(parent_agent)
          live_id, writers, paths = create_live_transcripts(
              task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
-@@ -240,6 +256,13 @@ def _start(
+         )
++        for writer in filter(None, writers):  # hyperhermes: that this is a continued run is a detail, not its title
++            writer.event("continue", "after an interruption, by itself" if run_origin == "auto"
++                         else " ".join(follow_up.split())[:500])
+         origin = _capture_origin()  # before the build: child construction clobbers the session-id binding
+         children, err = _build_children(
+             [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role="leaf",
+@@ -240,6 +259,14 @@ def _start(
          if delegated_from := db.sessions.get(session_id).model_config.get("_delegate_from"):
              children[0][2]._session_init_model_config["_delegate_from"] = delegated_from
          children[0][2]._delegate_continue_history = history
++        children[0][2]._delegate_continue_message = message
 +        if in_place is not None:
 +            from agent.subagents import resume_in_place
 +            with contextlib.suppress(Exception):
@@ -125,8 +263,18 @@ index 391ca5ea04..9e010d99c3 100644
          children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
          children[0][2]._delegate_continue_workspace = workspace
          if record is not None:  # a run that fails before it records itself hands the claim back
+@@ -254,7 +281,8 @@ def _start(
+                 _close_child(children[0][2], "Failed to close a cancelled continue's child")
+                 return None, cancelled
+     batch = _Batch(
+-        task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds, None, "leaf",
++        task_list, [(0, task_list[0], children[0][2])], parent_agent, route.creds,
++        None if run_origin == "auto" else f"follow-up: {follow_up}", "leaf",
+         _get_max_concurrent_children(), live_id, writers, paths, *origin, time.monotonic(), live_home=live_home,
+         detached_only=run_origin == "auto",
+     )
 diff --git a/agent/subagents/effect_fence.py b/agent/subagents/effect_fence.py
-index c61f47da56..dae7d6069d 100644
+index c61f47da..dae7d606 100644
 --- a/agent/subagents/effect_fence.py
 +++ b/agent/subagents/effect_fence.py
 @@ -28,7 +28,17 @@ logger = logging.getLogger(__name__)
@@ -168,9 +316,48 @@ index c61f47da56..dae7d6069d 100644
                  out.append((name, args, f"{uid}:{index}"))
      return out
  
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index a53e7455..75f081af 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -716,6 +716,34 @@ def subagent_recoveries(recovered: dict[str, tuple[dict[str, Any], Any]], promis
+     return out
+ 
+ 
++# hyperhermes: the title a resumed run's unit had in the ledger before resumed runs kept their original goal.
++OLD_RESUME_TITLE = "[continuing the run a Hermes restart interrupted]"
++
++
++def with_original_goal(task: Any, *, goal: Any = None, ledger: Any = None, result: Any = None) -> Any:
++    """*task* (a unit's stored task or completion event) with that old title replaced by *goal*, else by the goal in
++    the record of the subagent *result* names (such a unit ran one child); unchanged without the old title."""
++    if not isinstance(task, dict) or OLD_RESUME_TITLE not in (task.get("goal"), *(task.get("goals") or ())):
++        return task
++    if not goal and ledger is not None:
++        # A crashed unit has no results, only the ids its parent can continue. A title is never worth a lost result:
++        # whatever cannot be read leaves the old one.
++        try:
++            source = result if isinstance(result, dict) else task
++            sids = [e.get("subagent_id") for e in source.get("results") or () if isinstance(e, dict)]
++            sid = next(filter(None, [*sids, *(source.get("resumable_subagent_ids") or ())]), None)
++            stored = ledger.get_subagent(subagent_id=sid) if sid else None
++            goal = (stored.document or {}).get("goal") if stored is not None else None
++        except Exception:
++            logger.warning("original goal of a resumed subagent not readable", exc_info=True)
++    if not goal:
++        return task
++    fixed = {k: goal for k in ("goal",) if task.get(k) == OLD_RESUME_TITLE}
++    if task.get("goals"):
++        fixed["goals"] = [goal if g == OLD_RESUME_TITLE else g for g in task["goals"]]
++    return {**task, **fixed}
++
++
+ def continuable_of(ledger, unit_id: str, recovered: dict[str, tuple[dict[str, Any], Any]]) -> dict[str, dict[str, Any]]:
+     """Every child of the async unit *unit_id* its parent can continue once the boot recovery lands: the ones it
+     finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited (a gateway
 diff --git a/agent/subagents/resume_in_place.py b/agent/subagents/resume_in_place.py
 new file mode 100644
-index 0000000000..619c04864f
+index 00000000..619c0486
 --- /dev/null
 +++ b/agent/subagents/resume_in_place.py
 @@ -0,0 +1,168 @@
@@ -343,7 +530,7 @@ index 0000000000..619c04864f
 +        child._gateway_turn_context_notes = f"{prior}\n\n{resume['note']}" if prior else resume["note"]
 +    return {"conversation_history": resume["history"]}, resume["user"].get("content")
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 2135fcab7a..1a3d4c1c78 100644
+index 2135fcab..1a3d4c1c 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
 @@ -1607,10 +1607,18 @@ def build_turn_context(
@@ -366,7 +553,7 @@ index 2135fcab7a..1a3d4c1c78 100644
      agent._user_turn_count += 1
      # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index 8f9adb442f..717aa2be3f 100644
+index 8f9adb44..717aa2be 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
 @@ -1200,8 +1200,16 @@ class GatewayStartupMixin:
@@ -398,7 +585,7 @@ index 8f9adb442f..717aa2be3f 100644
                  logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
          return recovered
 diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
-index 30ec8c99fb..361711f2a6 100644
+index 30ec8c99..361711f2 100644
 --- a/hermes_cli/config_defaults.py
 +++ b/hermes_cli/config_defaults.py
 @@ -1350,6 +1350,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
@@ -411,7 +598,7 @@ index 30ec8c99fb..361711f2a6 100644
      # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
      # every API call for few-shot priming. Never saved to sessions/logs/trajectories.
 diff --git a/process_identity.py b/process_identity.py
-index 8acb7e903c..ecb1283756 100644
+index 8acb7e90..ecb12837 100644
 --- a/process_identity.py
 +++ b/process_identity.py
 @@ -92,13 +92,43 @@ def pid_namespace_id() -> Optional[str]:
@@ -471,7 +658,7 @@ index 8acb7e903c..ecb1283756 100644
          return False
      if not holder_pid_checkable(holder):
 diff --git a/terminal_backends/environment.py b/terminal_backends/environment.py
-index dc04a242c2..91c68e4cef 100644
+index dc04a242..91c68e4c 100644
 --- a/terminal_backends/environment.py
 +++ b/terminal_backends/environment.py
 @@ -565,6 +565,18 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
@@ -494,7 +681,7 @@ index dc04a242c2..91c68e4cef 100644
                      return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                              "hermes_interrupted": True}
 diff --git a/terminal_backends/environment_foreground.py b/terminal_backends/environment_foreground.py
-index 6da4c1ba42..e870a820b3 100644
+index 6da4c1ba..e870a820 100644
 --- a/terminal_backends/environment_foreground.py
 +++ b/terminal_backends/environment_foreground.py
 @@ -155,9 +155,18 @@ def kill_live_foreground_processes(*, now: bool = False) -> int:
@@ -517,7 +704,7 @@ index 6da4c1ba42..e870a820b3 100644
              if not now:
                  token = _quiet_start_graceful(env, proc)
 diff --git a/terminal_backends/local.py b/terminal_backends/local.py
-index de291ad2f0..52fa55227a 100644
+index de291ad2..52fa5522 100644
 --- a/terminal_backends/local.py
 +++ b/terminal_backends/local.py
 @@ -1693,13 +1693,25 @@ class LocalEnvironment(HostEnvShell):
@@ -583,7 +770,7 @@ index de291ad2f0..52fa55227a 100644
      def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
          """A long-lived process on this host: the same run environment as a command, owned so it and
 diff --git a/terminal_backends/process_registry_output_log.py b/terminal_backends/process_registry_output_log.py
-index 9b6ce233c3..fe18387fb5 100644
+index 9b6ce233..fe18387f 100644
 --- a/terminal_backends/process_registry_output_log.py
 +++ b/terminal_backends/process_registry_output_log.py
 @@ -49,6 +49,8 @@ def prepare_output_log(session_id: str) -> Path:
@@ -615,7 +802,7 @@ index 9b6ce233c3..fe18387fb5 100644
  
  def recorded_exit_code(log) -> Optional[int]:
 diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
-index 4bb4e83802..accfcc2edf 100644
+index 967a8952..a90c4a72 100644
 --- a/terminal_backends/process_registry_restart.py
 +++ b/terminal_backends/process_registry_restart.py
 @@ -116,6 +116,8 @@ def recover_dashboard_jobs(registry: Any) -> int:
@@ -913,7 +1100,7 @@ index 4bb4e83802..accfcc2edf 100644
 +    return session
 diff --git a/tests/tools/test_restart_durability_v2.py b/tests/tools/test_restart_durability_v2.py
 new file mode 100644
-index 0000000000..2af4b30578
+index 00000000..2af4b305
 --- /dev/null
 +++ b/tests/tools/test_restart_durability_v2.py
 @@ -0,0 +1,348 @@
@@ -1265,8 +1452,266 @@ index 0000000000..2af4b30578
 +                                           nice=["nice", "-n", "10"])
 +    assert argv[:7] == ["env", "env", argv[2], "nice", "-n", "10", "bash"] or argv[1:5] == ["nice", "-n", "10", "bash"], argv
 +    assert info["id"]
+diff --git a/tests/tools/test_resumed_subagent_titles.py b/tests/tools/test_resumed_subagent_titles.py
+new file mode 100644
+index 00000000..86bbb258
+--- /dev/null
++++ b/tests/tools/test_resumed_subagent_titles.py
+@@ -0,0 +1,252 @@
++"""hyperhermes: a resumed or continued subagent keeps its original goal as its title everywhere.
++
++The run a restart interrupted used to be titled "[continuing the run a Hermes restart interrupted]" (and a parent's
++own continue by its follow-up text) in the registry (Desktop panel, action='list'), the live transcript and the
++completion message. Only the model is scripted, as in test_subagent_restart_durability.py.
++"""
++
++import json
++from pathlib import Path
++from unittest.mock import patch
++
++import pytest
++
++from tests.fixtures.storage_seed import seed_messages, seed_session
++from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler
++from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
++from tests.tools.test_delegate_resumable import _db_rows, _forget_process_state
++from tests.waiting import wait_until as _wait_until
++
++OLD_TITLE = "[continuing the run a Hermes restart interrupted]"
++GOALS = ["Add disk health monitoring", "Port the watch firmware"]
++
++
++def wait_until(predicate, what):
++    return _wait_until(predicate, timeout=90, what=what)  # a loaded builder: a deadline, not a delay
++
++
++class _MidTurnModel(_ScriptedModel):
++    """Each run stays inside its turn (user row, one answered tool call) until released: stopped by the shutdown, or
++    finished once ``finish`` is set. Like the real agent, a run resumed in place writes no user row of its own."""
++
++    def __init__(self):
++        super().__init__()
++        self.finish, self.live = False, {}
++
++    def __call__(self, **kw):
++        import threading
++        child = super().__call__(**kw)
++        child._resume_in_place = child._delegate_continue_message = None
++        child.get_activity_summary.return_value = {"api_call_count": 5, "current_tool": None, "last_activity_ts": 0}
++        db, release = kw["session_db"], threading.Event()
++
++        def run_conversation(user_message, conversation_history=None, **_):
++            from agent.subagents.registry import list_active_subagents
++            in_place = child._resume_in_place
++            self.turns.append({"session_id": child.session_id, "message": user_message, "in_place": bool(in_place)})
++            seed_session(db, child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
++            if not in_place:
++                call = f"call_{len(self.turns)}"
++                seed_messages(db, child.session_id, {"role": "user", "content": user_message},
++                              {"role": "assistant", "content": "", "tool_calls": [
++                                  {"id": call, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
++                              {"role": "tool", "tool_call_id": call, "name": "read_file", "content": "x"})
++            row = next(r for r in list_active_subagents() if r["subagent_id"] == child._subagent_id)
++            self.live[child._subagent_id] = (row["goal"], release)
++            assert release.wait(180)
++            if self.finish:
++                return {"final_response": "all done", "completed": True, "api_calls": 5}
++            return {"final_response": "Operation interrupted.", "interrupted": True, "completed": False}
++        child.run_conversation.side_effect = run_conversation
++        return child
++
++    def wait_live(self, sids):
++        wait_until(lambda: set(sids) <= set(self.live), what="the children to run")
++
++    def stop(self):
++        live, self.live = self.live, {}
++        for _goal, release in live.values():
++            release.set()
++
++
++def _sql(statement, *args):
++    import sqlite3
++
++    from persistence_assembly import profile_scope, store_location
++    conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test edits a temp-home store
++    try:
++        rows = conn.execute(statement, args).fetchall()
++        conn.commit()
++        return rows
++    finally:
++        conn.close()
++
++
++def _settled(unit):
++    """The unit's stored completion event. Not read from the queue: that helper drops the other units' events."""
++    done = "SELECT event_json FROM async_delegations WHERE delegation_id=? AND state!='running' AND event_json IS NOT NULL"
++    return json.loads(wait_until(lambda: _sql(done, unit), what=f"{unit} to finish")[0][0])
++
++
++def _next_process():
++    _forget_process_state()
++    _sql("UPDATE resumable_subagents SET record_json=json_set(record_json, '$.owner_pid', 1, '$.owner_started_at', 1), "
++         "owner_pid=1, owner_started_at=1")
++
++
++def _titles(event):
++    from agent.completion_notices.rendering import _format_batch_delegation, async_delegation_display_text
++    return _format_batch_delegation(event, event["delegation_id"], event["completed_at"]), async_delegation_display_text(event)
++
++
++def _transcript(unit):
++    from hermes_constants import get_hermes_home
++    (log,) = Path(get_hermes_home()).glob(f"cache/delegation/live/{unit}/task-0.log")
++    return log.read_text()
++
++
++@pytest.mark.parametrize("restarts", [1, 2])
++@pytest.mark.parametrize("independent", [False, True])
++def test_every_task_of_a_batch_keeps_its_goal_as_title_through_restarts(tmp_path, restarts, independent):
++    from agent.subagents.auto_resume import refuse_waiting_duplicates, tick
++    from agent.subagents.background import interrupt_all
++    from agent.subagents.registry import _list_payload
++    from agent.subagents.routes import TaskRoute
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable(resume_in_place=True, independent_completions=independent)
++    model, parent, dispatched = _MidTurnModel(), _parent(), []
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": g} for g in GOALS], background=True, parent_agent=parent))
++        goal_of = dict(zip(out["subagent_ids"], GOALS))
++        units = [u["delegation_id"] for u in out.get("units") or [out]]
++        for _ in range(restarts):
++            model.wait_live(goal_of)
++            interrupt_all(reason="gateway shutdown (test)", resumable=True)
++            model.stop()
++            for unit in units:
++                _settled(unit)
++            _next_process()
++            del dispatched[:]
++            wait_until(lambda: tick(_scheduler(parent, dispatched), capacity=3) and None or len(dispatched) == 2,
++                       what="both children to be continued")
++            units = list(dispatched)
++        model.wait_live(goal_of)
++        # the registry feeds subagent.list / subagent.roster (the Desktop panel) and action='list'
++        assert {sid: goal for sid, (goal, _r) in model.live.items()} == goal_of
++        assert {e["subagent_id"]: e["goal"] for e in _list_payload(parent)["subagents"]} == goal_of
++        # the same goal dispatched again while the resumed child runs is still refused
++        routes = refuse_waiting_duplicates([{"goal": GOALS[0]}, {"goal": "another"}], [TaskRoute({}, {})] * 2, parent)
++        assert "already has this exact goal" in routes[0].error and not routes[1].error
++        model.finish = True
++        model.stop()
++        events = [_settled(u) for u in units]
++    assert sorted(e["goal"] for e in events) == sorted(GOALS)
++    for unit, event in zip(units, events):
++        full, short = _titles(event)
++        assert f"TASK 1/1: {event['goal']}" in full and short == f"Subagent Task Completed: {event['goal']}"
++        log = _transcript(unit)
++        assert f"\ngoal: {event['goal']}\n" in log and "continue | after an interruption, by itself" in log
++        assert OLD_TITLE not in full + short + log + json.dumps(event)
++    # continued in place: the goal is not sent as a new user turn
++    resumed = model.turns[2:]
++    assert len(resumed) == 2 * restarts and all(t["in_place"] for t in resumed), model.turns
++    for sid in goal_of:
++        session = _db_rows(parent)[sid][2]["session_id"]
++        assert _sql("SELECT count(*) FROM messages WHERE session_id=? AND role='user'", session) == [(1,)]
++
++
++def test_a_parents_continue_keeps_the_title_and_sends_the_follow_up_once():
++    from agent.subagents.spawn import delegate_task
++
++    model, parent = _ScriptedModel(), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, _ = _spawn(parent, GOALS[0])
++        for message in ("now add tests for it", "and document it"):
++            out = json.loads(delegate_task(action="continue", subagent_id=sid, message=message, background=True,
++                                           parent_agent=parent))
++            event = _completion(out["delegation_id"])
++            full, short = _titles(event)
++            assert out["goals"] == event["goals"] == [GOALS[0]]
++            assert f"TASK 1/1: {GOALS[0]}" in full and message in full and message not in short
++            log = _transcript(out["delegation_id"])
++            assert f"\ngoal: {GOALS[0]}\n" in log and f"continue | {message}" in log
++    assert [t["message"] for t in model.turns][1:] == ["now add tests for it", "and document it"]
++
++
++def _with_old_title(unit):
++    """The unit's ledger row as a Hermes before this change wrote it for a resumed run."""
++    for column in ("task_json", "event_json"):
++        _sql(f"UPDATE async_delegations SET {column}=json_set({column}, '$.goal', ?, '$.goals', json_array(?)) "
++             f"WHERE delegation_id=? AND {column} IS NOT NULL", OLD_TITLE, OLD_TITLE, unit)
++
++
++def test_stored_units_with_the_old_title_report_the_original_goal(monkeypatch):
++    import queue
++
++    from agent.subagents import background
++    from agent.subagents.auto_resume import _gave_up_completion, _unit_row
++
++    model, parent = _ScriptedModel(), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _spawn(parent, GOALS[0])
++    _with_old_title(unit)
++    # a finished result replayed by the next process
++    _sql("UPDATE async_delegations SET delivery_state='pending', delivery_claim=NULL WHERE delegation_id=?", unit)
++    monkeypatch.setattr(background, "_offered", set())
++    replayed = queue.Queue()
++    assert background.restore_undelivered_completions(replayed) == 1
++    event = replayed.get_nowait()
++    assert (event["goal"], event["goals"]) == (GOALS[0], [GOALS[0]])
++    # the give-up failure built on that unit's row
++    record = {**_db_rows(parent)[sid][2], "subagent_id": sid, "unit_id": unit}
++    event, _result = _gave_up_completion(record, "gave up", _unit_row(unit))
++    assert event["goals"] == [GOALS[0]]
++    # the panel's failed rows
++    _sql("UPDATE async_delegations SET state='error', result_json=json_set(result_json, '$.results[0].status', "
++         "'failed') WHERE delegation_id=?", unit)
++    failed = background.failed_delegations_for_session(parent_session_id=parent.session_id)
++    assert [f["goal"] for f in failed] == [GOALS[0]]
++
++
++def test_a_crashed_unit_with_the_old_title_is_recovered_with_the_original_goal():
++    from agent.subagents import background
++    from agent.subagents.background import recover_abandoned_delegations
++
++    model, parent = _ScriptedModel(), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _spawn(parent, GOALS[0])
++    _with_old_title(unit)
++    _sql("UPDATE async_delegations SET state='running', owner_pid=1, owner_started_at=1, event_json=NULL, "
++         "result_json=NULL, completed_at=NULL WHERE delegation_id=?", unit)
++    _sql("UPDATE resumable_subagents SET state='running', owner_pid=1, owner_started_at=1 WHERE subagent_id=?", sid)
++    assert recover_abandoned_delegations() >= 1
++    ((event,),) = _sql("SELECT event_json FROM async_delegations WHERE delegation_id=?", unit)
++    assert json.loads(event)["goals"] == [GOALS[0]]
++    # one the version before had already recovered: no results, only the ids its parent can continue
++    _with_old_title(unit)
++    failed = background.failed_delegations_for_session(parent_session_id=parent.session_id)
++    assert [f["goal"] for f in failed] == [GOALS[0]]
++
++
++def test_an_unreadable_record_keeps_the_old_title_and_loses_no_result():
++    import queue
++    from types import SimpleNamespace
++
++    from agent.subagents.background import _offer_pending
++
++    class Broken:
++        def get_subagent(self, **_):
++            raise ValueError("bad record")
++
++    def pending(unit, goal):
++        event = {"type": "async_delegation", "delegation_id": unit, "goal": goal, "goals": [goal],
++                 "results": [{"task_index": 0, "status": "completed", "summary": "done", "subagent_id": "sa-0-x"}]}
++        return SimpleNamespace(delegation_id=unit, event=event)
++
++    offered = queue.Queue()
++    assert _offer_pending([pending("deleg_t1", OLD_TITLE), pending("deleg_t2", GOALS[1])], offered, ledger=Broken()) == 2
++    assert [offered.get_nowait()["goal"] for _ in range(2)] == [OLD_TITLE, GOALS[1]]
 diff --git a/tools/terminal_tool.py b/tools/terminal_tool.py
-index f242cbb0f7..3d09e6bde9 100644
+index f242cbb0..3d09e6bd 100644
 --- a/tools/terminal_tool.py
 +++ b/tools/terminal_tool.py
 @@ -1593,12 +1593,16 @@ def _run_foreground(
@@ -1308,7 +1753,7 @@ index f242cbb0f7..3d09e6bde9 100644
          }, ensure_ascii=False)
      if metered:
 diff --git a/tools/terminal_tool_background.py b/tools/terminal_tool_background.py
-index 26e987e505..f8e5179ee9 100644
+index 26e987e5..f8e5179e 100644
 --- a/tools/terminal_tool_background.py
 +++ b/tools/terminal_tool_background.py
 @@ -315,6 +315,15 @@ def yield_to_background_handler(
@@ -1328,7 +1773,7 @@ index 26e987e505..f8e5179ee9 100644
              proc, command=command, cwd=cwd, task_id=effective_task_id,
              owner_task_id=task_id or effective_task_id, session_key=session_key,
 diff --git a/tui_gateway/methods_session.py b/tui_gateway/methods_session.py
-index fae5dcc202..79327dfbbc 100644
+index fae5dcc2..79327dfb 100644
 --- a/tui_gateway/methods_session.py
 +++ b/tui_gateway/methods_session.py
 @@ -840,7 +840,9 @@ def _resume_deferred(ctx: _Resume) -> dict:
@@ -1343,7 +1788,7 @@ index fae5dcc202..79327dfbbc 100644
      if (reused := ctx.claim(sid, record)) is not None:
          return reused
 diff --git a/tui_gateway/session_auto_continue.py b/tui_gateway/session_auto_continue.py
-index d78a3fc5b2..66487f50cd 100644
+index d78a3fc5..66487f50 100644
 --- a/tui_gateway/session_auto_continue.py
 +++ b/tui_gateway/session_auto_continue.py
 @@ -107,9 +107,18 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) ->
@@ -1375,7 +1820,7 @@ index d78a3fc5b2..66487f50cd 100644
      logger.info("auto-continue scheduled for session %s (attempt %d, interrupted %.0fs ago, writer pid %s: %s, "
                  "reader pid %s)", session_key, attempt, age, marker.get("writer_pid"), writer_state, os.getpid())
 diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
-index ff90e8f3bd..f77db11cc7 100644
+index ff90e8f3..f77db11c 100644
 --- a/tui_gateway/session_notifications.py
 +++ b/tui_gateway/session_notifications.py
 @@ -182,6 +182,11 @@ def _notif_claim_turn(session: dict) -> bool:
@@ -1391,7 +1836,7 @@ index ff90e8f3bd..f77db11cc7 100644
          session["_notif_turn_claim"] = object()  # this claim's identity; every release of it pops the token
          return True
 diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
-index 2a5aa0badb..70f92a0968 100644
+index 2a5aa0ba..70f92a09 100644
 --- a/tui_gateway/session_reaper.py
 +++ b/tui_gateway/session_reaper.py
 @@ -128,19 +128,20 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
@@ -1423,7 +1868,7 @@ index 2a5aa0badb..70f92a0968 100644
          running = [(sid, s) for sid, s in _sessions.items() if s.get("running")]
      threads = []
 diff --git a/tui_gateway/session_registry.py b/tui_gateway/session_registry.py
-index 63da749d14..ec7a7e4d54 100644
+index 63da749d..ec7a7e4d 100644
 --- a/tui_gateway/session_registry.py
 +++ b/tui_gateway/session_registry.py
 @@ -642,7 +642,8 @@ def _schedule_resume_hydration(sid: str, stored_id: str, db, *, close_db: bool =

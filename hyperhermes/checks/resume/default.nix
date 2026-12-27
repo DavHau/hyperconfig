@@ -391,6 +391,8 @@ pkgs.testers.runNixOSTest {
         print(got)
         assert got.count("DONE-CHILDA-TEST") == 1 and got.count("DONE-CHILDB-TEST") == 1, got
         assert "outcome unknown" not in got, got
+        # The continued run is titled by its task, not by the restart.
+        assert "TASK 1/1: CHILDB-TEST " in got and "[continuing the run" not in got, got
 
     with subtest("per-task units (independent_completions, as on som): each stopped child is continued, one result per task"):
         unit2 = "hermes-dashboard-${user2}.service"

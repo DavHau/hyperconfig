@@ -117,6 +117,8 @@ def decide(body):
                 break
             time.sleep(1)
         return {"content": "turn done"}
+    if "[ASYNC DELEGATION" in u:  # a result for the parent: it names the child's goal
+        return {"content": "pong: " + u[:200]}
     if "CHILD-SLOW" in allu and "DELEGATE-SLOW" not in u:
         rel = os.path.join(SMOKE, "release")
         for _ in range(900):

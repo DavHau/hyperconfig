@@ -1,0 +1,502 @@
+What upstream lacks (hermes-agent v1.1.0, apps/desktop): a backend restart (or a
+resume) gives a chat a new runtime id. The subagent rows of the previous runtime
+stay "running" in $subagentsBySession for ever: their run goes on, and ends,
+under the new id. When the last resumed subagent finished, the composer's panel
+fell back to those rows and showed finished subagents with a spinner and
+"Waiting for activity" until the next roster read (up to 10 s); the status bar
+and the Agents panel, which sum every runtime, kept counting them.
+
+This patch: a row of the chat's other runtimes (same owner only) ends when this
+runtime shows a later run of the same subagent, or when that very run finished
+here; its children end with it. The app remembers which chat an old runtime
+showed, since a tile drops that binding before the new one reports. A row this runtime merely does not know is kept:
+subagent.list answers empty until the resumed session's agent is built.
+composer-status.ts has the same for background processes (retireSupersededRows).
+
+Tests: src/store/superseded-subagents.test.ts and
+src/app/chat/composer/status-stack/superseded-subagents.test.tsx.
+
+diff --git a/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx b/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx
+new file mode 100644
+index 0000000..69e8a07
+--- /dev/null
++++ b/apps/desktop/src/app/chat/composer/status-stack/superseded-subagents.test.tsx
+@@ -0,0 +1,85 @@
++// @vitest-environment jsdom
++import { cleanup, render, waitFor } from '@testing-library/react'
++import { MemoryRouter } from 'react-router'
++import { afterEach, expect, it, vi } from 'vitest'
++
++import { renderMessageStream } from '@/app/session/hooks/use-message-stream/test-harness'
++import type { ClientSessionState } from '@/app/types'
++import * as gateway from '@/store/gateway'
++import { deleteRuntimeSessionOwner, recordRuntimeSessionEventScope } from '@/store/session-runtime-owners'
++import { $sessionStates } from '@/store/session-states'
++import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
++import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
++
++import { ComposerStatusStack } from './index'
++
++vi.stubGlobal(
++  'ResizeObserver',
++  class {
++    disconnect() {}
++    observe() {}
++    unobserve() {}
++  }
++)
++
++const RESUMED = {
++  delegation_id: 'resumed',
++  goal: 'Disk health',
++  started_at: Date.now() / 1000 + 60,
++  status: 'running',
++  subagent_id: 'one'
++}
++
++afterEach(() => {
++  cleanup()
++  $subagentsBySession.set({})
++  $sessionStates.set({})
++  deleteRuntimeSessionOwner('old')
++  deleteRuntimeSessionOwner('new')
++  vi.restoreAllMocks()
++})
++
++it('ends the row a restarted backend left behind once the new runtime lists its later run', async () => {
++  const request = vi
++    .spyOn(gateway, 'requestGatewayForAgent')
++    .mockImplementation(async (_c, _p, method) =>
++      (method === 'subagent.list' ? { delegations: [], subagents: [RESUMED] } : {}) as never
++    )
++
++  const chat = { storedSessionId: 'chat-a' } as ClientSessionState
++  $sessionStates.set({ new: chat, old: chat })
++  for (const session_id of ['old', 'new']) {
++    recordRuntimeSessionEventScope({ connectionId: 'host-a', profile: 'default', session_id })
++  }
++  upsertSubagent('old', { delegation_id: 'before', goal: 'Disk health', status: 'running', subagent_id: 'one' })
++  expect($sessionSubagentSummaryById.get()['chat-a']?.activeCount).toBe(1)
++
++  render(
++    <MemoryRouter initialEntries={['/settings']}>
++      <ComposerStatusStack queue={null} sessionId="new" />
++    </MemoryRouter>
++  )
++  await waitFor(() =>
++    expect(request).toHaveBeenCalledWith('host-a', 'default', 'subagent.list', { session_id: 'new' })
++  )
++  await waitFor(() => expect($subagentsBySession.get().old).toEqual([]))
++  expect($sessionSubagentSummaryById.get()['chat-a']?.activeCount).toBe(1)
++})
++
++it.each(['completed', 'blocked'])('ends the old row when the resumed run reports %s', status => {
++  const chat = { storedSessionId: 'chat-a' } as ClientSessionState
++  $sessionStates.set({ new: chat, old: chat })
++  for (const session_id of ['old', 'new']) {
++    recordRuntimeSessionEventScope({ connectionId: 'host-a', profile: 'default', session_id })
++  }
++  upsertSubagent('old', { delegation_id: 'before', goal: 'Disk health', status: 'running', subagent_id: 'one' })
++
++  // The new runtime never listed the run: its completion is all the app hears of it.
++  renderMessageStream('new').handleEvent({
++    payload: { delegation_id: 'before', status, subagent_id: 'one' },
++    session_id: 'new',
++    type: 'subagent.complete'
++  } as never)
++
++  expect($subagentsBySession.get().old).toEqual([])
++})
+diff --git a/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts b/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
+index cb70c13..ae35929 100644
+--- a/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
++++ b/apps/desktop/src/app/chat/composer/status-stack/use-subagent-snapshot.ts
+@@ -6,6 +6,7 @@ import { $liveWorkRoster, latestRosterKindAt } from '@/store/live-work-roster'
+ import { $gatewayState, $sessions, lineageAliases } from '@/store/session'
+ import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
+ import { $subagentsBySession, reconcileSubagentSnapshot, type SubagentPayload } from '@/store/subagents'
++import { retireSupersededSubagents } from '@/store/superseded-subagents'
+ 
+ export const rejectUnownedSubagentRequest = async <T>(): Promise<T> => {
+   throw new Error('Subagent owner unavailable')
+@@ -49,6 +50,7 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true, store
+           Array.isArray(snapshot.subagents)
+         ) {
+           reconcileSubagentSnapshot(sessionId, snapshot.subagents, snapshot.delegations ?? [])
++          retireSupersededSubagents(sessionId)
+         }
+ 
+         state.failures = 0
+diff --git a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
+index fcd01f8..5aef90c 100644
+--- a/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
++++ b/apps/desktop/src/app/session/hooks/use-message-stream/gateway-event/tools.ts
+@@ -14,6 +14,7 @@ import { $sessionStates, storedSessionIdForRuntimeId } from '@/store/session-sta
+ import { setupBeatResult } from '@/store/setup-beat'
+ import { $setupGuideOnboarding } from '@/store/shell-policy'
+ import { isTerminalSubagentCompletion, pruneDelegateFallbackSubagents, upsertSubagent } from '@/store/subagents'
++import { retireSupersededSubagents } from '@/store/superseded-subagents'
+ import { restoreSessionTodosFromSnapshot } from '@/store/todos'
+ import { setSessionDraftingTool } from '@/store/tool-drafting'
+ import { clearSessionToolProgress, clearToolProgress, setToolProgress } from '@/store/tool-progress'
+@@ -273,6 +274,11 @@ export function handleToolEvent(ctx: GatewayEventContext): boolean {
+         event.type
+       )
+ 
++      // Whatever its status: "blocked" ends a run too.
++      if (event.type === 'subagent.complete') {
++        retireSupersededSubagents(sessionId, payload as Record<string, unknown>)
++      }
++
+       // A finished subagent may have handed off a running background process
+       // (or had its own background processes reaped at teardown).
+       if (acceptWhileInterrupted) {
+diff --git a/apps/desktop/src/store/composer-status.ts b/apps/desktop/src/store/composer-status.ts
+index 7ef5ca7..5a2c3d4 100644
+--- a/apps/desktop/src/store/composer-status.ts
++++ b/apps/desktop/src/store/composer-status.ts
+@@ -98,7 +98,7 @@ const runningBackgroundRows = (items: readonly ComposerStatusItem[] | undefined)
+       item.type === 'background' && item.state === 'running'
+   )
+ 
+-const storedIdForRuntime = (runtimeId: string): string => $sessionStates.get()[runtimeId]?.storedSessionId ?? runtimeId
++export const storedIdForRuntime = (runtimeId: string): string => $sessionStates.get()[runtimeId]?.storedSessionId ?? runtimeId
+ 
+ /** A runtime's snapshot with no RUNNING row is authoritative evidence the
+  *  stored conversation has nothing left to retain. Release the matching hold. */
+@@ -492,11 +492,11 @@ const toBackgroundItem = (proc: GatewayProcessEntry): ComposerStatusItem => {
+ const sameItem = (a: ComposerStatusItem, b: ComposerStatusItem) =>
+   a.state === b.state && a.title === b.title && a.output === b.output && a.exitCode === b.exitCode
+ 
+-function backgroundOwner(runtimeId: string) {
++export function backgroundOwner(runtimeId: string) {
+   return runtimeSessionOwner(runtimeId) ?? knownOwnerForSession(runtimeId)
+ }
+ 
+-function ownedCompressionTip(
++export function ownedCompressionTip(
+   stored: string,
+   owner: ReturnType<typeof knownOwnerForSession>,
+   rows: ReturnType<typeof sessionsWithHydratedProjects>
+diff --git a/apps/desktop/src/store/subagents.ts b/apps/desktop/src/store/subagents.ts
+index 0fa0d68..e6cee5b 100644
+--- a/apps/desktop/src/store/subagents.ts
++++ b/apps/desktop/src/store/subagents.ts
+@@ -422,6 +422,16 @@ export function reconcileSubagentSnapshot(
+   }
+ }
+ 
++/** Drop the live rows `ended` names; finished rows, and when the list was last heard from, stay. */
++export function dropLiveSubagents(sid: string, ended: (item: SubagentProgress) => boolean) {
++  const list = getSubagentsForSession($subagentsBySession.get(), sid) ?? []
++  const next = list.filter(item => TERMINAL.has(item.status) || !ended(item))
++
++  if (next.length !== list.length) {
++    setSessionSubagents(sid, list, next)
++  }
++}
++
+ export function clearSessionSubagents(sid: string) {
+   const map = $subagentsBySession.get()
+ 
+diff --git a/apps/desktop/src/store/superseded-subagents.test.ts b/apps/desktop/src/store/superseded-subagents.test.ts
+new file mode 100644
+index 0000000..c42dc15
+--- /dev/null
++++ b/apps/desktop/src/store/superseded-subagents.test.ts
+@@ -0,0 +1,163 @@
++// @vitest-environment jsdom
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++import type { ClientSessionState } from '@/app/types'
++
++import { $liveWorkRoster, $liveWorkRosterRoutes } from './live-work-roster'
++import { $sessions } from './session'
++import { deleteRuntimeSessionOwner, recordRuntimeSessionEventScope } from './session-runtime-owners'
++import { $sessionStates, dropSessionState } from './session-states'
++import { $sessionSubagentSummaryById } from './session-subagent-summary'
++import { $subagentsBySession, reconcileSubagentSnapshot, upsertSubagent } from './subagents'
++import { retireSupersededSubagents } from './superseded-subagents'
++
++const bound = (storedSessionId: string) => ({ storedSessionId }) as ClientSessionState
++const ids = (sid: string) => ($subagentsBySession.get()[sid] ?? []).map(item => item.id)
++
++const start = (sid: string, id: string, run: string, extra = {}) =>
++  upsertSubagent(sid, { delegation_id: run, goal: id, status: 'running', subagent_id: id, ...extra }, true, 'subagent.start')
++
++const complete = (sid: string, id: string, run: string) => {
++  upsertSubagent(sid, { delegation_id: run, status: 'completed', subagent_id: id }, false, 'subagent.complete')
++  retireSupersededSubagents(sid, { delegation_id: run, subagent_id: id })
++}
++
++const RUNTIMES = ['old', 'new', 'other']
++
++// What the first event of a runtime proves: the connection and profile it came from.
++const own = (sid: string, connectionId: string) =>
++  recordRuntimeSessionEventScope({ connectionId, profile: 'default', session_id: sid })
++
++const list = (sid: string, ...rows: Record<string, unknown>[]) => {
++  reconcileSubagentSnapshot(sid, rows.map(row => ({ status: 'running', ...row })))
++  retireSupersededSubagents(sid)
++}
++
++const reset = () => {
++  $subagentsBySession.set({})
++  $sessionStates.set({})
++  $sessions.set([])
++  $liveWorkRoster.set({})
++  $liveWorkRosterRoutes.set({})
++  RUNTIMES.forEach(deleteRuntimeSessionOwner)
++}
++
++describe('subagent rows of a superseded runtime', () => {
++  beforeEach(() => {
++    vi.useFakeTimers()
++    vi.setSystemTime(1_000)
++    reset()
++    // The backend restarted: chat-a was shown by "old" and is now by "new". chat-b is another chat.
++    $sessionStates.set({ new: bound('chat-a'), old: bound('chat-a'), other: bound('chat-b') })
++    RUNTIMES.forEach(sid => own(sid, 'host-a'))
++    start('old', 'one', 'before')
++    start('old', 'two', 'before')
++    start('other', 'three', 'before')
++    vi.setSystemTime(2_000)
++  })
++
++  afterEach(() => {
++    reset()
++    vi.useRealTimers()
++  })
++
++  it('leaves no finished child running in the chat after its resumed run completes', () => {
++    for (const id of ['one', 'two']) {
++      start('new', id, 'resumed')
++    }
++    for (const id of ['one', 'two']) {
++      complete('new', id, 'resumed')
++    }
++
++    expect($sessionSubagentSummaryById.get()['chat-a']).toBeUndefined()
++    expect(ids('old')).toEqual([])
++    expect($sessionSubagentSummaryById.get()['chat-b']?.activeCount).toBe(1)
++  })
++
++  it('ends a row the current list names under a later run, with its own children', () => {
++    start('old', 'nested', 'inner', { parent_id: 'one' })
++    start('old', 'deeper', 'inner', { parent_id: 'nested' })
++    list('new', { delegation_id: 'resumed', started_at: 2, subagent_id: 'one' })
++
++    expect(ids('old')).toEqual(['two'])
++    expect(ids('new')).toEqual(['one'])
++    expect(ids('other')).toEqual(['three'])
++  })
++
++  it('keeps what the list does not name: it is empty until the resumed agent is built', () => {
++    list('new')
++
++    expect(ids('old')).toEqual(['one', 'two'])
++  })
++
++  it('keeps a run that goes on across a mere reconnect, with its own children, and ends it when it completes', () => {
++    start('old', 'nested', 'inner', { parent_id: 'one' })
++    list('new', { delegation_id: 'before', started_at: 1, subagent_id: 'one' })
++    expect(ids('old')).toEqual(['one', 'two', 'nested'])
++
++    complete('new', 'one', 'before')
++    expect(ids('old')).toEqual(['two'])
++  })
++
++  it('does not let a late completion of an earlier run end the later one', () => {
++    start('new', 'one', 'resumed')
++    complete('old', 'one', 'before')
++
++    expect($subagentsBySession.get().new).toMatchObject([{ delegationId: 'resumed', status: 'running' }])
++  })
++
++  it('still knows the old runtime after a tile dropped its binding', () => {
++    dropSessionState('old')
++    start('new', 'one', 'resumed')
++    complete('new', 'one', 'resumed')
++
++    expect(ids('old')).toEqual(['two'])
++    expect(ids('other')).toEqual(['three'])
++  })
++
++  it('does not depend on the clocks of server and app agreeing', () => {
++    const resumed = { delegation_id: 'resumed', started_at: -3600, subagent_id: 'one' }
++    list('new', resumed)
++    expect(ids('old')).toEqual(['two'])
++
++    start('old', 'one', 'before')
++    complete('old', 'one', 'before')
++    expect($subagentsBySession.get().new).toMatchObject([{ delegationId: 'resumed', status: 'running' }])
++  })
++
++  it('ends the row of a run whose completion is all the new runtime hears of it, not of another run', () => {
++    complete('new', 'one', 'before')
++    complete('new', 'two', 'another run')
++
++    expect(ids('old')).toEqual(['two'])
++  })
++
++  it('takes a completion without a run id for the run its runtime shows', () => {
++    start('new', 'one', 'resumed')
++    retireSupersededSubagents('old', { subagent_id: 'one' })
++
++    expect($subagentsBySession.get().new).toMatchObject([{ delegationId: 'resumed', status: 'running' }])
++  })
++
++  it('covers the segments before a compression, never another chat', () => {
++    $sessions.set([
++      { _lineage_ids: ['root', 'tip'], _lineage_root_id: 'root', connection_id: 'host-a', id: 'tip', profile: 'default' }
++    ] as ReturnType<typeof $sessions.get>)
++    $sessionStates.set({ new: bound('tip'), old: bound('root'), other: bound('chat-b') })
++    start('other', 'one', 'before')
++    vi.setSystemTime(3_000)
++    start('new', 'one', 'resumed')
++    retireSupersededSubagents('new')
++
++    expect(ids('old')).toEqual(['two'])
++    expect(ids('other')).toEqual(['three', 'one'])
++  })
++
++  it('never touches the same chat id of another owner', () => {
++    own('old', 'host-b')
++    start('new', 'one', 'resumed')
++    complete('new', 'one', 'resumed')
++
++    expect(ids('old')).toEqual(['one', 'two'])
++  })
++})
+diff --git a/apps/desktop/src/store/superseded-subagents.ts b/apps/desktop/src/store/superseded-subagents.ts
+new file mode 100644
+index 0000000..6b47e10
+--- /dev/null
++++ b/apps/desktop/src/store/superseded-subagents.ts
+@@ -0,0 +1,126 @@
++import { backgroundOwner, ownedCompressionTip, storedIdForRuntime } from './composer-status'
++import { $liveWorkRosterRoutes, hasAmbiguousRosterRoute, sessionsWithHydratedProjects } from './live-work-roster'
++import { $portalProjectSessions } from './portal-projects'
++import { $sessions, lineageAliases } from './session'
++import { sameSessionOwner } from './session-tile-identity'
++import { $storedIdByRuntime } from './stored-id-by-runtime'
++import { $subagentsBySession, dropLiveSubagents, type SubagentProgress } from './subagents'
++
++// A backend restart or a resume gives a chat a new runtime id, and nothing ever ends the rows the previous one
++// left. A tile even drops the old runtime's binding first, so remember which chat, and whose, each runtime with
++// rows shows.
++const chatByRuntime = new Map<string, { owner: ReturnType<typeof backgroundOwner>; stored: string }>()
++
++// Order in which this app first saw each run: rows mix the server's clock and ours, so times do not compare.
++const seenAt = new Map<string, number>()
++const runOf = (item: Pick<SubagentProgress, 'delegationId' | 'id'>) => `${item.id}\0${item.delegationId ?? ''}`
++
++function rememberChat(sid: string) {
++  const stored = $storedIdByRuntime.get()[sid]
++
++  if (stored) {
++    chatByRuntime.set(sid, { owner: backgroundOwner(sid) ?? chatByRuntime.get(sid)?.owner, stored })
++  }
++}
++
++$subagentsBySession.listen((bySession, previous) => {
++  for (const sid of Object.keys(previous)) {
++    if (!(sid in bySession)) {
++      chatByRuntime.delete(sid)
++    }
++  }
++
++  for (const [sid, items] of Object.entries(bySession)) {
++    if (items === previous[sid]) {
++      continue
++    }
++
++    rememberChat(sid)
++
++    for (const item of items) {
++      if (!seenAt.has(runOf(item))) {
++        seenAt.set(runOf(item), seenAt.size)
++      }
++    }
++  }
++})
++
++// Rows can arrive before their runtime is bound to its chat.
++$storedIdByRuntime.listen(() => Object.keys($subagentsBySession.get()).forEach(rememberChat))
++
++/** Other runtimes of the chat `sid` shows: same owner; the lineage tip also covers its ancestors. */
++function peerRuntimes(sid: string): string[] {
++  const peers = Object.keys($subagentsBySession.get()).filter(id => id !== sid)
++
++  if (!peers.length) {
++    return peers
++  }
++
++  const stored = storedIdForRuntime(sid)
++  const rows = sessionsWithHydratedProjects($sessions.get(), $portalProjectSessions.get())
++  const aliases = lineageAliases(stored, rows)
++
++  if (hasAmbiguousRosterRoute(aliases, $liveWorkRosterRoutes.get())) {
++    return []
++  }
++
++  const owner = backgroundOwner(sid)
++  const tip = aliases.length > 1 ? ownedCompressionTip(stored, owner, rows) : undefined
++
++  return peers.filter(id => {
++    const chat = chatByRuntime.get(id)
++
++    return (
++      !!chat &&
++      (chat.stored === stored || chat.stored === tip?._lineage_root_id || !!tip?._lineage_ids?.includes(chat.stored)) &&
++      sameSessionOwner(owner, backgroundOwner(id) ?? chat.owner)
++    )
++  })
++}
++
++const text = (value: unknown) => (typeof value === 'string' ? value : '')
++
++/** End the rows an earlier runtime of this chat left "running" once this runtime knows better: the same subagent has
++ *  a later run here, or that very run finished here (`completed`: the event that says so, which adds no row of its
++ *  own). Their own children end with them. A row this runtime merely does not know proves nothing: until the
++ *  resumed session's agent is built, `subagent.list` answers empty. */
++export function retireSupersededSubagents(sid: string, completed?: Record<string, unknown>) {
++  const own = new Map(($subagentsBySession.get()[sid] ?? []).map(item => [item.id, item]))
++  const doneId = text(completed?.subagent_id)
++  // An older gateway sends no run id: then it is the run this runtime shows.
++  const doneRun = text(completed?.delegation_id) || own.get(doneId)?.delegationId
++
++  if (!own.size && !doneId) {
++    return
++  }
++
++  const ended = (item: SubagentProgress) =>
++    isSuperseded(item, own.get(item.id)) ||
++    (item.id === doneId && (!doneRun || !item.delegationId || item.delegationId === doneRun))
++
++  for (const peer of peerRuntimes(sid)) {
++    const rows = $subagentsBySession.get()[peer] ?? []
++    const gone = new Set(rows.filter(ended).map(item => item.id))
++
++    for (let size = -1; size !== gone.size; ) {
++      size = gone.size
++      rows.forEach(item => item.parentId && gone.has(item.parentId) && gone.add(item.id))
++    }
++
++    if (gone.size) {
++      dropLiveSubagents(peer, item => gone.has(item.id))
++    }
++  }
++}
++
++function isSuperseded(item: SubagentProgress, here: SubagentProgress | undefined): boolean {
++  if (!here) {
++    return false
++  }
++
++  if (!item.delegationId || !here.delegationId || item.delegationId === here.delegationId) {
++    return here.status !== 'running' && here.status !== 'queued'
++  }
++
++  return (seenAt.get(runOf(here)) ?? -1) > (seenAt.get(runOf(item)) ?? -1)
++}

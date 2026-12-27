@@ -29,6 +29,9 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/hermes_cli/test_oneshot_restart_durable.py"
     # hermes-restart-durability-v2.patch
     "tests/tools/test_restart_durability_v2.py"
+    "tests/tools/test_resumed_subagent_titles.py"
+    "tests/tools/test_delegate_continue.py"
+    "tests/tools/test_delegate_auto_resume.py"
     # hermes-continued-subagent-auto-resume.patch, and upstream's test that a limit still reports at once
     "tests/tools/test_continued_subagent_restart.py"
     "tests/tools/test_delegate_auto_resume_silent.py"
