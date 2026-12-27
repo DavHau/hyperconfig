@@ -465,6 +465,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
 - modules/nixos/pebble-link/e2e/voice.py — -
+- modules/nixos/pebble-link/emulator/default.nix — packages.pebble-emulator: <- modules/flake-parts/pebble-link.nix
+- modules/nixos/pebble-link/emulator/pebble-emu.py — !/usr/bin/env python3 <- m/pebble-link/emulator/default.nix
 - modules/nixos/pebble-link/release/inspect_apk.py — - <- m/pebble-link/release.nix
 - modules/nixos/pebble-link/release/release.py — -
 - modules/nixos/pebble-link/release/test_release.py — -

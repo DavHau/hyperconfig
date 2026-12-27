@@ -2,6 +2,7 @@
 # and without a server address, built with hyperhermes' Android builder and
 # SDK (its own pinned nixpkgs), as ./voice-unlock.nix does.
 # legacyPackages.pebble-apps.<name>: the faces and apps for the watch.
+# packages.pebble-emulator: the emulated watch and the python its tests use.
 # packages.pebble-watch: the declared watch, for `pebblectl plan|apply`.
 { inputs, ... }:
 {
@@ -25,6 +26,7 @@
           # The Android pin's rsync 3.5.0 fails below a directory it cannot list.
           inherit (pkgs) rsync;
         };
+        pebble-emulator = pkgs.callPackage ../nixos/pebble-link/emulator { };
         pebble-watch = pkgs.writeText "pebble-watch.json" (
           builtins.toJSON (import ../../machines/som/pebble-watch.nix { apps = pebble-apps; })
         );
