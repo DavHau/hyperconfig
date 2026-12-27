@@ -13,7 +13,8 @@
 # is short of its target): it deletes a dead path; runs that free less
 # than pressureMinGain double the wait (up to the max), new collectable
 # paths bring a run forward, a productive run resets it, below the floor
-# no backoff holds. Daily and free-space GC concurrently, both orders:
+# no backoff holds and the floor's own keep-recent applies, sparing a
+# live temp root. Daily and free-space GC concurrently, both orders:
 # neither queues on gc.lock behind the other (only on their own lock),
 # the free-space GC skips, the daily run's end counts as a run. The
 # gc.lock holder metric tells a GC unit from anything else.
@@ -218,10 +219,30 @@ pkgs.testers.runNixOSTest {
     import shlex
     exec_start = machine.succeed("systemctl show -p ExecStart --value fast-nix-gc-pressure.service")
     argv = shlex.split(exec_start.split("argv[]=", 1)[1].split(" ;", 1)[0])
-    argv[-1] = str(10**18)
+    # ... and FLOOR_KEEP_RECENT replaces KEEP_RECENT: a fresh dead path
+    # survives 1h above the floor, and goes with 0h below it
+    argv[3], argv[7], argv[8] = "1h", "0", "0h"
+    fresh = machine.succeed("echo fresh-$RANDOM > /tmp/f; nix-store --add /tmp/f").strip()
+    next_second()
+    machine.succeed(f"rm {st_file}")
+    machine.succeed(" ".join(shlex.quote(a) for a in argv) + " 2>&1")
+    machine.succeed(f"test -e {fresh}")
+    t, b = state()
+    wait_since(t, 10)
+    argv[7] = str(10**18)
+    # a running build's path: its client holds a temp root
+    held = machine.succeed("echo held-$RANDOM > /tmp/h; nix-store --add /tmp/h").strip()
+    machine.succeed(
+        "mkdir -p /nix/var/nix/temproots; "
+        f"setsid bash -c 'f=/nix/var/nix/temproots/$$; printf \"{held}\\0\" > $f; exec 8>>$f; flock 8; exec sleep 3600' >/dev/null 2>&1 </dev/null &"
+    )
+    machine.wait_until_succeeds(f"grep -qr {held} /nix/var/nix/temproots", timeout=30)
+    next_second()
     out = machine.succeed(" ".join(shlex.quote(a) for a in argv) + " 2>&1")
     print(out)
-    assert "collecting until" in out, out
+    assert "collecting until" in out and "keeping the last 0h" in out, out
+    machine.fail(f"test -e {fresh}")
+    machine.succeed(f"test -e {held}")
     # ... also with a min interval above 5 min: 5 min apart, no backoff
     argv[5], argv[6] = "600", "2400"
     cmd = " ".join(shlex.quote(a) for a in argv) + " 2>&1"

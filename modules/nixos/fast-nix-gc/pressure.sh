@@ -1,4 +1,4 @@
-# fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR
+# fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR FLOOR_KEEP_RECENT
 # (./default.nix, every 30 s). Below BELOW bytes free on the store's
 # filesystem, runs one fast-nix-gc --ensure-free TARGET, unless:
 # - another fast-nix-gc runs. Both this and the daily fast-nix-gc.service
@@ -18,7 +18,11 @@
 #   the last run add up to MIN_GAIN * (BACKOFF / MIN_INTERVAL) (narSize from
 #   nix's db; an upper bound of the new garbage: build churn).
 # - The daily run's end counts as a run (its lock wait included).
-# - Below FLOOR (nearly full) no backoff, at most 5 min between runs.
+# - Below FLOOR (nearly full) no backoff, at most 5 min between runs, and
+#   FLOOR_KEEP_RECENT (som: 0h): a burst of downloads fills the disk
+#   within KEEP_RECENT, which protects exactly what fills it (som
+#   2026-12-27: ~75 GB of unrooted Android SDK/NDK zips fetched in the
+#   40 min before the disk was full, all of it kept by 3h).
 # Skips log at info (<6>), which the unit drops (LogLevelMax=notice);
 # everything else, errors included, at the unit's SyslogLevel=notice.
 below=$1
@@ -28,6 +32,7 @@ min_gain=$4
 min_int=$5
 max_int=$6
 floor=$7
+floor_keep_recent=$8
 run=/run/fast-nix-gc
 lock=$run/lock
 dir=/var/lib/fast-nix-gc-pressure
@@ -40,9 +45,10 @@ skip() {
   exit 0
 }
 avail_bytes() { df -B1 --output=avail /nix/store | tail -n1 | tr -d ' '; }
-# fast-nix-gc's --keep-recent spellings used here: <n>[smhd]
+# --keep-recent in seconds. fast-nix-gc itself takes h/d/w/m, m = MONTHS
+# (15m keeps everything), no s: use <n>h or <n>d.
 secs() {
-  local n=${1%[smhd]}
+  local n=${1%[hd]}
   if ! [[ $n =~ ^[0-9]+$ ]]; then
     echo 0
     return
@@ -50,7 +56,6 @@ secs() {
   case $1 in
   *d) echo $((n * 86400)) ;;
   *h) echo $((n * 3600)) ;;
-  *m) echo $((n * 60)) ;;
   *) echo "$n" ;;
   esac
 }
@@ -94,6 +99,7 @@ step=$min_int
 stored=$backoff
 if ((avail < floor)); then
   if ((min_int > 300)); then min_int=300; fi
+  keep_recent=$floor_keep_recent
   backoff=$min_int
 fi
 # Wall clock: the state survives reboots. A clock that went backwards
@@ -104,7 +110,7 @@ if ((last_end > 0 && since >= 0 && since < backoff)); then
     skip "free $avail < $below; last run ended ${since} s ago (< ${min_int} s); skip"
   fi
   # The paths the last run kept as recent (registered after its start
-  # minus KEEP_RECENT) and that are past that window now. A full scan of
+  # minus KEEP_RECENT; fewer after a run below FLOOR: an upper bound) and that are past that window now. A full scan of
   # ValidPaths (~1 s on som): at most every MIN_INTERVAL (5 min at most).
   checked=$(stat -c %Y "$run/early-check" 2>/dev/null || echo 0)
   every=$((min_int < 300 ? min_int : 300))
@@ -124,7 +130,7 @@ if ((last_end > 0 && since >= 0 && since < backoff)); then
   say "free $avail < $below: ${new} bytes left the keep-recent window since the last run (>= ${need}): running before the ${backoff} s backoff ends"
 fi
 
-say "free $avail < $below: collecting until $target is free"
+say "free $avail < $below: collecting until $target is free (keeping the last $keep_recent)"
 out=$dir/last-run.log
 set +e
 fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum 2>&1 | tee "$out"

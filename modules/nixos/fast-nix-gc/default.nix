@@ -84,9 +84,9 @@ in
       description = "Bytes free that fast-nix-gc-pressure frees up to (beyond what is garbage: it collects all garbage and stops).";
     };
     pressureKeepRecent = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "[0-9]+[hd]";
       default = "3h";
-      description = "fast-nix-gc --keep-recent of the free-space GC (<n>[smhd]): paths registered this recently stay (running builds keep theirs through temp roots anyway).";
+      description = "fast-nix-gc --keep-recent of the free-space GC (<n>h or <n>d; fast-nix-gc reads m as months): paths registered this recently stay (running builds keep theirs through temp roots anyway).";
     };
     pressureMinGain = lib.mkOption {
       type = lib.types.ints.unsigned;
@@ -99,6 +99,13 @@ in
       default = cfg.freeBelow / 4;
       defaultText = lib.literalExpression "freeBelow / 4";
       description = "Below this many bytes free the disk is nearly full: no backoff, at most 5 min between free-space GC runs.";
+    };
+    pressureFloorKeepRecent = lib.mkOption {
+      type = lib.types.strMatching "[0-9]+[hd]";
+      default = cfg.pressureKeepRecent;
+      defaultText = lib.literalExpression "pressureKeepRecent";
+      example = "0h";
+      description = "pressureKeepRecent while less than pressureFloor is free. Shorter frees a burst that is itself recent; running builds keep their paths through temp roots, but unrooted outputs are lost, a system copied and not yet activated included (that deploy fails).";
     };
     pressureMinInterval = lib.mkOption {
       type = lib.types.ints.positive;
@@ -197,6 +204,7 @@ in
             (toString cfg.pressureMinInterval)
             (toString cfg.pressureMaxInterval)
             (toString cfg.pressureFloor)
+            cfg.pressureFloorKeepRecent
           ];
           # som's slowest full GC took ~90 min (2026-12-18)
           TimeoutStartSec = "4h";

@@ -40,6 +40,9 @@
   #   much left the 3 h keep-recent window meanwhile; never more often
   #   than every 30 min (a full GC holds gc.lock for 20-90 min here,
   #   blocking infra-space-gcroot).
+  # - below the floor (32.5 GB) nothing recent is spared: on 2026-12-27
+  #   ~75 GB of fresh, unrooted downloads took the pool to 0 while the
+  #   3 h window kept them.
   # It costs unrooted build outputs older than 3 h that the nightly GC
   # would keep for a day. 200/280 GB (2026-12-19, never deployed) was
   # unreachable: a full GC every hour. Until 2026-12-18 this was nix's
@@ -50,5 +53,6 @@
     freeTarget = lib.mkForce (200 * 1000 * 1000 * 1000);
     pressureMinGain = 15 * 1000 * 1000 * 1000;
     pressureMinInterval = 30 * 60;
+    pressureFloorKeepRecent = "0h";
   };
 }
