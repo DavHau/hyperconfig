@@ -8,8 +8,8 @@
 #     UI_CONFIG_DISABLED: ../../modules/clan/oidc/pocket-id-reconcile.py and
 #     ../../tools/hermes-onboard fail on it, so access that is removed from
 #     the declaration would stay granted.
-# Delete this package with the migration; until then no fix of 3.x reaches
-# us (2.19.3 is the last 2.x as of 2026-12-26).
+# Delete this package with the migration; until then a fix of 3.x reaches us
+# only as a patch here (2.19.3 is the last 2.x as of 2026-12-28).
 {
   lib,
   fetchFromGitHub,
@@ -69,6 +69,13 @@ buildGoModule (finalAttrs: {
   frontend = stdenvNoCC.mkDerivation {
     pname = "pocket-id-frontend";
     inherit (finalAttrs) version src;
+
+    # GHSA-hc9r-cfgp-8fg8 (double-clickjacking, fixed in 3.5.0): 3.5.0's
+    # guard (upstream 8802f76e) on 2.19.3's sign-in, approval, login-code,
+    # confirm-dialog and save buttons. Still open until 3.x: a login-code
+    # link signs in without a click (someone with an account here could sign
+    # another person in to it), and "Enable" in the admins' user list.
+    patches = [ ./click-guard.patch ];
 
     nativeBuildInputs = [
       nodejs

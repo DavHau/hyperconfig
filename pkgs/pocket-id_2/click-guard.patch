@@ -1,0 +1,233 @@
+diff --git a/frontend/src/lib/components/api-permissions-modal.svelte b/frontend/src/lib/components/api-permissions-modal.svelte
+index 88d3c65e..dac39a5a 100644
+--- a/frontend/src/lib/components/api-permissions-modal.svelte
++++ b/frontend/src/lib/components/api-permissions-modal.svelte
+@@ -8,6 +8,7 @@
+ 	import type { AdvancedTableColumn } from '#lib/types/advanced-table.type.ts';
+ 	import type { Api, ApiClientGrant, ApiPermission } from '#lib/types/api.type.ts';
+ 	import type { ListRequestOptions, Paginated } from '#lib/types/list-request.type.ts';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
+ 
+ 	let {
+@@ -214,7 +215,7 @@
+ 
+ 		<div class="mt-4 flex justify-end gap-2">
+ 			<Button variant="secondary" onclick={() => (open = false)}>{m.cancel()}</Button>
+-			<Button isLoading={saving} onclick={save}>{m.save()}</Button>
++			<Button {@attach clickGuard} isLoading={saving} onclick={save}>{m.save()}</Button>
+ 		</div>
+ 	</Dialog.Content>
+ </Dialog.Root>
+diff --git a/frontend/src/lib/components/confirm-dialog/confirm-dialog.svelte b/frontend/src/lib/components/confirm-dialog/confirm-dialog.svelte
+index 0daac70d..c57d756a 100644
+--- a/frontend/src/lib/components/confirm-dialog/confirm-dialog.svelte
++++ b/frontend/src/lib/components/confirm-dialog/confirm-dialog.svelte
+@@ -1,5 +1,6 @@
+ <script lang="ts">
+ 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.ts';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { confirmDialogStore } from '.';
+ 	import FormattedMessage from '../formatted-message.svelte';
+ 	import Button from '../ui/button/button.svelte';
+@@ -22,6 +23,7 @@
+ 			<AlertDialog.Action>
+ 				{#snippet child()}
+ 					<Button
++						{@attach clickGuard}
+ 						variant={$confirmDialogStore.confirm.destructive ? 'destructive' : 'default'}
+ 						onclick={() => {
+ 							$confirmDialogStore.confirm.action();
+diff --git a/frontend/src/lib/components/unsaved-changes-bar.svelte b/frontend/src/lib/components/unsaved-changes-bar.svelte
+index 4cbc79ca..1f413210 100644
+--- a/frontend/src/lib/components/unsaved-changes-bar.svelte
++++ b/frontend/src/lib/components/unsaved-changes-bar.svelte
+@@ -4,6 +4,7 @@
+ 	import { m } from '#lib/paraglide/messages.js';
+ 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
+ 	import unsavedChanges from '#lib/stores/unsaved-changes-store.svelte.ts';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { cn } from '#lib/utils/style.ts';
+ 	import { LucideCircleAlert } from '@lucide/svelte';
+ 	import { tick } from 'svelte';
+@@ -238,7 +239,13 @@
+ 				>
+ 					{m.discard()}
+ 				</Button>
+-				<Button class="ml-1.5" size="sm" isLoading={unsavedChanges.saving} onclick={saveAll}>
++				<Button
++					{@attach clickGuard}
++					class="ml-1.5"
++					size="sm"
++					isLoading={unsavedChanges.saving}
++					onclick={saveAll}
++				>
+ 					{m.save()}
+ 				</Button>
+ 			</span>
+diff --git a/frontend/src/lib/utils/click-guard-util.ts b/frontend/src/lib/utils/click-guard-util.ts
+new file mode 100644
+index 00000000..59487d4e
+--- /dev/null
++++ b/frontend/src/lib/utils/click-guard-util.ts
+@@ -0,0 +1,51 @@
++import type { Attachment } from 'svelte/attachments';
++
++// Long enough for the second press of a double-click to pass, and what Chrome uses for its own permission prompts
++const GUARD_MS = 500;
++
++// Ignores clicks on an element right after it appears and whenever the window comes to the front
++// Another site can cover this page with a window that closes on the first press of a double-click, so the second press would confirm something the person never saw
++export const clickGuard: Attachment<HTMLElement> = (node) => {
++	let timer: ReturnType<typeof setTimeout> | undefined;
++
++	function arm() {
++		clearTimeout(timer);
++		node.style.pointerEvents = 'none';
++		timer = setTimeout(() => {
++			timer = undefined;
++			node.style.pointerEvents = '';
++		}, GUARD_MS);
++	}
++
++	// Someone who is lured into clicking quickly many times must pause first
++	function onPointerDown() {
++		if (timer) arm();
++	}
++
++	// A key that is still held from another window must be released first
++	function onKeyDown(event: KeyboardEvent) {
++		if (event.repeat) arm();
++	}
++
++	// Keys and submitted forms click without a pointer, and the click can arrive before the window's focus event
++	function onClick(event: MouseEvent) {
++		if (!timer && document.hasFocus()) return;
++		event.preventDefault();
++		event.stopPropagation();
++	}
++
++	arm();
++	window.addEventListener('focus', arm);
++	document.addEventListener('visibilitychange', arm);
++	window.addEventListener('pointerdown', onPointerDown, true);
++	window.addEventListener('keydown', onKeyDown, true);
++	node.addEventListener('click', onClick, true);
++	return () => {
++		clearTimeout(timer);
++		window.removeEventListener('focus', arm);
++		document.removeEventListener('visibilitychange', arm);
++		window.removeEventListener('pointerdown', onPointerDown, true);
++		window.removeEventListener('keydown', onKeyDown, true);
++		node.removeEventListener('click', onClick, true);
++	};
++};
+diff --git a/frontend/src/routes/device/+page.svelte b/frontend/src/routes/device/+page.svelte
+index 63942789..9d100c70 100644
+--- a/frontend/src/routes/device/+page.svelte
++++ b/frontend/src/routes/device/+page.svelte
+@@ -13,6 +13,7 @@
+ 	import userStore from '#lib/stores/user-store.ts';
+ 	import type { DeviceLoginVerificationInfo } from '#lib/types/device-login.type.ts';
+ 	import type { OidcDeviceCodeInfo } from '#lib/types/oidc.type.ts';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { getClientIDHost } from '#lib/utils/client-id-util.ts';
+ 	import { getAxiosErrorCode, getWebauthnErrorMessage } from '#lib/utils/error-util.ts';
+ 	import { preventDefault } from '#lib/utils/event-util.ts';
+@@ -301,6 +302,7 @@
+ 					{m.deny()}
+ 				</Button>
+ 				<Button
++					{@attach clickGuard}
+ 					class="flex-1"
+ 					disabled={isLoading}
+ 					isLoading={deviceLoginDecision === 'approve'}
+@@ -310,15 +312,18 @@
+ 				</Button>
+ 			{:else}
+ 				<Button href="/" class="flex-1" variant="secondary">{m.cancel()}</Button>
+-				<Button
+-					form="device-code-form"
+-					class="flex-1"
+-					disabled={!codeComplete}
+-					{isLoading}
+-					onclick={authorize}
+-				>
+-					{m.authorize()}
+-				</Button>
++				{#key authorizationRequired || reauthenticationRequired}
++					<Button
++						{@attach clickGuard}
++						form="device-code-form"
++						class="flex-1"
++						disabled={!codeComplete}
++						{isLoading}
++						onclick={authorize}
++					>
++						{m.authorize()}
++					</Button>
++				{/key}
+ 			{/if}
+ 		</div>
+ 	{/if}
+diff --git a/frontend/src/routes/interaction/+page.svelte b/frontend/src/routes/interaction/+page.svelte
+index 3b5d7f84..d59c8ff6 100644
+--- a/frontend/src/routes/interaction/+page.svelte
++++ b/frontend/src/routes/interaction/+page.svelte
+@@ -13,6 +13,7 @@
+ 	import userStore from '#lib/stores/user-store.ts';
+ 	import type { InteractionStep } from '#lib/types/oidc.type.ts';
+ 	import { cachedProfilePicture } from '#lib/utils/cached-image-util.ts';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { getClientIDHost } from '#lib/utils/client-id-util.ts';
+ 	import { getAxiosErrorCode, getWebauthnErrorMessage } from '#lib/utils/error-util.ts';
+ 	import { startAuthentication } from '@simplewebauthn/browser';
+@@ -209,9 +210,18 @@
+ 		{#if errorCode === 'email_verification_required'}
+ 			<Button class="flex-1" href="/settings/account">{m.verify_email_address()}</Button>
+ 		{:else}
+-			<Button class="flex-1" {isLoading} onclick={handlePipeline} autofocus={true}>
+-				{errorMessage ? m.try_again() : m.sign_in()}
+-			</Button>
++			<!-- A new button for every step, so the guard starts again when the consent appears -->
++			{#key currentStep}
++				<Button
++					{@attach clickGuard}
++					class="flex-1"
++					{isLoading}
++					onclick={handlePipeline}
++					autofocus={true}
++				>
++					{errorMessage ? m.try_again() : m.sign_in()}
++				</Button>
++			{/key}
+ 		{/if}
+ 		<Button class="flex-1" variant="secondary" href={document.referrer || '/'}>
+ 			{m.cancel()}
+diff --git a/frontend/src/routes/login/alternative/code/+page.svelte b/frontend/src/routes/login/alternative/code/+page.svelte
+index 106dcc01..d9fab158 100644
+--- a/frontend/src/routes/login/alternative/code/+page.svelte
++++ b/frontend/src/routes/login/alternative/code/+page.svelte
+@@ -8,6 +8,7 @@
+ 	import UserService from '#lib/services/user-service.ts';
+ 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
+ 	import userStore from '#lib/stores/user-store.js';
++	import { clickGuard } from '#lib/utils/click-guard-util.ts';
+ 	import { getAxiosErrorMessage } from '#lib/utils/error-util.ts';
+ 	import { preventDefault } from '#lib/utils/event-util.ts';
+ 	import { onMount } from 'svelte';
+@@ -121,7 +122,13 @@
+ 			<Button class="flex-1" variant="secondary" href={backHref}>
+ 				{m.go_back()}
+ 			</Button>
+-			<Button class="flex-1" type="submit" disabled={!codeComplete} {isLoading}>
++			<Button
++				{@attach clickGuard}
++				class="flex-1"
++				type="submit"
++				disabled={!codeComplete}
++				{isLoading}
++			>
+ 				{m.submit()}
+ 			</Button>
+ 		</div>

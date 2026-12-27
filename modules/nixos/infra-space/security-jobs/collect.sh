@@ -12,13 +12,15 @@
 #
 # MACHINE defaults to @machines@.
 #
-# inventory: the system a machine RUNS (/run/current-system over ssh),
-# else the checkout's toplevel (eval) for a machine that is offline, marked
-# as such. Its closure's names and versions (`pname<TAB>version`, from the
-# store path names) go to <m>.pkgs, and `vulnix -j -C <system>` (NVD
-# data cached in ~/.cache/vulnix) to <m>.vulnix.json. A live system not in
-# som's store is listed over ssh (`nix-store -qR` on the machine) and
-# scanned from the checkout's toplevel instead, marked `vulnix-from=main`.
+# inventory: the system a machine RUNS (/run/current-system), listed over
+# ssh, first for all machines and the spaces' hosts; then the checkout's
+# toplevel (eval) for a machine that is offline. The closure's names and
+# versions (`pname<TAB>version`, from the store path names) go to <m>.pkgs,
+# the system to <m>.system, `live` or `main-offline` to <m>.from. Last,
+# `vulnix -j -C <system>` (NVD data cached in ~/.cache/vulnix) to
+# <m>.vulnix.json; for a live system not in som's store it scans the
+# checkout's toplevel, marked `vulnix-from=main`. An evaluation or a scan
+# gets 10 minutes. What is missing has a FAIL line and no file.
 #
 # exposure: per machine `ss -tulpnH` (live listeners), `nft -s list
 # ruleset` (or iptables-save), and the declared side by eval:
@@ -55,42 +57,77 @@ names() {
     sed -nE 's/^(.+)-([0-9][^-]*.*)$/\1\t\2/p' | sort -u
 }
 
+eval_limit=600
 eval_attr() {
-  "$NIX" eval --raw ".#nixosConfigurations.$1.config.system.build.toplevel$2" 2>/dev/null
+  timeout "$eval_limit" "$NIX" eval --raw ".#nixosConfigurations.$1.config.system.build.toplevel$2" 2>/dev/null
 }
 
-inventory() {
-  local m=$1 sys from="live" main
-  if reachable "$m"; then
-    sys=$(on "$m" 'readlink /run/current-system') || sys=
-  else
-    sys=
+# Three passes, the ones that need no evaluation first: on a busy som an
+# eval waits long for a nix slot (2026-12-28: amy, offline and first in the
+# list, kept every live machine's list back for the whole 10 minutes).
+inventory_live() {
+  local m=$1 sys=
+  rm -f -- "$out/$m".{system,pkgs,from,vulnix.json,vulnix.err}
+  if ! reachable "$m"; then
+    echo "$m: offline, its list follows from main's evaluation"
+    return
   fi
-  if [ -z "$sys" ]; then
-    from="main-offline"
-    sys=$(eval_attr "$m" .outPath) || {
-      echo "$m: FAIL no live system and no eval"
-      return
-    }
+  sys=$(on "$m" 'readlink /run/current-system')
+  # pipefail: a listing that broke off is no list
+  if [ -z "$sys" ] || ! on "$m" "nix-store -qR $sys" | names >"$out/$m.pkgs" || [ ! -s "$out/$m.pkgs" ]; then
+    rm -f -- "$out/$m.pkgs"
+    echo "$m: FAIL reachable, but listing its system failed: main's evaluation follows instead"
+    return
   fi
   echo "$sys" >"$out/$m.system"
-  if "$NIX" path-info "$sys" >/dev/null 2>&1; then
-    nix-store -qR "$sys" | names >"$out/$m.pkgs"
-    vulnix -j -C "$sys" >"$out/$m.vulnix.json" 2>"$out/$m.vulnix.err"
-  else
-    # live system not in this store: names from the machine, vulnix on
-    # main's toplevel derivation (close, not exact: say so)
-    on "$m" "nix-store -qR $sys" | names >"$out/$m.pkgs"
-    main=$(eval_attr "$m" .drvPath)
-    from="$from,vulnix-from=main"
-    vulnix -j "$main" >"$out/$m.vulnix.json" 2>"$out/$m.vulnix.err"
+  echo live >"$out/$m.from"
+  echo "$m: live $(wc -l <"$out/$m.pkgs") packages"
+}
+
+inventory_offline() {
+  local m=$1 sys
+  [ ! -e "$out/$m.pkgs" ] || return 0
+  sys=$(eval_attr "$m" .outPath) || {
+    echo "$m: FAIL no live system and no eval within $eval_limit s"
+    return
+  }
+  echo "$sys" >"$out/$m.system"
+  echo main-offline >"$out/$m.from"
+  if ! nix-store -qR "$sys" 2>/dev/null | names >"$out/$m.pkgs" || [ ! -s "$out/$m.pkgs" ]; then
+    rm -f -- "$out/$m.pkgs"
+    echo "$m: FAIL offline, and main's system for it is not in this store: no list"
+    return
   fi
-  [ -s "$out/$m.vulnix.json" ] || echo '[]' >"$out/$m.vulnix.json"
-  echo "$m: $from $(wc -l <"$out/$m.pkgs") packages, $(jq length "$out/$m.vulnix.json") vulnix entries"
+  echo "$m: main-offline $(wc -l <"$out/$m.pkgs") packages"
+}
+
+inventory_vulnix() {
+  local m=$1 sys from main
+  [ -e "$out/$m.system" ] || return 0
+  sys=$(cat "$out/$m.system")
+  from=$(cat "$out/$m.from")
+  if "$NIX" path-info "$sys" >/dev/null 2>&1; then
+    timeout "$eval_limit" vulnix -j -C "$sys" >"$out/$m.vulnix.json" 2>"$out/$m.vulnix.err"
+  elif main=$(eval_attr "$m" .drvPath); then
+    # live system not in this store: main's toplevel derivation instead
+    # (close, not exact: say so)
+    from="$from,vulnix-from=main"
+    timeout "$eval_limit" vulnix -j "$main" >"$out/$m.vulnix.json" 2>"$out/$m.vulnix.err"
+  else
+    echo "$m: FAIL vulnix: no eval within $eval_limit s"
+    return
+  fi
+  # not by its exit code: 2 means it found something
+  if ! jq -e 'type == "array"' "$out/$m.vulnix.json" >/dev/null 2>&1; then
+    rm -f -- "$out/$m.vulnix.json"
+    echo "$m: FAIL vulnix: no answer ($eval_limit s at most), see $m.vulnix.err"
+    return
+  fi
+  echo "$m: $from $(jq length "$out/$m.vulnix.json") vulnix entries"
 }
 
 declared() {
-  "$NIX" eval --json ".#nixosConfigurations.$1.config" --apply 'c: {
+  timeout "$eval_limit" "$NIX" eval --json ".#nixosConfigurations.$1.config" --apply 'c: {
     firewall = { inherit (c.networking.firewall) enable allowedTCPPorts allowedUDPPorts allowedTCPPortRanges allowedUDPPortRanges trustedInterfaces; interfaces = builtins.mapAttrs (_: i: { inherit (i) allowedTCPPorts allowedUDPPorts; }) c.networking.firewall.interfaces; };
     nftables = c.networking.nftables.enable;
     openssh = { inherit (c.services.openssh) enable ports openFirewall; settings = { inherit (c.services.openssh.settings) PasswordAuthentication PermitRootLogin KbdInteractiveAuthentication; }; };
@@ -99,7 +136,6 @@ declared() {
 
 exposure() {
   local m=$1
-  declared "$m" >"$out/$m.declared.json" || echo "$m: declared: eval failed"
   if ! reachable "$m"; then
     echo "$m: offline"
     return
@@ -124,11 +160,17 @@ snapshot() {
 
 case "$cmd" in
   inventory)
-    for m in "${machines[@]}"; do inventory "$m"; done
+    for m in "${machines[@]}"; do inventory_live "$m"; done
     # the other clans' hosts we operate: names and versions, no vulnix
     [ -z "$all" ] || patch-watch packages "$out" || echo "patch-watch packages: FAIL, some hosts are missing above"
+    echo "live lists done; evaluations and vulnix follow (slow on a busy som)"
+    for m in "${machines[@]}"; do inventory_offline "$m"; done
+    for m in "${machines[@]}"; do inventory_vulnix "$m"; done
     ;;
-  exposure) for m in "${machines[@]}"; do exposure "$m"; done ;;
+  exposure)
+    for m in "${machines[@]}"; do exposure "$m"; done
+    for m in "${machines[@]}"; do declared "$m" >"$out/$m.declared.json" || echo "$m: declared: eval failed"; done
+    ;;
   snapshot)
     : >"$out/snapshot"
     echo "main $(git ls-remote origin refs/heads/main | cut -f1)" >>"$out/snapshot"
