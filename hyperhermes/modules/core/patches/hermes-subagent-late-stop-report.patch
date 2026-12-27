@@ -1,0 +1,847 @@
+hermes v1.1.0: a stop that reaches a subagent while its run is already
+ending still gives the parent a report.
+
+Symptom: a restart or a provider limit ends a subagent's run, its result
+already promises an automatic resume, and the parent stops it before the run
+has closed. The stop was answered with "its partial result still arrives",
+but nothing arrived: the child never resumed, and its result stayed marked as
+waiting to resume, which is delivered silently. A moment later in the same
+run the stop was lost and the child resumed.
+
+Fix: the record of the ended run reads the stop under its lock and takes the
+promise off the result, which then goes to the parent as the child's report.
+A child that is closing is found by a stop too (registry.stop_ending). A stop
+that comes after the record is written cancels the resume; a result still on
+its way, alone or in its batch, then reports the child as interrupted. All
+three stops do this, the model's, the TUI's and Desktop's, and each says so
+when the store cannot confirm the cancel. While a busy store holds up the
+ended run's record (hermes-store-contention.patch) a stop says "could not
+confirm" after some seconds; it is still taken to the record afterwards,
+unless a shutdown or 15 minutes of a busy store end the tries.
+
+diff --git a/agent/subagents/auto_resume.py b/agent/subagents/auto_resume.py
+index 61096e69..1ada47a2 100644
+--- a/agent/subagents/auto_resume.py
++++ b/agent/subagents/auto_resume.py
+@@ -680,6 +680,11 @@ def dismiss(parent_agent: Any, sid: str, *, claimed_only: bool = False) -> Optio
+             # The parent's own continue holding it records the stop for its hand-back (``recorded``); an automatic
+             # continue that claimed it but has not started it yet is cancelled too (``confirm_start``).
+             if done := ledger.dismiss_subagent(expected=stored, note="dismissed by its parent"):
++                if done == "dismissed":  # hyperhermes: its result may still wait for the rest of its batch
++                    from agent.subagents.registry import note_cancelled_promise
++                    from agent.subagents.resumable import _as_record
++                    record = _as_record(stored) or {}
++                    note_cancelled_promise(record.get("unit_id") or record.get("delegation_id"), sid)
+                 return done
+             if ledger.get_subagent(subagent_id=sid) == stored:
+                 return None  # nothing to change on an unmoved row
+@@ -692,6 +697,10 @@ def stop_unregistered_continue(parent_agent: Any, sid: str) -> Optional[bool]:
+     continue holds it and has not started it, record the stop on that claim (the ``stop_recorded`` path of
+     ``delegate_task(action='stop')``), so the continue never runs. False for anything else (not this parent's,
+     finished, waiting on an automatic resume, already running). None if storage could not confirm the stop."""
++    from agent.subagents.registry import stop_ending
++    ending = stop_ending(parent_agent, sid) if parent_agent is not None else None  # hyperhermes: it is just closing
++    if ending:
++        return None if ending == "unavailable" else True
+     decision = dismiss(parent_agent, sid, claimed_only=True) if parent_agent is not None else None
+     return None if decision == "unavailable" else decision == "recorded"
+ 
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index cb2e62fa..b0dad88e 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -1236,6 +1236,13 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
+         result = {**result, **_stall_meta(record)}
+     is_batch = bool(record.get("is_batch"))
+     children = result.get("results") or ([] if is_batch else [result])
++    from agent.subagents.registry import promise_cancelled
++    unit_id = record.get("delegation_id")
++    if any(r.get("auto_resume") and promise_cancelled(unit_id, r.get("subagent_id")) for r in children):
++        # hyperhermes: stopped after its result had promised a resume: the result is its report.
++        children = [{k: v for k, v in r.items() if k not in ("auto_resume", "resume_mode")}
++                    if promise_cancelled(unit_id, r.get("subagent_id")) else r for r in children]
++        result = {**result, "results": children} if result.get("results") else children[0]
+     waiting = [r for r in children if waiting_on_resume(r)]
+     silent = bool(children) and len(waiting) == len(children)  # every child will resume: the parent hears nothing
+     dispatched_at = record.get("dispatched_at") or time.time()
+diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
+index 4bb1777b..91448a31 100644
+--- a/agent/subagents/child_run.py
++++ b/agent/subagents/child_run.py
+@@ -1377,6 +1377,8 @@ class _ChildRun:
+         child = self.child
+         heartbeat.stop()
+ 
++        # hyperhermes: for a stop that arrives while this run is closing (registry.stop_ending).
++        child._delegate_ending = {"resumable": bool((self.final_entry or {}).get("resume_mode")), "returned": close_deferred}
+         # Safe even if the child was never registered (ID missing on test doubles).
+         retained = _unregister_subagent(self.subagent_id, agent=child, stopping=True) if self.subagent_id else None
+ 
+diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
+index 4c839255..d8c5fa70 100644
+--- a/agent/subagents/registry.py
++++ b/agent/subagents/registry.py
+@@ -96,6 +96,8 @@ def _unregister_subagent(subagent_id: str, *, agent: Any = None, stopping: bool
+         owners |= ancestor_session_ids(record.get("agent"))
+         retained["ancestor_owner_session_ids"] = owners
+         retained["state"] = "stopping" if stopping else "resumable"
++        if stopping:
++            retained["agent"] = record.get("agent")  # hyperhermes: until its resources are closed (stop_ending)
+         _recent_subagents[sid] = retained
+         resume = _resume_spec(record)
+         if resume is not None:
+@@ -110,6 +112,93 @@ def _mark_subagent_resumable(subagent_id: str, retained: Optional[dict[str, Any]
+     with _active_subagents_lock:
+         if retained is not None and _recent_subagents.get(subagent_id) is retained:
+             retained["state"] = "resumable"
++            retained.pop("agent", None)
++
++
++# hyperhermes: (unit id, subagent id) of runs whose promised resume was cancelled, for a result still on its way
++# (``background.completion_event`` takes the promise off it, in the thread that builds the completion).
++_cancelled_promises: dict[tuple[str, str], None] = {}
++
++
++def note_cancelled_promise(unit_id: Any, sid: str) -> None:
++    with _active_subagents_lock:
++        _cancelled_promises[(str(unit_id or ""), sid)] = None
++        while len(_cancelled_promises) > _RECENT_SUBAGENTS_CAP:
++            _cancelled_promises.pop(next(iter(_cancelled_promises)), None)
++
++
++def promise_cancelled(unit_id: Any, sid: Any) -> bool:
++    with _active_subagents_lock:
++        return (str(unit_id or ""), str(sid or "")) in _cancelled_promises
++
++
++# hyperhermes: how long a stop waits for the ending run's record. ``record_stop`` holds its lock while a busy store makes
++# it wait, for minutes. The answer is then "unavailable"; ``record_stop`` still takes the stop to the row, unless a
++# shutdown or RECORD_WAIT_S ends its tries.
++_LATE_STOP_WAIT_S = 10.0
++
++
++def settle_late_stop(agent: Any, parent_agent: Any, sid: str) -> Optional[str]:
++    """hyperhermes: after a stop was asked for on *agent*: was its run's record written before? None: no, or it does
++    not wait to resume, the stop goes its normal way. ``"reported"``: written with the stop, its result is its report.
++    ``"dismissed"``: it promised a resume, cancelled here. ``"unavailable"``: the store could not confirm that."""
++    durable = getattr(agent, "_delegate_durable", None)
++    if not isinstance(durable, dict) or not (durable.get("ending") or durable.get("stopped")):
++        return None  # still running: its record is written later and reads the stop
++    if not durable["lock"].acquire(timeout=_LATE_STOP_WAIT_S):
++        return "unavailable"
++    try:
++        if not durable.get("stopped"):
++            return None
++        if durable.get("stop_seen"):
++            return "reported"
++        unsaved = durable.get("promised") and not durable.get("stop_saved")
++    finally:
++        durable["lock"].release()
++    if unsaved:
++        # Its record was given up (a shutdown, a store busy for too long): the row still reads ``running``. The stop goes
++        # there for the next start, and the result, still on its way, loses the promise.
++        from agent.subagents.resumable import note_stop
++        note_cancelled_promise(getattr(agent, "_delegation_unit_id", None), sid)
++        note_stop(agent)
++        return "dismissed" if (getattr(agent, "_delegate_ending", None) or {}).get("returned") else "reported"
++    from agent.subagents.auto_resume import dismiss
++    outcome = dismiss(parent_agent, sid)
++    return outcome if outcome in ("dismissed", "unavailable") else None
++
++
++def stop_ending(parent_agent: Any, sid: str) -> Optional[str]:
++    """hyperhermes: a stop on a child of *parent_agent* that is no longer live but still closing, after a restart or a
++    limit ended its run resumable. Its row still reads ``running``, so ``dismiss`` alone cannot settle it. Answers as
++    ``settle_late_stop``; None: nothing of that kind."""
++    with _active_subagents_lock:
++        record = _recent_subagents.get(sid)
++        agent = record.get("agent") if record and record.get("state") == "stopping" else None
++    # Outside the lock: the lineage check reads the store, and every list and stop of a subagent needs the lock.
++    if agent is None or not _owns_subagent_record(record, parent_agent):
++        return None
++    with _active_subagents_lock:
++        if _recent_subagents.get(sid) is not record or record.get("state") != "stopping" or sid in _active_subagents:
++            return None  # closed meanwhile, or a continue has it: the stop is for that run
++    ending, durable = getattr(agent, "_delegate_ending", None), getattr(agent, "_delegate_durable", None)
++    if not isinstance(ending, dict) or not ending["resumable"] or not isinstance(durable, dict):
++        return None
++    from agent.subagents.resumable import note_stop
++    agent._delegate_stop_requested = True  # first: record_stop reads it at each try and once more after its write
++    written = False
++    if durable.get("ending") or durable.get("stopped"):
++        if not durable["lock"].acquire(timeout=_LATE_STOP_WAIT_S):
++            note_stop(agent)
++            return "unavailable"
++        try:
++            written = bool(durable.get("stopped"))
++        finally:
++            durable["lock"].release()
++    if written:
++        return settle_late_stop(agent, parent_agent, sid)
++    note_stop(agent)  # a process that dies before record_stop must not resume it either
++    return "dismissed" if ending["returned"] else "reported"
++
+ 
+ def _resume_spec(record: dict[str, Any]) -> Optional[dict[str, Any]]:
+     """Route, toolsets, goal/context (its system prompt), model and the session holding its transcript: what
+@@ -338,7 +427,11 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
+         record = _active_subagents.get(sid)
+     if record is None and action == "stop":
+         from agent.subagents.auto_resume import dismiss
+-        dismissed = dismiss(parent_agent, sid)
++        dismissed = stop_ending(parent_agent, sid)
++        if dismissed == "reported":
++            status, note, _failure = _CONTROL_OUTCOMES["stop"]
++            return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
++        dismissed = dismissed or dismiss(parent_agent, sid)
+         if dismissed == "dismissed":  # not running, waiting to resume: it never resumes, its pin is released
+             return json.dumps({"action": "stop", "subagent_id": sid, "status": "dismissed",
+                                "note": "It will not resume automatically; its worktree is no longer kept."})
+@@ -373,6 +466,13 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
+         return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
+     status, note, failure = outcome
+     ok = interrupt_child(record.get("agent"), sid) if action == "stop" else steer_subagent(sid, message.strip())
++    late = settle_late_stop(record.get("agent"), parent_agent, sid) if action == "stop" else None  # hyperhermes
++    if late == "unavailable":
++        return tool_error("Could not confirm Stop in the session store. The child may still resume.")
++    if late == "dismissed":
++        return json.dumps({"action": "stop", "subagent_id": sid, "status": "dismissed",
++                           "note": "Its run had just been interrupted. It will not resume automatically; its worktree "
++                                   "is no longer kept."})
+     if ok:
+         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)
+     return tool_error(failure.format(sid=sid))
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index 192be727..284bb09c 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -675,12 +675,24 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+         return
+     entry = entry or {"status": "unknown"}
+     cwd = durable.get("cwd") or _child_cwd(run)
+-    live_cause = stop_cause_live(run)
+-    by_person = getattr(run.child, "_delegate_stop_requested", False) is True
+     # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
+     session_id = getattr(run.child, "session_id", None)
+ 
++    def _read_stop() -> tuple[Optional[str], bool]:
++        """hyperhermes: ``(live cause, stopped by a person)``, read at every try: the store can stay busy for minutes,
++        and a stop meanwhile only sets the flag. One that comes after the result had promised a resume makes this
++        result the child's report: without the promise it is delivered as one (``waiting_on_resume`` keeps it silent)."""
++        asked = getattr(run.child, "_delegate_stop_requested", False) is True
++        durable["stop_seen"] = asked
++        if asked and entry.get("resume_mode"):
++            durable["promised"] = False
++            if not run.deferred_future:  # else the result was returned long ago
++                entry.pop("auto_resume", None)
++                entry.pop("resume_mode", None)
++        return stop_cause_live(run), asked
++
+     def _do(ledger):
++        live_cause, by_person = _read_stop()
+         for _ in range(_CAS_TRIES):
+             stored = ledger.get_subagent(subagent_id=sid)
+             record = _as_record(stored) or {}
+@@ -705,13 +717,42 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+                 return True
+         return None
+ 
++    durable["ending"] = True  # before the lock: from here on a stop settles with this record (registry.settle_late_stop)
+     with durable["lock"]:
+         from agent.storage_wait import touch_all
+         wait = dict(wait="a subagent's stop record", stopped=_shutting_down, touch=touch_all(run.child, run.parent_agent))
+         flushed = _flush(durable, **wait)
+         durable["stopped"] = True  # no start retry may run after the stop, landed or not
++        _read_stop()  # also when there is no row to write
+         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim
+             durable["stop_saved"] = bool(_write(durable.get("db"), _do, **wait))
++            if not durable["stop_saved"]:
++                _read_stop()  # hyperhermes: one that came after the last try; note_stop puts it on the row
++    if (getattr(run.child, "_delegate_stop_requested", False) is True and not durable["stop_seen"]
++            and durable.get("stop_saved") and durable.get("promised")):
++        # hyperhermes: asked for while that last write was waiting inside the store: the row promises a resume.
++        _cancel_promise(run, sid)
++
++
++def _cancel_promise(run: Any, sid: str) -> None:
++    """hyperhermes: the stop was answered as unconfirmed; take it to the row as long as the store is busy. Given up
++    only for a shutdown or after RECORD_WAIT_S. The result waits for it, so the wait counts as activity: the stall
++    monitor would replace the result by a failure."""
++    from agent import storage_wait
++    from agent.subagents.auto_resume import dismiss
++    touch, touch_at = storage_wait.touch_all(run.child, run.parent_agent), 0.0
++    started, attempt = time.monotonic(), 0
++    while dismiss(run.parent_agent, sid) == "unavailable":
++        end = time.monotonic() + storage_wait.PAUSES_S[min(attempt, len(storage_wait.PAUSES_S) - 1)]
++        attempt += 1
++        while (now := time.monotonic()) < end:
++            if _shutting_down() or now - started > storage_wait.RECORD_WAIT_S:
++                logger.warning("the stop of subagent %s could not be saved; it may still resume", sid)
++                return
++            if now >= touch_at:
++                touch()
++                touch_at = now + storage_wait._TOUCH_EVERY_S
++            time.sleep(min(storage_wait._SLICE_S, end - now))
+ 
+ 
+ def _shutting_down() -> bool:
+diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
+index e0285c94..c04f2320 100644
+--- a/gateway/session_ancillary.py
++++ b/gateway/session_ancillary.py
+@@ -72,8 +72,12 @@ async def subagent_control(connection, ref, params, *, steer):
+     if not steer:
+         from agent.subagents.registry import interrupt_child
+         # hyperhermes: off the event loop, it records the stop in the store (resumable.note_stop).
+-        return {'found': await asyncio.to_thread(interrupt_child, child, sub, source='Desktop'),
+-                'subagent_id': sub}
++        found = await asyncio.to_thread(interrupt_child, child, sub, source='Desktop')
++        if child is not None:  # its run may have ended since the lookup, promising to resume
++            from agent.subagents.registry import settle_late_stop
++            if await asyncio.to_thread(settle_late_stop, child, parent, sub) == 'unavailable':
++                raise AuthorityRefusal('storage_unavailable')
++        return {'found': found, 'subagent_id': sub}
+     from agent.subagents import registry
+     with registry._active_subagents_lock:  # linearized with the child's final steer drain
+         record = registry._active_subagents.get(sub)
+diff --git a/tests/tools/test_last_moment_stop.py b/tests/tools/test_last_moment_stop.py
+new file mode 100644
+index 00000000..cef86836
+--- /dev/null
++++ b/tests/tools/test_last_moment_stop.py
+@@ -0,0 +1,137 @@
++"""hyperhermes: a stop that reaches a subagent while its run is already ending still gives the parent a report."""
++import json
++import threading
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.tools.test_subagent_restart_durability import _foreign_owner, _StoppedByRestarts
++
++
++@pytest.mark.parametrize("where", ["stamped", "closing"])
++def test_a_stop_while_the_run_is_ending_is_reported(tmp_path, monkeypatch, where):
++    """A restart stopped the child, its result already promises a resume. ``stamped``: the child is still listed;
++    ``closing``: it is no longer listed, its resources are being closed."""
++    from agent.subagents import child_run
++    from agent.subagents.auto_resume import tick, waiting_on_resume
++    from agent.subagents.background import interrupt_all
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    reached, go = threading.Event(), threading.Event()
++    name = {"stamped": "cleanup", "closing": "close_resources"}[where]
++    real = getattr(child_run._ChildRun, name)
++
++    def held(self, *a, **kw):
++        assert self.final_entry.get("auto_resume")  # the promise is on the result already
++        reached.set()
++        assert go.wait(60)
++        return real(self, *a, **kw)
++    monkeypatch.setattr(child_run._ChildRun, name, held)
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid, unit = out["subagent_ids"][0], out["delegation_id"]
++        assert model.running.wait(60)
++        interrupt_all(reason="gateway shutdown (test)", resumable=True)
++        model.release.set()
++        assert reached.wait(60)
++        answer = json.loads(delegate_task(action="stop", subagent_id=sid, parent_agent=parent))
++        go.set()
++        (result,) = _settled(unit)["results"]
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    assert answer.get("status") == "interrupt_requested", answer
++    assert not waiting_on_resume(result) and "resume_mode" not in result, result
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped" and not record["auto_promised"], record
++
++
++def test_a_slow_ownership_check_does_not_hold_the_registry(monkeypatch):
++    """The check reads the session store. Other subagents stay listable and stoppable while it waits."""
++    from types import SimpleNamespace
++
++    from agent.subagents import registry
++
++    checking, go = threading.Event(), threading.Event()
++
++    def slow(_record, _parent):
++        checking.set()
++        assert go.wait(60)
++        return False
++    monkeypatch.setattr(registry, "_owns_subagent_record", slow)
++    monkeypatch.setitem(registry._recent_subagents, "sa-slow", {"state": "stopping", "agent": SimpleNamespace()})
++    stop = threading.Thread(target=registry.stop_ending, args=(SimpleNamespace(session_id="p"), "sa-slow"), daemon=True)
++    stop.start()
++    try:
++        assert checking.wait(60)
++        free = registry._active_subagents_lock.acquire(timeout=5)
++        if free:
++            registry._active_subagents_lock.release()
++        assert free
++    finally:
++        go.set()
++        stop.join(20)
++
++
++def _ended_by_a_restart(tmp_path, model, parent):
++    from agent.subagents.background import interrupt_all
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++    assert model.running.wait(60)
++    interrupt_all(reason="gateway shutdown (test)", resumable=True)
++    return out["subagent_ids"][0], out["delegation_id"]
++
++
++@pytest.mark.parametrize("stop", ["ui-not-listed", "ui-looked-up-before", "model"])
++def test_a_stop_just_after_the_record_was_written_still_cancels_the_resume(tmp_path, monkeypatch, stop):
++    """The row promises a resume, the run's result is not delivered yet. Both ways a UI stop takes, and the model's."""
++    from agent.subagents import child_run
++    from agent.subagents.auto_resume import stop_unregistered_continue, tick, waiting_on_resume
++    from agent.subagents.spawn import delegate_task
++    from tui_gateway import server
++
++    _enable()
++    model, parent, runs = _StoppedByRestarts(finish=99), _parent(), []
++    written, go = threading.Event(), threading.Event()
++    real_mark, real_stop = child_run._mark_subagent_resumable, child_run._ChildRun.cleanup
++
++    def held(*a, **kw):
++        written.set()
++        assert go.wait(60)
++        return real_mark(*a, **kw)
++    monkeypatch.setattr(child_run, "_mark_subagent_resumable", held)
++    monkeypatch.setattr(child_run._ChildRun, "cleanup", lambda self, **kw: (runs.append(self), real_stop(self, **kw))[1])
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _ended_by_a_restart(tmp_path, model, parent)
++        model.release.set()
++        assert written.wait(60)
++        assert _db_rows(parent)[sid][2]["auto_promised"]
++        if stop == "model":
++            answer = json.loads(delegate_task(action="stop", subagent_id=sid, parent_agent=parent))
++            assert answer["status"] == "dismissed", answer
++        elif stop == "ui-not-listed":
++            assert stop_unregistered_continue(parent, sid) is True
++        else:
++            owner = {"agent": parent}
++            monkeypatch.setattr(server, "_current_session_steer_authority", lambda s: ("t", owner))
++            monkeypatch.setattr(server, "_owned_subagent_record", lambda *a: {"agent": runs[-1].child})
++            reply = server._methods["subagent.interrupt"]("1", {"session_id": "ui", "subagent_id": sid})
++            assert "result" in reply, reply
++        go.set()
++        (result,) = _settled(unit)["results"]
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    assert not waiting_on_resume(result), result
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped", record
+diff --git a/tests/tools/test_late_stop_answers.py b/tests/tools/test_late_stop_answers.py
+new file mode 100644
+index 00000000..828e2539
+--- /dev/null
++++ b/tests/tools/test_late_stop_answers.py
+@@ -0,0 +1,140 @@
++"""hyperhermes: what each stop answers, and what the parent gets, when the subagent's record was written just before."""
++import asyncio
++import contextlib
++import json
++import threading
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _enable, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.tools.test_last_moment_stop import _ended_by_a_restart
++from tests.tools.test_subagent_restart_durability import _foreign_owner, _StoppedByRestarts
++
++
++@pytest.fixture
++def written(tmp_path, monkeypatch):
++    """A child whose record promises a resume, held before its result is delivered."""
++    from agent.subagents import child_run
++
++    _enable()
++    model, parent, runs = _StoppedByRestarts(finish=99), _parent(), []
++    reached, go = threading.Event(), threading.Event()
++    real_mark, real_cleanup = child_run._mark_subagent_resumable, child_run._ChildRun.cleanup
++
++    def held(*a, **kw):
++        if not runs:  # a child of an earlier test is still closing
++            return real_mark(*a, **kw)
++        reached.set()
++        assert go.wait(60)
++        return real_mark(*a, **kw)
++
++    def cleanup(self, **kw):
++        runs.append(self)
++        return real_cleanup(self, **kw)
++    monkeypatch.setattr(child_run, "_mark_subagent_resumable", held)
++    monkeypatch.setattr(child_run._ChildRun, "cleanup", cleanup)
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _ended_by_a_restart(tmp_path, model, parent)
++        model.release.set()
++        assert reached.wait(60)
++        yield SimpleNamespace(parent=parent, sid=sid, unit=unit, child=runs[-1].child, go=go)
++        go.set()
++
++
++def _model(run, _monkeypatch):
++    from agent.subagents.spawn import delegate_task
++    return json.loads(delegate_task(action="stop", subagent_id=run.sid, parent_agent=run.parent))
++
++
++def _tui(run, monkeypatch):
++    from tui_gateway import server
++    owner = {"agent": run.parent}
++    monkeypatch.setattr(server, "_current_session_steer_authority", lambda s: ("t", owner))
++    monkeypatch.setattr(server, "_owned_subagent_record", lambda *a: {"agent": run.child})
++    return server._methods["subagent.interrupt"]("1", {"session_id": "ui", "subagent_id": run.sid})
++
++
++def _desktop(run, monkeypatch):
++    from gateway import session_ancillary as sa
++    for name, value in (("authorize", None), ("physical_target", "t"), ("_require_current_route", None)):
++        monkeypatch.setattr(sa, name, lambda *a, _v=value, **k: _v)
++    monkeypatch.setattr(sa, "_owner_objects",
++                        lambda *a, **k: (run.parent, [{"subagent_id": run.sid, "agent": run.child}]))
++    live = SimpleNamespace(event_stream=SimpleNamespace(lock=contextlib.nullcontext()))
++    connection = SimpleNamespace(authority=SimpleNamespace(sessions={"s": live}))
++    return asyncio.run(sa.subagent_control(connection, SimpleNamespace(session_id="s"),
++                                           {"session_id": "s", "subagent_id": run.sid}, steer=False))
++
++
++def test_desktops_stop_cancels_the_resume(written, monkeypatch):
++    from agent.subagents.auto_resume import tick, waiting_on_resume
++
++    assert _desktop(written, monkeypatch)["subagent_id"] == written.sid
++    written.go.set()
++    (result,) = _settled(written.unit)["results"]
++    _foreign_owner(written.parent)
++    assert tick(_scheduler(written.parent, []), capacity=3) == []
++    assert not waiting_on_resume(result), result
++    assert _db_rows(written.parent)[written.sid][0] == "stopped"
++
++
++def test_a_second_stop_does_not_promise_a_result_the_first_one_settled(written, monkeypatch):
++    assert _model(written, monkeypatch)["status"] == "dismissed"
++    assert _model(written, monkeypatch).get("status") != "interrupt_requested"
++
++
++def test_a_child_that_closed_during_the_ownership_check_is_left_to_the_normal_stop(monkeypatch):
++    """By then a continue may have claimed it: this stop must not answer for the run that is over."""
++    from agent.subagents import registry
++
++    agent = SimpleNamespace(_delegate_ending={"resumable": True, "returned": False},
++                            _delegate_durable={"lock": threading.Lock(), "stopped": True, "stop_seen": True})
++    record = {"state": "stopping", "agent": agent}
++
++    def closes(_record, _parent):
++        record["state"] = "resumable"
++        return True
++    monkeypatch.setitem(registry._recent_subagents, "sa-closing", record)
++    monkeypatch.setattr(registry, "_owns_subagent_record", lambda *a: True)
++    assert registry.stop_ending(SimpleNamespace(session_id="p"), "sa-closing") == "reported"
++    monkeypatch.setattr(registry, "_owns_subagent_record", closes)
++    assert registry.stop_ending(SimpleNamespace(session_id="p"), "sa-closing") is None
++
++
++@pytest.mark.parametrize("stop", ["model", "tui", "tui-not-listed", "desktop"])
++def test_a_stop_the_store_cannot_confirm_says_so(written, monkeypatch, stop):
++    from agent.subagents import auto_resume
++
++    monkeypatch.setattr(auto_resume, "dismiss", lambda *a, **kw: "unavailable")
++    if stop == "model":
++        assert "Could not confirm Stop" in _model(written, monkeypatch)["error"]
++    elif stop == "tui":
++        assert _tui(written, monkeypatch)["error"]["code"] == 5001
++    elif stop == "tui-not-listed":
++        assert auto_resume.stop_unregistered_continue(written.parent, written.sid) is None
++    else:
++        with pytest.raises(Exception, match="storage_unavailable"):
++            _desktop(written, monkeypatch)
++
++
++def test_a_child_stopped_while_its_batch_still_runs_is_reported_as_interrupted():
++    from agent.subagents.background import completion_event
++    from agent.subagents.registry import note_cancelled_promise
++
++    promised = {"status": "interrupted", "auto_resume": {"mode": "x"}, "resume_mode": "AUTO_ON_BOOT"}
++    batch = {"results": [{**promised, "task_index": 0, "subagent_id": "sa-late-a"},
++                         {"task_index": 1, "subagent_id": "sa-late-b", "status": "completed"}]}
++    record = {"delegation_id": "deleg_late_1", "is_batch": True}
++    event, _result, silent = completion_event(record, batch, "completed")
++    assert not silent and event["results"][0]["status"] == "waiting_to_resume"
++    note_cancelled_promise("deleg_late_1", "sa-late-a")
++    event, result, silent = completion_event(record, batch, "completed")
++    assert not silent and event["results"][0]["status"] == "interrupted", event
++    assert "auto_resume" not in result["results"][0]
++    assert "auto_resume" in batch["results"][0]  # the runner's own dict is left alone
++    event, _result, _silent = completion_event({**record, "delegation_id": "deleg_late_2"}, batch, "completed")
++    assert event["results"][0]["status"] == "waiting_to_resume"  # another run of the same child is not meant
+diff --git a/tests/tools/test_late_stop_busy_store.py b/tests/tools/test_late_stop_busy_store.py
+new file mode 100644
+index 00000000..eef10bd6
+--- /dev/null
++++ b/tests/tools/test_late_stop_busy_store.py
+@@ -0,0 +1,230 @@
++"""hyperhermes: a stop while a subagent's stop record waits for a busy store.
++
++Together: hermes-store-contention.patch and hermes-subagent-late-stop-report.patch. The store is not really locked here:
++``_write`` of the stop record is held at the exact point the case is about, so no test depends on the host's speed."""
++import json
++import threading
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _AlwaysLimited, _enable, _repo, _scheduler
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.waiting import wait_until
++
++
++@pytest.fixture
++def ending(tmp_path, monkeypatch):
++    """A child ended by a limit, its result promises a resume. ``case.write(run_it)`` stands in for the store's write of
++    its stop record; the test sets it before ``case.start()``."""
++    from agent import storage_wait
++    from agent.subagents import registry, resumable
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    parent = _parent()
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    monkeypatch.setattr(registry, "_LATE_STOP_WAIT_S", 0.2)
++    monkeypatch.setattr(resumable, "_STOP_NOTE_JOIN_S", 0.2)
++    monkeypatch.setattr(storage_wait, "PAUSES_S", (0.01,))
++    case = SimpleNamespace(parent=parent, held=threading.Event(), go=threading.Event(), events=[])
++    real_write = resumable._write
++
++    def write(target, fn, **kw):
++        if kw.get("wait") != "a subagent's stop record" or fn.__name__ != "_do" or case.held.is_set():
++            return real_write(target, fn, **kw)
++        return case.write(lambda: real_write(target, fn, **kw), fn)
++    monkeypatch.setattr(resumable, "_write", write)
++    from agent.subagents import background
++    real_event = background.completion_event
++
++    def completion_event(*a, **kw):
++        got = real_event(*a, **kw)
++        case.events.append(got)
++        return got
++    monkeypatch.setattr(background, "completion_event", completion_event)
++
++    def hold():
++        case.held.set()
++        assert case.go.wait(60)
++
++    def start():
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        case.sid = out["subagent_ids"][0]
++        assert case.held.wait(60)
++
++    def stop():
++        return json.loads(delegate_task(action="stop", subagent_id=case.sid, parent_agent=parent))
++
++    def finished():
++        wait_until(lambda: case.events, timeout=60)
++        _event, result, silent = case.events[-1]
++        return (result.get("results") or [result])[0], silent
++    case.hold, case.start, case.stop, case.finished = hold, start, stop, finished
++    with patch("run_agent.AIAgent", side_effect=_AlwaysLimited()):
++        yield case
++        case.go.set()
++
++
++def _stopped_and_reported(case):
++    from agent.subagents.auto_resume import tick
++    result, silent = case.finished()
++    assert not silent and "auto_resume" not in result, result
++    state, _pinned, record = _db_rows(case.parent)[case.sid]
++    assert state == "stopped" and not record["auto_promised"], record
++    assert tick(_scheduler(case.parent, []), capacity=3) == []
++
++
++def test_a_stop_between_two_tries_is_in_the_record(ending, monkeypatch):
++    from agent.subagents import resumable
++    monkeypatch.setattr(resumable, "_cancel_promise", lambda *a: None)  # only the read at each try
++
++    def write(run_it, _fn):
++        ending.hold()  # the first try failed, the next one comes after the stop
++        return run_it()
++    ending.write = write
++    ending.start()
++    assert "Could not confirm Stop" in ending.stop()["error"]
++    ending.go.set()
++    _stopped_and_reported(ending)
++
++
++@pytest.mark.parametrize("busy_again", [0, 3])
++def test_a_stop_during_the_last_try_is_cancelled_after_it(ending, monkeypatch, busy_again):
++    """That try has read "no stop" already. The store may be busy again right after it."""
++    from agent.subagents import auto_resume
++
++    def write(run_it, _fn):
++        got = run_it()  # written with the promise
++        ending.hold()
++        return got
++    ending.write = write
++    ending.start()
++    assert "Could not confirm Stop" in ending.stop()["error"]
++    real, tries = auto_resume.dismiss, []
++
++    def dismiss(*a, **kw):
++        tries.append(a)
++        return "unavailable" if len(tries) <= busy_again else real(*a, **kw)
++    monkeypatch.setattr(auto_resume, "dismiss", dismiss)
++    ending.go.set()
++    _stopped_and_reported(ending)
++    assert len(tries) == busy_again + 1
++
++
++def test_a_stop_before_a_shutdown_ends_the_wait_is_still_reported(ending):
++    """The record is never written; the result must not stay silent, nothing will resume the child."""
++    def write(_run_it, _fn):
++        ending.hold()
++        return None  # given up: the process exits
++    ending.write = write
++    ending.start()
++    assert "Could not confirm Stop" in ending.stop()["error"]
++    ending.go.set()
++    result, silent = ending.finished()
++    assert not silent and "auto_resume" not in result, result
++    wait_until(lambda: _db_rows(ending.parent)[ending.sid][2].get("stop_requested"), timeout=60)
++
++
++def _asked_during_the_last_try(case, monkeypatch, pause):
++    """The record is written with the promise, the stop came during that write, and the store stays busy after it."""
++    from agent import storage_wait
++    from agent.subagents import auto_resume
++
++    def write(run_it, _fn):
++        got = run_it()
++        case.hold()
++        return got
++    case.write = write
++    case.start()
++    assert "Could not confirm Stop" in case.stop()["error"]
++    real, busy, tried = auto_resume.dismiss, threading.Event(), threading.Event()
++    busy.set()
++
++    def dismiss(*a, **kw):
++        tried.set()
++        return "unavailable" if busy.is_set() else real(*a, **kw)
++    monkeypatch.setattr(auto_resume, "dismiss", dismiss)
++    monkeypatch.setattr(storage_wait, "PAUSES_S", (pause,))
++    monkeypatch.setattr(storage_wait, "_TOUCH_EVERY_S", 0.0)
++    monkeypatch.setattr(storage_wait, "_SLICE_S", 0.01)
++    return busy, tried
++
++
++def test_waiting_to_cancel_counts_as_activity(ending, monkeypatch):
++    """The stall monitor ends a unit without activity, and the real result would be dropped."""
++    from agent import storage_wait
++    touched = threading.Event()
++    monkeypatch.setattr(storage_wait, "touch_all", lambda *agents: touched.set if all(agents) else None)
++    busy, _tried = _asked_during_the_last_try(ending, monkeypatch, pause=0.05)
++    touched.clear()  # the record's own wait is over
++    ending.go.set()
++    assert touched.wait(60) and not ending.events
++    busy.clear()
++    _stopped_and_reported(ending)
++
++
++def test_a_shutdown_ends_the_wait_to_cancel_within_its_pause(ending, monkeypatch):
++    from agent.subagents import resumable
++    _busy, tried = _asked_during_the_last_try(ending, monkeypatch, pause=600)
++    ending.go.set()
++    assert tried.wait(60)
++    monkeypatch.setattr(resumable, "_shutting_down", lambda: True)
++    ending.finished()  # waits 60 s at most
++
++
++@pytest.mark.parametrize("start_record", ["written", "never written"])
++def test_a_stop_after_the_record_was_given_up_is_reported(ending, monkeypatch, start_record):
++    """The child still closes. Its row reads ``running`` and its result, not delivered yet, promises a resume; or it never
++    got a row, then nothing was promised and the result is a plain report."""
++    from agent.subagents import child_run, resumable
++    ending.write = lambda _run_it, _fn: None
++    if start_record == "never written":
++        monkeypatch.setattr(resumable, "_flush", lambda *a, **kw: False)
++    real = child_run._mark_subagent_resumable
++
++    def closing(*a, **kw):
++        ending.hold()
++        return real(*a, **kw)
++    monkeypatch.setattr(child_run, "_mark_subagent_resumable", closing)
++    ending.start()
++    answer = ending.stop()
++    if start_record == "written":
++        assert answer.get("status") == "interrupt_requested", answer
++    else:
++        assert "its result arrives as a normal completion" in answer["error"], answer
++    ending.go.set()
++    result, silent = ending.finished()
++    assert not silent and "auto_resume" not in result, result
++    if start_record == "written":
++        wait_until(lambda: _db_rows(ending.parent)[ending.sid][2].get("stop_requested"), timeout=60)
++
++
++def test_a_child_that_promised_nothing_is_not_held_up(ending, monkeypatch):
++    from agent.subagents import resumable
++    called = []
++    monkeypatch.setattr(resumable, "_cancel_promise", lambda *a: called.append(a))
++
++    def write(run_it, _fn):
++        got = run_it()
++        ending.hold()
++        return got
++    ending.write = write
++    monkeypatch.setattr("agent.subagents.auto_resume.promise", lambda _record: None)
++    ending.start()
++    ending.stop()
++    ending.go.set()
++    ending.finished()
++    assert not called
++
++
++def test_a_stop_of_a_running_child_does_not_wait_for_its_record():
++    from agent.subagents import registry
++    lock = threading.Lock()
++    lock.acquire()  # note_stop's thread holds it while the store is busy
++    child = SimpleNamespace(_delegate_durable={"lock": lock})
++    assert registry.settle_late_stop(child, None, "sa-running") is None
+diff --git a/tui_gateway/methods_subagents.py b/tui_gateway/methods_subagents.py
+index 159576b0..5dd76ea7 100644
+--- a/tui_gateway/methods_subagents.py
++++ b/tui_gateway/methods_subagents.py
+@@ -241,6 +241,11 @@ def _(rid, params):
+     agent = record.get("agent") if record else None
+     # Interrupt the authorized object, never re-resolve a globally recyclable id.
+     found = interrupt_child(agent, subagent_id)
++    if agent is not None:  # hyperhermes: its run may have ended since the lookup, promising to resume
++        from agent.subagents.registry import settle_late_stop
++        with _session_home_scope(owner):
++            if settle_late_stop(agent, owner.get("agent"), subagent_id) == "unavailable":
++                return _err(rid, 5001, "storage_unavailable")
+     return _ok(rid, {"found": found, "subagent_id": subagent_id})
+ 
+ 

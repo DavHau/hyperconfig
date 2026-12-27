@@ -163,8 +163,11 @@
     # tui_gateway/change_notice_log.py.
     ./patches/hermes-change-watcher-journal-reads.patch
     # A busy state.db pauses a run instead of ending it, and commits no longer
-    # fsync inside the one writer mutex. Last: it shares subagents/resumable.py
-    # and the tool executor with the patches above.
+    # fsync inside the one writer mutex. It shares subagents/resumable.py and
+    # the tool executor with the patches above.
     ./patches/hermes-store-contention.patch
+    # After store-contention (same functions of resumable.py, registry.py):
+    # a stop while a subagent's run is ending still reports to its parent.
+    ./patches/hermes-subagent-late-stop-report.patch
   ];
 }

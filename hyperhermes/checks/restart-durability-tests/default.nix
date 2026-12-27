@@ -41,6 +41,11 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py"
     "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
     "tests/persistence_sqlite/core/test_database_pragmas.py"
+    # hermes-subagent-late-stop-report.patch
+    "tests/tools/test_last_moment_stop.py"
+    "tests/tools/test_late_stop_answers.py"
+    # ... and together with hermes-store-contention.patch
+    "tests/tools/test_late_stop_busy_store.py"
     # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
     "tests/neutral/test_neutral_helpers.py"
     "tests/persistence_sqlite/coordination/test_lease_pid_namespace.py"
