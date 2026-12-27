@@ -16,12 +16,6 @@
 # hook below, rebuild (pnpmDeps hash in unwrapped.nix).
 #
 # Our patches (`patches`, applied to the source):
-#   ./pnpm-lock-undici-catalog.patch (0.1.15): upstream's pnpm 12.26 bump
-#     wrote apps/server's undici importer specifier as `8.12.4` while its
-#     package.json says `catalog:`; pnpm 11 and nixpkgs' pnpm 12.9 then
-#     refuse the frozen lockfile (ERR_PNPM_OUTDATED_LOCKFILE). Restores
-#     `catalog:` (same resolved 8.12.4). Also applied to pnpmDeps. Drop
-#     once upstream's lockfile agrees with its manifest again.
 #   ./omp-acp-afk.patch: the omp ACP flavour (OMP's ask-dialog questions as
 #     T3 question cards) also applies when the local ACP command is `afk`,
 #     Dave's omp distribution, not only a binary named `omp`.
@@ -60,15 +54,9 @@ let
     }).overrideAttrs
       (old: {
         patches = (old.patches or [ ]) ++ [
-          ./pnpm-lock-undici-catalog.patch
           ./omp-acp-afk.patch
           ./omp-packaged-instance.patch
         ];
-        # The lockfile fix must reach the dependency fetch too (pnpmDeps'
-        # hash in unwrapped.nix is of the patched lockfile).
-        pnpmDeps = old.pnpmDeps.overrideAttrs (deps: {
-          patches = (deps.patches or [ ]) ++ [ ./pnpm-lock-undici-catalog.patch ];
-        });
         # The seeding's unit tests (in the patch) run against the built tree.
         doCheck = true;
         checkPhase = ''
