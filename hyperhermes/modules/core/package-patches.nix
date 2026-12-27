@@ -158,6 +158,10 @@
     # A terminal command's timeout is its result, never the end of the turn.
     # Touches the tool executor, its approval batch and run_agent.py.
     ./patches/hermes-terminal-timeout-keeps-turn.patch
+    # A sessions.changed notice reads the journaled rows, not the whole
+    # sessions table, every few seconds of use. Touches only
+    # tui_gateway/change_notice_log.py.
+    ./patches/hermes-change-watcher-journal-reads.patch
     # A busy state.db pauses a run instead of ending it, and commits no longer
     # fsync inside the one writer mutex. Last: it shares subagents/resumable.py
     # and the tool executor with the patches above.
