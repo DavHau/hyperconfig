@@ -5,6 +5,7 @@ usage: api.py <port> <cert> <key> <log>
 GET /whoami: 200 {"auth": "ok"} when Authorization is "Bearer " + the content of /run/api-expected
 (written by the test), else 401. GET /echo: echoes the Authorization header (to prove the agent's
 copy of the reply is scrubbed). GET /redirect: 302 to https://evil.test/ (must not be followed).
+POST /keys: 201 {"data": [{"key": <the content of /run/api-issued>}]}, a key the service issues.
 Every request line and header is appended to <log> (the test checks that only this server got
 the value).
 """
@@ -44,6 +45,13 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._send(302, {}, {"Location": "https://evil.test/steal"})
         self._send(404, {})
 
+
+def issue(self):
+    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+    self._send(201, {"data": [{"key": open("/run/api-issued").read().strip()}]}, {"Location": "/keys/1"})
+
+
+H.do_POST = issue
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)

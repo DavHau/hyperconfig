@@ -18,6 +18,14 @@
 #  - exec: a secret requested with exec=true reaches a command's environment;
 #    its output (raw and base64) comes back masked; a terminal `cat` of a file
 #    the command wrote is masked too (the profile-wide redaction);
+#  - action=generate makes and stores a password the agent sets itself: used by
+#    secret_exec, in no result, and an existing name is refused, also at the
+#    broker (the owner's value stays); its hosts and exec limits hold; the
+#    owner's page and root's hermes-vault show it (audited), never a secret
+#    the owner gave; the delete confirmation names the only copy;
+#  - store on secret_exec and secret_http: an issued key goes into the vault,
+#    is in no result, and works; a taken name is refused before anything runs
+#    (more cases, without a container: ../secret-tools);
 #  - Cancel stores nothing;
 #  - the link (Telegram etc.): via=link gives a one-time link to the
 #    vault-request page; alice opens it signed in and sends the value (cross-
@@ -186,6 +194,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import hashlib
     import json
     import shlex
 
@@ -226,6 +235,8 @@ pkgs.testers.runNixOSTest {
     value1 = machine.succeed("echo -n ${mkValue "sk-live-"}").strip()
     value2 = machine.succeed("echo -n ${mkValue "lnk-"}").strip()
     value3 = machine.succeed("echo -n ${mkValue "cli-"}").strip()
+    issued = machine.succeed("echo -n ${mkValue "iss-"}").strip()
+    machine.succeed(f"printf %s {shlex.quote(issued)} > /run/api-issued")
     assert len(value1) > 30
 
     with subtest("the skill and the system-prompt rule reach the agent"):
@@ -284,6 +295,63 @@ pkgs.testers.runNixOSTest {
         assert value3 not in json.dumps(cat), cat
         machine.succeed("rm -f /tmp/leak")
 
+    with subtest("generate: the agent's own credential, stored without anyone seeing it"):
+        ask = {"action": "generate", "name": "made-password", "description": "Admin password of a demo service", "exec": True}
+        out = client("send", session, "TOOL secret_request " + json.dumps(ask))
+        r = result_of(out, "secret_request")
+        assert r["success"] and r["state"] == "done" and r["stored"] == "made-password" and r["exec"] is True, r
+        run = client("send", session, "EXEC made-password echo raw=$TOKEN len=''${#TOKEN}; printf %s \"$TOKEN\" > /tmp/made")
+        r = result_of(run, "secret_exec")
+        assert "raw=«secret»made-password len=40" in r["stdout"], r
+        made = machine.succeed("cat /tmp/made; rm -f /tmp/made")
+        assert len(made) == 40 and made.isalnum(), len(made)
+        assert made not in json.dumps([out, run])
+        again = result_of(client("send", session, "TOOL secret_request " + json.dumps(ask)), "secret_request")
+        assert not again["success"] and "exists already" in again["error"], again
+        same = result_of(client("send", session, "EXEC made-password printf %s \"$TOKEN\" | sha256sum"), "secret_exec")
+        assert hashlib.sha256(made.encode()).hexdigest() in same["stdout"], same
+        # an owner's secret of that name is not touched either, and hosts-only means hosts only
+        taken = result_of(client("send", session, "TOOL secret_request " + json.dumps(ask | {"name": "demo-token"})), "secret_request")
+        assert not taken["success"] and "exists already" in taken["error"], taken
+        ok = result_of(client("send", session, "HTTP https://api.test/whoami demo-token"), "secret_http")
+        assert ok["status"] == 200 and '"ok"' in ok["body"], ok
+        web = {"action": "generate", "name": "made-web", "description": "d", "hosts": ["api.test"], "length": 20, "charset": "symbols"}
+        r = result_of(client("send", session, "TOOL secret_request " + json.dumps(web)), "secret_request")
+        assert r["success"] and r["exec"] is False and r["length"] == 20, r
+        r = result_of(client("send", session, "EXEC made-web echo $TOKEN"), "secret_exec")
+        assert not r["success"] and "may not be put into a command" in r["error"], r
+        r = result_of(client("send", session, "HTTP https://other.test/whoami made-web"), "secret_http")
+        assert not r["success"] and "may only be sent to api.test" in r["error"], r
+        r = result_of(client("send", session, "TOOL secret_request " + json.dumps(web | {"name": "made-text", "exec": "false"})), "secret_request")
+        assert not r["success"] or r["exec"] is False, r  # hermes turns the text into a boolean first
+        machine.fail(f"grep -rqF {shlex.quote(made)} ${home}")
+
+    with subtest("store: a key a service issues goes into the vault, not to the agent"):
+        store = {"name": "issued-key", "description": "Key of the demo API", "hosts": ["api.test"], "json_pointer": "/data/0/key"}
+        create = {"method": "POST", "url": "https://api.test/keys", "body": "{}",
+                  "headers": {"Authorization": "Bearer {{secret:demo-token}}"}, "store": store}
+        out = client("send", session, "TOOL secret_http " + json.dumps(create))
+        r = result_of(out, "secret_http")
+        assert r["success"] and r["status"] == 201 and r["stored"] == "issued-key" and r["characters"] == len(issued), r
+        assert issued not in json.dumps(out), "the issued key is in the result"
+        machine.succeed("cp /run/api-issued /run/api-expected")
+        ok = result_of(client("send", session, "HTTP https://api.test/whoami issued-key"), "secret_http")
+        assert ok["status"] == 200 and '"ok"' in ok["body"], ok
+        machine.succeed(f"printf %s {shlex.quote(value1)} > /run/api-expected")
+        # a command's output, with a stored secret in its environment; a taken name: nothing runs
+        run = {"env": {"TOKEN": "made-password"}, "command": "touch /tmp/ran; printf 'cap-%s' \"$(printf %s \"$TOKEN\" | sha256sum | cut -c1-40)\"",
+               "store": {"name": "command-key", "description": "d", "exec": True}}
+        out = client("send", session, "TOOL secret_exec " + json.dumps(run))
+        r = result_of(out, "secret_exec")
+        captured = "cap-" + hashlib.sha256(made.encode()).hexdigest()[:40]
+        assert r["success"] and r["stored"] == "command-key" and r["characters"] == 44 and captured not in json.dumps(out), r
+        r = result_of(client("send", session, "EXEC command-key printf %s \"$TOKEN\" | sha256sum"), "secret_exec")
+        assert hashlib.sha256(captured.encode()).hexdigest() in r["stdout"], r
+        machine.succeed("rm /tmp/ran")
+        r = result_of(client("send", session, "TOOL secret_exec " + json.dumps(run)), "secret_exec")
+        assert not r["success"] and "nothing was run" in r["error"], r
+        machine.fail("test -e /tmp/ran")
+
     with subtest("cancel stores nothing"):
         r = result_of(client("ask", "cancel", "ASK cancelled-token api.test"), "secret_request")
         assert r["state"] == "not_entered", r
@@ -311,15 +379,25 @@ pkgs.testers.runNixOSTest {
             assert not r["ok"], (user, r)
             assert value1 not in json.dumps(r)
         listed = raw("alice", {"op": "secret_list", "home": "${home}"})
-        assert listed["ok"] and {s["name"] for s in listed["result"]} == {"demo-token", "cli-token", "link-token"}, listed
+        assert listed["ok"] and {s["name"] for s in listed["result"]} == {"demo-token", "cli-token", "link-token", "made-password", "made-web", "made-text", "issued-key", "command-key"}, listed
         assert value1 not in json.dumps(listed)
         # where each came from is the broker's finding, not the caller's claim
         vias = {s["name"]: s["via"] for s in listed["result"]}
-        assert vias == {"demo-token": "chat", "cli-token": "chat", "link-token": "link"}, vias
+        assert vias == {"demo-token": "chat", "cli-token": "chat", "link-token": "link", "made-password": "generated", "made-web": "generated", "made-text": "generated",
+                        "issued-key": "captured", "command-key": "captured"}, vias
         planted = raw("alice", {"op": "secret_put", "home": "${home}", "name": "planted-token", "value": "x" * 20,
                                 "hosts": ["api.test"], "via": "link", "description": "d"})
         assert planted["ok"] and planted["result"]["via"] == "agent", planted
         assert raw("alice", {"op": "secret_remove", "home": "${home}", "name": "planted-token"})["result"] is True
+        # only the gateway may say "generated", and nothing replaces what it made
+        for op, name, why in (("secret_create", "planted-new", "only the agent's gateway or dashboard"),
+                              ("secret_check", "planted-new", "only the agent's gateway or dashboard"),
+                              ("secret_put", "made-password", "only copy")):
+            r = raw("alice", {"op": op, "home": "${home}", "name": name, "value": "y" * 20, "exec": True,
+                              "via": "generated", "put_id": "0" * 32, "description": "d"})
+            assert not r["ok"] and why in r["error"], (op, r)
+        r = raw("alice", {"op": "secret_put", "home": "${home}", "name": "text-exec", "value": "y" * 20, "exec": "false", "hosts": ["api.test"]})
+        assert not r["ok"] and "boolean" in r["error"], r
         # bob's own agent knows nothing of alice's secrets
         machine.fail("runuser -u bob -- test -r /var/lib/private/hermes-vault/alice")
         journal = machine.succeed("journalctl -u hermes-vault-alice -o cat")
@@ -330,8 +408,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl start hermes-vault-owner-alice.socket")
         page = machine.succeed("curl -s -H 'X-Hermes-Account: alice' --unix-socket /run/hermes-vault-owner/alice.sock http://x/vault/alice/")
         assert "demo-token" in page and "api.test" in page and "+ commands" in page, page
-        for v in (value1, value2, value3):
+        for v in (value1, value2, value3, made, issued, captured):
             assert v not in page
+        assert "your agent (generated)" in page and "only copy" in page, page
         machine.succeed(f"printf %s {shlex.quote(value2)}x | hermes-vault alice secret-import imported-token --host api.test --description 'moved from a file'")
         listed = raw("alice", {"op": "secret_list", "home": "${home}"})
         imported = [s for s in listed["result"] if s["name"] == "imported-token"]
@@ -348,6 +427,33 @@ pkgs.testers.runNixOSTest {
                 "curl -s -H 'X-Hermes-Account: alice' -H 'Sec-Fetch-Site: same-origin' "
                 "--unix-socket /run/hermes-vault-owner/alice.sock http://x/vault/alice/ "
                 + " ".join(f"--data-urlencode {shlex.quote(k + '=' + v)}" for k, v in data.items()))
+        # what the agent made can be shown, what the owner gave cannot
+        for name, value in (("made-password", made), ("issued-key", issued)):
+            assert value in post({"token": token, "store": "home", "name": name, "action": "secret-reveal"}), name
+        for name, value in (("demo-token", value1), ("link-token", value2), ("imported-token", value2 + "x")):
+            shown = post({"token": token, "store": "home", "name": name, "action": "secret-reveal"})
+            assert value not in shown and "only a secret the agent" in shown, (name, shown)
+            code, text = machine.execute(f"hermes-vault alice show secret:{name} 2>&1")
+            assert code != 0 and value not in text, (name, code)
+        assert "This is the only copy" in post({"token": token, "store": "home", "name": "made-password", "action": "secret-delete"})
+        assert "This is the only copy" not in post({"token": token, "store": "home", "name": "demo-token", "action": "secret-delete"})
+        assert f"value:    {made}\n" in machine.succeed("hermes-vault alice show made-password")
+        listing = machine.succeed("hermes-vault alice list")
+        assert "made-password" in listing and "demo-token" in listing and made not in listing and value1 not in listing, listing
+        machine.wait_until_succeeds("journalctl -t hermes-vault-alice _UID=0 -o cat | grep -q 'owner-secret-reveal made-password kind=secret store=home account=root via=cli'")
+        assert machine.succeed("find /var/lib/private/hermes-vault/alice -user root").strip() == ""
+        # the hourly cap of the password reveals (30) counts these too
+        for _ in range(40):
+            last = post({"token": token, "store": "home", "name": "made-password", "action": "secret-reveal"})
+            if made not in last:
+                break
+        assert "too many password reveals" in last, "no cap on secret reveals"
+        # a damaged store is said, and does not end root's listing
+        store = "/var/lib/private/hermes-vault/alice/home/secrets/secrets.json.enc"
+        machine.succeed(f"cat {store} > /root/secrets.bak; printf broken > {store}")
+        broken = machine.succeed("hermes-vault alice list 2>&1")
+        assert "could not be read" in broken and "Traceback" not in broken, broken
+        machine.succeed(f"cat /root/secrets.bak > {store}; rm /root/secrets.bak; hermes-vault alice list | grep -q made-password")
         renamed = post({"token": token, "store": "home", "name": "imported-token", "action": "secret-rename", "new_name": "wise-like-token"})
         assert "Renamed to wise-like-token" in renamed, renamed
         confirm = post({"token": token, "store": "home", "name": "wise-like-token", "action": "secret-delete"})
@@ -357,7 +463,11 @@ pkgs.testers.runNixOSTest {
         journal = machine.succeed("journalctl -u hermes-vault-alice -o cat")
         assert "owner-secret-rename imported-token kind=secret store=home account=alice via=page" in journal, journal
         assert "owner-secret-delete wise-like-token kind=secret store=home account=alice via=page removed=True" in journal, journal
+        assert "owner-secret-reveal made-password kind=secret store=home account=alice via=page" in journal, journal
         # the agent cannot use the owner ops
+        for user in ("alice", "root"):
+            r = raw(user, {"op": "owner_secret_reveal", "account": "alice", "store": "home", "name": "made-password"})
+            assert r == {"ok": False, "error": "only the owner's vault page may do this"}, user
         assert raw("alice", {"op": "owner_secrets", "account": "alice"}) == {"ok": False, "error": "only the owner's vault page may do this"}
 
     with subtest("a profile created while the gateway runs gets the plugin and the skills"):
@@ -373,7 +483,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("sqlite3 -readonly 'file:${home}/state.db?mode=ro' .dump > /tmp/dump.sql && test -s /tmp/dump.sql")
         machine.succeed("journalctl -o cat > /tmp/journal && test -s /tmp/journal")
         machine.succeed("test -s /var/log/nginx/access.log")
-        for v in (value1, value2, value3):
+        for v in (value1, value2, value3, made, issued, captured):
             machine.fail(f"grep -qF {shlex.quote(v)} ${record}")
             machine.fail(f"grep -qF {shlex.quote(v)} /tmp/dump.sql")
             machine.fail(f"grep -qF {shlex.quote(v)} /tmp/journal")

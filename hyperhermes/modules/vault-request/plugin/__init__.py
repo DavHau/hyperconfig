@@ -129,7 +129,8 @@ def _where() -> str:
     if page:
         return _ok(owner_page=page, next=(
             "Tell the user: at this address (signed in as usual) they see every item of your vault, can "
-            "show and copy a login's password and delete items; cards show only their last 4 digits. "
+            "show and copy a login's password or a secret you generated or stored yourself, and delete items; "
+            "cards show only their last 4 digits, and secrets they gave you are never shown. "
             "Give exactly this address."))
     return _ok(owner_page=None, next=(
         "This host has no vault page for the user. Say so; do not name or guess a page, menu or command. "

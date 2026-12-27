@@ -231,8 +231,9 @@ short of a terminal on the host. Two ways in now:
 - **Root CLI** `hermes-vault <agent> [--profile P] list|show <label-or-id>`
   (`modules/core/vault-cli.py`, on every host with a broker): hermes'
   `VaultStore(direct=True)` on the broker's store with the broker's
-  python, root only. `show` prints a login's name and password, of a card
-  its brand and last 4; a login's `show` writes the same audit line
+  python, root only. `show` prints a login's name and password, a secret
+  the agent itself made, of a card its brand and last 4; a `show` of a
+  value writes the same audit line
   (`via=cli`, `journalctl -t hermes-vault-<agent> _UID=0`: any uid can log
   under a tag, so trust the kernel's `_UID`; the page's lines are
   `journalctl -u hermes-vault-<agent>`). It never creates a file in the
@@ -363,6 +364,20 @@ What there is now:
   - everywhere else (Telegram, WhatsApp, cron): a one-time link to the vault-request page, kind
     `secret`: one password field; the page shows the name, the agent's description, the hosts and
     an exec warning.
+  - `secret_request action=generate`: a password the agent sets itself on something that is not a
+    website (there `browser_vault create_login` does it). Made in the gateway (default 40 letters and
+    digits; `length`, `charset`), stored, never returned. Why: an agent that installed a media
+    server chose a short password and wrote it into the chat, since the rules covered only the
+    owner's credentials.
+  - `store` on `secret_exec` and `secret_http`: a key a service issues goes from the command's stdout
+    or the reply (whole, or one string by JSON pointer) into the vault; the output is not shown, only
+    its length (of a successful command not even stderr). Refused: an output that contains a stored secret, in a form the masking knows (it would get
+    a second name with other uses). An error reply (4xx, 5xx) stores nothing and is shown.
+  - Both use `secret_create`, for the gateway's or dashboard's main process only: create-only, checked
+    under the store's lock (a race or an owner's entry in between is never overwritten), and
+    repeatable by its `put_id`, so a lost reply is settled by asking the broker again. `secret_check`
+    refuses a taken name before the command or request runs. `secret_put` in turn never replaces a
+    value the agent made: it is the only copy.
   - root: `hermes-vault <agent> [--profile P] secret-import NAME --host H [--exec] < value`.
 - **Use** (the plugin, in the gateway's main process, the only process the broker resolves for):
   - `secret_http`: `{{secret:NAME}}` in a header, query or body; https only; the host must be one
@@ -372,8 +387,11 @@ What there is now:
   - every value the process resolved is published to hermes' exact-value redaction for that
     profile and a `transform_tool_result` hook masks it in every later tool result.
 - **Owner**: the owner vault page lists them (name, description, profile, hosts, last use) with
-  rename and delete; never the value. Audit lines `owner-secret-rename/-delete` and
-  `secret-put/-resolve/-remove` in the broker's journal.
+  who made each, rename and delete. The value only of one the agent generated or captured, since
+  nobody else has it (`owner_secret_reveal`, in the hourly cap of the password reveals); deleting
+  one warns that it is the only copy. A secret the owner gave is never shown. Root:
+  `hermes-vault <agent> show <name>` under the same rule (audited, not capped). Audit lines
+  `owner-secret-reveal/-rename/-delete` and `secret-put/-create/-resolve/-remove`.
 - **Discoverability**: a system-prompt section (plugin `register_system_prompt_section`) in every
   session of every agent with the plugin: never ask for a credential in chat, never a file,
   command or own form; call secret_request. The `secret-request` skill (triggers: API key, token,
@@ -389,10 +407,17 @@ Threat model:
   gateway's own process names the home, so code inside the gateway is trusted for this); a script
   or terminal command of the agent reading it (resolve is gateway/dashboard-MainPID-only, not even
   the browser-fill helper units); sending it to another host via secret_http. The audit's `via`
-  (chat, link, import) is the broker's own finding, not the caller's claim.
+  (chat, link, import, agent) is the broker's own finding, not the caller's claim; generated and
+  captured are told apart by the gateway, and the broker takes them from the gateway only.
 - Not closed: a secret with `exec` is in a process the agent controls; code the agent writes can
   send it anywhere (scrubbing only hides it from the model, it does not stop exfiltration). That
-  is why exec is opt-in per secret and shown to the owner. A prompt-injected agent can also make
-  legitimate-looking calls with it to its allowed host (e.g. a transfer on a bank API): use
+  is why exec is opt-in per secret and, for a secret the owner gives, shown to them first. For a
+  generated or captured one the agent alone chooses hosts and exec. So generate and `store`
+  protect against accidents and leaks into chats, not against an agent that was taken over and
+  has exec: it can read and send these values. Any process of the agent can delete an entry, with or
+  without exec. `secret_exec` runs its command through the terminal tool's approval check, so it is
+  no way around that where approvals are on; but with `store` it runs a command without any secret,
+  so a profile that must have no shell needs the `vault-request` toolset off as well as `terminal`.
+  A prompt-injected agent can also make legitimate-looking calls with it to its allowed host (e.g. a transfer on a bank API): use
   read-only tokens where the service offers them. Code running inside the gateway process
   (plugins) can resolve any secret of that agent. Resolves are capped (600/h) and logged.

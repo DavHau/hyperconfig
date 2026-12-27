@@ -237,6 +237,9 @@
         vault-request = import ./checks/vault-request { inherit pkgs self hermesPackage; };
         # Generic secrets: masked field and link in, http/exec use, refusals, no trace.
         secret-request = import ./checks/secret-request { inherit pkgs self hermesPackage; };
+        # Offline: the same tools' own code against the real store (create-only
+        # under a race, a lost reply, capture, the value in no raw result).
+        secret-tools = import ./checks/secret-tools { inherit pkgs hermesPackage; };
         # A Zulip bot agent against a fake Zulip: one reply per allowed
         # mention or DM, strangers ignored, the allowlist across a restart.
         zulip = import ./checks/zulip { inherit pkgs self; };

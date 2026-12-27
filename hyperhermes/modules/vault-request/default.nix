@@ -12,6 +12,10 @@
 # NousResearch/hermes-agent#148310 (open) adds a dashboard Vault page,
 # which would not reach a chat on Telegram either.
 #
+# The plugin's secret_exec runs commands (./plugin/secret_tools.py), with
+# `store` also without any secret: a profile or job that must have no
+# shell needs this toolset off as well as `terminal`.
+#
 # The pieces, per agent with vaultRequest.enable (default: every agent with
 # a dashboard and without lockedConfig):
 #   - the `vault-request` hermes plugin (./plugin), linked into the agent's

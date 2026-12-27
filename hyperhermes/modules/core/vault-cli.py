@@ -1,11 +1,12 @@
 """hermes-vault: root's look into an agent's vault, read the way its broker reads it (./vault-broker.nix).
 
 usage: hermes-vault <agent> [--profile P] list
-       hermes-vault <agent> [--profile P] show <label-or-id>
+       hermes-vault <agent> [--profile P] show <label-or-id | secret name | secret:NAME>
 
 `list`: every item of the agent's main vault (or profile P's): id, kind, label, site, login name,
-created; a card's brand and last 4 digits. `show`: a login's name and password; of a card only its
-brand and last 4 digits. Every `show` of a login writes the owner page's audit line (ids, no values)
+created; a card's brand and last 4 digits; then the generic secrets (name, hosts, where each came
+from). `show`: a login's name and password; of a card only its brand and last 4 digits; the value of
+a secret the agent generated or captured, never of one its owner gave. Every value shown writes the owner page's audit line (ids, no values)
 to the journal under the broker's identifier, as root: `journalctl -t hermes-vault-<agent> _UID=0`
 (any uid may log under a tag; the _UID field is the kernel's).
 
@@ -21,16 +22,18 @@ import shutil
 import sys
 import syslog
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(os.environ.get("HERMES_VAULT_STATE_ROOT", "/var/lib/private/hermes-vault"))
 AGENT_RE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
-USAGE = ("usage: hermes-vault <agent> [--profile P] list | show <label-or-id> | "
+USAGE = ("usage: hermes-vault <agent> [--profile P] list | show <label-or-id|secret:NAME> | "
          "secret-import NAME --host H [--host H2] [--exec] [--description TEXT] < value")
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vault_items  # noqa: E402
+import vault_secrets  # noqa: E402
 
 
 def clean(value: object, cap: int = 200) -> str:
@@ -42,6 +45,45 @@ def clean(value: object, cap: int = 200) -> str:
 def fail(msg: str, code: int = 1) -> None:
     print(f"hermes-vault: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def audit(agent: str, action: str, item: str, kind: str, key: str) -> None:
+    user = os.environ.get("SUDO_USER") or "root"
+    syslog.openlog(f"hermes-vault-{agent}", 0, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_NOTICE, vault_items.audit_line(action, item, kind, key, user, "cli"))
+
+
+def secret_store(base: Path) -> vault_secrets.SecretStore | None:
+    """The secrets beside a vault, or None. Only when every file exists: reading must create none."""
+    if all((base / n).is_file() for n in ("secrets.json.enc", "secrets.key", ".lock")):
+        return vault_secrets.SecretStore(base)
+    return None
+
+
+def secret_list(store: vault_secrets.SecretStore | None) -> list[dict]:
+    """Its entries. A damaged store is reported and must not keep root from the logins."""
+    try:
+        return store.list() if store else []
+    except Exception as exc:  # noqa: BLE001  (a bad key, file or JSON; no text: it may quote the file)
+        print(f"hermes-vault: the secrets could not be read ({type(exc).__name__})", file=sys.stderr)
+        return []
+
+
+def show_secret(agent: str, key: str, store: vault_secrets.SecretStore, name: str) -> None:
+    try:
+        value, meta = store.reveal(name)
+    except vault_secrets.SecretError as exc:
+        fail(clean(exc))
+    audit(agent, "secret-reveal", name, "secret", key)
+    print(f"secret:   {clean(name)}")
+    print(f"what:     {clean(meta.get('description'), 300)}")
+    print(f"used:     hosts={clean(','.join(meta.get('hosts') or []) or '-', 2100)} exec={bool(meta.get('exec'))} "
+          f"via={clean(meta.get('via'))}")
+    lines = value.split("\n")  # a key file keeps its lines; every other control byte is replaced
+    shown = [clean(line, vault_secrets.MAX_VALUE) for line in lines]
+    print("value:    " + "\n".join(shown))
+    if shown != lines:
+        print("hermes-vault: the value has characters a terminal cannot show; they are printed as '?'", file=sys.stderr)
 
 
 def secret_import(agent: str, profile: str | None, args: list[str]) -> None:
@@ -132,12 +174,13 @@ def main(argv: list[str]) -> None:
     os.environ["HERMES_HOME"] = home
     from agent.vault_store import VaultStore
 
+    secrets = secret_store(ROOT / agent / key / "secrets")
     records: list[dict] = []
     if (base / "vault.json.enc").is_file() and (base / "vault.key").is_file() and (base / ".vault.lock").is_file():
         store = VaultStore(base_dir=base, direct=True)
         with store._locked():
             records = store._read_all()
-    elif cmd == "list":
+    elif cmd == "list" and secrets is None:
         others = ", ".join(k for k in vault_items.store_keys(ROOT / agent) if k != key)
         print(f"(no items in {vault_items.store_title(key)}{'; also: ' + others if others else ''})")
         return
@@ -153,12 +196,25 @@ def main(argv: list[str]) -> None:
                      else v.get("identifier") or "")
             print("\t".join(clean(x) for x in (v.get("id"), v.get("kind"), v.get("label"), v.get("origin") or "-",
                                               extra or "-", (v.get("created_at") or "")[:10])))
+        for s in secret_list(secrets):
+            uses = ",".join(s.get("hosts") or []) + (" +commands" if s.get("exec") else "")
+            print("\t".join(clean(x) for x in ("secret", s.get("name"), s.get("description"), uses.strip(),
+                                              f"via={s.get('via')}",
+                                              time.strftime("%Y-%m-%d", time.localtime(s.get("created") or 0)))))
         return
 
     wanted = args[2]
+    if wanted.startswith("secret:"):
+        if wanted[len("secret:"):] not in {s["name"] for s in secret_list(secrets)}:
+            fail(f"no secret {clean(wanted)!r} in {vault_items.store_title(key)} of {agent}")
+        show_secret(agent, key, secrets, wanted[len("secret:"):])
+        return
     hits = [r for r in records if r.get("id") == wanted] or [r for r in records if r.get("label") == wanted]
     if not hits:
         hits = [r for r in records if wanted.lower() in str(r.get("label", "")).lower()]
+    if not hits and wanted in {s["name"] for s in secret_list(secrets)}:
+        show_secret(agent, key, secrets, wanted)
+        return
     if not hits:
         fail(f"no item {clean(wanted)!r} in {vault_items.store_title(key)} of {agent}")
     if len(hits) > 1:
@@ -169,9 +225,7 @@ def main(argv: list[str]) -> None:
     rec = hits[0]
     v = view(rec)
     if v["kind"] == "login":  # the only kind whose secret `show` prints
-        user = os.environ.get("SUDO_USER") or "root"
-        syslog.openlog(f"hermes-vault-{agent}", 0, syslog.LOG_AUTH)
-        syslog.syslog(syslog.LOG_NOTICE, vault_items.audit_line("reveal", v["id"], v["kind"], key, user, "cli"))
+        audit(agent, "reveal", v["id"], v["kind"], key)
     print(f"label:    {clean(v.get('label'))}")
     print(f"kind:     {clean(v.get('kind'))}")
     print(f"site:     {clean(v.get('origin') or 'any site')}")

@@ -161,7 +161,7 @@ def _store_secret(req: dict, value: str) -> str:
     try:
         meta = _broker_call(path, "secret_put", home=str(home), name=req["label"], value=value,
                             description=req.get("reason") or "", hosts=list(uses.get("hosts") or []),
-                            exec=bool(uses.get("exec")), via="link")
+                            exec=uses.get("exec") is True, via="link")
     except VaultError as exc:
         raise Invalid(str(exc)) from None
     return str((meta or {}).get("name") or req["label"])
@@ -174,7 +174,7 @@ def _secret_uses(req: dict) -> str:
     parts = []
     if hosts:
         parts.append("sent only to " + ", ".join(hosts) + " (in a request the agent makes, without seeing it)")
-    if uses.get("exec"):
+    if uses.get("exec") is True:
         parts.append('<span class="warn">also given to commands the agent runs</span> (a program it writes '
                      "could read it)")
     return "; ".join(parts)
@@ -260,7 +260,7 @@ def _shown(req: dict) -> str:
     rewrote it between the owner's look and the submit would otherwise widen where the value goes."""
     import hashlib
     uses = req.get("secret") or {}
-    blob = json.dumps([req.get("label"), req.get("reason"), sorted(uses.get("hosts") or []), bool(uses.get("exec")),
+    blob = json.dumps([req.get("label"), req.get("reason"), sorted(uses.get("hosts") or []), uses.get("exec") is True,
                        str(req.get("hermes_home") or "")])
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 

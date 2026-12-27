@@ -1,4 +1,4 @@
-"""The owner's vault page of one agent (./owner.nix): what the agent stored, and its logins' passwords.
+"""The owner's vault page of one agent (./owner.nix): what the agent stored, its logins' passwords, the secrets it made.
 
 Runs as a dynamic user of its own (never the agent's uid), socket-activated on a unix socket only
 nginx may connect to. nginx serves it on the front door (the deployment's own site, behind the
@@ -9,7 +9,9 @@ overwrites; this page admits only the agent's owning accounts (HERMES_VAULT_OWNE
                          site, login name, created; a card's brand and last 4 digits only
   POST /vault/<agent>/   action=reveal: a login's password, in this response only (no-store),
                          with a copy button; action=delete: a confirmation, then (confirm=yes)
-                         the item is removed
+                         the item is removed; action=secret-reveal: the value of a generic secret
+                         the agent generated or captured (never of one the owner gave);
+                         secret-rename, secret-delete (the confirmation says when it is the only copy)
 
 The values come from the agent's vault broker (../core/vault-broker.py owner_*), which answers
 these operations for this unit's main process only, audits every reveal and delete in its journal
@@ -127,7 +129,7 @@ th{{color:var(--muted);font-weight:600}} .muted{{color:var(--muted);font-size:.9
 form{{display:inline}} button{{padding:.35rem .8rem;border:0;border-radius:6px;background:var(--accent);color:#fff;font-size:.9rem;cursor:pointer}}
 button.del{{background:transparent;color:var(--warn);border:1px solid var(--warn)}}
 .box{{background:var(--box);border:1px solid var(--line);border-radius:8px;padding:.8rem 1rem;margin:1rem 0}}
-input{{font:1rem monospace;width:100%;box-sizing:border-box;padding:.5rem;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}}
+input,textarea{{font:1rem monospace;width:100%;box-sizing:border-box;padding:.5rem;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}}
 </style></head><body>{body}{script}</body></html>""".encode("utf-8", "replace")
 
 
@@ -153,15 +155,25 @@ def _when(ts: object) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if isinstance(ts, int) and ts > 0 else "never"
 
 
+FROM = {"chat": "you", "link": "you", "import": "the host's admin", "generated": "your agent (generated)",
+        "captured": "your agent (from a service's answer)"}
+
+
+def _from(it: dict) -> str:
+    return html.escape(FROM.get(str(it.get("via") or ""), "a program of your agent (not shown)"))
+
+
 def secrets_section(account: str, stores: list) -> str:
     """The agent's generic secrets (API keys, tokens): name, what for, where it may go, last use.
-    Rename and delete; never the value (the owner has it already; a leaked one is rotated at its
-    service, then given again)."""
+    Rename and delete. The value only of one the agent made (nobody else has a copy); one the owner
+    gave is never shown (the owner has it; a leaked one is rotated at its service, then given again)."""
     e = html.escape
     parts = ["<h2>Secrets (API keys, tokens)</h2>",
              '<p class="muted">Your agent uses these without seeing them: sent only to the hosts listed, or '
-             "(where marked) given to commands it runs. Values are never shown here. To replace one, ask your "
-             "agent for it again.</p>"]
+             "(where marked) given to commands it runs. For the ones you gave, you saw where they may go before "
+             "entering them, and their values are never shown here; to replace one, ask your agent for it again. "
+             "For the ones your agent generated or took from a service's answer, it chose that itself, and this vault "
+             "has the only copy: you can show it.</p>"]
     rows = []
     for s in stores:
         if s.get("error"):
@@ -171,7 +183,12 @@ def secrets_section(account: str, stores: list) -> str:
             uses = ", ".join(e(str(h)) for h in it.get("hosts") or []) or "-"
             if it.get("exec"):
                 uses += ' <span class="warn">+ commands</span>'
-            actions = (f'<form method="post" action="{PATH}">{_secret_hidden(account, s["store"], name)}'
+            actions = ""
+            if it.get("revealable"):
+                actions = (f'<form method="post" action="{PATH}">{_secret_hidden(account, s["store"], name)}'
+                           '<input type="hidden" name="action" value="secret-reveal">'
+                           '<button type="submit">Show</button></form> ')
+            actions += (f'<form method="post" action="{PATH}">{_secret_hidden(account, s["store"], name)}'
                        '<input type="hidden" name="action" value="secret-rename">'
                        f'<input name="new_name" value="{e(name)}" maxlength="63" style="width:11rem" '
                        'pattern="[a-z0-9][a-z0-9\\-]{1,62}" aria-label="new name"> '
@@ -180,19 +197,36 @@ def secrets_section(account: str, stores: list) -> str:
                        '<input type="hidden" name="action" value="secret-delete">'
                        '<button class="del" type="submit">Delete</button></form>')
             rows.append(f"<tr><td><b>{e(name)}</b><br><span class=\"muted\">{e(str(it.get('description') or ''))}"
-                        f"</span></td><td>{e(str(s.get('title', '')))}</td><td>{uses}</td>"
+                        f"</span></td><td>{e(str(s.get('title', '')))}</td><td>{_from(it)}</td><td>{uses}</td>"
                         f"<td>{_when(it.get('last_used'))} ({int(it.get('uses') or 0)}x)</td><td>{actions}</td></tr>")
     if rows:
-        parts.append("<table><tr><th>Name</th><th>Profile</th><th>Sent to</th><th>Last used</th><th></th></tr>"
+        parts.append("<table><tr><th>Name</th><th>Profile</th><th>From</th><th>Sent to</th><th>Last used</th><th></th></tr>"
                      + "".join(rows) + "</table>")
     else:
         parts.append('<p class="muted">No secrets.</p>')
     return "".join(parts)
 
 
-def secret_confirm_page(account: str, store: str, name: str) -> bytes:
+def secret_reveal_page(item: dict) -> tuple[bytes, str]:
     e = html.escape
-    return _page("Delete?", f"<h1>Delete the secret {e(name)}?</h1>"
+    nonce = secrets.token_urlsafe(16)
+    value = str(item.get("value") or "")
+    field = (f'<textarea id="value" readonly rows="12" autocomplete="off" spellcheck="false">{e(value)}</textarea>'
+             if "\n" in value else
+             f'<input id="value" readonly autocomplete="off" spellcheck="false" value="{e(value)}">')
+    return _page("Secret", f"<h1>{e(str(item.get('name') or 'Secret'))}</h1>"
+                 f'<p class="muted">{e(str(item.get("description") or ""))}</p>{field}'
+                 '<p><button type="button" data-copy="value">Copy</button></p>'
+                 "<p class=\"muted\">Shown once, for this page only: it is not stored in your browser's cache. "
+                 f'<a href="{PATH}">Back to the vault</a></p>', nonce), nonce
+
+
+def secret_confirm_page(account: str, store: str, name: str, only_copy: bool) -> bytes:
+    e = html.escape
+    warning = ('<p class="warn"><b>This is the only copy.</b> Your agent made it and nobody else has it: if a '
+               "service still uses it, you lose the access. Show it on the vault page and save it first.</p>"
+               if only_copy else "")
+    return _page("Delete?", f"<h1>Delete the secret {e(name)}?</h1>{warning}"
                  "<p>Your agent can no longer use it. If it may have leaked, also revoke it at the service "
                  "that issued it. This cannot be undone.</p>"
                  f'<form method="post" action="{PATH}">{_secret_hidden(account, store, name)}'
@@ -354,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
             self._message(403, "This page is stale: go back to the vault and try again.")
             return
         store, item_id, action = form.get("store", ""), form.get("item_id", ""), form.get("action", "")
-        if action in ("secret-rename", "secret-delete"):
+        if action in ("secret-rename", "secret-delete", "secret-reveal"):
             self._secret_action(account, form, store, action)
             return
         if not STORE_RE.match(store) or not ID_RE.match(item_id) or action not in ("reveal", "delete"):
@@ -392,8 +426,21 @@ class Handler(BaseHTTPRequestHandler):
             self._message(400, "Bad request.")
             return
         try:
-            if action == "secret-delete" and form.get("confirm") != "yes":
-                self._send(200, secret_confirm_page(account, store, name))
+            if action == "secret-reveal":
+                item = broker("owner_secret_reveal", account=account, store=store, name=name)
+                if not isinstance(item, dict):
+                    raise BrokerError("the vault broker sent no secret")
+                body, nonce = secret_reveal_page(item)
+                item.clear()
+                self._send(200, body, nonce)
+            elif action == "secret-delete" and form.get("confirm") != "yes":
+                listed = broker("owner_secrets", account=account)
+                item = next((i for s in listed if s.get("store") == store for i in s.get("secrets") or []
+                             if i.get("name") == name), None) if isinstance(listed, list) else None
+                if item is None:
+                    self._message(404, "No such secret (deleted already?).")
+                    return
+                self._send(200, secret_confirm_page(account, store, name, bool(item.get("revealable"))))
             elif action == "secret-delete":
                 removed = broker("owner_secret_remove", account=account, store=store, name=name)
                 self._send(200, _page("Deleted", f"<p>{'Deleted.' if removed else 'Already gone.'}</p>"

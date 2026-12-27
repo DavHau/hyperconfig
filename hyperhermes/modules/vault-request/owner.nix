@@ -23,11 +23,13 @@
 #     own (never the agent's uid), socket-activated on a unix socket only
 #     nginx may connect to (root:nginx 0660), exiting after 10 idle minutes;
 #   - the values come from the agent's vault broker (../core/vault-broker.py)
-#     through owner_list / owner_reveal / owner_remove, which the broker
+#     through owner_list / owner_reveal / owner_remove and the
+#     owner_secret* operations for generic secrets, which the broker
 #     answers only for the main process of this unit (systemd's MainPID,
 #     pinned by a pidfd, as its fills), never for any process of the agent
 #     or root's. The list carries a card's brand and last 4 only; a reveal
-#     only a login's name and password. The broker writes the audit line of
+#     only a login's name and password, or a generic secret the agent itself
+#     generated or captured (never one the owner gave). The broker writes the audit line of
 #     every reveal and delete (item id, kind, account; never a value) to its
 #     own journal (`journalctl -u hermes-vault-<agent> | grep '^owner-'`;
 #     every agent-chosen field the broker logs is reduced to [A-Za-z0-9._@+/-],

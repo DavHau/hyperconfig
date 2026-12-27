@@ -24,6 +24,11 @@ Who may do what (SO_PEERCRED, checked on every request, never the socket's mode)
     processes above, and only for a use the record allows (an https request to one of its hosts,
     or a command's environment when exec is allowed), capped per hour, every one logged; root's
     secret_import (moving a hand-kept token in). The owner page lists, renames and removes them.
+    secret_create (a value the agent's gateway generated or captured) only from the gateway's or
+    dashboard's main process, create-only under the store's lock, repeatable by its put_id when a
+    reply was lost; secret_check asks, from the same processes, whether a name is free. Of these, and only these, the owner
+    page may read the value (owner_secret_reveal: audited, in the hourly cap of the reveals); a
+    secret the owner gave is never shown, and a put never replaces one the agent made.
   - owner_list, owner_reveal, owner_remove (the owner's vault page, ../vault-request/owner.py):
     only the main process of BROKER_OWNER_UNIT (a unit of its own with a dynamic uid, behind the
     front door's sign-in), checked and pinned like a fill. Never any process of the agent. The
@@ -246,10 +251,30 @@ def handle_secret(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
     else:
         key = home_key(str(req.get("home") or ""))
     store = secrets_of(key)
+    if op in ("secret_check", "secret_create"):
+        # secret_check too: whoever may not store must learn it before a service has issued the key
+        main_process_of(conn, pid, [f"hermes-agent-{AGENT}.service", f"hermes-dashboard-{AGENT}.service"],
+                        "only the agent's gateway or dashboard process may do this")
+    if op == "secret_check":
+        return store.check_new(str(req.get("name") or ""), vault_secrets.check_hosts(req.get("hosts")), req.get("exec"))
+    if op == "secret_create":
+        via = str(req.get("via") or "")
+        if via not in vault_secrets.REVEALABLE:
+            raise Refused("via: generated or captured")
+        name = vault_secrets.check_name(req.get("name"))
+        try:
+            meta = store.create(name, req.get("value"), str(req.get("description") or ""),
+                                vault_secrets.check_hosts(req.get("hosts")), req.get("exec"), via, req.get("put_id"))
+        except vault_secrets.SecretError as exc:
+            log(f"REFUSED secret-create {name} home={key} via={via} pid={pid}: {vault_items.safe(str(exc)[:60])}", 4)
+            raise
+        log(f"secret-create {meta['name']} home={key} hosts={vault_items.safe(','.join(meta['hosts']) or '-')} "
+            f"exec={int(meta['exec'])} via={via} pid={pid} uid={uid}", 5)
+        return meta
     if op in ("secret_put", "secret_import"):
         via = "import" if op == "secret_import" else _put_origin(conn, pid, str(req.get("via") or ""))
         meta = store.put(str(req.get("name") or ""), req.get("value"), str(req.get("description") or ""),
-                         vault_secrets.check_hosts(req.get("hosts")), bool(req.get("exec")), via)
+                         vault_secrets.check_hosts(req.get("hosts")), req.get("exec"), via)
         log(f"secret-put {vault_secrets.check_name(meta['name'])} home={key} hosts="
             f"{vault_items.safe(','.join(meta['hosts']) or '-')} exec={int(meta['exec'])} "
             f"via={vault_items.safe(meta['via'])} pid={pid} uid={uid}", 5)
@@ -336,11 +361,16 @@ def handle_owner(conn: socket.socket, req: dict, pid: int) -> object:
         return out
     if op == "owner_secrets":
         return owner_secrets()
-    if op in ("owner_secret_rename", "owner_secret_remove"):
+    if op in ("owner_secret_rename", "owner_secret_remove", "owner_secret_reveal"):
         key = str(req.get("store") or "")
         if not vault_items.STORE_RE.match(key) or key not in vault_items.store_keys(STATE, "secrets"):
             raise Refused("no such vault")
         name = vault_secrets.check_name(req.get("name"))
+        if op == "owner_secret_reveal":
+            value, meta = secrets_of(key).reveal(name)
+            take_resolve("secret", "owner")
+            log(vault_items.audit_line("secret-reveal", name, "secret", key, account, "page"), 5)
+            return vault_items.secret_view(meta) | {"value": value}
         if op == "owner_secret_remove":
             removed = secrets_of(key).remove(name)
             log(vault_items.audit_line("secret-delete", name, "secret", key, account, "page") + f" removed={removed}", 5)
@@ -375,7 +405,7 @@ def handle(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
     if uid == 0 and op == "secret_import":
         return handle_secret(conn, req, pid, uid)
     if op in ("owner_list", "owner_reveal", "owner_remove", "owner_secrets", "owner_secret_rename",
-              "owner_secret_remove"):
+              "owner_secret_remove", "owner_secret_reveal"):
         try:
             if not OWNER_UNIT or uid in (AGENT_UID, 0):
                 raise Refused("only the owner's vault page may do this")
@@ -388,7 +418,7 @@ def handle(conn: socket.socket, req: dict, pid: int, uid: int) -> object:
             raise
     if uid != AGENT_UID:
         raise Refused("this vault belongs to another account")
-    if op in ("secret_put", "secret_list", "secret_remove", "secret_resolve"):
+    if op in ("secret_put", "secret_create", "secret_check", "secret_list", "secret_remove", "secret_resolve"):
         return handle_secret(conn, req, pid, uid)
     key, store = store_for(str(req.get("home") or ""))
     if op == "list_items":

@@ -165,7 +165,7 @@ def create(kind: str, label: str, origin: str, reason: str, hermes_home: str, se
         if len(hosts) > 8 or any(not re.fullmatch(r"[a-z0-9.-]{1,253}(?::\d{1,5})?", h) or "." not in h
                                  for h in hosts):
             raise RequestError("hosts: up to 8 exact host names such as api.wise.com")
-        uses = {"hosts": hosts, "exec": bool((secret or {}).get("exec"))}
+        uses = {"hosts": hosts, "exec": (secret or {}).get("exec") is True}
         if not hosts and not uses["exec"]:
             raise RequestError("hosts: name at least one host, or allow exec")
         origin = ""

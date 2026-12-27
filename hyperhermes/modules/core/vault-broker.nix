@@ -35,7 +35,8 @@
 #   - `hermes-vault <agent> [--profile P] list|show <label-or-id>`
 #     (./vault-cli.py), root only: the items of a vault, read from the
 #     broker's store with the broker's code; `show` prints a login's name
-#     and password, of a card its brand and last 4 digits only, and writes
+#     and password, a secret the agent itself made (never one its owner
+#     gave), of a card its brand and last 4 digits only, and writes
 #     the owner page's audit line (journalctl -t hermes-vault-<agent>
 #     _UID=0).
 #   - `hermes-vault-preapprove <agent> --site S --ttl T --reason R

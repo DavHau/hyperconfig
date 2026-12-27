@@ -3,13 +3,16 @@ page) and root's `hermes-vault` CLI (./vault-cli.py).
 
 The broker keeps one hermes VaultStore per home under its state directory: `home`, `profiles/<name>`,
 `other/<digest>` (./vault-broker.py home_key). Owners see every item's metadata (label, kind, site,
-login name, created); of a card only its brand and last 4 digits; a login's password only on an
-explicit reveal, which the caller audits. Nothing else of a secret leaves through here.
+login name, created); of a card only its brand and last 4 digits; a login's password, and the value
+of a generic secret the agent itself generated or captured, only on an explicit reveal, which the
+caller audits. Nothing else of a secret leaves through here.
 """
 from __future__ import annotations
 
 import re
 from pathlib import Path
+
+from vault_secrets import REVEALABLE
 
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 STORE_RE = re.compile(r"^(?:home|profiles/[a-z0-9][a-z0-9_-]{0,63}|other/[0-9a-f]{32})$")
@@ -86,10 +89,12 @@ def owner_view(meta: dict, record: dict) -> dict:
 
 
 def secret_view(meta: dict) -> dict:
-    """A generic secret (./vault_secrets.py) as its owner's list shows it: never the value."""
+    """A generic secret (./vault_secrets.py) as its owner's list shows it: never the value.
+    `revealable`: the agent made it, so the owner may ask for the value (owner_secret_reveal)."""
     out = {k: printable(meta[k]) for k in ("name", "description", "via") if meta.get(k) is not None}
     out["hosts"] = [printable(h, 260) for h in (meta.get("hosts") or [])][:8]
     out["exec"] = bool(meta.get("exec"))
+    out["revealable"] = meta.get("via") in REVEALABLE
     for k in ("created", "updated", "last_used", "uses"):
         if isinstance(meta.get(k), int):
             out[k] = meta[k]

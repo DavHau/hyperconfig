@@ -41,6 +41,48 @@ secret_request name=wise-api-token
   (`via=link` lets them do it from another device). Do not fall back to the chat.
 - Before asking, check `secret_list`: maybe you already have it.
 
+## Make one yourself
+
+A credential you set (the admin password of a service you install, a database user) is generated
+into the vault. Never make one up, not even a temporary one: it would stay in the chat history.
+
+```
+secret_request action=generate name=jellyfin-admin-password exec=true
+  description="Admin password of the Jellyfin on this host"
+secret_exec env={"PW": "jellyfin-admin-password"} command="python3 set_password.py"
+```
+
+- The script reads `$PW` and sends it on stdin or in a request body, never as a command argument
+  (other accounts can read those).
+- The service has a limit: set `length` (16 to 128) or `charset` (`alphanumeric`, `symbols`, `hex`).
+  Never cut or change the value in your script: the vault would then hold a wrong password.
+- To change a password, generate the new one under a new name; an existing name is refused.
+- You choose `hosts` and `exec` here and nobody approves them, so ask for the least that works.
+- If a person has to sign in with it, send them to their vault page (`vault_request action=where`):
+  they can show what you generated. It is the only copy, so don't remove it while it is in use.
+- `state: unknown` means the vault did not answer. Look in `secret_list` before you do anything else.
+- A website's sign-up page: `browser_vault action=create_login`.
+
+## Keep a key a service issues
+
+An API key or token that a service creates for you goes into the vault without being shown. Add
+`store` to the call that creates it:
+
+```
+secret_exec env={"PW": "jellyfin-admin-password"} command="python3 login.py"
+  store={"name": "jellyfin-token", "description": "Session token of the Jellyfin on this host", "exec": true,
+         "json_pointer": "/AccessToken"}
+secret_http method=POST url=https://api.example.com/v1/keys headers={...}
+  store={"name": "example-key", "description": "...", "hosts": ["api.example.com"], "json_pointer": "/key"}
+```
+
+- `secret_exec` stores stdout, `secret_http` the body of a 2xx reply. With `json_pointer` only that
+  string, else the whole output. You get the number of characters, not the output.
+- Let the command print the key on stdout only. If it fails you see its stderr, without the lines
+  that repeat stdout, so no `set -x` and no `curl -v`.
+- The name must be new; this is checked before anything runs.
+- If nothing was stored, the service may still have issued the key: revoke it there, then repeat.
+
 ## Use
 
 HTTP (the default, host-pinned):
@@ -62,7 +104,14 @@ secret_exec env={"WISE_TOKEN": "wise-api-token"} command="python3 fetch.py"
 The script reads `$WISE_TOKEN`. Output is scrubbed of the value. Send it only to the service it
 is for.
 
+## What this protects against
+
+Accidents: a value in the chat, a file, a log or your context. It is no barrier against code that
+means harm: a command you run with an `exec` secret has the value and can send it anywhere, and
+only known forms of it are masked in the output. So never run code you don't trust with one.
+
 ## Where the owner manages them
 
 `vault_request action=where` gives the owner's vault page. It lists every secret (name,
-description, hosts, last use) with rename and delete; values are never shown.
+description, who made it, hosts, last use) with rename and delete. The owner can show the values
+you generated or stored, never the ones they gave you.
