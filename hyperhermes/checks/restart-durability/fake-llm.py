@@ -48,6 +48,18 @@ def decide(body):
             {"goal": "WORKER-1: run the long command, then the check, then report"},
             {"goal": "WORKER-2: run the long command, then the check, then report"}], "background": True})}
     import re
+    # CONTINUE-BY-HAND <subagent id> (subtest i): the parent continues a finished child with a new long command.
+    # That child's messages before the new brief belong to its first run and are left out.
+    by_hand = re.search(r"CONTINUE-BY-HAND (\S+)", u)
+    if by_hand and "delegate_task" in names and last.get("role") != "tool":
+        return {"tool": ("delegate_task", {"action": "continue", "subagent_id": by_hand.group(1), "background": True,
+                                           "message": "WORKER-3: run the long command, then the check, then report"})}
+    if "DELEGATE-TWO" not in allu:
+        brief = next((i for i in range(len(msgs) - 1, -1, -1)
+                      if msgs[i].get("role") == "user" and "WORKER-3: run" in text_of(msgs[i])), None)
+        if brief is not None:
+            msgs = msgs[brief:]
+            allu = " ".join(text_of(m) for m in msgs if m.get("role") == "user")
     w = re.search(r"WORKER-(\d)", allu)
     if w and "DELEGATE-TWO" not in allu:
         n = w.group(1)

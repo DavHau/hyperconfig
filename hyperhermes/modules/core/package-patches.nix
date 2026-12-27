@@ -158,5 +158,9 @@
     # A terminal command's timeout is its result, never the end of the turn.
     # Touches the tool executor, its approval batch and run_agent.py.
     ./patches/hermes-terminal-timeout-keeps-turn.patch
+    # A busy state.db pauses a run instead of ending it, and commits no longer
+    # fsync inside the one writer mutex. Last: it shares subagents/resumable.py
+    # and the tool executor with the patches above.
+    ./patches/hermes-store-contention.patch
   ];
 }

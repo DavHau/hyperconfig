@@ -60,6 +60,8 @@ pkgs.runCommand name
     ${pkgs.lib.concatMapStrings (p: ''
       filterdiff -p1 -i 'tests/*' ${p} | patch -p1 -F0 -s
     '') patches}
+    # the user-facing texts some tests compare (else they see message keys)
+    export HERMES_BUNDLED_LOCALES=${hermes-agent}/locales
     PYTHONPATH=${pytestPath} ${py} ${runner} -q -p no:cacheprovider \
       ${pkgs.lib.concatStringsSep " " tests} 2>&1 | tee $out
     [ "''${PIPESTATUS[0]}" = 0 ]

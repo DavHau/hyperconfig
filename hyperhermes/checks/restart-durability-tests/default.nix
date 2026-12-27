@@ -14,7 +14,11 @@
 import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
   name = "hyperhermes-restart-durability-tests-check";
   # The subagent tests create a git worktree for the child.
-  nativeBuildInputs = [ pkgs.git ];
+  # A C compiler for the slow-fsync shim of test_storage_contention.py.
+  nativeBuildInputs = [
+    pkgs.git
+    pkgs.stdenv.cc
+  ];
   tests = [
     "tests/tools/test_background_restart_safe.py"
     "tests/tools/test_restart_safe_dashboard_handover.py"
@@ -28,6 +32,15 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     # hermes-continued-subagent-auto-resume.patch, and upstream's test that a limit still reports at once
     "tests/tools/test_continued_subagent_restart.py"
     "tests/tools/test_delegate_auto_resume_silent.py"
+    # hermes-store-contention.patch: the writer lock held past every patience, and slow fsyncs
+    "tests/agent/test_storage_contention.py"
+    # ... and together with hermes-continued-subagent-auto-resume.patch: a restart or a stop meanwhile
+    "tests/tools/test_busy_store_restart.py"
+    "tests/agent/test_turn_facade_lease.py"
+    "tests/agent/test_tool_call_incremental_persistence.py"
+    "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py"
+    "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
+    "tests/persistence_sqlite/core/test_database_pragmas.py"
     # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
     "tests/neutral/test_neutral_helpers.py"
     "tests/persistence_sqlite/coordination/test_lease_pid_namespace.py"

@@ -30,7 +30,13 @@
 #      repeating it, and finishes (patches/hermes-restart-durability-v2.patch).
 #      The gateway stops before the agent's user manager (agents.nix), so
 #      no command is killed, or refused by a dead user bus, under a child
-#      that does not know of the shutdown.
+#      that does not know of the shutdown;
+#  (i) a finished subagent its parent continued by hand, inside a long
+#      command, while another process holds state.db's write lock through
+#      the whole gateway restart: it resumes by itself, its command ran once
+#      and its result reaches the parent once
+#      (patches/hermes-store-contention.patch with
+#      patches/hermes-continued-subagent-auto-resume.patch).
 # The unit's drain is shortened to 10 s (deployed: 90 s).
 { pkgs, self }:
 let
@@ -390,5 +396,49 @@ pkgs.testers.runNixOSTest {
             assert child_rows(lost) == 0, f"a child took the shutdown for its command's own result: {lost}"
         machine.succeed("touch ${llmDir}/release-fg")
         assert_workers_done(stopped0, notices0, started_at)
+
+    with subtest("(i) continued by hand, state.db locked through the restart: resumes by itself, nothing lost or repeated"):
+        machine.succeed(f"rm -f ${llmDir}/release-fg {effects}/side-3")
+        sid = machine.succeed(
+            db + "\"select subagent_id from resumable_subagents where state='completed' "
+                 "order by created_at desc limit 1\"").strip()
+        assert sid, "no finished child to continue"
+        before, handed0 = parent_results(3), handed_count()
+        inject(f"CONTINUE-BY-HAND {sid}")
+        machine.wait_until_succeeds(f"grep -qx side-3 {effects}/side-3", timeout=180)
+        # another process takes the write lock and keeps it until the new gateway is starting
+        machine.succeed(
+            "systemd-run --unit=busy-store --uid=${user} /run/current-system/sw/bin/sh -c "
+            "'(echo \"BEGIN IMMEDIATE;\"; echo \"select 1;\"; while [ ! -e /tmp/free-store ]; do sleep 0.2; done; "
+            "echo \"ROLLBACK;\") | /run/current-system/sw/bin/sqlite3 -cmd \".timeout 60000\" ${hermesHome}/state.db'")
+        machine.wait_until_fails(
+            "sqlite3 -cmd '.timeout 100' ${hermesHome}/state.db 'BEGIN IMMEDIATE; ROLLBACK;'", timeout=60)
+        machine.succeed(f"systemctl stop {unit}")
+        machine.succeed(f"systemctl start --no-block {unit}")
+        machine.succeed("sleep 5; touch /tmp/free-store")
+        machine.wait_until_succeeds(f"systemctl is-active {unit}", timeout=180)
+        subscribed()
+        machine.succeed("touch ${llmDir}/release-fg")
+        try:
+            retry(lambda _last: parent_results(3) > before, timeout=datetime.timedelta(seconds=600))
+            assert parent_results(3) == before + 1, (before, parent_results(3))
+            assert side_effects(3) == ["side-3"], side_effects(3)
+            calls = int(machine.succeed(
+                db + "\"select count(*) from messages m join sessions s on s.id = m.session_id "
+                     "where s.source = 'subagent' and m.active = 1 and m.tool_calls like '%side-3 >> %'\"").strip())
+            assert calls == 1, f"the command's request is stored {calls} times"
+            briefs = int(machine.succeed(
+                db + "\"select count(*) from messages m join sessions s on s.id = m.session_id "
+                     "where s.source = 'subagent' and m.active = 1 and m.role = 'user' "
+                     "and m.content like '%WORKER-3: run the long command%'\"").strip())
+            assert briefs == 1, briefs
+            assert child_rows("FG-3-DONE") >= 1, "the command's output never reached the child"
+            assert child_rows("FG-3-DONE rerun") == 0, "re-ran a command that survived"
+        except Exception:
+            print("handed over:", handed_count() - handed0)
+            print(machine.succeed("tail -n 200 ${hermesHome}/logs/agent.log | cut -c1-400 || true"))
+            print(machine.succeed(db + "\"select subagent_id, state, stop_cause, substr(record_json, 1, 1500) from resumable_subagents\" || true"))
+            print(machine.succeed("grep WORKER-3 ${llmDir}/requests.log | cut -c1-900 || true"))
+            raise
   '';
 }

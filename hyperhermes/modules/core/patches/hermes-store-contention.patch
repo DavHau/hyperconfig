@@ -1,0 +1,2742 @@
+A busy session store pauses a run; it never ends one.
+
+A write refused because state.db is locked did not commit, yet it ended the
+turn ("session storage was busy") and with it the subagent and its background
+processes. Now the turn waits in place and retries with growing pauses for as
+long as the store stays busy (agent/storage_wait.py): the transcript write, the
+record before a tool starts, the session row, a subagent's start, stop and
+result. Only an interrupt ends the wait. Tool deadlines do not count it, the
+liveness watchdogs see it, and a turn lease that could not be renewed in time is
+checked, not given up: the store refuses a turn that lost its lease anyway.
+
+And the store is busy far less: SQLite fsynced every commit inside the holder's
+one writer mutex, so a dozen agents queued behind each other's fsyncs. The
+writer now runs synchronous=NORMAL and a thread syncs the WAL about a second
+after a commit (persistence/sqlite/_state/walsync.py): a crash loses nothing, a
+power cut at most about the last second, and never the database's integrity.
+Checkpoints run on their own connection and thread, and the writer has a 32 MB
+page cache. A configured database.synchronous stays as it is.
+
+diff --git a/agent/session_persistence.py b/agent/session_persistence.py
+index 21336cd2..335a60b6 100644
+--- a/agent/session_persistence.py
++++ b/agent/session_persistence.py
+@@ -1,6 +1,7 @@
+ """Durable transcript persistence for ``AIAgent`` (mixin; MRO-resolved from ``run_agent``): SQLite flush
+ with intrinsic ``_DB_PERSISTED_MARKER`` dedup, ephemeral-scaffolding filtering, explicit
+ trajectory export."""
++import threading
+ import hashlib
+ 
+ import logging
+@@ -336,7 +337,8 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
+     (session-row heal) writes the history prefix again instead of stamping it as already durable."""
+     seed_ids = _db_flush_seed_ids(agent)
+     history_ids = {id(item) for item in (conversation_history or []) if isinstance(item, dict)}
+-    ov_idx = getattr(agent, "_persist_user_message_idx", None)
++    late = getattr(agent, "_late_flush", False) is True  # hyperhermes: rows of an ended turn, already settled
++    ov_idx = None if late else getattr(agent, "_persist_user_message_idx", None)
+     # Also match the staged CLI dict by identity — the close safety-net may flush a shortened snapshot whose
+     # turn index refers to the full history.
+     pending_cli_message = getattr(agent, "_pending_cli_user_message", None)
+@@ -380,7 +382,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
+             msg["display_metadata"] = {**(msg.get("display_metadata") or {}),
+                                        "pending_silence_turn": agent._current_turn_id,
+                                        "silence_admission_id": reply_admission.get()}
+-        if getattr(agent, "_mute_notification_reply", False) and not is_history:
++        if getattr(agent, "_mute_notification_reply", False) and not is_history and not late:
+             # Only new rows, never the cached history prefix. Keep evidence/model
+             # context intact while transcript pollers omit unsolicited presentation.
+             msg["display_kind"] = "hidden"
+@@ -514,6 +516,8 @@ def _settle_unacknowledged_input(agent) -> bool:
+                 _db_flush_write(agent, [_db_flush_row(agent, msg, True)], [msg], [msg])
+                 msg.pop(_DB_PERSISTED_MARKER, None)  # the flush compares it with the row and carries what changed
+         except Exception as exc:  # health: allow BLE001 -- unknown stays unknown; the next flush asks again
++            from storage_errors import classify_persistence_error
++            agent._last_persistence_error_cause = classify_persistence_error(exc)
+             logger.warning("outcome of the input write is still unknown for session=%s: %s", session_id, exc)
+             return False
+     agent._unsettled_input = None
+@@ -600,6 +604,8 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
+             finally:
+                 agent._parent_session_id = parent_id
+         if not agent._session_db_created:
++            if getattr(agent, "_session_row_contended", False):
++                agent._last_persistence_error_cause = "locked"  # hyperhermes: busy, so the turn waits (storage_wait)
+             # Row creation failed too (transient store trouble): don't append into a guaranteed
+             # rollback — keep the batch unmarked so the next flush retries the whole thing. That flush
+             # recreates the row up front (no FK error, no heal); the pending replay covers the history prefix.
+@@ -667,6 +673,16 @@ class SessionPersistenceMixin:
+         ``_flush_messages_to_session_db`` and written only to the DB row, never mutating the live message
+         list used by the API call (#48677 is thus closed for every persist caller, not just this one).
+         """
++        from agent.storage_wait import flush_until_saved
++
++        # hyperhermes: the wait for a busy store sits outside the persist lock, one attempt inside it.
++        saved = flush_until_saved(self, lambda: self._persist_session_once(messages, conversation_history))
++        if saved is False:
++            from agent.storage_wait import keep_unsaved
++            keep_unsaved(self, messages, conversation_history)
++        return saved
++
++    def _persist_session_once(self, messages: list[dict], conversation_history: list[dict] | None = None):
+         from agent.agent_init_session import agent_interface
+         from agent.agent_runtime_helpers import note_turn_persisted
+         with _persist_lock(self):
+@@ -675,7 +691,11 @@ class SessionPersistenceMixin:
+             # the reason to record.
+             self._drop_trailing_empty_response_scaffolding(messages)
+             self._session_messages = messages
+-            saved = self._flush_messages_to_session_db(messages, conversation_history)
++            self._flush_attempt_only = threading.get_ident()
++            try:
++                saved = self._flush_messages_to_session_db(messages, conversation_history)
++            finally:
++                self._flush_attempt_only = None
+             # Drain async token-accounting deltas at every persist point; cheap no-op when nothing queued.
+             if (store := agent_interface(self)) is not None:
+                 store.usage.flush_usage()
+@@ -698,9 +718,17 @@ class SessionPersistenceMixin:
+     _repair_message_sequence = _forward("session_rules.turns", "repair_message_sequence")
+ 
+     def _flush_messages_to_session_db(self, messages: list[dict], conversation_history: Optional[list[dict]] = None):
+-        """Serialize direct and turn-boundary session flushes per agent."""
+-        with _persist_lock(self):
+-            return self._flush_messages_to_session_db_unlocked(messages, conversation_history)
++        """Serialize direct and turn-boundary session flushes per agent. hyperhermes: on the turn's own thread a
++        busy store is waited out (agent/storage_wait.py), with the lock free between two attempts."""
++        from agent.storage_wait import flush_until_saved
++
++        def _once():
++            with _persist_lock(self):
++                return self._flush_messages_to_session_db_unlocked(messages, conversation_history)
++
++        if getattr(self, "_flush_attempt_only", None) == threading.get_ident():
++            return _once()  # inside _persist_session, which does the waiting
++        return flush_until_saved(self, _once)
+ 
+     def _flush_messages_to_session_db_unlocked(
+         self, messages: list[dict], conversation_history: Optional[list[dict]] = None, _adoption_budget: int = 1,
+@@ -725,6 +753,10 @@ class SessionPersistenceMixin:
+         try:
+             if not self._session_db_created:  # retry row creation if the earlier attempt failed transiently
+                 self._ensure_db_session()
++                if not self._session_db_created and getattr(self, "_session_row_contended", False):
++                    # hyperhermes: without its row every append fails as a foreign key error, not as "busy".
++                    self._last_persistence_error_cause = "locked"
++                    return False
+             if not _settle_unacknowledged_input(self):
+                 return False
+             # getattr: object.__new__ test agents flush without running AIAgent init.
+@@ -736,6 +768,7 @@ class SessionPersistenceMixin:
+             # Markers are now the sole truth; reset the one-shot seed so no id() outlives this flush.
+             self._flushed_db_message_ids = set()
+             self._last_flushed_db_idx = len(messages)
++            self._late_rows = None  # hyperhermes: nothing left for storage_wait.save_then_release
+             # Snapshot for the bounded scan — only on full success, so a partial list is never treated as settled.
+             self._db_flush_scan_prefix = messages[:]
+             return True
+diff --git a/agent/storage_wait.py b/agent/storage_wait.py
+new file mode 100644
+index 00000000..cc318aec
+--- /dev/null
++++ b/agent/storage_wait.py
+@@ -0,0 +1,448 @@
++"""hyperhermes: a busy session store pauses a run, it never ends one.
++
++A write refused with ``StoreContention`` ("database is locked", the store's own patience of 20-60 s ran out)
++did not commit. The rows are still in memory and nothing is damaged, so the run waits in place: it retries
++with growing pauses, for as long as the store stays busy, and goes on by itself. The thread, its background
++processes and its turn lease stay. Only an interrupt ends the wait (a person's stop, a new message, the
++gateway's shutdown, a lease another process took over).
++
++Any other refusal (a full disk, corruption, a lost lease) is not contention and is handled as before.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import contextvars
++import logging
++import threading
++import time
++from typing import Any, Callable, Optional, TypeVar
++
++from storage_errors import is_lock_contention
++
++logger = logging.getLogger(__name__)
++
++T = TypeVar("T")
++
++# Pauses between attempts; each attempt first waits out the store's own patience.
++PAUSES_S = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
++_SLICE_S = 0.2
++_TOUCH_EVERY_S = 5.0
++# From here on the run is called paused, in the log and to the person.
++PAUSED_AFTER_S = 180.0
++# Threads without a turn to park (a finished subagent's records) give up here and take their old fallback.
++RECORD_WAIT_S = 900.0
++
++
++def interrupted(agent: Any) -> bool:
++    return bool(getattr(agent, "_interrupt_requested", False))
++
++
++def owns_turn(agent: Any) -> bool:
++    """True on the thread that runs *agent*'s turn while it holds the turn lease. Any other flush (a close's
++    safety net, a poller) keeps its bounded wait: nothing would resume it, and a caller waits for it."""
++    holder = getattr(agent, "_active_session_turn_lease_holder", None)
++    return (
++        isinstance(holder, str)
++        and holder != getattr(agent, "_ended_turn_holder", None)
++        and getattr(agent, "_execution_thread_id", None) == threading.get_ident()
++    )
++
++
++class _Waited:
++    __slots__ = ("lock", "open", "since", "total")
++
++    def __init__(self) -> None:
++        self.lock, self.open, self.since, self.total = threading.Lock(), 0, 0.0, 0.0
++
++
++@contextlib.contextmanager
++def storage_wait_window(agent: Any):
++    """Count the enclosed store write as storage time; windows of parallel tools overlap, they do not add up."""
++    state = agent.__dict__.setdefault("_storage_waited", _Waited())
++    with state.lock:
++        if state.open == 0:
++            state.since = time.monotonic()
++        state.open += 1
++    try:
++        yield
++    finally:
++        with state.lock:
++            state.open -= 1
++            if state.open == 0:
++                state.total += time.monotonic() - state.since
++
++
++def storage_waited_seconds(agent: Any) -> float:
++    """Seconds *agent* spent in store writes that hold up its tools: their deadlines exclude them."""
++    state = getattr(agent, "__dict__", {}).get("_storage_waited")
++    if not isinstance(state, _Waited):
++        return 0.0
++    with state.lock:
++        return state.total + (time.monotonic() - state.since if state.open else 0.0)
++
++
++class ContentionWait:
++    """One contended write of one run: pauses, keeps the watchdogs informed, tells the person."""
++
++    def __init__(self, agent: Any, what: str) -> None:
++        self.agent, self.what = agent, what
++        self.started = time.monotonic()
++        self.attempts = 0
++        self._paused = False
++
++    def pause(self, stopped: Optional[Callable[[], bool]] = None) -> bool:
++        """Wait before the next attempt; False when the run was interrupted meanwhile."""
++        stopped = stopped or (lambda: interrupted(self.agent))
++        length = PAUSES_S[min(self.attempts, len(PAUSES_S) - 1)]
++        self.attempts += 1
++        waited = time.monotonic() - self.started
++        session = getattr(self.agent, "session_id", None) or "none"
++        logger.warning("Session storage is busy: %s waits, attempt %d after %.0fs, next in %.0fs (session=%s)",
++                       self.what, self.attempts, waited, length, session)
++        if self.attempts == 1:
++            self._tell("⏳ Session storage is busy; waiting to save before going on...")
++        elif not self._paused and waited >= PAUSED_AFTER_S:
++            self._paused = True
++            self._tell("⏸️ Session storage is still busy. This run is paused and goes on by itself once it can save.")
++        end, touch_at = time.monotonic() + length, 0.0
++        while (now := time.monotonic()) < end:
++            if stopped():
++                return False
++            if now >= touch_at:
++                self._touch()
++                touch_at = now + _TOUCH_EVERY_S
++            time.sleep(min(_SLICE_S, max(0.0, end - now)))
++        return not stopped()
++
++    def done(self) -> None:
++        if self.attempts:
++            self._touch()
++            logger.info("Session storage answered after %.0fs: %s goes on (session=%s)",
++                        time.monotonic() - self.started, self.what, getattr(self.agent, "session_id", None) or "none")
++
++    def _touch(self) -> None:
++        try:  # not persisted: that would be one more write for the busy store
++            self.agent._touch_activity("waiting for the session storage", persist=False)
++        except Exception:  # health: allow BLE001 -- liveness signal only
++            logger.debug("activity touch during a storage wait failed", exc_info=True)
++
++    def _tell(self, text: str) -> None:
++        try:
++            self.agent._emit_status(text)
++        except Exception:  # health: allow BLE001 -- a status line must not fail the wait
++            logger.debug("storage wait status not shown", exc_info=True)
++
++
++def flush_until_saved(agent: Any, flush: Callable[[], Any]) -> Any:
++    """``flush()`` until its answer is not "refused by contention". The caller holds no lock here, so a close
++    on another thread gets its turn between two attempts."""
++    if not owns_turn(agent):
++        return flush()
++    wait = None
++    with storage_wait_window(agent):  # tools of the same batch run on meanwhile
++        while True:
++            saved = flush()
++            if saved is not False or getattr(agent, "_last_persistence_error_cause", None) != "locked":
++                break
++            if interrupted(agent) or not owns_turn(agent):
++                return saved
++            wait = wait or ContentionWait(agent, "the transcript write")
++            if not wait.pause():
++                return saved
++    if wait is not None and saved is not False:
++        agent._last_persistence_error_cause = None
++        wait.done()
++    return saved
++
++
++def interrupted_wait(agent: Any) -> bool:
++    """The last refused write was contention and the run is being stopped: end it as interrupted, with the
++    rows kept in memory for the next flush, not as a storage failure."""
++    return interrupted(agent) and getattr(agent, "_last_persistence_error_cause", None) == "locked"
++
++
++def keep_unsaved(agent: Any, messages: list, conversation_history: Any) -> None:
++    """A stopped turn is ending while the store is still busy: remember its rows for ``save_then_release``."""
++    if owns_turn(agent) and getattr(agent, "_last_persistence_error_cause", None) == "locked":
++        agent._late_rows = (agent.session_id, messages, conversation_history)
++
++
++class _LateSave:
++    """The rows of one stopped turn on their way to a busy store (``save_then_release``)."""
++
++    def __init__(self, session_ids: set) -> None:
++        self.session_ids = session_ids
++        self.done = threading.Event()
++        # The store is the truth for the next turn; False: the rows are only in the caller's memory (and the file).
++        self.reload = False
++        self.closers: list[Callable[[], None]] = []
++
++
++_late_lock = threading.Lock()
++_late_by_session: dict[str, _LateSave] = {}
++# Sessions whose late save ended with no turn admitted since: that turn's history may be older than the rows.
++_late_ended: set[str] = set()
++
++
++def _late_finished(agent: Any, late: _LateSave) -> None:
++    with _late_lock:
++        for sid in late.session_ids:
++            if _late_by_session.get(sid) is late:
++                del _late_by_session[sid]
++                if late.reload:
++                    _late_ended.add(sid)
++        if getattr(agent, "_late_save", None) is late:
++            agent._late_save = None
++        closers, late.closers = late.closers, []
++        late.done.set()
++    for close in closers:
++        try:
++            close()
++        except Exception:  # health: allow BLE001 -- one handle's failing close must not keep the others open
++            logger.warning("Closing a stopped agent's store failed", exc_info=True)
++
++
++def close_after_late_save(agent: Any, close: Callable[[], None]) -> bool:
++    """True when the agent's rows are still being saved: that thread then runs *close* (its store handle) last."""
++    with _late_lock:
++        late = getattr(agent, "_late_save", None)
++        if not isinstance(late, _LateSave) or late.done.is_set():
++            return False
++        late.closers.append(close)
++        return True
++
++
++def wait_for_late_save(agent: Any, session_id: str) -> bool:
++    """Before a turn of *session_id* is admitted: let this process finish saving the turn before it, also when
++    that one's lease expired meanwhile. True when the store now knows more than the caller's history (reload it)."""
++    with _late_lock:
++        late = _late_by_session.get(session_id)
++        if late is None:
++            return session_id in _late_ended
++    started, told, touch = time.monotonic(), False, touch_every(agent)
++    while not late.done.wait(_SLICE_S) and not interrupted(agent):
++        touch()
++        if not told and time.monotonic() - started > 5.0:
++            told = True
++            with contextlib.suppress(Exception):
++                agent._emit_status("⏳ Session storage is busy; your turn starts by itself once it answers...")
++    return late.reload
++
++
++def late_save_seen(session_id: str) -> None:
++    """The next turn holds the lease and reloads: only now is the mark of ``wait_for_late_save`` used up."""
++    with _late_lock:
++        _late_ended.discard(session_id)
++
++
++def _settle_late_rows(agent: Any, rows: list, history: Any) -> None:
++    """Resolve onto the rows what a flush takes from the agent's turn state: the next message clears it."""
++    from agent.context_compressor import _DB_PERSISTED_MARKER
++    from agent.session_persistence import durable_user_row_content
++    idx = getattr(agent, "_persist_user_message_idx", None)
++    user = rows[idx] if isinstance(idx, int) and 0 <= idx < len(rows) else None
++    if isinstance(user, dict) and user.get("role") == "user" and not user.get(_DB_PERSISTED_MARKER):
++        _content, api_content = durable_user_row_content(agent, user, user.get("content"), user.get("api_content"))
++        if api_content is not None:
++            user["api_content"] = api_content
++        agent._apply_persist_user_message_override(rows)
++    if getattr(agent, "_mute_notification_reply", False):
++        old = {id(m) for m in history or ()}
++        for m in rows:
++            if isinstance(m, dict) and id(m) not in old and not m.get(_DB_PERSISTED_MARKER):
++                m["display_kind"] = "hidden"
++                m["display_metadata"] = {**(m.get("display_metadata") or {}), "notification_category": "diagnostic"}
++
++
++def save_then_release(agent: Any, holder: str, release: Callable[[], None], lease_session_id: str) -> bool:
++    """At the end of a stopped turn whose rows are not saved yet: keep its turn lease, save the rows from a
++    thread and release the lease then. True when that thread took over.
++
++    Whoever runs the session next (this agent, a new one, another process) waits for the lease as for a turn
++    that still runs, and then loads the complete transcript; nothing can land between the rows. Every attempt
++    names the holder, so a session that was taken over or deleted meanwhile is never written to: its rows go
++    to the recovery file beside the store. The agent may be closed meanwhile (``close_after_late_save``)."""
++    pending, agent._late_rows = getattr(agent, "_late_rows", None), None
++    if pending is None:
++        return False
++    from agent.agent_init_session import agent_interface
++    from hermes_constants import get_hermes_home
++    session_id, messages, history = pending
++    rows = list(messages)
++    agent._ended_turn_holder = holder  # no later flush on this thread waits without end (owns_turn)
++    store = agent_interface(agent)
++    sessions_dir = (store.scope.profile_dir if store is not None else get_hermes_home()) / "sessions"
++    try:
++        _settle_late_rows(agent, rows, history)
++    except Exception:  # health: allow BLE001 -- presentation details; the rows themselves must be saved
++        logger.warning("Could not settle a stopped turn's rows (session=%s)", session_id, exc_info=True)
++    # On disk before anything else: the process may be stopped before the store answers. Gone once it did.
++    recovery = None
++    try:
++        recovery = _divert(agent, session_id, rows, sessions_dir)
++    except Exception:  # health: allow BLE001 -- the store is still the first choice
++        logger.warning("No recovery file for a stopped turn's rows (session=%s)", session_id, exc_info=True)
++    late = _LateSave({session_id, lease_session_id})
++    with _late_lock:
++        agent._late_save = late
++        _late_by_session.update(dict.fromkeys(late.session_ids, late))
++
++    def save() -> None:
++        try:
++            late.reload = _save_late_rows(agent, holder, session_id, rows, history, recovery)
++        except Exception:  # health: allow BLE001 -- the lease must be released whatever happens
++            logger.error("Late save of a stopped turn failed (session=%s)", session_id, exc_info=True)
++        finally:
++            if not late.reload:
++                _keep_for_next_turn(rows, history)
++            try:
++                release()
++            finally:
++                _late_finished(agent, late)
++
++    try:
++        # In the turn's context: a session row created here reads its profile and source from it.
++        threading.Thread(target=contextvars.copy_context().run, args=(save,),
++                         name="storage-late-save", daemon=True).start()
++    except RuntimeError:  # no thread to be had
++        _keep_for_next_turn(rows, history)
++        _late_finished(agent, late)
++        logger.error("Could not save the last rows of a stopped turn (no thread); they are in %s", recovery)
++        return False
++    return True
++
++
++def _save_late_rows(agent: Any, holder: str, session_id: str, rows: list, history: Any, recovery: Any) -> bool:
++    """True when the store is the truth again: rows saved, session taken over or gone. False: not saved."""
++    from agent.session_persistence import _persist_lock
++    started, attempt = time.monotonic(), 0
++    while True:
++        with _persist_lock(agent):
++            if agent.session_id != session_id or agent._active_session_turn_lease_holder != holder:
++                cause = "turn_lease"
++                break
++            # The rows carry the turn's own override and mute flag; the agent's may be the next turn's by now.
++            agent._late_flush = True
++            try:  # budget 0: no heal, so a chat deleted meanwhile stays deleted
++                saved = agent._flush_messages_to_session_db_unlocked(rows, history, _adoption_budget=0)
++            finally:
++                agent._late_flush = False
++            if saved is not False:
++                _drop_recovery(recovery)
++                logger.info("Saved the rows of a stopped turn after %.0fs (session=%s)",
++                            time.monotonic() - started, session_id)
++                return True
++            cause = getattr(agent, "_last_persistence_error_cause", None)
++        if cause != "locked" or time.monotonic() - started > RECORD_WAIT_S:
++            break
++        time.sleep(min(PAUSES_S[min(attempt, len(PAUSES_S) - 1)], 5.0))
++        attempt += 1
++    if cause == "session_row_missing":
++        logger.info("The session of a stopped turn is gone; its last rows are dropped (session=%s)", session_id)
++        _drop_recovery(recovery)
++        return True
++    logger.error("Could not save the last rows of a stopped turn (%s, session=%s); they are in %s",
++                 cause, session_id, recovery)
++    return cause == "turn_lease"
++
++
++def _keep_for_next_turn(rows: list, history: Any) -> None:
++    """The same chat may go on from memory: its next flush writes these rows instead of taking them for history.
++    Never raises: the turn's lease is released right after it."""
++    try:
++        from agent.context_compressor import _DB_PERSISTED_MARKER
++        from agent.session_persistence import (
++            _PERSIST_AFTER_ADMISSION_INTERRUPT, _is_ephemeral_scaffolding, holds_only_durable_turns,
++        )
++        old = {id(m) for m in history or ()}  # stored before this turn, with or without a marker
++        for m in rows:
++            if not isinstance(m, dict) or id(m) in old or m.get(_DB_PERSISTED_MARKER) or m.get("_projected_orphan"):
++                continue  # stored, or never written by a flush (as the two below)
++            if not _is_ephemeral_scaffolding(m) and not holds_only_durable_turns(m):
++                m[_PERSIST_AFTER_ADMISSION_INTERRUPT] = True
++    except Exception:  # health: allow BLE001 -- the rows are in the recovery file too
++        logger.error("Could not mark a stopped turn's rows for the next turn", exc_info=True)
++
++
++def _drop_recovery(path: Any) -> None:
++    if path is not None:
++        with contextlib.suppress(OSError):
++            path.unlink()
++
++
++def _divert(agent: Any, session_id: str, rows: list, sessions_dir: Any) -> Any:
++    """The rows without a store copy as ``<session>.unsaved-<ns>.jsonl``; its path."""
++    from agent.context_compressor import _DB_PERSISTED_MARKER
++    from agent.message_metadata import REPAIR_BOOKKEEPING_FIELDS
++    from agent.session_persistence import _db_flush_row
++    from session_rescue import divert_session_transcript_jsonl
++    unsaved = [_db_flush_row(agent, m, False) for m in rows if isinstance(m, dict) and not m.get(_DB_PERSISTED_MARKER)]
++    return divert_session_transcript_jsonl(
++        f"{session_id}.unsaved-{time.time_ns()}", [{k: v for k, v in r.items() if k not in REPAIR_BOOKKEEPING_FIELDS} for r in unsaved],
++        sessions_dir=sessions_dir)
++
++
++def close_stopped_round(agent: Any, messages: list, request: Any, tool_calls: Any, task_id: str) -> None:
++    """A stop during the wait ends the executor at the result it could not save; the calls behind it never
++    started. Give each its "skipped" result in memory: a request without results reads as unknown effects."""
++    from agent.interrupt_control import interrupt_skip_wording
++    from agent.tool_executor import _append_skipped_tool_results, _pairing_tool_call_id
++    start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is request), None)
++    if start is None:
++        return
++    answered = {m.get("tool_call_id") for m in messages[start + 1:] if m.get("role") == "tool"}
++    missing = [tc for tc in tool_calls if _pairing_tool_call_id(tc) not in answered]
++    if missing:
++        _append_skipped_tool_results(
++            agent, messages, missing, task_id, emit_cancelled_hook=True,
++            content=f"[Tool execution cancelled — {{name}} was skipped. {interrupt_skip_wording(agent)}]")
++
++
++def touch_all(*agents: Any) -> Callable[[], None]:
++    """A ``touch`` for :func:`retry_record`: the wait is no stall of a subagent or of the parent waiting for it."""
++    def touch() -> None:
++        for agent in agents:
++            if callable(fn := getattr(agent, "_touch_activity", None)):
++                try:
++                    fn("waiting for the session storage", persist=False)
++                except Exception:  # health: allow BLE001 -- liveness signal only
++                    logger.debug("activity touch during a storage wait failed", exc_info=True)
++    return touch
++
++
++def touch_every(agent: Any) -> Callable[[], None]:
++    """For a polling wait before a turn is admitted: at most one activity touch per ``_TOUCH_EVERY_S``, so the
++    stall monitors see that the run waits and do not end it."""
++    touch, due = touch_all(agent), [0.0]
++
++    def poll() -> None:
++        if (now := time.monotonic()) >= due[0]:
++            due[0] = now + _TOUCH_EVERY_S
++            touch()
++    return poll
++
++
++def retry_record(write: Callable[[], T], what: str, *, stopped: Optional[Callable[[], bool]] = None,
++                 limit_s: Optional[float] = None, touch: Optional[Callable[[], None]] = None) -> T:
++    """``write()`` for a record no turn waits on, retried through contention up to *limit_s*; the last error
++    then propagates. *write* takes its own locks per attempt."""
++    started, attempt = time.monotonic(), 0
++    limit_s = RECORD_WAIT_S if limit_s is None else limit_s
++    while True:
++        try:
++            return write()
++        except Exception as exc:
++            length = PAUSES_S[min(attempt, len(PAUSES_S) - 1)]
++            if not is_lock_contention(exc) or time.monotonic() - started + length > limit_s:
++                raise
++            attempt += 1
++            logger.warning("Session storage is busy: %s waits, attempt %d, next in %.0fs", what, attempt, length)
++            end, touch_at = time.monotonic() + length, 0.0
++            while (now := time.monotonic()) < end:
++                if stopped is not None and stopped():
++                    raise
++                if touch is not None and now >= touch_at:
++                    touch()
++                    touch_at = now + _TOUCH_EVERY_S
++                time.sleep(_SLICE_S)
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index 7359ba9a..cb2e62fa 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -219,10 +219,16 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
+     event, result = redact_completion_event(event), redact_child_result(result)
+     if remote := worker_ledger():
+         return remote.complete(event, result, delivery)
+-    with _DB_LOCK, _ledger() as store:
+-        return store.coordination.record_delegation_completion(
+-            delegation_id=event["delegation_id"], state=event.get("status", "completed"),
+-            completed_at=event.get("completed_at", time.time()), event=event, result=result, delivery=delivery)
++    completed_at = event.get("completed_at", time.time())
++
++    def _once():
++        with _DB_LOCK, _ledger() as store:
++            return store.coordination.record_delegation_completion(
++                delegation_id=event["delegation_id"], state=event.get("status", "completed"),
++                completed_at=completed_at, event=event, result=result, delivery=delivery)
++
++    from agent.storage_wait import retry_record  # hyperhermes: a busy store delays the result, never drops it
++    return retry_record(_once, "a subagent's result", stopped=_completions_held_for_next_process.is_set)
+ 
+ 
+ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> Optional[str]:
+@@ -378,9 +384,36 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+             delegation_id=DelegationId(delegation_id), expected_state=last_state, expected_updated_at=row.updated_at,
+             completed_at=now, event=event, result=result, delivery="delivered" if silent else "pending",
+             cancelled_error=cancelled_error))
++    promised_ids.update(_promised_by_settled_units(ledger, recovered))
+     return recoveries, promised_ids
+ 
+ 
++def _promised_by_settled_units(ledger, recovered: dict[str, Any]) -> set[str]:
++    """hyperhermes: the exiting process saved a unit's result but no longer its child's stop record (a busy store):
++    the child's row still reads as running. The result says whether an automatic resume was promised; without this
++    nobody would resume or report the child. A ``claimed`` row still names the unit of the run BEFORE the continue
++    that holds it, and that continue took its promise over: never promised here."""
++    from agent.subagents.resumable import AUTO_AT
++    from persistence import DelegationId
++    promised = set()
++    for sid, (record, (document, columns)) in recovered.items():
++        unit = record.get("unit_id") or record.get("delegation_id")
++        if record.get("state") != "running" or columns["state"] != "resumable" or not isinstance(unit, str):
++            continue
++        row = ledger.get_delegation(delegation_id=DelegationId(unit))
++        if row is None or row.state == "running" or not isinstance(row.result, dict):
++            continue
++        entry = next((r for r in row.result.get("results") or [row.result]
++                      if isinstance(r, dict) and r.get("subagent_id") == sid and waiting_on_resume(r)), None)
++        if entry is None:
++            continue
++        promised.add(sid)
++        at = (entry.get("auto_resume") or {}).get("at")
++        if isinstance(at, (int, float)):  # a provider limit: not before its reset
++            document.update(resume_mode=AUTO_AT, next_attempt_at=float(at))
++    return promised
++
++
+ def restore_undelivered_completions(target_queue) -> int:
+     """Enqueue durable pending completions as fresh turns after process start.
+ 
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index 87b8cea2..192be727 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -14,6 +14,7 @@ resumption is ``auto_resume`` (gated on ``delegation.auto_resume``), which reads
+ from __future__ import annotations
+ 
+ import hashlib
++import contextvars
+ import json
+ import logging
+ import os
+@@ -97,17 +98,26 @@ def _db_path_for(parent_agent: Any = None) -> Any:
+     return profile_scope()
+ 
+ 
+-def _write(target: Any, fn, *, on_error: Any = None) -> Any:
++def _write(target: Any, fn, *, on_error: Any = None, wait: Optional[str] = None, stopped: Any = None,
++           touch: Any = None) -> Any:
+     """``fn(ledger)`` on the subagent records of *target*'s profile store (a ``state.db`` path or a profile scope);
+-    None when there is no store to write, ``on_error`` when the write failed."""
++    None when there is no store to write, ``on_error`` when the write failed. hyperhermes: *wait* names a record
++    that must not be lost to a busy store; it is retried with growing pauses until *stopped* (agent/storage_wait.py)."""
+     if target is None:
+         return None
+     from persistence import ProfileScope
+     from persistence_assembly import open_persistence, profile_scope
+     scope = target if isinstance(target, ProfileScope) else profile_scope(home=Path(target).parent)
+-    try:
++
++    def _once():
+         with open_persistence(scope, eager=True) as store:
+             return fn(store.coordination)
++
++    try:
++        if wait is None:
++            return _once()
++        from agent.storage_wait import retry_record
++        return retry_record(_once, wait, stopped=stopped, touch=touch)
+     except FileNotFoundError:  # its profile was removed: a late write must not recreate it
+         logger.debug("resumable subagent record skipped: %s is gone", scope.profile_dir)
+         return None
+@@ -309,7 +319,7 @@ def record_start(run: Any) -> None:
+             "auto_refunds": int(earlier.get("auto_refunds") or 0)}
+     durable: dict[str, Any] = {"db": path, "cwd": cwd, "start_main": start_trees[0] if start_trees else None,
+                                "baselines": dict(earlier.get("repo_baselines") or {}), "lock": threading.RLock(),
+-                               "auto": auto}
++                               "auto": auto, "run_started_at": time.time()}
+     _note_repo(durable["baselines"], durable["start_main"], cwd)
+ 
+     def _do(ledger):
+@@ -335,7 +345,7 @@ def record_start(run: Any) -> None:
+                       # Kept across continues: a tree the child made in an earlier run is still its own.
+                       "worktrees_at_start": prev.get("worktrees_at_start") or start_trees,
+                       # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
+-                      "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto,
++                      "run_origin": origin, "run_started_at": durable["run_started_at"], "auto_promised": False, **auto,
+                       # hyperhermes: which scheduler may resume it (auto_resume.scheduler_kind; None: the gateway).
+                       "scheduler": _scheduler_kind()}
+             record.pop("steers", None)  # hyperhermes: stored steers ride on the resume message only, once
+@@ -366,7 +376,12 @@ def record_start(run: Any) -> None:
+                 return True
+         return None
+ 
+-    outcome = _write(path, _do)
++    # hyperhermes: a new child starts at once, its record stays pending (below). A continued or resumed one may
++    # not start without it, so that one waits for a busy store.
++    from agent.storage_wait import touch_all
++    outcome = _write(path, _do) if origin == "spawn" else _write(
++        path, _do, wait="a subagent's start record", touch=touch_all(child, run.parent_agent),
++        stopped=lambda: getattr(child, "_interrupt_requested", False) is True)
+     if isinstance(outcome, str):  # cancelled by the parent before it ran: no run record, the child does not start
+         child._delegate_auto_cancelled = outcome
+         if origin == "auto":
+@@ -399,12 +414,13 @@ def refused_start(child: Any) -> Optional[tuple[str, str]]:
+     return None
+ 
+ 
+-def _flush(durable: dict[str, Any]) -> bool:
++def _flush(durable: dict[str, Any], **wait: Any) -> bool:
+     """Retry the run's pending start record in its own transaction; True once it is persisted. Cleared only after
+     that transaction committed, so a later write failing never leaves "persisted" set over a rolled-back row."""
+     with durable["lock"]:
+         pending = durable.get("pending")
+-        if pending is not None and not durable.get("stopped") and _write(durable.get("db"), pending):
++        if pending is not None and not durable.get("stopped") and _write(
++                durable.get("db"), pending, **wait):
+             durable["pending"] = pending = None
+         return pending is None
+ 
+@@ -465,21 +481,49 @@ def note_stop(child: Any) -> None:
+     sid = getattr(child, "_subagent_id", None)
+     if not isinstance(durable, dict) or not isinstance(sid, str):
+         return  # never started: release_unstarted settles it
++    if durable.get("db") is None:
++        return  # a managed worker owns no ledger
+ 
+     def _do(ledger):
+         for _ in range(_CAS_TRIES):
+             stored = ledger.get_subagent(subagent_id=sid)
+             if stored is None or stored.state.value != "running" or stored.owner_pid != os.getpid():
+                 return True
++            if (stored.document or {}).get("run_started_at") != durable.get("run_started_at"):
++                return True  # the run this stop meant is over; a later one must not carry its mark
+             if _upsert(ledger, sid, {**(_as_record(stored) or {}), "stop_requested": True}, state="running",
+                        pinned=stored.pinned, expires_at=stored.expires_at, stop_cause=stored.stop_cause,
+                        expected=stored):
+                 return True
+-        return None
++        return False  # not saved: tried again
++
++    def _once() -> bool:
++        with durable["lock"]:
++            if durable.get("stop_saved") or (durable.get("stopped") and durable.get("pending") is not None):
++                return True  # the stop record says it already, or there is no row to resume
++            return _flush(durable) and _write(durable.get("db"), _do, on_error=False) is not False
++
++    def _until_saved() -> None:
++        from agent import storage_wait
++        started, attempt = time.monotonic(), 0
++        while not _once() and time.monotonic() - started < storage_wait.RECORD_WAIT_S:
++            time.sleep(storage_wait.PAUSES_S[min(attempt, len(storage_wait.PAUSES_S) - 1)])
++            attempt += 1
++
++    # A busy store must neither hold up the caller nor lose the stop. Also through a shutdown, whose own stop
++    # record waits for nothing.
++    saver = threading.Thread(target=contextvars.copy_context().run, args=(_until_saved,),
++                             name="subagent-stop-note", daemon=True)
++    try:
++        saver.start()
++    except RuntimeError:  # no thread to be had
++        _once()
++        return
++    saver.join(_STOP_NOTE_JOIN_S)
+ 
+-    with durable["lock"]:
+-        if not durable.get("stopped") and _flush(durable):
+-            _write(durable.get("db"), _do)
++
++# How long a stop waits for its note: long enough for a store that is not busy.
++_STOP_NOTE_JOIN_S = 2.0
+ 
+ 
+ def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
+@@ -662,10 +706,18 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+         return None
+ 
+     with durable["lock"]:
+-        flushed = _flush(durable)
++        from agent.storage_wait import touch_all
++        wait = dict(wait="a subagent's stop record", stopped=_shutting_down, touch=touch_all(run.child, run.parent_agent))
++        flushed = _flush(durable, **wait)
+         durable["stopped"] = True  # no start retry may run after the stop, landed or not
+         if flushed:  # never a partial row (no goal, route or owners) the parent cannot claim
+-            _write(durable.get("db"), _do)
++            durable["stop_saved"] = bool(_write(durable.get("db"), _do, **wait))
++
++
++def _shutting_down() -> bool:
++    """hyperhermes: this process is about to exit; the next start's recovery settles what is not written."""
++    from agent.subagents.background import _completions_held_for_next_process
++    return _completions_held_for_next_process.is_set()
+ 
+ 
+ def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
+diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
+index 04956adc..ebc23136 100644
+--- a/agent/terminal_approval_batch.py
++++ b/agent/terminal_approval_batch.py
+@@ -119,7 +119,7 @@ class _TerminalBatch:
+         self.agent, self.messages, self.task_id = agent, messages, task_id
+         self.cancelled = threading.Event()
+         self.pending_approvals = []  # guarded by approval.gate._lock
+-        self.authorization_gate = _ConcurrentToolAuthorizationGate()
++        self.authorization_gate = _ConcurrentToolAuthorizationGate(agent=agent)
+         self.executor = DaemonThreadPoolExecutor(max_workers=len(parsed))
+         self.slots = [_TerminalSlot(self, pc, i) for i, pc in enumerate(parsed)]
+         # Set once ANY slot in the batch has published a failed result (or a
+diff --git a/agent/tool_attempts.py b/agent/tool_attempts.py
+index bcc9f0d7..913864ff 100644
+--- a/agent/tool_attempts.py
++++ b/agent/tool_attempts.py
+@@ -51,13 +51,43 @@ def record_tool_attempts(agent, request):
+     def write(call_id: str) -> None:
+         nonlocal failure
+         check_active()
+-        try:
++        attempt_uid = uuid4().hex
++
++        def attempt() -> None:
+             uid = calls.get(call_id)
+             if not (store is not None and message_uid and isinstance(uid, str) and store.messages.record_tool_attempt(
+                 session_id, message_uid=message_uid, call_id=call_id, call_uid=uid,
+-                attempt_uid=uuid4().hex, turn_lease_holder=lease,
++                attempt_uid=attempt_uid, turn_lease_holder=lease,
+             )):
+                 raise RuntimeError("Tool request no longer matches the transcript")
++
++        def inactive() -> bool:
++            with lock:
++                if closed or failure is not None:
++                    return True
++            return bool(getattr(agent, "_interrupt_requested", False) or is_interrupted())
++
++        from agent.storage_wait import ContentionWait, storage_wait_window
++        from storage_errors import is_lock_contention
++        try:
++            # hyperhermes: a busy store delays the tool, it does not end the turn. The handler has not started, so
++            # nothing is repeated; the tool's deadline does not count this time.
++            with storage_wait_window(agent):
++                wait = None
++                while True:
++                    try:
++                        attempt()
++                        break
++                    except Exception as exc:
++                        if not is_lock_contention(exc):
++                            raise
++                        wait = wait or ContentionWait(agent, "the record of a tool start")
++                        if not wait.pause(inactive):
++                            check_active()  # raises: stopped, or the batch is over
++                if wait is not None:
++                    wait.done()
++        except ToolNotStarted:
++            raise
+         except Exception as exc:
+             from storage_errors import classify_persistence_error
+             # Stop later segments now, but never publish a timed-out worker's error to a new turn.
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index 75493a1a..ceb0544c 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -224,6 +224,12 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str,
+     # an ahead-only write (the live tail is durable) leaves the notices for the next row.
+     _maybe_inject_run_budget_wrapup(agent, messages)
+     _maybe_inject_iteration_budget_warning(agent, messages)
++    from agent.storage_wait import interrupted_wait
++    if interrupted_wait(agent):
++        # hyperhermes: stopped while the store is busy. The rows wait in memory for the turn's last save instead
++        # of one more full patience per result.
++        agent._incremental_persistence_failed = True
++        return False
+     try:
+         persisted = agent._flush_messages_to_session_db([*messages, *ahead] if ahead else messages) is not False
+         if ahead and isinstance(getattr(agent, "_last_flushed_db_idx", None), int):  # the cursor indexes the live list
+@@ -349,6 +355,7 @@ def _append_skipped_tool_results(
+     ``emit_cancelled_hook`` also emits the terminal ``post_tool_call`` (status=cancelled, phase
+     ``not_started``) per call with ``hook_id`` overriding the hook's id; ``flush_stage`` flushes after each
+     append and returns False on the first failed flush when ``stop_on_flush_failure``."""
++    from agent.storage_wait import interrupted_wait
+     from agent.terminal_approval_batch import claim_skipped_post
+     for tc in tool_calls:
+         name = _tc_name(tc)
+@@ -360,7 +367,7 @@ def _append_skipped_tool_results(
+             )
+         if flush_stage is not None:
+             flushed = _flush_session_db_after_tool_progress(agent, messages, stage=f"{flush_stage} {name}")
+-            if not flushed and stop_on_flush_failure:
++            if not flushed and stop_on_flush_failure and not interrupted_wait(agent):
+                 return False
+     return True
+ 
+@@ -502,7 +509,9 @@ class _ConcurrentToolAuthorizationGate:
+     still excluded in full.
+     """
+ 
+-    def __init__(self, *, lock_timeout: float | None = None, session_key: str | None = None) -> None:
++    def __init__(self, *, lock_timeout: float | None = None, session_key: str | None = None, agent: Any = None) -> None:
++        from agent.storage_wait import storage_waited_seconds
++        self._agent, self._storage_baseline = agent, storage_waited_seconds(agent)
+         self._serialization_lock = threading.Lock()
+         self._lock_timeout = _authorization_gate_lock_timeout() if lock_timeout is None else lock_timeout
+         self._session_key = session_key
+@@ -551,8 +560,11 @@ class _ConcurrentToolAuthorizationGate:
+             self._serialization_lock.release()
+ 
+     def excluded_seconds(self) -> float:
+-        """Return human-approval wait seconds accrued since the batch started."""
+-        return max(0.0, self._human_wait_seconds() - self._baseline_wait_seconds)
++        """Return human-approval wait seconds accrued since the batch started, plus (hyperhermes) the seconds
++        this run waited for a busy session store."""
++        from agent.storage_wait import storage_waited_seconds
++        stored = storage_waited_seconds(self._agent) - self._storage_baseline
++        return max(0.0, self._human_wait_seconds() - self._baseline_wait_seconds) + max(0.0, stored)
+ 
+ 
+ @contextlib.contextmanager
+@@ -951,7 +963,7 @@ def _run_sequential_tool_execution_middleware(
+     from agent.daemon_pool import DaemonThreadPoolExecutor
+ 
+     if prepared is None:
+-        authorization_gate = _ConcurrentToolAuthorizationGate()
++        authorization_gate = _ConcurrentToolAuthorizationGate(agent=agent)
+         worker_tid: list[int] = []
+         post_claim = _TerminalPostClaim()
+ 
+@@ -1371,7 +1383,7 @@ class _ConcurrentBatch:
+             if pc.parse_error is not None:
+                 self.results[i] = _ToolOutcome(pc.ref(effective_task_id), pc.parse_error, 0.0, True, True)
+         self.gate = _StartOrderGate(_start_order_gate_timeout(timeout_s))
+-        self.authorization_gate = _ConcurrentToolAuthorizationGate()
++        self.authorization_gate = _ConcurrentToolAuthorizationGate(agent=agent)
+         self.timed_out_indices: set[int] = set()
+         self.started_indices: set[int] = set()
+         self.deadline: float | None = None  # monotonic; human approval waits extend it
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 1a3d4c1c..d7626edf 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -683,14 +683,14 @@ class TurnContext:
+     spoken_reply_note: str = ""  # this turn's spoken-reply note (also merged into plugin_user_context)
+ 
+ 
+-def _persist_under_lock(agent: Any, fn, failure_msg: str, pending_cli_message: Any) -> None:
++def _persist_under_lock(agent: Any, fn, failure_msg: str, pending_cli_message: Any, *, locks_itself: bool = False) -> None:
+     """Run ``fn`` under the session persist lock (when the agent has one), log-and-swallow
+     failures, then drop staged CLI input — unless it is an unmarked handoff kept for a
+     close retry (once ``_db_persisted`` the close path must not treat it as pre-worker
+     UI input). Eager clearing keeps a preflight crash from leaking stale input."""
+     try:
+         lock = getattr(agent, "_session_persist_lock", None)
+-        if lock is None:
++        if lock is None or locks_itself:
+             fn()
+         else:
+             with lock:
+@@ -1493,12 +1493,15 @@ def _persist_turn_start(
+     before the first LLM call. Same critical section as CLI close persistence; retries
+     the row create if the pre-compression attempt failed transiently."""
+     def _ensure_and_persist() -> None:
+-        agent._ensure_db_session()
++        from agent.session_persistence import _persist_lock
++        with _persist_lock(agent):
++            agent._ensure_db_session()
++        # hyperhermes: outside the lock. It may wait for a busy store, and a close must get its turn meanwhile.
+         agent._persist_session(messages, conversation_history)
+ 
+     _persist_under_lock(
+         agent, _ensure_and_persist,
+-        "Early turn-start session persistence failed for session=%s", pending_cli_message,
++        "Early turn-start session persistence failed for session=%s", pending_cli_message, locks_itself=True,
+     )
+ 
+ 
+diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
+index 3a0a6b0d..388e710f 100644
+--- a/agent/turn_facade_lease.py
++++ b/agent/turn_facade_lease.py
+@@ -31,8 +31,6 @@ LEASE_WAIT_SECONDS = 1800.0
+ STOPPED_BEFORE_START = "Stopped before this turn started. Your message was not processed."
+ # SessionDB's default write patience: a renewal waits this long for the write lock, never past the authority.
+ _REFRESH_WRITE_PATIENCE_S = 20.0
+-# Headroom before expiry for one BEGIN IMMEDIATE blocked in the writer's 1s busy handler, plus jitter.
+-_REFRESH_EXPIRY_MARGIN_S = 2.0
+ # The pace of a release the store refused (a full disk, a held writer): until it lands, the next turn
+ # on this session waits on a lease no turn holds.
+ _RELEASE_RETRY_S = 1.0
+@@ -129,8 +127,18 @@ class DurableTurnLease:
+ 
+     def release(self) -> None:
+         """Release the row and drop the agent's holder attrs (only if they still name this lease).
+-        A refused release retries on the shared scheduler (``_retry_release``)."""
++        A refused release retries on the shared scheduler (``_retry_release``). hyperhermes: after a turn
++        stopped in the middle of a storage wait, its rows are saved first (``save_then_release``)."""
++        from agent.storage_wait import save_then_release
++        if not save_then_release(self.agent, self.holder, self._release_now, self.session_id):
++            self._release_now()
++
++    def _release_now(self) -> None:
+         agent = self.agent
++        # Before the row: once it is free, this agent's next turn may set its own holder.
++        if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
++            agent._active_session_turn_lease_holder = None
++            agent._active_session_turn_lease_ttl_seconds = None
+         try:
+             self._release_row()
+         except Exception:
+@@ -138,9 +146,6 @@ class DurableTurnLease:
+                          "expires): %s", _RELEASE_RETRY_S, self.session_id, exc_info=True)
+             from agent.periodic_scheduler import schedule
+             schedule(self._retry_release, _RELEASE_RETRY_S)
+-        if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
+-            agent._active_session_turn_lease_holder = None
+-            agent._active_session_turn_lease_ttl_seconds = None
+ 
+     def _retry_release(self) -> Optional[bool]:
+         """One retry of a refused release; False stops it. The release is holder-qualified, so a late
+@@ -151,6 +156,8 @@ class DurableTurnLease:
+             self._release_row()
+         except (OSError, sqlite3.Error, *STORE_FAILURES):
+             return None  # still refused: the next tick tries again
++        except RuntimeError:  # the handle was closed with its agent: the row expires
++            return False
+         logger.info("Released session turn lease after a refused release: %s", self.session_id)
+         return False
+ 
+@@ -223,22 +230,18 @@ class DurableTurnLease:
+             if agent._execution_thread_id is not None:
+                 _set_interrupt(False, agent._execution_thread_id)
+ 
+-    def _stop_on_exhausted_authority(self) -> bool:
+-        """State.db stayed locked until no renewal can land before the row expires: stop now."""
+-        logger.warning("Session turn lease refresh stayed locked through its lifetime: %s", self._current_session_id())
+-        self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
+-        return False
+-
+     def refresh_tick(self):
+         """One periodic renewal (every ``refresh_interval`` via the shared scheduler). A real
+         miss (rowcount 0) or a non-lock error interrupts the turn. A SQLite lock is a missed
+-        tick only while the next attempt still lands before ``_authority_deadline``. Returning
+-        False stops the timer.
++        tick, however long it lasts. Returning False stops the timer.
+ 
+         Acquisition reclaims a row once ``expires_at <= now``, even if the old process is
+-        alive. Holder-qualified release does not block that path, so a run of lock errors
+-        must not keep this turn active up to and past the deadline. A successful renewal
+-        is the only thing that moves the deadline.
++        alive, so past ``_authority_deadline`` another turn MAY own the session. hyperhermes: that
++        is settled by asking, not by ending the turn. Appending rows and recording a tool start
++        check the holder inside their own transaction, so a turn that lost the row can add nothing
++        and start no registry tool (compaction commits against its own lock and watermark, not
++        this lease); the renewal below brings an expired row that is still
++        ours back, and finds a successor's row as a miss, which interrupts as ever.
+ 
+         The holder-qualified UPDATE fences a late refresher from a successor lease. The façade's
+         finally sets ``stop`` before releasing, so a holder-fenced miss observed after stop is not
+@@ -246,13 +249,7 @@ class DurableTurnLease:
+         if self.stop.is_set():
+             return False
+         started = time.time()
+-        # The whole renewal must finish before the authority runs out: a renewal still waiting on the
+-        # write lock past expiry keeps this turn running while a successor reclaims the row. The
+-        # margin covers one BEGIN IMMEDIATE that blocks in SQLite's busy handler past the patience.
+-        patience = self._authority_deadline - _REFRESH_EXPIRY_MARGIN_S - started
+-        if patience <= 0:
+-            return self._stop_on_exhausted_authority()
+-        patience_s = min(_REFRESH_WRITE_PATIENCE_S, patience)
++        patience_s = _REFRESH_WRITE_PATIENCE_S
+         try:
+             if (
+                 self.persistence.coordination.refresh_turn_lease(
+@@ -278,12 +275,9 @@ class DurableTurnLease:
+             from storage_errors import is_lock_contention
+ 
+             if is_lock_contention(exc):
+-                # The scheduler will not try again until one interval from now. If that attempt
+-                # could not finish before the row expiry, stop before a successor can claim it.
+-                if time.time() + self.refresh_interval + _REFRESH_EXPIRY_MARGIN_S >= self._authority_deadline:
+-                    return self._stop_on_exhausted_authority()
+                 logger.warning(
+-                    "Session turn lease refresh hit a SQLite lock; will retry: %s",
++                    "Session turn lease refresh hit a SQLite lock; will retry%s: %s",
++                    " (past its expiry)" if time.time() >= self._authority_deadline else "",
+                     self._current_session_id(),
+                 )
+                 return None
+@@ -395,18 +389,22 @@ def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
+     return [*history[:h_start - 1], *reconciled]
+ 
+ 
++def _unsaved_rows(history: Any) -> list[dict[str, Any]]:
++    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
++    return [m for m in (history or [])
++            if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT) and "_row_id" not in m]
++
++
+ def _apply_reloaded_history(
+     admission: TurnLeaseAdmission, conversation_history: Any, reloaded: Any, *,
+-    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str],
++    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str], repair_after: bool = False,
+ ) -> None:
+     if reload_needed:
+         if durable or reloaded or adoption:
+-            from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+-            reloaded.extend(
+-                m for m in (conversation_history or [])
+-                if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+-                and "_row_id" not in m
+-            )
++            reloaded.extend(_unsaved_rows(conversation_history))
++            if repair_after:
++                from session_rules.turns import repair_message_sequence
++                repair_message_sequence(None, reloaded, store_read=True)
+             admission.conversation_history = reloaded
+     elif stale_orphan_ids and reloaded and conversation_history is not None:
+         if refreshed := _refresh_resolved_tail_orphans(conversation_history, reloaded):
+@@ -449,20 +447,28 @@ def admit_durable_turn_lease(
+             agent._pending_cli_user_message = None
+         else:
+             adoption = None
+-    reload_needed = adoption is not None
++    from agent.storage_wait import late_save_seen, touch_every, wait_for_late_save
++    alive = touch_every(agent)
++    reload_needed = wait_for_late_save(agent, session_id) or adoption is not None
+     stale_orphan_ids = _trailing_projected_orphan_ids(conversation_history)
+-    announced = False
++    announced = busy = False
++    busy_since: Optional[float] = None
+ 
+     def _on_contended() -> None:
+         # A busy state.db, not a known holder: say nothing, but still reload after admission,
+         # since the busy writer may have been the previous holder's final flush (one that fits
+         # inside the write patience never gets here, before or after this signal existed).
+-        nonlocal reload_needed
+-        reload_needed = True
++        nonlocal reload_needed, busy, busy_since
++        reload_needed = busy = True
++        if busy_since is None:
++            busy_since = time.monotonic()
++        elif busy_since and time.monotonic() - busy_since > 5.0:
++            busy_since = 0.0  # told once
++            agent._emit_status("⏳ Session storage is busy; your turn starts by itself once it answers...")
+ 
+     def _on_wait(elapsed: float) -> None:
+-        nonlocal reload_needed, announced
+-        reload_needed = announced = True
++        nonlocal reload_needed, announced, busy
++        reload_needed, announced, busy = True, True, False
+         agent._emit_status(
+             "⏳ Another Hermes process is using this session; "
+             "waiting for it to finish before starting your turn..."
+@@ -474,12 +480,18 @@ def admit_durable_turn_lease(
+     wait = dict(
+         ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
+         on_wait=_on_wait, on_contended=_on_contended,
+-        should_abort=lambda: getattr(agent, "_interrupt_requested", False),
++        # hyperhermes: asked before every attempt, so the stall monitors see the wait.
++        should_abort=lambda: alive() or getattr(agent, "_interrupt_requested", False),
+     )
+     if store is not None:
+         from persistence.authority.coordination import acquire_turn_lease_waiting
+ 
+-        acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
++        while True:
++            acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
++            # hyperhermes: the time ran out behind a busy store, not behind another turn: keep waiting.
++            if acquired or not busy or getattr(agent, "_interrupt_requested", False):
++                break
++            busy = False
+     else:
+         acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
+     if not acquired:
+@@ -515,7 +527,7 @@ def admit_durable_turn_lease(
+         # row is written, and reloading an absent row would erase that seed. An unknown row still
+         # reads the transcript after a wait and adopts it only if it returns rows; that read
+         # raising ends the turn.
+-        reloaded = []
++        reloaded, repair_after = [], False
+         if (reload_needed or stale_orphan_ids) and durable is not False:
+             if reload_needed and announced:
+                 agent._emit_status("Session is free; loading the latest transcript...")
+@@ -533,7 +545,11 @@ def admit_durable_turn_lease(
+             # can reorder parallel results or erase a newly parked call before validation;
+             # uncontended tail-orphan refresh also reads raw so pruned read-only siblings
+             # remain visible for cross-call receipt ambiguity checks.
+-            repair = reload_needed and adoption is None
++            # hyperhermes: with unsaved tool results in memory the repair waits for them: alone, the stored
++            # tail is a request without results, which it would drop.
++            repair_after = reload_needed and adoption is None and any(
++                m.get("role") == "tool" for m in _unsaved_rows(conversation_history))
++            repair = reload_needed and adoption is None and not repair_after
+             target_sid = agent.session_id if reload_needed else session_id
+             if store is not None:
+                 from persistence.conversation.messages import ConversationRequest
+@@ -566,7 +582,9 @@ def admit_durable_turn_lease(
+         _apply_reloaded_history(
+             admission, conversation_history, reloaded,
+             reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
++            repair_after=repair_after,
+         )
++        late_save_seen(session_id)  # only now: a reload that raised must happen again
+         lease.build_threads()
+     except BaseException:
+         # The façade never saw this lease; release here so an admitted row is not leaked.
+diff --git a/agent/turn_tool_round.py b/agent/turn_tool_round.py
+index b58af823..3d6e84e3 100644
+--- a/agent/turn_tool_round.py
++++ b/agent/turn_tool_round.py
+@@ -146,7 +146,10 @@ def run_tool_round(
+             exc,
+         )
+ 
+-    if _tool_turn_persisted is False:
++    from agent.storage_wait import interrupted_wait
++    # hyperhermes: stopped while waiting for a busy store. The executor below skips every call with one
++    # result each and the next iteration ends the turn as interrupted; the rows stay unmarked for the next flush.
++    if _tool_turn_persisted is False and not interrupted_wait(agent):
+         # Canonical append failed: never project the row or run tools from process-only
+         # state; break rather than retry. No recorded cause means genuinely unknown.
+         if getattr(agent, "_last_persistence_error_cause", None) is None:
+@@ -178,11 +181,14 @@ def run_tool_round(
+     from agent.tool_attempts import record_tool_attempts
+     with record_tool_attempts(agent, assistant_msg):
+         agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
++    if interrupted_wait(agent):
++        from agent.storage_wait import close_stopped_round
++        close_stopped_round(agent, messages, assistant_msg, assistant_message.tool_calls, effective_task_id)
+     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
+ 
+     finish_tool_round(agent)
+ 
+-    if getattr(agent, "_incremental_persistence_failed", False):
++    if getattr(agent, "_incremental_persistence_failed", False) and not interrupted_wait(agent):
+         # Tool result (or its dispatch record) could not be made canonical: never send the in-memory
+         # result to the model or project later events from this turn. Explain here: an empty reply over
+         # the tool-row tail would be relabelled pending_tool_result, whose copy invites a resend.
+diff --git a/persistence/core/artifacts.py b/persistence/core/artifacts.py
+index 76fa104f..a4da3247 100644
+--- a/persistence/core/artifacts.py
++++ b/persistence/core/artifacts.py
+@@ -2,7 +2,7 @@
+ 
+ The transcript files of the sessions a destructive verb removes are unlinked after the deleting transaction commits. ``RoutingRepository.prune_never_active`` takes them as an explicit ``artifacts`` argument carrying the directory and the layout, never as a filesystem location the backend resolves on its own: profile scope (root AGENTS.md, never hardcode the home) is the caller's to bind. The other destructive verbs take no artifacts argument; they return the removed ids, and the caller removes the files after the commit (``session_retention.after_sessions_removed``).
+ 
+-Layout includes ``<id>.json`` and ``<id>.jsonl`` (the transcript pair), ``session_<id>.json`` (the snapshot), and every ``request_dump_<id>_*.json`` (gateway request dumps), with the id matched literally. Removal is best-effort by design: a missing file is nothing, an ``OSError`` is swallowed, and the store transition has already committed, so a filesystem hiccup never fails or rolls back a delete. Removal covers exactly the ids the transition removed (a cascaded delegate child's files go with it; a refused or unknown target's files stay).
++Layout includes ``<id>.json`` and ``<id>.jsonl`` (the transcript pair), ``session_<id>.json`` (the snapshot), and every ``request_dump_<id>_*.json`` (gateway request dumps) and ``<id>.unsaved-*.jsonl`` (hyperhermes: rows a busy store never took), with the id matched literally. Removal is best-effort by design: a missing file is nothing, an ``OSError`` is swallowed, and the store transition has already committed, so a filesystem hiccup never fails or rolls back a delete. Removal covers exactly the ids the transition removed (a cascaded delegate child's files go with it; a refused or unknown target's files stay).
+ """
+ 
+ from __future__ import annotations
+@@ -23,6 +23,12 @@ REQUEST_DUMP_PATTERN = "request_dump_{session_id}_*.json"
+ _DUMP_PREFIX, _DUMP_SUFFIX = REQUEST_DUMP_PATTERN.split("{session_id}_*")
+ 
+ 
++def _is_unsaved_of(name: str, ids: frozenset[str]) -> bool:
++    """hyperhermes: the recovery file of a stopped turn (agent/storage_wait.py) of an id in *ids*."""
++    sid, mark, _rest = name.rpartition(".unsaved-")
++    return bool(mark) and name.endswith(".jsonl") and sid in ids
++
++
+ def _is_dump_of(name: str, ids: frozenset[str]) -> bool:
+     """True when ``REQUEST_DUMP_PATTERN`` matches *name* for an id in *ids*, literally (the id is never a pattern)."""
+     if not (name.startswith(_DUMP_PREFIX) and name.endswith(_DUMP_SUFFIX)):
+@@ -49,7 +55,8 @@ class SessionArtifacts:
+             names = os.listdir(self.transcript_dir)
+         except OSError:
+             return []
+-        return sorted(self.transcript_dir / name for name in names if _is_dump_of(name, ids))
++        return sorted(self.transcript_dir / name for name in names
++                      if _is_dump_of(name, ids) or _is_unsaved_of(name, ids))
+ 
+     def paths_for(self, session_id: SessionId) -> tuple[Path, ...]:
+         """Existing request dumps plus the three transcript and snapshot paths whether or not they exist."""
+diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
+index c6dfcd75..7a10be2e 100644
+--- a/persistence/sqlite/_holder.py
++++ b/persistence/sqlite/_holder.py
+@@ -55,6 +55,7 @@ from persistence.sqlite._state.readpool import (
+ from persistence.sqlite._state import holders as _state_holders
+ from persistence.sqlite._state import lockguard as _lockguard
+ from persistence.sqlite._state.lockowners import log_write_lock_holders
++from persistence.sqlite._state.walsync import Thread as _StoreThread, WalSyncer, supported as _walsync_supported
+ from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
+ from persistence.sqlite._state.dbfile import (
+     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
+@@ -66,7 +67,9 @@ from persistence.sqlite._state.dbfile import (
+ from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
+ from persistence.conversation.messages import ReadCheck
+ from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
+-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
++from sqlite_support import (
++    _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, database_pragma_configured,
++)
+ from storage_errors import is_malformed_db_error, is_sqlite_lock_error
+ from storage_user_copy import set_last_init_error
+ 
+@@ -318,6 +321,14 @@ class StoreHolder:
+     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
+     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
+     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
++    # hyperhermes (_state/walsync.py): the WAL size at which a background checkpoint finishes under the
++    # writer mutex. Passes beside live writers copy the frames but rarely catch up, so the WAL would
++    # never be reused; the last pass then has little left to copy. Counted in frames, not file size: a
++    # reset WAL keeps its file.
++    _WAL_FINISH_BYTES = 64 * 1024 * 1024
++    # Page cache of the writer connection (KiB): SQLite's 2 MB re-reads index pages from the disk inside
++    # nearly every write transaction of a multi-GB store. Filled only as far as pages are used.
++    _WRITER_CACHE_KIB = 32 * 1024
+     # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
+     _TOKEN_WRITER_IDLE_SECONDS = 30.0
+     # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
+@@ -401,6 +412,9 @@ class StoreHolder:
+         # is transient EMFILE, and a permanent flag would demote every reader forever.
+         self._read_open_failed_at = 0.0
+         self._wal_active, self._write_count = False, 0
++        self._wal_sync: Optional[WalSyncer] = None  # set while the writer commits without its own fsync
++        self._background_checkpoints = False
++        self._checkpoint_thread: Optional[threading.Thread] = None
+         # File identity of the opened state.db, compared on every write so an out-of-band
+         # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
+         self._db_file_identity: Optional[tuple] = None
+@@ -633,11 +647,31 @@ class StoreHolder:
+             _secure_state_db_files(self.db_path)
+             apply_database_pragmas(conn, db_label="state.db")
+             conn.execute("PRAGMA foreign_keys=ON")
++            self._move_syncs_out_of_commit(conn)
+         except BaseException:
+             self._close_connection_quietly(conn)
+             raise
+         return conn
+ 
++    def _move_syncs_out_of_commit(self, conn: sqlite3.Connection) -> None:
++        """hyperhermes: commit without fsync and without SQLite's own checkpoint; a thread syncs the WAL
++        soon after and ``_checkpoint_beside_writers`` checkpoints (_state/walsync.py). A configured
++        ``database.synchronous`` / ``wal_autocheckpoint`` / ``cache_size`` stays the operator's."""
++        self._wal_sync, self._background_checkpoints = None, False
++        if not self._wal_active:
++            return
++        if not database_pragma_configured("cache_size"):
++            conn.execute(f"PRAGMA cache_size=-{self._WRITER_CACHE_KIB}")
++        if not _walsync_supported():
++            return
++        if not database_pragma_configured("synchronous") and conn.execute("PRAGMA synchronous").fetchone()[0] >= 2:
++            conn.execute("PRAGMA synchronous=NORMAL")
++            self._wal_sync = WalSyncer(self.db_path)
++        # Also under a configured NORMAL: its checkpoints still sync, and must not do so under the mutex.
++        self._background_checkpoints = True
++        if not database_pragma_configured("wal_autocheckpoint"):
++            conn.execute("PRAGMA wal_autocheckpoint=0")
++
+     def _connect_and_init(self) -> None:
+         # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
+         # a replacement WAL while a live writer still holds a deleted sidecar inode.
+@@ -1061,6 +1095,8 @@ class StoreHolder:
+                         fn_started = True
+                         result = fn(conn)
+                         conn.commit()
++                        if (wal_sync := self._wal_sync) is not None:
++                            wal_sync.committed()
+                     except BaseException:
+                         try:
+                             conn.rollback()
+@@ -1070,7 +1106,10 @@ class StoreHolder:
+                 # Success — periodic best-effort checkpoint + FTS merge.
+                 self._write_count += 1
+                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
+-                    self._try_wal_checkpoint()
++                    if self._background_checkpoints:
++                        self._start_background_checkpoint()
++                    else:
++                        self._try_wal_checkpoint()
+                 if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
+                     _try_incremental_merge_fts(self)
+                 return result
+@@ -1500,6 +1539,60 @@ class StoreHolder:
+             return "a deleted WAL generation (split-brain)"
+         return None
+ 
++    def _start_background_checkpoint(self) -> None:
++        """hyperhermes: one checkpoint at a time, on its own thread, so no writer waits for its I/O."""
++        if self._read_conns_closed:  # reopened after close() (#94736): nothing would join the thread
++            self._try_wal_checkpoint()
++            return
++        with self._read_conns_lock:
++            if self._read_conns_closed or (self._checkpoint_thread is not None and self._checkpoint_thread.is_alive()):
++                return
++            self._checkpoint_thread = _StoreThread(
++                target=self._checkpoint_beside_writers, name="state-db-checkpoint", daemon=True)
++            thread = self._checkpoint_thread
++            try:
++                thread.start()
++            except RuntimeError:  # interpreter shutdown: close() checkpoints
++                self._checkpoint_thread = None
++
++    def _checkpoint_beside_writers(self) -> None:
++        """A PASSIVE checkpoint on a connection of its own: it takes no write lock, so commits go on while
++        it copies and syncs. Only a WAL grown past ``_WAL_FINISH_BYTES`` is finished under the mutex.
++        Never raises."""
++        conn, grown = None, False
++        try:
++            if not self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S):
++                return
++            try:  # the same refusals as _try_wal_checkpoint, under the lock that makes them stable
++                if self._conn is None or self._quarantine_reason() is not None or self._db_file_was_replaced():
++                    return
++                if self._wal_generation_was_lost():
++                    return  # the next write settles it
++                if (damage := _wal_header_damage(self.db_path)) is not None:
++                    logger.warning("WAL checkpoint (PASSIVE) skipped for %s: %s", self.db_path, damage)
++                    return
++                conn = _connect_tracked_db(
++                    str(self.db_path), check_same_thread=False, timeout=0.0, isolation_level=None)
++                # Never the close-time checkpoint: should close() stop waiting for this thread, this would be
++                # the last connection, and only close() knows whether the WAL may be checkpointed.
++                if (flag := getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)) is not None:
++                    conn.setconfig(flag, True)
++                conn.execute("PRAGMA synchronous=NORMAL")
++                # Opens this WAL generation while the checks above still hold.
++                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
++                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
++            finally:
++                self._lock.release()
++            _busy, frames, _copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
++            grown = frames * page_size >= self._WAL_FINISH_BYTES
++        except Exception as exc:  # health: allow BLE001 -- best-effort maintenance; every write has committed
++            logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
++            return
++        finally:
++            self._close_connection_quietly(conn)
++        if grown:
++            self._try_wal_checkpoint()
++
+     def _try_wal_checkpoint(self) -> None:
+         """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
+         TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
+@@ -1576,6 +1669,11 @@ class StoreHolder:
+         self._read_budget.notify_slot_returned()
+         while self._evict_one_idle_read_conn():
+             pass
++        checkpointer = self._checkpoint_thread
++        if checkpointer is not None and checkpointer is not threading.current_thread():
++            checkpointer.join(5.0)  # its connection should not outlive the writer's
++        if self._wal_sync is not None:
++            self._wal_sync.stop()
+         with self._lock:
+             if self._conn:
+                 generation_lost = not self.read_only and (
+diff --git a/persistence/sqlite/_state/walsync.py b/persistence/sqlite/_state/walsync.py
+new file mode 100644
+index 00000000..d76b925f
+--- /dev/null
++++ b/persistence/sqlite/_state/walsync.py
+@@ -0,0 +1,105 @@
++"""hyperhermes: a store's fsyncs, outside its writer mutex.
++
++SQLite in WAL mode with ``synchronous=FULL`` (our build's default) fsyncs the WAL inside every COMMIT,
++and a holder commits under its one writer mutex. On a loaded disk an fsync takes 40 ms to seconds, so a
++dozen agents of one process queued behind each other's fsyncs until a writer's patience ran out and its
++turn ended ("session storage was busy").
++
++The writer connection therefore runs ``synchronous=NORMAL``: COMMIT only writes the WAL. A crash of the
++process loses nothing (the kernel has the pages), and no power cut can damage the database: SQLite syncs
++the WAL before a checkpoint copies from it. A power cut can lose the last commits; :class:`WalSyncer`
++bounds that to about ``DELAY_S`` plus one fsync by syncing the WAL from its own thread soon after a
++commit. No write waits for it and none can fail after its commit.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import sys
++import threading
++from pathlib import Path
++from typing import Optional
++
++logger = logging.getLogger("hermes_state")
++
++# Bound here: a holder's own threads stay real threads whatever a test puts in ``threading.Thread``.
++Thread = threading.Thread
++
++DELAY_S = 1.0
++_IDLE_S = 30.0
++_fdatasync = getattr(os, "fdatasync", None) or os.fsync
++
++
++def supported() -> bool:
++    """Linux only (Darwin's fsync orders nothing; its FULL floor stays), and never with a SQLite that has
++    the WAL-reset bug: the background checkpoint is a second connection beside a live writer."""
++    from sqlite_support import is_sqlite_wal_reset_vulnerable
++    return sys.platform.startswith("linux") and not is_sqlite_wal_reset_vulnerable()
++
++
++class WalSyncer:
++    """Syncs one store's ``-wal`` about ``DELAY_S`` after a commit; its thread retires when idle."""
++
++    def __init__(self, db_path: Path) -> None:
++        self._wal = os.fspath(db_path) + "-wal"
++        self._cond = threading.Condition(threading.Lock())
++        self._dirty = self._stopped = False
++        self._thread: Optional[threading.Thread] = None
++
++    def committed(self) -> None:
++        with self._cond:
++            if self._dirty or self._stopped:
++                return
++            self._dirty = True
++            if self._thread is None:
++                self._thread = Thread(target=self._run, name="state-db-wal-sync", daemon=True)
++                try:
++                    self._thread.start()
++                except RuntimeError:  # no thread now (or interpreter shutdown): the next commit tries again
++                    self._thread, self._dirty = None, False
++                    return
++            self._cond.notify_all()
++
++    def stop(self) -> None:
++        """End the thread; it syncs what is left first."""
++        with self._cond:
++            self._stopped, thread = True, self._thread
++            self._cond.notify_all()
++        if thread is not None and thread is not threading.current_thread():
++            thread.join(5.0)
++
++    def _run(self) -> None:
++        failures = 0
++        while True:
++            with self._cond:
++                if not self._dirty and not self._stopped:
++                    self._cond.wait(_IDLE_S)
++                if not self._dirty:
++                    self._thread = None
++                    return
++                if not self._stopped:
++                    self._cond.wait_for(lambda: self._stopped, DELAY_S)
++                self._dirty = False  # a commit from here on asks for the next sync
++            try:
++                self._sync()
++                failures = 0
++            except OSError as exc:
++                failures += 1
++                logger.warning("Syncing %s failed (%d): %s", self._wal, failures, exc)
++                with self._cond:
++                    if failures < 5 and not self._stopped:
++                        self._cond.wait_for(lambda: self._stopped, failures * DELAY_S)
++                        self._dirty = True
++
++    def _sync(self) -> None:
++        # A descriptor per sync: one kept open would pin a WAL that a clean close unlinks, which the
++        # holder reads as a lost generation. SQLite takes no POSIX locks on -wal, so closing it drops none.
++        try:
++            fd = os.open(self._wal, os.O_RDONLY | os.O_CLOEXEC)
++        except FileNotFoundError:
++            return  # the last connection closed cleanly: checkpointed and synced
++        try:
++            _fdatasync(fd)
++        finally:
++            os.close(fd)
+diff --git a/run_agent.py b/run_agent.py
+index a8a6f4db..913f5bf1 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -326,6 +326,7 @@ class AIAgent(
+         if getattr(self, "_persist_disabled", False) or self._session_db_created or not self._session_db:
+             return
+         source = session_source_for(self.platform)
++        self._session_row_contended = False
+         try:
+             # Persist the profile name explicitly, including "default": profile-keyed consumers treat NULL
+             # as unowned.
+@@ -375,6 +376,8 @@ class AIAgent(
+             self._session_db_created = True
+         except Exception as e:
+             # Transient failure (e.g. SQLite lock): _session_db_created stays False so the next turn retries.
++            from storage_errors import is_lock_contention
++            self._session_row_contended = is_lock_contention(e)
+             logger.warning("Session DB creation failed (will retry next turn): %s", e)
+ 
+     def _transition_context_engine_session(
+@@ -1100,13 +1103,19 @@ class AIAgent(
+             self._owns_session_db = False
+             # A registry-lent store's close() releases one reference, so the registry closes on the last caller.
+             # See #90837.
+-            persistence, self.persistence = getattr(self, "persistence", None), None
+-            try:
+-                if session_db is not persistence:
+-                    session_db.close()
+-            finally:
+-                if persistence is not None:
+-                    _quietly(persistence.close)
++            def release_store() -> None:
++                persistence, self.persistence = getattr(self, "persistence", None), None
++                try:
++                    if session_db is not persistence:
++                        session_db.close()
++                finally:
++                    if persistence is not None:
++                        _quietly(persistence.close)
++
++            # hyperhermes: a stopped turn's rows may still be on their way to a busy store.
++            from agent.storage_wait import close_after_late_save
++            if not close_after_late_save(self, release_store):
++                release_store()
+ 
+     def _hydrate_todo_store(self, history: list[dict[str, Any]]) -> None:
+         """Replay the most recent todo tool response (the gateway builds a fresh AIAgent per message). Only
+diff --git a/sqlite_support.py b/sqlite_support.py
+index f77a4246..70a161c6 100644
+--- a/sqlite_support.py
++++ b/sqlite_support.py
+@@ -791,6 +791,15 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
+         _apply_synchronous_pragma(conn, raw_synchronous, db_label=db_label)
+ 
+ 
++def database_pragma_configured(name: str) -> bool:
++    """hyperhermes: whether ``database.<name>`` is set in config.yaml (then no built-in choice replaces it)."""
++    try:
++        from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
++        return cfg_get(load_config_readonly(), "database", name, default=None) is not None
++    except Exception:
++        return False
++
++
+ def _version_tuple(parts: Iterable[object]) -> tuple[int, int, int]:
+     values = [int(part) for part in parts]
+     values.extend([0] * (3 - len(values)))
+diff --git a/tests/agent/test_storage_contention.py b/tests/agent/test_storage_contention.py
+new file mode 100644
+index 00000000..325980d2
+--- /dev/null
++++ b/tests/agent/test_storage_contention.py
+@@ -0,0 +1,725 @@
++"""hyperhermes: a busy session store pauses a run, it never ends it, and fsyncs run outside the writer mutex.
++
++Two reproductions of the same outage. A writer that holds the store's mutex for longer than every write's
++patience used to end the turn ("could not record dispatch" / ``session_persistence_failed``). A disk whose
++fsync takes long used to make writers queue behind each other's commits until one ran out of patience.
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import textwrap
++import sqlite3
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from tests.agent.test_tool_call_incremental_persistence import (
++    _attach_real_session_db, _durable_messages, _make_agent, _make_tool_defs, _mock_response, _mock_tool_call,
++)
++from tests.fixtures.storage_holder import raw_holder
++
++PATIENCE_S = 0.2
++HOLD_S = 2.5
++
++
++@pytest.fixture(autouse=True)
++def _fast(monkeypatch):
++    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **k: None)
++    try:  # absent on the unpatched tree, where the tests must fail on the behaviour itself
++        from agent import storage_wait
++    except ImportError:
++        return
++    monkeypatch.setattr(storage_wait, "PAUSES_S", (0.1, 0.2))
++
++
++def _agent_with_store(tmp_path, monkeypatch, sid):
++    agent = _make_agent()
++    path = tmp_path / "state.db"
++    db = _attach_real_session_db(agent, path, sid)
++    holder = raw_holder(db)
++    monkeypatch.setattr(holder, "_WRITE_PATIENCE_S", PATIENCE_S)
++    monkeypatch.setattr(holder, "_TRANSCRIPT_WRITE_PATIENCE_S", PATIENCE_S)
++    return agent, path, db, holder
++
++
++def _register(monkeypatch, handler):
++    from tools.registry import ToolEntry, registry
++    schema = _make_tool_defs("web_search")[0]["function"]
++    schema["parameters"]["properties"]["query"] = {"type": "string"}
++    entry = ToolEntry(name="web_search", toolset="web", schema=schema, handler=handler, check_fn=None,
++                      requires_env=[], is_async=False, description="", emoji="")
++    original = registry.get_entry
++    monkeypatch.setattr(registry, "get_entry", lambda name, **kw: entry if name == entry.name else original(name, **kw))
++
++
++def _hold(holder, seconds, after=None):
++    """Hold the writer mutex on another thread (*seconds*, counted from the event *after*); returns once held."""
++    held = threading.Event()
++
++    def run():
++        with holder._lock:
++            held.set()
++            if after is not None:
++                after.wait(60)
++            time.sleep(seconds)
++
++    thread = threading.Thread(target=run, daemon=True)
++    thread.start()
++    assert held.wait(5)
++    return thread
++
++
++# Where the lock is taken: before the first transcript write of the tool round, or right before the record
++# that a tool starts (what ended the run on som).
++@pytest.mark.parametrize("where", ["transcript", "tool_start", "tool_result"])
++def test_a_writer_lock_held_past_the_patience_does_not_end_the_turn(tmp_path, monkeypatch, where):
++    sid = f"busy-{where}"
++    agent, path, db, holder = _agent_with_store(tmp_path, monkeypatch, sid)
++    ran, blockers, statuses = [], [], []
++    agent.status_callback = lambda *a, **k: statuses.append(" ".join(map(str, a)))
++
++    def handler(args):
++        ran.append(args.get("query"))
++        if where == "tool_result" and not blockers:
++            blockers.append(_hold(holder, HOLD_S))
++        return '{"result":"ok"}'
++
++    _register(monkeypatch, handler)
++    if where != "tool_result":
++        name = "append_batch" if where == "transcript" else "record_tool_attempt"
++        original = getattr(type(db.messages), name)
++
++        def blocked(self, *args, **kwargs):
++            if not blockers and agent.client.chat.completions.create.call_count:
++                blockers.append(_hold(holder, HOLD_S))
++            return original(self, *args, **kwargs)
++
++        monkeypatch.setattr(type(db.messages), name, blocked)
++
++    responses = [
++        _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(arguments='{"query":"one"}')]),
++        _mock_response(content="", finish_reason="tool_calls",
++                       tool_calls=[_mock_tool_call(arguments='{"query":"two"}', call_id="call_2")]),
++        _mock_response(content="done"),
++    ]
++
++    agent.client.chat.completions.create.side_effect = lambda *a, **k: responses.pop(0)
++    try:
++        reply = agent.run_conversation("Look it up")
++        for blocker in blockers:
++            blocker.join(10)
++    finally:
++        db.close()
++    assert blockers, "the lock was never held"
++    assert reply["final_response"] == "done", (reply.get("turn_exit_reason"), reply.get("error"))
++    assert not reply.get("failed")
++    assert ran == ["one", "two"], "each tool runs exactly once"
++    rows = _durable_messages(path, sid)
++    assert [m["role"] for m in rows] == ["user", "assistant", "tool", "assistant", "tool", "assistant"]
++    assert [m["tool_call_id"] for m in rows if m["role"] == "tool"] == ["call_1", "call_2"]
++    assert rows[0]["content"] == "Look it up" and rows[-1]["content"] == "done"
++    assert any("busy" in s for s in statuses), statuses
++
++
++@pytest.mark.parametrize("where", ["request", "first_result"])
++@pytest.mark.parametrize("path_kind", ["sequential", "concurrent"])
++def test_a_stop_ends_the_wait_and_loses_nothing(tmp_path, monkeypatch, where, path_kind):
++    sid = "busy-stopped"
++    agent, path, db, holder = _agent_with_store(tmp_path, monkeypatch, sid)
++    ran, blockers, first = [], [], threading.Lock()
++
++    def busy_then_stop():
++        if not first.acquire(blocking=False):  # parallel handlers: one of them takes the lock
++            return
++        blockers.append(_hold(holder, HOLD_S))
++        threading.Timer(0.6, lambda: agent.interrupt("stop", hard_cancel=True)).start()
++
++    def handler(args):
++        ran.append(args.get("query"))
++        if where == "first_result" and not blockers:
++            busy_then_stop()
++        return "{}"
++
++    _register(monkeypatch, handler)
++    if path_kind == "sequential":
++        monkeypatch.setattr(agent, "_execute_tool_calls_concurrent", agent._execute_tool_calls_sequential)
++    calls = [_mock_tool_call(arguments='{"query":"%d"}' % i, call_id=f"call_{i}") for i in range(4)]
++    append = type(db.messages).append_batch
++
++    def blocked(self, *args, **kwargs):
++        if where == "request" and not blockers and agent.client.chat.completions.create.call_count:
++            busy_then_stop()
++        return append(self, *args, **kwargs)
++
++    monkeypatch.setattr(type(db.messages), "append_batch", blocked)
++    agent.client.chat.completions.create.side_effect = [
++        _mock_response(content="", finish_reason="tool_calls", tool_calls=calls)]
++    started = time.monotonic()
++    try:
++        reply = agent.run_conversation("Look it up")
++        assert time.monotonic() - started < 15
++        blockers[0].join(10)
++        assert reply["turn_exit_reason"].startswith("interrupted"), reply["turn_exit_reason"]
++        assert len(ran) == len(set(ran))
++        if where == "request":
++            assert ran == []
++        elif path_kind == "sequential":
++            assert ran == ["0"]
++        agent._persist_session(reply["messages"])
++    finally:
++        db.close()
++    rows = _durable_messages(path, sid)
++    assert [m["role"] for m in rows][:6] == ["user", "assistant"] + ["tool"] * 4
++    assert sorted(m["tool_call_id"] for m in rows if m["role"] == "tool") == [f"call_{i}" for i in range(4)]
++    assert len([m for m in rows if m["role"] == "user"]) == 1
++
++
++def _stopped_while_busy(tmp_path, monkeypatch, sid, hold_s):
++    """A turn stopped in the middle of the wait; the store is still busy when it ends."""
++    agent, path, db, holder = _agent_with_store(tmp_path, monkeypatch, sid)
++    blockers, ended = [], threading.Event()
++
++    def handler(args):
++        blockers.append(_hold(holder, hold_s, ended))
++        threading.Timer(0.5, lambda: agent.interrupt("stop", hard_cancel=True)).start()
++        return '{"result":"kept"}'
++
++    _register(monkeypatch, handler)
++    agent.client.chat.completions.create.side_effect = [
++        _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call()])]
++    stopped = agent.run_conversation("first")
++    assert blockers[0].is_alive(), "the store must still be busy when the stopped turn ends"
++    ended.set()
++    return agent, path, db, blockers[0], stopped
++
++
++# Who runs next: nobody, the same agent object, or a new one that knows the chat only from the store
++# (the gateway drops a stopped agent).
++@pytest.mark.parametrize("successor", [None, "same", "new"])
++@pytest.mark.parametrize("while_busy", [True, False])
++def test_rows_a_stopped_turn_could_not_save_come_before_the_next_turn(tmp_path, monkeypatch, successor, while_busy):
++    sid = "busy-to-the-end"
++    agent, path, db, blocker, stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, 2 * HOLD_S)
++    try:
++        if not while_busy:
++            blocker.join(20)
++        if successor is None:
++            _eventually(lambda: "tool" in [m["role"] for m in _durable_messages(path, sid)], timeout=20)
++        else:
++            runner, history = agent, stopped["messages"]
++            if successor == "new":
++                runner = _make_agent()
++                runner._session_db = runner.persistence = db
++                runner._session_db_created, runner.session_id, runner._persist_disabled = True, sid, False
++                history = _durable_messages(path, sid)
++            runner.client.chat.completions.create.side_effect = [_mock_response(content="second answer")]
++            reply = runner.run_conversation("second", conversation_history=history)
++            assert reply["final_response"] == "second answer"
++            sent = str(runner.client.chat.completions.create.call_args)
++            assert "kept" in sent, "the next turn does not know what the stopped one did"
++        _eventually(lambda: agent._active_session_turn_lease_holder is None, timeout=20)
++        rows = _durable_messages(path, sid)
++    finally:
++        db.close()
++    roles = [m["role"] for m in rows]
++    assert roles[:3] == ["user", "assistant", "tool"] and "kept" in str(rows[2]) and roles.count("tool") == 1
++    assert [m["content"] for m in rows if m["role"] == "user"] == ["first"] + (["second"] if successor else [])
++    if successor:
++        assert rows[-1]["content"] == "second answer"
++
++
++@pytest.mark.parametrize("fate", ["taken", "deleted"])
++def test_late_rows_never_enter_a_session_that_moved_on(tmp_path, monkeypatch, fate):
++    import sqlite3
++    sid = "moved-on"
++    agent, path, db, blocker, _stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, HOLD_S)
++    try:
++        # The first thing the store sees once it answers, before any late save.
++        flush = agent._flush_messages_to_session_db_unlocked
++
++        def after_the_fate(*args, **kwargs):
++            blocker.join(20)
++            other = sqlite3.connect(path)
++            if fate == "taken":
++                other.execute("UPDATE session_turn_leases SET holder = 'successor'")
++            else:
++                other.execute("PRAGMA foreign_keys=OFF")
++                other.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
++                other.execute("DELETE FROM sessions WHERE id = ?", (sid,))
++            other.commit()
++            other.close()
++            agent._flush_messages_to_session_db_unlocked = flush
++            return flush(*args, **kwargs)
++
++        agent._flush_messages_to_session_db_unlocked = after_the_fate
++        _eventually(lambda: agent._active_session_turn_lease_holder is None, timeout=30)
++        if fate == "taken":
++            assert [m["role"] for m in _durable_messages(path, sid)] == ["user", "assistant"]
++            rescued = list(Path(db.scope.profile_dir).rglob(f"{sid}.unsaved-*.jsonl"))
++            assert rescued and "kept" in rescued[0].read_text()
++        else:
++            assert db.sessions.get(sid) is None, "the late save brought a deleted chat back"
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("answers", [True, False])
++def test_an_agent_closed_after_the_stop_still_saves_its_rows(tmp_path, monkeypatch, answers):
++    """A subagent owns its store handle and is closed as soon as its turn has returned."""
++    from agent import storage_wait
++    from persistence_assembly import open_persistence_reader
++    if not answers:
++        monkeypatch.setattr(storage_wait, "RECORD_WAIT_S", 0.0)
++    sid = "closed"
++    agent, path, db, blocker, _stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, 2 * HOLD_S)
++    agent._owns_session_db, closed = True, []
++    close = db.close
++    monkeypatch.setattr(db, "close", lambda: (closed.append(agent._active_session_turn_lease_holder), close()))
++    started = time.monotonic()
++    agent._finalize_owned_session_row()
++    if answers:  # without a budget the save may have given up already
++        assert not closed, "the handle was closed under the late save"
++    _eventually(lambda: closed, timeout=30)
++    assert closed == [None], "closed before the lease was released"
++    assert agent.persistence is None and time.monotonic() - started < 30
++    blocker.join(20)
++    with open_persistence_reader(path) as store:
++        roles = [m.role for m in store.messages.read_conversation(sid)]
++        assert store.coordination.turn_lease_expires_at(session_id=sid, holder="x") is None
++    if answers:
++        assert roles[:3] == ["user", "assistant", "tool"] and roles.count("tool") == 1
++    else:
++        assert roles == ["user", "assistant"]
++        assert any("kept" in f.read_text() for f in tmp_path.parent.rglob(f"{sid}.unsaved-*.jsonl"))
++
++
++def test_the_next_turn_waits_even_when_the_lease_has_expired(tmp_path, monkeypatch):
++    sid = "expired"
++    agent, path, db, blocker, _stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, 2 * HOLD_S)
++    try:
++        flush = agent._flush_messages_to_session_db_unlocked
++
++        def slow(*args, **kwargs):  # the store answers, and the late save comes a moment later
++            blocker.join(20)
++            raw = sqlite3.connect(path, timeout=10)
++            raw.execute("UPDATE session_turn_leases SET expires_at = 1")
++            raw.commit()
++            raw.close()
++            time.sleep(1.0)
++            return flush(*args, **kwargs)
++
++        agent._flush_messages_to_session_db_unlocked = slow
++        runner = _make_agent()
++        runner._session_db = runner.persistence = db
++        runner._session_db_created, runner.session_id, runner._persist_disabled = True, sid, False
++        runner.client.chat.completions.create.side_effect = [_mock_response(content="second answer")]
++        assert runner.run_conversation("second", conversation_history=[])["final_response"] == "second answer"
++        rows = _durable_messages(path, sid)
++    finally:
++        db.close()
++    assert [m["role"] for m in rows][:3] == ["user", "assistant", "tool"]
++    assert [m["content"] for m in rows if m["role"] == "user"] == ["first", "second"]
++
++
++def test_a_history_loaded_before_the_late_save_is_reloaded(tmp_path, monkeypatch):
++    sid = "raced"
++    agent, path, db, blocker, _stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, HOLD_S)
++    try:
++        stale = _durable_messages(path, sid)  # as the next agent's host loads it, while the save is pending
++        assert "tool" not in [m["role"] for m in stale]
++        assert list(tmp_path.parent.rglob(f"{sid}.unsaved-*.jsonl")), "a stop of the process now would lose the rows"
++        blocker.join(20)
++        _eventually(lambda: agent._active_session_turn_lease_holder is None and agent._late_save is None, timeout=20)
++        assert not list(tmp_path.parent.rglob(f"{sid}.unsaved-*.jsonl"))
++        runner = _make_agent()
++        runner._session_db = runner.persistence = db
++        runner._session_db_created, runner.session_id, runner._persist_disabled = True, sid, False
++        runner.client.chat.completions.create.side_effect = [_mock_response(content="second answer")]
++        assert runner.run_conversation("second", conversation_history=stale)["final_response"] == "second answer"
++        assert "kept" in str(runner.client.chat.completions.create.call_args)
++    finally:
++        db.close()
++
++
++@pytest.mark.parametrize("why", ["gave_up", "raised", "contended_admission"])
++def test_rows_of_a_failed_late_save_stay_with_the_chat(tmp_path, monkeypatch, why):
++    """The save gave up: the same chat goes on from memory, still knows the result, and stores it then."""
++    from agent import storage_wait
++    monkeypatch.setattr(storage_wait, "RECORD_WAIT_S", 0.0)
++    if why == "raised":
++        monkeypatch.setattr(storage_wait, "_save_late_rows", lambda *a: 1 / 0)
++    sid = "gave-up"
++    agent, path, db, blocker, stopped = _stopped_while_busy(tmp_path, monkeypatch, sid, HOLD_S)
++    try:
++        _eventually(lambda: agent._late_save is None, timeout=20)
++        blocker.join(20)
++        assert "tool" not in [m["role"] for m in _durable_messages(path, sid)]
++        agent.client.chat.completions.create.side_effect = [_mock_response(content="second answer")]
++        if why == "contended_admission":  # it reloads: the unsaved result must meet its stored request
++            _hold(raw_holder(db), HOLD_S)
++        else:  # the lease is free again: it goes on from memory
++            _eventually(lambda: agent._active_session_turn_lease_holder is None, timeout=20)
++        reply = agent.run_conversation("second", conversation_history=stopped["messages"])
++        assert reply["final_response"] == "second answer"
++        assert "kept" in str(agent.client.chat.completions.create.call_args)
++        rows = _durable_messages(path, sid)
++        assert [m["role"] for m in rows][:3] == ["user", "assistant", "tool"]
++        assert [m["content"] for m in rows if m["role"] == "user"] == ["first", "second"]
++        from persistence.core.artifacts import SessionArtifacts
++        left = list(tmp_path.parent.rglob(f"{sid}.unsaved-*.jsonl"))
++        assert left
++        SessionArtifacts(left[0].parent).remove_for([sid])
++        assert not left[0].exists(), "a deleted chat leaves its text behind"
++    finally:
++        db.close()
++
++
++def test_marking_unsaved_rows_skips_history_and_never_raises(monkeypatch):
++    from agent import session_persistence, storage_wait
++    mark = session_persistence._PERSIST_AFTER_ADMISSION_INTERRUPT
++    old, new, orphan = ({"role": "user", "content": c} for c in ("old", "new", "orphan"))
++    orphan["_projected_orphan"] = True
++    storage_wait._keep_for_next_turn([old, new, orphan], [old])
++    assert [bool(m.get(mark)) for m in (old, new, orphan)] == [False, True, False]
++    monkeypatch.setattr(session_persistence, "_is_ephemeral_scaffolding", lambda m: 1 / 0)
++    storage_wait._keep_for_next_turn([{"role": "user", "content": "x"}], None)
++
++
++def test_a_refused_admission_does_not_use_up_the_reload(monkeypatch):
++    from agent import storage_wait
++    agent = _make_agent()
++    monkeypatch.setattr(storage_wait, "_late_ended", {"s"})
++    assert storage_wait.wait_for_late_save(agent, "s") and storage_wait.wait_for_late_save(agent, "s")
++    storage_wait.late_save_seen("s")
++    assert not storage_wait.wait_for_late_save(agent, "s")
++
++
++def test_a_wait_before_the_turn_starts_shows_activity(tmp_path, monkeypatch):
++    """Without it the stall monitors end a waiting subagent after 450 s."""
++    from agent import storage_wait
++    monkeypatch.setattr(storage_wait, "_TOUCH_EVERY_S", 0.2)
++    agent, _path, db, holder = _agent_with_store(tmp_path, monkeypatch, "waits")
++    agent.client.chat.completions.create.side_effect = [_mock_response(content="done")]
++    touched, acquire = [], db.coordination.try_acquire_turn_lease
++    monkeypatch.setattr(agent, "_touch_activity", lambda desc, **k: touched.append(desc))
++    seen = []
++
++    def attempt(**kwargs):
++        if not seen:
++            seen.append(_hold(holder, HOLD_S))
++        try:
++            return acquire(**kwargs)
++        finally:
++            seen.append(len([d for d in touched if "session storage" in d]))
++
++    monkeypatch.setattr(type(db.coordination), "try_acquire_turn_lease", lambda self, **k: attempt(**k))
++    try:
++        assert agent.run_conversation("hi")["final_response"] == "done"
++        assert max(seen[1:]) >= 2, seen
++        late = storage_wait._LateSave({"waits"})
++        monkeypatch.setitem(storage_wait._late_by_session, "waits", late)
++        late.reload = True
++        threading.Timer(1.0, late.done.set).start()
++        touched.clear()
++        assert storage_wait.wait_for_late_save(agent, "waits") and len(touched) >= 2
++    finally:
++        db.close()
++
++
++def test_late_rows_ignore_the_next_turns_mute_flag(tmp_path):
++    from agent.session_persistence import _db_flush_collect
++    agent = _make_agent()
++    agent._mute_notification_reply = agent._late_flush = True
++    rows, _msgs = _db_flush_collect(agent, [{"role": "user", "content": "hi"}], None)
++    assert rows[0].get("display_kind") != "hidden"
++
++
++def test_late_rows_keep_what_the_turn_knew_about_them(tmp_path):
++    from agent import storage_wait
++    agent = _make_agent()
++    rows = [{"role": "user", "content": "[voice note] hi"}, {"role": "assistant", "content": "x"}]
++    agent._persist_user_message_idx, agent._persist_user_message_override = 0, "hi"
++    agent._mute_notification_reply = True
++    storage_wait._settle_late_rows(agent, rows, None)
++    assert (rows[0]["content"], rows[0]["api_content"]) == ("hi", "[voice note] hi")
++    assert all(m["display_kind"] == "hidden" for m in rows)
++
++
++def test_a_wait_at_turn_start_leaves_the_persist_lock_to_a_close(tmp_path, monkeypatch):
++    agent, _path, db, holder = _agent_with_store(tmp_path, monkeypatch, "start")
++    append, blockers, got = type(db.messages).append_batch, [], []
++
++    def closer():
++        time.sleep(0.6)
++        started = time.monotonic()
++        if agent._session_persist_lock.acquire(timeout=10):
++            got.append((time.monotonic() - started, blockers[0].is_alive()))
++            agent._session_persist_lock.release()
++
++    def blocked(self, *args, **kwargs):
++        if not blockers:
++            blockers.append(_hold(holder, 2 * HOLD_S))
++            threading.Thread(target=closer, daemon=True).start()
++        return append(self, *args, **kwargs)
++
++    monkeypatch.setattr(type(db.messages), "append_batch", blocked)
++    agent.client.chat.completions.create.side_effect = [_mock_response(content="done")]
++    try:
++        assert agent.run_conversation("hi")["final_response"] == "done"
++    finally:
++        db.close()
++    assert got and got[0][1], f"the lock was only free once the store was: {got}"
++
++
++def test_a_turn_that_lost_its_lease_cannot_write(tmp_path):
++    """Why a turn may go on past its lease's expiry: the store refuses it once a successor holds the row."""
++    from persistence.conversation.messages import NewMessage
++    from persistence.core.errors import TurnLeaseLost
++    agent = _make_agent()
++    db = _attach_real_session_db(agent, tmp_path / "state.db", "lost")
++    try:
++        assert db.coordination.try_acquire_turn_lease(session_id="lost", holder="old", ttl_seconds=0.1)
++        time.sleep(0.2)
++        db.messages.append_batch("lost", [NewMessage(role="user", content="still ours")], turn_lease_holder="old",
++                                 turn_lease_ttl_seconds=0.1)
++        time.sleep(0.2)
++        assert db.coordination.try_acquire_turn_lease(session_id="lost", holder="new")
++        with pytest.raises(TurnLeaseLost):
++            db.messages.append_batch("lost", [NewMessage(role="user", content="late")], turn_lease_holder="old",
++                                     turn_lease_ttl_seconds=300.0)
++    finally:
++        db.close()
++
++
++def test_a_record_is_retried_until_the_store_answers(monkeypatch):
++    storage_wait = pytest.importorskip("agent.storage_wait")
++    from persistence.core.errors import StoreContention
++    answers = [StoreContention("database is locked"), StoreContention("database is locked"), "written"]
++    touched = []
++
++    def write():
++        answer = answers.pop(0)
++        if isinstance(answer, Exception):
++            raise answer
++        return answer
++
++    assert storage_wait.retry_record(write, "x", touch=lambda: touched.append(1)) == "written"
++    assert touched, "the watchdogs must see the wait as progress"
++    answers[:] = [StoreContention("database is locked")] * 50
++    with pytest.raises(StoreContention):
++        storage_wait.retry_record(write, "x", limit_s=0.5)
++    with pytest.raises(StoreContention):
++        storage_wait.retry_record(write, "x", stopped=lambda: True)
++
++    def broken():
++        raise ValueError("not contention")
++
++    with pytest.raises(ValueError):
++        storage_wait.retry_record(broken, "x")
++
++
++def test_a_subagents_result_survives_a_busy_store(tmp_path, monkeypatch):
++    """The completion of a finished background subagent is stored once the store answers."""
++    from agent.subagents import background
++    from persistence.core.errors import StoreContention
++    seen = []
++
++    class _Coordination:
++        def record_delegation_completion(self, **kwargs):
++            seen.append(kwargs)
++            if len(seen) < 3:
++                raise StoreContention("database is locked")
++            return "stored"
++
++    class _Store:
++        coordination = _Coordination()
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *exc):
++            return False
++
++    monkeypatch.setattr(background, "worker_ledger", lambda: None)
++    monkeypatch.setattr(background, "_ledger", lambda *a, **k: _Store())
++    assert background._persist_completion({"delegation_id": "d1", "status": "completed"}, {"summary": "s"}) == "stored"
++    assert len({row["completed_at"] for row in seen}) == 1
++
++
++def test_a_disk_full_still_ends_the_turn(tmp_path, monkeypatch):
++    import sqlite3
++    agent, _path, db, _holder = _agent_with_store(tmp_path, monkeypatch, "full")
++
++    def full(self, *args, **kwargs):
++        raise sqlite3.OperationalError("database or disk is full")
++
++    monkeypatch.setattr(type(db.messages), "record_tool_attempt", full)
++    _register(monkeypatch, lambda args: "{}")
++    agent.client.chat.completions.create.side_effect = [
++        _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call()])]
++    try:
++        reply = agent.run_conversation("Look it up")
++    finally:
++        db.close()
++    assert reply["failed"] and reply["failure_reason"] == "session_persistence_failed:disk"
++
++
++_SHIM = """
++#define _GNU_SOURCE
++#include <dlfcn.h>
++#include <stdlib.h>
++#include <unistd.h>
++static void slow(void) { const char *ms = getenv("SLOW_FSYNC_MS"); if (ms) usleep(1000 * atoi(ms)); }
++int fsync(int fd) { static int (*real)(int); if (!real) real = dlsym(RTLD_NEXT, "fsync"); slow(); return real(fd); }
++int fdatasync(int fd) { static int (*real)(int); if (!real) real = dlsym(RTLD_NEXT, "fdatasync"); slow(); return real(fd); }
++"""
++
++_WRITERS = """
++import os, sys, threading, time
++from pathlib import Path
++from persistence.sqlite._holder import StoreHolder
++holder = StoreHolder(Path(sys.argv[1]))
++holder._write_sql("CREATE TABLE probe(writer INTEGER, n INTEGER, PRIMARY KEY(writer, n))")
++os.environ["SLOW_FSYNC_MS"] = "250"
++os.putenv("SLOW_FSYNC_MS", "250")
++failures = []
++def writer(w):
++    for n in range(4):
++        try:
++            holder._write_sql("INSERT INTO probe VALUES(?, ?)", (w, n), patience_s=1.5)
++        except Exception as exc:
++            failures.append(f"{w}/{n}: {exc}")
++started = time.monotonic()
++threads = [threading.Thread(target=writer, args=(w,)) for w in range(12)]
++[t.start() for t in threads]; [t.join() for t in threads]
++print("elapsed %.1f" % (time.monotonic() - started))
++print("failures", len(failures), failures[:3])
++print("rows", holder._read_one("SELECT count(*) FROM probe", ())[0])
++os.putenv("SLOW_FSYNC_MS", "0")
++holder.close()
++"""
++
++
++def test_writers_do_not_queue_behind_a_slow_fsync(tmp_path):
++    """12 writers, 250 ms per fsync, 1.5 s patience: with the fsync inside the mutex they wait 3 s each round."""
++    cc = shutil.which("cc") or shutil.which("gcc")
++    if cc is None:
++        assert not os.environ.get("HYPERHERMES_REQUIRE_CC"), "the check must have a C compiler"
++        pytest.skip("no C compiler for the fsync shim")
++    (tmp_path / "shim.c").write_text(_SHIM)
++    subprocess.run([cc, "-shared", "-fPIC", "-o", str(tmp_path / "shim.so"), str(tmp_path / "shim.c"), "-ldl"], check=True)
++    env = {**os.environ, "LD_PRELOAD": str(tmp_path / "shim.so"),
++           "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")])}
++    done = subprocess.run([sys.executable, "-c", textwrap.dedent(_WRITERS), str(tmp_path / "state.db")],
++                          env=env, capture_output=True, text=True, timeout=170)
++    assert done.returncode == 0, done.stderr[-2000:]
++    assert "failures 0 " in done.stdout, done.stdout
++    assert "rows 48" in done.stdout, done.stdout
++
++
++def _wal_store(tmp_path):
++    walsync = pytest.importorskip("persistence.sqlite._state.walsync")
++    from persistence.sqlite._holder import StoreHolder
++    if not walsync.supported():
++        pytest.skip("the build keeps SQLite's own fsync here")
++    return walsync, StoreHolder(tmp_path / "state.db")
++
++
++def _eventually(condition, timeout=10.0):
++    deadline = time.monotonic() + timeout
++    while not condition():
++        assert time.monotonic() < deadline
++        time.sleep(0.01)
++
++
++def test_commits_are_synced_soon_and_never_under_the_mutex(tmp_path, monkeypatch):
++    walsync, holder = _wal_store(tmp_path)
++    try:
++        monkeypatch.setattr(walsync, "DELAY_S", 0.1)
++        real, seen = walsync._fdatasync, []
++
++        def sync(fd):
++            seen.append(threading.current_thread().name)
++            real(fd)
++
++        monkeypatch.setattr(walsync, "_fdatasync", sync)
++        assert holder._conn.execute("PRAGMA synchronous").fetchone()[0] == 1
++        holder._write_sql("CREATE TABLE probe(n INTEGER)")
++        for n in range(20):
++            holder._write_sql("INSERT INTO probe VALUES(?)", (n,))
++        _eventually(lambda: seen)
++        assert set(seen) == {"state-db-wal-sync"} and len(seen) < 10
++        time.sleep(0.3)
++        before = len(seen)
++
++        def broken(fd):
++            seen.append("broken")
++            raise OSError(5, "Input/output error")
++
++        monkeypatch.setattr(walsync, "_fdatasync", broken)
++        holder._write_sql("INSERT INTO probe VALUES(20)")  # committed: a later sync error is no failed write
++        _eventually(lambda: len(seen) > before)
++        monkeypatch.setattr(walsync, "_fdatasync", sync)
++        before = len(seen)
++        _eventually(lambda: "state-db-wal-sync" in seen[before:])  # a failed sync is tried again
++
++        # No thread to be had once: the next commit starts one.
++        syncer = walsync.WalSyncer(tmp_path / "state.db")
++        start = threading.Thread.start
++        monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no thread")))
++        syncer.committed()
++        monkeypatch.setattr(threading.Thread, "start", start)
++        before = len(seen)
++        syncer.committed()
++        _eventually(lambda: len(seen) > before)
++        syncer.stop()
++        holder._write_sql("INSERT INTO probe VALUES(21)")
++        before = len(seen)
++        holder.close()  # syncs what is left
++        assert len(seen) > before
++    finally:
++        holder.close()
++
++
++def test_background_checkpoints_copy_the_wal_and_survive_a_reopen(tmp_path, monkeypatch):
++    import sqlite3
++    _walsync, holder = _wal_store(tmp_path)
++    wal = tmp_path / "state.db-wal"
++
++    def fill(rows):
++        for n in range(rows):
++            holder._write_sql("INSERT INTO probe VALUES(?, ?)", (n, "x" * 4000))
++
++    def copied():
++        """Every frame is in the main file: a reader of the main file alone sees the rows."""
++        probe = sqlite3.connect(f"file:{tmp_path / 'state.db'}?mode=ro&immutable=1", uri=True)
++        try:
++            return probe.execute("SELECT count(*) FROM probe").fetchone()[0]
++        except sqlite3.Error:
++            return 0
++        finally:
++            probe.close()
++
++    try:
++        holder._write_sql("CREATE TABLE probe(n INTEGER, t TEXT)")
++        fill(holder._CHECKPOINT_EVERY_N_WRITES * 2)
++        _eventually(lambda: not (holder._checkpoint_thread and holder._checkpoint_thread.is_alive()))
++        assert copied() > 0, "the background checkpoint copied nothing"
++        # Past the limit the WAL is finished under the mutex and reused instead of growing for ever.
++        monkeypatch.setattr(type(holder), "_WAL_FINISH_BYTES", 64 * 1024)
++        sizes = []
++        for _round in range(12):
++            fill(holder._CHECKPOINT_EVERY_N_WRITES)
++            _eventually(lambda: not (holder._checkpoint_thread and holder._checkpoint_thread.is_alive()))
++            sizes.append(wal.stat().st_size)
++        assert sizes[-1] == sizes[2], f"the WAL is never reused: {sizes}"
++        holder.close()
++        before = copied()
++        fill(holder._CHECKPOINT_EVERY_N_WRITES * 2)  # a late writer reopens it (#94736)
++        assert copied() > before, "a reopened store no longer checkpoints"
++    finally:
++        holder.close()
+diff --git a/tests/agent/test_tool_call_incremental_persistence.py b/tests/agent/test_tool_call_incremental_persistence.py
+index e0d7a178..b9d44533 100644
+--- a/tests/agent/test_tool_call_incremental_persistence.py
++++ b/tests/agent/test_tool_call_incremental_persistence.py
+@@ -256,7 +256,8 @@ def test_registry_dispatch_requires_a_durable_attempt(tmp_path, monkeypatch, cap
+                 return written
+             if marker == "parallel_entered_first":
+                 _wait_for(lambda: len(observed) == 2)
+-            raise sqlite3.OperationalError("database is locked")
++            # hyperhermes: a busy store is waited out (test_storage_contention.py); a full disk still ends the turn.
++            raise sqlite3.OperationalError("database or disk is full")
+ 
+         monkeypatch.setattr(type(db.messages), "record_tool_attempt", reject)
+     create = agent.client.chat.completions.create
+@@ -293,11 +294,9 @@ def test_registry_dispatch_requires_a_durable_attempt(tmp_path, monkeypatch, cap
+         # rows ran call_1 first and must not suggest resending.
+         ran = marker in ("locked", "parallel_entered_first")
+         assert ("before repeating" in reply["error"]) == ran
+-        assert ("send your message again" in reply["error"]) == (marker == "refused")
+-        assert ("send it again" in reply["error"]) == (marker == "parallel_locked_first")
++        assert "send your message again" in reply["error"]  # the full-disk text: after freeing space
+         if marker != "refused":
+-            assert reply["failure_reason"] == "session_persistence_failed:locked"
+-            assert "busy" in reply["error"]
++            assert reply["failure_reason"] == "session_persistence_failed:disk"
+ 
+ 
+ def test_interim_assistant_is_durable_before_ui_projection_on_abnormal_exit(tmp_path):
+diff --git a/tests/agent/test_turn_facade_lease.py b/tests/agent/test_turn_facade_lease.py
+index 7c9bbc01..219a267f 100644
+--- a/tests/agent/test_turn_facade_lease.py
++++ b/tests/agent/test_turn_facade_lease.py
+@@ -256,9 +256,9 @@ class _MovingClock:
+ 
+ def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkeypatch):
+     """Real store handle + a real second-connection write lock. The local deadline never runs past the
+-    row's committed expiry (a renewal that waited for the lock), and a renewal blocked near expiry
+-    gives up and stops the turn BEFORE the row becomes reclaimable, never after a successor could
+-    take it. Control: the lock clearing lets the delayed renewal succeed with no interrupt."""
++    row's committed expiry (a renewal that waited for the lock). hyperhermes: a renewal blocked past
++    expiry keeps the turn; the store's own holder check fences its writes meanwhile. Once the lock
++    clears, a row still ours is renewed and a row a successor took interrupts the turn."""
+     from agent import turn_facade_lease
+     from persistence.sqlite.authority import coordination as sqlite_coordination
+     from persistence_assembly import open_persistence, profile_scope
+@@ -317,19 +317,25 @@ def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkey
+     assert row_expiry() > admitted_expiry, "the delayed renewal must have renewed the row"
+     assert lease._authority_deadline <= row_expiry()
+ 
+-    # Near expiry with the lock held throughout: the renewal must give up and interrupt while the
+-    # row is still unexpired, so no successor can reclaim it under a running turn.
+-    clock.set(lease._authority_deadline - 3.0)
++    # Past expiry with the lock held throughout: a missed tick, the turn goes on.
++    monkeypatch.setattr(turn_facade_lease, "_REFRESH_WRITE_PATIENCE_S", 0.3)
++    clock.set(lease._authority_deadline + 5.0)
+     blocker = write_lock()
+     try:
+-        assert lease.refresh_tick() is False
++        assert lease.refresh_tick() is None
+     finally:
+         blocker.rollback()
+         blocker.close()
+-    assert [msg for _, msg in events] == [
+-        "Session turn lease could not be refreshed; stopping to protect the transcript."
+-    ]
+-    assert events[0][0] < row_expiry()
++    assert events == []
++    # The lock is free and nobody took the row: renewed.
++    assert lease.refresh_tick() is None
++    assert events == [] and row_expiry() > clock.time()
++
++    # A successor reclaimed the expired row meanwhile: its lease wins, this turn stops.
++    clock.set(row_expiry() + 5.0)
++    assert coordination.try_acquire_turn_lease(session_id="s1", holder="successor")
++    assert lease.refresh_tick() is False
++    assert [msg for _, msg in events] == ["Session turn lease lost; stopping to protect the transcript."]
+     handle.close()
+ 
+ 
+diff --git a/tests/persistence_sqlite/core/test_database_pragmas.py b/tests/persistence_sqlite/core/test_database_pragmas.py
+index 2ae6e63b..7bed5d36 100644
+--- a/tests/persistence_sqlite/core/test_database_pragmas.py
++++ b/tests/persistence_sqlite/core/test_database_pragmas.py
+@@ -262,7 +262,8 @@ class TestPerformancePragmasEndToEnd:
+         db_path = home / "state.db"
+         db = StoreHolder(db_path=db_path)
+         try:
+-            assert self._read(db._conn) == defaults
++            # hyperhermes: only the writer's page cache is larger (its misses are disk reads under the mutex).
++            assert self._read(db._conn) == {**defaults, "cache_size": -StoreHolder._WRITER_CACHE_KIB}
+             rconn = db._get_read_conn()
+             if rconn is not None:
+                 assert self._read(rconn) == defaults
+diff --git a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
+index 1f11d476..16439517 100644
+--- a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
++++ b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
+@@ -205,15 +205,16 @@ class TestCheckpointFrequency:
+     """Checkpoint triggers every N writes."""
+ 
+     def test_checkpoint_triggers_at_interval(self, db):
+-        """_try_wal_checkpoint is called every _CHECKPOINT_EVERY_N_WRITES writes."""
++        """A checkpoint starts every _CHECKPOINT_EVERY_N_WRITES writes; hyperhermes: on a thread of its own."""
+         call_count = [0]
+-        original = db._try_wal_checkpoint
++        name = "_start_background_checkpoint" if db._background_checkpoints else "_try_wal_checkpoint"
++        original = getattr(db, name)
+ 
+         def counting_checkpoint():
+             call_count[0] += 1
+             original()
+ 
+-        db._try_wal_checkpoint = counting_checkpoint
++        setattr(db, name, counting_checkpoint)
+ 
+         # Write exactly _CHECKPOINT_EVERY_N_WRITES sessions to trigger one checkpoint
+         n = db._CHECKPOINT_EVERY_N_WRITES
+diff --git a/tests/tools/test_busy_store_restart.py b/tests/tools/test_busy_store_restart.py
+new file mode 100644
+index 00000000..11b32d45
+--- /dev/null
++++ b/tests/tools/test_busy_store_restart.py
+@@ -0,0 +1,239 @@
++"""hyperhermes: the store is busy while a restart, or a stop, hits a subagent its parent continued by hand.
++
++Together: hermes-continued-subagent-auto-resume.patch and hermes-store-contention.patch."""
++import json
++import sqlite3
++import threading
++import time
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_continued_subagent_restart import _continued
++from tests.tools.test_delegate_auto_resume import _enable, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.tools.test_subagent_restart_durability import _foreign_owner, _restart, _StoppedByRestarts
++
++
++@pytest.fixture(autouse=True)
++def _short_patience(monkeypatch):
++    from agent import storage_wait
++    from persistence.sqlite.authority import coordination
++    monkeypatch.setattr(coordination, "LEDGER_PATIENCE_S", 0.3)
++    monkeypatch.setattr(storage_wait, "PAUSES_S", (0.1, 0.2))
++
++
++class _Busy:
++    """Another process holds the store's write lock until ``free()``."""
++
++    def __init__(self):
++        from persistence_assembly import profile_scope, store_location
++        self.held, self.done = threading.Event(), threading.Event()
++        path = store_location(profile_scope())
++
++        def hold():
++            conn = sqlite3.connect(path, isolation_level=None, timeout=20)  # health: allow HX015 -- test locks a temp-home store
++            conn.execute("BEGIN IMMEDIATE")
++            self.held.set()
++            self.done.wait(60)
++            conn.execute("ROLLBACK")
++            conn.close()
++        self.thread = threading.Thread(target=hold, daemon=True)
++        self.thread.start()
++        assert self.held.wait(20)
++
++    def free(self):
++        self.done.set()
++        self.thread.join(20)
++
++
++def _eventually(condition, timeout=20):
++    deadline = time.monotonic() + timeout
++    while not condition():
++        assert time.monotonic() < deadline
++        time.sleep(0.05)
++
++
++def _process_died(parent, sid):
++    """The rows as a dead process left them; then the next process's boot recovery."""
++    from agent.subagents.background import recover_abandoned_delegations
++    from persistence_assembly import profile_scope, store_location
++    dead = 2 ** 22 + 7
++    conn = sqlite3.connect(store_location(profile_scope()), timeout=20)  # health: allow HX015 -- test edits a temp-home store
++    with conn:
++        conn.execute("UPDATE resumable_subagents SET owner_pid=?, record_json=json_set(record_json, '$.owner_pid', ?) "
++                     "WHERE subagent_id=?", (dead, dead, sid))
++        conn.execute("UPDATE async_delegations SET owner_pid=? WHERE state='running'", (dead,))
++    conn.close()
++    recover_abandoned_delegations()
++
++
++@pytest.mark.parametrize("answers", ["before_exit", "after_exit"])
++def test_a_restart_during_a_busy_store_resumes_the_continued_child(tmp_path, monkeypatch, answers):
++    """The store answers while the old process still ends, or the child's stop record is lost to it although its
++    unit's result was saved."""
++    from agent.subagents import background, resumable
++    from agent.subagents.auto_resume import tick
++
++    _enable()
++    held = threading.Event()
++    monkeypatch.setattr(background, "_completions_held_for_next_process", held)
++    model, parent, dispatched = _StoppedByRestarts(finish=3), _parent(), []
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        if answers == "after_exit":
++            write = resumable._write
++            monkeypatch.setattr(resumable, "_write", lambda *a, **kw: (
++                None if kw.get("wait") == "a subagent's stop record" else write(*a, **kw)))
++            held.set()  # a shutdown under way
++            _restart(model, parent)
++            _settled(unit)
++            monkeypatch.setattr(resumable, "_write", write)
++        else:
++            busy = _Busy()
++            try:
++                _restart(model, parent)
++                time.sleep(1.5)
++            finally:
++                busy.free()
++        if answers == "after_exit":
++            assert _db_rows(parent)[sid][0] == "running", "the test must leave an unfinished row"
++            assert background.get_durable_delegation(unit)["state"] != "running", "and a settled unit"
++            held.clear()
++            _process_died(parent, sid)
++        else:
++            _settled(unit)
++            _foreign_owner(parent)
++        assert _db_rows(parent)[sid][2]["auto_promised"], _db_rows(parent)[sid][2]
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid], _db_rows(parent)[sid][2].get("auto_note")
++        assert _settled(dispatched[-1])["results"][0]["status"] == "completed"
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [] and len(dispatched) == 1
++    assert len(model.turns) == 3, "a run was started twice"
++
++
++@pytest.mark.parametrize("then", ["restart", "crash"])
++def test_a_stop_during_a_busy_store_is_not_undone_by_a_restart(tmp_path, monkeypatch, then):
++    """The store is busy when the parent stops the child; it answers, and only then the process goes."""
++    from agent.subagents import background
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++
++    _enable()
++    held = threading.Event()
++    monkeypatch.setattr(background, "_completions_held_for_next_process", held)
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        busy = _Busy()
++        try:
++            started = time.monotonic()
++            out = json.loads(delegate_task(action="stop", subagent_id=sid, parent_agent=parent))
++            assert time.monotonic() - started < 5, "the stop waited for the store"
++            assert "error" not in out, out
++            if then == "restart":  # the run unwinds inside the shutdown, whose records wait for nothing
++                held.set()
++                model.release.set()
++                _eventually(lambda: background._records.get(unit, {}).get("status") not in background._ACTIVE_STATES)
++        finally:
++            busy.free()
++        _eventually(lambda: _db_rows(parent)[sid][2].get("stop_requested"), timeout=5)
++        held.clear()
++        _process_died(parent, sid)
++        model.release.set()
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped" and not record["auto_promised"], (state, record)
++
++
++def test_a_claimed_child_never_gets_the_promise_of_the_run_before(tmp_path):
++    """The parent took the child over (row ``claimed``) and the process died before that run started."""
++    from agent.subagents import resumable
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++    from tests.tools.test_delegate_auto_resume import _repo
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid = out["subagent_ids"][0]
++        _restart(model, parent)
++        _settled(out["delegation_id"])
++        assert _db_rows(parent)[sid][2]["auto_promised"]
++        assert resumable.claim(parent, sid)[1] is None
++        assert _db_rows(parent)[sid][0] == "claimed"
++        _process_died(parent, sid)
++        assert not _db_rows(parent)[sid][2]["auto_promised"]
++        assert tick(_scheduler(parent, []), capacity=3) == []
++
++
++def test_a_promise_with_a_time_keeps_it():
++    from agent.subagents import background
++    result = {"results": [{"subagent_id": "sa", "auto_resume": {"at": 5e9, "attempt": 1}}]}
++    ledger = SimpleNamespace(get_delegation=lambda delegation_id: SimpleNamespace(state="error", result=result))
++    document = {"resume_mode": "AUTO_ON_BOOT", "next_attempt_at": None}
++    recovered = {"sa": ({"state": "running", "unit_id": "u"}, (document, {"state": "resumable"}))}
++    assert background._promised_by_settled_units(ledger, recovered) == {"sa"}
++    assert document == {"resume_mode": "AUTO_AT", "next_attempt_at": 5e9}
++
++
++class _Row:
++    """One running row behind ``note_stop``; its first ``refuse`` guarded writes find it moved."""
++
++    def __init__(self, monkeypatch, refuse=0, run=1.0, db="store"):
++        import os
++
++        from agent.subagents import resumable
++        self.saved, self.asked, self.refuse = [], 0, refuse
++        stored = SimpleNamespace(state=SimpleNamespace(value="running"), owner_pid=os.getpid(), pinned=False,
++                                 expires_at=None, stop_cause=None, document={"run_started_at": run})
++
++        def upsert(_ledger, _sid, record, **_columns):
++            self.asked += 1
++            if self.asked > self.refuse:
++                self.saved.append(record)
++            return self.asked > self.refuse
++        monkeypatch.setattr(resumable, "_as_record", lambda got: dict(got.document))
++        monkeypatch.setattr(resumable, "_upsert", upsert)
++        monkeypatch.setattr(resumable, "_write", lambda _db, fn, **kw: fn(
++            SimpleNamespace(get_subagent=lambda subagent_id: stored)))
++        self.child = SimpleNamespace(_subagent_id="sa", _delegate_durable={
++            "db": db, "lock": threading.RLock(), "run_started_at": 1.0})
++
++    def stop(self):
++        from agent.subagents.resumable import note_stop
++        note_stop(self.child)
++
++
++def test_a_stop_note_is_tried_until_it_is_on_the_row(monkeypatch):
++    row = _Row(monkeypatch, refuse=8)  # every try of the first attempt
++    row.stop()
++    _eventually(lambda: row.saved)
++    assert row.saved == [{"run_started_at": 1.0, "stop_requested": True}]
++
++
++def test_a_stop_note_never_marks_a_later_run_or_a_missing_store(monkeypatch):
++    later = _Row(monkeypatch, run=2.0)
++    later.stop()
++    assert later.asked == 0
++    none = _Row(monkeypatch, db=None)
++    none.stop()
++    assert none.asked == 0
++
++
++def test_a_stop_note_without_a_thread_is_written_by_the_caller(monkeypatch):
++    row = _Row(monkeypatch)
++
++    def refuse(_thread):
++        raise RuntimeError("can't start new thread")
++    with monkeypatch.context() as m:
++        m.setattr(threading.Thread, "start", refuse)
++        row.stop()
++    assert len(row.saved) == 1
