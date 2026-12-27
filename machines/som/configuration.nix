@@ -121,7 +121,7 @@
   boot.loader.systemd-boot.configurationLimit = 20;
 
   # The ARC had grown to ~19 GiB of the 64 GiB, more than any slot.
-  hyper.zfsArcMax = 8 * 1024 * 1024 * 1024;
+  hyper.zfsArcMax = 14 * 1024 * 1024 * 1024;
 
   # Room the kernel reclaims from last; see slots.asof.memoryLow in
   # ./container-slots.nix. MemoryLow= protects only as far as every

@@ -511,6 +511,12 @@ in
             # toolset by default wherever the plugin is installed.
             agent.disabled_toolsets = lib.subtractLists cfg.extraToolsets (disabledToolsets ++ [ "camofox" ]);
             checkpoints.enabled = false;
+            # state.db is in WAL mode. SQLite's default (FULL) waits for the disk
+            # on every commit while holding hermes' one writer lock; on som's
+            # busy pool that ended turns and subagents ("session storage was
+            # busy"). NORMAL waits at checkpoints only: a power cut can lose
+            # the last commits, never the database's integrity.
+            database.synchronous = "NORMAL";
             # hermes 1.0 refuses merges, releases, GitHub API writes and
             # pushes to main/master in turns nobody watches (cron, -q runs a
             # Hermes turn launched, webhook/api_server, Kanban/process/
