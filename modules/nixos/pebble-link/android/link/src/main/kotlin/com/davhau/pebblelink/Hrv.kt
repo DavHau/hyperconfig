@@ -22,6 +22,14 @@ object Hrv {
     const val RECORD_SIZE = 64
     private const val HEADER_SIZE = 20
 
+    /** Raw PPG samples of a capture. */
+    const val RAW_TAG = 0x485257u
+    const val RAW_RECORD_SIZE = 256
+    private const val RAW_HEADER_SIZE = 32
+
+    /** Beat times count 1/64 of a 100 Hz sample. */
+    private const val TIME_HZ = 6400
+
     const val FLAG_DISCONTINUITY = 1
     const val FLAG_REQUESTED = 2
     const val FLAG_LAST = 4
@@ -40,6 +48,11 @@ object Hrv {
         val c2: Double = 0.17,
         val quartileBeats: Int = 91,
         val medianBeats: Int = 11,
+        /** A beat has to look this much like the wearer's average pulse, in percent. Set against ECG, see the README. */
+        val minQuality: Int = 90,
+        /** Intervals may add up to this much more than the time they took, and the beats' number times their median. */
+        val maxSumRatio: Double = 1.05,
+        val maxCountRatio: Double = 1.15,
         /** Fewer beats without a gap give no thresholds to judge them by. */
         val minSegmentBeats: Int = 20,
         /**
@@ -65,33 +78,67 @@ object Hrv {
         val rangeSd: Double = 1.0,
     )
 
-    /** rrMs 0 marks a gap; confidence is its cause then. */
-    class Interval(val rrMs: Int, val confidence: Int, val arrivalMs: Long)
+    /**
+     * [timeMs]: when the beat at its end was, on the sensor's clock; null in the first record version, which
+     * only knows the arrival. rrMs 0 marks a gap there, and confidence is its cause then.
+     */
+    class Interval(val rrMs: Int, val confidence: Int, val arrivalMs: Long, val timeMs: Long? = null, val disturbed: Boolean = false)
+
+    /** A beat as the watch found it. [time] counts [TIME_HZ] since the sensor started; [gap] is why no interval ends here, or 0. */
+    class RawBeat(val time: Long, val quality: Int, val gap: Int, val disturbed: Boolean) {
+        val ms get() = (time * 1000 + TIME_HZ / 2) / TIME_HZ
+    }
 
     class Record(
-        val flags: Int, val seq: Int, val windowUtc: Long, val offsetMs: Long, val frame: Long,
-        val motionMg: Int, val sleep: Int, val end: Int, val intervals: List<Interval>,
+        val version: Int, val flags: Int, val seq: Int, val windowUtc: Long, val offsetMs: Long, /** Sensor clock at the start. */ val clock: Long,
+        val motionMg: Int, val sleep: Int, val end: Int, /** Version 1. */ val intervals: List<Interval>, /** Version 2. */ val beats: List<RawBeat>,
     ) {
         val requested get() = flags and FLAG_REQUESTED != 0
         val last get() = flags and FLAG_LAST != 0
+        val count get() = beats.size + intervals.count { it.rrMs > 0 }
     }
 
     /** Null for a layout this version does not know. */
     fun parse(bytes: ByteArray): Record? {
-        if (bytes.size != RECORD_SIZE || bytes[0].toInt() != 1) return null
+        if (bytes.size != RECORD_SIZE || bytes[0].toInt() !in 1..2) return null
         val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val u8 = { at: Int -> b.get(at).toInt() and 0xff }
         val u16 = { at: Int -> b.getShort(at).toInt() and 0xffff }
         val u32 = { at: Int -> b.getInt(at).toLong() and 0xffffffffL }
         val count = u8(19)
         if (HEADER_SIZE + 4 * count > RECORD_SIZE) return null
+        val version = u8(0)
         val offset = u32(8)
+        val clock = u32(12)
+        val entries = List(count) { HEADER_SIZE + 4 * it }
+        var time = clock
         return Record(
-            flags = u8(1), seq = u16(2), windowUtc = u32(4), offsetMs = offset, frame = u32(12),
+            version, flags = u8(1), seq = u16(2), windowUtc = u32(4), offsetMs = offset, clock = clock,
             motionMg = u16(16), sleep = u8(18) and 0xf, end = u8(18) shr 4,
-            intervals = List(count) {
-                val at = HEADER_SIZE + 4 * it
-                Interval(u16(at), u8(at + 2), offset + 100L * u8(at + 3))
+            intervals = if (version != 1) emptyList() else entries.map { Interval(u16(it), u8(it + 2), offset + 100L * u8(it + 3)) },
+            beats = if (version != 2) emptyList() else entries.map {
+                time += u16(it)
+                RawBeat(time, u8(it + 2), u8(it + 3) and 3, u8(it + 3) and 4 != 0)
+            },
+        )
+    }
+
+    /** Consecutive samples of a capture: [samples] by channel, as the sensor gave them, darkness being 0. */
+    class RawRecord(val seq: Int, val windowUtc: Long, val number: Long, val motionMg: Int, val settings: List<Long>, val samples: List<IntArray>)
+
+    fun parseRaw(bytes: ByteArray): RawRecord? {
+        if (bytes.size != RAW_RECORD_SIZE || bytes[0].toInt() != 1) return null
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val channels = b.get(12).toInt() and 0xff
+        val steps = b.get(13).toInt() and 0xff
+        if (channels !in 1..2 || RAW_HEADER_SIZE + 2 * channels * steps > RAW_RECORD_SIZE) return null
+        return RawRecord(
+            seq = b.getShort(2).toInt() and 0xffff, windowUtc = b.getInt(4).toLong() and 0xffffffffL, number = b.getInt(8).toLong() and 0xffffffffL,
+            motionMg = b.getShort(14).toInt() and 0xffff,
+            settings = List(channels) { b.getInt(16 + 4 * it).toLong() and 0xffffffffL },
+            samples = List(channels) { c ->
+                var value = b.getInt(24 + 4 * c)
+                IntArray(steps + 1) { if (it > 0) value += b.getShort(RAW_HEADER_SIZE + 2 * ((it - 1) * channels + c)); value }
             },
         )
     }
@@ -102,19 +149,71 @@ object Hrv {
     /** Every interval of one watch window, artifacts marked. */
     fun beats(records: List<Record>, p: Params): List<Beat> = segments(records, p).flatMap { s ->
         val rejected = rejected(s.map { it.rrMs }, p)
-        val times = times(s)
-        s.mapIndexed { i, x -> Beat(x.rrMs, times[i], (x.arrivalMs - times[i]).toInt(), x.confidence, !rejected[i], i > 0) }
+        val times = if (s[0].timeMs != null) LongArray(s.size) { s[it].timeMs!! } else times(s)
+        s.mapIndexed { i, x ->
+            // The first version's confidence is the library's own, of unknown meaning
+            val good = x.timeMs == null || x.confidence >= p.minQuality && !x.disturbed
+            Beat(x.rrMs, times[i], (x.arrivalMs - times[i]).toInt(), x.confidence, !rejected[i] && good, i > 0)
+        }
     }
 
     /** Runs of intervals with nothing missing in between. */
     fun segments(records: List<Record>, p: Params): List<List<Interval>> {
+        val sorted = records.sortedBy { it.seq }
+        return if (sorted.any { it.version == 1 }) arrived(sorted, p) else timed(sorted)
+    }
+
+    /** The beats carry their time, so an interval is a difference and intervals add up to the time that passed. */
+    private fun timed(records: List<Record>): List<List<Interval>> {
+        // Runs of one sensor clock: records arrive late by a varying amount, the most punctual one ties it to the window
+        val clocks = mutableListOf<MutableList<Record>>()
+        for (r in records) {
+            if (r.beats.isEmpty()) continue
+            val last = clocks.lastOrNull()?.last()
+            // The record that told of a restart can be missing; then the time since the window's start jumps
+            val jumps = last != null && r.seq != last.seq + 1 && abs((r.offsetMs - r.beats[0].ms) - (last.offsetMs - last.beats[0].ms)) > CLOCK_JITTER_MS
+            if (last == null || jumps || r.beats[0].gap == GAP_RESTART || r.clock < last.clock) clocks += mutableListOf<Record>()
+            clocks.last() += r
+        }
+        val out = mutableListOf<MutableList<Interval>>()
+        var seq = -1
+        for (clock in clocks) {
+            val start = clock.minOf { it.offsetMs - it.beats[0].ms }
+            var before: RawBeat? = null
+            val all = clock.flatMap { it.beats }
+            // Noticed after the beat before the marked one, but the next beat can take its time
+            val losses = all.indices.filter { all[it].gap == GAP_LOST }.map { all[max(0, it - 1)].ms - LOST_LATE_MS until all[it].ms }
+            for (r in clock) {
+                if (r.seq != seq + 1 || r.flags and FLAG_DISCONTINUITY != 0) before = null
+                seq = r.seq
+                for (x in r.beats) {
+                    val a = before.takeIf { x.gap == 0 }
+                    before = x
+                    if (a == null) { out += mutableListOf<Interval>(); continue }
+                    out.last() += Interval((x.ms - a.ms).toInt(), min(a.quality, x.quality), r.offsetMs + x.ms - r.beats[0].ms, start + x.ms, a.disturbed || x.disturbed || losses.any { x.ms in it })
+                }
+            }
+        }
+        return out.filter { it.isNotEmpty() }
+    }
+
+    private const val GAP_RESTART = 1
+    private const val GAP_LOST = 2
+
+    /** The watch notices lost samples up to 20 s later. (If the record that says so is lost as well, only the artifact rules are left.) */
+    private const val LOST_LATE_MS = 21_000
+
+    /** Records arrive late by a varying amount, but less than this. */
+    private const val CLOCK_JITTER_MS = 5000
+
+    private fun arrived(records: List<Record>, p: Params): List<List<Interval>> {
         val out = mutableListOf<MutableList<Interval>>(mutableListOf())
         fun split() { if (out.last().isNotEmpty()) out += mutableListOf<Interval>() }
         var seq = -1
         var sum = 0L
         // How late the last beats came, compared with the sum of the intervals
         val lags = ArrayDeque<Long>()
-        for (r in records.sortedBy { it.seq }) {
+        for (r in records) {
             if (r.seq != seq + 1 || r.flags and FLAG_DISCONTINUITY != 0) split()
             seq = r.seq
             for (x in r.intervals) {
@@ -145,6 +244,23 @@ object Hrv {
         return LongArray(s.size) { i ->
             sums[i] + (max(0, i - 10)..min(s.size - 1, i + 10)).minOf { s[it].arrivalMs - sums[it] }
         }
+    }
+
+    /**
+     * Whatever finds the beats: between two beats passes exactly their interval. A source that reports by the
+     * clock instead has too many values for the time, which no artifact rule notices. Null if it fits.
+     */
+    fun misfit(b: List<Beat>, p: Params): String? {
+        if (b.size < p.minSegmentBeats) return null
+        // Two seconds for the jitter of arrival times
+        val elapsed = (b.last().timeMs - b.first().timeMs + b.first().rrMs) / 1000.0 + 2
+        val sum = b.sumOf { min(it.rrMs, p.maxRrMs) } / 1000.0
+        if (sum > p.maxSumRatio * elapsed) return "intervals of ${sum.toInt()} s in ${elapsed.toInt()} s: not one per beat"
+        val median = b.map { it.rrMs }.sorted()[b.size / 2] / 1000.0
+        if (b.size * median > p.maxCountRatio * elapsed) {
+            return "${(b.size * 60 / elapsed).toInt()} results a minute at ${(60 / median).toInt()} bpm: not one per beat"
+        }
+        return null
     }
 
     enum class Kind { ECTOPIC, MISSED, EXTRA, LONG_SHORT }
@@ -271,7 +387,8 @@ object Hrv {
         val meanRrMs: Double?,
         val rmssd: Double?,
         val irregular: Boolean,
-        val valid: Boolean,
+        /** Why the window does not count; null if it does. */
+        val reason: String?,
         val medianConfidence: Int?,
         val minConfidence: Int?,
         val maxMotionMg: Int,
@@ -279,6 +396,7 @@ object Hrv {
         val medianLateMs: Int,
     ) {
         val end get() = start + seconds
+        val valid get() = reason == null
     }
 
     /** Cuts one watch window, which can be a whole night, into analysis windows. */
@@ -300,6 +418,12 @@ object Hrv {
                 val irregular = rmssd != null && mean != null && rmssd / mean > p.irregularRmssdRatio &&
                     turning(b) in p.irregularMinTurning..p.irregularMaxTurning
                 val confidence = b.map { it.confidence }.sorted()
+                val reason = misfit(b, p) ?: when {
+                    first.version == 1 -> "old firmware: its intervals are not beats"
+                    covered < p.minCoveredSeconds -> "good intervals cover ${covered.toInt()} of ${p.windowSeconds} s"
+                    rmssd == null -> "no neighbouring good intervals"
+                    else -> null
+                }
                 Window(
                     start = first.windowUtc + startMs / 1000,
                     seconds = p.windowSeconds,
@@ -311,7 +435,7 @@ object Hrv {
                     meanRrMs = mean,
                     rmssd = rmssd,
                     irregular = irregular,
-                    valid = rmssd != null && covered >= p.minCoveredSeconds,
+                    reason = reason,
                     medianConfidence = confidence.getOrNull(confidence.size / 2),
                     minConfidence = confidence.firstOrNull(),
                     maxMotionMg = records.filter { it.offsetMs in startMs - 15_000 until startMs + lengthMs }.maxOfOrNull { it.motionMg } ?: 0,

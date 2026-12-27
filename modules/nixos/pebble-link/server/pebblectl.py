@@ -316,19 +316,36 @@ def hrv_schedule(a):
     return s
 
 
+# Ends of a window that never began: no samples will follow
+HRV_REFUSALS = "battery or charger", "too much unsent data", "heart rate monitoring off", "tracking stopped"
+
+
 def hrv_measure(a):
     """One window now. With --wait: until its last record is on the phone."""
-    sent = call("hrv.measure", minutes=a.minutes)
+    if a.raw and a.minutes > 10:
+        sys.exit("samples are recorded for at most 10 minutes")
+    sent = call("hrv.measure", minutes=a.minutes, raw=a.raw)
     if not a.wait or not a.minutes:
         return sent
     say(f"measuring for {a.minutes} min and 20 s of warm-up: watch on, arm still")
-    end = time.monotonic() + a.minutes * 60 + 20 + 180
+    end = time.monotonic() + a.minutes * 60 + 20 + (600 if a.raw else 180)
+    seconds, polls, last = 0, 0, None
     while time.monotonic() < end:
         # The window carries the watch's clock, which may be a little off
         for m in call("hrv.show", start=sent["requested"] - 60)["measurements"]:
-            if m["requested"] and m["start"] >= sent["requested"] - 5 and m["ended"] != "running":
+            if not (m["requested"] and m["start"] >= sent["requested"] - 5 and m["ended"] != "running"):
+                continue
+            if not a.raw:
                 return m
+            # The samples follow in their own time: all there, none to come, or a minute without any more
+            last = {**m, "rawComplete": m["rawSeconds"] >= a.minutes * 60 + 15}
+            polls = polls + 1 if m["rawSeconds"] == seconds else 0
+            seconds = m["rawSeconds"]
+            if last["rawComplete"] or polls >= 6 or (m["ended"] in HRV_REFUSALS and not m["beats"]):
+                return last
         time.sleep(10)
+    if last:
+        return last
     sys.exit("no result: is the watch worn, connected and not charging? `pebblectl hrv show` has what arrived")
 
 
@@ -395,12 +412,13 @@ def main():
             arg("--min-battery", type=number(0, 100), default=20, metavar="PERCENT"),
             arg("--asleep", action="store_true", help="only while the watch thinks its wearer sleeps; it notices about an hour late"))
     hrv_cmd("measure", "one window now; 0 stops it", hrv_measure, arg("minutes", type=number(0, 60)),
+            arg("--raw", action="store_true", help="record the sensor's samples too, at most 10 minutes"),
             arg("--wait", action="store_true", help="until the result is there"))
     hrv_cmd("show", "windows with quality and RMSSD, nights, trend", lambda a: call("hrv.show", start=when(a.start), end=when(a.end)),
             arg("--start", default="24h", help="epoch, ISO time, or 12h / 7d ago"), arg("--end", default="0h"))
-    hrv_cmd("export", "every beat interval as recorded, JSON lines",
-            lambda a: fetch(call("hrv.export", timeout=300, start=when(a.start), end=when(a.end)), a.output),
-            arg("output"), arg("--start", default="7d"), arg("--end", default="0h"))
+    hrv_cmd("export", "every beat as recorded, or with --raw the sensor's samples, JSON lines",
+            lambda a: fetch(call("hrv.export", timeout=300, start=when(a.start), end=when(a.end), raw=a.raw), a.output),
+            arg("output"), arg("--raw", action="store_true", help="the samples of `hrv measure --raw`"), arg("--start", default="7d"), arg("--end", default="0h"))
     hrv_cmd("rules", "how the phone computes: show, or set name=value ... (default resets); applies to all stored nights",
             lambda a: call("hrv.rules", timeout=600, values=pairs(a.values)), arg("values", nargs="*", metavar="name=value"))
     cmd("health-connect", "export into the phone's Health Connect: show, on, off, resend everything",

@@ -8,6 +8,7 @@ Bluetooth pairing, bonding, GATT, PPoG and the radio. Everything above the byte 
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 import shutil
@@ -293,7 +294,8 @@ def test(e):
         text = until("link service", 60, lambda: (t := e.shell(f"dumpsys activity service {SERVICE}")) and "key: " in t and t)
         key = re.search(r"key: ([0-9a-f]{64})", text)[1]
         until("pending key", 60, lambda: key in e.ctl("devices")["pending"])
-        assert "403" not in text.replace(key, "")  # the key itself may contain it
+        # Only the state: key and nonce are random and may contain it
+        assert "403" not in re.search(r"state: (.*)", text)[1]
         e.ctl("approve", key, "--name", "e2e")
         until("connected", 60, lambda: e.ctl("devices")["connected"])
 
@@ -486,28 +488,34 @@ def test(e):
             assert got[4] >= 1 and got[5] >= 2, got
         return f"{got[1]} steps in {got[0]} rows, {got[2]} heart rates, {got[4]} sleep session, {got[5]} stages; the export has {want}"
 
-    def beats(stop):
-        """900 and 940 ms in turn, as they would come from a wrist: RMSSD 40 ms. One artifact a minute."""
-        due, n = time.monotonic(), 0
+    def pulse(stop):
+        """Light as the sensor sees it, 100 samples a second: beats 900 and 940 ms apart in turn, so RMSSD is 40 ms.
+        Every 32nd beat is missing."""
+        shape = lambda t: math.exp(-(t**2) / 128) + 0.45 * math.exp(-((t - 26) ** 2) / 288) if -40 < t < 90 else 0
+        due, n, beat, times = time.monotonic(), 0, 0, [100.0]
         while not stop.is_set():
-            rr = [900, 940, 900, 940]
-            n += 1
-            if n % 16 == 0:
-                rr = [900, 940 + 900, 940]  # a missed beat
-            payload = struct.pack(">b4H" if len(rr) == 4 else ">b3H", 90, *rr)
+            while times[-1] < n + 300:
+                beat += 1
+                times.append(times[-1] + (90 if beat % 2 else 94) + (0 if beat % 32 else 92))
+            times = [t for t in times if t > n - 100]
+            # Two channels, the second one weaker. At once more than data logging can take in one piece.
+            volume = [sum(shape(k - t) for t in times) + 0.5 * math.sin(k / 60) for k in range(n, n + 200)]
+            values = [round(level - depth * v) for v in volume for level, depth in ((4_000_000, 40_000), (2_500_000, 20_000))]
+            payload = struct.pack(">BBHI400i", 0, 2, 0, 0x01020304, *values)
             with socket.create_connection(("127.0.0.1", WATCH_PORT), timeout=5) as s:
                 s.sendall(struct.pack(">HHH", 0xFEED, 200, len(payload)) + payload + b"\xbe\xef")
-                time.sleep(0.1)
-            due += sum(rr) / 1000
+                time.sleep(0.05)
+            n += 200
+            due += 2
             stop.wait(max(0, due - time.monotonic()))
 
     def hrv():
-        """Needs WATCH_IMAGES of our firmware with the interval log."""
+        """Needs WATCH_IMAGES of our firmware with the beat log."""
         assert e.ctl("hrv", "schedule")["mode"] == "off"
         assert e.ctl("hrv", "show")["measurements"] == []
         stop = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            sender = pool.submit(beats, stop)
+            sender = pool.submit(pulse, stop)
             try:
                 return spot_and_night()
             finally:
@@ -519,8 +527,28 @@ def test(e):
     def spot_and_night():
         spot = e.ctl("hrv", "measure", "5", "--wait", timeout=700)
         assert spot["ended"] == "complete" and spot["lostRecords"] == 0, spot
-        assert [(w["valid"], w["rmssd"]) for w in spot["windows"]] == [(True, 40.0)], spot
-        assert spot["windows"][0]["rejected"] >= 3, spot
+        assert [w["valid"] for w in spot["windows"]] == [True] and abs(spot["windows"][0]["rmssd"] - 40) < 1, spot
+        assert spot["windows"][0]["rejected"] >= 3 and 240 < spot["windows"][0]["coveredSeconds"] <= 301, spot
+        assert spot["rawSeconds"] == 0, spot
+
+        # The same with every sample
+        spot = e.ctl("hrv", "measure", "1", "--raw", "--wait", timeout=700)
+        assert spot["ended"] == "complete" and spot["rawComplete"] and 78 <= spot["rawSeconds"] <= 86, spot
+        path = e.ctl("hrv", "export", str(e.dir / "ppg.jsonl"), "--raw")["file"]
+        ppg = [json.loads(x) for x in open(path)]
+        assert [x["seq"] for x in ppg] == list(range(len(ppg))), "records missing"
+        assert all(b["number"] == a["number"] + len(a["samples"][0]) for a, b in zip(ppg, ppg[1:])), "samples missing"
+        assert {tuple(x["settings"]) for x in ppg} == {(0x01020304, 0x01020304)}, ppg[0]
+        light = [sum((x["samples"][c] for x in ppg), []) for c in (0, 1)]
+        assert 3_900_000 < min(light[0]) < max(light[0]) < 4_050_000 and 2_400_000 < min(light[1]) < max(light[1]) < 2_550_000
+
+        # A refusal comes at once
+        e.watch("battery", "80", "--charging")
+        until("tracking stopped by the charger", 30, lambda: "activity tracking stopped" in (e.dir / "watch/console.log").read_text(errors="replace"))
+        begin = time.monotonic()
+        refused = e.ctl("hrv", "measure", "1", "--raw", "--wait", timeout=700)
+        assert refused["ended"] == "battery or charger" and not refused["rawComplete"] and time.monotonic() - begin < 60, refused
+        e.watch("battery", "80")
 
         # A night in short: windows of a minute, two are enough
         e.ctl("hrv", "rules", "windowSeconds=60", "minCoveredSeconds=40", "minNightWindows=2")
@@ -542,7 +570,9 @@ def test(e):
         assert night["lostRecords"] == 0 and sum(w["valid"] for w in night["windows"]) >= 2, night
         path = e.ctl("hrv", "export", str(e.dir / "hrv.jsonl"))["file"]
         raw = [json.loads(x) for x in open(path)]
-        assert {r for x in raw for r in x["rr"]} == {900, 940, 1840}, raw[:3]
+        beats = [[t, g] for x in raw if not x["requested"] for t, g in zip(x["timeMs"], x["gap"])]
+        rr = [b[0] - a[0] for a, b in zip(beats, beats[1:]) if b[1] == 0][12:]
+        assert rr and all(min(abs(r - x) for x in (900, 940, 1820, 1860)) < 4 for r in rr), rr
 
         db = "/data/system_ce/0/healthconnect/healthconnect.db"
         rows = lambda: e.shell(f"sqlite3 -cmd \".timeout 20000\" {db} 'SELECT heart_rate_variability_millis FROM heart_rate_variability_rmssd_record_table'").split()
@@ -553,12 +583,13 @@ def test(e):
         try:
             e.shell(f"date @{now + 86400}")
             nights = e.ctl("hrv", "show", "--start", "3d")["nights"]
-            assert [n["rmssd"] for n in nights] == [40.0] and nights[0]["inHealthConnect"] == 40.0, nights
+            assert len(nights) == 1 and abs(nights[0]["rmssd"] - 40) < 1, nights
+            assert abs(nights[0]["inHealthConnect"] - nights[0]["rmssd"]) < 0.1, nights
             e.ctl("health-connect", "resend")
-            assert [float(x) for x in rows()] == [40.0], rows()
+            assert len(rows()) == 1 and abs(float(rows()[0]) - nights[0]["rmssd"]) < 0.1, rows()
         finally:
             e.shell(f"date @{int(time.time())}; settings put global auto_time 1")
-        return f"RMSSD {rows()[0]} ms in Health Connect, {sum(len(x['rr']) for x in raw)} raw intervals"
+        return f"RMSSD {rows()[0]} ms in Health Connect, {len(beats)} beats in the night, {len(light[0])} samples captured"
 
     def declare(name="watch.json", **changes):
         """Two faces, one with settings of its own (TimeStyle: colours it takes by app message)."""
@@ -724,7 +755,7 @@ def test(e):
     step("health tracking on, Health Connect on", health)
     step("steps, heart rate and sleep reach Health Connect", health_connect)
     if e.a.hrv:
-        step("beat intervals become one value in Health Connect", hrv)
+        step("heart beats become one value in Health Connect", hrv)
         print(f"{len(results)} steps passed")
         return
     step("declared: applied", declared_apply)
@@ -761,7 +792,7 @@ def main():
     p.add_argument("--state", required=True)
     p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
     p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
-    p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 12 minutes, our firmware")
+    p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

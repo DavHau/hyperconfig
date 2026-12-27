@@ -28,7 +28,7 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
     @Volatile private var failure: String? = null
 
     /** For the data logging of libpebble3, before it confirms the records to the watch. */
-    fun add(data: ByteArray): Boolean = store.add(data)
+    fun add(tag: UInt, data: ByteArray): Boolean = if (tag == Hrv.RAW_TAG) store.addRaw(data) else store.add(data)
 
     // --- rules
 
@@ -42,6 +42,7 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
         "c2" to Rule({ it.c2 }) { p, v -> p.copy(c2 = v) },
         "quartileBeats" to Rule({ it.quartileBeats }) { p, v -> p.copy(quartileBeats = v.toInt()) },
         "medianBeats" to Rule({ it.medianBeats }) { p, v -> p.copy(medianBeats = v.toInt()) },
+        "minQuality" to Rule({ it.minQuality }) { p, v -> p.copy(minQuality = v.toInt()) },
         "minSegmentBeats" to Rule({ it.minSegmentBeats }) { p, v -> p.copy(minSegmentBeats = v.toInt()) },
         "silentGapMs" to Rule({ it.silentGapMs }) { p, v -> p.copy(silentGapMs = v.toInt()) },
         "warmUpSeconds" to Rule({ it.warmUpSeconds }) { p, v -> p.copy(warmUpSeconds = v.toInt()) },
@@ -177,6 +178,7 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
         val p = params()
         val today = LocalDate.now(zone)
         val nights = store.nights(today.minusDays(p.rangeDays.toLong()))
+        val raws = store.raw(start, end).groupBy { it.windowUtc }
         val trend = Hrv.trend(nights.filter { it.rmssd != null }.associate { it.date to it.rmssd!! }, today, p)
         return JSONObject()
             .put(
@@ -187,7 +189,8 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
                         val last = records.last()
                         JSONObject().put("start", records[0].windowUtc).put("requested", records[0].requested)
                             .put("ended", Hrv.ENDS.getOrElse(if (last.last) last.end else 0) { "reason ${last.end}" })
-                            .put("intervals", records.sumOf { r -> r.intervals.count { it.rrMs > 0 } })
+                            .put("beats", records.sumOf { it.count })
+                            .put("rawSeconds", raws[records[0].windowUtc]?.let { r -> r.sumOf { it.samples[0].size } / 100 } ?: 0)
                             .put("lostRecords", last.seq + 1 - records.size)
                             .put("windows", JSONArray(Hrv.windows(records, p).map { describe(it).put("asleep", asleep(it.start, it.end)) }))
                     },
@@ -204,7 +207,7 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
             .put("healthConnect", JSONObject().put("on", exportOn()).put("permission", mayWrite()).put("failure", failure ?: JSONObject.NULL))
     }
 
-    private fun describe(w: Hrv.Window) = JSONObject().put("start", w.start).put("seconds", w.seconds).put("valid", w.valid)
+    private fun describe(w: Hrv.Window) = JSONObject().put("start", w.start).put("seconds", w.seconds).put("valid", w.valid).put("reason", w.reason ?: JSONObject.NULL)
         .put("rmssd", w.rmssd?.round() ?: JSONObject.NULL).put("irregular", w.irregular)
         .put("heartRate", w.meanRrMs?.let { (60_000 / it).round() } ?: JSONObject.NULL)
         .put("beats", w.beats).put("rejected", w.rejected).put("gaps", w.gaps).put("coveredSeconds", w.coveredSeconds.round())
@@ -217,25 +220,47 @@ class HrvLog(private val ctx: Context, private val exportOn: () -> Boolean) {
 
     private fun Double.round() = Math.round(this * 10) / 10.0
 
-    /** Every record as it came, one JSON line each; gap markers have rr 0 and their cause as confidence. */
+    /** Every sample of the captures, one JSON line per record; `number` counts the sensor's samples, 100 a second. */
+    fun exportRaw(start: Long, end: Long, file: File): Int {
+        var samples = 0
+        file.bufferedWriter().use { w ->
+            for (r in store.raw(start, end)) {
+                samples += r.samples[0].size
+                w.appendLine(
+                    JSONObject().put("window", r.windowUtc).put("seq", r.seq).put("number", r.number).put("motionMg", r.motionMg)
+                        .put("settings", JSONArray(r.settings)).put("samples", JSONArray(r.samples.map { JSONArray(it.toList()) })).toString(),
+                )
+            }
+        }
+        return samples
+    }
+
+    /**
+     * Every record as it came, one JSON line each. `timeMs` are the beats on the sensor's clock, `gap` is 0 where an
+     * interval ends. Records of the old firmware have `rr` instead; gap markers there have rr 0 and their cause as confidence.
+     */
     fun export(start: Long, end: Long, file: File): Int {
-        var intervals = 0
+        var beats = 0
         file.bufferedWriter().use { w ->
             for (raw in store.windows(start, end)) {
                 for (r in raw.mapNotNull(Hrv::parse)) {
-                    intervals += r.intervals.count { it.rrMs > 0 }
-                    w.appendLine(
-                        JSONObject().put("window", r.windowUtc).put("seq", r.seq).put("requested", r.requested)
-                            .put("discontinuity", r.flags and Hrv.FLAG_DISCONTINUITY != 0)
-                            .put("end", if (r.last) Hrv.ENDS.getOrElse(r.end) { "reason ${r.end}" } else JSONObject.NULL)
-                            .put("offsetMs", r.offsetMs).put("frame", r.frame).put("motionMg", r.motionMg).put("sleepState", r.sleep)
-                            .put("rr", JSONArray(r.intervals.map { it.rrMs })).put("confidence", JSONArray(r.intervals.map { it.confidence }))
-                            .put("arrivalMs", JSONArray(r.intervals.map { it.arrivalMs })).toString(),
-                    )
+                    beats += r.count
+                    val line = JSONObject().put("window", r.windowUtc).put("seq", r.seq).put("requested", r.requested)
+                        .put("discontinuity", r.flags and Hrv.FLAG_DISCONTINUITY != 0)
+                        .put("end", if (r.last) Hrv.ENDS.getOrElse(r.end) { "reason ${r.end}" } else JSONObject.NULL)
+                        .put("offsetMs", r.offsetMs).put("motionMg", r.motionMg).put("sleepState", r.sleep)
+                    if (r.version == 1) {
+                        line.put("frame", r.clock).put("rr", JSONArray(r.intervals.map { it.rrMs }))
+                            .put("confidence", JSONArray(r.intervals.map { it.confidence })).put("arrivalMs", JSONArray(r.intervals.map { it.arrivalMs }))
+                    } else {
+                        line.put("timeMs", JSONArray(r.beats.map { Math.round(it.time / 0.64) / 10.0 })).put("quality", JSONArray(r.beats.map { it.quality }))
+                            .put("gap", JSONArray(r.beats.map { it.gap })).put("disturbed", JSONArray(r.beats.map { it.disturbed }))
+                    }
+                    w.appendLine(line.toString())
                 }
             }
         }
-        return intervals
+        return beats
     }
 
     companion object {
@@ -269,6 +294,9 @@ data class HrvSchedule(val mode: String, val start: Int, val end: Int, val windo
 /** The firmware's ActivityHRVRequest. */
 object HrvRequest {
     const val ID = "hrvRequest"
+
+    /** The same with the sensor's samples, at most 10 minutes. */
+    const val RAW_ID = "hrvRawRequest"
 
     fun hex(utc: Long, minutes: Int): String {
         require(minutes in 0..60) { "1 to 60 minutes, 0 to stop" }

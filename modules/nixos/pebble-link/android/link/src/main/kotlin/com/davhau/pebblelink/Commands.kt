@@ -114,7 +114,7 @@ class Commands(private val ctx: Context, private val link: Link) {
         "health.connect" -> healthConnect(a)
         "health.export" -> healthExport(a)
         "hrv.schedule" -> hrvSchedule(a)
-        "hrv.measure" -> hrvMeasure(a.getInt("minutes"))
+        "hrv.measure" -> hrvMeasure(a.getInt("minutes"), a.optBoolean("raw"))
         "hrv.show" -> hrvShow(a)
         "hrv.export" -> hrvExport(a)
         "hrv.rules" -> hrv.rules(a.optJSONObject("values"))
@@ -501,11 +501,12 @@ class Commands(private val ctx: Context, private val link: Link) {
             .put("windowMinutes", s.window).put("periodMinutes", s.period).put("minBattery", s.minBattery)
     }
 
-    private suspend fun hrvMeasure(minutes: Int): JSONObject {
+    private suspend fun hrvMeasure(minutes: Int, raw: Boolean): JSONObject {
+        require(!raw || minutes <= 10) { "samples are recorded for at most 10 minutes" }
         // The watch ignores a request that comes late, so it has to be there now
         connected()
         val now = System.currentTimeMillis() / 1000
-        setHrvPref(HrvRequest.ID, HrvRequest.hex(now, minutes))
+        setHrvPref(if (raw) HrvRequest.RAW_ID else HrvRequest.ID, HrvRequest.hex(now, minutes))
         return JSONObject().put("requested", now).put("minutes", minutes)
     }
 
@@ -528,8 +529,11 @@ class Commands(private val ctx: Context, private val link: Link) {
         val now = System.currentTimeMillis() / 1000
         val file = link.tempFile()
         try {
-            val intervals = hrv.export(a.optLong("start", 0), a.optLong("end", now), file)
-            return JSONObject().put("blob", link.upload(file, "hrv.jsonl")).put("intervals", intervals)
+            val raw = a.optBoolean("raw")
+            val start = a.optLong("start", 0)
+            val end = a.optLong("end", now)
+            val count = if (raw) hrv.exportRaw(start, end, file) else hrv.export(start, end, file)
+            return JSONObject().put("blob", link.upload(file, "hrv.jsonl")).put(if (raw) "samples" else "beats", count)
         } finally {
             file.delete()
         }

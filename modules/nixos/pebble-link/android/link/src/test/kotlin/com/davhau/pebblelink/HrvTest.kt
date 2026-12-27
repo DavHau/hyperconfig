@@ -23,8 +23,8 @@ import kotlin.test.assertTrue
 class HrvTest {
     private val p = Hrv.Params()
 
-    /** The firmware's record layout. */
-    private fun record(seq: Int, offset: Long, iv: List<Hrv.Interval>, flags: Int = 0, end: Int = 0, window: Long = START, sleep: Int = 0): ByteArray {
+    /** The first firmware's record layout. */
+    private fun oldRecord(seq: Int, offset: Long, iv: List<Hrv.Interval>, flags: Int = 0, end: Int = 0, window: Long = START, sleep: Int = 0): ByteArray {
         val b = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         b.put(1).put(flags.toByte()).putShort(seq.toShort()).putInt(window.toInt()).putInt(offset.toInt()).putInt(77).putShort(12)
             .put((sleep or (end shl 4)).toByte()).put(iv.size.toByte())
@@ -32,14 +32,55 @@ class HrvTest {
         return b.array()
     }
 
-    /** Like the watch: 11 intervals to a record, arriving in bursts of up to four. */
-    private fun log(rr: List<Int>, window: Long = START, drop: Set<Int> = emptySet(), flags: Int = 0): List<Hrv.Record> {
+    /** 11 intervals to a record, arriving in bursts, or at the given times. */
+    private fun oldLog(rr: List<Int>, arrival: List<Long>? = null): List<Hrv.Record> {
         var t = 0L
-        val at = rr.map { t += it; (t / 3200 + 1) * 3200 }
+        val at = arrival ?: rr.map { t += it; (t / 3200 + 1) * 3200 }
         return rr.indices.chunked(11).mapIndexed { seq, l ->
-            record(seq, at[l[0]], l.map { Hrv.Interval(rr[it], 90, at[it]) }, if (seq == 0) flags or 1 else flags, window = window)
-        }.filterIndexed { i, _ -> i !in drop }.map { Hrv.parse(it)!! }
+            Hrv.parse(oldRecord(seq, at[l[0]], l.map { Hrv.Interval(rr[it], 90, at[it]) }, if (seq == 0) 1 else 0))!!
+        }
     }
+
+    /** What the watch notes of a beat; [gap] as in the firmware's HRMBeatGap. */
+    private class At(val ms: Long, val gap: Int = 0, val quality: Int = 97, val disturbed: Boolean = false)
+
+    /** The firmware's record layout, with beat times on the sensor's clock. */
+    private fun record(seq: Int, offset: Long, beats: List<At>, flags: Int = 0, end: Int = 0, window: Long = START, sleep: Int = 0): ByteArray {
+        fun units(ms: Long) = (ms * 64 + 5) / 10
+        val b = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put(2).put(flags.toByte()).putShort(seq.toShort()).putInt(window.toInt()).putInt(offset.toInt())
+            .putInt(units(beats.firstOrNull()?.ms ?: 0).toInt()).putShort(12)
+            .put((sleep or (end shl 4)).toByte()).put(beats.size.toByte())
+        beats.forEachIndexed { i, x ->
+            b.putShort((if (i == 0) 0 else units(x.ms) - units(beats[i - 1].ms)).toShort()).put(x.quality.toByte())
+                .put((x.gap or if (x.disturbed) 4 else 0).toByte())
+        }
+        return b.array()
+    }
+
+    /** Like the watch: 11 beats to a record, which starts anew where the time does not fit; reported in bursts. */
+    private fun logBeats(beats: List<At>, window: Long = START, drop: Set<Int> = emptySet(), flags: Int = 0): List<Hrv.Record> {
+        val records = mutableListOf(mutableListOf<At>())
+        var clock = 0L
+        val up = mutableMapOf<At, Long>()
+        for (x in beats) {
+            val last = records.last().lastOrNull()
+            if (last != null && x.gap == 1) clock += last.ms + 2000
+            up[x] = clock + x.ms
+            if (records.last().size == 11 || last != null && (x.gap == 1 || x.ms - last.ms > 10_000)) records += mutableListOf<At>()
+            records.last() += x
+        }
+        return records.mapIndexed { seq, l -> record(seq, (up.getValue(l[0]) / 800 + 1) * 800, l, if (seq == 0) flags or 1 else flags, window = window) }
+            .filterIndexed { i, _ -> i !in drop }.map { Hrv.parse(it)!! }
+    }
+
+    /** One beat more than intervals; an interval of 0 is a second in which samples were lost. */
+    private fun times(rr: List<Int>): List<At> {
+        var t = 500L
+        return listOf(At(t, gap = 1)) + rr.map { t += if (it == 0) 1000 else it; At(t, gap = if (it == 0) 2 else 0) }
+    }
+
+    private fun log(rr: List<Int>, window: Long = START, drop: Set<Int> = emptySet(), flags: Int = 0) = logBeats(times(rr), window, drop, flags)
 
     /** Breathing plus a slow drift plus noise. */
     private fun heart(n: Int, seed: Int = 1, breathing: Double = 25.0, noise: Double = 8.0): List<Int> {
@@ -57,12 +98,117 @@ class HrvTest {
 
     @Test
     fun recordsAreParsed() {
-        val r = Hrv.parse(record(300, 70_000, listOf(Hrv.Interval(812, 55, 70_000), Hrv.Interval(0, 1, 73_200)), flags = 6, end = 5, sleep = 2))!!
-        assertEquals(listOf<Any>(300, START, 70_000L, 77L, 12, 2, 5, true, true), listOf(r.seq, r.windowUtc, r.offsetMs, r.frame, r.motionMg, r.sleep, r.end, r.requested, r.last))
-        assertEquals(listOf(812 to 70_000L, 0 to 73_200L), r.intervals.map { it.rrMs to it.arrivalMs })
+        val r = Hrv.parse(record(300, 70_000, listOf(At(71_000, gap = 1), At(71_812, quality = 55), At(75_000, gap = 3, disturbed = true)), flags = 6, end = 5, sleep = 2))!!
+        assertEquals(listOf<Any>(2, 300, START, 70_000L, 454_400L, 12, 2, 5, true, true), listOf(r.version, r.seq, r.windowUtc, r.offsetMs, r.clock, r.motionMg, r.sleep, r.end, r.requested, r.last))
+        assertEquals(listOf<List<Any>>(listOf(71_000L, 97, 1, false), listOf(71_812L, 55, 0, false), listOf(75_000L, 97, 3, true)), r.beats.map { listOf(it.ms, it.quality, it.gap, it.disturbed) })
         assertNull(Hrv.parse(ByteArray(64)))
         assertNull(Hrv.parse(ByteArray(63) { 1 }))
+        assertNull(Hrv.parse(ByteArray(64).also { it[0] = 3 }))
         assertNull(Hrv.parse(record(0, 0, emptyList()).also { it[19] = 12 }))
+    }
+
+    @Test
+    fun oldRecordsAreParsed() {
+        val r = Hrv.parse(oldRecord(300, 70_000, listOf(Hrv.Interval(812, 55, 70_000), Hrv.Interval(0, 1, 73_200)), flags = 6, end = 5, sleep = 2))!!
+        assertEquals(listOf<Any>(1, 300, 70_000L, 77L, 5, 1), listOf(r.version, r.seq, r.offsetMs, r.clock, r.end, r.count))
+        assertEquals(listOf(812 to 70_000L, 0 to 73_200L), r.intervals.map { it.rrMs to it.arrivalMs })
+    }
+
+    @Test
+    fun rawSamplesAddUp() {
+        val b = java.nio.ByteBuffer.allocate(256).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put(1).put(0).putShort(7).putInt(START.toInt()).putInt(123_456).put(2).put(3).putShort(9)
+            .putInt(0x01020304).putInt(-1).putInt(4_000_000).putInt(-5)
+        for (step in listOf(10, -1, -32768, 2, 32767, 3)) b.putShort(step.toShort())
+        val r = Hrv.parseRaw(b.array())!!
+        assertEquals(listOf<Any>(7, START, 123_456L, 9), listOf(r.seq, r.windowUtc, r.number, r.motionMg))
+        assertEquals(listOf(0x01020304L, 0xffffffffL), r.settings)
+        assertContentEquals(intArrayOf(4_000_000, 4_000_010, 3_967_242, 4_000_009), r.samples[0])
+        assertContentEquals(intArrayOf(-5, -6, -4, -1), r.samples[1])
+        assertNull(Hrv.parseRaw(b.array().also { it[13] = 57 }))
+        assertNull(Hrv.parseRaw(b.array().also { it[12] = 3 }))
+        assertNull(Hrv.parseRaw(ByteArray(255)))
+    }
+
+    /** What Goodix' library did: a result a second, each about as long as the last beats were. */
+    @Test
+    fun oneResultASecondIsNoMeasurement() {
+        for ((seed, bpm) in listOf(40, 45, 50, 58).withIndex()) {
+            val r = Random(seed)
+            val rr = List(700) { 60_000 / bpm + r.nextInt(-60, 60) }
+            val windows = Hrv.windows(oldLog(rr, List(700) { 1000L * (it + 1) }), p)
+            assertTrue(windows.size >= 2)
+            for (w in windows) {
+                assertFalse(w.valid)
+                if (w.beats > 250 && bpm < 58) assertTrue("not one per beat" in w.reason!!, "$bpm bpm: ${w.reason}")
+            }
+            // What passed before: enough seconds covered, a value like any other
+            assertTrue(windows[0].coveredSeconds > 300 && windows[0].rmssd != null)
+            assertEquals("0 of 20 windows", Hrv.night(DAY, windows, p).reason)
+        }
+        // The old records never count, not even where they fit the clock
+        assertEquals("old firmware: its intervals are not beats", Hrv.windows(oldLog(heart(330)), p)[0].reason)
+    }
+
+    @Test
+    fun moreResultsThanTheirLengthAllowsIsNoMeasurement() {
+        // Adds up to the time, but every third beat has two more behind it
+        val w = Hrv.windows(log(List(500) { listOf(1200, 1200, 1200, 200, 200)[it % 5] }), p)[0]
+        assertEquals("74 results a minute at 50 bpm: not one per beat", w.reason)
+        // Missed beats are no such fault
+        val gone = heart(500).chunked(20).flatMap { listOf(it[0] + it[1]) + it.drop(2) }
+        assertNull(Hrv.windows(log(gone), p)[0].reason)
+    }
+
+    @Test
+    fun intervalsAddUpToTheTime() {
+        val rr = heart(2000)
+        val b = Hrv.beats(log(rr), p)
+        assertEquals(rr, b.map { it.rrMs })
+        assertEquals(rr.drop(1).sumOf { it.toLong() }, b.last().timeMs - b.first().timeMs)
+        for (w in Hrv.windows(log(rr), p)) assertTrue(w.coveredSeconds < 302, "${w.coveredSeconds}")
+    }
+
+    @Test
+    fun poorBeatsCostBothTheirIntervals() {
+        val beats = times(heart(100)).mapIndexed { i, x -> At(x.ms, x.gap, quality = if (i == 40) 89 else 90, disturbed = i == 60) }
+        assertEquals(listOf(39, 40, 59, 60), Hrv.beats(logBeats(beats), p).withIndex().filter { !it.value.accepted }.map { it.index })
+        // A signal without a pulse in it
+        val poor = Hrv.windows(logBeats(times(heart(400)).map { At(it.ms, it.gap, quality = 60) }), p)
+        assertEquals("good intervals cover 0 of 300 s", poor[0].reason)
+    }
+
+    @Test
+    fun aRestartedSensorStartsItsClockAnew() {
+        val records = logBeats(times(heart(200)) + times(heart(200, seed = 2)))
+        val b = Hrv.beats(records, p)
+        assertEquals(400, b.size)
+        assertEquals(1, b.drop(1).count { !it.joined })
+        // The window's time goes on
+        assertTrue(b.zipWithNext().all { (x, y) -> y.timeMs > x.timeMs })
+        assertEquals(400 * 950 / 1000.0, b.last().timeMs / 1000.0, 8.0)
+        // The first record after it got lost: only the smaller time tells
+        val at = records.indexOfFirst { it.beats[0].gap == 1 && it.seq > 0 }
+        val lost = Hrv.beats(records.filterIndexed { i, _ -> i != at }, p)
+        assertEquals(1, lost.drop(1).count { !it.joined })
+        assertTrue(lost.all { it.rrMs in 800..1100 })
+        // The second clock is ahead of the first by the time its first records are there
+        val longer = logBeats(times(heart(40)) + times(heart(200, seed = 2)))
+        val from = longer.indexOfFirst { it.beats[0].gap == 1 && it.seq > 0 }
+        val hole = Hrv.beats(longer.filterIndexed { i, _ -> i !in from..from + 5 }, p)
+        assertEquals(1, hole.drop(1).count { !it.joined })
+        assertEquals(240 * 950 / 1000.0, hole.last().timeMs / 1000.0, 8.0)
+    }
+
+    @Test
+    fun beatsBeforeALossAreNotTrusted() {
+        val at = times(heart(100).toMutableList().also { it[60] = 0 }).toMutableList()
+        // No pulse to be found for a while after it
+        at.subList(61, 75).clear()
+        at[61] = At(at[61].ms, gap = 2)
+        val b = Hrv.beats(logBeats(at), p)
+        val offset = b[0].timeMs - at[1].ms
+        for (x in b) assertEquals(x.timeMs - offset !in at[60].ms - 21_000 until at[61].ms, x.accepted, "${x.timeMs}")
     }
 
     @Test
@@ -105,12 +251,14 @@ class HrvTest {
         val marked = log(rr.take(100) + 0 + rr.drop(100))
         assertEquals(0.0, Hrv.rmssd(Hrv.beats(marked, p))!!)
         assertEquals(2, Hrv.segments(marked, p).size)
+        assertEquals(2, Hrv.segments(oldLog(rr.take(100) + 0 + rr.drop(100)), p).size)
         // A lost record
         assertEquals(2, Hrv.segments(log(heart(200), drop = setOf(9)), p).size)
         // No marker, but the beats come 30 s later than they add up to
-        val silent = log(heart(110)) + log(heart(110)).map {
-            Hrv.Record(0, it.seq + 10, it.windowUtc, it.offsetMs + 134_000, 0, 0, 0, 0, it.intervals.map { x -> Hrv.Interval(x.rrMs, 90, x.arrivalMs + 134_000) })
+        val late = oldLog(heart(110)).map {
+            Hrv.Record(1, 0, it.seq + 10, it.windowUtc, it.offsetMs + 134_000, 0, 0, 0, 0, it.intervals.map { x -> Hrv.Interval(x.rrMs, 90, x.arrivalMs + 134_000) }, emptyList())
         }
+        val silent = oldLog(heart(110)) + late
         assertEquals(2, Hrv.segments(silent, p).size)
         assertEquals(1, Hrv.segments(log(heart(3000)), p).size)
     }
@@ -153,7 +301,7 @@ class HrvTest {
     }
 
     private fun window(i: Int, rmssd: Double, irregular: Boolean = false, valid: Boolean = true, requested: Boolean = false) =
-        Hrv.Window(START + 900L * i, 300, requested, 300, 0, 0, 290.0, 950.0, rmssd, irregular, valid, 90, 80, 5, 0)
+        Hrv.Window(START + 900L * i, 300, requested, 300, 0, 0, 290.0, 950.0, rmssd, irregular, if (valid) null else "bad", 90, 80, 5, 0)
 
     @Test
     fun nightIsTheMeanOfItsValidWindows() {

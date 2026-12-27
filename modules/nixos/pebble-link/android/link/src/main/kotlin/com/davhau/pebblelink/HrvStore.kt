@@ -14,7 +14,7 @@ import java.time.ZoneId
  * The watch's beat interval records as they came, and what was computed from them per night.
  * Outside Android's backup: a year is some 60 MB, and an app beyond 25 MB loses its whole backup.
  */
-class HrvStore(ctx: Context) : SQLiteOpenHelper(ctx, File(ctx.noBackupFilesDir, "pebble-link-hrv.db").path, null, 1) {
+class HrvStore(ctx: Context) : SQLiteOpenHelper(ctx, File(ctx.noBackupFilesDir, "pebble-link-hrv.db").path, null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         // `window` is a keyword
         db.execSQL("CREATE TABLE record (start INTEGER, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY (start, seq)) WITHOUT ROWID")
@@ -25,9 +25,49 @@ class HrvStore(ctx: Context) : SQLiteOpenHelper(ctx, File(ctx.noBackupFilesDir, 
             "CREATE TABLE night (date TEXT PRIMARY KEY, zone TEXT NOT NULL, revision INTEGER NOT NULL, computed INTEGER NOT NULL, " +
                 "windows INTEGER, valid INTEGER, irregular INTEGER, rmssd REAL, reason TEXT, end INTEGER, written REAL)",
         )
+        createRaw(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {
+        if (old < 2) {
+            createRaw(db)
+            // Windows of the first record version count no longer
+            db.execSQL("UPDATE night SET revision = revision + 1")
+        }
+    }
+
+    private fun createRaw(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE raw (start INTEGER, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY (start, seq)) WITHOUT ROWID")
+
+    /** Samples of a capture, a few hundred KB each: kept for a month. False as in [add]. */
+    fun addRaw(data: ByteArray): Boolean = try {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (at in 0..data.size - Hrv.RAW_RECORD_SIZE step Hrv.RAW_RECORD_SIZE) {
+                val bytes = data.copyOfRange(at, at + Hrv.RAW_RECORD_SIZE)
+                val r = Hrv.parseRaw(bytes)
+                if (r == null) {
+                    Log.w("pebble-link", "unknown PPG record")
+                    continue
+                }
+                db.execSQL("INSERT OR IGNORE INTO raw (start, seq, data) VALUES (?, ?, ?)", arrayOf<Any>(r.windowUtc, r.seq, bytes))
+            }
+            db.execSQL("DELETE FROM raw WHERE start < ?", arrayOf<Any>(System.currentTimeMillis() / 1000 - 30 * 86400))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        true
+    } catch (e: SQLiteException) {
+        Log.e("pebble-link", "PPG samples not stored", e)
+        false
+    }
+
+    /** Records of the captures that started in the range, in order. */
+    fun raw(start: Long, end: Long): List<Hrv.RawRecord> = readableDatabase.rawQuery(
+        "SELECT data FROM raw WHERE start >= ? AND start < ? ORDER BY start, seq", arrayOf("$start", "$end"),
+    ).use { c -> buildList { while (c.moveToNext()) Hrv.parseRaw(c.getBlob(0))?.let(::add) } }
 
     /** False when the records could not be stored: the watch must keep them then. Repeated ones change nothing. */
     fun add(data: ByteArray): Boolean = try {

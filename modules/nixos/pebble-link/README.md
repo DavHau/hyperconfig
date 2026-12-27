@@ -136,23 +136,37 @@ pairing, debug switches, text style, time source) is watch-only and needs patche
 
 ## Heart rate variability
 
-    watch: every beat interval -> data logging (tag 0x485256) -> phone: raw store -> RMSSD per window -> one value per night -> Health Connect
+    watch: 100 Hz green light -> time of every beat -> data logging (tag 0x485256) -> phone: raw store -> RMSSD per window -> one value per night -> Health Connect
 
-Needs our PebbleOS build with the interval log (`activity_hrv.c`) and is off until a schedule is set:
+Needs our PebbleOS build with the beat detector (`ppg_beats.c`, `activity_hrv.c`) and is off until a schedule is set:
 
     pebblectl hrv schedule continuous --start 23:00 --end 07:00    # the sensor stays on; no SpO2 in that time
     pebblectl hrv schedule windows --window 5 --every 15           # or: off
     pebblectl hrv measure 5 --wait                                 # one window now, with its quality
-    pebblectl hrv show --start 7d                                  # windows, nights, trend
-    pebblectl hrv export FILE                                      # raw intervals: health data, keep it private
+    pebblectl hrv measure 5 --raw --wait                           # with every sample of the sensor, at most 10 minutes
+    pebblectl hrv show --start 7d                                  # windows with the reason where one does not count, nights, trend
+    pebblectl hrv export FILE                                      # every beat; with --raw the samples: health data, keep it private
     pebblectl hrv rules minCoveredSeconds=200                      # recomputes every stored night
 
 - **Order:** update the phone app before switching this on. An app without it confirms the records and drops them.
-- The watch computes nothing and measures nothing off the wrist, on the charger, at low battery or with heart rate
-  monitoring off. It keeps up to 256 KB for an absent phone, then stops measuring. The phone confirms after storing.
+- The watch measures nothing off the wrist, on the charger, at low battery or with heart rate monitoring off. It keeps up
+  to 256 KB for an absent phone, then stops measuring. The phone confirms after storing.
+- **Why our own detector:** Goodix' library gives a smoothed value once a second, not one per beat, so its values add up
+  to more than the time that passed. The first firmware logged those (record version 1): shown, never counted.
+- A beat is the steepest rise of the pulse, timed between the samples on the sensor's sample counter, so intervals add up to
+  the time that passed. Its quality is the likeness with the wearer's average pulse in percent; `minQuality` 90 decides.
+- **How good it is:** against ECG on public wrist recordings, tuned on GalaxyPPG, then with the same settings on PPG-DaLiA.
+  There 12 of 15 five-minute windows of sitting still count, with a median RMSSD error of 1.6 ms, at worst 3 ms. Of all
+  391 windows with a usable ECG, sports included, 42 count: median 2.8 ms, a tenth of them off by more than 13 ms. On
+  GalaxyPPG at rest the median is 2.3 ms for the Empatica E4 (4 of 55 off by more than 10 ms, at worst 49) and 5.7 ms for
+  the Galaxy Watch at 25 Hz (7 of 39, at worst 79). Large errors at rest are
+  always too high. In motion most windows do not count.
+  Those are other sensors at 25 or 64 Hz on people awake: how it does on this watch at night, only a capture with
+  `--raw` and a chest strap can tell.
 - `Hrv.kt` holds the whole computation: artifacts after Lipponen & Tarvainen 2019 (compared with NeuroKit2 in the tests),
-  differences only between neighbouring good beats, a window needs 240 of 300 s, a night 20 windows. A rhythm that looks
-  irregular gives no value; that is a filter, not a diagnosis. Confidence and motion are stored but decide nothing yet.
+  differences only between neighbouring good beats, a window needs 240 of 300 s, a night 20 windows. A window whose
+  intervals add up to more than its time, or with more beats than their length allows, never counts. A rhythm that looks
+  irregular gives no value; that is a filter, not a diagnosis. Motion is stored but decides nothing yet.
 - Health Connect gets one record per night, because readers average all records of a day. It needs
   `WRITE_HEART_RATE_VARIABILITY` (in `GRANTS`) and `pebblectl health-connect on`.
 - Test: `e2e/run.py --hrv`, with images of that firmware.
