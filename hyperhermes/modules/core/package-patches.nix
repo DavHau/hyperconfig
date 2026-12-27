@@ -151,5 +151,9 @@
     # Tests only since hermes v1.1.0, which knows Claude Opus 5.6 (the
     # fleet's default model) itself: mandatory thinking, price, catalogs.
     ./patches/hermes-claude-opus-5-6.patch
+    # After restart-durability-v2 (same functions of resumable.py): a
+    # subagent its parent continued with action='continue' resumes after a
+    # restart or crash too.
+    ./patches/hermes-continued-subagent-auto-resume.patch
   ];
 }

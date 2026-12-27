@@ -25,6 +25,9 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/hermes_cli/test_oneshot_restart_durable.py"
     # hermes-restart-durability-v2.patch
     "tests/tools/test_restart_durability_v2.py"
+    # hermes-continued-subagent-auto-resume.patch, and upstream's test that a limit still reports at once
+    "tests/tools/test_continued_subagent_restart.py"
+    "tests/tools/test_delegate_auto_resume_silent.py"
     # Upstream's own tests of what v2 changes: lease holders, auto-continue, the notification turn claim.
     "tests/neutral/test_neutral_helpers.py"
     "tests/persistence_sqlite/coordination/test_lease_pid_namespace.py"

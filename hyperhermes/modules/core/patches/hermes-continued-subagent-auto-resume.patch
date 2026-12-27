@@ -1,0 +1,556 @@
+hermes v1.1.0: a subagent its parent continued by hand is resumed after a
+restart or crash like any other.
+
+Symptom (som, 2026-12-28 02:40 deploy): all eight running subagents ended
+"interrupted" and none was queued to resume; at the previous restarts they
+were. All eight ran through delegate_task(action='continue').
+
+Cause: upstream's record_start marks a run the parent continued `auto_off:
+"the parent continued it itself"` and keeps that mark for good, so no later
+stop of the child promises an automatic resume.
+
+Fix: a parent's continue starts a run with a resume budget of its own, like
+a spawn; an earlier give-up or refusal no longer counts. Only a restart or a
+crash resumes such a child: another failure (a provider limit) is reported to
+the parent at once, as before, also after the scheduler ran it again
+(continued_by_parent on the record). A child already stopped under the old
+mark still needs one continue by hand.
+
+A stop asked for by the parent or a person now wins over a restart or crash
+that follows before the run has unwound (stop_requested on the running
+record); upstream resumed such a child, spawned ones too. Desktop's Stop
+records it off the event loop.
+
+diff --git a/agent/subagents/continuation.py b/agent/subagents/continuation.py
+index 9e010d99..83784ea4 100644
+--- a/agent/subagents/continuation.py
++++ b/agent/subagents/continuation.py
+@@ -263,7 +263,7 @@ def _start(
+             children[0][2]._delegate_continue_history = in_place["history"]
+             children[0][2]._resume_in_place = {"user": in_place["user"], "tail": in_place["tail"],
+                                                "note": in_place["note"]}
+-        children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
++        children[0][2]._delegate_run_origin = run_origin  # record_start: a parent's own continue starts a new resume budget
+         children[0][2]._delegate_continue_workspace = workspace
+         if record is not None:  # a run that fails before it records itself hands the claim back
+             hold_claim(children[0][2], parent_agent, sid, record)
+diff --git a/agent/subagents/registry.py b/agent/subagents/registry.py
+index 208459d9..4c839255 100644
+--- a/agent/subagents/registry.py
++++ b/agent/subagents/registry.py
+@@ -162,6 +162,12 @@ def interrupt_child(agent: Any, subagent_id: str, *, source: str = "TUI") -> boo
+     except Exception:
+         logger.debug("interrupt_child(%s) failed", subagent_id, exc_info=True)
+         return False
++    finally:  # hyperhermes: after the interrupt, which no slow store may hold up
++        from agent.subagents.resumable import note_stop
++        try:
++            note_stop(agent)
++        except Exception:  # health: allow BLE001 -- the stop itself was requested
++            logger.warning("the stop of subagent %s could not be recorded", subagent_id, exc_info=True)
+ 
+ def _subagent_transport_matches(record, transport) -> bool:
+     """Authority follows the owning session's LIVE transport slot, read at check time.
+diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
+index a53e7455..87b8cea2 100644
+--- a/agent/subagents/resumable.py
++++ b/agent/subagents/resumable.py
+@@ -292,11 +292,17 @@ def record_start(run: Any) -> None:
+     start_trees = _worktrees_of(start_cwd)
+     # ``lock`` serializes the start-record retries (heartbeat thread vs the stop path) with the terminal write, so a
+     # retry still waiting on the busy timeout can never land after ``record_stop`` and flip the row back to running.
+-    # Who started this run: a parent's spawn, a parent's continue (no automatic resume after it), the scheduler.
++    # Who started this run: a parent's spawn, a parent's continue, the scheduler.
+     origin = getattr(child, "_delegate_run_origin", None)
+     origin = origin if origin in ("continue", "auto") else "spawn"
+-    auto = {"auto_attempts": int(earlier.get("auto_attempts") or 0), "auto_off": earlier.get("auto_off")
+-            or ("the parent continued it itself" if origin == "continue" else None),
++    # hyperhermes: a parent's own continue starts a run like a spawn does, with a budget of its own. Upstream turned
++    # automatic resumes off for good there, so the next restart ended every child continued by hand.
++    if origin == "continue":
++        earlier = {k: v for k, v in earlier.items()
++                   if k not in ("auto_attempts", "auto_off", "auto_first_stopped_at", "auto_refunds")}
++    auto = {"auto_attempts": int(earlier.get("auto_attempts") or 0), "auto_off": earlier.get("auto_off"),
++            # Kept through the scheduler's own runs of it: what its parent is told at once (stamp_entry).
++            "continued_by_parent": origin == "continue" or bool(earlier.get("continued_by_parent")),
+             # The automatic-resume deadline counts from the FIRST stop, across every resumed run.
+             "auto_first_stopped_at": earlier.get("auto_first_stopped_at"),
+             # hyperhermes: how often a restart gave this child its attempt back (capped, _MAX_REFUNDS).
+@@ -333,6 +339,10 @@ def record_start(run: Any) -> None:
+                       # hyperhermes: which scheduler may resume it (auto_resume.scheduler_kind; None: the gateway).
+                       "scheduler": _scheduler_kind()}
+             record.pop("steers", None)  # hyperhermes: stored steers ride on the resume message only, once
++            record.pop("stop_requested", None)  # hyperhermes: a stop belongs to the run it stopped (note_stop)
++            if origin == "continue":  # hyperhermes: the give-up belonged to the budget this continue replaced
++                record.pop("auto_gave_up", None)
++                record.pop("auto_note", None)
+             record["repo_baselines"] = durable["baselines"]
+             # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
+             # must not hand its tree to the sweep. Bounded by the same TTL.
+@@ -430,13 +440,48 @@ def checkpoint(run: Any) -> None:
+ 
+ def stop_cause_live(run: Any) -> Optional[str]:
+     """``gateway_shutdown`` when the gateway's shutdown stopped this child (``note_gateway_shutdown`` marked it, or
+-    its own turn recorded the shutdown interrupt), else None."""
++    its own turn recorded the shutdown interrupt), else None. hyperhermes: a stop its parent or a person asked for
++    before that wins (``note_stop``): the shutdown only cut its unwinding short."""
++    if getattr(run.child, "_delegate_stop_requested", False) is True:
++        return None
+     if getattr(run.child, "_delegate_stop_cause", None) == GATEWAY_SHUTDOWN or GATEWAY_SHUTDOWN in str(
+             getattr(run, "turn_exit_reason", "") or ""):
+         return GATEWAY_SHUTDOWN
+     return None
+ 
+ 
++def _classify_run(run: Any, entry: dict[str, Any]) -> tuple[str, Optional[str], Optional[float]]:
++    """hyperhermes: ``classify`` for this run; one that was asked to stop and did not complete is ``stopped``, however
++    it ended (a shutdown can end it as a failure)."""
++    got = classify(entry, stop_cause_live(run))
++    asked = getattr(run.child, "_delegate_stop_requested", False) is True
++    return ("stopped", None, None) if asked and got[0] == "resumable" else got
++
++
++def note_stop(child: Any) -> None:
++    """hyperhermes: a stop was asked for on this running child. Kept on its running record, so a process that dies
++    before the run has ended does not make the next one resume it."""
++    durable = getattr(child, "_delegate_durable", None)
++    sid = getattr(child, "_subagent_id", None)
++    if not isinstance(durable, dict) or not isinstance(sid, str):
++        return  # never started: release_unstarted settles it
++
++    def _do(ledger):
++        for _ in range(_CAS_TRIES):
++            stored = ledger.get_subagent(subagent_id=sid)
++            if stored is None or stored.state.value != "running" or stored.owner_pid != os.getpid():
++                return True
++            if _upsert(ledger, sid, {**(_as_record(stored) or {}), "stop_requested": True}, state="running",
++                       pinned=stored.pinned, expires_at=stored.expires_at, stop_cause=stored.stop_cause,
++                       expected=stored):
++                return True
++        return None
++
++    with durable["lock"]:
++        if not durable.get("stopped") and _flush(durable):
++            _write(durable.get("db"), _do)
++
++
+ def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
+     """Whether the stopped child is resumable, so its isolation worktree must survive the stop: only with its
+     record persisted (a pending one is retried first); without one nothing pins the tree, so it is finalized as
+@@ -444,7 +489,7 @@ def keeps_worktree(run: Any, entry: dict[str, Any]) -> bool:
+     durable = getattr(run.child, "_delegate_durable", None)
+     if not run.subagent_id or not isinstance(durable, dict) or not _flush(durable):
+         return False
+-    return classify(entry, stop_cause_live(run))[0] == "resumable"
++    return _classify_run(run, entry)[0] == "resumable"
+ 
+ 
+ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+@@ -455,12 +500,15 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
+     durable["cwd"] = _child_cwd(run) or durable.get("cwd")  # before cleanup drops the child's cwd record
+     if not _flush(durable):
+         return  # no record to continue from: the entry must not offer a resume
+-    state, mode, next_at = classify(entry, stop_cause_live(run))
++    state, mode, next_at = _classify_run(run, entry)
+     if state == "resumable":
+         entry["resume_mode"] = mode
+         # hyperhermes: a restart that stops a run which made progress costs it no automatic attempt.
+         _refund_progress(run, durable, entry)
+-        if getattr(run.child, "_delegation_unit_id", None) and not durable["auto"]["auto_off"]:
++        # hyperhermes: a child the parent continued itself is resumed after a restart only, also once the scheduler ran
++        # it again; its other failures (a limit) are reported to the parent at once, as upstream does.
++        by_parent = durable["auto"].get("continued_by_parent") and mode != AUTO_ON_BOOT
++        if getattr(run.child, "_delegation_unit_id", None) and not durable["auto"]["auto_off"] and not by_parent:
+             from agent.subagents.auto_resume import promise
+             from agent.subagents.auto_resume import gave_up, gave_up_line
+             candidate = {**durable["auto"], "resume_mode": mode, "next_attempt_at": next_at}
+@@ -584,6 +632,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+     entry = entry or {"status": "unknown"}
+     cwd = durable.get("cwd") or _child_cwd(run)
+     live_cause = stop_cause_live(run)
++    by_person = getattr(run.child, "_delegate_stop_requested", False) is True
+     # The segment it stopped in: with ``compression.in_place: false`` each rotation moved it to a new session.
+     session_id = getattr(run.child, "session_id", None)
+ 
+@@ -591,6 +640,8 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+         for _ in range(_CAS_TRIES):
+             stored = ledger.get_subagent(subagent_id=sid)
+             record = _as_record(stored) or {}
++            if by_person:
++                record["stop_requested"] = True
+             if isinstance(session_id, str) and session_id:
+                 record["session_id"] = session_id
+             record["auto_promised"] = bool(durable.get("promised"))
+@@ -606,7 +657,7 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
+             if durable.get("refunded"):
+                 record.update({k: durable["auto"][k] for k in ("auto_attempts", "auto_first_stopped_at",
+                                                                "auto_refunds")})
+-            if _finish(ledger, sid, record, entry, live_cause or record.get("stop_cause"), cwd=cwd, expected=stored):
++            if _finish(ledger, sid, record, entry, live_cause or (None if by_person else record.get("stop_cause")), cwd=cwd, expected=stored):
+                 return True
+         return None
+ 
+@@ -630,6 +681,8 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
+     """``(record, columns)`` of the stopped record ``_upsert`` writes."""
+     ttl, _cap = _settings()
+     state, mode, next_at = classify(entry, cause)
++    if state == "resumable" and _stop_asked(record):
++        state, mode, next_at = "stopped", None, None
+     record = {**record, "cwd": cwd or record.get("cwd"), "outcome": entry.get("status"), "resume_mode": mode,
+               "next_attempt_at": next_at, "failure_reason": entry.get("failure_reason"),
+               "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit"),
+@@ -659,8 +712,16 @@ def note_gateway_shutdown() -> int:
+     return marked
+ 
+ 
++def _stop_asked(record: dict[str, Any]) -> bool:
++    """hyperhermes: the run on this ``running`` row was asked to stop (``note_stop``). On a ``claimed`` row the mark is
++    left from an earlier run: the continue that holds it came after that stop."""
++    return record.get("state") == "running" and bool(record.get("stop_requested"))
++
++
+ def _abandoned_entry(record: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+     """``(entry, cause)`` for a run whose owner died: a gateway shutdown when that was marked, else unknown."""
++    if _stop_asked(record):
++        return {"status": "interrupted"}, None
+     cause = record.get("stop_cause")
+     return {"status": "interrupted" if cause == GATEWAY_SHUTDOWN else "unknown"}, cause
+ 
+diff --git a/gateway/session_ancillary.py b/gateway/session_ancillary.py
+index b3c99592..e0285c94 100644
+--- a/gateway/session_ancillary.py
++++ b/gateway/session_ancillary.py
+@@ -71,7 +71,8 @@ async def subagent_control(connection, ref, params, *, steer):
+             raise AuthorityRefusal('storage_unavailable')
+     if not steer:
+         from agent.subagents.registry import interrupt_child
+-        return {'found': interrupt_child(child, sub, source='Desktop'),
++        # hyperhermes: off the event loop, it records the stop in the store (resumable.note_stop).
++        return {'found': await asyncio.to_thread(interrupt_child, child, sub, source='Desktop'),
+                 'subagent_id': sub}
+     from agent.subagents import registry
+     with registry._active_subagents_lock:  # linearized with the child's final steer drain
+diff --git a/tests/tools/test_continued_subagent_restart.py b/tests/tools/test_continued_subagent_restart.py
+new file mode 100644
+index 00000000..ac1fa224
+--- /dev/null
++++ b/tests/tools/test_continued_subagent_restart.py
+@@ -0,0 +1,318 @@
++"""hyperhermes: a subagent its parent continued by hand is resumed after a restart like any other."""
++import json
++import time
++from unittest.mock import patch
++
++import pytest
++
++from tests.tools.test_delegate_auto_resume import _enable, _repo, _scheduler, _settled
++from tests.tools.test_delegate_continue import _parent
++from tests.tools.test_delegate_resumable import _db_rows
++from tests.tools.test_subagent_restart_durability import _foreign_owner, _restart, _StoppedByRestarts
++
++
++@pytest.mark.parametrize("continued", [False, True])
++def test_a_restart_resumes_the_child_whoever_started_its_run(tmp_path, continued):
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=4 if continued else 3), _parent(), []
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid, unit = out["subagent_ids"][0], out["delegation_id"]
++        if continued:
++            _restart(model, parent)
++            _settled(unit)
++            out = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
++                                           parent_agent=parent))
++            unit = out["delegation_id"]
++        for _ in range(2):  # two restarts in a row
++            _restart(model, parent)
++            _settled(unit)
++            record = _db_rows(parent)[sid][2]
++            assert record["auto_promised"], record.get("auto_off")
++            _foreign_owner(parent)
++            assert tick(_scheduler(parent, dispatched), capacity=3) == [sid], _db_rows(parent)[sid][2].get("auto_note")
++            unit = dispatched[-1]
++        assert _settled(unit)["results"][0]["status"] == "completed"
++
++
++def test_a_child_given_up_and_then_continued_by_its_parent_is_resumed_again(tmp_path):
++    from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=99, calls=1), _parent(), []
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=model):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid, unit = out["subagent_ids"][0], out["delegation_id"]
++        for _ in range(MAX_AUTO_ATTEMPTS + 1):
++            _restart(model, parent)
++            _settled(unit)
++            _foreign_owner(parent)
++            if not tick(_scheduler(parent, dispatched), capacity=3):
++                break
++            unit = dispatched[-1]
++        assert _db_rows(parent)[sid][2].get("auto_gave_up")
++        model.finish = len(model.turns) + 2
++        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
++                                       parent_agent=parent))
++        _restart(model, parent)
++        _settled(out["delegation_id"])
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid], _db_rows(parent)[sid][2]
++        assert _settled(dispatched[-1])["results"][0]["status"] == "completed"
++
++
++def _continued(tmp_path, model, parent):
++    """A child stopped by a restart and continued by its parent: ``(sid, unit of the continued run)``."""
++    from agent.subagents.spawn import delegate_task
++    from tools.terminal_tool import record_session_cwd
++
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++    sid = out["subagent_ids"][0]
++    _restart(model, parent)
++    _settled(out["delegation_id"])
++    out = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
++                                   parent_agent=parent))
++    return sid, out["delegation_id"]
++
++
++def test_a_crash_resumes_the_child_its_parent_continued(tmp_path):
++    """No graceful stop: the process died, both rows still read as running, boot recovery finds them."""
++    import sqlite3
++
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.background import recover_abandoned_delegations
++    from persistence_assembly import profile_scope, store_location
++
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=3), _parent(), []
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        running = _db_rows(parent)[sid][2]
++        _restart(model, parent)  # ends the thread and, unlike a plain stop, keeps the child's worktree
++        _settled(unit)
++        dead = 2 ** 22 + 7
++        conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test edits a temp-home store
++        with conn:  # the rows as the crash left them: the running record of the continued run
++            conn.execute("UPDATE resumable_subagents SET state='running', stop_cause=NULL, owner_pid=?, record_json=? "
++                         "WHERE subagent_id=?", (dead, json.dumps({**running, "owner_pid": dead}), sid))
++            conn.execute("UPDATE async_delegations SET state='running', owner_pid=?, delivery_state='pending' "
++                         "WHERE delegation_id=?", (dead, unit))
++        conn.close()
++        recover_abandoned_delegations()
++        assert _db_rows(parent)[sid][2]["auto_promised"], _db_rows(parent)[sid][2]
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid], _db_rows(parent)[sid][2].get("auto_note")
++        assert _settled(dispatched[-1])["results"][0]["status"] == "completed"
++
++
++def test_a_continued_child_the_parent_stops_is_not_resumed(tmp_path):
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        delegate_task(action="stop", subagent_id=sid, parent_agent=parent)
++        model.release.set()
++        _settled(unit)
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped" and not record["auto_promised"]
++
++
++def test_a_limit_on_a_continued_run_is_still_reported_at_once(tmp_path):
++    """As before: the parent, which took the child over, hears of a provider limit instead of a silent wait."""
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.spawn import delegate_task
++    from tests.tools.test_delegate_auto_resume import _AlwaysLimited
++    from tools.terminal_tool import record_session_cwd
++
++    _enable()
++    parent = _parent()
++    parent._current_task_id = "parent-task"
++    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
++    with patch("run_agent.AIAgent", side_effect=_AlwaysLimited()):
++        out = json.loads(delegate_task(tasks=[{"goal": "long refactor"}], background=True, parent_agent=parent))
++        sid = out["subagent_ids"][0]
++        _settled(out["delegation_id"])
++        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
++                                       parent_agent=parent))
++        (result,) = _settled(out["delegation_id"])["results"]
++        assert result["status"] == "failed" and "auto_resume" not in result, result
++        assert not _db_rows(parent)[sid][2]["auto_promised"]
++        assert tick(_scheduler(parent, []), capacity=3) == []
++
++
++@pytest.mark.parametrize("killed", [False, True], ids=["shutdown", "hard-kill"])
++def test_a_stop_wins_over_a_restart_that_follows_it(tmp_path, killed):
++    """The parent stops the child; the process shuts down, or dies, before the run has unwound."""
++    import sqlite3
++
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.background import interrupt_all, recover_abandoned_delegations
++    from agent.subagents.spawn import delegate_task
++    from persistence_assembly import profile_scope, store_location
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        delegate_task(action="stop", subagent_id=sid, parent_agent=parent)
++        interrupt_all(reason="gateway shutdown (test)", resumable=True)
++        state, _pinned, running = _db_rows(parent)[sid]
++        assert state == "running" and running["stop_requested"]
++        model.release.set()
++        _settled(unit)
++        if killed:
++            dead = 2 ** 22 + 7
++            conn = sqlite3.connect(store_location(profile_scope()))  # health: allow HX015 -- test edits a temp-home store
++            with conn:
++                conn.execute("UPDATE resumable_subagents SET state='running', stop_cause='gateway_shutdown', "
++                             "owner_pid=?, record_json=? WHERE subagent_id=?",
++                             (dead, json.dumps({**running, "owner_pid": dead}), sid))
++                conn.execute("UPDATE async_delegations SET state='running', owner_pid=?, delivery_state='pending' "
++                             "WHERE delegation_id=?", (dead, unit))
++            conn.close()
++            recover_abandoned_delegations()
++        else:
++            _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped" and not record["auto_promised"], record
++
++
++def test_a_limit_after_the_scheduler_resumed_a_continued_child_is_reported_at_once(tmp_path):
++    from agent.subagents.auto_resume import tick
++
++    _enable()
++    model, parent, dispatched = _StoppedByRestarts(finish=99), _parent(), []
++
++    def build(**kw):
++        child = model(**kw)
++        run = child.run_conversation.side_effect
++
++        def run_conversation(user_message, conversation_history=None, **rest):
++            if len(model.turns) < 2:  # the spawned and the continued run; the scheduler's run hits the limit
++                return run(user_message, conversation_history=conversation_history, **rest)
++            return {"final_response": "", "completed": False, "failed": True, "error": "429",
++                    "failure_reason": "rate_limit", "failure_resets_at": time.time() + 600}
++        child.run_conversation.side_effect = run_conversation
++        return child
++    with patch("run_agent.AIAgent", side_effect=build):
++        sid, unit = _continued(tmp_path, model, parent)
++        _restart(model, parent)
++        _settled(unit)
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
++        (result,) = _settled(dispatched[-1])["results"]
++    record = _db_rows(parent)[sid][2]
++    assert result["status"] == "failed" and "auto_resume" not in result, result
++    assert record["resume_mode"] == "AUTO_AT" and not record["auto_promised"], record
++
++
++def test_a_stop_wins_when_the_shutdown_ends_the_run_as_a_failure(tmp_path):
++    from agent.subagents.auto_resume import tick
++    from agent.subagents.background import interrupt_all
++    from agent.subagents.spawn import delegate_task
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++
++    def build(**kw):
++        child = model(**kw)
++        run = child.run_conversation.side_effect
++
++        def run_conversation(user_message, conversation_history=None, **rest):
++            result = run(user_message, conversation_history=conversation_history, **rest)
++            return result if len(model.turns) < 2 else {
++                "final_response": "", "completed": False, "failed": True, "error": "interpreter shutdown",
++                "failure_reason": "interpreter_shutdown"}
++        child.run_conversation.side_effect = run_conversation
++        return child
++    with patch("run_agent.AIAgent", side_effect=build):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        delegate_task(action="stop", subagent_id=sid, parent_agent=parent)
++        interrupt_all(reason="gateway shutdown (test)", resumable=True)
++        model.release.set()
++        _settled(unit)
++        _foreign_owner(parent)
++        assert tick(_scheduler(parent, []), capacity=3) == []
++    state, _pinned, record = _db_rows(parent)[sid]
++    assert state == "stopped" and not record["auto_promised"], record
++
++
++def test_a_stop_mark_of_an_earlier_run_does_not_stop_the_continue_that_followed(tmp_path):
++    from agent.subagents.resumable import _abandoned_entry
++
++    old = {"stop_requested": True, "stop_cause": None}
++    assert _abandoned_entry({**old, "state": "running"}) == ({"status": "interrupted"}, None)
++    assert _abandoned_entry({**old, "state": "claimed"}) == ({"status": "unknown"}, None)
++
++
++def test_the_desktop_stop_does_not_block_the_event_loop_on_a_busy_store(tmp_path, monkeypatch):
++    import asyncio
++    import contextlib
++    import sqlite3
++    import threading
++    from types import SimpleNamespace
++
++    from agent.subagents import registry
++    from gateway import session_ancillary as sa
++    from persistence_assembly import profile_scope, store_location
++
++    _enable()
++    model, parent = _StoppedByRestarts(finish=99), _parent()
++    for name, value in (("authorize", None), ("physical_target", "t"), ("_require_current_route", None)):
++        monkeypatch.setattr(sa, name, lambda *a, _v=value, **k: _v)
++    with patch("run_agent.AIAgent", side_effect=model):
++        sid, unit = _continued(tmp_path, model, parent)
++        assert model.running.wait(20)
++        monkeypatch.setattr(sa, "_owner_objects", lambda *a, **k: (parent, list(registry._active_subagents.values())))
++        live = SimpleNamespace(event_stream=SimpleNamespace(lock=contextlib.nullcontext()))
++        connection = SimpleNamespace(authority=SimpleNamespace(sessions={"s": live}))
++        held, done, ticks = threading.Event(), threading.Event(), []
++
++        def hold():
++            conn = sqlite3.connect(store_location(profile_scope()), isolation_level=None, timeout=20)  # health: allow HX015 -- test locks a temp-home store
++            conn.execute("BEGIN IMMEDIATE")
++            held.set()
++            done.wait(20)
++            conn.execute("ROLLBACK")
++            conn.close()
++
++        async def main():
++            stop = asyncio.create_task(sa.subagent_control(
++                connection, SimpleNamespace(session_id="s"), {"session_id": "s", "subagent_id": sid}, steer=False))
++            for _ in range(20):  # the loop keeps running while the stop waits for the store
++                await asyncio.sleep(0.02)
++                ticks.append(stop.done())
++            done.set()
++            return await stop
++        holder = threading.Thread(target=hold)
++        holder.start()
++        assert held.wait(20)
++        try:
++            assert asyncio.run(main()) == {"found": True, "subagent_id": sid}
++        finally:
++            done.set()
++            holder.join(20)
++        assert ticks == [False] * 20  # the store was still locked, and the loop was not
++        model.release.set()
++        _settled(unit)
