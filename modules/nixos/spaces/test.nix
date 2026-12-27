@@ -18,6 +18,9 @@
 #     (0400 the user, the guest's own tmpfs), none of infra-space's keys
 #     anywhere in its file system, the TPM bound in, AGE_KEYFILE the
 #     main root key;
+#   - the self-hosted Agaves (./agave), both from the one module: each with
+#     its own keys only, the fleet role's in agave-fleet alone; the import
+#     and a key change (./agave/test-script.nix);
 #   - the clones of its org's repositories fail softly without the forges;
 #   - published window: this host's nginx (only its uid) reaches the
 #     guest's 8000-8099 on the veth address, not 8100; space-publish
@@ -106,6 +109,40 @@ let
     mode = "0400";
   };
   fake = name: secret (pkgs.writeText name "test ${name}\n");
+  # the self-hosted Agaves (./agave)
+  agaveHosts = lib.mapAttrs (_: i: i.host) (import ./agave/instances.nix { inherit lib; });
+  # Agave's own certificate: the test has no ACME server, so a self-signed
+  # one for its name (as SELF-HOSTING.md's bring-your-own certificate),
+  # readable by `agave`.
+  agaveTestGuest =
+    host:
+    { lib, pkgs, ... }:
+    {
+      # 2 GB of installer image
+      services.agave.installerIso = lib.mkForce null;
+      services.agave.sslCertificate = "/var/lib/agave-test-cert/cert.pem";
+      services.agave.sslCertificateKey = "/var/lib/agave-test-cert/key.pem";
+      systemd.services.agave-test-cert = {
+        wantedBy = [ "multi-user.target" ];
+        before = [ "agave.service" ];
+        requiredBy = [ "agave.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+        };
+        script = ''
+          d=/var/lib/agave-test-cert
+          install -d -m 0750 -o root -g agave $d
+          [ -e $d/cert.pem ] || ${pkgs.openssl}/bin/openssl req -x509 -newkey ec \
+            -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+            -subj /CN=${host} \
+            -addext "subjectAltName=DNS:${host},DNS:*.${host}" \
+            -keyout $d/key.pem -out $d/cert.pem
+          chgrp agave $d/key.pem $d/cert.pem
+          chmod 0640 $d/key.pem $d/cert.pem
+        '';
+      };
+    };
   daemonTest = import ./test-daemon.nix { inherit pkgs; };
 in
 pkgs.testers.runNixOSTest {
@@ -129,8 +166,8 @@ pkgs.testers.runNixOSTest {
         # an idmappable store for the guests' own user namespaces
         daemonTest.hostModule
       ];
-      # five afk sessions in geninf-space on top
-      virtualisation.memorySize = 6144;
+      # five afk sessions in geninf-space on top, two Agaves
+      virtualisation.memorySize = 7168;
       virtualisation.cores = 2;
       virtualisation.tpm.enable = true;
       # an xHCI controller at a fixed address for ./usb-ports.nix: a stick
@@ -154,6 +191,9 @@ pkgs.testers.runNixOSTest {
         pkgs.dnsutils
         pkgs.curl
         pkgs.openssl
+        # the synthetic state agave-roman imports
+        pkgs.sqlite
+        pkgs.age
       ];
       users.users.tenant.isNormalUser = true;
       # som's nginx, the published windows' front (./publish.nix, there on
@@ -184,44 +224,20 @@ pkgs.testers.runNixOSTest {
           meshInterface = "eth1";
           adminKeys.dave = pub "admin.pub";
         }))
+        (lib.mapAttrs (_: agaveHost: { guestModules = [ (agaveTestGuest agaveHost) ]; }) agaveHosts)
         {
           # port 1 of the controller's buses (USB 2 or 3, whichever takes the stick)
           geninf-space.usbPorts = lib.mkForce (
             map (b: "0000:00:1e.0/usb${toString b}/${toString b}-1") (lib.range 1 8)
           );
-          # Agave's own certificate: the test has no ACME server, so a
-          # self-signed one for its name (as SELF-HOSTING.md's bring-your-own
-          # certificate), readable by `agave`.
+          # clones the secrets store from GitHub: offline it fails, and with
+          # it every switch of the guest
           agave-fleet.guestModules = [
             (
-              { lib, pkgs, ... }:
+              { lib, ... }:
               {
-                # clones the secrets store from GitHub: offline it fails, and
-                # with it every switch of the guest
                 systemd.services.agave-fleet-clone-secrets.wantedBy = lib.mkForce [ ];
                 systemd.timers.agave-fleet-clone-secrets.wantedBy = lib.mkForce [ ];
-                services.agave.sslCertificate = "/var/lib/agave-test-cert/cert.pem";
-                services.agave.sslCertificateKey = "/var/lib/agave-test-cert/key.pem";
-                systemd.services.agave-test-cert = {
-                  wantedBy = [ "multi-user.target" ];
-                  before = [ "agave.service" ];
-                  requiredBy = [ "agave.service" ];
-                  serviceConfig = {
-                    Type = "oneshot";
-                    RemainAfterExit = true;
-                  };
-                  script = ''
-                    d=/var/lib/agave-test-cert
-                    install -d -m 0750 -o root -g agave $d
-                    [ -e $d/cert.pem ] || ${pkgs.openssl}/bin/openssl req -x509 -newkey ec \
-                      -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-                      -subj /CN=agave.davhau.com \
-                      -addext "subjectAltName=DNS:agave.davhau.com,DNS:*.agave.davhau.com" \
-                      -keyout $d/key.pem -out $d/cert.pem
-                    chgrp agave $d/key.pem $d/cert.pem
-                    chmod 0640 $d/key.pem $d/cert.pem
-                  '';
-                };
               }
             )
           ];
@@ -327,6 +343,15 @@ pkgs.testers.runNixOSTest {
         "test-vars/space-agave-fleet-tenant-age/identity" = secret (
           pkgs.runCommand "test-tenant-age" { nativeBuildInputs = [ pkgs.age ]; } "age-keygen -pq=false -o $out"
         );
+        "test-vars/space-agave-roman-hostkey/ssh_host_ed25519_key" = secret (keys + "/hostkey-agave-roman");
+        "test-vars/space-agave-roman-teamclaude/key" = fake "agave-roman-teamclaude";
+        "test-vars/space-agave-roman-tenant-ssh/id_ed25519" = secret (keys + "/tenant-agave-roman");
+        "test-vars/space-agave-roman-key-nas/id_ed25519" = secret (keys + "/key-nas-agave-roman");
+        "test-vars/space-agave-roman-tenant-age/identity" = secret (
+          pkgs.runCommand "test-tenant-age-roman" {
+            nativeBuildInputs = [ pkgs.age ];
+          } "age-keygen -pq=false -o $out"
+        );
         "dave-ssh/id_ed25519" = {
           source = keys + "/admin";
           mode = "0400";
@@ -366,6 +391,8 @@ pkgs.testers.runNixOSTest {
       expected_creds = {
           "geninf-space": {"p0-api-key", "teamclaude-api-key", "openrouter-api-key", "root-ssh", "root-ssh-agave", "git-geninf", "git-clan-lol", "token-geninf", "token-clan-lol", "token-ci", "zero-age"},
           "agave-fleet": {"p0-api-key", "teamclaude-api-key", "openrouter-api-key"},
+          # no key of Dave's harnesses
+          "agave-roman": set(),
       }
       # tea's logins: forge -> (bot user, token credential, default)
       expected_forges = {
@@ -464,7 +491,7 @@ pkgs.testers.runNixOSTest {
               for cred in got:
                   out = space_root(name, f"stat -c '%a %U' /run/{name}/secrets/{cred}").strip()
                   assert out == f"400 {name}", (cred, out)
-              out = space_root(name, f"findmnt -n -o TARGET,FSTYPE -T /run/{name}/secrets/p0-api-key").split()
+              out = space_root(name, f"findmnt -n -o TARGET,FSTYPE -T /run/{name}/secrets").split()
               assert out == ["/run", "tmpfs"], out
               space_root(name, f"test ! -e /run/{name}/secrets/ssh-host-key")
               space_root(name, "test ! -e /run/infra-space")
@@ -556,7 +583,7 @@ pkgs.testers.runNixOSTest {
           name = "agave-fleet"
           g = spaces[name]["v4"]
           as_nginx = "setpriv --reuid=nginx --regid=nginx --clear-groups --"
-          for unit in ("agave-tenant-key", "agave-setup", "agave", "agave-llm-anthropic", "sshd"):
+          for unit in ("agave-tenant-keys", "agave-setup", "agave", "agave-llm-anthropic", "sshd"):
               host.wait_until_succeeds(f"nixos-container run {name} -- systemctl is-active {unit}.service", timeout=300)
           # the public half of the guest's host key, where Agave reads it
           assert space_root(name, "cat /etc/ssh/ssh_host_ed25519_key.pub").split()[:2] == spaces[name]["hostKey"].split()[:2]
@@ -585,6 +612,10 @@ pkgs.testers.runNixOSTest {
           assert got == want, (got, want)
           space_fails(name, "cat /home/t-infra/.ssh/id_ed25519")
 
+      ${import ./agave/test-script.nix {
+        inherit pub nc;
+        hosts = agaveHosts;
+      }}
       with subtest("without the forges the org's clones give up softly"):
           name = "geninf-space"
           unit = f"{name}-clone-org-git.geninf.io.service"

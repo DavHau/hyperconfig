@@ -66,8 +66,8 @@ clone, are aged out after 15 days and excluded from borg).
 Not moved now: `/var/lib/infra-space/home` (infra-space's own home,
 which hosts the agent doing the migration; 7G, no worktree hoard) and
 the hermes agents' `/var/lib/hermes/*` state (backed up on purpose), and
-agave-fleet's home (`hyper.spaces.agave-fleet.scratchHome = false`: the
-self-hosted Agave service's data, not a workspace).
+the self-hosted Agaves' homes (`scratchHome = false` in
+`modules/nixos/spaces/agave`: service data, not a workspace).
 
 ## Steps and status
 

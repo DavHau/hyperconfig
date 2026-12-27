@@ -155,6 +155,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - infraSpace.patchWatch: modules/nixos/infra-space/patch-watch.nix
 - infraSpace.secretPrompt: modules/nixos/infra-space/secret-prompt/default.nix
 - infraSpace.voiceApi: modules/nixos/infra-space/voice-api.nix
+- instances: modules/nixos/spaces/agave/default.nix
 - mail: hyperhermes/modules/mail/default.nix
 - mountpoint: machines/amy/disko.nix, machines/bam/disko-zfs-defaults.nix, machines/bam/disko-zfs-enc-lz4.nix, machines/bam/disko-zfs-enc-zstd.nix, machines/bam/disko-zfs-enc.nix, machines/edi/disko.nix, machines/som/disko.nix
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
@@ -197,6 +198,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - slot: hyperhermes/modules/slots/default.nix
 - sortBy: modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix
 - space: modules/nixos/spaces/guest-base.nix, modules/nixos/spaces/guest.nix
+- space.agave: modules/nixos/spaces/agave/guest.nix, modules/nixos/spaces/agave/state.nix
 - space.decisions: modules/nixos/infra-space/decisions.nix
 - space.defaultForge: modules/nixos/spaces/forges.nix
 - space.forges: modules/nixos/spaces/forges.nix

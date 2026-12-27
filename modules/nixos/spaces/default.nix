@@ -1,8 +1,7 @@
 /*
   Named agent spaces: NixOS containers like infra-space (../infra-space),
-  each for one job, none of them a fleet admin (agave-fleet's Agave
-  reaches the machines' sshd through their tunnels, ./agave-fleet.nix,
-  ../agave-tunnel.nix, but no machine admits its key). hyper.spaces.<name> on the
+  each for one job, none of them a fleet admin but agave-fleet
+  (Dave's Agave deploys the fleet, ./agave, ./agave-fleet-deploy.nix). hyper.spaces.<name> on the
   machines ./registry.nix assigns it to produces container <name>, its
   user <name>, its home /var/lib/spaces/<name>/home here.
 
@@ -126,6 +125,7 @@ let
           privateUsers
           credentials
           systemCredentials
+          providerKeys
           guestModules
           ;
         hostKeyGenerator = "space-${name}-hostkey";
@@ -168,7 +168,9 @@ in
 {
   imports = [
     ./geninf-space.nix
-    ./agave-fleet.nix
+    # the self-hosted Agave instances, and the fleet role's sync alert
+    ./agave
+    ./agave-fleet-sync-metrics.nix
     ./usb-ports.nix
     # the mesh ssh forwards of ./slots.nix's container slots
     ./slot-forwards.nix
@@ -219,7 +221,12 @@ in
             systemCredentials = lib.mkOption {
               type = lib.types.attrsOf lib.types.str;
               default = { };
-              description = "Credential name -> path of a secret file here; only a system credential of the guest (/run/credentials/@system/<name>, root's), never installed for the space's user: for guest services that take it with LoadCredential (./agave-fleet.nix).";
+              description = "Credential name -> path of a secret file here; only a system credential of the guest (/run/credentials/@system/<name>, root's), never installed for the space's user: for guest services that take it with LoadCredential (./agave).";
+            };
+            providerKeys = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Give the space's user the shared p0, TeamClaude and OpenRouter keys (./instance.nix), for afk. false: afk is there but has no key.";
             };
             guestModules = lib.mkOption {
               type = lib.types.listOf lib.types.deferredModule;
@@ -287,7 +294,7 @@ in
                 80
                 443
               ];
-              description = "Guest ports this host's nginx may open connections to, beside the published window: what it fronts for the space (the SNI passthrough of hyperhermes' slots.sniBackends, ./agave-fleet.nix).";
+              description = "Guest ports this host's nginx may open connections to, beside the published window: what it fronts for the space (the SNI passthrough of hyperhermes' slots.sniBackends, ./agave).";
             };
           };
         }

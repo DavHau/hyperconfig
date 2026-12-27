@@ -16,7 +16,8 @@
 #             10.235.1 (index in ../dave-desktop/apps.nix).
 #   sshPort   2222 is the unlock initrd's sshd, 2223 infra-space's
 #             (../infra-space/members.nix), 2227 the asof-agents slot's
-#             (./slots.nix), 2228 agave-fleet's; next free 2229.
+#             (./slots.nix), 2228 agave-fleet's, 2229 agave-roman's; next
+#             free 2230.
 #   owners    pocket-id accounts that open the space's published apps
 #             (https://<port>.<name>.davhau.fyi/, ./publish.nix): the clan
 #             inventory puts them in the group space-<name>; default dave.
@@ -44,13 +45,23 @@
     proxyUid = 1206;
     owners = [ "dave" ];
   };
-  # Dave's self-hosted Agave (./agave-fleet.nix), at https://agave.davhau.com
+  # Dave's self-hosted Agave (./agave), at https://agave.davhau.com
   agave-fleet = {
     machines = [ "som" ];
     index = 4;
     sshPort = 2228;
     uid = 1235;
     proxyUid = 1236;
+    owners = [ "dave" ];
+  };
+  # Roman's (./agave, docs/agave-roman.md), at https://agave-roman.davhau.com.
+  # `owners` are the published window's, which is off; Dave runs the space.
+  agave-roman = {
+    machines = [ "som" ];
+    index = 5;
+    sshPort = 2229;
+    uid = 1240;
+    proxyUid = 1241;
     owners = [ "dave" ];
   };
 }

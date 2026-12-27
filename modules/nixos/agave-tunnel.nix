@@ -5,7 +5,7 @@
   tunnel module alone (agave's template/modules/agave-tunnel.nix, the part
   of nixosModules.fleet that dials the instance; no desktop, no Wi-Fi, no
   dongle link), dialing Dave's Agave at agave.davhau.com (the agave-fleet
-  space on som, ./spaces/agave-fleet.nix) as ssh inside TLS on 443, which
+  space on som, ./spaces/agave) as ssh inside TLS on 443, which
   som's SNI router passes through to Agave.
 
   What it gives Agave: this machine's sshd on a unix socket inside the

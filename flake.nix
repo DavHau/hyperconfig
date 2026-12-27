@@ -134,15 +134,16 @@
     nix-housing.url = "git+https://codeberg.org/decentstates/nix-housing?ref=latest";
     nix-housing.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Dave's self-hosted Agave (docs/agave.md): upstream agave (one patch:
-    # modules/nixos/spaces/agave-fleet-patches),
+    # The self-hosted Agaves (docs/agave.md, docs/agave-roman.md): upstream
+    # agave (one patch:
+    # modules/nixos/spaces/agave/patches),
     # from its public read-only mirror of `main` (no key needed: every
     # evaluator, joy's clone included, fetches it). The lock pins the
     # commit; the weekly inputs bump moves it
     # (modules/nixos/infra-space/inputs-bump), reviewing the diff of
     # agave's module.nix and template/modules/agave-tunnel.nix each time
-    # (the tunnel runs on every machine). The server runs in the
-    # agave-fleet space on som (modules/nixos/spaces/agave-fleet.nix), the
+    # (the tunnel runs on every machine). The servers run in
+    # spaces on som (modules/nixos/spaces/agave), the
     # tunnel on every machine (modules/nixos/agave-tunnel.nix). nixpkgs,
     # clan-core and llm-agents stay agave's own, as SELF-HOSTING.md asks
     # (its template lock re-roots them; Agave keeps exactly those in its
@@ -603,7 +604,7 @@
           # Our patches on upstream Agave, by upstream's own remote tests
           # (the sync while a card waits, the merge notice).
           agave-patches =
-            (import ./modules/nixos/spaces/agave-fleet-patches {
+            (import ./modules/nixos/spaces/agave/patches {
               inherit inputs;
               system = "x86_64-linux";
             }).check;

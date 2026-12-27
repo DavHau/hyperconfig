@@ -116,17 +116,20 @@
 # 1235 agave-fleet and 1236 agave-fleet-ssh (the agave-fleet space's user
 # and sshd forwarder, as 1205/1206 above; not vault principals; inside its
 # guest Agave's t-infra/t-infra-tun are 59000/59001, guest ids only,
-# ./spaces/agave-fleet.nix). 1237 hycanvas (uid and gid; som's public
+# ./spaces/agave/guest.nix). 1237 hycanvas (uid and gid; som's public
 # design editor and its PostgreSQL, hycanvas/; not a vault principal).
 # 1238 hycanvas-ai (uid and gid; its AI shim; not a vault principal).
 # 1239 pebble-link (uid and gid; som's end of the Pebble watch link,
-# pebble-link/; not a vault principal).
+# pebble-link/; not a vault principal). 1240 agave-roman and 1241
+# agave-roman-ssh (the agave-roman space's, as 1235/1236; not vault
+# principals).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,
 # privateUsers), container uid n being host uid 0x50000000 +
 # 0x10000 * <veth slot> + n (slot 64 * <third octet of the guest's
-# 10.235.x.y> + y / 4: infra-space 0, geninf-space 1, agave-fleet 4, the desktop app
+# 10.235.x.y> + y / 4: infra-space 0, geninf-space 1, agave-fleet 4,
+# agave-roman 5, the desktop app
 # containers 64 + index); the hermes container slots have 0x60000000 up
 # (hyperhermes/modules/container-slots.nix). No host account in either.
 { lib, ... }:

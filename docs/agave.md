@@ -19,6 +19,11 @@ GitHub write key, a tenant key that was root on every machine). That
 setup was never used and is gone: this one is built from upstream, with
 one small patch of ours ("Upstream, as pinned").
 
+It is one of two entries of the shared module `modules/nixos/spaces/agave`
+(the other: Roman's, docs/agave-roman.md, which also has the module's
+parts, key rotation, import and backup). Only the fleet role below is this
+instance's alone.
+
 ## Sign-in security and recovery
 
 - The PDS's SSO is browser-bound (patched tranquil,
@@ -152,11 +157,12 @@ as infra-space's (its skill, "Secrets store conflict").
 
 ## Upstream, as pinned
 
-Agave `main` at 2ec52ecc (2026-12-16), from the public read-only mirror
+Agave `main` at b3c56771 (2026-12-27), from the public read-only mirror
 https://git.geninf.io/agave/agave.git (no key needed). No releases or
 tags exist upstream: the lock pins the commit and the weekly inputs bump
-moves it. Patched in one place (`modules/nixos/spaces/agave-fleet-patches`,
-the server package of agave-fleet; check `agave-patches` runs upstream's
+moves it. Never lock an older commit: a server refuses a database newer
+than itself. Patched in one place (`modules/nixos/spaces/agave/patches`,
+the server package of every instance; check `agave-patches` runs upstream's
 remote tests on it): the repository sync no longer waits for a turn that
 only waits on a member's card (one unanswered confirm card stopped the
 sync from 2026-12-18 03:40 for two days), and the merged-commits notice
@@ -210,8 +216,8 @@ What upstream gives a self-hoster now:
 
 | Requirement | Upstream feature | Gap | How we close it |
 |---|---|---|---|
-| Self-hosted, our primitives | NixOS module | uids 90000/90001 don't exist in a space's own user namespace (64k ids) | config: `mkForce` 59000/59001 (agave-fleet.nix) |
-| Pinned upstream, minimal patches | public mirror, flake input | a pending card held the repository sync | input `git+https://git.geninf.io/agave/agave.git`, locked rev; one patch (agave-fleet-patches) |
+| Self-hosted, our primitives | NixOS module | uids 90000/90001 don't exist in a space's own user namespace (64k ids) | config: `mkForce` 59000/59001 (agave/guest.nix) |
+| Pinned upstream, minimal patches | public mirror, flake input | a pending card held the repository sync | input `git+https://git.geninf.io/agave/agave.git`, locked rev; one patch (agave/patches) |
 | Dave signs in, nobody else | atproto, `signup = "allowlist"`, `admins` | none | his did:web on his PDS (`machines/som/atproto-pds.nix`) |
 | Agave works on hyperconfig | Settings > Code + Use this repository's code | needs a deploy key Dave would add on GitHub | the existing write deploy key (var infra-space-github), put in place by agave-fleet-remote-key |
 | Agave sees every machine online | computers from `machines/`, tunnel keys from vars | none | upstream tunnel module on every machine (`modules/nixos/agave-tunnel.nix`) |
@@ -233,7 +239,7 @@ What upstream gives a self-hoster now:
 ```
 
 - **Where**: a named space `agave-fleet` on som (`hyper.spaces`,
-  `modules/nixos/spaces/agave-fleet.nix`, registry index 4, ssh port
+  `modules/nixos/spaces/agave`, registry index 4, ssh port
   2228, uids 1235/1236): our standard container with its own user
   namespace, confinement (no mesh, no LAN, no service of som but DNS),
   Mullvad egress, persisted snapshotted home, credentials as systemd
@@ -280,7 +286,7 @@ role stays for now; moving its nightly jobs to Agave routines is open.
 ## Where it lives
 
 - input `agave`: `flake.nix`.
-- the space: `modules/nixos/spaces/agave-fleet.nix`, registry
+- the space: `modules/nixos/spaces/agave` (`instances.nix`), registry
   `modules/nixos/spaces/registry.nix`.
 - the tunnel: `modules/nixos/agave-tunnel.nix` (importer instance
   `agave-tunnel` in `modules/flake-parts/nixosConfigurations.nix`).
@@ -290,7 +296,10 @@ role stays for now; moving its nightly jobs to Agave routines is open.
   `modules/nixos/fleet-deploy-guard`, root `modules/nixos/agave-root-access.nix`,
   Agave's skill `skills/fleet-deploy`, which machines lack a commit
   `agave-fleet-behind` (`-behind.sh`).
-- upstream patches: `modules/nixos/spaces/agave-fleet-patches`.
+- upstream patches: `modules/nixos/spaces/agave/patches`.
+- health alert `agave-instance-down` (every instance answers on its name):
+  probe in `modules/nixos/spaces/agave/default.nix`, every 2 min.
+- sync probe's host side: `modules/nixos/spaces/agave-fleet-sync-metrics.nix`.
 - sync alert: probe `modules/nixos/spaces/agave-fleet-sync-metrics.sh`
   (in the guest, as the tenant; som's `agave-fleet-sync-metrics` timer,
   every 5 min), rule `agave-fleet-sync-stale` in

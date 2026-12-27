@@ -51,7 +51,9 @@
 #     OAuth status is a separate gateway-level warning, not a re-login
 #   - Dave's Agave not following GitHub's main for an hour, its force-push
 #     gate closed for an hour, or its probe stale (critical;
-#     ./spaces/agave-fleet.nix)
+#     ./spaces/agave-fleet-sync-metrics.nix)
+#   - a self-hosted Agave instance not answering on its name for 10 min, or
+#     its probe stale (critical; ./spaces/agave)
 # ZFS is judged per pool from ./monitoring-zfs-pools.nix (pool health and the
 # root dataset's used/avail) plus per-dataset quota usage from the same
 # exporter; per-dataset filesystem series are skipped.
@@ -715,6 +717,21 @@ in
                 for = "15m";
                 severity = "critical";
                 summary = "Agave (agave-fleet on {{ .Labels.instance }}) does not follow GitHub's main: {{ .Labels.why }}. Its sync: journalctl -M agave-fleet -t sudo | grep remote-sync; docs/agave.md, \"Two deployers\"";
+              })
+              # Every self-hosted Agave instance (./spaces/agave), asked for
+              # its sign-in page from its host; one that awaits its import
+              # is off on purpose.
+              (rule {
+                uid = "agave-instance-down";
+                title = "Agave instance down";
+                expr = lib.concatStringsSep " or " [
+                  ''label_replace(agave_instance_imported * (1 - agave_instance_up) > 0, "why", "it does not answer on its name", "", "")''
+                  ''label_replace(time() - agave_instance_probe_last_run_timestamp_seconds > 1200, "why", "the probe has not run for 20 min (journalctl -u agave-instances-metrics)", "", "")''
+                  ''label_replace(label_replace(absent_over_time(agave_instance_probe_last_run_timestamp_seconds[45m]), "instance", "som", "", ""), "why", "the probe has reported nothing for 45 min (journalctl -u agave-instances-metrics on som)", "", "")''
+                ];
+                for = "10m";
+                severity = "critical";
+                summary = "Agave instance {{ .Labels.agave }} on {{ .Labels.instance }}: {{ .Labels.why }}. journalctl -M {{ .Labels.agave }} -u agave; docs/agave.md";
               })
               (rule {
                 uid = "recurring-task-stale";

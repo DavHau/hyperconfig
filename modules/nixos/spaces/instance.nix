@@ -17,7 +17,7 @@
     - the guest's ssh host key as clan var `hostKeyGenerator` (passed in
       as credential `ssh-host-key`, sshd's only) and the p0, TeamClaude and
       OpenRouter keys as credentials for afk (shared vars, the desktops'
-      too); every credential's rotation restarts the container (nspawn
+      too; not with `providerKeys` false); every credential's rotation restarts the container (nspawn
       copies them in at start only);
     - the guest's base (./guest-base.nix: user, credentials at
       /run/<name>/secrets, sshd, inbound rule), afk (./afk.nix) and herdr's
@@ -65,6 +65,8 @@ in
   credentials,
   # system credentials of the guest only (root's), not installed for `user`
   systemCredentials ? { },
+  # the shared p0, TeamClaude and OpenRouter keys for afk
+  providerKeys ? true,
   hostKeyGenerator,
   authorizedKeys,
   # the kind's guest module (./guest.nix, ../infra-space/guest.nix), then
@@ -91,7 +93,7 @@ let
   v6 =
     n: if index == 0 then "fd23:5ace::${toString n}" else "fd23:5ace:0:${toString index}::${toString n}";
   siblingAlias = s: "${name}-${s.machine}";
-  allCredentials = credentials // {
+  allCredentials = credentials // lib.optionalAttrs providerKeys {
     p0-api-key = vars.inference-api-key.files.token.path;
     teamclaude-api-key = vars.teamclaude-api-key.files.key.path;
     openrouter-api-key = vars.openrouter-api-key.files.apikey.path;
@@ -123,10 +125,12 @@ lib.mkMerge [
       }
     ];
 
-    clan.core.vars.generators = {
+    clan.core.vars.generators = lib.optionalAttrs providerKeys {
       inference-api-key.files.token.restartUnits = [ containerUnit ];
       teamclaude-api-key.files.key.restartUnits = [ containerUnit ];
       openrouter-api-key.files.apikey.restartUnits = [ containerUnit ];
+    }
+    // {
       ${hostKeyGenerator} = {
         files.ssh_host_ed25519_key.restartUnits = [ containerUnit ];
         files."ssh_host_ed25519_key.pub".secret = false;

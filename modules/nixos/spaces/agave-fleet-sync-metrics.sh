@@ -1,5 +1,5 @@
 # agave-fleet-sync-metrics: how far Agave's working copy is behind GitHub's
-# main, and whether its force-push gate is closed (./agave-fleet.nix, the
+# main, and whether its force-push gate is closed (./agave-fleet-sync-metrics.nix, the
 # alert in ../monitoring-alerts.nix). Runs in the agave-fleet guest as the
 # tenant (som's textfile unit starts it with `systemd-run -M`, and keeps
 # only well-formed agave_fleet_* lines of its stdout), so it reads only the

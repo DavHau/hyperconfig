@@ -1,6 +1,6 @@
 /*
   Agave deploys the fleet (docs/agave.md, "Two deployers"): what the
-  agave-fleet space (./agave-fleet.nix) adds so that Dave's Agave
+  agave-fleet instance (./agave, `fleetRole`) adds so that Dave's Agave
   manages hyperconfig as fully as Hermes' infra agent, through the same
   rules. A guest module of that space.
 
@@ -47,7 +47,7 @@
     unlocks on its own, the Tang pair (vit <-> som) never down together,
     som last and detached.
   - Memory: the sandbox caps each agent unit at 4 GB; evaluating som takes
-    ~7 GB, so the agent's unit gets 16 GB (a drop-in).
+    ~7 GB, so the agent's unit gets 16 GB (`agentMemoryMax`).
   - What the tenant holds, plainly: root on every machine, an age
     identity that decrypts every var, and the two GitHub deploy keys
     Hermes uses (write access to hyperconfig and its secrets store).
@@ -236,8 +236,8 @@ let
     echo "$1: not connected to Agave right now (its tunnel is down: asleep, rebooting or offline; No route to host); try again later" >&2
     exit 1
   '';
-  # ~/.ssh/config.d/github (agave-tenant-keys below)
-  sshConfig = pkgs.writeText "agave-fleet-ssh-github" ''
+  # ~/.ssh/config.d/github (tenantFiles below)
+  sshConfig = ''
     Host ${lib.concatStringsSep " " fleetMachines}
       ProxyCommand ${notConnected} %n
 
@@ -273,63 +273,26 @@ in
     ) githubHostKeys
   );
 
-  # More memory for the agent's sandbox unit (header).
-  systemd.units."agave-agent.service" = {
-    overrideStrategy = "asDropin";
-    text = ''
-      [Service]
-      MemoryMax=16G
-    '';
+  space.agave = {
+    # evaluating som needs more than upstream's 4G (header)
+    agentMemoryMax = "16G";
+    # The GitHub key Agave's sync uses for hyperconfig, the secrets
+    # repository's key, and GitHub through the force-push gate (header).
+    # ~/.ssh/config (Agave's) includes config.d/*.
+    tenantFiles = {
+      ".ssh/fleet-remote" = {
+        credential = "github";
+        sshKey = true;
+      };
+      ".ssh/fleet-secrets".credential = "secrets-github";
+      ".ssh/config.d/github".text = sshConfig;
+    };
   };
 
   systemd.services = {
-    # The tenant's keys from clan vars (agave-fleet.nix passes them as
-    # system credentials), each written as the tenant: the age identity,
-    # the GitHub key Agave's sync uses for hyperconfig, the secrets
-    # repository's key. Before agave-setup, which keeps what is there.
-    agave-tenant-keys = {
-      description = "Agave's tenant keys from their clan vars";
-      wantedBy = [ "multi-user.target" ];
-      before = [ "agave-setup.service" ];
-      requiredBy = [ "agave-setup.service" ];
-      after = [ "agave-fleet-secrets.service" ];
-      requires = [ "agave-fleet-secrets.service" ];
-      path = [ pkgs.openssh pkgs.coreutils ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        User = tenant;
-        Group = tenant;
-        LoadCredential = [
-          "tenant-age"
-          "github"
-          "secrets-github"
-        ];
-      };
-      script = ''
-        set -eu
-        umask 077
-        put() { # credential, destination
-          mkdir -p "$(dirname "$2")"
-          new=$(mktemp "$2.XXXXXX")
-          cat "$CREDENTIALS_DIRECTORY/$1" > "$new"
-          mv -f "$new" "$2"
-        }
-        put tenant-age "$HOME/.config/age/identities"
-        put secrets-github "$HOME/.ssh/fleet-secrets"
-        put github "$HOME/.ssh/fleet-remote"
-        ssh-keygen -y -f "$HOME/.ssh/fleet-remote" > "$HOME/.ssh/fleet-remote.pub.new"
-        chmod 0644 "$HOME/.ssh/fleet-remote.pub.new"
-        mv -f "$HOME/.ssh/fleet-remote.pub.new" "$HOME/.ssh/fleet-remote.pub"
-        # GitHub through the force-push gate (header); the secrets
-        # repository by its own name and key. ~/.ssh/config (Agave's)
-        # includes config.d/*.
-        mkdir -p "$HOME/.ssh/config.d" "$HOME/.cache/agave-fleet-gate"
-        cp ${sshConfig} "$HOME/.ssh/config.d/github.new"
-        chmod 0644 "$HOME/.ssh/config.d/github.new"
-        mv -f "$HOME/.ssh/config.d/github.new" "$HOME/.ssh/config.d/github"
-      '';
-    };
+    agave-tenant-keys.script = lib.mkAfter ''
+      mkdir -p "$HOME/.cache/agave-fleet-gate"
+    '';
     # Agave's Connect makes a new deploy key in that place: put the
     # registered one back (the path unit below starts this).
     agave-fleet-remote-key = {

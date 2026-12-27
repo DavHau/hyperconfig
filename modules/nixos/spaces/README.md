@@ -1,19 +1,20 @@
 # Named agent spaces
 
 `hyper.spaces.<name>`: a NixOS container per job, built like infra-space
-(`../infra-space`) but with none of its fleet rights. Two:
+(`../infra-space`) but, agave-fleet aside, with none of its fleet rights. Three:
 `geninf-space` on som and amy (a container on each, separate homes, the
-same shared keys), and `agave-fleet` on som, Dave's self-hosted Agave
-(`./agave-fleet.nix`, docs/agave.md): it sees every machine's sshd
-through their tunnels (`../agave-tunnel.nix`), but no machine admits its
-key yet (phase c). Design and isolation: `./default.nix` (host side
+same shared keys), and the self-hosted Agaves on som, both from `./agave`:
+`agave-fleet`, Dave's, which deploys this fleet (docs/agave.md,
+`./agave-fleet-deploy.nix`), and `agave-roman`, Roman's, which has nothing
+of this fleet (docs/agave-roman.md). Design and isolation: `./default.nix` (host side
 `./host.nix`, shared with infra-space; guest `./guest.nix` on
 `./guest-base.nix`, also infra-space's base).
 
 | space        | ssh                        | user         | veth             | TPM | own keys (shared clan vars) |
 |--------------|----------------------------|--------------|------------------|-----|-----------------------------|
 | geninf-space | `[som's/amy's ygg address]:2224` | geninf-space | 10.235.0.4/30, fd23:5ace:0:1::/64 | yes | root-ssh, root-ssh-agave, git-geninf, git-clan-lol, zero-age, token-geninf, token-clan-lol |
-| agave-fleet  | `[som's ygg address]:2228` | agave-fleet | 10.235.0.16/30, fd23:5ace:0:4::/64 | no | teamclaude-key, tenant-ssh (som's), for Agave's units only (`systemCredentials`) |
+| agave-fleet  | `[som's ygg address]:2228` | agave-fleet | 10.235.0.16/30, fd23:5ace:0:4::/64 | no | teamclaude-key, tenant-ssh, tenant-age, the fleet's two GitHub keys, for Agave's units only (`systemCredentials`) |
+| agave-roman  | `[som's ygg address]:2229` | agave-roman | 10.235.0.20/30, fd23:5ace:0:5::/64 | no | teamclaude-key, tenant-ssh, tenant-age, key-nas, for Agave's units only |
 
 Homes persist per machine at `/var/lib/spaces/<name>/home` (not
 synced). Its web apps are published from som only. amy's copy is the
@@ -146,10 +147,10 @@ on the old machine.
   `AGE_KEYFILE=/run/geninf-space/secrets/zero-age` in
   ~/project-zero/.env.
 
-agave-fleet (`./agave-fleet.nix`) has no key to register anywhere: its
-host key is pinned by every machine's tunnel from the repo, its tenant
-key is admitted by no machine until phase c, and its GitHub deploy key
-is made by Agave itself in Settings > Code (docs/agave.md).
+agave-fleet has no key to register anywhere: its host key is pinned by
+every machine's tunnel and its tenant key admitted for root
+(`../agave-root-access.nix`), both from the repo. Where agave-roman's go:
+docs/agave-roman.md, "Keys".
 
 agave-infra's machines' host keys are pinned from its `openssh` vars
 (`./geninf-space.nix`); update them there when a machine is added.

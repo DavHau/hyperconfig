@@ -36,11 +36,11 @@
         "tranquil-pds": []
       },
       "locked": {
-        "lastModified": 1797999418,
-        "narHash": "sha256-aOlew0oJXsipKoCHxCpX1mCz1jcMFZbPfCccap+mA5Q=",
+        "lastModified": 1798344924,
+        "narHash": "sha256-1K2jsoLcMa50cT2lS7rVABXFpG0pKifJA4F3zeVR2eo=",
         "ref": "refs/heads/main",
-        "rev": "48d751a1eaafce3d85b6d93b861804b2638e6060",
-        "revCount": 4337,
+        "rev": "b3c5677154aa2c5189366a1df29ae54ff33b4579",
+        "revCount": 4356,
         "type": "git",
         "url": "https://git.geninf.io/agave/agave.git"
       },
