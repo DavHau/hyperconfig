@@ -91,7 +91,8 @@ let
   # The `nix` everyone here runs (PATH, clan's, the bump's): at most
   # nixSlots heavy runs at once (./nix-slots.nix says why). The slots live
   # in the guest's own /run, so the limit covers this guest (the infra
-  # agent, its subagents and jobs: som's heavy evaluators).
+  # agent, its subagents and jobs: som's heavy evaluators). The last one is
+  # reserved for deploys, so agents' own runs get nixSlots - 1.
   nixSlots = 3;
   slotNix = import ./nix-slots.nix {
     inherit pkgs;
@@ -497,7 +498,12 @@ in
     systemd.tmpfiles.rules = [
       "d ${slotNix.slotDir} 0755 root root -"
     ]
-    ++ map (i: "f ${slotNix.slotDir}/slot-${toString i} 0444 root root -") (lib.range 1 nixSlots);
+    ++ map (i: "f ${slotNix.slotDir}/slot-${toString i} 0444 root root -") (lib.range 1 nixSlots)
+    # who waits, in order: a ticket file per waiting run (./nix-slots.sh)
+    ++ map (q: "d ${slotNix.slotDir}/${q} 1777 root root -") [
+      "queue"
+      "queue-deploy"
+    ];
 
     # The checkouts each instance works in (cloneService above).
     systemd.services.infra-space-clone = cloneService checkouts.hyperconfig;

@@ -65,6 +65,10 @@
 # The same script is Agave's deploy (../../spaces/agave-fleet-deploy.nix),
 # with @repo@ its fleet, @remote@ its git remote, @hostSuffix@ empty (its
 # ssh reaches `<m>` through the tunnels) and @holder@ agave.
+
+# clan's nix (infra-space's wrapper, ../nix-slots.sh) takes the eval slot
+# reserved for deploys: never behind the agents' builds.
+export NIX_SLOT_DEPLOY=1
 repo=@repo@
 gitremote=@remote@
 hs=@hostSuffix@
@@ -299,7 +303,8 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   case "$loc" in /etc/?*) ;; *) echo "auto-deploy: unexpected secret location '$loc'" >&2; return 1 ;; esac
   d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 1
   vd=$d # removed by the EXIT trap if this run is killed midway
-  (cd "$wt" && "$clan" vars upload "$m" --directory "$d/v") >"$d.log" 2>&1
+  # a wait for an eval slot shows in the status file (../nix-slots.sh)
+  (cd "$wt" && NIX_SLOT_STATUS=${AUTO_DEPLOY_STATUS:-} "$clan" vars upload "$m" --directory "$d/v") >"$d.log" 2>&1
   rc=$?
   if [ $rc = 0 ]; then
     tar -C "$d/v" --owner=0 --group=0 -czf - . |
@@ -451,6 +456,8 @@ start_detached_switch() {
     echo "auto-deploy: scheduling the switch failed on $m" >&2
     return 1
   }
+  # only now: before this the caller's status file shows what it waits for
+  [ -z "${AUTO_DEPLOY_STATUS:-}" ] || echo "$m switch-scheduled $(date +%T): it starts now; the verdict line follows (collected)" >>"$AUTO_DEPLOY_STATUS"
 }
 
 # start_detached_reboot MACHINE OUT BEFORE TANG (som, --detach; its boot

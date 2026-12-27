@@ -752,7 +752,8 @@
             pkgs = checkPkgs;
             inherit inputs;
           };
-          # infra-space's `nix`: at most 3 heavy runs at once, the rest pass.
+          # infra-space's `nix`: at most 3 heavy runs at once, one of them only
+          # for deploys; the rest wait in order.
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
             pkgs = checkPkgs;
           };

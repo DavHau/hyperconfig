@@ -175,6 +175,7 @@ pkgs.runCommand "auto-deploy-collect-test"
     grep -q '^som\.[0-9]' at-schedule || fail "no pending record when the switch was scheduled"
     grep -q -- '--on-active=1 ' schedule-script || fail "the switch does not start at once"
     ! grep -q -- '--on-active=180' schedule-script || fail "180 s hold-off still there"
+    grep -q '^som switch-scheduled ' status || fail "the status file does not say the switch is scheduled"
     bash h.sh collect > s2.out 2>&1
     grep -q '^som exit=0 ' status || fail "no verdict after the immediate switch"
     # caller killed right after scheduling (the container restart):
@@ -201,7 +202,7 @@ pkgs.runCommand "auto-deploy-collect-test"
     grep -q '^rc=1' s6.out || fail "failed scheduling not reported"
     [ -z "$(ls steps/pending | grep -v lock)" ] || fail "record left after a failed scheduling"
     grep -q '^retired=not scheduled' steps/pending-done/som.* || fail "record not retired"
-    [ ! -s status ] || fail "verdict written for an unscheduled switch"
+    [ ! -s status ] || fail "verdict or switch-scheduled written for an unscheduled switch"
     # scheduling failed but the target is unsure (unreachable, or it did
     # start): the record stays for collect
     for t in down started ran; do
