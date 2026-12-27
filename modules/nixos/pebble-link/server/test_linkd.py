@@ -9,6 +9,7 @@ import socket
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.parse
 from pathlib import Path
 
@@ -285,6 +286,39 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "result", "id": msg["id"], "ok": False, "error": "no watch"})
         code, _, err = await ctl
         self.assertEqual((code, err), (1, "status: no watch\n"))
+
+    async def test_a_client_that_leaves_early_is_one_line(self):
+        await self.approve()
+
+        async def leave():
+            _, writer = await asyncio.open_unix_connection(str(self.control))
+            body = b'{"cmd": "status", "wait": 20}'
+            writer.write(b"POST /call HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            await writer.drain()
+            await asyncio.sleep(0.3)
+            writer.close()
+            await writer.wait_closed()
+
+        with self.assertLogs(level="INFO") as logs:
+            await leave()
+            ws = await self.phone()
+            msg = await ws.receive_json()
+            await ws.send_json({"type": "result", "id": msg["id"], "ok": True, "result": {}})
+            async with asyncio.timeout(5):
+                while not any("left" in r.getMessage() for r in logs.records):
+                    await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+        self.assertEqual([r.getMessage() for r in logs.records if r.exc_info or r.levelname != "INFO"], [])
+        self.assertEqual(sum("left" in r.getMessage() for r in logs.records), 1)
+
+        # A connection error that is not the client's keeps its traceback
+        async def broken(*_):
+            raise ConnectionResetError("not the client")
+            yield
+
+        with unittest.mock.patch.object(linkd.Server, "call", broken), self.assertLogs(level="ERROR") as logs:
+            self.assertEqual((await self.ctl("status"))[0], 1)
+        self.assertTrue(logs.records[0].exc_info)
 
     async def test_adb_report(self):
         await self.approve()

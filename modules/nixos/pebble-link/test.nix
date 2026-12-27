@@ -6,9 +6,10 @@
 # lower versionCode, the same versionCode with other contents, another
 # applicationId or server are refused and change nothing; other users get
 # nothing; a deploy of an older app keeps the newer one, a newer one wins.
-# Also ./default.nix's units, without a phone: pebble-link-reapply while a
-# switch has pebble-link stopped, while it starts, and when it is stopped under
-# a run; a broken daemon and a failing run still end as failed units.
+# Also ./default.nix's units, without a phone: a switch leaves pebble-link
+# running until it restarts it; pebble-link-reapply meanwhile, while pebble-link
+# is stopped, while it starts, and when it is stopped under a run; a broken
+# daemon and a failing run still end as failed units.
 # unstamped: packages.pebble-link-apk, for its Android SDK.
 { pkgs, unstamped }:
 let
@@ -202,10 +203,10 @@ pkgs.testers.runNixOSTest {
         };
         specialisation.older.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v2;
         specialisation.newer.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v5;
-        # A deploy that changes the daemon: has it stopped until /run/go is
-        # there, then the daemon is slow to listen.
+        # A deploy that changes the daemon: its activation lasts until /run/go
+        # is there, then the daemon is slow to listen.
         specialisation.link.configuration = {
-          system.activationScripts.hold = "until [ -e /run/go ]; do ${pkgs.coreutils}/bin/sleep 0.2; done";
+          system.activationScripts.hold = "touch /run/held; until [ -e /run/go ]; do ${pkgs.coreutils}/bin/sleep 0.2; done";
           systemd.services.pebble-link.serviceConfig.ExecStart = lib.mkForce (
             pkgs.writeShellScript "slow-linkd" ''
               ${pkgs.coreutils}/bin/sleep 10
@@ -382,21 +383,29 @@ pkgs.testers.runNixOSTest {
         assert reapply() == "inactive"
         assert looked() == before + 1
 
-    with subtest("reapply while a deploy has the daemon stopped"):
+    with subtest("reapply while the daemon is stopped"):
+        som.succeed("systemctl stop pebble-link")
+        assert reapply() == "inactive", som.succeed("journalctl -u pebble-link-reapply -n 20")
+        assert state_of("pebble-link") == "inactive", "reapply started the daemon"
+        assert looked() == before + 1
+        som.succeed("systemctl start pebble-link")
+
+    with subtest("the daemon runs while a deploy activates"):
+        old = som.succeed("systemctl show -P MainPID pebble-link")
         som.succeed(
             "systemd-run --unit=deploy --service-type=exec -p RemainAfterExit=yes"
             " /run/booted-system/specialisation/link/bin/switch-to-configuration test"
         )
-        som.wait_until_succeeds("systemctl show -P ActiveState pebble-link | grep -qx inactive", 60)
+        som.wait_for_file("/run/held", 60)
+        assert som.succeed("systemctl show -P MainPID pebble-link") == old, "the deploy stopped the daemon before its activation"
         assert reapply() == "inactive", som.succeed("journalctl -u pebble-link-reapply -n 20")
-        assert state_of("pebble-link") == "inactive", "the daemon was started in mid-deploy"
-        assert looked() == before + 1
+        assert looked() == before + 2
 
     with subtest("reapply while the daemon starts and does not listen yet"):
         som.succeed("touch /run/go")
         som.wait_until_succeeds("pgrep -f '[s]low-linkd'", 120)
         assert reapply() == "inactive", som.succeed("journalctl -u pebble-link-reapply -n 20")
-        assert looked() == before + 2
+        assert looked() == before + 3
         som.wait_until_succeeds("systemctl show -P SubState deploy | grep -qx exited", 120)
         # The switch started it again.
         som.succeed("systemctl stop pebble-link-reapply.timer")
@@ -408,7 +417,7 @@ pkgs.testers.runNixOSTest {
         assert state_of("pebble-link-reapply") == "inactive"
         som.succeed("systemctl start pebble-link")
         assert reapply() == "inactive"
-        assert looked() == before + 3
+        assert looked() == before + 4
 
     with subtest("a reapply that fails by itself is a failed unit"):
         som.succeed("rm /run/pebble-link/control/control.sock")

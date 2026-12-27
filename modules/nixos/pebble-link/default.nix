@@ -155,6 +155,9 @@ in
       # until a deploy or a start by hand, and later restarts take up to 45 s.
       startLimitIntervalSec = 1800;
       startLimitBurst = 10;
+      # A deploy restarts it at its end, a second or two. The default would
+      # keep it down for the whole activation (minutes).
+      stopIfChanged = false;
       serviceConfig = {
         # started = both sockets listen
         Type = "notify";
@@ -197,10 +200,9 @@ in
     # (reapply in ./server/declared.py); at any other time it changes nothing.
     systemd.services.pebble-link-reapply = {
       description = "Put the last applied state back after a reset of the watch";
-      # A deploy stops pebble-link for minutes, and the timer fires meanwhile.
+      # The timer also fires while pebble-link is down or restarts.
       # Stopped: this run is skipped, no failed unit. Starting: it waits.
-      # Not `requires`, which would start the old daemon in mid-deploy; not a
-      # socket unit, which a deploy stops together with its service.
+      # Not `requires`, which would start a daemon that someone stopped.
       requisite = [ "pebble-link.service" ];
       after = [ "pebble-link.service" ];
       # The timer starts it. A deploy that did could be ahead of pebble-link.

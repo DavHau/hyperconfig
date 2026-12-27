@@ -54,6 +54,10 @@ class CallError(Exception):
     pass
 
 
+class ClientLeft(Exception):
+    """The control client closed its request before the answer."""
+
+
 class Call:
     def __init__(self, cmd, args, timeout):
         self.id = secrets.token_hex(16)
@@ -379,18 +383,25 @@ class Server:
         await response.prepare(request)
 
         async def send(obj):
-            await response.write(json.dumps(obj).encode() + b"\n")
+            # Only this write: a connection error from anywhere else stays an error.
+            try:
+                await response.write(json.dumps(obj).encode() + b"\n")
+            except ConnectionError as e:
+                raise ClientLeft from e
 
         log.info("call %s", body["cmd"])
+        events = self.call(body["cmd"], body.get("args", {}), float(body.get("timeout", 120)), float(body.get("wait", 60)))
         try:
-            async for event in self.call(
-                body["cmd"], body.get("args", {}), float(body.get("timeout", 120)), float(body.get("wait", 60))
-            ):
-                event.pop("id", None)
-                await send(event)
-        except CallError as e:
-            await send({"type": "result", "ok": False, "error": str(e)})
-        await response.write_eof()
+            try:
+                async with contextlib.aclosing(events):
+                    async for event in events:
+                        event.pop("id", None)
+                        await send(event)
+            except CallError as e:
+                await send({"type": "result", "ok": False, "error": str(e)})
+        except ClientLeft:
+            log.info("call %s: the client left before the answer", body["cmd"])
+        # Ended by aiohttp, which takes a closed connection quietly.
         return response
 
     async def control_devices(self, request):
