@@ -6,6 +6,9 @@
 # lower versionCode, the same versionCode with other contents, another
 # applicationId or server are refused and change nothing; other users get
 # nothing; a deploy of an older app keeps the newer one, a newer one wins.
+# Also ./default.nix's units, without a phone: pebble-link-reapply while a
+# switch has pebble-link stopped, while it starts, and when it is stopped under
+# a run; a broken daemon and a failing run still end as failed units.
 # unstamped: packages.pebble-link-apk, for its Android SDK.
 { pkgs, unstamped }:
 let
@@ -109,6 +112,11 @@ let
     ''} $out/flake.nix
   '';
   password = "test-store-pass";
+  tls = pkgs.runCommand "tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir $out
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 36500 \
+      -subj /CN=pebble-link -keyout $out/key.pem -out $out/cert.pem
+  '';
   # Another app, signed after pebble-link; without /run/zz.apk that fails.
   zz =
     pkgs.runCommand "zz" {
@@ -120,18 +128,38 @@ in
 pkgs.testers.runNixOSTest {
   name = "pebble-release";
 
+  node.specialArgs.inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-link-apk = unstamped;
   nodes.som =
-    { lib, ... }:
+    { config, lib, ... }:
     {
       imports = [
-        ./release.nix
+        ./default.nix
         ../fleet-deploy-guard
+        ../infra-space/test-clan-stub.nix
         ../../../hyperhermes/modules/android-apps.nix
       ];
-      options.hyper.pebbleLink.enable = lib.mkEnableOption "stand-in for ./default.nix";
+      # Stand-ins for what ./default.nix sets or reads elsewhere.
+      options = {
+        hyper.infraSpace.agentTools.sockets = lib.mkOption { type = lib.types.anything; };
+        hyper.porkbunRecords.records = lib.mkOption { type = lib.types.anything; };
+        networking.publicIPv6 = lib.mkOption {
+          default = {
+            interface = "eth0";
+            token = "::1";
+          };
+        };
+        services.hyperhermes.exposure.publicIPv4 = lib.mkOption { default = "192.0.2.1"; };
+      };
       config = {
+        clan.core.vars.generators.pebble-link-tls.files = {
+          "cert.pem".path = "${tls}/cert.pem";
+          "key.pem".path = "${tls}/key.pem";
+        };
+        # The app's build tree, 1.2 GiB.
+        system.extraDependencies = lib.mkForce [ ];
         hyper.pebbleLink = {
           enable = true;
+          inherit (stamp) host;
           release.signer = lib.fileContents ./release/test-key.sha256;
         };
         # Switches here are the test's own.
@@ -140,7 +168,7 @@ pkgs.testers.runNixOSTest {
         services.hyperhermes.androidApps = {
           enable = true;
           host = "apps.test";
-          apps.pebble-link = lib.mkDefault apps.v3;
+          apps.pebble-link = lib.mkForce apps.v3;
           apps.zz = zz;
           keystoreFile = "/run/test-secrets/keystore.p12";
           passwordFile = "/run/test-secrets/password";
@@ -172,8 +200,19 @@ pkgs.testers.runNixOSTest {
           serviceConfig.ExecStart = "${pkgs.git}/bin/git daemon --reuseaddr --export-all --base-path=/srv /srv";
           serviceConfig.ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p /srv";
         };
-        specialisation.older.configuration.services.hyperhermes.androidApps.apps.pebble-link = apps.v2;
-        specialisation.newer.configuration.services.hyperhermes.androidApps.apps.pebble-link = apps.v5;
+        specialisation.older.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v2;
+        specialisation.newer.configuration.services.hyperhermes.androidApps.apps.pebble-link = lib.mkOverride 40 apps.v5;
+        # A deploy that changes the daemon: has it stopped until /run/go is
+        # there, then the daemon is slow to listen.
+        specialisation.link.configuration = {
+          system.activationScripts.hold = "until [ -e /run/go ]; do ${pkgs.coreutils}/bin/sleep 0.2; done";
+          systemd.services.pebble-link.serviceConfig.ExecStart = lib.mkForce (
+            pkgs.writeShellScript "slow-linkd" ''
+              ${pkgs.coreutils}/bin/sleep 10
+              exec ${config.systemd.services.pebble-link.serviceConfig.ExecStart}
+            ''
+          );
+        };
         nix.settings = {
           substituters = lib.mkForce [ ];
         };
@@ -323,6 +362,70 @@ pkgs.testers.runNixOSTest {
         refused(v4, "is older than the released 5")
         assert release(commit("v5"))["versionCode"] == 5
         assert state() == now, state()
+
+    def state_of(unit):
+        return som.succeed(f"systemctl show -P ActiveState {unit}.service").strip()
+
+    def reapply():
+        """As the timer starts it: the state it leaves counts, not systemctl's answer."""
+        som.execute("systemctl start pebble-link-reapply.service")
+        return state_of("pebble-link-reapply")
+
+    def looked():
+        """Runs that reached the daemon, which has no phone here."""
+        return int(som.succeed("journalctl --sync; journalctl -u pebble-link-reapply -o cat | grep -c 'the phone is not connected' || true"))
+
+    with subtest("reapply without a phone"):
+        som.succeed("systemctl stop pebble-link-reapply.timer")
+        som.wait_for_file("/run/pebble-link/control/control.sock")
+        before = looked()
+        assert reapply() == "inactive"
+        assert looked() == before + 1
+
+    with subtest("reapply while a deploy has the daemon stopped"):
+        som.succeed(
+            "systemd-run --unit=deploy --service-type=exec -p RemainAfterExit=yes"
+            " /run/booted-system/specialisation/link/bin/switch-to-configuration test"
+        )
+        som.wait_until_succeeds("systemctl show -P ActiveState pebble-link | grep -qx inactive", 60)
+        assert reapply() == "inactive", som.succeed("journalctl -u pebble-link-reapply -n 20")
+        assert state_of("pebble-link") == "inactive", "the daemon was started in mid-deploy"
+        assert looked() == before + 1
+
+    with subtest("reapply while the daemon starts and does not listen yet"):
+        som.succeed("touch /run/go")
+        som.wait_until_succeeds("pgrep -f '[s]low-linkd'", 120)
+        assert reapply() == "inactive", som.succeed("journalctl -u pebble-link-reapply -n 20")
+        assert looked() == before + 2
+        som.wait_until_succeeds("systemctl show -P SubState deploy | grep -qx exited", 120)
+        # The switch started it again.
+        som.succeed("systemctl stop pebble-link-reapply.timer")
+
+    with subtest("the daemon is stopped under a running reapply"):
+        som.succeed("systemctl kill -s STOP pebble-link", "systemctl start --no-block pebble-link-reapply")
+        som.wait_until_succeeds("pgrep -f '[p]ebblectl.py reapply'", 30)
+        som.succeed("systemctl stop pebble-link")
+        assert state_of("pebble-link-reapply") == "inactive"
+        som.succeed("systemctl start pebble-link")
+        assert reapply() == "inactive"
+        assert looked() == before + 3
+
+    with subtest("a reapply that fails by itself is a failed unit"):
+        som.succeed("rm /run/pebble-link/control/control.sock")
+        assert reapply() == "failed"
+        som.succeed("systemctl reset-failed pebble-link-reapply", "systemctl restart pebble-link")
+        assert reapply() == "inactive"
+
+    with subtest("a daemon that is broken for good is a failed unit"):
+        som.succeed(
+            "mkdir -p /run/systemd/system/pebble-link.service.d",
+            "printf '[Service]\\nRestartMaxDelaySec=3\\nExecStart=\\nExecStart=${pkgs.coreutils}/bin/false\\n'"
+            " > /run/systemd/system/pebble-link.service.d/broken.conf",
+            "systemctl daemon-reload",
+        )
+        som.execute("systemctl restart pebble-link")
+        som.wait_until_succeeds("systemctl is-failed pebble-link", 180)
+        assert reapply() == "inactive"
 
     with subtest("the steps ran without the key, and nothing logged it"):
         som.fail("journalctl | grep -v 'grep' | grep -F ${password}")

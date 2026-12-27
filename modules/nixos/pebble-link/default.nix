@@ -149,7 +149,18 @@ in
       description = "Pebble watch link: phone connection and control socket";
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
+      # A daemon that no longer starts ends as `failed`, after 5 (it exits) to
+      # 25 minutes (it hangs), which alerts: pebble-link-reapply only waits for
+      # this unit and would not say so. The price: once failed it stays down
+      # until a deploy or a start by hand, and later restarts take up to 45 s.
+      startLimitIntervalSec = 1800;
+      startLimitBurst = 10;
       serviceConfig = {
+        # started = both sockets listen
+        Type = "notify";
+        TimeoutStartSec = 120;
+        RestartSteps = 5;
+        RestartMaxDelaySec = 45;
         ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}";
         User = user;
         Group = user;
@@ -186,12 +197,21 @@ in
     # (reapply in ./server/declared.py); at any other time it changes nothing.
     systemd.services.pebble-link-reapply = {
       description = "Put the last applied state back after a reset of the watch";
+      # A deploy stops pebble-link for minutes, and the timer fires meanwhile.
+      # Stopped: this run is skipped, no failed unit. Starting: it waits.
+      # Not `requires`, which would start the old daemon in mid-deploy; not a
+      # socket unit, which a deploy stops together with its service.
+      requisite = [ "pebble-link.service" ];
       after = [ "pebble-link.service" ];
+      # The timer starts it. A deploy that did could be ahead of pebble-link.
+      restartIfChanged = false;
       environment.PEBBLE_LINK_SOCKET = "${run}/control/control.sock";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${lib.getExe pebblectl} reapply";
         TimeoutStartSec = "30min";
+        # Stopped along with pebble-link; the next run finishes the work.
+        SuccessExitStatus = "SIGTERM";
         User = user;
         Group = user;
         ProtectSystem = "strict";

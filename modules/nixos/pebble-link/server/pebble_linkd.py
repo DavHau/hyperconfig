@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import time
 import urllib.parse
 from pathlib import Path
@@ -483,6 +484,14 @@ class Server:
         return response
 
 
+def ready():
+    """Tells systemd (Type=notify) that both sockets listen."""
+    if path := os.environ.get("NOTIFY_SOCKET"):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect("\0" + path[1:] if path[0] == "@" else path)
+            s.sendall(b"READY=1")
+
+
 async def serve(args):
     server = Server(args.state, args.adb_socket, args.voice_socket)
     phone = web.Application(client_max_size=MAX_BLOB)
@@ -518,6 +527,7 @@ async def serve(args):
         await web.UnixSite(runner, str(path)).start()
         # The directories decide who gets this far (default.nix).
         path.chmod(0o666)
+    ready()
     try:
         while True:
             await asyncio.sleep(600)

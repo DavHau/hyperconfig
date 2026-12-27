@@ -331,7 +331,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
 - modules/nixos/infra-space/review-jobs.nix — The infra agent's weekly reviews: <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/security-jobs.nix — The security nights of the infra agent: <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/review-jobs.nix
-- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix
+- modules/nixos/infra-space/test-clan-stub.nix — What clan provides to ./default.nix in the VM tests (./test.nix, ./agent-tools-test.nix, ../pebble-link/test.nix): <- m/infra-space/agent-tools-test.nix, m/infra-space/test.nix, m/pebble-link/test.nix
 - modules/nixos/infra-space/test-oidc.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test-toolsets.py — - <- m/infra-space/test.nix
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
@@ -456,7 +456,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
 - modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/voice-sophon/default.nix
-- modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix, m/pebble-link/test.nix
+- modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
 - modules/nixos/pebble-link/android/dev.sh — pebble-link-dev [release/debug]: <- m/pebble-link/android/package.nix

@@ -10,7 +10,7 @@ The phone app dials out and stays connected, so nothing on the phone listens. `p
   all of our code. Upstream code is patched only where the module cannot reach.
 - `apps/`: faces and apps for the watch, built from pinned sources.
 - `stamp-apk.sh`: puts host and certificate into the built APK, so the tested code is the shipped code.
-- `release.nix`, `release/`: signs the app of a commit on main without a deploy; `test.nix` is its VM test.
+- `release.nix`, `release/`: signs the app of a commit on main without a deploy; `test.nix` is its VM test, and that of the units in `default.nix`.
 - `e2e/run.py`: emulated phone + emulated watch + the real APK, nginx rules, daemon and CLI. `e2e/adb.py`: the same phone,
   on Android 17, for "adb after a restart".
 
@@ -81,7 +81,7 @@ after the first unlock.
   most 3 attempts a day. It knows no firmware command. A change by hand made after the last look and before the reset is lost.
 - `attention` in the output of `plan` says what needs a look: the automatic restore gave up (then `apply` finishes it), or it
   is unclear whether the watch was reset. In that case `apply` refuses until it is told: `--watch-was-reset yes` or `no`.
-  The timer's unit fails once in both cases and then waits.
+  The timer's unit fails once in both cases and then waits. While a deploy has the daemon stopped, a run is skipped.
 - Only one `apply`, `reapply` or `press` runs at a time.
 - An app's own settings are sent, not read: the watch confirms that the app took them. This works for apps that take
   settings as app messages (Clay does). Settings that live only in the app's JavaScript on the phone cannot be set yet.

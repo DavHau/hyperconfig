@@ -1,5 +1,5 @@
 # What clan provides to ./default.nix in the VM tests (./test.nix,
-# ./agent-tools-test.nix): the generator declarations (ignored here) and
+# ./agent-tools-test.nix, ../pebble-link/test.nix): the generator declarations (ignored here) and
 # each file's deployed path, /etc/test-vars/<generator>/<file>.
 { lib, ... }:
 {
