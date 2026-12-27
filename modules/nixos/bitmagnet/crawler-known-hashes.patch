@@ -1,0 +1,500 @@
+The DHT crawler decides from memory which infohashes need the database.
+
+Triage looked up every discovered hash in torrents and torrents_torrent_sources:
+several random page reads each, a few hundred per second, for tables far larger
+than the database's cache. Nearly all answers are "not indexed" or "indexed and
+fresh". Two bloom filters, filled at start and once a day by one sequential scan
+of each table, give those answers; only hashes that are known but not fresh are
+still looked up. Until the first scan is done, and if it fails, every hash is.
+
+diff --git a/internal/dhtcrawler/crawler.go b/internal/dhtcrawler/crawler.go
+index 44725b1..a6465c4 100644
+--- a/internal/dhtcrawler/crawler.go
++++ b/internal/dhtcrawler/crawler.go
+@@ -46,7 +46,9 @@ type crawler struct {
+ 	// ignoreHashes is a thread-safe bloom filter that the crawler keeps in memory, containing every hash it has already encountered.
+ 	// This avoids multiple attempts to crawl the same hash, and takes a lot of load off the database query that checks if a hash
+ 	// has already been indexed.
+-	ignoreHashes    *ignoreHashes
++	ignoreHashes *ignoreHashes
++	// knownHashes says for most hashes, without a database lookup, whether they are indexed and up to date.
++	knownHashes     *knownHashes
+ 	blockingManager blocking.Manager
+ 	// soughtNodeID is a random node ID used as the target for find_node and sample_infohashes requests.
+ 	// It is rotated every 10 seconds.
+@@ -67,6 +69,7 @@ func (c *crawler) start() {
+ 	go c.getNodesForFindNode(ctx)
+ 	go c.runSampleInfoHashes(ctx)
+ 	go c.getNodesForSampleInfoHashes(ctx)
++	go c.runKnownHashes(ctx)
+ 	go c.runInfoHashTriage(ctx)
+ 	go c.runGetPeers(ctx)
+ 	go c.runRequestMetaInfo(ctx)
+diff --git a/internal/dhtcrawler/factory.go b/internal/dhtcrawler/factory.go
+index cfd8822..f8abdd8 100644
+--- a/internal/dhtcrawler/factory.go
++++ b/internal/dhtcrawler/factory.go
+@@ -103,6 +103,7 @@ func New(params Params) Result {
+ 						ignoreHashes: &ignoreHashes{
+ 							bloom: boom.NewStableBloomFilter(10_000_000, 2, 0.001),
+ 						},
++						knownHashes:     &knownHashes{},
+ 						blockingManager: blockingManager,
+ 						soughtNodeID:    &concurrency.AtomicValue[protocol.ID]{},
+ 						stopped:         make(chan struct{}),
+diff --git a/internal/dhtcrawler/infohash_triage.go b/internal/dhtcrawler/infohash_triage.go
+index 6223a70..f1cddcb 100644
+--- a/internal/dhtcrawler/infohash_triage.go
++++ b/internal/dhtcrawler/infohash_triage.go
+@@ -41,8 +41,21 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
+ 			filteredHashMap := make(map[protocol.ID]struct{}, len(filteredHashes))
+ 			valuers := make([]driver.Valuer, 0, len(filteredHashes))
+ 			for _, h := range filteredHashes {
+-				filteredHashMap[h] = struct{}{}
+-				valuers = append(valuers, h)
++				switch c.knownHashes.verdict(h) {
++				case triageFresh:
++				case triageNew:
++					select {
++					case <-ctx.Done():
++						return
++					case c.getPeers.In() <- reqMap[h]:
++					}
++				default:
++					filteredHashMap[h] = struct{}{}
++					valuers = append(valuers, h)
++				}
++			}
++			if len(valuers) == 0 {
++				break
+ 			}
+ 			var result []*triageResult
+ 			if queryErr := c.dao.Torrent.WithContext(ctx).Select(
+diff --git a/internal/dhtcrawler/known_hashes.go b/internal/dhtcrawler/known_hashes.go
+new file mode 100644
+index 0000000..afbc1c6
+--- /dev/null
++++ b/internal/dhtcrawler/known_hashes.go
+@@ -0,0 +1,243 @@
++package dhtcrawler
++
++import (
++	"context"
++	"database/sql"
++	"sync"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	boom "github.com/tylertreat/BoomFilters"
++)
++
++const (
++	knownHashesRebuildInterval = 24 * time.Hour
++	knownHashesRetryInterval   = 10 * time.Minute
++	knownHashesMinCapacity     = 1_000_000
++	knownHashesFpRate          = 0.001
++)
++
++// triageVerdict is what knownHashes can say about a hash without asking the database.
++type triageVerdict int
++
++const (
++	// triageAskDatabase: the filters cannot decide.
++	triageAskDatabase triageVerdict = iota
++	// triageNew: the hash is not in the database.
++	triageNew
++	// triageFresh: the hash is indexed with its files, and its seeders/leechers are up to date.
++	triageFresh
++)
++
++// knownHashes answers most of the infohash triage from memory. Almost every hash the DHT offers is either not in the
++// database or was scraped recently; looking each of them up costs several random page reads in tables far larger than
++// the database's cache. Two bloom filters, filled by one sequential scan per rebuild, leave the database only the
++// hashes that are known but not fresh.
++//
++// Bloom filters have no false negatives, so triageNew is always right for torrents this process or the last scan saw.
++// Both filters have the same size and hash functions, so a new torrent wrongly found "known" is mostly found "fresh"
++// too and is skipped. That is rare (knownHashesFpRate at most) only while the filters are not overfull, so rebuild
++// sizes them from the rows it really read.
++type knownHashes struct {
++	mutex   sync.Mutex
++	current *hashFilters
++	// next is being filled by a rebuild; hashes added meanwhile go into both.
++	next *hashFilters
++}
++
++type hashFilters struct {
++	known *boom.BloomFilter
++	fresh *boom.BloomFilter
++}
++
++func newHashFilters(capacity uint) *hashFilters {
++	return &hashFilters{
++		known: boom.NewBloomFilter(capacity, knownHashesFpRate),
++		fresh: boom.NewBloomFilter(capacity, knownHashesFpRate),
++	}
++}
++
++func (k *knownHashes) verdict(id protocol.ID) triageVerdict {
++	k.mutex.Lock()
++	defer k.mutex.Unlock()
++	switch {
++	case k.current == nil:
++		return triageAskDatabase
++	case !k.current.known.Test(id[:]):
++		return triageNew
++	case k.current.fresh.Test(id[:]):
++		return triageFresh
++	default:
++		return triageAskDatabase
++	}
++}
++
++// addKnown records torrents after their transaction committed.
++func (k *knownHashes) addKnown(ids ...protocol.ID) {
++	k.add(func(f *hashFilters) *boom.BloomFilter { return f.known }, ids)
++}
++
++// addFresh records torrents whose seeders/leechers were just saved.
++func (k *knownHashes) addFresh(ids ...protocol.ID) {
++	k.add(func(f *hashFilters) *boom.BloomFilter { return f.fresh }, ids)
++}
++
++func (k *knownHashes) add(pick func(*hashFilters) *boom.BloomFilter, ids []protocol.ID) {
++	k.mutex.Lock()
++	defer k.mutex.Unlock()
++	for _, f := range []*hashFilters{k.current, k.next} {
++		if f == nil {
++			continue
++		}
++		for _, id := range ids {
++			pick(f).Add(id[:])
++		}
++	}
++}
++
++// hashSource is the database as a rebuild reads it.
++type hashSource interface {
++	// estimate returns roughly how many torrents there are.
++	estimate(ctx context.Context) (int64, error)
++	// torrents calls fn for every torrent; complete is false when its files info has to be fetched (again).
++	torrents(ctx context.Context, fn func(id protocol.ID, complete bool)) error
++	// scraped calls fn for every torrent whose seeders/leechers were saved after the given time.
++	scraped(ctx context.Context, after time.Time, fn func(id protocol.ID)) error
++}
++
++// rebuild fills new filters from the database and swaps them in; on an error the old ones stay.
++func (k *knownHashes) rebuild(ctx context.Context, src hashSource, scrapedAfter time.Time) error {
++	rows, err := src.estimate(ctx)
++	if err != nil {
++		return err
++	}
++	for {
++		capacity := max(rows+rows/2, knownHashesMinCapacity)
++		// The estimate can be far off (-1 for a table never analyzed): then once more, sized from the count.
++		if rows, err = k.fill(ctx, src, scrapedAfter, capacity); err != nil || fits(rows, capacity) {
++			return err
++		}
++	}
++}
++
++// fits says whether filters of this capacity hold the rows with room for the torrents added until the next rebuild.
++func fits(rows, capacity int64) bool {
++	return rows+rows/4 <= capacity
++}
++
++// fill reads the database into filters for capacity torrents and returns how many it read; only filters that hold
++// them all, with room for a day's growth, are swapped in.
++func (k *knownHashes) fill(ctx context.Context, src hashSource, scrapedAfter time.Time, capacity int64) (int64, error) {
++	next := newHashFilters(uint(capacity))
++	var rows int64
++	// Before the scans start: what commits after their snapshot is added through add.
++	k.mutex.Lock()
++	k.next = next
++	k.mutex.Unlock()
++	incomplete := make(map[protocol.ID]struct{})
++	err := src.torrents(ctx, func(id protocol.ID, complete bool) {
++		rows++
++		if !complete {
++			incomplete[id] = struct{}{}
++		}
++		k.mutex.Lock()
++		next.known.Add(id[:])
++		k.mutex.Unlock()
++	})
++	if err == nil && fits(rows, capacity) {
++		err = src.scraped(ctx, scrapedAfter, func(id protocol.ID) {
++			if _, ok := incomplete[id]; ok {
++				return
++			}
++			k.mutex.Lock()
++			next.fresh.Add(id[:])
++			k.mutex.Unlock()
++		})
++	}
++	k.mutex.Lock()
++	defer k.mutex.Unlock()
++	k.next = nil
++	if err == nil && fits(rows, capacity) {
++		k.current = next
++	}
++	return rows, err
++}
++
++type dbHashSource struct {
++	db                 *sql.DB
++	saveFilesThreshold uint
++}
++
++func (s dbHashSource) estimate(ctx context.Context) (n int64, err error) {
++	err = s.db.QueryRowContext(ctx, "SELECT reltuples::bigint FROM pg_class WHERE oid = 'torrents'::regclass").Scan(&n)
++	return n, err
++}
++
++// The conditions are those of runInfoHashTriage.
++func (s dbHashSource) torrents(ctx context.Context, fn func(protocol.ID, bool)) error {
++	rows, err := s.db.QueryContext(ctx, `SELECT info_hash,
++		files_status <> 'no_info'
++		AND (files_status = 'single' OR files_count IS NOT NULL)
++		AND NOT (files_status = 'over_threshold' AND files_count <= $1)
++		FROM torrents`, int64(s.saveFilesThreshold))
++	if err != nil {
++		return err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var hash sql.RawBytes
++		var complete bool
++		if err := rows.Scan(&hash, &complete); err != nil {
++			return err
++		}
++		var id protocol.ID
++		copy(id[:], hash)
++		fn(id, complete)
++	}
++	return rows.Err()
++}
++
++func (s dbHashSource) scraped(ctx context.Context, after time.Time, fn func(protocol.ID)) error {
++	rows, err := s.db.QueryContext(ctx, `SELECT info_hash FROM torrents_torrent_sources
++		WHERE source = 'dht' AND seeders IS NOT NULL AND leechers IS NOT NULL AND updated_at > $1`, after)
++	if err != nil {
++		return err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var hash sql.RawBytes
++		if err := rows.Scan(&hash); err != nil {
++			return err
++		}
++		var id protocol.ID
++		copy(id[:], hash)
++		fn(id)
++	}
++	return rows.Err()
++}
++
++// runKnownHashes builds the filters at start and once a day, so that torrents due for a rescrape leave "fresh".
++func (c *crawler) runKnownHashes(ctx context.Context) {
++	for {
++		wait := knownHashesRebuildInterval
++		started := time.Now()
++		db, err := c.dao.Torrent.WithContext(ctx).UnderlyingDB().DB()
++		if err == nil {
++			err = c.knownHashes.rebuild(ctx, dbHashSource{db, c.saveFilesThreshold}, started.Add(-c.rescrapeThreshold))
++		}
++		if ctx.Err() != nil {
++			return
++		}
++		if err != nil {
++			c.logger.Errorf("failed to read the known infohashes, keeping what was read before: %s", err.Error())
++			wait = knownHashesRetryInterval
++		} else {
++			c.logger.Infow("read the known infohashes", "duration", time.Since(started))
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(wait):
++		}
++	}
++}
+diff --git a/internal/dhtcrawler/known_hashes_test.go b/internal/dhtcrawler/known_hashes_test.go
+new file mode 100644
+index 0000000..cf8bfc6
+--- /dev/null
++++ b/internal/dhtcrawler/known_hashes_test.go
+@@ -0,0 +1,149 @@
++package dhtcrawler
++
++import (
++	"context"
++	"crypto/sha1"
++	"database/sql"
++	"encoding/binary"
++	"errors"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
++	_ "github.com/jackc/pgx/v5/stdlib"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type fakeSource struct {
++	complete map[protocol.ID]bool
++	fresh    []protocol.ID
++	during   func()
++	err      error
++}
++
++func (f fakeSource) estimate(context.Context) (int64, error) { return -1, nil }
++
++func (f fakeSource) torrents(_ context.Context, fn func(protocol.ID, bool)) error {
++	for id, complete := range f.complete {
++		fn(id, complete)
++	}
++	if f.during != nil {
++		f.during()
++	}
++	return f.err
++}
++
++func (f fakeSource) scraped(_ context.Context, _ time.Time, fn func(protocol.ID)) error {
++	for _, id := range f.fresh {
++		fn(id)
++	}
++	return nil
++}
++
++func TestKnownHashes(t *testing.T) {
++	ctx := context.Background()
++	fresh, stale, incomplete, unseen, late := protocol.ID{1}, protocol.ID{2}, protocol.ID{3}, protocol.ID{4}, protocol.ID{5}
++	k := &knownHashes{}
++	assert.Equal(t, triageAskDatabase, k.verdict(unseen), "nothing is read yet")
++
++	src := fakeSource{
++		complete: map[protocol.ID]bool{fresh: true, stale: true, incomplete: false},
++		fresh:    []protocol.ID{fresh, incomplete},
++		// Committed after the scan's snapshot.
++		during: func() { k.addKnown(late); k.addFresh(late) },
++	}
++	require.NoError(t, k.rebuild(ctx, src, time.Time{}))
++	assert.Equal(t, triageFresh, k.verdict(fresh))
++	assert.Equal(t, triageAskDatabase, k.verdict(stale))
++	assert.Equal(t, triageAskDatabase, k.verdict(incomplete), "its files have to be fetched, however fresh the scrape")
++	assert.Equal(t, triageNew, k.verdict(unseen))
++	assert.Equal(t, triageFresh, k.verdict(late))
++
++	k.addKnown(unseen)
++	assert.Equal(t, triageAskDatabase, k.verdict(unseen))
++	k.addFresh(unseen)
++	assert.Equal(t, triageFresh, k.verdict(unseen))
++
++	require.Error(t, k.rebuild(ctx, fakeSource{err: errors.New("connection lost")}, time.Time{}))
++	assert.Equal(t, triageFresh, k.verdict(fresh), "a failed rebuild keeps the old filters")
++
++	src.fresh, src.during = nil, nil
++	require.NoError(t, k.rebuild(ctx, src, time.Time{}))
++	assert.Equal(t, triageAskDatabase, k.verdict(fresh), "due for a rescrape since")
++}
++
++// manySource holds n torrents, all fresh, and does not know how many.
++type manySource struct{ n uint32 }
++
++func manyID(i uint32) (id protocol.ID) {
++	h := sha1.Sum(binary.BigEndian.AppendUint32(nil, i))
++	return protocol.ID(h)
++}
++
++func (m manySource) estimate(context.Context) (int64, error) { return -1, nil }
++
++func (m manySource) torrents(_ context.Context, fn func(protocol.ID, bool)) error {
++	for i := range m.n {
++		fn(manyID(i), true)
++	}
++	return nil
++}
++
++func (m manySource) scraped(_ context.Context, _ time.Time, fn func(protocol.ID)) error {
++	for i := range m.n {
++		fn(manyID(i))
++	}
++	return nil
++}
++
++func TestKnownHashesWrongEstimate(t *testing.T) {
++	const n = 3 * knownHashesMinCapacity
++	k := &knownHashes{}
++	require.NoError(t, k.rebuild(context.Background(), manySource{n}, time.Time{}))
++	skipped := 0
++	for i := uint32(n); i < n+100_000; i++ {
++		if k.verdict(manyID(i)) == triageFresh {
++			skipped++
++		}
++	}
++	assert.Less(t, skipped, 200, "of 100,000 new torrents")
++}
++
++// TestKnownHashesPostgres runs the scans on a real server (KNOWN_HASHES_TEST_DSN, set by the package's check).
++func TestKnownHashesPostgres(t *testing.T) {
++	dsn := os.Getenv("KNOWN_HASHES_TEST_DSN")
++	if dsn == "" {
++		t.Skip("no KNOWN_HASHES_TEST_DSN")
++	}
++	ctx := context.Background()
++	db, err := sql.Open("pgx", dsn)
++	require.NoError(t, err)
++	defer db.Close()
++	for _, stmt := range []string{
++		`DROP TABLE IF EXISTS torrents, torrents_torrent_sources`,
++		`DROP TYPE IF EXISTS "FilesStatus"`,
++		`CREATE TYPE "FilesStatus" AS ENUM ('no_info', 'single', 'multi', 'over_threshold')`,
++		`CREATE TABLE torrents (info_hash bytea PRIMARY KEY, files_status "FilesStatus" NOT NULL, files_count integer)`,
++		`CREATE TABLE torrents_torrent_sources (source text, info_hash bytea, seeders integer, leechers integer, updated_at timestamptz)`,
++		`INSERT INTO torrents SELECT decode(lpad(to_hex(i), 2, '0') || repeat('00', 19), 'hex'), s::"FilesStatus", c
++			FROM (VALUES (1, 'single', NULL), (2, 'multi', 7), (3, 'no_info', NULL), (4, 'multi', NULL),
++				(5, 'over_threshold', 100), (6, 'over_threshold', 101), (7, 'single', NULL), (8, 'single', NULL), (9, 'single', NULL)) v(i, s, c)`,
++		`INSERT INTO torrents_torrent_sources SELECT 'dht', info_hash, 1, 1, now() FROM torrents`,
++		`UPDATE torrents_torrent_sources SET updated_at = now() - interval '31 days' WHERE get_byte(info_hash, 0) = 7`,
++		`UPDATE torrents_torrent_sources SET seeders = NULL WHERE get_byte(info_hash, 0) = 8`,
++		`UPDATE torrents_torrent_sources SET source = 'other' WHERE get_byte(info_hash, 0) = 9`,
++	} {
++		_, err := db.ExecContext(ctx, stmt)
++		require.NoError(t, err, stmt)
++	}
++	k := &knownHashes{}
++	require.NoError(t, k.rebuild(ctx, dbHashSource{db, 100}, time.Now().Add(-30*24*time.Hour)))
++	for i, want := range map[byte]triageVerdict{
++		1: triageFresh, 2: triageFresh, 3: triageAskDatabase, 4: triageAskDatabase, 5: triageAskDatabase,
++		6: triageFresh, 7: triageAskDatabase, 8: triageAskDatabase, 9: triageAskDatabase, 10: triageNew,
++	} {
++		assert.Equal(t, want, k.verdict(protocol.ID{i}), "torrent %d", i)
++	}
++}
+diff --git a/internal/dhtcrawler/persist.go b/internal/dhtcrawler/persist.go
+index 4c0a2c4..ffbf685 100644
+--- a/internal/dhtcrawler/persist.go
++++ b/internal/dhtcrawler/persist.go
+@@ -117,6 +117,9 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
+ 			} else {
+ 				c.persistedTotal.With(prometheus.Labels{"entity": "Torrent"}).Add(float64(len(torrentsToPersist)))
+ 				c.logger.Debugw("persisted torrents", "count", len(torrentsToPersist))
++				for _, t := range torrentsToPersist {
++					c.knownHashes.addKnown(t.InfoHash)
++				}
+ 				for _, i := range hashMap {
+ 					select {
+ 					case <-ctx.Done():
+@@ -233,6 +236,9 @@ func (c *crawler) runPersistSources(ctx context.Context) {
+ 			} else {
+ 				c.persistedTotal.With(prometheus.Labels{"entity": "TorrentsTorrentSource"}).Add(float64(len(srcs)))
+ 				c.logger.Debugw("persisted torrent sources", "count", len(srcs))
++				for _, s := range srcs {
++					c.knownHashes.addFresh(s.InfoHash)
++				}
+ 			}
+ 		}
+ 	}

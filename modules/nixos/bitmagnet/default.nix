@@ -163,7 +163,20 @@ in
         restartUnits = [ "bitmagnet.service" ];
       };
     };
-    services.postgresql.enable = true;
+    services.postgresql = {
+      enable = true;
+      settings = {
+        # postgres' default is 128MB: every insert touches ~20 indexes at
+        # random, so pages were evicted and read again within seconds.
+        shared_buffers = lib.mkDefault "1GB";
+        # What reads the disk, per query (view pg_stat_statements in the
+        # database `postgres`): queries are kept with their values cut out,
+        # utility statements, which would keep theirs, are not recorded.
+        shared_preload_libraries = [ "pg_stat_statements" ];
+        "pg_stat_statements.track_utility" = false;
+        track_io_timing = lib.mkDefault true;
+      };
+    };
 
     systemd.services.bitmagnet = {
       after = [ "bitmagnet-db.service" ];
@@ -259,6 +272,8 @@ in
           q "CREATE TABLESPACE bitmagnet LOCATION '${tablespaceDir}'"
         [ "$(q "SELECT 1 FROM pg_database WHERE datname = 'bitmagnet'")" = 1 ] ||
           q 'CREATE DATABASE bitmagnet OWNER "${user}" TABLESPACE bitmagnet'
+        # Statistics only: never keeps bitmagnet from starting.
+        q 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements' || true
       '';
     };
 

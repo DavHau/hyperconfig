@@ -15,14 +15,27 @@
 # shorter than 2 bytes). Now an error,
 # the datagram is dropped. Drop the patch once nixpkgs' bitmagnet has the
 # length check (internal/protocol/dht/nodeaddr.go).
+#
+# ./crawler-known-hashes.patch: the crawler looked up every infohash the DHT
+# offered (~230/s) in the database, although 99.4 % of them were either not
+# indexed or indexed and fresh; at 6.5 M torrents that made it som's biggest
+# disk reader. Bloom filters now answer those. Its Go test runs in postCheck,
+# with the filters' SQL on a real postgres.
 { pkgs }:
 pkgs.bitmagnet.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [
     ./torznab-numeric-category.patch
     ./dht-short-nodeaddr.patch
+    ./crawler-known-hashes.patch
   ];
+  nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.postgresql_17 ];
   postCheck = (old.postCheck or "") + ''
     go test github.com/bitmagnet-io/bitmagnet/internal/torznab/adapter -run TestItemCategoryIsNumeric -v
     go test github.com/bitmagnet-io/bitmagnet/internal/protocol/dht -run TestNodeAddrShortIsError -v
+    initdb -D $TMPDIR/pg -A trust -U test >/dev/null
+    pg_ctl -D $TMPDIR/pg -o "-k $TMPDIR -c listen_addresses=" -l $TMPDIR/pg.log -w start
+    KNOWN_HASHES_TEST_DSN="host=$TMPDIR user=test dbname=postgres" \
+      go test github.com/bitmagnet-io/bitmagnet/internal/dhtcrawler -run TestKnownHashes -v
+    pg_ctl -D $TMPDIR/pg -m immediate stop
   '';
 })
