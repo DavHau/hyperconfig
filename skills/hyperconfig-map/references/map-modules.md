@@ -451,7 +451,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/owntracks/skill/SKILL.md — "Where is Dave right now (or recently)? Read the location his phone reports (OwnTracks via Home Assistant): position, ac <- m/owntracks/agents.nix, m/owntracks/test.nix
 - modules/nixos/p2p-ssh-iroh/default.nix — The fallback SSH route's dumbpipe (clan-core's p2p-ssh-iroh service: <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/p2p-ssh-iroh/test.nix — The fallback SSH route (./default.nix) survives packets it can't accept. <- flake.nix
-- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix
+- modules/nixos/pebble-link/default.nix — Remote control of a Pebble watch through the phone that holds its Bluetooth connection: <- machines/som/pebble-link.nix, m/infra-space/agent-tools.nix, m/pebble-link/test.nix, m/voice-sophon/default.nix
 - modules/nixos/pebble-link/release.nix — Signs an update of the phone app without a deploy of this host: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/stamp-apk.sh — !/usr/bin/env bash stamp-apk IN OUT <config.json: <- m/pebble-link/default.nix, m/pebble-link/test.nix
 - modules/nixos/pebble-link/test.nix — ./release.nix with the real signing module, a throwaway key and a git server in place of GitHub (VM: <- flake.nix
@@ -463,6 +463,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix
 - modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
+- modules/nixos/pebble-link/e2e/voice.py — -
 - modules/nixos/pebble-link/release/inspect_apk.py — - <- m/pebble-link/release.nix
 - modules/nixos/pebble-link/release/release.py — -
 - modules/nixos/pebble-link/release/test_release.py — -
@@ -658,7 +659,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-sophon/aec.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bench_client.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/bridge.py — - <- m/voice-sophon/default.nix
-- modules/nixos/voice-sophon/default.nix — voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for the voice setup, with ONE tool, ask_hermes, a… <- som, m/voice-gateway/default.nix
+- modules/nixos/voice-sophon/default.nix — voice-sophon (som): Sophon-Realtime v2 as ears, mouth and turn-taking for the voice setup, with ONE tool, ask_hermes, a… <- som, m/pebble-link/default.nix, m/voice-gateway/default.nix
 - modules/nixos/voice-sophon/device.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/device_bench.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/speaker.py — - <- m/voice-sophon/default.nix
@@ -667,6 +668,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/voice-sophon/test_device.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_gate.py — - <- m/voice-sophon/default.nix
 - modules/nixos/voice-sophon/test_speaker.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/test_watch.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/watch.py — - <- m/voice-sophon/default.nix
+- modules/nixos/voice-sophon/watch_bench.py — - <- m/voice-sophon/default.nix
 - modules/nixos/webcam-snap/client.py — - <- m/webcam-snap/default.nix
 - modules/nixos/webcam-snap/default.nix — webcam-snap: lets named users (an agent's ssh account) take ONE still photo through this machine's webcam, and blank/un… <- vit
 - modules/nixos/webcam-snap/server.py — - <- m/webcam-snap/default.nix

@@ -8,6 +8,8 @@ ONE tool, ask_hermes, answered by the voice gateway's untrusted path
     ask_hermes -> POST /v1/ask on the gateway's unix socket.
     Voice PE (va_client firmware) --ws /v1/device + token--> device_app
     (a second instance, LAN listener) -> ./device.py -> the same upstream.
+    Pebble watch, through its phone app and ../pebble-link --ws /v1/watch-->
+    a third instance (unix socket) -> ./watch.py -> ./device.py.
 
 The bridge owns the session's instructions and tools: client events are
 allowlisted (audio in, commit/clear, response.create/cancel without
@@ -292,7 +294,11 @@ def main() -> None:
     ap.add_argument("config")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = json.loads(Path(ap.parse_args().config).read_text())
-    if cfg.get("device"):
+    if cfg.get("watch"):  # the Pebble watch (./watch.py), a process of its own
+        import watch
+        # the socket is systemd's (its file mode says who may connect)
+        web.run_app(watch.app(Bridge(cfg), cfg), sock=socket.socket(fileno=3), access_log=None, print=None)
+    elif cfg.get("device"):
         hosts = cfg["host"] if isinstance(cfg["host"], list) else [cfg["host"]]
         web.run_app(device_app(cfg), sock=[listen_socket(h, int(cfg["port"])) for h in hosts], access_log=None,
                     print=None)

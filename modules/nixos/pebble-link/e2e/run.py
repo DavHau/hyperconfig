@@ -142,7 +142,8 @@ http {{
         for d in ("phone", "ctl", "linkd"):
             (self.dir / d).mkdir(exist_ok=True)
         return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd",
-                          "--phone-socket", self.dir / "phone/sock", "--control-socket", self.dir / "ctl/sock")
+                          "--phone-socket", self.dir / "phone/sock", "--control-socket", self.dir / "ctl/sock",
+                          "--voice-socket", self.dir / "voice.sock")
 
     def apk(self):
         config = {"host": "10.0.2.2", "port": TLS_PORT, "certificates": [(self.dir / "tls.crt").read_text()]}
@@ -591,6 +592,11 @@ def test(e):
             e.shell(f"date @{int(time.time())}; settings put global auto_time 1")
         return f"RMSSD {rows()[0]} ms in Health Connect, {len(beats)} beats in the night, {len(light[0])} samples captured"
 
+    def voice():
+        """Conversations between a simulated watch and a fake Sophon (./voice.py), through the real app."""
+        import voice as v
+        return v.run(e, until, SDK, EMU_PORT, WATCH_PORT, commands)
+
     def declare(name="watch.json", **changes):
         """Two faces, one with settings of its own (TimeStyle: colours it takes by app message)."""
         doc = {
@@ -758,6 +764,10 @@ def test(e):
         step("heart beats become one value in Health Connect", hrv)
         print(f"{len(results)} steps passed")
         return
+    if e.a.voice:
+        step("voice conversations", voice)
+        print(f"{len(results)} steps passed")
+        return
     step("declared: applied", declared_apply)
     step("declared: nothing left to apply", declared_again)
     step("declared: changes by hand are kept", declared_drift)
@@ -793,6 +803,7 @@ def main():
     p.add_argument("--soak", type=int, default=0, metavar="MINUTES", help="also leave the phone dozing that long")
     p.add_argument("--declared", action="store_true", help="stop after the steps of the declared watch")
     p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
+    p.add_argument("--voice", action="store_true", help="conversations with a fake assistant instead of the later steps")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

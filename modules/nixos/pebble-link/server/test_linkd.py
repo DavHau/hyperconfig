@@ -12,6 +12,7 @@ import urllib.parse
 from pathlib import Path
 
 import aiohttp
+import aiohttp.web
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -48,6 +49,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
     def start(self, d):
         class Args:
             state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
+            voice_socket = d / "v"
 
         self.task = asyncio.create_task(linkd.serve(Args))
 
@@ -102,6 +104,61 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
         with self.assertRaises(aiohttp.WSServerHandshakeError):
             await self.phone()
+
+    async def test_voice(self):
+        seen, over = [], asyncio.Event()
+
+        async def assistant(request):
+            seen.append(request.headers["X-Device"])
+            ws = aiohttp.web.WebSocketResponse()
+            await ws.prepare(request)
+            async for msg in ws:
+                if msg.data == b"bye":
+                    break
+                await ws.send_bytes(msg.data[::-1])
+            over.set()
+            return ws
+
+        voice = lambda: self.http.ws_connect("http://x/v1/voice", headers={**self.headers(), "X-Device": "f" * 64})
+        with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
+            await voice()
+        self.assertEqual(e.exception.status, 403)
+        key = await self.approve()
+        with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
+            await voice()
+        self.assertEqual(e.exception.status, 503)
+
+        app = aiohttp.web.Application()
+        app.router.add_get("/v1/watch", assistant)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await aiohttp.web.UnixSite(runner, str(Path(self.tmp.name) / "v")).start()
+
+        # Next to the link, which goes on working
+        link = await self.phone()
+        ws = await voice()
+        await ws.send_bytes(b"\1abc")
+        self.assertEqual((await ws.receive()).data, b"cba\1")
+        self.assertEqual(seen, [key], "the approved key, not what the client claims")
+        self.assertFalse(link.closed)
+        await ws.send_bytes(b"bye")
+        self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED))
+        # The phone goes: so does the assistant's end
+        over.clear()
+        ws = await voice()
+        await ws.close()
+        await asyncio.wait_for(over.wait(), 5)
+        # Too large: closed
+        over.clear()
+        ws = await voice()
+        await ws.send_bytes(b"x" * 3000)
+        self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
+        await asyncio.wait_for(over.wait(), 5)
+        # Revoked: closed at once
+        ws = await voice()
+        self.assertEqual((await self.ctl("revoke", key))[0], 0)
+        self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
 
     async def test_strangers_cannot_block_enrolment(self):
         mine = self.cert

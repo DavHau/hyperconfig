@@ -634,6 +634,45 @@ unix sockets and an own user for the bridge; client-event allowlist;
 pinned host key; home weather falls back to the agent; `skills` kept in
 the agent's toolsets (the tv-remote guide).
 
+## The Pebble watch on Sophon
+
+    watch <-Bluetooth, endpoint 0xda1e-> phone app (Voice.kt) <-wss, its enrolled key-> nginx
+    -> pebble-link /v1/voice -> unix socket -> voice-sophon-watch (watch.py on device.py) -> Sophon
+
+A double tap opens a conversation, a goodbye, silence, the time cap or
+another double tap ends it. It is the Voice PE's conversation: `watch.py`
+stands where the device's WebSocket is and `device.py` does the rest
+(whom it answers, follow-ups, goodbye, idle end, `ask_hermes`). A process of
+its own, so the watch cannot slow down the Voice PE's listener; both can
+talk at once, each in a Sophon session and an agent conversation of its own.
+The message format is in `watch.py`'s header.
+
+- **Trust:** the phone's key, as approved with `pebblectl approve`, is the
+  only credential; revoking it ends a running conversation. The socket opens
+  for the `pebble-link` user only. Like the Voice PE, the watch reaches the
+  untrusted agent and nothing else: no trusted mode, no unlock.
+- **What differs from the Voice PE:**
+  - no wake word; the first speech after the double tap says whom the
+    conversation is with, as it does there (its wake word audio is never
+    streamed either);
+  - room talk is what is 20 dB under the user (there 16): an arm moves;
+  - audio is Speex wideband, 9.8 kbit/s up and 27.8 down, 16 kHz;
+  - the reply is sent at most 1 s ahead of what the watch reports as played;
+  - the watch has no echo canceller and its microphone gets x3 here. The
+    echo remover starts from a much louder echo and learns differently, but
+    knows exactly when the reply plays, so it looks in a narrower window;
+  - over a reply the speaker gate asks whether a voice is more like the user
+    than like the reply: what is left of the user's words there no longer
+    reaches the usual threshold.
+- **Not recorded:** no audio is stored on phone or server. The listener's
+  journal holds what the Voice PE's holds: tool calls and reply texts.
+- Tuning without a deploy: `/var/lib/voice-sophon/watch-tuning.json`, read at
+  each start. `echoMode` 0 closes the watch's microphone while it speaks, for
+  when it hears itself; then only a double tap interrupts it.
+- Tests: `test_watch.py`; `../modules/nixos/pebble-link/e2e/run.py --voice`
+  (real app, nginx rules, daemon and listener, emulated phone); silent runs
+  against the real Sophon with `watch_bench.py`.
+
 ## Open points
 
 - Thai numbers through Sophon (misheard and mis-spoken); the gateway

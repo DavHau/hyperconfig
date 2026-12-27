@@ -1,0 +1,298 @@
+"""Unit tests of the watch's side of the listener (./watch.py): the fake
+Sophon of test_device.py and a simulated watch behind the phone's relay.
+Run: VOICE_SOPHON_SPEEX=<libspeex.so> python -m pytest test_watch.py"""
+
+import asyncio
+import os
+
+import numpy as np
+import pytest
+from aiohttp import WSMsgType, web
+from aiohttp.test_utils import TestClient, TestServer
+
+import bridge as b
+import test_device as td  # replaces Silero and the speaker model with stand-ins
+import watch as w
+from watch_bench import SimWatch
+
+pytestmark = pytest.mark.skipif(not os.environ.get(w.SPEEX_ENV), reason="no libspeex")
+KEY = "ab" * 32
+FAST = {**{k: v for k, v in td.FAST.items() if k not in ("followUpOpenDelay", "playLatency", "echoLate")}}
+
+
+def tone(seconds, level=6000.0, rate=16000):
+    t = np.arange(int(seconds * rate)) / rate
+    return (level * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+
+
+class Watch(SimWatch):
+    """Behind the phone's relay; its user speaks noise at a level."""
+
+    def __init__(self, ws, **kw):
+        super().__init__(self.put, **kw)
+        self.ws = ws
+        self.level = 0
+        self.voice = "a"
+        self.mic = self.speech
+        self.tasks = [asyncio.ensure_future(t) for t in (self.run(), self.recv())]
+
+    async def put(self, m):
+        if not self.ws.closed:
+            await self.ws.send_bytes(m)
+
+    def speech(self):
+        if not self.level:
+            return np.zeros(320, np.float32)
+        return np.frombuffer((td.voice_b if self.voice == "b" else td.noise)(320, self.level), "<i2")
+
+    async def recv(self):
+        async for m in self.ws:
+            if m.type == WSMsgType.BINARY:
+                self.got(m.data)
+        self.log("closed", None)
+
+    async def say(self, seconds=0.3, level=td.SPEECH / w.GAIN):
+        self.level = level
+        await asyncio.sleep(seconds)
+        self.level = 0
+
+    async def close(self):
+        for t in self.tasks:
+            t.cancel()
+        await self.ws.close()
+
+
+async def setup(tmp_path, script=(), cfg_extra=None):
+    client, fake, rest = await td.setup(tmp_path, script)
+    cfg = {"upstream": f"ws://127.0.0.1:{rest[0].port}/v1/realtime", "askSocket": str(tmp_path / "ask.sock"),
+           "tokenFile": "/nonexistent", **FAST, **(cfg_extra or {})}
+    watches = TestClient(TestServer(w.app(b.Bridge(cfg), cfg)))
+    await watches.start_server()
+    return watches, client, fake, rest
+
+
+async def connect(c, **kw):
+    x = Watch(await c.ws_connect("/v1/watch", headers={"X-Device": KEY}), **kw)
+    await x.start()
+    return x
+
+
+async def wait(pred, timeout=3.0):
+    end = asyncio.get_running_loop().time() + timeout
+    while not pred():
+        assert asyncio.get_running_loop().time() < end, "timed out"
+        await asyncio.sleep(0.02)
+
+
+def case(tmp_path, script, body, cfg=None, **kw):
+    async def t():
+        watches, client, fake, rest = await setup(tmp_path, script, cfg)
+        x = await connect(watches, **kw)
+        try:
+            await body(x, fake, client, watches)
+        finally:
+            await x.close()
+            await watches.close()
+            await td.teardown(client, rest)
+    asyncio.run(t())
+
+
+# --- codec, resampler, time ---------------------------------------------------
+
+
+def test_codec_both_ways():
+    x = np.concatenate([tone(0.5), np.zeros(1600, np.float32)])
+    for enc, size in ((w.Encoder(8), 70), (w.Encoder(8, 9800), 25), (w.Encoder(10), 106)):
+        dec = w.Decoder()
+        frames = [enc(x[i:i + 320]) for i in range(0, x.size, 320)]
+        assert {len(f) for f in frames} == {size}
+        y = np.frombuffer(b"".join(map(dec, frames)), "<i2").astype(np.float32)
+        assert 0.7 < np.sqrt((y[1600:6400] ** 2).mean() / (x[1600:6400] ** 2).mean()) < 1.3
+        assert len(dec(None)) == 640  # a lost frame
+        assert len(dec(b"\xff" * 5)) == 640 and len(dec(b"")) == 640  # garbage
+
+
+def test_resampler_is_a_stream():
+    x = tone(0.5, rate=24000)
+    whole = w.Resampler()(x)
+    r, rng, parts, i = w.Resampler(), np.random.default_rng(1), [], 0
+    while i < x.size:
+        n = int(rng.integers(1, 700))
+        parts.append(r(x[i:i + n]))
+        i += n
+    y = np.concatenate(parts)
+    assert abs(whole.size - x.size * 2 / 3) <= 1 and np.allclose(whole, y, atol=0.5)
+    assert abs(np.sqrt((y[800:-800] ** 2).mean()) - 6000 / np.sqrt(2)) < 60
+    high = w.Resampler()(6000 * np.sin(2 * np.pi * 9500 * np.arange(24000) / 24000).astype(np.float32))
+    assert np.sqrt((high[800:-800] ** 2).mean()) < 20  # 9.5 kHz must not come back as 6.5 kHz
+
+
+def test_reasons_cover_what_device_says():
+    for why, reason in (("goodbye", w.GOODBYE), ("no speech for us for 10 s", w.SILENCE), ("conversation max", w.TIME_CAP),
+                        ("3 turns without an answer", w.NO_ANSWER), ("no answer", w.NO_ANSWER), ("engine closed", w.ENGINE),
+                        ("listening cap", w.TIME_CAP), ("connection lost", w.LOST), ("stopped on the watch (1)", w.STOPPED)):
+        assert w.reason_of(why) == reason, why
+
+
+# --- conversations --------------------------------------------------------------
+
+
+def test_question_answer_follow_up_goodbye(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        i = await x.until("state", (w.SPEAKING, 0))
+        i = await x.until("state", (w.LISTENING, 0), start=i)
+        await x.say()
+        i = await x.until("state", (w.SPEAKING, 0), start=i)
+        i = await x.until("state", (w.LISTENING, 0), start=i)
+        await x.say()
+        await x.until("state", (w.ENDED, w.GOODBYE), start=i)
+        await x.until("closed")
+        assert fake.seen["sessions"] == 1 and fake.seen["ask"] == ["weather today", "and tomorrow?"], fake.seen
+        assert x.states()[0] == (w.CONNECTING, 0) and (w.THINKING, 0) in x.states()
+        assert sum(k == "end" for _, k, _ in x.events) >= 3
+        assert x.max_queue <= 100
+
+    case(tmp_path, [{"kind": "tool", "task": "weather today"}, {"kind": "tool", "task": "and tomorrow?"},
+                    {"kind": "direct", "say": "Bye!"}], body)
+
+
+def test_talking_over_the_reply_flushes_it(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        i = await x.until("state", (w.SPEAKING, 0))
+        await asyncio.sleep(1.0)
+        assert fake.seen["cancels"] == 0, "it interrupted itself"
+        await x.say(0.4)
+        await x.until("flush", start=i)
+        await x.until("audio", start=len(x.events))  # the answer to the second question
+        assert fake.seen["cancels"] >= 1
+
+    case(tmp_path, [{"kind": "long", "say": "A long story about the sea."}, {"kind": "direct", "say": "It is 3 pm."}], body, echo=0.1)
+
+
+def test_ends_on_silence_and_on_the_watchs_stop(tmp_path):
+    async def silence(x, fake, *_):
+        await x.until("state", (w.ENDED, w.SILENCE), timeout=5)
+        await x.until("closed")
+
+    async def stop(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.send(w.STOP, b"\1")
+        await x.until("state", (w.ENDED, w.STOPPED), timeout=1)
+        await wait(lambda: fake.seen["open"] == 0)  # Sophon's session is closed
+
+    case(tmp_path, [], silence)
+    case(tmp_path, [], stop)
+
+
+def test_a_lost_link_ends_the_conversation(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "LOST_S", 0.5)
+
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        x.silent = True
+        await x.until("state", (w.ENDED, w.LOST), timeout=2)
+
+    async def gone(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.close()
+        await wait(lambda: fake.seen["open"] == 0)  # Sophon's session is closed
+
+    case(tmp_path, [], body, {"conversationIdle": 5.0})
+    case(tmp_path, [], gone, {"conversationIdle": 5.0})
+
+
+def test_unreachable_engine_bad_version_garbage(tmp_path):
+    async def body(x, fake, client, watches):
+        await x.until("state", (w.ENDED, w.ENGINE))
+
+    case(tmp_path, [], body, {"upstream": "ws://127.0.0.1:1/v1/realtime"})
+
+    async def others(x, fake, client, watches):
+        y = Watch(await watches.ws_connect("/v1/watch", headers={"X-Device": KEY}))
+        await y.start(version=2)
+        await y.until("state", (w.ENDED, w.VERSION))
+        await y.close()
+        for bad in (b"", b"\2\7", bytes([w.AUDIO, 7, 0, 0, 9, 50, 1]), bytes([w.PLAYED, 7, 1])):
+            z = await watches.ws_connect("/v1/watch", headers={"X-Device": "cd" * 32})
+            await z.send_bytes(bytes([w.START, 7, 1, 3]))
+            await z.send_bytes(bad)
+            await z.close()
+        for headers in ({}, {"X-Device": "../x"}):
+            assert (await watches.get("/v1/watch", headers=headers)).status == 400
+        await x.until("state", (w.LISTENING, 0))  # the first one is untouched
+
+    case(tmp_path, [], others)
+
+
+def test_a_second_start_replaces_the_first(tmp_path):
+    async def body(x, fake, client, watches):
+        await x.until("state", (w.LISTENING, 0))
+        y = await connect(watches, session=8)
+        await x.until("state", (w.ENDED, w.STOPPED))
+        await y.until("state", (w.LISTENING, 0))
+        await y.close()
+
+    case(tmp_path, [], body)
+
+
+def test_half_duplex_asks_for_a_closed_microphone(tmp_path):
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say()
+        await x.until("state", (w.SPEAKING, w.MIC_PAUSED))
+
+    case(tmp_path, [{"kind": "tool", "task": "weather today"}], body, {"echoMode": 0})
+
+
+def test_voice_pe_and_watch_at_the_same_time(tmp_path):
+    async def body(x, fake, client, watches):
+        await x.until("state", (w.LISTENING, 0))
+        dev = await td.connect(client)
+        await dev.wake()
+        await asyncio.sleep(0.4)
+        assert fake.seen["open"] == 2
+        await dev.say()
+        await dev.until(lambda e: e[1] == "pcm")
+        assert not any(k == "audio" for _, k, _ in x.events), "the watch got the Voice PE's reply"
+        await x.say()
+        await x.until("audio")
+        await wait(lambda: len(fake.seen["ask"]) == 2)
+        assert len(set(fake.seen["conversation"])) == 2, "the two share the agent's context"
+        await dev.close()
+
+    case(tmp_path, [{"kind": "tool", "task": "weather today"}, {"kind": "tool", "task": "and tomorrow?"}], body,
+         {"conversationIdle": 6.0})
+
+
+# --- echo ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gain", [0.03, 0.3, 1.0, 1.5])
+def test_echo_is_removed_wherever_it_plays(gain):
+    """A reply that starts late and stalls once: Sophon must hear neither, but the user over it."""
+    rng = np.random.default_rng(3)
+    burst = np.repeat(rng.uniform(0.1, 1, 80), 1600)[: 6 * 16000]
+    reply = (rng.normal(0, 3000, 6 * 16000) * burst).astype(np.float32)
+    frames = list(reply.reshape(-1, 320))
+    e = w.WatchEcho(w.device.OPTS["echoLate"])
+    e.sup.user_floor = 0.02
+    out, played, stall = [], 0, range(150, 190)
+    for n in range(400):
+        x = rng.normal(0, 10, 320).astype(np.float32)
+        playing = 37 <= n and n not in stall and played < len(frames)
+        if (n % 10 == 0 or n in (37, 150, 190)) and n >= 37:
+            e.lay(n, frames[played:] if playing else [])
+        if playing:
+            x += gain * frames[played]
+            played += 1
+        user = 300 <= n < 330
+        if user:
+            x += rng.normal(0, 3000 * max(1, 2 * gain), 320)
+        out.append(np.frombuffer(e.process(np.clip(x, -32768, 32767).astype("<i2").tobytes(), 0.0), "<i2").astype(np.float32))
+    level = [float(np.sqrt((f * f).mean())) / 32768 for f in out]
+    assert max(level[:300]) < 0.0101, f"Sophon hears itself: {max(level[:300])} at {int(np.argmax(level[:300]))}"
+    assert np.median(level[304:330]) > 0.05, "the user over the reply does not get through"

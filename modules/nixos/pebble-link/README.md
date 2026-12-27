@@ -171,6 +171,17 @@ Needs our PebbleOS build with the beat detector (`ppg_beats.c`, `activity_hrv.c`
   `WRITE_HEART_RATE_VARIABILITY` (in `GRANTS`) and `pebblectl health-connect on`.
 - Test: `e2e/run.py --hrv`, with images of that firmware.
 
+## Voice
+
+A double tap on a watch with our firmware talks to the voice assistant (`docs/voice-sophon-v2.md`, "The Pebble watch on
+Sophon"). The app passes messages between the watch and `/v1/voice` and keeps nothing; the daemon passes them to
+`voiceSocket`. A second connection next to the link, open only during a conversation, so commands go on meanwhile. The app
+holds a wake lock for that time and needs no permission it does not have already; the phone's microphone is not used.
+
+- When there is no conversation the watch says why: no internet, server not reachable, not allowed (key not approved, or a
+  server without voice).
+- Test: `e2e/run.py --voice` with `VOICE_PYTHON` and `VOICE_SOPHON` (header of `e2e/voice.py`).
+
 ## Changing the app
 
 - Trying things out: `nix run .#pebble-link-apk.dev -- debug` (or `release`) at the root of the checkout. It keeps a gradle

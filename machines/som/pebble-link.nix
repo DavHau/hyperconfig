@@ -1,12 +1,18 @@
 # Dave's Pebble Time 2, controlled by the infra agent through his phone
 # (../../modules/nixos/pebble-link); what is on it: ./pebble-watch.nix.
-{ inputs, pkgs, ... }:
+{ config, inputs, pkgs, ... }:
 let
   net = import ../../home-networks/sites.nix;
 in
 {
   imports = [ ../../modules/nixos/pebble-link ];
+  # a double tap on the watch talks to the voice assistant
+  hyper.voiceSophon.watch = {
+    enable = true;
+    clientUser = "pebble-link";
+  };
   hyper.pebbleLink = {
+    voiceSocket = config.hyper.voiceSophon.watch.socket;
     enable = true;
     host = "watch.davhau.com";
     watch = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.pebble-watch;

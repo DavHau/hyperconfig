@@ -5,6 +5,9 @@ Two Unix sockets:
                   (ssl_verify_client optional_no_ca). The certificate's public key is the identity;
                   only approved keys get past 403.
   control socket  for pebblectl. Whoever can open it controls the watch: file permissions decide.
+
+/v1/voice on the phone socket is passed on to the voice assistant (--voice-socket): the watch's
+conversation, unread and unlogged here.
 """
 
 import argparse
@@ -20,7 +23,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from aiohttp import WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, WSMsgType, web
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -35,6 +38,8 @@ PING_SECONDS = 240
 PONG_SECONDS = 60
 ACK_SECONDS = 30
 ADB_SECONDS = 110
+# The largest voice message is about 700 bytes.
+MAX_VOICE = 2048
 
 
 def fingerprint(header: str) -> str:
@@ -108,8 +113,10 @@ class Blobs:
 
 
 class Server:
-    def __init__(self, state: Path, adb_socket: Path | None = None):
+    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None):
         self.adb_socket = adb_socket
+        self.voice_socket = voice_socket
+        self.voices = {}
         self.adb_file = state / "adb.json"
         self.adb_task = None
         self.devices_file = state / "devices.json"
@@ -264,6 +271,45 @@ class Server:
                 transport.abort()
             return False
 
+    async def phone_voice(self, request):
+        """One conversation of the watch: messages go through as they are, either end closing closes both."""
+        fpr = self.authenticate(request)
+        if self.voice_socket is None:
+            raise web.HTTPNotFound(text="no voice assistant here")
+        async with ClientSession(connector=UnixConnector(str(self.voice_socket)), timeout=ClientTimeout(total=None, connect=5)) as http:
+            try:
+                there = await asyncio.wait_for(
+                    http.ws_connect("http://voice/v1/watch", headers={"X-Device": fpr}, max_msg_size=MAX_VOICE), 5
+                )
+            except (ClientError, OSError, TimeoutError) as e:
+                log.warning("voice: %s", type(e).__name__)
+                raise web.HTTPServiceUnavailable(text="the voice assistant does not answer")
+            async with there:
+                here = web.WebSocketResponse(max_msg_size=MAX_VOICE)
+                await here.prepare(request)
+                self.voices.setdefault(fpr, set()).add(here)
+                log.info("voice: open")
+
+                async def copy(source, target):
+                    async for msg in source:
+                        if msg.type != WSMsgType.BINARY:
+                            return
+                        await target.send_bytes(msg.data)
+
+                ways = [asyncio.create_task(copy(here, there)), asyncio.create_task(copy(there, here))]
+                try:
+                    if fpr in self.devices:  # not revoked while we connected
+                        await asyncio.wait(ways, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for way in ways:
+                        way.cancel()
+                    await asyncio.gather(*ways, return_exceptions=True)
+                    self.voices[fpr].discard(here)
+                    log.info("voice: closed")
+                    with contextlib.suppress(ConnectionError):
+                        await here.close()
+                return here
+
     async def phone_get_blob(self, request):
         self.authenticate(request)
         return web.FileResponse(self.blobs.path(request.match_info["id"], "to-phone"))
@@ -381,6 +427,8 @@ class Server:
         self.save()
         if self.fpr == matches[0] and self.socket is not None:
             await self.socket.close(code=4003, message=b"revoked")
+        for ws in list(self.voices.get(matches[0], ())):
+            await ws.close(code=4003, message=b"revoked")
         return web.json_response({"revoked": matches[0]})
 
     def document(self, request):
@@ -434,11 +482,12 @@ class Server:
 
 
 async def serve(args):
-    server = Server(args.state, args.adb_socket)
+    server = Server(args.state, args.adb_socket, args.voice_socket)
     phone = web.Application(client_max_size=MAX_BLOB)
     phone.add_routes(
         [
             web.get("/v1/link", server.phone_link),
+            web.get("/v1/voice", server.phone_voice),
             web.get("/v1/blob/{id:[0-9a-f]{32}}", server.phone_get_blob),
             web.post("/v1/blob", server.phone_put_blob),
         ]
@@ -482,6 +531,7 @@ def main():
     p.add_argument("--phone-socket", type=Path, required=True)
     p.add_argument("--control-socket", type=Path, required=True)
     p.add_argument("--adb-socket", type=Path, help="where reports for adb_recover.py go")
+    p.add_argument("--voice-socket", type=Path, help="the voice assistant's (../../voice-sophon/watch.py)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     asyncio.run(serve(p.parse_args()))
 

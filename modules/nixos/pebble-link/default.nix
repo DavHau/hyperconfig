@@ -93,6 +93,12 @@ in
         it. It also keeps the .pbw files from garbage collection.
       '';
     };
+    voiceSocket = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = lib.literalExpression "config.hyper.voiceSophon.watch.socket";
+      description = "The voice assistant's socket for conversations from the watch (../voice-sophon). null: none.";
+    };
     adb = {
       key = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -144,7 +150,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "systemd-tmpfiles-setup.service" ];
       serviceConfig = {
-        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}";
+        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}";
         User = user;
         Group = user;
         StateDirectory = "pebble-link";

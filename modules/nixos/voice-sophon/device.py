@@ -827,15 +827,18 @@ class Device:
         self.new_turn()
 
     # --- who is talking to us ------------------------------------------------
+    speaker_gate_type = speaker.SpeakerGate  # watch.py has its own
+
     def new_speaker_gate(self) -> Optional[speaker.SpeakerGate]:
         """The conversation's speaker gate (None: speakerGate 0). Without the
         model it passes every voice (speaker.py: fail open)."""
         if not self.speaker_gate:
             return None
         floor = self.near_floor
-        return speaker.SpeakerGate(speaker.load_model(), threshold=self.speaker_threshold, floor=self.gate_target,
-                                   near=lambda lv: floor() is None or lv >= floor(), waker_db=lambda: self.ref_db,
-                                   room=lambda: self.gate.floor() if self.gate is not None else 0.0, peer=self.peer)
+        return self.speaker_gate_type(
+            speaker.load_model(), threshold=self.speaker_threshold, floor=self.gate_target,
+            near=lambda lv: floor() is None or lv >= floor(), waker_db=lambda: self.ref_db,
+            room=lambda: self.gate.floor() if self.gate is not None else 0.0, peer=self.peer)
 
     def level_db(self, start_ms: float, end_ms: float, loudest: bool = False) -> Optional[float]:
         """An utterance's level at the mic before the gate: the p90 of its

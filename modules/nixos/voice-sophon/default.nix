@@ -67,6 +67,11 @@
   /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
   overrides them at each conversation start, so they can be calibrated on
   the live device without a deploy; bake the result in here.
+
+  Pebble watch (watch): a third instance, voice-sophon-watch (./watch.py on
+  top of ./device.py), on the unix socket of voice-sophon-watch.socket. Only
+  watch.clientUser (../pebble-link's daemon, which has checked the phone's
+  key) may open it. No network, no token, the same untrusted path.
 */
 {
   config,
@@ -96,6 +101,8 @@ let
     cp ${./device.py} $out/lib/device.py
     cp ${./speaker.py} $out/lib/speaker.py
     cp ${./aec.py} $out/lib/aec.py
+    cp ${./watch.py} $out/lib/watch.py
+    cp ${./watch_bench.py} $out/lib/watch_bench.py
     cp ${./test_page.html} $out/lib/test_page.html
     cp ${./bench_client.py} $out/lib/bench_client.py
     cp ${./device_bench.py} $out/lib/device_bench.py
@@ -103,6 +110,9 @@ let
     cp ${./device.py} device.py
     cp ${./speaker.py} speaker.py
     cp ${./aec.py} aec.py
+    cp ${./watch.py} watch.py
+    cp ${./watch_bench.py} watch_bench.py
+    cp ${./test_watch.py} test_watch.py
     cp ${./test_aec.py} test_aec.py
     cp ${./test_bridge.py} test_bridge.py
     cp ${./test_device.py} test_device.py
@@ -110,6 +120,7 @@ let
     cp ${./test_speaker.py} test_speaker.py
     cp -r ${./testdata} testdata
     VOICE_SOPHON_SPEAKER_MODEL=${speakerModel} python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py test_speaker.py
+    VOICE_SOPHON_SPEEX=${speex} python -m pytest -q -p no:cacheprovider test_watch.py
     cat > $out/bin/voice-sophon-bridge <<EOF
     #!${pkgs.runtimeShell}
     exec ${python}/bin/python3 $out/lib/bridge.py "\$@"
@@ -124,6 +135,7 @@ let
     EOF
     chmod +x $out/bin/*
   '';
+  speex = "${lib.getLib pkgs.speex}/lib/libspeex.so.1";
   fwdSocket = "/run/voice-sophon-forward/sophon.sock";
   settings = {
     # The host part is unused: the connection goes to upstreamSocket.
@@ -151,6 +163,11 @@ let
     ]
     ++ lib.optional (dl.address6 != null) (lib.head (lib.splitString "/" dl.address6));
     inherit (dl) port;
+  };
+  watchSettings = removeAttrs settings [ "socket" "tokenFile" ] // dl.tuning // cfg.watch.tuning // {
+    watch = true;
+    inherit (dl) conversationIdle conversationMax;
+    tuningFile = "/var/lib/voice-sophon/watch-tuning.json";
   };
   isV6 = a: lib.hasInfix ":" a;
   v4Sources = lib.filter (a: !isV6 a) dl.allowedSources;
@@ -304,6 +321,31 @@ in
     };
   };
 
+  options.hyper.voiceSophon.watch = {
+    enable = lib.mkEnableOption "conversations from a Pebble watch (../pebble-link)";
+    clientUser = lib.mkOption {
+      type = lib.types.str;
+      default = "pebble-link";
+      description = "The only user that may open the socket. It vouches for the phone (X-Device).";
+    };
+    socket = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/voice-sophon-watch.sock";
+      readOnly = true;
+      description = "Where voice-sophon-watch listens.";
+    };
+    tuning = lib.mkOption {
+      type = lib.types.attrsOf lib.types.number;
+      default = {
+        # an arm moves: the same voice varies more than in front of the Voice PE
+        nearDb = 20;
+        # the watch says exactly what it plays when (./watch.py), so the echo is looked for in a narrow window
+        echoLate = 0.05;
+      };
+      description = "Differences from deviceListener.tuning; /var/lib/voice-sophon/watch-tuning.json overrides both.";
+    };
+  };
+
   config = lib.mkIf cfg.enable {
     assertions = [
       {
@@ -415,6 +457,41 @@ in
         IPAddressDeny = "any";
         IPAddressAllow = ipAllow;
         # tuning.json (root writes it; the listener only reads)
+        StateDirectory = "voice-sophon";
+        StateDirectoryMode = "0750";
+      };
+    };
+
+    systemd.sockets.voice-sophon-watch = lib.mkIf cfg.watch.enable {
+      description = "Conversations from the Pebble watch";
+      wantedBy = [ "sockets.target" ];
+      listenStreams = [ cfg.watch.socket ];
+      socketConfig = {
+        SocketUser = cfg.watch.clientUser;
+        SocketMode = "0600";
+      };
+    };
+    systemd.services.voice-sophon-watch = lib.mkIf cfg.watch.enable {
+      description = "Sophon bridge, Pebble watch";
+      wantedBy = [ "multi-user.target" ]; # the models are loaded before the first conversation
+      requires = [ "voice-sophon-watch.socket" ];
+      after = [
+        "voice-sophon-watch.socket"
+        "voice-gateway.service"
+      ]
+      ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
+      wants = [ "voice-gateway.service" ] ++ lib.optional cfg.sophonForward.enable "voice-sophon-forward.service";
+      environment = {
+        PYTHONUNBUFFERED = "1";
+        VOICE_SOPHON_SPEAKER_MODEL = "${speakerModel}";
+        VOICE_SOPHON_SPEEX = speex;
+        OMP_NUM_THREADS = "1";
+      };
+      serviceConfig = hardening // {
+        ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon-watch.json" (builtins.toJSON watchSettings)}";
+        PrivateNetwork = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        MemoryMax = "1G"; # decodes what a watch sends
         StateDirectory = "voice-sophon";
         StateDirectoryMode = "0750";
       };

@@ -1,0 +1,48 @@
+From 15f41232f8280584fbb77b2f9b5e558d77bab08b Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Sun, 27 Dec 2026 18:39:49 +0700
+Subject: [PATCH] Messages of the watch's voice conversation go to the remote
+ link
+
+---
+ .../connection/PebbleProtocolRunner.kt          | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
+index 98210fded..88df2a26a 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
+@@ -13,6 +13,16 @@ import kotlinx.coroutines.withTimeoutOrNull
+ import kotlinx.io.IOException
+ import kotlin.time.Duration.Companion.seconds
+ 
++/** The watch's conversation with the voice assistant (our firmware, services/talk). */
++const val TALK_ENDPOINT = 0xda1e
++
++/**
++ * Set by the remote link: a message of that endpoint, and how to answer. It must not block. False from the
++ * answer: the queue to the watch is full.
++ */
++@kotlin.concurrent.Volatile
++var talkSink: ((message: ByteArray, answer: (ByteArray) -> Boolean) -> Unit)? = null
++
+ data class InboundPPMessage(
+     val packet: PebblePacket,
+     val rawBytes: UByteArray,
+@@ -64,6 +74,13 @@ class PebbleProtocolRunner(
+                 val packetBytes =
+                     pebbleProtocolStreams.inboundPPBytes.readByteArray(packetSize.toInt())
+                         .asUByteArray()
++                if (packetBytes.getUShortAt(2, littleEndian = false).toInt() == TALK_ENDPOINT) {
++                    // Speech: not into the log, nor to the other subscribers.
++                    talkSink?.invoke(packetBytes.asByteArray().copyOfRange(PP_HEADER_SIZE.toInt(), packetBytes.size)) {
++                        pebbleProtocolStreams.outboundPPBytes.trySend(it).isSuccess
++                    }
++                    continue
++                }
+                 val packet = try {
+                     PebblePacket.deserialize(packetBytes)
+                 } catch (e: CancellationException) {
+-- 
+2.56.1
+

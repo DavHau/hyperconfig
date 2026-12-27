@@ -126,6 +126,8 @@ class EchoRemover:
     frame (EchoSuppressor's overlap-add). Frames with no reply near pass
     unchanged."""
 
+    gain = 1.0  # on the microphone, ahead of the removal but without clipping (watch.py)
+
     def __init__(self, late_s: float = 0.25):
         self.ref = Reference()
         self.clock = MicClock()
@@ -175,7 +177,7 @@ class EchoRemover:
         # playback to `ahead` after the last one's
         win = self.ref.get(t - back, k // 2 + nb + na)
         near = bool(win.any())
-        y = np.frombuffer(out, "<i2").astype(np.float32)
+        y = np.frombuffer(out, "<i2").astype(np.float32) * np.float32(self.gain)
         res = np.empty_like(y)
         for j in range(nf):
             a = nb + j * FRAME
@@ -238,6 +240,10 @@ class EchoSuppressor:
         self.prev = np.zeros(self.HOP, np.float32)  # the last hop of input
         self.tail = np.zeros(self.HOP, np.float32)  # the overlap still to add
         self.passed = self.cut = 0  # hops near a reply: something above the echo / echo only (logged)
+
+    def fall(self, ratio: np.ndarray, live: np.ndarray) -> np.ndarray:
+        """How far the coupling falls in a hop, per band (watch.py differs)."""
+        return (0.2 if self.seen < 25 else 0.02) * (ratio - self.coup)
 
     def band_energy(self, spec2: np.ndarray) -> np.ndarray:
         return np.bincount(self.band_of, weights=spec2, minlength=self.nb) / self.cnt
@@ -330,8 +336,8 @@ class EchoSuppressor:
                 # of echo a connection sees: down fast too (from the start
                 # value to this device's real coupling)
                 up = ratio > self.coup
-                rate = np.where(up, np.where(ratio < 4.0 * self.coup, 0.3, 0.01), 0.2 if self.seen < 25 else 0.02)
-                self.coup = np.where(live, self.coup + rate * (ratio - self.coup), self.coup)
+                rise = np.where(ratio < 4.0 * self.coup, 0.3, 0.01) * (ratio - self.coup)
+                self.coup = np.where(live, self.coup + np.where(up, rise, self.fall(ratio, live)), self.coup)
                 self.seen += 1
             if talk:
                 self.passed += 1
