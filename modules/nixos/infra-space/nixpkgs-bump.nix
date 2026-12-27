@@ -27,6 +27,10 @@
     both from the untrusted infra client (nix's ClientSettings::apply);
     `--option max-jobs` would be ignored, and systemd limits on this unit
     bind only the shim, never the daemon's builders.
+  - nixpkgs-bump-system: builds one machine's system (result-<m>) and roots
+    it on the host at once as a candidate (./gcroots.nix), so no GC between
+    the build and the push hours later deletes it. The weekly inputs bump
+    uses it too.
   - nixpkgs-bump-eval: the flake-check gate, one nix process per check,
     package, app, devShell and machine. One `nix flake check` held every
     machine and VM test at once (~33 GB) and was OOM-killed on som, whose
@@ -81,6 +85,17 @@ let
   cores = 8;
   bumpNix = pkgs.writeShellScriptBin "nixpkgs-bump-nix" ''
     exec ${config.infraSpace.slotNix}/bin/nix --max-jobs ${toString maxJobs} --cores ${toString cores} "$@"
+  '';
+
+  bumpSystem = pkgs.writeShellScriptBin "nixpkgs-bump-system" ''
+    # nixpkgs-bump-system MACHINE, at the flake's root
+    set -eu
+    [ $# = 1 ] || { echo "usage: nixpkgs-bump-system <machine>" >&2; exit 2; }
+    ${bumpNix}/bin/nixpkgs-bump-nix build -L --out-link "result-$1" ".#nixosConfigurations.$1.config.system.build.toplevel"
+    infra-space-gcroot candidate "$1" "result-$1" || {
+      echo "nixpkgs-bump-system: $1 is BUILT, but the host did not root it: a GC may delete it; try again: infra-space-gcroot candidate $1 result-$1" >&2
+      exit 3
+    }
   '';
 
   kernelPin = import ./nixpkgs-bump/kernel.nix { inherit pkgs bumpNix; };
@@ -229,6 +244,7 @@ lib.mkMerge [
     environment.systemPackages = [
       guard
       bumpNix
+      bumpSystem
       evalGate
       canary
       kernelPin

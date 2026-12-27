@@ -15,6 +15,7 @@ import copy
 import ctypes
 import errno
 import fcntl
+import glob
 import hashlib
 import heapq
 import json
@@ -554,6 +555,7 @@ class Roots:
     def choose(self, c, store, base):
         """[(path, record, node)] the container may keep by its own limits, and their bytes."""
         records, chosen, have, used, budget = self.records[c.name], [], set(base), 0, Budget()
+        pins, pinned, share = 0, 0, self.conf["pinShare"]  # links and bytes of pins and profiles
         for path in sorted(records, key=lambda p: (ORDER[records[p].get("kind", "link")], records[p]["age"])):
             r = records[path]
             r["bytes"] = None
@@ -567,37 +569,60 @@ class Roots:
             if self.barred(r):
                 continue
             r["kept"] = False  # unless it gets through both loops
+            r.setdefault("kind", "link")  # one that could not be read at first (take_up_in())
             if len(chosen) >= c.conf["maxLinks"]:
                 r["status"] = f"not kept: more than {c.conf['maxLinks']} links"
+            elif r["kind"] != "link" and pins >= max(1, c.conf["maxLinks"] * share):
+                r["status"] = f"not kept: more than {c.conf['maxLinks'] * share:.0f} pins and profiles"
             else:
+                left = c.conf["maxBytes"] - used
+                if r["kind"] != "link":
+                    left = min(left, c.conf["maxBytes"] * share - pinned)
                 try:
-                    new, r["bytes"] = store.closure(node, have, c.conf["maxBytes"] - used, budget)
+                    new, r["bytes"] = store.closure(node, have, left, budget)
                 except TooBig:
-                    r["status"] = f"not kept: over this container's {c.conf['maxBytes'] / 2**30:.1f} GiB"
+                    r["status"] = (
+                        f"not kept: over this container's {c.conf['maxBytes'] / 2**30:.1f} GiB" if r["kind"] == "link"
+                        else f"not kept: over the {c.conf['maxBytes'] * share / 2**30:.1f} GiB for this container's pins and profiles"
+                    )
                     continue
                 except TooManyRows:
                     r["status"] = "not kept: too many paths to count, with this container's other links"
                     continue
                 used += r["bytes"]
+                if r["kind"] != "link":
+                    pins, pinned = pins + 1, pinned + r["bytes"]
                 have |= new
                 chosen.append((path, r, node))
         return chosen, used
 
     def base(self, store):
-        """What the host's running system keeps anyway, so it counts against nobody."""
+        """What the host's running system and its own roots (heldRoots) keep anyway, so it counts
+        against nobody."""
         cache = os.path.join(self.conf["stateDir"], "base.json")
-        system = os.path.realpath("/run/current-system")
+        tops = {os.path.realpath("/run/current-system")}
+        for pattern in self.conf["heldRoots"]:
+            for link in glob.glob(pattern):
+                try:
+                    tops.add(os.readlink(link))
+                except OSError:
+                    pass  # gone meanwhile, or no link
+        # with their ids: one that goes or comes back changes the list
+        tops = sorted([t, node[0]] for t in tops if (node := store.find(t)))
         try:
             with open(cache) as f:
                 b = json.load(f)
-            if b["system"] == system:
+            if b["tops"] == tops:
                 return set(b["ids"])
         except (OSError, ValueError, KeyError):
             pass
-        node = store.find(system)
-        ids = store.closure(node, set(), float("inf"))[0] if node else set()
+        ids = set()
+        for top, _ in tops:
+            node = store.find(top)
+            if node:
+                ids |= store.closure(node, ids, float("inf"))[0]
         try:
-            write_file(cache, json.dumps({"system": system, "ids": sorted(ids)}))
+            write_file(cache, json.dumps({"tops": tops, "ids": sorted(ids)}))
         except OSError as e:
             print(f"base.json: {e}", file=sys.stderr)  # only a cache
         return ids
@@ -654,19 +679,25 @@ class Roots:
         chosen = dict(self.each(lambda c: self.choose(c, store, base), containers, failed))
         # All of them up to the host's limit, the smallest user first, so one can't crowd out the
         # rest. Closures anew: a link refused here leaves its share to the next.
-        total, have = 0, set(base)
+        total, pinned, have = 0, 0, set(base)
         for c in sorted(chosen, key=lambda c: chosen[c][1]):
             budget = Budget()
             for path, r, node in chosen[c][0]:
+                left = self.conf["maxTotalBytes"] - total
+                if r["kind"] != "link":
+                    left = min(left, self.conf["maxTotalBytes"] * self.conf["pinShare"] - pinned)
                 try:
-                    new, size = store.closure(node, have, self.conf["maxTotalBytes"] - total, budget)
+                    new, size = store.closure(node, have, left, budget)
                 except TooManyRows:
                     r["status"] = "not kept: too many paths to count, with this container's other links"
                     continue
                 except TooBig:
-                    r["status"] = f"not kept: over the {self.conf['maxTotalBytes'] / 2**30:.1f} GiB for all containers"
+                    share, what = (1, "") if r["kind"] == "link" else (self.conf["pinShare"], "' pins and profiles")
+                    r["status"] = f"not kept: over the {self.conf['maxTotalBytes'] * share / 2**30:.1f} GiB for all containers{what}"
                     continue
                 total += size
+                if r["kind"] != "link":
+                    pinned += size
                 have |= new
                 r["kept"] = True
         print(f"{total / 2**30:.1f} GiB beyond the system")

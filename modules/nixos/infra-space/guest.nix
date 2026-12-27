@@ -241,6 +241,7 @@ let
       usage() {
         echo "usage: infra-space-gcroot <machine> [<drv> | <built system or result link>]" >&2
         echo "  without a path: the toplevel of .#nixosConfigurations.<machine> of the flake here" >&2
+        echo "       infra-space-gcroot candidate <machine> [<same>]            built, not on main yet: a few days, current and previous stay" >&2
         echo "       infra-space-gcroot pin <name> <store path | result link>   keep it for 90 days (again: anew)" >&2
         echo "       infra-space-gcroot unpin <name>" >&2
         echo "       infra-space-gcroot list                                    what the host keeps of our links" >&2
@@ -251,7 +252,12 @@ let
       pin_name() {
         [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "infra-space-gcroot: not a pin name: $1" >&2; exit 2; }
       }
+      slot=
       case "''${1:-}" in
+        candidate)
+          slot=" candidate"
+          shift
+          ;;
         pin)
           [ $# = 3 ] || usage
           pin_name "$2"
@@ -304,7 +310,7 @@ let
       socket=${gcrootSocket}
       [ -S "$socket" ] || { echo "infra-space-gcroot: no $socket: this host keeps no roots for the guest" >&2; exit 1; }
       # the host waits out a running collection (up to 2 h)
-      reply=$(printf '%s %s\n' "$machine" "$drv" | socat -t 7300 -T 7300 - "UNIX-CONNECT:$socket")
+      reply=$(printf '%s %s%s\n' "$machine" "$drv" "$slot" | socat -t 7300 -T 7300 - "UNIX-CONNECT:$socket")
       echo "$reply"
       case "$reply" in
         "ok "*) exit 0 ;;

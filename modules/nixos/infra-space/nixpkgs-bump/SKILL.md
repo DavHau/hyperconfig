@@ -103,12 +103,14 @@ background with their output in a log; poll the log.
 2. **Builds**, one after another, `--out-link result-<m>` in the
    workspace:
    - `amy bam edi joy nas sgp som vit`:
-     `nixpkgs-bump-nix build -L --out-link result-<m> .#nixosConfigurations.<m>.config.system.build.toplevel`
+     `nixpkgs-bump-system <m>` (builds, links `result-<m>` and roots it on
+     som for 3 days, so a GC during the reviews can't take it; exit 3 =
+     built but not rooted, do what it says)
    - installer, its images only:
      `...installer.config.system.build.images.kexecTarball` and
      `...images.iso` (`result-installer-kexec`, `result-installer-iso`).
    - cm-pi (cross-built, ~6 h from source): evaluated by the gate above,
-     built (`result-cm-pi`, last) only when the prompt says
+     built (`nixpkgs-bump-system cm-pi`, last) only when the prompt says
      `CM_PI_BUILD=1` (Saturdays, or on request).
    A machine in `nixosConfigurations` not listed here gets built too;
    name it in the report.
@@ -166,7 +168,7 @@ reviews again, until both approve.
     jj git push --bookmark main
 
 If the prompt says `DRY_RUN=1`: everything up to and including the
-guard, but no `bookmark set`, no push and no GC roots; leave the
+guard, but no `bookmark set`, no push and no roots but the candidates; leave the
 workspace for whoever asked (name it in the report); report `dry-run`.
 
 The guard checks the lock only: nixpkgs moved to a commit on
@@ -178,7 +180,8 @@ unless a commit message has a line `flake.lock: node <node>: <why>`
 around it. A refused push (main moved): fetch, rebase, gates, guard,
 push. Never force-push.
 
-After the push, root what you built on som:
+After the push, root what you built on som as its machine's current system
+(until now it was only a candidate, for 3 days):
 
     for m in amy bam edi joy nas sgp som vit; do infra-space-gcroot $m result-$m; done
     infra-space-gcroot cm-pi result-cm-pi   # only if built

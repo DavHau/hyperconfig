@@ -125,7 +125,9 @@ it is untrusted text (rule 1).
 2. **What changed**: `inputs-bump-pins changed $TMPDIR/eval-base
    $TMPDIR/eval-new`: the attributes whose drvPath moved.
 3. **Builds**, one after another: every changed
-   `nixosConfigurations.<m>` (`--out-link result-<m>`, the installer's
+   `nixosConfigurations.<m>` (`nixpkgs-bump-system <m>`: links
+   `result-<m>` and roots it on som for 3 days; exit 3 = built but not
+   rooted, do what it says; the installer's
    images as `nixpkgs-bump` builds them, cm-pi only if its drvPath
    changed and nothing else is left), every changed `packages.*`, and
    every changed `checks.*` (VM and container tests: these are the

@@ -6,7 +6,8 @@
 # unlinked build is deleted, and so is each once its link is gone or past
 # its days; an older generation of a profile expires, the active one
 # doesn't. Limits: a container over its closure limit keeps its pin, not
-# its links, and doesn't touch the other's; the link count; little free
+# its links, and doesn't touch the other's; pins leave room for new links;
+# what the host roots itself counts for nobody; the link count; little free
 # space. Hostile links, made by the guest's root: through a symlinked
 # directory (to the host's /etc, to the other container, `..`), a chain,
 # text that only looks like a store path, an invalid path, a FIFO, a link
@@ -67,6 +68,7 @@ pkgs.testers.runNixOSTest {
         # the VM's disk is small
         tightFree = 0;
         stallTimeout = 20;
+        heldRoots = [ "/nix/var/nix/gcroots/held/*" ];
         containers.one.statusFile = "/run/one-view/links.json";
       };
       services.fast-nix-gc.keepRecent = lib.mkForce null;
@@ -274,6 +276,24 @@ pkgs.testers.runNixOSTest {
         gc()
         assert not valid(keep)
         user("one", "rm -r big* gcroots")
+        # pins take three quarters at most (30 of 40 MiB, the oldest goes):
+        # a new build still fits
+        pins = [build("one", f"pin{i}", mib=9) for i in range(4)]
+        for i, p in enumerate(pins):
+            user("one", f"mkdir -p gcroots && nix-store --realise {p} --add-root gcroots/p{i}")
+        fresh = build("one", "fresh", "-o fresh", mib=9)
+        gc()
+        assert [valid(p) for p in pins] == [False, True, True, True] and valid(fresh), records("one")
+        assert "pins and profiles" in records("one").get("/home/alice/gcroots/p0", {}).get("status", "pins and profiles")
+        # what the host roots itself costs the container nothing
+        extra = build("one", "extra", "-o extra", mib=30)
+        host.succeed(f"mkdir -p /nix/var/nix/gcroots/held && ln -s {extra} /nix/var/nix/gcroots/held/x")
+        sync()
+        assert {extra, fresh} <= rooted("one") and records("one")["/home/alice/extra"]["bytes"] == 0, records("one")
+        host.succeed("rm -r /nix/var/nix/gcroots/held")
+        sync()
+        assert extra not in rooted("one") and fresh in rooted("one"), records("one")
+        user("one", "rm -r fresh extra gcroots")
         many = [build("one", f"many{i}", f"-o many{i}") for i in range(25)]
         sync()
         assert len(rooted("one")) == 20, rooted("one")
@@ -512,6 +532,7 @@ pkgs.testers.runNixOSTest {
                 store.db.executemany("insert into ValidPaths values (?, ?, 1)", [(i, f"/p{i}") for i in ids])
                 store.db.executemany("insert into Refs values (?, ?)", [(ids[0], i) for i in ids[1:]])
             roots = g.Roots.__new__(g.Roots)
+            roots.conf = {"pinShare": 0.75}
             roots.records = {"c": {f"/l{i}": {"store": f"/p{t}", "kind": "link", "age": i, "registered": 1}
                                    for i, t in enumerate(tops)}}
             c = g.Container("c", {"mounts": [], "maxBytes": 500, "maxLinks": 200}, {})
@@ -558,7 +579,7 @@ pkgs.testers.runNixOSTest {
             limits = {"maxBytes": 100, "maxLinks": 5}
             conf = {"autoDir": f"{top}/auto", "rootsDir": f"{top}/roots", "stateDir": f"{top}/state", "linkDays": 7,
                     "pinDays": 90, "stallSeconds": 300, "tightBytes": 0, "keepDerivations": False, "keepOutputs": False,
-                    "default": limits, "maxTotalBytes": 1000,
+                    "default": limits, "maxTotalBytes": 1000, "heldRoots": [], "pinShare": 0.75,
                     "containers": {"c": {**limits, "mounts": [{"guest": "/", "host": f"{top}/c"}], "statusFile": None}}}
             def edit_state(f):
                 with open(f"{top}/state/state.json") as h:
@@ -853,6 +874,26 @@ pkgs.testers.runNixOSTest {
             g.read_link = read
             os.unlink(f"{top}/auto/unread")
             assert g.register(conf) and 5 in rooted(), rooted()
+
+            # the same for a generation whose profile still can't be read then: the limits hold
+            os.symlink("half-1-link", f"{top}/c/half")
+            make("half-1-link", 7)
+            def failing(*names):
+                def f(fd, rel):
+                    if rel in names:
+                        raise OSError(5, "Input/output error")
+                    return read(fd, rel)
+                return f
+            g.read_link = failing("half", "half-1-link")
+            assert not g.register(conf)
+            g.read_link = failing("half")
+            g.register(conf)
+            assert 7 in rooted(), rooted()
+            assert g.account(conf) and len(set(rooted())) <= 2, rooted()
+            g.read_link = read
+            for p in ("c/half", "c/half-1-link", "auto/half-1-link"):
+                os.unlink(f"{top}/{p}")
+            assert g.register(conf) and g.link_name("/half-1-link") not in os.listdir(f"{top}/roots/c")
 
             # the state can't be written after a link was repointed: account() goes by the old one
             # and leaves the new root alone; the next good run is back to normal

@@ -189,7 +189,8 @@ so you stay free for Dave's next request.
   the containers' registrations as dangling. For longer: `infra-space-gcroot pin <name> <path | link>`
   (`~/gcroots/<name>`, 90 days, run it again to renew), `unpin <name>`;
   `infra-space-gcroot list` shows what the host keeps, until when, and why
-  something is not kept (20 GiB in total for this container).
+  something is not kept (20 GiB in total for this container, at most three
+  quarters of it pins and profiles; the oldest go first).
   Machines' systems have their own roots (`modules/nixos/infra-space/gcroots.nix`).
   After building or deploying
   a machine from main, root it on the host:
@@ -201,6 +202,10 @@ so you stay free for Dave's next request.
   closure of `current` (`closure/`, the cross toolchain), so a mostly
   offline machine (joy, cm-pi) can be deployed whenever it comes online
   without a rebuild. The nightly bump roots every machine it merged.
+  A system built but not on main yet: `infra-space-gcroot candidate <m>
+  [<same>]` keeps it for 3 days (the newest two per machine) and leaves
+  `current` and `previous` alone. What is rooted this way costs the 20 GiB
+  nothing, nor do result links to it.
   A system substituted from a cache may name a deriver `.drv` this host
   doesn't have ("no such derivation"): root a locally built system.
   It replaces the machine's `current`: root main's system, not a

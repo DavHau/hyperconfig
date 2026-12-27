@@ -892,7 +892,7 @@ pkgs.testers.runNixOSTest {
           # guard refuses outside a jj workspace (its own test is the
           # nixpkgs-bump-guard check, the no-overlap check's
           # nixpkgs-bump-busy)
-          for tool in ["nixpkgs-bump-guard", "nixpkgs-bump-nix", "nixpkgs-bump-eval", "nixpkgs-bump-searxng-canary", "nixpkgs-bump-busy"]:
+          for tool in ["nixpkgs-bump-guard", "nixpkgs-bump-nix", "nixpkgs-bump-system", "nixpkgs-bump-eval", "nixpkgs-bump-searxng-canary", "nixpkgs-bump-busy"]:
               assert guest(memberA, f"command -v {tool}").strip() == f"/run/current-system/sw/bin/{tool}", tool
           # reaches its script once, also where nix-slot gives no place (no
           # flake here: each of its five lists fails)
@@ -1514,6 +1514,65 @@ pkgs.testers.runNixOSTest {
           assert not valid(v0) and not valid(vpin), (v0, vpin)
           m.fail("runuser -u tenant -- cat /run/infra-space-gcroots/links.json")
 
+          # built, not merged: a candidate outlives a GC without a link of
+          # the guest's, for its days
+          def candidates(machine):
+              return set(m.succeed(f"find {roots}/{machine}/candidate -mindepth 1 -maxdepth 1 -type l -exec readlink {{}} +").split())
+
+          c = [build("testbox", f"1c{i}")[0] for i in range(3)]
+          for p in c[:2]:
+              out = guest(m, f"infra-space-gcroot candidate testbox {p}")
+              assert out.startswith("ok testbox: candidate " + p), out
+          gc()
+          assert valid(c[0]) and valid(c[1]) and not valid(c[2]), c
+          m.fail(f"test -e {roots}/testbox/current")
+          m.succeed("systemctl start systemd-tmpfiles-clean.service")
+          assert candidates("testbox") == set(c[:2])
+          # the newest two
+          c2, _, _ = build("testbox", "1c3")
+          guest(m, f"infra-space-gcroot candidate testbox {c2}")
+          assert candidates("testbox") == {c[1], c2}, candidates("testbox")
+          # past its days; asking again starts anew
+          m.succeed(f"touch -h -d '-4 days' {roots}/testbox/candidate/*")
+          guest(m, f"infra-space-gcroot candidate testbox {c2}")
+          m.succeed("systemctl start systemd-tmpfiles-clean.service")
+          assert candidates("testbox") == {c2}, candidates("testbox")
+          gc()
+          assert valid(c2) and not valid(c[0]) and not valid(c[1])
+          # a result link to it costs the guest's share nothing
+          guest(m, f"nix-store --realise {c2} --add-root /home/infra/result-cand")
+          m.succeed("systemctl start guest-gcroots.service && systemctl start guest-gcroots.service")
+          m.succeed("systemctl start guest-gcroots-account.service && systemctl start guest-gcroots-account.service")
+          links = json.loads(m.succeed("cat /run/infra-space-gcroots/links.json"))
+          assert [r["bytes"] for r in links if r["store"] == c2] == [0], links
+          guest(m, "rm /home/infra/result-cand")
+          # while a collection holds the lock, both of two requests are
+          # linked at once, before they wait
+          w = [build("testbox", f"1w{i}")[0] for i in range(2)]
+          m.succeed("systemd-run --unit=hold-gc-lock ${pkgs.util-linux}/bin/flock -x /nix/var/nix/gc.lock ${pkgs.coreutils}/bin/sleep 600")
+          m.wait_until_succeeds("! flock -n -s /nix/var/nix/gc.lock true", timeout=30)
+          for i, p in enumerate(w):
+              guest_root(m, f"systemd-run --uid=infra --unit=cand{i} --collect /run/current-system/sw/bin/infra-space-gcroot candidate testbox {p}")
+          for p in w:
+              m.wait_until_succeeds(f"test -L {roots}/testbox/candidate/$(basename {p})", timeout=60)
+          m.succeed("systemctl stop hold-gc-lock.service")
+          m.wait_until_succeeds("! systemctl list-units --plain --no-legend 'infra-space-gcroot@*' | grep -q .", timeout=60)
+          assert candidates("testbox") == set(w), candidates("testbox")
+          # the bump's command: built and rooted in one step
+          guest(m, "mkdir /home/infra/fl")
+          fl = ("{ outputs = _: { nixosConfigurations.testbox.config.system.build.toplevel = "
+                + sys_expr("testbox", "1f").replace("builtins.currentSystem", '"x86_64-linux"')
+                # a flake is evaluated pure, which has no storePath
+                .replace(f'builtins.storePath "{busybox}"', f'builtins.appendContext "{busybox}" {{ "{busybox}" = {{ path = true; }}; }}')
+                + "; }; }")
+          guest(m, f"printf %s {shlex.quote(fl)} > /home/infra/fl/flake.nix")
+          guest(m, "cd /home/infra/fl && nixpkgs-bump-system testbox")
+          built = guest(m, "readlink /home/infra/fl/result-testbox").strip()
+          assert built in candidates("testbox"), candidates("testbox")
+          guest(m, "rm -r /home/infra/fl")
+          gc()
+          assert valid(built)
+
           # a plain machine: current and previous, its runtime closure only
           b1, _, b1tool = build("testbox", "1")
           assert valid(b1tool), b1tool
@@ -1541,6 +1600,25 @@ pkgs.testers.runNixOSTest {
           for path in [roots, f"{roots}/testpi", f"{roots}/testpi/closure"]:
               assert m.succeed(f"stat -c '%U %a' {path}").strip() == "root 755", path
 
+          # candidates leave current and previous alone; merged, it is none
+          k, _, ktool = build("testpi", "1k")
+          out = guest(m, f"infra-space-gcroot candidate testpi {k}")
+          assert "build closure" in out, out
+          m.succeed(f"test \"$(readlink {roots}/testpi/current)\" = {p1}")
+          b4, _, _ = build("testbox", "4")
+          guest(m, f"infra-space-gcroot candidate testbox {b4}")
+          m.succeed(f"test \"$(readlink {roots}/testbox/current)\" = {b3}",
+                    f"test \"$(readlink {roots}/testbox/previous)\" = {b2}")
+          gc()
+          assert valid(b4) and valid(k) and valid(ktool)
+          # merged: current with its closure, the candidate and its closure gone
+          guest(m, f"infra-space-gcroot testpi {k}")
+          assert candidates("testpi") == set(), candidates("testpi")
+          m.succeed(f"test ! -e {roots}/testpi/candidate/closure && test -L {roots}/testpi/closure/$(basename {ktool})")
+          guest(m, f"infra-space-gcroot testpi {p1}")
+          guest(m, f"infra-space-gcroot candidate testbox {b3} && infra-space-gcroot testbox {b3}")
+          assert candidates("testbox") == {b4}, candidates("testbox")
+
           gc()
           for path in [b3, b2, p1, p1tool, p1drv]:
               assert valid(path), path
@@ -1559,6 +1637,7 @@ pkgs.testers.runNixOSTest {
           # refused: anything but a built nixos system of a known machine
           unbuilt = ev(sys_expr("testbox", "9") + ".drvPath")
           before = m.succeed(f"find {roots} | sort")
+          assert request(f"testbox {unbuilt} candidate").startswith("refused: not built")
           fake = "/nix/store/" + "a" * 32 + "-nixos-system-testbox-1.drv"
           for line, why in [
               (f"evil {b2drv}", "unknown machine"),

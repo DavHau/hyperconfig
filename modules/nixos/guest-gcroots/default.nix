@@ -38,10 +38,12 @@
       for `pinDays`
     - the active generation of a profile for as long as it is active
     - per container `maxLinks` links and `maxClosure` bytes, for all of them
-      `maxTotalClosure`, counted beyond the running system and with what the
-      GC keeps along (derivers): pins first, then profiles, then the newest
-      links; the smallest user first, so that one container can't take the
-      others' share
+      `maxTotalClosure`, counted beyond the running system and what other
+      roots of this host hold anyway (`heldRoots`), and with what the GC
+      keeps along (derivers): pins first, then profiles, then the newest
+      links; pins and profiles take at most `pinShare` of each limit, so
+      that old pins never leave new builds without room; the smallest user
+      first, so that one container can't take the others' share
     - with less than `tightFree` free, plain links count for one day only
   `guest-gcroots list` on the host shows every link and why one is not kept,
   `guest-gcroots forget <container> <path>|--all` drops it until the guest
@@ -159,8 +161,9 @@ let
   configFile = pkgs.writeText "guest-gcroots.json" (
     builtins.toJSON {
       inherit autoDir rootsDir stateDir;
-      inherit (cfg) linkDays pinDays;
+      inherit (cfg) linkDays pinDays heldRoots;
       stallSeconds = cfg.stallTimeout;
+      pinShare = cfg.pinShare / 100.0;
       tightBytes = cfg.tightFree;
       # as the GCs read them (nix's defaults)
       keepDerivations = config.nix.settings.keep-derivations or true;
@@ -263,6 +266,17 @@ in
       type = lib.types.ints.positive;
       default = 40 * gib;
       description = "Bytes all containers' links together may keep.";
+    };
+    pinShare = lib.mkOption {
+      type = lib.types.ints.between 1 100;
+      default = 75;
+      description = "Percent of maxLinks, maxClosure and maxTotalClosure that pins and profiles may take; the rest is for plain links.";
+    };
+    heldRoots = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/nix/var/nix/gcroots/infra-space/*/current" ];
+      description = "Globs of root-owned links to store paths that this host keeps for its own reasons, with their own bound: they count against no container.";
     };
     tightFree = lib.mkOption {
       type = lib.types.ints.unsigned;

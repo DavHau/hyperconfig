@@ -28,6 +28,14 @@
                   (the build closure: build-only toolchains, sources, .drvs),
                   only for `gcRoots.closureMachines` (cm-pi) and only for
                   `current`: the next cross build reuses the unchanged part.
+  With a third word, `<machine> <drv> candidate`, neither `current` nor
+  `previous` moves: that is for a system built but not on main yet (the
+  nightly and weekly bumps, which review for hours after building; as plain
+  links nine systems don't fit the guest's share). It roots, next to them:
+    candidate/<system>  the system; the newest two per machine
+    candidate/closure/  the newest one's build closure (closureMachines)
+  each for `candidateDays` from its last request (tmpfiles, below), or until
+  the same system becomes `current`.
   Re-rooting the same system keeps `previous`; a new one moves `current`
   to `previous` and drops the old `previous` (and the old closure). Each
   request takes nix's gc.lock shared (as nix does while adding temp roots),
@@ -37,17 +45,18 @@
   would need a checkout, an eval of every machine (~6 GiB per full eval) and
   would root main before anything is built. Here the guest names a built
   derivation whose name looks like a known machine's system (the name is all
-  that is checked): at most current+previous per machine and one build
-  closure, of whatever size it built. The worst it can do is replace a
-  machine's roots, which `infra` (root on every fleet machine) could anyway.
+  that is checked): at most current+previous and two candidates per
+  machine and one build closure (two with a candidate's), of whatever size
+  it built. The worst it can do is replace a machine's roots, which `infra` (root on every fleet machine) could anyway.
   A flood of connections is bounded by MaxConnections (the socket's trigger
   limit is off, so it can't leave the socket failed). No global
   keep-outputs/keep-derivations: that would keep the build closure of every
   root on this host, tenants' included.
 
-  Disk: per machine its runtime closure twice at most (mostly shared with
-  this host's own system), plus cm-pi's build closure, ~64 GiB (14k paths,
-  2026-11; runtime 4.6 GiB). A bump that moves the stdenv frees the old
+  Disk: per machine its runtime closure twice, with candidates four times
+  for a few days (mostly shared with each other and this host's own
+  system), plus cm-pi's build closure, ~64 GiB (14k paths, 2026-11;
+  runtime 4.6 GiB), and a candidate's. A bump that moves the stdenv frees the old
   closure only once the new one is rooted, so ~2x during that build.
 
   Machines dropped from `gcRoots.machines` keep their directory: remove it
@@ -101,8 +110,9 @@ let
 
     line=
     IFS= read -r -t 10 -n 600 line || [ -n "$line" ] || refuse "no request (expected: <machine> <drv>)"
-    read -r machine drv rest <<<"$line" || true
-    [ -z "''${rest:-}" ] && [ -n "''${drv:-}" ] || refuse "expected: <machine> <drv>"
+    read -r machine drv slot rest <<<"$line" || true
+    [ -z "''${rest:-}" ] && [ -n "''${drv:-}" ] && [[ ''${slot:-} == "" || $slot == candidate ]] ||
+      refuse "expected: <machine> <drv> [candidate]"
     [[ $machine =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] && [[ $machines == *" $machine "* ]] ||
       refuse "unknown machine (known:$machines)"
     # the machine's own system: nixos-system-<machine>-<version>.drv, the
@@ -112,12 +122,6 @@ let
       refuse "not a nixos system derivation of $machine: $drv"
 
     install -d -m 0755 ${rootsDir}
-    # one request at a time, and no collection until the links are in
-    exec 8>${rootsDir}/.lock
-    flock 8
-    exec 9</nix/var/nix/gc.lock
-    flock -s -w 7200 9 || refuse "timed out waiting for a running garbage collection"
-
     nix-store --check-validity "$drv" 2>/dev/null || refuse "no such derivation in the store: $drv"
     out=$(nix-store -q --outputs "$drv") || refuse "cannot query the outputs of $drv"
     [[ $out != *$'\n'* && $out =~ ^/nix/store/$hash-nixos-system-$machine-[^/]*$ ]] || refuse "unexpected outputs of $drv"
@@ -125,6 +129,54 @@ let
 
     dir=${rootsDir}/$machine
     install -d -m 0755 "$dir"
+    candidate=$dir/candidate/''${out##*/}
+    if [ "''${slot:-}" = candidate ]; then
+      # before any wait: a collection that holds the lock but has not read
+      # the roots yet finds it (a build closure is linked only after it)
+      install -d -m 0755 "$dir/candidate"
+      # anew each time: its days count from the link's mtime; one left by a kill ends too
+      ln -sfn "$out" "$dir/candidate/.new.$$"
+      mv -T "$dir/candidate/.new.$$" "$candidate"
+    fi
+    # no collection until the links are in, then one request at a time
+    exec 9</nix/var/nix/gc.lock
+    flock -s -w 7200 9 || refuse "timed out waiting for a running garbage collection"
+    exec 8>${rootsDir}/.lock
+    flock -w 60 8 || refuse "timed out waiting for another request"
+    # a candidate's link stays if this fails: it holds nothing that is gone
+    nix-store --check-validity "$drv" && nix-store --check-validity "$out" ||
+      refuse "collected meanwhile (or the store does not answer): $out"
+
+    # DIR/closure: one link per path of the build closure, swapped in whole
+    root_closure() {
+      local tmp
+      find "$1" -mindepth 1 -maxdepth 1 -name '.closure.*' -exec rm -rf {} +
+      if [[ $closureMachines != *" $machine "* ]]; then
+        rm -rf "$1/closure"
+        return
+      fi
+      tmp=$(mktemp -d "$1/.closure.XXXXXX")
+      nix-store -qR --include-outputs "$drv" | xargs -r ln -s -t "$tmp"
+      chmod 0755 "$tmp"
+      rm -rf "$1/closure"
+      mv -T "$tmp" "$1/closure"
+      msg="$msg, build closure $(find "$1/closure" -mindepth 1 -maxdepth 1 | wc -l) paths"
+    }
+
+    if [ "''${slot:-}" = candidate ]; then
+      # the newest two of those still in the store, and always this one
+      find "$dir/candidate" -mindepth 1 -maxdepth 1 -type l -xtype l -delete
+      find "$dir/candidate" -mindepth 1 -maxdepth 1 -name "*-nixos-system-*" -printf '%T@ %p\n' |
+        sort -rn | tail -n +3 | cut -d' ' -f2- |
+        while IFS= read -r l; do
+          [ "$l" = "$candidate" ] || rm -f -- "$l"
+        done
+      msg="ok $machine: candidate $out"
+      root_closure "$dir/candidate"
+      echo "$msg"
+      echo "infra-space-gcroot: $msg" >&2
+      exit 0
+    fi
     cur=$(readlink "$dir/current" || true)
     if [ "$cur" != "$out" ]; then
       if [ -n "$cur" ]; then
@@ -134,17 +186,13 @@ let
       ln -sfn "$out" "$dir/.current.new"
       mv -T "$dir/.current.new" "$dir/current"
     fi
-    find "$dir" -mindepth 1 -maxdepth 1 -name '.closure.*' -exec rm -rf {} +
     msg="ok $machine: current $out, previous $(readlink "$dir/previous" || echo none)"
-    if [[ $closureMachines == *" $machine "* ]]; then
-      tmp=$(mktemp -d "$dir/.closure.XXXXXX")
-      nix-store -qR --include-outputs "$drv" | xargs -r ln -s -t "$tmp"
-      chmod 0755 "$tmp"
-      rm -rf "$dir/closure"
-      mv -T "$tmp" "$dir/closure"
-      msg="$msg, build closure $(find "$dir/closure" -mindepth 1 -maxdepth 1 | wc -l) paths"
-    else
-      rm -rf "$dir/closure"
+    root_closure "$dir"
+    # no candidate any more; its closure is the one just made, if it is its
+    if [ -L "$candidate" ]; then
+      newest=$(find "$dir/candidate" -mindepth 1 -maxdepth 1 -type l -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
+      [ "$newest" != "$candidate" ] || rm -rf "$dir/candidate/closure"
+      rm -f "$candidate"
     fi
     echo "$msg"
     echo "infra-space-gcroot: $msg" >&2
@@ -166,6 +214,11 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ "cm-pi" ];
       description = "Machines whose current system keeps its whole build closure (`nix-store -qR --include-outputs`), build-only paths included: the slow cross builds.";
+    };
+    candidateDays = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 3;
+      description = "Days a built but not yet merged system (`infra-space-gcroot candidate`) stays rooted.";
     };
   };
 
@@ -191,9 +244,17 @@ in
       maxClosure = 20 * 1024 * 1024 * 1024;
       statusFile = "${socketDir}/links.json";
     };
+    # what is rooted here costs its share nothing: a bump's result-<m> links
+    hyper.guestGcroots.heldRoots = [
+      "${rootsDir}/*/current"
+      "${rootsDir}/*/previous"
+      "${rootsDir}/*/candidate/*-nixos-system-*"
+    ];
 
     systemd.tmpfiles.rules = [
       "d ${rootsDir} 0755 root root -"
+      # by mtime alone: every GC reads the links
+      "e ${rootsDir}/*/candidate - - - m:${toString cfg.gcRoots.candidateDays}d"
       "d ${socketDir} 0755 root root -"
       "f ${socketDir}/links.json 0640 root ${socketGroup} -"
       # the handler's lock against a collection (nix creates it on first
