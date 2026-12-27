@@ -7,10 +7,9 @@ const GColor8 face_background = {.argb = GColorWhiteARGB8};
 #define COLUMNS 5
 #define STEP 3  // hours
 
-static Font *s_time, *s_num, *s_text, *s_sky, *s_sky_small, *s_signs, *s_battery;
+static Font *s_time, *s_num, *s_text, *s_sky, *s_sky_small, *s_signs;
 
 void face_load(void) {
-  s_battery = font_load(RESOURCE_ID_BATTERY);
   s_time = font_load(RESOURCE_ID_TIME);
   s_num = font_load(RESOURCE_ID_NUM);
   s_text = font_load(RESOURCE_ID_TEXT);
@@ -54,17 +53,40 @@ static void draw_strip(GContext *ctx, const Weather *w, int width, int top) {
   }
 }
 
+// Battery filled to its level and the number (no % sign: "Wed 30 Sep" needs the
+// room), ending at x; returns where it starts.
+static int draw_level(GContext *ctx, int x, int y) {
+  char s[8];
+  const int percent = battery_percent(), h = font_cap(s_text), body = 20;
+  const GColor c = battery_low() ? GColorRed : QUIET;
+  snprintf(s, sizeof(s), "%d", percent);
+  x -= text_width(s_text, s);
+  text_left(ctx, s_text, s, x, y, c);
+  x -= body + 7;
+  graphics_context_set_fill_color(ctx, c);
+  graphics_fill_rect(ctx, GRect(x, y, body, h), 2, GCornersAll);
+  graphics_fill_rect(ctx, GRect(x + body, y + h / 2 - 2, 2, 5), 0, GCornerNone);
+  graphics_context_set_fill_color(ctx, face_background);
+  graphics_fill_rect(ctx, GRect(x + 2, y + 2, body - 4, h - 4), 0, GCornerNone);
+  graphics_context_set_fill_color(ctx, c);
+  graphics_fill_rect(ctx, GRect(x + 3, y + 3, ((body - 6) * percent + 50) / 100, h - 6), 0, GCornerNone);
+  return x;
+}
+
 void face_draw(GContext *ctx, GRect area) {
   char s[24];
   const int w = area.size.w, margin = 8;
 
+  const int battery = draw_level(ctx, w - margin, 9);
   char day[12];
   snprintf(day, sizeof(day), "%s", DAY_LONG[g_now.tm_wday]);
-  if (battery_low()) day[3] = 0;  // room for the battery
-  snprintf(s, sizeof(s), "%s %d %c%c%c", day, g_now.tm_mday, MONTH_SHORT[g_now.tm_mon][0],
-           MONTH_SHORT[g_now.tm_mon][1] + 32, MONTH_SHORT[g_now.tm_mon][2] + 32);
+  for (int i = 0; i < 2; i++) {
+    snprintf(s, sizeof(s), "%s %d %c%c%c", day, g_now.tm_mday, MONTH_SHORT[g_now.tm_mon][0],
+             MONTH_SHORT[g_now.tm_mon][1] + 32, MONTH_SHORT[g_now.tm_mon][2] + 32);
+    if (margin + text_width(s_text, s) + 8 <= battery) break;
+    day[3] = 0;  // Wednesday does not fit beside the battery: Wed
+  }
   text_left(ctx, s_text, s, margin, 9, INK);
-  if (battery_low()) draw_battery(ctx, s_battery, s_text, w - margin, 9, GColorRed);
 
   snprintf(s, sizeof(s), "%02d:%02d", g_now.tm_hour, g_now.tm_min);
   text_center(ctx, s_time, s, w / 2, 37, INK);
