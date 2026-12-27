@@ -58,7 +58,8 @@ static void draw_strip(GContext *ctx, const Weather *w, int width, int top) {
 static int draw_level(GContext *ctx, int x, int y) {
   char s[8];
   const int percent = battery_percent(), h = font_cap(s_text), body = 20;
-  const GColor c = battery_low() ? GColorRed : QUIET;
+  const bool plugged = battery_state_service_peek().is_plugged;  // stays true when full
+  const GColor c = plugged ? GColorIslamicGreen : battery_low() ? GColorRed : QUIET;
   snprintf(s, sizeof(s), "%d", percent);
   x -= text_width(s_text, s);
   text_left(ctx, s_text, s, x, y, c);
@@ -70,6 +71,19 @@ static int draw_level(GContext *ctx, int x, int y) {
   graphics_fill_rect(ctx, GRect(x + 2, y + 2, body - 4, h - 4), 0, GCornerNone);
   graphics_context_set_fill_color(ctx, c);
   graphics_fill_rect(ctx, GRect(x + 3, y + 3, ((body - 6) * percent + 50) / 100, h - 6), 0, GCornerNone);
+  if (plugged) {
+    // A bolt over the filling: per row its first column and width, white around black.
+    static const uint8_t BOLT[][2] = {{5, 2}, {4, 3}, {3, 3}, {2, 4}, {1, 7}, {3, 4}, {3, 3}, {2, 3}, {2, 2}};
+    const int rows = ARRAY_LENGTH(BOLT), left = x + body / 2 - 5, up = y + (h - rows) / 2;
+    graphics_context_set_fill_color(ctx, face_background);
+    for (int i = 0; i < rows; i++) {
+      graphics_fill_rect(ctx, GRect(left + BOLT[i][0] - 1, up + i - 1, BOLT[i][1] + 2, 3), 0, GCornerNone);
+    }
+    graphics_context_set_fill_color(ctx, INK);
+    for (int i = 0; i < rows; i++) {
+      graphics_fill_rect(ctx, GRect(left + BOLT[i][0], up + i, BOLT[i][1], 1), 0, GCornerNone);
+    }
+  }
   return x;
 }
 
