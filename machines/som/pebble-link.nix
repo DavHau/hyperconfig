@@ -5,7 +5,11 @@ let
   net = import ../../home-networks/sites.nix;
 in
 {
-  imports = [ ../../modules/nixos/pebble-link ];
+  imports = [
+    ../../modules/nixos/pebble-link
+    # the watch app TV Mouse reaches its relay on cm-pi through som
+    ../../modules/nixos/tv-remote/mouse-front.nix
+  ];
   # a double tap on the watch talks to the voice assistant
   hyper.voiceSophon.watch = {
     enable = true;

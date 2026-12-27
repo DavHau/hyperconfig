@@ -1,4 +1,4 @@
-# What the tests of our PDS share (./test.nix, ../spaces/agave/signin-test.nix):
+# What the tests of our PDS share (./test.nix and the sign-in test of our Agaves):
 # stubs of clan's options, test secrets, and a stand-in identity provider
 # (./test-idp.py) with the module's `sso` settings for it.
 { pkgs }:

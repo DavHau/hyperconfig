@@ -203,7 +203,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/atproto-pds/accounts.py — - <- m/atproto-pds/default.nix
 - modules/nixos/atproto-pds/default.nix — An atproto PDS (tranquil-pds, nixpkgs' services.tranquil-pds) for our own accounts: <- machines/som/atproto-pds.nix, m/atproto-pds/test.nix
 - modules/nixos/atproto-pds/test-idp.py — - <- m/atproto-pds/test-parts.nix
-- modules/nixos/atproto-pds/test-parts.nix — What the tests of our PDS share (./test.nix, ../spaces/agave/signin-test.nix): <- m/atproto-pds/test.nix
+- modules/nixos/atproto-pds/test-parts.nix — What the tests of our PDS share (./test.nix and the sign-in test of our Agaves): <- m/atproto-pds/test.nix
 - modules/nixos/atproto-pds/test-sso-flow.py — - <- m/atproto-pds/test.nix
 - modules/nixos/atproto-pds/test.nix — ./default.nix with som's names (../../../machines/som/atproto-pds.nix) in a NixOS container, nginx on plain http (no ce… <- flake.nix
 - modules/nixos/bandwidth-saver/apply.sh — bandwidth-saver-apply on/off, the root half of the bandwidth-saving mode: <- m/bandwidth-saver/default.nix
@@ -616,7 +616,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/ha-aircon.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
-- modules/nixos/tv-remote/mouse-front.nix — som's half of ./mouse.nix: <- som
+- modules/nixos/tv-remote/mouse-front.nix — som's half of ./mouse.nix: <- machines/som/pebble-link.nix
 - modules/nixos/tv-remote/mouse-port.nix — - <- m/tv-remote/mouse-front.nix, m/tv-remote/mouse.nix
 - modules/nixos/tv-remote/mouse.nix — STOPGAP until the proper pointer remote: <- cm-pi
 - modules/nixos/tv-remote/mouse.py — - <- m/tv-remote/mouse.nix
