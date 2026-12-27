@@ -60,9 +60,9 @@
   it while it speaks, with its own voice removed (./aec.py, against the
   reply audio we sent); echoMode 0 brings back the local barge-in
   detector as a fallback.
-  Only the waker's voice reaches Sophon (./speaker.py: a local CAM++
+  Optional, off: only the waker's voice reaches Sophon (./speaker.py: a local CAM++
   speaker embedding, sherpa-onnx on the CPU, enrolled per conversation;
-  speakerGate = 0 turns it off; it fails open).
+  speakerGate = 1 turns it on; it fails open).
   deviceListener.tuning: the echo remover's, barge-in fallback's, noise gate's and speaker gate's values;
   /var/lib/voice-sophon/tuning.json (not secret, root-written, optional)
   overrides them at each conversation start, so they can be calibrated on
@@ -282,7 +282,9 @@ in
           echoMode = 1;
           echoLate = 0.25;
           # only the waker's voice goes to Sophon (./speaker.py); 0 = every voice
-          speakerGate = 1;
+          # Off: on real microphones it took Dave for someone else and dropped
+          # or cut his sentences (Dave, 2026-12-27: "let's go without it")
+          speakerGate = 0;
           speakerThreshold = 0.35;
         };
         description = "Echo remover (echoMode, echoLate), barge-in fallback, noise gate, near-field (nearDb) and speaker gate (speakerGate, speakerThreshold) values (device.py TUNABLE keys); /var/lib/voice-sophon/tuning.json overrides them at run time.";

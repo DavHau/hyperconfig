@@ -394,8 +394,10 @@ answer audio; the HA action itself happens at ~1.5 s.
   the waker's sentence longer than the noise gate's hang is lengthened by
   up to 0.8 s of floor; fragments under 0.25 s are judged by level (not
   while someone else talks).
-  Fails open: no model / slow (>150 ms) / error = forwarded. `speakerGate
-  = 0` (tuning.json) turns it off. Unit tests: test_device.py (fake
+  Fails open: no model / slow (>150 ms) / error = forwarded. **Off since
+  2026-12-27** (Dave: "it didn't work"): with real microphones the waker
+  himself often scored under the threshold and lost sentences. `speakerGate
+  = 1` (tuning.json) turns it on. Unit tests: test_device.py (fake
   voices), test_speaker.py (the real model on recorded voices: waker
   incl. 10 dB softer passes, German/Thai others at and above his level
   do not). Live A/B against the real Sophon: see "Speaker gate A/B" below.
