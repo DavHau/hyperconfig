@@ -1,0 +1,80 @@
+{
+  "name": "ahead",
+  "author": "hyperconfig",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "keywords": [
+    "pebble-app"
+  ],
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Ahead",
+    "uuid": "8a5f4c1e-6c0b-4c8e-9d57-2f1f0c7b1a04",
+    "sdkVersion": "3",
+    "projectType": "native",
+    "enableMultiJS": false,
+    "targetPlatforms": [
+      "emery"
+    ],
+    "capabilities": [
+      "health",
+      "location"
+    ],
+    "watchapp": {
+      "watchface": true,
+      "hiddenApp": false,
+      "onlyShownOnCommunication": false
+    },
+    "messageKeys": {
+      "ASK": 0,
+      "NOW": 1,
+      "HIGH": 2,
+      "LOW": 3,
+      "SKY": 4,
+      "AT": 5,
+      "HOURS_FROM": 6,
+      "HOUR_TEMP": 7,
+      "HOUR_SKY": 8
+    },
+    "resources": {
+      "media": [
+        {
+          "type": "raw",
+          "name": "TIME",
+          "file": "time.bin"
+        },
+        {
+          "type": "raw",
+          "name": "NUM",
+          "file": "num.bin"
+        },
+        {
+          "type": "raw",
+          "name": "TEXT",
+          "file": "text.bin"
+        },
+        {
+          "type": "raw",
+          "name": "WEATHER",
+          "file": "weather.bin"
+        },
+        {
+          "type": "raw",
+          "name": "WEATHER_SMALL",
+          "file": "weather_small.bin"
+        },
+        {
+          "type": "raw",
+          "name": "SIGNS",
+          "file": "signs.bin"
+        },
+        {
+          "type": "raw",
+          "name": "BATTERY",
+          "file": "battery.bin"
+        }
+      ]
+    }
+  }
+}

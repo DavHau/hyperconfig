@@ -24,4 +24,14 @@ in
     };
     patches = [ ./sliding-text-heart-rate.patch ];
   };
+
+  # Our own light face: time, weather now, heart rate and the forecast in steps
+  # of three hours. Its phone script asks Open-Meteo, so it needs `network` and
+  # `location`. MIT; the digits are rendered from Rubik (OFL, Rubik-OFL.txt).
+  ahead = buildPebbleApp {
+    pname = "ahead";
+    version = "1.0.0";
+    file = "ahead.pbw";
+    src = ./ahead;
+  };
 }

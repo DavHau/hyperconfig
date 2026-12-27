@@ -8,5 +8,10 @@
 { apps }:
 {
   apps.sliding-text.pbw = "${apps.sliding-text}/sliding-text.pbw";
-  face = "sliding-text";
+  apps.ahead = {
+    pbw = "${apps.ahead}/ahead.pbw";
+    network = true; # weather
+    location = true;
+  };
+  face = "ahead";
 }
