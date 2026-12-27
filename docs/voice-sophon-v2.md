@@ -667,7 +667,13 @@ The message format is in `watch.py`'s header.
     price: talking over a reply rarely gets through at a normal voice; a
     double tap ends the conversation at any time.
 - **Not recorded:** no audio is stored on phone or server. The listener's
-  journal holds what the Voice PE's holds: tool calls and reply texts.
+  journal holds what the Voice PE's holds: tool calls, their results, reply
+  texts and, if Sophon sends them, transcripts of what the user said.
+- **Others in the room:** they are heard like the user, there is no speaker
+  check. Talk that Sophon does not answer keeps a conversation open for at
+  40 s after its last answer, up to 70 s while somebody is speaking or just
+  spoke (`unanswered` in watch.py). Talk it does answer, or
+  passes on as a request, keeps it open until the time cap.
 - Tuning without a deploy: `/var/lib/voice-sophon/watch-tuning.json`, read at
   each start. `echoMode` 0 closes the watch's microphone while it speaks, for
   when it hears itself; then only a double tap interrupts it.

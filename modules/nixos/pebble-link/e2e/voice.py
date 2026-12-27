@@ -15,6 +15,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -86,7 +87,68 @@ def run(e, until, sdk, emu_port, watch_port, commands):
     assert out["no assistant"]["ended"] == 5, out
     ask("listener", "on")
     text = e.shell("logcat -d")
-    assert "218, 30" not in text, "speech in logcat"
+    assert "218, 30" not in text and "-38, 30" not in text, "speech in logcat"  # Kotlin prints bytes signed
+    return json.dumps(out)
+
+
+def run_firmware(e, until, watch_port):
+    """The same with firmware that has services/talk: taps, microphone and speaker of the emulated watch
+    (TALK = the emulator's talk.py), nothing simulated but the assistant."""
+    import importlib.util
+    os.environ.update(PEBBLE_EMU_STATE=e.env["PEBBLE_EMU_STATE"], PEBBLE_EMU_PORT_BASE=str(watch_port))
+    spec = importlib.util.spec_from_file_location("talk", os.environ["TALK"])
+    talk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(talk)
+    wavs = Path(os.environ["VOICE_WAVS"])
+
+    p = subprocess.Popen([os.environ["VOICE_PYTHON"], __file__, str(e.dir / "voice.sock"), str(watch_port + 1), str(watch_port + 2)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(e.dir / "voice.log", "ab"), text=True, env=e.env)
+    e.children.append(("voice", p))
+    assert json.loads(p.stdout.readline()) == {"ready": True}
+    log = e.dir / "voice.log"
+
+    def ask(*what):
+        p.stdin.write(json.dumps(what) + "\n")
+        p.stdin.flush()
+        r = json.loads(p.stdout.readline())
+        assert "error" not in r, r
+        return r
+
+    def lines(text):
+        return log.read_text(errors="replace").count(text)
+
+    def conversation(name, script, turns, end, ended):
+        opened, over = lines("watch: "), lines("conversation over")
+        ask("script", script)
+        begun = lines(" start: flags")
+        time.sleep(0.8)  # the watch takes a double tap only after 0.6 s without a touch
+        talk.Qmp().tap()
+        until(f"{name}: a conversation", 10, lambda: lines(" start: flags") > begun)
+        until(f"{name}: open", 10, lambda: ask("seen")["open"] == 1)
+        for k in range(turns):
+            done, played = lines(" done: "), lines("(played out)")
+            e.watch("screenshot", str(e.dir / f"talk-{name}-listening.png"))
+            talk.mic(talk.read_wav(str(wavs / "en1.wav")) + bytes(32000))
+            until(f"{name}: answered", 20, lambda: lines(" done: ") > done)
+            e.watch("screenshot", str(e.dir / f"talk-{name}-speaking.png"))
+            if k < turns - 1 or end:
+                until(f"{name}: played", 20, lambda: lines("(played out)") > played)
+        if end:
+            end(talk)
+        until(f"{name}: over", 30, lambda: lines("conversation over") > over)
+        until(f"{name}: closed", 10, lambda: ask("seen")["open"] == 0)
+        text = log.read_text(errors="replace")
+        assert f"conversation over ({ended}" in text[text.rindex("conversation over"):], text[-1500:]
+        e.watch("screenshot", str(e.dir / f"talk-{name}-after.png"))
+        until(f"{name}: summary", 5, lambda: lines("watch: ") > opened)
+        return [x for x in log.read_text(errors="replace").splitlines() if "watch: " in x][-1].split("watch: ")[1]
+
+    weather, bye = {"kind": "tool", "task": "weather today"}, {"kind": "direct", "say": "Bye!"}
+    out = {"goodbye": conversation("goodbye", [weather, weather, bye], 3, None, "goodbye")}
+    out["double tap"] = conversation("tap", [weather], 1, lambda t: t.Qmp().tap(), "stopped on the watch")
+    out["silence"] = conversation("silence", [weather], 1, lambda t: None, "no speech")
+    asked = ask("seen")["ask"]
+    assert asked >= 4, asked
     return json.dumps(out)
 
 
@@ -322,6 +384,11 @@ async def serve(sock, port, proxy_port):
             else:
                 running = await listener()
             return {}
+        if what == "script":
+            fake.script[:] = arg
+            return {}
+        if what == "seen":
+            return {"open": fake.seen["open"], "ask": len(asked)}
         x = new()
         await x.start()
         if what == "refused":

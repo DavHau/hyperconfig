@@ -494,6 +494,9 @@ in
         PrivateNetwork = true;
         RestrictAddressFamilies = [ "AF_UNIX" ];
         MemoryMax = "1G"; # decodes what a watch sends
+        SystemCallFilter = [ "@system-service" ];
+        ProtectProc = "invisible";
+        ProtectKernelLogs = true;
         StateDirectory = "voice-sophon";
         StateDirectoryMode = "0750";
       };

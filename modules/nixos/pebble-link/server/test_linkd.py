@@ -1,6 +1,7 @@
 """The daemon with a fake phone on its phone socket and the real pebblectl on the other."""
 
 import asyncio
+import contextlib
 import datetime
 import ipaddress
 import json
@@ -101,12 +102,12 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.ctl("approve", key))[0], 0)
         ws = await self.phone()
         self.assertEqual((await self.ctl("revoke", key))[0], 0)
-        self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
+        self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR))
         with self.assertRaises(aiohttp.WSServerHandshakeError):
             await self.phone()
 
     async def test_voice(self):
-        seen, over = [], asyncio.Event()
+        seen, over, flooded = [], asyncio.Event(), asyncio.Event()
 
         async def assistant(request):
             seen.append(request.headers["X-Device"])
@@ -115,6 +116,14 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             async for msg in ws:
                 if msg.data == b"bye":
                     break
+                if msg.data == b"flood":  # until the client's side is full
+                    with contextlib.suppress(ConnectionError):
+                        while True:
+                            try:
+                                await asyncio.wait_for(ws.send_bytes(bytes(2000)), 0.5)
+                            except TimeoutError:
+                                flooded.set()
+                                await asyncio.sleep(3600)
                 await ws.send_bytes(msg.data[::-1])
             over.set()
             return ws
@@ -130,7 +139,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
 
         app = aiohttp.web.Application()
         app.router.add_get("/v1/watch", assistant)
-        runner = aiohttp.web.AppRunner(app)
+        runner = aiohttp.web.AppRunner(app, shutdown_timeout=0.1)
         await runner.setup()
         self.addAsyncCleanup(runner.cleanup)
         await aiohttp.web.UnixSite(runner, str(Path(self.tmp.name) / "v")).start()
@@ -155,10 +164,15 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_bytes(b"x" * 3000)
         self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
         await asyncio.wait_for(over.wait(), 5)
-        # Revoked: closed at once
-        ws = await voice()
-        self.assertEqual((await self.ctl("revoke", key))[0], 0)
-        self.assertEqual((await ws.receive()).type, aiohttp.WSMsgType.CLOSE)
+        # Revoked: cut at once on the assistant's side too, and a client that does not read cannot hold it up
+        over.clear()
+        ws, deaf = await voice(), await voice()
+        deaf._response.connection.transport.pause_reading()
+        await deaf.send_bytes(b"flood")
+        await asyncio.wait_for(flooded.wait(), 5)
+        self.assertEqual((await asyncio.wait_for(self.ctl("revoke", key), 5))[0], 0)
+        await asyncio.wait_for(over.wait(), 5)
+        self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE))
 
     async def test_strangers_cannot_block_enrolment(self):
         mine = self.cert

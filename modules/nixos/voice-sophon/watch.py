@@ -81,6 +81,13 @@ LOST_S = 6.0
 STUCK_S = 4.0  # a stream the watch reports nothing about for this long is given up
 MAX_GAP = 100  # missing microphone frames that are filled in; more is a pause, not a loss
 MAX_MSG = 2048
+MAX_FRAMES = 8  # in a message; the watch sends 2
+EARLY_S = 15.0  # more microphone audio than time has passed, by this much, is no microphone (the phone dials for up to
+# 10 s and then sends what was said meanwhile at once)
+SEND_S = 5.0
+UNANSWERED_S = 30.0  # speech that gets no answer (a television) delays the end for silence by this much,
+LAST_WORD_S = 30.0  # and by at most this much more while somebody speaks or spoke less than
+ANSWER_S = 8.0  # ago: what Sophon needs to begin an answer
 MAX_CONNS = 4
 
 # Over device.OPTS; the deployed values are watch.tuning in default.nix.
@@ -364,6 +371,7 @@ class WatchSocket:
         self.final: Optional[int] = None  # the reason of the end, once it is decided
         self.wakeup = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.transport = None
         self.starts: list[float] = []  # s from a stream's first frame sent to its first PLAYED
         self.starved = 0
 
@@ -374,9 +382,12 @@ class WatchSocket:
     async def send(self, kind: int, payload: bytes) -> None:
         if not self.ws.closed:
             try:
-                await self.ws.send_bytes(bytes([kind, self.session]) + payload)
+                await asyncio.wait_for(self.ws.send_bytes(bytes([kind, self.session]) + payload), SEND_S)
             except ConnectionError:  # the reader notices
                 pass
+            except asyncio.TimeoutError:  # a peer that does not read would keep its place for ever
+                if self.transport is not None:
+                    self.transport.abort()
 
     # device.Device's side
 
@@ -488,6 +499,7 @@ class WatchSocket:
         s.played, s.report = max(s.played, frames), now
         if mic_frame is not None and self.d.echo is not None:
             self.d.echo.lay(mic_frame, s.pcm[frames:s.sent] if queued else [], offset)
+        self.d.serves()
         # Device's clock of the reply: silence, follow-up window and echo depend on when it is over
         self.d.play_end = now + self.left_s()
         self.wakeup.set()
@@ -557,7 +569,8 @@ class WatchDevice(device.Device):
         self.seq0: Optional[int] = None  # the first microphone frame's sequence number
         self.next = 0  # the microphone frame expected next, counted from the first
         self.lost = 0
-        self.heard = self.active_at = time.monotonic()
+        self.began = self.heard = self.active_at = self.served_at = time.monotonic()
+        self.spoke_at = float("-inf")  # the end of the last speech Sophon reported; Device forgets it with the turn
         self.tasks: dict[str, str] = {}  # call_id -> what Sophon asked for
         self.handed_over: list[str] = []  # of these, the ones the user talked over
         self.language = ""
@@ -568,6 +581,30 @@ class WatchDevice(device.Device):
     def wrong_script(self, text: str, min_letters: int = 3) -> bool:
         """Never a sign of overheard speech here: an answer in the wrong language beats none."""
         return False
+
+    def serves(self) -> None:
+        """Sophon speaks or asks the assistant. Every voice is forwarded, so speech alone does not show that somebody
+        talks to the watch; this does."""
+        self.served_at = time.monotonic()
+
+    def arm_quiet(self) -> None:
+        super().arm_quiet()  # anew with every utterance; this one is not:
+        if "unanswered" not in self.timers:
+            self.timer("unanswered", 1.0, self.unanswered)
+
+    async def unanswered(self) -> None:
+        if not self.conv_open:
+            return
+        now = time.monotonic()
+        if self.open_calls > 0 or self.awaiting_answer or self.play_end > now:
+            self.serves()
+        over = now - self.served_at - self.conv_idle - UNANSWERED_S
+        # What is being said, or was just now, may be the user: Sophon gets the time to answer it, but not for ever.
+        fresh = self.in_speech or self.open_resp > 0 or now - self.spoke_at < ANSWER_S
+        if over < 0 or fresh and over < LAST_WORD_S:
+            self.timer("unanswered", min(1.0, max(-over, 0.1)), self.unanswered)
+            return
+        await self.end_conversation("no speech for us: %.0f s of talk without an answer" % (now - self.served_at))
 
     async def quiet_over(self) -> None:
         """The silence clock starts when the last work for the user ended, also when Sophon never reported their speech."""
@@ -583,6 +620,9 @@ class WatchDevice(device.Device):
     async def on_upstream(self, ev: dict) -> None:
         if ev.get("type") == "response.function_call_arguments.done":
             self.tasks[str(ev.get("call_id") or "")] = str(ev.get("arguments") or "")[:300]
+            self.serves()
+        elif ev.get("type") == "input_audio_buffer.speech_stopped":
+            self.spoke_at = time.monotonic()
         await super().on_upstream(ev)
 
     async def up_send(self, ev: dict) -> None:
@@ -594,7 +634,7 @@ class WatchDevice(device.Device):
             output, task = str(item.get("output")), self.tasks.pop(str(item.get("call_id")), "")
             if output == device.STALE_RESULT and task:
                 self.handed_over.append(task)
-            elif m := device.LANG_HINT_RE.match(output):
+            elif (m := device.LANG_HINT_RE.match(output)) and m.group(1).replace(" ", "").isalpha():
                 self.language = m.group(1)
             if told != (self.language, len(self.handed_over)):
                 await super().up_send(self.instruct())
@@ -605,7 +645,8 @@ class WatchDevice(device.Device):
         if self.language:
             note += f"\nThe user is speaking {self.language}: answer in {self.language}, unless they change to another language.\n"
         if self.handed_over:
-            note += "\nAlready carried out, not to be passed on again with a later request: " + "; ".join(self.handed_over[-4:]) + "\n"
+            note += "\nAlready passed on, so not to be added to a later request (it may have worked or not; if the user asks " \
+                    "for it again, pass it on again): " + "; ".join(self.handed_over[-4:]) + "\n"
         ev = self.b.session_update()
         ev["session"]["instructions"] += note
         return ev
@@ -665,9 +706,13 @@ class WatchDevice(device.Device):
         if kind == AUDIO:
             self.heard = time.monotonic()
             seq, count = struct.unpack_from("<HB", body)
+            if count > MAX_FRAMES or (self.next + count) / FPS > time.monotonic() - self.began + EARLY_S:
+                raise ValueError("too much audio")
             frames, at = [], 3
             for _ in range(count):
                 n = body[at]
+                if n == 0:
+                    raise ValueError("empty frame")
                 frames.append(body[at + 1:at + 1 + n])
                 at += 1 + n
             if at > len(body):
@@ -725,6 +770,7 @@ async def handle(bridge, req: web.Request, opts: Optional[dict], watches: Watche
         if len(m) < 4 or m[0] != START:
             return ws
         sock = WatchSocket(ws, m[1])
+        sock.transport = req.transport
         if m[2] != 1:
             await sock.send(STATE, bytes([ENDED, VERSION]))
             return ws
@@ -735,8 +781,8 @@ async def handle(bridge, req: web.Request, opts: Optional[dict], watches: Watche
             await old.end_conversation("replaced by a new conversation", notify=False)
         log.info("%s start: flags %d, battery %s", peer, m[3], m[4] if len(m) > 4 else "?")
         await d.on_text('{"type":"wake","src":"double tap","model":"-"}')
-        if not d.conv_open:
-            await sock.send(STATE, bytes([ENDED, NOT_ALLOWED]))
+        if not d.conv_open:  # too many double taps a minute
+            await sock.send(STATE, bytes([ENDED, BUSY]))
             return ws
         tasks = [asyncio.ensure_future(t) for t in (read(ws, d), sock.run(), d.watchdog())]
         await asyncio.wait(tasks[:2], return_when=asyncio.FIRST_COMPLETED)
@@ -776,4 +822,9 @@ def app(bridge, cfg: dict) -> web.Application:
     async def watch(req):
         return await handle(bridge, req, opts, watches)
     a.router.add_get("/v1/watch", watch)
+
+    async def stop(_):
+        for d in list(watches.current.values()):  # the watch hears of a restart at once
+            await d.end_conversation("engine closed", notify=False)
+    a.on_shutdown.append(stop)
     return a

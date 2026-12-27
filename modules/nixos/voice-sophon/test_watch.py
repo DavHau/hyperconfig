@@ -4,7 +4,9 @@ Run: VOICE_SOPHON_SPEEX=<libspeex.so> python -m pytest test_watch.py"""
 
 import asyncio
 import base64
+import contextlib
 import os
+import struct
 
 import numpy as np
 import pytest
@@ -261,7 +263,8 @@ def test_an_unreported_question_is_waited_for_and_its_answer_played(tmp_path):
         x.tasks["d"] = '{"task": "aircon to 27"}'
         await x.up_send({"type": "conversation.item.create",
                          "item": {"type": "function_call_output", "call_id": "d", "output": td.d.STALE_RESULT}})
-        assert "aircon to 27" in x.up.sent[-2]["session"]["instructions"]
+        told = x.up.sent[-2]["session"]["instructions"]
+        assert "aircon to 27" in told and "carried out" not in told and "asks for it again, pass it on" in told
         await x.end_conversation("stopped")
     asyncio.run(t())
 
@@ -275,6 +278,81 @@ def test_loudness():
         assert rms[-1] > min(0.03, 7 * level)
     room = rng.normal(0, 60, 320).astype(np.float32)
     assert l(room, False) is room
+
+
+async def television(x, level, seconds):
+    end = x.loop.time() + seconds
+    while x.loop.time() < end and not x.over:
+        await x.say(0.6, level)
+        await asyncio.sleep(0.5)
+
+
+def test_a_television_does_not_hold_the_conversation_open(tmp_path, monkeypatch):
+    """Every voice goes on, so it used to restart the silence clock for ever."""
+    for name, value in (("UNANSWERED_S", 3.0), ("LAST_WORD_S", 2.0), ("ANSWER_S", 1.5)):
+        monkeypatch.setattr(w, name, value)
+
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await x.say(1.0, 330)
+        await x.until("state", (w.LISTENING, 0), start=await x.until("state", (w.SPEAKING, 0)))
+        began = x.loop.time()
+        await television(x, 330, 20)
+        assert x.over and 3.5 < x.loop.time() - began < 12, x.loop.time() - began
+        assert x.states()[-1] == (w.ENDED, w.SILENCE)
+
+    case(tmp_path, [{"kind": "direct", "say": "It is 3 pm."}], body, {"conversationIdle": 1.0, "answerWait": 15.0})
+
+
+def test_a_question_after_a_lot_of_other_talk_is_answered(tmp_path, monkeypatch):
+    """Said over the limit, and Sophon takes its time."""
+    monkeypatch.setattr(w, "UNANSWERED_S", 2.0)
+
+    async def body(x, fake, *_):
+        await x.until("state", (w.LISTENING, 0))
+        await television(x, 330, 3.3)
+        n = len(fake.seen["utterances"])
+        fake.script[:] = [{"kind": "tool", "task": "slow story"}]
+        await x.say(1.5, 330)
+        await x.until("state", (w.SPEAKING, 0), timeout=8)
+        await wait(lambda: fake.seen["ask"], 5)
+        await x.until("state", (w.LISTENING, 0), timeout=8)
+        await asyncio.sleep(2.5)  # the answer plays, the limit starts anew
+        assert not x.over and len(fake.seen["utterances"]) == n + 1
+
+    case(tmp_path, [], body, {"conversationIdle": 6.0, "answerWait": 15.0})
+
+
+def test_when_unanswered_talk_ends_it(monkeypatch):
+    """The rule itself, with a clock of its own: (seconds since served, since speech) -> ended."""
+    now = [1000.0]
+    monkeypatch.setattr(w.time, "monotonic", lambda: now[0])
+
+    async def ended(served, spoke, **state):
+        x = w.WatchDevice.__new__(w.WatchDevice)
+        x.conv_open, x.conv_idle, x.timers, over = True, 10.0, {}, []
+        x.open_calls, x.awaiting_answer, x.play_end, x.in_speech, x.open_resp = 0, False, 0.0, False, 0
+        x.served_at, x.spoke_at = now[0] - served, now[0] - spoke
+        vars(x).update(state)
+        x.timer = lambda *_: None
+
+        async def end(why):
+            over.append(why)
+        x.end_conversation = end
+        await x.unanswered()
+        return bool(over)
+
+    async def t():
+        assert not await ended(39, 20)
+        assert await ended(41, 20)
+        assert not await ended(41, 0.0)  # just said: Sophon takes seconds to answer
+        assert not await ended(47, 7)
+        assert await ended(49, 9)
+        assert not await ended(60, 0, in_speech=True)
+        assert await ended(71, 0, in_speech=True)  # a television without a pause
+        assert not await ended(500, 100, open_calls=1)  # the assistant is at work
+        assert not await ended(500, 100, play_end=now[0] + 5)
+    asyncio.run(t())
 
 
 def test_ends_on_silence_and_on_the_watchs_stop(tmp_path):
@@ -330,6 +408,51 @@ def test_unreachable_engine_bad_version_garbage(tmp_path):
         await x.until("state", (w.LISTENING, 0))  # the first one is untouched
 
     case(tmp_path, [], others)
+
+
+def test_a_flood_a_deaf_peer_and_a_restart_end_the_conversation(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "SEND_S", 0.3)
+
+    async def flood(x, fake, client, watches):
+        await x.until("state", (w.LISTENING, 0))
+        before = len(fake.seen["up"])
+        with contextlib.suppress(ConnectionError):
+            for k in range(400):
+                await x.send(w.AUDIO, struct.pack("<HB", (x.seq + 8 * k) & 0xFFFF, 8) + (bytes([25]) + bytes(25)) * 8)
+        await wait(lambda: fake.seen["open"] == 0)
+        got = sum(len(base64.b64decode(e["audio"])) for e in fake.seen["up"][before:] if "audio" in e) / 32000
+        assert got < w.EARLY_S + 4, f"{got:.0f} s of audio reached Sophon"
+
+    async def slow_dial(x, fake, client, watches):
+        await x.until("state", (w.LISTENING, 0))
+        for k in range(250):  # 10 s of speech that waited on the phone
+            await x.send(w.AUDIO, struct.pack("<HB", (x.seq + 2 * k) & 0xFFFF, 2) + (bytes([25]) + bytes(25)) * 2)
+        x.seq += 500
+        await asyncio.sleep(1)
+        assert fake.seen["open"] == 1 and x.states()[-1][0] != w.ENDED, x.states()
+
+    async def restart(x, fake, client, watches):
+        await x.until("state", (w.LISTENING, 0))
+        closing = asyncio.ensure_future(watches.server.app.shutdown())
+        await x.until("state", (w.ENDED, w.ENGINE), timeout=1)
+        await closing
+
+    async def deaf():
+        class Ws:
+            closed = False
+
+            async def send_bytes(self, m):
+                await asyncio.sleep(60)
+        cut = []
+        sock = w.WatchSocket(Ws(), 1)
+        sock.transport = type("T", (), {"abort": lambda self: cut.append(1)})()
+        await asyncio.wait_for(sock.send(w.STATE, b"\2\0"), 2)
+        assert cut
+
+    case(tmp_path, [], flood, {"conversationIdle": 6.0})
+    case(tmp_path, [], slow_dial, {"conversationIdle": 6.0})
+    case(tmp_path, [], restart, {"conversationIdle": 6.0})
+    asyncio.run(deaf())
 
 
 def test_a_second_start_replaces_the_first(tmp_path):

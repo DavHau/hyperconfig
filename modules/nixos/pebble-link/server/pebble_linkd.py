@@ -287,6 +287,7 @@ class Server:
             async with there:
                 here = web.WebSocketResponse(max_msg_size=MAX_VOICE)
                 await here.prepare(request)
+                here["transport"] = request.transport
                 self.voices.setdefault(fpr, set()).add(here)
                 log.info("voice: open")
 
@@ -425,10 +426,11 @@ class Server:
             raise web.HTTPBadRequest(text="give at least 16 digits of an approved key")
         del self.devices[matches[0]]
         self.save()
-        if self.fpr == matches[0] and self.socket is not None:
-            await self.socket.close(code=4003, message=b"revoked")
-        for ws in list(self.voices.get(matches[0], ())):
-            await ws.close(code=4003, message=b"revoked")
+        # Cut, not closed: a close waits for a peer that does not read, and it may be the one being shut out.
+        ours = [self.socket] if self.fpr == matches[0] and self.socket is not None else []
+        for ws in [*self.voices.get(matches[0], ()), *ours]:
+            if (transport := ws.get("transport")) is not None:
+                transport.abort()
         return web.json_response({"revoked": matches[0]})
 
     def document(self, request):

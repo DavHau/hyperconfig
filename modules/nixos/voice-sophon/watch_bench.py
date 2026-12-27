@@ -175,7 +175,7 @@ class Voice:
         """Seconds until the last voiced sample."""
         self.now = x
         frames = np.sqrt((x[: x.size // 320 * 320].reshape(-1, 320) ** 2).mean(1))
-        return float(np.nonzero(frames > max(330, frames.max() * 0.05))[0][-1] + 1) * 0.02
+        return float(np.nonzero(frames > frames.max() * 0.05)[0][-1] + 1) * 0.02
 
 
 class Link:

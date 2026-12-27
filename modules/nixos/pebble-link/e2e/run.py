@@ -863,6 +863,12 @@ def test(e):
     step("watch connected", pair)
     step("app in background", e.background)
     step("health tracking on, Health Connect on", health)
+    if e.a.voice_firmware:
+        import voice as v
+        step("voice conversations, firmware included", lambda: v.run_firmware(e, until, WATCH_PORT))
+        step("commands after them", lambda: commands("voice"))
+        print(f"{len(results)} steps passed")
+        return
     step("steps, heart rate and sleep reach Health Connect", health_connect)
     if e.a.workout:
         step("a workout with a pause reaches Health Connect", workout)
@@ -913,6 +919,7 @@ def main():
     p.add_argument("--workout", action="store_true", help="a workout with a pause instead of the later steps; our firmware")
     p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
     p.add_argument("--voice", action="store_true", help="conversations with a fake assistant instead of the later steps")
+    p.add_argument("--voice-firmware", action="store_true", help="the same with images that have services/talk (TALK, VOICE_WAVS)")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

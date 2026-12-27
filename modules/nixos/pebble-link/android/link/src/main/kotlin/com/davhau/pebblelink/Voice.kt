@@ -9,6 +9,7 @@ import io.rebble.libpebblecommon.connection.talkSink
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -160,7 +161,6 @@ object Voice {
             scope,
             dial = { events -> open(client, server, events) },
             online = { connectivity.activeNetwork != null },
-            // Counted: a new conversation may begin before the old one has let go.
             busy = { if (it) lock.acquire(20 * 60_000) else if (lock.isHeld) lock.release() },
         )
         talkSink = { message, send ->
@@ -172,7 +172,10 @@ object Voice {
     }
 
     private fun open(client: OkHttpClient, server: ServerConfig, events: VoiceEvents): VoiceWire {
+        val opened = AtomicBoolean()
         val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = opened.set(true)
+
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) = events.message(bytes.toByteArray())
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -189,8 +192,9 @@ object Voice {
         return object : VoiceWire {
             override fun send(message: ByteArray) = socket.send(message.toByteString())
             override fun close() {
-                // The last message still goes out; a dead connection is cut.
-                if (!socket.close(1000, null)) socket.cancel()
+                // The last message still goes out; a dead connection is cut. So is one still being dialled: its
+                // START would arrive late and end the conversation begun since.
+                if (!opened.get() || !socket.close(1000, null)) socket.cancel()
             }
         }
     }
