@@ -91,6 +91,8 @@ class FakeTV:
         if "topResumedActivity" in cmd:
             return "u0 org.jellyfin.androidtv/" + self.jellyfin
         if "uiautomator" in cmd:
+            order = [cmd.index(x) for x in ("touch /data/local/tmp/tv-play.busy", "pkill -f 'PointerServic[e]'", "uiautomator dump")]
+            assert order == sorted(order), "the pointer has to go first"
             body = self.empty
             if self.page == "series":
                 body = ('<node text="" focused="true" focusable="true" package="com.nuvio.tv" bounds="[1,1][2,2]">'

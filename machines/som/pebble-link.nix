@@ -9,6 +9,8 @@ in
     ../../modules/nixos/pebble-link
     # the watch app TV Mouse reaches its relay on cm-pi through som
     ../../modules/nixos/tv-remote/mouse-front.nix
+    # the watch app "TV pointer": the forearm moves an arrow on the living-room TV
+    ../../modules/nixos/tv-remote/pointer/front.nix
   ];
   # The watch app Home Assistant (./pebble-watch.nix): cm-pi's Home Assistant
   # through its public name, as its own non-admin user `pebble-watch`. Its

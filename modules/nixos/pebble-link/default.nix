@@ -127,6 +127,17 @@ in
       example = lib.literalExpression "config.hyper.voiceSophon.watch.socket";
       description = "The voice assistant's socket for conversations from the watch (../voice-sophon). null: none.";
     };
+    pointer = {
+      socket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "The TV pointer's socket (../tv-remote/pointer/front.nix). null: none.";
+      };
+      token = lib.mkOption {
+        type = lib.types.str;
+        description = "File on this host with the token the TV pointer asks for. Read by systemd.";
+      };
+    };
     adb = {
       key = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -192,8 +203,10 @@ in
         TimeoutStartSec = 120;
         RestartSteps = 5;
         RestartMaxDelaySec = 45;
-        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}${lib.optionalString (cfg.presets != { }) " --presets ${presets}"}";
-        LoadCredential = lib.mapAttrsToList (n: p: "preset-${n}:${p.tokenFile}") cfg.presets;
+        ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/pebble-link --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"}${lib.optionalString (cfg.pointer.socket != null) " --pointer-socket ${cfg.pointer.socket} --pointer-token %d/pointer-token"}${lib.optionalString (cfg.presets != { }) " --presets ${presets}"}";
+        LoadCredential =
+          lib.mapAttrsToList (n: p: "preset-${n}:${p.tokenFile}") cfg.presets
+          ++ lib.optional (cfg.pointer.socket != null) "pointer-token:${cfg.pointer.token}";
         SetCredential = map (n: "preset-${n}:none") (lib.attrNames cfg.presets); # when the file is missing
         User = user;
         Group = user;

@@ -62,6 +62,7 @@ SPLASH = f"{t.SMARTTUBE}/com.liskovsoft.smartyoutubetv2.tv.ui.main.SplashActivit
 HISTORY = f"am start -S -n {SPLASH} -a android.intent.action.VIEW -d 'https://www.youtube.com/tv#/zylon-surface?c=FEmy_youtube'"
 DUMP = "/sdcard/tv-play.xml"  # tv_play's screen dump
 LOOK = ("dumpsys power | grep -m1 mWakefulness=; dumpsys activity activities | grep -m1 topResumedActivity; "
+        "echo pointer=$(pgrep -f 'PointerServic[e]'); "
         "echo up=$(cut -d' ' -f1 /proc/uptime); dumpsys input | grep -A12 'RecentQueue:'; "
         "echo upto=$(cut -d' ' -f1 /proc/uptime)")
 AUDIO = "dumpsys audio | grep -A8 -e '- STREAM_MUSIC:'"
@@ -217,6 +218,7 @@ class Hands:
         # only the first list: after an ANR the dump ends with an old copy of it
         queue = re.split(r"PendingEvent:|InboundQueue:|^--$", out.partition("RecentQueue:")[2], maxsplit=1, flags=re.M)[0]
         events = [[k, int(a)] for k, a in re.findall(r"^\s+(\w+Event)\b.*?age=(\d+)ms", queue, re.M)]
+        self.pointing = re.search(r"^pointer=[0-9]", out, re.M) is not None  # its moves and clicks are no input events
         return awake[1], front[1] if front else None, (float(up[1]), float(upto[1])), events
 
     def inputs(self, up, events):
@@ -229,6 +231,8 @@ class Hands:
         key presses later."""
         s = self.state.data
         awake, front, up, events = self.look()
+        if self.pointing:
+            raise Takeover("somebody is pointing with the watch")
         if up[1] < s["up"][0]:
             raise Takeover("the TV was restarted")
         n = self.inputs(up, events)
@@ -283,6 +287,7 @@ class Hands:
     def sh(self, cmd, timeout=10):
         if "KEYCODE_DPAD_CENTER" in cmd or "KEYCODE_ENTER" in cmd:
             raise Reached
+        cmd = cmd.removeprefix(t.GIVE_WAY)  # whoever points with the watch is using the TV: never end that
         if READS.fullmatch(cmd):
             nuvio = cmd.startswith("uiautomator") and self.state.data.get("app") == t.NUVIO
             if nuvio:

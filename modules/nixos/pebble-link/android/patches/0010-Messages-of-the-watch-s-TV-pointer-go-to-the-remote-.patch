@@ -1,0 +1,55 @@
+From 58b98e9b085039c3073559e541d77660bf31414e Mon Sep 17 00:00:00 2001
+From: infra <infra@davhau.com>
+Date: Mon, 28 Dec 2026 01:26:47 +0700
+Subject: [PATCH] Messages of the watch's TV pointer go to the remote link
+
+---
+ .../connection/PebbleProtocolRunner.kt        | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
+index 88df2a2..5d6f215 100644
+--- a/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
++++ b/libpebble3/src/commonMain/kotlin/io/rebble/libpebblecommon/connection/PebbleProtocolRunner.kt
+@@ -23,6 +23,23 @@ const val TALK_ENDPOINT = 0xda1e
+ @kotlin.concurrent.Volatile
+ var talkSink: ((message: ByteArray, answer: (ByteArray) -> Boolean) -> Unit)? = null
+ 
++const val APP_MESSAGE_ENDPOINT = 0x30
++
++/** UUID of the watch app that points at the TV (e2e06330-7f15-41e3-a180-2d6a95df73e5). */
++val POINTER_APP: ByteArray = "e2e063307f1541e3a1802d6a95df73e5".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
++
++/**
++ * Set by the remote link: an app message of [POINTER_APP], and how to send to the watch. It must not block, and it
++ * confirms the message itself: the watch sends the next position only after that.
++ */
++@kotlin.concurrent.Volatile
++var pointerSink: ((message: ByteArray, send: (ByteArray) -> Boolean) -> Unit)? = null
++
++/** A pushed app message: command 1, transaction, UUID, ... after the header. */
++internal fun isPointerMessage(packet: ByteArray): Boolean =
++    packet.size > 22 && packet[2] == 0.toByte() && packet[3] == APP_MESSAGE_ENDPOINT.toByte() && packet[4] == 1.toByte() &&
++        POINTER_APP.indices.all { packet[6 + it] == POINTER_APP[it] }
++
+ data class InboundPPMessage(
+     val packet: PebblePacket,
+     val rawBytes: UByteArray,
+@@ -81,6 +98,14 @@ class PebbleProtocolRunner(
+                     }
+                     continue
+                 }
++                val pointer = pointerSink
++                if (pointer != null && isPointerMessage(packetBytes.asByteArray())) {
++                    // Thirty a second: past the log and the other subscribers.
++                    pointer(packetBytes.asByteArray().copyOfRange(PP_HEADER_SIZE.toInt(), packetBytes.size)) {
++                        pebbleProtocolStreams.outboundPPBytes.trySend(it).isSuccess
++                    }
++                    continue
++                }
+                 val packet = try {
+                     PebblePacket.deserialize(packetBytes)
+                 } catch (e: CancellationException) {
+-- 
+2.56.1
+

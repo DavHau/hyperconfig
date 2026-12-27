@@ -27,6 +27,9 @@
           inherit (pkgs) rsync;
         };
         pebble-emulator = pkgs.callPackage ../nixos/pebble-link/emulator { };
+        tv-pointer-dex = androidPkgs.callPackage ../nixos/tv-remote/pointer/dex.nix {
+          androidHome = inputs.self.packages.${system}.pebble-link-apk.ANDROID_HOME;
+        };
         pebble-watch = pkgs.writeText "pebble-watch.json" (
           builtins.toJSON (import ../../machines/som/pebble-watch.nix { apps = pebble-apps; })
         );

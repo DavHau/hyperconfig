@@ -284,6 +284,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - tribler-api: modules/nixos/tribler/default.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
 - tv-mouse-token: modules/nixos/tv-remote/mouse.nix
+- tv-pointer-token: modules/nixos/tv-remote/pointer/token.nix
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - ultahost-account: modules/nixos/ultahost-account.nix
 - vault-key: machines/bam/zfs.nix

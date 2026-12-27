@@ -28,7 +28,7 @@
 let
   gravel = "0.5.2";
   # Must rise with every build that should reach the phone.
-  versionCode = 14;
+  versionCode = 15;
 
   build =
     {

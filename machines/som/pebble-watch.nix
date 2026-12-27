@@ -22,6 +22,9 @@
     network = true;
     location = false;
   };
+  # Needs our firmware with the gyroscope calls; an older one refuses to start it.
+  apps.tv-pointer.pbw = "${apps.tv-pointer}/tv-pointer.pbw";
   face = "ahead";
   settings.lightTouch = "Tap"; # one tap turns the light on
+  settings.qlSelect = "tv-pointer"; # hold the middle button on the watchface
 }

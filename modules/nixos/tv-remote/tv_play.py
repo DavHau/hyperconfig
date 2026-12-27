@@ -242,6 +242,11 @@ def shown(text):
     return " ".join(re.sub(r"[^\w .,:'&!?-]", " ", str(text)).split())[:60]
 
 
+# Android lets only one program read the screen. The watch's pointer (./pointer) gives way: this ends it, and it does
+# not start while the marker is fresh. [e]: the pattern must not match this very command.
+GIVE_WAY = "touch /data/local/tmp/tv-play.busy; pkill -f 'PointerServic[e]'; "
+
+
 class Session:
     def __init__(self, tv, cfg, p):
         self.tv, self.cfg, self.p, self.pkg = tv, cfg, p, p["package"]
@@ -300,7 +305,7 @@ class Session:
             sleep(1.0 if before else 0.4)
 
     def screen(self):
-        out = self.tv.sh("uiautomator dump /sdcard/tv-play.xml >/dev/null 2>&1; "
+        out = self.tv.sh(GIVE_WAY + "uiautomator dump /sdcard/tv-play.xml >/dev/null 2>&1; "
                          "cat /sdcard/tv-play.xml; rm -f /sdcard/tv-play.xml", timeout=15)
         i = out.find("<?xml")
         try:

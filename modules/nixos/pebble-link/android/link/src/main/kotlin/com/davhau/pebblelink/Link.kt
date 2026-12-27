@@ -87,6 +87,7 @@ object Link {
         commands = Commands(app, this)
         adb = AdbRecovery(app, scope, { state == "connected" }) { socket?.send(it.toString()) ?: false }
         Voice.start(app, scope, config, http)
+        Pointer.start(app, scope, config, http)
         app.cacheDir.resolve("link").deleteRecursively()
         watchNetwork()
         adb.start()

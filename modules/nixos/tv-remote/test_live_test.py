@@ -126,13 +126,15 @@ class FakeTV:
                 act()
         return out
 
+    pointer = False  # the watch's pointer runs
+
     def answer(self, cmd):
         if cmd == l.LOOK:
             top = "" if self.asleep else f"  topResumedActivity=ActivityRecord{{1 u0 {self.front}/.Main t1}}\n"
             up = self.clock.now - self.boot
             self.clock.now += self.slow() if callable(self.slow) else self.slow
             ev = "".join(f"    {k}, age={round((self.clock.now - at) * 1000)}ms\n" for k, at in self.events)
-            return (f"mWakefulness={'Asleep' if self.asleep else 'Awake'}\n{top}up={up:.2f}\n"
+            return (f"mWakefulness={'Asleep' if self.asleep else 'Awake'}\n{top}pointer={'4711' if self.pointer else ''}\nup={up:.2f}\n"
                     f"  RecentQueue: length={len(self.events)}\n{ev}  PendingEvent: <none>\n{self.anr}upto={self.clock.now - self.boot:.2f}")
         if "mFocusedApp" in cmd:
             return f"  mFocusedApp=ActivityRecord{{1 u0 {self.front}/.Main t1}}"
@@ -228,6 +230,27 @@ def test_film_stops_with_the_right_stream_in_focus(clock, cfg):
     assert r == {"stream_in_focus": True, "played": "not tested", "restored": "yes"} and l.good(r)
     assert tv.at == 1 and as_before(tv) and not left(cfg)  # the torrent add-on's card is above it
     assert not any("CENTER" in c or "ENTER" in c for c in tv.cmds)
+
+
+@pytest.mark.parametrize("when", ["am start", "uiautomator", "KEYCODE_DPAD_DOWN"])
+def test_somebody_pointing_keeps_the_tv(clock, cfg, when):
+    tv = FakeTV(clock)
+    since = []
+    tv.hooks.append((when, lambda: (setattr(tv, "pointer", True), since.append(len(tv.cmds)))))
+    try:
+        r = go(tv, cfg)
+        assert not l.good(r)
+    except l.Takeover:
+        pass
+    assert since and not tv.asleep
+    assert not any("SLEEP" in c or "HOME" in c or "force-stop" in c for c in tv.cmds[since[0]:])
+
+
+def test_the_watch_pointer_is_never_ended(clock, cfg):
+    tv = FakeTV(clock)
+    go(tv, cfg)
+    assert any("uiautomator" in c for c in tv.cmds)
+    assert not any("pkill" in c or "tv-play.busy" in c for c in tv.cmds)
 
 
 def test_no_allowed_stream_is_said(clock, cfg):

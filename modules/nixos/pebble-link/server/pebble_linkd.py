@@ -7,7 +7,7 @@ Two Unix sockets:
   control socket  for pebblectl. Whoever can open it controls the watch: file permissions decide.
 
 /v1/voice on the phone socket is passed on to the voice assistant (--voice-socket): the watch's
-conversation, unread and unlogged here.
+conversation, unread and unlogged here. /v1/pointer likewise to the TV pointer (--pointer-socket).
 """
 
 import argparse
@@ -45,6 +45,8 @@ PONG_SECONDS = 60
 ACK_SECONDS = 30
 ADB_SECONDS = 110
 # The largest voice message is about 700 bytes.
+# Seconds; aiohttp gives up after one and a half. The bridge answers no ping while the TV starts, and the watch waits 12 s for that.
+POINTER_HEARTBEAT = 8
 MAX_VOICE = 2048
 
 
@@ -136,11 +138,15 @@ class Blobs:
 
 
 class Server:
-    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None, presets: dict | None = None):
+    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None, pointer_socket: Path | None = None, pointer_token: Path | None = None, presets: dict | None = None):
         self.presets = presets or {}
         self.adb_socket = adb_socket
-        self.voice_socket = voice_socket
-        self.voices = {}
+        # What the phone may talk to beside this daemon: name -> socket, path there, headers
+        token = {"Authorization": "Bearer " + pointer_token.read_text().strip()} if pointer_token else {}
+        self.passed_on = {"voice": (voice_socket, "/v1/watch", {}), "pointer": (pointer_socket, "/v1/pointer", token)}
+        # The bridge is on another machine: without a heartbeat a dead path would only show when TCP gives up
+        self.heartbeats = {"pointer": POINTER_HEARTBEAT}
+        self.passing = {}
         self.adb_file = state / "adb.json"
         self.adb_task = None
         self.devices_file = state / "devices.json"
@@ -295,25 +301,28 @@ class Server:
                 transport.abort()
             return False
 
-    async def phone_voice(self, request):
+    async def phone_pass_on(self, request):
         """One conversation of the watch: messages go through as they are, either end closing closes both."""
         fpr = self.authenticate(request)
-        if self.voice_socket is None:
-            raise web.HTTPNotFound(text="no voice assistant here")
-        async with ClientSession(connector=UnixConnector(str(self.voice_socket)), timeout=ClientTimeout(total=None, connect=5)) as http:
+        name = request.path.rsplit("/", 1)[1]
+        socket, path, headers = self.passed_on[name]
+        if socket is None:
+            raise web.HTTPNotFound(text=f"no {name} here")
+        async with ClientSession(connector=UnixConnector(str(socket)), timeout=ClientTimeout(total=None, connect=5)) as http:
             try:
                 there = await asyncio.wait_for(
-                    http.ws_connect("http://voice/v1/watch", headers={"X-Device": fpr}, max_msg_size=MAX_VOICE), 5
+                    http.ws_connect(f"http://{name}{path}", headers={"X-Device": fpr, **headers}, max_msg_size=MAX_VOICE,
+                                    heartbeat=self.heartbeats.get(name)), 5
                 )
             except (ClientError, OSError, TimeoutError) as e:
-                log.warning("voice: %s", type(e).__name__)
-                raise web.HTTPServiceUnavailable(text="the voice assistant does not answer")
+                log.warning("%s: %s", name, type(e).__name__)
+                raise web.HTTPServiceUnavailable(text=f"{name} does not answer")
             async with there:
                 here = web.WebSocketResponse(max_msg_size=MAX_VOICE)
                 await here.prepare(request)
                 here["transport"] = request.transport
-                self.voices.setdefault(fpr, set()).add(here)
-                log.info("voice: open")
+                self.passing.setdefault(fpr, set()).add(here)
+                log.info("%s: open", name)
 
                 async def copy(source, target):
                     async for msg in source:
@@ -329,8 +338,8 @@ class Server:
                     for way in ways:
                         way.cancel()
                     await asyncio.gather(*ways, return_exceptions=True)
-                    self.voices[fpr].discard(here)
-                    log.info("voice: closed")
+                    self.passing[fpr].discard(here)
+                    log.info("%s: closed", name)
                     with contextlib.suppress(ConnectionError):
                         await here.close()
                 return here
@@ -462,7 +471,7 @@ class Server:
         self.save()
         # Cut, not closed: a close waits for a peer that does not read, and it may be the one being shut out.
         ours = [self.socket] if self.fpr == matches[0] and self.socket is not None else []
-        for ws in [*self.voices.get(matches[0], ()), *ours]:
+        for ws in [*self.passing.get(matches[0], ()), *ours]:
             if (transport := ws.get("transport")) is not None:
                 transport.abort()
         return web.json_response({"revoked": matches[0]})
@@ -555,12 +564,13 @@ def ready():
 
 
 async def serve(args):
-    server = Server(args.state, args.adb_socket, args.voice_socket, read_presets(args.presets))
+    server = Server(args.state, args.adb_socket, args.voice_socket, args.pointer_socket, args.pointer_token, read_presets(args.presets))
     phone = web.Application(client_max_size=MAX_BLOB)
     phone.add_routes(
         [
             web.get("/v1/link", server.phone_link),
-            web.get("/v1/voice", server.phone_voice),
+            web.get("/v1/voice", server.phone_pass_on),
+            web.get("/v1/pointer", server.phone_pass_on),
             web.get("/v1/blob/{id:[0-9a-f]{32}}", server.phone_get_blob),
             web.post("/v1/blob", server.phone_put_blob),
         ]
@@ -608,6 +618,8 @@ def main():
     p.add_argument("--adb-socket", type=Path, help="where reports for adb_recover.py go")
     p.add_argument("--presets", type=Path, help="JSON: apps with the address they get along with a token (preset.py)")
     p.add_argument("--voice-socket", type=Path, help="the voice assistant's (../../voice-sophon/watch.py)")
+    p.add_argument("--pointer-socket", type=Path, help="the TV pointer's (../../tv-remote/pointer/tv_pointer.py)")
+    p.add_argument("--pointer-token", type=Path, help="file with the token it asks for")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     asyncio.run(serve(p.parse_args()))
 

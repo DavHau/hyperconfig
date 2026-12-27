@@ -484,6 +484,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/apps/buildPebbleApp.nix — buildPebbleApp: turns a C face or app into a .pbw that is the same byte for byte on every build (../server/declared.py… <- m/pebble-link/apps/default.nix, m/voice-gateway/pebble/package.nix
 - modules/nixos/pebble-link/apps/default.nix — Faces and apps for the watch, as .pbw packages; <- modules/flake-parts/pebble-link.nix
 - modules/nixos/pebble-link/apps/normalize.py — - <- m/pebble-link/apps/buildPebbleApp.nix
+- modules/nixos/pebble-link/apps/tv-pointer/test/test_main.py — !/usr/bin/env python3
+- modules/nixos/pebble-link/apps/tv-pointer/test/test_pointer.py — !/usr/bin/env python3
 - modules/nixos/pebble-link/e2e/adb.py — -
 - modules/nixos/pebble-link/e2e/run.py — -
 - modules/nixos/pebble-link/e2e/voice.py — -
@@ -661,8 +663,16 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/test_live_test.py — -
 - modules/nixos/tv-remote/test_mouse.py — - <- m/tv-remote/mouse.nix
 - modules/nixos/tv-remote/test_tv_play.py — -
-- modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix
-- modules/nixos/tv-remote/tv_play.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix
+- modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix, m/tv-remote/pointer/default.nix
+- modules/nixos/tv-remote/tv_play.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix, m/tv-remote/pointer/default.nix
+- modules/nixos/tv-remote/pointer/default.nix — The watch's arm moves an arrow on the TV: <- cm-pi
+- modules/nixos/tv-remote/pointer/dex.nix — PointerService.java for the TV, as the one file app_process starts. <- modules/flake-parts/pebble-link.nix
+- modules/nixos/tv-remote/pointer/fake_adbd.py — - <- m/tv-remote/pointer/default.nix
+- modules/nixos/tv-remote/pointer/front.nix — som's half of ./default.nix: <- machines/som/pebble-link.nix, m/pebble-link/default.nix
+- modules/nixos/tv-remote/pointer/port.nix — - <- m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
+- modules/nixos/tv-remote/pointer/test_tv_pointer.py — - <- m/tv-remote/pointer/default.nix
+- modules/nixos/tv-remote/pointer/token.nix — What proves to the bridge (./default.nix, cm-pi) that a session comes from pebble-link's daemon (./front.nix, som), whi… <- m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
+- modules/nixos/tv-remote/pointer/tv_pointer.py — - <- m/tv-remote/pointer/default.nix
 - modules/nixos/unit-restarts/default.nix — Pushes how often systemd restarted each system service by itself (systemd_unit_auto_restarts_total, NRestarts), for the… <- modules/flake-parts/nixosConfigurations.nix, m/unit-restarts/test.nix
 - modules/nixos/unit-restarts/promql.nix — The PromQL of fleet-unit-restart-loop, shared by ../monitoring-alerts.nix (held 5 h) and ./test.nix (promtool runs it o… <- m/monitoring-alerts.nix, m/unit-restarts/test.nix
 - modules/nixos/unit-restarts/test.nix — The exporter's generated unit script, with the unit's own PATH, on made-up `systemctl show` output (escaped names, no s… <- flake.nix

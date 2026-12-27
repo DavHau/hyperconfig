@@ -1,0 +1,21 @@
+{
+  "name": "tv-pointer",
+  "author": "hyperconfig",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "keywords": ["pebble-app"],
+  "dependencies": {},
+  "pebble": {
+    "displayName": "TV pointer",
+    "uuid": "e2e06330-7f15-41e3-a180-2d6a95df73e5",
+    "sdkVersion": "3",
+    "projectType": "native",
+    "enableMultiJS": false,
+    "targetPlatforms": ["emery"],
+    "capabilities": [],
+    "watchapp": { "watchface": false, "hiddenApp": false, "onlyShownOnCommunication": false },
+    "messageKeys": { "DATA": 1 },
+    "resources": { "media": [] }
+  }
+}

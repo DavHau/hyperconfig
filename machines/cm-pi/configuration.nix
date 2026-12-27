@@ -9,6 +9,8 @@
     # The living-room TV over adb for HA and the voice agent.
     ../../modules/nixos/tv-remote/home-assistant.nix
     ../../modules/nixos/tv-remote/mouse.nix
+    # and an arrow on it, moved by the arm with the watch.
+    ../../modules/nixos/tv-remote/pointer
     # hermes as HA's conversation agent (../../modules/nixos/voice-gateway).
     ../../modules/nixos/voice-gateway/cm-pi.nix
     # OwnTracks from Dave's phone, and his location for two agents.

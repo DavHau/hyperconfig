@@ -5,7 +5,11 @@
 # A new one is an attribute here: buildPebbleApp with a pinned source and
 # patches next to this file or, for an app that needs webpack, a release:
 #   timestyle = fetchurl { url = "https://.../timestyle.pbw"; hash = "..."; };
-{ callPackage, fetchFromGitHub }:
+{
+  callPackage,
+  fetchFromGitHub,
+  stdenv,
+}:
 let
   inherit (callPackage ./buildPebbleApp.nix { }) buildPebbleApp;
 in
@@ -79,5 +83,18 @@ in
       rm -r config plugin src/js/clay.js src/js/ui/tests.js src/js/app/ConfigBridge.js \
         waftools/bundle_config_page.py
     '';
+  };
+
+  # Moves an arrow on the TV with the forearm. Needs the gyroscope calls of our
+  # own firmware (0xf0 = the version it keeps for them) and ../../tv-remote/pointer.
+  tv-pointer = buildPebbleApp {
+    pname = "tv-pointer";
+    version = "1.0.0";
+    file = "tv-pointer.pbw";
+    src = ./tv-pointer;
+    sdkMinor = "0xf0";
+    nativeCheckInputs = [ stdenv.cc ];
+    doCheck = true;
+    checkPhase = "export CC=cc; python3 test/test_pointer.py && python3 test/test_main.py";
   };
 }

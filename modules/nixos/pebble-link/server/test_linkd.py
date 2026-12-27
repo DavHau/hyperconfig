@@ -52,9 +52,11 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.cert = certificate()
 
     def start(self, d):
+        (d / "token").write_text("secret\n")
+
         class Args:
             state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
-            voice_socket = d / "v"
+            voice_socket, pointer_socket, pointer_token = d / "v", d / "tv", d / "token"
             presets = d / "presets.json"
 
         Args.presets.write_text(json.dumps({"home": {"url": "https://home.example", "pbw": str(d / "home.pbw")}}))
@@ -206,6 +208,61 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.wait_for(self.ctl("revoke", key), 5))[0], 0)
         await asyncio.wait_for(over.wait(), 5)
         self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE))
+
+    async def test_pointer(self):
+        """Like the voice assistant, on its own socket; the watch's voice never lands on the TV or the other way round."""
+
+        async def tv(request):
+            self.assertEqual(request.headers["Authorization"], "Bearer secret")
+            ws = aiohttp.web.WebSocketResponse()
+            await ws.prepare(request)
+            async for msg in ws:
+                await ws.send_bytes(b"tv" + msg.data)
+            return ws
+
+        pointer = lambda: self.http.ws_connect("http://x/v1/pointer", headers=self.headers())
+        with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
+            await pointer()
+        self.assertEqual(e.exception.status, 403)
+        key = await self.approve()
+        app = aiohttp.web.Application()
+        app.router.add_get("/v1/pointer", tv)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await aiohttp.web.UnixSite(runner, str(Path(self.tmp.name) / "tv")).start()
+        ws = await pointer()
+        await ws.send_bytes(b"\1")
+        self.assertEqual((await ws.receive()).data, b"tv\1")
+        with self.assertRaises(aiohttp.WSServerHandshakeError) as e:
+            await self.http.ws_connect("http://x/v1/voice", headers=self.headers())
+        self.assertEqual(e.exception.status, 503)
+        self.assertEqual((await self.ctl("revoke", key))[0], 0)
+        self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR))
+
+    async def test_a_dead_way_to_the_tv_ends_the_pointer(self):
+        """The far end keeps its socket open but answers nothing, not even a ping."""
+        await self.approve()
+        stuck = asyncio.Event()
+
+        async def tv(request):
+            ws = aiohttp.web.WebSocketResponse(autoping=False)
+            await ws.prepare(request)
+            await stuck.wait()
+            return ws
+
+        app = aiohttp.web.Application()
+        app.router.add_get("/v1/pointer", tv)
+        runner = aiohttp.web.AppRunner(app, shutdown_timeout=0.1)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        self.addCleanup(stuck.set)
+        await aiohttp.web.UnixSite(runner, str(Path(self.tmp.name) / "tv")).start()
+        ws = await self.http.ws_connect("http://x/v1/pointer", headers=self.headers())
+        begun = asyncio.get_running_loop().time()
+        msg = await asyncio.wait_for(ws.receive(), 2 * linkd.POINTER_HEARTBEAT)
+        self.assertGreater(asyncio.get_running_loop().time() - begun, 11, "a TV that starts slowly answers no ping either")
+        self.assertIn(msg.type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE))
 
     async def test_strangers_cannot_block_enrolment(self):
         mine = self.cert

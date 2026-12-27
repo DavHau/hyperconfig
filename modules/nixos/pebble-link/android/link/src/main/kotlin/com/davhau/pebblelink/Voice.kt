@@ -26,6 +26,9 @@ import okio.ByteString.Companion.toByteString
 interface VoiceWire {
     fun send(message: ByteArray): Boolean
     fun close()
+
+    /** Bytes that have not gone out yet. */
+    fun waiting(): Long = 0
 }
 
 interface VoiceEvents {
@@ -154,11 +157,7 @@ class VoiceRelay(
 
 object Voice {
     fun start(ctx: Context, scope: CoroutineScope, server: ServerConfig, http: OkHttpClient) {
-        val client = http.newBuilder()
-            .socketFactory(PromptSockets)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS)
-            .build()
+        val client = promptClient(http)
         val lock = ctx.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pebble-link:voice")
         val connectivity = ctx.getSystemService(ConnectivityManager::class.java)
@@ -167,7 +166,7 @@ object Voice {
         notification.show(null)
         val relay = VoiceRelay(
             scope,
-            dial = { events -> open(client, server, events) },
+            dial = { events -> open(client, "${server.base}/v1/voice", events) },
             online = { connectivity.activeNetwork != null },
             busy = { if (it) lock.acquire(20 * 60_000) else if (lock.isHeld) lock.release() },
             caption = Caption(notification::show),
@@ -181,7 +180,14 @@ object Voice {
         }
     }
 
-    private fun open(client: OkHttpClient, server: ServerConfig, events: VoiceEvents): VoiceWire {
+    /** For small messages that must not wait for each other. */
+    fun promptClient(http: OkHttpClient): OkHttpClient = http.newBuilder()
+        .socketFactory(PromptSockets)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .build()
+
+    fun open(client: OkHttpClient, url: String, events: VoiceEvents): VoiceWire {
         val opened = AtomicBoolean()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = opened.set(true)
@@ -194,13 +200,14 @@ object Voice {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.i(TAG, "voice: ${response?.code ?: t.javaClass.simpleName}")
+                Log.i(TAG, "${url.substringAfterLast('/')}: ${response?.code ?: t.javaClass.simpleName}")
                 events.over(response?.code == 403 || response?.code == 404)
             }
         }
-        val socket = client.newWebSocket(Request.Builder().url("${server.base}/v1/voice").build(), listener)
+        val socket = client.newWebSocket(Request.Builder().url(url).build(), listener)
         return object : VoiceWire {
             override fun send(message: ByteArray) = socket.send(message.toByteString())
+            override fun waiting() = socket.queueSize()
             override fun close() {
                 // The last message still goes out; a dead connection is cut. So is one still being dialled: its
                 // START would arrive late and end the conversation begun since.

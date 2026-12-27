@@ -7,6 +7,7 @@
 # Not covered: apps with `enableMultiJS` (they need webpack 1) and Moddable
 # ones. Take such an app's released .pbw with fetchurl.
 {
+  lib,
   stdenvNoCC,
   fetchurl,
   gcc-arm-embedded,
@@ -27,9 +28,14 @@ let
   ]);
 in
 {
-  # `file`: name of the .pbw in the output.
+  # `file`: name of the .pbw in the output. `sdkMinor`: for an app that uses
+  # calls of our own firmware; an older firmware then refuses to start it.
   buildPebbleApp =
-    { file, ... }@args:
+    {
+      file,
+      sdkMinor ? null,
+      ...
+    }@args:
     stdenvNoCC.mkDerivation (
       {
         nativeBuildInputs = [
@@ -50,6 +56,12 @@ in
             --replace-fail 'int(time.time())' 'int(os.environ["SOURCE_DATE_EPOCH"])'
           # pypng dropped the 8-bit alias; asRGBA is the same for 8-bit icons.
           substituteInPlace $sdk/common/tools/png2pblpng.py --replace-quiet 'asRGBA8()' 'asRGBA()'
+          ${lib.optionalString (sdkMinor != null) ''
+            sed -i 's/^\(#define PROCESS_INFO_CURRENT_SDK_VERSION_MINOR\) .*/\1 ${toString sdkMinor}/' $sdk/emery/include/pebble_process_info.h
+            # The way into the firmware's table, for calls libpebble.a doesn't know
+            arm-none-eabi-objcopy --globalize-symbol=jump_to_pbl_function $sdk/emery/lib/libpebble.a
+            grep -q 'SDK_VERSION_MINOR ${toString sdkMinor}$' $sdk/emery/include/pebble_process_info.h
+          ''}
           python3 $sdk/waf configure build
           runHook postBuild
         '';
@@ -61,7 +73,10 @@ in
         '';
         dontFixup = true;
       }
-      // removeAttrs args [ "file" ]
+      // removeAttrs args [
+        "file"
+        "sdkMinor"
+      ]
       // {
         passthru = {
           inherit sdkCore file;
