@@ -32,19 +32,26 @@
                  session is archived (hidden from the dashboard's list,
                  still in `hermes sessions list --source oneshot`), so a
                  quiet night sends nothing; the log stays
-    waitFor      lock files of other jobs to wait for (flock, up to
-                 waitTimeout) before starting, so two jobs' builds never
-                 overlap; the waiting client holds nothing. Still held
-                 after waitTimeout: the run starts anyway and the prompt
-                 says `BUSY=<lock>` (the skill then builds nothing heavy)
-    after        units this one is ordered after (After=): when both are
-                 queued at once (Persistent= timers after missed nights
-                 fire together at boot), this one starts only once the
-                 other oneshot finished, so it never checks a lock before
-                 its holder took it
+    waitFor      lock files of other jobs to wait for before starting, so
+                 two jobs' builds never overlap; the waiting client holds
+                 nothing
+    after        units to wait for likewise, from their start to their end
+                 (also one whose timer is due within 20 min: missed nights'
+                 Persistent= timers fire together at boot), so a job never
+                 checks a lock before its holder took it. Waited for in the
+                 run's script (./agent-job-wait.sh), never with systemd's
+                 After=, which has no deadline
+    waitTimeout  how long the run waits for `after` and `waitFor` together.
+                 Whatever is busy then: the run starts anyway and the prompt
+                 says `BUSY=<unit or lock>...` (the skill then builds nothing
+                 heavy)
+    startBy      "HH:MM" at +07: the same wait ends then at the latest, and
+                 a run started later in the day does not wait at all
     sharedLock   a lock several jobs hold while they run (one of them at a
-                 time); waited for like waitFor
-    timeout      TimeoutStartSec
+                 time); waited for up to lockTimeout (waitTimeout) more,
+                 else the run fails
+    timeout      the run's longest time; TimeoutStartSec is this plus
+                 waitTimeout and, with a sharedLock, lockTimeout
     maxTurns     --max-turns
     keepLogs     logs kept
     toolsets     the run's -t, from an allowlist (`allowedToolsets`
@@ -67,8 +74,8 @@
   stopped outside a shutdown), `<name>-resume.service` starts the unit
   once the boot has finished when the marker is there, and the run then continues the cut-off
   session through the follower (./agent-job-interrupted.sh decides which
-  session; at most 3 container-level resumes per run, then it fails) into
-  the same log, holding its shared lock again. Nothing else re-runs it:
+  session; at most 3 container-level resumes in a row without ten minutes of
+  work in between, 20 in all, then it fails) into the same log, holding its shared lock again. Nothing else re-runs it:
   the timer already fired, and the gateway's restart continue leaves
   unattended turns alone.
 
@@ -105,6 +112,8 @@
   sharedLock ? null,
   after ? [ ],
   waitTimeout ? 4 * 3600,
+  startBy ? null,
+  lockTimeout ? waitTimeout,
   timeout ? "16h",
   maxTurns ? 3000,
   keepLogs ? 60,
@@ -200,6 +209,9 @@ let
           "@hermesHome@"
           "@gatewayUnit@"
           "@maxResumes@"
+          "@maxPlanned@"
+          "@maxQuick@"
+          "@backoff@"
           "@pollSec@"
           "@maxDbErrors@"
           "@verdict@"
@@ -212,6 +224,9 @@ let
           (inputs.hyperhermes.lib.lockedHermesHome user)
           "hermes-agent-${user}.service"
           "3"
+          "20"
+          "4"
+          "30 60 120 300 300 300"
           "30"
           "20"
           (lib.getExe verdict)
@@ -245,6 +260,7 @@ let
           "@stateDb@"
           "@name@"
           "@maxResumes@"
+          "@maxTotal@"
           "@window@"
         ]
         [
@@ -252,19 +268,26 @@ let
           "${inputs.hyperhermes.lib.lockedHermesHome user}/state.db"
           name
           "3"
+          "20"
           # a marker older than the unit's longest run is stale
           "86400"
         ]
         (builtins.readFile ./agent-job-interrupted.sh);
   };
 
-  waitLocks = lib.concatMapStrings (l: ''
-    # wait for ${l}'s holder to finish; hold nothing
-    if [ -e ${l} ] && ! flock -w ${toString waitTimeout} ${l} true; then
-      echo "${name}: ${l} still held after ${toString waitTimeout}s, starting anyway (BUSY)" >&2
-      busy="$busy ${l}"
-    fi
-  '') waitFor;
+  wait = pkgs.writeShellApplication {
+    name = "${name}-wait";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.util-linux # flock
+      config.systemd.package
+    ];
+    bashOptions = [
+      "nounset"
+      "pipefail"
+    ];
+    text = builtins.replaceStrings [ "@name@" ] [ name ] (builtins.readFile ./agent-job-wait.sh);
+  };
 
   run = pkgs.writeShellScript name ''
     set -uo pipefail
@@ -295,8 +318,8 @@ let
       read -r sid log rstart <<<"$resume"
       ${lib.optionalString (sharedLock != null) ''
         exec 8>${sharedLock}
-        if ! flock -w ${toString waitTimeout} 8; then
-          echo "${name}: ${sharedLock} still held after ${toString waitTimeout}s, not resuming" >&2
+        if ! flock -w ${toString lockTimeout} 8; then
+          echo "${name}: ${sharedLock} still held after ${toString lockTimeout}s, not resuming" >&2
           rm -f ${marker}
           exit 1
         fi
@@ -322,27 +345,16 @@ let
         exit 0
       fi
     ''}
-    busy=
-    ${lib.concatMapStrings (u: ''
-      # ${u}: when its timer is due within 20 min (missed nights: both
-      # Persistent= timers fire at boot, each with its random delay), let
-      # it start first; then the lock wait below sees it.
-      t=${lib.removeSuffix ".service" u}.timer
-      for _ in $(seq 60); do
-        next=$(systemctl show -p NextElapseUSecRealtime --value "$t" 2>/dev/null)
-        case "$next" in "" | n/a) break ;; esac
-        due=$(date -d "$next" +%s 2>/dev/null) || break
-        [ "$due" -le $(( $(date +%s) + 1200 )) ] || break
-        sleep 30
-      done
-      # started, but maybe not yet holding its lock
-      [ "$(systemctl show -p ActiveState --value ${u})" != activating ] || sleep 10
-    '') after}
-    ${waitLocks}
+    deadline=$(( $(date +%s) + ${toString waitTimeout} ))
+    ${lib.optionalString (startBy != null) ''
+      by=$(${tz} date -d ${lib.escapeShellArg startBy} +%s)
+      [ "$by" -ge "$deadline" ] || deadline=$by
+    ''}
+    busy=$(${lib.getExe wait} "$deadline" ${lib.escapeShellArg (toString after)} ${lib.escapeShellArg (toString waitFor)})
     ${lib.optionalString (sharedLock != null) ''
       exec 8>${sharedLock}
-      if ! flock -w ${toString waitTimeout} 8; then
-        echo "${name}: ${sharedLock} still held after ${toString waitTimeout}s, not starting" >&2
+      if ! flock -w ${toString lockTimeout} 8; then
+        echo "${name}: ${sharedLock} still held after ${toString lockTimeout}s, not starting" >&2
         rm -f ${marker}
         exit 1
       fi
@@ -452,7 +464,8 @@ in
     # wants, not requires: a gateway restart must not restart (re-run) the
     # job. Nor does a switch start one.
     wants = [ "hermes-agent-${user}.service" ];
-    after = [ "hermes-agent-${user}.service" ] ++ after;
+    # not `after`: its units are waited for by the script, with a deadline
+    after = [ "hermes-agent-${user}.service" ];
     onFailure = [ "${name}-failed-notice.service" ];
     restartIfChanged = false;
     # The repository is cloned at boot once GitHub answers (./guest.nix).
@@ -462,7 +475,7 @@ in
       pkgs.findutils
       pkgs.gnugrep
       pkgs.util-linux # flock
-      pkgs.systemd # the `after` units' timers
+      pkgs.systemd # systemctl
     ];
     serviceConfig = {
       Type = "oneshot";
@@ -475,7 +488,10 @@ in
       ExecStopPost = pkgs.writeShellScript "${name}-stop-post" ''
         [ "$(${config.systemd.package}/bin/systemctl is-system-running 2>/dev/null)" = stopping ] || ${pkgs.coreutils}/bin/rm -f ${marker}
       '';
-      TimeoutStartSec = timeout;
+      # the wait for other jobs is not taken off the run's own time
+      TimeoutStartSec = "${timeout} ${
+        toString (waitTimeout + (if sharedLock != null then lockTimeout else 0))
+      }s";
     };
   };
 

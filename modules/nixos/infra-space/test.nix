@@ -1105,14 +1105,25 @@ pkgs.testers.runNixOSTest {
           guest_root(memberA, "systemctl reset-failed decisions-curate.service")
 
       with subtest("the security nights: memberA only, as infra, Dave's schedule, after the bump"):
+          def waits_for(job):
+              m = re.search(r"ExecStart=(\S+)", guest_root(memberA, f"systemctl cat {job}.service"))
+              assert m is not None, job
+              line = re.search(rf"^.*/bin/{job}-wait .*$", guest_root(memberA, f"cat {m.group(1)}"), re.M)
+              assert line is not None, job
+              return line.group(0)
+          # the nightly deploy starts by 06:00 whatever still runs
+          assert "cve-watch.service" in waits_for("auto-deploy")
+          assert "cve-watch.service" not in guest_root(memberA, "systemctl show -p After --value auto-deploy.service")
           for job in ["cve-watch", "hygiene-report", "security-audit"]:
               memberB.fail(f"nixos-container run infra-space -- systemctl cat {job}.timer")
               guest_root(memberA, f"systemctl is-active {job}.timer")
               deps = guest_root(memberA, f"systemctl show -p Wants -p Requires -p After -p OnFailure {job}.service")
               assert "Wants=hermes-agent-infra.service" in deps, deps
               assert "Requires=hermes-agent-infra.service" not in deps, deps
-              # missed nights: after the bump, not racing it for its lock
-              assert "nixpkgs-bump.service" in deps.split("After=")[1].split("\n")[0], deps
+              # after the bump, waited for in the script, which has a
+              # deadline (systemd's After= has none, ./agent-job-wait.sh)
+              assert "nixpkgs-bump.service" not in deps.split("After=")[1].split("\n")[0], deps
+              assert "nixpkgs-bump.service" in waits_for(job), job
               assert re.search(rf"^OnFailure=.*\b{job}-failed-notice\.service", deps, re.M), deps
               assert "job-doctor-trigger.service" in deps, deps
               assert "X-RestartIfChanged=false" in guest_root(memberA, f"systemctl cat {job}.service")
@@ -1135,8 +1146,9 @@ pkgs.testers.runNixOSTest {
               guest_root(memberA, f"systemctl is-active {job}.timer")
               deps = guest_root(memberA, f"systemctl show -p Wants -p Requires -p After -p OnFailure {job}.service")
               assert "Wants=hermes-agent-infra.service" in deps, deps
-              after = deps.split("After=")[1].split("\n")[0]
-              assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, deps
+              after = waits_for(job)
+              assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, after
+              assert "cve-watch.service" not in deps.split("After=")[1].split("\n")[0], deps
               assert re.search(rf"^OnFailure=.*\b{job}-failed-notice\.service", deps, re.M), deps
               assert "job-doctor-trigger.service" in deps, deps
               assert "X-RestartIfChanged=false" in guest_root(memberA, f"systemctl cat {job}.service")
@@ -1161,8 +1173,8 @@ pkgs.testers.runNixOSTest {
           deps = guest_root(memberA, "systemctl show -p Wants -p Requires -p After -p OnFailure inputs-bump.service")
           assert "Wants=hermes-agent-infra.service" in deps, deps
           assert "Requires=hermes-agent-infra.service" not in deps, deps
-          after = deps.split("After=")[1].split("\n")[0]
-          assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, deps
+          after = waits_for("inputs-bump")
+          assert "nixpkgs-bump.service" in after and "cve-watch.service" in after, after
           assert re.search(r"^OnFailure=.*\binputs-bump-failed-notice\.service", deps, re.M), deps
           assert "job-doctor-trigger.service" in deps, deps
           unit = guest_root(memberA, "systemctl cat inputs-bump.service")

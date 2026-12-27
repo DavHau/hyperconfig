@@ -15,7 +15,8 @@
 #           marker's resume count is raised
 #   exit 1: nothing to resume (no marker; a stale or broken one, removed;
 #           one whose prompt the gateway never took, removed: a fresh run)
-#   exit 2: give up, the run fails (resumed @maxResumes@ times already, or
+#   exit 2: give up, the run fails (resumed @maxResumes@ times in a row
+#           without ten minutes of work in between, @maxTotal@ times in all, or
 #           state.db unreadable; the reason on stderr, the marker removed)
 set -uo pipefail
 
@@ -24,8 +25,12 @@ marker=@logDir@/.running
 start=$(sed -n 's/^start=//p' "$marker")
 log=$(sed -n 's/^log=//p' "$marker")
 n=$(sed -n 's/^resumes=//p' "$marker")
+total=$(sed -n 's/^total=//p' "$marker")
+last=$(sed -n 's/^last=//p' "$marker")
 case $start in '' | *[!0-9]*) start=0 ;; esac
 case $n in '' | *[!0-9]*) n=0 ;; esac
+case $total in '' | *[!0-9]*) total=$n ;; esac
+case $last in '' | *[!0-9]*) last=0 ;; esac
 case $log in @logDir@/*.log) ;; *) log='' ;; esac
 case $log in */../* | *[!A-Za-z0-9_./:-]*) log='' ;; esac
 
@@ -35,11 +40,6 @@ if [ -z "$log" ] || [ "$start" -lt $(($(date +%s) - @window@)) ]; then
   say "the marker of an interrupted run is broken or older than @window@ s: not resumed"
   rm -f "$marker"
   exit 1
-fi
-if [ "$n" -ge @maxResumes@ ]; then
-  say "the run in $log was cut off $n times already: not resumed again"
-  rm -f "$marker"
-  exit 2
 fi
 # hermes -Q prints the session id at its end; a run cut off mid-turn has
 # none in its log: its session is the job's first top-level session since
@@ -61,6 +61,24 @@ if [ -z "$sid" ]; then
   rm -f "$marker"
   exit 1
 fi
-sed -i "s/^resumes=.*/resumes=$((n + 1))/" "$marker"
-grep -q '^resumes=' "$marker" || echo "resumes=$((n + 1))" >>"$marker"
+# A restart is not the run's failure (deploys restart this container): when
+# the session still wrote messages ten minutes after its last resume, that
+# resume worked and the count starts again.
+if [ "$last" -gt 0 ]; then
+  wrote=$(sqlite3 -readonly -bail -noheader -cmd '.timeout 30000' "file:@stateDb@?mode=ro" \
+    "with recursive l(id) as (select '$sid' union select s.id from sessions s join l on s.parent_session_id = l.id
+       join sessions p on p.id = l.id
+       where coalesce(s.source, '') <> 'subagent'
+         and coalesce(p.end_reason, '') not in ('suspended', 'session_reset'))
+     select cast(coalesce(max(timestamp), 0) as integer) from messages where session_id in (select id from l)" 2>/dev/null) || wrote=0
+  case $wrote in '' | *[!0-9]*) wrote=0 ;; esac
+  [ $((wrote - last)) -lt 600 ] || n=0
+fi
+if [ "$n" -ge @maxResumes@ ] || [ "$total" -ge @maxTotal@ ]; then
+  say "the run in $log was cut off $total times already: not resumed again"
+  rm -f "$marker"
+  exit 2
+fi
+printf 'start=%s\nlog=%s\nresumes=%s\ntotal=%s\nlast=%s\n' "$start" "$log" "$((n + 1))" "$((total + 1))" "$(date +%s)" \
+  >"$marker.tmp" && mv "$marker.tmp" "$marker"
 echo "$sid $log $start"

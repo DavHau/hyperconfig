@@ -71,8 +71,9 @@ in
     unit = "nixpkgs-bump.service";
     # A run may take up to its 16 h timeout (2026-12-11 01:32 to
     # 2026-12-12 04:19 = 26.8 h between successes, both healthy): a day plus
-    # that timeout, plus the timer's 15 min jitter.
-    runSlo = h 24 + h 16 + h 1;
+    # that timeout, plus up to 4 h waiting for the inputs bump, plus the
+    # timer's 15 min jitter.
+    runSlo = h 24 + h 16 + h 4 + h 1;
     result = {
       command = nixpkgsBehindSince;
       slo = d 7;
@@ -88,7 +89,7 @@ in
   inputs-bump = infraSpace // {
     unit = "inputs-bump.service";
     # A week, plus its 21 h timeout, plus 1 h for the timer's jitter (not
-    # for a start delayed by After= the nixpkgs bump and cve-watch).
+    # for a start delayed by the nixpkgs bump or cve-watch).
     runSlo = d 7 + h 21 + h 1;
     result = {
       command = lockAge "home-manager";
@@ -101,21 +102,19 @@ in
   # The nightly deploy (../infra-space/auto-deploy.nix).
   auto-deploy = infraSpace // {
     unit = "auto-deploy.service";
-    # Ordered after the bump and cve-watch (below), so the bump's 16 h
-    # timeout delays it too: a day plus that, plus a 4 h margin for
-    # cve-watch and its own run (a rare slow cve-watch can still exceed it).
-    runSlo = h 24 + h 16 + h 4;
+    # Due 04:30, waits for the bump and cve-watch until 06:00 at the latest,
+    # then runs for up to 8 h: a day plus that.
+    runSlo = h 24 + h 10;
   };
 
   # The security nights (../infra-space/security-jobs.nix): daily CVE
   # watch, weekly hygiene report and security audit.
   cve-watch = infraSpace // {
     unit = "cve-watch.service";
-    # Its 02:30 start waits After= the 01:30 bump, which may run up to its
-    # 16 h timeout (2026-12-16: the bump ran 01:43-05:43, so cve-watch
-    # started 05:43, 27.1 h after the previous success, both healthy): a
-    # day plus that wait, plus 2 h for its own run.
-    runSlo = h 24 + h 16 + h 2;
+    # Its 02:30 start waits up to 4 h for the 01:30 bump (2026-12-16: the
+    # bump ran 01:43-05:43) and up to 4 h for the other security jobs, then
+    # its own run may take 12 h: a day plus that, plus 2 h of margin.
+    runSlo = h 24 + h 20 + h 2;
   };
   # The half-hourly kernel check of every host (../infra-space/patch-watch.nix);
   # past 2 h without a check Grafana pages by itself.
@@ -125,26 +124,36 @@ in
   };
   hygiene-report = infraSpace // {
     unit = "hygiene-report.service";
-    runSlo = d 7 + h 14;
+    # its waits for other jobs and for the shared lock (4 h each), its own
+    # run (up to 12 h), 2 h of margin
+    runSlo = d 7 + h 22;
   };
   security-audit = infraSpace // {
     unit = "security-audit.service";
-    runSlo = d 7 + h 14;
+    # its waits for other jobs and for the shared lock (4 h each), its own
+    # run (up to 12 h), 2 h of margin
+    runSlo = d 7 + h 22;
   };
 
   # The weekly reviews (../infra-space/review-jobs.nix): process review,
   # tool health, build performance.
   process-review = infraSpace // {
     unit = "process-review.service";
-    runSlo = d 7 + h 14;
+    # its waits for other jobs and for the shared lock (4 h each), its own
+    # run (up to 12 h), 2 h of margin
+    runSlo = d 7 + h 22;
   };
   tool-health = infraSpace // {
     unit = "tool-health.service";
-    runSlo = d 7 + h 14;
+    # its waits for other jobs and for the shared lock (4 h each), its own
+    # run (up to 12 h), 2 h of margin
+    runSlo = d 7 + h 22;
   };
   build-perf = infraSpace // {
     unit = "build-perf.service";
-    runSlo = d 7 + h 14;
+    # its waits for other jobs and for the shared lock (4 h each), its own
+    # run (up to 12 h), 2 h of margin
+    runSlo = d 7 + h 22;
   };
 
   # The daily repair sweep of failed jobs (../infra-space/job-doctor.nix);

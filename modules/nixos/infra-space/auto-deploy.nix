@@ -22,7 +22,8 @@
   security nights deploy through too: two deploys from different trees roll each other back.
 
   Starts at 04:30 +07, after the bump (01:30) and the CVE watch (02:30):
-  it waits for both their locks and is ordered after both units.
+  it waits for both, but only until 06:00. Then it deploys main as it is
+  (the prompt says BUSY=); what they still land rolls out the next night.
 */
 {
   config,
@@ -73,6 +74,7 @@ let
       "nixpkgs-bump.service"
       "cve-watch.service"
     ];
+    startBy = "06:00";
     timeout = "8h";
     # a run som's switch or reboot cut off is resumed after it
     # (./agent-job.nix, Restarts): it checks som, never applies it twice

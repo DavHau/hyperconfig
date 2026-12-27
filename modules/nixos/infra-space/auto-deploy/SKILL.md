@@ -33,8 +33,8 @@ when one gets stuck. Your last message is the report.
 ## Steps
 
 1. `auto-deploy plan` (all machines; offline ones say so). The prompt
-   may say `BUSY=<lock>`: the bump or a security job is still going
-   past 4 h; deploy anyway (main@origin is what counts), say so.
+   may say `BUSY=<unit or lock>`: the bump or a security job was still
+   going at 06:00; deploy anyway (main@origin is what counts), say so.
    For each:
    `up-to-date` (runs main and its booted kernel, initrd, modules and
    params are main's), `reboot-pending` (runs main, but booted on other

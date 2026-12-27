@@ -21,7 +21,7 @@
   projects then change behaviour at most once a week, in one reviewed
   batch. Thursday is the free night of the 03:30 series (reviews Mon-Wed,
   hygiene Sat, audit Sun). It waits for the nightly bump's, the security
-  nights' and the reviews' locks (After= the bump and cve-watch) and holds
+  nights' and the reviews' locks (and for the bump and cve-watch themselves) and holds
   /run/agent-jobs/inputs-bump.lock, which those jobs and job-doctor wait
   for when a run overruns into their night. auto-deploy (04:30) does not:
   it deploys main as every night (this unit survives a switch,
@@ -132,13 +132,15 @@ let
       "cve-watch.service"
     ];
     sharedLock = lock;
+    lockTimeout = 60; # only its own runs take it; keeps the sum below at 21 h
     # 16 h cut off two runs that were nearly done (2026-12-21, 2026-12-24: a
-    # hermes minor's patch port alone took 5.7 h). 21 h from Thursday 03:30
-    # (+15 min jitter), when it starts on time (After= may delay it), ends
-    # before Friday's 01:30 nixpkgs bump, and within the 24 h in which
-    # ./agent-job.nix resumes a cut-off run. The run SLO in
-    # ../recurring-tasks/registry.nix follows it.
-    timeout = "21h";
+    # hermes minor's patch port alone took 5.7 h). 17 h plus the wait for
+    # other jobs (./agent-job.nix, 4 h) is 21 h from Thursday 03:30 (+15 min
+    # jitter): it ends before Friday's 01:30 nixpkgs bump, and within the
+    # 24 h in which ./agent-job.nix resumes a cut-off run; a run that need
+    # not wait has all 21 h. The run SLO in ../recurring-tasks/registry.nix
+    # follows it.
+    timeout = "17h";
     maxTurns = 3000;
     resumeNote = " Never deploy.";
   };

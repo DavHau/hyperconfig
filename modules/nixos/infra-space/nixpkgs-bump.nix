@@ -215,6 +215,9 @@ let
     timeout = "16h";
     maxTurns = 3000;
     sharedLock = "/run/agent-jobs/nixpkgs-bump.lock";
+    # Only its own runs take it. 16 h plus the 4 h wait for the inputs bump
+    # stays under a day: a longer run would swallow the next night's start.
+    lockTimeout = 60;
     resumeNote = " Never deploy.";
   };
 in
