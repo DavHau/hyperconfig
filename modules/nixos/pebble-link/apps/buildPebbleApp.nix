@@ -48,6 +48,8 @@ in
           # Build times end up in the binaries and the manifest.
           substituteInPlace $sdk/common/tools/mkbundle.py $sdk/.waf3-*/waflib/extras/pebble_sdk_common.py \
             --replace-fail 'int(time.time())' 'int(os.environ["SOURCE_DATE_EPOCH"])'
+          # pypng dropped the 8-bit alias; asRGBA is the same for 8-bit icons.
+          substituteInPlace $sdk/common/tools/png2pblpng.py --replace-quiet 'asRGBA8()' 'asRGBA()'
           python3 $sdk/waf configure build
           runHook postBuild
         '';

@@ -616,7 +616,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/default.nix — The living-room TV (TCL C755 "Smart TV Pro", Google TV 14) fully remote-controlled by Home Assistant on cm-pi, and thro… <- m/tv-remote/home-assistant.nix
 - modules/nixos/tv-remote/ha_seed.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/voice-gateway/ha-aircon.nix
 - modules/nixos/tv-remote/home-assistant.nix — cm-pi's part of ./default.nix: <- cm-pi, m/tv-remote/default.nix
-- modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix
+- modules/nixos/tv-remote/mouse-front.nix — som's half of ./mouse.nix: <- som
+- modules/nixos/tv-remote/mouse-port.nix — - <- m/tv-remote/mouse-front.nix, m/tv-remote/mouse.nix
+- modules/nixos/tv-remote/mouse.nix — STOPGAP until the proper pointer remote: <- cm-pi
+- modules/nixos/tv-remote/mouse.py — - <- m/tv-remote/mouse.nix
+- modules/nixos/tv-remote/stamp-mouse.py — -
+- modules/nixos/tv-remote/test_mouse.py — - <- m/tv-remote/mouse.nix
+- modules/nixos/tv-remote/tv_control.py — - <- m/tv-remote/default.nix, m/tv-remote/home-assistant.nix, m/tv-remote/mouse.nix
 - modules/nixos/user-manager-restart/default.nix — Bring a user's `systemd --user` manager back after it dies. <- som, m/user-manager-restart/test.nix
 - modules/nixos/user-manager-restart/test.nix — A lingering user's manager killed with SIGKILL (as the OOM killer does) comes back on its own, with a reachable user bu… <- flake.nix
 - modules/nixos/users/agent-keys.nix — The fleet `agent` identity's ssh public key (amy's ~/.ssh/id_ed25519_github1.pub, the key sbox mounts into sandboxes),… <- machines/edi/users.nix, machines/som/container-slots.nix, machines/vit/agent-root-key.nix, m/agent-user.nix

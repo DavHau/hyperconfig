@@ -34,4 +34,26 @@ in
     file = "ahead.pbw";
     src = ./ahead;
   };
+
+  # Stopgap TV remote by tilting and pinching (../../tv-remote/mouse.nix). Not
+  # in machines/som/pebble-watch.nix: what is installed carries a token, put in
+  # by ../../tv-remote/stamp-mouse.py.
+  tv-mouse = buildPebbleApp {
+    pname = "tv-mouse";
+    version = "1.4.0";
+    file = "tv-mouse.pbw";
+    src = fetchFromGitHub {
+      owner = "TheBart91";
+      repo = "pebble-mouse";
+      rev = "4a82a0bd0ec8e09cd8a374cc60601d52f8a1a712";
+      rootDir = "pebble-app";
+      hash = "sha256-7f+6UHWs+F6aJSKywf5vBb759CBsmcr3VOcik/ijsaI=";
+    };
+    patches = [ ../../tv-remote/mouse-app/relay.patch ];
+    # Without webpack the phone script has to have this name.
+    postPatch = ''
+      mkdir -p src/js
+      mv src/pkjs/index.js src/js/pebble-js-app.js
+    '';
+  };
 }

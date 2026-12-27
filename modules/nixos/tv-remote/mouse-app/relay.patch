@@ -1,0 +1,240 @@
+diff -ruN a/package.json b/package.json
+--- a/package.json	2026-12-28 01:11:29.953932060 +0700
++++ b/package.json	2026-12-28 01:11:29.966932300 +0700
+@@ -6,15 +6,15 @@
+   "private": true,
+   "dependencies": {},
+   "pebble": {
+-    "displayName": "Pebble Mouse",
+-    "uuid": "4d42e3d9-f6ff-4e18-ae17-26e6776a4a02",
++    "displayName": "TV Mouse",
++    "uuid": "6b0c7c52-3f0e-4c55-9a3b-7c1d2a5be0f4",
+     "sdkVersion": "3",
+-    "enableMultiJS": true,
++    "enableMultiJS": false,
+     "targetPlatforms": ["emery"],
+     "watchapp": {
+       "watchface": false
+     },
+-    "capabilities": ["configurable"],
++    "capabilities": [],
+     "messageKeys": ["cmd", "dir", "dx", "dy", "status", "text", "target", "theme", "fast", "conn", "lang", "vibe", "keys", "pinch", "track"],
+     "resources": {
+       "media": [
+diff -ruN a/src/c/main.c b/src/c/main.c
+--- a/src/c/main.c	2026-12-28 01:11:29.962932226 +0700
++++ b/src/c/main.c	2026-12-28 01:53:42.194033881 +0700
+@@ -79,7 +79,7 @@
+ enum { K_UP, K_DOWN, K_F_UP, K_F_DOWN, K_SEL, K_SEL2, K_SEL3, K_SEL_HOLD, K_BACK, K_BACK2,
+        K_TAP3, K_F_BACK, K_F_SEL, K_UPDOWN, K_COUNT };
+ // Di base: Dito + Centrale = dettatura, Dito + Indietro = tilt, 3 tocchi = niente (tre clic), SU+GIU = aiuto.
+-#define DEFAULT_KEYS "ghijbfuedlakmn"
++#define DEFAULT_KEYS "ghijbaaedaakan"   // without what the TV relay has no key for
+ #define PERSIST_KEYS 7
+ static char s_keys[K_COUNT + 1] = DEFAULT_KEYS;
+ static int key_action(int k) { return s_keys[k] - 'a'; }
+@@ -95,7 +95,7 @@
+ // le azioni ('a' + azione) di doppio pizzico, triplo pizzico e palmo sullo schermo.
+ enum { G_DOUBLE = 1, G_TRIPLE, G_PALM, G_LEN };
+ #define PERSIST_GEST 9    // 8 era usato dalle prove dei gesti
+-static char s_gest[G_LEN + 1] = "0aaa";
++static char s_gest[G_LEN + 1] = "2bdk";   // on: double pinch = click, triple = back, palm = tilt
+ static bool gest_valid(const char *s) {
+   if (strlen(s) != G_LEN || s[0] < '0' || s[0] > '3') return false;
+   for (int i = 1; i < G_LEN; i++) if (s[i] < 'a' || s[i] >= 'a' + A_COUNT) return false;
+@@ -226,6 +226,9 @@
+ 
+ static bool s_tilt_on, s_tilt_need_base, s_touching;
+ static int16_t s_tilt_x, s_tilt_y, s_base_x, s_base_y;
++// After a new rest position while tilted: 1 = until the arm moves, 2 = until it is still again. No movement meanwhile,
++// or the way back would count as a tilt to the other side.
++static int s_rebase;
+ static int32_t s_tilt_rx, s_tilt_ry;   // resto in centesimi di pixel
+ 
+ static bool s_dictating;   // dettatura aperta: i gesti non contano
+@@ -345,6 +348,31 @@
+     s_base_y = s_tilt_y;
+     s_tilt_need_base = false;
+   }
++  // Held still for 5 s away from the rest position: this is the new rest position.
++  static AccelData ref;
++  static uint64_t since;
++  static int16_t ox, oy;   // the rest position before
++  const AccelData *d = &data[n - 1];
++  if (dist1(d->x, ref.x) + dist1(d->y, ref.y) + dist1(d->z, ref.z) > 200) {
++    ref = *d;
++    since = now_ms();
++    if (s_rebase) s_rebase = 2;
++  } else if (s_rebase == 2 && now_ms() - since > 400) {
++    if (dist1(s_tilt_x, ox) + dist1(s_tilt_y, oy) < 200) {
++      s_base_x = s_tilt_x;
++      s_base_y = s_tilt_y;
++    }
++    s_rebase = 0;
++  } else if (now_ms() - since > 5000) {
++    if (dist1(s_tilt_x, s_base_x) > 240 || dist1(s_tilt_y, s_base_y) > 240) {   // a real tilt, not a drift
++      s_rebase = 1;
++      ox = s_base_x;
++      oy = s_base_y;
++    }
++    s_base_x = s_tilt_x;
++    s_base_y = s_tilt_y;
++    since = now_ms();
++  }
+ }
+ 
+ // Eccesso oltre la zona morta, elevato al quadrato (col segno): piccole
+@@ -362,7 +390,7 @@
+ // Asse x verso le ore 3, y verso le ore 12: abbassare il lato destro
+ // sposta il cursore a destra, abbassare il lato delle 12 lo sposta in su.
+ static void tilt_step(void) {
+-  if (!s_tilt_on || s_tilt_need_base || s_touching || s_player || tilt_frozen()) {
++  if (!s_tilt_on || s_tilt_need_base || s_rebase || s_touching || s_player || tilt_frozen()) {
+     s_tilt_rx = s_tilt_ry = 0;
+     return;
+   }
+@@ -398,6 +426,7 @@
+   if (on == s_tilt_on) return;
+   s_tilt_on = on;
+   if (on) {
++    s_rebase = 0;
+     s_tilt_need_base = true;   // la posizione attuale del polso è il "fermo"
+     accel_update();
+     static const uint32_t segs[] = { 60, 80, 60 };
+@@ -552,7 +581,16 @@
+ 
+ // Esegue l'azione scelta nelle impostazioni per un tasto o un gesto.
+ // [button] = viene da un tasto (il clic fa lampeggiare il puntatore).
++#define IDLE_CLOSE_MS (3 * 60 * 1000)
++static AppTimer *s_idle_timer;
++static void idle_cb(void *ctx) { window_stack_pop_all(true); }
++// A forgotten app would turn every arm movement into arrow keys.
++static void idle_reset(void) {
++  if (s_idle_timer) app_timer_cancel(s_idle_timer);
++  s_idle_timer = app_timer_register(IDLE_CLOSE_MS, idle_cb, NULL);
++}
+ static void do_action(int a, bool button) {
++  idle_reset();
+   static const char *const dirs[] = { "up", "down", "left", "right" };
+   static const char *const media[] = { "play", "next", "prev", "vup", "vdown" };
+   switch (a) {
+@@ -2228,6 +2266,11 @@
+   s_canvas = NULL;
+ }
+ 
++static void tilt_start_cb(void *ctx) {
++  idle_reset();
++  palm_gesture(A_TILT);
++}
++
+ static void init(void) {
+   // Lingua: quella detta dal telefono l'ultima volta; la prima volta quella dell'orologio.
+   if (persist_exists(PERSIST_COLORS)) s_colors = (uint32_t)persist_read_int(PERSIST_COLORS);
+@@ -2270,7 +2313,8 @@
+   }
+   redraw();
+   accel_update();
+-  if (!persist_exists(PERSIST_HELP)) help_open();   // la prima volta si mostra l'aiuto
++  // TV remote: tilt starts by itself, 1.5 s for the arm to come to rest first; UP+DOWN shows the help.
++  app_timer_register(1500, tilt_start_cb, NULL);
+ 
+   app_timer_register(SEND_INTERVAL_MS, send_timer_cb, NULL);
+ }
+diff -ruN a/src/pkjs/index.js b/src/pkjs/index.js
+--- a/src/pkjs/index.js	2026-12-28 01:11:29.965932281 +0700
++++ b/src/pkjs/index.js	2026-12-28 01:36:22.394486173 +0700
+@@ -24,13 +24,13 @@
+   col_text: 'auto',     // scritte e icone piccole: 'auto' = nero o bianco secondo lo sfondo
+   vibe: 'on',           // vibrazione al cambio di dispositivo e di tilt
+   // Azioni dei tasti: una lettera per posto (vedi KEY_SLOTS), 'a' + numero dell'azione (vedi ACTIONS)
+-  keys: 'ghijbfuedlakmn',
+-  gest: 'off',          // gesti (sperimentali)
+-  gpalm: 'a',           // palmo sullo schermo: niente finché non si sceglie
++  keys: 'ghijbaaedaakan',
++  gest: 'on',           // gesti (sperimentali)
++  gpalm: 'k',           // palm on the screen: tilt off/on (new rest position)
+   v: 5,                 // versione delle impostazioni salvate (vedi loadSettings)
+   gsens: '2',           // sensibilità dei pizzichi: '1' bassa, '2' normale, '3' alta
+   gdouble: 'b',         // azioni con le stesse lettere dei tasti: doppio pizzico = clic,
+-  gtriple: 'c'          // triplo pizzico = pressione lunga
++  gtriple: 'd'          // triple pinch = back
+ };
+ 
+ // Posti personalizzabili, nello stesso ordine dell'orologio (K_... in main.c).
+@@ -67,9 +67,9 @@
+     'no-phone-pin': 'Phone PIN missing',
+     'no-wifi-ip': 'Wi-Fi IP missing',
+     'no-wifi-pin': 'Wi-Fi PIN missing',
+-    'phone-wait': 'Connecting to phone...',
+-    'phone-ok': 'Connected: phone',
+-    'phone-down': 'Not connected: phone',
++    'phone-wait': 'Connecting to TV...',
++    'phone-ok': 'Connected: TV',
++    'phone-down': 'Not connected: TV',
+     'wifi-wait': 'Connecting over Wi-Fi...',
+     'wifi-ok': 'Connected: Wi-Fi',
+     'wifi-down': 'Not connected: Wi-Fi',
+@@ -297,18 +297,12 @@
+ // direttamente dall'orologio (PebbleKit Android 2) e li manda al cursore del telefono o,
+ // via Wi-Fi (UDP), all'altro dispositivo. Il JS le dice solo dove mandarli ("route")
+ // e mostra lo stato sull'orologio.
++// TV remote: no Android app in between, the commands go to the relay in front of the TV.
++// Both values are filled in after the build (stamp-mouse.py): the source is public.
++var RELAY_URL = '@TV_RELAY_URL@';
++var RELAY_TOKEN = '@TV_RELAY_TOKEN@';
+ function target() {
+-  if (!settings.localPin) return { error: 'no-phone-pin' };
+-  var t = { host: '127.0.0.1', port: settings.localPort, pin: settings.localPin, name: 'telefono' };
+-  if (settings.mode === 'remote') {
+-    if (!settings.remoteHost) return { error: 'no-wifi-ip' };
+-    if (!settings.remotePin) return { error: 'no-wifi-pin' };
+-    t.name = 'Wi-Fi';
+-    t.route = { t: 'route', mode: 'remote', host: settings.remoteHost, port: settings.remotePort, pin: settings.remotePin };
+-  } else {
+-    t.route = { t: 'route', mode: 'local' };
+-  }
+-  return t;
++  return { url: RELAY_URL, pin: RELAY_TOKEN, name: 'telefono' };
+ }
+ 
+ var relay = false;   // true = l'app Android riceve i comandi dall'orologio: il JS non li inoltra
+@@ -614,7 +608,7 @@
+     setStatus(t.error);   // si riprova quando arrivano nuove impostazioni
+     return;
+   }
+-  var url = 'ws://' + t.host + ':' + t.port;
++  var url = t.url;
+   setStatus(t.name === 'Wi-Fi' ? 'wifi-wait' : 'phone-wait');
+   var sock;
+   try {
+@@ -639,9 +633,7 @@
+     if (m.t === 'ok') {
+       authed = true;
+       retryDelay = 1000;
+-      sock.send(JSON.stringify(t.route));
+-      if (t.name === 'telefono') setStatus('phone-ok');
+-      else setStatus('wifi-wait');
++      setStatus('phone-ok');
+     } else if (m.t === 'route-ok') {
+       relay = true;
+       log('comandi gestiti dall\'app Android (' + t.route.mode + ')');
+@@ -685,7 +677,8 @@
+ Pebble.addEventListener('appmessage', function (e) {
+   var p = e.payload;
+   if (!p.cmd) return;
+-  if (p.cmd === 'mode') {   // BACK 2 volte: passa da telefono a Wi-Fi e viceversa
++  if (p.cmd === 'mode') return;   // one device only
++  if (p.cmd === 'mode-unused') {   // BACK 2 volte: passa da telefono a Wi-Fi e viceversa
+     settings.mode = settings.mode === 'remote' ? 'local' : 'remote';
+     saveSettings();
+     log('modalita cambiata dall\'orologio: ' + settings.mode);
+diff -ruN a/wscript b/wscript
+--- a/wscript	2026-12-28 01:11:29.965932281 +0700
++++ b/wscript	2026-12-28 01:11:29.966932300 +0700
+@@ -38,5 +38,4 @@
+ 
+     ctx.set_group('bundle')
+     ctx.pbl_bundle(binaries=binaries,
+-                   js=ctx.path.ant_glob(['src/pkjs/**/*.js', 'src/pkjs/**/*.json', 'src/common/**/*.js']),
+-                   js_entry_file='src/pkjs/index.js')
++                   js=ctx.path.ant_glob('src/js/**/*.js'))

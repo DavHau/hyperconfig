@@ -60,6 +60,7 @@
     ../../modules/nixos/bitmagnet
     ../../modules/nixos/tribler
     ./webtor.nix ./headwind-mdm.nix ./jackett.nix ./hycanvas.nix ./pebble-link.nix
+    ../../modules/nixos/tv-remote/mouse-front.nix
     ../../modules/nixos/linger-normal-users.nix
     ../../modules/nixos/user-manager-restart
     ../../modules/nixos/rgb-off.nix

@@ -167,7 +167,7 @@ in
   # HA's own adb key (2048-bit RSA, PEM): the TV authorizes it once, in
   # tv-remote-pair. Generated on the deploying host (cm-pi is cross-built).
   clan.core.vars.generators.tv-remote-adbkey = {
-    # read by the helper on every call: no restart needed on regeneration
+    # read by the helper on every call: it needs no restart on regeneration
     files.key.owner = "hass";
     runtimeInputs = [ bp.openssl ];
     script = ''

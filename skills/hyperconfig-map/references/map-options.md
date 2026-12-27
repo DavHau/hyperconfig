@@ -276,6 +276,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - teamclaude-api-key: modules/nixos/provider-keys.nix
 - tribler-api: modules/nixos/tribler/default.nix
 - tv-kodi-web: modules/nixos/tv-kodi-web.nix
+- tv-mouse-token: modules/nixos/tv-remote/mouse.nix
 - tv-remote-adbkey: modules/nixos/tv-remote/home-assistant.nix
 - ultahost-account: modules/nixos/ultahost-account.nix
 - vault-key: machines/bam/zfs.nix
