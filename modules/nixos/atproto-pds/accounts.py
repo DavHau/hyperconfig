@@ -2,7 +2,7 @@
 password vars (./default.nix has the why).
 
 argv[1]: JSON config (url, unit, self, stateDir, database, dbUser, accounts:
-[{name, handle, email, did, passwordless, ssoSubject}]). Each account's
+[{name, handle, email, did, admin, passwordless, ssoSubject}]). Each account's
 password (unless passwordless) is the systemd credential <name>. Runs as
 root after tranquil-pds.service.
 """
@@ -174,14 +174,39 @@ def make_passwordless(name, did):
     return True
 
 
+def own_code(did):
+    """An invite code for one use, as tranquil's createInviteCode writes it."""
+    code = f"declared-{secrets.token_hex(20)}"
+    out = psql("INSERT INTO invite_codes (code, available_uses, created_by_user, for_account)"
+               " SELECT :'code', 1, id, :'did' FROM users ORDER BY is_admin DESC, id LIMIT 1"
+               " RETURNING 1;\n", code=code, did=did)
+    return code if out == "1" else None
+
+
 def create(a, password):
-    """createAccount with the bootstrap invite code (an empty PDS only)."""
+    """createAccount with an invite code: the bootstrap one on an empty PDS
+    (that account becomes the PDS's admin), else one made for this account
+    and disabled again whatever happens."""
     name, did = a["name"], a["did"]
-    code = bootstrap_code()
+    if psql("SELECT count(*) FROM users;\n") == "0":
+        code = bootstrap_code()
+        own = False
+    else:
+        code = own_code(did)
+        own = True
     if code is None:
-        # Only an empty PDS logs one; another account was made first.
-        log(f"{name}: {did} missing and no bootstrap invite code (the PDS has users already)")
+        log(f"{name}: {did} missing and no invite code to make it with")
         return False
+    try:
+        return create_with(a, password, code)
+    finally:
+        if own:
+            psql("UPDATE invite_codes SET disabled = TRUE, available_uses = 0"
+                 " WHERE code = :'code';\n", code=code)
+
+
+def create_with(a, password, code):
+    name, did = a["name"], a["did"]
     status, body = xrpc("com.atproto.server.createAccount", {
         "handle": a["handle"],
         "email": a["email"],
@@ -230,7 +255,11 @@ def main():
     wait_healthy()
     failed = False
     revoked = False
-    for a in cfg["accounts"]:
+    # of a run that was killed before it could disable its code
+    psql("UPDATE invite_codes SET disabled = TRUE, available_uses = 0"
+         " WHERE code LIKE 'declared-%' AND available_uses > 0;\n")
+    # the admin first: on an empty PDS the first account becomes it
+    for a in sorted(cfg["accounts"], key=lambda a: not a["admin"]):
         name, did = a["name"], a["did"]
         if a["passwordless"]:
             # createAccount wants one; it is removed right after.
@@ -251,6 +280,8 @@ def main():
             revoked = revoked or r is True
         if a["passwordless"] and not make_passwordless(name, did):
             failed = True
+        psql("UPDATE users SET is_admin = :'admin' WHERE did = :'did'"
+             " AND is_admin <> :'admin';\n", did=did, admin="true" if a["admin"] else "false")
         if a["ssoSubject"] is None:
             # Declared accounts get exactly the links the config names.
             psql("DELETE FROM external_identities WHERE provider = 'oidc' AND did = :'did';\n", did=did)

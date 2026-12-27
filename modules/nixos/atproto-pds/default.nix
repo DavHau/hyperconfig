@@ -25,9 +25,12 @@
 # Accounts (`accounts.<name>`) are made by atproto-pds-accounts.service
 # (./accounts.py, as root, after every start and every change of the
 # password var): an account that does not exist yet is created through
-# createAccount with the bootstrap invite code tranquil logs at a start
-# with no users (so the first account must be one of these; it becomes the
-# PDS's admin). Its password is the prompt-free clan var
+# createAccount, the first with the bootstrap invite code tranquil logs at a
+# start with no users, every further one with a single-use code of its own.
+# Exactly one account is the PDS's admin (`admin`). SECURITY: an admin can
+# set any account's password (com.atproto.admin.updateAccountPassword) and so
+# sign in as it, at an Agave too; the unit sets or clears the flag on every
+# declared account at each run. An account's password is the prompt-free clan var
 # atproto-pds-<name>-password, random until its owner sets one:
 #   clan-secret-prompt <machine> atproto-pds-<name>-password password
 # and a deploy: the var's restartUnits rerun the unit, which writes a
@@ -116,7 +119,12 @@ let
       dbUser = pds.user;
       accounts = lib.mapAttrsToList (name: a: {
         inherit name;
-        inherit (a) handle email passwordless;
+        inherit (a)
+          handle
+          email
+          admin
+          passwordless
+          ;
         did = didOf a;
         ssoSubject = if cfg.sso.enable then a.ssoSubject else null;
       }) cfg.accounts;
@@ -169,6 +177,11 @@ in
             email = mkOption {
               type = types.str;
               description = "The account's email (createAccount requires one; this PDS sends no mail).";
+            };
+            admin = mkOption {
+              type = types.bool;
+              default = false;
+              description = "The PDS's administrator, who can take over every account on it; exactly one account.";
             };
             ssoSubject = mkOption {
               type = types.nullOr (types.strMatching "[A-Za-z0-9._:-]+");
@@ -229,6 +242,10 @@ in
             in
             lib.length subs == lib.length (lib.unique subs);
           message = "hyper.atprotoPds.accounts: one ssoSubject may sign in as one account only.";
+        }
+        {
+          assertion = cfg.accounts == { } || lib.count (a: a.admin) (lib.attrValues cfg.accounts) == 1;
+          message = "hyper.atprotoPds.accounts: exactly one account must be `admin`.";
         }
       ];
 
@@ -342,6 +359,9 @@ in
           # tranquil's Prometheus endpoint (request paths and counts),
           # unauthenticated; nothing scrapes it.
           locations."= /metrics".return = "404";
+          # needs no invite code: any account could make more, under free
+          # names of the handle domain
+          locations."~* ^/+xrpc/+_delegation\\.createDelegatedAccount".return = "404";
           locations."/" = {
             proxyPass = upstream;
             proxyWebsockets = true;

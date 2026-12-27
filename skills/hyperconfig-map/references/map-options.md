@@ -13,12 +13,12 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix
 - clan.core: modules/clan/oidc/test.nix
-- clan.core.postgresql: modules/nixos/atproto-pds/test.nix
+- clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
 - clan.core.settings: modules/nixos/spaces/test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
-- clan.core.state: modules/nixos/atproto-pds/test.nix, modules/nixos/headwind-mdm/test.nix
+- clan.core.state: modules/nixos/atproto-pds/test-parts.nix, modules/nixos/headwind-mdm/test.nix
 - clan.core.vars: modules/nixos/clan-vars-restart-units-test.nix
-- clan.core.vars.generators: modules/nixos/atproto-pds/test.nix, modules/nixos/clan-secrets-mirror-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/porkbun-records/test.nix, modules/nixos/spaces/test.nix, modules/nixos/storagebox-test.nix
+- clan.core.vars.generators: modules/nixos/atproto-pds/test-parts.nix, modules/nixos/clan-secrets-mirror-test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/owntracks/test.nix, modules/nixos/porkbun-records/test.nix, modules/nixos/spaces/test.nix, modules/nixos/storagebox-test.nix
 - clanSecretsMirror.url: modules/nixos/clan-secrets-mirror.nix
 - clients: modules/clan/oidc/default.nix
 - containerSlot.cacheUsers: hyperhermes/modules/slot/default.nix
@@ -28,7 +28,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
 - hyper.afk.extraSkills: modules/nixos/afk.nix
 - hyper.afk.pinnedSettings: modules/nixos/afk.nix
@@ -163,7 +163,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
 - port: modules/clan/wireguard/default.nix
 - publish.enable: hyperhermes/modules/publish/default.nix

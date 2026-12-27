@@ -327,7 +327,9 @@ in {
                   b3x = { displayName = "B3x"; groups = [ "hermes" ]; };
                   egg = { displayName = "Egg"; groups = [ "hermes" ]; };
                   momentum = { displayName = "Momentum"; groups = [ "hermes" ]; };
-                  roman = { displayName = "Roman"; groups = [ "hermes" ]; };
+                  # `pds`: his own account on our PDS, the sign-in to his Agave
+                  # (docs/agave-roman.md).
+                  roman = { displayName = "Roman"; groups = [ "hermes" "pds" ]; };
                   daniel = { displayName = "Daniel"; groups = [ "hermes" ]; };
                   # TODO(janine's email): unknown, so none set (pocket-id's
                   # email is optional here, like the others'); add hers here.
@@ -399,9 +401,11 @@ in {
                   pkce = true;
                   allowedGroups = [ "voice" ];
                 };
-                # Sign-in to Dave's atproto PDS (machines/som/atproto-pds.nix,
-                # the button on its login page; tranquil's fixed callback),
-                # Dave only. The PDS maps only his user's id to his account.
+                # Sign-in to our atproto PDS (machines/som/atproto-pds.nix,
+                # the button on its login page; tranquil's fixed callback).
+                # The group only opens the PDS's door: each account there
+                # takes exactly one user's id, and an id without an account
+                # gets a sign-up page that wants an invite code.
                 # A passkey tap on every sign-in (unless one happened at
                 # id.davhau.com in the last minute): a PDS sign-in grants Agave,
                 # which runs the fleet, so a link someone else started must

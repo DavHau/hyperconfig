@@ -35,69 +35,15 @@
 { pkgs }:
 let
   inherit (pkgs) lib;
-  clanStub = {
-    options.clan.core.vars.generators = lib.mkOption {
-      type = lib.types.attrsOf (
-        lib.types.submodule (
-          { name, ... }:
-          let
-            generator = name;
-          in
-          {
-            freeformType = lib.types.attrsOf lib.types.anything;
-            options.files = lib.mkOption {
-              default = { };
-              type = lib.types.attrsOf (
-                lib.types.submodule (
-                  { name, ... }:
-                  {
-                    freeformType = lib.types.attrsOf lib.types.anything;
-                    options.path = lib.mkOption {
-                      type = lib.types.str;
-                      default = "/run/test-vars/${generator}/${name}";
-                    };
-                  }
-                )
-              );
-            };
-          }
-        )
-      );
-    };
-    # clan's backup and postgres modules: not under test here.
-    options.clan.core.postgresql = lib.mkOption { type = lib.types.anything; };
-    options.clan.core.state = lib.mkOption { type = lib.types.anything; };
-  };
-  idpPort = 9898;
-  python = pkgs.python3.withPackages (ps: [
-    ps.pyjwt
-    ps.cryptography
-  ]);
-  ssoSettings = {
-    enable = true;
-    issuer = "http://127.0.0.1:${toString idpPort}";
-    clientId = "atproto-pds";
-    clientSecretFile = "/run/test-vars/sso-client-secret";
-    displayName = "Pocket ID";
-  };
-  ssoPieces = {
-    systemd.tmpfiles.rules = [
-      "f /run/test-vars/sso-client-secret 0400 root root - test-client-secret+/=x"
-      "f /run/test-idp-sub 0644 root root - dave-sub-0001"
-    ];
-    systemd.services.test-idp = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "tranquil-pds.service" ];
-      serviceConfig.ExecStart = "${python}/bin/python3 ${./test-idp.py} ${toString idpPort} atproto-pds test-client-secret+/=x /run/test-idp-sub";
-    };
-  };
+  inherit (import ./test-parts.nix { inherit pkgs; })
+    clanStub
+    python
+    secrets
+    ssoPieces
+    ssoSettings
+    ;
+  bcrypt = pkgs.python3.withPackages (ps: [ ps.bcrypt ]);
   ssoFlow = pkgs.writeShellScriptBin "sso-flow" "exec ${python}/bin/python3 ${./test-sso-flow.py} http://127.0.0.1 pds.davhau.com \"$@\"";
-  secretsEnv = pkgs.writeText "atproto-pds-secrets-env" ''
-    JWT_SECRET=test-jwt-secret-0123456789abcdef0123456789abcdef
-    DPOP_SECRET=test-dpop-secret-0123456789abcdef0123456789abcdef
-    MASTER_KEY=test-master-key-0123456789abcdef0123456789abcdef
-    RIPPLE_CLUSTER_KEY=test-ripple-key-0123456789abcdef0123456789abcdef
-  '';
 in
 pkgs.testers.runNixOSTest {
   name = "atproto-pds";
@@ -107,6 +53,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       ./.
       clanStub
+      secrets
     ];
     hyper.atprotoPds = {
       enable = true;
@@ -116,11 +63,10 @@ pkgs.testers.runNixOSTest {
       accounts.dave = {
         handle = "dave.davhau.com";
         email = "info@davhau.com";
+        admin = true;
       };
     };
     systemd.tmpfiles.rules = [
-      "d /run/test-vars/atproto-pds-secrets 0700 root root -"
-      "L+ /run/test-vars/atproto-pds-secrets/env - - - - ${secretsEnv}"
       "d /run/test-vars/atproto-pds-dave-password 0700 root root -"
       "f /run/test-vars/atproto-pds-dave-password/password 0400 root root - Pds1-initialPassw0rd"
     ];
@@ -139,6 +85,7 @@ pkgs.testers.runNixOSTest {
     imports = [
       ./.
       clanStub
+      secrets
       ssoPieces
     ];
     hyper.atprotoPds = {
@@ -151,13 +98,17 @@ pkgs.testers.runNixOSTest {
         email = "info@davhau.com";
         ssoSubject = "dave-sub-0001";
         passwordless = true;
+        admin = true;
+      };
+      # sorts before dave: the admin is made first all the same
+      accounts.anna = {
+        handle = "anna.davhau.com";
+        email = "anna@pds.davhau.com";
+        ssoSubject = "anna-sub-0004";
+        passwordless = true;
       };
       sso = ssoSettings;
     };
-    systemd.tmpfiles.rules = [
-      "d /run/test-vars/atproto-pds-secrets 0700 root root -"
-      "L+ /run/test-vars/atproto-pds-secrets/env - - - - ${secretsEnv}"
-    ];
     environment.systemPackages = [
       pkgs.curl
       ssoFlow
@@ -324,9 +275,72 @@ pkgs.testers.runNixOSTest {
         assert "dave: SSO subject pinned to did:web:dave.davhau.com" in journal, journal
         assert sso_q("SELECT password_hash IS NULL AND NOT password_required FROM users"
                      " WHERE did = 'did:web:dave.davhau.com'") == "t"
-        assert sso_q("SELECT did || ' ' || provider || ' ' || provider_user_id FROM external_identities") \
-            == "did:web:dave.davhau.com oidc dave-sub-0001"
+        assert sso_q("SELECT did || ' ' || provider || ' ' || provider_user_id FROM external_identities ORDER BY did").splitlines() \
+            == ["did:web:anna.davhau.com oidc anna-sub-0004", "did:web:dave.davhau.com oidc dave-sub-0001"]
         sso.wait_for_unit("nginx.service")
+
+    with subtest("sso: a further account is made without the bootstrap code, is no admin, leaves no invite code"):
+        journal = sso.succeed("journalctl -u atproto-pds-accounts -o cat")
+        assert "anna: created did:web:anna.davhau.com" in journal, journal
+        assert "anna: did:web:anna.davhau.com has no password" in journal, journal
+        assert sso_q("SELECT handle FROM users WHERE is_admin") == "dave.davhau.com"
+        assert sso_q("SELECT count(*) FROM invite_codes WHERE NOT COALESCE(disabled, FALSE) AND available_uses > 0") == "0"
+        doc = json.loads(sso.succeed("curl -sf -H 'Host: anna.davhau.com' http://127.0.0.1/.well-known/did.json"))
+        assert doc["id"] == "did:web:anna.davhau.com", doc
+        # an admin flag set behind the declaration goes at the next run, and
+        # so does the code of a run that was killed
+        sso_q("INSERT INTO invite_codes (code, available_uses, created_by_user, for_account)"
+              " SELECT 'declared-left', 1, id, did FROM users WHERE is_admin")
+        sso_q("UPDATE users SET is_admin = TRUE WHERE did = 'did:web:anna.davhau.com'")
+        sso.succeed("systemctl restart atproto-pds-accounts.service")
+        assert sso_q("SELECT handle FROM users WHERE is_admin") == "dave.davhau.com"
+        assert sso_q("SELECT available_uses FROM invite_codes WHERE code = 'declared-left'") == "0"
+
+    with subtest("sso: each subject signs in as its own account only"):
+        sso.succeed("echo anna-sub-0004 > /run/test-idp-sub")
+        out = sso.succeed("sso-flow")
+        assert "LOGIN did:web:anna.davhau.com" in out and "did:web:dave" not in out, out
+        sso.succeed("echo dave-sub-0001 > /run/test-idp-sub")
+        out = sso.succeed("sso-flow")
+        assert "LOGIN did:web:dave.davhau.com" in out and "did:web:anna" not in out, out
+
+    with subtest("sso: a full session of another account can't take over the admin's"):
+        # anna gets a password for a moment: createSession gives a session
+        # without any scope limit, more than an app's OAuth sign-in has
+        hashed = sso.succeed("${bcrypt}/bin/python3 -c 'import bcrypt; print(bcrypt.hashpw(b\"Anna1-Passw0rdLong\", bcrypt.gensalt(4)).decode())'").strip()
+        sso.succeed("echo \"UPDATE users SET password_hash = '" + hashed.replace("$", "\\$") + "', password_required = TRUE"
+                    " WHERE did = 'did:web:anna.davhau.com'\" | runuser -u tranquil-pds -- psql -v ON_ERROR_STOP=1 -d tranquil-pds")
+
+        def call(method, body, token=None):
+            auth = f"-H 'Authorization: Bearer {token}' " if token else ""
+            out = sso.succeed(
+                "curl -s -w '\\n%{http_code}' -H 'Host: pds.davhau.com' -H 'Content-Type: application/json' "
+                f"{auth}--data '{json.dumps(body)}' http://127.0.0.1/xrpc/{method}")
+            raw, code = out.rsplit("\n", 1)
+            print(method, code, raw[:200] if not token is None else "")
+            return int(code), json.loads(raw or "{}")
+
+        code, session = call("com.atproto.server.createSession", {"identifier": "anna.davhau.com", "password": "Anna1-Passw0rdLong"})
+        assert code == 200 and session["did"] == "did:web:anna.davhau.com", code
+        jwt = session["accessJwt"]
+        for method, body in (
+            ("com.atproto.admin.updateAccountPassword", {"did": "did:web:dave.davhau.com", "password": "Taken1-Over0ver"}),
+            ("com.atproto.server.createInviteCode", {"useCount": 1}),
+            ("_admin.setAdminStatus", {"did": "did:web:anna.davhau.com", "admin": True}),
+        ):
+            code, out = call(method, body, jwt)
+            assert code in (401, 403), (method, code, out)
+        for path in ("_delegation.createDelegatedAccount", "_delegation%2EcreateDelegatedAccount", "/_delegation.createDelegatedAccount"):
+            assert sso.succeed(
+                "curl -s -o /dev/null -w '%{http_code}' --path-as-is -H 'Host: pds.davhau.com' -H 'Content-Type: application/json' "
+                f"-H 'Authorization: Bearer {jwt}' --data '{{\"handle\": \"more\", \"controllerScopes\": \"atproto\"}}' "
+                f"'http://127.0.0.1/xrpc/{path}'").strip() == "404", path
+        assert sso_q("SELECT count(*) FROM users") == "2"
+        assert sso_q("SELECT handle FROM users WHERE is_admin") == "dave.davhau.com"
+        assert sso_q("SELECT password_hash IS NULL FROM users WHERE did = 'did:web:dave.davhau.com'") == "t"
+        # the next run of the accounts unit takes the password away again
+        sso.succeed("systemctl restart atproto-pds-accounts.service")
+        assert sso_q("SELECT bool_and(password_hash IS NULL) FROM users") == "t"
 
     with subtest("sso: no password signs in"):
         for pw in ("", "Pds1-anything0", "x"):
@@ -353,16 +367,16 @@ pkgs.testers.runNixOSTest {
         sso.succeed("echo dave-sub-0001 > /run/test-idp-sub")
 
     with subtest("sso: a link moved to another subject is put back; reruns are idempotent"):
-        sso_q("UPDATE external_identities SET provider_user_id = 'mallory-sub-0002'")
+        sso_q("UPDATE external_identities SET provider_user_id = 'mallory-sub-0002' WHERE did = 'did:web:dave.davhau.com'")
         sso.succeed("echo mallory-sub-0002 > /run/test-idp-sub")
         assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
         sso.succeed("systemctl restart atproto-pds-accounts.service")
-        assert sso_q("SELECT provider_user_id FROM external_identities") == "dave-sub-0001"
+        assert sso_q("SELECT provider_user_id FROM external_identities WHERE did = 'did:web:dave.davhau.com'") == "dave-sub-0001"
         assert "REGISTER" in sso.succeed("sso-flow")
         sso.succeed("echo dave-sub-0001 > /run/test-idp-sub")
         assert "LOGIN did:web:dave.davhau.com" in sso.succeed("sso-flow")
-        assert sso_q("SELECT count(*) FROM external_identities") == "1"
-        assert sso_q("SELECT password_hash IS NULL FROM users") == "t"
+        assert sso_q("SELECT count(*) FROM external_identities") == "2"
+        assert sso_q("SELECT bool_and(password_hash IS NULL) FROM users") == "t"
 
     with subtest("sso: login CSRF, a flow finished by another browser's IdP session gives nothing"):
         out = sso.succeed("sso-flow cross-callback")
