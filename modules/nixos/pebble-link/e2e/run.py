@@ -366,6 +366,105 @@ def test(e):
         e.linkd_start()
         until("link back", 360, lambda: e.ctl("devices")["connected"] and e.connected())
 
+    def reconnect():
+        """How long the phone needs once the server is back. Every case is measured before one fails the test."""
+        def stop(name):
+            _, p = child = next(c for c in e.children if c[0] == name)
+            p.terminate()
+            p.wait(20)
+            e.children.remove(child)
+
+        def nap(seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                time.sleep(min(1, max(0, end - time.monotonic())))
+
+        def back(limit=400):
+            t = time.monotonic()
+            until("link back", limit, lambda: e.ctl("devices")["connected"])
+            return time.monotonic() - t
+
+        def fresh():
+            """A new app process: each case starts with the whole allowance (Retry.kt)."""
+            pid = e.shell(f"pidof {PKG}")
+            e.shell(f"kill -9 {pid}")
+            until("new process", 180, lambda: (p := e.shell(f"pidof {PKG}", check=False)) and p != pid)
+            until("connected", 60, lambda: "state: connected" in e.shell(f"dumpsys activity service {SERVICE}"))
+            # Longer than Android's limit for a service that keeps dying
+            nap(65)
+
+        def held():
+            return any("WAKE_LOCK" in x and "pebble-link:reconnect" in x for x in e.shell("dumpsys power").splitlines())
+
+        kept = []
+
+        def restart(down):
+            stop("linkd")
+            if down > 60:
+                nap(60)
+                kept.append(held())
+            nap(down - 60 if down > 60 else down)
+            e.linkd_start()
+            return back()
+
+        def reboot_server():
+            """nginx too, and no answer at all from the host for most of it."""
+            rule = f"OUTPUT -d 10.0.2.2 -p tcp --dport {TLS_PORT} -j DROP"
+            stop("linkd")
+            stop("nginx")
+            e.shell(f"iptables -I {rule}")
+            nap(110)
+            e.linkd_start()
+            e.nginx_start()
+            e.shell(f"iptables -D {rule}")
+            return back()
+
+        def asleep():
+            """Doze's rules for apps. The emulator's CPU never sleeps: that the app keeps it awake shows in `kept`."""
+            e.shell("dumpsys battery unplug; input keyevent KEYCODE_SLEEP; dumpsys deviceidle enable; dumpsys deviceidle force-idle deep")
+            assert e.shell("dumpsys deviceidle get deep") == "IDLE"
+            try:
+                return restart(160)
+            finally:
+                e.shell("dumpsys deviceidle unforce; dumpsys battery reset; input keyevent KEYCODE_WAKEUP")
+
+        # 160 s: the deploy of 2026-12-28. After 120 s a doubling delay looks good, its next attempt is due then.
+        cases = [("restart, 1.5 s", lambda: restart(1.5), 3), ("away for 160 s", lambda: restart(160), 3),
+                 ("host rebooted", reboot_server, 2), ("160 s in doze", asleep, 1)]
+        times = {}
+        for name, case, runs in cases:
+            for _ in range(runs):
+                fresh()
+                times.setdefault(name, []).append(round(case(), 1))
+                print(f"     {name}: {times[name][-1]} s", flush=True)
+
+        slow = {k: v for k, v in times.items() if max(v) > 8}
+        assert not slow, f"too slow: {slow}; all: {times}"
+        assert all(kept), f"the phone could sleep in an outage's first minutes: {kept}"
+
+        # A long outage: the attempts become rare and nothing keeps the phone awake.
+        fresh()
+        log = e.dir / "nginx.log"
+        attempts = lambda: log.read_text(errors="replace").count("while connecting to upstream")
+        stop("linkd")
+        nap(360)
+        before, locks = attempts(), 0
+        for _ in range(20):
+            nap(30)
+            locks += held()
+        late = attempts() - before
+        e.shell("svc wifi disable; svc data disable")
+        until("phone offline", 30, lambda: "state: connected" not in e.shell(f"dumpsys activity service {SERVICE}")
+              and not e.shell("ip route get 10.0.2.2 2>/dev/null | grep -v unreachable", check=False))
+        e.linkd_start()
+        # The new network brings one attempt: it must not come before the server listens.
+        until("server up", 30, lambda: e.ctl("devices"))
+        e.shell("svc wifi enable; svc data enable")
+        times["new network after a long outage"] = [round(back(), 1)]
+        print(f"     long outage: {late} attempts in minutes 6 to 16, awake in {locks} of 20 looks, {times}", flush=True)
+        assert late <= 5 and not locks and times["new network after a long outage"][0] <= 15, (late, locks, times)
+        return str(times)
+
     def update():
         before = e.shell(f"pidof {PKG}")
         out = e.ctl("update-app", str(e.dir / "app.apk"))
@@ -853,13 +952,19 @@ def test(e):
         return f"answered in {seconds:.1f} s after {e.a.soak} min of doze, {drops} dropped links"
 
     step("server up, strangers refused before enrolment", lambda: (e.tls(), e.linkd_start(), e.nginx_start(), None)[-1])
-    e.watch_start()
+    if not e.a.reconnect:
+        e.watch_start()
     step("phone boots", e.phone_start)
     # Right after the boot adbd may still drop connections.
     until("adb root", 60, lambda: (e.adb("root"), e.shell("id -u"))[1] == "0")
     step("app installed, permissions by adb", install)
     step("key approved", approve)
     step("strangers refused", strangers)
+    if e.a.reconnect:
+        step("app in background", e.background)
+        step("back after the server was away", reconnect)
+        print(f"{len(results)} steps passed")
+        return
     step("watch connected", pair)
     step("app in background", e.background)
     step("health tracking on, Health Connect on", health)
@@ -920,6 +1025,7 @@ def main():
     p.add_argument("--hrv", action="store_true", help="heart rate variability instead of the later steps; 15 minutes, our firmware")
     p.add_argument("--voice", action="store_true", help="conversations with a fake assistant instead of the later steps")
     p.add_argument("--voice-firmware", action="store_true", help="the same with images that have services/talk (TALK, VOICE_WAVS)")
+    p.add_argument("--reconnect", action="store_true", help="only how fast the phone is back after the server was away; 40 minutes, no watch")
     p.add_argument("--keep", action="store_true", help="leave everything running until killed")
     a = p.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

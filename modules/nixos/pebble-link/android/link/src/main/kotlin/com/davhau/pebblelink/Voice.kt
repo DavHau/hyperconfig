@@ -164,6 +164,7 @@ object Voice {
             busy = { if (it) lock.acquire(20 * 60_000) else if (lock.isHeld) lock.release() },
         )
         talkSink = { message, send ->
+            if (message.firstOrNull() == VoiceRelay.START) Link.wake()
             relay.fromWatch(message) { data ->
                 val n = data.size
                 send(byteArrayOf((n shr 8).toByte(), n.toByte(), (TALK_ENDPOINT shr 8).toByte(), TALK_ENDPOINT.toByte()) + data)

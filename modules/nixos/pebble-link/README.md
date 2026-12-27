@@ -43,6 +43,19 @@ Phone off, no network, Bluetooth off: nothing works until that ends; settings ar
 "Restrict" in the battery settings silences the app until someone opens it. After a reboot it starts by itself, but only
 after the first unlock.
 
+## After a lost connection
+
+A deploy restarts the daemon at its end, a second or two (`stopIfChanged`), and the app tries again after 1 s. When the
+server is away longer (a reboot), the app tries every 3 s (every 9 s while the host does not answer at all) for up to 5
+minutes and keeps the phone awake for that; the 5 minutes are earned again at a quarter of the time connected beyond 20
+s (`Retry.kt`). After that the pauses grow from 30 s to 5 minutes, and nothing keeps the phone awake: asleep, it tries
+only with the watchdog alarm that runs in any case, 6 wake-ups an hour, no more than while connected. Without a network
+(or with only a VPN and nothing under it) it goes to the rare attempts at once. A new network, one that begins to work,
+and a double tap for the voice assistant while the app knows that it is offline bring an attempt at once. A server that
+vanishes without closing its connections (a power cut) is noticed after 9 to 19 minutes of silence.
+
+Test: `e2e/run.py --reconnect` (40 minutes, no watch).
+
 ## The declared watch
 
 `machines/som/pebble-watch.nix` says what is on the watch; `nix build .#pebble-watch` makes the JSON file.
@@ -81,7 +94,7 @@ after the first unlock.
   most 3 attempts a day. It knows no firmware command. A change by hand made after the last look and before the reset is lost.
 - `attention` in the output of `plan` says what needs a look: the automatic restore gave up (then `apply` finishes it), or it
   is unclear whether the watch was reset. In that case `apply` refuses until it is told: `--watch-was-reset yes` or `no`.
-  The timer's unit fails once in both cases and then waits. While a deploy has the daemon stopped, a run is skipped.
+  The timer's unit fails once in both cases and then waits. While the daemon is stopped, a run is skipped.
 - Only one `apply`, `reapply` or `press` runs at a time.
 - An app's own settings are sent, not read: the watch confirms that the app took them. This works for apps that take
   settings as app messages (Clay does). Settings that live only in the app's JavaScript on the phone cannot be set yet.

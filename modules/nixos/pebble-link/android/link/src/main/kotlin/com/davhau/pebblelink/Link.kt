@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -36,6 +37,10 @@ private const val PROTOCOL = 1
 /** Longer than two server pings (240 s): silence beyond it means the socket is dead. */
 private const val SILENCE_LIMIT_MS = 9 * 60_000L
 private const val WATCHDOG_MS = 10 * 60_000L
+private val CARRIERS = listOf(
+    NetworkCapabilities.TRANSPORT_WIFI, NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_ETHERNET,
+    NetworkCapabilities.TRANSPORT_BLUETOOTH, NetworkCapabilities.TRANSPORT_USB,
+)
 
 /**
  * The connection loop. The server pings (an incoming packet wakes a sleeping phone, a timer here
@@ -49,6 +54,9 @@ object Link {
     @Volatile private var lastInbound = 0L
     @Volatile private var socket: WebSocket? = null
     @Volatile private var network: Network? = null
+
+    /** There is a network, and not only a VPN with nothing underneath. */
+    @Volatile private var carried = false
     private val instance = UUID.randomUUID().toString()
     private val startedAt = SystemClock.elapsedRealtime()
     private val poke = Channel<Unit>(Channel.CONFLATED)
@@ -100,66 +108,106 @@ object Link {
     /** The watchdog alarm: also the retry clock while the phone sleeps and coroutine delays stand still. */
     fun onWatchdog() {
         // Before anything else: once the receiver returns, the CPU may sleep in the middle of a reconnect.
-        hold(30_000)
+        // A lock of its own: a message would shorten the other one.
+        alarm.acquire(30_000)
         scheduleWatchdog(app)
         val s = socket
         if (s != null && SystemClock.elapsedRealtime() - lastInbound > SILENCE_LIMIT_MS) {
             Log.i(TAG, "silent link, reconnecting")
             s.cancel()
         }
-        poke.trySend(Unit)
+        wake()
         scope.launch { commands.processHrv() }
     }
 
     private fun watchNetwork() {
         app.getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
+                private var works = false
+
                 override fun onAvailable(n: Network) {
                     if (network != n) socket?.cancel()
                     network = n
+                    carried = true
                     poke.trySend(Unit)
                 }
 
+                // A network that is there but leads nowhere (no signal under a VPN, a login page) begins to work.
+                // Android calls a VPN validated in any case, but lists the transports it has underneath.
+                override fun onCapabilitiesChanged(n: Network, c: NetworkCapabilities) {
+                    carried = !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) || CARRIERS.any(c::hasTransport)
+                    val now = carried && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    if (now && !works) wake()
+                    works = now
+                }
+
                 override fun onLost(n: Network) {
-                    if (network == n) network = null
+                    works = false
+                    if (network == n) {
+                        network = null
+                        carried = false
+                    }
                     socket?.cancel()
                 }
             },
         )
     }
 
+    /** Someone needs the server now: no waiting for the next attempt. */
+    fun wake() {
+        if (state != "connected") poke.trySend(Unit)
+    }
+
     private suspend fun loop() {
-        var backoff = 1_000L
+        val retry = Retry()
+        val awake = wakeLock("reconnect")
         while (true) {
             // One attempt per wake-up is already pending in the channel at most; start clean.
             poke.tryReceive()
-            val opened = session()
-            backoff = when {
-                opened -> 1_000L
-                refused -> if (SystemClock.elapsedRealtime() - startedAt < 15 * 60_000) 15_000L else 300_000L
-                else -> (backoff * 2).coerceAtMost(300_000L)
+            val begin = SystemClock.elapsedRealtime()
+            val end = session {
+                awake.release()
+                // What asked for this attempt must not shorten the first pause after the next loss.
+                poke.tryReceive()
             }
-            withTimeoutOrNull(backoff) { poke.receive() }
+            val now = SystemClock.elapsedRealtime()
+            val pause = when {
+                refused -> Pause(if (now - startedAt < 15 * 60_000) 15_000L else 300_000L, false)
+                end.replaced -> retry.replaced()
+                end.openedAt != null -> retry.lost(now - end.openedAt)
+                else -> retry.failed(now - begin, carried)
+            }
+            if (pause.awake) awake.acquire(pause.ms + Retry.ATTEMPT_MS + 5_000) else awake.release()
+            withTimeoutOrNull(pause.ms) { poke.receive() }
         }
     }
 
-    /** One WebSocket from connect to close; true when the server had accepted it. */
-    private suspend fun session(): Boolean {
+    /** openedAt: when the server accepted it; null: it did not. */
+    private class End(val openedAt: Long?, val replaced: Boolean)
+
+    /** One WebSocket from connect to close. */
+    private suspend fun session(onConnected: () -> Unit): End {
+        val answered = CompletableDeferred<Unit>()
         val closed = CompletableDeferred<Unit>()
-        var opened = false
+        var openedAt: Long? = null
+        var replaced = false
         state = "connecting"
         // A new attempt gets its own time before the watchdog calls it dead.
         lastInbound = SystemClock.elapsedRealtime()
         val request = Request.Builder().url("${server.base}/v1/link").build()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                opened = true
+                // Awake until the hello is out. Before it is sent: its failure may start the next attempt, with a new lock.
+                hold(5_000)
+                onConnected()
                 refused = false
                 lastInbound = SystemClock.elapsedRealtime()
+                openedAt = lastInbound
                 state = "connected"
                 webSocket.send(hello().toString())
                 LinkService.refresh(app)
                 adb.check()
+                answered.complete(Unit)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -169,8 +217,7 @@ object Link {
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                // Another approved phone took over: back off instead of fighting it.
-                if (code == 4001) opened = false
+                if (code == 4001) replaced = true
                 webSocket.close(1000, null)
                 closed.complete(Unit)
             }
@@ -183,19 +230,23 @@ object Link {
                 refused = response?.code == 403
                 state = if (refused) "waiting for approval" else "offline: ${t.message}"
                 closed.complete(Unit)
+                answered.complete(Unit)
             }
         }
-        val s = http.newBuilder().readTimeout(0, TimeUnit.SECONDS).build().newWebSocket(request, listener)
+        val s = http.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build()
+            .newWebSocket(request, listener)
         socket = s
         try {
+            // A server that is just starting may take the connection and say nothing.
+            if (withTimeoutOrNull(Retry.ATTEMPT_MS) { answered.await() } == null) s.cancel()
             closed.await()
         } finally {
             socket = null
             s.cancel()
         }
-        if (opened) state = "disconnected"
+        if (openedAt != null) state = "disconnected"
         LinkService.refresh(app)
-        return opened
+        return End(openedAt, replaced)
     }
 
     private fun hello() = JSONObject()
@@ -291,6 +342,7 @@ object Link {
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "pebble-link:$name").apply { setReferenceCounted(false) }
 
     private val handling by lazy { wakeLock("message") }
+    private val alarm by lazy { wakeLock("watchdog") }
     private fun hold(ms: Long) = handling.acquire(ms)
 
     private fun scheduleWatchdog(ctx: Context) {
