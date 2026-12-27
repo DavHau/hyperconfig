@@ -5,7 +5,9 @@
   than that: nix-direnv devshells not loaded within the window and other
   auto roots (`nix build` result links, ...) registered before it. The
   active generation of every profile stays, plus its two newest other
-  generations as rollback targets, however old.
+  generations as rollback targets, however old. What this keeps longer than
+  it is of use (a second older generation, idle profiles, roots outside
+  gcroots/auto) ends in ../guest-gcroots/sweep.nix.
 
   Replaces nix.gc everywhere. Laptops gate the daily timer behind
   ../chores-on-ac.nix.
@@ -37,6 +39,7 @@
   ~30 s of a copy (3 GiB at ~100 MB/s) instead.
   Containers' links: neither GC starts before they are read, however long
   that takes, unless less than `pressureFloor` is free (./guest-roots.sh).
+  They wait for the limits on those too, for `countTimeout` at most.
 
   nix-test-images-clean (every 10 min, ./test-images.sh) deletes the disk
   images of finished VM tests from an hour on; the GCs take them later.
@@ -65,12 +68,15 @@ let
     pkgs.writeShellApplication {
       name = "with-guest-gcroots";
       runtimeInputs = [
+        pkgs.bash
         pkgs.coreutils
+        pkgs.util-linux
         config.systemd.package
       ];
       text = ''
         # 0: never without the containers' roots (./test-images.sh)
         floor=''${GUEST_ROOTS_FLOOR:-${toString (if cfg.freeBelow == null then gib else cfg.pressureFloor)}}
+        max_count=${toString cfg.countTimeout}
         ${builtins.readFile ./guest-roots.sh}
       '';
     }
@@ -145,6 +151,11 @@ in
       example = "0h";
       description = "pressureKeepRecent while less than pressureFloor is free. Shorter frees a burst that is itself recent; running builds keep their paths through temp roots, but unrooted outputs are lost, a system copied and not yet activated included (that deploy fails).";
     };
+    countTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 10 * 60;
+      description = "Seconds a GC waits at most for the limits on the containers' GC roots (guest-gcroots-account.service); then it runs with the new links kept uncounted.";
+    };
     pressureMinInterval = lib.mkOption {
       type = lib.types.ints.positive;
       default = 30 * 60;
@@ -204,6 +215,8 @@ in
         environment = {
           WITH_GUEST_ROOTS = lib.optionalString guestRoots refreshGuestRoots;
           GUEST_ROOTS_FLOOR = "0";
+          # it holds the GCs' lock, and uncounted links are kept anyway
+          GUEST_ROOTS_COUNT = "0";
           FLOOR = toString (if cfg.freeBelow == null then gib else cfg.pressureFloor);
         };
         serviceConfig = {

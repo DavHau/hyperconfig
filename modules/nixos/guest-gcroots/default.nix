@@ -21,9 +21,11 @@
   take many minutes on a busy disk: guest-gcroots.service only reads links
   and roots every new one at once, whatever its size;
   guest-gcroots-account.service, started after it, counts and lets go of what
-  is over a limit. No GC waits for the second. So a new link can hold more
-  than its container's share until it is counted: for as long as the
-  counting fails, or the guest registers it anew during every count.
+  is over a limit. A GC waits for the second too, but only for
+  `hyper.fastNixGc.countTimeout`, and not on a nearly full disk. So a new link can hold more than its
+  container's share until it is counted: for as long as the counting fails
+  or takes longer, or if someone in the container keeps making links anew,
+  or under other names, while a GC waits (16 * `maxLinks` of them at most).
   guest-gcroots.service may take as long as it gets on, and is stopped once
   it is stuck for `stallTimeout`. Each trigger starts both anew, so a lasting
   failure would never show as failed for long: guest-gcroots-failing@<unit>
@@ -36,7 +38,8 @@
       `nix build -o`) starts anew
     - a pin, a link in any directory called `gcroots` (~/gcroots/<name>),
       for `pinDays`
-    - the active generation of a profile for as long as it is active
+    - the active generation of a profile while the container runs, then
+      `pinDays`
     - per container `maxLinks` links and `maxClosure` bytes, for all of them
       `maxTotalClosure`, counted beyond the running system and what other
       roots of this host hold anyway (`heldRoots`), and with what the GC
@@ -67,9 +70,7 @@
   only root what is in the store already, once counted within its limits.
   One container can register a path that another one has: that keeps the
   other's own link, as one of its newest, within the other's limits, before
-  its older plain links but never before its pins and profiles. (The guest's
-  root could always root without a limit in its own gcroots directory,
-  below; these limits are for what happens by itself.)
+  its older plain links but never before its pins and profiles.
 
   Not covered: links below a symlinked directory (`refused` in the list), in
   a guest's /tmp, /etc, /run or
@@ -84,18 +85,29 @@
 
   A flood of registrations costs the container it comes from: every one is
   read, however many there are, 100000 held in memory at most, and each
-  container has a bounded number of records (8 * `maxLinks`), each with one
+  container has a bounded number of records (8 * `maxLinks`, own ones apart), each with one
   root, or two while its directory may not be mounted. Its own newer links
   push out the older ones. For the others the run only takes longer, unless
   a GC on a nearly full disk does not wait for it (above).
 
+  A container's own gcroots directory (per-container/<name> here) is its
+  root's to write at any moment, so no check of it could hold: neither GC
+  sees it (../fast-nix-gc/guest-roots.sh). Its links to store paths are
+  copied like registered ones (kind `own`): until the sweep removes the link
+  (`directDays`), `pinDays` at most, or as long as a process of the
+  container names the path; `maxLinks` different paths (4 * `maxLinks`
+  links, one for each path before a second one for any), their bytes in the
+  pins' share, those in use first. Links there to anything else hold
+  nothing. The same for a container that is not configured here.
+
+  Every other root of this machine, and when the links in those
+  directories are removed: ./sweep.nix.
+
   Why not something else: symlinks from the guests' paths to their trees
   here would have host root follow whatever a guest puts there, without a
   limit, and two containers' /home/agent collide. Binding each home at the
-  same path on both sides does too. The guests' own gcroots directory
-  (per-container/<name>) belongs to the guest's root, has no limit and no
-  expiry, and no tool writes there. ../infra-space/gcroots.nix stays for the
-  machines' systems (previous one, build closure).
+  same path on both sides does too. ../infra-space/gcroots.nix stays for
+  the machines' systems (previous one, build closure).
 */
 {
   config,
@@ -149,7 +161,10 @@ let
       }
     ]
     # /tmp here is everyone's; /dev and the store hold no links of a guest
-    ++ lib.filter (m: !lib.any (p: lib.hasPrefix p "${m.host}/") [ "/tmp/" "/dev/" "/nix/" ]) (
+    ++ lib.filter (m: !lib.any (p: lib.hasPrefix p "${m.host}/") [ "/tmp/" "/dev/" "/nix/" ]) (bindsOf name c);
+  bindsOf =
+    name: c:
+    (
       lib.concatMap flagBind c.extraFlags
       ++ lib.mapAttrsToList (guest: b: {
         inherit guest;
@@ -161,6 +176,7 @@ let
   configFile = pkgs.writeText "guest-gcroots.json" (
     builtins.toJSON {
       inherit autoDir rootsDir stateDir;
+      ownDir = "/nix/var/nix/gcroots/per-container";
       inherit (cfg) linkDays pinDays heldRoots;
       stallSeconds = cfg.stallTimeout;
       pinShare = cfg.pinShare / 100.0;
@@ -187,12 +203,27 @@ let
       ) config.containers;
     }
   );
+  scripts = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [
+      ./guest-gcroots.py
+      ./sweep.py
+    ];
+  };
   tool = pkgs.writeShellApplication {
     name = "guest-gcroots";
-    runtimeInputs = [ config.nix.package ];
+    runtimeInputs = [
+      config.nix.package
+      pkgs.coreutils
+    ];
     text = ''
       export GUEST_GCROOTS_CONFIG=${configFile}
-      exec ${pkgs.python3}/bin/python3 -I ${./guest-gcroots.py} "$@"
+      export GUEST_GCROOTS_SWEEP=${cfg.sweepConfig}
+      case "''${1:-}" in
+        all | plan | sweep | check) script=sweep.py ;;
+        *) script=guest-gcroots.py ;;
+      esac
+      exec ${pkgs.python3}/bin/python3 -IB ${scripts}/$script "$@"
     '';
   };
   # as root, past the sandbox; a pattern, as one that matches nothing is no error
@@ -235,6 +266,8 @@ let
   };
 in
 {
+  imports = [ ./sweep.nix ];
+
   options.hyper.guestGcroots = {
     enable = lib.mkOption {
       type = lib.types.bool;
@@ -255,7 +288,7 @@ in
     maxLinks = lib.mkOption {
       type = lib.types.ints.positive;
       default = 500;
-      description = "Links kept per container.";
+      description = "Links kept per container; besides, as many different paths that links in its own gcroots name.";
     };
     maxClosure = lib.mkOption {
       type = lib.types.ints.positive;
@@ -312,11 +345,21 @@ in
   };
 
   config = lib.mkMerge [
+  {
+    hyper.guestGcroots = {
+      inherit tool containersDir;
+      # not what everyone shares
+      containerDirs = lib.mapAttrs (
+        name: c:
+        lib.filter (d: !lib.elem d [ "/" "/tmp" "/dev" "/run" "/var" "/home" "/nix" "/nix/store" ]) (
+          lib.unique (map (m: m.host) (mountsOf name c ++ bindsOf name c))
+        )
+      ) config.containers;
+    };
+  }
   # the last container gone: nothing would let go of its roots
   (lib.mkIf (!cfg.enable) { systemd.tmpfiles.rules = [ "R ${rootsDir} - - - -" ]; })
   (lib.mkIf cfg.enable {
-    environment.systemPackages = [ tool ];
-
     systemd.tmpfiles.rules = [
       "d ${rootsDir} 0755 root root -"
       "d ${autoDir} 0755 root root -"
@@ -381,7 +424,7 @@ in
       serviceConfig = sandbox // {
         ExecStart = "${lib.getExe tool} account";
         ExecStartPost = works "guest-gcroots-account";
-        # nothing waits for it
+        # the GCs wait for countTimeout at most (../fast-nix-gc)
         TimeoutStartSec = "2h";
         CapabilityBoundingSet = "";
       };

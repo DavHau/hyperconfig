@@ -86,7 +86,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/hycanvas/default.nix, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/nuvio-addon/default.nix, +5
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix, m/guest-gcroots/default.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/spaces/agave-fleet-sync-metrics.nix, +3
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, +4
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, +10
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, +11
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -271,7 +271,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/default.nix — Exec usage: which installed programs get run, so the config can be slimmed. <- m/dave.nix
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
-- modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix, m/remote-checks/default.nix
+- modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix, m/remote-checks/default.nix
 - modules/nixos/fast-nix-gc/guest-roots.sh — with-guest-gcroots COMMAND... <- m/fast-nix-gc/default.nix, m/guest-gcroots/default.nix
 - modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR FLOOR_KEEP_RECENT (./default.nix… <- m/fast-nix-gc/default.nix
 - modules/nixos/fast-nix-gc/test-images.sh — nix-test-images-clean (./default.nix, every 10 min): <- m/fast-nix-gc/default.nix
@@ -287,8 +287,10 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
 - modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
 - modules/nixos/framework-fan/test.nix — checks.x86_64-linux.framework-fan: <- flake.nix
-- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/fast-nix-gc/default.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
-- modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/test.nix
+- modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/bandwidth-saver/default.nix, m/fast-nix-gc/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/gcroots.nix, m/spaces/pebble-workshop.nix
+- modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix
+- modules/nixos/guest-gcroots/sweep.nix — No GC root of this machine lasts for ever (imported by ./default.nix, on every machine). <- m/guest-gcroots/default.nix, m/infra-space/gcroots.nix
+- modules/nixos/guest-gcroots/sweep.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/sweep.nix
 - modules/nixos/guest-gcroots/test.nix — VM test of ./default.nix (check guest-gcroots): <- flake.nix
 - modules/nixos/ha-climate/default.nix — An aircon control in the desktop's noctalia bar: <- amy
 - modules/nixos/ha-climate/ha_climate.py — - <- m/ha-climate/default.nix

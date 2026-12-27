@@ -33,7 +33,7 @@
   nightly and weekly bumps, which review for hours after building; as plain
   links nine systems don't fit the guest's share). It roots, next to them:
     candidate/<system>  the system; the newest two per machine
-    candidate/closure/  the newest one's build closure (closureMachines)
+    candidate/closure/  the build closure of the one linked last (closureMachines)
   each for `candidateDays` from its last request (tmpfiles, below), or until
   the same system becomes `current`.
   Re-rooting the same system keeps `previous`; a new one moves `current`
@@ -59,8 +59,9 @@
   runtime 4.6 GiB), and a candidate's. A bump that moves the stdenv frees the old
   closure only once the new one is rooted, so ~2x during that build.
 
-  Machines dropped from `gcRoots.machines` keep their directory: remove it
-  by hand (`rm -r /nix/var/nix/gcroots/infra-space/<machine>`).
+  Every link ends 90 days after its last request, and all of them together
+  have a limit (../guest-gcroots/sweep.nix, `hostRoots` below); so do those
+  of a machine dropped from `gcRoots.machines`.
 
   Superseded on som: /nix/var/nix/gcroots/infra-cm-pi and infra-cm-pi-new,
   hand-made roots of cm-pi's build closures (14k links each). Once
@@ -163,9 +164,12 @@ let
       msg="$msg, build closure $(find "$1/closure" -mindepth 1 -maxdepth 1 | wc -l) paths"
     }
 
+    # by name: another request's .new.PID may be renamed while find looks
+    if [ -d "$dir/candidate" ]; then
+      find "$dir/candidate" -mindepth 1 -maxdepth 1 -name "*-nixos-system-*" -xtype l -delete
+    fi
     if [ "''${slot:-}" = candidate ]; then
       # the newest two of those still in the store, and always this one
-      find "$dir/candidate" -mindepth 1 -maxdepth 1 -type l -xtype l -delete
       find "$dir/candidate" -mindepth 1 -maxdepth 1 -name "*-nixos-system-*" -printf '%T@ %p\n' |
         sort -rn | tail -n +3 | cut -d' ' -f2- |
         while IFS= read -r l; do
@@ -178,19 +182,18 @@ let
       exit 0
     fi
     cur=$(readlink "$dir/current" || true)
-    if [ "$cur" != "$out" ]; then
-      if [ -n "$cur" ]; then
-        ln -sfn "$cur" "$dir/.previous.new"
-        mv -T "$dir/.previous.new" "$dir/previous"
-      fi
-      ln -sfn "$out" "$dir/.current.new"
-      mv -T "$dir/.current.new" "$dir/current"
+    if [ -n "$cur" ] && [ "$cur" != "$out" ]; then
+      ln -sfn "$cur" "$dir/.previous.new"
+      mv -T "$dir/.previous.new" "$dir/previous"
     fi
+    # the same one, too: its days start anew
+    ln -sfn "$out" "$dir/.current.new"
+    mv -T "$dir/.current.new" "$dir/current"
     msg="ok $machine: current $out, previous $(readlink "$dir/previous" || echo none)"
     root_closure "$dir"
     # no candidate any more; its closure is the one just made, if it is its
     if [ -L "$candidate" ]; then
-      newest=$(find "$dir/candidate" -mindepth 1 -maxdepth 1 -type l -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
+      newest=$(find "$dir/candidate" -mindepth 1 -maxdepth 1 -name "*-nixos-system-*" -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
       [ "$newest" != "$candidate" ] || rm -rf "$dir/candidate/closure"
       rm -f "$candidate"
     fi
@@ -243,6 +246,17 @@ in
     hyper.guestGcroots.containers.infra-space = {
       maxClosure = 20 * 1024 * 1024 * 1024;
       statusFile = "${socketDir}/links.json";
+    };
+    # som, 2026-12: 110 GiB, two thirds of it cm-pi's build closure, which
+    # is there twice while a new one is a candidate
+    hyper.guestGcroots.hostRoots.infra-space-machines = {
+      paths = [ "infra-space/*" ];
+      last = [
+        "infra-space/*/current"
+        "infra-space/*/previous"
+        "infra-space/*/candidate/*-nixos-system-*"
+      ];
+      maxClosure = 200 * 1024 * 1024 * 1024;
     };
     # what is rooted here costs its share nothing: a bump's result-<m> links
     hyper.guestGcroots.heldRoots = [

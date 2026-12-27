@@ -183,7 +183,7 @@ so you stay free for Dave's next request.
 - GC roots on @MEMBER@: your out-links (`nix build -o`, `nix-store
   --add-root`, profiles, `nix develop --profile`) are honoured by the host
   (`modules/nixos/guest-gcroots`) for 7 days from when they were made, the
-  active generation of a profile for as long as it is active; delete the
+  active generation of a profile while this container runs; delete the
   link to release the path. Not honoured: links below a symlinked directory
   and in `/tmp` or a system directory. Never run `nix-store --query --roots` on the host: it drops
   the containers' registrations as dangling. For longer: `infra-space-gcroot pin <name> <path | link>`

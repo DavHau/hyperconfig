@@ -525,6 +525,13 @@ in
     }) config.services.hyperhermes.sso.oidcClients;
   };
   services.hyperhermes.dashboards.enable = true;
+  # the released APKs' packages below, the newest of each app
+  hyper.guestGcroots.hostRoots.android-apps = {
+    paths = map (a: "android-apps/${a.pname}/*") (
+      lib.filter (a: a ? versionCode) (lib.attrValues config.services.hyperhermes.androidApps.apps)
+    );
+    inUseWhile = "/var/lib/android-apps/index.html";
+  };
   # Dave's builds of the two phone apps (hyperhermes/pkgs/android-apps),
   # signed with the clan's key, public at https://<front door>/apps/.
   services.hyperhermes.androidApps = {

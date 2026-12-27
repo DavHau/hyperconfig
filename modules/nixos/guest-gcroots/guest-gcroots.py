@@ -18,6 +18,7 @@ import fcntl
 import glob
 import hashlib
 import heapq
+import itertools
 import json
 import os
 import re
@@ -34,7 +35,12 @@ import traceback
 STORE_PATH = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[0-9A-Za-z+._?=-]{1,211}")
 GENERATION = re.compile(r"(.+)-[0-9]+-link", re.S)
 DAY = 86400
-ORDER = {"pin": 0, "profile": 1, "link": 2}
+ORDER = {"pin": 0, "profile": 1, "own": 2, "link": 3}
+# The guest's own gcroots directory, which the GCs don't see (../fast-nix-gc): its links to store
+# paths are copied like registered ones, kind "own".
+OWN, OWN_ENTRIES, OWN_DEPTH = "/nix/var/nix/gcroots", 10_000, 20
+# the store path a link there leads into, as the GC reads it
+OWN_TOP = re.compile(STORE_PATH.pattern + r"(?=/|\Z)")
 # what one container may cost per run: database rows read, refused links shown
 MAX_ROWS, SMALL_ROWS = 2_000_000, 30_000  # Budget, about 1 s per million (cold cache, busy disk: a minute)
 MAX_REFUSED = 50
@@ -118,7 +124,9 @@ class Container:
     def __init__(self, name, conf, mounted):
         self.name, self.conf = name, conf
         # longest guest prefix first, as mounts cover each other
-        self.mounts = sorted(conf["mounts"], key=lambda m: -len(m["guest"]))
+        self.own = conf.get("own")
+        mounts = conf["mounts"] + ([{"guest": OWN, "host": self.own}] if self.own else [])
+        self.mounts = sorted(mounts, key=lambda m: -len(m["guest"]))
         self.mounted = mounted  # {host directory: when it was last a mount point}
         self.fds = {}
         self.doubtful = set()  # host directories that say nothing about links that are missing
@@ -132,7 +140,8 @@ class Container:
         return None, None
 
     def open(self, host):
-        """None if the directory is missing. Doubtful if it is empty, or was a mount point within
+        """None if the directory is missing. (The guest's own gcroots is never doubtful: it is this
+        host's.) Doubtful if it is empty, or was a mount point within
         the last week and is none now: a dataset that isn't mounted says nothing about its links."""
         try:
             fd = os.open(host, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -140,7 +149,7 @@ class Container:
             print(f"{self.name}: no directory {host}, its links stay as they are", file=sys.stderr)
             return None
         try:
-            usable = self.usable(host, fd)
+            usable = host == self.own or self.usable(host, fd)
         except BaseException:
             os.close(fd)
             raise
@@ -164,7 +173,11 @@ class Container:
             raise Unavailable("not in this host's configuration")
         host, rel = self.locate(path)
         if host is None:
+            if not self.conf["mounts"]:
+                raise Unavailable("not in this host's configuration")
             return None
+        if host == self.own and not os.path.isdir(host):
+            return None  # removed on this host, with its links
         if host not in self.fds:
             try:
                 self.fds[host] = self.open(host)
@@ -174,12 +187,52 @@ class Container:
                 self.fds[host] = None
         if self.fds[host] is None or (host in self.doubtful and not new):
             raise Unavailable(host)
-        return read_link(self.fds[host], rel)
+        target = read_link(self.fds[host], rel)
+        m = OWN_TOP.match(target) if target and host == self.own else None
+        return m[0] if m else target
 
     def close(self):
         for fd in self.fds.values():
             if fd is not None:
                 os.close(fd)
+
+    def own_links(self, progress):
+        """[(ctime, guest path, store path)] of the links to store paths in the guest's own gcroots; follows nothing."""
+        found, seen = [], 0
+
+        def walk(fd, path, depth):
+            nonlocal seen
+            with os.scandir(fd) as entries:
+                names = [e.name for e in itertools.islice(entries, max(0, OWN_ENTRIES - seen))]
+            seen += len(names)
+            for name in names:
+                progress()
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        if m := OWN_TOP.match(os.readlink(name, dir_fd=fd)):
+                            found.append((st.st_ctime, f"{path}/{name}", m[0]))
+                    elif stat.S_ISDIR(st.st_mode) and depth < OWN_DEPTH:
+                        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                        try:
+                            walk(sub, f"{path}/{name}", depth + 1)
+                        finally:
+                            os.close(sub)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # gone or swapped meanwhile
+                except OSError as e:
+                    if e.errno not in (errno.ELOOP, errno.EINVAL):  # swapped
+                        raise
+
+        try:
+            fd = os.open(self.own, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return []  # never started
+        try:
+            walk(fd, OWN, 0)
+        finally:
+            os.close(fd)
+        return sorted(found, reverse=True)
 
     def is_doubtful(self, path):
         return self.locate(path)[0] in self.doubtful
@@ -187,6 +240,8 @@ class Container:
     def kind(self, path, new=False):
         """pin: in a directory called gcroots; profile: the active generation of one; else link."""
         directory, base = os.path.split(path)
+        if path.startswith(OWN + "/"):
+            return "own"
         if os.path.basename(directory) == "gcroots":
             return "pin"
         m = GENERATION.fullmatch(base)
@@ -304,6 +359,19 @@ def link_name(path):
     return hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
 
 
+def spare_names(n):
+    """Of what the root `n` named before, while a run is not through; one for each of four runs in
+    a row that were stopped."""
+    return [f"{n}-was{i}" for i in range(4)]
+
+
+def rank(r):
+    """What is kept first. By registration too: a running container's profiles all have age 0."""
+    # own links by when they were made alone: one whose record was pruned comes back with age 0
+    age = 0 if r.get("kind") == "own" else r["age"]
+    return ORDER[r.get("kind", "link")], not r.get("used"), age, -r["registered"]
+
+
 class Roots:
     def __init__(self, conf):
         self.conf = conf
@@ -322,6 +390,11 @@ class Roots:
         try:
             with open(self.state_file) as f:
                 self.state = json.load(f)
+            try:
+                for name, links in self.state.pop("own", {}).items():
+                    self.state.setdefault("containers", {}).setdefault(name, {}).update(links)
+            except (AttributeError, TypeError, ValueError):
+                raise ValueError from None
             if not self.sound():
                 raise ValueError
         except FileNotFoundError:
@@ -333,6 +406,9 @@ class Roots:
             self.state = {}
             self.state["lost"] = 0
         self.records = self.state.setdefault("containers", {})
+        self.chosen = {}  # {container: the paths take_up_own() chose}
+        # {container: records of kind own}, which don't count in take_up_in()
+        self.owns = {n: sum(x.get("kind") == "own" for x in r.values()) for n, r in self.records.items()}
         # {container: {name of a root: what it should name, by the records}}; not of a link that could
         # not be read: a root it may have goes like any without a record
         self.known = {n: {link_name(p): x["store"] for p, x in r.items() if x.get("store")}
@@ -355,22 +431,27 @@ class Roots:
                 for r in c.values()) for c in s.get("containers", {}).values())
 
     def save(self):
-        write_file(self.state_file, json.dumps(self.state, indent=1))
+        def part(own):
+            return {n: {p: r for p, r in links.items() if (r.get("kind") == "own") == own}
+                    for n, links in self.state.get("containers", {}).items()}
+
+        write_file(self.state_file, json.dumps({**self.state, "containers": part(False), "own": part(True)}, indent=1))
 
     def conf_of(self, name):
         """A container no longer configured has no mounts: its links stay until they expire."""
-        return self.conf["containers"].get(name) or {**self.conf["default"], "mounts": [], "statusFile": None}
+        c = self.conf["containers"].get(name) or {**self.conf["default"], "mounts": [], "statusFile": None}
+        return {**c, "own": os.path.join(self.conf["ownDir"], name)} if self.conf.get("ownDir") else c
 
     def prune(self, name, keep):
-        """Hold a container to `keep` records, and at once to their roots: however many links it
-        registers, it only pushes out its own."""
+        """Hold a container to `keep` records of registered links, and at once to their roots:
+        however many it registers, it only pushes out its own. (Its own gcroots': take_up_own().)"""
         r = self.records[name]
-        for p in sorted(r, key=lambda p: (ORDER[r[p].get("kind", "link")], r[p]["age"]))[keep:]:
+        for p in sorted((p for p in r if r[p].get("kind") != "own"), key=lambda p: rank(r[p]))[keep:]:
             del r[p]
             self.unroot(name, p)
 
     def unroot(self, name, path):
-        for n in (link_name(path), link_name(path + "\0")):  # the second: take_up_in()
+        for n in (link_name(path), *spare_names(link_name(path)), link_name(path + "\0")):  # the last: take_up_in()
             self.known.get(name, {}).pop(n, None)
             try:
                 os.unlink(os.path.join(self.conf["rootsDir"], name, n))
@@ -436,14 +517,82 @@ class Roots:
         refused = {c.name: sum(1 for x in self.records[c.name].values() if not x.get("store")) for c in containers}
         for t, path in self.registered(progress):
             for c in containers:
-                if c.name in failed:
-                    continue
+                if c.name in failed or c.own and path.startswith(OWN + "/"):
+                    continue  # the latter is take_up_own()'s: with two times, each run would renew it
                 progress()
                 try:
                     self.take_up_in(c, path, t, now, refused)
                 except Exception:
                     traceback.print_exc()
                     failed.add(c.name)
+
+    def own_dirs(self):
+        """The containers with a gcroots directory here, configured or not; only this host makes them."""
+        if not self.conf.get("ownDir"):
+            return []
+        try:
+            with os.scandir(self.conf["ownDir"]) as entries:
+                return [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+        except FileNotFoundError:
+            return []
+
+    def take_up_own(self, c, now, progress):
+        """Choose among the links of the container's own gcroots, all of them at once: 4 * maxLinks,
+        those in use first, then the newest, and one for each path before a second one for any. New
+        roots here, a new name's before one that changes; check() drops the records of the others,
+        settle() their roots after that. So a path that some link names keeps a root throughout."""
+        records, used = self.records[c.name], self.own_used(now).get(c.name, {})
+        links, barred = [], []
+        found = c.own_links(progress)
+        there = {path for _, path, _ in found}
+        for path, r in records.items():  # past OWN_ENTRIES, or away for a moment
+            if r.get("kind") == "own" and path not in there:
+                progress()
+                try:
+                    target = c.read(path)
+                except (Refused, Unavailable):
+                    continue
+                if target and STORE_PATH.fullmatch(target):
+                    found.append((r["registered"], path, target))
+        for t, path, store in found:
+            r = records.get(path)
+            if not r or r["registered"] != t:
+                r = {"registered": t, "age": 0, "store": store}
+            elif r.get("store") != store:
+                r = {**r, "store": store}
+                r.pop("kept", None)
+            r.update(kind="own", used=used.get(path) == store)
+            if r["used"]:
+                r["age"] = 0
+            # a barred one takes no place, but is remembered: else it came back as a new one
+            (barred if self.barred(r) else links).append((path, r))
+        named, first, again = set(), [], []
+        for path, r in sorted(links, key=lambda x: rank(x[1])):
+            (again if r["store"] in named else first).append((path, r))
+            named.add(r["store"])
+        chosen = (first + again)[:4 * c.conf["maxLinks"]]
+        self.chosen[c.name] = {path for path, _ in chosen + barred}
+        wanted = {r["store"] for _, r in chosen}
+        for path in [p for p, r in records.items() if r.get("kind") == "own" and p not in self.chosen[c.name]]:
+            if records[path].get("store") in wanted:  # one for each, until the new link has its root
+                wanted.discard(records[path]["store"])
+            else:
+                del records[path]
+                self.unroot(c.name, path)
+        for path, r in sorted(chosen, key=lambda x: x[0] in records):
+            progress()
+            if records.get(path) is not r:
+                self.root(c.name, link_name(path), r["store"])
+                records[path] = r
+
+    def own_used(self, now):
+        """{container: {link: store path}} in use by the last sweep (./sweep.py), if that is recent."""
+        try:
+            with open(os.path.join(self.conf["stateDir"], "own-used.json")) as f:
+                u = json.load(f)
+            return u["links"] if abs(now - u["at"]) < DAY else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
 
     def take_up_in(self, c, path, t, now, refused):
         records = self.records[c.name]
@@ -497,19 +646,26 @@ class Roots:
             r.update(registered=t, age=0, kind=kind)
             r.pop("kept", None)
             return
-        records[path] = {"registered": t, "age": max(0, now - t), "kind": kind, "store": target}
-        if len(records) > 8 * c.conf["maxLinks"]:
+        # a profile's days start when its container stops, not when it was last switched
+        records[path] = {"registered": t, "age": 0 if kind == "profile" else max(0, now - t), "kind": kind, "store": target}
+        if len(records) - self.owns.get(c.name, 0) > 8 * c.conf["maxLinks"]:
             self.prune(c.name, 4 * c.conf["maxLinks"])
 
     def age(self, c, step):
+        running = os.path.exists(f"/run/systemd/machines/{c.name}")
         for r in self.records[c.name].values():
-            r["age"] += step
+            # an active profile's days start when its container stops
+            r["age"] = 0 if running and r.get("kind") == "profile" else r["age"] + step
 
     def check(self, c, progress=lambda: None):
         """Read the container's links again; drop what is gone or past its days."""
         records = self.records[c.name]
         for path, r in list(records.items()):
             progress()
+            own = r.get("kind") == "own"
+            if own and path not in self.chosen.get(c.name, (path,)):
+                del records[path]
+                continue
             try:
                 new = not r.get("store") and r.get("status") == UNREAD  # as in take_up_in()
                 target = c.read(path, new)
@@ -525,9 +681,14 @@ class Roots:
                     r.pop("kept", None)
                 try:
                     r["kind"] = c.kind(path, new)
+                    if new and r["kind"] == "profile":
+                        r["age"] = 0  # as in take_up_in()
                 except OSError:
                     pass  # as it was; the link itself is known
             except Refused as e:
+                if own:  # swapped since take_up_own(), which doesn't go there
+                    del records[path]
+                    continue
                 r.update(store=None, status=f"refused: {e}")
             except Unavailable:
                 pass  # as it was
@@ -535,13 +696,11 @@ class Roots:
                 print(f"{c.name}: {path!a}: {e.strerror}", file=sys.stderr)
                 c.trouble = True
             days = self.days(r, c.conf)
-            if days and r["age"] > days * DAY:
+            if r["age"] > days * DAY and r.get("kind") != "own":  # barred(): its link is still there
                 del records[path]
         self.prune(c.name, 4 * c.conf["maxLinks"])
 
     def days(self, r, conf):
-        if r.get("kind") == "profile" and conf["mounts"]:
-            return None
         return self.conf["linkDays"] if r.get("kind", "link") == "link" else self.conf["pinDays"]
 
     def barred(self, r):
@@ -550,13 +709,18 @@ class Roots:
             return "forgotten by this host's admin"
         if self.tight and r.get("kind", "link") == "link" and r["age"] > DAY:
             return "not kept: this host is short on disk space"
+        if r.get("kind") == "own" and r["age"] > self.conf["pinDays"] * DAY:
+            return f"not kept: over {self.conf['pinDays']} days old"
         return None
 
     def choose(self, c, store, base):
         """[(path, record, node)] the container may keep by its own limits, and their bytes."""
         records, chosen, have, used, budget = self.records[c.name], [], set(base), 0, Budget()
         pins, pinned, share = 0, 0, self.conf["pinShare"]  # links and bytes of pins and profiles
-        for path in sorted(records, key=lambda p: (ORDER[records[p].get("kind", "link")], records[p]["age"])):
+        # links of its own gcroots, and the paths they name: as many paths again, their bytes are in
+        # the pins' share
+        own, named, over = 0, set(), {}  # over: {(path, plain link): why it was too big}
+        for path in sorted(records, key=lambda p: rank(records[p])):
             r = records[path]
             r["bytes"] = None
             r.pop("kept", None)
@@ -570,10 +734,14 @@ class Roots:
                 continue
             r["kept"] = False  # unless it gets through both loops
             r.setdefault("kind", "link")  # one that could not be read at first (take_up_in())
-            if len(chosen) >= c.conf["maxLinks"]:
+            full = len(named) >= c.conf["maxLinks"] and r["store"] not in named if r["kind"] == "own" \
+                else len(chosen) - own >= c.conf["maxLinks"]
+            if full:
                 r["status"] = f"not kept: more than {c.conf['maxLinks']} links"
-            elif r["kind"] != "link" and pins >= max(1, c.conf["maxLinks"] * share):
+            elif r["kind"] in ("pin", "profile") and pins >= max(1, c.conf["maxLinks"] * share):
                 r["status"] = f"not kept: more than {c.conf['maxLinks'] * share:.0f} pins and profiles"
+            elif (r["store"], r["kind"] == "link") in over:  # not walked again for each of its links
+                r["status"] = over[r["store"], r["kind"] == "link"]
             else:
                 left = c.conf["maxBytes"] - used
                 if r["kind"] != "link":
@@ -585,14 +753,19 @@ class Roots:
                         f"not kept: over this container's {c.conf['maxBytes'] / 2**30:.1f} GiB" if r["kind"] == "link"
                         else f"not kept: over the {c.conf['maxBytes'] * share / 2**30:.1f} GiB for this container's pins and profiles"
                     )
+                    over[r["store"], r["kind"] == "link"] = r["status"]
                     continue
                 except TooManyRows:
                     r["status"] = "not kept: too many paths to count, with this container's other links"
+                    over[r["store"], r["kind"] == "link"] = r["status"]
                     continue
                 used += r["bytes"]
                 if r["kind"] != "link":
-                    pins, pinned = pins + 1, pinned + r["bytes"]
+                    pinned += r["bytes"]
+                    own, pins = own + (r["kind"] == "own"), pins + (r["kind"] != "own")
                 have |= new
+                if r["kind"] == "own":
+                    named.add(r["store"])
                 chosen.append((path, r, node))
         return chosen, used
 
@@ -647,14 +820,16 @@ class Roots:
         self.state["last"] = now
         if "lost" in self.state:
             self.state["lost"] += step
-        for name in self.conf["containers"]:
+        for name in [*self.conf["containers"], *self.own_dirs()]:
             self.records.setdefault(name, {})
         mounted = self.state.setdefault("mounted", {})
         containers = [Container(n, self.conf_of(n), mounted) for n in self.records]
         try:
             for _ in self.each(lambda c: self.age(c, step), containers, failed):
                 pass
-            self.take_up([c for c in containers if c.mounts], now, failed, progress)
+            self.take_up([c for c in containers if c.conf["mounts"]], now, failed, progress)
+            for _ in self.each(lambda c: self.take_up_own(c, now, progress), [c for c in containers if c.own], failed):
+                pass
             # Before anything is let go: account() goes by this if the rest is stopped or fails.
             try:
                 self.save()
@@ -669,7 +844,10 @@ class Roots:
             for c in containers:
                 c.close()
         self.settle(failed)
-        return not failed and not any(c.trouble for c in containers)
+        complete = not failed and not any(c.trouble for c in containers)
+        if complete and self.conf.get("ownDir"):
+            write_file(os.path.join(self.conf["stateDir"], "own-copied"), "")  # ../fast-nix-gc/guest-roots.sh
+        return complete
 
     def count(self, failed):
         """The limits, on self.records alone: a slow walk through nix's database, so no lock."""
@@ -681,8 +859,11 @@ class Roots:
         # rest. Closures anew: a link refused here leaves its share to the next.
         total, pinned, have = 0, 0, set(base)
         for c in sorted(chosen, key=lambda c: chosen[c][1]):
-            budget = Budget()
+            budget, over = Budget(), {}  # as in choose()
             for path, r, node in chosen[c][0]:
+                if (r["store"], r["kind"] == "link") in over:
+                    r["status"] = over[r["store"], r["kind"] == "link"]
+                    continue
                 left = self.conf["maxTotalBytes"] - total
                 if r["kind"] != "link":
                     left = min(left, self.conf["maxTotalBytes"] * self.conf["pinShare"] - pinned)
@@ -690,10 +871,12 @@ class Roots:
                     new, size = store.closure(node, have, left, budget)
                 except TooManyRows:
                     r["status"] = "not kept: too many paths to count, with this container's other links"
+                    over[r["store"], r["kind"] == "link"] = r["status"]
                     continue
                 except TooBig:
                     share, what = (1, "") if r["kind"] == "link" else (self.conf["pinShare"], "' pins and profiles")
                     r["status"] = f"not kept: over the {self.conf['maxTotalBytes'] * share / 2**30:.1f} GiB for all containers{what}"
+                    over[r["store"], r["kind"] == "link"] = r["status"]
                     continue
                 total += size
                 if r["kind"] != "link":
@@ -702,16 +885,27 @@ class Roots:
                 r["kept"] = True
         print(f"{total / 2**30:.1f} GiB beyond the system")
 
-    def adopt(self, counted, before, failed):
+    def adopt(self, counted, before, failed, renewed, last=False):
         """Take over count()'s verdicts, but for links that changed since (`before`: as they were
-        when it began); True if any link still waits for one."""
+        when it began); True if any link still waits for one. `renewed` gets those made anew
+        meanwhile that name what they named. In the last round one that was in there already gets
+        the verdict all the same: else a link renewed during every count never got one."""
+        earlier = set(renewed)
+        renewed.clear()
         waiting = False
         for name, records in self.records.items():
             if name in failed:
                 continue
+            if name not in counted.records:  # new since
+                waiting |= any(r.get("store") and not self.barred(r) for r in records.values())
+                continue
             for path, r in list(records.items()):
                 old = before.get(name, {}).get(path)
-                if old and all(old.get(k) == r.get(k) for k in ("registered", "store", "forgotten")):
+                same = old and all(old.get(k) == r.get(k) for k in ("store", "forgotten"))
+                if same and old.get("registered") != r.get("registered"):
+                    renewed.add((name, path))
+                    same = last and (name, path) in earlier
+                if same:
                     new = counted.records[name].get(path)
                     if new is None:
                         del records[path]  # not in the store
@@ -765,6 +959,14 @@ class Roots:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
             os.symlink(store, tmp)
+            if known and os.path.islink(p):
+                # Another link may name what this one did, and have no root yet: under a spare name
+                # until unlink().
+                spares = spare_names(n)
+                if not any(s in self.known[name] for s in spares):  # the first one of this run
+                    spare = next((s for s in spares if not os.path.lexists(os.path.join(d, s))), spares[-1])
+                    self.known[name][spare] = os.readlink(p)
+                    os.replace(p, os.path.join(d, spare))
             os.replace(tmp, p)
 
     def link(self, keep, read=True):
@@ -792,7 +994,7 @@ class Roots:
                     left += 1
                 elif n in known and not read and os.readlink(p) != known[n]:
                     left += 1
-                elif n in known or (expired and abs(now - os.lstat(p).st_mtime) > days):
+                elif n in known or read and "-was" in n or (expired and abs(now - os.lstat(p).st_mtime) > days):
                     os.unlink(p)
                 else:
                     left += 1
@@ -816,7 +1018,7 @@ class Roots:
             rows.append({
                 "path": path, "store": r.get("store"), "kind": r.get("kind"), "status": r.get("status"),
                 "bytes": r.get("bytes"), "registered": r["registered"],
-                "daysLeft": round(days - r["age"] / DAY, 1) if days else None,
+                "daysLeft": round(days - r["age"] / DAY, 1),
             })
         return rows
 
@@ -852,13 +1054,14 @@ def account(conf):
     """The lock is free while it counts, so that register() never waits for the database. Again if
     links came in meanwhile (one that comes between the last look and this unit's end is counted
     after the next register(), at the latest the daily GC's)."""
-    for _ in range(5):
+    renewed = set()
+    for n in range(5):
         counted, failed = Roots(conf), set()
         counted.lock.close()
         before = copy.deepcopy(counted.records)
         counted.count(failed)
         roots = Roots(conf)
-        waiting = roots.adopt(counted, before, failed)
+        waiting = roots.adopt(counted, before, failed, renewed, last=n == 4)
         roots.settle(failed, read=False)
         roots.lock.close()
         if not waiting:
@@ -882,7 +1085,7 @@ def main():
         roots.lock.close()  # a slow reader must not keep the service waiting
         for name in args or sorted(roots.records):
             for r in roots.view(name):
-                left = f"{r['daysLeft']:.0f} d left" if r["daysLeft"] is not None else "while active"
+                left = f"{r['daysLeft']:.0f} d left"
                 # !a: a guest's file name must not reach the terminal raw
                 print(f"{name}\t{r['kind']}\t{r['status']}\t{left}\t{(r['bytes'] or 0) / 2**20:.0f} MiB\t{r['path']!a} -> {r['store']}")
     elif cmd == "forget" and len(args) == 2:

@@ -276,10 +276,18 @@ in
     };
   };
 
+  imports = [ ../guest-gcroots ];
+
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
         environment.systemPackages = [ cli ];
+        # yggdrasil's config while saving (./apply.sh)
+        hyper.guestGcroots.hostRoots.bandwidth-saver = {
+          paths = [ "bandwidth-saver-yggdrasil" ];
+          days = 7;
+          inUseWhile = "/run/bandwidth-saver/yggdrasil";
+        };
 
         systemd.services.bandwidth-saver = {
           description = "Bandwidth-saving mode (stops background traffic until stopped or reboot)";

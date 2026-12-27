@@ -17,6 +17,11 @@
 # a new link and a GC in parallel, reading that hangs or fails, each with
 # enough free space (no GC without the new link's root) and nearly full (the
 # GC runs all the same, after 2 min at most).
+# All other roots (./sweep.nix): old links in a
+# container's own gcroots end, its limit holds, those of a removed container
+# or by nobody end; what runs, the previous system and what a running
+# process names stay; no link leads the sweep out of its directories;
+# what a container has the daemon register counts as its own.
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
@@ -35,6 +40,14 @@ let
       };
     };
   };
+  # a process in a cgroup whose name is no UTF-8, as a guest can make one
+  oddCgroup = pkgs.writeText "odd-cgroup.py" ''
+    import os, subprocess
+    d = b"/sys/fs/cgroup/odd\xff"
+    os.mkdir(d)
+    p = subprocess.Popen(["${busybox}/bin/sleep", "900"], stdin=-3, stdout=-3, stderr=-3)
+    open(d + b"/cgroup.procs", "w").write(str(p.pid))
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "guest-gcroots";
@@ -48,6 +61,8 @@ pkgs.testers.runNixOSTest {
       ];
       virtualisation.memorySize = 3072;
       virtualisation.additionalPaths = [ busybox ];
+      # in the system's closure: the test's GCs take what nothing roots
+      environment.etc."odd-cgroup.py".source = oddCgroup;
       system.stateVersion = "26.05";
       containers.one = lib.recursiveUpdate (container 1342177280) {
         # a home of its own, as the spaces have
@@ -57,6 +72,8 @@ pkgs.testers.runNixOSTest {
         ];
       };
       containers.two = container 1342242816;
+      # as the agent slots are (hyperhermes/modules/slots)
+      systemd.services."container@two".serviceConfig.Slice = lib.mkForce "agent-slots.slice";
       systemd.tmpfiles.rules = [
         "d /var/lib/one-home 0700 1000 100 -"
         "d /run/one-view 0755 root root -"
@@ -69,15 +86,23 @@ pkgs.testers.runNixOSTest {
         tightFree = 0;
         stallTimeout = 20;
         heldRoots = [ "/nix/var/nix/gcroots/held/*" ];
+        # this test's own
+        hostRoots.test.paths = [
+          "test-*"
+          "held/*"
+        ];
         containers.one.statusFile = "/run/one-view/links.json";
       };
       services.fast-nix-gc.keepRecent = lib.mkForce null;
       systemd.timers.fast-nix-gc.enable = false;
+      systemd.timers.nix-test-images-clean.enable = false;
+      systemd.timers.gcroots-sweep.enable = false;
       systemd.timers.fast-nix-gc-pressure.enable = false;
       hyper.fastNixGc = {
         # every run of the free-space GC wants to collect
         freeBelow = 1000 * 1000 * 1000 * 1000 * 1000;
         pressureKeepRecent = "0h";
+        countTimeout = 30;
         # reached by filling the disk
         pressureFloor = 1000 * 1000 * 1000;
         pressureMinInterval = 1;
@@ -127,7 +152,7 @@ pkgs.testers.runNixOSTest {
     def sync():
         # twice, as the GCs do: the first may join a run already going
         host.succeed("systemctl start guest-gcroots.service && systemctl start guest-gcroots.service")
-        # the limits; the GCs don't wait for these
+        # the limits
         host.succeed("systemctl start guest-gcroots-account.service && systemctl start guest-gcroots-account.service")
 
 
@@ -168,7 +193,7 @@ pkgs.testers.runNixOSTest {
     _wrap()
     """ + "\nEOF")
     host.succeed(
-        "s=$(grep -o '/nix/store/[^ ]*guest-gcroots.py' $(readlink -f $(command -v guest-gcroots))); "
+        "s=$(dirname $(grep -o '/nix/store/[^ ]*/[$]script' $(readlink -f $(command -v guest-gcroots))))/guest-gcroots.py; test -f $s; "
         "{ sed '/^if __name__/,$d' $s; cat /run/slow/patch.py; echo 'main()'; } > /run/slow/patched.py; "
         "for u in guest-gcroots guest-gcroots-account; do mkdir -p /run/systemd/system/$u.service.d; "
         "printf '[Service]\nBindReadOnlyPaths=/run/slow/patched.py:%s\n' $s > /run/systemd/system/$u.service.d/slow.conf; done; "
@@ -401,7 +426,7 @@ pkgs.testers.runNixOSTest {
         )
         user("one", "rm late")
 
-    with subtest("the limits take for ever: a GC neither waits for them nor loses a new link"):
+    with subtest("the limits take for ever: a GC doesn't wait as long, nor lose a new link"):
         slow("closure")
         new = build("one", "slowcount", "-o slowcount")
         loose = build("one", "slowloose")
@@ -512,8 +537,8 @@ pkgs.testers.runNixOSTest {
     with subtest("an active profile outlives a read error; refused big links don't cost the small ones"):
         import textwrap
         host.succeed("cat > /tmp/unit.py <<'EOF'\n" + textwrap.dedent("""
-            import importlib.util, sqlite3
-            s = importlib.util.spec_from_file_location("g", "${./guest-gcroots.py}")
+            import importlib.util, sqlite3, sys
+            s = importlib.util.spec_from_file_location("g", sys.argv[1])
             g = importlib.util.module_from_spec(s)
             s.loader.exec_module(g)
             g.MAX_ROWS, g.SMALL_ROWS = 20_000, 300  # 1/100 of the real ones
@@ -532,9 +557,12 @@ pkgs.testers.runNixOSTest {
                 store.db.executemany("insert into ValidPaths values (?, ?, 1)", [(i, f"/p{i}") for i in ids])
                 store.db.executemany("insert into Refs values (?, ?)", [(ids[0], i) for i in ids[1:]])
             roots = g.Roots.__new__(g.Roots)
-            roots.conf = {"pinShare": 0.75}
+            roots.conf, roots.state = {"pinShare": 0.75}, {}
             roots.records = {"c": {f"/l{i}": {"store": f"/p{t}", "kind": "link", "age": i, "registered": 1}
                                    for i, t in enumerate(tops)}}
+            # of profiles with the same age the one registered last is kept first
+            two = {n: {"kind": "profile", "age": 0, "registered": n} for n in (1, 2)}
+            assert sorted(two, key=lambda n: g.rank(two[n])) == [2, 1]
             c = g.Container("c", {"mounts": [], "maxBytes": 500, "maxLinks": 200}, {})
             spent, charge = [], g.Budget.charge
             g.Budget.charge = lambda self, rows, kept: (spent.append(rows), charge(self, rows, kept))
@@ -771,7 +799,401 @@ pkgs.testers.runNixOSTest {
             except SystemExit:
                 pass
             g.Roots.check = check
-            assert g.account(conf) and rooted() == [3, 6], rooted()
+            # (5 until the next register(): another link may name it)
+            assert g.account(conf) and {3, 6} <= set(rooted()) <= {3, 5, 6}, rooted()
+            # The containers' own gcroots: links to store paths are copied, also of a container that
+            # isn't configured; the limit holds; one in use doesn't age, the others end.
+            for d in ("own/c/sub", "own/gone", "own-auto", "own-roots", "own-state"):
+                os.makedirs(f"{top}/{d}")
+            mine = {**conf, "ownDir": f"{top}/own", "autoDir": f"{top}/own-auto",
+                    "rootsDir": f"{top}/own-roots", "stateDir": f"{top}/own-state"}
+            # into a store path, as the GC reads it; an old one's days start now
+            for p, target in (("c/a", P(1)), ("c/sub/b", P(2) + "/bin/x"), ("c/hop", "/etc/x"), ("gone/x", P(3) + "/")):
+                os.symlink(target, f"{top}/own/{p}")
+                time.sleep(0.02)
+            def copied(name):
+                d = f"{top}/own-roots/{name}"
+                return sorted(int(os.readlink(f"{d}/{n}")[11:43]) for n in os.listdir(d)) if os.path.isdir(d) else []
+            assert g.register(mine) and copied("c") == [1, 2] and copied("gone") == [3], (copied("c"), copied("gone"))
+            assert os.path.exists(f"{top}/own-state/own-copied")
+            assert g.account(mine) and copied("c") == [2] and copied("gone") == [3], (copied("c"), copied("gone"))
+            # made anew, also by another name: over the limit until it is counted, not after
+            for name in ("a", "a2"):
+                p = f"{top}/own/c/{name}"
+                if os.path.lexists(p):
+                    os.unlink(p)
+                os.symlink(P(1), p)
+                time.sleep(0.02)
+            assert g.register(mine) and set(copied("c")) == {1, 2}, copied("c")
+            # the next one goes by the newest, as ever
+            assert g.account(mine) and set(copied("c")) == {1}, copied("c")
+            for name in ("a", "a2"):
+                os.unlink(f"{top}/own/c/{name}")
+            assert g.register(mine) and g.account(mine) and copied("c") == [2], copied("c")
+            # made anew during every count, naming the same: the last round's verdict holds
+            count, rounds = g.Roots.count, []
+            def renews(self, failed):
+                count(self, failed)
+                rounds.append(1)
+                for name, i in (("r1", 5), ("r2", 6)):
+                    p = f"{top}/own/c/{name}"
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                    os.symlink(P(i), p)
+                    time.sleep(0.02)
+                assert g.register(mine)
+            g.Roots.count = renews
+            assert g.account(mine) and len(rounds) == 5 and copied("c") == [6], (rounds, copied("c"))
+            g.Roots.count = count
+            # made anew once, in the last round, which others' new links brought about: that holds
+            assert g.account(mine) and copied("c") == [6], copied("c")
+            rounds = []
+            def renews_once(self, failed):
+                count(self, failed)
+                rounds.append(1)
+                os.symlink(P(3), f"{top}/own/gone/k{len(rounds)}")
+                if len(rounds) == 5:
+                    os.unlink(f"{top}/own/c/r1")
+                    os.symlink(P(5), f"{top}/own/c/r1")
+                time.sleep(0.02)
+                assert g.register(mine)
+            g.Roots.count = renews_once
+            assert g.account(mine) and len(rounds) == 5 and copied("c") == [5, 6], (rounds, copied("c"))
+            g.Roots.count = count
+            assert g.account(mine) and copied("c") == [5], copied("c")
+            for i in range(1, 6):
+                os.unlink(f"{top}/own/gone/k{i}")
+            for name in ("r1", "r2"):
+                os.unlink(f"{top}/own/c/{name}")
+            assert g.register(mine) and g.account(mine) and copied("c") == [2], copied("c")
+            # a container whose directory appears while account() counts
+            count = g.Roots.count
+            def appears(self, failed):
+                count(self, failed)
+                if not os.path.isdir(f"{top}/own/during"):
+                    os.mkdir(f"{top}/own/during")
+                    os.symlink(P(4), f"{top}/own/during/x")
+                    assert g.register(mine)
+            g.Roots.count = appears
+            assert g.account(mine) and copied("during") == [4], copied("during")
+            g.Roots.count = count
+            # older code finds nothing in the state that it doesn't know
+            with open(f"{top}/own-state/state.json") as h:
+                s = g.json.load(h)
+            assert not any(s["containers"].values()) and s["own"]["c"], s
+            # days start when a link is first seen here, however old it is
+            real_time = time.time
+            late = {**mine, "rootsDir": f"{top}/late-roots", "stateDir": f"{top}/late-state"}
+            for d in ("late-roots", "late-state"):
+                os.mkdir(f"{top}/{d}")
+            time.time = lambda: real_time() + 100 * g.DAY
+            assert g.register(late) and len(os.listdir(f"{top}/late-roots/c")) == 1
+            time.time = real_time
+            with open(f"{top}/own-state/own-used.json", "w") as h:
+                g.json.dump({"at": time.time(), "links": {"c": {"/nix/var/nix/gcroots/sub/b": P(2)}}}, h)
+            with open(f"{top}/own-state/state.json") as h:
+                s = g.json.load(h)
+            for records in s["own"].values():
+                for r in records.values():
+                    r["age"] = 91 * g.DAY
+            with open(f"{top}/own-state/state.json", "w") as h:
+                g.json.dump(s, h)
+            for _ in range(3):  # and it doesn't come back
+                assert g.register(mine) and copied("c") == [2] and copied("gone") == [], (copied("c"), copied("gone"))
+            os.unlink(f"{top}/own/c/sub/b")
+            assert g.register(mine) and 2 not in copied("c"), copied("c")
+
+            # own links count by the paths they name: jobs that each link all they use name few
+            for d in ("jobs/c", "jobs-roots", "jobs-state"):
+                os.makedirs(f"{top}/{d}")
+            jobs = {**mine, "ownDir": f"{top}/jobs", "rootsDir": f"{top}/jobs-roots", "stateDir": f"{top}/jobs-state",
+                    "containers": {"c": {**conf["containers"]["c"], "maxBytes": 1000}}}
+            def jobs_kept():
+                d = f"{top}/jobs-roots/c"
+                return {int(os.readlink(f"{d}/{n}")[11:43]) for n in os.listdir(d)}
+            for i in (1, 2, 3, 2, 3, 2, 3, 2):
+                os.symlink(P(i), f"{top}/jobs/c/j{len(os.listdir(f'{top}/jobs/c'))}")
+                time.sleep(0.02)
+            assert g.register(jobs) and g.account(jobs) and jobs_kept() == {1, 2, 3}, jobs_kept()
+            for i in (4, 5, 6):
+                os.symlink(P(i), f"{top}/jobs/c/k{i}")
+                time.sleep(0.02)
+            assert g.register(jobs) and g.account(jobs) and jobs_kept() == {2, 3, 4, 5, 6}, jobs_kept()
+
+            # more links than records are kept (4 * maxLinks): duplicates go first, not the only link to
+            # a path, nor a registered one
+            for d in ("dup/c", "dup-auto", "dup-roots", "dup-state"):
+                os.makedirs(f"{top}/{d}")
+            dup = {**jobs, "ownDir": f"{top}/dup", "autoDir": f"{top}/dup-auto", "rootsDir": f"{top}/dup-roots",
+                   "stateDir": f"{top}/dup-state"}
+            def dup_kept():
+                d = f"{top}/dup-roots/c"
+                return {int(os.readlink(f"{d}/{n}")[11:43]) for n in os.listdir(d)}
+            os.symlink(P(3), f"{top}/dup/c/only")
+            os.symlink(P(7), f"{top}/c/out")
+            os.symlink("/out", f"{top}/dup-auto/out")
+            time.sleep(0.02)
+            for i in range(50):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/d{i}")
+            for _ in range(2):
+                assert g.register(dup) and dup_kept() == {1, 2, 3, 7}, dup_kept()
+                assert g.account(dup) and dup_kept() == {1, 2, 3, 7}, dup_kept()
+            assert len(os.listdir(f"{top}/dup-roots/c")) <= 21  # 4 * maxLinks own ones, and the registered
+            # nor do they add up from run to run
+            for i in range(30):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/f{i}")
+            assert g.register(dup) and dup_kept() == {1, 2, 3, 7}, dup_kept()
+            assert len(os.listdir(f"{top}/dup-roots/c")) <= 21, os.listdir(f"{top}/dup-roots/c")
+            os.unlink(f"{top}/c/out")
+            # one in use counts as such already when it is the one too many
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            os.symlink(P(3), f"{top}/dup/c/busy")
+            time.sleep(0.02)
+            for i in range(40):
+                os.symlink(P(100 + i), f"{top}/dup/c/n{i}")
+            with open(f"{top}/dup-state/own-used.json", "w") as h:
+                g.json.dump({"at": time.time(), "links": {"c": {"/nix/var/nix/gcroots/busy": P(3)}}}, h)
+            def dup_anew():
+                os.unlink(f"{top}/dup-state/state.json")
+                for n in os.listdir(f"{top}/dup-roots/c"):
+                    os.unlink(f"{top}/dup-roots/c/{n}")
+            dup_anew()
+            assert g.register(dup) and 3 in dup_kept(), dup_kept()
+            # links to more paths than can be kept don't push out a registered one
+            os.symlink(P(7), f"{top}/c/out")
+            for _ in range(2):
+                assert g.register(dup) and 7 in dup_kept(), dup_kept()
+            os.unlink(f"{top}/c/out")
+            # nor does a link that is gone stand for one that is still there
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            os.unlink(f"{top}/dup-state/own-used.json")
+            dup_anew()
+            os.symlink(P(4), f"{top}/dup/c/stays")
+            time.sleep(0.02)
+            for i in range(60):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/d{i}")
+            time.sleep(0.02)
+            os.symlink(P(4), f"{top}/dup/c/job")
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+            os.unlink(f"{top}/dup/c/job")
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+
+            # a path past maxLinks others goes before duplicates do: those others may all be refused
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(4), f"{top}/dup/c/good")
+            time.sleep(0.02)
+            for i in range(20):
+                os.symlink(P(3), f"{top}/dup/c/d{i}")
+            time.sleep(0.02)
+            for i in range(4):
+                os.symlink(P(100 + i), f"{top}/dup/c/none{i}")
+            for _ in range(2):
+                assert g.register(dup) and g.account(dup) and dup_kept() == {3, 4}, dup_kept()
+            # a link made anew under another name: its path has a root all the time
+            os.rename(f"{top}/dup/c/good", f"{top}/dup/c/moved")
+            root_one = g.Roots.root
+            def always(self, *a, **k):
+                assert 4 in dup_kept(), "no root meanwhile"
+                root_one(self, *a, **k)
+                assert 4 in dup_kept(), "no root meanwhile"
+            g.Roots.root = always
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+            g.Roots.root = root_one
+
+            # the same with more new links than there is room for in one run
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(4), f"{top}/dup/c/good")
+            time.sleep(0.02)
+            assert g.register(dup)
+            os.rename(f"{top}/dup/c/good", f"{top}/dup/c/moved")
+            time.sleep(0.02)
+            for i in range(60):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/d{i}")
+            g.Roots.root = always
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+            g.Roots.root = root_one
+
+            # links below what is a symlink now leave no record: those never ended, and took the others' places
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(7), f"{top}/c/out")
+            os.mkdir(f"{top}/dup/c/run")
+            for i in range(20):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/run/l{i}")
+            time.sleep(0.02)
+            assert g.register(dup) and 7 in dup_kept(), dup_kept()
+            os.rename(f"{top}/dup/c/run", f"{top}/dup/c/old")
+            os.symlink("old", f"{top}/dup/c/run")
+            def below_link(fd, rel):
+                if rel.startswith("run/"):
+                    raise g.Refused("below a symlink or another mount")
+                return read_link(fd, rel)
+            read_link, g.read_link = g.read_link, below_link
+            for _ in range(2):
+                assert g.register(dup) and g.account(dup) and dup_kept() == {1, 2, 7}, dup_kept()
+            g.read_link = read_link
+            os.unlink(f"{top}/c/out")
+            os.unlink(f"{top}/dup/c/run")
+            __import__('shutil').rmtree(f"{top}/dup/c/old")
+
+            # nor does a link that names nothing in the store now
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(4), f"{top}/dup/c/stays")
+            time.sleep(0.02)
+            for i in range(60):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/d{i}")
+            time.sleep(0.02)
+            os.symlink(P(4), f"{top}/dup/c/job")
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+            os.unlink(f"{top}/dup/c/job")
+            os.symlink("/tmp/x", f"{top}/dup/c/job")
+            assert g.register(dup) and 4 in dup_kept(), dup_kept()
+
+            # what is gone goes first: it takes no place from a registered link
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(7), f"{top}/c/out")
+            for i in range(19):
+                os.symlink(P(1 + i % 2), f"{top}/dup/c/d{i}")
+            time.sleep(0.02)
+            assert g.register(dup) and 7 in dup_kept(), dup_kept()
+            for i in range(19):
+                os.unlink(f"{top}/dup/c/d{i}")
+            for i in range(30):
+                os.symlink(P(3 + i % 2), f"{top}/dup/c/e{i}")
+            assert g.register(dup) and dup_kept() == {3, 4, 7}, dup_kept()
+            os.unlink(f"{top}/c/out")
+
+            # two links that take each other's place under a new name, and a path too big to count is asked once
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            dup_anew()
+            os.symlink(P(4), f"{top}/dup/c/a")
+            assert g.register(dup)
+            time.sleep(0.02)
+            os.symlink(P(4), f"{top}/dup/c/b")
+            time.sleep(0.02)
+            os.unlink(f"{top}/dup/c/a")
+            os.symlink(P(5), f"{top}/dup/c/a")
+            g.Roots.root = always
+            assert g.register(dup) and dup_kept() == {4, 5}, dup_kept()
+            g.Roots.root = root_one
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            for i in range(10):
+                os.symlink(P(3), f"{top}/dup/c/d{i}")
+            closure = g.Store.closure
+            for passed in (0, 10):  # refused in choose(), in count()
+                calls = []
+                def rows(self, node, *a):
+                    if len(a) < 3:  # base()'s
+                        return closure(self, node, *a)
+                    calls.append(1)
+                    if len(calls) > passed:
+                        raise g.TooManyRows
+                    return closure(self, node, *a)
+                g.Store.closure = rows
+                assert g.register(dup) and g.account(dup) and len(calls) == passed + 1, calls
+            g.Store.closure = closure
+
+            # previous takes over what current named, which names something new: both known, the path has a root all the time
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            for old, new in ((1, 4), (4, 5)):
+                for n, i in (("previous", old), ("current", new)):
+                    if os.path.lexists(f"{top}/dup/c/{n}"):
+                        os.unlink(f"{top}/dup/c/{n}")
+                    os.symlink(P(i), f"{top}/dup/c/{n}")
+                    time.sleep(0.02)
+                if old == 4:
+                    g.Roots.root = always
+                assert g.register(dup) and {old, new} <= dup_kept(), dup_kept()
+                g.Roots.root = root_one
+            # one that is recorded stays when the reading ends before it (OWN_ENTRIES), or misses it
+            own_links = g.Container.own_links
+            g.Container.own_links = lambda self, progress: []
+            assert g.register(dup) and {4, 5} <= dup_kept(), dup_kept()
+            g.Container.own_links = own_links
+            # runs that are stopped before check() don't add up
+            check = g.Roots.check
+            g.Roots.check = stop
+            for turn in range(6):
+                for n in os.listdir(f"{top}/dup/c"):
+                    os.unlink(f"{top}/dup/c/{n}")
+                for i in range(25):
+                    os.symlink(P(1 + i % 7), f"{top}/dup/c/t{turn}-{i}")
+                try:
+                    g.register(dup)
+                    raise AssertionError
+                except SystemExit:
+                    pass
+                assert len(os.listdir(f"{top}/dup-roots/c")) <= 60, turn
+            g.Roots.check = check
+            assert g.register(dup) and len(os.listdir(f"{top}/dup-roots/c")) <= 20
+            # several stopped runs, each with a new target: what `previous` names keeps its root
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            os.symlink(P(1), f"{top}/dup/c/previous")
+            time.sleep(0.02)
+            os.symlink(P(2), f"{top}/dup/c/current")
+            assert g.register(dup) and dup_kept() == {1, 2}, dup_kept()
+            def full(self, name, n, store, *a, **k):
+                if store == P(2):
+                    raise SystemExit
+                return root_one(self, name, n, store, *a, **k)
+            g.Roots.root = full
+            for i in (2, 3, 4):
+                if i == 2:
+                    os.unlink(f"{top}/dup/c/previous")
+                    os.symlink(P(2), f"{top}/dup/c/previous")
+                    time.sleep(0.02)
+                os.unlink(f"{top}/dup/c/current")
+                os.symlink(P(i + 1), f"{top}/dup/c/current")
+                try:
+                    g.register(dup)
+                    raise AssertionError
+                except SystemExit:
+                    pass
+                assert {2, i + 1} <= dup_kept(), (i, dup_kept())
+            g.Roots.root = root_one
+            assert g.register(dup) and dup_kept() == {2, 5}, dup_kept()
+            # links past their days take no place from the others
+            for n in os.listdir(f"{top}/dup/c"):
+                os.unlink(f"{top}/dup/c/{n}")
+            os.symlink(P(4), f"{top}/dup/c/good")
+            time.sleep(0.02)
+            for i in range(20):
+                os.symlink(P(100 + i), f"{top}/dup/c/old{i}")
+            assert g.register(dup)
+            with open(f"{top}/dup-state/state.json") as h:
+                aged = g.json.load(h)
+            for p, r in aged["own"]["c"].items():
+                if "/old" in p:
+                    r["age"] = 100 * 86400
+            with open(f"{top}/dup-state/state.json", "w") as h:
+                g.json.dump(aged, h)
+            assert g.register(dup) and dup_kept() == {4}, dup_kept()
+            # one that is swapped for something unreadable after take_up_own() leaves no record
+            def refuses(fd, rel):
+                if rel == "good":
+                    raise g.Refused("swapped")
+                return read_link(fd, rel)
+            read_link, g.read_link = g.read_link, refuses
+            assert g.register(dup)
+            g.read_link = read_link
+            with open(f"{top}/dup-state/state.json") as h:
+                assert "/nix/var/nix/gcroots/good" not in g.json.load(h)["own"]["c"]
+
             # a container's link can't make the run fail through a path with ..
             make("..-1-link", 7)
             read = g.read_link
@@ -887,8 +1309,8 @@ pkgs.testers.runNixOSTest {
             g.read_link = failing("half", "half-1-link")
             assert not g.register(conf)
             g.read_link = failing("half")
-            g.register(conf)
-            assert 7 in rooted(), rooted()
+            # no failure: the link itself is known and rooted, only its kind isn't
+            assert g.register(conf) and 7 in rooted(), rooted()
             assert g.account(conf) and len(set(rooted())) <= 2, rooted()
             g.read_link = read
             for p in ("c/half", "c/half-1-link", "auto/half-1-link"):
@@ -908,7 +1330,7 @@ pkgs.testers.runNixOSTest {
             except OSError:
                 pass
             g.write_file = write_file
-            assert g.account(conf) and 6 in rooted() and 5 not in rooted(), rooted()
+            assert g.account(conf) and 6 in rooted(), rooted()  # (5 until the next good run)
             os.unlink(f"{top}/c/unread")
             os.unlink(f"{top}/auto/unread")
             assert g.register(conf) and not {5, 6} & set(rooted()), rooted()
@@ -975,7 +1397,10 @@ pkgs.testers.runNixOSTest {
             assert g.link_name("/gcroots/pin") in names and g.link_name("/prof-1-link") in names, names
             assert g.link_name("/away") not in names, names
         """) + "\nEOF")
-        host.succeed("PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 /tmp/unit.py")
+        host.succeed(
+            "s=$(dirname $(grep -o '/nix/store/[^ ]*/[$]script' $(readlink -f $(command -v guest-gcroots))))/guest-gcroots.py; "
+            "PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 /tmp/unit.py $s"
+        )
 
     with subtest("one container's flood of registrations leaves the other's links alone"):
         user("two", f"mkdir flood && cd flood && for i in $(seq 200); do ln -s {repl} l$i; done")
@@ -1007,6 +1432,781 @@ pkgs.testers.runNixOSTest {
         root("one", f"test ! -e {ROOTS}")
         assert host.succeed(f"stat -c '%U %a' {ROOTS} {ROOTS}/two").split() == ["root", "755"] * 2
         host.succeed("test $(stat -c %a /var/lib/guest-gcroots) = 700")
+
+    SWEEP = "/var/lib/guest-gcroots/sweep.json"
+    G = "/nix/var/nix/gcroots"
+    P = "/nix/var/nix/profiles"
+
+    def sweep():
+        host.succeed("systemctl start gcroots-sweep.service")
+
+    def older(days, *paths):
+        """As if that many days of sweeps had passed for these."""
+        s = json.loads(host.succeed(f"cat {SWEEP}"))
+        s["watched"] += days * 86400
+        for p in paths:
+            if p in s["ages"]:
+                s["ages"][p]["age"] += days * 86400
+            if p in s["blocked"]:
+                s["blocked"][p][1] += days * 86400
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {SWEEP}")
+
+    def sweep_with(*lines):
+        """A sweep with the installed code, after these lines have changed its module `m`."""
+        tool = "$(readlink -f $(command -v guest-gcroots))"
+        conf = host.succeed(f"grep -o 'GUEST_GCROOTS_SWEEP=.*' {tool} | cut -d= -f2").strip()
+        code = host.succeed(f"grep -o '/nix/store/[^ ]*/[$]script' {tool}").strip().removesuffix("/$script")
+        script = "\n".join([
+            "import importlib.util, sys",
+            f"s = importlib.util.spec_from_file_location('sweep', '{code}/sweep.py'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
+            *lines,
+            "sys.argv = ['x', 'sweep']; m.main()",
+        ])
+        host.succeed(f"printf '%s\\n' {shlex.quote(script)} > /tmp/sweep-with.py; "
+                     f"GUEST_GCROOTS_SWEEP={conf} ${pkgs.python3}/bin/python3 -B /tmp/sweep-with.py >&2")
+
+    def there(*paths):
+        return [host.execute(f"test -L {p}")[0] == 0 for p in paths]
+
+    with subtest("sweep: old links in a container's own gcroots end, what runs stays"):
+        # as the spaces have it: a mount of its own
+        # before its start: over a running one's it would hide the guest's own, idmapped one
+        host.succeed(f"systemctl stop container@two; mount --bind {G}/per-container/two {G}/per-container/two; systemctl start container@two")
+        host.wait_until_succeeds("nixos-container run two -- systemctl is-active multi-user.target", timeout=120)
+        old, busy, deep = (build("two", n) for n in ("d-old", "d-busy", "d-deep"))
+        root("two", f"mkdir -p {G}/jobs/a/b; ln -s {old} {G}/old; ln -s {busy} {G}/busy; ln -s {deep} {G}/jobs/a/b/deep")
+        # an mtime of the future or the past changes nothing
+        root("two", f"touch -h -d '+900 days' {G}/old")
+        root("two", f"systemd-run --unit=named {BB}/bin/sh -c 'while :; do {BB}/bin/sleep 1; done' {busy}")
+        c = f"{G}/per-container/two"
+        gc()
+        sweep()
+        assert there(f"{c}/old", f"{c}/busy", f"{c}/jobs/a/b/deep") == [True] * 3
+        older(31, f"{c}/old", f"{c}/busy", f"{c}/jobs/a/b/deep")
+        # built after the first GC, which would have taken it
+        new = build("two", "d-new")
+        root("two", f"ln -s {new} {G}/new")
+        # made anew: its days start anew
+        root("two", f"ln -sfn {deep} {G}/jobs/a/b/deep")
+        print(host.succeed("guest-gcroots plan; guest-gcroots all"))
+        assert there(f"{c}/old") == [True], "plan removed something"
+        sweep()
+        assert there(f"{c}/old", f"{c}/busy", f"{c}/jobs/a/b/deep", f"{c}/new") == [False, True, True, True]
+        gc()
+        assert not valid(old) and valid(busy) and valid(new) and valid(deep)
+        # its process gone, it ends too
+        root("two", "systemctl stop named")
+        sweep()
+        older(31, f"{c}/busy")
+        sweep()
+        assert there(f"{c}/busy") == [False]
+        # what the machine and the containers run
+        for link in ("/run/current-system", "/run/booted-system"):
+            assert valid(host.succeed(f"readlink -f {link}").strip())
+        assert there(f"{G}/current-system", f"{G}/booted-system") == [True, True]
+        for x in ("one", "two"):
+            root(x, "readlink -e /run/current-system/sw/bin/bash")
+        root("two", f"rm -r {G}/jobs {G}/new")
+
+    with subtest("sweep: a container's limit takes its own oldest, nobody else's"):
+        mine = build("one", "n-mine")
+        root("one", f"ln -s {mine} {G}/mine")
+        big = []
+        for i in range(4):
+            big.append(build("two", f"n-big{i}", mib=15))
+            root("two", f"ln -s {big[-1]} {G}/b{i}; sleep 1.1")
+        sweep()
+        # 40 MiB: the two newest
+        assert there(*[f"{c}/b{i}" for i in range(4)]) == [False, False, True, True], host.succeed("guest-gcroots all")
+        assert there(f"{G}/per-container/one/mine") == [True]
+        root("two", f"rm {G}/b*")
+        root("one", f"rm {G}/mine")
+
+    with subtest("sweep: a root of nobody is reported and ends"):
+        sweep()
+        host.succeed("guest-gcroots check")
+        lost = build("two", "o-lost")
+        host.succeed(f"mkdir -p {G}/per-container/gone {G}/oldjob; ln -s {lost} {G}/per-container/gone/x; ln -s {lost} {G}/oldjob/x")
+        out = host.fail("guest-gcroots check")
+        assert "no owner" in out and "oldjob" in out and "gone" in out, out
+        sweep()
+        assert "gcroots_ownerless 2" in host.succeed("cat /run/gcroots-sweep/gcroots.prom")
+        older(29, f"{G}/per-container/gone/x", f"{G}/oldjob/x")
+        sweep()
+        assert there(f"{G}/per-container/gone/x", f"{G}/oldjob/x") == [True, True]
+        older(2, f"{G}/per-container/gone/x", f"{G}/oldjob/x")
+        sweep()
+        assert there(f"{G}/per-container/gone/x", f"{G}/oldjob/x") == [False, False]
+        host.succeed("guest-gcroots check")
+        gc()
+        assert not valid(lost)
+
+    with subtest("sweep: profiles; the previous system stays, an idle user's and a guest's end"):
+        gens = [build("two", f"p-sys{i}") for i in range(3)]
+        for i, p in enumerate(gens):
+            host.succeed(f"ln -s {p} {P}/system-{100 + i}-link")
+        # 101 was active before 102: the one to roll back to
+        host.succeed(f"cp -P {P}/system /tmp/system.link 2>/dev/null || true; ln -sfn system-101-link {P}/system")
+        sweep()
+        host.succeed(f"ln -sfn system-102-link {P}/system")
+        prof = build("two", "p-prof")
+        root("two", f"ln -s {prof} {P}/tool-1-link; ln -s tool-1-link {P}/tool")
+        host.succeed(f"mkdir -p {P}/per-user/leftuser; ln -s {prof} {P}/per-user/leftuser/profile-1-link; ln -s profile-1-link {P}/per-user/leftuser/profile")
+        guest_profile = f"{P}/per-container/two/tool-1-link"
+        left = f"{P}/per-user/leftuser/profile-1-link"
+        sweep()
+        sys_links = [f"{P}/system-{100 + i}-link" for i in range(3)]
+        # 100 was never active while swept, so its days ran
+        older(200, *sys_links, left, guest_profile)
+        sweep()
+        assert there(*sys_links) == [False, True, True], host.succeed("guest-gcroots all")
+        assert there(left, f"{P}/per-user/leftuser/profile") == [False, False]
+        # in use while its container runs
+        assert there(guest_profile) == [True]
+        host.succeed(f"rm {P}/system-10?-link {P}/system; [ ! -L /tmp/system.link ] || cp -P /tmp/system.link {P}/system")
+        root("two", f"rm {P}/tool {P}/tool-1-link")
+
+    with subtest("sweep: no link leads it out of its directories"):
+        host.succeed(f"mkdir -p /etc/away && ln -s {repl} /etc/away/x && ln -s {repl} {G}/test-away")
+        root("two", f"ln -s /etc/away {G}/dir; ln -s /etc/away/x {G}/hop; ln -s {G}/per-container/one {G}/neighbour; mkfifo {G}/fifo; "
+                    f"touch {G}/$(basename {repl})")
+        sweep()
+        s = json.loads(host.succeed(f"cat {SWEEP}"))["ages"]
+        # a second hop and a file named like a path hold nothing in there (only links into the store are copied)
+        name = repl.split("/")[-1]
+        assert not any("/hop" in p or name in p or "/dir/" in p or "/neighbour/" in p for p in s if p.startswith(c)), s
+        assert there("/etc/away/x", f"{c}/dir") == [True, True]
+        root("two", f"rm {G}/hop {G}/{name}")
+        # a directory swapped for a link to the host's while it runs
+        root("two", f"rm -r {G}/dir {G}/neighbour {G}/fifo; mkdir {G}/d; ln -s {repl} {G}/d/x; ln -s /etc/away {G}/e")
+        sweep()
+        older(31, f"{c}/d/x")
+        root("two", f"systemd-run --unit=swap2 bash -c 'cd {G}; while :; do mv -T d d1; mv -T e d; mv -T d e; mv -T d1 d; done'")
+        for _ in range(15):
+            sweep()
+            assert there("/etc/away/x") == [True]
+        root("two", f"systemctl stop swap2; rm -rf {G}/d {G}/d1 {G}/e")
+        host.succeed(f"rm -r /etc/away {G}/test-away")
+        # its root works against the limit: links that change all the time,
+        # a profile that names something else, a flood, any depth
+        fat = [build("two", f"f{i}", mib=30) for i in range(2)]
+        root("two", f"ln -s {fat[0]} {G}/f0; ln -s {fat[1]} {G}/f1; ln -s {fat[0]} {P}/t-1-link; ln -s x/t-1-link {P}/t; ln -s {fat[1]} {P}/u-1-link; ln -s x/u-1-link {P}/u")
+        root("two", f"systemd-run --unit=touch bash -c 'while :; do touch -h {G}/f0 {G}/f1; done'")
+        sweep()
+        assert there(f"{c}/f0", f"{c}/f1").count(True) == 1, host.succeed("guest-gcroots all")
+        older(100, f"{P}/per-container/two/t-1-link", f"{P}/per-container/two/u-1-link")
+        sweep()
+        assert there(f"{P}/per-container/two/t-1-link", f"{P}/per-container/two/u-1-link") == [False, False]
+        root("two", f"systemctl stop touch; rm -f {G}/f0 {G}/f1 {P}/t {P}/u")
+        d = "/".join(["d"] * 30)
+        root("two", f"mkdir -p {G}/{d}; ln -s {repl} {G}/{d}/x")
+        sweep()
+        host.fail(f"test -e {c}/{d}/x")
+        root("two", f"rm -rf {G}/d; mkdir {G}/many; cd {G}/many; for i in $(seq 10100); do echo l$i; done | xargs -n 500 bash -c 'for i; do ln -s {repl} $i; done' _")
+        other = build("one", "z-other")
+        root("one", f"ln -s {other} {G}/other")
+        sweep()
+        host.fail(f"test -e {c}/many")
+        assert there(f"{G}/per-container/one/other") == [True]
+        root("one", f"rm {G}/other")
+        # a process in a cgroup of any name stops nothing
+        host.succeed("${pkgs.python3}/bin/python3 /etc/odd-cgroup.py")
+        sweep()
+        # a damaged state ends nothing
+        root("two", f"ln -s {repl} {G}/keep")
+        sweep()
+        host.succeed(f"echo '{{' > {SWEEP}")
+        sweep()
+        assert there(f"{c}/keep") == [True]
+        root("two", f"rm {G}/keep")
+        host.succeed(f"umount {G}/per-container/two")
+
+    with subtest("sweep: links registered with the daemon count for the container whose they are"):
+        # one's home and two's tree are directories here, so their paths name links that exist
+        auto = f"{G}/auto"
+        paths = [build("two", f"r{i}", mib=30) for i in range(2)]
+        mine = build("one", "r-mine", mib=30)
+        root("two", f"ln -s {paths[0]} /home/alice/r0; ln -s {paths[1]} /home/alice/r1")
+        root("one", f"ln -s {mine} /home/alice/r-mine")
+        # same uid on this host (1000), two owners
+        host.succeed(f"ln -s {HOME['one']}/r-mine {auto}/m; ln -s {HOME['two']}/r0 {auto}/r0; sleep 1.1; ln -s {HOME['two']}/r1 {auto}/r1")
+        sweep()
+        # the damaged state above began a first day anew, on which nothing goes for its size
+        assert there(f"{auto}/m", f"{auto}/r0", f"{auto}/r1") == [True, True, True], host.succeed("guest-gcroots all")
+        older(2)
+        sweep()
+        assert there(f"{auto}/m", f"{auto}/r0", f"{auto}/r1") == [True, False, True], host.succeed("guest-gcroots all")
+        # an active profile in its tree ends as well; a path itself is nobody's
+        prof = build("two", "r-prof")
+        root("two", f"ln -s {prof} /home/alice/q-1-link; ln -s q-1-link /home/alice/q")
+        host.succeed(f"ln -s {HOME['two']}/q-1-link {auto}/q; ln -s {prof} {auto}/s")
+        sweep()
+        assert "registered with the daemon by nobody known" in host.succeed("guest-gcroots all")
+        older(31, f"{auto}/q")
+        sweep()
+        assert there(f"{auto}/q", f"{auto}/m") == [False, True]
+        host.succeed(f"rm -f {auto}/m {auto}/r1 {auto}/s")
+        root("two", "rm /home/alice/r0 /home/alice/r1 /home/alice/q /home/alice/q-1-link")
+        root("one", "rm /home/alice/r-mine")
+
+    with subtest("sweep: what keeps a removal from happening does so for a day, or not at all"):
+        mount = f"mount --bind {G}/per-container/two {G}/per-container/two"
+        # the profile as the container sees it, and one with a dead lock
+        gens = [build("two", f"v{i}") for i in range(4)]
+        root("two", f"ln -s {gens[0]} {P}/abs-1-link; ln -s {P}/abs-1-link {P}/abs")
+        host.succeed(f"mkdir -p {P}/per-user/root; for i in 1 2; do ln -s {gens[1]} {P}/per-user/root/dead-$i-link; done; "
+                     f"ln -s dead-2-link {P}/per-user/root/dead; echo d > {P}/per-user/root/dead.lock; "
+                     f"for i in 1 2; do ln -s {gens[2]} {P}/per-user/root/kept-$i-link; done; ln -s kept-2-link {P}/per-user/root/kept")
+        host.succeed(f"systemd-run --unit=kept-lock ${pkgs.util-linux}/bin/flock -x {P}/per-user/root/kept.lock ${pkgs.coreutils}/bin/sleep 900")
+        guest_abs = f"{P}/per-container/two/abs-1-link"
+        dead, kept = f"{P}/per-user/root/dead-1-link", f"{P}/per-user/root/kept-1-link"
+        host.succeed(f"systemctl stop container@two; {mount}")
+        sweep()
+        older(100, guest_abs, dead, kept)
+        sweep()
+        assert there(guest_abs, dead, kept) == [False, False, True], host.succeed("guest-gcroots all")
+        # reported, and after a day of runs it goes
+        assert "gcroots_problems 0" not in host.succeed("cat /run/gcroots-sweep/gcroots.prom")
+        s = json.loads(host.succeed(f"cat {SWEEP}"))
+        assert s["stuck"] == {kept: 1}, s["stuck"]
+        s["stuck"][kept] = 24
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {SWEEP}")
+        sweep()
+        assert there(kept) == [False]
+        host.succeed(f"systemctl stop kept-lock; rm -rf {P}/per-user/root/dead* {P}/per-user/root/kept*; umount {G}/per-container/two; systemctl start container@two")
+        host.wait_until_succeeds("nixos-container run two -- systemctl is-active multi-user.target", timeout=120)
+
+    with subtest("sweep: a devshell's last use is its owner's word on its own links only, and not of the future"):
+        shell = build("two", "w-shell")
+        root("two", f"mkdir -p /home/alice/p/.direnv; ln -s {shell} /home/alice/p/.direnv/sh; touch -d 2100-01-01 /home/alice/p/.direnv/x.rc; "
+                    "ln -s /var/lib/one-home /home/alice/p/.direnv/j")
+        root("one", f"ln -s {shell} /home/alice/w-one")
+        d = f"{HOME['two']}/p/.direnv"
+        host.succeed(f"ln -s {d}/sh {G}/auto/w1; ln -s {d}/j/w-one {G}/auto/w2")
+        out = host.succeed("guest-gcroots all")
+        line = [x for x in out.splitlines() if "/.direnv/j/" in x]
+        assert len(line) == 1 and line[0].startswith("NOBODY"), out
+        # registered 0 days ago, whatever its .rc says
+        line = [x for x in out.splitlines() if "/.direnv/sh" in x]
+        assert len(line) == 1 and "container two" in line[0] and "\t7 d left" in line[0], out
+        host.succeed(f"rm {G}/auto/w1 {G}/auto/w2")
+        # a time to come, seen before it came, never counts; a load beside it does
+        root("two", "cd /home/alice/p/.direnv; rm x.rc; touch -d '-30 days' a.rc b.rc; touch -a -d '+1 hour' a.rc")
+        w3 = f"ln -sfn {d}/sh {G}/auto/w3"
+        host.succeed(w3)
+        sweep()
+        assert there(f"{G}/auto/w3") == [False]
+        ahead = json.loads(host.succeed(f"cat {SWEEP}"))["ahead"]
+        assert list(ahead) == ["container two"] and len(ahead["container two"]) == 1, ahead
+        s = json.loads(host.succeed(f"cat {SWEEP}"))
+        # as if its time had come
+        root("two", "touch -a -d '-1 hour' /home/alice/p/.direnv/a.rc")
+        atime = int(host.succeed(f"${pkgs.python3}/bin/python3 -c 'import os; print(os.stat(\"{d}/a.rc\").st_atime_ns)'"))
+        s["ahead"] = {"container two": {k: atime for k in ahead["container two"]}}
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {SWEEP}")
+        host.succeed(w3)
+        sweep()
+        assert there(f"{G}/auto/w3") == [False], "a time laid ahead counted"
+        assert json.loads(host.succeed(f"cat {SWEEP}"))["ahead"] == s["ahead"]
+        root("two", "touch -a /home/alice/p/.direnv/b.rc")
+        host.succeed(w3)
+        sweep()
+        assert there(f"{G}/auto/w3") == [True], host.succeed("guest-gcroots all")
+        host.succeed(f"rm {G}/auto/w3")
+        root("two", "rm -r /home/alice/p")
+        root("one", "rm /home/alice/w-one")
+
+    with subtest("sweep: links in a removal's way, a profile that is a root itself, a devshell elsewhere"):
+        pu = f"{P}/per-user/root"
+        gens = [build("two", f"x{i}") for i in range(3)]
+        # a lock that is no file
+        host.succeed(f"mkdir -p {pu}; for i in 1 2; do ln -s {gens[0]} {pu}/odd-$i-link; done; ln -s odd-2-link {pu}/odd; ln -s nowhere {pu}/odd.lock")
+        # the profile of a running container names a path itself, not its generation
+        root("two", f"ln -s {gens[1]} {P}/own; ln -s {gens[2]} {P}/own-1-link")
+        own = f"{P}/per-container/two/own"
+        # .direnv is a link: still known as a devshell
+        host.succeed(f"mkdir -p /root/p /root/cache; ln -s /root/cache /root/p/.direnv; ln -s {gens[2]} /root/cache/sh; touch /root/cache/x.rc; "
+                     f"ln -s /root/p/.direnv/sh {G}/auto/x-shell")
+        sweep()
+        out = host.succeed("guest-gcroots all")
+        assert any(f"'{own}' -> {gens[1]}" in x for x in out.splitlines()), out
+        assert any("/root/p/.direnv/sh" in x and "devshell" in x for x in out.splitlines()), out
+        odd = f"{pu}/odd-1-link"
+        older(100, odd)
+        s = json.loads(host.succeed(f"cat {SWEEP}"))
+        s["stuck"][odd] = 24
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {SWEEP}")
+        sweep()
+        assert there(odd, own, f"{G}/auto/x-shell") == [False, True, True], host.succeed("guest-gcroots all")
+        host.succeed(f"rm -rf {pu}/odd* /root/p /root/cache {G}/auto/x-shell")
+        root("two", f"rm {P}/own {P}/own-1-link")
+
+    with subtest("sweep: a profile that names another one's generation neither keeps it nor takes that one's link"):
+        pu = f"{P}/per-user/root"
+        gens = [build("two", f"y{i}") for i in range(4)]
+        host.succeed(f"mkdir -p {pu}; ln -s {gens[0]} {P}/tool-3-link; ln -s {gens[1]} {P}/tool-5-link; ln -s tool-5-link {P}/tool; "
+                     f"ln -s {gens[2]} {pu}/tool-9-link; ln -s {P}/tool-3-link {pu}/tool")
+        # in a running container: old systems named by profiles of that name elsewhere
+        root("two", f"mkdir -p {P}/x/sub; ln -s {gens[3]} {P}/x/system-9-link; ln -s sub/y-1-link {P}/x/system; ln -s {gens[2]} {P}/x/sub/y-1-link")
+        sweep()
+        old = f"{P}/per-container/two/x/sub/y-1-link"
+        older(12, f"{P}/tool-3-link", old)
+        sweep()
+        assert there(f"{P}/tool-3-link", f"{P}/tool", f"{P}/tool-5-link", old) == [False, True, True, False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm -f {P}/tool {P}/tool-?-link {pu}/tool {pu}/tool-9-link")
+        root("two", f"rm -r {P}/x")
+
+    with subtest("sweep: a profile of another name beside a generation doesn't keep it"):
+        gens = [build("two", f"z{i}") for i in range(3)]
+        root("two", f"ln -s {gens[0]} {P}/app-1-link; ln -s {gens[1]} {P}/app-2-link; ln -s app-2-link {P}/app; "
+                    f"ln -s {gens[2]} {P}/other-9-link; ln -s app-1-link {P}/other; ln -s {gens[2]} {P}/app-1-link-3-link")
+        c1, c2 = (f"{P}/per-container/two/app-{i}-link" for i in (1, 2))
+        sweep()
+        older(12, c1, c2)
+        sweep()
+        assert there(c1, c2, f"{P}/per-container/two/app") == [False, True, True], host.succeed("guest-gcroots all")
+        root("two", f"rm -f {P}/app* {P}/other*")
+
+    with subtest("sweep: a link that only looks active when it is to go ends after a day of runs"):
+        gens = [build("two", f"look{i}") for i in range(2)]
+        root("two", f"ln -s {gens[0]} {G}/a-1-link; ln -s none/../a-1-link {G}/a; "
+                    f"ln -s {gens[1]} {P}/b-1-link-2-link; ln -s {P}/b-1-link-2-link {P}/b-1-link")
+        looks = [f"{G}/per-container/two/a-1-link", f"{P}/per-container/two/b-1-link-2-link"]
+        sweep()
+        older(100, *looks)
+        sweep()
+        assert there(*looks) == [True, True], host.succeed("guest-gcroots all")
+        out = host.fail("guest-gcroots check 2>&1")
+        assert "a-1-link" in out and "still there" in out, out
+        s = json.loads(host.succeed(f"cat {SWEEP}"))
+        s["stuck"] = {p: 24 for p in s["stuck"]}
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {SWEEP}")
+        sweep()
+        assert there(*looks) == [False, False], host.succeed("guest-gcroots all")
+        root("two", f"rm -f {G}/a {P}/b-1-link")
+
+    with subtest("sweep: a host user's profiles; his own stays, one in a home nobody uses ends"):
+        # root's here, as the host has no other user
+        gens = [build("two", f"home{i}") for i in range(2)]
+        for home, p in (("/root", gens[0]), ("/root/box", gens[1])):
+            d = f"{home}/.local/state/nix/profiles"
+            host.succeed(f"mkdir -p {d}; ln -s {p} {d}/profile-7-link; ln -s profile-7-link {d}/profile; ln -s {d}/profile-7-link {G}/auto/{'own' if home == '/root' else 'box'}")
+        own, box = f"{G}/auto/own", f"{G}/auto/box"
+        sweep()
+        # used today: stays however old
+        older(100, own, box)
+        sweep()
+        assert there(own, box) == [True, True], host.succeed("guest-gcroots all")
+        # nothing changed in that home for long
+        sweep_with("m.lives = lambda home: False")
+        older(100, own, box)
+        sweep_with("m.lives = lambda home: False")
+        assert there(own, box) == [True, False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm -rf {own} /root/box /root/.local/state/nix/profiles/profile*")
+
+    with subtest("sweep: with too many registered links the oldest are read, the rest stays and has its turn"):
+        links = [f"{G}/auto/turn{i}" for i in range(3)]
+        for i, link in enumerate(links):
+            p = build("two", f"turn{i}")
+            root("two", f"ln -s {p} /home/alice/turn{i}-1-link; ln -s turn{i}-1-link /home/alice/turn{i}")
+            host.succeed(f"ln -s {HOME['two']}/turn{i}-1-link {link}; sleep 1.1")
+        # up to the first of the three
+        limit = f"m.MAX_AUTO = {int(host.succeed(f'find {G}/auto -type l | wc -l')) - 2}"
+        sweep_with(limit)
+        assert "gcroots_problems 0" not in host.succeed("cat /run/gcroots-sweep/gcroots.prom")
+        # what a run doesn't reach keeps its days
+        sweep()
+        older(20, links[2])
+        older(31, links[0])
+        sweep_with(limit)
+        assert there(*links) == [False, True, True], host.succeed("guest-gcroots all")
+        assert json.loads(host.succeed(f"cat {SWEEP}"))["ages"][links[2]]["age"] > 19 * 86400
+        sweep_with(limit)
+        older(31, links[1])
+        sweep_with(limit)
+        assert there(*links) == [False, False, True], host.succeed("guest-gcroots all")
+        host.succeed(f"rm {links[2]}")
+        root("two", "rm /home/alice/turn*")
+
+    with subtest("sweep: registered links that never end by themselves don't hide those after them, nor cost the owner his"):
+        p, small = build("two", "behind"), build("two", "front")
+        home, d = HOME["two"], f"{HOME['two']}/front/.direnv"
+        # a loaded devshell whose .direnv is a link: by its owner's name, by its real one and by names through
+        # /proc; links to nothing in the store; all older than the profile behind
+        root("two", f"mkdir -p /home/alice/front /home/alice/data; ln -sr /home/alice/data /home/alice/front/.direnv; ln -s {small} /home/alice/data/sh; touch /home/alice/data/x.rc; "
+                    f"ln -s /etc/passwd /home/alice/no-1-link; ln -s no-1-link /home/alice/no; "
+                    f"ln -s {p} /home/alice/behind-1-link; ln -s behind-1-link /home/alice/behind")
+        host.succeed(f"ln -s {home}/data/sh {G}/auto/front-real")
+        for i in range(1, 5):
+            host.succeed(f"ln -s {'/proc/self/root' * i}{d}/sh {G}/auto/front{i}; ln -s {'/proc/self/root' * i}{home}/no-1-link {G}/auto/no{i}")
+        host.succeed(f"ln -s {d}/sh {G}/auto/front-own; sleep 1.1; ln -s {home}/behind-1-link {G}/auto/behind")
+        fronts = [f"{G}/auto/front{x}" for x in ("-own", "-real", 1, 2, 3, 4)]
+        n = int(host.succeed(f"find {G}/auto -type l | wc -l"))
+        clock = lambda days: [
+            "import os, time", "real = time.time",
+            f"class Clock: monotonic = staticmethod(time.monotonic); time = staticmethod(lambda: real() + {days} * 86400)",
+            "m.time = Clock", f"os.utime('{home}/data/x.rc', (Clock.time() - 60, real()))",
+        ]
+        sweep()
+        # not too many: every name of the loaded shell stays, those of nothing go
+        sweep_with(*clock(8))
+        assert there(*fronts) == [True] * 6, host.succeed(f"ls -l {G}/auto")
+        assert there(*[f"{G}/auto/no{i}" for i in range(1, 5)]) == [False] * 4, host.succeed(f"ls -l {G}/auto")
+        # too many: the owner's own name is the one that stays, beside the active profile
+        few = ["m.MAX_AUTO = 1000", "m.MAX_OWNED = 2", "auto = m.Machine.auto", "def cut(self): auto(self); self.partly = True; self.crowd()", "m.Machine.auto = cut"]
+        sweep_with(*clock(5), *few)
+        assert there(*fronts) == [True] + [False] * 5, host.succeed(f"ls -l {G}/auto")
+        assert there(f"{G}/auto/behind") == [True]
+        host.succeed(f"rm -f {G}/auto/front* {G}/auto/behind {SWEEP}")
+        root("two", "rm -r /home/alice/front /home/alice/data /home/alice/no /home/alice/no-1-link /home/alice/behind*")
+
+    with subtest("sweep: roots below a linked .direnv live as long as its shell; a name of a plain file ends"):
+        p, i = build("two", "shell"), build("two", "input")
+        home = HOME["two"]
+        root("two", f"mkdir -p /home/alice/in /home/alice/indata/flake-inputs; ln -sr /home/alice/indata /home/alice/in/.direnv; touch /home/alice/indata/x.rc; "
+                    f"ln -s {p} /home/alice/indata/sh; ln -s {i} /home/alice/indata/flake-inputs/i; "
+                    "touch /home/alice/plain-1-link; ln -s plain-1-link /home/alice/plain")
+        host.succeed(f"ln -s {home}/in/.direnv/sh {G}/auto/in-sh; ln -s {home}/in/.direnv/flake-inputs/i {G}/auto/in-i; ln -s {home}/plain-1-link {G}/auto/plain")
+        for day in (0, 6, 12, 18):
+            sweep_with(
+                "import os, time", "real = time.time",
+                f"class Clock: monotonic = staticmethod(time.monotonic); time = staticmethod(lambda: real() + {day} * 86400)",
+                "m.time = Clock", f"os.utime('{home}/indata/x.rc', (Clock.time() - 60, real()))",
+            )
+        older(7, f"{G}/auto/plain")
+        sweep()
+        assert there(f"{G}/auto/in-sh", f"{G}/auto/in-i", f"{G}/auto/plain") == [True, True, False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm {G}/auto/in-* {SWEEP}")
+        root("two", "rm -r /home/alice/in /home/alice/indata /home/alice/plain*")
+
+    with subtest("sweep: young entries and those that processes use can't crowd out the limits either"):
+        paths = [build("two", f"crowd{i}") for i in range(6)]
+        root("two", "mkdir -p /home/alice/crowd")
+        for i, p in enumerate(paths):
+            root("two", f"ln -s {p} /home/alice/crowd/c{i}; sleep 0.1")
+            host.succeed(f"ln -s {HOME['two']}/crowd/c{i} {G}/auto/crowd{i}")
+        cut = ["auto = m.Machine.auto", "def cut(self): auto(self); self.partly = True; self.crowd()", "m.Machine.auto = cut", "m.MAX_OWNED = 2"]
+        used = ["names = m.Processes.names", f"m.Processes.names = lambda self, store, who: store in {paths[:4]!r} or names(self, store, who)"]
+        sweep()
+        older(2)
+        entries = [f"{G}/auto/crowd{i}" for i in range(6)]
+        sweep_with(*cut, *used)
+        # the two made last, and two more that are in use
+        left = there(*entries)
+        assert left[4:] == [True, True] and left[:4].count(True) == 2, host.succeed(f"ls -l {G}/auto")
+        sweep_with(*cut)
+        assert there(*entries) == [False] * 4 + [True] * 2, host.succeed(f"ls -l {G}/auto")
+        host.succeed(f"rm -f {G}/auto/crowd* {SWEEP}")
+        root("two", "rm -r /home/alice/crowd")
+
+    with subtest("sweep: others' names for a loaded shell, through gcroots too, never cost the owner his; what can't be opened ends"):
+        p, home = build("two", "victim"), HOME["two"]
+        root("two", f"mkdir -p /home/alice/v/.direnv; ln -s {p} /home/alice/v/.direnv/sh; touch /home/alice/v/.direnv/x.rc /home/alice/file; ln -s loop /home/alice/loop")
+        host.succeed(f"ln -s {home}/file/x {G}/auto/bad1; ln -s {home}/loop/x {G}/auto/bad2; ln -s {home}/{'n' * 300}/x {G}/auto/bad3")
+        sweep()
+        older(2)
+        for seconds in (10, -1):
+            host.succeed(f"rm -f {G}/auto/v-own; ln -sfn {home}/v {G}/auto/way")
+            for i in range(4):
+                host.succeed(f"ln -sfn {'/proc/self/root' * i}{G}/auto/way/.direnv/sh {G}/auto/v{i}")
+            host.succeed(f"sleep 1.1; ln -s {home}/v/.direnv/sh {G}/auto/v-own")
+            sweep_with(
+                "import os, time", "real = time.time",
+                "class Clock: monotonic = staticmethod(time.monotonic); time = staticmethod(lambda: real() + 2 * 86400)",
+                "m.time = Clock", f"os.utime('{home}/v/.direnv/x.rc', (Clock.time() - 60, real()))",
+                "auto = m.Machine.auto", "def cut(self): auto(self); self.partly = True; self.crowd()", "m.Machine.auto = cut",
+                "m.MAX_OWNED = 1", f"m.FOREIGN_SECONDS = {seconds}",
+            )
+            assert there(f"{G}/auto/v-own") == [True], host.succeed(f"ls -l {G}/auto")
+            assert there(*[f"{G}/auto/bad{i}" for i in (1, 2, 3)]) == [False] * 3, host.succeed(f"ls -l {G}/auto")
+        host.succeed(f"rm -f {G}/auto/v[0-9]* {G}/auto/v-own {G}/auto/way {SWEEP}")
+        root("two", "rm -r /home/alice/v /home/alice/file /home/alice/loop")
+
+    with subtest("sweep: a profile behind a link in a sticky directory is seen, as the GC sees it"):
+        p, home = build("two", "sticky"), HOME["two"]
+        root("two", f"mkdir -p /home/alice/st /home/alice/stdata; ln -s {p} /home/alice/stdata/q-1-link; ln -s q-1-link /home/alice/stdata/q; "
+                    "ln -sr /home/alice/stdata /home/alice/st/l; chown -h alice /home/alice/st/l; chown root /home/alice/st; chmod 1777 /home/alice/st")
+        # the kernel refuses it as the last part, to root too
+        host.fail(f"ls {home}/st/l/")
+        host.succeed(f"readlink {home}/st/l/q-1-link; ln -s {home}/st/l/q-1-link {G}/auto/sticky")
+        line = [x for x in host.succeed("guest-gcroots all").splitlines() if "/st/l/q-1-link" in x]
+        assert len(line) == 1 and "container two" in line[0], line
+        sweep()
+        older(31, f"{G}/auto/sticky")
+        sweep()
+        assert there(f"{G}/auto/sticky") == [False], host.succeed("guest-gcroots all")
+
+        # a name through such a link is still its owner's own, whatever older names others made
+        root("two", f"mkdir -p /home/alice/stdata/.direnv; ln -s {p} /home/alice/stdata/.direnv/sh; touch /home/alice/stdata/.direnv/x.rc; "
+                    "chown -h alice /home/alice/stdata/.direnv/sh")
+        host.succeed(f"ln -s /proc/self/root{home}/stdata/.direnv/sh {G}/auto/st-other; sleep 1.1; ln -s {home}/st/l/.direnv/sh {G}/auto/st-own")
+        sweep_with("auto = m.Machine.auto", "def cut(self): auto(self); self.partly = True; self.crowd()", "m.Machine.auto = cut", "m.MAX_OWNED = 1")
+        assert there(f"{G}/auto/st-own", f"{G}/auto/st-other") == [True, False], host.succeed(f"ls -l {G}/auto")
+        host.succeed(f"rm {G}/auto/st-own")
+        root("two", "rm -r /home/alice/st /home/alice/stdata")
+
+    with subtest("the GC goes by the copies of the containers' own gcroots, within the limits"):
+        paths = [build("two", f"own{i}", mib=14) for i in range(4)]
+        for i, p in enumerate(paths):
+            root("two", f"ln -s {p} {G}/own{i}; sleep 1.1")
+        lone = build("two", "own-gone")
+        host.succeed(f"mkdir -p {G}/per-container/gone; ln -s {lone} {G}/per-container/gone/x")
+        gc()
+        # 30 MiB for pins; the links themselves are all still there
+        assert there(*[f"{c}/own{i}" for i in range(4)]) == [True] * 4
+        assert [valid(p) for p in paths][:2] == [False, False] and valid(paths[3]), host.succeed("guest-gcroots list")
+        # not configured, and yet not gone at once
+        assert valid(lone)
+        # made anew right before a GC, which waits for the count
+        again = [build("two", f"anew{i}", mib=14) for i in range(4)]
+        for i, p in enumerate(again):
+            root("two", f"ln -sfn {p} {G}/own{i}; sleep 1.1")
+        host.succeed("systemctl start fast-nix-gc.service")
+        assert [valid(p) for p in again][:2] == [False, False] and valid(again[3]), host.succeed("guest-gcroots list")
+        paths = again
+        # made while a GC waits for the count: read once more after it
+        late = build("two", "own-late")
+        slow("closure")
+        host.succeed("systemctl start --no-block fast-nix-gc.service")
+        # the GC's own start of it, so after its first reading
+        host.wait_until_succeeds("pgrep -f '[s]ystemctl start guest-gcroots-account.service'", timeout=60)
+        root("two", f"ln -s {late} {G}/own9")
+        host.wait_until_succeeds("systemctl show -p ActiveState --value fast-nix-gc.service | grep -qx inactive", timeout=200)
+        assert valid(late), host.succeed("guest-gcroots list")
+        slow("closure", False)
+        sync()
+        host.succeed(f"rm -r {G}/per-container/gone")
+        root("two", f"rm {G}/own?")
+        gc()
+        assert not valid(lone) and not valid(paths[3])
+
+    with subtest("sweep: a container's profiles: no way round by a directory's name; its system profile stays"):
+        p, d = build("two", "round"), f"{P}/per-container/two"
+        root("two", f"ln -s {p} /home/alice/round; mkdir -p {P}/gcroots/per-container; "
+                    f"ln -s {HOME['two']}/round {P}/gcroots/per-container/x; ln -s {p} {P}/spell-1-link; "
+                    f"s=spell-1-link; ln -s ./$s {P}/spell; ln -s {d}/spell-1-link {P}/spell2; "
+                    f"test ! -e {P}/system; ln -s /home/alice/round {P}/system")
+        sweep()
+        assert there(f"{d}/gcroots/per-container/x", f"{d}/spell", f"{d}/spell2", f"{d}/system") == [False, True, True, True]
+        assert "system profile that leads out" in host.fail("guest-gcroots check 2>&1")
+        # its days don't run while its container does
+        older(100, f"{d}/system")
+        sweep()
+        s = json.loads(host.succeed(f"cat {SWEEP}"))["ages"]
+        assert there(f"{d}/system") == [True] and s[f"{d}/system"]["age"] < 86400, s.get(f"{d}/system")
+        # it ends once its container is gone
+        gone = f"{P}/per-container/gone"
+        host.succeed(f"mkdir {gone}; ln -s {HOME['two']}/round {gone}/system")
+        sweep()
+        assert there(f"{gone}/system") == [True]
+        older(31, f"{gone}/system")
+        sweep()
+        assert there(f"{gone}/system") == [False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm -r {gone}")
+        root("two", f"rm -r {P}/gcroots {P}/spell* {P}/system /home/alice/round")
+
+    with subtest("sweep: a name that is another one in each process ends at once, and the GC takes its path"):
+        p, plain = build("two", "perproc"), build("two", "perproc-auto")
+        tree = "/var/lib/nixos-containers/two/home/alice"
+        root("two", f"ln -s {p} /home/alice/pp; ln -s {plain} /home/alice/pa; ln -s {tree} {G}/way; "
+                    f"for n in $(seq 3 30); do ln -s /proc/self/fd/$n/way/pp {G}/pp$n; done")
+        host.succeed(f"for n in $(seq 3 30); do ln -s /proc/self/fd/$n/per-container/two/way/pa {G}/auto/pa$n; done")
+        sweep()
+        assert host.succeed(f"find {G}/auto -name 'pa[0-9]*'").strip() == ""
+        # those in its own gcroots are still there and hold nothing
+        gc()
+        assert not valid(p) and not valid(plain)
+        root("two", f"rm {G}/way {G}/pp* /home/alice/pp /home/alice/pa")
+
+    with subtest("sweep: a directory made by hand in gcroots/auto is reported and ends; a link hidden from sweeps ends"):
+        p = build("two", "hidden")
+        host.succeed(f"mkdir {G}/auto/byhand; ln -s {p} {G}/auto/byhand/x; ln -s {HOME['two']}/not-there {G}/auto/hidden")
+        sweep()
+        assert any(x.startswith("NOBODY") and "byhand" in x for x in host.succeed("guest-gcroots all").splitlines())
+        older(31, f"{G}/auto/byhand/x", f"{G}/auto/hidden")
+        sweep()
+        assert there(f"{G}/auto/byhand/x", f"{G}/auto/hidden") == [False, False]
+        host.succeed(f"rmdir {G}/auto/byhand; rm {SWEEP}")
+
+    with subtest("sweep: an entry that can't be read stays for a bad run, and ends when that lasts"):
+        p, entry = build("two", "blocked"), f"{G}/auto/blocked"
+        root("two", f"ln -s {p} /home/alice/bl-1-link; ln -s bl-1-link /home/alice/bl")
+        host.succeed(f"ln -s {HOME['two']}/bl-1-link {entry}")
+        for code in ("EACCES", "EIO", "ENOTDIR"):
+            bad = [
+                "import errno", "resolve = m.Machine.resolve",
+                "def fail(self, t):",
+                f"    if t.endswith('/bl-1-link'): raise OSError(errno.{code}, 'put in')",
+                "    return resolve(self, t)",
+                "m.Machine.resolve = fail",
+            ]
+            sweep()
+            older(20)
+            sweep_with(*bad)
+            assert there(entry) == [True], code
+            # readable again: it starts anew
+            sweep()
+            assert entry not in json.loads(host.succeed(f"cat {SWEEP}"))["blocked"]
+            sweep_with(*bad)
+            older(8, entry)
+            sweep_with(*bad)
+            assert there(entry) == [False], code
+            host.succeed(f"ln -s {HOME['two']}/bl-1-link {entry}")
+        host.succeed(f"rm {entry} {SWEEP}")
+        root("two", "rm /home/alice/bl /home/alice/bl-1-link")
+
+    with subtest("sweep: with no time to read all devshells, one that nobody loads ends all the same"):
+        for name in ("daily", "never"):
+            p = build("two", name)
+            root("two", f"mkdir -p /home/alice/{name}/.direnv; ln -s {p} /home/alice/{name}/.direnv/sh; touch /home/alice/{name}/.direnv/x.rc")
+            host.succeed(f"ln -s {HOME['two']}/{name}/.direnv/sh {G}/auto/{name}")
+        for day in range(0, 33, 4):
+            sweep_with(
+                "import os, time", "real = time.time",
+                f"class Clock: monotonic = staticmethod(time.monotonic); time = staticmethod(lambda: real() + {day} * 86400)",
+                "m.time = Clock", "m.DIRENV_SECONDS = -1",
+                f"os.utime('{HOME['two']}/daily/.direnv/x.rc', (Clock.time() - 60, real()))",
+            )
+        assert there(f"{G}/auto/daily", f"{G}/auto/never") == [True, False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm {G}/auto/daily {SWEEP}")
+        root("two", "rm -r /home/alice/daily /home/alice/never")
+
+    with subtest("sweep: any number of names for someone's links take nothing from him"):
+        p, big = build("one", "named"), build("one", "named-big", mib=15)
+        root("one", f"ln -s {p} /home/alice/n0; ln -s {big} /home/alice/n1")
+        host.succeed(f"ln -s {HOME['one']}/n1 {G}/auto/n1; sleep 1.1; for i in $(seq 300); do ln -s /proc/self/root{HOME['one']}/n0 {G}/auto/name$i; done")
+        # links inside a store path aren't root's
+        host.succeed(f"ln -s /run/current-system/sw/bin/bash {G}/auto/in-store")
+        sweep()
+        sweep()
+        assert there(f"{G}/auto/n1") == [True], host.succeed("guest-gcroots all")
+        line = [x for x in host.succeed("guest-gcroots all").splitlines() if "/sw/bin/bash" in x]
+        assert line and all(x.startswith("NOBODY") for x in line), line
+        host.succeed(f"rm -f {G}/auto/name* {G}/auto/n1 {G}/auto/in-store")
+        root("one", "rm /home/alice/n0 /home/alice/n1")
+
+    with subtest("sweep: a loaded devshell stays, also when there is no time to read them all"):
+        p = build("two", "unread")
+        root("two", f"mkdir -p /home/alice/u/.direnv; ln -s {p} /home/alice/u/.direnv/sh; touch /home/alice/u/.direnv/x.rc")
+        shell = f"{G}/auto/unread"
+        host.succeed(f"ln -s {HOME['two']}/u/.direnv/sh {shell}")
+        # 20 days on, loaded a minute before, and tried for a day
+        clock = [
+            "import os, time",
+            "real = time.time",
+            "class Clock: monotonic = staticmethod(time.monotonic); time = staticmethod(lambda: real() + 20 * 86400)",
+            "m.time = Clock",
+        ]
+        sweep()
+        sweep_with(
+            *clock,
+            "m.DIRENV_SECONDS = -1",
+            f"os.utime('{HOME['two']}/u/.direnv/x.rc', (Clock.time() - 60, real()))",
+            "load = m.Machine.load",
+            f"def tried(self): load(self); self.stuck = {{'{shell}': 24}}",
+            "m.Machine.load = tried",
+        )
+        assert there(shell) == [True], host.succeed("guest-gcroots all")
+        # it was up for removal, and seen to be loaded
+        assert shell in json.loads(host.succeed(f"cat {SWEEP}"))["stuck"]
+        host.succeed(f"rm {SWEEP}")
+        host.succeed(f"rm {shell}")
+        root("two", "rm -r /home/alice/u")
+
+    with subtest("sweep: a container that starts during the run keeps its profiles"):
+        p = build("two", "started")
+        d = f"{P}/per-container/slot"
+        host.succeed(f"mkdir -p {d} /etc/nixos-containers; touch /etc/nixos-containers/slot.conf; ln -s {p} {d}/tool-1-link; ln -s tool-1-link {d}/tool")
+        sweep()
+        older(100, f"{d}/tool-1-link")
+        sweep_with(
+            "old = m.Machine.sweep",
+            "def started(self):",
+            "    open('/run/systemd/machines/slot', 'w').close()",
+            "    old(self)",
+            "m.Machine.sweep = started",
+        )
+        assert there(f"{d}/tool", f"{d}/tool-1-link") == [True, True]
+        host.succeed("rm /run/systemd/machines/slot")
+        sweep()
+        older(100, f"{d}/tool-1-link")
+        sweep()
+        assert there(f"{d}/tool", f"{d}/tool-1-link") == [False, False], host.succeed("guest-gcroots all")
+        host.succeed(f"rm -r {d} /etc/nixos-containers/slot.conf")
+
+    with subtest("sweep: a running container's system stays, also as a path itself"):
+        system = host.succeed("readlink -f /run/current-system").strip()
+        root("two", f"ln -s {system} {P}/system")
+        bare = f"{P}/per-container/two/system"
+        sweep()
+        older(400, bare)
+        sweep()
+        assert there(bare) == [True], host.succeed("guest-gcroots all")
+        root("two", f"rm {P}/system")
+
+    with subtest("sweep: processes that take too long to read spare their owner's roots for a day of runs, nobody else's"):
+        slow, fast = build("two", "slow-two"), build("one", "slow-one")
+        root("two", f"ln -s {slow} {G}/slow")
+        root("one", f"ln -s {fast} {G}/fast")
+        a, b = f"{G}/per-container/two/slow", f"{G}/per-container/one/fast"
+        sweep()
+        older(31, a, b)
+        # no time for container two
+        sweep_with(
+            "class P(m.Processes):",
+            "    def read_paths(self, d, who, *rest):",
+            "        super().read_paths(d, who, *rest)",
+            "        if who == 'container two': self.seconds[who] = 99",
+            "m.Processes = P",
+        )
+        assert there(a, b) == [True, False]
+        assert json.loads(host.succeed(f"cat {SWEEP}"))["slow"] == {"container two": 1}
+        # read again: nothing stands in the way
+        sweep()
+        assert there(a) == [False], host.succeed("guest-gcroots all")
+
+    with subtest("sweep: a stopped container's system has its days from when it stopped"):
+        # as a slot has it: its own system in its profile
+        system = host.succeed("readlink -f /run/current-system").strip()
+        host.succeed(f"mkdir -p {P}/per-container/slot; ln -s {system} {P}/per-container/slot/system-1-link; ln -s system-1-link {P}/per-container/slot/system")
+        host.succeed(f"rm {SWEEP}; mkdir -p /etc/nixos-containers; touch /etc/nixos-containers/slot.conf")
+        s = f"{P}/per-container/slot/system-1-link"
+        sweep()
+        older(80, s)
+        sweep()
+        assert there(s) == [True], host.succeed("guest-gcroots all")
+        older(11, s)
+        sweep()
+        assert there(s) == [False]
+        host.succeed(f"rm /etc/nixos-containers/slot.conf; rm -r {P}/per-container/slot")
+
+    with subtest("sweep: a generation's days start when it is replaced; an odd profile keeps all"):
+        def link(p):
+            return f"{P}/system-{p}-link"
+        gens = [build("two", f"q-sys{i}") for i in range(4)]
+        host.succeed(f"cp -P {P}/system /tmp/system.link 2>/dev/null || true")
+        host.succeed(f"ln -s {gens[0]} {link(200)}; ln -sfn system-200-link {P}/system")
+        sweep()
+        older(60, link(200))
+        # two deploys between two sweeps
+        host.succeed(f"ln -s {gens[1]} {link(201)}; ln -s {gens[2]} {link(202)}; ln -sfn system-202-link {P}/system")
+        sweep()
+        assert there(link(200), link(201), link(202)) == [True] * 3
+        older(9, link(200), link(201), link(202))
+        sweep()
+        # 200 was the active one before
+        assert there(link(200), link(201), link(202)) == [True, False, True]
+        # for the daily GC, too
+        host.succeed(f"touch -h -d '-30 days' {link(200)}")
+        gc()
+        assert there(link(200), link(202)) == [True, True]
+        host.succeed(f"ln -s {gens[3]} {link(203)}; ln -sfn system-999-link {P}/system")
+        sweep()
+        older(100, link(200), link(202), link(203))
+        sweep()
+        assert there(link(200), link(202), link(203)) == [True] * 3
+        host.fail("guest-gcroots check")
+        host.succeed(f"rm {P}/system-20?-link {P}/system; [ ! -L /tmp/system.link ] || cp -P /tmp/system.link {P}/system")
 
     with subtest("the containers' roots stay while a container is stopped, and across a reboot"):
         host.succeed("nixos-container stop two")

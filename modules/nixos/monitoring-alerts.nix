@@ -664,6 +664,26 @@ in
                 severity = "critical";
                 summary = "{{ .Labels.instance }}: {{ with .Values.A }}{{ humanize .Value }}{{ end }} processes have waited on /nix/var/nix/gc.lock for 30 min, not behind a fast-nix-gc unit: builds hang (who holds it: gc.lock's dev:inode in /proc/locks; modules/nixos/fast-nix-gc)";
               })
+              # One message per machine while such a root exists: made by hand,
+              # by a job, or by a module that doesn't say so. It goes by
+              # itself after 30 days; this is for what it holds until then.
+              (rule {
+                uid = "gcroots-ownerless";
+                title = "Nix GC root without an owner or an end";
+                expr = "max by (instance) (gcroots_ownerless) > 0 or max by (instance) (gcroots_endless) > 0 or max by (instance) (gcroots_problems) > 0";
+                for = "6h";
+                severity = "warning";
+                summary = "{{ .Labels.instance }}: a GC root nobody owns, or one the sweep can't end: `guest-gcroots check` there names it; a module that makes roots declares them in hyper.guestGcroots.hostRoots (modules/nixos/guest-gcroots/sweep.nix)";
+              })
+              (rule {
+                uid = "gcroots-held-by-processes";
+                title = "Much of the Nix store held by running processes alone";
+                # som 2026-12: 19 GiB with a dozen agents and builds
+                expr = "max by (instance) (gcroots_process_only_bytes) > 60e9";
+                for = "24h";
+                severity = "warning";
+                summary = "{{ .Labels.instance }}: over 60 GB of the Nix store stay only because processes run, for a day now; no expiry ends that (`guest-gcroots all` there, lines `process`, names the units)";
+              })
               (rule {
                 uid = "fleet-reboot-pending";
                 title = "Server left on an old kernel/module set";
