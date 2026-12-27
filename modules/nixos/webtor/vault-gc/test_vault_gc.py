@@ -11,6 +11,7 @@ import vault_gc as g
 
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 UNITS = ["podman-webtor.service", "dubd.service"]
+FILE = '/A Film "cut" bytes=9.mkv'      # thp()'s file, as Webtor lists it
 
 
 def thp(h, end=True, host="webtor.example", bytes_=50 * 10**6, seconds=600.0, edge="torrent-web-seeder",
@@ -32,6 +33,7 @@ class World:
         self.vault = {h: 10**10 for h in films}
         self.rows, self.hole, self.canary_ok, self.canary_logged, self.down = [], False, True, True, False
         self.released, self.pledged, self.refuse, self.lose_answer = [], [], False, False
+        self.sizes = {g.file_key(FILE): 10**10}
         self.st = g.new_state(self.now)
         self.tick()
 
@@ -52,6 +54,11 @@ class World:
             raise g.Problem("422")
         self.pledged.append(h)
         self.vault[h] = 10**10
+
+    def videos(self, h):
+        if self.sizes is None:
+            raise g.Problem("no list")
+        return self.sizes
 
     def canary(self, h, nonce):
         if not self.canary_ok:
@@ -356,6 +363,114 @@ class Playback(unittest.TestCase):
         self.assertFalse(self.since((0, thp(A, bytes_=15 * 10**6, seconds=5.0)),
                                     (3600, thp(A, bytes_=15 * 10**6, seconds=5.0))))
 
+    def small(self, *lines, sizes=None, size=30 * 10**6):
+        w = World(A, B)
+        w.pass_days(5, gc=False)
+        w.sizes = {g.file_key(FILE): size} if sizes is None else sizes
+        for m in lines:
+            w.say(m)
+        w.now += 600
+        w.tick()
+        self.assertGreater(g.idle(w.st, B), 4 * g.DAY)
+        return g.idle(w.st, A) < g.DAY
+
+    def test_small_episode_buffered_at_once(self):
+        whole = thp(A, bytes_=30 * 10**6, seconds=8.0)
+        self.assertTrue(self.small(whole))
+        # a very small one, watched for its 20 minutes
+        self.assertTrue(self.small(thp(A, bytes_=15 * 10**6, seconds=1200.0), size=16 * 10**6))
+        # half of it in several requests
+        self.assertTrue(self.small(*[thp(A, bytes_=5 * 10**6, seconds=1.0)] * 3))
+        # not: a probe of it, its subtitles, or the same bytes of a big file
+        self.assertFalse(self.small(thp(A, bytes_=5 * 10**6, seconds=1.0)))
+        self.assertFalse(self.small(thp(A, bytes_=30 * 10**6, seconds=1.0, edge="srt2vtt")))
+        self.assertFalse(self.small(whole, size=10**9))
+        # a file Webtor does not list: as its smallest video
+        self.assertTrue(self.small(whole, sizes={"x": 40 * 10**6, "y": 10**9}))
+        self.assertFalse(self.small(whole, sizes={"x": 10**9}))
+
+    def test_small_episode_seen_by_the_daily_run_first(self):
+        w = World(A, B)
+        w.pass_days(5, gc=False)
+        w.sizes = {g.file_key(FILE): 30 * 10**6}
+        w.say(thp(A, bytes_=30 * 10**6, seconds=8.0))
+        g.read_record(w.st, UNITS, w.read)      # as collect() does
+        w.now += 600
+        w.tick()
+        self.assertLess(g.idle(w.st, A), g.DAY)
+
+    def test_small_episode_before_another_sitting(self):
+        # read in one go after an outage of the tracker
+        w = World(A, B)
+        w.pass_days(5, gc=False)
+        w.sizes = {g.file_key(FILE): 30 * 10**6}
+        w.say(thp(A, bytes_=30 * 10**6, seconds=8.0))
+        w.now += 3600
+        w.say(thp(A, bytes_=1000, seconds=1.0))
+        w.now += 600
+        w.tick()
+        self.assertLess(g.idle(w.st, A), g.DAY)
+
+    def test_unknown_sizes_count_as_played(self):
+        w = World(A)
+        w.pass_days(5, gc=False)
+        w.sizes = None
+        w.say(thp(A, bytes_=10**6, seconds=1.0))
+        w.now += 600
+        w.tick()
+        self.assertLess(g.idle(w.st, A), g.DAY)
+
+    def test_small_dub(self):
+        line = f"INFO dubd: played infohash={A} bytes=9000000 job=7 of="
+        self.assertTrue(self.small(line + "12000000"))
+        self.assertFalse(self.small(line + "900000000"))
+        self.assertFalse(self.small(line + "0"))
+        # two dubs are not added up
+        self.assertFalse(self.small(line + "20000000", line.replace("job=7", "job=8") + "20000000"))
+
+    def test_no_file_name_is_kept(self):
+        w = World(A)
+        w.play(A, bytes_=10**6)
+        self.assertNotIn("Film", json.dumps(w.st))
+
+    def test_opened_in_nuvio(self):
+        self.assertTrue(self.small(f"opened infohash={A}"))
+        for other in (f"opened infohash={A} x", f"x opened infohash={A}", "opened infohash=", "recording what is opened"):
+            self.assertFalse(self.small(other), other)
+
+    def test_opened_outside_the_vault_is_no_playback(self):
+        w = World(A)
+        w.pass_days(5, gc=False)
+        w.tick()        # reads pass_days' own last playback
+        before = w.st["last_play"]
+        w.say(f"opened infohash={B}")
+        w.now += 600
+        w.tick()
+        self.assertEqual(w.st["last_play"], before)
+        w.say(f"opened infohash={A}")
+        w.now += 600
+        w.tick()
+        self.assertGreater(w.st["last_play"], before)
+
+    def test_opened_in_nuvio_after_the_release(self):
+        w = World(A)
+        w.pass_days(30)
+        self.assertEqual(w.released, [A])
+        w.now += 7200
+        w.tick()
+        w.say(f"opened infohash={A}")
+        w.tick()
+        self.assertEqual(w.pledged, [A])
+        self.assertLess(g.idle(w.st, A), g.DAY)
+
+    def test_opened_in_nuvio_but_which(self):
+        w = World(A, B)
+        w.pass_days(29)
+        w.say("opened infohash=unknown")
+        self.assertIn("did not say which", " ".join(w.pass_days(2)))
+        self.assertEqual(w.released, [])
+        self.assertLess(g.idle(w.st, B), 3 * g.DAY)
+
     def test_changed_line_shape_is_a_problem(self):
         with self.assertRaises(ValueError):      # journal() makes it a Problem
             g.parse(thp(A).replace("bytes=50000000", "bytes=48MB"))
@@ -537,6 +652,7 @@ class Distrust(unittest.TestCase):
         del w.st["cursors"][UNITS[1]]
         w.tick()
         self.assertEqual(g.idle(w.st, A), 0)
+        self.assertEqual(w.gc(), "")       # expected: no alert
 
     def test_hole_in_the_journal(self):
         w = World(A, B)
@@ -665,6 +781,25 @@ class Distrust(unittest.TestCase):
 
 
 class Api(unittest.TestCase):
+    def test_video_sizes(self):
+        def item(n, **kw):
+            return {"type": "file", "media_format": "video", "path": f"/P/{n}.mkv", "size": 5} | kw
+        w = self.web(None)
+        pages = [[item(n) for n in range(100)],
+                 [item("last"), item("s", media_format="subtitle"), {"type": "directory", "path": "/P", "size": 9}, item("0", size=0)]]
+        asked = []
+
+        def call(method, path, ok):
+            asked.append(path)
+            return 200, {"items": pages[len(asked) - 1], "items_count": 104}
+        w.call = call
+        got = w.videos(A)
+        self.assertEqual((len(got), got[g.file_key("P/last.mkv")]), (101, 5))
+        self.assertTrue(asked[1].endswith("offset=100"))
+        for bad in ({}, {"items": None}, {"items": [item("a", path=None)], "items_count": 1}, {"items": [item("a")]}):
+            with self.assertRaises(g.Problem):
+                self.web(bad).videos(A)
+
     def test_canary_film_of_another_shape(self):
         for bad in ({}, {"items": None}, {"items": []}, {"items": [{"type": "file", "size": 1}]}, []):
             with self.assertRaises(g.Problem):

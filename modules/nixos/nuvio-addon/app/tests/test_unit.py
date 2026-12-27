@@ -513,8 +513,288 @@ def test_local_manifest():
     m = core.local_manifest()
     assert m["id"] == "com.davhau.nuvio.local" and m["id"] != core.manifest(core.DEFAULT_NAME, None)["id"]
     assert m["name"] == "Local torrent" and m["name"] != core.DEFAULT_NAME
-    assert m["catalogs"] == [] and [r["name"] for r in m["resources"]] == ["stream"]
+    assert m["catalogs"] == [] and [r["name"] for r in m["resources"]] == ["stream", "subtitles"]
     assert "without a VPN" in m["description"]
+
+
+# --- what was opened, for the vault's cleaner
+
+
+def film_jwt(h):
+    import base64
+
+    return "e30." + base64.urlsafe_b64encode(json.dumps({"hash": h}).encode()).decode().rstrip("=") + ".s"
+
+
+def row(h, name="[WT]\nbitmagnet\n1080p"):
+    return {"name": name, "url": f"https://webtor.example/token/{WT}/stremio/resolve/{film_jwt(h)}"}
+
+
+F1, F2, F3, F4 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+
+
+def opened_app(tmp, answers):
+    """A server with Webtor's answers by path (a missing one: Webtor down)."""
+    import asyncio
+
+    from nuvio_addon.server import App
+
+    a = App.__new__(App)
+    a.lookups = asyncio.Semaphore(4)
+    a.opened_path = os.path.join(tmp, "opened.json")
+    a.pending, a.looking, a.tasks, a.t, a.asked = a.load_opened(), set(), set(), {"webtor": 1}, []
+    a.webtor_url = lambda p: p
+    a.answers = answers
+
+    async def fetch(name, url, timeout, **kw):
+        a.asked.append(url)
+        return answers.get(url)
+    a.fetch = fetch
+    return a
+
+
+def lines(capfd):
+    return [x for x in capfd.readouterr().err.splitlines() if "infohash=" in x]
+
+
+def run_opened(a, *titles):
+    import asyncio
+
+    async def go():
+        for t in titles:
+            a.opened(*t)
+        for key in list(a.pending):
+            a.look_up(key)
+        while a.tasks:
+            await asyncio.gather(*a.tasks)
+            await asyncio.sleep(0)
+    asyncio.run(go())
+
+
+CAT = "catalog/{}/webtor-vault.json"
+NONE = {CAT.format("movie"): {"metas": []}, CAT.format("series"): {"metas": []}}
+
+
+def test_opened_names_the_vault_films_only(tmp_path, capfd):
+    answers = NONE | {
+        CAT.format("movie"): {"metas": [{"id": "tt0000001"}, {"id": "wtv:" + F3}]},
+        "stream/movie/tt0000001.json": {"streams": [row(F1, "⭐ [⚡WT]\nVault\n2160p"), row(F2), row(F3), row(F4, "⭐ [WT]\nwebtor.io\n1080p"), {"name": "x"}]},
+    }
+    a = opened_app(tmp_path, answers)
+    run_opened(a, ("movie", "tt0000001"), ("movie", "tt0000001"))
+    assert lines(capfd) == [f"<7>opened infohash={h}" for h in (F1, F3, F4)]
+    assert a.pending == {} and json.load(open(a.opened_path)) == [] and a.asked.count("stream/movie/tt0000001.json") == 1
+
+
+def test_opened_elsewhere_costs_no_search(tmp_path, capfd):
+    a = opened_app(tmp_path, NONE)
+    run_opened(a, ("movie", "tt0000009"), ("movie", "wt-abc"))
+    assert lines(capfd) == [] and not [u for u in a.asked if u.startswith("stream/")] and a.pending == {}
+
+
+def test_opened_but_absent_from_the_list(tmp_path, capfd):
+    from nuvio_addon import server
+
+    url = "stream/movie/tt0000001.json"
+    answers = NONE | {CAT.format("movie"): {"metas": [{"id": "tt0000001"}]}, url: {"streams": [row(F2)]}}
+    a = opened_app(tmp_path, answers)
+    run_opened(a, ("movie", "tt0000001"))
+    assert lines(capfd) == [] and a.pending["movie/tt0000001"]["absent"] == 1
+    # the list is whole again
+    answers[url] = {"streams": [row(F1, "Vault")]}
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+    # another season only: dropped without a word
+    answers[url] = {"streams": []}
+    run_opened(a, ("movie", "tt0000001"))
+    for _ in range(server.OPENED_TRIES_ABSENT):
+        run_opened(a)
+    assert lines(capfd) == [] and a.pending == {}
+
+
+def test_opened_while_a_film_is_unnamed(tmp_path, capfd):
+    # not identified for the moment: the catalogue is asked again, no search
+    url = "stream/movie/tt0000001.json"
+    answers = NONE | {CAT.format("movie"): {"metas": [{"id": "wtv:" + F1}]}, url: {"streams": []}}
+    a = opened_app(tmp_path, answers)
+    run_opened(a, ("movie", "tt0000001"))
+    run_opened(a)
+    assert a.asked.count(url) == 1 and len(a.pending) == 1
+    answers[CAT.format("movie")] = {"metas": [{"id": "tt0000001"}]}
+    answers[url] = {"streams": [row(F1, "Vault")]}
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_mixed_failures(tmp_path, capfd):
+    """No answer uses up neither the search nor the tries of an incomplete list."""
+    from nuvio_addon import server
+
+    url, cat = "stream/movie/tt0000001.json", CAT.format("movie")
+    good = [row(F1, "Vault")]
+    # a film Webtor cannot name: no answer at first, or none for the list
+    for first in ({}, NONE | {cat: {"metas": [{"id": "wtv:" + F3}]}}):
+        a = opened_app(tmp_path, dict(first))
+        run_opened(a, ("movie", "tt0000001"))
+        a.answers.update(NONE | {cat: {"metas": [{"id": "wtv:" + F3}]}, url: {"streams": [row(F3)]}})
+        run_opened(a)
+        assert lines(capfd) == [f"<7>opened infohash={F3}"] and a.pending == {}
+    # silent for a while, then an incomplete list or an unnamed film, then good
+    for then in ({cat: {"metas": [{"id": "tt0000001"}]}, url: {"streams": []}},
+                 {cat: {"metas": [{"id": "wtv:" + F1}]}, url: {"streams": []}}):
+        a = opened_app(tmp_path, {})
+        run_opened(a, ("movie", "tt0000001"))
+        for _ in range(server.OPENED_TRIES_ABSENT):
+            run_opened(a)
+        a.answers.update(NONE | then)
+        run_opened(a)
+        assert lines(capfd) == [] and len(a.pending) == 1
+        a.answers.update({cat: {"metas": [{"id": "tt0000001"}]}, url: {"streams": good}})
+        run_opened(a)
+        assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_unnamed_row_does_not_hide_the_vault(tmp_path, capfd):
+    url, cat = "stream/movie/tt0000001.json", CAT.format("movie")
+    a = opened_app(tmp_path, NONE | {cat: {"metas": [{"id": "tt0000001"}, {"id": "wtv:" + F3}]}, url: {"streams": [row(F3)]}})
+    run_opened(a, ("movie", "tt0000001"))
+    assert lines(capfd) == [f"<7>opened infohash={F3}"] and len(a.pending) == 1
+    a.answers[url] = {"streams": [row(F3), row(F1, "Vault")]}
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_name_lost_in_between(tmp_path, capfd):
+    # an incomplete list while the title was named, then Webtor restarted
+    url, cat = "stream/movie/tt0000001.json", CAT.format("movie")
+    a = opened_app(tmp_path, NONE | {cat: {"metas": [{"id": "tt0000001"}]}, url: {"streams": []}})
+    run_opened(a, ("movie", "tt0000001"))
+    a.answers.update({cat: {"metas": [{"id": "wtv:" + F1}]}, url: {"streams": [row(F1)]}})
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_tries_are_spread(tmp_path, capfd):
+    import asyncio
+
+    url = "stream/movie/tt0000001.json"
+    a = opened_app(tmp_path, NONE | {CAT.format("movie"): {"metas": [{"id": "tt0000001"}]}, url: {"streams": []}})
+
+    async def go():
+        a.opened("movie", "tt0000001")
+        at = []
+        for minute in range(60):
+            if minute:
+                a.look_up_due()
+            n = a.asked.count(url)
+            while a.tasks:
+                await asyncio.gather(*a.tasks)
+                await asyncio.sleep(0)
+            at += [minute] * (a.asked.count(url) - n)
+        return at
+    assert asyncio.run(go()) == [0, 2, 6, 14, 30]
+    assert lines(capfd) == [] and a.pending == {}
+
+
+def test_opened_again_while_pending(tmp_path, capfd):
+    from nuvio_addon import server
+
+    url = "stream/movie/tt0000001.json"
+    a = opened_app(tmp_path, NONE | {CAT.format("movie"): {"metas": [{"id": "tt0000001"}]}, url: {"streams": []}})
+    run_opened(a, ("movie", "tt0000001"))
+    for _ in range(server.OPENED_TRIES_ABSENT - 2):
+        run_opened(a)
+    a.opened("movie", "tt0000001")
+    assert a.pending["movie/tt0000001"]["wait"] == 1
+    run_opened(a)
+    a.answers[url] = {"streams": [row(F1, "Vault")]}
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_again_searches_again_for_an_unnamed_film(tmp_path, capfd):
+    url = "stream/movie/tt0000001.json"
+    a = opened_app(tmp_path, NONE | {CAT.format("movie"): {"metas": [{"id": "wtv:" + F1}]}, url: {"streams": []}})
+    run_opened(a, ("movie", "tt0000001"))
+    a.answers[url] = {"streams": [row(F1)]}
+    run_opened(a)
+    assert lines(capfd) == [] and a.asked.count(url) == 1
+    run_opened(a, ("movie", "tt0000001"))
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+
+
+def test_opened_library_row_does_not_hide_the_vault(tmp_path, capfd):
+    from nuvio_addon import server
+
+    url, lib = "stream/movie/tt0000001.json", row(F4, "\u2b50 [WT]\nwebtor.io\n1080p")
+    a = opened_app(tmp_path, NONE | {CAT.format("movie"): {"metas": [{"id": "tt0000001"}]}, url: {"streams": [lib]}})
+    run_opened(a, ("movie", "tt0000001"))
+    assert lines(capfd) == [f"<7>opened infohash={F4}"] and len(a.pending) == 1
+    a.answers[url] = {"streams": [lib, row(F1, "Vault")]}
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+    # the Library's row stands for the vault's film: said once, then done
+    a.answers[url] = {"streams": [lib]}
+    run_opened(a, ("movie", "tt0000001"))
+    for _ in range(server.OPENED_TRIES_ABSENT):
+        run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F4}"] and a.pending == {}
+
+
+def test_opened_lookup_that_crashes_is_a_try(tmp_path, capfd):
+    from nuvio_addon import server
+
+    a = opened_app(tmp_path, {})
+
+    async def broken(*_, **__):
+        raise RuntimeError
+    a.vault_films = broken
+    run_opened(a, ("movie", "tt0000001"))
+    for _ in range(server.OPENED_TRIES):
+        run_opened(a)
+    assert lines(capfd) == ["<7>opened infohash=unknown"] and a.pending == {}
+
+
+def test_player_request_with_any_extra():
+    from nuvio_addon.server import PLAYER, RESOURCE
+
+    for rest in ("subtitles/movie/tt1.json", "local/subtitles/series/tt1%3A1%3A2.json", "subtitles/movie/tt1/filename=a%2Fb.json",
+                 "subtitles/movie/tt1/filename=" + "x" * 2000 + ".json"):
+        assert PLAYER.fullmatch(rest), rest
+    assert not RESOURCE.fullmatch("subtitles/movie/tt1/filename=" + "x" * 2000 + ".json")
+    for rest in ("stream/movie/tt1.json", "local/stream/movie/tt1.json", "meta/movie/tt1.json"):
+        assert not PLAYER.fullmatch(rest), rest
+
+
+def test_opened_without_a_title(tmp_path, capfd):
+    a = opened_app(tmp_path, {})
+    run_opened(a, ("series", f"wtv:{F1}:1:2"))
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.asked == []
+
+
+def test_opened_survives_webtor_and_a_restart(tmp_path, capfd):
+    from nuvio_addon import server
+
+    run_opened(opened_app(tmp_path, {}), ("series", "tt0000003:1:2"))
+    assert lines(capfd) == []
+    a = opened_app(tmp_path, NONE | {
+        CAT.format("series"): {"metas": [{"id": "tt0000003"}]},
+        "stream/series/tt0000003:1:2.json": {"streams": [row(F1, "Vault")]},
+    })
+    assert stat.S_IMODE(os.stat(a.opened_path).st_mode) == 0o600
+    run_opened(a)
+    assert lines(capfd) == [f"<7>opened infohash={F1}"] and a.pending == {}
+    # Webtor never answers: said once, then dropped
+    a = opened_app(tmp_path, {})
+    a.opened_path += "2"
+    run_opened(a, ("movie", "tt0000001"))
+    for _ in range(server.OPENED_TRIES):
+        run_opened(a)
+    assert lines(capfd) == ["<7>opened infohash=unknown"] and a.pending == {}
+    # an unreadable file
+    with open(a.opened_path, "w") as f:
+        f.write("{")
+    assert a.load_opened() == {} and lines(capfd) == ["<7>opened infohash=unknown"]
 
 
 def test_etag():

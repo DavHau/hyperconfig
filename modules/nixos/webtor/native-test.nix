@@ -51,7 +51,8 @@
 # Discover" lands on the episode, Back on the series, Back on the Series
 # grid with the Series tab selected.
 # The vault's cleaner (./vault-gc.nix) with the real vault service: three
-# films stored from a web seed; one is played through the public vhost, one
+# films stored from a web seed; one is played through the public vhost (one
+# fast fetch of a small file: its share of the file counts), one
 # not for 31 days, one for 29: only the second loses its pledge (points
 # back), the reaper and the vault service then delete its rows and its
 # object, the others stay byte for byte, and so do files beside the bucket;
@@ -236,6 +237,8 @@ pkgs.testers.runNixOSTest {
     {
       imports = [
         stubOptions
+        # ../nuvio-addon's line for the vault's cleaner, from a stand-in
+        { options.hyper.nuvioAddon.enable = lib.mkOption { default = true; }; }
         ./default.nix
         ../../../hyperhermes/modules/exposure.nix
       ];
@@ -349,6 +352,11 @@ pkgs.testers.runNixOSTest {
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${torznabStub}";
       };
       systemd.services.webtor-torrent-web-seeder.environment.ALLOW_LOCAL_NETWORKS = "true";
+      systemd.services.nuvio-addon = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.Type = "oneshot";
+        script = "echo \"<7>$(cat /run/opened || echo recording)\"";
+      };
       # the cleaner runs when the test says so
       systemd.timers.webtor-vault-gc.enable = false;
       systemd.timers.webtor-vault-gc-track.enable = false;
@@ -793,12 +801,12 @@ pkgs.testers.runNixOSTest {
             return st
         put(age(state(), played=31, old=31, young=29))
 
-        # played: the file, a few times over, as a player gets it
+        # played: the file, as a player gets it, 40 MB within a second
         h = films["played"][0]
         cid = som.succeed(f"curl -sf {api} {lan}/api/v1/resource/{h}/list | jq -r '.items[] | select(.type == \"file\") | .id'").strip()
         url = som.succeed(f"curl -sf {api} '{lan}/api/v1/resource/{h}/export/{cid}?output=download' | jq -r .exports.download.url").strip()
         path = "/torrent-http-proxy/" + url.split("/torrent-http-proxy/", 1)[1]
-        som.succeed(f"for i in 1 2 3 4 5 6; do curl -sf {ph} '{pub}{path}' | sha256sum | grep -q {films['played'][1]} || exit 1; done")
+        som.succeed(f"curl -sf {ph} '{pub}{path}' | sha256sum | grep -q {films['played'][1]}")
         run("webtor-vault-gc-track.service")
         assert metric("due_items") == 1, state()
         assert "due today: 1" in run("webtor-vault-gc-dry-run.service")
@@ -827,11 +835,13 @@ pkgs.testers.runNixOSTest {
 
         # the units see no film and no other data
         som.succeed("mkdir -p /vault/photos; echo keep > /vault/photos/p; chmod -R a+rwX /vault")
-        som.succeed("mkdir -p /run/systemd/system/webtor-vault-gc-dry-run.service.d; printf '[Service]\nExecStart=\nExecStart=${pkgs.coreutils}/bin/ls -A / /var/lib\n' "
+        som.succeed("mkdir -p /run/systemd/system/webtor-vault-gc-dry-run.service.d; printf '[Service]\nExecStart=\nExecStart=${pkgs.coreutils}/bin/ls -A / /var/lib /etc /run\n' "
                     "> /run/systemd/system/webtor-vault-gc-dry-run.service.d/x.conf; systemctl daemon-reload")
         out = run("webtor-vault-gc-dry-run.service")
-        assert all("ProtectSystem=no" in som.succeed(f"systemctl show -p ProtectSystem,TemporaryFileSystem {u}") for u in
-                   ("webtor-vault-gc-dry-run", "webtor-vault-gc", "webtor-vault-gc-track"))
+        for u in ("webtor-vault-gc-dry-run", "webtor-vault-gc", "webtor-vault-gc-track"):
+            o = som.succeed(f"systemctl show -p ProtectSystem,TemporaryFileSystem {u}").split()
+            assert "ProtectSystem=no" in o and "TemporaryFileSystem=/:ro" in o, (u, o)
+        assert "machine-id" in out and "passwd" not in out and "test-vars" not in out and "postgresql" not in out, out
         assert "nix" in out and "vault\n" not in out and "webtor\n" not in out and "srv" not in out, out
         som.succeed("rm -r /run/systemd/system/webtor-vault-gc-dry-run.service.d; systemctl daemon-reload")
 
@@ -845,6 +855,10 @@ pkgs.testers.runNixOSTest {
         assert v["points"]["funded"] < funded, v
         run("webtor-vault-gc-track.service")
         assert metric("removed_items") == 1 and metric("removed_bytes") >= 40 * 2**20 and metric("ok") == 1
+        # still listed, so that nuvio-addon can say it was opened
+        def listed():
+            return {m["id"] for ct in ("movie", "series") for m in catalog(ct)["metas"]}
+        assert {"wtv:" + h for h, _ in films.values()} <= listed(), listed()
 
         # opened again before the reaper: pledged again, its clock goes on
         som.succeed(f"curl -sf {ph} -r 0-99 '{pub}{path}' -o /dev/null")
@@ -896,6 +910,8 @@ pkgs.testers.runNixOSTest {
         assert dbq("webtor_vault", f"SELECT count(*) FROM file WHERE total_size = {40 * 2**20}") == "2"
         som.succeed(f"for f in {bucket}/../beside /srv/other /vault/photos/p; do grep -qx keep $f || exit 1; done")
 
+        assert "wtv:" + films["old"][0] not in listed(), listed()
+
         # it can be stored again
         som.succeed(f"curl -sf {api} -H 'Content-Type: application/json' -d '{{\"resource_id\":\"{films['old'][0]}\"}}' {lan}/api/v1/vault/pledges")
         som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault/pledges/{films['old'][0]} | jq -e .vaulted", timeout=300)
@@ -904,6 +920,17 @@ pkgs.testers.runNixOSTest {
         st = state()
         assert st["clock"] - st["films"][films["old"][0]]["since"] < 60, st
         assert "admin" not in json.dumps(st), st
+        assert not any(f"{n}.mkv" in json.dumps(st) for n in films), st
+
+        # opened in Nuvio, played from elsewhere: only nuvio-addon's line
+        for f in st["films"].values():
+            f["since"] = st["clock"] - 31 * DAY
+        put(st)
+        som.succeed(f"echo opened infohash={films['old'][0]} > /run/opened; systemctl start nuvio-addon")
+        run("webtor-vault-gc-track.service")
+        st = state()
+        idle = {n: st["clock"] - st["films"][h]["since"] for n, (h, _) in films.items()}
+        assert idle["old"] < 60 and min(idle["played"], idle["young"]) > 30 * DAY, idle
 
     with subtest("answer gate: another uid's listener on a gated port gets no handshake"):
         som.succeed("systemctl stop webtor-redis.service")

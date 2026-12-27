@@ -380,7 +380,7 @@ pkgs.testers.runNixOSTest {
         st, h, b = req(f"{lt}/manifest.json")
         m = json.loads(b)
         assert st == 200 and m["name"] == "Local torrent" and m["id"] == "com.davhau.nuvio.local" and m["catalogs"] == [], m
-        assert [r["name"] for r in m["resources"]] == ["stream"]
+        assert [r["name"] for r in m["resources"]] == ["stream", "subtitles"]
         assert req(f"{local(B)}/local/manifest.json")[0] == 200 and req(f"{local(D)}/local/manifest.json")[0] == 200
         st, _, b = req(f"{lt}/stream/movie/tt0000001.json")
         ls = json.loads(b)["streams"]
@@ -397,11 +397,32 @@ pkgs.testers.runNixOSTest {
         st, _, b = req(f"{lt}/stream/series/tt0000003:1:2.json")
         assert [x["infoHash"] for x in json.loads(b)["streams"]] == ["12" * 20], b[:400]
         # streams only; unknown codes the same 404
-        for p in ["/catalog/movie/webtor-vault.json", "/meta/movie/tt0000001.json", "/subtitles/movie/tt0000001.json", "/stream/movie/tt0000001/x=y.json", "/play/x", ""]:
+        for p in ["/catalog/movie/webtor-vault.json", "/meta/movie/tt0000001.json", "/stream/movie/tt0000001/x=y.json", "/play/x", ""]:
             assert req(f"{lt}{p}")[0] == 404, p
         assert req(f"{short}/abcdefghjkmn/local/manifest.json")[0] == 404
         assert "locallink" in a_page and "stremio://${host}/" + A.rsplit("/", 1)[1] + "/local/manifest.json" in a_page
         assert "without a VPN" in a_page
+
+    with subtest("a player opened, whatever it plays: the vault's films of the title, for its cleaner"):
+        def opened():
+            som.succeed("journalctl --sync")
+            return som.succeed("journalctl -u nuvio-addon -p debug -o cat --no-pager | grep '^opened' || true").split("\n")[:-1]
+        # the lists above were asked for this title: no playback
+        assert opened() == [], opened()
+        st, _, b = req(f"{lt}/subtitles/movie/tt0000001/videoHash=8e245d9679d31e12&videoSize=1.json")
+        assert st == 200 and json.loads(b) == {"subtitles": []}, b[:200]
+        som.wait_until_succeeds("journalctl -u nuvio-addon -p debug -o cat --no-pager | grep -q '^opened infohash=${lib.concatStrings (lib.replicate 20 "ab")}$'", timeout=60)
+        assert opened() == ["opened infohash=" + "ab" * 20], opened()
+        # a refused extra segment is a player all the same
+        assert req(f"{local(A)}/subtitles/movie/tt0000001/filename=a$b.json")[0] == 404
+        som.wait_until_succeeds("[ $(journalctl -u nuvio-addon -p debug -o cat --no-pager | grep -c '^opened infohash=') = 2 ]", timeout=60)
+        # not in the vault; HEAD is no player
+        assert req(f"{lt}/subtitles/movie/tt0000002.json")[0] == 200
+        assert req(f"{lt}/subtitles/movie/tt0000001.json", "-I")[0] == 200
+        som.wait_until_succeeds("grep -qx '\\[\\]' /var/lib/nuvio-addon/opened.json", timeout=60)
+        assert len(opened()) == 2, opened()
+        lines = som.succeed("journalctl -u nuvio-addon -p debug -o cat --no-pager")
+        assert "tt0000001" not in lines and "Some.Film" not in lines, lines
 
     with subtest("playback through the person's path, with Range"):
         st, h, _ = req(play)

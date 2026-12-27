@@ -446,6 +446,24 @@ def torrent_of(url: str) -> tuple[str, int | None] | None:
     return h, idx
 
 
+def vault_hashes(streams, unnamed: set[str], named: bool) -> tuple[set[str], bool]:
+    """The vault's torrents among Webtor's streams of a title: its Vault
+    rows, its Library rows (one row per torrent, the Library's may stand for
+    the vault's) and `unnamed`, vault torrents Webtor has no title for. And
+    whether that is all: if the vault has the title (`named`) and no Vault
+    row is there, its part of the list may have failed."""
+    out, sure = set(), False
+    for s in streams if isinstance(streams, list) else []:
+        t = torrent_of(s.get("url", "")) if isinstance(s, dict) else None
+        if not t:
+            continue
+        source = split_stream_name(s.get("name", ""))[0].lower()
+        if t[0] in unnamed or source in _VAULT_SOURCES | _LIBRARY_SOURCES:
+            out.add(t[0])
+            sure = sure or source in _VAULT_SOURCES or not named and t[0] in unnamed
+    return out, sure
+
+
 def local_stream(raw: dict, minutes: float | None, episode: bool, trackers: list[str] | tuple[str, ...]) -> dict | None:
     """One of Webtor's streams (as its backend answered, before rewriting)
     as an infoHash stream for Nuvio's own engine, or None (no torrent, or
@@ -486,7 +504,8 @@ def local_stream(raw: dict, minutes: float | None, episode: bool, trackers: list
 
 def local_manifest(base_id: str = "com.davhau.nuvio") -> dict:
     """Streams only: catalogs, details and subtitles stay in the Webtor
-    add-on. Its own id and name, so Nuvio lists it as its own group (it
+    add-on (the subtitle resource answers an empty list: the request says
+    that a player was opened, server.py's `opened`). Its own id and name, so Nuvio lists it as its own group (it
     groups streams by add-on name and keys add-ons by their base URL)."""
     return {
         "id": base_id + LOCAL_ID_SUFFIX,
@@ -496,7 +515,7 @@ def local_manifest(base_id: str = "com.davhau.nuvio") -> dict:
         "types": ["movie", "series"],
         "idPrefixes": ["tt", "wtv:"],
         "catalogs": [],
-        "resources": [{"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "wtv:"]}],
+        "resources": [{"name": n, "types": ["movie", "series"], "idPrefixes": ["tt", "wtv:"]} for n in ("stream", "subtitles")],
         "behaviorHints": {"configurable": False, "configurationRequired": False, "p2p": True},
     }
 
@@ -582,7 +601,8 @@ def manifest(name: str, cinemeta_catalogs: list | None) -> dict:
             {"name": "catalog", "types": ["movie", "series"]},
             {"name": "meta", "types": ["movie", "series"], "idPrefixes": ids},
             {"name": "stream", "types": ["movie", "series"], "idPrefixes": ids},
-            {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt"]},
+            # wtv: no subtitles, but the request tells of a playback
+            {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt", "wtv:"]},
         ],
         "behaviorHints": {"configurable": False, "configurationRequired": False},
     }

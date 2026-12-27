@@ -210,7 +210,7 @@ class Dubd:
         self.step_lock = threading.Lock()
         self.restoring = set()   # jobs whose audio.flac a thread decodes back (re-dub)
         self.logs = {}   # job -> [lines]
-        self.plays = {}  # infohash -> [bytes served, since when]
+        self.plays = {}  # (infohash, job) -> [bytes served, since when]
         self.plays_lock = threading.Lock()
         self.needs_at = self.alive_at = float("-inf")
 
@@ -225,14 +225,14 @@ class Dubd:
         del self.logs[jid][:-200]
 
     def note_play(self, j, n):
-        """`played infohash=<h> bytes=<n>`, at most once a minute per film
-        (never who): a dub plays from this host's own copy, so Webtor does
+        """`played infohash=<h> bytes=<n> job=<id> of=<size>`, at most once a
+        minute per dub (never who): a dub plays from this host's own copy, so Webtor does
         not see it. Read by ../../../modules/nixos/webtor/vault-gc.nix; a clip
         job is a listening test, not the film."""
         if json.loads(j["meta"]).get("clip"):
             return
         with self.plays_lock:
-            p = self.plays.setdefault(j["infohash"], [0, time.monotonic()])
+            p = self.plays.setdefault((j["infohash"], j["id"]), [0, time.monotonic()])
             p[0] += n
 
     def log_needs(self):
@@ -252,10 +252,18 @@ class Dubd:
     def log_plays(self, age=60):
         with self.plays_lock:
             done = {h: p for h, p in self.plays.items() if time.monotonic() - p[1] >= age}
-            for h in done:
-                del self.plays[h]
-        for h, p in done.items():
-            log.info("played infohash=%s bytes=%d", h.lower(), p[0])
+            for k in done:
+                del self.plays[k]
+        for (h, jid), p in done.items():
+            log.info("played infohash=%s bytes=%d job=%d of=%d", h.lower(), p[0], jid, self.hls_size(jid))
+
+    def hls_size(self, jid):
+        """Bytes of the dub's picture track (0: unknown)."""
+        try:
+            with os.scandir(self.jdir(jid, "hls", "video")) as d:
+                return sum(f.stat().st_size for f in d if f.is_file())
+        except OSError:
+            return 0
 
     # -- scheduler ----------------------------------------------------------
     def scheduler(self):

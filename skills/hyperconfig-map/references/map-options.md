@@ -87,6 +87,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.mullvadEgress.dns.upstream: modules/nixos/mullvad-egress/dns.nix
 - hyper.nixBuildEgress: modules/nixos/zt-eu-lan-guard/nix-build-egress.nix
 - hyper.nuvioAddon: modules/nixos/nuvio-addon/default.nix
+- hyper.nuvioAddon.enable: modules/nixos/webtor/native-test.nix
 - hyper.oidc: modules/clan/oidc/default.nix
 - hyper.ollama.allowedUsers: modules/nixos/ollama.nix
 - hyper.ompResume: modules/nixos/herdr-omp-resume/default.nix

@@ -270,7 +270,7 @@ new file mode 100644
 index 00000000..f65df3a6
 --- /dev/null
 +++ b/services/stremio/vault_catalog.go
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,879 @@
 +package stremio
 +
 +// The "Webtor vault" catalogs: what the add-on token's user saved to Vault
@@ -825,7 +825,9 @@ index 00000000..f65df3a6
 +// VaultEntries lists a user's vault, newest first.
 +type VaultEntries func(ctx context.Context) ([]VaultEntry, error)
 +
-+// VaultEntriesFromDB reads vault.pledge (+ the resource's torrent name).
++// VaultEntriesFromDB reads vault.pledge (+ the resource's torrent name), and
++// the stored torrents nobody pledges any more: they play until the reaper
++// deletes them, and one that vault-gc gave back is kept if it is opened.
 +func VaultEntriesFromDB(db *pg.DB, uid uuid.UUID) VaultEntries {
 +	return func(ctx context.Context) ([]VaultEntry, error) {
 +		if db == nil {
@@ -838,7 +840,12 @@ index 00000000..f65df3a6
 +		}
 +		_, err := db.WithContext(ctx).Query(&rows, `SELECT p.resource_id, coalesce(r.name, '') AS name, p.created_at
 +			FROM vault.pledge p LEFT JOIN vault.resource r ON r.resource_id = p.resource_id
-+			WHERE p.user_id = ? ORDER BY p.created_at DESC`, uid)
++			WHERE p.user_id = ?
++			UNION ALL
++			SELECT r.resource_id, r.name, coalesce(r.vaulted_at, r.created_at)
++			FROM vault.resource r
++			WHERE r.vaulted AND NOT EXISTS (SELECT 1 FROM vault.pledge q WHERE q.resource_id = r.resource_id)
++			ORDER BY created_at DESC`, uid)
 +		if err != nil {
 +			return nil, errors.Wrap(err, "failed to list vault pledges")
 +		}

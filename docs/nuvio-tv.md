@@ -141,7 +141,7 @@ seeders, from the same code as the Webtor rows.
   subtitles and dubs.
 - **Local torrent, the TV streams.** Every person, on the setup page
   under the address (Dave: generic unless privacy/security says
-  otherwise). Streams only (no catalogues, details or subtitles: those
+  otherwise). Streams only (no catalogues, details or subtitle files: those
   come from the Webtor add-on). Nuvio's own torrent engine downloads on
   the device; Nuvio shows these rows with "P2P streams" off too and asks
   once with its P2P consent dialog on the first play. **Privacy: the
@@ -153,7 +153,9 @@ seeders, from the same code as the Webtor rows.
   when its release names that one episode (season packs are left out).
   `sources` = `tracker:` for `hyper.webtor.trackers` (Nuvio adds ~20 of
   its own) plus `dht:<hash>`; `behaviorHints.videoSize` and `bingeGroup`
-  as usual.
+  as usual. Its subtitle resource is always empty: Nuvio's request for it
+  tells the vault's cleaner that a film is watched
+  (docs/webtor-vault-storage.md, "Films nobody watches").
 
 Comet (a LAN-only add-on on som:3344 with bitmagnet only) did the same
 for Dave's TV until 2026-12-21; it was removed on Dave's request (module,

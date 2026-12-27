@@ -79,8 +79,12 @@ stored (for films older than the cleaner: when tracking began) and again at
 each playback. At 30 days the daily run (05:30 +07) removes it.
 
 - Played = one sitting (requests less than 30 min apart) of at least 3 min
-  and 20 MB, or of at least 60 MB. Smaller ones are probes, format checks
-  and subtitle lookups.
+  and 20 MB, of at least 60 MB, or of at least half of one video file
+  (small episodes). Smaller ones are probes, format checks and subtitle
+  lookups.
+- Opening Nuvio's player on a title counts for the vault's films of that
+  title, whatever the player streams from. How long it was watched is not
+  known, so a short look counts too.
 - A season pack is one torrent with one pledge, so any episode played keeps
   the whole pack: Webtor cannot give back part of a pledge.
 - A film is left alone for 12 h after any viewer's request or large read,
@@ -89,16 +93,42 @@ each playback. At 30 days the daily run (05:30 +07) removes it.
   so films that come due together leave over several days.
 
 **Source.** torrent-http-proxy's line per request in Webtor's journal (Nuvio,
-the add-ons, the browser) and dubd's `played` line (dubs play from dubd's
-own copy). webtor-vault-gc-track reads both every 10 min into
+the add-ons, the browser), dubd's `played` line (dubs play from dubd's
+own copy) and nuvio-addon's `opened` line. The last one covers "Local
+torrent", which the TV or phone downloads by itself: when its player opens,
+Nuvio asks every subtitle add-on for the title, ours too. Asking for the
+list of streams does not count. webtor-vault-gc-track reads them every
+10 min into
 /var/lib/webtor-vault-gc/state.json: times per film, never who.
 
-Gaps: films played by this host's own services and agents do not count;
-playback before tracking began is unknown; a file downloaded and then
-watched elsewhere counts once, as the download; the "Local torrent" stream
-in Nuvio downloads from the swarm by itself and leaves no line here; an
-episode under 60 MB that the player buffers in less than 3 min does not
-count. The other way round, a film opened briefly every evening stays.
+nuvio-addon looks the title up in Webtor and logs only infohashes of vault
+films. Until that is done or given up (after an hour without an answer all
+clocks restart) the title's IMDb id waits in
+/var/lib/nuvio-addon/opened.json, mode 0600, without the account.
+
+Gaps, a film watched like this can still go:
+
+- played before tracking began, or by this host's own services and agents;
+- downloaded and watched elsewhere later: counts once, as the download;
+- from another source outside Nuvio, or in Nuvio offline or with none of
+  our add-ons on that device;
+- "Local torrent" in an external player: Nuvio then asks for subtitles only
+  if its option to forward them is on (default off) and a subtitle language
+  is set. Its own player, the default, always asks;
+- "Local torrent" on a device with only that add-on, or of a film without an
+  IMDb id, until Nuvio has fetched the add-on's new manifest (at its next
+  start);
+- on the TV, a series from a foreign catalogue whose own id is not an IMDb
+  id: Nuvio does not ask us for its subtitles;
+- "Local torrent" of a vault film that Webtor cannot name at that time,
+  when the title's stream list lacks that torrent; or while Webtor answers
+  for half an hour without the vault's part of the list;
+- "Local torrent" when another add-on's file name hint has a slash or
+  backslash in it: nginx refuses Nuvio's subtitle request;
+- fetched only in parts more than 30 min apart, each under half of the file
+  and under 60 MB (from 3 min on: under 20 MB).
+
+The other way round, a film opened briefly every evening stays.
 
 **Removal.** The run gives the pledge back over Webtor's API, points return
 at once. Webtor's hourly reaper deletes the film 24 h later
@@ -106,7 +136,8 @@ at once. Webtor's hourly reaper deletes the film 24 h later
 and file. The 7-day period is for pledges that lost their funding and does
 not apply, so a film is gone about 31 days after it was last played. If a
 viewer opens it within that day it is pledged again (its clock restarts
-only if it is really played). Finished dubs and their
+only if it is really played). Until then it stays in the vault's catalogue;
+so does a film removed by hand, which is not pledged again. Finished dubs and their
 subtitles stay in /var/lib/dubbing, which holds a complete copy.
 
 **In doubt nothing goes.** A gap in the journal or a lost state file starts

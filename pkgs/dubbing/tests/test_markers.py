@@ -282,7 +282,15 @@ class Plays(unittest.TestCase):
     def test_line(self):
         app = dubd.Dubd.__new__(dubd.Dubd)
         app.plays, app.plays_lock = {}, threading.Lock()
-        film, clip = {"infohash": "A" * 40, "meta": "{}"}, {"infohash": "b" * 40, "meta": '{"clip": {"start": 1, "end": 2}}'}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app.jdir = lambda *p: os.path.join(tmp.name, *map(str, p))
+        os.makedirs(app.jdir(7, "hls", "video"))
+        for n, size in (("1.m4s", 30), ("2.m4s", 12)):
+            with open(app.jdir(7, "hls", "video", n), "wb") as f:
+                f.write(b"x" * size)
+        self.assertEqual(app.hls_size(9), 0)
+        film, clip = {"id": 7, "infohash": "A" * 40, "meta": "{}"}, {"id": 8, "infohash": "b" * 40, "meta": '{"clip": {"start": 1, "end": 2}}'}
         with mock.patch("dubbing.dubd.time.monotonic", return_value=100.0):
             app.note_play(film, 5)
             app.note_play(film, 6)
@@ -291,7 +299,7 @@ class Plays(unittest.TestCase):
                 app.log_plays()
         with mock.patch("dubbing.dubd.time.monotonic", return_value=161.0), self.assertLogs("dubd") as got:
             app.log_plays()
-        self.assertEqual([r.getMessage() for r in got.records], [f"played infohash={'a' * 40} bytes=11"])
+        self.assertEqual([r.getMessage() for r in got.records], [f"played infohash={'a' * 40} bytes=11 job=7 of=42"])
         self.assertEqual(app.plays, {})
 
     def test_needs(self):

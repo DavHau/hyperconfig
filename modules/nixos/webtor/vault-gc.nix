@@ -10,10 +10,15 @@
 #     only knows the browser. A dub plays from dubd's copy, so dubd logs a
 #     line of its own (`played infohash=`), and `needs infohash=` while a
 #     job still has to copy the film. A sitting (requests < 30 min apart)
-#     counts from 3 min and 20 MB, or from 60 MB: well above a probe or a
-#     subtitle lookup, below an episode that is buffered in one go. Requests
-#     by this host's services and agents (loopback, infra-space) do not
-#     count.
+#     counts from 3 min and 20 MB, from 60 MB, or from half of one video
+#     file (a small episode is buffered in one go): well above a probe or a
+#     subtitle lookup. Requests by this host's services and agents
+#     (loopback, infra-space) do not count.
+#   - A film the TV or phone streams from elsewhere ("Local torrent", its
+#     own torrent engine) never passes Webtor. But Nuvio asks our add-on for
+#     subtitles whenever its player opens, so ../nuvio-addon logs
+#     `opened infohash=` for the vault's torrents of that title. That counts
+#     at once: how long it was watched is not known here.
 #   - webtor-vault-gc-track (every 10 min) moves that into
 #     /var/lib/webtor-vault-gc/state.json before the journal rotates (~2
 #     days on som): a time per film, never who.
@@ -23,8 +28,8 @@
 #     VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD (24 h; the 7 days are for films
 #     whose pledge lost its funding): rows and files, by the vault service.
 #   - The units cannot touch a file of anyone: own uid, loopback only, and
-#     their file system is empty but for the store, the journal and their
-#     own state (no /vault, no Webtor directory, no database). What goes is
+#     of the host's data they see only the store, the journal and their own
+#     state (no /vault, no Webtor directory, no database). What goes is
 #     deleted by Webtor's vault service, which knows only its own bucket.
 #   - In doubt nothing goes: a gap in the journal or a lost state file
 #     starts every clock again; each run first requests 64 KiB of a film
@@ -55,7 +60,8 @@ let
   recorded = [
     (if cfg.native then "webtor-torrent-http-proxy" else "podman-webtor")
   ]
-  ++ lib.optional (config.hyper.dubbing.enable or false) "dubd";
+  ++ lib.optional (config.hyper.dubbing.enable or false) "dubd"
+  ++ lib.optional (config.hyper.nuvioAddon.enable or false) "nuvio-addon";
 
   program =
     pkgs.runCommand "webtor-vault-gc"

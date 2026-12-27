@@ -24,7 +24,15 @@ Backends through the nginx gateway on loopback (`gateway`): /webtor/
 (Webtor's add-on), /subs/ (subtitle-ai), /dub/ (dubd); Cinemeta and
 OpenSubtitles v3 on the internet. Each with its own timeout, all at once;
 a backend that fails or is slow is left out of that answer and logged
-(its name and the error class only: their URLs hold tokens)."""
+(its name and the error class only: their URLs hold tokens).
+
+Watched films: Nuvio asks every subtitle add-on when its player opens,
+whatever it streams from, the device's own torrent engine included (its
+source: PlayerRuntimeControllerObservers.kt, PlayerScreenRuntimeEffects.kt).
+Webtor never sees the latter, so `opened` logs the vault's torrents of that
+title for the vault's cleaner (../../../webtor/vault-gc.nix): infohashes of
+vault films only, never the account or the title. Lists of streams say
+nothing about watching and are not logged."""
 
 from __future__ import annotations
 
@@ -38,6 +46,7 @@ import os
 import re
 import signal
 import socket
+import sys
 import time
 from urllib.parse import parse_qs, quote, unquote
 
@@ -65,10 +74,34 @@ ADDON_ROUTE = re.compile(
 RESOURCE = re.compile(
     r"(?P<res>catalog|meta|stream|subtitles)/(?P<type>[a-z]{1,10})/(?P<id>[^/]{1,200})(?:/(?P<extra>[^/]{1,1024}))?\.json"
 )
+# a player's request, whatever its extra segment looks like
+PLAYER = re.compile(r"(?:local/)?subtitles/(?P<type>[a-z]{1,10})/(?P<id>[^/]{1,200})(?:/.*)?\.json", re.S)
 PLAYLIST = re.compile(r"d/(?P<job>\d{1,9})/(?P<name>master|video|dub)\.m3u8")
 SEGMENT = re.compile(r"d/(?P<job>\d{1,9})/(?P<track>video|dub)/(?P<file>[A-Za-z0-9._-]{1,128}\.(?:m4s|mp4))")
 SUBFILE = re.compile(r"sub/(?P<job>[0-9a-f]{32})\.(?P<v>tha|eng)\.srt")
 FILE = re.compile(r"f/(?P<blob>[A-Za-z0-9_-]{40,4096})/(?P<name>[^/]{1,1024})")
+
+
+OPENED_TRIES = 60  # one a minute
+# in Webtor's vault catalogue, but not in the title's streams: a source of
+# Webtor's list may have failed (it does not say so; what it could not
+# identify it tries again after 5 min), or only another season is stored.
+# Each try may be a search, so they are 2, 4, 8 and 16 min apart
+OPENED_TRIES_ABSENT = 5
+OPENED_MAX = 200
+
+
+def new_opened() -> dict:
+    """Tries without an answer, tries without the vault's films, minutes to
+    the next try, whether a search was made for a title that is not in the
+    vault's catalogue, and what is logged."""
+    return {"silent": 0, "absent": 0, "wait": 1, "searched": False, "logged": set()}
+
+
+def record(line: str) -> None:
+    """A line for the vault's cleaner, which reads this unit's journal (level
+    debug: nothing for people). An infohash at most, never who or what."""
+    print(f"<7>{line}", file=sys.stderr, flush=True)
 
 
 def read_secret(path: str) -> str:
@@ -178,6 +211,13 @@ class App:
         self.runtimes: dict[str, tuple[float, float | None]] = {}
         self.tasks: set[asyncio.Task] = set()
         self.misses = 0
+        # titles whose player was opened and whose vault films are not logged
+        # yet: "type/id" -> new_opened(); on disk, so a restart loses none
+        self.opened_path = os.path.join(cfg["stateDir"], "opened.json")
+        self.pending: dict[str, dict] = self.load_opened()
+        self.looking: set[str] = set()
+        self.lookups = asyncio.Semaphore(4)
+        self.alive = 0.0
 
     async def start(self, _app) -> None:
         self.http = aiohttp.ClientSession(
@@ -204,6 +244,11 @@ class App:
 
     async def housekeeping(self) -> None:
         while True:
+            # the cleaner's place in this journal must not rotate away
+            if time.monotonic() - self.alive >= 3600 or not self.alive:
+                self.alive = time.monotonic()
+                record("recording what is opened")
+            self.look_up_due()
             await asyncio.sleep(60)
             try:
                 self.state.flush()
@@ -216,6 +261,115 @@ class App:
             self.resolved = {k: v for k, v in self.resolved.items() if v[0] > now}
             self.gave_up = {k: v for k, v in self.gave_up.items() if v > now}
             self.runtimes = {k: v for k, v in self.runtimes.items() if v[0] > now}
+
+    # --- what was opened, for the vault's cleaner ------------------------
+
+    def load_opened(self) -> dict[str, dict]:
+        try:
+            with open(self.opened_path) as f:
+                return {k: new_opened() for k in json.load(f) if isinstance(k, str)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError):
+            record("opened infohash=unknown")
+            return {}
+
+    def save_opened(self) -> None:
+        try:
+            tmp = self.opened_path + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(sorted(self.pending), f)
+            os.replace(tmp, self.opened_path)
+        except OSError as e:
+            log.error("opened titles: cannot write (%s)", type(e).__name__)
+
+    def opened(self, type_: str, id_: str) -> None:
+        """A player was opened on this title."""
+        if id_.startswith("wtv:"):
+            record(f"opened infohash={id_[4:44]}")
+            return
+        key = f"{type_}/{id_}"
+        if not id_.startswith("tt"):
+            return
+        if key in self.pending:
+            # opened again: its tries begin again
+            self.pending[key].update(absent=0, wait=1, searched=False)
+            return
+        if len(self.pending) >= OPENED_MAX:
+            record("opened infohash=unknown")
+            return
+        self.pending[key] = new_opened()
+        self.save_opened()
+        self.look_up(key)
+
+    def look_up_due(self) -> None:
+        """Once a minute."""
+        for key, p in list(self.pending.items()):
+            if p["wait"] > 1:
+                p["wait"] -= 1
+            else:
+                self.look_up(key)
+
+    def look_up(self, key: str) -> None:
+        if key not in self.looking:
+            self.looking.add(key)
+            t = asyncio.ensure_future(self.log_opened(key))
+            self.tasks.add(t)
+            t.add_done_callback(lambda t: (self.looking.discard(key), self.tasks.discard(t), t.cancelled() or t.exception()))
+
+    async def log_opened(self, key: str) -> None:
+        """Tried again until Webtor names the title's vault films.
+        No answer and an answer without them are counted apart: after
+        OPENED_TRIES without an answer the cleaner is told that it is not
+        known which film was opened."""
+        p = self.pending[key]
+        try:
+            async with self.lookups:
+                answer = await self.vault_films(*key.split("/", 1), p)
+        except Exception as e:
+            log.error("opened titles: lookup failed (%s)", type(e).__name__)
+            answer = None
+        if answer is None:
+            p["silent"] += 1
+            p["wait"] = 1
+            if p["silent"] < OPENED_TRIES:
+                return
+            found, sure = {"unknown"}, True
+        else:
+            found, sure = answer
+        for h in sorted(found - p["logged"]):
+            record(f"opened infohash={h}")
+        p["logged"] |= found
+        if not sure:
+            p["absent"] += 1
+            p["wait"] = 2 ** p["absent"]
+            if p["absent"] < OPENED_TRIES_ABSENT:
+                return
+        del self.pending[key]
+        self.save_opened()
+
+    async def vault_films(self, type_: str, id_: str, p: dict) -> tuple[set[str], bool] | None:
+        """The infohashes of the title's films in the vault, and whether that
+        is all (else ask again); None when Webtor does not say. A title that
+        is not in the vault costs no search, or one while the vault holds a
+        film Webtor cannot name."""
+        ids = set()
+        for t in ("movie", "series"):
+            d = await self.fetch("webtor", self.webtor_url(f"catalog/{t}/{core.VAULT_ID}.json"), self.t["webtor"])
+            if not isinstance(d, dict) or not isinstance(d.get("metas"), list):
+                return None
+            ids |= {str(m.get("id")) for m in d["metas"] if isinstance(m, dict)}
+        unnamed = {i[4:44] for i in ids if i.startswith("wtv:")}
+        named = id_.split(":", 1)[0] in ids
+        if not named and not unnamed:
+            return set(), True
+        if not named and p["searched"]:
+            return set(), False
+        d = await self.fetch("webtor", self.webtor_url(f"stream/{type_}/{quote(id_, safe=':')}.json"), self.t["webtor"])
+        if not isinstance(d, dict) or not isinstance(d.get("streams"), list):
+            return None
+        p["searched"] = p["searched"] or not named
+        return core.vault_hashes(d["streams"], unnamed, named)
 
     # --- backends -------------------------------------------------------
 
@@ -304,13 +458,23 @@ class App:
         # URL and groups streams by add-on name), streams only
         if rest == "local/manifest.json":
             return manifest_resp(request, core.local_manifest())
+        o = PLAYER.fullmatch(rest)
+        if o and request.method == "GET" and core.TYPE_RE.fullmatch(o.group("type")) and core.valid_id(unquote(o.group("id"))):
+            self.opened(o.group("type"), unquote(o.group("id")))
         if rest.startswith("local/"):
             r = RESOURCE.fullmatch(rest[6:])
-            if not r or r.group("res") != "stream" or r.group("extra") is not None or not core.TYPE_RE.fullmatch(r.group("type")):
+            if not r or not core.TYPE_RE.fullmatch(r.group("type")):
+                return not_found()
+            extra = r.group("extra")
+            if r.group("res") != "subtitles" and (r.group("res") != "stream" or extra is not None):
+                return not_found()
+            if extra is not None and not core.valid_extra(extra):
                 return not_found()
             id_ = unquote(r.group("id"))
             if not core.valid_id(id_) or id_.startswith("wt-"):
                 return not_found()
+            if r.group("res") == "subtitles":
+                return jresp({"subtitles": []})
             return await self.local_streams(r.group("type"), id_)
         r = RESOURCE.fullmatch(rest)
         if r:

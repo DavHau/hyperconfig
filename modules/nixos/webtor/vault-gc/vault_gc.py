@@ -14,6 +14,7 @@ most MAX_STEP, so neither a clock jump nor a pause makes a film due.
 """
 import contextlib
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -34,6 +35,7 @@ SESSION_GAP = 30 * 60      # requests closer than this are one sitting
 PLAY_SECONDS = 180         # played: this long and this much ...
 PLAY_BYTES = 20 * 10**6
 PLAY_BYTES_ALONE = 60 * 10**6    # ... or this much at any speed
+PLAY_SHARE = 0.5           # ... or this much of one video file
 QUIET = 12 * 3600          # no removal this soon after any request
 NOTICE_DAYS = 3            # a film is listed as due on this many runs first
 MAX_SHARE = 0.25           # most of the vault one run removes ...
@@ -48,7 +50,9 @@ CANARY_BYTES = 65536
 MARK = "vault-gc-canary"
 HASH = re.compile(r"[0-9a-f]{40}")
 FIELD = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
-DUB = re.compile(r"\bplayed infohash=([0-9a-f]{40}) bytes=(\d+)$")
+DUB = re.compile(r"\bplayed infohash=([0-9a-f]{40}) bytes=(\d+)(?: job=(\d+) of=(\d+))?$")
+# nuvio-addon: a player was opened on this film, whatever it streams from
+OPENED = re.compile(r"^opened infohash=([0-9a-f]{40}|unknown)$")
 NEED = re.compile(r"\bneeds infohash=([0-9a-f]{40})$")
 # requests by this host's own services and agents, not by a viewer
 MACHINES = {"127.0.0.1", "localhost", "[::1]", "10.235.0.1"}
@@ -70,16 +74,36 @@ def log(msg):
 
 # --- the journal --------------------------------------------------------------
 
+def file_key(path):
+    """Stands for a file's name: names are not kept."""
+    return hashlib.sha256(path.strip("/").encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def unquoted(v):
+    """A field's value without the escapes of Go's %q."""
+    if "\\" not in v:
+        return v
+    try:
+        return json.loads(f'"{v}"')
+    except ValueError:
+        return v
+
+
 def parse(message):
-    """One log line as an event, or None: {kind: start|end|dub|need, hash, viewer,
-    bytes, seconds, mark}."""
+    """One log line as an event, or None: {kind: start|end|dub|need|open, hash,
+    viewer, bytes, seconds, mark, file, of}; `file` stands for the file's
+    name, `of` is its size where the line has it."""
     if isinstance(message, list):    # journalctl's form of a line that is no UTF-8
         message = bytes(message).decode("utf-8", "replace")
     if not isinstance(message, str):
         return None
     m = DUB.search(message)
     if m:
-        return {"kind": "dub", "hash": m[1], "viewer": True, "bytes": int(m[2]), "seconds": 60.0, "mark": ""}
+        return {"kind": "dub", "hash": m[1], "viewer": True, "bytes": int(m[2]), "seconds": 60.0, "mark": "",
+                "file": f"dub {m[3]}", "of": int(m[4] or 0)}
+    m = OPENED.search(message)
+    if m:
+        return {"kind": "open", "hash": m[1], "viewer": True, "bytes": 0, "seconds": 0.0, "mark": ""}
     m = NEED.search(message)
     if m:
         return {"kind": "need", "hash": m[1], "viewer": False, "bytes": 0, "seconds": 0.0, "mark": ""}
@@ -93,7 +117,8 @@ def parse(message):
         return None
     host = re.sub(r":\d+$", "", f.get("Host", ""))
     mark = re.search(MARK + r"=([0-9a-f]+)", f.get("URL", ""))
-    ev = {"hash": h, "viewer": host not in MACHINES, "mark": mark[1] if mark else "", "bytes": 0, "seconds": 0.0}
+    ev = {"hash": h, "viewer": host not in MACHINES, "mark": mark[1] if mark else "", "bytes": 0, "seconds": 0.0,
+          "file": file_key(unquoted(f.get("Path", ""))), "of": 0}
     if f.get("msg") == "location resolved":
         return ev | {"kind": "start"}
     if "edge" not in f or "bytes" not in f or "duration" not in f:
@@ -186,6 +211,21 @@ class Webtor:
     def pledge(self, h):
         self.call("POST", "/vault/pledges", {201, 409}, {"resource_id": h})
 
+    def videos(self, h):
+        """{file_key: size} of the film's video files."""
+        out, offset = {}, 0
+        while True:
+            _, d = self.call("GET", f"/resource/{h}/list?limit=100&offset={offset}", {200})
+            try:
+                for i in d["items"]:
+                    if i["type"] == "file" and i.get("media_format") == "video" and i["size"] > 0:
+                        out[file_key(i["path"])] = int(i["size"])
+                offset += len(d["items"])
+                if not d["items"] or offset >= d["items_count"]:
+                    return out
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                raise Problem("Webtor's file list has another shape") from e
+
     def canary(self, h, nonce):
         """The first bytes of a stored film the way a player gets them."""
         _, d = self.call("GET", f"/resource/{h}/list?limit=100", {200})
@@ -229,8 +269,9 @@ def new_state(now):
             "restarted": None, "gc": {"last": 0, "ok": True, "problem": ""}}
 
 
-def restart_clocks(st, why):
-    """The record has a gap: every film counts from now again."""
+def restart_clocks(st, why, gap=True):
+    """The record has a gap: every film counts from now again. Without `gap`
+    nothing went wrong, so nothing is reported."""
     log(f"record gap ({why}): the clocks of all {len(st['films'])} films start again")
     for f in st["films"].values():
         f["since"], f["notices"] = st["clock"], []
@@ -239,7 +280,8 @@ def restart_clocks(st, why):
         st["leaving"][h] |= {"since": st["clock"], "notices": []}
     st["last_play"] = st["clock"]
     st["restarts"] += 1
-    st["restarted"] = {"clock": st["clock"], "why": why}
+    if gap:
+        st["restarted"] = {"clock": st["clock"], "why": why}
 
 
 def played(st, h):
@@ -298,6 +340,9 @@ def count_removal(st, h):
 def feed(st, t, ev):
     """One event into sessions, open requests and clocks."""
     h, clock = ev["hash"], st["clock"]
+    if h == "unknown":
+        restart_clocks(st, "a film was opened in Nuvio, and Webtor did not say which")
+        return
     if ev["mark"]:
         seen = st["canaries"].setdefault(ev["mark"], [])
         # an end counts only as a viewer's request with its bytes
@@ -309,6 +354,11 @@ def feed(st, t, ev):
     if ev["viewer"] or ev["kind"] == "need" or ev["bytes"] >= PLAY_BYTES:
         st["touched"][h] = clock
     if ev["kind"] == "need":
+        return
+    if ev["kind"] == "open":
+        # for another torrent it says nothing: last_play stays
+        if h in st["films"] or h in st["leaving"]:
+            played(st, h)
         return
     if ev["kind"] == "start":
         st["opens"].setdefault(h, []).append({"t": t, "clock": clock, "viewer": ev["viewer"]})
@@ -324,11 +374,40 @@ def feed(st, t, ev):
         return
     s = st["sessions"].get(h)
     if s is None or begin - s["end"] > SESSION_GAP:
-        s = st["sessions"][h] = {"start": begin, "end": t, "bytes": 0, "clock": clock}
+        # an earlier one that judge_small() has not seen yet stays with it
+        before = s["before"] + [s["files"]] if s and s["new"] else []
+        s = st["sessions"][h] = {"start": begin, "end": t, "bytes": 0, "clock": clock, "files": {}, "new": True, "before": before}
     s["start"], s["end"], s["clock"] = min(s["start"], begin), max(s["end"], t), clock
     s["bytes"] += ev["bytes"]
+    s["files"][ev["file"]] = s["files"].get(ev["file"], 0) + ev["bytes"]
+    s["new"] = True
+    if ev["of"] and s["files"][ev["file"]] >= PLAY_SHARE * ev["of"]:
+        played(st, h)
     if s["bytes"] >= PLAY_BYTES_ALONE or s["bytes"] >= PLAY_BYTES and s["end"] - s["start"] >= PLAY_SECONDS:
         played(st, h)
+
+
+def judge_small(st, web, films):
+    """Sittings too short or small for feed(): most of a small file fetched
+    at once is a playback too. In doubt it was one."""
+    for h, s in st["sessions"].items():
+        new, s["new"] = s["new"], False
+        sittings, s["before"] = s["before"] + [s["files"]], []
+        if not new or h not in films and h not in st["leaving"]:
+            continue
+        x = st["films"].get(h) or st["leaving"].get(h)
+        if x and x["since"] >= s["clock"]:
+            continue    # counted already
+        try:
+            sizes = web.videos(h)
+        except Problem as e:
+            log(f"{h} counts as played, its file sizes are unknown: {e}")
+            played(st, h)
+            continue
+        # a file that is not in the list: judged as the smallest video
+        least = min(sizes.values(), default=0)
+        if any(n > 0 and n >= PLAY_SHARE * sizes.get(k, least) for f in sittings for k, n in f.items() if not k.startswith("dub ")):
+            played(st, h)
 
 
 def read_or_take_back(st, units, web, read):
@@ -346,9 +425,10 @@ def read_record(st, units, read=journal):
     events = []
     begun = bool(st["cursors"])
     for unit, new, cursor, hole in got:
-        # a unit read for the first time later on: its older lines are unread
-        if hole or begun and unit not in st["cursors"]:
+        if hole:
             restart_clocks(st, f"the journal lost lines of {unit} that were not read yet")
+        elif begun and unit not in st["cursors"]:
+            restart_clocks(st, f"{unit} is new to the record, what it saw before is unknown", gap=False)
         events += new
         st["cursors"][unit] = cursor
     for t, ev in sorted(events, key=lambda x: x[0]):
@@ -366,6 +446,7 @@ def tick(st, units, web, now, read=journal):
     st["last_tick"] = now
     clock = st["clock"]
     read_or_take_back(st, units, web, read)
+    judge_small(st, web, films)
     # a request without an end line (Webtor was killed): count it as played
     for h, o in list(st["opens"].items()):
         old = [x for x in o if clock - x["clock"] >= QUIET]
@@ -591,6 +672,11 @@ def load(path, now):
             x["notices"] = [float(n) for n in x["notices"]]
             if x["since"] < 0:
                 raise ValueError("since")
+        for x in st["sessions"].values():
+            # written before 2026-12-28: no files
+            x.setdefault("files", {})
+            x.setdefault("new", False)
+            x.setdefault("before", [])
         for x in st["leaving"].values():
             for k in ("at", "clock", "since", "size"):
                 x[k] = float(x[k]) if k != "size" else int(x[k])

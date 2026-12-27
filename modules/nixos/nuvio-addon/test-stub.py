@@ -126,6 +126,8 @@ class Webtor(H):
             ]})
         if r.startswith("resolve/") and r[len("resolve/"):] in JWTS:
             return self.send(302, "", "text/plain", {"Location": f"{dom}/torrent-http-proxy/ab12/Some%20Film/film.mkv?api-key={FILE_KEY}&download=true&token={FILE_TOKEN}"})
+        if r.startswith("catalog/series/webtor-vault"):
+            return self.send(200, {"metas": []})
         if r.startswith("catalog/movie/webtor-vault"):
             return self.send(200, {"metas": [{"id": "tt0000001", "type": "movie", "name": "Some Film", "poster": "https://img.example/p.jpg"}]})
         if r.startswith("meta/movie/wtv:"):
