@@ -26,7 +26,12 @@ let
   );
   # Roman's hosted Agave instance (its tenant's main key): the same root
   # there, through the same PQ listener (Dave, D69: equal access).
-  agaveKey = (import ../nixos/users/roman-keys.nix).agave-tenant;
+  romanKeys = import ../nixos/users/roman-keys.nix;
+  agaveKeys = [
+    romanKeys.agave-tenant
+  ]
+  # and his self-hosted one, which replaces it (docs/roman-agave-move.md)
+  ++ lib.optional (romanKeys.agave-roman-tenant != null) romanKeys.agave-roman-tenant;
 in
 {
   perSystem =
@@ -41,8 +46,8 @@ in
         binaries.aarch64 = lib.getExe dropbear-pq-aarch64;
         authorizedKeys = adminKeys ++ [
           romanAgentKey
-          agaveKey
-        ];
+        ]
+        ++ agaveKeys;
       };
       states = lib.mapAttrs (_: homeNetworks.routerState adminKeys pq) homeNetworks.sites;
       program = pkgs.writeShellApplication {

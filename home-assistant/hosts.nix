@@ -25,7 +25,12 @@ let
   # Roman's hosted Agave instance (its tenant's main key,
   # ../modules/nixos/users/roman-keys.nix): root here too, the same access
   # as his hermes agent (Dave, D69).
-  agaveKey = (import ../modules/nixos/users/roman-keys.nix).agave-tenant;
+  romanKeys = import ../modules/nixos/users/roman-keys.nix;
+  agaveKeys = [
+    romanKeys.agave-tenant
+  ]
+  # and his self-hosted one, which replaces it (docs/roman-agave-move.md)
+  ++ lib.optional (romanKeys.agave-roman-tenant != null) romanKeys.agave-roman-tenant;
 
   instance = name: {
     # Core as seen from inside the add-on (login flow, the user's own
@@ -49,8 +54,8 @@ let
             authorized_keys = adminKeys ++ [
               infraSpaceKey
               romanAgentKey
-              agaveKey
-            ];
+            ]
+            ++ agaveKeys;
             sftp = false;
             compatibility_mode = false;
             allow_agent_forwarding = false;
