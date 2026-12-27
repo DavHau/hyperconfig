@@ -155,5 +155,8 @@
     # subagent its parent continued with action='continue' resumes after a
     # restart or crash too.
     ./patches/hermes-continued-subagent-auto-resume.patch
+    # A terminal command's timeout is its result, never the end of the turn.
+    # Touches the tool executor, its approval batch and run_agent.py.
+    ./patches/hermes-terminal-timeout-keeps-turn.patch
   ];
 }

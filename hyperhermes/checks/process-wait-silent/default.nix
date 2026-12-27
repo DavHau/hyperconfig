@@ -16,5 +16,9 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/tools/test_process_wait_clarity.py"
     "tests/tools/test_process_wait_auto_notify.py"
     "tests/agent/test_tool_deadline_declared_floor.py"
+    # hermes-terminal-timeout-keeps-turn.patch, with the two upstream files it changes
+    "tests/agent/test_terminal_timeout_keeps_turn.py"
+    "tests/agent/test_terminal_approval_batch.py"
+    "tests/agent/test_interrupt_issuer_attribution.py"
   ];
 }
