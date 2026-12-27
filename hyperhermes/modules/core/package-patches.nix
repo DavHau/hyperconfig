@@ -169,6 +169,10 @@
     # the 600 s cap instead of blocking for terminal.timeout. Touches only
     # tools/terminal_tool.py and tools/terminal_tool_background.py.
     ./patches/hermes-foreground-cap-without-timeout.patch
+    # After the restart-durability and one-shot patches (extends their
+    # limits): planned restarts are no strikes for the stuck-loop guard, and
+    # a suspended local session keeps its history.
+    ./patches/hermes-stuck-guard-planned-restarts.patch
     # A busy state.db pauses a run instead of ending it, and commits no longer
     # fsync inside the one writer mutex. It shares subagents/resumable.py and
     # the tool executor with the patches above.

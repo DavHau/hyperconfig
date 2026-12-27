@@ -698,11 +698,13 @@ in
         # undelivered subagent result server-side; freshness_minutes (15
         # upstream) bounds how old an interrupted turn may be, a day
         # covers a session nobody looks at overnight. max_attempts
-        # (upstream 2) counts every restart that interrupts the turn, a
-        # deploy just like a crash: it stops a turn that crashes the
+        # (upstream 2) counts crashes and restarts that interrupt the turn
+        # soon after it was continued: it stops a turn that crashes the
         # backend, and it is the loop breaker for the infra agent's own
         # self-deploy (its turn deploys som, the switch restarts it, the
-        # turn is auto-continued, and must not deploy again forever).
+        # turn is auto-continued, and must not deploy again forever). A
+        # turn that worked 10 min before a planned restart gets its
+        # attempts back (patches/hermes-stuck-guard-planned-restarts.patch).
         # shutdown_drain_seconds lets a running tool call finish before the
         # turn is interrupted; ./agents.nix keeps the dashboard unit's stop
         # timeout above it.

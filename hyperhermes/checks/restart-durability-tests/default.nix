@@ -46,6 +46,13 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/persistence_sqlite/core/test_retired_wal_generation_capture.py"
     "tests/persistence_sqlite/core/test_wal_active_confirmed.py"
     "tests/persistence_sqlite/core/test_database_pragmas.py"
+    # hermes-stuck-guard-planned-restarts.patch, and upstream's tests of the guard and of a local route's receipt
+    "tests/gateway/test_stuck_guard_planned_restart.py"
+    "tests/hermes_cli/test_oneshot_planned_restarts.py"
+    "tests/tui_gateway/test_planned_restart_attempts.py"
+    "tests/gateway/test_stuck_loop.py"
+    "tests/gateway/test_active_turn_recovery.py"
+    "tests/gateway/test_local_route_orphan_reap_stamp.py"
     # hermes-subagent-late-stop-report.patch
     "tests/tools/test_last_moment_stop.py"
     "tests/tools/test_late_stop_answers.py"

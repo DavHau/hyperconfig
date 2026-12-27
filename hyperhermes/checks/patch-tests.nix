@@ -35,13 +35,23 @@ let
   ];
   patches = (import ../modules/core/package-patches.nix).hermesWheelPatches;
   runner = pkgs.writeText "run-pytest.py" ''
+    import os
     import sys
 
     import pytest
 
     import agent.vault_store as vault_store
+    import persistence.core.io_guard as io_guard
 
     vault_store.BROKER_DIR = "/nonexistent/hermes-vault"
+    # The package is installed elsewhere than this tests/ tree: name the tree's files as upstream's
+    # lock guard lists them (tests/...).
+    roots = (*io_guard._root_prefixes(), os.getcwd() + os.sep)
+    io_guard._root_prefixes = lambda: roots
+    # The wheel leaves that list out.
+    with open("${hermes-agent}/persistence/core/io_guard_allowlist.txt", encoding="utf-8") as f:
+        known = frozenset(line for line in map(str.strip, f) if line and not line.startswith("#"))
+    io_guard.allowlist = lambda: known
     # A test's multiprocessing "spawn" child imports this file again: it must not run the suite.
     if __name__ == "__main__":
         sys.exit(pytest.main(sys.argv[1:]))

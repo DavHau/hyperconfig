@@ -1,0 +1,1332 @@
+hermes v1.1.0: planned gateway restarts never make a working session count as
+stuck, and a suspended session is never silently replaced by an empty one.
+
+Symptom (som, 2026-12-28): a headless run worked through the night, three
+deploys restarted its gateway, and the third start said "Auto-suspended stuck
+session (active across 3 consecutive restarts)". The next turn ran in a new
+session ("This conversation has no history"), and every later resume was
+refused with "admission_conflict". Hours of work were left behind.
+
+Causes:
+- A stop whose drain times out counted every running turn as a strike, and the
+  next start counted the markers it left. Nothing told a deploy from a crash.
+- A local session's route may move only through the authority's receipt. The
+  suspension replaced it like a messaging chat's: the new id was not in the
+  receipt's lineage, so it was refused from then on, and the existing repair
+  (#140642) stops at a replacement that already holds rows.
+
+Changes:
+- An orderly stop records, before the drain, the turns it interrupts
+  (.planned_stop_turns); neither the stop nor the next start counts them. Only a
+  turn wedged since its start still counts there: no answer, no tool result and
+  an agent silent for 10 min (#7536).
+- A turn found marked without such a record took the process down and counts
+  (#96181), unless it worked for 10 min and died in another call than last time;
+  then the streak starts again (at most 5 times until a turn completes). Turns restart_auto_continue settles at boot are
+  counted too (their marker went before the guard looked).
+- Limits of the same kind stop counting deploys while the turn works for 10 min
+  in between (each at most 5 times): the one automatic continue
+  (restart_auto_continue), the one-shot client's 3 continues, the dashboard's
+  desktop.auto_continue.max_attempts. A turn that restarts its own gateway at
+  once is still stopped by them.
+- A suspended session that the authority holds by receipt (local, API) keeps its
+  history: automation stays away from it, and whoever continues it gets the same
+  session, with a note to the agent. The one-shot client's own continue after a
+  restart is automation too: refused as session_suspended, with how to go on. A messaging chat still starts fresh; the
+  agent is told the old session's id and how to go back to it.
+- A session already replaced by such a suspension goes back to its own history
+  on the next resume.
+
+diff --git a/gateway/restart_auto_continue.py b/gateway/restart_auto_continue.py
+index 4c284e84..974e4aa0 100644
+--- a/gateway/restart_auto_continue.py
++++ b/gateway/restart_auto_continue.py
+@@ -17,6 +17,9 @@ With ``agent.restart_auto_continue: true``:
+ * Each interrupted turn is auto-continued ONCE: an auto-continue that a restart interrupts again
+   is not continued a second time (a restart loop, a turn that restarts its own gateway); the
+   session keeps ``resume_pending``, so the person's next message continues it with the note.
++  A continue that worked for ten minutes before an orderly stop interrupted it gets its one continue
++  back (``refund_auto_continue``, at most ``MAX_REFUNDS`` times per turn): several deploys in a row
++  never end a long turn that keeps working.
+ * The continue turn carries upstream's recovery note: tool calls with no recorded result have an
+   unknown effect; inspect state before retrying, never blindly re-run a non-read-only call.
+ 
+@@ -36,6 +39,8 @@ RUNNING_ADMISSION_STATUSES = frozenset({"started", "unknown"})
+ # that arrived during the restart): their FIFO runs first, the continue right after.
+ _DEFERRED: set[str] = set()
+ _COUNTS_FILE = ".restart_auto_continued.json"
++_REFUNDS = "_refunds"  # reserved map in the counts file: {session_key: refunds since its last completed turn}
++MAX_REFUNDS = 5  # a turn that restarts its own gateway only after a while must end too
+ _LOCK = threading.Lock()
+ 
+ CONTINUE_RESTART_NOTICE = ("Gateway restarting: this turn was interrupted. Hermes continues it once it is back; "
+@@ -81,6 +86,25 @@ def claim_auto_continue(session_key: str) -> bool:
+     return True
+ 
+ 
++def refund_auto_continue(session_key: str) -> bool:
++    """An orderly stop interrupts *session_key*'s continue, which had worked: it may be continued again."""
++    from utils import atomic_json_write, read_json_or_empty
++    path = _counts_path()
++    with _LOCK:
++        counts = read_json_or_empty(path)
++        refunds = dict(counts.get(_REFUNDS) or {})
++        if session_key not in counts or int(refunds.get(session_key) or 0) >= MAX_REFUNDS:
++            return False
++        del counts[session_key]
++        refunds[session_key] = int(refunds.get(session_key) or 0) + 1
++        try:
++            atomic_json_write(path, {**counts, _REFUNDS: refunds}, indent=None)
++        except Exception:
++            logger.warning("Could not refund the auto-continue of %s", session_key, exc_info=True)
++            return False
++    return True
++
++
+ def defer(session_key: str) -> None:
+     _DEFERRED.add(session_key)
+ 
+@@ -122,9 +146,14 @@ def clear_auto_continue(session_key: str) -> None:
+         if not path.exists():
+             return
+         counts = read_json_or_empty(path)
+-        if session_key not in counts:
++        refunds = dict(counts.get(_REFUNDS) or {})
++        if session_key not in counts and session_key not in refunds:
+             return
+-        del counts[session_key]
++        counts.pop(session_key, None)
++        refunds.pop(session_key, None)
++        counts.pop(_REFUNDS, None)
++        if refunds:
++            counts[_REFUNDS] = refunds
+         try:
+             if counts:
+                 atomic_json_write(path, counts, indent=None)
+@@ -165,6 +194,14 @@ def resolve_lost_turns(runner, authority, persistence, unknown_owners, entries)
+                 continue
+             release_admission_media(persistence, row["admission_id"])
+             done += 1
++        if done:
++            # The marker goes below, before the guard's own pass looks for it: count this crash now.
++            try:
++                from gateway.stuck_loop_counts import count_crashed
++                count_crashed(runner, {k: (s[0], entry.active_turn_token) for k, s in
++                                       store.turn_strikes(0, keys=[entry.session_key]).items()})
++            except Exception:
++                logger.warning("Lost turn of %s not counted for the stuck-loop guard", entry.session_key, exc_info=True)
+         if done and store.mark_resume_pending(entry.session_key, "restart_interrupted"):
+             # Nothing is owed: the turn is settled and continues. Without this the crash-left reply
+             # pass would deliver the boundary notice as the turn's "reply" and drop resume_pending.
+diff --git a/gateway/run.py b/gateway/run.py
+index e82fd9d3..0c0bf57c 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -3012,6 +3012,13 @@ _AUTO_RESET_CONTEXT_NOTES = {
+ }
+ 
+ 
++# hyperhermes: a suspended session the authority holds keeps its history (SessionStore.lift_suspension).
++_SUSPENSION_LIFTED_NOTE = (
++    "[System note: Hermes had suspended this session because its turn kept taking the gateway down or never got "
++    "anywhere. It now continues with its full history. Before repeating the last step, check whether that step "
++    "was the cause.]")
++
++
+ def _write_runtime_status_quiet(**fields: Any) -> None:
+     """Best-effort status publication; persistence must never abort or block the caller."""
+     try:
+diff --git a/gateway/run_notifications_ownership.py b/gateway/run_notifications_ownership.py
+index 2e8d622e..17f48385 100644
+--- a/gateway/run_notifications_ownership.py
++++ b/gateway/run_notifications_ownership.py
+@@ -228,7 +228,8 @@ class GatewayNotificationOwnershipMixin:
+         session_store = cast(Any, self).session_store
+         route = session_store._entries.get(session_key) if session_key else None
+         # The turn resets a suspended route to a fresh session instead of handing it back.
+-        if route is not None and session_store._route_reset_reason(route):
++        # hyperhermes: one the authority holds is kept instead, but automation stays away from it too.
++        if route is not None and (route.suspended or session_store._route_reset_reason(route)):
+             return "terminal", session_id, row
+         try:
+             restored = await cast(Any, self).async_session_store._poisoned_route_owner(session_key, proof_route)
+diff --git a/gateway/run_shutdown.py b/gateway/run_shutdown.py
+index 79e95b95..dbfa0c5c 100644
+--- a/gateway/run_shutdown.py
++++ b/gateway/run_shutdown.py
+@@ -150,6 +150,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+         # Turns still running when the drain timed out, ``{key: (conversation, turn_token)}``: the only
+         # ones a restart counts as stuck. Taken before the interrupt, while each marker is still held.
+         stuck_strikes: dict = dataclasses.field(default_factory=dict)
++        # hyperhermes: turns this stop interrupted that are no strike (gateway/stuck_loop_counts.py)
++        excused_keys: list = dataclasses.field(default_factory=list)
+         drain_elapsed: float = 0.0
+         # API-server runs still live when the adapters were released; the adapter map is empty by the
+         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
+@@ -1227,9 +1229,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+         from gateway.run import _hermes_home
+         return _hermes_home / self._STUCK_LOOP_FILE
+ 
+-    def _increment_restart_failure_counts(self, strikes) -> None:
++    def _increment_restart_failure_counts(self, strikes, keep=()) -> None:
+         from gateway.stuck_loop_counts import increment_restart_failure_counts
+-        increment_restart_failure_counts(self._stuck_loop_counts_path(), strikes)
++        increment_restart_failure_counts(self._stuck_loop_counts_path(), strikes, keep)
+ 
+     def _suspend_stuck_loop_sessions(self) -> int:
+         """Suspend sessions active across too many restarts (startup, AFTER crash-turn recovery)."""
+@@ -1640,6 +1642,11 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
+             self, "pre-drain mark_resume_pending"
+         )
++        # hyperhermes: likewise durable before the drain: these turns are interrupted by an orderly stop,
++        # so the next start must not count them as crashed.
++        with _log_suppressed(logging.WARNING, "Planned-stop record failed: %s"):
++            from gateway.stuck_loop_counts import note_planned_stop
++            await note_planned_stop(self)
+         _cron_at_start = self._active_cron_job_count()
+         _api_at_start = self._active_api_run_count()
+         _deferred_at_start = ctx.deferred_count()
+@@ -1692,13 +1699,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+             "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
+             self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
+         )
+-        stuck_keys = list(self._snapshot_running_agents())  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+-        ctx.stuck_strikes = dict.fromkeys(stuck_keys)
+-        if stuck_keys:  # must never abort the teardown; a bare key still counts, just undeduplicated
+-            from gateway.session_lifecycle import crash_turn_max_age
+-            with _log_suppressed(logging.DEBUG, "Stuck-turn snapshot failed: %s"):
+-                ctx.stuck_strikes.update(await self.async_session_store.turn_strikes(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+-                    crash_turn_max_age(), keys=stuck_keys))
++        if self._running_agents:
++            # hyperhermes: only a turn wedged since its start is a strike; any other was working when
++            # this stop interrupted it (gateway/stuck_loop_counts.py). A turn still in its setup has no
++            # agent yet: it keeps its count, and the next start judges it.
++            with _log_suppressed(logging.WARNING, "Stuck-turn check failed: %s"):
++                from gateway.stuck_loop_counts import note_planned_stop
++                ctx.stuck_strikes = await note_planned_stop(self)
++            ctx.excused_keys = [key for key in self._running_agents if key not in ctx.stuck_strikes]
+         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
+         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
+         await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending")
+@@ -1913,7 +1921,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
+         # Only turns the drain could not finish count; on a clean stop clear any leftover file so
+         # prior subthreshold strikes do not carry across an intervening clean restart.
+         if ctx.stuck_strikes or (callable(getattr(self, "_stuck_loop_counts_path", None)) and self._stuck_loop_counts_path().exists()):
+-            self._increment_restart_failure_counts(ctx.stuck_strikes)
++            self._increment_restart_failure_counts(ctx.stuck_strikes, ctx.excused_keys)
+         if self._restart_requested and self._restart_command_source is None:
+             # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
+             # file, and a rename on either side must not strand the other's write.
+diff --git a/gateway/run_turn_prepare.py b/gateway/run_turn_prepare.py
+index 03958260..523b092b 100644
+--- a/gateway/run_turn_prepare.py
++++ b/gateway/run_turn_prepare.py
+@@ -273,6 +273,16 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
+     return model, runtime_kwargs
+ 
+ 
++def _asked_for(event) -> bool:
++    """hyperhermes: a person's or an API caller's own turn, not automation (completions, goals, heartbeats, resumes):
++    only such a turn goes on with a session the stuck-loop guard suspended. An API turn is flagged internal
++    (session_ingress.py); its execution tells a fresh request from an automatic re-run."""
++    from gateway.session_api_turn import api_execution
++    if (api := api_execution.get()) is not None:
++        return not api.get("resume_unanswered")
++    return not event.internal and getattr(event, "inherit_channel_pin", False) is not True
++
++
+ class GatewayTurnPrepareMixin:
+     if TYPE_CHECKING:
+         def _clear_session_env(self, tokens: list) -> None: ...
+@@ -697,6 +707,10 @@ class GatewayTurnPrepareMixin:
+         from gateway.run import _AUTO_RESET_CONTEXT_NOTES
+         reset_reason = getattr(session_entry, 'auto_reset_reason', None) or 'suspended'
+         context_note = _AUTO_RESET_CONTEXT_NOTES.get(reset_reason, _AUTO_RESET_CONTEXT_NOTES["suspended"])
++        # hyperhermes: never a silent replacement: the agent can name the conversation this one replaced.
++        if previous := getattr(session_entry, "prev_session_id", None):
++            context_note += (f"\n[System note: The suspended session is {previous}; its history is kept. If the user "
++                             f"wants to go on with it, tell them to send /resume {previous}.]")
+         # Long-lived channels: point the agent at the prior same-channel session for session_search.
+         try:
+             # Returns None (appends nothing) for other platforms or when there's no prior activity to
+@@ -934,6 +948,10 @@ class GatewayTurnPrepareMixin:
+         turn_sidecar_notes: list[str] = []
+         if _was_auto_reset:
+             await self._hmwa_deliver_auto_reset_notice(session_entry, source, turn_sidecar_notes)
++        if (getattr(session_entry, "suspended", False) is True and _asked_for(event)
++                and await self.async_session_store.lift_suspension(session_key, session_entry.session_id)):
++            from gateway.run import _SUSPENSION_LIFTED_NOTE
++            turn_sidecar_notes.append(_SUSPENSION_LIFTED_NOTE)
+ 
+         # Keep human text separate from skills, sender metadata, and other model context.
+         # With no text (e.g. voice-only), retain the existing enriched-message title fallback.
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index f66ba332..d3170a42 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -1080,6 +1080,12 @@ class SessionAuthority:
+                 'clarify_batch', 'observe_computer', 'client'}
+                 or not isinstance(request.payload['text'], str)):
+             raise AuthorityRefusal('invalid_params')
++        if ':restart-continue:' in request.request_id:
++            # hyperhermes: the one-shot client's own continue after a restart (oneshot_restart_wait.py) is
++            # automation: only a person or an explicit resume goes on with a session the guard suspended.
++            entry = self.runner.session_store.lookup_by_session_key(self.sessions[request.ref.session_id].route)
++            if entry is not None and entry.suspended:
++                raise AuthorityRefusal('session_suspended')
+         from gateway.session_ingress_media import admit_attachments
+         from gateway.session_finite import admit_finite
+         from gateway.session_surface import admit_surface
+diff --git a/gateway/session_lifecycle.py b/gateway/session_lifecycle.py
+index a4990482..48214981 100644
+--- a/gateway/session_lifecycle.py
++++ b/gateway/session_lifecycle.py
+@@ -215,8 +215,37 @@ class SessionLifecycleMixin(SessionStoreHost):
+             return False
+ 
+     def _route_reset_reason(self, entry: SessionEntry) -> Optional[str]:
+-        """Only explicit suspension replaces a routed conversation; time never does."""
+-        return "suspended" if entry.suspended else None
++        """Only explicit suspension replaces a routed conversation; time never does.
++
++        hyperhermes: and never one the authority holds by receipt (a local or API session: a one-shot run, the
++        CLI, an app). Those are addressed by id: a replacement is an empty session under the same id to its
++        caller, and one the authority never issued, so it refused every later resume (``admission_conflict``).
++        Its suspension only keeps automation away until someone continues it (``lift_suspension``)."""
++        return "suspended" if entry.suspended and not self._authority_held(entry) else None
++
++    def _authority_held(self, entry: SessionEntry) -> bool:
++        origin = getattr(entry, "origin", None)
++        if origin is not None and getattr(getattr(origin, "platform", None), "value", None) == "local":
++            return str(origin.chat_id).startswith("local-") or self._local_receipt_target(entry) is not None
++        return self._api_bound(entry)
++
++    def lift_suspension(self, session_key: str, session_id: str) -> bool:
++        """Someone's turn continues a suspended session the authority holds: same session, same history. True
++        when this call lifted it: the turn is told why it had been suspended."""
++        with self._lock:
++            observed = self._entries.get(session_key)
++        if observed is None or not observed.suspended or not self._authority_held(observed):
++            return False
++
++        def _lift(current: SessionEntry):
++            if current is not observed or current.session_id != session_id or not current.suspended:
++                return False
++            current.suspended = False
++        lifted = self._update_entry(session_key, _lift)
++        if lifted:
++            logger.warning("Session %s was suspended as a likely stuck loop; continued by request with its history",
++                           session_id)
++        return lifted
+ 
+     def _update_entry(self, session_key: str, mutate) -> bool:
+         """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``; False when the
+diff --git a/gateway/session_local_recovery.py b/gateway/session_local_recovery.py
+index 9c0ac5fd..f0f7f050 100644
+--- a/gateway/session_local_recovery.py
++++ b/gateway/session_local_recovery.py
+@@ -202,6 +202,20 @@ def restorable_receipt(authority, sid):
+     return receipt, _checked_entry(authority, receipt, source, route)
+ 
+ 
++def _suspension_replacement(authority, receipt, session_id):
++    """hyperhermes: *session_id* is what the stuck-loop guard's suspension put in this session's place: a row
++    on the receipt's own route, continued from a session of its lineage, that the authority never issued
++    (its own ``/new`` and compression steps are in the lineage; a branch is marked as one). The turn that
++    found itself in it may have written rows; they stay readable under its id, and the conversation goes
++    back to the session it belongs to."""
++    store = authority_persistence(authority)
++    row, target = store.sessions.get(session_id), store.sessions.get(receipt['entry']['session_id'])
++    return (row is not None and target is not None and target.end_reason != 'compression'
++            and row.parent_session_id in receipt.get('lineage', [receipt['session_id']])
++            and (row.session_key, row.chat_id) == (receipt['route'], target.chat_id)
++            and row.created_source != 'subagent' and not store.lineage.is_fork_child(session_id))
++
++
+ def _stray_route_target(authority, receipt, session_id):
+     """*session_id* is a replacement the SessionStore's stale-route self-heal minted on this local
+     route before #140642: outside the receipt's lineage, never admitted, no transcript. The receipt
+@@ -210,10 +224,11 @@ def _stray_route_target(authority, receipt, session_id):
+     refuses: it is not provably a stray."""
+     if not session_id or session_id in receipt.get('lineage', [receipt['session_id']]):
+         return False
+-    if authority_persistence(authority).bindings.target_has_history(session_id):
++    if (authority_persistence(authority).bindings.target_has_history(session_id)
++            and not _suspension_replacement(authority, receipt, session_id)):
+         return False
+     logging.getLogger(__name__).warning(
+-        'Local route for %s named an empty replacement %s outside its lineage; restoring the receipt target',
++        'Local route for %s named a replacement %s outside its lineage; restoring the receipt target',
+         receipt['session_id'], session_id)
+     return True
+ 
+@@ -277,6 +292,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
+             # cold restore). An untoggled entry stays None and keeps following the launch policy.
+             if current is not None:
+                 entry.yolo = current.yolo
++                entry.suspended = current.suspended  # hyperhermes: until a turn lifts it
+             entry.origin = source
+             _publish_local_route_locked(store, entry)
+         adapter.policies[chat_id] = policy
+diff --git a/gateway/stuck_loop_counts.py b/gateway/stuck_loop_counts.py
+index ebb19301..8c3a2e2e 100644
+--- a/gateway/stuck_loop_counts.py
++++ b/gateway/stuck_loop_counts.py
+@@ -3,13 +3,24 @@
+ Every load/mutate/save of the file runs under one lock: session completions clear their
+ counter from worker threads concurrently, and an unserialized pair rewrites a stale snapshot
+ that resurrects the other session's counter.
++
++hyperhermes: only what points to a stuck loop is a strike. An orderly stop (deploy, restart, shutdown)
++interrupts whatever runs, so its turns are excused, by token, before the drain begins (a stop the
++supervisor kills halfway is still an orderly one); only a turn wedged since its start counts there
++(nothing written, agent silent for ``WEDGED_IDLE_S``: the hang #7536 is about). A turn found marked
++with no such excuse took the process down: a strike, unless it had worked for ``WORKED_S`` and died in
++another call than last time, which starts the streak again.
+ """
+ 
++import json
++import hashlib
+ import logging
+ import asyncio
+ import threading
++import time
+ from collections.abc import Iterable, Mapping
+ from contextlib import suppress
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Optional
+ 
+@@ -20,6 +31,16 @@ _COUNTS_LOCK = threading.Lock()
+ # Reserved map in the counts file: ``{key: [conversation, turn_token]}`` of each key's last strike.
+ _STRIKES = "_strikes"
+ 
++# Reserved map: ``{key: fingerprint}``, the last tool call of each key's last crash.
++_CALLS = "_last_calls"
++# Reserved map: ``{key: n}``, how often a key's streak started again; past ``MAX_RESTARTS`` every crash counts
++# (a loop whose model rewords the fatal call each time looks like new work).
++_RESETS = "_streak_restarts"
++MAX_RESTARTS = 5
++_EXCUSED_FILE = ".planned_stop_turns"
++WEDGED_IDLE_S = 600.0
++WORKED_S = 600.0
++
+ # One interrupted turn: (conversation stamp, turn token); token is None when no live marker was captured.
+ Strike = tuple[str, Optional[str]]
+ 
+@@ -44,12 +65,26 @@ def _load(path: Path) -> tuple[dict, dict]:
+     return counts, strikes
+ 
+ 
+-def _write_counts(path: Path, counts: dict, strikes: dict) -> None:
++def _load_crashes(path: Path) -> tuple[dict, dict]:
++    """``(last calls, streak restarts)`` of the counted keys."""
++    from utils import read_json_or_empty
++    data = read_json_or_empty(path)
++    calls, resets = (data.get(_CALLS), data.get(_RESETS)) if isinstance(data, dict) else (None, None)
++    return ({k: v for k, v in calls.items() if isinstance(v, str)} if isinstance(calls, dict) else {},
++            {k: v for k, v in resets.items() if type(v) is int} if isinstance(resets, dict) else {})
++
++
++def _write_counts(path: Path, counts: dict, strikes: dict, crashes: Optional[tuple[dict, dict]] = None) -> None:
++    """``crashes`` None keeps what is stored of the keys still counted."""
+     from utils import atomic_json_write
+     marks = {k: list(v) for k, v in strikes.items() if k in counts}
++    calls, resets = ({k: v for k, v in kept.items() if k in counts}
++                     for kept in (_load_crashes(path) if crashes is None else crashes))
+     try:
+         if counts:
+-            atomic_json_write(path, {**counts, **({_STRIKES: marks} if marks else {})}, indent=None)
++            atomic_json_write(path, {**counts, **({_STRIKES: marks} if marks else {}),
++                                     **({_CALLS: calls} if calls else {}),
++                                     **({_RESETS: resets} if resets else {})}, indent=None)
+         else:
+             path.unlink(missing_ok=True)
+     except Exception:
+@@ -77,12 +112,15 @@ def _as_strikes(strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> di
+     return dict(strikes) if isinstance(strikes, Mapping) else dict.fromkeys(strikes)
+ 
+ 
+-def increment_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
++def increment_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]",
++                                     keep: Iterable[str] = ()) -> None:
+     """Graceful stop: count each stuck turn in *strikes* (``{key: (conversation, turn_token)}``, or bare
+-    keys) and drop every other counter (their loop is broken)."""
++    keys) and drop every other counter (their loop is broken), except those of *keep*: turns this stop
++    interrupted without a strike, whose loop is neither proven nor broken."""
+     with _COUNTS_LOCK:
+         old_counts, old_strikes = _load(path)
+-        counts, kept = {}, {}
++        counts = {key: old_counts[key] for key in keep if key in old_counts}
++        kept = {key: old_strikes[key] for key in counts if key in old_strikes}
+         for key, strike in _as_strikes(strikes).items():
+             if key in old_counts:
+                 counts[key] = old_counts[key]
+@@ -92,14 +130,26 @@ def increment_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional
+         _write_counts(path, counts, kept)
+ 
+ 
+-def add_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
++def add_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]",
++                               evidence: Optional[Mapping[str, "TurnEvidence"]] = None) -> None:
+     """Unclean exit: count each crash-left turn and keep every other counter (nothing ran the
+-    graceful rewrite, so no other session is known to have broken its loop)."""
++    graceful rewrite, so no other session is known to have broken its loop). A turn whose *evidence*
++    shows real work and another last call than at its last crash is no replay of that crash: its
++    streak starts again with this one, at most ``MAX_RESTARTS`` times until a turn completes."""
+     with _COUNTS_LOCK:
+         counts, marks = _load(path)
++        calls, resets = _load_crashes(path)
+         for key, strike in _as_strikes(strikes).items():
++            seen = (evidence or {}).get(key)
++            counted = bool(strike and strike[1] and marks.get(key, (None, None))[1] == strike[1])
++            if seen is not None and not counted:
++                if (seen.worked_s >= WORKED_S and key in calls and calls[key] != seen.last_call
++                        and resets.get(key, 0) < MAX_RESTARTS):
++                    counts.pop(key, None)
++                    resets[key] = resets.get(key, 0) + 1
++                calls[key] = seen.last_call
+             _strike(counts, marks, key, strike)
+-        _write_counts(path, counts, marks)
++        _write_counts(path, counts, marks, (calls, resets))
+ 
+ 
+ def drop_restart_failure_counts(path: Path, session_keys: Iterable[str]) -> None:
+@@ -122,6 +172,145 @@ def clear_restart_failure_count(path: Path, session_key: str) -> None:
+             _write_counts(path, counts, marks)
+ 
+ 
++@dataclass(frozen=True)
++class TurnEvidence:
++    """What a marked turn has to show for itself: answers and tool results since it began, how long
++    after its start the last of them landed, and a fingerprint of the last tool call it made."""
++
++    rows: int = 0
++    worked_s: float = 0.0
++    began: float = 0.0
++    last_call: str = ""
++
++
++def turn_evidence(store: Any, key: str) -> Optional[TurnEvidence]:
++    """The evidence of *key*'s marked turn from its stored transcript; None when it cannot be read."""
++    from gateway.session_persistence import _held_row_entry
++    from hermes_cli.timefmt import coerce_epoch
++    try:
++        with store._lock:
++            entry = store._entries.get(key)
++            held = store._unparsed_routes.get(key) if entry is None else None
++        entry = _held_row_entry(held) if held is not None else entry
++        if entry is None or entry.active_turn_started_at is None:
++            return None
++        began = entry.active_turn_started_at.timestamp()
++        rows, last, call = 0, began, ""
++        for message in store.load_transcript(entry.session_id, repair_alternation=False):
++            at = coerce_epoch(message.get("timestamp")) or 0
++            if at < began or message.get("role") not in ("assistant", "tool"):
++                continue
++            rows, last = rows + 1, max(last, at)
++            if message.get("tool_calls"):
++                call = json.dumps([c.get("function") for c in message["tool_calls"]], sort_keys=True, default=str)
++        return TurnEvidence(rows, last - began, began, hashlib.sha256(call.encode()).hexdigest()[:16])
++    except Exception:
++        logger.debug("No turn evidence for %s", key, exc_info=True)
++        return None
++
++
++def _silent(agent: Any) -> bool:
++    """The agent did nothing for ``WEDGED_IDLE_S`` (or cannot say). A slow first model call or a long
++    command touches its activity."""
++    try:
++        idle = agent.get_activity_summary()["seconds_since_activity"]
++    except Exception:
++        return True
++    return not (isinstance(idle, (int, float)) and idle < WEDGED_IDLE_S)
++
++
++def _wedged(agent: Any, seen: Optional[TurnEvidence]) -> bool:
++    """A running turn that never got anywhere: no answer or tool result, and a silent agent."""
++    return not (seen is not None and seen.rows) and _silent(agent)
++
++
++def _excused_path(runner: Any) -> Path:
++    return runner._stuck_loop_counts_path().with_name(_EXCUSED_FILE)
++
++
++async def note_planned_stop(runner: Any) -> dict:
++    """An orderly stop is about to interrupt the running turns. Excuse them durably, all but the wedged
++    ones, and give a turn that worked its automatic continue back. Returns the wedged turns' strikes."""
++    from gateway import restart_auto_continue
++    from gateway.session_lifecycle import crash_turn_max_age
++    from utils import atomic_json_write
++    agents = runner._snapshot_running_agents()
++    # Read here, on the loop: turns end on it while the worker thread below judges.
++    pending = [key for key in list(runner._running_agents) if key not in agents]
++    marks: dict = {}
++    with suppress(Exception):  # must never abort the stop; a bare key still counts, just undeduplicated
++        marks = dict(await runner.async_session_store.turn_strikes(crash_turn_max_age(), keys=list(agents)))
++
++    def _record(excused: dict) -> None:
++        runner._planned_stop_turns = excused
++        try:
++            if excused:
++                atomic_json_write(_excused_path(runner), excused, indent=None)
++            else:
++                _excused_path(runner).unlink(missing_ok=True)
++        except Exception:
++            logger.warning("Could not record the turns this stop interrupts; the next start may count "
++                           "them as crashed", exc_info=True)
++
++    def _judge() -> dict:
++        # First every marked turn, before any transcript is read: the stop may be killed at any moment. The
++        # stop judges twice, before and after its drain; the second pass adds to the first's record.
++        earlier = getattr(runner, "_planned_stop_turns", None)
++        excused = {**(earlier if isinstance(earlier, dict) else {}), **_marked_tokens(runner.session_store)}
++        for key in _stuck_in_setup(runner, pending):  # not excused: the next start counts it
++            excused.pop(key, None)
++        _record(excused)
++        wedged = {}
++        for key, agent in agents.items():
++            seen = turn_evidence(runner.session_store, key)
++            if _wedged(agent, seen):
++                wedged[key] = marks.get(key)
++            elif seen is not None and seen.rows and time.time() - seen.began >= WORKED_S and not _silent(agent):
++                # alive until now: an hour inside one command is work too, though it has stored no row yet
++                restart_auto_continue.refund_auto_continue(key)
++        if wedged:
++            _record({key: token for key, token in excused.items() if key not in wedged})
++        return wedged
++
++    return await asyncio.to_thread(_judge)
++
++
++def _marked_tokens(store: Any) -> dict:
++    """``{key: token}`` of every marked turn, whatever its age (``turn_strikes`` leaves an old turn's out) and
++    whether its agent is still being built, runs, or has just finished without its marker cleared."""
++    try:
++        with store._lock:
++            entries = list(store._entries.values())
++        return {e.session_key: e.active_turn_token for e in entries if isinstance(e.active_turn_token, str)}
++    except Exception:
++        return {}
++
++
++def _stuck_in_setup(runner: Any, pending: list) -> list:
++    """Those of *pending* (running turns that have no agent yet) that began long ago."""
++    with runner.session_store._lock:
++        began = {key: getattr(runner.session_store._entries.get(key), "active_turn_started_at", None) for key in pending}
++    now = time.time()
++    return [key for key, at in began.items() if at is not None and now - at.timestamp() >= WEDGED_IDLE_S]
++
++
++def drop_excused(runner: Any, strikes: Mapping[str, Optional[Strike]]) -> dict:
++    """*strikes* without the turns an orderly stop interrupted."""
++    from utils import read_json_or_empty
++    excused = read_json_or_empty(_excused_path(runner))
++    excused = excused if isinstance(excused, dict) else {}
++    return {k: s for k, s in strikes.items() if not (s and s[1] and excused.get(k) == s[1])}
++
++
++def count_crashed(runner: Any, strikes: Mapping[str, Optional[Strike]]) -> None:
++    """Count the marked turns no orderly stop interrupted (blocking)."""
++    struck = drop_excused(runner, strikes)
++    if struck:
++        seen = {key: turn_evidence(runner.session_store, key) for key in struck}
++        add_restart_failure_counts(runner._stuck_loop_counts_path(), struck,
++                                   {key: value for key, value in seen.items() if value is not None})
++
++
+ async def count_crash_left_turns(runner: Any, max_age_seconds: int) -> None:
+     """Unclean start: count each turn the dead process left in flight that recovery is about to
+     re-arm (same age bound: a marker recovery discards is not a replay). The dead process never
+@@ -129,7 +318,7 @@ async def count_crash_left_turns(runner: Any, max_age_seconds: int) -> None:
+     at every boot (#96181). A turn a timed-out stop already counted keeps its token and is skipped."""
+     struck = await runner.async_session_store.turn_strikes(max_age_seconds)
+     if struck:
+-        await asyncio.to_thread(add_restart_failure_counts, runner._stuck_loop_counts_path(), struck)
++        await asyncio.to_thread(count_crashed, runner, struck)
+ 
+ 
+ def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
+diff --git a/hermes_cli/oneshot_restart_wait.py b/hermes_cli/oneshot_restart_wait.py
+index 6176d4cb..ccdc3d46 100644
+--- a/hermes_cli/oneshot_restart_wait.py
++++ b/hermes_cli/oneshot_restart_wait.py
+@@ -15,7 +15,8 @@ follows its own admission:
+ * settled interrupted by the gateway's stop, or left ``unknown`` by a crash (resolved like
+   ``/discard``): ONE continue turn with upstream's recovery note (a tool call whose result is not
+   in the history has an unknown effect: inspect state first, never blindly re-run it), at most
+-  ``MAX_CONTINUES`` per run. Each continue has a deterministic submission id, so a resend after a
++  ``MAX_CONTINUES`` in a row (a continue that ran for ``WORKED_S`` before an orderly stop interrupted
++  it starts the count again, at most ``MAX_REFUNDS`` times). Each continue has a deterministic submission id, so a resend after a
+   lost answer is the same admission, never a second turn;
+ * the gateway does not come back in time, the session is gone, or the continues are used up: the
+   run fails (exit 75) with a line naming the session, never a silent success.
+@@ -38,6 +39,9 @@ MAX_CONTINUES = 3
+ # Connection losses one run waits out (each gets the full wait): a gateway that keeps accepting and
+ # dropping the socket ends the run instead of holding it forever.
+ MAX_LOSSES = MAX_CONTINUES + 3
++WORKED_S = 600.0
++MAX_REFUNDS = 5  # a turn that restarts its own gateway only after a while must end too
++_clock = time.monotonic
+ # How long a submit retries a transient storage refusal before the turn fails.
+ SUBMIT_RETRY_SECONDS = 60.0
+ STORAGE_REFUSALS = frozenset({"storage_unavailable"})
+@@ -151,6 +155,9 @@ class RestartFollower:
+         self.base_id = self.base_params.get("submission_id") or turn.admission or "oneshot"
+         self.wait = wait
+         self.continues = 0
++        self.sent = 0  # continues over the whole run: the submission ids stay unique
++        self.refunds = 0
++        self.orderly = False  # the gateway itself said that its stop interrupted the last turn (a crash cannot)
+         self.losses = 0
+         self._arm()
+ 
+@@ -211,6 +218,9 @@ class RestartFollower:
+                 return submit_with_retry(lambda: self._call("prompt.submit", **params), stop=self._stop(),
+                                          budget=max(0.0, self._left()), reasons=RESTART_REFUSALS)
+             except GatewayRPCError as exc:
++                if str(exc) == "session_suspended":
++                    raise _GiveUp("the gateway suspended the session as a likely stuck loop; its history is kept, "
++                                  f"go on with: hermes chat --resume {self.turn.session_id}") from exc
+                 raise _GiveUp(f"the gateway refused the turn ({exc})") from exc
+             except _Lost:
+                 self._attach()  # maybe admitted before the loss: the resend is the same admission
+@@ -241,10 +251,11 @@ class RestartFollower:
+         if getattr(self.agent, "_interrupt_requested", False):  # the user's Ctrl-C: never continued
+             raise _UserStopped()
+         self.continues += 1
++        self.sent += 1
+         params = {k: v for k, v in self.base_params.items()
+                   if k not in ("attachments", "api_text", "model_override", "voice_turn", "display_kind")}
+         params.update(session_id=self.turn.session_id, text=recovery_note(),
+-                      submission_id=f"{self.base_id}:restart-continue:{self.continues}")
++                      submission_id=f"{self.base_id}:restart-continue:{self.sent}")
+         self.agent._state().mark_own(params["submission_id"])
+         _say(f"Continuing the interrupted turn after the gateway restart ({self.continues}/{MAX_CONTINUES}).")
+         self._adopt(self._submit(params))
+@@ -257,6 +268,7 @@ class RestartFollower:
+         """A completion of our admission: the result, or None when the restart interrupted it."""
+         result = self.agent._result(self.history, self.user_message, complete, self.turn)
+         if restart_interrupted(self.agent, result, complete):
++            self.orderly = result.get("failure_reason") == "gateway_restart"
+             return None
+         return result
+ 
+@@ -269,8 +281,16 @@ class RestartFollower:
+             raise _Lost(str(outcome))
+         return self._settle(outcome)
+ 
++    def _refund(self, worked):
++        """A continue that worked and was cut short by an orderly stop is no sign of a loop."""
++        if not self.orderly or worked < WORKED_S or self.refunds >= MAX_REFUNDS:
++            return
++        self.refunds += 1
++        self.continues = self.losses = 0
++
+     def _step(self):
+         """One look at our admission after a (re)attach: the result, or None to continue it."""
++        self.orderly = False
+         snapshot = self._attach()
+         row = self._own_row(snapshot) or {}
+         status = row.get("status")
+@@ -310,14 +330,21 @@ class RestartFollower:
+                     except _Lost:
+                         self._lost()
+             need_continue = False
++            worked = 0.0  # how long the last continue ran before it was interrupted
+             while True:
+                 try:
+                     if need_continue:
++                        self._refund(worked)
++                        worked = 0.0
+                         # Our admission settled interrupted by the restart: one continue turn.
+                         need_continue = False
+                         self._arm()
+                         self._continue()
+-                        result = self._pump()
++                        began = _clock()
++                        try:
++                            result = self._pump()
++                        finally:
++                            worked = _clock() - began
+                     else:
+                         result = self._step()
+                     if result is not None:
+diff --git a/tests/gateway/test_stuck_guard_planned_restart.py b/tests/gateway/test_stuck_guard_planned_restart.py
+new file mode 100644
+index 00000000..bf66451a
+--- /dev/null
++++ b/tests/gateway/test_stuck_guard_planned_restart.py
+@@ -0,0 +1,398 @@
++"""hyperhermes: planned gateway restarts never make a working session "stuck" (hermes-stuck-guard-planned-restarts.patch).
++
++Three deploys restarted the gateway while one long turn worked. Each stop's drain timed out, each
++counted as a strike (#7536), and the third boot suspended the session: its next turn ran in a new,
++empty session the authority had not issued, and every later resume was refused ``admission_conflict``.
++"""
++import json
++import time
++from datetime import UTC, datetime, timedelta
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from gateway.config import GatewayConfig
++from gateway.run import GatewayRunner
++from gateway.session import SessionStore
++from gateway.stuck_loop_counts import read_restart_failure_counts
++from persistence_assembly import close_stores_under
++from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
++from tests.gateway.test_local_route_orphan_reap_stamp import _local_session
++
++THRESHOLD = GatewayRunner._STUCK_LOOP_THRESHOLD
++
++
++class _Agent:
++    def __init__(self, runner, idle):
++        self.runner, self.idle = runner, idle
++
++    def get_activity_summary(self):
++        return {"seconds_since_activity": self.idle}
++
++    def interrupt(self, *args, **kwargs):
++        self.runner._running_agents.clear()
++
++
++def _store(tmp_path):
++    return SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
++
++
++def _tool_round(store, sid, n, *, at=None, answered=True, args="{}"):
++    at = time.time() if at is None else at
++    store.append_to_transcript(sid, {"role": "assistant", "content": "", "timestamp": at, "tool_calls": [
++        {"id": f"c{n}", "type": "function", "function": {"name": "terminal", "arguments": args}}]})
++    if answered:
++        store.append_to_transcript(sid, {"role": "tool", "tool_call_id": f"c{n}", "content": "done", "timestamp": at})
++
++
++def _started(store, key, ago):
++    store._update_entry(key, lambda e: setattr(e, "active_turn_started_at", datetime.now(UTC) - timedelta(seconds=ago)))
++
++
++async def _planned_stop(tmp_path, *, idle, rows, signal=True, killed=False):
++    """One gateway life: a turn runs, a planned stop interrupts it; then the next boot's guard.
++    ``killed``: the supervisor's SIGKILL ends the stop right after the drain began."""
++    runner, adapter = make_restart_runner()
++    runner._restart_drain_timeout = 0.01
++    runner._stop_requested_by_signal = signal
++    runner._restart_requested = not signal
++    runner.session_store = store = _store(tmp_path)
++    entry = store.get_or_create_session(make_restart_source())
++    key = entry.session_key
++    store.mark_turn_active(key)
++    if rows:
++        _tool_round(store, entry.session_id, time.monotonic_ns())
++    runner._running_agents = {key: _Agent(runner, idle)}
++    if killed:
++        async def die(*_a, **_k):
++            raise SystemExit
++        runner._drain_active_agents = die
++        with pytest.raises(SystemExit):
++            await runner._stop_drain_active_work(0.01, GatewayRunner._StopContext(deferred_count=lambda: 0, started_at=0.0))
++    else:
++        with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
++            await runner.stop()
++    store.close_all_db_handles()
++    boot, _ = make_restart_runner()
++    boot.session_store = _store(tmp_path)
++    await boot._recover_unclean_sessions()
++    suspended = boot._suspend_stuck_loop_sessions()
++    current = boot.session_store._entries[key]
++    boot.session_store.close_all_db_handles()
++    return suspended, current, read_restart_failure_counts(tmp_path / GatewayRunner._STUCK_LOOP_FILE).get(key, 0)
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
++    yield tmp_path
++    close_stores_under(tmp_path)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("killed", [False, True], ids=["drain-timed-out", "killed-in-the-drain"])
++@pytest.mark.parametrize("signal", [True, False], ids=["sigterm", "restart-request"])
++async def test_planned_restarts_never_suspend_a_working_turn(home, signal, killed):
++    for _ in range(THRESHOLD + 2):
++        suspended, entry, count = await _planned_stop(home, idle=0.0, rows=True, signal=signal, killed=killed)
++        assert (suspended, entry.suspended, count) == (0, False, 0)
++        assert entry.resume_pending  # it is still continued
++
++
++@pytest.mark.asyncio
++async def test_a_planned_restart_right_after_the_turn_began_is_no_strike(home):
++    """No row yet, but the agent is alive (its first answer is on the way)."""
++    for _ in range(THRESHOLD + 1):
++        suspended, _entry, count = await _planned_stop(home, idle=5.0, rows=False)
++        assert (suspended, count) == (0, 0)
++
++
++@pytest.mark.asyncio
++async def test_a_turn_that_hangs_from_its_start_is_still_caught_at_planned_restarts(home):
++    """#7536's reason: the turn hangs, a person restarts the gateway, the resumed turn hangs again."""
++    counts = []
++    for _ in range(THRESHOLD):
++        suspended, entry, count = await _planned_stop(home, idle=3600.0, rows=False)
++        counts.append(count)
++    assert counts == [*range(1, THRESHOLD), 0]
++    assert suspended == 1 and entry.suspended
++
++
++async def _crash(tmp_path, *, worked, call):
++    """One life that dies without a stop, ``worked`` seconds into its turn, inside ``call``."""
++    store = _store(tmp_path)
++    entry = store.get_or_create_session(make_restart_source())
++    store.mark_turn_active(entry.session_key)
++    _started(store, entry.session_key, worked)
++    _tool_round(store, entry.session_id, time.monotonic_ns())
++    _tool_round(store, entry.session_id, time.monotonic_ns(), answered=False, args=json.dumps({"command": call}))
++    store.close_all_db_handles()
++    boot, _ = make_restart_runner()
++    boot.session_store = _store(tmp_path)
++    await boot._recover_unclean_sessions()
++    suspended = boot._suspend_stuck_loop_sessions()
++    boot.session_store.close_all_db_handles()
++    return suspended
++
++
++@pytest.mark.asyncio
++async def test_the_same_call_killing_the_process_again_and_again_is_caught(home):
++    """Each replay redoes some work first, so tool results alone are no proof against the loop."""
++    results = [await _crash(home, worked=1800, call="./eat-all-memory") for _ in range(THRESHOLD)]
++    assert results == [0] * (THRESHOLD - 1) + [1]
++
++
++@pytest.mark.asyncio
++async def test_a_quick_crash_loop_is_caught_whatever_it_runs(home):
++    results = [await _crash(home, worked=20, call=f"step {n}") for n in range(THRESHOLD)]
++    assert results == [0] * (THRESHOLD - 1) + [1]
++
++
++@pytest.mark.asyncio
++async def test_crashes_hours_of_work_apart_are_no_loop(home):
++    assert [await _crash(home, worked=1800, call=f"step {n}") for n in range(THRESHOLD + 2)] == [0] * (THRESHOLD + 2)
++
++
++@pytest.mark.asyncio
++async def test_a_crash_loop_that_rewords_its_fatal_call_is_caught_in_the_end(home):
++    from gateway.stuck_loop_counts import MAX_RESTARTS
++    results = [await _crash(home, worked=1800, call=f"./eat-all-memory # try {n}") for n in range(MAX_RESTARTS + THRESHOLD)]
++    assert results == [0] * (MAX_RESTARTS + THRESHOLD - 1) + [1]
++
++
++@pytest.mark.asyncio
++async def test_a_turn_whose_agent_is_still_being_built_is_excused(home):
++    from gateway.run import _AGENT_PENDING_SENTINEL
++    from gateway.stuck_loop_counts import note_planned_stop
++    for _ in range(THRESHOLD):
++        runner, _adapter = make_restart_runner()
++        runner.session_store = store = _store(home)
++        key = store.get_or_create_session(make_restart_source()).session_key
++        store.mark_turn_active(key)
++        runner._running_agents = {key: _AGENT_PENDING_SENTINEL}
++        assert await note_planned_stop(runner) == {}
++        store.close_all_db_handles()
++        boot, _adapter = make_restart_runner()
++        boot.session_store = _store(home)
++        await boot._recover_unclean_sessions()
++        assert boot._suspend_stuck_loop_sessions() == 0
++        boot.session_store.close_all_db_handles()
++    assert read_restart_failure_counts(home / GatewayRunner._STUCK_LOOP_FILE) == {}
++
++
++async def _stop_in_setup(tmp_path, ago):
++    """A real planned stop while the only turn has no agent yet, ``ago`` seconds after it began."""
++    from gateway.run import _AGENT_PENDING_SENTINEL
++    runner, _ = make_restart_runner()
++    runner._restart_drain_timeout = 0.01
++    runner._stop_requested_by_signal = True
++    runner.session_store = store = _store(tmp_path)
++    key = store.get_or_create_session(make_restart_source()).session_key
++    store.mark_turn_active(key)
++    _started(store, key, ago)
++    runner._running_agents = {key: _AGENT_PENDING_SENTINEL}
++    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"), \
++            patch.object(GatewayRunner, "_post_interrupt_grace_timeout", staticmethod(lambda _runner: 0.05)):
++        await runner.stop()
++    store.close_all_db_handles()
++    boot, _ = make_restart_runner()
++    boot.session_store = _store(tmp_path)
++    await boot._recover_unclean_sessions()
++    suspended = boot._suspend_stuck_loop_sessions()
++    boot.session_store.close_all_db_handles()
++    return suspended, read_restart_failure_counts(tmp_path / GatewayRunner._STUCK_LOOP_FILE).get(key, 0)
++
++
++@pytest.mark.asyncio
++async def test_a_turn_stuck_in_its_setup_is_still_counted(home):
++    assert [(await _stop_in_setup(home, 3000))[0] for _ in range(THRESHOLD)] == [0] * (THRESHOLD - 1) + [1]
++
++
++@pytest.mark.asyncio
++async def test_a_deploy_during_the_setup_keeps_the_crash_count(home):
++    assert [await _crash(home, worked=20, call="boom") for _ in range(2)] == [0, 0]
++    assert await _stop_in_setup(home, 5) == (0, 2)
++    assert await _crash(home, worked=20, call="boom") == 1
++
++
++@pytest.mark.asyncio
++async def test_a_deploy_between_two_crashes_does_not_hide_the_loop(home):
++    assert await _crash(home, worked=20, call="boom") == 0
++    assert (await _planned_stop(home, idle=0.0, rows=True))[2] == 1
++    assert await _crash(home, worked=20, call="boom") == 0
++    assert await _crash(home, worked=20, call="boom") == 1
++
++
++def test_a_lost_turn_settled_at_boot_is_counted_before_its_marker_goes(home, monkeypatch):
++    """With restart_auto_continue the boot settles a person's lost turn and clears its marker before
++    the guard looks for one: such a crash was never counted, so its loop was never caught."""
++    from gateway import restart_auto_continue as rac
++    store = _store(home)
++    entry = store.get_or_create_session(make_restart_source())
++    store.mark_turn_active(entry.session_key)
++    row = {"admission_id": "a", "generation": 1, "status": "unknown"}
++    monkeypatch.setattr("gateway.session_authority.admission_row", lambda r: r)
++    monkeypatch.setattr("gateway.session_authorities.admission_owner", lambda authority, sid: sid)
++    monkeypatch.setattr("gateway.session_unattended_unknown.is_unattended", lambda r: False)
++    monkeypatch.setattr("gateway.session_ingress_media.release_admission_media", lambda *a: None)
++    persistence = SimpleNamespace(admissions=SimpleNamespace(list=lambda session_id: [row], resolve_unknown=lambda **k: None))
++    runner, _ = make_restart_runner()
++    runner.session_store = store
++    assert rac.resolve_lost_turns(runner, SimpleNamespace(epoch=1), persistence, {entry.session_id}, [entry]) == 1
++    assert read_restart_failure_counts(home / GatewayRunner._STUCK_LOOP_FILE) == {entry.session_key: 1}
++    store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("worked, in_command, idle, continued", [
++    (3600, False, 0.0, True), (3600, True, 0.0, True), (3600, True, 3590.0, False), (5, False, 0.0, False)],
++    ids=["worked-an-hour", "an-hour-in-one-command", "hung-for-an-hour", "restarts-itself"])
++async def test_a_continue_that_worked_is_continued_again_after_the_next_deploy(home, worked, in_command, idle, continued):
++    """One automatic continue per turn (the loop breaker) is refunded once the continue got somewhere."""
++    from gateway.restart_auto_continue import claim_auto_continue
++    runner, _ = make_restart_runner()
++    runner._stop_requested_by_signal = True
++    runner.session_store = store = _store(home)
++    entry = store.get_or_create_session(make_restart_source())
++    assert claim_auto_continue(entry.session_key)
++    store.mark_turn_active(entry.session_key)
++    _started(store, entry.session_key, worked)
++    at = time.time() - worked + 1 if in_command else None
++    _tool_round(store, entry.session_id, 1, at=at, answered=not in_command)
++    runner._running_agents = {entry.session_key: _Agent(runner, idle)}
++    from gateway.stuck_loop_counts import note_planned_stop
++    await note_planned_stop(runner)
++    assert claim_auto_continue(entry.session_key) is continued
++    store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++async def test_a_suspended_local_session_keeps_its_history(tmp_path, monkeypatch):
++    store, authority, connection, ref = await _local_session(tmp_path, monkeypatch)
++    try:
++        live = authority.sessions[ref.session_id]
++        assert store.suspend_sessions([live.route]) == [live.route]
++        looked = store.get_or_create_session(live.source)  # every reader of the session comes through here
++        assert (looked.session_id, looked.suspended) == (ref.session_id, True)
++        authority.sessions.pop(ref.session_id)  # a restore after a restart rebuilds the entry
++        await connection.dispatch({"id": 0, "method": "session.resume", "params": {"session_id": ref.session_id}})
++        assert store._entries[live.route].suspended
++        auto = await connection.dispatch({"id": 2, "method": "prompt.submit", "params": {
++            "session_id": ref.session_id, "text": "go on", "submission_id": "run:restart-continue:1"}})
++        assert "session_suspended" in json.dumps(auto["error"]), auto
++        assert store._entries[live.route].suspended
++        assert store.lift_suspension(live.route, ref.session_id)
++        assert not store.lift_suspension(live.route, ref.session_id)  # one note, not one per turn
++        entry = store.get_or_create_session(live.source)
++        assert (entry.session_id, entry.suspended) == (ref.session_id, False)
++        store.update_session(live.route)  # raised admission_conflict for the replacement
++        reply = await connection.dispatch({"id": 1, "method": "session.resume", "params": {"session_id": ref.session_id}})
++        assert reply["result"]["messages"][0]["content"] == "earlier turn", reply
++    finally:
++        await connection.close()
++        close_stores_under(authority.persistence.scope.profile_dir)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cold, reopened", [(True, False), (False, False), (True, True)],
++                         ids=["after-a-restart", "still-mounted", "reopened-since"])
++async def test_a_session_already_replaced_by_a_suspension_resumes_again(tmp_path, monkeypatch, cold, reopened):
++    """The state the old code left behind: the route names the replacement, which holds the failed
++    turn's rows, and every resume was refused ``admission_conflict``."""
++    from tests.fixtures.storage_seed import seed_messages, seed_session
++    store, authority, connection, ref = await _local_session(tmp_path, monkeypatch)
++    try:
++        live = authority.sessions[ref.session_id]
++        if cold:
++            authority.sessions.pop(ref.session_id)
++        seed_session(authority.persistence, "replacement", "local", session_key=live.route,
++                     chat_id=live.source.chat_id, chat_type="dm", user_id=live.source.user_id,
++                     parent_session_id=ref.session_id)
++        seed_messages(authority.persistence, "replacement", {"role": "assistant", "content": "no history"})
++        authority.persistence.sessions.end(ref.session_id, "suspended")
++        if reopened:  # what the session's next admitted turn does before it is refused
++            authority.persistence.sessions.reopen(ref.session_id)
++        with store._lock:
++            store._entries[live.route].session_id = "replacement"
++        reply = await connection.dispatch({"id": 1, "method": "session.resume", "params": {"session_id": ref.session_id}})
++        assert reply["result"]["messages"][0]["content"] == "earlier turn", reply
++        assert store._entries[live.route].session_id == ref.session_id
++    finally:
++        await connection.close()
++        close_stores_under(authority.persistence.scope.profile_dir)
++
++
++@pytest.mark.asyncio
++async def test_the_excuse_is_on_disk_before_any_transcript_is_read(home, monkeypatch):
++    """A supervisor may kill the stop at any moment; a slow store must not cost the turn its excuse."""
++    from gateway import stuck_loop_counts as slc
++    runner, _ = make_restart_runner()
++    runner.session_store = store = _store(home)
++    key = store.get_or_create_session(make_restart_source()).session_key
++    token = store.mark_turn_active(key)
++    runner._running_agents = {key: _Agent(runner, 0.0)}
++    seen = []
++    monkeypatch.setattr(slc, "turn_evidence", lambda *a: seen.append(json.loads((home / slc._EXCUSED_FILE).read_text())))
++    await slc.note_planned_stop(runner)
++    assert seen == [{key: token}]
++    store.close_all_db_handles()
++
++
++def test_a_messaging_chat_still_starts_fresh_after_a_suspension(home):
++    store = _store(home)
++    source = make_restart_source()
++    first = store.get_or_create_session(source)
++    store.suspend_sessions([first.session_key])
++    second = store.get_or_create_session(source)
++    assert second.session_id != first.session_id and second.auto_reset_reason == "suspended"
++    assert second.prev_session_id == first.session_id
++    store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("platform, kind, lifted", [
++    ("api", "caller", True), ("api", "rerun", False),
++    ("local", "person", True), ("local", "completion", False), ("local", "goal", False)])
++async def test_only_a_turn_someone_asked_for_lifts_a_suspension(tmp_path, monkeypatch, platform, kind, lifted):
++    """Through the turn's real preparation: an API turn is flagged internal, also a caller's own."""
++    from gateway.platforms.base import MessageEvent
++    from gateway.session_api import bind_api_session
++    from gateway.session_api_turn import api_execution
++
++    class Reached(Exception):
++        pass
++
++    async def none(*_a, **_k):
++        return False, False
++
++    async def reached(*_a, **_k):
++        raise Reached
++    store, authority, connection, ref = await _local_session(tmp_path, monkeypatch)
++    token = None
++    try:
++        sid = ref.session_id
++        if platform == "api":
++            sid = bind_api_session(authority, "api-stable").session_id
++            token = api_execution.set({"resume_unanswered": kind == "rerun"})
++        live = authority.sessions[sid]
++        store.suspend_sessions([live.route])
++        entry = store.get_or_create_session(live.source)
++        assert entry.suspended and entry.session_id == sid
++        runner, _ = make_restart_runner()
++        runner.session_store = store
++        runner._hmwa_open_session = runner._rehydrate_prompt_pins = none
++        runner._set_session_env = lambda _context: None
++        runner._pinned_session_context_prompt = lambda *_a, **_k: ""
++        runner._hmwa_acquire_turn_lease = reached
++        event = MessageEvent(text="go on", source=live.source, message_id="m")
++        event.internal = platform == "api" or kind == "completion"
++        event.inherit_channel_pin = kind == "goal"
++        with pytest.raises(Reached):
++            await runner._hmwa_prepare_turn(event, live.source, entry, live.route, live.route, 1)
++        assert store._entries[live.route].suspended is not lifted
++    finally:
++        if token is not None:
++            api_execution.reset(token)
++        await connection.close()
++        close_stores_under(authority.persistence.scope.profile_dir)
+diff --git a/tests/hermes_cli/test_oneshot_planned_restarts.py b/tests/hermes_cli/test_oneshot_planned_restarts.py
+new file mode 100644
+index 00000000..565c271f
+--- /dev/null
++++ b/tests/hermes_cli/test_oneshot_planned_restarts.py
+@@ -0,0 +1,63 @@
++"""hyperhermes: planned restarts do not use up a one-shot run's continues while it works
++(hermes-stuck-guard-planned-restarts.patch); a run that gets nowhere is still bounded."""
++import pytest
++
++from hermes_cli import oneshot_restart_wait as orw
++from tests.hermes_cli.test_oneshot_restart_durable import World, make_agent, run
++
++
++@pytest.fixture
++def world():
++    return World()
++
++
++def _finish(world, monkeypatch, *, worked):
++    clock = [1000.0]
++    monkeypatch.setattr(orw, "_clock", lambda: clock[0], raising=False)
++    real = orw.RestartFollower._pump
++
++    def pump(self):
++        clock[0] += worked
++        return real(self)
++    monkeypatch.setattr(orw.RestartFollower, "_pump", pump)
++    agent, conn = make_agent(world, monkeypatch=monkeypatch)
++    try:
++        return run(agent)
++    finally:
++        conn.close()
++
++
++def test_a_run_that_works_between_deploys_outlives_more_than_three(world, monkeypatch):
++    world.plan = ["restart"] * (orw.MAX_CONTINUES + 3) + ["complete"]
++    result = _finish(world, monkeypatch, worked=3600)
++    assert result.get("final_response") == "continued reply", result
++    assert len(set(world.submits)) == len(world.submits)  # every continue has its own submission id
++
++
++def test_a_run_that_gets_nowhere_is_still_bounded(world, monkeypatch):
++    world.plan = ["restart"] * 10
++    result = _finish(world, monkeypatch, worked=5)
++    assert result.get("failure_reason") == "gateway_connection", result
++    assert len([s for s in world.submits if ":restart-continue:" in s]) == orw.MAX_CONTINUES
++
++
++def test_a_run_that_crashes_its_gateway_is_still_bounded(world, monkeypatch):
++    world.plan = ["crash"] * 10
++    result = _finish(world, monkeypatch, worked=3600)
++    assert result.get("failure_reason") == "gateway_connection", result
++    assert len([s for s in world.submits if ":restart-continue:" in s]) == orw.MAX_CONTINUES
++
++
++def test_a_suspended_session_ends_the_run_with_how_to_go_on(world, monkeypatch):
++    from hermes_cli.gateway_client import GatewayRPCError
++    from tests.hermes_cli.test_oneshot_restart_durable import Life
++    world.plan = ["restart"]
++    real = Life.rpc
++
++    async def rpc(self, method, **params):
++        if method == "prompt.submit" and ":restart-continue:" in params["submission_id"]:
++            raise GatewayRPCError("session_suspended", 4001)
++        return await real(self, method, **params)
++    monkeypatch.setattr(Life, "rpc", rpc)
++    result = _finish(world, monkeypatch, worked=5)
++    assert "suspended" in result["error"] and "hermes chat --resume" in result["error"], result
+diff --git a/tests/tui_gateway/test_planned_restart_attempts.py b/tests/tui_gateway/test_planned_restart_attempts.py
+new file mode 100644
+index 00000000..c71288a2
+--- /dev/null
++++ b/tests/tui_gateway/test_planned_restart_attempts.py
+@@ -0,0 +1,47 @@
++"""hyperhermes: deploys do not use up a dashboard turn's automatic continues while it works
++(hermes-stuck-guard-planned-restarts.patch)."""
++import threading
++import time
++
++import pytest
++
++from tui_gateway import server
++from tui_gateway import turn_marker as tm
++
++
++def _age(home, seconds):
++    path = tm._marker_path(home)
++    entries = tm._load(path)
++    entries["key"]["started_at"] -= seconds
++    tm._store(path, entries)
++
++
++def _stop(monkeypatch, home):
++    monkeypatch.setattr(server, "_sessions", {"sid": {
++        "running": True, "session_key": "key", "profile_home": str(home), "history_lock": threading.Lock()}})
++    monkeypatch.setattr(server, "_interrupt_session_turn", lambda sid, session: None)
++    server._stop_turns_before_exit(0.0)
++
++
++@pytest.mark.parametrize("worked, left", [(3600, 0), (5, 2)], ids=["worked", "restarts-at-once"])
++def test_a_shutdown_gives_a_working_turn_its_attempts_back(tmp_path, monkeypatch, worked, left):
++    tm.record_turn_start(tmp_path, "key", "long job", attempts=2)
++    _age(tmp_path, worked)
++    _stop(monkeypatch, tmp_path)
++    assert tm.read_turn_marker(tmp_path, "key")["attempts"] == left
++
++
++def test_the_refunds_are_bounded_across_continues(tmp_path, monkeypatch):
++    attempts = 1
++    for _ in range(tm.MAX_REFUNDS + 1):
++        tm.record_turn_start(tmp_path, "key", "long job", attempts=attempts)
++        _age(tmp_path, 3600)
++        _stop(monkeypatch, tmp_path)
++        attempts = tm.read_turn_marker(tmp_path, "key")["attempts"] + 1
++    assert attempts == 2
++
++
++def test_a_crash_still_spends_attempts(tmp_path):
++    tm.record_turn_start(tmp_path, "key", "crashy", attempts=2)
++    _age(tmp_path, 3600)
++    assert tm.read_turn_marker(tmp_path, "key")["attempts"] == 2
+diff --git a/tui_gateway/session_reaper.py b/tui_gateway/session_reaper.py
+index 70f92a09..ec201526 100644
+--- a/tui_gateway/session_reaper.py
++++ b/tui_gateway/session_reaper.py
+@@ -150,6 +150,10 @@ def _stop_turns_before_exit(budget_s: float | None = None) -> None:
+         # next process auto-continues it (session_auto_continue._shutdown_keeps_marker). Set BEFORE the
+         # interrupt, or the turn thread's terminal path can retire the marker first.
+         session["_shutdown_interrupted"] = True
++        with contextlib.suppress(Exception):
++            from tui_gateway.turn_marker import refund_attempts
++            refund_attempts(session.get("profile_home") or _hermes_home,
++                            str(session.get("_active_turn_marker_key") or session.get("session_key") or ""))
+         with contextlib.suppress(Exception):
+             _interrupt_session_turn(sid, session)
+         if (t := session.get("_run_thread")) is not None and t is not threading.current_thread():
+diff --git a/tui_gateway/turn_marker.py b/tui_gateway/turn_marker.py
+index 4cf862ec..1a52539c 100644
+--- a/tui_gateway/turn_marker.py
++++ b/tui_gateway/turn_marker.py
+@@ -134,7 +134,30 @@ def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attemp
+         entry["notification_category"] = notification_category
+     # Identity only — never the prompt: this log is read on crash triage and must not carry turn content.
+     logger.debug("turn marker recorded for session %s by writer pid %s", session_key, entry["writer_pid"])
+-    _update(home, session_key, lambda entries: {**_prune(entries, now), session_key: entry}, "record")
++
++    def mutate(entries):
++        refunds = (entries.get(session_key) or {}).get("refunds") if entry["attempts"] else None
++        return {**_prune(entries, now), session_key: {**entry, **({"refunds": refunds} if refunds else {})}}
++    _update(home, session_key, mutate, "record")
++
++
++# hyperhermes: a planned restart is not the turn's failure. A turn that worked this long before the
++# shutdown interrupted it gets its automatic continues back (``max_attempts`` still stops one that crashes
++# the backend or restarts it at once), at most this often per turn.
++WORKED_S = 600.0
++MAX_REFUNDS = 5  # a turn that restarts its own gateway only after a while must end too
++
++
++def refund_attempts(home: Path | str, session_key: str) -> None:
++    """An orderly shutdown interrupts *session_key*'s turn: forget its spent attempts if it had worked."""
++    def mutate(entries):
++        entry = entries.get(session_key)
++        if (not entry or not entry.get("attempts") or time.time() - _started_at(entry) < WORKED_S
++                or int(entry.get("refunds") or 0) >= MAX_REFUNDS):
++            return None
++        return {**entries, session_key: {**entry, "attempts": 0, "refunds": int(entry.get("refunds") or 0) + 1}}
++    if session_key:
++        _update(home, session_key, mutate, "refund")
+ 
+ 
+ def clear_turn_marker(home: Path | str, session_key: str) -> None:
