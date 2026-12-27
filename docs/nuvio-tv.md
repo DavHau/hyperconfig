@@ -261,3 +261,34 @@ A film and a series of exactly the same name: without `kind` the higher
 search hit wins, the film on a tie (Westworld is the 1973 film).
 After a Nuvio update check one `tv_play`: the intent extras and the card
 layout are the app's internals.
+
+### Testing it on the real TV
+
+`modules/nixos/tv-remote/live_test.py` changes nothing in the user's lists:
+it never presses OK and never removes an entry.
+
+- **Film (Nuvio):** only up to the start. It checks that `tv_play` finds the
+  title and focuses a stream of an allowed add-on, then stops. Whether the
+  film plays is not tested: playing writes into "Continue watching", also on
+  the sync server, and removing that entry deletes the title's progress.
+  Keep Nuvio's auto-play, "reuse last link" and "reuse binge group" off (the
+  default): with one of them a film can start by itself and run up to 15 s
+  before the test closes it.
+- **Video (SmartTube):** really plays one fixed, free video with the intent
+  flag `INCOGNITO_INTENT` and compares YouTube's history before and after.
+  SmartTube may keep that video's position on the TV. After a SmartTube
+  update check the flag, then add the version to `INCOGNITO_KNOWN`.
+
+It needs a sleeping TV, silences it before an app opens and puts volume, mute
+and sleep back, also after a kill or a lost connection (`ExecStopPost`). When
+somebody uses the TV meanwhile it notices at its next own command, then sends
+nothing more, so the TV may still be muted at volume 0. Voice commands get "busy" while
+it runs. As root on cm-pi, with `live_test.py`, `tv_control.py` and
+`tv_play.py` in a directory `hass` can read:
+
+    <python> live_test.py <tv-remote.json> start film "<title>"
+    <python> live_test.py <tv-remote.json> start video
+
+`<python>` and `<tv-remote.json>` stand in `systemctl cat
+tv-remote-keepalive`. Requests through the voice agent really play and leave
+their entries.

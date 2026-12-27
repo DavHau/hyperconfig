@@ -1,6 +1,7 @@
-# The TV helper's unit tests (./test_tv_play.py): title and argument checks,
-# the stream step, the proof of playback and honest failures against a fake
-# TV. Flake check `tv-remote`.
+# The TV helper's unit tests against a fake TV: ./test_tv_play.py (title and
+# argument checks, the stream step, the proof of playback, honest failures)
+# and ./test_live_test.py (the hand-run ./live_test.py). Flake check
+# `tv-remote`.
 { pkgs }:
 let
   python = pkgs.python3.withPackages (ps: [
@@ -15,6 +16,6 @@ let
 in
 pkgs.runCommand "tv-remote-check" { nativeBuildInputs = [ python ]; } ''
   cd ${src}
-  PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider test_tv_play.py
+  PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider test_tv_play.py test_live_test.py
   touch $out
 ''
