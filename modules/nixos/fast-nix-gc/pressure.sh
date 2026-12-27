@@ -23,6 +23,8 @@
 #   within KEEP_RECENT, which protects exactly what fills it (som
 #   2026-12-27: ~75 GB of unrooted Android SDK/NDK zips fetched in the
 #   40 min before the disk was full, all of it kept by 3h).
+# On a host with containers the GC first waits for their GC roots
+# (./guest-roots.sh); exit 75 from there: no GC took place, next try in 30 s.
 # Skips log at info (<6>), which the unit drops (LogLevelMax=notice);
 # everything else, errors included, at the unit's SyslogLevel=notice.
 below=$1
@@ -137,6 +139,12 @@ set +e
 ${WITH_GUEST_ROOTS:+"$WITH_GUEST_ROOTS"} fast-nix-gc --ensure-free "$target" --keep-recent "$keep_recent" --no-vacuum 2>&1 | tee "$out"
 rc=${PIPESTATUS[0]}
 set -e
+if ((rc == 75)); then
+  # ./guest-roots.sh: no GC took place. No state, so again in 30 s; a
+  # failing guest-gcroots.service shows itself.
+  say "no GC yet: the containers' GC roots are not up to date, or the disk got nearly full meanwhile"
+  exit 0
+fi
 # "<n> store paths deleted, 1.23 GiB freed" (fast-nix-gc's format_size)
 freed=$(awk '/ store paths deleted, .* freed$/ {
   u = $(NF - 1); m = 1

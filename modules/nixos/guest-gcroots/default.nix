@@ -13,8 +13,21 @@
   names, /nix/var/nix/gcroots/guest-links/<container>/<hash> -> store path.
   So ordinary out-links and profiles just work, in every container. It runs
   when gcroots/auto changes (the path unit) and before both GCs of
-  ../fast-nix-gc; removing the link in the guest releases
-  the path at the next run.
+  ../fast-nix-gc, which don't start without it (../fast-nix-gc/guest-roots.sh);
+  removing the link in the guest releases the path at the next run.
+
+  Two steps, as the limits below need a walk through nix's database that can
+  take many minutes on a busy disk: guest-gcroots.service only reads links
+  and roots every new one at once, whatever its size;
+  guest-gcroots-account.service, started after it, counts and lets go of what
+  is over a limit. No GC waits for the second. So a new link can hold more
+  than its container's share until it is counted: for as long as the
+  counting fails, or the guest registers it anew during every count.
+  guest-gcroots.service may take as long as it gets on, and is stopped once
+  it is stuck for `stallTimeout`. Each trigger starts both anew, so a lasting
+  failure would never show as failed for long: guest-gcroots-failing@<unit>
+  stays failed until <unit> succeeds again (alert: ../monitoring-alerts.nix,
+  fleet-unit-failed).
 
   How long, and how much:
     - a link counts for `linkDays` from its registration, as on the host
@@ -34,10 +47,11 @@
   registers it again. A container with a `statusFile` sees its own list.
 
   In doubt a link stays: a container's directory that is missing, empty or
-  no longer the mount it was (its dataset not mounted) releases nothing, nor
+  no longer the mount it was (its dataset not mounted) releases nothing
+  (new links found there count all the same, beside what they named), nor
   does a container taken out of the configuration, until the days are over;
   a clock that jumps ages nothing that is known by more than a day; trouble with one
-  container leaves the others alone; roots without a record (state.json
+  container leaves the others' links alone, but fails the run; roots without a record (state.json
   lost) stay for another `linkDays`.
 
   Security: the guest writes everything in its tree, root there included,
@@ -45,8 +59,9 @@
   (./guest-gcroots.py, read_link): openat2 resolves the path below the
   container's directory in one step, through no symlink, magic link or other
   mount; O_PATH opens no file; the link's text must match a store path, and
-  nix's database must have it. The links here are ours, named by a hash. A
-  guest can only root what is valid in the store already, within its limits.
+  once counted nix's database must have it (a root for a path that is not
+  there holds nothing). The links here are ours, named by a hash. A guest can
+  only root what is in the store already, once counted within its limits.
   One container can register a path that another one has: that keeps the
   other's own link, as one of its newest, within the other's limits, before
   its older plain links but never before its pins and profiles. (The guest's
@@ -58,7 +73,9 @@
   another system directory (SYSTEM_DIRS; so not profiles below the guest's
   /nix/var), a link in a flood of 100000 newer registrations, and a link to an old path made in the seconds between the
   run before a GC and that GC's own scan by a client that is gone by then (a
-  connected one holds a temporary root).
+  connected one holds a temporary root). Nor new links that were not read yet
+  when guest-gcroots.service was stopped as stuck and a GC on a nearly full
+  disk went on without it: that GC drops their registrations.
 
   Why not something else: symlinks from the guests' paths to their trees
   here would have host root follow whatever a guest puts there, without a
@@ -133,6 +150,7 @@ let
     builtins.toJSON {
       inherit autoDir rootsDir stateDir;
       inherit (cfg) linkDays pinDays;
+      stallSeconds = cfg.stallTimeout;
       tightBytes = cfg.tightFree;
       # as the GCs read them (nix's defaults)
       keepDerivations = config.nix.settings.keep-derivations or true;
@@ -163,6 +181,44 @@ let
       export GUEST_GCROOTS_CONFIG=${configFile}
       exec ${pkgs.python3}/bin/python3 -I ${./guest-gcroots.py} "$@"
     '';
+  };
+  # as root, past the sandbox; a pattern, as one that matches nothing is no error
+  works = unit: "-+${config.systemd.package}/bin/systemctl reset-failed guest-gcroots-failing@${unit}.servic[e]";
+  sandbox = {
+    Type = "oneshot";
+    StateDirectory = "guest-gcroots";
+    StateDirectoryMode = "0700";
+    Nice = 10;
+    CPUWeight = 20;
+    # a guest registering roots in a loop keeps one core busy at most
+    CPUQuota = "100%";
+    MemoryMax = "1G";
+    ProtectSystem = "strict";
+    ReadWritePaths = [
+      rootsDir
+    ]
+    ++ lib.unique (
+      lib.concatMap (c: lib.optional (c.statusFile != null) "-${dirOf c.statusFile}") (lib.attrValues cfg.containers)
+    );
+    # (a container bound to a directory in there would need it off)
+    ProtectHome = true;
+    ProtectProc = "invisible";
+    ProtectHostname = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    PrivateNetwork = true;
+    RestrictAddressFamilies = [ "AF_UNIX" ];
+    NoNewPrivileges = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectKernelLogs = true;
+    ProtectControlGroups = true;
+    ProtectClock = true;
+    RestrictNamespaces = true;
+    # no RestrictSUIDSGID: it blocks openat2 as a whole
+    LockPersonality = true;
+    SystemCallArchitectures = "native";
+    SystemCallFilter = [ "@system-service" ];
   };
 in
 {
@@ -202,6 +258,11 @@ in
       type = lib.types.ints.unsigned;
       default = 0;
       description = "Bytes free in the store below which plain links count for one day only (../fast-nix-gc: half its `freeBelow`).";
+    };
+    stallTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 300;
+      description = "Seconds without progress after which reading the containers' links counts as stuck and fails.";
     };
     containers = lib.mkOption {
       default = { };
@@ -250,46 +311,40 @@ in
     systemd.services.guest-gcroots = {
       description = "Keep what the containers' GC roots name";
       startLimitIntervalSec = 0;
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${lib.getExe tool} sync";
-        StateDirectory = "guest-gcroots";
-        StateDirectoryMode = "0700";
-        # both GCs wait for it, 2 min at most
-        TimeoutStartSec = "5min";
-        Nice = 10;
-        CPUWeight = 20;
-        # a guest registering roots in a loop keeps one core busy at most
-        CPUQuota = "100%";
-        MemoryMax = "1G";
-        ProtectSystem = "strict";
-        ReadWritePaths = [
-          rootsDir
-        ]
-        ++ lib.unique (
-          lib.concatMap (c: lib.optional (c.statusFile != null) "-${dirOf c.statusFile}") (lib.attrValues cfg.containers)
-        );
-        # (a container bound to a directory in there would need it off)
-        ProtectHome = true;
-        ProtectProc = "invisible";
-        ProtectHostname = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        PrivateNetwork = true;
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-        NoNewPrivileges = true;
+      onSuccess = [ "guest-gcroots-account.service" ];
+      onFailure = [
+        # the other containers' new links
+        "guest-gcroots-account.service"
+        "guest-gcroots-failing@guest-gcroots.service"
+      ];
+      serviceConfig = sandbox // {
+        ExecStart = "${lib.getExe tool} register";
+        ExecStartPost = works "guest-gcroots";
+        # extended by the tool for as long as it gets on
+        NotifyAccess = "main";
+        TimeoutStartSec = cfg.stallTimeout;
         # into the guests' 0700 directories, to read
         CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectControlGroups = true;
-        ProtectClock = true;
-        RestrictNamespaces = true;
-        # no RestrictSUIDSGID: it blocks openat2 as a whole
-        LockPersonality = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [ "@system-service" ];
+      };
+    };
+    systemd.services.guest-gcroots-account = {
+      description = "Hold the containers' GC roots to their limits";
+      startLimitIntervalSec = 0;
+      onFailure = [ "guest-gcroots-failing@guest-gcroots-account.service" ];
+      serviceConfig = sandbox // {
+        ExecStart = "${lib.getExe tool} account";
+        ExecStartPost = works "guest-gcroots-account";
+        # nothing waits for it
+        TimeoutStartSec = "2h";
+        CapabilityBoundingSet = "";
+      };
+    };
+    systemd.services."guest-gcroots-failing@" = {
+      description = "%i.service fails";
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.coreutils}/bin/false";
       };
     };
   })

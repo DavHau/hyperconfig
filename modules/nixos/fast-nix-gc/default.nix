@@ -35,6 +35,9 @@
   gets that worker's auto-GC; don't. That is also why small disks get no
   per-copy min-free for deploys: a 30 s check with a floor sized for
   ~30 s of a copy (3 GiB at ~100 MB/s) instead.
+  Containers' links: neither GC starts before they are read, however long
+  that takes, unless less than `pressureFloor` is free (./guest-roots.sh).
+
   fast-nix-gc serves the GC roots socket while it runs, so builds don't
   wait for it. Test: ../nix-daemon-reaper/test.nix.
 */
@@ -54,15 +57,20 @@ let
   gib = 1024 * 1024 * 1024;
   guestRoots = config.hyper.guestGcroots.enable;
   # The containers' roots (../guest-gcroots) brought up to date, then the
-  # command. Twice: the first start may join a run that read the links before
-  # now. A failure leaves the roots as they were and does not stop the GC.
-  refreshGuestRoots = pkgs.writeShellScript "with-guest-gcroots" ''
-    for _ in 1 2; do
-      ${pkgs.coreutils}/bin/timeout 60 ${config.systemd.package}/bin/systemctl start guest-gcroots.service ||
-        echo "guest-gcroots.service failed or takes long, collecting anyway" >&2
-    done
-    exec "$@"
-  '';
+  # command: ./guest-roots.sh.
+  refreshGuestRoots = lib.getExe (
+    pkgs.writeShellApplication {
+      name = "with-guest-gcroots";
+      runtimeInputs = [
+        pkgs.coreutils
+        config.systemd.package
+      ];
+      text = ''
+        floor=${toString (if cfg.freeBelow == null then gib else cfg.pressureFloor)}
+        ${builtins.readFile ./guest-roots.sh}
+      '';
+    }
+  );
   pressure = pkgs.writeShellApplication {
     name = "fast-nix-gc-pressure";
     runtimeInputs = [
@@ -113,7 +121,7 @@ in
       type = lib.types.ints.unsigned;
       default = cfg.freeBelow / 4;
       defaultText = lib.literalExpression "freeBelow / 4";
-      description = "Below this many bytes free the disk is nearly full: no backoff, at most 5 min between free-space GC runs.";
+      description = "Below this many bytes free the disk is nearly full: no backoff, at most 5 min between free-space GC runs, and at most 2 min of waiting for the containers' GC roots.";
     };
     pressureFloorKeepRecent = lib.mkOption {
       type = lib.types.strMatching "[0-9]+[hd]";
@@ -164,7 +172,13 @@ in
         # its end counts as a free-space GC run (./pressure.sh); systemd's
         # own ExecMainExitTimestamp is gone once the unit is unloaded
         ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0700 ${runDir}";
-        ExecStopPost = "${pkgs.coreutils}/bin/touch ${runDir}/daily-end";
+        # not if there was none, for want of the containers' roots (75,
+        # ./guest-roots.sh): then it tries again soon
+        ExecStopPost = pkgs.writeShellScript "fast-nix-gc-daily-end" ''
+          [ "''${EXIT_STATUS:-}" = 75 ] || ${pkgs.coreutils}/bin/touch ${runDir}/daily-end
+        '';
+        RestartForceExitStatus = 75;
+        RestartSec = "10min";
         # bounds a stuck run (gc.lock waiters behind it don't page:
         # ../monitoring-alerts.nix); som's slowest took ~90 min
         TimeoutStartSec = "6h";

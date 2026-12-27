@@ -12,6 +12,10 @@
 # text that only looks like a store path, an invalid path, a FIFO, a link
 # swapped while the host reads: nothing outside the limits is rooted, no
 # file of the host is read or changed, the run never fails.
+# A slow update: the database walk or the reading of links slowed down with
+# a new link and a GC in parallel, reading that hangs or fails, each with
+# enough free space (no GC without the new link's root) and nearly full (the
+# GC runs all the same, after 2 min at most).
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
@@ -62,6 +66,7 @@ pkgs.testers.runNixOSTest {
         maxClosure = 40 * 1024 * 1024;
         # the VM's disk is small
         tightFree = 0;
+        stallTimeout = 20;
         containers.one.statusFile = "/run/one-view/links.json";
       };
       services.fast-nix-gc.keepRecent = lib.mkForce null;
@@ -71,8 +76,10 @@ pkgs.testers.runNixOSTest {
         # every run of the free-space GC wants to collect
         freeBelow = 1000 * 1000 * 1000 * 1000 * 1000;
         pressureKeepRecent = "0h";
-        pressureFloor = 1000 * 1000 * 1000 * 1000 * 1000;
+        # reached by filling the disk
+        pressureFloor = 1000 * 1000 * 1000;
         pressureMinInterval = 1;
+        pressureMaxInterval = 1;
       };
     };
 
@@ -118,11 +125,64 @@ pkgs.testers.runNixOSTest {
     def sync():
         # twice, as the GCs do: the first may join a run already going
         host.succeed("systemctl start guest-gcroots.service && systemctl start guest-gcroots.service")
+        # the limits; the GCs don't wait for these
+        host.succeed("systemctl start guest-gcroots-account.service && systemctl start guest-gcroots-account.service")
 
 
     def gc():
+        sync()
         host.succeed("systemctl start fast-nix-gc.service")
-        assert "failed" not in host.execute("systemctl is-failed fast-nix-gc.service guest-gcroots.service")[1]
+        assert "failed" not in host.execute(
+            "systemctl is-failed fast-nix-gc.service guest-gcroots.service guest-gcroots-account.service"
+        )[1]
+        assert failing() == "", failing()
+
+
+    def failing():
+        return host.succeed("systemctl list-units --plain --no-legend --state=failed 'guest-gcroots-failing@*'")
+
+
+    # Slow or failing reads, switched by files in /run/slow: the real script
+    # with this before its main(), mounted over it for the units.
+    host.succeed("mkdir -p /run/slow && cat > /run/slow/patch.py <<'EOF'\n" + """
+    def _wrap():
+        on = lambda n: os.path.exists("/run/slow/" + n)
+        read, closure = read_link, Store.closure
+        def slow_read(fd, rel):
+            while on("hang"):
+                time.sleep(0.2)
+            if on("eio"):
+                raise OSError(5, "Input/output error")
+            if on("read"):
+                time.sleep(2)
+            return read(fd, rel)
+        def slow_closure(self, *a, **k):
+            if on("dberror"):
+                raise OSError(5, "Input/output error")
+            while on("closure"):
+                time.sleep(0.2)
+            return closure(self, *a, **k)
+        globals()["read_link"], Store.closure = slow_read, slow_closure
+    _wrap()
+    """ + "\nEOF")
+    host.succeed(
+        "s=$(grep -o '/nix/store/[^ ]*guest-gcroots.py' $(readlink -f $(command -v guest-gcroots))); "
+        "{ sed '/^if __name__/,$d' $s; cat /run/slow/patch.py; echo 'main()'; } > /run/slow/patched.py; "
+        "for u in guest-gcroots guest-gcroots-account; do mkdir -p /run/systemd/system/$u.service.d; "
+        "printf '[Service]\nBindReadOnlyPaths=/run/slow/patched.py:%s\n' $s > /run/systemd/system/$u.service.d/slow.conf; done; "
+        "systemctl daemon-reload"
+    )
+
+
+    def slow(what, on=True):
+        host.succeed(f"touch /run/slow/{what}" if on else f"rm /run/slow/{what}")
+
+
+    def fill(on=True):
+        host.succeed(
+            "a=$(df -B1 --output=avail /nix/store | tail -n1); fallocate -l $((a - 700000000)) /fill"
+            if on else "rm /fill"
+        )
 
 
     def records(c):
@@ -133,7 +193,14 @@ pkgs.testers.runNixOSTest {
         return set(host.succeed(f"find {ROOTS}/{c} -type l -exec readlink {{}} + 2>/dev/null || true").split())
 
 
+    def pressure(timeout=600):
+        # past pressureMinInterval since the last run
+        host.succeed("rm -f /run/fast-nix-gc/daily-end; sleep 2")
+        host.succeed(f"timeout {timeout} systemctl start fast-nix-gc-pressure.service")
+
+
     def age(c, path, days):
+        sync()  # none running that would write the state again
         s = json.loads(host.succeed(f"cat {STATE}"))
         s["containers"][c][path]["age"] += days * 86400
         host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {STATE}")
@@ -270,9 +337,11 @@ pkgs.testers.runNixOSTest {
 
     with subtest("doubt keeps links: a lost state, a damaged one, a clock that jumps, trouble with one container"):
         # links made long before the loss count from the loss
+        sync()
         host.succeed(f"rm {STATE}; rm -f /nix/var/nix/gcroots/auto/*; touch -h -d '-30 days' {ROOTS}/two/*")
         gc()
         assert valid(repl) and valid(honest)
+        sync()
         host.succeed(f"echo '{{' > {STATE}")
         gc()
         assert valid(repl) and valid(honest)
@@ -280,14 +349,113 @@ pkgs.testers.runNixOSTest {
         sync()
         s = json.loads(host.succeed(f"cat {STATE}"))
         s["last"] -= 30 * 86400
-        s["containers"]["one"] = {"/home/alice/broken": {"registered": "x"}}
-        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {STATE}")
-        host.fail("systemctl start guest-gcroots.service")
-        assert repl in rooted("two")
-        s["containers"]["one"] = {}
         host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {STATE}")
         gc()
         assert valid(repl)
+        # an odd record counts as damage, and doesn't fail every run from then on
+        s["containers"]["one"] = {"/home/alice/broken": {"registered": "x"}}
+        host.succeed(f"printf %s {shlex.quote(json.dumps(s))} > {STATE}")
+        gc()
+        assert valid(repl)
+
+    with subtest("the limits take for ever: a GC neither waits for them nor loses a new link"):
+        slow("closure")
+        new = build("one", "slowcount", "-o slowcount")
+        loose = build("one", "slowloose")
+        host.succeed("timeout 200 systemctl start fast-nix-gc.service")
+        assert valid(new) and not valid(loose)
+        assert "not counted yet" in records("one")["/home/alice/slowcount"]["status"], records("one")
+        slow("closure", False)
+        sync()
+        assert records("one")["/home/alice/slowcount"]["status"] == "kept", records("one")
+        # failing instead of slow: shown, and no new link lost either
+        slow("dberror")
+        new = build("one", "nocount", "-o slownocount")
+        loose = build("one", "nocountloose")
+        host.succeed("systemctl start fast-nix-gc.service")
+        assert valid(new) and not valid(loose)
+        host.wait_until_succeeds("systemctl is-failed guest-gcroots-failing@guest-gcroots-account.service", timeout=60)
+        slow("dberror", False)
+        sync()
+        assert failing() == "", failing()
+
+    with subtest("reading the links takes longer than the stall timeout, but gets on: both GCs wait"):
+        host.succeed("for i in $(seq 12); do ln -s /home/alice/none-$i /nix/var/nix/gcroots/auto/slow$i; done")
+        sync()
+        for unit in ("fast-nix-gc", "fast-nix-gc-pressure"):
+            slow("read")
+            new = build("one", f"slowread-{unit}", f"-o slowread-{unit}")
+            loose = build("one", f"slowreadloose-{unit}")
+            t = float(host.succeed("cut -d' ' -f1 /proc/uptime"))
+            host.succeed("for i in $(seq 12); do ln -s /home/alice/none-$i /nix/var/nix/gcroots/auto/slow$i; done 2>/dev/null || true")
+            pressure() if "pressure" in unit else host.succeed(f"systemctl start {unit}.service")
+            assert float(host.succeed("cut -d' ' -f1 /proc/uptime")) - t > 40
+            assert valid(new) and not valid(loose), unit
+            slow("read", False)
+        assert failing() == "", failing()
+
+    with subtest("reading hangs or fails: no GC, and a failed unit until it works again"):
+        for how in ("hang", "eio"):
+            slow(how)
+            new = build("one", how, f"-o {how}")
+            loose = build("one", f"{how}loose")
+            pressure()
+            assert valid(new) and valid(loose), how
+            assert "@guest-gcroots.service" in failing(), failing()
+            # the daily one tries again
+            host.succeed("rm -f /run/fast-nix-gc/daily-end; systemctl start --no-block fast-nix-gc.service")
+            host.wait_until_succeeds("systemctl show -p SubState fast-nix-gc.service | grep -q auto-restart", timeout=120)
+            host.fail("test -e /run/fast-nix-gc/daily-end")
+            assert valid(new) and valid(loose), how
+            host.succeed("systemctl stop fast-nix-gc.service")
+            slow(how, False)
+            pressure()
+            assert valid(new) and not valid(loose), how
+            assert failing() == "", failing()
+
+    with subtest("the disk fills up while a GC waits: it starts over"):
+        slow("hang")
+        new = build("one", "filling", "-o fullfilling")
+        loose = build("one", "fillingloose")
+        host.succeed("rm -f /run/fast-nix-gc/daily-end; sleep 2; systemctl start --no-block fast-nix-gc-pressure.service; sleep 3")
+        fill()
+        host.wait_until_succeeds("journalctl -u fast-nix-gc-pressure | grep -q 'starting over'", timeout=15)
+        host.wait_until_succeeds("systemctl show -p ActiveState --value fast-nix-gc-pressure.service | grep -qx inactive", timeout=15)
+        assert valid(loose)
+        pressure(150)
+        assert not valid(loose)
+        slow("hang", False)
+        fill(False)
+        sync()
+        assert failing() == "", failing()
+
+    with subtest("nearly full: the GC runs without the update, which roots the newest links first"):
+        old = build("one", "fullold", "-o fullold")
+        sync()
+        fill()
+        slow("hang")
+        loose = build("one", "fullloose")
+        pressure(150)
+        assert valid(old) and not valid(loose)
+        slow("hang", False)
+        sync()
+        # gets on, but would take some 5 min
+        host.succeed("for i in $(seq 50); do ln -s /home/alice/none-$i /nix/var/nix/gcroots/auto/full$i; done")
+        slow("read")
+        # a run that is under way already, its list read before the new link
+        host.succeed("touch -h /nix/var/nix/gcroots/auto/full1; systemctl start --no-block guest-gcroots.service; sleep 8")
+        assert host.succeed("systemctl show -p ActiveState --value guest-gcroots.service").strip() == "activating"
+        new = build("one", "fullnew", "-o fullnew")
+        loose = build("one", "fullloose2")
+        pressure(200)
+        assert host.succeed("systemctl show -p ActiveState --value guest-gcroots.service").strip() == "activating"
+        assert valid(old) and valid(new) and not valid(loose)
+        slow("read", False)
+        fill(False)
+        sync()
+        assert failing() == "", failing()
+
+    user("one", "rm slow* hang eio full*")
 
     with subtest("a big build closure counts, held through the deriver"):
         src = user("two", "${pkgs.coreutils}/bin/dd if=/dev/urandom of=big bs=1M count=45 2>/dev/null; nix-store --add big; rm big")
@@ -326,7 +494,8 @@ pkgs.testers.runNixOSTest {
             c = g.Container("c", {"mounts": [], "maxBytes": 500, "maxLinks": 200}, {})
             spent, charge = [], g.Budget.charge
             g.Budget.charge = lambda self, rows, kept: (spent.append(rows), charge(self, rows, kept))
-            chosen, _ = roots.choose(c, store, set(), False)
+            roots.tight = False
+            chosen, _ = roots.choose(c, store, set())
             assert sum(spent) <= 2.5 * g.MAX_ROWS, sum(spent)
 
             # the shares stopped just above and below the reserve's threshold: still bounded
@@ -341,7 +510,7 @@ pkgs.testers.runNixOSTest {
             assert len(chosen) == 40, len(chosen)
 
             class Broken(g.Container):
-                def read(self, path):
+                def read(self, path, new=False):
                     if path == "/h/prof":
                         raise OSError(5, "Input/output error")
                     return "/nix/store/" + "a" * 32 + "-x"
@@ -349,6 +518,140 @@ pkgs.testers.runNixOSTest {
             roots.records = {"c": {"/h/prof-1-link": {"store": "x", "kind": "profile", "age": 30 * g.DAY, "registered": 1}}}
             roots.check(Broken("c", {"mounts": [{"guest": "/", "host": "/"}], "maxLinks": 5}, {}))
             assert roots.records["c"], "the profile is gone"
+
+            # the real walk through a tree, without nix's database
+            import os, tempfile, time
+            top = tempfile.mkdtemp()
+            for d in ("auto", "roots", "state", "c"):
+                os.mkdir(f"{top}/{d}")
+            P = lambda i: f"/nix/store/{i:032d}-p"
+            def connect(self):
+                self.db = sqlite3.connect(":memory:")
+                self.db.execute("create table ValidPaths (id integer primary key, path text, narSize integer)")
+                self.db.execute("create table Refs (referrer integer, reference integer)")
+                self.db.executemany("insert into ValidPaths values (?, ?, 40)", [(i, P(i)) for i in range(1, 9)])
+            g.Store.connect = connect
+            limits = {"maxBytes": 100, "maxLinks": 5}
+            conf = {"autoDir": f"{top}/auto", "rootsDir": f"{top}/roots", "stateDir": f"{top}/state", "linkDays": 7,
+                    "pinDays": 90, "stallSeconds": 300, "tightBytes": 0, "keepDerivations": False, "keepOutputs": False,
+                    "default": limits, "maxTotalBytes": 1000,
+                    "containers": {"c": {**limits, "mounts": [{"guest": "/", "host": f"{top}/c"}], "statusFile": None}}}
+            def make(name, i):
+                time.sleep(0.02)
+                for p, t in ((f"{top}/c/{name}", P(i)), (f"{top}/auto/{name}", f"/{name}")):
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                    os.symlink(t, p)
+            def rooted():
+                d = f"{top}/roots/c"
+                return sorted(int(os.readlink(f"{d}/{n}")[11:43]) for n in os.listdir(d))
+
+            for i in (1, 2, 3):
+                make(f"l{i}", i)
+            assert g.register(conf) and rooted() == [1, 2, 3], rooted()
+            assert g.account(conf) and rooted() == [2, 3], rooted()
+            # repointed only, over the limit before: a new verdict
+            os.unlink(f"{top}/c/l1")
+            os.symlink(P(4), f"{top}/c/l1")
+            assert g.register(conf) and rooted() == [2, 3, 4], rooted()
+            assert g.account(conf) and rooted() == [2, 3], rooted()
+            # registered while account() counts: neither lost nor left uncounted
+            closure, once = g.Store.closure, []
+            def during(self, *a, **k):
+                if not once:
+                    once.append(1)
+                    make("l5", 5)
+                    assert g.register(conf) and 5 in rooted(), rooted()
+                return closure(self, *a, **k)
+            g.Store.closure = during
+            assert g.account(conf) and rooted() == [3, 5], rooted()
+            g.Store.closure = closure
+            # registered while a slow register() runs: before the older ones that are left
+            for i in range(6):
+                make(f"none{i}", 1)
+                os.unlink(f"{top}/c/none{i}")
+            asked, take_up_in, rescan = [], g.Roots.take_up_in, g.RESCAN
+            def ask(self, c, path, *a):
+                asked.append(path)
+                if len(asked) == 2:
+                    make("late", 1)
+                    time.sleep(2)  # past the next look, also on a slow host
+                return take_up_in(self, c, path, *a)
+            g.Roots.take_up_in, g.RESCAN = ask, 0
+            assert g.register(conf) and asked.index("/late") < asked.index("/none0") and 1 in rooted(), asked
+            # a GC that did not wait drops the daemon's entries: those not reached yet still count
+            for i in range(5, 9):
+                make(f"late{i}", i)
+            asked = []
+            def drop(self, c, path, *a):
+                asked.append(path)
+                if len(asked) == 1:
+                    for n in os.listdir(f"{top}/auto"):
+                        os.unlink(f"{top}/auto/{n}")
+                    time.sleep(2)  # past the next look, also on a slow host
+                return take_up_in(self, c, path, *a)
+            g.Roots.take_up_in = drop
+            assert g.register(conf) and {5, 6, 7, 8} <= set(rooted()), rooted()
+            # a flood ends
+            most, g.MAX_ENTRIES = g.MAX_ENTRIES, 30
+            flood = iter(range(10 ** 6))
+            def more(self, c, path, *a):
+                asked.append(path)
+                make(f"flood{next(flood)}", 77)
+            g.Roots.take_up_in, asked = more, []
+            assert g.register(conf) and len(asked) <= 180, len(asked)
+            g.Roots.take_up_in, g.RESCAN, g.MAX_ENTRIES = take_up_in, rescan, most
+            for d in ("auto", "c"):
+                for n in os.listdir(f"{top}/{d}"):
+                    if n.startswith(("flood", "none", "late")):
+                        os.unlink(f"{top}/{d}/{n}")
+            assert g.register(conf) and g.account(conf) and rooted() == [3, 5], rooted()
+            # stopped after a link was repointed: account() doesn't take that back
+            check = g.Roots.check
+            def stop(self, *a):
+                raise SystemExit
+            g.Roots.check = stop
+            make("l5", 6)
+            try:
+                g.register(conf)
+                raise AssertionError
+            except SystemExit:
+                pass
+            g.Roots.check = check
+            assert g.account(conf) and rooted() == [3, 6], rooted()
+            # a container's link can't make the run fail through a path with ..
+            make("..-1-link", 7)
+            read = g.read_link
+            def busy(fd, rel):
+                if ".." in rel.split("/"):
+                    raise OSError(11, "again")
+                return read(fd, rel)
+            g.read_link = busy
+            assert g.register(conf) and 7 in rooted(), rooted()
+            g.read_link = read
+
+            # a directory that was a mount lately and is none now: a repointed link counts beside
+            # what it named, also after a run that could not read it
+            def edit_state(f):
+                with open(f"{top}/state/state.json") as h:
+                    s = g.json.load(h)
+                f(s)
+                with open(f"{top}/state/state.json", "w") as h:
+                    g.json.dump(s, h)
+            edit_state(lambda s: s["mounted"].update({f"{top}/c": time.time()}))
+            make("l5", 8)
+            def broken(fd, rel):
+                raise OSError(5, "Input/output error")
+            g.read_link = broken
+            assert not g.register(conf)
+            g.read_link = read
+            assert g.register(conf) and {6, 8} <= set(rooted()), rooted()
+            assert g.account(conf) and {6, 8} <= set(rooted()), rooted()
+            # usable again: the record follows
+            edit_state(lambda s: s["mounted"].clear())
+            assert g.register(conf)
+            with open(f"{top}/state/state.json") as h:
+                assert g.json.load(h)["containers"]["c"]["/l5"]["store"] == P(8)
         """) + "\nEOF")
         host.succeed("PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 /tmp/unit.py")
 

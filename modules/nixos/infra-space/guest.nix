@@ -252,17 +252,19 @@ let
           mkdir -p "$pins"
           since=$(date +%s)
           nix-store --realise "$store" --add-root "$pins/$2" >/dev/null
-          end=$((SECONDS + 60))
+          end=$((SECONDS + 240))
           status=
           while [ $SECONDS -lt $end ]; do
             # registered before `since` = the host has not seen this one yet
             status=$(jq -r --arg p "$pins/$2" --arg s "$store" --argjson t "$since" \
               '.[] | select(.path == $p and .store == $s and .registered >= $t - 2) | .status' "$links" 2>/dev/null) || status=
-            [ -z "$status" ] || break
+            # rooted at once, but the host's limits may still say no
+            [ -z "$status" ] || [ "$status" = "kept, not counted yet" ] || break
             sleep 0.5
           done
-          echo "$pins/$2 -> $store: ''${status:-the host has not taken it up within 60 s}"
-          [ "$status" = kept ]
+          echo "$pins/$2 -> $store: ''${status:-the host has not taken it up within 4 min}"
+          # the latter: rooted, but this host is slow to count what it holds
+          [ "$status" = kept ] || [ "$status" = "kept, not counted yet" ]
           exit
           ;;
         unpin)

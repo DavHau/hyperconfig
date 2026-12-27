@@ -86,7 +86,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/locale.nix — Time zone, locale and console keymap for Dave's desktops. <- m/dave.nix
 - modules/nixos/loopback-gate.nix — The data model and nftables renderers of the per-owner local-port gates (`meta skuid`) on multi-tenant hosts: <- m/atproto-pds/default.nix, m/headwind-mdm/server.nix, m/hycanvas/default.nix, m/infra-space/agent-tools.nix, m/infra-space/default.nix, m/jackett/default.nix, m/monitoring-client.nix, m/nuvio-addon/default.nix, +5
 - modules/nixos/low-battery-power-off.nix — udev rule that powers the machine off when the discharging battery drops to 0-3%. <- m/laptop.nix
-- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/spaces/agave-fleet-sync-metrics.nix, m/spaces/agave/default.nix, +2
+- modules/nixos/monitoring-alerts.nix — Fleet alerts: Grafana unified alerting on the monitoring server (edi), evaluated against the Mimir datasource the clan-… <- modules/flake-parts/nixosConfigurations.nix, m/disk-health/default.nix, m/guest-gcroots/default.nix, m/herdr-omp-resume/default.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, m/restart-needed/default.nix, m/spaces/agave-fleet-sync-metrics.nix, +3
 - modules/nixos/monitoring-client.nix — Local overrides for the clan-core monitoring client (Alloy -> Mimir/Loki). <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-exec-usage.nix — "Unused packages" dashboard on the monitoring server's Grafana (stats.davhau.com/d/exec-usage), fed by ./exec-usage on… <- modules/flake-parts/nixosConfigurations.nix
 - modules/nixos/monitoring-grafana-sso.nix — Grafana of the clan-core monitoring server, published at stats.davhau.com behind the clan's pocket-id (modules/clan/oid… <- edi
@@ -266,6 +266,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/exec-usage/infra-unused.py — - <- m/exec-usage/default.nix
 - modules/nixos/exec-usage/tracer.py — - <- m/exec-usage/default.nix
 - modules/nixos/fast-nix-gc/default.nix — Fleet-wide store GC (imported by ../common.nix, so every machine gets it): <- m/common.nix, m/disk-hygiene/default.nix, m/guest-gcroots/default.nix, m/guest-gcroots/test.nix, m/nix-daemon-reaper/default.nix, m/nix-daemon-reaper/test.nix
+- modules/nixos/fast-nix-gc/guest-roots.sh — with-guest-gcroots COMMAND... <- m/fast-nix-gc/default.nix, m/guest-gcroots/default.nix
 - modules/nixos/fast-nix-gc/pressure.sh — fast-nix-gc-pressure BELOW TARGET KEEP_RECENT MIN_GAIN MIN_INTERVAL MAX_INTERVAL FLOOR FLOOR_KEEP_RECENT (./default.nix… <- m/fast-nix-gc/default.nix
 - modules/nixos/firefox-translations/check.nix — checks.x86_64-linux.firefox-translations: <- flake.nix
 - modules/nixos/firefox-translations/check.py — Behaviour check for ./prefs.nix: <- m/firefox-translations/check.nix
