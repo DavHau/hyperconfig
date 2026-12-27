@@ -1,7 +1,7 @@
 # Webtor's vault on bam
 
 Dave, 2026-12-14: "webtors downloaded stuff should go to /vault on bam".
-The vault (Webtor's permanent copies of pledged torrents, the `vault`
+The vault (Webtor's own copies of pledged torrents, the `vault`
 bucket of the container's versitygw) lived in som's `zroot/root/webtor`,
 together with the database, snapshotted and backed up. One 62 GB 4K
 remux filled that dataset three times on 2026-12-14 and stopped postgres.
@@ -67,6 +67,61 @@ directories older than a day and upload directories with no write for
 7 days. The proper fix is upstream (log the failed rename back and keep
 the upload visible; the vault aborting the old upload id before it creates
 a new one): see "Upstream" below.
+
+## Films nobody watches
+
+Dave, 2026-12-27: "anything that hasn't been watched for 30 days should be
+removed automatically". Module `modules/nixos/webtor/vault-gc.nix`, option
+`hyper.webtor.vaultUnwatchedDays` (30; null = off).
+
+**Rule.** Each stored torrent has one clock. It starts when the film is
+stored (for films older than the cleaner: when tracking began) and again at
+each playback. At 30 days the daily run (05:30 +07) removes it.
+
+- Played = one sitting (requests less than 30 min apart) of at least 3 min
+  and 20 MB, or of at least 60 MB. Smaller ones are probes, format checks
+  and subtitle lookups.
+- A season pack is one torrent with one pledge, so any episode played keeps
+  the whole pack: Webtor cannot give back part of a pledge.
+- A film is left alone for 12 h after any viewer's request or large read,
+  and while a dub job is queued for it or copying it.
+- At most a quarter of the vault (but always up to 3 films) goes per run,
+  so films that come due together leave over several days.
+
+**Source.** torrent-http-proxy's line per request in Webtor's journal (Nuvio,
+the add-ons, the browser) and dubd's `played` line (dubs play from dubd's
+own copy). webtor-vault-gc-track reads both every 10 min into
+/var/lib/webtor-vault-gc/state.json: times per film, never who.
+
+Gaps: films played by this host's own services and agents do not count;
+playback before tracking began is unknown; a file downloaded and then
+watched elsewhere counts once, as the download; the "Local torrent" stream
+in Nuvio downloads from the swarm by itself and leaves no line here; an
+episode under 60 MB that the player buffers in less than 3 min does not
+count. The other way round, a film opened briefly every evening stays.
+
+**Removal.** The run gives the pledge back over Webtor's API, points return
+at once. Webtor's hourly reaper deletes the film 24 h later
+(VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD): page, database, catalogue rows
+and file. The 7-day period is for pledges that lost their funding and does
+not apply, so a film is gone about 31 days after it was last played. If a
+viewer opens it within that day it is pledged again (its clock restarts
+only if it is really played). Finished dubs and their
+subtitles stay in /var/lib/dubbing, which holds a complete copy.
+
+**In doubt nothing goes.** A gap in the journal or a lost state file starts
+all clocks again, and films released but not deleted yet are pledged again. Each run requests 64 KiB of a film through the public
+vhost and must find that in the record. No playback of anything for 30
+days stops the runs. Half the vault (at least 3 films) due at once alerts
+and waits three days, then the films go in steps. Alert: "Webtor vault
+cleaner".
+
+**Look.** `systemctl start --wait webtor-vault-gc-dry-run`, then its journal:
+counts and sizes due per day. Removals: `journalctl -u webtor-vault-gc`.
+
+**Get a film back.** There is no backup. Open the torrent again (the hash is
+in the removal line) and Save to Vault: it is downloaded again, as long as
+the torrent still has seeders.
 
 ## Cutover runbook (orchestrator)
 

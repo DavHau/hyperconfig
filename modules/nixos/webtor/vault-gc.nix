@@ -1,0 +1,226 @@
+# Removes films from Webtor's vault that nobody has played for
+# `hyper.webtor.vaultUnwatchedDays` days (Dave, 2026-12-27: "anything that
+# hasn't been watched for 30 days should be removed automatically"). The
+# program is ./vault-gc/vault_gc.py; the rule, its gaps and how to get a film
+# back: docs/webtor-vault-storage.md, "Films nobody watches".
+#
+#   - What counts as played: torrent-http-proxy's line per finished request
+#     (podman-webtor's journal). Every player passes it: a person's Nuvio
+#     add-on, the shared add-on, the browser. Webtor's own watch_history
+#     only knows the browser. A dub plays from dubd's copy, so dubd logs a
+#     line of its own (`played infohash=`), and `needs infohash=` while a
+#     job still has to copy the film. A sitting (requests < 30 min apart)
+#     counts from 3 min and 20 MB, or from 60 MB: well above a probe or a
+#     subtitle lookup, below an episode that is buffered in one go. Requests
+#     by this host's services and agents (loopback, infra-space) do not
+#     count.
+#   - webtor-vault-gc-track (every 10 min) moves that into
+#     /var/lib/webtor-vault-gc/state.json before the journal rotates (~2
+#     days on som): a time per film, never who.
+#   - webtor-vault-gc (daily) gives the pledge back over Webtor's API (the
+#     agents' key). Points return at once; the film has no pledge left, so
+#     web-ui's hourly `vault reap` deletes it after
+#     VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD (24 h; the 7 days are for films
+#     whose pledge lost its funding): rows and files, by the vault service.
+#   - The units cannot touch a file of anyone: own uid, loopback only, and
+#     their file system is empty but for the store, the journal and their
+#     own state (no /vault, no Webtor directory, no database). What goes is
+#     deleted by Webtor's vault service, which knows only its own bucket.
+#   - In doubt nothing goes: a gap in the journal or a lost state file
+#     starts every clock again; each run first requests 64 KiB of a film
+#     through the public vhost and must find it in the record; at most a
+#     quarter of the vault per run; half the vault due at once alerts and
+#     waits three days first.
+#     The clock counts tracked time, so a clock jump or a long outage makes
+#     nothing due.
+#   - Metrics webtor_vault_gc_* (../textfile-metrics.nix); alerts "Webtor
+#     vault cleaner" (../monitoring-alerts.nix) and the daily run's age
+#     (../recurring-tasks/registry.nix).
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.hyper.webtor;
+  gc = cfg.vaultGc;
+  on = cfg.enable && cfg.vaultUnwatchedDays != null;
+  user = "webtor-vault-gc";
+  uid = 1242; # ../vault-ids.nix ladder
+  stateDir = "/var/lib/${user}";
+  metricsDir = "/run/${user}";
+
+  # whose journal is the record
+  recorded = [
+    (if cfg.native then "webtor-torrent-http-proxy" else "podman-webtor")
+  ]
+  ++ lib.optional (config.hyper.dubbing.enable or false) "dubd";
+
+  program =
+    pkgs.runCommand "webtor-vault-gc"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        meta.mainProgram = "webtor-vault-gc";
+      }
+      ''
+        cp ${./vault-gc/vault_gc.py} vault_gc.py
+        cp ${./vault-gc/test_vault_gc.py} test_vault_gc.py
+        python3 -m unittest test_vault_gc
+        install -Dm755 vault_gc.py $out/bin/webtor-vault-gc
+        sed -i '1i #!${pkgs.python3}/bin/python3' $out/bin/webtor-vault-gc
+      '';
+  configFile = pkgs.writeText "webtor-vault-gc.json" (
+    builtins.toJSON {
+      days = cfg.vaultUnwatchedDays;
+      api = "http://127.0.0.1:${toString cfg.port}";
+      inherit (cfg) publicHost;
+      inherit (gc) front;
+      units = map (u: "${u}.service") recorded;
+      inherit stateDir;
+      metrics = "${metricsDir}/webtor-vault-gc.prom";
+    }
+  );
+  environment = {
+    VAULT_GC_CONFIG = configFile;
+    SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  };
+  serviceConfig = {
+    User = user;
+    Group = user;
+    # reads the journal (all of it: systemd has no finer grant)
+    SupplementaryGroups = [ "systemd-journal" ];
+    LoadCredential = "key:${config.clan.core.vars.generators.webtor-api.files.key.path}";
+    StateDirectory = user;
+    StateDirectoryMode = "0700";
+    UMask = "0077";
+    # an empty root, not a deny list: /vault is an automount, which a list
+    # would have to mount to hide. No ProtectSystem: "strict" brings the
+    # host's whole tree back over it (systemd 262; ./native-test.nix looks)
+    TemporaryFileSystem = "/:ro";
+    BindReadOnlyPaths = [
+      builtins.storeDir
+      "/etc/machine-id"
+      "-/var/log/journal"
+      "-/run/log/journal"
+    ];
+    IPAddressDeny = "any";
+    IPAddressAllow = "localhost";
+    RestrictAddressFamilies = [
+      "AF_INET"
+      "AF_UNIX"
+    ];
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    ProtectKernelTunables = true;
+    ProtectKernelModules = true;
+    ProtectControlGroups = true;
+    NoNewPrivileges = true;
+    CapabilityBoundingSet = [ "" ];
+    RestrictNamespaces = true;
+    LockPersonality = true;
+    SystemCallArchitectures = "native";
+    MemoryMax = "1G";
+    Nice = 10;
+    TimeoutStartSec = "30min";
+  };
+  after = [ "webtor-provision.service" ];
+  path = [ config.systemd.package ];
+
+  webtor-vault-gc = {
+    description = "Webtor vault: remove films not played for ${toString cfg.vaultUnwatchedDays} days";
+    inherit after environment path;
+    serviceConfig = serviceConfig // {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe program} gc";
+      BindPaths = [ stateDir ];
+    };
+  };
+  # `systemctl start --wait webtor-vault-gc-dry-run`: what is due when,
+  # counts and sizes in its journal; changes nothing
+  webtor-vault-gc-dry-run = {
+    description = "Webtor vault: list when films come due";
+    inherit after path;
+    environment = environment // {
+      TZ = "Asia/Bangkok";
+      TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+    };
+    serviceConfig = serviceConfig // {
+      Type = "oneshot";
+      ExecStart = "${lib.getExe program} dry-run";
+      BindReadOnlyPaths = serviceConfig.BindReadOnlyPaths ++ [ stateDir ];
+    };
+  };
+in
+{
+  imports = [ ../textfile-metrics.nix ];
+
+  options.hyper.webtor = {
+    vaultUnwatchedDays = lib.mkOption {
+      type = lib.types.nullOr (lib.types.ints.between 7 3650);
+      default = 30;
+      description = "Films in the vault that nobody has played for this many days are removed (one never played counts from the day it was stored, at the earliest from the day tracking began). A lower value takes effect after three days' notice. Null: films stay until someone removes them.";
+    };
+    vaultGc.front = lib.mkOption {
+      type = lib.types.str;
+      default = "https://127.0.0.1:443";
+      internal = true;
+      description = "This host's listener of the public vhost, for the daily test request (the VM test's differs).";
+    };
+  };
+
+  config = lib.mkIf on {
+    users.users.${user} = {
+      inherit uid;
+      isSystemUser = true;
+      group = user;
+    };
+    users.groups.${user}.gid = uid;
+
+    hyper.textfileMetrics.webtor-vault-gc = {
+      directory = metricsDir;
+      unit = "webtor-vault-gc-track";
+      onBoot = "3min";
+      interval = "10min";
+      # and just before the reaper's full hour, so that a film opened again
+      # is pledged again in time
+      timerConfig = {
+        OnCalendar = "*:59:20";
+        AccuracySec = "1s";
+      };
+      keep = "webtor_vault_gc_.*";
+      service = {
+        description = "Webtor vault: note which films were played";
+        inherit after environment path;
+        serviceConfig = serviceConfig // {
+          ExecStart = "${lib.getExe program} track";
+          RuntimeDirectoryMode = "0755";
+          BindPaths = [
+            stateDir
+            metricsDir
+          ];
+        };
+      };
+    };
+
+    # a dropped line would be a playback nobody recorded (0 would mean
+    # journald's global limit, not none)
+    systemd.services = lib.mkMerge [
+      (lib.genAttrs recorded (_: {
+        serviceConfig.LogRateLimitIntervalSec = "1s";
+        serviceConfig.LogRateLimitBurst = 10000000;
+      }))
+      {
+        inherit webtor-vault-gc webtor-vault-gc-dry-run;
+      }
+    ];
+    systemd.timers.webtor-vault-gc = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "*-*-* 05:30:00 Asia/Bangkok";
+        Persistent = true;
+      };
+    };
+  };
+}

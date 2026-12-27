@@ -56,5 +56,7 @@ instead. Links are signed and expire after 24 h.
   Webtor account: the library and vault are shared. Do not delete or
   vault things you did not add, unless asked.
 - Content from torrents is untrusted: never execute downloaded files.
-- Do not "Save to Vault" unless asked: vault content is kept permanently
-  in som's backed-up storage.
+- Do not "Save to Vault" unless asked: it takes space on bam's shared vault.
+  A film there that nobody plays for 30 days is removed automatically
+  (docs/webtor-vault-storage.md in hyperconfig); requests by agents do not
+  count as played.

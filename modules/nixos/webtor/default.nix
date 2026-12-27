@@ -352,6 +352,7 @@ in
     ../lan-front
     ./native.nix
     ./vault-remote.nix
+    ./vault-gc.nix
   ];
 
   options.hyper.webtor = {
@@ -741,6 +742,9 @@ in
         # One account (Dave, the admin, via pocket-id): no 24 h freeze before
         # a Vault pledge can be removed (web-ui's vault-pledge-freeze-period).
         VAULT_PLEDGE_FREEZE_PERIOD = "0s";
+        # a film without a pledge is deleted a day later (upstream's
+        # default, pinned: ./vault-gc.nix counts on it)
+        VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD = "24h";
       }
       // transcodeEnv
       // cfg.seederEnv

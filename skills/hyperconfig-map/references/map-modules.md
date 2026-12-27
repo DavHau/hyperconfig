@@ -170,7 +170,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +5
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/infra-space/test.nix, m/monitoring-lan-dns.nix, m/monitoring-zfs-pools.nix, m/nix-daemon-reaper/default.nix, m/recurring-tasks/default.nix, +6
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -699,11 +699,14 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/webtor/test-stub-options.nix — Minimal stand-ins for the options ./default.nix sets on other modules (clan vars at /run/test-vars/<generator>/<file>,… <- m/webtor/native-test.nix, m/webtor/restart-test.nix
 - modules/nixos/webtor/test.nix — ./front.nix in ../lan-front's vhosts against a stub Webtor (checks.x86_64-linux.webtor): <- flake.nix
 - modules/nixos/webtor/transcode-env.nix — content-transcoder's 4K and GPU settings, for both variants (./default.nix's container, ./native.nix's unit): <- m/webtor/default.nix, m/webtor/native.nix
+- modules/nixos/webtor/vault-gc.nix — Removes films from Webtor's vault that nobody has played for `hyper.webtor.vaultUnwatchedDays` days (Dave, 2026-12-27: <- m/webtor/default.nix
 - modules/nixos/webtor/vault-remote-test.nix — The vault's object storage on an NFS share (checks.x86_64-linux.webtor-vault-remote): <- flake.nix
 - modules/nixos/webtor/vault-remote.nix — The vault's object storage on another host (bam's `vault` pool, Dave 2026-12-14: <- m/webtor/default.nix, m/webtor/vault-remote-test.nix
 - modules/nixos/webtor/vault-server.nix — The vault's object storage for som's Webtor (./vault-remote.nix), the server's side: <- bam, m/webtor/vault-remote-test.nix, m/webtor/vault-remote.nix
 - modules/nixos/webtor/web-ui.nix — Webtor's web-ui (the Go server inside ghcr.io/webtor-io/self-hosted), built from the commit the pinned image carries, w… <- m/webtor/default.nix, m/webtor/native-test.nix, m/webtor/test.nix
 - modules/nixos/webtor/skill/SKILL.md — Stream or download files of a torrent/magnet (e.g. one found with bitmagnet or Tribler) through this host's Webtor, whic <- m/webtor/default.nix
+- modules/nixos/webtor/vault-gc/test_vault_gc.py — - <- m/webtor/vault-gc.nix
+- modules/nixos/webtor/vault-gc/vault_gc.py — - <- m/webtor/vault-gc.nix
 - modules/nixos/wyoming-local-speech/bt-speaker.nix — Bluetooth speaker output for speech-tts (./tts.py --bt-*): <- m/wyoming-local-speech/default.nix
 - modules/nixos/wyoming-local-speech/default.nix — Local speech for Home Assistant (cm-pi) on vit: <- vit
 - modules/nixos/wyoming-local-speech/stt.py — -

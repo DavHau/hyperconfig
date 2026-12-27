@@ -358,6 +358,7 @@ let
     TORRENT_HTTP_PROXY_SERVICE_PORT = toString cfg.backendPort;
     # one account, the admin: no 24 h freeze on Vault pledges (see default.nix)
     VAULT_PLEDGE_FREEZE_PERIOD = "0s";
+    VAULT_RESOURCE_ABANDONED_EXPIRE_PERIOD = "24h"; # see ./default.nix
   };
   webUiFiles = [
     internalEnv

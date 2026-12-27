@@ -122,7 +122,8 @@
 # 1239 pebble-link (uid and gid; som's end of the Pebble watch link,
 # pebble-link/; not a vault principal). 1240 agave-roman and 1241
 # agave-roman-ssh (the agave-roman space's, as 1235/1236; not vault
-# principals).
+# principals). 1242 webtor-vault-gc (uid and gid; som's cleaner of Webtor's
+# vault, webtor/vault-gc.nix; API only, not a vault principal).
 # gid 1100 stays unallocated.
 # These container uids are their on-disk owners only: inside, each space
 # container runs in its own user namespace (spaces/host.nix,

@@ -189,6 +189,14 @@ in
     owner = "infra";
   };
 
+  # som's daily removal of vault films nobody plays (../webtor/vault-gc.nix).
+  webtor-vault-gc = {
+    host = "som";
+    unit = "webtor-vault-gc.service";
+    runSlo = h 26;
+    owner = "infra";
+  };
+
   # edi's and bam's service data to nas (../backup-dumps.nix).
   edi-backup = {
     host = "edi";

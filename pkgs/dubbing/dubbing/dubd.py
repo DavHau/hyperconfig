@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import sys
@@ -209,6 +210,9 @@ class Dubd:
         self.step_lock = threading.Lock()
         self.restoring = set()   # jobs whose audio.flac a thread decodes back (re-dub)
         self.logs = {}   # job -> [lines]
+        self.plays = {}  # infohash -> [bytes served, since when]
+        self.plays_lock = threading.Lock()
+        self.needs_at = self.alive_at = float("-inf")
 
     # -- paths
     def jdir(self, jid, *p):
@@ -220,12 +224,47 @@ class Dubd:
         self.logs.setdefault(jid, []).append(line)
         del self.logs[jid][:-200]
 
+    def note_play(self, j, n):
+        """`played infohash=<h> bytes=<n>`, at most once a minute per film
+        (never who): a dub plays from this host's own copy, so Webtor does
+        not see it. Read by ../../../modules/nixos/webtor/vault-gc.nix; a clip
+        job is a listening test, not the film."""
+        if json.loads(j["meta"]).get("clip"):
+            return
+        with self.plays_lock:
+            p = self.plays.setdefault(j["infohash"], [0, time.monotonic()])
+            p[0] += n
+
+    def log_needs(self):
+        """For the same reader: once a minute the films whose job has not
+        copied them yet, and once an hour a sign of life (its place in the
+        journal must not rotate away while nobody dubs)."""
+        now = time.monotonic()
+        if now - self.needs_at >= 60:
+            self.needs_at = now
+            for h in sorted({j["infohash"].lower() for j in self.db.jobs()
+                             if j["state"] == "active" and j["stage"] in ("queued", "fetch", "prepare")}):
+                log.info("needs infohash=%s", h)
+        if now - self.alive_at >= 3600:
+            self.alive_at = now
+            log.info("recording what is played")
+
+    def log_plays(self, age=60):
+        with self.plays_lock:
+            done = {h: p for h, p in self.plays.items() if time.monotonic() - p[1] >= age}
+            for h in done:
+                del self.plays[h]
+        for h, p in done.items():
+            log.info("played infohash=%s bytes=%d", h.lower(), p[0])
+
     # -- scheduler ----------------------------------------------------------
     def scheduler(self):
         while True:
             self.wake.wait(5)
             self.wake.clear()
+            self.log_plays()
             try:
+                self.log_needs()
                 self.db.expire_leases()
                 for j in self.db.jobs():
                     if j["state"] != "active":
@@ -1120,7 +1159,11 @@ def hls_file(app, h, jid, rest):
     name = rest[1]
     if not (name.endswith(".m4s") or name.endswith(".mp4")):
         return h.send(404, "not found\n")
-    return h.sendfile(app.jdir(jid, "hls", rest[0], name), "video/mp4" if rest[0] == "video" else "audio/mp4")
+    path = app.jdir(jid, "hls", rest[0], name)
+    j = app.db.job(jid)
+    if j and h.command == "GET" and os.path.isfile(path):
+        app.note_play(j, os.path.getsize(path))
+    return h.sendfile(path, "video/mp4" if rest[0] == "video" else "audio/mp4")
 
 
 def serve_hls(app, h, jid, rest, base, dub_only=False):
@@ -1408,7 +1451,12 @@ def main():
             t.start()
             threads.append(t)
     log.info("dubd: serving %s", ", ".join(socks))
-    app.scheduler()
+    # a stop loses no play that is not logged yet
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        app.scheduler()
+    finally:
+        app.log_plays(age=0)
 
 
 if __name__ == "__main__":

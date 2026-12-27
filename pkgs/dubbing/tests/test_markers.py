@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from dubbing import dubd, media, store
 
@@ -43,6 +44,7 @@ class FakeApp:
         self.logs, self.public_url, self.addon_token = {}, "https://x/dub", "tok"
         self.wake, self.step_lock = threading.Event(), threading.Lock()
         self.worker_seen, self.worker_state = 0.0, {}
+        self.noted = []
 
     def jdir(self, jid, *p):
         return os.path.join(self.state, "jobs", str(int(jid)), *p)
@@ -52,6 +54,9 @@ class FakeApp:
 
     def link_later(self, jid):
         pass
+
+    def note_play(self, j, n):
+        self.noted.append((j["id"], n))
 
     master = dubd.Dubd.master
     playlist = dubd.Dubd.playlist
@@ -263,8 +268,45 @@ class PrepareClip(unittest.TestCase):
             h = FakeH("GET")
             dubd.hls_file(app, h, jid, ["ref", "r-init.mp4"])
             self.assertEqual(h.code, 200)
+            self.assertEqual([p[0] for p in app.noted], [jid])
+            dubd.hls_file(app, FakeH("HEAD"), jid, ["ref", "r-init.mp4"])
+            dubd.hls_file(app, FakeH("GET"), jid, ["ref", "none.mp4"])
+            self.assertEqual(len(app.noted), 1)
         finally:
             shutil.rmtree(d)
+
+
+class Plays(unittest.TestCase):
+    """The line the vault's cleaner reads (modules/nixos/webtor/vault-gc.nix)."""
+
+    def test_line(self):
+        app = dubd.Dubd.__new__(dubd.Dubd)
+        app.plays, app.plays_lock = {}, threading.Lock()
+        film, clip = {"infohash": "A" * 40, "meta": "{}"}, {"infohash": "b" * 40, "meta": '{"clip": {"start": 1, "end": 2}}'}
+        with mock.patch("dubbing.dubd.time.monotonic", return_value=100.0):
+            app.note_play(film, 5)
+            app.note_play(film, 6)
+            app.note_play(clip, 7)
+            with self.assertNoLogs("dubd"):
+                app.log_plays()
+        with mock.patch("dubbing.dubd.time.monotonic", return_value=161.0), self.assertLogs("dubd") as got:
+            app.log_plays()
+        self.assertEqual([r.getMessage() for r in got.records], [f"played infohash={'a' * 40} bytes=11"])
+        self.assertEqual(app.plays, {})
+
+    def test_needs(self):
+        app = dubd.Dubd.__new__(dubd.Dubd)
+        app.needs_at = app.alive_at = float("-inf")
+        job = {"infohash": "C" * 40, "state": "active", "stage": "queued"}
+        app.db = mock.Mock()
+        app.db.jobs.return_value = [job, job | {"infohash": "d" * 40, "stage": "voice"},
+                                    job | {"infohash": "e" * 40, "state": "paused"}]
+        with self.assertLogs("dubd") as got:
+            app.log_needs()
+        self.assertEqual([r.getMessage() for r in got.records],
+                         [f"needs infohash={'c' * 40}", "recording what is played"])
+        with self.assertNoLogs("dubd"):
+            app.log_needs()
 
 
 if __name__ == "__main__":

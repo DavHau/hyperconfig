@@ -50,6 +50,13 @@
 # -> an episode -> a stream -> the torrent page -> Save to Vault: "Back to
 # Discover" lands on the episode, Back on the series, Back on the Series
 # grid with the Series tab selected.
+# The vault's cleaner (./vault-gc.nix) with the real vault service: three
+# films stored from a web seed; one is played through the public vhost, one
+# not for 31 days, one for 29: only the second loses its pledge (points
+# back), the reaper and the vault service then delete its rows and its
+# object, the others stay byte for byte, and so do files beside the bucket;
+# a journal that lost lines, a blind record, a broken state file and a
+# stopped Webtor remove nothing; the units see no /vault.
 # content-transcoder gets MAX_TRANSCODE_HEIGHT (./transcode-env.nix).
 # Not covered (live only): the Mullvad tunnel, real torrents, playback,
 # the VAAPI encode (no GPU in a VM; pkgs/webtor's tests skip it too).
@@ -159,6 +166,25 @@ let
     open(sys.argv[1], "wb").write(b({"announce": "udp://127.0.0.1:1/announce", "info": info}))
     print(hashlib.sha1(b(info)).hexdigest())
   '';
+  # films for the vault: random bytes and a torrent with a web seed each
+  mkFilms = pkgs.writeText "mk-films.py" ''
+    import hashlib, os
+    def b(v):
+        if isinstance(v, int): return b"i%de" % v
+        if isinstance(v, bytes): return b"%d:%s" % (len(v), v)
+        if isinstance(v, str): return b(v.encode())
+        if isinstance(v, list): return b"l" + b"".join(b(x) for x in v) + b"e"
+        if isinstance(v, dict): return b"d" + b"".join(b(k) + b(v[k]) for k in sorted(v)) + b"e"
+    os.makedirs("/srv/seed", exist_ok=True)
+    P = 2 ** 20
+    for name in ("played", "old", "young"):
+        data = os.urandom(40 * P)
+        open(f"/srv/seed/{name}.mkv", "wb").write(data)
+        info = {"length": len(data), "name": f"{name}.mkv", "piece length": P,
+                "pieces": b"".join(hashlib.sha1(data[i:i + P]).digest() for i in range(0, len(data), P))}
+        open(f"/srv/{name}.torrent", "wb").write(b({"info": info, "url-list": ["http://127.0.0.1:3334/"]}))
+        print(name, hashlib.sha1(b(info)).hexdigest(), hashlib.sha256(data).hexdigest())
+  '';
 in
 assert webtor.web-ui.unwrapped.drvPath == webUiBin.drvPath;
 assert lib.elem ./web-ui-resolve.patch webUiBin.patches;
@@ -238,8 +264,9 @@ pkgs.testers.runNixOSTest {
           };
           timeout = "8s";
           wait = "3s";
-          loopbackPorts = [ 3333 ];
+          loopbackPorts = [ 3333 3334 ]; # 3334: the films' web seed
         };
+        vaultGc.front = "http://127.0.0.1:${toString publicPort}";
         # the stubs above (no internet in the VM)
         vaultCatalog = {
           bitmagnetUrl = "http://127.0.0.1:3333/graphql";
@@ -321,6 +348,11 @@ pkgs.testers.runNixOSTest {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${torznabStub}";
       };
+      systemd.services.webtor-torrent-web-seeder.environment.ALLOW_LOCAL_NETWORKS = "true";
+      # the cleaner runs when the test says so
+      systemd.timers.webtor-vault-gc.enable = false;
+      systemd.timers.webtor-vault-gc-track.enable = false;
+      services.journald.settings.Journal.RateLimitBurst = 0;
       users.users.probe = {
         isNormalUser = true;
         uid = 1500;
@@ -702,6 +734,173 @@ pkgs.testers.runNixOSTest {
             png = som.succeed(f"base64 -w0 /tmp/discover-shots/{shot}")
             (som.out_dir / shot).write_bytes(base64.b64decode(png))
         assert rc == 0 and "DISCOVER-BROWSER ALL OK" in out, out[-3000:]
+
+    with subtest("vault cleaner: one film goes, the others stay"):
+        import re, time
+        api = f"{lh} -H 'Authorization: Bearer {key}'"
+        def dbq(db, q):
+            b = base64.b64encode(q.encode()).decode()
+            return som.succeed(f"echo {b} | base64 -d | runuser -u webtor -- psql -h /run/postgresql -d {db} -v ON_ERROR_STOP=1 -qtA").strip()
+        def run(unit):
+            # by cursor: a finished unit is unloaded with its InvocationID
+            cur = som.succeed("journalctl --sync; journalctl -n 0 --show-cursor | sed -n 's/^-- cursor: //p'").strip()
+            som.succeed(f"systemctl start --wait {unit}; journalctl --sync")
+            return som.succeed(f"journalctl -o cat --no-pager -u {unit} --after-cursor='{cur}'")
+        def state():
+            return json.loads(som.succeed("cat /var/lib/webtor-vault-gc/state.json"))
+        def put(st):
+            b = base64.b64encode(json.dumps(st).encode()).decode()
+            som.succeed(f"echo {b} | base64 -d > /var/lib/webtor-vault-gc/state.json")
+        def vault():
+            return json.loads(som.succeed(f"curl -sf {api} {lan}/api/v1/vault"))
+        def metric(name):
+            return float(som.succeed(f"grep '^webtor_vault_gc_{name} ' /run/webtor-vault-gc/webtor-vault-gc.prom").split()[1])
+        bucket = "/var/lib/webtor/state/storage/vault"
+        films = {n: (h, s) for n, h, s in (l.split() for l in som.succeed("${pkgs.python3}/bin/python3 ${mkFilms}").splitlines())}
+        som.succeed("systemd-run --unit=web-seed --working-directory=/srv/seed ${lib.getExe pkgs.webfs} -F -p 3334 -i 127.0.0.1 -r /srv/seed")
+        som.wait_for_open_port(3334)
+        for n, (h, _) in films.items():
+            som.succeed(f"curl -sf -m 120 {api} -H 'Content-Type: application/x-bittorrent' --data-binary @/srv/{n}.torrent {lan}/api/v1/resource")
+            som.succeed(f"curl -sf -m 120 {api} -H 'Content-Type: application/json' -d '{{\"resource_id\":\"{h}\"}}' {lan}/api/v1/vault/pledges")
+        for h, _ in films.values():
+            som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault/pledges/{h} | jq -e .vaulted", timeout=300)
+        def pledged():
+            # the browser subtest above left a pledge of its own
+            have = {p["resource_id"] for p in vault()["pledges"]}
+            return {n for n, (h, _) in films.items() if h in have}
+        ids = ", ".join(f"'{h}'" for h, _ in films.values())
+        def objects():
+            """{film: sha256 of its object}, through vault's own tables."""
+            rows = dbq("webtor_vault", "SELECT resource_id, file_hash FROM resource_file")
+            keys = dict(r.split("|") for r in rows.splitlines())
+            return {n: som.succeed(f"sha256sum {bucket}/{keys[h]}").split()[0] for n, (h, _) in films.items() if h in keys}
+        assert objects() == {n: s for n, (_, s) in films.items()}, objects()
+        som.succeed(f"echo keep > {bucket}/../beside; echo keep > /srv/other")
+        assert vault()["points"]["funded"] > 0
+
+        # the first tick: every film counts from now; then a month passes
+        run("webtor-vault-gc-track.service")
+        assert metric("items") == 3 and metric("due_items") == 0, state()
+        DAY = 86400
+        def age(st, **days):
+            st["clock"] = st["proven"] = st["last_play"] = 100.0 * DAY
+            for n, d in days.items():
+                st["films"][films[n][0]].update(since=(100 - d) * DAY, notices=[97.0 * DAY, 98.0 * DAY, 99.0 * DAY])
+            st["films"][films["young"][0]]["notices"] = []
+            return st
+        put(age(state(), played=31, old=31, young=29))
+
+        # played: the file, a few times over, as a player gets it
+        h = films["played"][0]
+        cid = som.succeed(f"curl -sf {api} {lan}/api/v1/resource/{h}/list | jq -r '.items[] | select(.type == \"file\") | .id'").strip()
+        url = som.succeed(f"curl -sf {api} '{lan}/api/v1/resource/{h}/export/{cid}?output=download' | jq -r .exports.download.url").strip()
+        path = "/torrent-http-proxy/" + url.split("/torrent-http-proxy/", 1)[1]
+        som.succeed(f"for i in 1 2 3 4 5 6; do curl -sf {ph} '{pub}{path}' | sha256sum | grep -q {films['played'][1]} || exit 1; done")
+        run("webtor-vault-gc-track.service")
+        assert metric("due_items") == 1, state()
+        assert "due today: 1" in run("webtor-vault-gc-dry-run.service")
+
+        # Webtor stopped: nothing changes, the unit fails
+        before = state()
+        som.succeed("systemctl stop webtor-web-ui.service")
+        som.fail("systemctl start --wait webtor-vault-gc-track.service")
+        assert state() == before
+        som.succeed("systemctl reset-failed; systemctl start webtor-web-ui.service webtor-nginx.service webtor-provision.service")
+        som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault", timeout=120)
+
+        # lines lost before they were read: all clocks start again, no removal
+        ready = state()
+        put(ready | {"cursors": {u: re.sub(";i=[0-9a-f]+", ";i=1", c) for u, c in ready["cursors"].items()}})
+        out = run("webtor-vault-gc.service")
+        assert "nothing more removed: the record had a gap" in out, out
+        assert pledged() == films.keys() and state()["gc"]["ok"] is False
+        run("webtor-vault-gc-track.service")
+        assert metric("ok") == 0 and metric("due_items") == 0
+
+        # a broken state file: the same
+        som.succeed("echo '{' > /var/lib/webtor-vault-gc/state.json")
+        out = run("webtor-vault-gc.service")
+        assert "nothing more removed" in out and pledged() == films.keys(), out
+
+        # the units see no film and no other data
+        som.succeed("mkdir -p /vault/photos; echo keep > /vault/photos/p; chmod -R a+rwX /vault")
+        som.succeed("mkdir -p /run/systemd/system/webtor-vault-gc-dry-run.service.d; printf '[Service]\nExecStart=\nExecStart=${pkgs.coreutils}/bin/ls -A / /var/lib\n' "
+                    "> /run/systemd/system/webtor-vault-gc-dry-run.service.d/x.conf; systemctl daemon-reload")
+        out = run("webtor-vault-gc-dry-run.service")
+        assert all("ProtectSystem=no" in som.succeed(f"systemctl show -p ProtectSystem,TemporaryFileSystem {u}") for u in
+                   ("webtor-vault-gc-dry-run", "webtor-vault-gc", "webtor-vault-gc-track"))
+        assert "nix" in out and "vault\n" not in out and "webtor\n" not in out and "srv" not in out, out
+        som.succeed("rm -r /run/systemd/system/webtor-vault-gc-dry-run.service.d; systemctl daemon-reload")
+
+        # all in order: `old` goes, its points return
+        put(ready | {"cursors": state()["cursors"]})
+        funded = vault()["points"]["funded"]
+        out = run("webtor-vault-gc.service")
+        assert f"removed {films['old'][0]} size=" in out and out.count("removed ") == 1, out
+        v = vault()
+        assert pledged() == {"played", "young"}, v
+        assert v["points"]["funded"] < funded, v
+        run("webtor-vault-gc-track.service")
+        assert metric("removed_items") == 1 and metric("removed_bytes") >= 40 * 2**20 and metric("ok") == 1
+
+        # opened again before the reaper: pledged again, its clock goes on
+        som.succeed(f"curl -sf {ph} -r 0-99 '{pub}{path}' -o /dev/null")
+        o = films["old"][0]
+        ocid = som.succeed(f"curl -sf {api} {lan}/api/v1/resource/{o}/list | jq -r '.items[] | select(.type == \"file\") | .id'").strip()
+        ourl = som.succeed(f"curl -sf {api} '{lan}/api/v1/resource/{o}/export/{ocid}?output=download' | jq -r .exports.download.url").strip()
+        opath = "/torrent-http-proxy/" + ourl.split("/torrent-http-proxy/", 1)[1]
+        som.succeed(f"curl -sf {ph} -r 0-99 '{pub}{opath}' -o /dev/null")
+        run("webtor-vault-gc-track.service")
+        assert pledged() == films.keys() and vault()["points"]["funded"] == funded, vault()
+        run("webtor-job-vault-reap.service")
+        assert objects().keys() == films.keys()
+        st = state()
+        assert st["clock"] - st["films"][o]["since"] > 30 * DAY, st
+        assert "removed " not in run("webtor-vault-gc.service")    # in use for 12 h
+        st = state()
+        put(st | {"touched": {}})
+        assert f"removed {o} size=" in run("webtor-vault-gc.service")
+        run("webtor-vault-gc-track.service")
+        assert metric("removed_items") == 1    # the kept one no longer counts
+
+        # lines lost after the release: it may be playing, so it is pledged again
+        lost = state()
+        put(lost | {"cursors": {u: re.sub(";i=[0-9a-f]+", ";i=1", c) for u, c in lost["cursors"].items()}})
+        run("webtor-vault-gc-track.service")
+        assert pledged() == films.keys() and metric("removed_items") == 0, state()
+        run("webtor-job-vault-reap.service")
+        assert objects().keys() == films.keys()
+        put(st | {"touched": {}, "cursors": state()["cursors"]})
+        assert f"removed {o} size=" in run("webtor-vault-gc.service")
+        run("webtor-vault-gc-track.service")
+        assert metric("removed_items") == 1
+
+        # Webtor's reaper takes it after a day, not before
+        run("webtor-job-vault-reap.service")
+        assert objects().keys() == films.keys()
+        assert dbq("webtor", f"SELECT count(*) FROM vault.resource WHERE resource_id IN ({ids})") == "3"
+        dbq("webtor", "UPDATE vault.resource SET expired_at = expired_at - interval '25 hours' WHERE expired")
+        run("webtor-job-vault-reap.service")
+        som.wait_until_succeeds(f"[ $(find {bucket} -maxdepth 1 -type f | wc -l) = 2 ]", timeout=120)
+        # the vault service deletes the object first, its resource row last
+        for _ in range(60):
+            if dbq("webtor_vault", f"SELECT count(*) FROM resource WHERE resource_id IN ({ids})") == "2":
+                break
+            time.sleep(1)
+        assert objects() == {n: films[n][1] for n in ("played", "young")}, objects()
+        assert dbq("webtor", f"SELECT count(*) FROM vault.resource WHERE resource_id IN ({ids})") == "2"
+        assert dbq("webtor_vault", f"SELECT count(*) FROM resource WHERE resource_id IN ({ids})") == "2"
+        assert dbq("webtor_vault", f"SELECT count(*) FROM file WHERE total_size = {40 * 2**20}") == "2"
+        som.succeed(f"for f in {bucket}/../beside /srv/other /vault/photos/p; do grep -qx keep $f || exit 1; done")
+
+        # it can be stored again
+        som.succeed(f"curl -sf {api} -H 'Content-Type: application/json' -d '{{\"resource_id\":\"{films['old'][0]}\"}}' {lan}/api/v1/vault/pledges")
+        som.wait_until_succeeds(f"curl -sf {api} {lan}/api/v1/vault/pledges/{films['old'][0]} | jq -e .vaulted", timeout=300)
+        assert objects() == {n: s for n, (_, s) in films.items()}
+        run("webtor-vault-gc-track.service")
+        st = state()
+        assert st["clock"] - st["films"][films["old"][0]]["since"] < 60, st
+        assert "admin" not in json.dumps(st), st
 
     with subtest("answer gate: another uid's listener on a gated port gets no handshake"):
         som.succeed("systemctl stop webtor-redis.service")

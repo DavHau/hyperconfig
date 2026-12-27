@@ -56,6 +56,10 @@
 #   - Dave's Agave not following GitHub's main for an hour, its force-push
 #     gate closed for an hour, or its probe stale (critical;
 #     ./spaces/agave-fleet-sync-metrics.nix)
+#   - Webtor's vault cleaner (./webtor/vault-gc.nix) stopped itself (its
+#     playback record not trusted, half the vault due at once, Webtor's
+#     API failing), or what is played not recorded for 2 h (warning;
+#     nothing is removed meanwhile)
 #   - a self-hosted Agave instance not answering on its name for 10 min, or
 #     its probe stale (critical; ./spaces/agave)
 # ZFS is judged per pool from ./monitoring-zfs-pools.nix (pool health and the
@@ -737,6 +741,21 @@ in
                 for = "10m";
                 severity = "critical";
                 summary = "Agave instance {{ .Labels.agave }} on {{ .Labels.instance }}: {{ .Labels.why }}. journalctl -M {{ .Labels.agave }} -u agave; docs/agave.md";
+              })
+              # Films nobody plays are removed daily on som; in doubt the
+              # run removes nothing and says so here. A run that does not
+              # happen: recurring-task-stale.
+              (rule {
+                uid = "webtor-vault-gc";
+                title = "Webtor vault cleaner";
+                expr = lib.concatStringsSep " or " [
+                  ''label_replace(webtor_vault_gc_ok == bool 0, "why", "its last run stopped, or a film opened again could not be kept (journalctl -u webtor-vault-gc -u webtor-vault-gc-track)", "", "") == 1''
+                  ''label_replace(time() - webtor_vault_gc_track_last_success_timestamp_seconds > 7200, "why", "what is played has not been recorded for 2 h (journalctl -u webtor-vault-gc-track)", "", "")''
+                  ''label_replace(label_replace(absent_over_time(webtor_vault_gc_track_last_success_timestamp_seconds[3h]), "instance", "som", "", ""), "why", "it has reported nothing for 3 h (journalctl -u webtor-vault-gc-track)", "", "")''
+                ];
+                for = "15m";
+                severity = "warning";
+                summary = "Webtor's vault cleaner on {{ .Labels.instance }}: {{ .Labels.why }}. docs/webtor-vault-storage.md, \"Films nobody watches\"";
               })
               (rule {
                 uid = "recurring-task-stale";
