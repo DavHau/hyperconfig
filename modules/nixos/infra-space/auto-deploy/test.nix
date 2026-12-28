@@ -54,5 +54,18 @@ pkgs.runCommand "auto-deploy-unlock-test"
     t 0 "^rc=0 yes:" som SERVERS=vit PEND_vit=flaky
     # no Tang servers (unencrypted machine): nothing to wait for
     t 0 "^rc=0 yes:" nas SERVERS= PEND_nas=pending
+    # a held Tang peer is given back at the end (its hold otherwise lasts an
+    # hour), unless a detached reboot still needs it
+    cat > held.sh <<'EOF'
+    eval "$(sed -n '/^cleanup() {/,/^}/p' "$script")"
+    vd= claimed= wt= holder=hermes heldf=$PWD/held
+    r() { local m=$1; shift; local in; in=$(cat); case $in in *release*) echo "$m $*" >> released ;; esac; }
+    printf 'vit\nbam\n' > held
+    cleanup
+    EOF
+    : > released; bash held.sh
+    [ "$(tr '\n' ' ' < released)" = "vit hermes bam hermes " ] || { echo "FAIL: held peers not released: $(cat released)"; exit 1; }
+    : > released; keep_held=1 bash held.sh
+    [ ! -s released ] || { echo "FAIL: released although the reboot still needs it"; exit 1; }
     touch $out
   ''

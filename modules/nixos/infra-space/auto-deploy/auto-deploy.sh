@@ -114,7 +114,7 @@ cleanup() {
   # most 10 min plus the boot)
   if [ -s "$heldf" ] && [ "${keep_held:-}" != 1 ]; then
     while read -r s; do
-      T=30 r "$s" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] && "$g" release "$1"; true' >/dev/null 2>&1 </dev/null
+      T=30 r "$s" "$holder" <<<'g=/run/current-system/sw/bin/fleet-deploy-guard; [ -x "$g" ] && "$g" release "$1"; true' >/dev/null 2>&1
     done <"$heldf"
   fi
   rm -f "$heldf"
@@ -778,7 +778,10 @@ case "$cmd" in
         start_detached_reboot "$m" "$out" "$before" "$tang" || exit 2
         echo "$m: boot entry written, reboot starts now (running backups resume after it; this job's container goes down with it; auto-deploy-collect gives the verdict after, interrupted agent jobs resume)"; exit 0
       fi
-      schedule_reboot "$m" 5 "$tang" || die "scheduling the reboot failed on $m"
+      # its Tang peers stay held until it is back (or, if it never comes,
+      # for their hour)
+      keep_held=1
+      schedule_reboot "$m" 5 "$tang" || { keep_held=''; die "scheduling the reboot failed on $m"; }
       old=$(echo "$before" | sed -n 's/^boot_id=//p')
       echo "$m: rebooting ($(date -u +%T))"
       # back = a new boot id (40 min: encrypted pools wait for tang, a
@@ -793,6 +796,7 @@ case "$cmd" in
         [ "$(date +%s)" -lt "$deadline" ] || { echo "auto-deploy: $m did not come back within 40 min of the reboot" >&2; exit 4; }
         sleep 1
       done
+      keep_held=''
       echo "$m: back ($(date -u +%T)), waiting for boot to settle"
       T=600 r "$m" <<<'timeout 540 systemctl is-system-running --wait >/dev/null 2>&1; true' || true
     else
