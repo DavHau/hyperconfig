@@ -19,6 +19,48 @@ The project is `~/fleet/pebble`. Missing? `pebble-workshop init` makes it, with 
 
 This skill is replaced by updates. What you learn about this watch and its owner belongs into `NOTES.md`.
 
+## The first connection of the phone
+
+`pebblectl devices` shows no approved phone? Then the phone app is not set up yet. Once, with the phone on a USB cable at
+a computer of the fleet (the person says it is plugged in, and has unlocked it):
+
+1. Ask which phone the watch is paired with. Android only: there is no app for an iPhone, so stop there and say so.
+   GrapheneOS is untested: say that too.
+2. On that computer, as root: `nix shell nixpkgs#android-tools -c adb devices` must show one line ending in `device`.
+   `unauthorized`: the person allows USB debugging on the phone. No line: USB debugging is off (developer options).
+3. `adb shell pm list packages | grep -i -E 'pebble|rebble|gravel|coredevices'`: another app for the watch would fight over
+   it. Ask before you uninstall one; its data on the phone goes with it.
+4. https://hermes.davhau.com/apps/ lists the phone apps. Take the newest `pebble-link-<name>-<version>.apk` with **this
+   person's name**. The one without a name belongs to somebody else's watch. `adb install FILE`.
+5. The permissions, each line as `adb shell "<line>"`, with `P=com.davhau.pebblelink`. One that this Android does not know
+   may fail; note which.
+
+    pm grant $P android.permission.BLUETOOTH_CONNECT
+    pm grant $P android.permission.BLUETOOTH_SCAN
+    pm grant $P android.permission.ACCESS_FINE_LOCATION
+    pm grant $P android.permission.ACCESS_BACKGROUND_LOCATION
+    pm grant $P android.permission.POST_NOTIFICATIONS
+    dumpsys deviceidle whitelist +$P
+    cmd appops set $P REQUEST_INSTALL_PACKAGES allow
+    cmd notification allow_listener $P/io.rebble.libpebblecommon.notification.LibPebbleNotificationListener
+    pm grant $P android.permission.health.WRITE_STEPS
+    pm grant $P android.permission.health.WRITE_HEART_RATE
+    pm grant $P android.permission.health.WRITE_SLEEP
+    pm grant $P android.permission.health.WRITE_EXERCISE
+    pm grant $P android.permission.health.WRITE_EXERCISE_ROUTE
+    pm grant $P android.permission.health.WRITE_HEART_RATE_VARIABILITY
+    pm grant $P android.permission.health.WRITE_ACTIVE_CALORIES_BURNED
+    pm grant $P android.permission.health.WRITE_TOTAL_CALORIES_BURNED
+
+6. Start the app: `adb shell monkey -p $P -c android.intent.category.LAUNCHER 1`. If the phone asks for the watch, the
+   person confirms it there.
+7. `adb shell dumpsys activity service $P/com.davhau.pebblelink.LinkService | grep key:` must show the same key that
+   `pebblectl devices` lists as pending. Only then `pebblectl approve KEY --name phone`. Never approve a key you did not
+   read from the phone itself.
+8. `pebblectl connect`, then `pebblectl status`: watch and phone connected. Take a first picture with `pebble-workshop shot`,
+   and note phone model and firmware in `NOTES.md`.
+9. `adb kill-server`, and tell the person that the cable can go.
+
 ## Change a face
 
 1. Edit `faces/<name>/src/c/`. A new one: `pebble-workshop new <name>`, or `--from ahead` for one with weather.
@@ -126,7 +168,7 @@ Our own patches are optional: `pebble-workshop firmware patches` lists what each
 
 ## When something does not work
 
-- "the phone is not connected": phone off, no internet, or the app was stopped. Opening the app once on the phone helps.
+- "the phone is not connected": never set up (see "The first connection of the phone"), phone off, no internet, or the app was stopped. Opening the app once on the phone helps.
 - "the watch is not connected": out of reach, flat, or Bluetooth off. `pebblectl connect` when it is back.
 - `apply` failed in the middle: `plan` shows what is missing, `apply` again finishes it, `undo` goes back.
 - `emu` behaves strangely: `pebble-workshop emu start` begins afresh with a factory-new watch.
