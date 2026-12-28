@@ -39,8 +39,7 @@ let
   # userborn is on; then it uses oneshot services at sysinit, which this
   # snippet cannot order after.
   useSystemdActivation =
-    (options.systemd ? sysusers && config.systemd.sysusers.enable)
-    || config.services.userborn.enable;
+    (options.systemd ? sysusers && config.systemd.sysusers.enable) || config.services.userborn.enable;
 
   knownUnits = lib.attrNames (lib.filterAttrs (_: u: u.enable) config.systemd.units);
   # A template instance (container@foo.service) counts as known when its
@@ -98,13 +97,16 @@ let
     ) generators
   );
 
+  # where the encrypted files are uploaded to
+  location = config.clan.core.vars.age.secretLocation or "/nonexistent";
+
   # One line per file: <state name> <path> <units...>. Names and paths
   # come from generator/file names, which clan restricts to [a-zA-Z0-9_.-].
   stateName = e: builtins.hashString "sha256" e.id;
   table = pkgs.writeText "clan-vars-restart-units" (
-    lib.concatMapStrings (
-      e: "${stateName e} ${e.path} ${lib.concatStringsSep " " e.units}\n"
-    ) (lib.filter (e: e.units != [ ]) entries)
+    lib.concatMapStrings (e: "${stateName e} ${e.path} ${lib.concatStringsSep " " e.units}\n") (
+      lib.filter (e: e.units != [ ]) entries
+    )
   );
 
   # Runs in a subshell whose failure only warns: activate's ERR trap would
@@ -152,33 +154,56 @@ let
     ) || echo "clan-vars-restart-units: failed (exit $?); changed vars may not restart their units" >&2
   '';
 
+  # What this activation used, for deploys: is an upload still waiting for one
+  # (infra-space/auto-deploy/common.sh, vars_same)? On every machine with
+  # such vars: a record nobody renews would say yes for ever.
+  record = ''
+    if [ "''${NIXOS_ACTION:-}" != dry-activate ]; then
+      (
+        install -d -m 0700 /run/clan-vars-restart-units
+        cd ${lib.escapeShellArg location} 2>/dev/null || exit 0
+        find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d' ' -f1 > /run/clan-vars-restart-units/.activated
+      ) || echo "clan-vars-restart-units: the activated vars could not be recorded" >&2
+    fi
+  '';
+
   hasSetup = name: config.system.activationScripts ? ${name};
 in
 {
-  config = lib.mkIf (ageStore && entries != [ ]) {
-    warnings =
-      lib.optional useSystemdActivation
-        "clan-vars-restart-units: clan decrypts age vars via systemd units here (sysusers/userborn); restartUnits are not honoured."
-      ++ lib.concatMap (
-        e:
-        lib.optional (
-          e.unknown != [ ]
-        ) "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unknown} name no unit of this system; ignored."
-      ) entries
-      ++ lib.concatMap (
-        e:
-        lib.optional (
-          e.unrestartable != [ ]
-        ) "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unrestartable} have restartIfChanged = false, so a switch never restarts them on a new value; set it to true."
-      ) entries;
+  config = lib.mkMerge [
+    (lib.mkIf (ageStore && !useSystemdActivation) {
+      system.activationScripts.clanVarsActivated = {
+        deps = lib.filter hasSetup [
+          "setupSecrets"
+          "setupUserSecrets"
+          "clanVarsRestartUnits"
+        ];
+        text = record;
+        supportsDryActivation = true;
+      };
+    })
+    (lib.mkIf (ageStore && entries != [ ]) {
+      warnings =
+        lib.optional useSystemdActivation "clan-vars-restart-units: clan decrypts age vars via systemd units here (sysusers/userborn); restartUnits are not honoured."
+        ++ lib.concatMap (
+          e:
+          lib.optional (e.unknown != [ ])
+            "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unknown} name no unit of this system; ignored."
+        ) entries
+        ++ lib.concatMap (
+          e:
+          lib.optional (e.unrestartable != [ ])
+            "clan var ${e.id}: restartUnits ${lib.concatStringsSep ", " e.unrestartable} have restartIfChanged = false, so a switch never restarts them on a new value; set it to true."
+        ) entries;
 
-    system.activationScripts.clanVarsRestartUnits = lib.mkIf (!useSystemdActivation) {
-      deps = lib.filter hasSetup [
-        "setupSecrets"
-        "setupUserSecrets"
-      ];
-      text = script;
-      supportsDryActivation = true;
-    };
-  };
+      system.activationScripts.clanVarsRestartUnits = lib.mkIf (!useSystemdActivation) {
+        deps = lib.filter hasSetup [
+          "setupSecrets"
+          "setupUserSecrets"
+        ];
+        text = script;
+        supportsDryActivation = true;
+      };
+    })
+  ];
 }

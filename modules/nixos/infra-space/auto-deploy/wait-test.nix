@@ -52,7 +52,7 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *unattendedReboot*) if [ -e $work/fail-eval-once ]; then rm $work/fail-eval-once; exit 1; fi; echo 1 ;;' \
       '  *tangPeers* | *tangClient*) ;;' \
       '  *) exit 1 ;;' 'esac' > bin/nix
-    printf '%s\n' '#!${pkgs.runtimeShell}' 'mkdir -p "$5"; echo secret > "$5/key"' > bin/clan
+    printf '%s\n' '#!${pkgs.runtimeShell}' '[ ! -e $work/clan-fails ] || { echo "the store is out of sync"; exit 1; }' 'mkdir -p "$5"; echo secret > "$5/key"' > bin/clan
     printf '%s\n' '#!${pkgs.runtimeShell}' \
       'while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done; shift' \
       'case "$*" in *DEPLOY_KEEPS*) cat >/dev/null; exit 0 ;; esac' \
@@ -60,7 +60,7 @@ pkgs.runCommand "auto-deploy-wait-test"
       '  *goes-down*) [ ! -e $work/som-silent ] || exit 255; [ ! -e $work/going-down ] || exit 3 ;;' \
       '  *--unit=auto-deploy-reboot*) echo reboot >> $work/calls; touch $work/going-down ;;' \
       '  *boot_id*) cat $work/facts ;;' \
-      '  *sha256sum*) cd $work/vars && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
+      '  *sha256sum*) bash -c "''${script//"/run/clan-vars-restart-units"/$work/units}" - $work/vars ;;' \
       '  *--why*) [ ! -e $work/why-fails ] || { rm $work/why-fails; exit 255; }; exit 1 ;;' \
       '  *dry-activate*) echo checked >> $work/calls; T=$work/new-system bash -c "$(sed -n "/^P=/,\$p" <<<"$script")" ;;' \
       '  *claim*) echo claim >> $work/calls; [ ! -e $work/claim-ok ] || exit 0; echo refused; exit 4 ;;' \
@@ -79,7 +79,7 @@ pkgs.runCommand "auto-deploy-wait-test"
     printf '%s\n' '#!${pkgs.runtimeShell}' > bin/nix-store
     chmod +x bin/*
     export PATH=$PWD/bin:$PATH
-    mkdir vars; echo secret > vars/key
+    mkdir vars units; echo secret > vars/key
     touch lock empty
     sed -e "s|@repo@|$PWD/repo|; s|@remote@|origin|; s|@hostSuffix@||; s|@holder@|hermes|; s|@lock@|$PWD/lock|" \
       -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp som|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
@@ -216,6 +216,40 @@ pkgs.runCommand "auto-deploy-wait-test"
     : > plan
     begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1
     grep -q claim calls || { cat out; fail "a plain switch of som waits for other deploys"; }
+    # a rotated secret may restart it too, and the plan does not show that
+    echo older > vars/key
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
+    [ $rc = 75 ] && ! grep -q claim calls || { cat out; fail "a switch with a new secret over a running deploy: rc=$rc"; }
+    echo secret > vars/key
+    # so may one that came with a run that ended before its switch
+    echo older > units/.activated
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
+    [ $rc = 75 ] && ! grep -q claim calls || { cat out; fail "a secret that is not activated yet: rc=$rc"; }
+    # none on som at all (an upload cut off midway): this run brings them
+    rm units/.activated; mv vars novars
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
+    [ $rc = 75 ] || { cat out; fail "som without its secrets can't be switched: rc=$rc"; }
+    mv novars vars
+    # not to know is no reason to wait: the run ends and says why
+    touch clan-fails
+    begin; AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_LOCK_WAIT=2 bash ad.sh apply som switch --detach >> out 2>&1; rc=$?
+    [ $rc = 2 ] && grep -q "out of sync" out && ! grep -q claim calls || { cat out; fail "secrets that can't be compared: rc=$rc"; }
+    rm clan-fails
+    # known only once it has the deploy lock: no wait there, no claim
+    for late in plan secret; do
+      exec 6>>lock; flock 6
+      begin
+      AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_TELL=1 bash ad.sh apply som switch --detach >> out 2>&1 6>&- & a=$!
+      until_ 20 "grep -q 'waiting for the deploy lock' $work/status" || { cat status out; fail "no wait for the lock"; }
+      case $late in
+        plan) plan restart container@infra-space.service; facts $top-other ;;
+        secret) echo older > vars/key ;;
+      esac
+      exec 6>&-
+      wait $a; rc=$?
+      [ $rc = 75 ] && ! grep -q claim calls || { cat out; fail "a late $late that restarts the container: rc=$rc"; }
+      : > plan; echo secret > vars/key
+    done
     pkill -P $h; wait $h
     # som away from the start is no reason to wait
     touch som-silent; begin; apply; rm som-silent

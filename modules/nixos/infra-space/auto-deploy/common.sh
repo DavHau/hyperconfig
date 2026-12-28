@@ -216,19 +216,24 @@ with_source() {
 
 # vars_same MACHINE: MACHINE's secret vars are exactly what this run would
 # upload (clan's own `vars upload --directory` output vs the target's
-# secret location, by names and contents). Read-only on the target. The
+# secret location, by names and contents), and its system was activated
+# since they came (else that activation still restarts their units,
+# ../../clan-vars-restart-units.nix). 1: they differ, 2: can't tell (why:
+# stderr). Read-only on the target. The
 # caller's EXIT trap removes $vd (a run killed midway).
 vars_same() {
   local m=$1 d loc mine theirs stop='' before
-  loc=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.clan.core.vars.age.secretLocation" 2>/dev/null) || return 1
-  case "$loc" in /etc/?*) ;; *) return 1 ;; esac
-  d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 1
+  loc=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.clan.core.vars.age.secretLocation" 2>/dev/null) || { echo "evaluating $m's secret location failed" >&2; return 2; }
+  case "$loc" in /etc/?*) ;; *) echo "unexpected secret location '$loc'" >&2; return 2 ;; esac
+  d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 2
   vd=$d
   # a stop waits for clan: it would write the secrets again after the removal
   before=$(trap -p TERM)
   trap 'stop=1' TERM
   if with_source "$d.log" "$clan" vars upload "$m" --directory "$d/v" && [ -d "$d/v" ]; then
     mine=$(cd "$d/v" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d' ' -f1)
+  else
+    tail -n 5 "$d.log" >&2
   fi
   rm -rf "$d" "$d.log"
   # shellcheck disable=SC2034 # the caller's trap reads it
@@ -237,9 +242,13 @@ vars_same() {
   trap - TERM
   eval "$before"
   [ -z "$stop" ] || exit 143
-  [ -n "${mine:-}" ] || return 1
+  [ -n "${mine:-}" ] || return 2
   # shellcheck disable=SC2016 # expands on the target
-  theirs=$(T=60 r "$m" "$loc" <<<'cd "$1" 2>/dev/null || exit 1; find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1') || return 1
+  theirs=$(T=60 r "$m" "$loc" <<<'cd "$1" 2>/dev/null || { echo missing; exit 0; }
+now=$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1); echo "$now"
+used=$(cat /run/clan-vars-restart-units/.activated 2>/dev/null)
+[ -z "$used" ] || [ "$used" = "$now" ] || echo "not activated"
+') || { echo "no answer from $m about its secrets" >&2; return 2; }
   [ "$mine" = "$theirs" ]
 }
 

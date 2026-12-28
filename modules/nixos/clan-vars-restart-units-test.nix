@@ -33,6 +33,7 @@ pkgs.testers.runNixOSTest {
       options.clan.core.vars = {
         generators = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
         settings = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
+        age = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
       };
       options.testSecret = {
         value = lib.mkOption {
@@ -47,6 +48,7 @@ pkgs.testers.runNixOSTest {
 
       config = {
         clan.core.vars.settings.secretStore = "age";
+        clan.core.vars.age.secretLocation = "/etc/secret-vars";
         clan.core.vars.generators.demo.files.token = secret [
           "demo.service"
           "tpl@a.service"
@@ -188,6 +190,15 @@ pkgs.testers.runNixOSTest {
           i = ids()
           switch("two")
           expect(i, restarted=False)
+
+      with subtest("the uploaded files an activation used are recorded, by no dry run"):
+          sums = "cd /etc/secret-vars && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d' ' -f1"
+          done = "cat /run/clan-vars-restart-units/.activated"
+          machine.succeed("mkdir -p /etc/secret-vars/a && echo x > /etc/secret-vars/a/key")
+          machine.succeed("/run/booted-system/specialisation/two/bin/switch-to-configuration dry-activate")
+          machine.fail(f"[ \"$({done})\" = \"$({sums})\" ]")
+          switch("two")
+          machine.succeed(f"[ \"$({done})\" = \"$({sums})\" ]")
 
       with subtest("dry-activate: reports the restart, records nothing"):
           before = machine.succeed("cat /run/clan-vars-restart-units/* | sha256sum")

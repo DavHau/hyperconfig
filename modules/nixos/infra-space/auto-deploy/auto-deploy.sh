@@ -328,6 +328,16 @@ verify_copy() { # MACHINE OUT
     *) echo "auto-deploy: verifying the new closure on $1 did not finish (rc=$vrc); the pre-switch check verifies again" >&2 ;;
   esac
 }
+# som_secrets_new: this run brings som a secret it doesn't use yet. Ends the
+# run when that can't be told: its own upload would fail the same way.
+som_secrets_new() {
+  vars_same som
+  case $? in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) die "som's secrets could not be compared (see above); nothing changed on som" ;;
+  esac
+}
 may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
   if grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)' <<<"$2"; then
     echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use reboot (or hold $1)" >&2
@@ -719,6 +729,11 @@ case "$cmd" in
     # is a clean no-op.
     if up_to_date "$m" "$out" "$rev" "$before" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
     place_done
+    # A new value of a secret may restart infra-space (restartUnits), which
+    # the plan can't show before the upload. Not told apart from som's other
+    # secrets: a wait too many is harmless.
+    alone=''
+    if [ "$m" = som ] && { [ "$action" = reboot ] || som_secrets_new; }; then alone=1; fi
     keep_on "$m$hs" "$out"
     copy_to "$m" "$out"
     kept_on "$m" "$out" || copy_to "$m" "$out"
@@ -733,8 +748,7 @@ case "$cmd" in
     locked_out() { echo "auto-deploy: BUSY $m: the deploy lock $lock is still held after $wait s by $(lock_holder "$lock"); nothing changed on $m, try again later" >&2; exit 75; }
     # som's reboot takes this container down, and so does a switch that
     # restarts it
-    alone=''
-    if [ "$m" = som ] && { [ "$action" = reboot ] || restarts_us "$changes"; }; then alone=1; fi
+    if [ "$m" = som ] && restarts_us "$changes"; then alone=1; fi
     if [ -n "$alone" ] && ! run_alone "$lock" "$wait"; then
       echo "auto-deploy: BUSY $m: other deploys still run after $wait s, by $(lock_holder "${lock%.lock}.runs"); this one would kill them; nothing changed on $m, try again later" >&2
       exit 75
@@ -775,11 +789,11 @@ case "$cmd" in
         planned "$changes" || { echo "auto-deploy: BUSY $m: no answer to what a live switch would stop there (a look at it failed, see above); nothing changed on $m, try again later" >&2; exit 75; }
         may_switch "$m" "$changes"
       fi
-      # no wait for the other runs under the lock, which they need
-      if [ "$m" = som ] && [ -z "$alone" ] && restarts_us "$changes"; then
-        echo "auto-deploy: BUSY $m: other deploys may run, and this switch now restarts infra-space under them; nothing changed on $m, try again later" >&2
-        exit 75
-      fi
+    fi
+    # no wait for the other runs under the lock, which they need
+    if [ "$m" = som ] && [ -z "$alone" ] && { restarts_us "$changes" || som_secrets_new; }; then
+      echo "auto-deploy: BUSY $m: other deploys may run, and this switch now restarts infra-space under them (its plan or a secret changed meanwhile); nothing changed on $m, try again later" >&2
+      exit 75
     fi
     before=$now
     if [ "$action" = reboot ]; then
