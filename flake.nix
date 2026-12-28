@@ -349,6 +349,10 @@
             unit =
               self.nixosConfigurations.edi.config.systemd.services.p2p-ssh-iroh-p2p-ssh-iroh.serviceConfig;
           };
+          # No connections from a ZeroTier network through a machine.
+          zerotier-no-forward = import ./modules/nixos/zerotier-no-forward-test.nix {
+            pkgs = checkPkgs;
+          };
           # No routes or DNS from other members of a ZeroTier network.
           zerotier-no-ra = import ./modules/nixos/zerotier-no-ra/test.nix {
             pkgs = checkPkgs;

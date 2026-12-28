@@ -222,7 +222,8 @@ in
               # as source; drop spoofed ones before the conntrack shortcut.
               fib saddr type local drop
               ct state established,related accept
-              # Inbound to waydroid0/podman0 is allowed on purpose (podman -p).
+              # Inbound to waydroid0/podman0 is allowed on purpose (podman -p),
+              # though not from ZeroTier (../zerotier-no-forward.nix).
               iifname ${vethSet} accept
               oifname ${vethSet} accept
             }

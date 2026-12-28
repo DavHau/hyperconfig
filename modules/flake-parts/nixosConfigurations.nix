@@ -142,8 +142,12 @@ in {
             zt-eu = {
               module.name = "zerotier";
               roles.peer.tags.all = {};
-              # No routes or DNS from other members, on every zt* interface.
-              roles.peer.extraModules = [ ../nixos/zerotier-no-ra ];
+              # No routes or DNS from other members, and no connections of
+              # theirs through a machine, on every zt* interface.
+              roles.peer.extraModules = [
+                ../nixos/zerotier-no-ra
+                ../nixos/zerotier-no-forward.nix
+              ];
               roles.controller.machines.edi = {};
               # Roman adds and removes further devices of his himself, at
               # runtime: ../nixos/zt-member-api (never these ids).
