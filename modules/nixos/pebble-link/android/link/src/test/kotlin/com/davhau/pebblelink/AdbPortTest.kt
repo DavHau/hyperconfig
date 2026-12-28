@@ -35,7 +35,14 @@ class AdbPortTest {
         override fun close() = server.close()
     }
 
-    private fun finder(vararg peers: Peer) = AdbPort(peers.minOf { it.port }..peers.maxOf { it.port })
+    /** Asks these alone: a real adbd (an emulator's, forwarded to this host) may listen on a port between them. */
+    private fun finder(vararg peers: Peer): AdbPort {
+        val own = peers.map { it.port }
+        return AdbPort(own.min()..own.max()) { it in own && AdbPort.inUse(it) }
+    }
+
+    /** Below the ports the system hands out, so nobody gets it meanwhile. */
+    private fun freePort() = (20000..30000).shuffled().first { !AdbPort.inUse(it) }
 
     @Test
     fun picksThePortThatDemandsTls() {
@@ -60,7 +67,7 @@ class AdbPortTest {
 
     @Test
     fun findsAPortThatOpensLater() {
-        val port = ServerSocket(0).use { it.localPort }
+        val port = freePort()
         val finder = AdbPort(port..port)
         assertNull(finder.look())
         assertFalse(AdbPort.inUse(port))
@@ -82,7 +89,7 @@ class AdbPortTest {
 
     @Test
     fun findsAnAnnouncedPortOutsideTheRange() {
-        val free = ServerSocket(0).use { it.localPort }
+        val free = freePort()
         Peer("STLS").use { tls -> assertEquals(tls.port, AdbPort(free..free).look(hints = listOf(tls.port))) }
     }
 
