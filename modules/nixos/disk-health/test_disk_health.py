@@ -41,6 +41,7 @@ class Host:
                      "errors": "0", "processed": "524288", "scrub_pause": "0"}
         self.next_backup = None
         self.started = []
+        self.journal = (0, "")
 
     def run(self, cmd, timeout=0):
         if cmd[0] == "lsblk":
@@ -74,6 +75,8 @@ class Host:
             return 0, "borgbackup-job-nas.service loaded activating" if self.backup else ""
         if cmd[0] == "systemctl":
             return 0, json.dumps([{"next": self.next_backup * 1e6}] if self.next_backup else [])
+        if cmd[0] == "journalctl":
+            return self.journal
         if cmd[0] == "pgrep":
             return 1, ""
         if cmd[0] == "systemd-ac-power":
@@ -185,6 +188,23 @@ class Metrics(Case):
                             ("flushes_total", "812"), ("flush_seconds_total", "9.5")):
             self.assertEqual(f['disk_io_%s{serial="A",pool="tank",type="hdd"}' % kind], value)
         self.assertFalse([k for k in f if k.startswith("disk_io_") and 'serial="A"' not in k])  # B: no line, C: no pool
+
+    def test_nvme_resets(self):
+        h = self.disks()
+        dh.smart(NOW)
+        key = 'disk_resets_24h{serial="C"}'
+        # som 2026-12-28, its swap disk; and lines that are no reset
+        h.journal = (0, "nvme nvme0: 32/0/0 default/read/poll queues\n"
+                        "nvme nvme1: controller is down; will reset: CSTS=0x3, PCI_STATUS=0x1010\n"
+                        "nvme nvme0: D3 entry latency set to 8 seconds\n")
+        self.assertEqual(series(dh.fast(NOW))[key], "0")  # another disk's
+        h.journal = (0, h.journal[1].replace("nvme1", "nvme0") +
+                     "nvme nvme0: I/O tag 5 (1005) opcode 0x1 (Write) QID 3 timeout, reset controller\n")
+        f = series(dh.fast(NOW))
+        self.assertEqual(f[key], "2")
+        self.assertEqual([k for k in f if k.startswith("disk_resets")], [key])  # NVMe only
+        h.journal = (None, "")
+        self.assertNotIn(key, series(dh.fast(NOW)))  # unknown is not 0
 
     def test_offline_and_gone(self):
         h = self.disks()

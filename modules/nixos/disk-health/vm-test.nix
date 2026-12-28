@@ -1,8 +1,8 @@
 # checks.x86_64-linux.disk-health-vm: a raidz pool of three disks and an NVMe
 # disk outside it, the real units. One pool disk is taken offline, another
-# pulled, the NVMe disk pulled: the metrics must name each by its serial, and
-# a scrub's result must arrive. SMART comes from QEMU's NVMe disk (it answers
-# smartctl); SAS and SATA are covered by ./test.nix.
+# pulled, the NVMe disk reset by the kernel and then pulled: the metrics must
+# name each by its serial, and a scrub's result must arrive. SMART comes from
+# QEMU's NVMe disk (it answers smartctl); SAS and SATA: ./test.nix.
 { pkgs }:
 pkgs.testers.runNixOSTest {
   name = "disk-health";
@@ -67,6 +67,24 @@ pkgs.testers.runNixOSTest {
             has(f, rf'zfs_vdev_state_code{{pool="tank",serial="POOL{i}",.*}} 0')
             has(f, rf'disk_info{{serial="POOL{i}",.*pool="tank"}} 1')
             has(f, rf'disk_io_reads_total{{serial="POOL{i}",pool="tank",type="virtual"}} [1-9]\d*')
+        has(f, r'disk_present{serial="NVME1"} 1')
+        has(f, r'disk_resets_24h{serial="NVME1"} 0')
+
+    with subtest("disk that stops answering"):
+        # The second write has to wait 33 s for the limit; the kernel aborts
+        # it after 5 s and resets the disk after 10. QEMU stands still in that
+        # reset until the limit lets the write through: no lower rate.
+        machine.send_monitor_command("block_set_io_throttle nv 0 0 8000 0 0 0")
+        machine.succeed(
+            "echo 5000 > /sys/block/nvme0n1/queue/io_timeout",
+            "systemd-run --unit=slow-write -p RemainAfterExit=yes"
+            " dd if=/dev/zero of=/dev/nvme0n1 bs=256k count=4 oflag=direct",
+        )
+        machine.wait_until_succeeds("journalctl -k -g 'nvme0: .*reset controller'", timeout=120)
+        machine.send_monitor_command("block_set_io_throttle nv 0 0 0 0 0 0")
+        machine.wait_until_succeeds("systemctl show -p SubState slow-write | grep -x SubState=exited", timeout=60)
+        f = fast()
+        has(f, r'disk_resets_24h{serial="NVME1"} [1-9]\d*')
         has(f, r'disk_present{serial="NVME1"} 1')
 
     with subtest("scrub result"):

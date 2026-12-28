@@ -114,6 +114,18 @@ in
       summary = "${disk}: {{ with .Values.A }}{{ .Value }}{{ end }} reads or writes in a day needed a retry, over ten times its normal rate: an early sign of wear";
     }
     {
+      uid = "disk-reset";
+      title = "Disk was reset by the kernel";
+      # The kernel waits 30 s or more for an NVMe disk before it resets it;
+      # whoever needs the disk, or swap on it, stands still that long. som's
+      # swap disk, 2026-12-28: likely a kernel fault (../nvme-dma-map-error).
+      # max_over_time: a reboot starts the count again, the digest is daily.
+      expr = named "max_over_time(disk_resets_24h[1d]) > 0";
+      for = "0s";
+      severity = "warning";
+      summary = "${disk} was reset by the kernel ({{ with .Values.A }}{{ .Value }}{{ end }} log lines in a day); what used it stood still, usually for 30 s or longer. With IO_PAGE_FAULT or DMAR lines before it suspect the kernel; without, the disk, its power saving or its slot: journalctl _TRANSPORT=kernel --since -3d -g 'nvme|IO_PAGE_FAULT|DMAR'";
+    }
+    {
       uid = "disk-slow";
       title = "Disk much slower than its siblings";
       # raidz waits for its slowest disk. Time per read against the pool's

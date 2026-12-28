@@ -10,7 +10,7 @@
   Units, all ./disk-health.py:
   - disk-health (every minute, laptops 5): which known disks are there, each
     pool disk's ZFS state, error counters and read times, the last scrub's
-    result.
+    result, and how often the kernel had to reset an NVMe disk (its log).
   - disk-health-smart (every 30 min): SMART values. A disk in standby is not
     woken; its last values are repeated.
   - disk-health-selftest (every 10 min): starts at most one test per machine
@@ -75,7 +75,7 @@ in
       disk-health = {
         unit = "disk-health";
         interval = if roaming then "5min" else "1min";
-        keep = "disk_(info|present)|disk_io_.*|disk_health_.*|zfs_vdev_.*|zfs_scrub_.*|zfs_pool_data_errors";
+        keep = "disk_(info|present|resets_24h)|disk_io_.*|disk_health_.*|zfs_vdev_.*|zfs_scrub_.*|zfs_pool_data_errors";
         files = [
           {
             file = "disks.prom";

@@ -10,6 +10,7 @@ writer per file: disks.json (smart, forget; under a lock), scrubs.json
 (fast), selftests.json (selftest). Why and how: ./default.nix.
 """
 
+import collections
 import contextlib
 import fcntl
 import json
@@ -36,6 +37,10 @@ HDD_MAX_C = 60
 # New errors are reported for this long after the last increase, counted in
 # time the exporter ran: errors noted before a week off still alert after it.
 NEW_ERRORS_FOR = 3 * DAY
+
+# What the kernel's NVMe driver logs when it resets a disk. One it gives up on
+# has size 0 from then on and counts as gone (disk_present).
+NVME_RESET = re.compile(r"nvme (nvme\d+): .*(will reset|reset controller|disable controller)")
 
 NOT_A_DISK = re.compile(r"^(zram|zd|loop|ram|md|dm-|mtdblock|nbd|sr|fd|mmcblk)")
 
@@ -236,6 +241,17 @@ def read_times():
             for r in rows}
 
 
+def nvme_resets():
+    """{controller: log lines about a reset in the last 24 h}, None if the
+    journal gives no answer. One reset can write several lines. This boot
+    only: the next one may number the disks differently."""
+    rc, out = run(["journalctl", "-b", "--since=-24h", "-o", "cat", "--no-pager", "_KERNEL_SUBSYSTEM=nvme"])
+    if rc != 0:
+        print("no answer from the journal: resets unknown", file=sys.stderr)
+        return None
+    return collections.Counter(m[1] for m in map(NVME_RESET.match, out.splitlines()) if m)
+
+
 def left_pool(known, imported, guids):
     """True if the disk's pools are all here and none has it any more
     (replaced or detached): pulling it then is no fault."""
@@ -255,6 +271,7 @@ def fast(now):
     m = Metrics()
     owner = {g: s for s, d in known.items() for g in d.get("guids", [])}
     times = read_times()
+    resets = nvme_resets() if any(d["type"] == "nvme" for d in present.values()) else None
 
     for serial in sorted(set(present) | set(known)):
         here = present.get(serial)
@@ -268,6 +285,10 @@ def fast(now):
         m.add("disk_info", 1, serial=serial, model=disk["model"], wwn=disk["wwn"],
               type=disk["type"], pool=pool)
         m.add("disk_present", int(bool(here)), serial=serial)
+        if here and here["type"] == "nvme" and resets is not None:
+            # /dev/nvme0n1 is on the controller nvme0
+            controller = re.match(r"nvme\d+", os.path.basename(here["path"]))[0]
+            m.add("disk_resets_24h", resets[controller], serial=serial)
         # Only pool members have siblings to compare with (disk-slow).
         if here and here["pool"]:
             for kind, (done, seconds) in times.get(os.path.basename(here["path"]), {}).items():

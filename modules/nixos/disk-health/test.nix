@@ -67,6 +67,7 @@ let
             (vdev "0x1000")
             (s "disk_present" A "1x1000")
             (s "disk_smart_passed" A "1x1000")
+            (s "disk_resets_24h" A "0x1000")
             (s "disk_selftest_failed" A "0x1000")
             (s "disk_new_errors" (A // { kind = "uncorrected"; }) "0x1000")
             (s "disk_new_errors" (A // { kind = "defects"; }) "0x1000")
@@ -131,6 +132,13 @@ let
             ])
           ]
         )
+        # One reset; an hour later the machine reboots and counts from 0.
+        (case [ info (s "disk_resets_24h" A "0x12 1x5 0x200") ] [
+          (at "2h" "disk-reset" [ ])
+          (at "130m" "disk-reset" [ labels ])
+          (at "26h" "disk-reset" [ labels ])
+          (at "28h" "disk-reset" [ ])
+        ])
         # New errors page, also while the disk moves to another pool.
         (case
           [

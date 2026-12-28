@@ -21,9 +21,9 @@
 #   - ZFS pool not ONLINE (critical)
 #   - disks (./disk-health/rules.nix): a pool disk not ONLINE, a disk gone,
 #     failing or losing sectors, unrepaired scrub errors (critical); too
-#     hot, worn, many retries, repaired ZFS errors, scrub overdue, disks
-#     not monitored, a disk over twice as slow as its pool's others, a host
-#     waiting for its disks > 30 % of 6 h (warning)
+#     hot, worn, many retries, NVMe resets, repaired ZFS errors, scrub
+#     overdue, disks not monitored, a disk over twice as slow as its pool's
+#     others, a host waiting for its disks > 30 % of 6 h (warning)
 #   - PostgreSQL text indexes still in an old glibc's order
 #     (./postgres-collation/rules.nix): duplicates, no space, or not done
 #     after 13 h (critical)
