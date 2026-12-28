@@ -14,11 +14,13 @@ one writer mutex, so a dozen agents queued behind each other's fsyncs. The
 writer now runs synchronous=NORMAL and a thread syncs the WAL about a second
 after a commit (persistence/sqlite/_state/walsync.py): a crash loses nothing, a
 power cut at most about the last second, and never the database's integrity.
+Index, schema and maintenance commits past _execute_write are noticed when the
+writer mutex is released, and synced the same way.
 Checkpoints run on their own connection and thread, and the writer has a 32 MB
 page cache. A configured database.synchronous stays as it is.
 
 diff --git a/agent/session_persistence.py b/agent/session_persistence.py
-index 21336cd2..335a60b6 100644
+index 21336cd..335a60b 100644
 --- a/agent/session_persistence.py
 +++ b/agent/session_persistence.py
 @@ -1,6 +1,7 @@
@@ -138,7 +140,7 @@ index 21336cd2..335a60b6 100644
              return True
 diff --git a/agent/storage_wait.py b/agent/storage_wait.py
 new file mode 100644
-index 00000000..cc318aec
+index 0000000..cc318ae
 --- /dev/null
 +++ b/agent/storage_wait.py
 @@ -0,0 +1,448 @@
@@ -591,7 +593,7 @@ index 00000000..cc318aec
 +                    touch_at = now + _TOUCH_EVERY_S
 +                time.sleep(_SLICE_S)
 diff --git a/agent/subagents/background.py b/agent/subagents/background.py
-index 7359ba9a..cb2e62fa 100644
+index 411fdc7..7b034e1 100644
 --- a/agent/subagents/background.py
 +++ b/agent/subagents/background.py
 @@ -219,10 +219,16 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
@@ -615,7 +617,7 @@ index 7359ba9a..cb2e62fa 100644
  
  
  def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> Optional[str]:
-@@ -378,9 +384,36 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
+@@ -379,9 +385,36 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str,
              delegation_id=DelegationId(delegation_id), expected_state=last_state, expected_updated_at=row.updated_at,
              completed_at=now, event=event, result=result, delivery="delivered" if silent else "pending",
              cancelled_error=cancelled_error))
@@ -653,7 +655,7 @@ index 7359ba9a..cb2e62fa 100644
      """Enqueue durable pending completions as fresh turns after process start.
  
 diff --git a/agent/subagents/resumable.py b/agent/subagents/resumable.py
-index 87b8cea2..192be727 100644
+index 6a5ad55..f033edc 100644
 --- a/agent/subagents/resumable.py
 +++ b/agent/subagents/resumable.py
 @@ -14,6 +14,7 @@ resumption is ``auto_resume`` (gated on ``delegation.auto_resume``), which reads
@@ -818,7 +820,7 @@ index 87b8cea2..192be727 100644
  
  def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
 diff --git a/agent/terminal_approval_batch.py b/agent/terminal_approval_batch.py
-index 04956adc..ebc23136 100644
+index 04956ad..ebc2313 100644
 --- a/agent/terminal_approval_batch.py
 +++ b/agent/terminal_approval_batch.py
 @@ -119,7 +119,7 @@ class _TerminalBatch:
@@ -831,7 +833,7 @@ index 04956adc..ebc23136 100644
          self.slots = [_TerminalSlot(self, pc, i) for i, pc in enumerate(parsed)]
          # Set once ANY slot in the batch has published a failed result (or a
 diff --git a/agent/tool_attempts.py b/agent/tool_attempts.py
-index bcc9f0d7..913864ff 100644
+index bcc9f0d..913864f 100644
 --- a/agent/tool_attempts.py
 +++ b/agent/tool_attempts.py
 @@ -51,13 +51,43 @@ def record_tool_attempts(agent, request):
@@ -881,7 +883,7 @@ index bcc9f0d7..913864ff 100644
              from storage_errors import classify_persistence_error
              # Stop later segments now, but never publish a timed-out worker's error to a new turn.
 diff --git a/agent/tool_executor.py b/agent/tool_executor.py
-index 75493a1a..ceb0544c 100644
+index 75493a1..ceb0544 100644
 --- a/agent/tool_executor.py
 +++ b/agent/tool_executor.py
 @@ -224,6 +224,12 @@ def _flush_session_db_after_tool_progress(agent, messages: list, *, stage: str,
@@ -958,7 +960,7 @@ index 75493a1a..ceb0544c 100644
          self.started_indices: set[int] = set()
          self.deadline: float | None = None  # monotonic; human approval waits extend it
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 1a3d4c1c..d7626edf 100644
+index 1a3d4c1..d7626ed 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
 @@ -683,14 +683,14 @@ class TurnContext:
@@ -997,7 +999,7 @@ index 1a3d4c1c..d7626edf 100644
  
  
 diff --git a/agent/turn_facade_lease.py b/agent/turn_facade_lease.py
-index 3a0a6b0d..388e710f 100644
+index 3a0a6b0..388e710 100644
 --- a/agent/turn_facade_lease.py
 +++ b/agent/turn_facade_lease.py
 @@ -31,8 +31,6 @@ LEASE_WAIT_SECONDS = 1800.0
@@ -1227,7 +1229,7 @@ index 3a0a6b0d..388e710f 100644
      except BaseException:
          # The façade never saw this lease; release here so an admitted row is not leaked.
 diff --git a/agent/turn_tool_round.py b/agent/turn_tool_round.py
-index b58af823..3d6e84e3 100644
+index b58af82..3d6e84e 100644
 --- a/agent/turn_tool_round.py
 +++ b/agent/turn_tool_round.py
 @@ -146,7 +146,10 @@ def run_tool_round(
@@ -1259,7 +1261,7 @@ index b58af823..3d6e84e3 100644
          # result to the model or project later events from this turn. Explain here: an empty reply over
          # the tool-row tail would be relabelled pending_tool_result, whose copy invites a resend.
 diff --git a/persistence/core/artifacts.py b/persistence/core/artifacts.py
-index 76fa104f..a4da3247 100644
+index 76fa104..a4da324 100644
 --- a/persistence/core/artifacts.py
 +++ b/persistence/core/artifacts.py
 @@ -2,7 +2,7 @@
@@ -1295,18 +1297,20 @@ index 76fa104f..a4da3247 100644
      def paths_for(self, session_id: SessionId) -> tuple[Path, ...]:
          """Existing request dumps plus the three transcript and snapshot paths whether or not they exist."""
 diff --git a/persistence/sqlite/_holder.py b/persistence/sqlite/_holder.py
-index c6dfcd75..4b8c8994 100644
+index c6dfcd7..c933fbc 100644
 --- a/persistence/sqlite/_holder.py
 +++ b/persistence/sqlite/_holder.py
-@@ -55,6 +55,7 @@ from persistence.sqlite._state.readpool import (
+@@ -55,6 +55,9 @@ from persistence.sqlite._state.readpool import (
  from persistence.sqlite._state import holders as _state_holders
  from persistence.sqlite._state import lockguard as _lockguard
  from persistence.sqlite._state.lockowners import log_write_lock_holders
-+from persistence.sqlite._state.walsync import Thread as _StoreThread, WalSyncer, supported as _walsync_supported
++from persistence.sqlite._state.walsync import (
++    Thread as _StoreThread, WalSyncer, WriterLock, supported as _walsync_supported,
++)
  from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
  from persistence.sqlite._state.dbfile import (
      _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
-@@ -66,7 +67,9 @@ from persistence.sqlite._state.dbfile import (
+@@ -66,7 +69,9 @@ from persistence.sqlite._state.dbfile import (
  from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
  from persistence.conversation.messages import ReadCheck
  from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
@@ -1317,7 +1321,7 @@ index c6dfcd75..4b8c8994 100644
  from storage_errors import is_malformed_db_error, is_sqlite_lock_error
  from storage_user_copy import set_last_init_error
  
-@@ -318,6 +321,14 @@ class StoreHolder:
+@@ -318,6 +323,14 @@ class StoreHolder:
      # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
      # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
      _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -1332,7 +1336,16 @@ index c6dfcd75..4b8c8994 100644
      # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
      _TOKEN_WRITER_IDLE_SECONDS = 30.0
      # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
-@@ -401,6 +412,11 @@ class StoreHolder:
+@@ -377,7 +390,7 @@ class StoreHolder:
+             pass  # Diagnostic metadata must not prevent opening the database.
+         finally:
+             del caller
+-        self._lock = threading.Lock()
++        self._lock = WriterLock()  # hyperhermes: a mutex that notices commits (_state/walsync.py)
+         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
+         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
+         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
+@@ -401,6 +414,11 @@ class StoreHolder:
          # is transient EMFILE, and a permanent flag would demote every reader forever.
          self._read_open_failed_at = 0.0
          self._wal_active, self._write_count = False, 0
@@ -1344,7 +1357,7 @@ index c6dfcd75..4b8c8994 100644
          # File identity of the opened state.db, compared on every write so an out-of-band
          # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
          self._db_file_identity: Optional[tuple] = None
-@@ -633,11 +649,31 @@ class StoreHolder:
+@@ -633,11 +651,32 @@ class StoreHolder:
              _secure_state_db_files(self.db_path)
              apply_database_pragmas(conn, db_label="state.db")
              conn.execute("PRAGMA foreign_keys=ON")
@@ -1358,7 +1371,8 @@ index c6dfcd75..4b8c8994 100644
 +        """hyperhermes: commit without fsync and without SQLite's own checkpoint; a thread syncs the WAL
 +        soon after and ``_checkpoint_beside_writers`` checkpoints (_state/walsync.py). A configured
 +        ``database.synchronous`` / ``wal_autocheckpoint`` / ``cache_size`` stays the operator's."""
-+        self._wal_sync, self._background_checkpoints = None, False
++        self._wal_sync = self._lock.syncer = None
++        self._background_checkpoints = False
 +        if not self._wal_active:
 +            return
 +        if not database_pragma_configured("cache_size"):
@@ -1367,7 +1381,7 @@ index c6dfcd75..4b8c8994 100644
 +            return
 +        if not database_pragma_configured("synchronous") and conn.execute("PRAGMA synchronous").fetchone()[0] >= 2:
 +            conn.execute("PRAGMA synchronous=NORMAL")
-+            self._wal_sync = WalSyncer(self.db_path)
++            self._wal_sync = self._lock.syncer = WalSyncer(self.db_path)
 +        # Also under a configured NORMAL: its checkpoints still sync, and must not do so under the mutex.
 +        self._background_checkpoints = True
 +        if not database_pragma_configured("wal_autocheckpoint"):
@@ -1376,7 +1390,16 @@ index c6dfcd75..4b8c8994 100644
      def _connect_and_init(self) -> None:
          # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
          # a replacement WAL while a live writer still holds a deleted sidecar inode.
-@@ -1061,6 +1097,8 @@ class StoreHolder:
+@@ -647,6 +686,8 @@ class StoreHolder:
+         _secure_state_db_files(self.db_path, create_main=True)
+         self._conn = self._open_writer_conn()
+         _init_schema(self)
++        if self._wal_sync is not None:  # it committed without the mutex
++            self._wal_sync.look()
+ 
+     def _connect_and_init_with_lock_patience(self) -> None:
+         """Open + init, waiting out a sibling's write lock with jittered patience:
+@@ -1061,6 +1102,8 @@ class StoreHolder:
                          fn_started = True
                          result = fn(conn)
                          conn.commit()
@@ -1385,7 +1408,7 @@ index c6dfcd75..4b8c8994 100644
                      except BaseException:
                          try:
                              conn.rollback()
-@@ -1070,7 +1108,10 @@ class StoreHolder:
+@@ -1070,7 +1113,10 @@ class StoreHolder:
                  # Success — periodic best-effort checkpoint + FTS merge.
                  self._write_count += 1
                  if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
@@ -1397,7 +1420,7 @@ index c6dfcd75..4b8c8994 100644
                  if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
                      _try_incremental_merge_fts(self)
                  return result
-@@ -1302,11 +1343,13 @@ class StoreHolder:
+@@ -1302,11 +1348,13 @@ class StoreHolder:
          # through stale WAL/shm assumptions (#89332). Refuse instead.
          if self._db_replaced or self._db_file_was_replaced():
              self._db_replaced = True
@@ -1411,7 +1434,7 @@ index c6dfcd75..4b8c8994 100644
              self._disable_close_time_checkpoint()
              try:
                  self._capture_retired_generation("halt")
-@@ -1369,6 +1412,7 @@ class StoreHolder:
+@@ -1369,6 +1417,7 @@ class StoreHolder:
          # Publish the profile-level state first: readiness, /api/status and the session list
          # endpoints read it, and every other handle in this process refuses writes on it.
          mark_storage_corrupt(self.db_path, exc)
@@ -1419,7 +1442,7 @@ index c6dfcd75..4b8c8994 100644
          self._disable_close_time_checkpoint()
          logger.error(
              "state.db %s reported structural corruption outside the FTS "
-@@ -1500,6 +1544,103 @@ class StoreHolder:
+@@ -1500,6 +1549,103 @@ class StoreHolder:
              return "a deleted WAL generation (split-brain)"
          return None
  
@@ -1523,7 +1546,7 @@ index c6dfcd75..4b8c8994 100644
      def _try_wal_checkpoint(self) -> None:
          """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
          TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
-@@ -1516,8 +1657,8 @@ class StoreHolder:
+@@ -1516,8 +1662,8 @@ class StoreHolder:
              logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
              return
          try:
@@ -1534,7 +1557,7 @@ index c6dfcd75..4b8c8994 100644
              if self._wal_lock_guard:
                  _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
              damage = _wal_header_damage(self.db_path)
-@@ -1576,6 +1717,9 @@ class StoreHolder:
+@@ -1576,6 +1722,9 @@ class StoreHolder:
          self._read_budget.notify_slot_returned()
          while self._evict_one_idle_read_conn():
              pass
@@ -1545,7 +1568,7 @@ index c6dfcd75..4b8c8994 100644
              if self._conn:
                  generation_lost = not self.read_only and (
 diff --git a/persistence/sqlite/_state/dbfile.py b/persistence/sqlite/_state/dbfile.py
-index fe92cac8..c5afe8d2 100644
+index fe92cac..c5afe8d 100644
 --- a/persistence/sqlite/_state/dbfile.py
 +++ b/persistence/sqlite/_state/dbfile.py
 @@ -437,6 +437,27 @@ def _own_descriptor_for_identity(identity) -> Optional[int]:
@@ -1607,10 +1630,10 @@ index fe92cac8..c5afe8d2 100644
      except OSError as exc:
 diff --git a/persistence/sqlite/_state/walsync.py b/persistence/sqlite/_state/walsync.py
 new file mode 100644
-index 00000000..d76b925f
+index 0000000..010fd51
 --- /dev/null
 +++ b/persistence/sqlite/_state/walsync.py
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,155 @@
 +"""hyperhermes: a store's fsyncs, outside its writer mutex.
 +
 +SQLite in WAL mode with ``synchronous=FULL`` (our build's default) fsyncs the WAL inside every COMMIT,
@@ -1623,6 +1646,10 @@ index 00000000..d76b925f
 +the WAL before a checkpoint copies from it. A power cut can lose the last commits; :class:`WalSyncer`
 +bounds that to about ``DELAY_S`` plus one fsync by syncing the WAL from its own thread soon after a
 +commit. No write waits for it and none can fail after its commit.
++
++Transactions of ``_execute_write`` report themselves. Index, schema and maintenance work commits on the
++writer connection at many other places; :class:`WriterLock` notices those by the WAL's mtime whenever the
++writer mutex is released, so a new place cannot be forgotten.
 +"""
 +
 +from __future__ import annotations
@@ -1631,6 +1658,7 @@ index 00000000..d76b925f
 +import os
 +import sys
 +import threading
++import time
 +from pathlib import Path
 +from typing import Optional
 +
@@ -1641,6 +1669,7 @@ index 00000000..d76b925f
 +
 +DELAY_S = 1.0
 +_IDLE_S = 30.0
++_MTIME_TICK_NS = 50_000_000  # file times advance in ticks of a few ms: two writes in one look the same
 +_fdatasync = getattr(os, "fdatasync", None) or os.fsync
 +
 +
@@ -1655,10 +1684,29 @@ index 00000000..d76b925f
 +    """Syncs one store's ``-wal`` about ``DELAY_S`` after a commit; its thread retires when idle."""
 +
 +    def __init__(self, db_path: Path) -> None:
-+        self._wal = os.fspath(db_path) + "-wal"
-+        self._cond = threading.Condition(threading.Lock())
++        self._wal = os.path.realpath(db_path) + "-wal"  # SQLite keeps it beside a link's target
++        # Reentrant: a garbage collection inside this thread's own ``with`` may finalize the abandoned holder,
++        # whose close() calls stop() right here.
++        self._cond = threading.Condition(threading.RLock())
 +        self._dirty = self._stopped = False
 +        self._thread: Optional[threading.Thread] = None
++        self._seen = self._stamp()  # the WAL as last asked to be synced; None: the next look asks again
++
++    def _stamp(self) -> Optional[tuple[int, int, int]]:
++        try:
++            st = os.stat(self._wal)
++        except OSError:
++            return None
++        return st.st_mtime_ns, st.st_size, st.st_ino
++
++    def look(self) -> None:
++        """``committed()`` if the WAL was written since the last look."""
++        stamp = self._stamp()
++        if stamp is None or stamp == self._seen:
++            return
++        with self._cond:
++            self._seen = stamp
++        self.committed()
 +
 +    def committed(self) -> None:
 +        with self._cond:
@@ -1670,7 +1718,7 @@ index 00000000..d76b925f
 +                try:
 +                    self._thread.start()
 +                except RuntimeError:  # no thread now (or interpreter shutdown): the next commit tries again
-+                    self._thread, self._dirty = None, False
++                    self._thread, self._dirty, self._seen = None, False, None
 +                    return
 +            self._cond.notify_all()
 +
@@ -1694,6 +1742,8 @@ index 00000000..d76b925f
 +                if not self._stopped:
 +                    self._cond.wait_for(lambda: self._stopped, DELAY_S)
 +                self._dirty = False  # a commit from here on asks for the next sync
++                if self._seen is not None and time.time_ns() - self._seen[0] < _MTIME_TICK_NS:
++                    self._seen = None  # one in the same tick would look like the last
 +            try:
 +                self._sync()
 +                failures = 0
@@ -1716,8 +1766,31 @@ index 00000000..d76b925f
 +            _fdatasync(fd)
 +        finally:
 +            os.close(fd)
++
++
++class WriterLock:
++    """A holder's writer mutex (a plain ``threading.Lock``) that has ``syncer`` look at the WAL after each
++    release. It knows the syncer, not the holder: a cycle would keep abandoned holders alive."""
++
++    __slots__ = ("_lock", "syncer", "acquire", "locked")
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self.acquire, self.locked = self._lock.acquire, self._lock.locked
++        self.syncer: Optional[WalSyncer] = None
++
++    def release(self) -> None:
++        self._lock.release()
++        if (syncer := self.syncer) is not None:
++            syncer.look()
++
++    def __enter__(self) -> bool:
++        return self.acquire()
++
++    def __exit__(self, *_exc: object) -> None:
++        self.release()
 diff --git a/run_agent.py b/run_agent.py
-index a8a6f4db..913f5bf1 100644
+index a8a6f4d..913f5bf 100644
 --- a/run_agent.py
 +++ b/run_agent.py
 @@ -326,6 +326,7 @@ class AIAgent(
@@ -1765,7 +1838,7 @@ index a8a6f4db..913f5bf1 100644
      def _hydrate_todo_store(self, history: list[dict[str, Any]]) -> None:
          """Replay the most recent todo tool response (the gateway builds a fresh AIAgent per message). Only
 diff --git a/sqlite_support.py b/sqlite_support.py
-index f77a4246..70a161c6 100644
+index f77a424..70a161c 100644
 --- a/sqlite_support.py
 +++ b/sqlite_support.py
 @@ -791,6 +791,15 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
@@ -1786,10 +1859,10 @@ index f77a4246..70a161c6 100644
      values.extend([0] * (3 - len(values)))
 diff --git a/tests/agent/test_storage_contention.py b/tests/agent/test_storage_contention.py
 new file mode 100644
-index 00000000..90d55e49
+index 0000000..dfa933c
 --- /dev/null
 +++ b/tests/agent/test_storage_contention.py
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,1005 @@
 +"""hyperhermes: a busy session store pauses a run, it never ends it, and fsyncs run outside the writer mutex.
 +
 +Two reproductions of the same outage. A writer that holds the store's mutex for longer than every write's
@@ -2477,6 +2550,163 @@ index 00000000..90d55e49
 +        holder.close()
 +
 +
++def _optimize_index(holder):
++    from persistence.sqlite.admin._maintenance import _optimize_fts
++    assert _optimize_fts(holder) > 0
++
++
++def _rebuild_index(holder):
++    from persistence.sqlite.conversation._store.search import rebuild_fts
++    assert rebuild_fts(holder) > 0
++
++
++def _detach_index(holder):
++    from persistence.sqlite._schema import _enter_fts_fail_open
++    assert _enter_fts_fail_open(holder, sqlite3.DatabaseError("fts5: corruption in table messages_fts"))
++
++
++def _set_up_ledger(holder):
++    """What coordination._ledger_setup does: a table step on the writer connection, under the mutex."""
++    from persistence.sqlite._state.write import writer_mutex_until
++    with writer_mutex_until(holder._lock, time.monotonic() + 5, db=holder, site="test"):
++        holder._conn.execute("CREATE TABLE ledger_probe(n INTEGER)")
++
++
++def _vacuum(holder):
++    with holder._lock:
++        holder._conn.execute("VACUUM")
++
++
++@pytest.mark.parametrize("work", [_optimize_index, _rebuild_index, _detach_index, _set_up_ledger, _vacuum])
++def test_index_and_schema_commits_are_synced_soon_too(tmp_path, monkeypatch, work):
++    """They commit past ``_execute_write``: in a quiet store nothing synced them until the next message."""
++    from persistence.sqlite.conversation._store.messages import append_message
++    from persistence.sqlite.conversation._store.sessions import create_session
++    walsync, holder = _wal_store(tmp_path)
++    wal = tmp_path / "state.db-wal"
++    synced = []  # the WAL's bytes at the begin of each sync
++    real = walsync._fdatasync
++    monkeypatch.setattr(walsync, "DELAY_S", 0.1)
++    monkeypatch.setattr(walsync, "_fdatasync", lambda fd: (synced.append(wal.read_bytes()), real(fd)))
++    try:
++        create_session(holder, "s1", "cli", model="test")
++        for n in range(30):
++            append_message(holder, "s1", role="user", content=f"made up words {n}")
++        _eventually(lambda: synced and synced[-1] == wal.read_bytes())
++        time.sleep(0.3)
++        before = wal.read_bytes()
++        work(holder)
++        assert wal.read_bytes() != before, "the work committed nothing: this tests nothing"
++        _eventually(lambda: synced[-1] == wal.read_bytes(), timeout=5.0)
++        time.sleep(0.4)  # and a quiet store stays quiet: reads on the writer connection ask for no sync
++        count = len(synced)
++        for _ in range(20):
++            holder.get_meta("none")
++            time.sleep(0.02)
++        assert len(synced) == count
++    finally:
++        holder.close()
++
++
++_ABANDONED = """
++import gc, os, sys, threading, time
++from pathlib import Path
++from persistence.sqlite._holder import StoreHolder
++gc.disable()
++holder = StoreHolder(Path(sys.argv[1]))
++time.sleep(1.5)
++syncer, ran = holder._wal_sync, []
++syncer.stop()
++syncer._stopped = False
++real = syncer._cond.wait_for
++def wait_for(predicate, timeout=None):  # returns with the condition held, in the syncer's thread
++    result = real(predicate, timeout)
++    if threading.current_thread() is syncer._thread and not ran:
++        ran.append(1)
++        gc.collect()
++    return result
++syncer._cond.wait_for = wait_for
++holder._write_sql("CREATE TABLE probe(n INTEGER)")
++holder.itself = holder  # never closed, only the collector finds it
++del holder
++deadline = time.monotonic() + 20
++while (not ran or syncer._thread is not None) and time.monotonic() < deadline:
++    time.sleep(0.05)
++print("collected", bool(ran), "ended", syncer._thread is None, flush=True)
++os._exit(0)
++"""
++
++
++def test_a_holder_collected_inside_its_own_sync_thread_does_not_hang_it(tmp_path):
++    _walsync, holder = _wal_store(tmp_path)
++    holder.close()
++    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
++        [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")])}
++    done = subprocess.run([sys.executable, "-c", _ABANDONED, str(tmp_path / "abandoned.db")],
++                          env=env, capture_output=True, text=True, timeout=120)
++    assert "collected True ended True" in done.stdout, (done.stdout, done.stderr[-2000:])
++
++
++def test_a_store_behind_a_link_is_synced(tmp_path, monkeypatch):
++    walsync, holder = _wal_store(tmp_path)
++    holder.close()
++    (tmp_path / "link.db").symlink_to(tmp_path / "state.db")
++    syncer, synced = walsync.WalSyncer(tmp_path / "link.db"), []
++    (tmp_path / "state.db-wal").write_bytes(b"frames")
++    monkeypatch.setattr(walsync, "DELAY_S", 0.05)
++    monkeypatch.setattr(walsync, "_fdatasync", lambda fd: synced.append(os.pread(fd, 6, 0)))
++    syncer.look()
++    _eventually(lambda: synced == [b"frames"], timeout=5.0)
++    syncer.stop()
++
++
++def test_a_new_store_is_synced_without_a_write(tmp_path, monkeypatch):
++    walsync = pytest.importorskip("persistence.sqlite._state.walsync")
++    seen = []
++    monkeypatch.setattr(walsync, "DELAY_S", 0.1)
++    monkeypatch.setattr(walsync, "_fdatasync", lambda fd: seen.append(os.fstat(fd).st_size))
++    _module, holder = _wal_store(tmp_path)
++    try:
++        _eventually(lambda: seen and seen[-1] == (tmp_path / "state.db-wal").stat().st_size, timeout=5.0)
++    finally:
++        holder.close()
++
++
++def test_a_commit_in_the_clock_tick_of_a_running_sync_is_not_missed(tmp_path, monkeypatch):
++    """File times move in ticks of some ms: a commit right after a sync began can leave the WAL's as it was."""
++    from types import SimpleNamespace
++    walsync = pytest.importorskip("persistence.sqlite._state.walsync")
++    wal = tmp_path / "state.db-wal"
++    wal.write_bytes(b"0" * 8)
++    tick = time.time_ns()  # both commits and the begin of the sync between them happen in this one
++    monkeypatch.setattr(walsync, "time", SimpleNamespace(time_ns=lambda: tick + 1_000_000), raising=False)
++    monkeypatch.setattr(walsync, "DELAY_S", 0.01)
++    syncer, synced = walsync.WalSyncer(tmp_path / "state.db"), []
++    real_wait = syncer._cond.wait_for
++
++    def commit(content):
++        wal.write_bytes(content)
++        os.utime(wal, ns=(tick, tick))
++        syncer.look()
++
++    def wait_for(predicate, timeout=None):  # the last moment before a sync begins
++        result = real_wait(predicate, timeout)
++        if not synced:
++            commit(b"1" * 8)
++        return result
++
++    def sync(fd):
++        synced.append(os.pread(fd, 8, 0))
++        if len(synced) == 1:  # same length, same tick, after this sync read the file
++            commit(b"2" * 8)
++
++    syncer._cond.wait_for = wait_for
++    monkeypatch.setattr(walsync, "_fdatasync", sync)
++    syncer.committed()
++    _eventually(lambda: synced and synced[-1] == b"2" * 8)
++    syncer.stop()
++
++
 +def test_background_checkpoints_copy_the_wal_and_survive_a_reopen(tmp_path, monkeypatch):
 +    import sqlite3
 +    _walsync, holder = _wal_store(tmp_path)
@@ -2639,7 +2869,7 @@ index 00000000..90d55e49
 +    elif how not in ("corrupt", "wal-damaged"):
 +        assert "ok 40" in done.stdout, done.stdout
 diff --git a/tests/agent/test_tool_call_incremental_persistence.py b/tests/agent/test_tool_call_incremental_persistence.py
-index e0d7a178..b9d44533 100644
+index e0d7a17..b9d4453 100644
 --- a/tests/agent/test_tool_call_incremental_persistence.py
 +++ b/tests/agent/test_tool_call_incremental_persistence.py
 @@ -256,7 +256,8 @@ def test_registry_dispatch_requires_a_durable_attempt(tmp_path, monkeypatch, cap
@@ -2667,7 +2897,7 @@ index e0d7a178..b9d44533 100644
  
  def test_interim_assistant_is_durable_before_ui_projection_on_abnormal_exit(tmp_path):
 diff --git a/tests/agent/test_turn_facade_lease.py b/tests/agent/test_turn_facade_lease.py
-index 7c9bbc01..219a267f 100644
+index 7c9bbc0..219a267 100644
 --- a/tests/agent/test_turn_facade_lease.py
 +++ b/tests/agent/test_turn_facade_lease.py
 @@ -256,9 +256,9 @@ class _MovingClock:
@@ -2718,7 +2948,7 @@ index 7c9bbc01..219a267f 100644
  
  
 diff --git a/tests/persistence_sqlite/core/test_database_pragmas.py b/tests/persistence_sqlite/core/test_database_pragmas.py
-index 2ae6e63b..7bed5d36 100644
+index 2ae6e63..7bed5d3 100644
 --- a/tests/persistence_sqlite/core/test_database_pragmas.py
 +++ b/tests/persistence_sqlite/core/test_database_pragmas.py
 @@ -262,7 +262,8 @@ class TestPerformancePragmasEndToEnd:
@@ -2732,7 +2962,7 @@ index 2ae6e63b..7bed5d36 100644
              if rconn is not None:
                  assert self._read(rconn) == defaults
 diff --git a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
-index c57007d5..97647fdd 100644
+index c57007d..97647fd 100644
 --- a/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
 +++ b/tests/persistence_sqlite/core/test_retired_wal_generation_capture.py
 @@ -26,6 +26,7 @@ from persistence.sqlite._holder import StoreHolder
@@ -2779,7 +3009,7 @@ index c57007d5..97647fdd 100644
 +    finally:
 +        db.close()
 diff --git a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
-index 56dfe5a4..9789adca 100644
+index 56dfe5a..9789adc 100644
 --- a/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
 +++ b/tests/persistence_sqlite/core/test_state_db_corrupt_quarantine.py
 @@ -368,6 +368,11 @@ def _intact_main_with_damaged_wal(tmp_path):
@@ -2795,7 +3025,7 @@ index 56dfe5a4..9789adca 100644
      lossy = wal.read_text(encoding="utf-8-sig", errors="ignore")
      wal.write_text(lossy, encoding="utf-8")
 diff --git a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
-index 1f11d476..16439517 100644
+index 1f11d47..1643951 100644
 --- a/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
 +++ b/tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
 @@ -205,15 +205,16 @@ class TestCheckpointFrequency:
@@ -2820,7 +3050,7 @@ index 1f11d476..16439517 100644
          n = db._CHECKPOINT_EVERY_N_WRITES
 diff --git a/tests/tools/test_busy_store_restart.py b/tests/tools/test_busy_store_restart.py
 new file mode 100644
-index 00000000..11b32d45
+index 0000000..11b32d4
 --- /dev/null
 +++ b/tests/tools/test_busy_store_restart.py
 @@ -0,0 +1,239 @@
