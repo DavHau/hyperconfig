@@ -15,6 +15,7 @@ import tracemalloc
 import unittest
 import unittest.mock
 import urllib.parse
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -72,6 +73,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         class Args:
             state, phone_socket, control_socket, adb_socket = d, d / "p", d / "c", d / "a"
             voice_socket, pointer_socket, pointer_token = d / "v", d / "tv", d / "token"
+            host = "watch.example"
             presets = d / "presets.json"
 
         Args.presets.write_text(json.dumps({"home": {"url": "https://home.example", "pbw": str(d / "home.pbw")}, "any": {"url": "https://any.example"}}))
@@ -426,6 +428,60 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
                 got, text = await script("any", body)
                 self.assertEqual(got, status, text)
                 self.assertNotIn("dd.ee.ff", text)
+
+    async def test_no_app_of_another_host(self):
+        """update-app with another person's app: refused here, the phone never hears of it."""
+        await self.approve()
+        ws = await self.phone()
+        file = Path(self.tmp.name) / "x.apk"
+
+        def app(*stamps):
+            with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings(action="ignore"):
+                z.writestr("classes.dex", "x")
+                for s in stamps:
+                    z.writestr("assets/pebble-link.json", s)
+
+        own, other = (json.dumps({"host": h, "port": 443}) for h in ("watch.example", "watch-roman.example"))
+        for stamps, reason in (((other,), "belongs to 'watch-roman.example'"), ((own, other), "not exactly one"), ((), "not exactly one"),
+                               (("[]",), "not an app"), (("{}",), "not an app"), (("no json",), "not an app")):
+            app(*stamps)
+            code, _, err = await self.ctl("update-app", str(file))
+            self.assertEqual(code, 1, stamps)
+            self.assertIn(reason, err)
+        # Files that break the reader: no zip, a comment, a corrupt stream, a directory of 2 MB
+        broken = [b"no zip", b"x" * 100]
+        app(own)
+        broken.append(file.read_bytes()[:-2] + b"\1\0x")
+        with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("assets/pebble-link.json", own * 50)
+        data = bytearray(file.read_bytes())
+        data[30 + len("assets/pebble-link.json")] = 0xFF
+        broken.append(bytes(data))
+        with zipfile.ZipFile(file, "w") as z:
+            z.writestr("assets/pebble-link.json", own)
+            for i in range(20000):
+                z.writestr(f"{i:060}", "")
+        broken.append(file.read_bytes())
+        reasons = []
+        for data in broken:
+            file.write_bytes(data)
+            code, _, err = await self.ctl("update-app", str(file))
+            self.assertEqual(code, 1)
+            self.assertIn("app.update: not an app of this link: ", err)
+            reasons.append(err)
+        self.assertIn("no plain zip", reasons[2])
+        self.assertIn("too many files", reasons[4])
+        # The next call is the first the phone sees: its own app
+        app(own)
+        asking = asyncio.create_task(self.ctl("update-app", str(file)))
+        call = await ws.receive_json()
+        while call["type"] != "call":
+            call = await ws.receive_json()
+        self.assertEqual(call["cmd"], "app.update")
+        async with self.http.get("http://x/v1/blob/" + call["args"]["blob"]["id"], headers=self.headers()) as r:
+            self.assertEqual(await r.read(), file.read_bytes())
+        await ws.send_json({"type": "result", "id": call["id"], "ok": True, "result": {"outcome": "installed"}})
+        self.assertEqual((await asking)[0], 0)
 
     async def test_a_client_that_means_harm(self):
         """The control socket of a space: no bomb, no pile of files, nothing of its own in the journal."""

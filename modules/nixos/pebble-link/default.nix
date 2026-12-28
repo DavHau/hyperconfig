@@ -180,7 +180,7 @@ let
           TimeoutStartSec = 120;
           RestartSteps = 5;
           RestartMaxDelaySec = 45;
-          ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/${cfg.id} --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${
+          ExecStart = "${python}/bin/python3 ${server}/lib/pebble_linkd.py --state /var/lib/${cfg.id} --host ${cfg.host} --phone-socket ${run}/phone/phone.sock --control-socket ${run}/control/control.sock${lib.optionalString adb " --adb-socket ${run}/adb/adb.sock"}${
             lib.optionalString (cfg.voiceSocket != null) " --voice-socket ${cfg.voiceSocket}"
           }${
             lib.optionalString (

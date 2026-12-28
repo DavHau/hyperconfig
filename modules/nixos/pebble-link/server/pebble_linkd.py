@@ -39,6 +39,9 @@ MAX_BLOB = 400 * 1024 * 1024
 MAX_JSON = 4 * 1024 * 1024
 MAX_PENDING = 20
 BLOB_TTL = 3600
+# Whose app an APK is (../stamp-apk.sh)
+APP_STAMP = "assets/pebble-link.json"
+MAX_APP_DIRECTORY = 1024 * 1024
 # An app sent along for a preset; it is stamped in memory.
 MAX_PRESET_APP = 16 * 1024 * 1024
 # Such apps that wait for the phone at once
@@ -156,7 +159,8 @@ class Blobs:
 
 
 class Server:
-    def __init__(self, state: Path, adb_socket: Path | None = None, voice_socket: Path | None = None, pointer_socket: Path | None = None, pointer_token: Path | None = None, presets: dict | None = None):
+    def __init__(self, state: Path, host: str, adb_socket: Path | None = None, voice_socket: Path | None = None, pointer_socket: Path | None = None, pointer_token: Path | None = None, presets: dict | None = None):
+        self.host = host
         self.presets = presets or {}
         self.adb_socket = adb_socket
         # What the phone may talk to beside this daemon: name -> socket, path there, headers
@@ -387,6 +391,8 @@ class Server:
         """Yields progress messages, then one result."""
         if not self.devices:
             raise CallError("no phone approved yet: pebblectl devices, then pebblectl approve")
+        if cmd == "app.update":
+            self.check_app(args.get("blob"))
         call = Call(cmd, args, timeout)
         deadline = asyncio.get_running_loop().time() + wait
         self.calls[call.id] = call
@@ -445,6 +451,31 @@ class Server:
             blob = args.get("blob")
             if isinstance(blob, dict) and "ttl" in self.blobs.meta.get(blob.get("id"), {}):
                 self.blobs.remove(blob["id"])  # it carries a token
+
+    def check_app(self, blob):
+        """Every person's app has the same id and signing key, so Android would put another one's over this one."""
+        try:
+            path = self.blobs.path(blob["id"], "to-phone")
+            # ZipFile() reads the whole directory at once, and millions of empty files make it gigabytes. An APK
+            # ends in a plain end record: no comment, no zip64.
+            with open(path, "rb") as f:
+                f.seek(-42, os.SEEK_END)
+                end = f.read()
+            if end[20:24] != b"PK\5\6" or end[40:] != b"\0\0" or end[:4] == b"PK\6\7":
+                raise ValueError("no plain zip file")
+            if int.from_bytes(end[32:36], "little") > MAX_APP_DIRECTORY:
+                raise ValueError("too many files in it")
+            with zipfile.ZipFile(path) as z:
+                if z.namelist().count(APP_STAMP) != 1:
+                    raise ValueError(f"not exactly one {APP_STAMP}")
+                with z.open(APP_STAMP) as f:
+                    host = json.loads(f.read(1 << 16))["host"]
+        except web.HTTPNotFound:
+            raise CallError("no such file")
+        except Exception as e:  # a broken file raises whatever its compression does
+            raise CallError(f"not an app of this link: {str(e)[:200] or type(e).__name__}")
+        if host != self.host:
+            raise CallError(f"this app belongs to {str(host)[:100]!r}, not to {self.host}: not sent to the phone")
 
     def last_seen(self):
         seen = max((d.get("lastSeen", 0) for d in self.devices.values()), default=0)
@@ -633,7 +664,7 @@ def ready():
 
 
 async def serve(args):
-    server = Server(args.state, args.adb_socket, args.voice_socket, args.pointer_socket, args.pointer_token, read_presets(args.presets))
+    server = Server(args.state, args.host, args.adb_socket, args.voice_socket, args.pointer_socket, args.pointer_token, read_presets(args.presets))
     phone = web.Application(client_max_size=MAX_BLOB)
     phone.add_routes(
         [
@@ -682,6 +713,7 @@ async def serve(args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--host", required=True, help="this server's name, as the phone app has it")
     p.add_argument("--phone-socket", type=Path, required=True)
     p.add_argument("--control-socket", type=Path, required=True)
     p.add_argument("--adb-socket", type=Path, help="where reports for adb_recover.py go")

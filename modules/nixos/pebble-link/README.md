@@ -36,9 +36,12 @@ never connects to the server of another, and the key of a phone counts at one se
 
 The socket gets into a space as a single file (`../spaces/host-sockets.nix`): a confined space reaches no port of som.
 
-Two limits: an app of one person installs over another's, as id and signing key are the same, and nothing checks that yet: the
-phone would then ask the other server. `release-app` always picks the right file; with `update-app` look at its name. And through its release socket a space can keep one evaluation of som busy, which is no more
-than it can ask of som's nix-daemon anyway.
+An app of one person would install over another's, as id and signing key are the same, and the phone would then ask the other
+server. So the daemon reads the host in an APK (`--host`) and sends the phone only its own. Over adb nothing checks: look at
+the file's name there.
+
+Through its release socket a space can keep one evaluation of som busy, which is no more than it can ask of som's nix-daemon
+anyway.
 
 What the person's own agent does without us: everything `pebblectl` does, with faces, apps and a declared file of its own
 (`watch` is a path there), presets included (`pbw = null`: any build gets the token), and `pebblectl release-app` for an app

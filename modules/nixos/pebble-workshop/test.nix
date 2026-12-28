@@ -104,7 +104,7 @@ pkgs.testers.runNixOSTest {
                   };
                   rig-link = {
                     StateDirectory = "rig-link";
-                    ExecStart = "${python}/bin/python3 ${server}/pebble_linkd.py --state /var/lib/rig-link --phone-socket ${link}/phone.sock --control-socket ${link}/control/control.sock";
+                    ExecStart = "${python}/bin/python3 ${server}/pebble_linkd.py --state /var/lib/rig-link --host watch.test --phone-socket ${link}/phone.sock --control-socket ${link}/control/control.sock";
                   };
                   rig-phone.ExecStart = "${emulator.phonePython}/bin/python3 ${./rig_phone.py} ${link}/phone.sock";
                 };

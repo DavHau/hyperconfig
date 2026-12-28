@@ -144,7 +144,7 @@ http {{
     def linkd_start(self):
         for d in ("phone", "ctl", "linkd"):
             (self.dir / d).mkdir(exist_ok=True)
-        return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd",
+        return self.spawn("linkd", sys.executable, E["PEBBLE_LINKD"], "--state", self.dir / "linkd", "--host", "10.0.2.2",
                           "--phone-socket", self.dir / "phone/sock", "--control-socket", self.dir / "ctl/sock",
                           "--voice-socket", self.dir / "voice.sock")
 
