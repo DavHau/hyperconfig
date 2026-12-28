@@ -1,12 +1,13 @@
 # ./default.nix against ./stub.py (porkbun's API on 127.0.0.1:8053): two
 # names with an A and an AAAA each, the AAAA from eth1's /64 at sync time
 # (ipv6OnLink). Covered: the first run creates all four, a second run makes
-# no write, re-addressing eth1 edits only the AAAAs (with a warning), an
-# ambiguous prefix or a failing lookup fails the unit without a write (also
-# the sync a deploy dropping a name starts, porkbun-records-on-change), and
-# dropping a name (the `nobob` specialisation) deletes exactly its records
-# while an unmanaged record in the zone stays. A CNAME made by hand under a
-# declared name is taken over without a write.
+# one lookup and no write, nor does one whose zone list is incomplete,
+# re-addressing eth1 edits only the AAAAs (with a warning), an ambiguous
+# prefix or a failing lookup fails the unit without a write (also the sync
+# a deploy dropping a name starts, porkbun-records-on-change), and dropping
+# a name (the `nobob` specialisation) deletes exactly its records while an
+# unmanaged record in the zone stays. A CNAME made by hand under a declared
+# name is taken over without a write.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -84,7 +85,8 @@ pkgs.testers.runNixOSTest {
       specialisation.nobob.configuration = {
         hyper.porkbunRecords.records = lib.mkForce (cname // { "alice.slots.test" = slot 4; });
       };
-      # the test runs the unit itself
+      # the test runs the unit itself, more often than the default 5 per 10 s
+      systemd.services.porkbun-records.startLimitIntervalSec = 0;
       systemd.timers.porkbun-records.timerConfig.OnBootSec = lib.mkForce "1d";
       systemd.services.porkbun-stub = {
         wantedBy = [ "multi-user.target" ];
@@ -99,6 +101,9 @@ pkgs.testers.runNixOSTest {
 
     def writes():
         return som.succeed("curl -sf ${api}/_writes").splitlines()
+
+    def lookups():
+        return som.succeed("curl -sf ${api}/_lookups").splitlines()
 
     def zone():
         return {(r["name"], r["type"]): r["content"] for r in json.loads(som.succeed("curl -sf ${api}/_records"))}
@@ -131,13 +136,29 @@ pkgs.testers.runNixOSTest {
         som.succeed("test -L /var/lib/porkbun-records")
 
     with subtest("a second run makes no write"):
+        seen = len(lookups())
         som.succeed("systemctl start porkbun-records")
+        assert len(writes()) == 4, writes()
+        # one call for all of the zone's records
+        assert lookups()[seen:] == ["zone slots.test"], lookups()[seen:]
+
+    with subtest("an incomplete zone list makes no write"):
+        seen = len(lookups())
+        som.succeed("curl -sf ${api}/_fail/short")
+        som.succeed("systemctl start porkbun-records")
+        assert len([l for l in lookups()[seen:] if l.startswith("name ")]) == 5, lookups()[seen:]
+        som.succeed("curl -sf ${api}/_fail/off")
         assert len(writes()) == 4, writes()
 
     with subtest("a new prefix on the link updates only the AAAA records"):
         som.succeed("ip -6 addr del 2001:db8:1:2::2/64 dev eth1")
         som.succeed("ip -6 addr add 2001:db8:9:9::2/64 dev eth1")
         settle("2001:db8:9:9::2")
+        # the lookup that decides a write fails: none is made
+        som.succeed("curl -sf ${api}/_fail/name")
+        som.fail("systemctl start porkbun-records")
+        som.succeed("curl -sf ${api}/_fail/off")
+        assert len(writes()) == 4, writes()
         som.succeed("systemctl start porkbun-records")
         assert sorted(writes()[4:]) == [
             "edit alice.slots.test AAAA 2001:db8:9:9::5107:4",

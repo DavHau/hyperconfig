@@ -1,8 +1,11 @@
-# A stand-in for porkbun's JSON API v3, for the VM tests: the four dns/
+# A stand-in for porkbun's JSON API v3, for the VM tests: the five dns/
 # endpoints ./sync.sh uses, on an in-memory zone. Keys must be "test-key" /
 # "test-secret". Test hooks (GET): /_records (the zone), /_writes (every
-# write call so far, one per line), /_fail/error and /_fail/garbage (every
-# API call answers an error status / a non-JSON page), /_fail/off.
+# write call so far, one per line), /_lookups (the same for lookups),
+# /_fail/short (dns/retrieve leaves out all but the first record),
+# /_fail/name (only retrieveByNameType fails), /_fail/error and
+# /_fail/garbage (every API call answers an error status / a non-JSON page),
+# /_fail/off.
 #
 #   stub.py <port> <seed.json>    seed: [{name, type, content}]
 import json
@@ -11,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 records = []
 writes = []
+lookups = []
 fail = "off"
 next_id = 1
 
@@ -40,6 +44,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, records)
         if self.path == "/_writes":
             return self.answer(200, "".join(w + "\n" for w in writes), "text/plain")
+        if self.path == "/_lookups":
+            return self.answer(200, "".join(w + "\n" for w in lookups), "text/plain")
         if self.path.startswith("/_fail/"):
             fail = self.path.split("/")[2]
             return self.answer(200, {"fail": fail})
@@ -62,10 +68,17 @@ class Handler(BaseHTTPRequestHandler):
             add(fqdn(rest[0], body["name"]), body["type"], body["content"], body.get("ttl", "600"))
             writes.append(f"create {fqdn(rest[0], body['name'])} {body['type']} {body['content']}")
             return self.answer(200, {"status": "SUCCESS", "id": next_id - 1})
+        if op == "retrieve":
+            lookups.append(f"zone {rest[0]}")
+            inside = [r for r in records if r["name"] == rest[0] or r["name"].endswith("." + rest[0])]
+            return self.answer(200, {"status": "SUCCESS", "records": inside[:1] if fail == "short" else inside})
         zone, rtype, sub = rest[0], rest[1], rest[2] if len(rest) > 2 else ""
         name = fqdn(zone, sub)
         match = [r for r in records if r["name"] == name and r["type"] == rtype]
         if op == "retrieveByNameType":
+            lookups.append(f"name {name} {rtype}")
+            if fail == "name":
+                return self.answer(400, {"status": "ERROR", "message": "stub says no"})
             return self.answer(200, {"status": "SUCCESS", "records": match})
         if op == "editByNameType":
             for r in match:

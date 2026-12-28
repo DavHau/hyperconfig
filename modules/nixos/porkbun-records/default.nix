@@ -137,7 +137,7 @@ in
       type = types.str;
       default = "hourly";
       example = "*:0/5";
-      description = "How often the records are checked (systemd OnCalendar). An unchanged record costs one lookup, no write, so a short interval suits sources that follow a changing address.";
+      description = "How often the records are checked (systemd OnCalendar). A run with nothing to change costs one lookup per zone, no write, so a short interval suits sources that follow a changing address.";
     };
     apiBase = mkOption {
       type = types.str;
@@ -245,11 +245,11 @@ in
     # record set, so switch-to-configuration restarts it exactly then.
     # RemainAfterExit makes it a unit a switch restarts on change; the sync
     # itself stays a plain oneshot the timer can start again. Not at boot:
-    # started from the boot transaction, the sync (one API call per record,
-    # ~1.2 s each: 4 min 51 s for som's ~240 records on 2026-12-16) kept
-    # the system "starting" for minutes (`systemctl is-system-running
-    # --wait`, systemd-analyze); the timer's OnBootSec runs it 2 min after
-    # boot instead, outside that transaction.
+    # the timer's OnBootSec runs it 2 min after boot instead. That alone does
+    # not keep it from holding the boot: systemd says "starting" while any
+    # job is queued, a timer's too, so a boot still open at 2 min waits for
+    # the sync. Hence its few calls (one list per zone, ./sync.sh): with one
+    # per record it took 5 min on som (2026-12-29).
     systemd.services.porkbun-records-on-change = {
       description = "Sync declared porkbun DNS records after they change";
       wantedBy = [ "multi-user.target" ];

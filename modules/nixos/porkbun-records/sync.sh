@@ -5,11 +5,15 @@
 # differs, and deletes the records of a name/type that was declared before
 # (the state file) and no longer is. Nothing else in the zone is touched.
 #
-# Order, so that a bad answer never costs a record: every lookup first
-# (retrieveByNameType), then the writes; any failed or malformed answer
-# aborts before the first write. A record whose runtime source fails is
-# left as it is and the run ends non-zero; it still counts as declared, so
-# it is never deleted for that.
+# Order, so that a bad answer never costs a record: every lookup first, then
+# the writes; any failed or malformed answer aborts before the first write.
+# Lookups: one list per zone (dns/retrieve) settles the unchanged records;
+# only a record that seems to differ, or is no longer declared, is looked up
+# by itself (retrieveByNameType), and that answer alone decides a write. So
+# an incomplete list never makes a duplicate or loses a record; at worst a
+# second value under a name is corrected a run later. A record whose runtime
+# source fails is left as it is and the run ends non-zero; it still counts
+# as declared, so it is never deleted for that.
 #
 # --dry-run prints the planned calls and writes nothing (no API write, no
 # state file). Credentials: $CREDENTIALS_DIRECTORY/{apikey,secretkey}
@@ -81,6 +85,22 @@ contents() {
     || die "dns/retrieveByNameType/$zone/$2/$sub: malformed answer"
 }
 
+# load_zone <fqdn>: fills zone_records[<its zone>] once per run, as a JSON
+# object "<name> <type>" -> [contents]. Not for a subshell.
+declare -A zone_records=()
+load_zone() {
+  local list
+  split_name "$1"
+  [ -z "${zone_records[$zone]:-}" ] || return 0
+  list=$(call "dns/retrieve/$zone")
+  zone_records[$zone]=$(jq -ce '
+    if (.records | type) == "array"
+    then reduce (.records[] | select(all(.name, .type; type == "string"))) as $r ({};
+      .[($r.name | ascii_downcase) + " " + $r.type] += [$r.content])
+    else error("no record list") end' <<<"$list") \
+    || die "dns/retrieve/$zone: malformed answer"
+}
+
 # --- plan: lookups only --------------------------------------------------
 failed=0
 plan=()
@@ -101,6 +121,12 @@ for ((i = 0; i < count; i++)); do
     fi
   else
     content=$(jq -r .content <<<"$rec")
+  fi
+  load_zone "$name"
+  if jq -e --arg k "${name,,} $type" --arg c "$content" \
+    '(.[$k] // []) | length > 0 and all(. == $c)' <<<"${zone_records[$zone]}" >/dev/null; then
+    echo "unchanged: $name $type $content"
+    continue
   fi
   have=$(contents "$name" "$type")
   if [ "$(jq length <<<"$have")" -eq 0 ]; then
