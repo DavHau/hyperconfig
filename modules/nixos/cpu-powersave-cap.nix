@@ -22,9 +22,10 @@
 # and the cap never lifts. Boost is PPD's job; this module only ever moves
 # `scaling_max_freq`, which never blocks PPD.
 #
-# Watcher pattern mirrors ./fw-fanctrl.nix: poll the active PPD profile and
-# react. On `power-saver` -> cap; on anything else -> lift the cap back to
-# each core's hardware `cpuinfo_max_freq`. By the time we observe a
+# A watcher polls the active PPD profile over D-Bus (`busctl`, not the
+# slow Python `powerprofilesctl`) and reacts. On `power-saver` -> cap; on
+# anything else -> lift the cap back to each core's hardware
+# `cpuinfo_max_freq`. By the time we observe a
 # non-power-saver profile, PPD has already re-enabled boost, so
 # `cpuinfo_max_freq` reads the full boost ceiling and the lift is complete.
 #

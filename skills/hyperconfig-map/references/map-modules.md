@@ -50,7 +50,6 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/firmware-only.nix — Only the linux-firmware files a machine loads, instead of the whole ~850 MiB redistributable set that hardware.enableAl… <- m/all-hardware.nix
 - modules/nixos/fish.nix — Fish as the default shell for all users. <- m/shell-profile.nix
 - modules/nixos/fonts.nix — FiraCode Nerd Font, installed and made the default monospace font. <- m/dave.nix
-- modules/nixos/fw-fanctrl.nix — Declarative Framework laptop fan curve via fw-fanctrl, gated on the active power-profiles-daemon profile. <- amy
 - modules/nixos/ghostty-terminfo.nix — Ghostty's terminfo (xterm-ghostty) on every machine and in the spaces' guests, so an ssh session from Dave's ghostty (.… <- m/common.nix, m/spaces/guest-base.nix
 - modules/nixos/ghostty.nix — Ghostty, Dave's default terminal on his desktops (TERMINAL in ./desktop.nix, niri's Mod+Return / Mod+T, nautilus, the s… <- m/dave.nix
 - modules/nixos/git-lfs.nix — Git LFS for every user of the host: <- som
@@ -282,6 +281,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/fleet-deploy-guard/default.nix — fleet-deploy-guard: two deployers (Hermes' infra agent and Dave's Agave, docs/agave.md "Two deployers") deploy the flee… <- m/common.nix, m/fleet-deploy-guard/access-test.nix, m/pebble-link/test.nix
 - modules/nixos/fleet-deploy-guard/fleet-deploy-guard.sh — !/usr/bin/env bash fleet-deploy-guard: <- m/fleet-deploy-guard/default.nix, m/fleet-deploy-guard/test.nix
 - modules/nixos/fleet-deploy-guard/test.nix — ./fleet-deploy-guard.sh with a local repository standing in for GitHub: <- flake.nix
+- modules/nixos/framework-fan/fan_floor.py — - <- m/framework-fan/test.nix
+- modules/nixos/framework-fan/test.nix — checks.x86_64-linux.framework-fan: <- flake.nix
 - modules/nixos/guest-gcroots/default.nix — GC roots that containers register with this host's nix-daemon (imported by ../fast-nix-gc, so every machine has it; <- m/fast-nix-gc/default.nix, m/infra-space/gcroots.nix
 - modules/nixos/guest-gcroots/guest-gcroots.py — - <- m/guest-gcroots/default.nix, m/guest-gcroots/test.nix
 - modules/nixos/guest-gcroots/test.nix — VM test of ./default.nix (check guest-gcroots): <- flake.nix

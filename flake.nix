@@ -746,6 +746,11 @@
           charge-limit = import ./modules/nixos/charge-limit/test.nix {
             pkgs = checkPkgs;
           };
+          # amy's fan never runs slower than under the EC's own control.
+          framework-fan = import ./modules/nixos/framework-fan/test.nix {
+            pkgs = checkPkgs;
+            fan = self.nixosConfigurations.amy.config.hardware.fw-fanctrl;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {
