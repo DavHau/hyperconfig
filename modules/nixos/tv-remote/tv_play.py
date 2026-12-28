@@ -43,6 +43,10 @@ NAMES = {NUVIO: "Nuvio", SMARTTUBE: "SmartTube", JELLYFIN: "Jellyfin"}
 KINDS = {"film": "movie", "movie": "movie", "series": "series", "video": "video"}
 SOMETHING = {"", "something", "anything", "etwas", "irgendwas", "irgendetwas", "irgendeinfilm", "einfilm", "afilm", "amovie",
              "irgendeinenfilm", "einenfilm", "irgendeineserie", "eineserie", "aseries", "ashow", "atvshow"}
+# SmartTube versions in which the intent flag INCOGNITO_INTENT was seen to keep a video out of YouTube's history:
+# ./incognito-proof.sh <version>, then add it here. Only ./live_test.py sets the flag; what somebody asks for goes into
+# the history. SmartTube updates often: tv-remote-smarttube (./home-assistant.nix) fails when the TV has another one.
+INCOGNITO_KNOWN = {"32.97", "32.99"}
 IMDB = re.compile(r"tt[0-9]{7,10}")
 YOUTUBE = re.compile(r"[A-Za-z0-9_-]{11}")
 CINEMETA = "https://v3-cinemeta.strem.io/catalog/"
@@ -60,6 +64,24 @@ sleep, monotonic = time.sleep, time.monotonic  # test hooks
 
 class Refused(Exception):
     pass
+
+
+class Unproven(Refused):
+    """SmartTube was updated to a version that is not in INCOGNITO_KNOWN."""
+
+
+def smarttube_version(tv):
+    m = re.search(r"versionName=(\S+)", tv.sh(f"dumpsys package {SMARTTUBE} | grep -m1 versionName"))
+    return m[1] if m else None
+
+
+def proven(version):
+    """The version again, or Unproven."""
+    if version not in INCOGNITO_KNOWN:
+        raise Unproven(f"SmartTube {version or '(version unknown)'} on the TV: its incognito flag is not proven, so the "
+                       "live video test does not run (playing on request does). Run modules/nixos/tv-remote/incognito-proof.sh "
+                       "with that version, then add it to INCOGNITO_KNOWN in tv_play.py")
+    return version
 
 
 def norm(text):

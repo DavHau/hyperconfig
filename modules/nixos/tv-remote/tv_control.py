@@ -9,6 +9,8 @@ Usage:
   tv-control <config.json> volume <0-100>
   tv-control <config.json> play <base64 of a JSON object>   (./tv_play.py:
       {"title", "kind", "app", "season", "episode", "muted"}, all optional)
+  tv-control <config.json> smarttube   (exit 1 if SmartTube's version is not
+      in tv_play.INCOGNITO_KNOWN, or could not be read for two weeks)
   tv-control <config.json> pair        (only with TV_CONTROL_PAIR=1)
 
 Home Assistant's shell_command runs this for its TV scripts; the untrusted
@@ -18,7 +20,8 @@ fixed tables (a title for `play` is free text, see ./tv_play.py for how it
 stays data): no action runs a command built from caller text. Package
 names must match an installed launcher app; keys and inputs come from the
 tables below. Prints one JSON object, {"error": ...} on a refused request
-or an unreachable TV (exit 0, so HA logs no traceback; `pair` exits 1).
+or an unreachable TV (exit 0, so HA logs no traceback; `pair` exits 1, and
+`smarttube` as above).
 
 Authentication: HA's own key (clan var tv-remote-adbkey, see default.nix).
 Every normal run only signs the TV's AUTH token and never offers the public
@@ -80,7 +83,7 @@ KEYS = {
     "channel_up": "CHANNEL_UP",
     "channel_down": "CHANNEL_DOWN",
 }
-ACTIONS = {"status", "open", "close", "input", "key", "volume", "play", "pair"}
+ACTIONS = {"status", "open", "close", "input", "key", "volume", "play", "smarttube", "pair"}
 # Never force-stopped: closing these means going to the home screen.
 KEEP_RUNNING = {"android", "com.android.systemui", "com.tcl.tv"}
 # No shell metacharacters: these go into `am start -n` on the TV's shell.
@@ -270,6 +273,37 @@ def set_level(tv, want):
         step, now = step or abs(new - now), new
 
 
+BLIND = 14 * 86400  # seconds without a look at SmartTube's version after which its daily check fails
+
+
+def smarttube_record(cfg, version):
+    """The version last read, and when (wall clock: it must outlast reboots)."""
+    path = cfg["lock"] + ".smarttube"
+    try:
+        with open(path + ".new", "w") as f:
+            json.dump({"version": version, "at": time.time()}, f)
+        os.replace(path + ".new", path)
+    except OSError as e:
+        raise tv_play.Unproven(f"SmartTube's version cannot be stored, so its daily check is blind: {e}") from e
+
+
+def smarttube_unread(cfg, why):
+    """The check could not read the version now: Unproven if the one read last
+    is, or if the last reading is long ago; otherwise a TV that is off is fine."""
+    try:
+        with open(cfg["lock"] + ".smarttube") as f:
+            seen = json.load(f)
+        version, at = seen["version"], float(seen["at"])
+    except (OSError, ValueError, TypeError, KeyError):  # never read: count from now
+        smarttube_record(cfg, "never read")
+        return
+    if version != "never read":
+        tv_play.proven(version)
+    days = (time.time() - at) / 86400
+    if days * 86400 > BLIND:
+        raise tv_play.Unproven(f"SmartTube's version was not read for {days:.0f} days, so an update would go unnoticed: {why}")
+
+
 def run(cfg, action, args, plan=None):
     pair = action == "pair"
     if pair and os.environ.get("TV_CONTROL_PAIR") != "1":
@@ -282,6 +316,13 @@ def run(cfg, action, args, plan=None):
             return tv_play.play(tv, cfg, plan)
         if action == "pair":
             return {"paired": True, "app": tv.foreground()}
+        if action == "smarttube":
+            version = tv_play.smarttube_version(tv)
+            try:
+                smarttube_record(cfg, version)
+            finally:
+                tv_play.proven(version)  # says more than a failed record
+            return {"smarttube": version}
         if action == "status":
             pkg = tv.foreground()
             res = {
@@ -369,7 +410,13 @@ def main(argv):
     # holds it for up to a minute: "stop" said meanwhile is refused after a
     # few seconds instead of hitting whatever is on screen much later.
     wait = {"play": tv_play.BUDGET - tv_play.NEEDED, "pair": 60}.get(action, 8)
-    with open(cfg["lock"], "a") as lock:
+    try:
+        lock = open(cfg["lock"], "a")  # noqa: SIM115 (closed below)
+    except OSError as e:
+        if action == "smarttube":
+            raise tv_play.Unproven(f"the daily check of SmartTube's version is blind, its lock cannot be opened: {e}") from e
+        raise
+    with lock:
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -381,7 +428,7 @@ def main(argv):
                     raise Refused("the TV is busy with another command (starting a title takes up to a "
                                   "minute); nothing was done, ask again in a moment") from None
                 time.sleep(0.2)
-        if action not in ("play", "status", "volume"):
+        if action not in ("play", "status", "volume", "smarttube"):
             tv_play.record(cfg, {})  # it may change what plays: the next request starts it again
         try:
             return run(cfg, action, args, plan)
@@ -389,12 +436,27 @@ def main(argv):
             signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-if __name__ == "__main__":
+def cli(argv):
+    """Prints the answer; the exit code."""
+    what = argv[2:3]
     try:
-        print(json.dumps(main(sys.argv)))
+        print(json.dumps(main(argv)))
+        return 0
+    except tv_play.Unproven as e:
+        error, code = str(e), 1
     except Refused as e:
-        print(json.dumps({"error": str(e)}))
-        sys.exit(1 if sys.argv[2:3] == ["pair"] else 0)
+        error, code = str(e), int(what == ["pair"])
     except Exception as e:  # unreachable TV, timeouts: one line, no trace
-        print(json.dumps({"error": f"TV not reachable ({type(e).__name__}: {e})"}))
-        sys.exit(1 if sys.argv[2:3] == ["pair"] else 0)
+        error, code = f"TV not reachable ({type(e).__name__}: {e})", int(what == ["pair"])
+    if what == ["smarttube"] and not code:
+        try:
+            with open(argv[1]) as f:
+                smarttube_unread(json.load(f), error)
+        except tv_play.Unproven as e:
+            error, code = str(e), 1
+    print(json.dumps({"error": error}))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv))

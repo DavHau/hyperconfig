@@ -2,8 +2,13 @@
 search endpoints. Run: python -m pytest test_tv_play.py (./test.nix does)."""
 
 import base64
+import fcntl
 import json
+import os
 import re
+import subprocess
+import sys
+import time
 
 import pytest
 import tv_control
@@ -749,3 +754,125 @@ def test_bad_play_never_connects(monkeypatch):
     monkeypatch.setattr(tv_control, "TV", no)
     with pytest.raises(tv_control.Refused):
         tv_control.run(CFG, "play", ["%%%"])
+
+
+# ------------------------------------- SmartTube updates (tv-remote-smarttube)
+def smarttube_check(monkeypatch, tmp_path, capsys, version=None, error=None, action="smarttube"):
+    """The daily unit's call: (exit code, answer, commands sent to the TV)."""
+    cmds = []
+
+    class TV:
+        def __init__(self, cfg, pair=False):
+            if error:
+                raise error
+            self.dev = type("Dev", (), {"close": lambda self: None})()
+
+        def sh(self, cmd, timeout=10):
+            cmds.append(cmd)
+            return f"    versionName={version}" if version else ""
+
+    monkeypatch.setattr(tv_control, "TV", TV)
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({**CFG, "lock": str(tmp_path / "lock")}))
+    code = tv_control.cli(["tv-control", str(cfg), action])
+    return code, json.loads(capsys.readouterr().out), cmds
+
+
+@pytest.mark.parametrize("version", ["32.97", "32.99"])
+def test_a_proven_smarttube_version_is_fine(monkeypatch, tmp_path, capsys, version):
+    code, answer, cmds = smarttube_check(monkeypatch, tmp_path, capsys, version)
+    assert code == 0 and answer == {"smarttube": version}
+    assert cmds == ["dumpsys package org.smarttube.stable | grep -m1 versionName"]  # it only reads
+
+
+@pytest.mark.parametrize("version", ["99.1", None])
+def test_an_unproven_smarttube_version_fails_the_unit(monkeypatch, tmp_path, capsys, version):
+    code, answer, _ = smarttube_check(monkeypatch, tmp_path, capsys, version)
+    assert code == 1 and "incognito-proof.sh" in answer["error"] and (version or "unknown") in answer["error"]
+
+
+@pytest.mark.parametrize("error", [OSError("no route"), t.Refused("TV does not accept this key yet")])
+def test_a_tv_that_does_not_answer_is_no_unproven_version(monkeypatch, tmp_path, capsys, error):
+    code, answer, _ = smarttube_check(monkeypatch, tmp_path, capsys, error=error)
+    assert code == 0 and "incognito" not in answer["error"]
+
+
+DAY = 86400
+
+
+@pytest.mark.parametrize("nights,code", [(1, 0), (13, 0), (15, 1)])
+def test_a_check_that_reads_nothing_for_two_weeks_fails(monkeypatch, tmp_path, capsys, nights, code):
+    now = time.time()
+    assert smarttube_check(monkeypatch, tmp_path, capsys, "32.99")[0] == 0
+    monkeypatch.setattr(tv_control.time, "time", lambda: now + nights * DAY)
+    got, answer, _ = smarttube_check(monkeypatch, tmp_path, capsys, error=OSError("no route"))
+    assert got == code and "no route" in answer["error"] and ("not read for" in answer["error"]) == bool(code)
+
+
+def test_a_check_that_never_read_anything_fails_after_two_weeks_too(monkeypatch, tmp_path, capsys):
+    now = time.time()
+    for nights, code in ((0, 0), (1, 0), (15, 1)):
+        monkeypatch.setattr(tv_control.time, "time", lambda n=nights: now + n * DAY)
+        assert smarttube_check(monkeypatch, tmp_path, capsys, error=t.Refused("no key"))[0] == code
+
+
+def test_an_unproven_version_stays_a_failure_while_the_tv_is_off(monkeypatch, tmp_path, capsys):
+    assert smarttube_check(monkeypatch, tmp_path, capsys, "99.1")[0] == 1
+    code, answer, _ = smarttube_check(monkeypatch, tmp_path, capsys, error=OSError("no route"))
+    assert code == 1 and "99.1" in answer["error"]
+    monkeypatch.setattr(t, "INCOGNITO_KNOWN", {"99.1"})  # proven and deployed meanwhile
+    assert smarttube_check(monkeypatch, tmp_path, capsys, error=OSError("no route"))[0] == 0
+
+
+@pytest.mark.parametrize("error", [OSError("no route"), t.Refused("no key")])
+def test_exit_codes_of_the_other_actions(monkeypatch, tmp_path, capsys, error):
+    monkeypatch.setenv("TV_CONTROL_PAIR", "1")
+    assert smarttube_check(monkeypatch, tmp_path, capsys, error=error, action="pair")[0] == 1
+    assert smarttube_check(monkeypatch, tmp_path, capsys, error=error, action="status")[0] == 0
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["cfg.json", "lock", "lock.last"]
+
+
+def test_the_program_ends_with_the_exit_code(tmp_path):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({**CFG, "lock": str(tmp_path / "lock"), "key": "/nonexistent", "host": "127.0.0.1"}))
+    (tmp_path / "lock.smarttube").write_text(json.dumps({"version": "99.1", "at": time.time()}))
+    r = subprocess.run([sys.executable, "-B", tv_control.__file__, str(cfg), "smarttube"], capture_output=True, text=True,
+                       env=dict(os.environ), check=False)
+    assert r.returncode == 1 and "99.1" in json.loads(r.stdout)["error"]
+
+
+@pytest.mark.parametrize("version", ["99.1", "32.99", None])
+def test_a_reading_that_cannot_be_stored_fails(monkeypatch, tmp_path, capsys, version):
+    (tmp_path / "lock.smarttube.new").mkdir()  # as on a full disk
+    code, answer, _ = smarttube_check(monkeypatch, tmp_path, capsys, version)
+    assert code == 1 and ("cannot be stored" if version == "32.99" else version or "unknown") in answer["error"]
+
+
+def test_a_check_that_cannot_open_its_lock_fails(monkeypatch, tmp_path, capsys):
+    (tmp_path / "lock").mkdir()  # as on a read-only disk
+    code, answer, cmds = smarttube_check(monkeypatch, tmp_path, capsys, "99.1")
+    assert code == 1 and "blind" in answer["error"] and cmds == []
+    assert smarttube_check(monkeypatch, tmp_path, capsys, "99.1", action="status")[0] == 0
+
+
+def test_the_smarttube_check_waits_for_the_lock(monkeypatch, tmp_path, capsys):
+    with open(tmp_path / "lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = [0.0]
+        monkeypatch.setattr(tv_control.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(tv_control.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+        code, answer, cmds = smarttube_check(monkeypatch, tmp_path, capsys, "32.99")
+    assert code == 0 and "busy" in answer["error"] and cmds == []
+
+
+def test_the_smarttube_check_keeps_the_record_of_the_last_start(monkeypatch, tmp_path, capsys):
+    (tmp_path / "lock.last").write_text('{"key": 1}')
+    smarttube_check(monkeypatch, tmp_path, capsys, "99.1")
+    assert (tmp_path / "lock.last").read_text() == '{"key": 1}'
+
+
+def test_a_request_plays_in_any_smarttube_version_and_without_the_flag(web, clock):
+    """Somebody who asks for a video watches it: it belongs in the history."""
+    tv = FakeTV(clock)
+    assert go(tv, title="bunny", kind="video")["playing"] is True
+    assert not any("versionName" in c or "INCOGNITO" in c for c in tv.cmds)

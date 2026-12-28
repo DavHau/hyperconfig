@@ -298,8 +298,31 @@ it never presses OK and never removes an entry.
   page only after an OK), so it refuses without `--autoplay-off`.
 - **Video (SmartTube):** really plays one fixed, free video with the intent
   flag `INCOGNITO_INTENT` and compares YouTube's history before and after.
-  SmartTube may keep that video's position on the TV. After a SmartTube
-  update check the flag, then add the version to `INCOGNITO_KNOWN`.
+  SmartTube may keep that video's position on the TV. It plays only in
+  SmartTube versions whose flag is proven (`INCOGNITO_KNOWN` in `tv_play.py`).
+
+SmartTube updates itself. The day after an update to a new version the unit
+`tv-remote-smarttube` on cm-pi fails (one silent read a day, alert "Systemd
+unit failed" in the morning digest), and the video test refuses to run. It
+fails too when it could not read the version for two weeks. Playing on request goes on
+unchanged: `tv_play` never sets the flag, what somebody asks for belongs in
+the history. To make the test usable again:
+
+1. `modules/nixos/tv-remote/incognito-proof.sh <version>` on som plays the
+   test video in that release on an emulator without an account, with and
+   without the flag, and counts the history records the app sends (its own
+   log). It ends with `PROVEN` only if records come without the flag and none
+   with it.
+2. The emulator has no account, so look in the source that a signed-in app has
+   no other way into the history: in a clone of github.com/yuliskov/SmartTube
+   (releases are the tags `<version>s`) and its submodule MediaServiceCore,
+   `git diff` the last proven tag against the new one for `mIncognito`,
+   `updateHistory` and `TrackingService`. In 32.99 only
+   `VideoStateController.updateHistory` writes by itself, and it returns when
+   `mIncognito` is set. The live test compares the real history as well, but
+   sees an entry only once it is there.
+3. If both hold, add the version to `INCOGNITO_KNOWN`, land and deploy cm-pi, then
+   `systemctl start tv-remote-smarttube` there. Otherwise leave it out.
 
 It needs a sleeping TV that was switched off on its home screen, with a volume
 of at most 30, silences it before an app opens and puts volume, mute and sleep back, also after a kill or a lost

@@ -294,11 +294,21 @@ def test_history_that_cannot_be_read_plays_nothing(clock, cfg):
     assert "history cannot be read" in r["error"] and not any("watch?v=" in c for c in tv.cmds) and as_before(tv)
 
 
-def test_unknown_smarttube_version_plays_nothing(clock, cfg):
+@pytest.mark.parametrize("version", ["99.1", "32.9", "32.990", "32.99-beta", ""])
+def test_unknown_smarttube_version_plays_nothing(clock, cfg, version):
     tv = FakeTV(clock)
-    tv.version = "99.1"
+    tv.version = version
     r = go(tv, cfg, "video", None)
-    assert "version" in r["error"] and tv.sent() == []
+    assert "incognito-proof.sh" in r["error"] and tv.sent() == []
+    if version:
+        assert f"SmartTube {version} " in r["error"]
+
+
+@pytest.mark.parametrize("version", ["32.97", "32.99"])
+def test_proven_smarttube_versions_play(clock, cfg, version):
+    tv = FakeTV(clock)
+    tv.version = version
+    assert l.good(go(tv, cfg, "video", None)) and tv.videos == ["Clip A", "Clip B"]
 
 
 def test_only_the_fixed_video(clock, cfg, monkeypatch):

@@ -57,7 +57,6 @@ import tv_play as t
 
 UNIT = "tv-live-test"
 VIDEO = ("aqz-KE-bpKQ", "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film")
-INCOGNITO_KNOWN = {"32.97"}  # SmartTube versions whose incognito flag was seen to work
 SPLASH = f"{t.SMARTTUBE}/com.liskovsoft.smartyoutubetv2.tv.ui.main.SplashActivity"
 HISTORY = f"am start -S -n {SPLASH} -a android.intent.action.VIEW -d 'https://www.youtube.com/tv#/zylon-surface?c=FEmy_youtube'"
 DUMP = "/sdcard/tv-play.xml"  # tv_play's screen dump
@@ -558,12 +557,6 @@ def video_plan(cfg):
     return p
 
 
-def known_version(tv):
-    m = re.search(r"versionName=(\S+)", tv.sh(f"dumpsys package {t.SMARTTUBE} | grep -m1 versionName"))
-    if not m or m[1] not in INCOGNITO_KNOWN:
-        raise Refused("this SmartTube version's incognito flag is not known to work (INCOGNITO_KNOWN)")
-
-
 def film(tv, cfg, p):
     """tv_play's own way to the stream, stopped where it presses OK."""
     p["start"] = monotonic()
@@ -580,7 +573,7 @@ def film(tv, cfg, p):
 def history(tv):
     """The titles on the first screen of SmartTube's history."""
     tv.sh(HISTORY)
-    sleep(12)  # by then its update offer has come up: closed with BACK
+    sleep(12)  # its update offer (after 10 s, since 32.99 after 20 s) is closed with BACK
     for _ in range(4):
         root = tv.screen()
         nodes = list(root.iter("node")) if root is not None else []
@@ -622,7 +615,7 @@ def run(tv, cfg, what, title):
                 raise Refused("the TV could not be put back after the last test")
         p = film_plan(cfg, title) if what == "film" else video_plan(cfg)
         if what == "video":
-            known_version(tv)
+            t.proven(t.smarttube_version(tv))
         wake(tv, p["package"])
         silence(tv)
         tv.state.save(opened=True)

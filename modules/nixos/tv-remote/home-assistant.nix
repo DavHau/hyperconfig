@@ -1,6 +1,7 @@
 # cm-pi's part of ./default.nix: HA's adb key, the tv_control helper, the HA
 # package with the TV scripts, their Assist exposure, and the units
-# tv-remote-pair (one-time, Dave at the TV) and tv-remote-keepalive.
+# tv-remote-pair (one-time, Dave at the TV), tv-remote-keepalive and
+# tv-remote-smarttube.
 {
   config,
   lib,
@@ -257,6 +258,25 @@ in
     serviceConfig.TimeoutStartSec = 60;
   };
   systemd.timers.tv-remote-keepalive = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      RandomizedDelaySec = "1h";
+      Persistent = true;
+    };
+  };
+
+  # SmartTube updates itself, and the live test (./live_test.py) plays only in
+  # versions whose incognito flag is proven. One silent read a day; it fails
+  # (alert fleet-unit-failed) when the TV has another version, until that is in
+  # tv_play.INCOGNITO_KNOWN. A TV that does not answer changes nothing, until
+  # no version was read for two weeks.
+  systemd.services.tv-remote-smarttube = lib.recursiveUpdate unit {
+    description = "Is the TV's SmartTube version proven for the live test";
+    environment.TV_ACTION = "smarttube";
+    serviceConfig.TimeoutStartSec = 60;
+  };
+  systemd.timers.tv-remote-smarttube = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "daily";
