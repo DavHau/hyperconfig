@@ -250,7 +250,7 @@ class Message(unittest.TestCase):
         self.assertLess(len(text), 12000)
         self.assertNotIn("x\n[/", text)
         self.assertEqual(len(keys), upkeep.MAX_LISTED)
-        self.assertIn("mv ~/.nix-profile", text)
+        self.assertIn("adopt-nix-profile", text)
         text, keys = upkeep.message([(f"path {i}", "unit x", "gone") for i in range(50)], False)
         self.assertIn("- unit x: gone (50 paths)", text)
         self.assertEqual(len(keys), 50)

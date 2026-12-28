@@ -10,7 +10,8 @@
 #     `nix-build '<nixpkgs>' -A hello` work with no network,
 #   - nix-locate finds hello's package in the prebuilt database,
 #   - `, hello` (comma) picks hello without a terminal and runs it,
-#   - `nix profile add` puts it on her profile,
+#   - `nix profile add` puts it on her profile, also after
+#     adopt-nix-profile made one of a plain ~/.nix-profile directory,
 #   - sudo stays refused (no new privileges).
 # hello's output is in the VMs' stores (additionalPaths), so nothing is built.
 { pkgs, self }:
@@ -107,6 +108,22 @@ pkgs.testers.runNixOSTest {
               m.succeed(agent(m, "nix profile add nixpkgs#hello"))
               out = m.succeed(agent(m, "hello"))
               assert "Hello, world!" in out, out
+
+          with subtest(f"{m.name}: a hand-made ~/.nix-profile becomes a profile, its programs keep their paths"):
+              m.succeed(agent(m, "rm ~/.nix-profile && mkdir -p ~/.nix-profile/bin ~/.local/bin && "
+                                 "echo 'echo own-script' > ~/own.sh && chmod +x ~/own.sh && ln -s ~/own.sh ~/.nix-profile/bin/own && "
+                                 "ln -s ../../own.sh ~/.nix-profile/bin/rel && ln -s ~/own.sh ~/.local/bin/local-own && "
+                                 "ln -s ~/hello-result/bin/hello ~/.nix-profile/bin/hello && ln -s /nix/store/gone ~/.nix-profile/bin/gone"))
+              m.fail(agent(m, "nix profile add nixpkgs#hello"))
+              out = m.succeed(agent(m, "adopt-nix-profile"))
+              assert "bin/gone is broken already" in out and "not protected" not in out, out
+              m.succeed("test -L /home/alice/.nix-profile")
+              m.succeed("rm /home/alice/hello-result")
+              out = m.succeed(agent(m, "~/.nix-profile/bin/own; rel; local-own; nix profile list"))
+              assert out.count("own-script") == 3 and "hello" in out, out
+              m.fail("nix-store --delete ${pkgs.hello}")
+              out = m.succeed(agent(m, "nix profile add nixpkgs#hello && adopt-nix-profile"))
+              assert "nothing to do" in out, out
 
           with subtest(f"{m.name}: no root"):
               out = m.fail(agent(m, "/run/wrappers/bin/sudo -n true"))

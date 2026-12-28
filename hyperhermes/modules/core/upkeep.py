@@ -296,8 +296,8 @@ def message(due: list[tuple[str, str, str]], blocked: bool) -> tuple[str, list[s
                      "%h/.nix-profile/bin/<cmd>; delete the links you no longer need (skill getting-software, "
                      "\"Keep it around\").")
         if blocked:
-            lines.append("Your ~/.nix-profile is a plain directory, so `nix profile add` fails: move it away first "
-                         "(mv ~/.nix-profile ~/nix-profile.old), then install what it held.")
+            lines.append("Your ~/.nix-profile is a plain directory, so `nix profile add` fails: run "
+                         "`adopt-nix-profile` first. It makes a real profile of it; its programs keep their paths.")
     lines.append("Change only what is yours, and tell your owner if something they rely on was down.")
     return "\n".join(lines), keys
 

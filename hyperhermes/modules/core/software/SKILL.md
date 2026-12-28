@@ -47,8 +47,10 @@ profile, the only place that holds it for as long as you keep it:
   running task, not for a service. To keep something you built, add it to
   the profile: `nix profile add <link or flake reference>`.
 - `nix profile add` fails with "reading symbolic link ~/.nix-profile" when
-  that is a plain directory: `mv ~/.nix-profile ~/nix-profile.old`, then
-  install what it held.
+  that is a plain directory: run `adopt-nix-profile` once. It makes a real
+  profile of it, and every program in it keeps its path. Never create
+  `~/.nix-profile` yourself.
+- Your own scripts go into `~/.local/bin`, which is on your PATH.
 - The host checks your systemd user units and `~/.local/bin`: a unit that
   keeps failing, or a program there that is or will be deleted, reaches you
   as a message from `host-upkeep`. It does not see into scripts.

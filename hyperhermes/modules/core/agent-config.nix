@@ -432,7 +432,11 @@ rec {
       ]
       ++ basePackages
       ++ cfg.extraPackages
-      ++ acfg.extraPackages;
+      ++ acfg.extraPackages
+      # The agent's own scripts in ~/.local/bin: behind the tools above, before
+      # the system's and the profile's. (One that found it missing on PATH made
+      # ~/.nix-profile/bin by hand instead, which broke `nix profile`.)
+      ++ [ "${home}/.local" ];
     };
 
   # The agent's seed-once model: its own initialModel, else the host-wide

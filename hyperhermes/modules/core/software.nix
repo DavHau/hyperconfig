@@ -58,7 +58,26 @@ let
           --set NIX_PATH nixpkgs=flake:nixpkgs \
           --set-default COMMA_PICKER ${commaPicker}
         ln -s comma $out/bin/,
+        ln -s ${adoptProfile}/bin/adopt-nix-profile $out/bin/adopt-nix-profile
       '';
+  # A ~/.nix-profile made by hand becomes a real one (./upkeep.py names it).
+  adoptProfile = pkgs.writeShellApplication {
+    name = "adopt-nix-profile";
+    runtimeInputs = [
+      pkgs.coreutils
+      config.nix.package
+    ];
+    text = ''
+      export PYTHONDONTWRITEBYTECODE=1
+      exec ${pkgs.python3}/bin/python3 ${
+        pkgs.runCommand "adopt-nix-profile" { } ''
+          mkdir $out
+          cp ${./software/adopt-nix-profile.py} $out/adopt.py
+          cp ${./upkeep.py} $out/upkeep.py
+        ''
+      }/adopt.py
+    '';
+  };
   # comma calls the picker with no arguments; the wrapper hands it the
   # command comma was asked for: the first operand of comma's own argv
   # (its parent), skipping the options that take a value.

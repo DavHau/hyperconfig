@@ -55,3 +55,5 @@ dangling modules/nixos/niri-spaces/niri.nix modules/nixos/niri.nix  # provenance
 dangling modules/nixos/niri-spaces/niri.nix ../keybinds.nix   # provenance: the upstream spaces tree
 dangling modules/nixos/niri-spaces/niri.nix ./spaces-commands.nix  # provenance: the upstream spaces tree
 dangling machines/vit/agent-root-key.nix modules/nixos/default.nix  # the spaces input's tree
+# The VM test makes this relative link in its test user's home, not in the repo.
+dangling hyperhermes/checks/software/default.nix ../../own.sh

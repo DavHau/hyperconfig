@@ -869,7 +869,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/software.nix — How an agent gets software it lacks, without root: <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/tool-sandbox.nix — toolSandbox (services.hyperhermes.agents.<name>.toolSandbox): <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/upkeep.nix — Tells every agent about faults in its own account that nothing else reports (./upkeep.py, every 30 min): <- hyperhermes/modules/core/default.nix
-- hyperhermes/modules/core/upkeep.py — - <- hyperhermes/modules/core/upkeep.nix
+- hyperhermes/modules/core/upkeep.py — - <- hyperhermes/modules/core/software.nix, hyperhermes/modules/core/upkeep.nix
 - hyperhermes/modules/core/upkeep_test.py — - <- hyperhermes/modules/core/upkeep.nix
 - hyperhermes/modules/core/vault-broker.nix — The vault broker: an agent's hermes vault (saved logins, cards, addresses) out of the agent's own reach (docs/hermes-va… <- hyperhermes/modules/core/default.nix
 - hyperhermes/modules/core/vault-broker.py — - <- hyperhermes/modules/core/vault-broker.nix
@@ -879,6 +879,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/core/vault_items.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/vault_secrets.py — - <- hyperhermes/modules/core/vault-broker.nix
 - hyperhermes/modules/core/software/SKILL.md — Get a program or library this host lacks, without root. Use whenever a command is not found, a task needs a tool, compil <- hyperhermes/modules/core/software.nix
+- hyperhermes/modules/core/software/adopt-nix-profile.py — - <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/flake-registry.nix — The global flake registry (NixOS/flake-registry) as a store file, for nix.settings.flake-registry: <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/nix-index-db.nix — nix-index's prebuilt database of nixpkgs (nix-community/nix-index-database, a weekly release), the full one: <- hyperhermes/modules/core/software.nix
 - hyperhermes/modules/core/software/pick.sh — comma's picker for agents (no tty, so no fzy). <- hyperhermes/modules/core/software.nix
