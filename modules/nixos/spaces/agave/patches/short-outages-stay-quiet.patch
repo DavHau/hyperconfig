@@ -1,0 +1,151 @@
+diff --git a/api/types.go b/api/types.go
+index 422cfcc..144edb7 100644
+--- a/api/types.go
++++ b/api/types.go
+@@ -504,8 +504,11 @@ type Machine struct {
+ 	Generation   int          `json:"generation,omitempty"`
+ 	LastSwitch   *time.Time   `json:"lastSwitch,omitempty"`
+ 	OfflineSince *time.Time   `json:"offlineSince,omitempty"`
+-	Error        string       `json:"error,omitempty"`
+-	LogTail      []string     `json:"logTail,omitempty"`
++	// OfflineUnsaid: the conversation has not heard of this outage yet. It
++	// hears only of one that lasts. No page reads it.
++	OfflineUnsaid bool     `json:"offlineUnsaid,omitempty"`
++	Error         string   `json:"error,omitempty"`
++	LogTail       []string `json:"logTail,omitempty"`
+ 	// Retryable: the server accepts Retry for this failed install. The
+ 	// server works it out for every record it sends a browser. Nothing
+ 	// writes it to the store.
+diff --git a/internal/web/hosted.go b/internal/web/hosted.go
+index a11f9fb..16d5b39 100644
+--- a/internal/web/hosted.go
++++ b/internal/web/hosted.go
+@@ -251,6 +251,11 @@ func (s *Server) switchPower(ctx context.Context, name string, id int, action st
+ 	vm, err := s.vms.Power(ctx, s.token(rent), id, action)
+ 	if _, _, uerr := s.updateMachine(context.WithoutCancel(ctx), name, func(stored *api.Machine) bool {
+ 		stored.Power = ""
++		if err == nil && action == powerStop {
++			// The line below says why it is away. A start or a restart
++			// leaves an outage that is still unsaid as it is.
++			stored.OfflineUnsaid = false
++		}
+ 		if err == nil && action != powerStop {
+ 			stored.IdleStoppedAt = nil
+ 		} else if err == nil && stored.State == api.MachineOnline {
+diff --git a/internal/web/readings.go b/internal/web/readings.go
+index 556f904..f3d7709 100644
+--- a/internal/web/readings.go
++++ b/internal/web/readings.go
+@@ -287,24 +287,51 @@ func (s *Server) tunnelUp(ctx context.Context, machine string) bool {
+ 	return err == nil && probe.Parse(out).Online
+ }
+ 
++// offlineGrace is how long a computer stays silent before the conversation
++// hears of it. A tunnel that lost its connection takes a minute or two to
++// notice and dial again, and on a poor line that happens many times a day.
++// The card shows the computer offline at once.
++const offlineGrace = 5 * time.Minute
++
++// sayOffline tells the conversation of an outage that outlasted the grace,
++// at most once. The mark lives in the computer's row, so it outlives a
++// restart of the server.
++func (s *Server) sayOffline(ctx context.Context, name string) {
++	_, changed, err := s.updateMachine(ctx, name, func(stored *api.Machine) bool {
++		if stored.State != api.MachineOffline || !stored.OfflineUnsaid || stored.OfflineSince == nil ||
++			time.Since(*stored.OfflineSince) < offlineGrace || awayOnPurpose(stored) {
++			return false
++		}
++		stored.OfflineUnsaid = false
++		return true
++	})
++	if err == nil && changed {
++		s.system(name + " isn't responding.")
++	}
++}
++
++// awayOnPurpose is whether someone asked for the switch or the restart that
++// the computer is away for.
++func awayOnPurpose(m *api.Machine) bool {
++	return m.Power != "" || m.Update != nil && m.Update.State == api.UpdateRestarting
++}
++
+ func (s *Server) wentOffline(ctx context.Context, name string) {
+ 	now := time.Now().UTC()
+ 	s.usageMu.Lock()
+ 	delete(s.lastUsage, name)
+ 	s.usageMu.Unlock()
+-	var away bool
+-	_, changed, err := s.updateMachine(ctx, name, func(stored *api.Machine) bool {
++	_, _, err := s.updateMachine(ctx, name, func(stored *api.Machine) bool {
+ 		if stored.State != api.MachineOnline {
+ 			return false
+ 		}
+-		away = stored.Power != "" || stored.Update != nil && stored.Update.State == api.UpdateRestarting
++		stored.OfflineUnsaid = !awayOnPurpose(stored)
+ 		stored.State, stored.OfflineSince, stored.Desktop, stored.Usage = api.MachineOffline, &now, false, nil
+ 		return true
+ 	})
+-	if err != nil || !changed || away {
+-		return
++	if err != nil && !errors.Is(err, errNoMachine) {
++		log.Printf("probe %s: %v", name, err)
+ 	}
+-	s.system(name + " isn't responding.")
+ }
+ 
+ func (s *Server) probe(ctx context.Context, machine api.Machine) {
+@@ -316,6 +343,7 @@ func (s *Server) probe(ctx context.Context, machine api.Machine) {
+ 	answer := probe.Parse(out)
+ 	if !answer.Online {
+ 		s.wentOffline(ctx, machine.Name)
++		s.sayOffline(ctx, machine.Name)
+ 		return
+ 	}
+ 	desktop := answer.Desktop
+@@ -333,10 +361,12 @@ func (s *Server) probe(ctx context.Context, machine api.Machine) {
+ 	arriving.Generation = found.Generation
+ 	s.wifiSent.Delete(machine.Name)
+ 	s.sendWiFi(ctx, arriving)
++	unsaid := false
+ 	updated, changed, err := s.updateMachine(ctx, machine.Name, func(stored *api.Machine) bool {
+ 		if probeLeaves(stored) {
+ 			return false
+ 		}
++		unsaid, stored.OfflineUnsaid = stored.State == api.MachineOffline && stored.OfflineUnsaid, false
+ 		stored.State, stored.Percent, stored.Phase, stored.OfflineSince, stored.Error, stored.LogTail = api.MachineOnline, 100, "", nil, "", nil
+ 		stored.Desktop = desktop
+ 		found.apply(stored)
+@@ -345,7 +375,7 @@ func (s *Server) probe(ctx context.Context, machine api.Machine) {
+ 	if err != nil && !errors.Is(err, errNoMachine) {
+ 		log.Printf("probe %s: %v", machine.Name, err)
+ 	}
+-	if changed {
++	if changed && !unsaid {
+ 		text := machine.Name + " is online."
+ 		switch {
+ 		case updated.Kind == api.KindHosted && hostedSystem(updated) == api.SystemDarwin && machine.State == api.MachineCreating:
+diff --git a/internal/web/seen.go b/internal/web/seen.go
+index 49d08ef..20e8f9f 100644
+--- a/internal/web/seen.go
++++ b/internal/web/seen.go
+@@ -110,7 +110,7 @@ func (s *Server) syncIdleStop(ctx context.Context, did string, vm vmhost.VM) {
+ 		switch {
+ 		case idleAt != nil && (machine.IdleStoppedAt == nil || !machine.IdleStoppedAt.Equal(*idleAt)):
+ 			at := *idleAt
+-			machine.IdleStoppedAt, news = &at, true
++			machine.IdleStoppedAt, news, machine.OfflineUnsaid = &at, true, false
+ 			return true
+ 		case idleAt == nil && machine.IdleStoppedAt != nil:
+ 			machine.IdleStoppedAt = nil
+diff --git a/internal/web/updates.go b/internal/web/updates.go
+index 0bf48ab..5b80847 100644
+--- a/internal/web/updates.go
++++ b/internal/web/updates.go
+@@ -49,6 +49,7 @@ func (s *Server) applyUpdates(line string) {
+ 			recovered = stored.State == api.MachineFailed && next != nil && next.State == api.UpdateDone
+ 			if recovered {
+ 				stored.State, stored.Percent, stored.Phase, stored.Error, stored.LogTail = api.MachineOffline, 100, "", "", nil
++				stored.OfflineUnsaid = false
+ 			}
+ 			return true
+ 		})

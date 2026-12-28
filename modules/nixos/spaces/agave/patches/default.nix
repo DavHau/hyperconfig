@@ -26,6 +26,15 @@
 #     git-repo's bring.sh and of the icloud-photos skill (upstream's
 #     catalogue/), which still need a POSIX login shell; nor agave-recipes'
 #     status script for Macs, whose root has one by default.
+#   short-outages-stay-quiet.patch
+#     Every outage a probe (15 s) met wrote "<computer> isn't responding."
+#     into the conversation, and "is online." after it: up to 100 a day for a
+#     computer whose line loses its tunnel for a minute at a time. The card
+#     still turns offline at once; the conversation hears of an outage only
+#     after 5 min, and of its end only if it heard of it. So a reboot on
+#     the computer itself of under 5 min is silent too: who waits for one
+#     asks the computer. An update's restart still ends with "is online.".
+#     For upstream, frontend/src/lib/wire.ts needs the new field (tygo).
 #   *-test.patch: their tests (internal/web, internal/priv), run with the
 #     rest of upstream's Go suite by the check `agave-patches` (the server
 #     build itself has no tests).
@@ -36,10 +45,12 @@ let
   patches = [
     ./sync-while-a-card-waits.patch
     ./any-login-shell.patch
+    ./short-outages-stay-quiet.patch
   ];
   tests = [
     ./sync-while-a-card-waits-test.patch
     ./any-login-shell-test.patch
+    ./short-outages-stay-quiet-test.patch
   ];
 in
 {

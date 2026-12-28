@@ -624,7 +624,7 @@
           };
           # Our patches on upstream Agave, by upstream's own Go suite and
           # their tests (the sync while a card waits, the merge notice, a
-          # computer whose root has fish as login shell).
+          # computer whose root has fish as login shell, short outages).
           agave-patches =
             (import ./modules/nixos/spaces/agave/patches {
               inherit inputs;

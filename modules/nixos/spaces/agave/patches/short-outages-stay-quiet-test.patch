@@ -1,0 +1,210 @@
+diff --git a/internal/web/hosted_test.go b/internal/web/hosted_test.go
+index c4efd8c..438b609 100644
+--- a/internal/web/hosted_test.go
++++ b/internal/web/hosted_test.go
+@@ -446,6 +446,8 @@ func testAComputerAMemberSwitchesOffIsOffOnPurpose(t *testing.T) {
+ 	if got := fixture.card("computer-a").State; got != api.MachineOffline {
+ 		t.Fatalf("restarting, computer-a is %s", got)
+ 	}
++	time.Sleep(offlineGrace)
++	fixture.server.probeOnce(t.Context())
+ 	if got := heard(); !slices.Equal(got, []string{"computer-b isn't responding."}) {
+ 		t.Errorf("during a restart the conversation heard %q", got)
+ 	}
+@@ -466,9 +468,68 @@ func testAComputerAMemberSwitchesOffIsOffOnPurpose(t *testing.T) {
+ 		t.Errorf("after the switch the card is %+v", got)
+ 	}
+ 	fixture.server.probeOnce(t.Context())
++	time.Sleep(offlineGrace)
++	fixture.server.probeOnce(t.Context())
+ 	if got := heard(); len(got) != 0 {
+ 		t.Errorf("after the switch the conversation heard %q", got)
+ 	}
++
++	// Lost first, then switched off within the grace.
++	if _, _, err := fixture.server.updateMachine(t.Context(), "computer-a", func(m *api.Machine) bool {
++		m.State, m.OfflineSince = api.MachineOnline, nil
++		return true
++	}); err != nil {
++		t.Fatal(err)
++	}
++	fixture.server.probeOnce(t.Context())
++	if status, body := fixture.hcall("POST", "/api/machines/computer-a/power", cookie, api.PowerRequest{Action: "stop"}); status != http.StatusAccepted {
++		t.Fatalf("power off: %d %s", status, body)
++	}
++	systemLine(t, events, "switched off")
++	time.Sleep(offlineGrace)
++	fixture.server.probeOnce(t.Context())
++	if got := heard(); len(got) != 0 {
++		t.Errorf("after a switch within the grace the conversation heard %q", got)
++	}
++
++	// Lost first, then started or restarted within the grace, and it stays
++	// away.
++	for action, says := range map[string]string{"start": "switched on", "reboot": "restarted"} {
++		if _, _, err := fixture.server.updateMachine(t.Context(), "computer-a", func(m *api.Machine) bool {
++			m.State, m.OfflineSince = api.MachineOnline, nil
++			return true
++		}); err != nil {
++			t.Fatal(err)
++		}
++		fixture.server.probeOnce(t.Context())
++		if status, body := fixture.hcall("POST", "/api/machines/computer-a/power", cookie, api.PowerRequest{Action: action}); status != http.StatusAccepted {
++			t.Fatalf("%s: %d %s", action, status, body)
++		}
++		systemLine(t, events, says)
++		time.Sleep(offlineGrace)
++		fixture.server.probeOnce(t.Context())
++		if got := heard(); !slices.Equal(got, []string{"computer-a isn't responding."}) {
++			t.Errorf("after a %s it did not come back from, the conversation heard %q", action, got)
++		}
++	}
++
++	// Lost first, then switched off by the VM host.
++	if _, _, err := fixture.server.updateMachine(t.Context(), "computer-a", func(m *api.Machine) bool {
++		m.State, m.OfflineSince = api.MachineOnline, nil
++		return true
++	}); err != nil {
++		t.Fatal(err)
++	}
++	fixture.server.probeOnce(t.Context())
++	if !fixture.card("computer-a").OfflineUnsaid {
++		t.Error("the row does not hold the new outage")
++	}
++	idle := vmhost.VM{ID: 1, Server: fixture.server.cfg.ServerSSHHost, Machine: "computer-a", State: "stopped",
++		StoppedFor: vmhost.Idle, StoppedAt: new(time.Now().UTC())}
++	fixture.server.syncIdleStop(t.Context(), "did:plc:alice", idle)
++	if fixture.card("computer-a").OfflineUnsaid {
++		t.Error("an idle stop leaves the outage unexplained")
++	}
+ }
+ 
+ func TestOnlyTheRenterSwitchesIt(t *testing.T) {
+diff --git a/internal/web/offline_test.go b/internal/web/offline_test.go
+new file mode 100644
+index 0000000..2a36b17
+--- /dev/null
++++ b/internal/web/offline_test.go
+@@ -0,0 +1,100 @@
++package web
++
++import (
++	"slices"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"agave/api"
++)
++
++func TestRemoteShortOutageStaysOutOfTheConversation(t *testing.T) {
++	synctest.Test(t, testRemoteShortOutageStaysOutOfTheConversation)
++}
++
++func testRemoteShortOutageStaysOutOfTheConversation(t *testing.T) {
++	fixture := newEnv(t, noAgent)
++	if err := fixture.store.PutMachine(t.Context(), api.Machine{Name: "nas", State: api.MachineOnline}); err != nil {
++		t.Fatal(err)
++	}
++	_, events, cancel := fixture.hub.Subscribe()
++	defer cancel()
++	// heard probes once with the tunnel up or down and answers what the
++	// conversation got since the last look.
++	heard := func(probe string) []string {
++		t.Helper()
++		fixture.setProbe(probe)
++		fixture.server.probeOnce(t.Context())
++		synctest.Wait()
++		var out []string
++		for len(events) > 0 {
++			if ev := <-events; ev.Kind == "system" {
++				out = append(out, ev.Text)
++			}
++		}
++		return out
++	}
++
++	// An update restarts it after the first silent probe: still no alarm.
++	heard("offline")
++	setUpdate := func(update *api.Update) {
++		t.Helper()
++		if _, _, err := fixture.server.updateMachine(t.Context(), "nas", func(m *api.Machine) bool { m.Update = update; return true }); err != nil {
++			t.Fatal(err)
++		}
++	}
++	setUpdate(&api.Update{State: api.UpdateRestarting})
++	time.Sleep(offlineGrace)
++	if got := heard("offline"); len(got) != 0 {
++		t.Errorf("during an update's restart the conversation heard %q", got)
++	}
++	setUpdate(nil)
++	heard("online")
++
++	// One that starts with the update's restart ends with a word, as the
++	// agent waits for it.
++	setUpdate(&api.Update{State: api.UpdateRestarting})
++	if got := heard("offline"); len(got) != 0 {
++		t.Errorf("as an update restarts it the conversation heard %q", got)
++	}
++	setUpdate(nil)
++	if got := heard("online"); !slices.Equal(got, []string{"nas is online."}) {
++		t.Errorf("after an update's restart the conversation heard %q", got)
++	}
++
++	for range 3 {
++		if got := heard("offline"); len(got) != 0 {
++			t.Errorf("at the start of an outage the conversation heard %q", got)
++		}
++		if got := fixture.card("nas"); got.State != api.MachineOffline || got.OfflineSince == nil {
++			t.Errorf("the card shows %+v, want it offline at once", got)
++		}
++		time.Sleep(offlineGrace - time.Minute)
++		if got := heard("offline"); len(got) != 0 {
++			t.Errorf("within the grace the conversation heard %q", got)
++		}
++		if got := heard("online"); len(got) != 0 {
++			t.Errorf("after a short outage the conversation heard %q", got)
++		}
++		if got := fixture.card("nas").State; got != api.MachineOnline {
++			t.Errorf("back again, the card is %s", got)
++		}
++	}
++
++	heard("offline")
++	if got := fixture.card("nas"); !got.OfflineUnsaid {
++		t.Errorf("the row %+v does not keep the outage for a restarted server", got)
++	}
++	time.Sleep(offlineGrace)
++	if got := heard("offline"); !slices.Equal(got, []string{"nas isn't responding."}) {
++		t.Errorf("after the grace the conversation heard %q", got)
++	}
++	time.Sleep(offlineGrace)
++	if got := heard("offline"); len(got) != 0 {
++		t.Errorf("a second time the conversation heard %q", got)
++	}
++	if got := heard("online"); !slices.Equal(got, []string{"nas is online."}) {
++		t.Errorf("after a long outage the conversation heard %q", got)
++	}
++}
+diff --git a/internal/web/readings_test.go b/internal/web/readings_test.go
+index 8d9fc9c..87e54c4 100644
+--- a/internal/web/readings_test.go
++++ b/internal/web/readings_test.go
+@@ -75,6 +75,8 @@ func testOnlyTheEndOfAnInstallSaysTheComputerIsOnThePersonsNetwork(t *testing.T)
+ 
+ 	fixture.setProbe("offline")
+ 	fixture.server.probeOnce(t.Context())
++	time.Sleep(offlineGrace)
++	fixture.server.probeOnce(t.Context())
+ 	notices()
+ 	fixture.setProbe("online")
+ 	fixture.server.probeOnce(t.Context())
+@@ -115,6 +117,8 @@ func testOnlyANewHostedMacSaysItFinishedCreating(t *testing.T) {
+ 	}
+ 	fixture.setProbe("offline")
+ 	fixture.server.probeOnce(t.Context())
++	time.Sleep(offlineGrace)
++	fixture.server.probeOnce(t.Context())
+ 	notices()
+ 	fixture.setProbe("online")
+ 	fixture.server.probeOnce(t.Context())

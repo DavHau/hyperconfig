@@ -53,6 +53,24 @@ instance's alone.
   -d tranquil-pds` and fix `external_identities.provider_user_id` (the
   next deploy's accounts run pins it back to the config).
 
+## A computer that keeps dropping out
+
+The conversation hears of an outage after 5 min; the card shows each one.
+First the computer's own `journalctl -u agave-tunnel`: a restart, sleep or
+an ssh that leaves by itself is local. Then compare the machines, whose
+tunnels (but sgp's) all cross the internet to sgp's public IPv4 and from
+there som's WireGuard link: gaps on all of them at once are som's side (a
+deploy, a load peak), gaps on one alone point at its path to sgp.
+yggdrasil's own connection between the two (`journalctl -u yggdrasil`,
+"Disconnected") is a second witness that shares neither Agave nor ssh.
+
+nas's drops of 24, 25 and 27 December 2026: 247 gaps over 45 s in four
+blocks of 1.5 to 7 hours, bam and edi one each; nas-sgp's yggdrasil link
+down 143 times in the same blocks, nas-edi's 2; nas's LAN and its pings to
+1.1.1.1 and 8.8.8.8 without loss, no deploy or link event at the start.
+Most likely the route between nas's provider and sgp's; which hop can't be
+told from the two ends.
+
 ## Two deployers
 
 **One truth: GitHub's `main`.** Both agents commit to
@@ -168,7 +186,8 @@ only waits on a member's card (one unanswered confirm card stopped the
 sync from 2026-12-18 03:40 for two days), the merged-commits notice
 defers deploy offers to the repository's rules, and what Agave asks a
 computer over ssh runs in `/bin/sh` whatever root's login shell is (fish on
-amy, som and vit: no facts and no usage from them before). A bump that conflicts
+amy, som and vit: no facts and no usage from them before), and a computer's
+outage reaches the conversation only after 5 min (its card at once). A bump that conflicts
 with the patch fails the build: re-cut or drop it (upstream may have
 fixed it). Sources: `SELF-HOSTING.md`, `module.nix`,
 `template/modules/agave-tunnel.nix`, `internal/priv/remote.go`,
@@ -320,4 +339,4 @@ role stays for now; moving its nightly jobs to Agave routines is open.
   machine that has main, `agave-fleet-behind`, the sync probe),
   `agave-patches` (upstream's Go suite on the patched server: sync while a
   card waits, not while the agent works; every remote command through
-  fish).
+  fish; short outages stay out of the conversation).
