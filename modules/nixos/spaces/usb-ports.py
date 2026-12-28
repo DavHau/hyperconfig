@@ -318,6 +318,33 @@ def lock(space):
     return fd
 
 
+def running_invocation(space):
+    """The InvocationID of the running container, waiting while it (re)starts; "" if it is stopped.
+
+    A guest that reboots itself has its unit restarted, and a replay can
+    begin before the new container runs. The new start's own start job then
+    joins that replay instead of causing another, so finding no container
+    and ending would leave the adapters on this host (2026-12-28).
+    """
+    for _ in range(1800):
+        r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "InvocationID", "-p", "Job", unit(space)], capture_output=True, text=True)
+        show = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        state = show.get("ActiveState") if r.returncode == 0 else None
+        if state in ("active", "reloading"):
+            return show.get("InvocationID", "")
+        # a queued job: between the stop and the start of a restart
+        if state in ("inactive", "failed") and show.get("Job", "0") in ("", "0"):
+            return ""
+        time.sleep(0.5)
+    die(f"{space}: neither running nor stopped after 15 min, nothing replayed")
+
+
+def again_if_restarted(space, inv):
+    """Run this replay anew if the container was restarted during it: that start joined it."""
+    if running_invocation(space) not in ("", inv):
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
 def main():
     config, action, arg = sys.argv[1:4]
     with open(config) as f:
@@ -338,13 +365,18 @@ def main():
         space = arg
         if space not in spaces:
             die(f"unknown space {space}")
+        inv = running_invocation(space)
+        if not inv:
+            log(f"{space} not running (its start replays this)")
+            return
         lfd = lock(space)
         # Once per run of the container: a start job on the running one
         # (it pulls this in again) has nothing to replay.
-        inv = subprocess.run(["systemctl", "show", "--value", "-p", "InvocationID", unit(space)], capture_output=True, text=True).stdout.strip()
         seen = f"{STATE}/{space}.invocation"
-        if inv and os.path.exists(seen) and open(seen).read() == inv:
+        if os.path.exists(seen) and open(seen).read() == inv:
             log(f"{space}: already replayed for this run ({inv})")
+            os.close(lfd)
+            again_if_restarted(space, inv)
             return
         # A new container: its /dev is a new tmpfs, none of the old nodes
         # (nor links to them: links don't leave a filesystem, and the guest
@@ -370,10 +402,11 @@ def main():
                     log(f"ifindex {ifindex}: {e}")
         # loaded instances only: the devices plugged now (none: no-op)
         subprocess.run(["systemctl", "restart", "--no-block", f"space-usb@{space}:*"], check=False)
-        if inv:
+        if lead is not None:
             with open(seen + ".tmp", "w") as f:
                 f.write(inv)
             os.rename(seen + ".tmp", seen)
+        again_if_restarted(space, inv)
         return
     space, _, dev = arg.partition(":")
     if space not in spaces or not DEV.fullmatch(dev):

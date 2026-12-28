@@ -84,7 +84,8 @@
   .wants link, the unit file unchanged) moves the adapters and restarts
   the plugged devices' units. It is a plain oneshot (no
   RemainAfterExit), so every start of the container runs it again,
-  including the automatic one after a reboot from inside the guest.
+  including the automatic one after a reboot from inside the guest, or
+  joins one that is still running: that one waits for the new run.
 
   Everything on a listed port is handed over, keyboards, mice and network
   adapters too (Dave's KVM devices have both): the guest can read their
@@ -298,7 +299,8 @@ in
           # an explicit restart, and the automatic one after a reboot from
           # inside the guest (exit 133, Restart=), which PartOf= would miss.
           # No RemainAfterExit: an active leftover would make that start a
-          # no-op.
+          # no-op. A start that joins a replay still running: ./usb-ports.py
+          # (running_invocation, again_if_restarted).
           wantedBy = [ "container@${name}.service" ];
           after = [ "container@${name}.service" ];
           serviceConfig = {
