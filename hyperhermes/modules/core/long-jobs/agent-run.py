@@ -11,7 +11,7 @@ Starts COMMAND as the systemd user unit NAME.service and returns. All its output
 
 --repeat  the job may run twice: after a restart that cut it off it starts again from its beginning, at most
           3 times and only within 2 days. Never for deploys, sends, or anything else that must happen once.
--E        environment, besides PATH and TMPDIR, which are taken over. Kept in a file: no secrets.
+-E        environment, besides PATH, TMPDIR and HERMES_SESSION_ID (whose job it is), which are taken over. Kept in a file: no secrets.
 -p        as systemd-run's, e.g. MemoryMax=8G (not those that change when the unit counts as ended;
           the unit must be able to write its log and ~/.local/state/agent-run).
 Stop it with `systemctl --user stop NAME`; it is not started again then.
@@ -129,7 +129,7 @@ def start(args) -> int:
     for p in args.property:
         if p.partition("=")[0].strip().lower() in REFUSED:
             sys.exit(f"agent-run: -p {p}: not possible, agent-run needs the unit to end with the job")
-    env = {k: os.environ[k] for k in ("PATH", "TMPDIR") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "HERMES_SESSION_ID") if k in os.environ}
     for e in args.env:
         key, eq, value = e.partition("=")
         if not key or not eq:

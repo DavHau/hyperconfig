@@ -942,6 +942,8 @@ pkgs.testers.runNixOSTest {
           assert code != 0, code
           prompt = guest(memberA, "cat /home/infra/nixpkgs-bump/last-prompt")
           assert prompt.rstrip().endswith("DRY_RUN=1\nCM_PI_BUILD=1"), prompt
+          # every agent job is told to claim a fault before it repairs it
+          assert "promise.py\n" in prompt and "python3 $P claim --what" in prompt, prompt
           guest(memberA, "test ! -e /home/infra/nixpkgs-bump/build-cm-pi && test ! -e /home/infra/nixpkgs-bump/dry-run")
           report = guest(memberA, "cat /home/infra/nixpkgs-bump/*.log")
           assert "locked-pong" in report, report

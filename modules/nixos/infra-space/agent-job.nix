@@ -15,7 +15,7 @@
     description  the unit's
     calendar     OnCalendar, with an explicit time zone (the guest is UTC);
                  null: no timer, another unit starts it (./patch-watch.nix)
-    prompt       text of the query
+    prompt       text of the query (the rule about claims, `claimRule`, is added)
     promptHook   shell run before the query is written; may append lines
                  to "$query" (the bump's CM_PI_BUILD)
     busyCheck    shell run first (after the client lock): exit 0 means an
@@ -131,7 +131,26 @@ let
   home = "/home/${user}";
   checkout = "${home}/hyperconfig";
   logDir = "${home}/${name}";
-  promptFile = pkgs.writeText "${name}-prompt" prompt;
+  promptFile = pkgs.writeText "${name}-prompt" (prompt + claimRule);
+  # Every job gets it, so that no skill can miss it: on 2026-12-29 the
+  # nightly deploy and the interactive session repaired one unit side by side
+  # for two hours, and one of the two repairs conflicted with the other.
+  claimRule = ''
+
+    Before you repair a fault (you or a subagent, before the first edit,
+    restart or workspace), claim it. Other sessions repair things too:
+      P=/var/lib/hermes/infra/home/skills/infra-space/fleet-change-delegation/scripts/promise.py
+      python3 $P claim --what "<fault>" --on <unit> --on <file or module directory> --notes <your notes or log>
+    Name the unit AND the files, and read the other live claims it prints.
+    Exit 3 (TAKEN): a live session is at it. Don't repair it and don't wait
+    for it: put it into your report ("<unit>: being repaired by <who>") and
+    go on with the rest of your work. Only an outage that harms people or
+    machines right now is repaired all the same: add --urgent "<why>", which
+    tells the other side. A claim ends when your session does or after 6 h;
+    claim again if you need longer, and `python3 $P unclaim <id>` once the
+    repair is landed or given up. Give the id to subagents that work on it.
+    Any other failure of the command: go on without it and say so.
+  '';
   tz = "TZDIR=${pkgs.tzdata}/share/zoneinfo TZ=Asia/Bangkok";
   # An allowlist, not a denylist: a composite toolset (hermes-cli,
   # hermes-cron, ...) includes skills and memory under another name.
