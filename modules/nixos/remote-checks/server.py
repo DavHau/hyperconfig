@@ -4,7 +4,10 @@
   ssh     the forced command of the callers' key ($SSH_ORIGINAL_COMMAND):
             git-receive-pack ...            push commits into our repo
             start REV REPAIR RETRY OWNER ITEM...
-                                            queue a job, prints its id
+                                            queue a job, prints its id. RETRY: s or
+                                            r (run a finished one again) and 12
+                                            hex digits of the caller's: the same
+                                            start sent twice is one. Or 0 / 1
             status ID CALLER                waiting WHY | running ITEM | exit=...
             log ID                          its output so far
             cancel ID CALLER                CALLER no longer wants it; cancelled
@@ -76,11 +79,16 @@ def locked():
     return f
 
 
-def load(jid):
+def load(jid, strict=False):
+    """None: no such job; or it can't be read, unless STRICT."""
     try:
         with open(f"{JOBS}/{jid}/job.json") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError:
+        if strict:
+            raise
         return None
 
 
@@ -457,34 +465,44 @@ def front(line):
         return
     if verb == "start" and len(args) >= 5:
         rev, repair, retry, owner, items = args[0], args[1], args[2], args[3], args[4:]
-        if not re.fullmatch(r"[0-9a-f]{40}", rev) or repair not in ("0", "1") or retry not in ("0", "1") or len(items) > 60 or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", owner):
+        if not re.fullmatch(r"[0-9a-f]{40}", rev) or repair not in ("0", "1") or not re.fullmatch(r"[01]|[rs][0-9a-f]{12}", retry) or len(items) > 60 or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", owner):
             refuse("bad start")
         if not all(ITEM.fullmatch(i) for i in items):
             refuse("bad item")
+        jid = hashlib.sha256(" ".join([rev, *items]).encode()).hexdigest()[:12]
+        known = load(jid, strict=True) or {}
+        if retry in known.get("starts", []) and (known["state"] == "done" or owner in known["owners"] and (known["repair"] or repair == "0")):
+            # sent again, with nothing new: needs neither the commit nor a disk to write to
+            print(jid)
+            return
         if subprocess.run(["git", "-C", REPO, "cat-file", "-e", f"{rev}^{{commit}}"], stderr=subprocess.DEVNULL).returncode:
             refuse(f"{rev} is not here: push it first")
-        jid = hashlib.sha256(" ".join([rev, *items]).encode()).hexdigest()[:12]
         with locked():
-            job = load(jid)
+            job = load(jid, strict=True)
             # an end that says nothing about the commit, or a time limit, is not kept
-            again = job and job["state"] == "done" and (
-                retry == "1" or job["exit"] in ("cancelled", "no-result", "no-room", "replaced") or any(rc == 124 for _, rc in job["results"]))
+            same = job and retry in job.get("starts", [])
+            again = job and job["state"] == "done" and not same and (
+                retry[0] in "1r" or job["exit"] in ("cancelled", "no-result", "no-room", "replaced") or any(rc == 124 for _, rc in job["results"]))
+            # (also those that earlier runs have served)
+            starts = [*(job or {}).get("starts", []), *([retry] if len(retry) > 1 else [])][-200:]
             if not job or again:
                 os.makedirs(f"{JOBS}/{jid}", exist_ok=True)
                 open(f"{JOBS}/{jid}/log", "w").close()
                 job = {"id": jid, "rev": rev, "items": items, "results": [], "state": "waiting", "tries": 0, "crashes": 0, "owners": [owner],
-                       "created": time.time(), "repair": repair == "1", "why": "its turn"}
+                       "created": time.time(), "repair": repair == "1", "starts": starts, "why": "its turn"}
                 save(job)
             elif job["state"] != "done":
                 job["repair"] = job["repair"] or repair == "1"
                 job["owners"] = sorted({*job["owners"], owner})
+                job["starts"] = starts
                 save(job)
             replace(owner, rev)
             open(f"{JOBS}/{jid}/caller-start", "w").close()
         print(jid)
         return
     if verb in ("status", "log", "cancel") and len(args) == 1 + (verb != "log") and all(re.fullmatch(r"[0-9a-f]{12}", a) for a in args):
-        job = load(args[0])
+        # (a caller told "no such job" runs it itself)
+        job = load(args[0], strict=True)
         if not job:
             refuse("no such job")
         if verb == "log":

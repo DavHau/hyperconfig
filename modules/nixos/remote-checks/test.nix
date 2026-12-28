@@ -30,7 +30,7 @@ pkgs.runCommand "remote-checks-test"
     # wait" was all this test had to say; its limits are for hangs only now.
     state=$(mktemp -d /dev/shm/remote-checks.XXXXXX); ln -s $state state
     export HOME=/build REMOTE_CHECKS_STATE=$state REMOTE_CHECKS_PROC=/build/proc REMOTE_CHECKS_DISK=/build/disk REMOTE_CHECKS_DAEMON=/build/daemon
-    export SETTLE_SECONDS=0 ABANDONED_SECONDS=8 NO_ROOM_SECONDS=1000 REMOTE_POLL=0.2 REMOTE_CHECK_REPO=/build/src CALLS=/build/calls
+    export SETTLE_SECONDS=0 ABANDONED_SECONDS=8 NO_ROOM_SECONDS=1000 REMOTE_POLL=0.2 REMOTE_CHECK_REPO=/build/src CALLS=/build/calls REMOTE_ANSWER=2
     mkdir -p bin proc/pressure proc/sys/kernel/random go; touch calls
     echo b0 > proc/sys/kernel/random/boot_id
     free_() { echo "MemAvailable: $(($1 * 1048576)) kB" > proc/meminfo; echo "$2" > disk.new; mv disk.new disk; }
@@ -56,9 +56,21 @@ pkgs.runCommand "remote-checks-test"
     cat > bin/ssh <<'E'
     #!${pkgs.runtimeShell}
     [ ! -e /build/down ] || { echo "no route to host" >&2; exit 255; }
+    # the network is gone and nobody says so: no answer, no error
+    [ ! -e /build/silent ] || exec sleep 1000
     while [ "$1" = -o ]; do shift 2; done
     shift
     export SSH_ORIGINAL_COMMAND="$*"
+    # the command arrives, its answer does not (/build/lost-<command>)
+    if [ -e "/build/lost-''${1%% *}" ]; then mv "/build/lost-''${1%% *}" "/build/was-lost-''${1%% *}"; remote-checks ssh > /dev/null; exit 255; fi
+    if [ -e "/build/break-''${1%% *}" ]; then rm "/build/break-''${1%% *}"; remote-checks ssh > /dev/null; echo Traceback >&2; exit 1; fi
+    # a server from before the tokens
+    if [ -e /build/old-server ] && [[ $* =~ ^start\ [0-9a-f]+\ .\ [rs] ]]; then echo "remote-checks: bad start" >&2; exit 2; fi
+    if [ -e /build/no-push ] && [[ $* == git-receive-pack* ]]; then exit 1; fi
+    # no answer, and it is carried out later; the next one breaks off before that
+    if [ -e /build/late-start ] && [[ $* == start\ * ]]; then mv /build/late-start /build/next-start; (sleep 3; exec remote-checks ssh) > /dev/null 2>&1 < /dev/null & exit 255; fi
+    if [ -e /build/next-start ] && [[ $* == start\ * ]]; then rm /build/next-start; echo Traceback >&2; exit 1; fi
+    if [ -e /build/lock-push ] && [[ $* == git-receive-pack* ]]; then rm /build/lock-push; echo "error: cannot lock ref: reference already exists" >&2; exit 1; fi
     if [ -e /build/lose-start ] && [[ $* == start\ * ]]; then rm /build/lose-start; exit 255; fi
     # the answer to a start gets lost, and the job has begun
     if [ -e /build/lose ] && [[ $* == start\ * ]]; then rm /build/lose; remote-checks ssh > /dev/null; sleep 3; exit 255; fi
@@ -169,7 +181,132 @@ pkgs.runCommand "remote-checks-test"
     ! remote-check rt.log $rev bad-rt || fail "bad-rt"
     touch lose-start
     ! RETRY=1 remote-check rt.log $rev bad-rt || fail "bad-rt again"
-    grep -q "^not on there" rt.log && [ "$(grep -c "^here .*bad-rt" calls)" = 1 ] || fail "a retry returned the old result"
+    [ ! -e lose-start ] && [ "$(grep -c "^there .*bad-rt" calls)" = 2 ] && ! grep -q "^here .*bad-rt" calls || fail "a retry returned the old result"
+    # a retry whose answer was lost is not run once more, also when it has ended meanwhile
+    touch lost-start
+    ! RETRY=1 remote-check rt2.log $rev bad-rt || fail "bad-rt a third time"
+    [ -e was-lost-start ] && [ "$(grep -c "bad-rt" calls)" = 3 ] && ! grep -q "^here .*bad-rt" calls || fail "a retry without an answer ran twice"
+
+    rm -rf ~/.cache/remote-check
+    # the connection drops silently while it runs, and the job ends meanwhile: the
+    # log says so, and the result comes from there once it is back; nothing runs twice
+    remote-check si.log $rev wait-si & si=$!
+    until_ 'grep -q "there .*wait-si" calls && grep -q "^on there" si.log' || fail "si did not start"
+    touch silent; until_ 'grep -q "no answer from there since" si.log' || fail "a dead connection is not told"
+    touch go/si; until_ 'grep -q "^exit=0" state/jobs/*/log && jq -e "select(.items == [\"wait-si\"] and .state == \"done\")" state/jobs/*/job.json' > /dev/null || fail "si did not end"
+    rm silent; wait $si || fail "a result that was ready before the reconnect"
+    grep -q "answers again" si.log && grep -q "^wait-si rc=0" si.log && [ "$(grep -c wait-si calls)" = 1 ] || fail "si: ran twice, or its result is lost, or the gap is not told"
+    # it still runs when the caller's patience ends: undecided, never started here;
+    # so for a new call while there is no answer, and one after it gets the result
+    REMOTE_GONE=3 timeout 150 remote-check sj.log $rev wait-sj & sj=$!
+    until_ 'grep -q "there .*wait-sj" calls && grep -q "^on there" sj.log' || fail "sj did not start"
+    touch silent; ! wait $sj && [ "$(tail -n1 sj.log)" = exit=no-answer ] || fail "sj: not undecided"
+    ! REMOTE_GONE=3 timeout 150 remote-check sj2.log $rev wait-sj && [ "$(tail -n1 sj2.log)" = exit=no-answer ] || fail "sj2: not undecided"
+    rm silent; remote-check sj3.log $rev wait-sj & sj=$!
+    until_ 'grep -q "^on there" sj3.log' || fail "sj3 did not find it"
+    touch go/sj; wait $sj && [ "$(grep -c wait-sj calls)" = 1 ] || fail "sj ran twice"
+    # LOCAL=1 is the way out, and one never started there still runs here
+    touch silent; LOCAL=1 remote-check sl.log $rev local1 && remote-check sn.log $rev never || fail "here during an outage"
+    grep -q "^here .*never" calls || fail "one never started there"; rm silent
+    # it was taken back, and the answer to that is lost
+    free_ 60 51; touch lost-cancel
+    REMOTE_WAIT=1 remote-check lc.log $rev lc1 || fail "lc1"
+    [ -e was-lost-cancel ] && [ "$(grep -c lc1 calls)" = 1 ] || fail "lc1 ran twice"
+    free_ 60 200
+    # a command that breaks off there says nothing about the job
+    touch break-start break-status break-log; remote-check br.log $rev br1 || fail "br1"
+    [ ! -e break-start ] && [ ! -e break-status ] && [ ! -e break-log ] && [ "$(grep -c br1 calls)" = 1 ] || fail "br1 ran twice"
+    # so for taking it back: it stays in line there, and runs there alone
+    free_ 60 51; touch break-cancel; sed -i 's/^\(    if .*break-.*\)remote-checks ssh > .dev.null; /\1/' bin/ssh
+    REMOTE_WAIT=1 remote-check bc.log $rev bc1 & bc=$!
+    until_ '[ ! -e break-cancel ]' || fail "bc1 is not taken back"
+    free_ 60 200; wait $bc && [ "$(grep -c bc1 calls)" = 1 ] || fail "bc1 ran twice"
+    # taking it back never gets an answer though the rest does: it ends
+    free_ 60 51; mkdir hold; echo 'if [ -e /build/hold/cancel ] && [[ $SSH_ORIGINAL_COMMAND == cancel* ]]; then exec sleep 1000; fi' > hold/x
+    sed -i '/^exec remote-checks ssh/e cat /build/hold/x' bin/ssh; touch hold/cancel
+    ! REMOTE_WAIT=1 REMOTE_GONE=4 timeout 100 remote-check hc.log $rev hc1 && [ "$(tail -n1 hc.log)" = exit=no-answer ] || fail "never ends while only 'cancel' hangs"
+    rm hold/cancel; free_ 60 200; until_ 'grep -q "there .*hc1" calls' || fail "hc1"
+
+    # RETRY, then no answer, and the job ends: the same call again is no second retry
+    remote-check ra.log $rev wait-ra & ra=$!; touch go/ra; wait $ra; rm go/ra
+    RETRY=1 REMOTE_GONE=3 remote-check ra.log $rev wait-ra & ra=$!
+    until_ '[ "$(grep -c "there .*wait-ra" calls)" = 2 ] && grep -q "^on there" ra.log' || fail "ra did not start"
+    touch silent; ! wait $ra; [ "$(tail -n1 ra.log)" = exit=no-answer ] || fail "ra: not undecided"
+    touch go/ra; until_ 'jq -e "select(.items == [\"wait-ra\"] and .state == \"done\")" state/jobs/*/job.json > /dev/null' || fail "ra did not end"
+    rm silent; RETRY=1 remote-check ra2.log $rev wait-ra && [ "$(grep -c wait-ra calls)" = 2 ] || fail "a RETRY that is picked up ran again"
+    RETRY=1 remote-check ra2.log $rev wait-ra && [ "$(grep -c wait-ra calls)" = 3 ] || fail "a new RETRY did not run"
+    # two callers' retries of one run, and one's start sent again after its end
+    t1=r111111111111 t2=r222222222222; j=$(ssh x start $rev 0 $t1 a eval:two)
+    until_ 'ssh x status $j aaaaaaaaaaaa | grep -q exit=0' || fail "two"
+    free_ 60 51; ssh x start $rev 0 r333333333333 a eval:two > /dev/null; free_ 5 200
+    ssh x start $rev 0 $t2 b eval:two > /dev/null; free_ 60 200
+    until_ 'ssh x status $j aaaaaaaaaaaa | grep -q exit=0' || fail "two again"
+    n=$(grep -c "\.two\." calls); ssh x start $rev 0 r333333333333 a eval:two > /dev/null; ssh x start $rev 0 $t2 b eval:two > /dev/null
+    ssh x status $j aaaaaaaaaaaa | grep -q exit=0 && [ "$(grep -c "\.two\." calls)" = $n ] || fail "a start sent again is a new retry"
+    # a job that came to nothing after the earlier call: started there anew
+    free_ 60 51; remote-check ab.log $rev ab1 & ab=$!
+    until_ 'grep -q "^on there" ab.log' || fail "ab1"; kill $ab; wait $ab || :
+    [ -n "$(ls ~/.cache/remote-check)" ] || fail "an ended call leaves no note"
+    until_ 'jq -e "select(.items == [\"ab1\"] and .exit == \"cancelled\")" state/jobs/*/job.json > /dev/null' || fail "ab1 is not dropped"
+    free_ 60 200; remote-check ab2.log $rev ab1 && grep -q "there .*ab1" calls && ! grep -q "^here .*ab1" calls || fail "ab1 is not started anew"
+    # it can't be pushed, but another caller's is there
+    remote-check np.log $rev wait-np & np=$!
+    until_ 'grep -q "there .*wait-np" calls' || fail "np did not start"
+    touch no-push; rm -rf ~/.cache/remote-check; git -C state/repo.git update-ref -d refs/agent/$rev
+    remote-check np2.log $rev wait-np & np2=$!
+    until_ 'grep -q "^on there" np2.log' || fail "np2 does not follow what is there"
+    rm no-push; touch go/np; wait $np && wait $np2 && [ "$(grep -c wait-np calls)" = 1 ] || fail "np ran twice"
+    # a server from before the tokens
+    touch old-server; remote-check os.log $rev os1 && RETRY=1 remote-check os.log $rev os1 || fail "an old server"
+    [ "$(grep -c "there .*os1" calls)" = 2 ] && ! grep -q "^here .*os1" calls || fail "an old server's retry"; rm old-server
+    # its log was emptied by another's RETRY, which fails: not the old end with the new log
+    echo 0 > flips; remote-check fl.log $rev wait-fl & fl=$!; until_ 'grep -q "^on there" fl.log' || fail "fl"
+    printf '#!${pkgs.runtimeShell}\n%s\n' 'if [[ $* == *" log "* ]] && [ -e /build/flips ]; then rm /build/flips; exit 0; fi; exec /build/bin/ssh.real "$@"' > bin/ssh.new
+    chmod +x bin/ssh.new; mv bin/ssh bin/ssh.real; mv bin/ssh.new bin/ssh; touch go/fl
+    wait $fl && [ ! -e flips ] && grep -q "^wait-fl rc=0" fl.log || fail "an empty log counts as the result"
+    mv bin/ssh.real bin/ssh
+    # picked up by a second call, then replaced by a newer version: it stays so
+    vers() { git -C src cat-file commit $rev | sed "s/^\(committer .*>\) .*/\1 $1 +0000\nchange-id pick/" | git -C src hash-object -t commit -w --stdin; }
+    old=$(vers 1000) new=$(vers 2000)
+    NIX_SLOT_OWNER=me remote-check pu.log $old wait-pu & pu=$!
+    until_ 'grep -q "there .*wait-pu" calls && grep -q "^on there" pu.log' || fail "pu did not start"
+    kill $pu; wait $pu || :
+    NIX_SLOT_OWNER=me remote-check pu2.log $old wait-pu & pu=$!
+    until_ 'grep -q "running wait-pu" pu2.log' || fail "pu2 does not follow it"
+    NIX_SLOT_OWNER=me remote-check pn.log $new pn1 || fail "pn"
+    ! wait $pu && [ "$(tail -n1 pu2.log)" = exit=replaced ] && [ "$(grep -c wait-pu calls)" = 1 ] || fail "a replaced run was started again"
+    # a plain call does not use up the RETRY that another call will pick up
+    remote-check pl.log $rev pl1 || fail "pl1"
+    RETRY=1 REMOTE_GONE=3 remote-check pl.log $rev wait-pl & pl=$!
+    until_ 'grep -q "there .*wait-pl" calls && grep -q "^on there" pl.log' || fail "pl did not start"
+    touch silent; ! wait $pl || fail "pl: not undecided"; rm silent; touch go/pl
+    remote-check pl2.log $rev wait-pl && RETRY=1 remote-check pl3.log $rev wait-pl && [ "$(grep -c wait-pl calls)" = 1 ] || fail "a plain call used up a RETRY"
+    # a start sent again after another's RETRY made a new run; and without the commit
+    j=$(ssh x start $rev 0 raaaaaaaaaaaa a eval:srv); until_ 'ssh x status $j aaaaaaaaaaaa | grep -q exit=0' || fail "srv"
+    ssh x start $rev 0 rbbbbbbbbbbbb b eval:srv > /dev/null; until_ '[ "$(grep -c "\.srv\." calls)" = 2 ] && ssh x status $j aaaaaaaaaaaa | grep -q exit=0' || fail "srv again"
+    mv state/repo.git/refs state/repo.git/refs.off
+    ssh x start $rev 0 raaaaaaaaaaaa a eval:srv | grep -qx $j || fail "a known start needs the commit"
+    mv state/repo.git/refs.off state/repo.git/refs
+    ssh x status $j aaaaaaaaaaaa | grep -q exit=0 && [ "$(grep -c "\.srv\." calls)" = 2 ] || fail "an earlier run's start is a new retry"
+    # a start without an answer is carried out later: "no such job" proves nothing
+    touch late-start; remote-check la.log $rev tardy || fail "tardy"
+    [ ! -e next-start ] || fail "tardy: nothing was lost"; sleep 4; [ "$(grep -c tardy calls)" = 1 ] || fail "tardy ran twice"
+    # room appears while it can't be taken back: its result counts
+    free_ 60 51; touch hold/cancel; REMOTE_WAIT=1 remote-check hr.log $rev hr1 & hr=$!
+    until_ 'grep -q "does not take it back" hr.log' || fail "hr1"
+    free_ 60 200; wait $hr && [ "$(grep -c hr1 calls)" = 1 ] && grep -q "^hr1 rc=0" hr.log || fail "hr1 ran, and nobody looked"
+    rm hold/cancel
+    # two push the same commit at once: the slower one asks again
+    touch lock-push; remote-check lp.log $rev lp1 && [ ! -e lock-push ] && ! grep -q "^here .*lp1" calls || fail "a push at the same moment as another's leads to here"
+    # an ended call that waits for memory, called again as a repair: it starts
+    free_ 5 200; remote-check rp.log $rev rp1 & rp=$!
+    until_ 'grep -q "^on there" rp.log' || fail "rp"; kill $rp; wait $rp || :
+    REPAIR=1 timeout 60 remote-check rp2.log $rev rp1 && grep -q "^there .*rp1" calls && ! grep -q "^here .*rp1" calls || fail "a call taken up as a repair does not start"
+    free_ 60 200
+    # the answer with the log is lost
+    touch lost-log; remote-check ll.log $rev nolog || fail "nolog"
+    [ -e was-lost-log ] && grep -q "^nolog rc=0" ll.log && [ "$(grep -c nolog calls)" = 1 ] || fail "nolog ran twice"
+    [ -z "$(ls ~/.cache/remote-check)" ] || fail "ended jobs are still noted: $(ls ~/.cache/remote-check)"
     # the disk is swamped, also by others' work
     io 90; REMOTE_WAIT=10 remote-check i.log $rev swamped; grep -q "^not on there: .*busy" i.log || fail "starts on a swamped disk"; io 0
     # a caller that gives up does not take the job from another
