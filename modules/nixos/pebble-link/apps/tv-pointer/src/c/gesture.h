@@ -25,8 +25,8 @@ typedef struct {
   float twist;             // degrees palm up by the gyroscope, of the last half second
   float swept;             // sum of the arm's speed since the onset
   float speeds[16];        // of the arm, the last 160 ms
-  uint32_t rough_at;       // when the arm last moved fast, 160 ms late
-  bool calm;               // it had not for half a second when the turn began
+  uint32_t wild_at;        // when the arm last moved too fast for a flick to follow
+  bool wild;               // so within half a second before the turn began
   uint32_t n, onset, turn_from, quiet_from, locked_until;
   enum { READY, CANDIDATE, LOCKED } state;
   enum { FLAT, TURNING, HELD, RETURNING } turn;

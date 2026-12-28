@@ -470,31 +470,52 @@ class Remote(unittest.TestCase):
                 self.assertEqual((a.keys(), len(a.did())), ([BACK], 1))
                 self.assertLess(math.dist((x, y), a.at), 25)
 
-    def test_a_turn_that_may_be_none_only_asks(self):
+    def test_one_flick_is_back_at_once_unless_a_film_plays(self):
+        def hidden(a): return a.aimed().go(6)
+        def resting(a): return a.aimed().go(3)
+        def not_aimed(a): return a
+        def after_a_movement(a): return a.aimed().go(0.3, yaw=-60).go(0.2)
+        def after_a_click(a): return a.aimed().burst().go(1)
         for left in (True, False):
-            with self.subTest(left=left):
-                a = Dave(left).quick_turn().go(1)
-                self.assertEqual([d[-1] for d in a.did()], [AGAIN], "not aimed since the arm was raised")
-                a = Dave(left).aimed()
-                a.go(0.3, yaw=-60).go(0.2).quick_turn().go(1)  # as with talking hands
-                self.assertEqual([d[-1] for d in a.did()], [AGAIN], "the arm moved fast just before")
-                a.go(3).go(0.3, yaw=20).go(0.8).quick_turn().go(1)
-                self.assertEqual(a.keys(), [BACK], "calm again")
+            for playing in (0, 2, 3):  # none, paused, not known
+                for before in (hidden, resting, not_aimed, after_a_movement, after_a_click):
+                    with self.subTest(left=left, playing=playing, before=before.__name__):
+                        a = before(Dave(left, playing=playing))
+                        a.done.clear()
+                        a.quick_turn().go(1)
+                        self.assertEqual([d[-1] for d in a.did("key")], [BACK])
+            for before in (hidden, resting, after_a_movement):
+                with self.subTest(left=left, playing=1, before=before.__name__):
+                    a = before(Dave(left, playing=1))
+                    a.done.clear()
+                    a.quick_turn().go(1)
+                    self.assertEqual([d[-1] for d in a.did("key")], [AGAIN])
+                    a.quick_turn().go(1)
+                    self.assertEqual([d[-1] for d in a.did("key")], [AGAIN, BACK])
 
-    def test_a_glass_picked_up_after_a_rest_only_asks(self):
-        for rest in (6, 15):
-            with self.subTest(rest=rest):
-                a = Dave().aimed().go(rest)
-                self.assertEqual(a.mode, "idle")
-                a.quick_turn().go(1)
-                self.assertEqual([d[-1] for d in a.did()], [AGAIN])
+    def test_a_flick_soon_after_a_quick_raise_counts(self):
+        for speed in (140, 200, 280):
+            for wait in (0, 0.1, 0.3, 0.6):
+                with self.subTest(speed=speed, wait=wait):
+                    a = Dave().aimed().go(70 / speed, pitch=-speed).go(1).go(70 / speed, pitch=speed)
+                    while a.mode != "pointing": a.step()
+                    a.done.clear()
+                    a.go(wait).quick_turn().go(0.5)
+                    self.assertEqual(a.keys(), [BACK])
 
-    def test_the_turn_itself_is_no_aiming(self):
-        for left in (True, False):
-            s = -1 if left else 1
-            with self.subTest(left=left):
-                a = Dave(left).go(0.25, roll=s * 360, yaw=25).go(0.25, roll=-s * 360, yaw=-25).go(1)
-                self.assertEqual([d[-1] for d in a.did()], [AGAIN])
+    def test_a_flick_while_scrolling_is_back_too(self):
+        a = Dave().aimed().go(0.8, pitch=-28).go(0.6)
+        self.assertEqual(a.mode, "scrolling")
+        a.quick_turn().go(0.3)
+        self.assertEqual(a.keys(), [BACK])
+
+    def test_a_turn_amid_talking_hands_is_no_flick(self):
+        a = Dave().aimed()
+        a.done.clear()
+        a.go(0.2, yaw=200).go(0.2, yaw=-200).go(0.05).quick_turn().burst().go(1)
+        self.assertEqual(a.did("key") + a.did("click"), [], "neither Back nor, from the hand's stop, a click")
+        a.go(1).quick_turn().go(1)
+        self.assertEqual(a.keys(), [BACK])
 
     def test_a_click_ends_the_question(self):
         a = Dave(playing=1).aimed().quick_turn().go(0.8).burst().go(0.9).quick_turn().go(0.6)
@@ -706,6 +727,14 @@ class Gestures(unittest.TestCase):
         self.assertLess(a.seen[-1][1] - start, 25, "decided within 250 ms")
         a.burst().go(0.5)
         self.assertEqual(a.names(), ["click", "click"])
+
+    def test_the_stop_after_a_turn_amid_talking_hands_is_no_click(self):
+        for pause in (0, 0.1, 0.2, 0.3):
+            with self.subTest(pause=pause):
+                a = Arm(noise=1).go(1)
+                for _ in range(2): a.go(0.2, yaw=250).go(0.2, yaw=-250)
+                a.go(0.25, roll=-360).go(0.25, roll=360).go(pause).burst().go(0.5)
+                self.assertEqual([n for n in a.names() if n in ("click", "turn")], [])
 
     def test_no_click_while_the_arm_swings_or_the_motor_runs(self):
         a = Arm(noise=1).go(1).go(0.2, yaw=60)

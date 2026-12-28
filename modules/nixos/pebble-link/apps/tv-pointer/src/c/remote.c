@@ -24,6 +24,8 @@ static void enter(Remote *r, Mode mode) {
 static void start_pointing(Remote *r) {
   pointer_centre(&r->pointer);
   memcpy(r->from, r->pointer.turned, sizeof(r->from));
+  // The swing that led here is over: seen again it would begin anew, and amid a flick end that
+  for (int i = 0; i < 10; i++) memcpy(r->past_turned[i], r->pointer.turned, sizeof(r->from));
   r->usual_pitch = r->pointer.pitch;
   r->swung = r->moved = r->back_pending = false;
   r->rest_since = r->n;
@@ -92,11 +94,11 @@ static void click(Remote *r) {
 }
 
 static void back(Remote *r) {
+  if (r->mode == SCROLLING) stop_scrolling(r);
   if (r->mode != POINTING && r->mode != IDLE) return;
   r->tick = 2;
-  // Leaving a film takes two, and so does a turn that may be none: talking, or the glass picked up after a rest
-  const bool sure = r->playing == NOT_PLAYING && r->mode == POINTING && r->moved && r->gesture.calm;
-  if (!sure && !(r->back_pending && r->n - r->back_asked < S(3))) {
+  // His decision: once is enough everywhere, only a film that really plays takes two. Not known counts as not playing.
+  if (r->playing == PLAYING && !(r->back_pending && r->n - r->back_asked < S(3))) {
     r->back_pending = true;
     r->back_asked = r->n;
     press(r, NOTE_AGAIN);

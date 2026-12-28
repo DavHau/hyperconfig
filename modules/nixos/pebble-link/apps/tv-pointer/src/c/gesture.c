@@ -16,6 +16,7 @@
 #define TWIST_MIN 10.0f     // degrees
 #define JOLT_ARM_MAX 40.0f  // degrees per second, mean while it is decided
 #define TURN_MIN 60.0f
+#define WILD 150.0f         // degrees per second of the arm just before: talking hands, no flick
 #define TURN_START 20.0f    // more than this is a turn, never a click
 #define TURN_LEAST_MS 250
 #define TURN_HOLD_MS 950    // back sooner: quick
@@ -88,6 +89,7 @@ void gesture_settle(Gesture *g) {
   g->roll = 0;
   g->turn = FLAT;
   g->turn_from = g->n;
+  g->wild_at = 0;  // the arm was raised quickly, now he points
 }
 
 static GestureKind turning(Gesture *g, float arm) {
@@ -101,7 +103,7 @@ static GestureKind turning(Gesture *g, float arm) {
       } else {
         g->turn = TURNING;
         g->peak = g->roll;
-        g->calm = g->n - g->rough_at >= MS(500);
+        g->wild = g->wild_at && g->n - g->wild_at < MS(500);
       }
       return GESTURE_NONE;
     case TURNING:
@@ -109,7 +111,8 @@ static GestureKind turning(Gesture *g, float arm) {
       g->arm += arm;
       if (g->roll < TURN_START) {
         g->turn = FLAT;
-        return g->peak >= TURN_MIN && t >= MS(TURN_LEAST_MS) && g->arm < TURN_ARM_MAX * t ? GESTURE_TURN : GESTURE_NONE;
+        if (g->peak < TURN_MIN || t < MS(TURN_LEAST_MS) || g->arm >= TURN_ARM_MAX * t) return GESTURE_NONE;
+        return g->wild ? GESTURE_REJECT : GESTURE_TURN;  // either way the hand's stop is no click
       }
       if (t < MS(TURN_HOLD_MS)) return GESTURE_NONE;
       g->turn = g->roll >= TURN_HOLD_MIN && g->arm < TURN_ARM_MAX * t ? HELD : RETURNING;
@@ -127,7 +130,7 @@ static GestureKind turning(Gesture *g, float arm) {
 GestureKind gesture_sample(Gesture *g, const Pointer *p, const int16_t acc[3], bool blind) {
   const float e = shaking(g, acc), before = g->speeds[(g->n + 8) % 16];
   // Late, because the turn itself moves the arm before it is seen as one
-  if (g->speeds[g->n % 16] > ARM_MAX) g->rough_at = g->n;
+  if (g->speeds[g->n % 16] > WILD) g->wild_at = g->n;
   g->speeds[g->n % 16] = p->arm_speed;
   feel_roll(g, acc);
   g->twist += p->roll_speed / POINTER_RATE - 0.02f * g->twist;

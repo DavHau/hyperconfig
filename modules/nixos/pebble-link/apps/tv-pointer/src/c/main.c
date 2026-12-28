@@ -522,7 +522,7 @@ static void show(void) {
     word = s_words[mode];
     hint = mode == PAUSED ? s_paused[(s_remote.n - s_remote.since) / (3 * POINTER_RATE) % ARRAY_LENGTH(s_paused)]
            : mode != POINTING ? s_hints[mode]
-           : film ? "Burst open: play/pause\nPalm flick twice: Back" : s_clicked ? s_hints[mode] : "Burst on something.";
+           : film ? (s_remote.playing == PLAYING ? "Burst open: play/pause\nPalm flick twice: Back" : "Burst open: play/pause\nPalm flick: Back") : s_clicked ? s_hints[mode] : "Burst on something.";
     lively = remote_arrow_shown(&s_remote);
     done = 100 + mode;
   }
