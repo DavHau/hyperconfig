@@ -1017,25 +1017,19 @@ pkgs.testers.runNixOSTest {
           names = ("busy", "readsub", "roothang", "esc", "idle")
           in_space(g, "mkdir -p " + " ".join(f"~/{n}" for n in names))
           pane = {n: herdr_json("workspace", "create", "--cwd", f"{H}/{n}", "--label", n)["root_pane"]["pane_id"] for n in names}
-          # esc: the root runs a long eval and Dave stops it with Esc (its turn ends, aborted)
-          in_space(g, f"herdr pane run {pane['esc']} 'afk \"LONGTOOL:esclong\"'")
+          # esc: the root runs a long eval and Dave stops it with Esc (its turn ends, aborted). afk moves an
+          # eval into the background 10 s after the call, and on a slow VM most of that passes before the
+          # marker: the turn then ends normally and no Esc can abort it. So this one stays in the foreground.
+          space_root(g, "sh -c 'echo \"eval: {autoBackground: {enabled: false}}\" > /var/lib/fake-llm/foreground.yml; chmod 644 /var/lib/fake-llm/foreground.yml'")
+          in_space(g, f"herdr pane run {pane['esc']} 'PI_CONFIG_FILES=/var/lib/fake-llm/foreground.yml afk \"LONGTOOL:esclong\"'")
           host.wait_until_succeeds(f"nixos-container run {g} -- test -e {H}/esclong.started", timeout=240)
           def esc_saved(_):
               ps = {p["pane_id"]: p for p in panes()}
               return bool((ps.get(pane["esc"]) or {}).get("agent_session"))
           until(esc_saved, 120)
           esc_session = [p for p in panes() if p["pane_id"] == pane["esc"]][0]["agent_session"]["value"]
-          # one Esc can be lost on a slow VM (omp still settling its input when it arrives): send it
-          # again every 5 s until the turn is aborted
-          esc_sent = [0.0]
-          def esc_aborted(_):
-              if host.execute(f"nixos-container run {g} -- grep -q '\"stopReason\":\"aborted\"' {esc_session}")[0] == 0:
-                  return True
-              if time.time() - esc_sent[0] >= 5:
-                  in_space(g, f"herdr pane send-keys {pane['esc']} esc")
-                  esc_sent[0] = time.time()
-              return False
-          until(esc_aborted, 90)
+          in_space(g, f"herdr pane send-keys {pane['esc']} esc")
+          host.wait_until_succeeds(f"nixos-container run {g} -- grep -q '\"stopReason\":\"aborted\"' {esc_session}", timeout=90)
           # busy: a subagent runs a long eval (changes things: must never run again on its own)
           in_space(g, f"herdr pane run {pane['busy']} 'afk \"SUBTASK go\"'")
           # readsub: a subagent's read failed and its next model call hangs (only a read to replay)
