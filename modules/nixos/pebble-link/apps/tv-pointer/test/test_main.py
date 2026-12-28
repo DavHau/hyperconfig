@@ -348,6 +348,31 @@ class Main(unittest.TestCase):
             words.add(a.go(0.3, yaw=20 if i % 2 else -20).word)
         self.assertEqual((words, a.lib.t_lights()), ({"Pointing", "Arrow hidden"}, n))
 
+    def test_neither_scrolling_nor_going_on_lights_the_watch(self):
+        a = App().pointing().go(0.3, yaw=20).go(2)
+        n = a.lib.t_lights()
+        a.go(0.8, pitch=-28).go(0.6)
+        self.assertEqual(a.word, "Scrolling")
+        a.go(0.8, pitch=28).go(1)
+        self.assertEqual((a.word, a.lib.t_lights()), ("Pointing", n))
+        a.go(0.25, pitch=-140).go(2)
+        self.assertEqual((a.word, a.lib.t_lights()), ("Pointer paused", n + 1))
+        a.go(0.25, pitch=140).go(2)
+        self.assertEqual((a.word, a.lib.t_lights()), ("Pointing", n + 1))
+
+    def test_an_app_without_an_arrow_is_said(self):
+        a = App().pointing()
+        a.answer(0x84, 1)
+        for _ in range(12):  # also after a rest, when an arrow would hide
+            a.go(1)
+            self.assertEqual((a.word, a.hint), ("Selecting", "Arm: move selection\nBurst open: OK\nPalm flick: Back"))
+        n = len(a.of(3))
+        a.burst()
+        self.assertEqual(len(a.of(3)), n + 1)
+        a.answer(0x84, 0)
+        a.go(0.3, yaw=20).go(0.5)
+        self.assertEqual(a.word, "Pointing")
+
     def test_paused_always_says_how_to_go_on(self):
         a = App().pointing().go(0.25, pitch=-140).go(1)
         seen = set()

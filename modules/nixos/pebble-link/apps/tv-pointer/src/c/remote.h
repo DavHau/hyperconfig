@@ -25,6 +25,7 @@ typedef struct {
   float rest[2];                // where it came to rest
   uint32_t rest_since, low_since, edge_since, last_step, back_asked;
   float past_turned[10][2], past_pitch[10];  // every 100 ms, the last second
+  bool keys;                    // the app on the TV shows no arrow: the arm moves its own selection, a click is OK
   bool linked;                  // the TV listens; until then nothing begins
   bool swung, moved, back_pending;
   float volume_pitch;

@@ -89,7 +89,7 @@ in
   # own firmware (0xf0 = the version it keeps for them) and ../../tv-remote/pointer.
   tv-pointer = buildPebbleApp {
     pname = "tv-pointer";
-    version = "1.2.0";
+    version = "1.3.0";
     file = "tv-pointer.pbw";
     src = ./tv-pointer;
     sdkMinor = "0xf0";

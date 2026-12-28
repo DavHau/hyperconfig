@@ -76,6 +76,10 @@ static void click(Remote *r) {
   }
   if (r->mode != POINTING && r->mode != IDLE) return;
   r->tick = 1;
+  if (r->keys) {  // he sees what is selected, so also without aiming and after a rest
+    act(r, (Action){.kind = DO_CLICK, .x = r->pointer.x, .y = r->pointer.y, .ago = gesture_ago(&r->gesture) * 1000 / POINTER_RATE});
+    return;
+  }
   if (film(r) && (r->mode == IDLE || !r->moved)) {
     press(r, KEY_PLAY_PAUSE);
     return;

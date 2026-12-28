@@ -92,6 +92,7 @@ static inline void graphics_context_set_stroke_width(GContext *c, int w) { (void
 static inline void graphics_context_set_stroke_color(GContext *c, int v) { (void)c; (void)v; }
 static inline void graphics_context_set_fill_color(GContext *c, int v) { (void)c; (void)v; }
 static inline void graphics_fill_rect(GContext *c, GRect r, int q, int m) { (void)c; (void)r; (void)q; (void)m; }
+static inline void graphics_draw_rect(GContext *c, GRect r) {}
 static inline void graphics_draw_round_rect(GContext *c, GRect r, int q) { (void)c; (void)r; (void)q; }
 static inline void graphics_fill_circle(GContext *c, GPoint p, int r) { (void)c; (void)p; (void)r; }
 static inline void graphics_draw_circle(GContext *c, GPoint p, int r) { (void)c; (void)p; (void)r; }

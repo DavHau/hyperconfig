@@ -23,7 +23,7 @@
 
 enum { HELLO = 1, MOVE, CLICK, SCROLL, KEY, STOP, ALIVE };
 #define NO_FRAME 0x8000     // with x: the arm hasn't aimed yet, so the TV frames nothing
-enum { STATE = 0x81, RESULT, PLAYS };
+enum { STATE = 0x81, RESULT, PLAYS, STEERS };
 enum { OFF, CONNECTING, READY_TV, TV_OFF, TV_GONE, REFUSED, OFFLINE, UNREACHABLE, NOT_ALLOWED, NO_PHONE };
 
 typedef struct {
@@ -202,6 +202,7 @@ static void dial(void *context) {
   s_link = CONNECTING;
   s_dialled = s_through = s_ms;
   s_remote.playing = UNKNOWN;
+  s_remote.keys = false;
   s_arrow_sent = false;
   s_sent_x = 0;
   const uint8_t m[] = {HELLO, s_session, VERSION};
@@ -240,6 +241,7 @@ static void received(DictionaryIterator *it, void *context) {
   if (m[1] != s_session) return;
   if (m[0] == RESULT && t->length == 4 && m[3] == 0) s_clicked = true;
   if (m[0] == PLAYS && m[2] <= UNKNOWN) s_remote.playing = m[2];
+  if (m[0] == STEERS) s_remote.keys = m[2] == 1;
   // The first word about an end is the reason, what follows only its consequence
   if (m[0] != STATE || (s_link != CONNECTING && s_link != READY_TV) || m[2] == s_link || m[2] > NOT_ALLOWED) return;
   if (m[2] == READY_TV) {
@@ -294,7 +296,7 @@ static void light(bool news) {
     somebody();
   } else if (!hold) {
     // The firmware measures the room's light first and stops the app for up to 200 ms: never amid a movement, it would lose a flick
-    waiting |= news;
+    waiting = (waiting && s_remote.mode == PAUSED) || news;  // he points again: too late to be news
     const Remote *r = &s_remote;
     if (waiting && r->gesture.turn == FLAT && r->gesture.state == READY && r->n - r->rest_since >= POINTER_RATE * 3 / 10) {
       waiting = false;
@@ -491,6 +493,14 @@ static void draw(Layer *layer, GContext *ctx) {
     graphics_draw_line(ctx, GPoint(c.x - 26 * dx, c.y - 26 * dy), tip);
     graphics_draw_line(ctx, tip, GPoint(tip.x - 12 * dx - 12 * dy, tip.y - 12 * dy - 12 * dx));
     graphics_draw_line(ctx, tip, GPoint(tip.x - 12 * dx + 12 * dy, tip.y - 12 * dy + 12 * dx));
+  } else if (s_remote.keys && (mode == POINTING || mode == IDLE)) {  // a frame that moves four ways
+    graphics_draw_rect(ctx, GRect(c.x - 14, c.y - 9, 28, 18));
+    for (int i = 0; i < 4; i++) {
+      const int dx = i == 0 ? 1 : i == 1 ? -1 : 0, dy = i == 2 ? 1 : i == 3 ? -1 : 0;
+      const GPoint tip = GPoint(c.x + 32 * dx, c.y + 27 * dy);
+      graphics_draw_line(ctx, tip, GPoint(tip.x - 7 * dx - 7 * dy, tip.y - 7 * dy - 7 * dx));
+      graphics_draw_line(ctx, tip, GPoint(tip.x - 7 * dx + 7 * dy, tip.y - 7 * dy + 7 * dx));
+    }
   } else if (mode == POINTING) {
     graphics_fill_circle(ctx, GPoint(tv.origin.x + 8 + (int)s_remote.pointer.x * 124 / SCREEN_W, tv.origin.y + 8 + (int)s_remote.pointer.y * 64 / SCREEN_H), 6);
   } else {
@@ -519,17 +529,19 @@ static void show(void) {
   } else {
     const Mode mode = s_remote.mode;
     const bool film = s_remote.playing == PLAYING || s_remote.playing == HALTED;
-    word = s_words[mode];
-    hint = mode == PAUSED ? s_paused[(s_remote.n - s_remote.since) / (3 * POINTER_RATE) % ARRAY_LENGTH(s_paused)]
+    const bool selecting = s_remote.keys && (mode == POINTING || mode == IDLE);
+    word = selecting ? "Selecting" : s_words[mode];
+    hint = selecting ? "Arm: move selection\nBurst open: OK\nPalm flick: Back"
+           : mode == PAUSED ? s_paused[(s_remote.n - s_remote.since) / (3 * POINTER_RATE) % ARRAY_LENGTH(s_paused)]
            : mode != POINTING ? s_hints[mode]
            : film ? (s_remote.playing == PLAYING ? "Burst open: play/pause\nPalm flick twice: Back" : "Burst open: play/pause\nPalm flick: Back") : s_clicked ? s_hints[mode] : "Burst on something.";
     lively = remote_arrow_shown(&s_remote);
-    done = 100 + mode;
+    done = selecting ? 99 : 100 + mode;
   }
   const bool changed = word != shown_word || hint != shown_hint || done != shown_done;
-  // No news: the two hints that take turns while paused, and the arrow that hides and comes back, in a film every few seconds
-  const bool arrow = (word == s_words[POINTING] || word == s_words[IDLE]) && (shown_word == s_words[POINTING] || shown_word == s_words[IDLE]);
-  light(!arrow && (word != shown_word || (hint != shown_hint && s_remote.mode != PAUSED)));
+  // While the TV listens he looks there: only the end of pointing is news. Not its beginning, which buzzes: lighting up
+  // stops the app for a moment, and a quick flick would be lost.
+  light(word != shown_word && (s_link != READY_TV || s_practising || word == s_words[PAUSED]));
   if (word != shown_word) text_layer_set_text(s_word, word);
   if (hint != shown_hint) text_layer_set_text(s_hint, hint);
   shown_word = word;

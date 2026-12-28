@@ -38,6 +38,7 @@ int t_left(const Practice *p) { return p->left; }
 int t_over(const Practice *p) { return practice_over(p); }
 const Pointer *t_pointer(const Remote *r) { return &r->pointer; }
 void t_playing(Remote *r, int v) { r->playing = v; }
+void t_keys(Remote *r, bool v) { r->keys = v; }
 int t_mode(const Remote *r) { return r->mode; }
 int t_leave(const Remote *r) { return r->leave; }
 int t_take(Remote *r, int *v) {
@@ -60,6 +61,7 @@ float t_get(const Pointer *p, int i) { const float v[] = {p->x, p->y, p->pitch, 
     for f in (lib.t_pointer, lib.t_mode, lib.t_leave): f.argtypes = [ctypes.c_void_p]
     lib.remote_link.argtypes = [ctypes.c_void_p, ctypes.c_bool]
     lib.t_playing.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.t_keys.argtypes = [ctypes.c_void_p, ctypes.c_bool]
     lib.t_take.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.remote_sample.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
     lib.t_gesture.restype = ctypes.c_void_p
@@ -502,6 +504,22 @@ class Remote(unittest.TestCase):
                     a.done.clear()
                     a.go(wait).quick_turn().go(0.5)
                     self.assertEqual(a.keys(), [BACK])
+
+    def test_without_an_arrow_a_burst_is_ok_aimed_or_not(self):
+        for playing in (0, 1, 3):
+            for before in (lambda a: a, lambda a: a.aimed(), lambda a: a.aimed().go(7)):
+                a = before(Dave(playing=playing))
+                LIB.t_keys(a.r, True)
+                a.done.clear()
+                a.burst().go(1)
+                self.assertEqual((len(a.did("click")), a.did("key")), (1, []))
+
+    def test_without_an_arrow_a_paused_pointer_clicks_nothing(self):
+        a = Dave().aimed().go(0.25, pitch=-280).go(1)
+        LIB.t_keys(a.r, True)
+        a.done.clear()
+        a.burst().go(1)
+        self.assertEqual(a.did(), [])
 
     def test_a_flick_while_scrolling_is_back_too(self):
         a = Dave().aimed().go(0.8, pitch=-28).go(0.6)
