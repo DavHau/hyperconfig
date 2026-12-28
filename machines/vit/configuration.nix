@@ -142,7 +142,8 @@
   # (modules/nixos/self-heal/hang.nix, which also bounds unwritten data so
   # that a slow disk doesn't count as a hang). Panics land in efi-pstore,
   # kept in /var/lib/systemd/pstore, for post-mortem.
-  hyper.selfHeal.hang.enable = true;
+  # 64 MiB: a sync beside two writing builds took 31 s in a VM, 67 to 274 s at 512.
+  hyper.selfHeal.hang = { enable = true; dirtyBytes = 64 * 1024 * 1024; };
   # Compute-box duty: sleeping breaks vit.d for every consumer, and the
   # resume path is the prime suspect for the freeze. This machine is a
   # laptop, but it must not sleep — lid close no longer suspends.

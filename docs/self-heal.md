@@ -902,7 +902,8 @@ pile up as unwritten file data; about 13 GB were waiting when
 `switch-to-configuration` called `syncfs()`, which returns only when all of
 it is on disk. That took longer than the 120 s the limit was then.
 
-Now writers have to wait once 512 MiB are unwritten (`vm.dirty_bytes`).
+Now writers have to wait once 512 MiB (64 on vit) are unwritten
+(`vm.dirty_bytes`).
 Data written while a sync runs lengthens it (3.4 times the bound in the
 first test run), so vit's disk has to write about 3 MB/s to stay below 10 min: a wide
 margin, not a proof. tuned starts after systemd-sysctl and overwrites it, so
