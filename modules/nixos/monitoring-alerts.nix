@@ -10,6 +10,8 @@
 #   - system service unit failed for 15 min (warning)
 #   - a system service that has kept dying and being restarted for 5 h
 #     (warning; ./unit-restarts): Restart= never counts as failed
+#   - a laptop's battery charge limit not taken by its EC for half an hour
+#     (warning; ./charge-limit)
 #   - a sign-in unit (oauth2-proxy*, pocket-id) unable to start for 10 min
 #     (critical): retrying in a loop, which never counts as failed, or failed
 #   - ZFS pool not ONLINE (critical)
@@ -480,7 +482,8 @@ in
                 # plain systemd.services failures went unseen. Coredump
                 # handlers fail with the crash they record; the crashed unit
                 # itself alerts.
-                expr = ''node_systemd_unit_state{state="failed", name!~"systemd-coredump@.*"} == 1'';
+                # charge-limit has its own rule below.
+                expr = ''node_systemd_unit_state{state="failed", name!~"systemd-coredump@.*|charge-limit[.]service"} == 1'';
                 for = "15m";
                 severity = "warning";
                 summary = "{{ .Labels.name }} on {{ .Labels.instance }} has failed";
@@ -492,6 +495,18 @@ in
                 for = "5h";
                 severity = "warning";
                 summary = "{{ .Labels.name }} on {{ .Labels.instance }} has kept dying and being restarted for hours (journalctl -u {{ .Labels.name }})";
+              })
+              (rule {
+                uid = "charge-limit-not-set";
+                title = "Charge limit not set";
+                # ./charge-limit retries every 5 min and is `activating`
+                # meanwhile, so it is never failed for 15 min on end: more
+                # than half of the last 30 min, and now reporting (asleep:
+                # no alert).
+                expr = ''avg_over_time(node_systemd_unit_state{state="failed", name="charge-limit.service"}[30m]) > 0.5 and max_over_time(node_systemd_unit_state{state="failed", name="charge-limit.service"}[6m]) == 1'';
+                for = "15m";
+                severity = "warning";
+                summary = "The battery of {{ .Labels.instance }} may charge to 100 %: its EC does not take the charge limit (journalctl -u charge-limit)";
               })
               # A login proxy that can't reach its issuer retries forever
               # (hyperhermes/lib/sso.nix retryIssuerUnit), and a pocket-id

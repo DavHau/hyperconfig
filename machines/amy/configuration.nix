@@ -27,6 +27,7 @@
     # living-room aircon in the bar (HA on cm-pi; token var ha-climate-token)
     ../../modules/nixos/ha-climate
     ../../modules/nixos/fw-fanctrl.nix
+    ../../modules/nixos/charge-limit
     ../../modules/nixos/amd-powersave-limits.nix
     ../../modules/nixos/powersave-panel-refresh.nix
     ../../modules/nixos/chores-on-ac.nix
@@ -89,6 +90,9 @@
   # (../../modules/nixos/yggdrasil).
   hyper.yggdrasil.noTransit = true;
   hyper.bandwidthSaver.enable = true;
+  # The battery swelled (found 2026-12-28, limit was 100 %); the new one is
+  # kept off full charge. Before a trip: `charge-full`.
+  hyper.chargeLimit.percent = 80;
   hyper.v6Fallback = { enable = true; role = "client"; };
   # amy forwards on purpose (infra-space's NAT), not only for the isolated
   # hermes apps.

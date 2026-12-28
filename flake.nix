@@ -742,6 +742,10 @@
           nixpkgs-bump-kernel = import ./modules/nixos/infra-space/nixpkgs-bump/kernel-test.nix {
             pkgs = checkPkgs;
           };
+          # The laptop battery's charge limit and its one-time full charge.
+          charge-limit = import ./modules/nixos/charge-limit/test.nix {
+            pkgs = checkPkgs;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {

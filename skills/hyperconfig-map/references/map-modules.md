@@ -220,6 +220,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/borgbackup-resume/default.nix — Borg backups that survive restarts: <- m/borgbackup-resume/test.nix, m/common.nix
 - modules/nixos/borgbackup-resume/lock-sweep.sh — borgbackup-lock-sweep USER REPO [USER REPO ...]: <- m/borgbackup-resume/default.nix
 - modules/nixos/borgbackup-resume/test.nix — VM test of ./default.nix: <- flake.nix, m/borgbackup-resume/default.nix
+- modules/nixos/charge-limit/charge-limit.sh — charge-limit <verb> (header of ./default.nix). <- m/charge-limit/default.nix
+- modules/nixos/charge-limit/default.nix — Charge limit of a Framework laptop's battery (hyper.chargeLimit.percent), with a one-time full charge before a trip: <- amy, m/charge-limit/test.nix
+- modules/nixos/charge-limit/test.nix — checks.x86_64-linux.charge-limit: <- flake.nix
 - modules/nixos/clan-unlock/default.nix — clan-unlock <machine> on Dave's desktops: <- m/dave.nix
 - modules/nixos/cloudflare-warp/default.nix — Cloudflare WARP client + noctalia bar icon toggling the tunnel. <- amy
 - modules/nixos/cloudflare-warp/nft-wrap.sh — Stands in for /usr/sbin/nft inside warp-svc's mount namespace. <- m/cloudflare-warp/default.nix
