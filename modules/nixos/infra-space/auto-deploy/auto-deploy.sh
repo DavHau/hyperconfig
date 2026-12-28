@@ -753,7 +753,7 @@ case "$cmd" in
         changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
         echo "$changes"
         # (a reboot doesn't go by it)
-        [ "$action" = switch ] && ! planned "$changes" || break
+        if [ "$action" != switch ] || planned "$changes"; then break; fi
       done
       if [ "$action" = switch ]; then
         # no answer is not "stops nothing", nor a reason to reboot
