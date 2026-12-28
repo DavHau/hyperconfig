@@ -61,9 +61,15 @@ there shows both limits.
   For tools with a fixed default path in `~` (`~/.android/avd`,
   `~/.agent-browser`), move the directory and leave a symlink (below).
 - `~/.cache` (not backed up): tool caches (set for you, below).
-- `/tmp`: emptied at every reboot, files unused for a day are deleted
-  (`/var/tmp`: 30 days). Not for anything you want tomorrow, and not
-  for bulk data.
+- `/tmp`: emptied at every reboot, files unused for a day are deleted.
+  `/var/tmp`: files unused for 15 days are deleted (30 on some machines).
+  Both are for small, short-lived files only.
+- **Big downloads go to `~/scratch/<project>/`, never to `/var/tmp` or
+  `/tmp`**: disk images, archives, datasets, torrents, and what you unpack
+  from them. The space in `/var/tmp` is shared with everyone on the
+  machine, so one big download there can stop all services. Tools that
+  pick `/var/tmp` themselves (podman and buildah pulls, image builders):
+  `TMPDIR=~/scratch/tmp <command>` after `mkdir -p ~/scratch/tmp`.
 - Hermes agents: **never bulk data in your `HERMES_HOME`**
   (`~/.hermes` or `/var/lib/hermes/<you>/state/.hermes`, including its
   `cache/scratch`): that is the agent's state on the system disk,

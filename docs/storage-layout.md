@@ -16,11 +16,18 @@ change (newest ctime in the whole entry; whole top-level entries only;
 | --- | --- | --- |
 | `scratch-age-out` | every managed user's `~/scratch` | entity-storage (`scratchMaxAgeDays`, 15) |
 | `afk-worktree-age-out` | every user's `~/.omp/wt`, `~/.omp/profiles/*/wt` (hosts, desktops, inside every space guest) | afk-worktree-age-out (`hyper.afk.worktreeMaxAgeDays`, 15) |
-
+| `systemd-tmpfiles-clean` | every user's own `/var/tmp` (per file, not per entry; root's files there: 30 days) | per-user-tmp (the same `scratchMaxAgeDays`) |
 | `scratch-dirs-age-out` | plain directories on any filesystem (`hyper.entityStorage.scratchDirs`, globs; vit) | entity-storage (`scratchMaxAgeDays`, 15; also counts reads: newest file atime) |
 
 Not aged out by design: a space home as a whole (it also holds the
 agent's config and sessions); only its worktrees age out.
+
+`/var/tmp` (som) is `nobackup/var-tmp`, one dataset for all users, each in
+a private instance of it (`modules/nixos/per-user-tmp`). It was part of the
+snapshotted root filesystem until December 2026, when one user's 223 GB there
+took half of what the pool had free and stayed in the snapshots after the
+delete. A limit per user exists (`hyper.perUserTmp.quota`) and is off:
+Dave's decision.
 
 ## som, before (2026-12-05)
 
@@ -93,16 +100,20 @@ the self-hosted Agaves' homes (`scratchHome = false` in
 
 ## The pool is filling
 
-The alert "Pool filling: who" names a dataset or an owner in the root
-filesystem (`modules/nixos/zfs-growth`). By what it names:
+The alert "Pool filling: who" names a dataset, or an owner in the root
+filesystem or `/var/tmp` (`modules/nixos/zfs-growth`). By what it names:
 
 - `zroot/root/nix`: builds. The free-space GC runs by itself
   (`journalctl -u fast-nix-gc-pressure`); what it can't free is rooted, in
   use, or (above 50 GB free) younger than 3 h. `nix-test-images-clean`
   deletes finished VM tests' disk images an hour after they were built.
-- `files of <owner> in the root filesystem`: data outside every quota,
-  mostly service state in `/var/lib` of that user, and it is snapshotted:
-  deleting it frees nothing until the last snapshot holding it is gone.
+- `files of <owner> in zroot/root` (the root filesystem): data outside
+  every quota, mostly service state in `/var/lib` of that user (until the
+  first boot with the new dataset also `/var/tmp`), and it is snapshotted: deleting it frees nothing until the last snapshot holding it
+  is gone.
+- `files of <owner> in zroot/root/nobackup/var-tmp`: that user's
+  `/var/tmp` (`/var/tmp/.inst/<owner>` for root). No snapshots: deleting
+  frees at once.
 - a scratch, home, slot or space dataset: its owner's jobs. Block clones
   count in full there: compare with what the pool really lost.
 

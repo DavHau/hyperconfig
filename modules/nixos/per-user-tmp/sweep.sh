@@ -19,7 +19,7 @@ boot_id=$(tr -d - </proc/sys/kernel/random/boot_id)
 for dir in /tmp /var/tmp; do
   [ -d "$dir/.inst" ] || continue
   dir_dev=$(stat -c %d "$dir")
-  while IFS=$'\t' read -r -d '' owner name; do
+  while IFS= read -r -d '' owner && IFS= read -r -d '' name; do
     [ "$name" = .inst ] && continue
     [ -n "${polyinst[$owner]:-}" ] || continue
     entry=$dir/$name
@@ -38,7 +38,12 @@ for dir in /tmp /var/tmp; do
       echo "kept $entry: $dest already exists" >&2
       continue
     fi
-    mv -- "$entry" "$dest"
-    echo "moved $entry -> $dest"
-  done < <(find "$dir" -mindepth 1 -maxdepth 1 -printf '%u\t%f\0')
+    # -T, -n: never into or over something put there since the check
+    mv -n -T -- "$entry" "$dest"
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+      echo "kept $entry: $dest already exists" >&2
+    else
+      echo "moved $entry -> $dest"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 -printf '%u\0%f\0')
 done

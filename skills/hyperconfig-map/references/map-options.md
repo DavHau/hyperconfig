@@ -96,7 +96,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.owntracks: modules/nixos/owntracks/default.nix, modules/nixos/owntracks/home-assistant.nix
 - hyper.pebbleLink: modules/nixos/pebble-link/default.nix
 - hyper.pebbleLink.release.signer: modules/nixos/pebble-link/release.nix
-- hyper.perUserTmp.enable: modules/nixos/per-user-tmp/default.nix
+- hyper.perUserTmp: modules/nixos/per-user-tmp/default.nix
 - hyper.porkbunRecords: modules/nixos/porkbun-records/default.nix
 - hyper.providerKeyPaths: modules/nixos/provider-keys.nix
 - hyper.providerKeys: modules/nixos/provider-keys.nix
@@ -148,6 +148,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.yggdrasil.peerTimeout: modules/nixos/yggdrasil/default.nix
 - hyper.zfsArcMax: modules/nixos/zfs-arc-max.nix
 - hyper.zfsEphemeralTmp.dataset: modules/nixos/zfs-ephemeral-tmp.nix
+- hyper.zfsGrowth.ownerDatasets: modules/nixos/zfs-growth/default.nix
 - hyper.zfsMountGuard.enable: modules/nixos/zfs-mount-guard/default.nix
 - hyper.ztEuLanGuard: modules/nixos/zt-eu-lan-guard/default.nix
 - hyper.ztMemberApi: modules/nixos/zt-member-api/default.nix

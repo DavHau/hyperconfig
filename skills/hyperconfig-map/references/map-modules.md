@@ -503,6 +503,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/pebble-link/server/test_linkd.py — -
 - modules/nixos/pebble-link/server/test_release_app.py — -
 - modules/nixos/per-user-tmp/default.nix — A private /tmp and /var/tmp for every normal user (pam_namespace polyinstantiation). <- som, m/per-user-tmp/test.nix
+- modules/nixos/per-user-tmp/move-in.sh — per-user-tmp-move-in: what the /var/tmp under the dataset's mount (./storage.sh) still holds goes onto the dataset: eac… <- m/per-user-tmp/default.nix
+- modules/nixos/per-user-tmp/storage.sh — per-user-tmp-storage: $DATASET (snapshots off) on /var/tmp, and each user's limit there ($QUOTA, empty: none). "$@" = t… <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/sweep.sh — Boot-time sweep of the shared /tmp and /var/tmp: <- m/per-user-tmp/default.nix
 - modules/nixos/per-user-tmp/test.nix — Per-user /tmp (./default.nix) on a ZFS /tmp emptied at boot (../zfs-ephemeral-tmp.nix). <- flake.nix
 - modules/nixos/porkbun-records/default.nix — Declarative porkbun DNS records: <- som, machines/nas/slot-web.nix, m/hycanvas/default.nix, m/hycanvas/test.nix, m/porkbun-records/test.nix, m/teamclaude-gateway/default.nix
@@ -770,7 +772,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/yggdrasil/test-peer-timeout.nix — ./default.nix's `hyper.yggdrasil.peerTimeout` in VMs: <- flake.nix
 - modules/nixos/yggdrasil/test-resume.nix — ./default.nix's yggdrasil across a laptop's suspend, in VMs. <- flake.nix
 - modules/nixos/yggdrasil/test.nix — ./default.nix (patched yggdrasil, `hyper.yggdrasil.noTransit`) in VMs: <- flake.nix
-- modules/nixos/zfs-growth/default.nix — Who holds what in a ZFS pool, for the alert that names what fills it (./rule.nix). <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/zfs-growth/default.nix — Who holds what in a ZFS pool, for the alert that names what fills it (./rule.nix). <- modules/flake-parts/nixosConfigurations.nix, m/per-user-tmp/default.nix
 - modules/nixos/zfs-growth/rule.nix — "Pool filling: who": the alert naming what fills a ZFS pool, for ../monitoring-alerts.nix (its `rule` takes this attrse… <- m/monitoring-alerts.nix, m/zfs-growth/test.nix
 - modules/nixos/zfs-growth/test.nix — ./rule.nix through promtool (check zfs-growth): <- flake.nix
 - modules/nixos/zfs-keylocation-sync/default.nix — Keep a ZFS encryption root's `keylocation` pointing at its current key file. <- machines/bam/zfs.nix, m/zfs-keylocation-sync/test.nix

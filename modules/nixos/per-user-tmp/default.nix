@@ -14,6 +14,18 @@
   prefix a missing one stops the unit instead of leaving it on the shared
   dirs.
 
+  Storage: with / on ZFS, /var/tmp is a dataset of its own (`dataset`,
+  ./storage.sh), without snapshots and in no backup: on 2026-12-18 one
+  user's 223 GB there went by every quota on som, and the root filesystem's
+  snapshots kept them after they were deleted. It is mounted at boot only;
+  the old contents move onto it after that boot (./move-in.sh). A generation
+  from before this sees the old, now empty /var/tmp; the files are still on
+  the dataset (`mount -t zfs <dataset> /mnt`). On other
+  file systems (ext4) /var/tmp stays a plain directory of /, with the same
+  views and ages: no snapshots there to keep anything, and no limit from
+  here. `quota` limits each user on the dataset; off until Dave decides.
+  Who fills it is named by the alert "Pool filling: who" (../zfs-growth).
+
   mount_private: NixOS mounts are shared, so without it the per-session
   bind would propagate back into the host namespace.
 */
@@ -50,6 +62,34 @@ let
     "systemd-user"
   ];
 
+  onDataset = cfg.dataset != null;
+  storageTool =
+    name: file:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        config.boot.zfs.package
+        config.systemd.package
+        pkgs.coreutils
+        pkgs.findutils
+        pkgs.util-linux
+      ];
+      runtimeEnv = {
+        DATASET = cfg.dataset;
+        QUOTA = if cfg.quota == null then "" else cfg.quota;
+      };
+      text = builtins.readFile file;
+    };
+  storage = storageTool "per-user-tmp-storage" ./storage.sh;
+  moveIn = storageTool "per-user-tmp-move-in" ./move-in.sh;
+
+  # The one number for everything scratch-like (../entity-storage).
+  days = config.hyper.entityStorage.scratchMaxAgeDays or 15;
+  ages = {
+    "/tmp" = "1d";
+    "/var/tmp" = if days == null then "-" else "${toString days}d";
+  };
+
   sweep = pkgs.writeShellApplication {
     name = "per-user-tmp-sweep";
     runtimeInputs = [
@@ -61,9 +101,43 @@ let
   };
 in
 {
-  options.hyper.perUserTmp.enable = lib.mkEnableOption "a private /tmp and /var/tmp per normal user";
+  imports = [ ../zfs-growth ];
+
+  options.hyper.perUserTmp = {
+    enable = lib.mkEnableOption "a private /tmp and /var/tmp per normal user";
+    dataset = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default =
+        let
+          root = config.fileSystems."/";
+        in
+        if root.fsType == "zfs" then "${root.device}/nobackup/var-tmp" else null;
+      defaultText = lib.literalMD "`<root dataset>/nobackup/var-tmp` with / on ZFS, else null";
+      description = "ZFS dataset for /var/tmp, created if missing, mounted from the next boot on; null: /var/tmp stays on /.";
+    };
+    quota = lib.mkOption {
+      # ZFS takes 0 as "no limit": that is null here.
+      type = lib.types.nullOr (lib.types.strMatching "[1-9][0-9]*[KMGTP]?");
+      default = null;
+      example = "20G";
+      description = ''
+        What each user may hold in /var/tmp (userquota on `dataset`); null:
+        no limit. Files of a user's subuids (rootless containers) don't
+        count.
+      '';
+    };
+  };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.quota == null || onDataset;
+        message = "hyper.perUserTmp.quota needs /var/tmp on ZFS (hyper.perUserTmp.dataset)";
+      }
+    ];
+
+    hyper.zfsGrowth.ownerDatasets = lib.optional onDataset cfg.dataset;
+
     environment.etc."security/namespace.conf".text = lib.concatMapStrings (d: ''
       ${d} ${d}/.inst/ user root
     '') dirs;
@@ -103,14 +177,70 @@ in
     # age of its own: tmpfiles skips paths that have their own line when it
     # ages the parent, so with "-" an instance is never cleaned. /tmp ages
     # after a day (agents fill it with scratch output; anything bigger or
-    # longer-lived belongs in ~/scratch), /var/tmp keeps systemd's 30d.
-    systemd.tmpfiles.rules = lib.concatMap (
+    # longer-lived belongs in ~/scratch), /var/tmp like ~/scratch, but per
+    # file. The glob empties the instances of all others (system users,
+    # accounts that are gone) too; it never removes an instance itself, which
+    # a running session may have mounted: so .inst gets no age.
+    systemd.tmpfiles.rules = [
+      "e /var/tmp/.inst/* - - - ${ages."/var/tmp"}"
+    ]
+    ++ lib.concatMap (
       d:
-      let
-        age = { "/tmp" = "1d"; "/var/tmp" = "30d"; }.${d};
-      in
-      [ "d ${d}/.inst 0000 root root -" ] ++ map (u: "d ${d}/.inst/${u} 1777 root root ${age}") normalUsers
+      [ "d ${d}/.inst 0000 root root -" ]
+      ++ map (u: "d ${d}/.inst/${u} 1777 root root ${ages.${d}}") normalUsers
     ) dirs;
+
+    systemd.services.per-user-tmp-storage = lib.mkIf onDataset {
+      description = "/var/tmp on ${cfg.dataset}";
+      # Wanted, not required: without it /var/tmp is on /, as before.
+      # sysinit-reactivation: started on a switch too (as ../entity-storage).
+      wantedBy = [
+        "sysinit.target"
+        "sysinit-reactivation.target"
+      ];
+      after = [
+        "zfs-import.target"
+        "zfs-mount.service"
+        "local-fs.target"
+      ];
+      # tmpfiles makes the instances, and every service with a private /tmp
+      # is ordered after it.
+      before = [
+        "sysinit.target"
+        "sysinit-reactivation.target"
+        "systemd-tmpfiles-setup.service"
+        "systemd-tmpfiles-resetup.service"
+        "shutdown.target"
+      ];
+      conflicts = [ "shutdown.target" ];
+      unitConfig.DefaultDependencies = false;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${lib.getExe storage} ${lib.escapeShellArgs normalUsers}";
+        TimeoutStartSec = "2min";
+      };
+    };
+
+    systemd.services.per-user-tmp-move-in = lib.mkIf onDataset {
+      description = "Move the old /var/tmp onto ${cfg.dataset}";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "per-user-tmp-storage.service"
+        "systemd-tmpfiles-setup.service"
+      ];
+      restartIfChanged = false;
+      serviceConfig = {
+        # Not oneshot: the boot must not wait for the copying.
+        Type = "exec";
+        ExecStart = "${lib.getExe moveIn} ${lib.escapeShellArgs normalUsers}";
+        RuntimeDirectory = "per-user-tmp-move-in";
+        RuntimeDirectoryMode = "0700";
+        PrivateMounts = true;
+        Nice = 19;
+        IOSchedulingClass = "idle";
+      };
+    };
 
     systemd.services.per-user-tmp-sweep = {
       description = "Move users' leftovers in shared /tmp and /var/tmp into their instances";

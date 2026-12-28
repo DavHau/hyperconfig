@@ -9,7 +9,9 @@
 {
   # /tmp on disk (zroot/root/nobackup/tmp, ./disko.nix), emptied at boot,
   # and a private /tmp and /var/tmp per user: users with ssh access must
-  # not see each other's temp files.
+  # not see each other's temp files. /var/tmp: zroot/root/nobackup/var-tmp,
+  # made and mounted by the module. No limit per user there
+  # (hyper.perUserTmp.quota) until Dave decides.
   hyper.zfsEphemeralTmp.dataset = "zroot/root/nobackup/tmp";
   hyper.perUserTmp.enable = true;
 
