@@ -20,6 +20,7 @@ pkgs.writeShellApplication {
   name = "auto-deploy";
   runtimeInputs = [
     pkgs.coreutils
+    pkgs.findutils
     pkgs.git
     pkgs.gnugrep
     pkgs.gnused
@@ -51,6 +52,7 @@ pkgs.writeShellApplication {
         "@hostSuffix@"
         "@holder@"
         "@clan@"
+        "@common@"
       ]
       [
         lock
@@ -67,6 +69,8 @@ pkgs.writeShellApplication {
         hostSuffix
         holder
         clan
+        # shared with deploy-parallel.sh
+        "${./common.sh}"
       ]
       (builtins.readFile ./auto-deploy.sh);
 }

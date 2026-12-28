@@ -326,9 +326,9 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/inputs-bump.nix — The weekly bump of every other flake input and followable pin of hyperconfig, run by the infra-space agent (./inputs-bu… <- m/infra-space/hermes.nix
 - modules/nixos/infra-space/job-doctor.nix — job-doctor: notices automatically that a scheduled job failed and has the infra agent fix it, without Dave (2026-12-11:… <- m/infra-space/agent-job.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/members.nix — The machines that run an infra-space container (./default.nix), and the port on the machine's yggdrasil address that re… <- m/infra-space/default.nix, m/infra-space/public-members.nix
-- modules/nixos/infra-space/nix-slots-test.nix — ./nix-slots.nix with a stub nix and 3 slots, no VM: <- flake.nix
+- modules/nixos/infra-space/nix-slots-test.nix — ./nix-slots.nix with a stub nix and 3 places, no VM: <- flake.nix
 - modules/nixos/infra-space/nix-slots.nix — The `nix` on infra-space's PATH: <- m/infra-space/guest.nix, m/infra-space/nix-slots-test.nix
-- modules/nixos/infra-space/nix-slots.sh — nix with a som-wide limit on heavy runs (../nix-slots.nix): <- m/infra-space/nix-slots.nix
+- modules/nixos/infra-space/nix-slots.sh — `nix` and `nix-slot` of infra-space (../nix-slots.nix sets $cmd to the name): <- m/infra-space/nix-slots.nix
 - modules/nixos/infra-space/nixpkgs-bump.nix — The nightly nixpkgs-unstable bump, run by the infra-space agent itself (./nixpkgs-bump/SKILL.md says what it does: <- m/infra-space/agent-job.nix, m/infra-space/auto-deploy.nix, m/infra-space/decisions.nix, m/infra-space/hermes.nix, m/infra-space/inputs-bump.nix, m/infra-space/security-jobs.nix
 - modules/nixos/infra-space/patch-watch.nix — patch-watch: a half-hourly check, without an LLM, whether any host we operate runs a kernel with a known exploit or lag… <- m/infra-space/agent-job.nix, m/infra-space/hermes.nix, m/infra-space/security-jobs.nix, m/infra-space/test.nix
 - modules/nixos/infra-space/public-members.nix — Every member of ./members.nix with its mesh address and its container's pinned host key, from the members' public clan… <- m/infra-space/default.nix, m/spaces/public.nix
@@ -340,11 +340,13 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/infra-space/test.nix — ./default.nix on two members and ./fleet-access.nix on a third machine: <- flake.nix, m/infra-space/guest.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/voice-api.nix — The infra agent's OpenAI-compatible api_server, for som's voice-gateway only (../voice-gateway: <- m/voice-gateway/default.nix
 - modules/nixos/infra-space/auto-deploy/SKILL.md — The nightly deploy of the fleet - every machine runs main@origin by morning; servers get a clean reboot when kernel, ini <- m/infra-space/auto-deploy.nix, m/infra-space/hermes.nix
-- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- modules/clan/oidc/test.nix, m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/spaces/agave-fleet-sync-test.nix
+- modules/nixos/infra-space/auto-deploy/auto-deploy.sh — auto-deploy: the nightly deploy's mechanics (../auto-deploy.nix); the agent decides, this script does the steps the sam… <- modules/clan/oidc/test.nix, m/infra-space/auto-deploy.nix, m/infra-space/auto-deploy/collect-test.nix, m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/test.nix, m/infra-space/auto-deploy/wait-test.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/infra-space/auto-deploy/collect-test.nix — auto-deploy.sh's detached som deploy, with ssh stubbed: <- flake.nix
+- modules/nixos/infra-space/auto-deploy/common.sh — shellcheck shell=bash What both deploy tools do the same way: <- m/infra-space/auto-deploy/package.nix, m/infra-space/auto-deploy/wait-test.nix, m/spaces/agave-fleet-sync-test.nix
 - modules/nixos/infra-space/auto-deploy/machines.nix — The fleet's deployable machines (the installer is never deployed), for both deployers' auto-deploy (./package.nix). <- m/infra-space/auto-deploy.nix, m/infra-space/patch-watch.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/package.nix — The `auto-deploy` tool (./auto-deploy.sh) for one deployer. <- m/infra-space/auto-deploy.nix, m/spaces/agave-fleet-deploy.nix
 - modules/nixos/infra-space/auto-deploy/test.nix — auto-deploy.sh's reboot guard (can_auto_unlock) with ssh and nix stubbed: <- flake.nix
+- modules/nixos/infra-space/auto-deploy/wait-test.nix — A deploy's waits and its sources (./common.sh, ./auto-deploy.sh), no VM: <- flake.nix
 - modules/nixos/infra-space/decisions/SKILL.md — Walk Dave through the open decisions of the fleet's registry one at a time (urgent first), record his short answers and  <- m/infra-space/decisions.nix, m/infra-space/hermes.nix
 - modules/nixos/infra-space/decisions/decision.py — - <- m/infra-space/decisions.nix, m/infra-space/job-doctor.nix
 - modules/nixos/infra-space/decisions/test_decision.py — - <- m/infra-space/decisions.nix

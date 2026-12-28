@@ -16,8 +16,8 @@
 
   `auto-deploy` (./auto-deploy/auto-deploy.sh) does the mechanics the
   same way each time (plan, apply switch|reboot, the reboot wait, health
-  diff, selfheal confirm) and holds the fleet deploy lock ${lock} for
-  each apply. The same lock is taken by the interactive sessions'
+  diff, selfheal confirm); each apply builds and copies first, then holds
+  the fleet deploy lock ${lock}. The same lock is taken by the interactive sessions'
   deploy-parallel.sh (the fleet-change-delegation skill), which the
   security nights deploy through too: two deploys from different trees roll each other back.
 

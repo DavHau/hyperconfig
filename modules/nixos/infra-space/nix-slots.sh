@@ -1,26 +1,307 @@
-# nix with a som-wide limit on heavy runs (../nix-slots.nix): `nix eval`,
-# `nix build`, `nix flake check|show` first take one of the slot files in
-# @slotDir@ (this script holds its flock until nix exits, however it
-# exits; nix's own children never hold it), so at most
-# that many run at once; every other command (copy, path-info, store,
+# `nix` and `nix-slot` of infra-space (../nix-slots.nix sets $cmd to the
+# name): a som-wide limit on heavy nix runs (`nix eval`, `nix build`, `nix
+# flake check|show`). Every other nix command (copy, path-info, store,
 # flake update/lock/prefetch, ...) runs at once, and so do the legacy
 # nix-build/nix-instantiate (nix's own links to the real nix).
 #
-# Nested calls never wait: a heavy run exports NIX_SLOT_HELD, and any nix
-# started below it passes through (builders never see it: nix clears
-# their environment). clan's own nix calls are sequential, each takes a
-# slot. Missing slot files (not set up): runs without a slot, warns.
+#   nix-slot [--max 90m] [--name TEXT] -- CMD...
+#       CMD with ONE place for all the heavy runs in it: it waits in line
+#       once, like everybody else, then its heavy runs go one at a time.
+#       After --max (default and most: @maxAgent@ s) the place goes to the next
+#       in line; CMD goes on, and each further heavy run waits in line for
+#       itself (only the run in progress is finished first).
+#   nix-slot --deploy ...   the same in the deploys' line (deploy tools only)
+#   nix-slot --list         who runs and who waits
 #
-# Order: waiting runs are served first come, first served (numbered tickets
-# in @slotDir@/queue).
-# Deploys (NIX_SLOT_DEPLOY=1, set by auto-deploy and deploy-parallel.sh,
-# inherited by the clan they call) never wait behind the agents' builds:
-# the last slot is theirs alone, and they may take a free common one too.
-# The total stays the same, so the memory all heavy runs can use does not
-# grow; the agents have one slot less. NIX_SLOT_STATUS=<file> gets a line
-# when a run starts to wait and when it goes on.
+# There is no slot file to take and no lock. A place is a ticket in
+# @slotDir@/agents or @slotDir@/deploys, a file named by its time and its
+# owner's pid and start time: w.<id> while it waits, r.<id> while it runs.
+# The first in line renames its ticket to r. when few enough others run. A
+# ticket counts while its owner lives, whatever anybody else does to the
+# file with a flock; a dead one is removed by the next who looks. (So all
+# who share the directory must see each other's processes: one container.)
+# p.<id>/ beside a nix-slot's ticket is the line of the runs inside it.
+#
+# Deploys (nix-slot --deploy, or NIX_SLOT_DEPLOY=1 for a single run;
+# auto-deploy, deploy-parallel.sh and a clan run that holds the secrets
+# store's lock) have their own line and never look at the agents': they
+# wait only while @maxDeploys@ other deploys have a place. The agents get what is
+# left of @slots@ places, at least one, always one less than all. A single
+# deploy run gets one place more: its caller may hold the deploy lock those
+# with a place wait for. So there can be more than @slots@ runs while deploys
+# are busy: at most the @maxDeploys@ + 1 of the deploys beside the agents' one, or
+# beside the agents' @slots@ - 1 until those that were there first end.
+#
+# What this does not hold against (all agents are the same user): a script
+# that sets NIX_SLOT_HELD, calls the real nix by its store path or claims
+# to be a deploy gets past the limit; one that means harm can delete
+# tickets or kill. Only claiming to be a deploy can make a deploy wait.
+#
+# Nested calls never wait: a heavy run exports NIX_SLOT_HELD, and any nix
+# started below it passes through (builders never see it: nix clears their
+# environment). NIX_PLACE names the place of the nix-slot around a run.
+# NIX_SLOT_STATUS=<file> gets a line when a run starts to wait, one with
+# the holders when it still waits after NIX_SLOT_TELL seconds (180, then
+# every 10 min), and one when it goes on.
 real=@nix@/bin/nix
 dir=@slotDir@
+
+# started PID: sets $since to its start time and $state (T: stopped); 1: no
+# such process (any more)
+started() {
+  local stat f
+  since=
+  { read -r stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+  # after "pid (name) ": state is the 1st, starttime the 20th field
+  read -r -a f <<<"${stat##*) }"
+  state=${f[0]}
+  case $state in Z | X) return 1 ;; esac
+  since=${f[19]}
+}
+# owned TICKET: it is there and its owner lives
+owned() {
+  local pid start since
+  [ -e "$1" ] || return 1
+  IFS=. read -r _ _ pid start <<<"${1##*/}"
+  [ -n "$start" ] && started "$pid" && [ "$since" = "$start" ]
+}
+# place_line TICKET: the line of the runs inside that nix-slot
+place_line() { echo "${1%/*}/p.${1##*/?.}"; }
+# alive TICKET: it counts (a dead one is removed). A killed nix-slot's place
+# is still taken while a heavy run of it goes on.
+alive() {
+  local t inner pid start since
+  # looked for once, before its owner: a ticket is renamed while it lives,
+  # and one that is only missing for a moment must not pass for a dead one
+  [ -e "$1" ] || return 1
+  IFS=. read -r _ _ pid start <<<"${1##*/}"
+  if [ -n "$start" ] && started "$pid" && [ "$since" = "$start" ]; then return 0; fi
+  inner=$(place_line "$1")
+  for t in "$inner"/r.*; do
+    ! owned "$t" || return 0
+  done
+  rm -rf "$1" "$inner" 2>/dev/null
+  return 1
+}
+# running LINE: how many places of LINE are taken, this run's own aside
+running() {
+  local t n=0
+  for t in "$dir/$1"/r.*; do
+    if [ "$t" != "$ticket" ] && alive "$t"; then n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+fits() { # LINE
+  local d
+  case $1 in
+    */p.*) [ "$(running "$1")" = 0 ] ;;
+    deploys) [ "$(running deploys)" -lt $((@maxDeploys@ + single)) ] ;;
+    *)
+      d=$(running deploys)
+      [ "$d" -ge 1 ] || d=1
+      d=$((@slots@ - d))
+      [ "$d" -ge 1 ] || d=1
+      [ "$(running agents)" -lt "$d" ]
+      ;;
+  esac
+}
+first() { # LINE: nobody before us waits (a stopped process doesn't count)
+  local t state
+  # a single deploy run passes the deploys that wait without the lock
+  [ "$1$single" != deploys1 ] || return 0
+  for t in "$dir/$1"/w.*; do
+    [ "$t" != "$ticket" ] || return 0
+    if alive "$t" && [ "$state" != T ]; then return 1; fi
+  done
+  return 0
+}
+holders() { # LINE: "pid 12 since 07:01: nix eval ...; ..."
+  local t text all=''
+  for t in "$dir/$1"/r.*; do
+    if [ "$t" != "$ticket" ] && alive "$t" && read -r text <"$t"; then all="$all${all:+; }$text"; fi
+  done 2>/dev/null
+  echo "${all:-nobody any more}"
+}
+tell() {
+  echo "$1" >&2
+  [ -z "${NIX_SLOT_STATUS:-}" ] || { echo "$1" >>"$NIX_SLOT_STATUS"; } 2>/dev/null || :
+}
+# over LINE: LINE is a nix-slot's, and that has given its place back
+over() { case $1 in */p.*) [ -e "$dir/$1/over" ] || [ ! -d "$dir/$1" ] ;; *) return 1 ;; esac; }
+# take LINE WHAT: waits for a place; then $ticket is it. 1: no such line
+# here, or it is over.
+take() {
+  local line=$1 id since told=0 start=$SECONDS next=${NIX_SLOT_TELL:-180}
+  started $$
+  id=$(date +%s%N).$$.$since
+  ticket=$dir/$line/w.$id
+  { printf 'pid %s since %(%H:%M)T: %s\n' "$$" -1 "$(printf %s "$2" | tr '\n' ' ' | cut -c1-160)" >"$ticket"; } 2>/dev/null || { ticket=''; return 1; }
+  # shellcheck disable=SC2064 # this line's values
+  trap "tell 'stopped (SIGTERM) while waiting for an eval slot'; rm -f '$dir/$line/'[wr].'$id'; exit 143" TERM
+  while ! over "$line"; do
+    if first "$line" && fits "$line"; then
+      # Taken, then counted again: of two that got here at once, at least
+      # one sees the other and steps back.
+      mv "$ticket" "$dir/$line/r.$id" 2>/dev/null
+      ticket=$dir/$line/r.$id
+      if over "$line"; then break; fi
+      if fits "$line"; then
+        trap - TERM
+        [ "$told" = 0 ] || tell "got an eval slot $(date +%T)"
+        return 0
+      fi
+      mv "$ticket" "$dir/$line/w.$id" 2>/dev/null
+      ticket=$dir/$line/w.$id
+      # not again at the same moment as the other one
+      sleep "0.$((RANDOM % 9))"
+    fi
+    case $told$line in
+      # behind the other runs of its own sequence: only a long wait counts
+      0*/p.*) told=1 ;;
+      0*)
+        told=1
+        tell "waiting for an eval slot $(date +%T) (nix-slot --list shows the line)"
+        ;;
+      *)
+        if [ $((SECONDS - start)) -ge "$next" ]; then
+          next=$((SECONDS - start + 600))
+          tell "still waiting for an eval slot $(date +%T), $(((SECONDS - start) / 60)) min by now; held by: $(holders "$line")"
+        fi
+        ;;
+    esac
+    sleep 0.2
+  done
+  trap - TERM
+  rm -f "$ticket"
+  ticket=
+  return 1
+}
+# This shell waits for nix, and the place is its own: whatever nix leaves
+# behind (ssh ControlMaster, daemonized helpers) keeps nothing. A SIGTERM to
+# this wrapper ends nix; if this is killed, nix ends too (parent-death
+# signal). nix killed by the OOM killer is said here: a unit in which that
+# happens is stopped as a whole, and its log would just end.
+heavy_run() {
+  local child='' rc got start=$SECONDS stopped=0 dead=0
+  # before the start, so that none of these leaves nix running uncounted
+  trap 'stopped=1; [ -z "$child" ] || if started "$child"; then kill -TERM "$child" 2>/dev/null; else dead=1; fi' TERM INT HUP
+  (
+    # nix alone is first in line for the OOM killer (machines/som/
+    # memory-priorities.nix, T3), not the wrappers that wait or watch: they
+    # hold no memory to win back. Raising needs no privilege; never lowers
+    # a higher one.
+    if read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt @oomAdj@ ]; then
+      echo @oomAdj@ >/proc/self/oom_score_adj 2>/dev/null || :
+    fi
+    trap - TERM INT HUP
+    # a background job ignores Ctrl-C; nix doesn't
+    NIX_SLOT_HELD=${ticket:-1} exec env --default-signal=INT,QUIT setpriv --pdeathsig TERM "$real" "$@"
+  ) <&0 &
+  child=$!
+  [ "$stopped" = 0 ] || kill -TERM "$child" 2>/dev/null
+  while :; do
+    # (bash's own "Killed" line would show this source)
+    wait "$child" 2>/dev/null
+    rc=$?
+    kill -0 "$child" 2>/dev/null || break
+  done
+  if [ "$stopped" = 1 ]; then
+    # that wait may have ended with our signal, not with nix
+    wait "$child" 2>/dev/null
+    got=$?
+    [ "$got" = 127 ] || rc=$got
+    # nix was dead before our signal, and bash lost its status (it can when
+    # both come at once, as they do when the OOM killer ends a unit)
+    [ "$got$dead" != 1271 ] || rc=137
+  fi
+  if [ "$rc" = 137 ]; then
+    tell "nix: KILLED (signal 9) $(date +%T) after $((SECONDS - start)) s, or its status was lost while this was stopped; most likely out of memory (journalctl -k on the host): nix $(printf %s "$*" | tr '\n' ' ' | cut -c1-160)"
+  fi
+  [ -z "$ticket" ] || rm -f "$ticket"
+  exit "$rc"
+}
+
+ticket=
+state=
+single=0
+
+if [ "$cmd" = nix-slot ]; then
+  line=agents max=@maxAgent@ name='' want=''
+  usage() {
+    echo "usage: nix-slot [--deploy] [--max <n>[s|m|h]] [--name TEXT] -- CMD... | nix-slot --list" >&2
+    exit 2
+  }
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --deploy) line=deploys max=@maxDeploy@ ;;
+      --max) want=${2:-x}; shift ;;
+      --name) name=${2:-}; shift ;;
+      --list)
+        for l in deploys agents; do
+          for t in "$dir/$l"/[rw].*; do
+            alive "$t" || continue
+            { read -r text <"$t"; } 2>/dev/null || continue
+            case ${t##*/} in r.*) s=runs ;; *) s=waits ;; esac
+            echo "$l $s $text"
+          done
+        done
+        exit 0
+        ;;
+      --) shift; break ;;
+      -*) usage ;;
+      *) break ;;
+    esac
+    shift || usage
+  done
+  [ $# -gt 0 ] || usage
+  if [ -n "$want" ]; then
+    [[ $want =~ ^([0-9]{1,6})([smh]?)$ ]] || usage
+    s=$((10#${BASH_REMATCH[1]}))
+    case ${BASH_REMATCH[2]} in m) s=$((s * 60)) ;; h) s=$((s * 3600)) ;; esac
+    if [ "$s" -gt "$max" ]; then echo "nix-slot: --max is at most $max s here" >&2; else max=$s; fi
+  fi
+  # in a place already: that one. A deploy never settles for an agent's.
+  if [ "$line" = agents ] && [ -n "${NIX_SLOT_HELD:-}" ]; then exec "$@"; fi
+  case ${NIX_PLACE:-} in
+    "$dir/$line"/r.* | "$dir"/deploys/r.*) if owned "$NIX_PLACE"; then exec "$@"; fi ;;
+  esac
+  unset NIX_SLOT_HELD NIX_PLACE
+  [ "$line" = agents ] || export NIX_SLOT_DEPLOY=1
+  if ! take "$line" "${name:-$*} (at most $((max / 60)) min)"; then
+    echo "nix-slot: no lines in $dir, running without a place" >&2
+    exec "$@"
+  fi
+  inner=$(place_line "$ticket")
+  mkdir -p "$inner"
+  # The time limit: runs that still wait inside go to the big line at once,
+  # the place goes back when the one in progress has ended.
+  (
+    end=$((SECONDS + max))
+    while owned "$ticket"; do
+      if [ "$SECONDS" -ge "$end" ]; then
+        if [ ! -e "$inner/over" ]; then
+          : >"$inner/over"
+          echo "nix-slot: its $max s are over: the place goes to the next; further nix runs wait in line one by one" >&2
+        fi
+        busy=0
+        for t in "$inner"/r.*; do ! owned "$t" || busy=1; done
+        [ "$busy" = 1 ] || { rm -rf "$ticket" "$inner"; exit; }
+      fi
+      sleep 1 2>/dev/null
+    done
+  ) </dev/null >/dev/null &
+  limit=$!
+  NIX_PLACE=$ticket setpriv --pdeathsig TERM "$@"
+  rc=$?
+  [[ $(jobs -pr) != *"$limit"* ]] || kill "$limit" 2>/dev/null
+  # a run it left behind in the background still counts (alive)
+  owner=$ticket
+  for t in "$inner"/r.*; do
+    if owned "$t"; then owner=; fi
+  done
+  [ -z "$owner" ] || rm -rf "$ticket" "$inner"
+  exit "$rc"
+fi
 
 heavy=0
 if [ -z "${NIX_SLOT_HELD:-}" ]; then
@@ -44,84 +325,21 @@ if [ -z "${NIX_SLOT_HELD:-}" ]; then
     "eval "* | "build "* | "flake check" | "flake show") heavy=1 ;;
   esac
 fi
+[ "$heavy" = 1 ] || exec "$real" "$@"
 
-if [ "$heavy" = 1 ]; then
-  # First in line for the OOM killer (machines/som/memory-priorities.nix,
-  # T3): raising needs no privilege, and the agents' gateways in this
-  # container stay at their own value. Never lowers a higher one.
-  if read -r adj </proc/self/oom_score_adj 2>/dev/null && [ "$adj" -lt 700 ]; then
-    echo 700 >/proc/self/oom_score_adj 2>/dev/null || :
-  fi
-  slots=("$dir"/slot-*)
-  if [ ! -e "${slots[0]}" ]; then
-    echo "nix: no eval slots in $dir, running without one" >&2
-  else
-    # The last slot is the deploys' (header); they look there first.
-    queue=$dir/queue
-    n=${#slots[@]}
-    if [ -n "${NIX_SLOT_DEPLOY:-}" ]; then
-      queue=$dir/queue-deploy
-      slots=("${slots[n - 1]}" "${slots[@]:0:n-1}")
-    elif [ "$n" -gt 1 ]; then
-      slots=("${slots[@]:0:n-1}")
+# Inside a nix-slot: in its place, one heavy run at a time. What claims to
+# be a deploy inside an agent's (clan with the secrets store's lock) goes to
+# the deploys' line: never behind that agent's build.
+case ${NIX_SLOT_DEPLOY:+deploy}:${NIX_PLACE:-} in
+  *: | "deploy:$dir/agents"/*) ;;
+  *)
+    if owned "$NIX_PLACE"; then
+      inner=$(place_line "$NIX_PLACE")
+      ! take "${inner#"$dir/"}" "nix $*" || heavy_run "$@"
     fi
-    said=0
-    waiting() {
-      [ "$said" = 0 ] || return 0
-      said=1
-      echo "waiting for an eval slot (${#slots[@]} in $dir for this run, all busy)" >&2
-      [ -z "${NIX_SLOT_STATUS:-}" ] || echo "waiting for an eval slot $(date +%T)" >>"$NIX_SLOT_STATUS"
-    }
-    # In line: a ticket is a file named by its time and held with a flock.
-    # Only the holder of the oldest held ticket looks for a free slot. A
-    # killed waiter's ticket is no longer held, so nobody waits for it.
-    ticket=
-    q=
-    if [ -w "$queue" ] && new=$(mktemp "$queue/.new.XXXXXX" 2>/dev/null); then
-      exec {q}<"$new"
-      flock "$q"
-      chmod 0444 "$new"
-      # named only once it is held: an unheld ticket counts as left behind
-      ticket=$queue/$(date +%s%N).$$
-      mv "$new" "$ticket"
-    fi
-    my_turn() {
-      [ -n "$ticket" ] || return 0
-      local t o
-      for t in "$queue"/[0-9]*; do
-        [ "$t" != "$ticket" ] || return 0
-        { exec {o}<"$t"; } 2>/dev/null || continue
-        if flock -n -s "$o"; then
-          exec {o}<&-
-          rm -f "$t" 2>/dev/null
-        else
-          exec {o}<&-
-          return 1
-        fi
-      done
-      return 0
-    }
-    while :; do
-      if my_turn; then look=("${slots[@]}"); else look=(); fi
-      for s in "${look[@]}"; do
-        [ -r "$s" ] || continue
-        exec {held}<"$s"
-        if flock -n "$held"; then
-          [ -z "$q" ] || { rm -f "$ticket"; exec {q}<&-; }
-          [ "$said" = 0 ] || [ -z "${NIX_SLOT_STATUS:-}" ] || echo "got an eval slot $(date +%T)" >>"$NIX_SLOT_STATUS"
-          # This shell holds the slot and waits for nix; nix and whatever
-          # it leaves behind (ssh ControlMaster, daemonized helpers) never
-          # get the lock's descriptor, so the slot is free the moment nix
-          # exits. nix runs with a parent-death SIGTERM: a SIGTERM to this
-          # wrapper ends nix, as with the plain exec'd nix before.
-          NIX_SLOT_HELD=$s setpriv --pdeathsig TERM "$real" "$@" {held}<&-
-          exit $?
-        fi
-        exec {held}<&-
-      done
-      waiting
-      if [ -n "$q" ]; then sleep 0.2 {q}<&-; else sleep 0.2; fi
-    done
-  fi
-fi
-exec "$real" "$@"
+    ;;
+esac
+line=agents
+if [ -n "${NIX_SLOT_DEPLOY:-}" ]; then line=deploys single=1; fi
+take "$line" "nix $*" || echo "nix: no eval slots in $dir, running without one" >&2
+heavy_run "$@"

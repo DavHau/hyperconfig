@@ -1,20 +1,34 @@
-# ./nix-slots.nix with a stub nix and 3 slots, no VM: 5 parallel `nix
-# eval` (each holds ~1 s) never run more than 2 at once (the third slot is
-# the deploys') and all finish, first come, first served; a deploy's run
-# (NIX_SLOT_DEPLOY=1) starts at once behind a line of waiting agents, a
-# second one waits (the total stays 3) and says so in NIX_SLOT_STATUS;
-# a killed waiter leaves the line;
-# one says it waits; `nix copy` passes while every slot is busy; a nested
-# nix under a held slot passes; global options before the subcommand
-# don't hide it; a heavy nix that leaves a background child behind frees
-# its slot at once (the child never holds the lock); nix's exit code
-# passes through; a SIGTERM to the wrapper ends nix and frees the slot;
-# heavy runs raise their oom_score_adj to 700; nix-store (a link to the
-# multi-call nix) runs the real nix under its own name.
+# ./nix-slots.nix with a stub nix and 3 places, no VM: 5 parallel `nix
+# eval` (each holds ~1 s) never run more than 2 at once (one place is left
+# for deploys) and all finish, first come, first served; a deploy's run
+# (NIX_SLOT_DEPLOY=1) starts at once behind a line of waiting agents, also
+# when a script holds every file it can find in the directory with a flock
+# of its own (2026-12-28: the deploys' slot file, for an hour); a killed
+# waiter leaves the line; one says it waits, and after a while who holds
+# the places; `nix copy` passes while every place is taken; a nested nix
+# under a held place passes; global options before the subcommand don't
+# hide it; a heavy nix that leaves a background child behind frees its place
+# at once; nix's exit code passes through; a SIGTERM to the wrapper ends nix
+# and frees the place; a running nix alone raises its oom_score_adj, and one
+# that is killed is reported as killed;
+# nix-store (a link to the multi-call nix) runs the real nix under its own
+# name. nix-slot: a sequence waits once and keeps one place, its runs one
+# at a time; past its limit others get their turn and it waits in line
+# again; killed, it frees the place; inside a deploy's, no nix call waits.
+#
+# Nothing here depends on how fast the builder is: a `long` run lasts until
+# `go NAME`, so what must not wait for it is given 60 s, and what must wait
+# can only fail by running.
 { pkgs }:
 let
-  # Records how many stub runs are live at its start, holds 1 s for
-  # heavy-looking calls.
+  # until_ CONDITION: 60 s for it; started CALL; go NAME...: ends long runs
+  helpers = [
+    (pkgs.writeShellScriptBin "until_" ''exec timeout 60 ${pkgs.runtimeShell} -c "until $1; do sleep 0.05; done"'')
+    (pkgs.writeShellScriptBin "started" ''exec until_ "grep -qx '$1' $CALLS"'')
+    (pkgs.writeShellScriptBin "go" ''for n in "$@"; do : > "/build/go/$n"; done'')
+  ];
+  # Records how many stub runs are live at its start; `hold` lasts 1 s,
+  # `long` until its go.
   stub = (pkgs.writeShellScriptBin "nix" ''
     # nix's multi-call links (nix-store -> nix): which name ran it
     [ "''${0##*/}" = nix ] || { echo "argv0 ''${0##*/}"; exit 0; }
@@ -24,10 +38,10 @@ let
     echo $$ > "$PIDS/$*"
     cat /proc/self/oom_score_adj > "$ADJ/$*"
     case "$*" in
-      *long*) sleep 4 ;;
+      *long*) until [ -e "/build/go/''${!#}" ]; do sleep 0.05; done ;;
       *hold*) sleep 1 ;;
       # like nix starting an ssh ControlMaster that outlives it
-      *spawn*) sleep 30 >/dev/null 2>&1 & ;;
+      *spawn*) sleep 600 >/dev/null 2>&1 & ;;
       *rc7*) rm "$RUN/$$"; exit 7 ;;
     esac
     rm "$RUN/$$"
@@ -38,6 +52,8 @@ let
     inherit pkgs;
     nix = stub;
     slotDir = "/build/slots";
+    maxAgent = 600;
+    oomAdj = 1000;
   };
 in
 pkgs.runCommand "nix-slots-test"
@@ -45,90 +61,87 @@ pkgs.runCommand "nix-slots-test"
     nativeBuildInputs = [
       nixSlots
       pkgs.util-linux
-    ];
+    ]
+    ++ helpers;
   }
   ''
     set -euo pipefail
-    mkdir -p /build/slots /build/run /build/pids /build/adj
+    mkdir -p /build/slots /build/run /build/pids /build/adj /build/go
     # nix-store runs the real nix as nix-store, not through the wrapper
     [ "$(nix-store -r x)" = "argv0 nix-store" ] || { echo "FAILED: nix-store ran as $(nix-store -r x)"; exit 1; }
     export RUN=/build/run LOG=/build/live CALLS=/build/calls PIDS=/build/pids ADJ=/build/adj
-    # no slot files yet: runs anyway
+    # no lines yet: runs anyway
     nix eval x 2>/build/noslot.err
     grep -q "running without one" /build/noslot.err
     : > $LOG
-    touch /build/slots/slot-{1,2,3}
-    mkdir /build/slots/queue /build/slots/queue-deploy
-    chmod 0444 /build/slots/slot-*
+    mkdir /build/slots/agents /build/slots/deploys
+    # nobody has a place or waits for one
+    soon() { until_ "[ -z \"\$(ls -A /build/slots/agents /build/slots/deploys | grep -v :)\" ]"; }
 
     pids=()
     for i in 1 2 3 4 5; do
-      nix eval hold-$i 2>/build/err-$i & pids+=($!)
+      nix eval long-h$i 2>/build/err-$i & pids+=($!)
     done
+    until_ '[ "$(wc -l < $LOG)" -ge 2 ] && [ "$(grep -l "waiting for an eval slot" /build/err-* | wc -l)" -ge 3 ]' || { echo "FAILED: not 2 that run and 3 that wait"; exit 1; }
+    go long-h{1..5}
     for p in "''${pids[@]}"; do wait "$p"; done
     max=$(sort -n $LOG | tail -1)
     echo "max concurrent: $max over $(wc -l < $LOG) runs"
     [ "$max" -le 2 ] || { echo "FAILED: $max at once"; exit 1; }
     [ "$(wc -l < $LOG)" = 5 ] || { echo "FAILED: not all 5 ran"; exit 1; }
-    grep -lq "waiting for an eval slot" /build/err-* || { echo "FAILED: nobody waited"; exit 1; }
     echo "ok: 5 evals, at most 2 at once"
 
     # agents hold their slots and more wait in line; a deploy starts at once
     : > $LOG; : > $CALLS
     export NIX_SLOT_STATUS=
-    started() { timeout 20 bash -c 'until grep -qx "$1" "$CALLS"; do sleep 0.05; done' _ "$1"; }
     for i in 1 2; do nix build long-a$i & done
     started "build long-a1"; started "build long-a2"
     for i in 1 2 3 4; do
       nix eval hold-w$i 2>/build/line-$i &
       waiter[$i]=$!
-      timeout 20 bash -c "until grep -q waiting /build/line-$i; do sleep 0.05; done"
-      sleep 0.1
+      until_ "grep -q waiting /build/line-$i"
     done
-    t=$(date +%s%N)
     NIX_SLOT_DEPLOY=1 nix eval hold-deploy1 & d1=$!
-    started "eval hold-deploy1"
-    ms=$(( ($(date +%s%N) - t) / 1000000 ))
-    [ "$ms" -lt 1500 ] || { echo "FAILED: a deploy waited $ms ms behind agents' runs"; exit 1; }
-    # a second deploy: no fourth run at once, it waits and says so
-    NIX_SLOT_STATUS=/build/status NIX_SLOT_DEPLOY=1 nix eval deploy2 2>/build/deploy2.err & d2=$!
-    timeout 20 bash -c 'until grep -q "^waiting for an eval slot" /build/status 2>/dev/null; do sleep 0.05; done'
+    started "eval hold-deploy1" || { echo "FAILED: a deploy waits behind agents' runs"; exit 1; }
     # a waiter that is killed must not block the ones behind it
     kill -TERM "''${waiter[2]}"
-    wait "$d1" "$d2"
-    grep -q "^got an eval slot" /build/status || { echo "FAILED: the end of the wait is not in the status file"; exit 1; }
+    wait "$d1"
+    # one place for the line: they start one after the other
+    go long-a1
     wait "''${waiter[1]}" "''${waiter[3]}" "''${waiter[4]}"
+    go long-a2
     wait
     [ "$(sort -n $LOG | tail -1)" -le 3 ] || { echo "FAILED: more than 3 runs at once"; exit 1; }
     got=$(grep -o 'hold-w[0-9]' $CALLS | tr '\n' ' ')
     [ "$got" = "hold-w1 hold-w3 hold-w4 " ] || { echo "FAILED: served in the order $got"; exit 1; }
-    [ -z "$(ls -A /build/slots/queue /build/slots/queue-deploy | grep -v :)" ] || { echo "FAILED: tickets left behind"; ls -A /build/slots/queue*; exit 1; }
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
     echo "ok: a deploy passes the line at once, the line keeps its order"
 
     # every slot busy: light commands and nested calls don't wait
     : > $LOG
     for i in 1 2; do nix --option a b build long-b$i & done
     NIX_SLOT_DEPLOY=1 nix --option a b build long-b3 &
-    timeout 30 bash -c 'until [ "$(ls /build/run | wc -l)" = 3 ]; do sleep 0.1; done'
-    timeout 0.8 nix copy --to x y
-    timeout 0.8 nix flake update
-    NIX_SLOT_HELD=/build/slots/slot-1 timeout 0.8 nix eval nested
+    until_ '[ "$(ls /build/run | wc -l)" = 3 ]'
+    timeout 60 nix copy --to x y
+    timeout 60 nix flake update
+    NIX_SLOT_HELD=1 timeout 60 nix eval nested
     # another heavy one (behind `--option a b`, `flake check`) does wait
-    if timeout 0.5 nix --option a b flake check 2>/dev/null; then
+    if timeout 2 nix --option a b flake check 2>/dev/null; then
       echo "FAILED: flake check ran with every slot busy"; exit 1
     fi
     # options with values before the subcommand don't hide it
-    if timeout 0.5 nix --system x -I a=b eval y 2>/dev/null; then
+    if timeout 2 nix --system x -I a=b eval y 2>/dev/null; then
       echo "FAILED: eval behind --system/-I ran with every slot busy"; exit 1
     fi
+    go long-b{1,2,3}
     wait
     echo "ok: copy, flake update and nested pass; flake check waits"
 
     # leftovers of nix keep no slot: 3 runs each leave a child behind,
     # then a 4th run still gets a slot at once
-    for i in 1 2 3; do timeout 5 nix eval spawn-$i; done
-    timeout 2 nix eval after-spawn || { echo "FAILED: a leftover child holds a slot"; exit 1; }
-    for i in 1 2 3; do flock -n /build/slots/slot-$i true || { echo "FAILED: slot-$i still held"; exit 1; }; done
+    for i in 1 2 3; do timeout 60 nix eval spawn-$i; done
+    timeout 60 nix eval after-spawn || { echo "FAILED: a leftover child holds a slot"; exit 1; }
+    soon || { echo "FAILED: a place is still taken"; exit 1; }
     echo "ok: leftover children hold no slot"
 
     # exit code passes through, light ones too
@@ -138,25 +151,224 @@ pkgs.runCommand "nix-slots-test"
     [ "$rc" = 7 ] || { echo "FAILED: light rc $rc, not 7"; exit 1; }
     echo "ok: exit codes pass through"
 
-    # heavy runs are first in line for the OOM killer, light ones untouched
-    # (at least 700: the wrapper never lowers a higher one, e.g. a builder's)
+    # a running heavy nix is first in line for the OOM killer (1000 here: a
+    # builder's own score may be 700 already); light ones, and the wrappers
+    # that wait for a place or for their nix, are not
     base=$(cat /proc/self/oom_score_adj)
-    [ "$(cat "/build/adj/eval after-spawn")" -ge 700 ] || { echo "FAILED: eval oom_score_adj $(cat "/build/adj/eval after-spawn")"; exit 1; }
-    [ "$base" -ge 700 ] || [ "$(cat "/build/adj/copy rc7")" = "$base" ] || { echo "FAILED: copy raised to $(cat "/build/adj/copy rc7")"; exit 1; }
-    echo "ok: heavy runs at oom_score_adj 700"
+    [ "$base" -lt 1000 ] || { echo "FAILED: this builder's oom_score_adj is $base, the test shows nothing"; exit 1; }
+    [ "$(cat "/build/adj/eval after-spawn")" = 1000 ] || { echo "FAILED: eval oom_score_adj $(cat "/build/adj/eval after-spawn")"; exit 1; }
+    [ "$(cat "/build/adj/copy rc7")" = "$base" ] || { echo "FAILED: copy raised to $(cat "/build/adj/copy rc7")"; exit 1; }
+    nix build long-o1 & r1=$!
+    nix build long-o2 & r2=$!
+    started "build long-o1"; started "build long-o2"
+    nix eval oomwait 2>/build/oomwait.err & w=$!
+    until_ "grep -q waiting /build/oomwait.err"
+    for p in $w $r1 $r2; do
+      [ "$(cat /proc/$p/oom_score_adj)" = "$base" ] || { echo "FAILED: a wrapper is first in line for the OOM killer"; exit 1; }
+    done
+    # stopped while it waits: its log says so
+    kill -TERM $w; rc=0; wait $w || rc=$?
+    [ "$rc" = 143 ] && grep -q "^stopped (SIGTERM) while waiting" /build/oomwait.err || { echo "FAILED: a stopped waiter says nothing (rc $rc)"; cat /build/oomwait.err; exit 1; }
+    go long-o1 long-o2
+    wait
+    # nix killed as the OOM killer does it, and its unit stopped with it
+    for also in no yes; do
+      nix build long-k$also 2>/build/killed.err & w=$!
+      started "build long-k$also"
+      kill -KILL "$(cat "/build/pids/build long-k$also")"
+      [ $also = no ] || kill -TERM $w
+      rc=0; wait $w || rc=$?
+      [ "$rc" = 137 ] && grep -q "^nix: KILLED (signal 9) .*long-k$also" /build/killed.err || { echo "FAILED: a killed nix looks like nothing (rc $rc)"; cat /build/killed.err; exit 1; }
+    done
+    rm -f /build/run/*
+    echo "ok: only a running nix is first for the OOM killer, a killed one says so"
 
     # SIGTERM to the wrapper (bash, waiting): nix ends, the slot is free
     nix eval long-term & w=$!
-    timeout 10 bash -c 'until [ -s "/build/pids/eval long-term" ]; do sleep 0.1; done'
+    until_ '[ -s "/build/pids/eval long-term" ]'
     n=$(cat "/build/pids/eval long-term")
     kill -TERM "$w"
-    timeout 2 bash -c "while kill -0 $n 2>/dev/null; do sleep 0.1; done" \
+    until_ "! kill -0 $n 2>/dev/null" \
       || { echo "FAILED: nix survived a SIGTERM to its wrapper"; exit 1; }
-    for i in 1 2 3; do
-      timeout 2 bash -c "until flock -n /build/slots/slot-$i true; do sleep 0.1; done" \
-        || { echo "FAILED: slot-$i held after SIGTERM"; exit 1; }
-    done
+    timeout 60 nix eval after-term || { echo "FAILED: the place is held after SIGTERM"; exit 1; }
     wait "$w" || :
+    [ "$(ls /build/run | wc -l)" = 1 ] || { echo "FAILED: live runs: $(ls /build/run | wc -l), not the killed stub's leftover"; exit 1; }
+    rm /build/run/*
     echo "ok: SIGTERM ends nix and frees the slot"
+
+    # a script holds whatever it can open in the directory, takes files of
+    # the old names and waits in the line's own style: a deploy starts at
+    # once all the same, and so does an agent
+    soon || { echo "FAILED: tickets left behind"; exit 1; }
+    : > $CALLS
+    touch /build/slots/slot-{1,2,3}
+    grab=()
+    for f in /build/slots /build/slots/* ; do flock "$f" sleep 600 & grab+=($!); done
+    sleep 0.3
+    NIX_SLOT_DEPLOY=1 timeout 60 nix eval under-grab || { echo "FAILED: a flock keeps a deploy waiting"; exit 1; }
+    timeout 60 nix eval under-grab2 || { echo "FAILED: a flock keeps an agent waiting"; exit 1; }
+    kill "''${grab[@]}"; wait "''${grab[@]}" 2>/dev/null || :
+    echo "ok: taking files directly changes nothing"
+
+    # a sequence: in line like the others (behind a2, before a4), then its
+    # three runs without another wait although others wait
+    : > $CALLS; : > $LOG
+    for i in 1 2; do nix build long-s$i & done
+    started "build long-s1"; started "build long-s2"
+    # waits TEXT: a ticket with it is in the agents' line
+    waits() { until_ "nix-slot --list | grep -q '^agents waits .*$1'"; }
+    nix eval hold-before & waits hold-before
+    nix-slot -- sh -c 'nix eval hold-seq1; nix eval seq2 & nix eval seq3; wait; exit 5' 2>/build/seq.err & seq=$!
+    waits hold-seq1 || { echo "FAILED: the sequence is not in the line"; nix-slot --list; exit 1; }
+    nix-slot --list > /build/list
+    grep -q "^agents runs .*long-s1" /build/list || { echo "FAILED: --list:"; nix-slot --list; exit 1; }
+    nix eval hold-after1 & a1=$!
+    waits hold-after1
+    # one place for the line
+    go long-s1
+    rc=0; wait "$seq" || rc=$?
+    [ "$rc" = 5 ] || { echo "FAILED: nix-slot rc $rc, not 5"; cat /build/seq.err; exit 1; }
+    [ "$(grep -c "^waiting for an eval slot" /build/seq.err)" = 1 ] || { echo "FAILED: the sequence did not wait exactly once:"; cat /build/seq.err; exit 1; }
+    wait $a1
+    go long-s2
+    wait
+    [ "$(sort -n $LOG | tail -1)" -le 2 ] || { echo "FAILED: $(sort -n $LOG | tail -1) at once beside a sequence"; exit 1; }
+    got=$(grep -oE 'before|seq[0-9]|after1' $CALLS | sed 's/seq[23]/seq/' | tr '\n' ' ')
+    [ "$got" = "before seq1 seq seq after1 " ] || { echo "FAILED: order with a sequence: $got"; exit 1; }
+    soon || { echo "FAILED: a sequence left its place behind"; ls -A /build/slots/*; exit 1; }
+    echo "ok: a sequence waits once, in line, and runs one at a time"
+
+    # past its limit: the next one gets the place, the sequence's further
+    # runs wait in line; a run in progress is not cut off
+    : > $CALLS
+    nix build long-l1 & started "build long-l1"
+    nix-slot --max 1 -- sh -c 'nix eval hold-l2; until_ "[ -e /build/go/l3 ]"; nix eval l3' 2>/build/limit.err & seq=$!
+    started "eval hold-l2"
+    timeout 40 nix eval next || { echo "FAILED: the place is kept past the limit"; cat /build/limit.err; exit 1; }
+    go l3 long-l1
+    wait "$seq" || { echo "FAILED: the sequence did not finish"; cat /build/limit.err; exit 1; }
+    grep -q "the place goes to the next" /build/limit.err || { echo "FAILED: nothing said about the limit"; exit 1; }
+    wait
+    nix-slot --max 9h -- true 2>&1 | grep -q "at most 600 s" || { echo "FAILED: any limit is taken"; exit 1; }
+    echo "ok: a sequence gives its place back at its limit"
+
+    # runs already queued inside it at the limit don't keep the place either
+    : > $CALLS
+    nix build long-m1 & started "build long-m1"
+    nix-slot --max 1 -- sh -c 'for i in 1 2 3 4 5 6; do nix eval long-q$i & done; wait' 2>/build/limit2.err & seq=$!
+    # one of the six goes on; the other five wait in the agents' line
+    until_ '[ "$(nix-slot --list | grep -c "^agents waits .*long-q")" = 5 ]' || { echo "FAILED: queued runs keep the place past the limit"; nix-slot --list; cat /build/limit2.err; exit 1; }
+    [ "$(grep -c "eval long-q" $CALLS)" = 1 ] || { echo "FAILED: more than one ran in the sequence"; exit 1; }
+    go long-m1 long-q{1..6}
+    wait "$seq"; wait
+    [ "$(grep -c "eval long-q" $CALLS)" = 6 ] || { echo "FAILED: runs lost at the limit"; exit 1; }
+    echo "ok: queued runs of a sequence go to the line at its limit"
+
+    # a killed sequence, also with -9, keeps no place
+    for sig in TERM KILL; do
+      nix-slot -- sh -c "echo up-$sig >> $CALLS; exec sleep 600" & seq=$!
+      nix build long-$sig & other=$!
+      started "up-$sig"; started "build long-$sig"
+      kill -$sig "$seq"
+      timeout 60 nix eval after-$sig || { echo "FAILED: a sequence killed with $sig keeps its place"; exit 1; }
+      go long-$sig
+      wait "$seq" "$other" || :
+    done
+    echo "ok: a killed sequence keeps no place"
+
+    # a deploy: one place for all its calls (NIX_SLOT_DEPLOY as the tools
+    # set it), whatever waits; a third deploy waits, says so, and later who
+    # holds the places
+    : > $CALLS
+    for i in 1 2 3; do nix build long-x$i 2>/dev/null & done
+    # whichever two of them
+    until_ '[ "$(grep -c "build long-x" $CALLS)" = 2 ]'
+    nix-slot --deploy --name "deploy one" -- sh -c 'nix eval hold-d1; nix eval hold-d2; nix eval long-d3' 2>/build/dep.err & d1=$!
+    started "eval hold-d1"
+    NIX_SLOT_DEPLOY=1 NIX_PLACE= nix-slot --deploy --name "deploy two" -- until_ "[ -e /build/go/d2 ]" & d2=$!
+    until_ "nix-slot --list | grep -q '^deploys runs .*deploy two'"
+    NIX_SLOT_TELL=1 NIX_SLOT_STATUS=/build/status nix-slot --deploy -- nix eval d4 & d3=$!
+    until_ 'grep -q "^still waiting .*held by: pid .*deploy one.*; pid .*deploy two" /build/status' || { echo "FAILED: the holders are not in the status file:"; cat /build/status; exit 1; }
+    started "eval long-d3" || { echo "FAILED: a deploy's later call waits"; exit 1; }
+    go long-d3 d2
+    wait "$d1" "$d2" "$d3"
+    [ ! -s /build/dep.err ] || { echo "FAILED: a call of a deploy waited:"; cat /build/dep.err; exit 1; }
+    grep -q "^waiting for an eval slot" /build/status && grep -q "^got an eval slot" /build/status || { echo "FAILED: the wait is not in the status file"; exit 1; }
+    go long-x{1,2,3}
+    wait
+    echo "ok: a deploy keeps one place, and a wait names who holds them"
+
+    # every file and directory of a running deploy's place flocked by a
+    # script: its next run starts at once
+    nix-slot --deploy -- sh -c 'nix eval dg1; echo first >> $CALLS; until_ "[ -e /build/go/dg ]"; nix eval dg2; echo second >> $CALLS' & d1=$!
+    started first
+    grab=()
+    for f in $(find /build/slots); do flock "$f" sleep 600 & grab+=($!); done
+    sleep 0.3
+    go dg
+    started second || { echo "FAILED: a flock stops a running deploy"; exit 1; }
+    wait "$d1"
+    kill "''${grab[@]}"; wait "''${grab[@]}" 2>/dev/null || :
+    # clan with the secrets store's lock inside an agent's sequence: not
+    # behind that sequence's build
+    nix-slot -- sh -c 'nix build long-c1 & started "build long-c1"; NIX_SLOT_DEPLOY=1 timeout 40 nix eval clan1 || echo late >> $CALLS; go long-c1; wait'
+    ! grep -qx late $CALLS || { echo "FAILED: clan waits behind its agent's build"; exit 1; }
+    # a status file that is gone (its directory removed) changes nothing
+    for i in 1 2; do nix build long-g$i & done
+    started "build long-g1"; started "build long-g2"
+    NIX_SLOT_STATUS=/build/none/status nix-slot -- sh -c '[ -n "$NIX_PLACE" ]' 2>/build/nostatus.err & w=$!
+    until_ "grep -q waiting /build/nostatus.err"
+    go long-g1 long-g2
+    wait $w || { echo "FAILED: no place without a status file"; exit 1; }
+    wait
+    soon || { echo "FAILED: tickets left behind"; ls -A /build/slots/*; exit 1; }
+    echo "ok: flocks, clan in a sequence, a lost status file"
+
+    # a ticket that is renamed back and forth (a run that steps back) under
+    # many lookers is never taken for a dead one
+    cat > flip.sh <<'EOF'
+    read -r s < /proc/$$/stat; s=''${s##*) }; set -- $s
+    id=1.$$.''${20}; d=/build/slots/agents
+    echo x > $d/w.$id
+    end=$((SECONDS + 5)); n=0
+    while [ $SECONDS -lt $end ]; do
+      mv $d/w.$id $d/r.$id && mv $d/r.$id $d/w.$id || { echo "lost after $n flips"; exit 1; }
+      n=$((n + 1))
+    done
+    rm $d/w.$id; echo "$n flips"
+    EOF
+    bash flip.sh > flip.out & flip=$!
+    for i in 1 2 3 4; do while kill -0 $flip 2>/dev/null; do nix-slot --list > /dev/null; done & done
+    wait $flip || { echo "FAILED: a living ticket was removed: $(cat flip.out)"; exit 1; }
+    wait
+    echo "ok: a living ticket stays ($(cat flip.out))"
+
+    # the same, forced: missing at the first look, back at the next
+    sed '/^if \[ "$cmd" = nix-slot/,$d' "$(readlink -f "$(command -v nix-slot)")" > funcs
+    grep -q '^owned()' funcs || { echo "FAILED: no functions cut out"; exit 1; }
+    cat > forced.sh <<'EOF'
+    . "$PWD/funcs"
+    started $$
+    w=$dir/agents/w.1.$$.$since r=$dir/agents/r.1.$$.$since
+    echo x > "$r"
+    eval "$(declare -f owned | sed '1s/owned/owned0/')"
+    owned() { owned0 "$1"; local rc=$?; [ ! -e "$r" ] || mv "$r" "$w"; return $rc; }
+    alive "$w"
+    [ -e "$w" ] || [ -e "$r" ] || exit 1
+    rm -f "$w" "$r"
+    EOF
+    bash forced.sh || { echo "FAILED: a living ticket was removed between two looks"; exit 1; }
+
+    # a stopped waiter holds nobody up, and goes on when it is woken
+    for i in 1 2; do nix build long-t$i & done
+    started "build long-t1"; started "build long-t2"
+    nix eval stopped 2>/build/stopped.err & w=$!
+    until_ "grep -q waiting /build/stopped.err"
+    kill -STOP $w
+    go long-t1 long-t2
+    timeout 60 nix eval past-stopped || { echo "FAILED: a stopped waiter blocks the line"; exit 1; }
+    kill -CONT $w; wait $w || { echo "FAILED: the woken waiter did not run"; exit 1; }
+    wait
+    echo "ok: a stopped waiter holds nobody up"
     touch $out
   ''

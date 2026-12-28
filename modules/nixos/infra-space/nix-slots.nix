@@ -1,29 +1,65 @@
 # The `nix` on infra-space's PATH: at most `slots` heavy runs (eval,
-# build, flake check/show) at once, the rest wait in order; the last slot
-# is for deploys only (./nix-slots.sh). Why:
+# build, flake check/show) at once, the rest wait in order, and deploys
+# never wait for the agents' runs; and `nix-slot`, which runs a sequence of
+# commands in one place of that line (./nix-slots.sh). Why:
 # eight parallel `nix eval` of som's toplevel (6-12 GiB each) from the
 # infra agent's subagents thrashed som on 2026-12-06. Every other nix
-# command passes straight through. Used by ./guest.nix (PATH, slot files,
-# the `clan` wrapper), ./nixpkgs-bump.nix (nixpkgs-bump-nix) and
-# ./nix-slots-test.nix.
+# command passes straight through. Used by ./guest.nix (PATH, the lines'
+# directories, the `clan` wrapper), ./nixpkgs-bump.nix (nixpkgs-bump-nix)
+# and ./nix-slots-test.nix.
 {
   pkgs,
   nix,
-  slotDir ? "/run/nix-slots",
+  # not /run/nix-slots: any script could flock the slot files there, the
+  # deploys' included, and one did for an hour (2026-12-28)
+  slotDir ? "/run/nix-places",
+  slots ? 3,
+  maxDeploys ? 2,
+  # seconds a nix-slot keeps its place at most
+  maxAgent ? 2 * 3600,
+  maxDeploy ? 8 * 3600,
+  # oom_score_adj of a running heavy nix
+  oomAdj ? 700,
 }:
 let
-  script = pkgs.writeShellApplication {
-    name = "nix";
-    runtimeInputs = [
-      pkgs.util-linux # flock
-      pkgs.coreutils # sleep
-    ];
-    # a failed flock is a busy slot, not an error
-    bashOptions = [ ];
-    text =
-      builtins.replaceStrings [ "@nix@" "@slotDir@" ] [ "${nix}" slotDir ]
-        (builtins.readFile ./nix-slots.sh);
-  };
+  script =
+    name:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        pkgs.util-linux # setpriv
+        pkgs.coreutils
+      ];
+      # a place that is taken is no error
+      bashOptions = [ ];
+      text =
+        "cmd=${name}\n"
+        +
+          builtins.replaceStrings
+            [
+              "@nix@"
+              "@slotDir@"
+              "@slots@"
+              "@maxDeploys@"
+              "@maxAgent@"
+              "@maxDeploy@"
+              "@oomAdj@"
+            ]
+            (
+              [
+                "${nix}"
+                slotDir
+              ]
+              ++ map toString [
+                slots
+                maxDeploys
+                maxAgent
+                maxDeploy
+                oomAdj
+              ]
+            )
+            (builtins.readFile ./nix-slots.sh);
+    };
 in
 # nix's other binaries (nix-store, nix-build, ...) and its share/ beside
 # the wrapper; the wrapper's bin/nix wins. Those binaries are relative
@@ -34,7 +70,8 @@ in
 pkgs.symlinkJoin {
   name = "nix-slots-${nix.version or "nix"}";
   paths = [
-    script
+    (script "nix")
+    (script "nix-slot")
     nix
   ];
   postBuild = ''
@@ -44,7 +81,7 @@ pkgs.symlinkJoin {
     true
   '';
   passthru = {
-    inherit script slotDir;
+    inherit slotDir;
     version = nix.version or "";
   };
 }

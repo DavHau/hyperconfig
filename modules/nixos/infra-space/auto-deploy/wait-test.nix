@@ -1,0 +1,238 @@
+# A deploy's waits and its sources (./common.sh, ./auto-deploy.sh), no VM:
+# 1. `auto-deploy apply` with ssh, clan and nix stubbed: it builds, copies
+#    and checks while another deploy holds the lock, and the lock stays
+#    free for others until it is ready; under the lock it looks again: the
+#    machine got this very main meanwhile = exit 10, no claim, no write, and
+#    the lock is free at once; a newer main = exit 10; the wait for the lock
+#    is in the status file with the holder's command line; one place in the
+#    deploys' line for the whole apply.
+# 2. with a real nix store and real collections (nix's own and, given it,
+#    fast-nix-gc as the hosts run it): the fetched source and the built
+#    system survive a collection between two nix calls while the deploy
+#    lives, not after its end, a SIGKILL included; a source that is gone all
+#    the same is fetched again and the call repeated, once.
+{
+  pkgs,
+  fastNixGc ? null,
+}:
+pkgs.runCommand "auto-deploy-wait-test"
+  {
+    nativeBuildInputs = [
+      pkgs.bash
+      pkgs.git
+      pkgs.nix
+      pkgs.util-linux
+      pkgs.procps
+      pkgs.python3Minimal
+    ]
+    ++ pkgs.lib.optional (fastNixGc != null) fastNixGc;
+    script = ./auto-deploy.sh;
+    common = ./common.sh;
+  }
+  ''
+    set +e -uo pipefail
+    export HOME=$TMPDIR/home GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+    work=$PWD; export work
+    mkdir -p $HOME bin
+    fail() { echo "FAIL: $*"; exit 1; }
+    until_() { timeout "$1" bash -c "until $2; do sleep 0.05; done"; }
+
+    # --- 1. the order
+    git init -q --bare -b main up.git
+    git clone -q up.git repo 2>/dev/null
+    c() { git -C repo commit -q --allow-empty -m "$1"; git -C repo push -q origin HEAD:main; git -C repo rev-parse HEAD; }
+    old=$(c old); cur=$(c cur)
+    top=$script   # any path that exists
+    other=$common
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'case "$*" in' \
+      '  *" build "*) echo build >> $work/calls; while [ -e $work/hold-build ]; do sleep 0.05; done; echo '"$top"' ;;' \
+      '  *" copy "*) echo copy >> $work/calls ;;' \
+      '  *prefetch*) echo "{\"storePath\":\"'"$top"'\"}" ;;' \
+      '  *secretLocation*) echo /etc/secret-vars ;;' \
+      '  *) exit 1 ;;' 'esac' > bin/nix
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'mkdir -p "$5"; echo secret > "$5/key"' > bin/clan
+    printf '%s\n' '#!${pkgs.runtimeShell}' \
+      'while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; -*) shift ;; *) break ;; esac; done; shift' \
+      'case "$*" in *DEPLOY_KEEPS*) cat >/dev/null; exit 0 ;; esac' \
+      'in="$(cat) $*"' 'case $in in' \
+      '  *boot_id*) cat $work/facts ;;' \
+      '  *sha256sum*) cd $work/vars && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1 ;;' \
+      '  *--why*) exit 1 ;;' \
+      '  *dry-activate*) echo checked >> $work/calls ;;' \
+      '  *claim*) echo claim >> $work/calls; echo refused; exit 4 ;;' \
+      '  *status*) echo "high-water=$(cat $work/hw)" ;;' \
+      '  *) exit 0 ;;' 'esac' > bin/ssh
+    # nix-slot: its arguments, then the command
+    printf '%s\n' '#!${pkgs.runtimeShell}' 'echo "place $*" >> $work/calls' \
+      'while [ "$1" != -- ]; do shift; done; shift; exec "$@"' > bin/nix-slot
+    printf '%s\n' '#!${pkgs.runtimeShell}' > bin/nix-store
+    chmod +x bin/*
+    export PATH=$PWD/bin:$PATH
+    mkdir vars; echo secret > vars/key
+    touch lock empty
+    sed -e "s|@repo@|$PWD/repo|; s|@remote@|origin|; s|@hostSuffix@||; s|@holder@|hermes|; s|@lock@|$PWD/lock|" \
+      -e "s|@nix@|$PWD/bin/nix|; s|@machines@|sgp|; s|@steps@|$PWD/steps|; s|@clan@|$PWD/bin/clan|; s|@common@|$common|" \
+      -e "s|@restartNeeded@|$PWD/empty|; s|@canAutoUnlock@|$PWD/empty|; s|@verifyClosure@|$PWD/empty|" $script > ad.sh
+    facts() { printf 'current=%s\nbooted=%s\nprofile=%s\nkernel=x\nboot_id=1\nstate=running\nfailed=\n' "$1" "$1" "$1" > facts; }
+    begin() { : > calls; : > status; : > out; facts $other; echo "$old" > hw; }
+    apply() { AUTO_DEPLOY_STATUS=$PWD/status DEPLOY_TELL=1 bash ad.sh apply sgp switch >> out 2>&1; }
+
+    # a long build leaves the lock to others
+    begin; touch hold-build
+    apply & a=$!
+    until_ 20 "grep -q build $work/calls" || { cat out; fail "no build"; }
+    flock -n lock true || fail "the lock is held during the build"
+    rm hold-build
+    wait $a; rc=$?
+    [ $rc = 2 ] && grep -q refused out || { cat out; fail "the plain way ended with $rc"; }
+    [ "$(grep -vc '^place' calls)" = 4 ] && [ "$(tail -n 1 calls)" = claim ] || { cat calls; fail "not build, copy, check, claim"; }
+    [ "$(grep -c '^place --deploy' calls)" = 1 ] || { cat calls; fail "not one place for the apply"; }
+    echo "ok: the lock is free during a build; one place"
+
+    # another deploy holds the lock: build, copy and check go on, the wait
+    # and its holder are told; that deploy ships this very main meanwhile
+    begin
+    flock lock bash -c 'sleep 60 # other-deploy-of-sgp' & h=$!
+    until_ 5 "! flock -n lock true"
+    apply & a=$!
+    until_ 20 "grep -q checked $work/calls" || { cat out; fail "nothing is prepared while the lock is held"; }
+    until_ 10 "grep -q '^still waiting for the deploy lock .*held by pid [0-9]*: .*other-deploy-of-sgp' $work/status" || { cat status out; fail "the holder is not in the status file"; }
+    facts $top; echo "$cur" > hw
+    pkill -P $h; wait $h
+    wait $a; rc=$?
+    [ $rc = 10 ] && grep -q "UP-TO-DATE sgp" out || { cat out; fail "shipped by another meanwhile: rc=$rc"; }
+    ! grep -q claim calls || fail "claimed a machine that needs nothing"
+    flock -n lock true || fail "the lock is not given back"
+    echo "ok: prepared behind the lock, told who has it, up-to-date under it"
+
+    # the lock stays held: exit 75, who has it, nothing touched
+    begin
+    flock lock sleep 60 & h=$!
+    until_ 5 "! flock -n lock true"
+    DEPLOY_LOCK_WAIT=2 apply; rc=$?
+    pkill -P $h; wait $h
+    [ $rc = 75 ] && grep -q "BUSY sgp: .*held after 2 s by pid" out && ! grep -q claim calls || { cat out; fail "a lock that stays held: rc=$rc"; }
+    # with a caller's lock no place is waited for (an older
+    # deploy-parallel.sh holds the lock already)
+    begin
+    AUTO_DEPLOY_LOCK_FD=6 apply 6>>lock
+    grep -q claim calls && ! grep -q place calls || { cat calls out; fail "waits for a place under its caller's lock"; }
+    # \`lock CMD\`: the command keeps the lock when its caller is gone
+    bash ad.sh lock sleep 30 & h=$!
+    until_ 5 "! flock -n lock true"
+    until_ 5 "[ \"\$(cat /proc/$h/comm)\" != bash ]" || fail "lock CMD does not become CMD"
+    kill $h; wait $h 2>/dev/null
+    flock -n lock true || fail "lock CMD leaves the lock"
+    echo "ok: a held lock is BUSY, no place under a caller's lock"
+
+    # a newer main came meanwhile
+    begin
+    flock lock sleep 60 & h=$!
+    until_ 5 "! flock -n lock true"
+    apply & a=$!
+    until_ 20 "grep -q checked $work/calls" || fail "not prepared"
+    c newer > hw; facts /nix/store/newer
+    pkill -P $h; wait $h
+    wait $a; rc=$?
+    [ $rc = 10 ] && grep -q "SKIPPED-NEWER sgp" out && ! grep -q claim calls || { cat out; fail "a stale build went on: rc=$rc"; }
+    echo "ok: a build that main left behind is not deployed"
+    rm -rf bin; hash -r
+
+    # --- 2. collections, in a store of our own
+    export NIX_STORE_DIR=$PWD/s/store NIX_STATE_DIR=$PWD/s/var NIX_LOG_DIR=$PWD/s/log NIX_CONF_DIR=$PWD/s/etc
+    export NIX_REMOTE= NIX_CONFIG="experimental-features = nix-command flakes
+    flake-registry = $PWD/registry.json
+    substituters =
+    build-users-group ="
+    mkdir -p s/store s/etc src
+    echo '{"flakes":[],"version":2}' > registry.json
+    nix-store --init 2>/dev/null
+    collect() {
+      ${
+        if fastNixGc != null then
+          ''fast-nix-gc --keep-recent 0h --ensure-free 100% --no-vacuum --store-dir $NIX_STORE_DIR --state-dir $NIX_STATE_DIR >> gc.log 2>&1 || { tail gc.log; fail "fast-nix-gc"; }''
+        else
+          ""
+      }
+      nix-store --gc >> gc.log 2>&1 || { tail gc.log; fail "nix-store --gc"; }
+    }
+    echo '{ outputs = _: { v = "main"; }; }' > src/flake.nix
+    printf '%s\n' "wt=$PWD/src; nixc=(nix); clan=none; r() { :; }; . $common" > dep.sh
+    # fails once the source it is given is gone, as clan did
+    printf '%s\n' 'p=$(cat $work/clan-source)' \
+      'echo try >> $work/tries' \
+      '[ -e "$p" ] || { echo "error: opening file \"$p\": No such file or directory"; exec cat $work/next-source > $work/clan-source; }' \
+      'echo evaluated' > clan.sh
+
+    # the control: unprotected, the collection takes it
+    p=$(nix-store --add src); collect
+    [ ! -e "$p" ] || fail "the collection keeps what nothing holds: this test proves nothing"
+
+    cat dep.sh - > life.sh <<'EOF'
+    keep_source
+    out=$(nix-store --add $work/dep.sh); keep "$out" || exit 1
+    echo "$out" > $work/kept-out
+    touch $work/ready
+    while [ ! -e $work/stop ]; do sleep 0.05; done
+    EOF
+    for how in end KILL; do
+      rm -f ready stop
+      bash life.sh & d=$!
+      until_ 20 "[ -e $work/ready ]" || fail "keep"
+      kept="$(ls -d $NIX_STORE_DIR/*-source) $(cat kept-out)"
+      collect
+      for p in $kept; do [ -e "$p" ] || fail "$p collected under a running deploy"; done
+      if [ $how = end ]; then touch stop; else kill -KILL $d; fi
+      wait $d 2>/dev/null
+      until_ 5 "! grep -qsa DEPLOY_KEEPS= /proc/[0-9]*/environ" || fail "still held after the deploy's $how"
+      collect
+      for p in $kept; do [ ! -e "$p" ] || fail "$p stays after the deploy's $how"; done
+    done
+    echo "ok: source and system outlive a collection, not the deploy"
+
+    # a collection that runs already has read the environments: it is told
+    # (nix's gc.lock and socket, answered as a collector does)
+    cat > gc.py <<'EOF'
+    import fcntl, os, socket, sys
+    state = os.environ["NIX_STATE_DIR"]
+    lock = open(state + "/gc.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.makedirs(state + "/gc-socket", exist_ok=True)
+    path = state + "/gc-socket/socket"
+    if os.path.exists(path): os.unlink(path)
+    s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen(5)
+    open("gc-up", "w").close()
+    while True:
+        c, _ = s.accept()
+        for line in c.makefile("r"):
+            print(line.strip(), file=open("told", "a"), flush=True)
+            c.sendall(b"1")
+    EOF
+    p=$(nix-store --add dep.sh)
+    python3 gc.py & g=$!
+    until_ 10 "[ -e gc-up ]" || fail "gc.py"
+    cat dep.sh - > told.sh <<EOF
+    keep "$p"
+    EOF
+    timeout 20 bash told.sh || fail "keep during a collection"
+    kill $g; wait $g 2>/dev/null
+    grep -q "$(basename "$p")" told || fail "a running collection is not told what to keep"
+    echo "ok: a collection that runs already is told"
+
+    # gone all the same (a deploy tool that could not keep it): once more
+    cat dep.sh - > again.sh <<'EOF'
+    with_source $work/again.log bash $work/clan.sh
+    EOF
+    sed -i 's|exec cat .*|cp $work/next-source $work/clan-source; exit 1; }|' clan.sh
+    p=$(nix-store --add src); mv src src-source; p=$(nix-store --add src-source); echo "$p" > clan-source; collect
+    [ ! -e "$p" ] || fail "not collected"
+    mv src-source src
+    nix-store --add dep.sh > next-source
+    : > tries; bash again.sh || { cat again.log; fail "a missing source fails the deploy"; }
+    [ "$(wc -l < tries)" = 2 ] && grep -q evaluated again.log && grep -q "fetching it again" again.log || { cat again.log; fail "not run again once"; }
+    # any other failure is not repeated
+    : > tries; echo 'echo try >> $work/tries; echo "error: attribute missing"; exit 3' > clan.sh
+    bash again.sh; [ $? = 3 ] && [ "$(wc -l < tries)" = 1 ] || fail "another failure was repeated"
+    echo "ok: a missing source is fetched again"
+    touch $out
+  ''

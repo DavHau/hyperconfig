@@ -35,6 +35,7 @@ pkgs.runCommand "agave-fleet-sync-test"
     follow = ./agave-fleet-follow-main.sh;
     deploy = ./agave-fleet-deploy.sh;
     autoDeploy = ../infra-space/auto-deploy/auto-deploy.sh;
+    common = ../infra-space/auto-deploy/common.sh;
     behind = ./agave-fleet-behind.sh;
     syncMetrics = ./agave-fleet-sync-metrics.sh;
   }
@@ -154,9 +155,9 @@ $said2"
     git -C $f fetch -q remote
     sed -e "s|@repo@|$f|; s|@remote@|remote|; s|@hostSuffix@||; s|@holder@|agave|" \
       -e "s|@lock@|$TMPDIR/deploy.lock|; s|@nix@|$PWD/bin/nix|; s|@machines@|amy bam edi nas sgp vit|; s|@steps@|$TMPDIR/steps|" \
-      -e "s|@clan@|$PWD/bin/clan|; s|@restartNeeded@|/dev/null|; s|@canAutoUnlock@|/dev/null|; s|@verifyClosure@|/dev/null|" \
+      -e "s|@clan@|$PWD/bin/clan|; s|@common@|$common|; s|@restartNeeded@|/dev/null|; s|@canAutoUnlock@|/dev/null|; s|@verifyClosure@|/dev/null|" \
       $autoDeploy > ad.sh
-    top=/nix/store/00000000000000000000000000000000-nixos-system-x
+    top=$gate # any store path that exists
     # nix: the build answers $top, the secret location /etc/secret-vars
     printf '%s\n' '#!/bin/sh' 'case "$*" in' \
       "  *\" build \"*) echo $top ;;" \
@@ -179,7 +180,8 @@ $said2"
       '  *status*) cat "$d/status" ;;' \
       '  *) echo "UNEXPECTED WRITE on $m" >> "$TMPDIR/writes"; exit 1 ;;' \
       'esac' > bin/ssh
-    chmod +x bin/nix bin/clan bin/ssh
+    printf '#!/bin/sh\n' > bin/nix-store
+    chmod +x bin/nix bin/nix-store bin/clan bin/ssh
     mach() { # machine high-water current booted
       mkdir -p $TMPDIR/m-$1/vars
       echo "high-water=$2" > $TMPDIR/m-$1/status

@@ -91,12 +91,13 @@ let
   # The `nix` everyone here runs (PATH, clan's, the bump's): at most
   # nixSlots heavy runs at once (./nix-slots.nix says why). The slots live
   # in the guest's own /run, so the limit covers this guest (the infra
-  # agent, its subagents and jobs: som's heavy evaluators). The last one is
-  # reserved for deploys, so agents' own runs get nixSlots - 1.
+  # agent, its subagents and jobs: som's heavy evaluators). One is always
+  # left for deploys, so agents' own runs get nixSlots - 1.
   nixSlots = 3;
   slotNix = import ./nix-slots.nix {
     inherit pkgs;
     nix = config.nix.package;
+    slots = nixSlots;
   };
   pushUnit = "infra-space-secrets-push.service";
   runbook = ''the infra-space skill (modules/nixos/infra-space/hermes-skill/SKILL.md), section "Secrets store conflict"'';
@@ -167,6 +168,9 @@ let
         exec 9>"$git_dir/clan-secrets-sync.lock"
         ${pkgs.util-linux}/bin/flock 9
         export CLAN_SECRETS_SYNC_LOCKED=1
+        # every deploy's clan waits for this lock, so whoever has it never
+        # waits behind the agents' builds (./nix-slots.sh)
+        export NIX_SLOT_DEPLOY=1
       fi
       if ${config.systemd.package}/bin/systemctl is-failed --quiet ${pushUnit}; then
         {
@@ -418,7 +422,7 @@ in
       readOnly = true;
       default = slotNix;
       defaultText = lib.literalMD "./nix-slots.nix over config.nix.package";
-      description = "The `nix` on PATH and in clan: heavy runs (eval, build, flake check/show) wait for one of the slots in /run/nix-slots.";
+      description = "The `nix` on PATH and in clan: heavy runs (eval, build, flake check/show) wait in line in /run/nix-places; with `nix-slot`, one place for several commands.";
     };
     clanWrapper = lib.mkOption {
       type = lib.types.package;
@@ -496,15 +500,11 @@ in
       # before guest-base's plain nix (same files otherwise)
       (lib.hiPrio slotNix)
     ];
-    # The slots: root's files, readable by all (flock needs no write).
+    # The two lines of ./nix-slots.sh (a ticket file per run).
     systemd.tmpfiles.rules = [
       "d ${slotNix.slotDir} 0755 root root -"
-    ]
-    ++ map (i: "f ${slotNix.slotDir}/slot-${toString i} 0444 root root -") (lib.range 1 nixSlots)
-    # who waits, in order: a ticket file per waiting run (./nix-slots.sh)
-    ++ map (q: "d ${slotNix.slotDir}/${q} 1777 root root -") [
-      "queue"
-      "queue-deploy"
+      "d ${slotNix.slotDir}/agents 1777 root root -"
+      "d ${slotNix.slotDir}/deploys 1777 root root -"
     ];
 
     # The checkouts each instance works in (cloneService above).

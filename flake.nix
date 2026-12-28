@@ -634,6 +634,12 @@
           auto-deploy-collect = import ./modules/nixos/infra-space/auto-deploy/collect-test.nix {
             pkgs = checkPkgs;
           };
+          # Deploys build before they take the deploy lock, say whom they wait
+          # for, and keep their source and system from the garbage collection.
+          auto-deploy-wait = import ./modules/nixos/infra-space/auto-deploy/wait-test.nix {
+            pkgs = checkPkgs;
+            fastNixGc = inputs.fast-nix-gc.packages.x86_64-linux.default;
+          };
           # An agent job cut off by a container restart or reboot (a som
           # deploy, never held off for it) resumes its own session.
           agent-job-resume = import ./modules/nixos/infra-space/agent-job-resume-test.nix {
@@ -760,8 +766,8 @@
             pkgs = checkPkgs;
             inherit inputs;
           };
-          # infra-space's `nix`: at most 3 heavy runs at once, one of them only
-          # for deploys; the rest wait in order.
+          # infra-space's `nix`: at most 3 heavy runs at once, one of them left
+          # for deploys; the rest wait in order (nix-slot: a sequence in one place).
           nix-slots = import ./modules/nixos/infra-space/nix-slots-test.nix {
             pkgs = checkPkgs;
           };

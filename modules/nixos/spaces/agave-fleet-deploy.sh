@@ -134,7 +134,7 @@ for m in "${ordered[@]}"; do
     0) echo "agave-fleet-deploy: $m done" ;;
     10) echo "agave-fleet-deploy: $m already runs this main or a newer one (deployed by Agave or Hermes' nightly deploy): nothing to do, nothing changed"; rc=0 ;;
     7) echo "agave-fleet-deploy: $m REBOOT-NEEDED-MANUAL: its disk would wait for a passphrase or its Tang peer is busy; nothing changed. Tell Dave." ;;
-    *) echo "agave-fleet-deploy: $m failed (auto-deploy exit $rc: 4 not back, 5 other generation, 6 new failed units, 9 corrupt store paths, 75 still busy)" ;;
+    *) echo "agave-fleet-deploy: $m failed (auto-deploy exit $rc: 4 not back, 5 other generation, 6 new failed units, 9 corrupt store paths, 11 its guard rolled a deploy back, 75 still busy)" ;;
   esac
   [ "$first" != 0 ] || first=$rc
 done

@@ -44,14 +44,16 @@
 # deploy-parallel.sh (the fleet-change-delegation skill) reboots servers
 # through `apply MACHINE reboot` too, with AUTO_DEPLOY_REV (the main it
 # deploys; must be on origin/main) and AUTO_DEPLOY_LOCK_FD (its open
-# descriptor of the held deploy lock).
+# descriptor of the deploy lock, held or not).
 #
 # Every apply deploys the toplevel of origin/main at the time of the call
 # (a throwaway worktree, like deploy-parallel.sh), built on som with the
-# bump's limits, GC-rooted (infra-space-gcroot). It holds @lock@ (flock,
-# shared with deploy-parallel.sh, which the interactive sessions and the
-# security nights deploy through: one deploy at a time)
-# for the whole apply. Secrets: clan's own `vars upload --directory`
+# bump's limits, GC-rooted (infra-space-gcroot). Build, copy and checks
+# come first; from then on it holds @lock@ (flock, shared with
+# deploy-parallel.sh, which the interactive sessions and the security
+# nights deploy through: one deploy at a time) and looks again whether the
+# machine moved meanwhile: a newer main there, or this one, = exit 10.
+# ./common.sh has what both tools share. Secrets: clan's own `vars upload --directory`
 # output, streamed to the target's secret location over the `.d` name and
 # swapped in, as clan's upload does (a bare upload dials the raw mesh IP,
 # which fails host-key checks). Root's shell on targets is fish: every
@@ -66,8 +68,9 @@
 # with @repo@ its fleet, @remote@ its git remote, @hostSuffix@ empty (its
 # ssh reaches `<m>` through the tunnels) and @holder@ agave.
 
-# clan's nix (infra-space's wrapper, ../nix-slots.sh) takes the eval slot
-# reserved for deploys: never behind the agents' builds.
+# A whole apply runs in one place of the deploys' line (in_place); what
+# else clan's nix (../nix-slots.sh) does here goes in that line too, never
+# behind the agents' builds.
 export NIX_SLOT_DEPLOY=1
 repo=@repo@
 gitremote=@remote@
@@ -86,9 +89,14 @@ r() { local m=$1; shift; timeout "${T:-60}" ssh "${ssh_opts[@]}" "$m$hs" bash -s
 # A pending kernel shows as a red "Restart Needed" in their taskbar
 # (../../restart-needed) and Dave reboots when it suits him.
 laptops=" amy joy "
+# shellcheck disable=SC2034 # ./common.sh: keep_on
+keep_ssh=(ssh "${ssh_opts[@]}")
 is_laptop() { case "$laptops" in *" $1 "*) ;; *) return 1 ;; esac; }
 check_machine() { case "$machines" in *" $1 "*) ;; *) die "not a fleet machine: $1 (one of:$machines)" ;; esac; }
 
+# shellcheck source=/dev/null
+. "@common@"
+said=''
 wt=''
 rev=''
 vd=''
@@ -110,7 +118,7 @@ cleanup() {
     done <"$heldf"
   fi
   rm -f "$heldf"
-  [ -z "$wt" ] || { rm -f "$steps/source.$$"; git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
+  [ -z "$wt" ] || { git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1; git -C "$repo" worktree prune; }
 }
 trap cleanup EXIT
 # newer_there MACHINE: exit 10 (the caller's "nothing to do"), before the
@@ -137,24 +145,6 @@ newer_there() {
   echo "auto-deploy: SKIPPED-NEWER $m: a deploy of main ${hw:0:12} (which contains ${want:0:12}) was claimed there already; nothing to deploy, nothing changed on $m" >&2
   exit 10
 }
-# vars_same MACHINE: MACHINE's secret vars are exactly what this run would
-# upload (clan's own `vars upload --directory` output vs the target's
-# secret location, by names and contents). Read-only on the target.
-vars_same() {
-  local m=$1 d loc mine theirs
-  loc=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.clan.core.vars.age.secretLocation" 2>/dev/null) || return 1
-  case "$loc" in /etc/?*) ;; *) return 1 ;; esac
-  d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 1
-  vd=$d
-  if (cd "$wt" && "$clan" vars upload "$m" --directory "$d/v") >"$d.log" 2>&1 && [ -d "$d/v" ]; then
-    mine=$(cd "$d/v" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d' ' -f1)
-  fi
-  rm -rf "$d" "$d.log"
-  vd=''
-  [ -n "${mine:-}" ] || return 1
-  theirs=$(T=60 r "$m" "$loc" <<<'cd "$1" 2>/dev/null || exit 1; find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | sha256sum | cut -d" " -f1') || return 1
-  [ "$mine" = "$theirs" ]
-}
 worktree() { # origin/main in a throwaway worktree: sets wt and rev
   git -C "$repo" fetch -q "$gitremote" "+refs/heads/main:refs/remotes/$gitremote/main" || die "git fetch failed"
   rev=$(git -C "$repo" rev-parse "refs/remotes/$gitremote/main") || die "no $gitremote/main"
@@ -165,13 +155,7 @@ worktree() { # origin/main in a throwaway worktree: sets wt and rev
   fi
   wt=$(mktemp -d "${TMPDIR:-/tmp}/auto-deploy.XXXXXX")
   git -C "$repo" worktree add -q --detach "$wt" "$rev" || die "worktree failed"
-  # Keep its source in the store for this run: clan copies it there and may
-  # then wait long for an eval slot; a GC in between deleted it (edi
-  # 2026-12-28, "opening file /nix/store/...-source: No such file"). Not
-  # next to $wt: a container's /tmp is no place the host's GC looks at.
   mkdir -p "$steps"
-  "${nixc[@]}" flake prefetch --out-link "$steps/source.$$" "$wt" >/dev/null 2>&1 ||
-    echo "auto-deploy: note: main's source is not rooted, a GC during the run can break it" >&2
   echo "rev $rev"
 }
 
@@ -292,6 +276,46 @@ can_auto_unlock() {
   echo "$v"
 }
 
+# the boot parts of MACHINE's booted system are OUT's: no reboot owed
+same_boot() { is_laptop "$1" || [ -z "$(boot_changes "$1" "$2")" ]; }
+
+copy_to() { # MACHINE OUT
+  NIX_SSHOPTS="${ssh_opts[*]}" timeout 14400 "${nixc[@]}" copy --substitute-on-destination --no-check-sigs \
+    --to "ssh-ng://root@$1$hs?compress=true" "$2" >"$steps/copy-$1.log" 2>&1 && return 0
+  tail -n 20 "$steps/copy-$1.log" >&2
+  die "copying the closure to $1 failed: nothing changed on $1"
+}
+# Part 7: the new store paths must be intact on the target before any
+# boot entry or live switch (a crash after an earlier copy leaves
+# "valid" paths with empty files; vit 2026-12-16). Run with the
+# target's RUNNING nix; damaged paths are re-fetched (substituters:
+# som's cache through the target's ncro), else refused (exit 9).
+verify_copy() { # MACHINE OUT
+  local verify_out vrc
+  verify_out=$(T=2400 r "$1" "$2" <"$verify_script" 2>&1)
+  vrc=$?
+  echo "$verify_out" | tail -n 25
+  case $vrc in
+    0) ;;
+    9) echo "auto-deploy: REBOOT-REFUSED-CORRUPT $1: $(echo "$verify_out" | grep -m1 '^REBOOT-REFUSED-CORRUPT' | cut -c24-400); nothing changed on $1" >&2; exit 9 ;;
+    *) echo "auto-deploy: verifying the new closure on $1 did not finish (rc=$vrc); the pre-switch check verifies again" >&2 ;;
+  esac
+}
+may_switch() { # MACHINE CHANGES: exit 3 when a live switch is not allowed
+  if echo "$2" | grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)'; then
+    echo "auto-deploy: a live switch of $1 would stop network/ssh/mounts or is inhibited: use reboot (or hold $1)" >&2
+    exit 3
+  fi
+  # boot-part changes (kernel, initrd, kernel-modules e.g. NVIDIA,
+  # kernel-params) mean boot + reboot on servers, never a live switch: a
+  # new module set under the old kernel breaks drivers (vit, NVIDIA
+  # 2026-12). A laptop switches live and its taskbar shows Restart Needed.
+  if echo "$2" | grep -qx 'REBOOT-NEEDED'; then
+    is_laptop "$1" || { echo "auto-deploy: $1 needs a reboot ($(echo "$2" | sed -n 's/^CHANGE //p' | tr '\n' ' ')): use reboot" >&2; exit 3; }
+    echo "$1: restart-pending (laptop): switching live; Dave's taskbar shows Restart Needed"
+  fi
+}
+
 build() { # MACHINE -> toplevel path (built or substituted on som, rooted)
   local m=$1 out
   out=$("${nixc[@]}" build --no-link --print-out-paths "$wt#nixosConfigurations.$m.config.system.build.toplevel" 2>"$steps/build-$m.log") ||
@@ -309,8 +333,11 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   case "$loc" in /etc/?*) ;; *) echo "auto-deploy: unexpected secret location '$loc'" >&2; return 1 ;; esac
   d=$(mktemp -d /dev/shm/auto-deploy-vars.XXXXXX) || return 1
   vd=$d # removed by the EXIT trap if this run is killed midway
+  local stop=''
+  # a stop waits for clan: it would write the secrets again after the removal
+  trap 'stop=1' TERM
   # a wait for an eval slot shows in the status file (../nix-slots.sh)
-  (cd "$wt" && NIX_SLOT_STATUS=${AUTO_DEPLOY_STATUS:-} "$clan" vars upload "$m" --directory "$d/v") >"$d.log" 2>&1
+  NIX_SLOT_STATUS=${AUTO_DEPLOY_STATUS:-} with_source "$d.log" "$clan" vars upload "$m" --directory "$d/v"
   rc=$?
   if [ $rc = 0 ]; then
     tar -C "$d/v" --owner=0 --group=0 -czf - . |
@@ -321,6 +348,8 @@ upload_vars() { # MACHINE: clan's own vars output, swapped in on the target
   fi
   rm -rf "$d" "$d.log"
   vd=''
+  trap - TERM
+  [ -z "$stop" ] || exit 143
   return $rc
 }
 
@@ -578,7 +607,11 @@ shift || true
 case "$cmd" in
   lock)
     [ $# -ge 1 ] || die "usage: auto-deploy lock CMD..."
-    exec flock -w 3600 -E 75 "$lock" "$@"
+    exec 7>>"$lock"
+    take_lock 7 "$lock" 3600 || exit 75
+    # the command keeps the lock (descriptor 7) until it ends
+    rm -f "$heldf"
+    exec "$@"
     ;;
   plan)
     [ $# -gt 0 ] || set -- @machines@
@@ -622,20 +655,24 @@ case "$cmd" in
     if [ "$action" = reboot ] && is_laptop "$m"; then
       die "$m is a laptop: never rebooted (disk passphrase at boot); use switch, its taskbar shows Restart Needed"
     fi
-    # A newer main already there (newer_there): exit 10 before the lock.
+    # A newer main already there (newer_there): exit 10 at once.
     newer_there "$m"
     if [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ]; then
-      # deploy-parallel.sh holds the lock and passes its descriptor: flock
-      # on that same open file succeeds at once (on any other it would
-      # wait for the caller, i.e. forever)
+      # deploy-parallel.sh's descriptor of the lock: taken on it below, the
+      # lock stays the caller's after this ends (it still waits for som's
+      # switch); held by it already, that succeeds at once
       case $AUTO_DEPLOY_LOCK_FD in *[!0-9]*) die "AUTO_DEPLOY_LOCK_FD must be a number" ;; esac
       [ "$(readlink -f "/proc/self/fd/$AUTO_DEPLOY_LOCK_FD")" = "$(readlink -f "$lock")" ] || die "AUTO_DEPLOY_LOCK_FD is not $lock"
-      flock -w 3600 "$AUTO_DEPLOY_LOCK_FD" || die "the deploy lock $lock is still held after 1 h: not deploying $m"
-    else
-      exec 7>>"$lock"
-      flock -w 3600 7 || die "the deploy lock $lock is still held after 1 h (an interactive deploy?): not deploying $m"
     fi
+    # (it starts this script anew without the EXIT trap: nothing to clean
+    # up but this file)
+    rm -f "$heldf"
+    # Not with a caller's lock: an older deploy-parallel.sh holds it while
+    # it calls this, and those with a place may be waiting for it. (The
+    # current one has a place, which clan's nix finds by itself.)
+    [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ] || in_place "auto-deploy apply $m $action" "$0" apply "$@"
     worktree
+    keep_source
     before=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
     echo "$before" | grep -E '^(current|kernel|state|failed)='
     if [ "$m" = cm-pi ]; then
@@ -645,55 +682,47 @@ case "$cmd" in
     fi
     out=$(build "$m") || exit 1
     echo "toplevel=$out"
-    # Nothing to do: main's system is already the running one and the
-    # next boot's (the system profile), no reboot is owed (a server:
-    # booted it too, or its booted boot parts equal main's; a reboot:
-    # booted it), and the machine holds exactly the
-    # secrets this run would upload (a rotated var changes no system).
+    keep "$out" || { out=$(build "$m") && keep "$out"; } || die "the built system of $m is gone from the store"
     # Exit 10, before any copy, claim or write: a stale request (an old
     # confirm card, a deploy of commits the nightly run already shipped)
-    # is a clean no-op. AUTO_DEPLOY_FORCE=1 deploys anyway (a repair:
-    # re-run the activation of the same system).
-    cur_sys=$(echo "$before" | sed -n 's/^current=//p') boot_sys=$(echo "$before" | sed -n 's/^booted=//p')
-    if [ "${AUTO_DEPLOY_FORCE:-}" != 1 ] && [ "$cur_sys" = "$out" ] &&
-      [ "$(echo "$before" | sed -n 's/^profile=//p')" = "$out" ] &&
-      { [ "$boot_sys" = "$out" ] ||
-        { [ "$action" = switch ] && { is_laptop "$m" || [ -z "$(boot_changes "$m" "$out")" ]; }; }; } &&
-      vars_same "$m"; then
-      echo "auto-deploy: UP-TO-DATE $m: it already runs main ${rev:0:12} ($out) with the same secrets; nothing to deploy, nothing changed on $m" >&2
-      exit 10
-    fi
-    if NIX_SSHOPTS="${ssh_opts[*]}" timeout 14400 "${nixc[@]}" copy --substitute-on-destination --no-check-sigs \
-      --to "ssh-ng://root@$m$hs?compress=true" "$out" >"$steps/copy-$m.log" 2>&1; then :; else
-      tail -n 20 "$steps/copy-$m.log" >&2; die "copying the closure to $m failed: nothing changed on $m"
-    fi
+    # is a clean no-op.
+    if up_to_date "$m" "$out" "$rev" "$before" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    keep_on "$m$hs" "$out"
+    copy_to "$m" "$out"
+    kept_on "$m" "$out" || copy_to "$m" "$out"
     changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
     echo "$changes"
-    # Part 7: the new store paths must be intact on the target before any
-    # boot entry or live switch (a crash after an earlier copy leaves
-    # "valid" paths with empty files; vit 2026-12-16). Run with the
-    # target's RUNNING nix; damaged paths are re-fetched (substituters:
-    # som's cache through the target's ncro), else refused (exit 9).
-    verify_out=$(T=2400 r "$m" "$out" <"$verify_script" 2>&1)
-    vrc=$?
-    echo "$verify_out" | tail -n 25
-    case $vrc in
-      0) ;;
-      9) echo "auto-deploy: REBOOT-REFUSED-CORRUPT $m: $(echo "$verify_out" | grep -m1 '^REBOOT-REFUSED-CORRUPT' | cut -c24-400); nothing changed on $m" >&2; exit 9 ;;
-      *) echo "auto-deploy: verifying the new closure on $m did not finish (rc=$vrc); the pre-switch check verifies again" >&2 ;;
-    esac
-    if [ "$action" = switch ] && echo "$changes" | grep -qE '^CHANGE (mount-unit|switch-inhibitors)|^would stop .*(sshd|NetworkManager|wpa_supplicant|zerotierone|yggdrasil|systemd-networkd)'; then
-      echo "auto-deploy: a live switch of $m would stop network/ssh/mounts or is inhibited: use reboot (or hold $m)" >&2
-      exit 3
+    verify_copy "$m" "$out"
+    [ "$action" != switch ] || may_switch "$m" "$changes"
+    # Ready: from here on one deploy at a time.
+    wait=${DEPLOY_LOCK_WAIT:-3600}
+    locked_out() { echo "auto-deploy: BUSY $m: the deploy lock $lock is still held after $wait s by $(lock_holder "$lock"); nothing changed on $m, try again later" >&2; exit 75; }
+    if [ -n "${AUTO_DEPLOY_LOCK_FD:-}" ]; then
+      take_lock "$AUTO_DEPLOY_LOCK_FD" "$lock" "$wait" || locked_out
+    else
+      exec 7>>"$lock"
+      take_lock 7 "$lock" "$wait" || locked_out
     fi
-    # boot-part changes (kernel, initrd, kernel-modules e.g. NVIDIA,
-    # kernel-params) mean boot + reboot on servers, never a live switch: a
-    # new module set under the old kernel breaks drivers (vit, NVIDIA
-    # 2026-12). A laptop switches live and its taskbar shows Restart Needed.
-    if [ "$action" = switch ] && echo "$changes" | grep -qx 'REBOOT-NEEDED'; then
-      is_laptop "$m" || { echo "auto-deploy: $m needs a reboot ($(echo "$changes" | sed -n 's/^CHANGE //p' | tr '\n' ' ')): use reboot" >&2; exit 3; }
-      echo "$m: restart-pending (laptop): switching live; Dave's taskbar shows Restart Needed"
+    # A caller killed during the wait wanted no deploy any more.
+    [ -z "${AUTO_DEPLOY_LOCK_FD:-}" ] || kill -0 "$PPID" 2>/dev/null || die "the caller is gone: nothing changed on $m"
+    # Another deploy may have been here meanwhile: of a newer main than this
+    # build's or of this very one (exit 10), or of an older one, against
+    # which the checks above are made again.
+    AUTO_DEPLOY_REV=$rev newer_there "$m"
+    # or its self-heal guard rolled one back: exit 11 before any write (its
+    # pre-switch check would refuse too, but only after vars and profile)
+    said=$(T=30 r "$m" <<<'command -v selfheal >/dev/null || exit 0; selfheal status --blocked' 2>&1)
+    [ $? != 3 ] || { echo "auto-deploy: BLOCKED-ROLLED-BACK $m: ${said#selfheal: }; nothing changed on $m (after looking: selfheal clear there)" >&2; exit 11; }
+    now=$(T=30 r "$m" <<<"$facts") || die "$m unreachable"
+    if up_to_date "$m" "$out" "$rev" "$now" "$action"; then echo "auto-deploy: $said" >&2; exit 10; fi
+    if [ "$(grep -E '^(current|booted|profile)=' <<<"$now")" != "$(grep -E '^(current|booted|profile)=' <<<"$before")" ]; then
+      echo "$m changed while this deploy was prepared:"
+      echo "$now" | grep -E '^(current|kernel|state|failed)='
+      changes=$(boot_changes "$m" "$out"; T=300 r "$m" "$out" <<<"$compare")
+      echo "$changes"
+      [ "$action" != switch ] || may_switch "$m" "$changes"
     fi
+    before=$now
     if [ "$action" = reboot ]; then
       # self-heal's flag for "may reboot unattended" (off on laptops) wins too
       ur=$("${nixc[@]}" eval --raw "$wt#nixosConfigurations.$m.config.hyper.selfHeal.unattendedReboot" --apply 'b: if b then "1" else "0"' 2>/dev/null)
@@ -796,5 +825,5 @@ case "$cmd" in
     collect_one "$1"
     exit $?
     ;;
-  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 75 BUSY: the machine's deploy guard)" ;;
+  *) die "usage: auto-deploy plan [MACHINE...] | apply MACHINE switch|reboot [--detach] | collect RECORD|--pending | lock CMD... (apply exits 10 SKIPPED-NEWER, 11 BLOCKED-ROLLED-BACK, 75 BUSY: another deployer has the machine, or the deploy lock stayed held)" ;;
 esac
