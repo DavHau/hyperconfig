@@ -894,6 +894,11 @@ pkgs.testers.runNixOSTest {
           # nixpkgs-bump-busy)
           for tool in ["nixpkgs-bump-guard", "nixpkgs-bump-nix", "nixpkgs-bump-eval", "nixpkgs-bump-searxng-canary", "nixpkgs-bump-busy"]:
               assert guest(memberA, f"command -v {tool}").strip() == f"/run/current-system/sw/bin/{tool}", tool
+          # reaches its script once, also where nix-slot gives no place (no
+          # flake here: each of its five lists fails)
+          for run in ["", "nix-slot --repair 'the slot line is stuck' -- ", "NIX_SLOT_HELD=1 "]:
+              code, out = guest(memberA, f"cd $(mktemp -d) && {run}timeout 60 nixpkgs-bump-eval logs 2>&1", check=False)
+              assert code == 1 and "nixpkgs-bump-eval: 5 failed" in out, (run, code, out)
           code, out = guest(memberA, "cd /tmp && nixpkgs-bump-guard 2>&1", check=False)
           assert code != 0 and "not in a jj workspace" in out, (code, out)
           # no bump turn in the gateway: not busy

@@ -25,6 +25,11 @@
   # take: evals of som take 6-12 GiB. A bigger one has the swap as its margin.
   limitGiB ? 0,
   runGiB ? 12,
+  # GiB the host must have available for a run beside another one (0: no
+  # look at the host). The guest sees the host's /proc/meminfo and ZFS cache.
+  hostGiB ? 9,
+  memInfo ? "/proc/meminfo",
+  arcStats ? "/proc/spl/kstat/zfs/arcstats",
   # seconds a run waits for memory at most
   tightMax ? 600,
   memStat ? "/sys/fs/cgroup/memory.stat",
@@ -61,6 +66,9 @@ let
               "@runGiB@"
               "@tightMax@"
               "@memStat@"
+              "@hostGiB@"
+              "@memInfo@"
+              "@arcStats@"
             ]
             (
               [
@@ -79,6 +87,9 @@ let
                 runGiB
                 tightMax
                 memStat
+                hostGiB
+                memInfo
+                arcStats
               ]
             )
             (builtins.readFile ./nix-slots.sh);

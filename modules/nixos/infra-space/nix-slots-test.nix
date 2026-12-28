@@ -17,6 +17,8 @@
 # again; killed, it frees the place; inside a deploy's, no nix call waits.
 # Memory: an agent's run waits for room below the container's limit, says
 # so, and starts after a while all the same; a deploy's never waits for it.
+# The host: a run beside another waits for room there, the evictable ZFS
+# cache counted in, not for ever, and alone never.
 # Turns: one run of another owner goes between ten of one; dead tickets
 # delay nobody and are removed, living ones stay; --help and an expression
 # that loads nothing don't wait.
@@ -64,6 +66,7 @@ let
     oomAdj = 1000;
     # a journal that hangs
     logger = pkgs.writeShellScript "logger" ''echo "$*" >> /build/journal; exec sleep 600'';
+    hostGiB = 0;
   };
   # the same line with a memory limit: 34 GiB, 12 for a run
   memSlots = tightMax: import ./nix-slots.nix {
@@ -73,6 +76,27 @@ let
     limitGiB = 34;
     inherit tightMax;
     memStat = "/build/memory.stat";
+    hostGiB = 0;
+  };
+  # and with a host that needs 9 GiB for a run beside another
+  hostSlots = tightMax: import ./nix-slots.nix {
+    inherit pkgs;
+    nix = stub;
+    slotDir = "/build/slots";
+    inherit tightMax;
+    memInfo = "/build/meminfo";
+    arcStats = "/build/arcstats";
+  };
+  # both limits, and no end of patience
+  bothSlots = import ./nix-slots.nix {
+    inherit pkgs;
+    nix = stub;
+    slotDir = "/build/slots";
+    limitGiB = 34;
+    tightMax = 100000;
+    memStat = "/build/memory.stat";
+    memInfo = "/build/meminfo";
+    arcStats = "/build/arcstats";
   };
 in
 pkgs.runCommand "nix-slots-test"
@@ -599,5 +623,59 @@ pkgs.runCommand "nix-slots-test"
     wait
     [ "$(sort -n $LOG | tail -1)" = 1 ] || { echo "FAILED: two sequences start together without memory"; exit 1; }
     echo "ok: agents' runs wait for memory, deploys don't, nobody for ever"
+
+    # the host has 5 GiB: alone a run starts, a second one waits and says
+    # why; 4 GiB of evictable ZFS cache make it start
+    export PATH=${hostSlots 100000}/bin:$base_path
+    hash -r
+    host() { printf 'MemTotal: 64000000 kB\nMemAvailable: %s kB\nSwapFree: 60000000 kB\n' $(($1 * 1048576)) > /build/mi; mv /build/mi /build/meminfo
+      printf 'c_max 4 99999999999999\nc_min 4 %s\nsize 4 %s\nmru_evictable_data 4 %s\nmfu_evictable_metadata 4 %s\n' 2147483648 $((''${3:-60} * 1073741824)) $(($2 * 536870912)) $(($2 * 536870912)) > /build/as; mv /build/as /build/arcstats; }
+    : > $CALLS
+    host 5 0
+    nix build long-ha & started "build long-ha" || { echo "FAILED: a run alone waits for the host"; exit 1; }
+    NIX_SLOT_TELL=1 nix eval hb 2>/build/hb.err & w=$!
+    until_ 'grep -q "^still waiting .*the host has 5 GiB available" /build/hb.err' || { echo "FAILED: a run beside another starts on a full host, or does not say why it waits"; cat /build/hb.err; exit 1; }
+    timeout 60 nix-slot --deploy -- nix eval hdeploy || { echo "FAILED: a deploy waits for the host"; exit 1; }
+    # evictable, but the cache is at its minimum: it gives nothing back
+    host 5 40 2
+    sleep 2
+    ! grep -qx "eval hb" $CALLS || { echo "FAILED: cache below c_min is counted"; exit 1; }
+    # 5 + 14: 9 for it and 9 for the one that has just started
+    host 5 14
+    started "eval hb" || { echo "FAILED: the evictable cache is not counted"; exit 1; }
+    wait $w
+    # no numbers, no check
+    rm /build/meminfo
+    timeout 60 nix eval hc || { echo "FAILED: waits without the host's numbers"; exit 1; }
+    # not for ever, though the other one goes on
+    export PATH=${hostSlots 3}/bin:$base_path
+    hash -r
+    host 1 0
+    timeout 60 nix eval hd 2>/dev/null || { echo "FAILED: a run waits for the host for ever"; exit 1; }
+    # a sequence's runs wait that long together, not each: once 3 s, not 6 x
+    nix-slot -- sh -c 'nix eval hseq1; ls -d ''${NIX_PLACE%/*}/p.*/patience >> /build/spent; for i in 2 3 4 5 6; do nix eval hseq$i; done' 2>/build/hseq.err
+    [ -s /build/spent ] || { echo "FAILED: a sequence's patience is not kept"; exit 1; }
+    [ "$(grep -c "eval hseq" $CALLS)" = 6 ] && [ "$(ls /build/slots/agents | grep -c '^p')" = 0 ] || { echo "FAILED: a sequence on a full host"; exit 1; }
+    # beside a deploy's run it waits as well
+    go long-ha
+    wait
+    export PATH=${hostSlots 100000}/bin:$base_path
+    hash -r
+    NIX_SLOT_DEPLOY=1 nix build long-hd2 & started "build long-hd2"
+    if timeout 2 nix eval he 2>/dev/null; then echo "FAILED: a run beside a deploy starts on a full host"; exit 1; fi
+    # a sequence that has waited out the host still waits for the container
+    export PATH=${bothSlots}/bin:$base_path
+    hash -r
+    gib 33
+    nix-slot -- sh -c ': > "''${NIX_PLACE%/*}/p.''${NIX_PLACE##*/r.}/patience"; echo spent >> $CALLS; nix eval hboth' 2>/dev/null & w=$!
+    started spent
+    sleep 2
+    ! grep -qx "eval hboth" $CALLS || { echo "FAILED: the host's patience ends the wait for the container"; exit 1; }
+    gib 3
+    started "eval hboth" || { echo "FAILED: a sequence waits for the host again"; exit 1; }
+    wait $w
+    go long-hd2
+    wait
+    echo "ok: a run beside another waits for the host's memory, not for ever"
     touch $out
   ''

@@ -69,6 +69,16 @@
 # no nix right now holds nobody up). It is an estimate: a run
 # that grows beyond it can still end in the OOM killer, which says so.
 #
+# The host's memory, too: on 2026-12-28 the container used 18 of its 34 GiB
+# at most while som had under 6 GiB available. So a run beside another heavy
+# one starts only with @hostGiB@ GiB (an eval of som peaks at 8.1, one of three
+# systems at 11.8) for itself and for each one that has just started.
+# Counted is what the kernel calls available plus the evictable part of the
+# ZFS cache, which that leaves out; not free swap. Alone a run never waits
+# for this. The next in line waits @tightMax@ s for it at most, a nix-slot's
+# runs together; so on a full host the line goes on at one start per @tightMax@ s,
+# or whenever nothing else runs.
+#
 # Repairs leave a ticket in @slotDir@/repairs, for --list and so that the
 # agents' next run counts a fresh one's memory. They are the last of the
 # heavy runs the OOM killer takes (@oomAdj@ less 200).
@@ -88,6 +98,7 @@
 real=@nix@/bin/nix
 dir=@slotDir@
 limit_gib=@limitGiB@
+host_gib=@hostGiB@
 
 # started PID: sets $since to its start time and $state (T: stopped); 1: no
 # such process (any more)
@@ -135,41 +146,87 @@ running() {
   done
   echo "$n"
 }
-# room: memory for one more heavy run (header). Else 1, and $tight says why.
-room() {
-  local key value used=0 need=1 t now born
-  tight=
-  [ "$limit_gib" -gt 0 ] || return 0
-  while read -r key value; do
-    case $key in anon | shmem | kernel) used=$((used + value)) ;; esac
-  done 2>/dev/null <@memStat@
-  [ "$used" -gt 0 ] || return 0
+# fresh: how many heavy runs started under 2 min ago
+fresh() {
+  local t now born n=0
   printf -v now '%(%s)T' -1
   for t in "$dir"/{agents,deploys,repairs,locks}/r.* "$dir"/{agents,deploys}/p.*/r.*; do
     # a nix-slot is no run itself: those inside it count
     if [ "$t" = "$ticket" ] || [ -d "$(place_line "$t")" ] || ! owned "$t"; then continue; fi
     # renamed when it started
     born=$(stat -c %Z "$t" 2>/dev/null) || continue
-    [ $((now - born)) -ge 120 ] || need=$((need + 1))
+    [ $((now - born)) -ge 120 ] || n=$((n + 1))
   done
-  [ $((used / 1048576 + need * @runGiB@ * 1024)) -gt $((limit_gib * 1024)) ] || return 0
-  tight="$((used / 1073741824)) of $limit_gib GiB memory in use, a run needs @runGiB@ free ($((need - 1)) others just started)"
+  echo "$n"
+}
+# room: the container has memory for one more heavy run (header). Else 1,
+# and $tight says why.
+room() {
+  local key value used=0 others
+  tight=
+  [ "$limit_gib" -gt 0 ] || return 0
+  while read -r key value; do
+    case $key in anon | shmem | kernel) used=$((used + value)) ;; esac
+  done 2>/dev/null <@memStat@
+  [ "$used" -gt 0 ] || return 0
+  others=$(fresh)
+  [ $((used / 1048576 + (others + 1) * @runGiB@ * 1024)) -gt $((limit_gib * 1024)) ] || return 0
+  tight="$((used / 1073741824)) of $limit_gib GiB memory in use, a run needs @runGiB@ free ($others others just started)"
   return 1
 }
-# others_run: another agent's heavy nix goes, in a nix-slot or not
-others_run() {
-  local t
-  for t in "$dir"/agents/r.* "$dir"/agents/p.*/r.*; do
-    if [ "$t" != "$ticket" ] && [ ! -d "$(place_line "$t")" ] && owned "$t"; then return 0; fi
+# host_room: the host has memory for one more beside those that run. Else 1,
+# and $tight says why.
+host_room() {
+  local key value rest free=0 cache=0 size=0 min=0 others
+  if [ "$host_gib" -le 0 ] || ! goes agents deploys repairs locks; then return 0; fi
+  while read -r key value rest; do
+    [ "$key" != MemAvailable: ] || free=$((value / 1024))
+  done 2>/dev/null <@memInfo@
+  [ "$free" -gt 0 ] || return 0
+  while read -r key value rest; do
+    case $key in
+      mru_evictable_data | mru_evictable_metadata | mfu_evictable_data | mfu_evictable_metadata) cache=$((cache + rest)) ;;
+      size) size=$rest ;;
+      c_min) min=$rest ;;
+    esac
+  done 2>/dev/null <@arcStats@
+  # ZFS never shrinks below c_min
+  [ "$cache" -le $((size - min)) ] || cache=$((size - min))
+  [ "$cache" -le 0 ] || free=$((free + cache / 1048576))
+  others=$(fresh)
+  [ "$free" -lt $(((others + 1) * host_gib * 1024)) ] || return 0
+  tight="the host has $((free / 1024)) GiB available, a run beside others needs $host_gib ($others just started)"
+  return 1
+}
+# goes LINE...: another heavy nix of these lines goes, in a nix-slot or not
+goes() {
+  local l t
+  for l in "$@"; do
+    for t in "$dir/$l"/r.* "$dir/$l"/p.*/r.*; do
+      if [ "$t" != "$ticket" ] && [ ! -d "$(place_line "$t")" ] && owned "$t"; then return 0; fi
+    done
   done
   return 1
 }
-# roomy LINE: room, or waited for it long enough
+# roomy LINE: room, or waited for it long enough: @tightMax@ s as the next in
+# line; for the host the runs of one nix-slot that long together, not each
 roomy() {
-  case $1 in deploys*) return 0 ;; esac
-  if room; then return 0; fi
+  local spent
+  case $1 in
+    deploys*) return 0 ;;
+    */p.*) spent=$dir/$1/patience ;;
+    *) spent= ;;
+  esac
+  if room && { [ -e "$spent" ] || host_room; }; then return 0; fi
   [ -n "$tight_since" ] || tight_since=$SECONDS
-  [ $((SECONDS - tight_since)) -ge @tightMax@ ] && ! others_run
+  [ $((SECONDS - tight_since)) -ge @tightMax@ ] || return 1
+  # after that time a full host holds nobody up; the container's limit does
+  # while another agent's run goes: beyond it something is killed
+  if room; then
+    [ -z "$spent" ] || { : >"$spent"; } 2>/dev/null
+    return 0
+  fi
+  ! goes agents
 }
 fits() { # LINE
   local d

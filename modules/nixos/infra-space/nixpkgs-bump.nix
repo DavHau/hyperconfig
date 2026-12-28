@@ -85,8 +85,14 @@ let
 
   kernelPin = import ./nixpkgs-bump/kernel.nix { inherit pkgs bumpNix; };
 
-  evalGate = pkgs.writeShellApplication {
-    name = "nixpkgs-bump-eval";
+  # all in one place of the line (./nix-slots.sh), not in line for each
+  evalGate = pkgs.writeShellScriptBin "nixpkgs-bump-eval" ''
+    slot=${config.infraSpace.slotNix}/bin/nix-slot
+    [ ! -x "$slot" ] || exec "$slot" --name nixpkgs-bump-eval -- ${lib.getExe evalAll} "$@"
+    exec ${lib.getExe evalAll} "$@"
+  '';
+  evalAll = pkgs.writeShellApplication {
+    name = "nixpkgs-bump-eval-all";
     runtimeInputs = [
       bumpNix
       pkgs.coreutils
