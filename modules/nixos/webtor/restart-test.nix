@@ -9,7 +9,8 @@
 # `pgDataset` at the next start with its rows; a unit restart stops the
 # database's users and postgres cleanly first ("database system was shut
 # down", never "not properly shut down"), takes seconds to stop, and Webtor
-# answers 200 again within 60 s. 4K in the browser: inside the image the
+# answers 200 again within 60 s; a start whose READY from podman gets lost
+# does not fail with 'protocol'. 4K in the browser: inside the image the
 # mounted content-transcoder (pkgs/webtor, FFmpeg 7+ on its PATH) runs with
 # MAX_TRANSCODE_HEIGHT; a 2160p HEVC Main10 PQ sample served from the
 # container's /data gets POST /session passed through to a browser that
@@ -17,7 +18,7 @@
 # the 1080p H.264 encode (writes segments) for one that declares nothing
 # (no VAAPI in the VM: the software path).
 # Not covered (live only): the tunnel, the port forward, real ZFS quotas,
-# a switch-to-configuration run (stopIfChanged=false is plain NixOS
+# how long a switch keeps Webtor down (stopIfChanged=false is plain NixOS
 # semantics).
 { pkgs }:
 let
@@ -127,6 +128,9 @@ pkgs.testers.runNixOSTest {
         image = lib.mkForce "ghcr.io/webtor-io/self-hosted:test";
         inherit imageFile;
       };
+      # podman sends systemd nothing: as if its message were lost
+      specialisation.ready-lost.configuration.virtualisation.oci-containers.containers.webtor.extraOptions =
+        [ "--sdnotify=ignore" ];
       # ZFS stand-ins: the storage units only provide the mountpoints
       systemd.services.webtor-storage-data = stub "install -d -o webtor -g webtor -m 0700 /var/lib/webtor/data";
       systemd.services.webtor-storage-state = stub ''
@@ -235,6 +239,15 @@ pkgs.testers.runNixOSTest {
             assert "database system was shut down at" in log, log[-4000:]
             assert "stopping postgres in the container failed" not in log, log[-4000:]
             assert stop_start < 60, stop_start
+
+    with subtest("podman's READY gets lost (a busy systemd at boot): the start succeeds all the same"):
+        som.succeed("/run/current-system/specialisation/ready-lost/bin/switch-to-configuration test")
+        c = cursor()
+        som.succeed("systemctl restart podman-webtor.service")
+        wait_200(120)
+        assert "result 'protocol'" not in since(c), since(c)[-4000:]
+        main = som.succeed("systemctl show -p MainPID --value podman-webtor.service").strip()
+        assert som.succeed(f"cat /proc/{main}/comm").strip() == "conmon", main
 
     with subtest("4K: the mounted transcoder's FFmpeg 7+ probes, passes through, encodes to 1080p"):
         som.succeed("install -d -o webtor -g webtor /var/lib/webtor/data/uhd")

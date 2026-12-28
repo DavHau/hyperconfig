@@ -175,6 +175,21 @@ let
         ;;
     esac
   '';
+  # Podman tells systemd READY and exits without waiting until systemd has
+  # read it. A PID 1 as busy as at boot reads it when the sender is gone,
+  # cannot tell the unit then and drops it: "Failed with result 'protocol'"
+  # though Webtor runs (3 of 4 boots of som, 2026-12-28/29; once the kill
+  # of the leftovers took 3 min and held the boot). So the same message is
+  # sent once more, by `exec`: the unit's main process, which systemd still
+  # knows when it reads the message, however late.
+  conmonPid = "/run/webtor/conmon.pid";
+  startPodman = pkgs.writeShellScript "webtor-start" ''
+    set -eu
+    ${pkgs.writeShellScript "webtor-podman-run" config.systemd.services.podman-webtor.script}
+    pid=$(<${conmonPid})
+    kill -0 "$pid"
+    exec ${config.systemd.package}/bin/systemd-notify --ready "MAINPID=$pid"
+  '';
   user = "webtor";
   uid = 1227; # ../vault-ids.nix ladder
   # Container uids 1..65535 (postgres, nginx, ... inside) on the host;
@@ -758,6 +773,8 @@ in
         # podman stop's grace after stopInside (TimeoutStopSec 180 covers
         # both): a slow checkpoint is not cut short at 10 s
         "--stop-timeout=60"
+        # for startPodman
+        "--conmon-pidfile=${conmonPid}"
       ]
       # the render node (world read-write on the host: rootless podman binds it)
       ++ lib.optional (cfg.vaapiDevice != null) "--device=${cfg.vaapiDevice}";
@@ -818,6 +835,7 @@ in
           ++ [ "-${lib.getExe podman} system migrate" ]
           ++ lib.optional pgSplit "${migratePg}"
         );
+        ExecStart = lib.mkForce "${startPodman}";
         # stopInside (postgres' checkpoint, up to 100 s), then podman stop
         TimeoutStopSec = lib.mkForce 180;
         RestartSec = 15;
