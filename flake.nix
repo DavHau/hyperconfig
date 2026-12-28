@@ -614,6 +614,10 @@
           unit-restarts = import ./modules/nixos/unit-restarts/test.nix {
             pkgs = checkPkgs;
           };
+          # adb servers leave a paired phone alone until somebody asks (VM).
+          adb-auto-connect = import ./modules/nixos/adb-auto-connect/test.nix {
+            pkgs = checkPkgs;
+          };
           # The Pebble phone app signed without a deploy: only commits of
           # main, no lower versionCode, a deploy never undoes it (VM).
           pebble-release = import ./modules/nixos/pebble-link/test.nix {

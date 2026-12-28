@@ -194,6 +194,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/zfs-arc-max.nix — Cap the ZFS ARC. Unbounded it grows to nearly all of RAM and gives it back only under pressure, which shows up as "used… <- som
 - modules/nixos/zfs-ephemeral-tmp.nix — /tmp on a ZFS dataset instead of tmpfs: <- som, m/per-user-tmp/test.nix
 - modules/nixos/zt-eu-sites.nix — zt-eu's controller side of the bridged home LANs (../../home-networks): <- modules/flake-parts/nixosConfigurations.nix
+- modules/nixos/adb-auto-connect/default.nix — A phone's adb session over Wi-Fi starts only when somebody asks for one. <- machines/som/hermes-agents.nix, m/adb-auto-connect/test.nix
+- modules/nixos/adb-auto-connect/test.nix — ./default.nix with real adb servers and a stand-in for a phone that announces Wireless debugging: <- flake.nix
 - modules/nixos/afk-worktree-age-out/age-out.sh — afk-worktree-age-out [--dry-run] [--days N] [user...]: <- m/afk-worktree-age-out/default.nix
 - modules/nixos/afk-worktree-age-out/default.nix — Daily age-out of afk/omp worktrees: <- m/afk-worktree-age-out/test.nix, m/afk.nix
 - modules/nixos/afk-worktree-age-out/test.nix — afk worktree age-out (./default.nix): <- flake.nix

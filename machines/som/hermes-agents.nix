@@ -85,6 +85,8 @@ let
 in
 {
   imports = [
+    # No adb server logs in to a paired phone by itself.
+    ../../modules/nixos/adb-auto-connect
     inputs.hyperhermes.nixosModules.core
     inputs.hyperhermes.nixosModules.exposure
     inputs.hyperhermes.nixosModules.sso
