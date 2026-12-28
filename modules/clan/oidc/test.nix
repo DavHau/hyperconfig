@@ -10,7 +10,8 @@
 #   asking for a login. Meanwhile the deploy tool's failed-unit check
 #   (../../nixos/infra-space/auto-deploy) names the proxy, afterwards not.
 #   nginx's access log names the sign-in's paths without their queries, the
-#   proxy's journal has none either.
+#   proxy's journal has none either; with the proxy down, nginx's error log
+#   does not quote its callback's.
 #   broken: pocket-id never gets ready: the boot still completes, and the
 #   proxy retries (`activating`, which the sso-unit-restart-loop alert reads)
 #   instead of failing for good.
@@ -221,6 +222,18 @@ pkgs.testers.runNixOSTest {
                 "oauth2-proxy": edi.succeed("journalctl _SYSTEMD_UNIT=oauth2-proxy.service -o cat --no-pager")}
         leaks = [name for name, text in logs.items() if "marker-" in text or "code_challenge" in text]
         assert not leaks, f"callback queries logged: {leaks}"
+
+    with subtest("the login proxy down: its callback's query is not in nginx's error log"):
+        edi.succeed("systemctl stop oauth2-proxy.service")
+        for url in ("oauth2/callback?code=marker-down&state=marker-down", "x?page=marker-page"):
+            edi.succeed(f"curl -s -o /dev/null 'https://${loginHost}/{url}'")
+        edi.wait_until_succeeds("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager | grep -F marker-page", timeout=30)
+        assert "marker-down" not in edi.succeed("journalctl _SYSTEMD_UNIT=nginx.service -o cat --no-pager"), "the callback's query is in the error log"
+        # nor would the 502 page's next request bring it along
+        head = edi.succeed("curl -s -o /dev/null -D - 'https://${loginHost}/oauth2/callback?code=x'").lower()
+        assert " 502" in head and "referrer-policy: strict-origin" in head, head
+        edi.succeed("systemctl start oauth2-proxy.service")
+        edi.wait_until_succeeds("curl -sf -o /dev/null http://127.0.0.1:4180/ping", timeout=60)
 
     with subtest("a pocket-id restart leaves the running proxy alone"):
         pid = show(edi, "oauth2-proxy", "MainPID")

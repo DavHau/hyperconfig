@@ -35,6 +35,16 @@ let
     generator = "yggdrasil";
     file = "address";
   };
+  voiceLocation = {
+    proxyPass = "http://[${somYgg}]:${toString webPort}";
+    extraConfig = ''
+      limit_req zone=voice_unlock burst=10 nodelay;
+      proxy_set_header Authorization "";
+      proxy_read_timeout 60s;
+      # 32k: a pairing carries the key attestation chain.
+      client_max_body_size 32k;
+    '';
+  };
 in
 {
   imports = [ ./shared-vars.nix ];
@@ -94,15 +104,10 @@ in
         add_header X-Content-Type-Options nosniff always;
       '';
     };
-    locations."/" = {
-      proxyPass = "http://[${somYgg}]:${toString webPort}";
-      extraConfig = ''
-        limit_req zone=voice_unlock burst=10 nodelay;
-        proxy_set_header Authorization "";
-        proxy_read_timeout 60s;
-        # 32k: a pairing carries the key attestation chain.
-        client_max_body_size 32k;
-      '';
+    locations."/" = voiceLocation;
+    # the sign-in's code is in the query (../nginx-log-no-query.nix)
+    locations."= /callback" = voiceLocation // {
+      extraConfig = voiceLocation.extraConfig + "error_log stderr emerg; add_header Referrer-Policy strict-origin always;\n";
     };
   };
 }

@@ -28,6 +28,27 @@ let
       '';
     };
   };
+
+  # A backend with a Pocket ID sign-in. nginx's error log quotes the query,
+  # at the callback the sign-in's code (../../modules/nixos/nginx-log-no-query.nix).
+  signInProxy =
+    proxyPass: callback:
+    let
+      location = {
+        inherit proxyPass;
+        proxyWebsockets = true; # needed if you need to use WebSocket
+        # required when the server wants to use HTTP Authentication
+        extraConfig = "proxy_pass_header Authorization;\n";
+      };
+    in
+    {
+      forceSSL = true;
+      enableACME = true;
+      locations."/" = location;
+      locations."= ${callback}" = location // {
+        extraConfig = location.extraConfig + "error_log stderr emerg; add_header Referrer-Policy strict-origin always;\n";
+      };
+    };
 in
 {
   networking.firewall.allowedTCPPorts = [ 80 443 ];
@@ -41,42 +62,9 @@ in
     # client-address and host headers are set in every such location.
     "proxy_set_header_redefinition"
   ];
-  services.nginx.virtualHosts."bearhouse.davhau.com" = {
-    forceSSL = true;
-    enableACME = true;
-    locations."/" = {
-      proxyPass = "http://cm-pi.d:8123";
-      proxyWebsockets = true; # needed if you need to use WebSocket
-      extraConfig =
-        # required when the server wants to use HTTP Authentication
-        "proxy_pass_header Authorization;"
-        ;
-    };
-  };
-  services.nginx.virtualHosts."nc.davhau.com" = {
-    forceSSL = true;
-    enableACME = true;
-    locations."/" = {
-      proxyPass = "http://bam.d:82";
-      proxyWebsockets = true; # needed if you need to use WebSocket
-      extraConfig =
-        # required when the server wants to use HTTP Authentication
-        "proxy_pass_header Authorization;"
-        ;
-    };
-  };
-  services.nginx.virtualHosts."tasks.davhau.com" = {
-    forceSSL = true;
-    enableACME = true;
-    locations."/" = {
-      proxyPass = "http://bam.d:8083";
-      proxyWebsockets = true; # needed if you need to use WebSocket
-      extraConfig =
-        # required when the server wants to use HTTP Authentication
-        "proxy_pass_header Authorization;"
-        ;
-    };
-  };
+  services.nginx.virtualHosts."bearhouse.davhau.com" = signInProxy "http://cm-pi.d:8123" "/auth/oidc/callback";
+  services.nginx.virtualHosts."nc.davhau.com" = signInProxy "http://bam.d:82" "/apps/user_oidc/code";
+  services.nginx.virtualHosts."tasks.davhau.com" = signInProxy "http://bam.d:8083" "/auth/openid/davhau";
   services.nginx.virtualHosts."playa.bruch-bu.de" = haProxy "fcc0:44a:8642:bb16:41a1::1";
   services.nginx.virtualHosts."casa.bruch-bu.de" = haProxy "fcc0:44a:8669:8c81:6d54::1";
   security.acme = {

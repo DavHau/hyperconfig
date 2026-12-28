@@ -19,8 +19,12 @@
 # request log, which has the full address too, is off. Everything else keeps
 # its error log: the apps' upstream errors (their queries carry no sign-in's
 # code) and the refusals of the rate-limited pages that only start a sign-in.
-# edi's vhosts keep theirs whole: a backend that fails during a sign-in there
-# still gets its callback's query into the journal, and so into Loki.
+# On edi the same holds for each callback registered with Pocket ID that its
+# nginx serves; ../clan/oidc asserts it. The error log quotes the Referer as
+# well, so edi's callback locations also send `Referrer-Policy: strict-origin`:
+# else the 502 page's favicon request would bring the callback's address
+# along. som's do not send it yet. Home Assistant's own sign-in returns its
+# code to whatever page was open, so no location can be singled out there.
 {
   services.nginx.commonHttpConfig = ''
     map $request $log_request_no_query {

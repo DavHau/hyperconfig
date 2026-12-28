@@ -248,7 +248,24 @@ in
             ++ lib.mapAttrsToList (name: u: {
               assertion = lib.all (g: lib.elem g groups) u.groups;
               message = "oidc: user ${name} references an unknown group.";
-            }) settings.users;
+            }) settings.users
+            # nginx's error log quotes the query: a client's callback on this
+            # host needs a location of its own that logs only `emerg`, and whose
+            # page does not pass its address on as the next request's Referer.
+            ++ lib.concatMap (
+              url:
+              let
+                parts = lib.splitString "/" url;
+                vhost = lib.elemAt parts 2;
+                path = "/" + lib.concatStringsSep "/" (lib.drop 3 parts);
+                locations = config.services.nginx.virtualHosts.${vhost}.locations;
+                location = locations."= ${path}" or locations."${dirOf path}/" or { extraConfig = ""; };
+              in
+              lib.optional (config.services.nginx.virtualHosts ? ${vhost}) {
+                assertion = lib.all (d: lib.hasInfix d location.extraConfig) [ "error_log stderr emerg;" "add_header Referrer-Policy strict-origin always;" ];
+                message = "nginx would log the sign-in codes of ${url} when its backend fails: give the path a location with `error_log stderr emerg; add_header Referrer-Policy strict-origin always;`.";
+              }
+            ) (lib.filter (lib.hasPrefix "https://") (lib.concatMap (c: c.callbackURLs) (lib.attrValues clients)));
 
             clan.core.vars.generators = {
               pocket-id = {

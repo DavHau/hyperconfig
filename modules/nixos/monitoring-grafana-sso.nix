@@ -75,5 +75,10 @@ in
       proxyPass = "http://127.0.0.1:${toString grafanaPort}";
       proxyWebsockets = true;
     };
+    # the sign-in's code is in the query (./nginx-log-no-query.nix)
+    locations."= /login/generic_oauth" = {
+      proxyPass = "http://127.0.0.1:${toString grafanaPort}";
+      extraConfig = "error_log stderr emerg; add_header Referrer-Policy strict-origin always;";
+    };
   };
 }

@@ -83,6 +83,8 @@ in
   services.nginx.virtualHosts.${host} = {
     forceSSL = true;
     enableACME = true;
+    # the sign-in's code is in the query (../nginx-log-no-query.nix)
+    locations."/oauth2/".extraConfig = "error_log stderr emerg; add_header Referrer-Policy strict-origin always;";
     locations."/" = {
       proxyPass = "http://[${vitYgg}]:${toString apiPort}";
       extraConfig = ''
