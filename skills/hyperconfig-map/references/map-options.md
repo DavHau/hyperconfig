@@ -12,7 +12,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - ashift: machines/amy/disko.nix, machines/som/disko.nix
 - barToggle: modules/clan/remote-building/default.nix
 - browser.enable: hyperhermes/modules/browser/options.nix
-- clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix
+- clan.core: machines/bam/nextcloud-test.nix, modules/clan/oidc/test.nix, modules/nixos/agave-tunnel-test.nix, modules/nixos/slot-backup/test.nix
 - clan.core.postgresql: modules/nixos/atproto-pds/test-parts.nix
 - clan.core.settings: modules/nixos/pebble-workshop/test.nix, modules/nixos/postgres-dumps/test.nix, modules/nixos/spaces/test.nix, modules/nixos/tv-remote/pointer/chain-test.nix
 - clan.core.settings.directory: modules/nixos/infra-space/agent-tools-test.nix, modules/nixos/ipv4-forward-slots-test/default.nix
@@ -28,7 +28,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - description: modules/nixos/headwind-mdm/server.nix
 - domain: modules/clan/wireguard/default.nix
 - encGuard: machines/nas/automount/enc-guard.nix
-- files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- files: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/slot-backup/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - hostSockets: modules/nixos/spaces/host-sockets.nix
 - hyper: machines/bam/nextcloud-test.nix
 - hyper.afk.defaultModel: modules/nixos/afk.nix
@@ -176,7 +176,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - networking.publicIPv6: modules/nixos/public-ipv6-token.nix
 - niri.outputExtras: modules/nixos/niri-output-extras.nix
 - openrouter: machines/som/hermes-inference.nix
-- path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
+- path: modules/clan/oidc/test.nix, modules/nixos/atproto-pds/test-parts.nix, modules/nixos/dubbing/test.nix, modules/nixos/headwind-mdm/test.nix, modules/nixos/infra-space/test-clan-stub.nix, modules/nixos/ipv4-forward-slots-test/default.nix, modules/nixos/jackett/test.nix, modules/nixos/monitoring-exec-usage.nix, modules/nixos/monitoring-teamclaude/default.nix, modules/nixos/nuvio-addon/test.nix, modules/nixos/owntracks/test.nix, modules/nixos/slot-backup/test.nix, modules/nixos/spaces/test.nix, modules/nixos/subtitle-ai/test.nix, modules/nixos/webtor/test-stub-options.nix
 - paused: hyperhermes/modules/core/paused.nix
 - pebbleWorkshop: modules/nixos/spaces/pebble-workshop.nix
 - port: modules/clan/wireguard/default.nix
@@ -187,7 +187,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - restartUnits: modules/nixos/webtor/test-stub-options.nix
 - secretFile: hyperhermes/modules/sso.nix
 - services.borgbackup.jobs: modules/nixos/borgbackup-resume/default.nix
-- services.container-slots: hyperhermes/modules/container-slots-storage/default.nix, hyperhermes/modules/container-slots.nix
+- services.container-slots: hyperhermes/modules/container-slots-storage/backup.nix, hyperhermes/modules/container-slots-storage/default.nix, hyperhermes/modules/container-slots.nix
+- services.container-slots.slots: modules/nixos/slot-backup/default.nix
 - services.hyperhermes: hyperhermes/modules/core/options.nix, hyperhermes/modules/local-container/guest.nix, hyperhermes/modules/mail/default.nix, hyperhermes/modules/rea/default.nix, hyperhermes/modules/slots/default.nix, hyperhermes/modules/teamclaude.nix, hyperhermes/modules/wallet/default.nix
 - services.hyperhermes.agents: hyperhermes/modules/browser/camofox.nix, hyperhermes/modules/browser/ocr.nix, hyperhermes/modules/browser/options.nix, hyperhermes/modules/browser/residential-proxy.nix, hyperhermes/modules/browser/searxng.nix, hyperhermes/modules/browser/web-access-skill.nix, hyperhermes/modules/browser/web-extract.nix, hyperhermes/modules/clan.nix, hyperhermes/modules/core/cron-jobs.nix, hyperhermes/modules/core/forwards.nix, hyperhermes/modules/core/paused.nix, hyperhermes/modules/core/remotes.nix, hyperhermes/modules/core/tool-sandbox.nix, hyperhermes/modules/core/vault-broker.nix, hyperhermes/modules/dashboards/default.nix, hyperhermes/modules/publish/default.nix, hyperhermes/modules/stt/default.nix, hyperhermes/modules/vault-request/default.nix, hyperhermes/modules/vault-request/owner.nix, hyperhermes/modules/zulip/default.nix, machines/som/hermes-inference.nix
 - services.hyperhermes.androidApps: hyperhermes/modules/android-apps.nix
@@ -222,6 +223,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - space.forges: modules/nixos/spaces/forges.nix
 - space.publish: modules/nixos/spaces/publish-guest.nix
 - storage: hyperhermes/modules/container-slots-storage/default.nix
+- storage.backup: hyperhermes/modules/container-slots-storage/backup.nix
 - symlinks: modules/nixos/houses-grmpf.nix
 - teamclaude: hyperhermes/modules/teamclaude.nix
 - tempfail-on-error: hyperhermes/modules/mail/default.nix

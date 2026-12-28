@@ -44,8 +44,9 @@
     lands in the borg-job-<j> wrapper too: a command run by hand during a
     backup waits up to 10 min for the lock.
   - Stale locks in the job user's borg cache (lock.exclusive and
-    lock.roster in ~/.cache/borg/<repo id>) are removed at the start of a
-    run, only while no borg process of that user exists. borg breaks a lock itself only if its host id
+    lock.roster in ~/.cache/borg/<repo id>, or below the job's
+    BORG_BASE_DIR) are removed at the start of a run, only while no borg
+    process of that user uses the same cache. borg breaks a lock itself only if its host id
     (fqdn@MAC, the fqdn from DNS) matches and the pid is dead; after a
     reboot the pid may be reused or the fqdn resolve differently, and the
     job would then fail on every retry.
@@ -121,9 +122,18 @@ let
         printf 'since=%s\nattempts=0\nlast=%s\nboot=%s\n' "$now" "$now" "$boot" > "$m.tmp"
       fi
       mv "$m.tmp" "$m"
-      cache=${lib.escapeShellArg config.users.users.${job.user}.home}/.cache/borg
+      base=${lib.escapeShellArg (job.environment.BORG_BASE_DIR or "")}
+      cache=''${base:-${lib.escapeShellArg config.users.users.${job.user}.home}}/.cache/borg
+      # a borg process of the user on the same cache
+      in_use() {
+        local p
+        for p in $(pgrep -u ${lib.escapeShellArg job.user} -f '${borgProc}'); do
+          [ "$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n 's/^BORG_BASE_DIR=//p')" != "$base" ] || return 0
+        done
+        return 1
+      }
       if [ -d "$cache" ]; then
-        if pgrep -u ${lib.escapeShellArg job.user} -f '${borgProc}' >/dev/null; then
+        if in_use; then
           echo "borgbackup-resume: a borg process of ${job.user} runs; its cache locks stay"
         else
           for l in "$cache"/*/lock.exclusive "$cache"/*/lock.roster; do

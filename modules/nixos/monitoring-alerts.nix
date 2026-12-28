@@ -29,6 +29,8 @@
 #     after 13 h (critical)
 #   - a PostgreSQL database without a good dump for the backup for two days
 #     (./postgres-dumps/rules.nix, critical)
+#   - a container slot without a fresh copy on another machine
+#     (./slot-backup/rules.nix, critical)
 #   - laptops (./laptop-health/rules.nix): battery losing capacity fast or
 #     kept full on the charger, hot inside for hours, none of it
 #     reported (warning); a sleeping laptop is no alert
@@ -301,6 +303,7 @@ let
   laptopHealth = import ./laptop-health/rules.nix;
   postgresCollation = import ./postgres-collation/rules.nix;
   postgresDumps = import ./postgres-dumps/rules.nix;
+  slotBackup = import ./slot-backup/rules.nix;
   patchWatch = import ./infra-space/patch-watch/promql.nix;
   recurringHosts = lib.unique (lib.mapAttrsToList (_: t: t.host) (import ./recurring-tasks/registry.nix));
 
@@ -1033,7 +1036,8 @@ in
             ++ map rule diskHealth.rules
             ++ map rule laptopHealth
             ++ map rule postgresCollation
-            ++ map rule postgresDumps;
+            ++ map rule postgresDumps
+            ++ map rule slotBackup;
           }
         ];
       };

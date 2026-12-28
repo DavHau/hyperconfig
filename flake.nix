@@ -829,6 +829,12 @@
             pkgs = checkPkgs;
             inherit (inputs) clan-core;
           };
+          # A container slot with a PostgreSQL backed up to another machine and
+          # restored (VMs), and the alert rules (modules/nixos/slot-backup).
+          slot-backup = import ./modules/nixos/slot-backup/test.nix {
+            pkgs = checkPkgs;
+            inherit (inputs) hyperhermes;
+          };
           # Disk health: smartctl JSON of SAS, SATA, NVMe and a failing disk,
           # the self-test scheduler, alert rules (modules/nixos/disk-health).
           disk-health = import ./modules/nixos/disk-health/test.nix {

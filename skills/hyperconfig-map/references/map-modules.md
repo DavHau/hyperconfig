@@ -171,7 +171,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/t3code.nix — T3 Code, the GUI control plane for coding agents, with oh-my-pi as a ready provider, on Dave's desktop (amy); <- amy
 - modules/nixos/tang-client.nix — Boot unlock through Tang servers on the LAN (./tang-server.nix): <- m/luks-unlock/default.nix, m/zfs-remote-unlock/default.nix
 - modules/nixos/tang-server.nix — Tang server: lets LAN peers unlock their encrypted root at boot without a passphrase (client side: ./tang-client.nix). <- som, vit
-- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/io-stalls/default.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, +13
+- modules/nixos/textfile-metrics.nix — Textfile metrics -> Mimir, the one helper for every exporter that writes Prometheus text files for Alloy (hyper.textfil… <- m/disk-health/default.nix, m/entity-storage/ext4.nix, m/exec-usage/default.nix, m/guest-gcroots/sweep.nix, m/infra-space/test.nix, m/io-stalls/default.nix, m/laptop-health/default.nix, m/monitoring-lan-dns.nix, +14
 - modules/nixos/thunderbird.nix — Thunderbird mail client. <- m/dave.nix
 - modules/nixos/timedated-ntp.nix — Makes systemd-timedated see timesyncd as the NTP unit, so SetNTP calls work. <- m/common.nix
 - modules/nixos/tv-kodi-web.nix — Password of Kodi's web server (user `kodi`, port 8080) on the living-room TV (TCL C755, 192.168.8.204). <- som
@@ -219,7 +219,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/bitmagnet/test.nix — ./web.nix in ../lan-front's vhosts against a stub bitmagnet (checks.x86_64-linux.bitmagnet): <- flake.nix
 - modules/nixos/bitmagnet/web.nix — bitmagnet's HTTP exposure and unit sandbox, shared by ./default.nix and ./test.nix (checks.x86_64-linux.bitmagnet), so… <- m/bitmagnet/default.nix, m/bitmagnet/test.nix
 - modules/nixos/bitmagnet/skill/SKILL.md — Search BitTorrent metadata (torrent names, sizes, files, magnet links, seeders) on the local bitmagnet index via its web <- m/bitmagnet/default.nix
-- modules/nixos/borgbackup-resume/default.nix — Borg backups that survive restarts: <- m/borgbackup-resume/test.nix, m/common.nix
+- modules/nixos/borgbackup-resume/default.nix — Borg backups that survive restarts: <- m/borgbackup-resume/test.nix, m/common.nix, m/slot-backup/test.nix
 - modules/nixos/borgbackup-resume/lock-sweep.sh — borgbackup-lock-sweep USER REPO [USER REPO ...]: <- m/borgbackup-resume/default.nix
 - modules/nixos/borgbackup-resume/test.nix — VM test of ./default.nix: <- flake.nix, m/borgbackup-resume/default.nix
 - modules/nixos/charge-limit/charge-limit.sh — charge-limit <verb> (header of ./default.nix). <- m/charge-limit/default.nix
@@ -613,6 +613,11 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/skills/external-scripts/SKILL.md — >
 - modules/nixos/skills/project-init/SKILL.md — >
 - modules/nixos/slot-api-clients/default.nix — Hermes agents as clients of an HTTP API served from a container slot (hyperhermes' container-slots): <- machines/som/asof-api.nix
+- modules/nixos/slot-backup/default.nix — Every container slot of this machine backed up to another machine, daily. <- machines/nas/container-slots.nix, machines/som/container-slots.nix, m/slot-backup/test.nix
+- modules/nixos/slot-backup/rules.nix — Alert rules on the metrics of ./default.nix, for ../monitoring-alerts.nix (its `rule` function takes these attrsets) an… <- m/monitoring-alerts.nix, m/slot-backup/test.nix
+- modules/nixos/slot-backup/server.nix — The borg repos of other machines' container slots, on the machine ./targets.nix names. <- bam, nas, m/slot-backup/test.nix
+- modules/nixos/slot-backup/targets.nix — Which machine keeps the backups of which machine's container slots (./default.nix sends, ./server.nix stores). <- m/slot-backup/default.nix, m/slot-backup/server.nix
+- modules/nixos/slot-backup/test.nix — checks.x86_64-linux.slot-backup: <- flake.nix
 - modules/nixos/space-gui/color-scheme.py — - <- m/space-gui/default.nix, m/space-gui/test.nix
 - modules/nixos/space-gui/default.nix — space-gui: GUI apps of a space container (infra-space, a hyper.spaces container, ...) on the host user's Wayland sessio… <- m/dave-desktop/default.nix, m/dave-desktop/hermes-one-app.nix, m/dave-desktop/isolated-apps.nix, m/space-gui/hermes-app.nix, m/space-gui/test.nix
 - modules/nixos/space-gui/helper.py — - <- m/space-gui/default.nix
@@ -906,6 +911,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyperhermes/modules/claude-auth/default.nix — hermes-claude-auth (github.com/kristianvast/hermes-claude-auth) for every hermes agent on this host (`services.hyperher…
 - hyperhermes/modules/claude-auth/sitecustomize.py — hermes-claude-auth managed — NixOS loader (replaces upstream's .pth shim) <- hyperhermes/modules/claude-auth/default.nix
 - hyperhermes/modules/claude-auth/update-claude-code-version.sh — !/usr/bin/env nix-shell !nix-shell -i bash -p curl jq Pin ./claude-code-version to the latest @anthropic-ai/claude-code…
+- hyperhermes/modules/container-slots-storage/backup.nix — Backup of container slots to another machine (part of ./default.nix): <- hyperhermes/modules/container-slots-storage/default.nix
+- hyperhermes/modules/container-slots-storage/backup.sh — slot-backup has-data/prepare/finish <slot> <root dataset> / check [<slot> <root dataset>]... <- hyperhermes/modules/container-slots-storage/backup.nix
 - hyperhermes/modules/container-slots-storage/default.nix — Slot storage (part of ../container-slots.nix): <- hyperhermes/modules/container-slots.nix
 - hyperhermes/modules/container-slots-storage/import.sh — slot-storage-import <slot>           copy (repeatable) slot-storage-import <slot> --final   stop, last copy, allow star… <- hyperhermes/modules/container-slots-storage/default.nix
 - hyperhermes/modules/container-slots-storage/migrate.sh — slot-storage-migrate <slot> [--dry-run] slot-storage-migrate --finalize <slot> <- hyperhermes/modules/container-slots-storage/default.nix

@@ -8,6 +8,9 @@
   ...
 }:
 {
+  # each one's daily copy on another machine
+  imports = [ ../../modules/nixos/slot-backup ];
+
   # Container slots for other repos to deploy into (hyperhermes'
   # nixosModules.container-slots, generic). enp6s0 is a port of br0, which
   # keeps its MAC and som's DHCP/SLAAC addresses (networking.publicIPv6,
@@ -24,6 +27,9 @@
     # Root and scratch datasets per slot, for the slots that opt in
     # (slots.<name>.storage.enable; then `slot-storage-migrate <slot>`).
     storage.enable = true;
+    # Two at a time: leaves room on the link to nas (1.5 to 2.4 MB/s, measured
+    # 2026-12-29) for the 04:30 backup.
+    storage.backup.uploadLimit = 600;
     uplink = "enp6s0";
     uplinkMac = "a4:0c:66:1b:29:f1";
     lanIPv4 = "192.168.8.0/24";

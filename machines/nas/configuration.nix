@@ -21,6 +21,7 @@
       ./users.nix
       ./roman-agent-ssh.nix
       ./container-slots.nix
+      ../../modules/nixos/slot-backup/server.nix
       ./slot-web.nix
       ./file-browser-roman.nix
       ./firewall.nix

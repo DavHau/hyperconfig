@@ -27,6 +27,7 @@ in
   imports = [
     inputs.hyperhermes.nixosModules.container-slots
     ../../modules/nixos/zt-member-api/tokens.nix
+    ../../modules/nixos/slot-backup
   ];
 
   config = lib.mkMerge [

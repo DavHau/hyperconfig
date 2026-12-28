@@ -36,9 +36,11 @@ name's hash hits another agent's port: add `<n> = "#1";` to
 `portHashSalt` in `hyperhermes/lib/core.nix` (moves only that agent).
 
 Then generate only its generators (`hermes-agent-ssh-<n>`,
-`teamclaude-hermes-<n>`, `oidc-client-hermes-<n>`, `mailgate-imap-<n>`):
+`teamclaude-hermes-<n>`, `oidc-client-hermes-<n>`, `mailgate-imap-<n>`, with a slot
+`slot-backup-<n>`):
 list with `nix eval --json .#nixosConfigurations.som.config.clan.core.vars.generators --apply 'g: builtins.filter (n: builtins.match ".*<n>.*" n != null) (builtins.attrNames g)'`.
-Deploy som + edi (pocket-id client) + vit (data-file agents). Welcome
+Deploy nas first (its slot's backup repo), then som + edi (pocket-id client) +
+vit (data-file agents). Welcome
 message: `nix run .#hermes-onboard -- som <name>` (tools/hermes-onboard).
 
 ## Facts

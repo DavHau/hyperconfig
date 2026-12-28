@@ -51,6 +51,8 @@
 # rootQuota, listing the largest directories: move one to scratch
 # (`scratchPaths`) or raise rootQuota.
 #
+# Backup to another machine, one repo per slot: ./backup.nix.
+#
 # `required`: the slot never starts on a plain directory (prepare fails
 # the start unless the root is its dataset), e.g. while an encrypted
 # parent is locked or before a planned copy into it.
@@ -244,6 +246,8 @@ let
   };
 in
 {
+  imports = [ ./backup.nix ];
+
   options.services.container-slots = {
     storage = {
       enable = lib.mkEnableOption "ZFS datasets for the slots that opt in (`slots.<name>.storage.enable`)";

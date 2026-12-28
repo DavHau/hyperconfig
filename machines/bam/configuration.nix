@@ -6,6 +6,7 @@
     ./disko-xfs.nix
     ./zfs.nix
     ./nextcloud.nix
+    ../../modules/nixos/slot-backup/server.nix
     ./vikunja.nix
     ./inference-host.nix
     ./inference-net.nix
