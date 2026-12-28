@@ -943,6 +943,8 @@ def cmd_boot(args):
 
 PSTORE_DIR = "/var/lib/systemd/pstore"
 PANIC_MARK = "Kernel panic - not syncing: "
+# ./root-watch.c says this right before it panics the kernel through sysrq
+ROOT_MARK = "selfheal: ext4 stopped the root file system after errors"
 
 
 def panic_before_boot(booted, root=PSTORE_DIR, after=0):
@@ -960,9 +962,12 @@ def panic_before_boot(booted, root=PSTORE_DIR, after=0):
             if "dmesg.txt" not in files:
                 continue
             with open(os.path.join(d, "dmesg.txt"), errors="replace") as f:
+                disk = False
                 for line in f:
+                    disk = disk or ROOT_MARK in line
                     if PANIC_MARK in line:
-                        return int(name), line.split(PANIC_MARK, 1)[1].strip()[:120] or "unknown"
+                        reason = line.split(PANIC_MARK, 1)[1].strip()[:120] or "unknown"
+                        return int(name), "root file system stopped after errors" if disk and "sysrq" in reason else reason
     return None
 
 
@@ -989,6 +994,42 @@ def boot_after_panic():
             write_json(seen_path, {"record": record, "bootId": boot_id()})
     except Exception as e:  # noqa: BLE001 -- metrics never break an action
         log(f"cannot write the panic metric: {e}")
+
+
+# ---------------------------------------------------------------- root file system errors
+
+def root_watch_path():
+    return os.path.join(state_dir(), "root-watch.json")
+
+
+def cmd_root_watch(args):
+    """./root-errors.nix. arm: note on the disk that this boot is watched, and
+    tell the watcher from which uptime on it may act: at once if the last
+    watched boot was closed (or there was none), else after rootRetryAfter.
+    close: this boot ends cleanly. A failure here leaves the watcher off or
+    the record open, so a restart is never unlimited."""
+    f = root_watch_path()
+    rec = read_json(f)
+    if args.action == "close":
+        if rec and rec.get("bootId") == boot_id():
+            write_json(f, {**rec, "closed": True})
+        return 0
+    if rec and rec.get("bootId") == boot_id():
+        not_before = rec["notBefore"]
+    elif rec is None and not os.path.exists(f) or rec and rec.get("closed"):
+        not_before = 0
+    else:
+        not_before = CFG["rootRetryAfter"]
+        event("root-watch-late", why="the previous boot did not end cleanly", not_before=not_before)
+    write_json(f, {"bootId": boot_id(), "closed": False, "notBefore": not_before})
+    # the rename itself, too: the disk may fail right after this
+    d = os.open(state_dir(), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+    write_atomic(os.path.join(CFG["metricsDir"], "root-watch.env"), f"NOT_BEFORE={not_before}\n")
+    return 0
 
 
 # ---------------------------------------------------------------- boot counting
@@ -2898,6 +2939,9 @@ def main():
     s.set_defaults(fn=cmd_boot_health)
     s = sub.add_parser("boot-default", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_boot_default)
+    s = sub.add_parser("root-watch", help=argparse.SUPPRESS)
+    s.add_argument("action", choices=["arm", "close"])
+    s.set_defaults(fn=cmd_root_watch)
     dg = sub.add_parser("deploy-guard", help="deploy guard internals")
     dgs = dg.add_subparsers(dest="dgcmd", required=True)
     s = dgs.add_parser("assess")

@@ -20,6 +20,7 @@ one CLI `selfheal`), enabled on every machine but the installer by
 | 6 | Emergency mode | A machine stuck in emergency/rescue mode reboots after a 10 min console countdown, unless someone uses it on purpose; the initrd emergency shell takes root's password. | on main, not yet deployed |
 | 7 | Store integrity | Store paths are fsynced before Nix registers them (`fsync-store-paths`); before any boot entry or live switch the new closure's paths are verified on disk, repaired from the caches, and the switch is refused (`REBOOT-REFUSED-CORRUPT`) when that fails. | on main, not yet deployed |
 | 8 | Hangs and slow disks | A task blocked for 10 min or a locked-up CPU panics and reboots the machine (vit); unwritten data is bounded so that a slow disk stays below that; a boot after a panic pages. | on main, not yet deployed |
+| 9 | Root disk errors | When ext4 has stopped the root file system after disk errors, the machine panics and reboots, once; again only after a clean end or 24 h of uptime (vit, sgp, cm-pi). | on main, not yet deployed |
 
 ## Health
 
@@ -909,8 +910,8 @@ first test run), so vit's disk has to write about 3 MB/s to stay below 10 min: a
 margin, not a proof. tuned starts after systemd-sysctl and overwrites it, so
 the same bound is also in the tuned profiles that tuned-ppd can select.
 
-Not covered: a dead NVMe disk whose requests the kernel gives up on
-(timeouts, then I/O errors) blocks no task, so this rule doesn't fire.
+A disk whose requests the kernel gives up on (timeouts, then I/O errors)
+blocks no task, so this rule doesn't fire: part 9.
 
 The other machines have no such rule (`hung_task_panic` = 0, read live
 2026-12-28; amy and joy were offline, the repo sets none for them): a slow
@@ -922,6 +923,59 @@ After every boot `selfheal boot` looks for a kernel panic in
 rebooted through a kernel panic" for 2 h, by one boot
 per panic. It needs a pstore
 backend (EFI variables); a machine without one never reports.
+
+## Part 9: root disk errors
+
+`modules/nixos/self-heal/root-errors.nix` (options
+`hyper.selfHeal.rootErrors.{enable,grace,peerWait,retryAfter}`), on by default where
+the root is ext4 and unattended reboots are allowed: vit, sgp, cm-pi. joy
+(ext4) is a laptop that waits for a passphrase, so it is off there. ZFS and
+XFS roots are not covered.
+
+When the disk returns errors, the journal can't be written, ext4 aborts it
+and refuses every write from then on: `emergency_ro` in `/proc/mounts`,
+with `errors=continue` (the default, on all three) as with
+`errors=remount-ro`. The machine stays up, broken. dm-crypt passes the
+errors through.
+
+`selfheal-root-watch` is a small program locked in RAM that looks at the
+root's mount options every second. On `emergency_ro` or `shutdown` it logs
+to the kernel log, waits `grace` (30 s) and panics through sysrq; it sets
+`kernel.panic` to 10 where it is 0. cm-pi's kernel has no sysrq: there it
+calls reboot(2). Where pstore exists (vit) the next boot reports "root file
+system stopped after errors" like any panic (part 8); sgp and cm-pi
+have none, so their restart raises no such page.
+
+Why not `errors=panic`: it also fires on a single unreadable metadata
+block, and it has no limit. With one such block ext4 otherwise keeps
+working, but `e2fsck -p`, which runs before the root is mounted, then asks
+for a manual run (seen in a VM). The next boot would then most likely stop
+there (not tried): a working machine turned into one that doesn't boot. Data: ext4 has
+already stopped writing when the watcher acts, so for the root a restart loses what
+staying up would lose too, the data not yet on the disk. It does lose what
+is only in memory, and a disk that can still be read might have been copied
+off. The restart can also end at a manual fsck, when the errors hit metadata
+as above. `emergency_ro` also follows errors that are not the disk's
+(corruption).
+
+Limit: `/var/lib/selfheal/root-watch.json` is written when the watcher
+starts and closed by a clean stop. After a boot that ended any other way
+(also a power cut) the watcher acts only from 24 h of uptime on
+(`retryAfter`). A disk that breaks again after each boot thus gets one
+restart a day. A disk that doesn't come back at all leaves the machine in
+its firmware or initrd: nothing here helps then. `selfheal hold` holds it,
+until the next boot only.
+
+On vit it also asks the Tang peer (`bootHealth.tangPeers`): with som down,
+vit would stop at its unlock. A silent peer holds the restart for `peerWait`
+(1 h) if it answered in the 10 minutes before the failure or later, because the silence may be
+vit's own Wi-Fi, which can go down with the disk; one that was silent before
+holds it without limit. vit doesn't stop its own Tang first as the boot gate
+does: if both restart in the same minute, both can wait at their unlock.
+
+The watcher starts only after its record is on the disk. A disk that fails
+before that, or a full one, leaves it off (the unit retries and shows as
+failing); no restart comes then.
 
 ## Per-machine policy
 
@@ -1005,3 +1059,9 @@ flap mid-outage (no lockout), the refresh rate.
 an encrypted disk throttled to 4 MB/s; the bound survives tuned, a sync
 behind busy writers ends well below the limit, a disk that answers nothing
 panics the VM and the next boot reports it, once.
+
+`checks.x86_64-linux.self-heal-root-errors`
+(`modules/nixos/self-heal/root-errors-test.nix`): the root on LUKS over a
+device that starts to fail every request: restart and report; no second
+restart before `retryAfter`, then one; at once again after a clean end; not
+under a hold.

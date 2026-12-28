@@ -550,7 +550,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/security-fixes/overlays.nix — Package overlays for security fixes (../security-fixes.nix applies them on every machine, ../spaces/host.nix in every s… <- m/security-fixes.nix, m/spaces/host.nix
 - modules/nixos/self-heal/boot-counting-test.nix — VM test of ./boot-counting.nix (check self-heal-boot-counting), modelled on nixpkgs' nixos/tests/systemd-boot.nix bootC… <- flake.nix
 - modules/nixos/self-heal/boot-counting.nix — Self-heal part 3: boot counting on the systemd-boot machines (amy joy nas som vit; docs/self-heal.md has the full walk-… <- m/self-heal/default.nix
-- modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/emergency-test.nix, m/self-heal/hang-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/reach-gate-test.nix, m/self-heal/test.nix, m/self-heal/watchdog-test.nix
+- modules/nixos/self-heal/default.nix — Self-heal: machines that drop off the network get themselves back, without a person at the console. One module family,… <- m/common.nix, m/self-heal/boot-counting-test.nix, m/self-heal/emergency-test.nix, m/self-heal/hang-test.nix, m/self-heal/hardware-watchdog-test.nix, m/self-heal/reach-gate-test.nix, m/self-heal/root-errors-test.nix, m/self-heal/test.nix, +1
 - modules/nixos/self-heal/deploy-guard.nix — Deploy guard: every live switch must prove the machine is still reachable, or it is rolled back: the machine reboots in… <- m/self-heal/default.nix
 - modules/nixos/self-heal/emergency-test.nix — VM test of ./emergency.nix (check self-heal-emergency). <- flake.nix
 - modules/nixos/self-heal/emergency.nix — Self-heal part 6: emergency/rescue mode on a running or booting machine (docs/self-heal.md). A failing mount (local-fs.… <- m/self-heal/default.nix
@@ -559,6 +559,8 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/self-heal/hardware-watchdog-test.nix — VM test of ./hardware-watchdog.nix (check self-heal-hardware-watchdog): <- flake.nix
 - modules/nixos/self-heal/hardware-watchdog.nix — Self-heal part 2: the hardware watchdog (docs/self-heal.md). systemd (PID 1) pings /dev/watchdog from its main loop eve… <- m/self-heal/default.nix
 - modules/nixos/self-heal/reach-gate-test.nix — VM test of the boot gate's reachability rule and the store check (check self-heal-boot-reach; <- flake.nix
+- modules/nixos/self-heal/root-errors-test.nix — VM test of ./root-errors.nix (check self-heal-root-errors). <- flake.nix
+- modules/nixos/self-heal/root-errors.nix — Self-heal part 9: restart when ext4 has stopped the root file system (docs/self-heal.md). A disk that answers with erro… <- m/self-heal/default.nix
 - modules/nixos/self-heal/selfheal.py — - <- flake.nix, m/self-heal/default.nix
 - modules/nixos/self-heal/selfheal_test.py — - <- flake.nix
 - modules/nixos/self-heal/test.nix — VM test of ./deploy-guard.nix (check self-heal-deploy-guard): <- flake.nix

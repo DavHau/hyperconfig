@@ -639,6 +639,13 @@ class Panic(unittest.TestCase):
         self.record(self.BOOTED - 15, "Oops#1 Part1\n<1>[5.0] BUG: unable to handle page fault\n")
         self.assertIsNone(self.reason())
 
+    def test_root_watch_names_the_disk(self):
+        crash = "Kernel panic - not syncing: sysrq triggered crash\n"
+        self.record(self.BOOTED - 15, "<2>[9.0] " + sh.ROOT_MARK + ", restarting\n" + crash)
+        self.assertEqual(self.reason(), (self.BOOTED - 15, "root file system stopped after errors"))
+        self.record(self.BOOTED - 14, crash)
+        self.assertEqual(self.reason(), (self.BOOTED - 14, "sysrq triggered crash"))
+
     def test_no_records(self):
         self.assertIsNone(self.reason())
         self.assertIsNone(sh.panic_before_boot(self.BOOTED, self.tmp.name + "/missing"))
@@ -667,6 +674,40 @@ class Panic(unittest.TestCase):
         self.record(booted - 15, "Kernel panic - not syncing: x\n")
         with mock.patch.object(sh, "write_json", side_effect=OSError("disk full")):
             self.assertIn('reason="x"', self.metric("first"))
+
+
+class RootWatch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def do(self, action, boot):
+        cfg = {"metricsDir": self.tmp.name, "stateDir": self.tmp.name, "rootRetryAfter": 86400}
+        with mock.patch.dict(sh.CFG, cfg), mock.patch.object(sh, "event"), \
+             mock.patch.object(sh, "boot_id", lambda: boot):
+            sh.cmd_root_watch(mock.Mock(action=action))
+            with open(os.path.join(self.tmp.name, "root-watch.env")) as f:
+                return f.read().strip()
+
+    def test_one_restart_then_a_day(self):
+        self.assertEqual(self.do("arm", "a"), "NOT_BEFORE=0")
+        self.assertEqual(self.do("arm", "b"), "NOT_BEFORE=86400")
+        # a restart of the unit in the same boot doesn't lift the limit
+        self.do("close", "b")
+        self.assertEqual(self.do("arm", "b"), "NOT_BEFORE=86400")
+        self.assertEqual(self.do("arm", "c"), "NOT_BEFORE=86400")
+        self.do("close", "c")
+        self.assertEqual(self.do("arm", "d"), "NOT_BEFORE=0")
+
+    def test_unreadable_record_counts_as_unclean(self):
+        with open(os.path.join(self.tmp.name, "root-watch.json"), "w") as f:
+            f.write("{")
+        self.assertEqual(self.do("arm", "a"), "NOT_BEFORE=86400")
+
+    def test_no_record_no_watch(self):
+        with mock.patch.object(sh, "write_json", side_effect=OSError("read-only")), self.assertRaises(OSError):
+            self.do("arm", "a")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "root-watch.env")))
 
 
 if __name__ == "__main__":

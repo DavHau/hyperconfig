@@ -112,6 +112,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - hyper.selfHeal.deployGuard: modules/nixos/self-heal/deploy-guard.nix
 - hyper.selfHeal.hang: modules/nixos/self-heal/hang.nix
 - hyper.selfHeal.hardwareWatchdog: modules/nixos/self-heal/hardware-watchdog.nix
+- hyper.selfHeal.rootErrors: modules/nixos/self-heal/root-errors.nix
 - hyper.selfHeal.verifyClosure: modules/nixos/self-heal/verify-closure.nix
 - hyper.selfHeal.watchdog: modules/nixos/self-heal/watchdog.nix
 - hyper.slotApiClients: modules/nixos/slot-api-clients/default.nix

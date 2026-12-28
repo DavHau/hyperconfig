@@ -516,10 +516,14 @@
             let
               pkgs = checkPkgs;
             in
-            pkgs.runCommand "self-heal-peer-gate" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            pkgs.runCommandCC "self-heal-peer-gate" { nativeBuildInputs = [ pkgs.python3 ]; } ''
               cp ${./modules/nixos/self-heal/selfheal.py} selfheal.py
               cp ${./modules/nixos/self-heal/selfheal_test.py} selfheal_test.py
               python3 -W ignore -m unittest -v selfheal_test
+              cp ${./modules/nixos/self-heal/root-watch.c} root-watch.c
+              cp ${./modules/nixos/self-heal/root-watch-test.c} root-watch-test.c
+              $CC -Wall -Werror -o "$TMPDIR/peer-rule" root-watch-test.c
+              "$TMPDIR/peer-rule"
               touch $out
             '';
           # A hung PID 1 gets the VM reset by its (virtual) hardware watchdog.
@@ -529,6 +533,11 @@
           # A slow, busy disk is no hang; one that answers nothing panics the
           # VM, and the next boot reports it.
           self-heal-hang = import ./modules/nixos/self-heal/hang-test.nix {
+            pkgs = checkPkgs;
+          };
+          # The root disk returns errors: one restart, then none before
+          # retryAfter unless a boot ended cleanly in between.
+          self-heal-root-errors = import ./modules/nixos/self-heal/root-errors-test.nix {
             pkgs = checkPkgs;
           };
           # Emergency/rescue mode: a failing mount reboots after the console
