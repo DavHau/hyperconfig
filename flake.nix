@@ -606,7 +606,8 @@
           voice-unlock-desk = import ./modules/nixos/voice-gateway/test-desk.nix {
             pkgs = checkPkgs;
           };
-          # The TV helper's play action (arguments, stream choice, proof of playback).
+          # The TV helper's play action (arguments, stream choice, proof of playback)
+          # and the watch pointer's bridge and service on the TV.
           tv-remote = import ./modules/nixos/tv-remote/test.nix {
             pkgs = checkPkgs;
           };

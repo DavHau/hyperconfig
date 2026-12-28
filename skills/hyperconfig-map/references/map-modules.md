@@ -704,6 +704,7 @@ file, don't read it whole. `<-` = files/machines that reference the path.
 - modules/nixos/tv-remote/pointer/fake_adbd.py — - <- m/tv-remote/pointer/chain-test.nix, m/tv-remote/pointer/default.nix
 - modules/nixos/tv-remote/pointer/front.nix — som's half of ./default.nix: <- machines/som/pebble-link.nix, m/pebble-link/default.nix, m/tv-remote/pointer/chain-test.nix
 - modules/nixos/tv-remote/pointer/port.nix — - <- m/tv-remote/pointer/chain-test.nix, m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
+- modules/nixos/tv-remote/pointer/test_service.py — -
 - modules/nixos/tv-remote/pointer/test_tv_pointer.py — - <- m/tv-remote/pointer/default.nix
 - modules/nixos/tv-remote/pointer/token.nix — What proves to the bridge (./default.nix, cm-pi) that a session comes from pebble-link's daemon (./front.nix, som), whi… <- m/tv-remote/pointer/default.nix, m/tv-remote/pointer/front.nix
 - modules/nixos/tv-remote/pointer/tv_pointer.py — - <- m/tv-remote/pointer/default.nix
