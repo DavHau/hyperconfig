@@ -337,6 +337,15 @@ pkgs.testers.runNixOSTest {
             shown = som.succeed(f"openssl s_client -connect 127.0.0.1:443 -servername {HOST[who]} </dev/null 2>/dev/null | openssl x509")
             assert shown.strip() == som.succeed(f"cat {cert}").strip(), who
 
+    with subtest("one IPv6 network is one client, whatever address it takes"):
+        som.succeed("for i in $(seq 1 90); do ip -6 addr add fd77::$i/64 dev lo nodad; done")
+        codes = som.succeed(
+            "seq 1 90 | xargs -P 30 -I{} curl -sk -o /dev/null -w '%{http_code}\\n' --interface fd77::{}"
+            " --cert ${phone}/cert.pem --key ${phone}/key.pem"
+            f" --resolve '{HOST['roman']}:443:[fd77::1]' https://{HOST['roman']}/v1/blob/{'0' * 32} || true"
+        ).split()
+        assert len(codes) == 90 and set(codes) == {"404", "503"}, codes
+
     with subtest("two people: nobody opens the other's socket, state or token"):
         both = {"dave": ("pebble-link", "pebble-release"), "roman": ("pebble-link-roman", "pebble-release-roman")}
         for me, other in (("dave", "roman"), ("roman", "dave")):
@@ -571,6 +580,14 @@ pkgs.testers.runNixOSTest {
         som.execute("systemctl restart pebble-link")
         som.wait_until_succeeds("systemctl is-failed pebble-link", 180)
         assert reapply() == "inactive"
+
+    with subtest("a client that calls without end leaves few lines, and the daemons have a limit"):
+        som.succeed(f"curl -s -o /dev/null --unix-socket {CTL['roman']} -d '{json.dumps({'cmd': 'status', 'wait': 0})}' 'http://x/call?[1-1000]'")
+        som.succeed("journalctl --sync")
+        lines = int(som.succeed("journalctl -u pebble-link-roman -o cat | grep -c '^call status'"))
+        assert 0 < lines < 500, lines
+        for unit in ("pebble-link", "pebble-link-roman"):
+            assert som.succeed(f"systemctl show -P LogRateLimitBurst {unit}").strip() == "200", unit
 
     with subtest("the steps ran without the key, and nothing logged it"):
         som.fail("journalctl | grep -v 'grep' | grep -F ${password}")

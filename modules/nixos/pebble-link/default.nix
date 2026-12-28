@@ -201,6 +201,10 @@ let
           MemoryMax = "512M";
           # without it the rest of a runaway goes into the host's swap
           MemorySwapMax = lib.mkDefault "128M";
+          # Strangers and a container can cause lines at will: they must not push out what others logged. The
+          # daemon keeps those below 200 itself (`Few`), so that this does not hide its own.
+          LogRateLimitIntervalSec = "30s";
+          LogRateLimitBurst = 200;
           ProtectSystem = "strict";
           ReadWritePaths = [
             "${run}/phone"
@@ -313,8 +317,13 @@ let
         };
       };
 
+      # Per IPv4 address or IPv6 /64. Another key needs another zone name: a running nginx refuses the reload
+      # otherwise, and with it every later change of the host's nginx.
+      services.nginx.additionalModules = [ pkgs.nginxModules.njs ];
       services.nginx.appendHttpConfig = ''
-        limit_req_zone $binary_remote_addr zone=${zone}:1m rate=5r/s;
+        js_import ${zone}_ratelimit from ${../../../hyperhermes/modules/dashboards/ratelimit.js};
+        js_set ''$${zone}_client ${zone}_ratelimit.clientNet;
+        limit_req_zone ''$${zone}_client zone=${zone}_net:1m rate=5r/s;
       '';
       services.nginx.upstreams.${cfg.id}.servers."unix:${run}/phone/phone.sock" = { };
       services.nginx.virtualHosts.${cfg.id} = {
@@ -329,7 +338,7 @@ let
         locations."/" = {
           recommendedProxySettings = false;
           extraConfig = ''
-            limit_req zone=${zone} burst=20 nodelay;
+            limit_req zone=${zone}_net burst=20 nodelay;
             include ${proxyConf};
           '';
         };

@@ -13,15 +13,18 @@ conversation, unread and unlogged here. /v1/pointer likewise to the TV pointer (
 import argparse
 import asyncio
 import contextlib
+import gc
 import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import socket
 import time
+import traceback
 import urllib.parse
 import zipfile
 from pathlib import Path
@@ -37,6 +40,14 @@ log = logging.getLogger("pebble-link")
 MAX_BLOB = 400 * 1024 * 1024
 # Of a JSON request; files are streamed and have MAX_BLOB.
 MAX_JSON = 4 * 1024 * 1024
+# Of /call, /approve and /revoke. The largest known call is an app message: 8 KiB, twice that in hex.
+MAX_CALL = 64 * 1024
+MAX_CALLS = 8
+# Documents and apps for a preset that are being received at once, and documents being sent
+MAX_WRITES = 2
+MAX_READS = 4
+MAX_DEVICES = 20
+MAX_NAME = 80
 MAX_PENDING = 20
 BLOB_TTL = 3600
 # Whose app an APK is (../stamp-apk.sh)
@@ -72,6 +83,70 @@ def fingerprint(header: str) -> str:
     return hashlib.sha256(
         cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
     ).hexdigest()
+
+
+class OneLine(logging.Formatter):
+    """Also aiohttp's own errors: strangers and a container can cause many, with text of their choice."""
+
+    def format(self, record):
+        text = record.getMessage()
+        if record.exc_info and record.exc_info[0]:
+            kind, _, tb = record.exc_info
+            at = traceback.extract_tb(tb)[-1:]
+            text += f" [{kind.__name__}{''.join(f' at {Path(f.filename).name}:{f.lineno}' for f in at)}]"
+        return text[:500].encode("unicode_escape").decode("ascii")
+
+
+class Few:
+    """Lines that others cause at will. Kept well under the unit's LogRateLimitBurst (default.nix), so that journald
+    never drops the rest: connected, disconnected, adb."""
+
+    LINES, SECONDS = 40, 30
+
+    def __init__(self):
+        self.since, self.count = 0, 0
+
+    def __call__(self, text, *args):
+        if self.room():
+            log.info(text, *args)
+
+    def filter(self, record):
+        """On the log's handler: what aiohttp and asyncio report, such as a request that is no HTTP."""
+        return record.name == log.name or self.room()
+
+    def room(self):
+        now = time.monotonic()
+        if now - self.since > self.SECONDS:
+            if self.count > self.LINES:
+                log.info("... and %d more of these", self.count - self.LINES)
+            self.since, self.count = now, 0
+        self.count += 1
+        return self.count <= self.LINES
+
+
+def log_handler():
+    handler = logging.StreamHandler()
+    handler.setFormatter(OneLine())
+    handler.addFilter(Few())
+    return handler
+
+
+async def read_object(request, limit):
+    """The JSON object a control client sent. Whatever is wrong with it is the client's fault."""
+    if (request.charset or "utf-8").lower() not in ("utf-8", "utf8"):
+        raise web.HTTPBadRequest(text="JSON is UTF-8")
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(1 << 16):
+        data += chunk
+        if len(data) > limit:
+            raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(data))
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        raise web.HTTPBadRequest(text="no JSON")
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(text="no JSON object")
+    return body
 
 
 class CallError(Exception):
@@ -184,6 +259,9 @@ class Server:
         self.hello = None
         self.connected = asyncio.Condition()
         self.calls = {}
+        self.callers = {}  # task -> its request
+        self.writes, self.reads = asyncio.Semaphore(MAX_WRITES), asyncio.Semaphore(MAX_READS)
+        self.log_stranger, self.log_call = Few(), Few()
         self.pong = asyncio.Event()
 
     def save(self):
@@ -193,7 +271,7 @@ class Server:
     def store(path, value):
         tmp = path.with_suffix(".tmp")
         tmp.touch(mode=0o600)
-        tmp.write_text(json.dumps(value, indent=1))
+        tmp.write_text(json.dumps(value))
         tmp.replace(path)
 
     # --- phone side
@@ -202,11 +280,11 @@ class Server:
         header = request.headers.get("X-Client-Cert", "")
         try:
             fpr = fingerprint(header)
-        except ValueError:
+        except Exception:  # anybody can send one, and an odd one raises more than ValueError (InvalidVersion)
             raise web.HTTPForbidden(text="no client certificate")
         if fpr not in self.devices:
             if fpr not in self.pending:
-                log.info("unknown key %s", fpr)
+                self.log_stranger("unknown key %s", fpr)
             self.pending.pop(fpr, None)
             self.pending[fpr] = {"address": request.headers.get("X-Real-IP", ""), "seen": int(time.time())}
             if len(self.pending) > MAX_PENDING:
@@ -449,7 +527,7 @@ class Server:
         finally:
             del self.calls[call.id]
             blob = args.get("blob")
-            if isinstance(blob, dict) and "ttl" in self.blobs.meta.get(blob.get("id"), {}):
+            if isinstance(blob, dict) and isinstance(blob.get("id"), str) and "ttl" in self.blobs.meta.get(blob.get("id"), {}):
                 self.blobs.remove(blob["id"])  # it carries a token
 
     def check_app(self, blob):
@@ -482,12 +560,27 @@ class Server:
         return "never seen" if not seen else f"last seen {int(time.time()) - seen} s ago"
 
     async def control_call(self, request):
-        body = await request.json()
+        if len(self.callers) >= MAX_CALLS:
+            # One whose client was killed runs on until its time is up: it makes room.
+            gone = next((t for t, r in self.callers.items() if r.transport is None or r.transport.is_closing()), None)
+            if gone is None:
+                raise web.HTTPServiceUnavailable(text=f"{MAX_CALLS} commands are running; wait for one of them")
+            del self.callers[gone]
+            gone.cancel()
+        task = asyncio.current_task()
+        self.callers[task] = request
+        try:
+            return await self.run_call(request)
+        finally:
+            self.callers.pop(task, None)
+
+    async def run_call(self, request):
+        body = await read_object(request, MAX_CALL)
         # It goes into the host's journal, and the client may be in a container.
         try:
             seconds = [float(body.get(k, d)) for k, d in (("timeout", 120), ("wait", REACH_SECONDS), ("answer", ANSWER_SECONDS))]
-            assert re.fullmatch(r"[a-z.-]{1,40}", body["cmd"]) and isinstance(body.get("args", {}), dict)
-        except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
+            assert all(map(math.isfinite, seconds)) and re.fullmatch(r"[a-z.-]{1,40}", body["cmd"]) and isinstance(body.get("args", {}), dict)
+        except (AssertionError, KeyError, OverflowError, TypeError, ValueError):
             raise web.HTTPBadRequest(text="no such command")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
         await response.prepare(request)
@@ -499,7 +592,7 @@ class Server:
             except ConnectionError as e:
                 raise ClientLeft from e
 
-        log.info("call %s", body["cmd"])
+        self.log_call("call %s", body["cmd"])
         events = self.call(body["cmd"], body.get("args", {}), *seconds)
         try:
             try:
@@ -510,7 +603,7 @@ class Server:
             except CallError as e:
                 await send({"type": "result", "ok": False, "error": str(e)})
         except ClientLeft:
-            log.info("call %s: the client left before the answer", body["cmd"])
+            self.log_call("call %s: the client left before the answer", body["cmd"])
         # Ended by aiohttp, which takes a closed connection quietly.
         return response
 
@@ -535,21 +628,33 @@ class Server:
     async def control_adb(self, request):
         return web.json_response(json.loads(self.adb_file.read_text()) if self.adb_file.exists() else None)
 
+    @staticmethod
+    async def read_key(request):
+        body = await read_object(request, MAX_CALL)
+        if not isinstance(body.get("key"), str):
+            raise web.HTTPBadRequest(text="no key")
+        return body
+
     async def control_approve(self, request):
-        body = await request.json()
+        body = await self.read_key(request)
+        name = body.get("name", "phone")
+        if not isinstance(name, str) or len(name) > MAX_NAME:
+            raise web.HTTPBadRequest(text=f"a name has at most {MAX_NAME} characters")
         matches = [f for f in self.pending if f.startswith(body["key"])]
         # A whole key needs no pending entry: strangers can push it off that list.
         if re.fullmatch("[0-9a-f]{64}", body["key"]):
             matches = [body["key"]]
         if len(body["key"]) < 16 or len(matches) != 1:
             raise web.HTTPBadRequest(text="give at least 16 digits of a pending key, or all 64 of any")
+        if matches[0] not in self.devices and len(self.devices) >= MAX_DEVICES:
+            raise web.HTTPBadRequest(text=f"{MAX_DEVICES} keys are approved already; revoke one first")
         self.pending.pop(matches[0], None)
-        self.devices[matches[0]] = {"name": body["name"], "approved": int(time.time())}
+        self.devices[matches[0]] = {"name": name, "approved": int(time.time())}
         self.save()
         return web.json_response({"approved": matches[0]})
 
     async def control_revoke(self, request):
-        body = await request.json()
+        body = await self.read_key(request)
         matches = [f for f in self.devices if f.startswith(body["key"])]
         if len(body["key"]) < 16 or len(matches) != 1:
             raise web.HTTPBadRequest(text="give at least 16 digits of an approved key")
@@ -567,12 +672,31 @@ class Server:
         path = self.state / f"{request.match_info['name']}.json"
         return path, json.loads(path.read_text()) if path.exists() else {}
 
+    @contextlib.asynccontextmanager
+    async def one_of(self, few):
+        """Megabytes per request, so only a few at once."""
+        if few.locked():
+            raise web.HTTPServiceUnavailable(text="too many of these at once; try again")
+        async with few:
+            try:
+                yield
+            except BaseException:
+                gc.collect()  # an aborted request keeps its megabytes in a cycle
+                raise
+
     async def control_get_document(self, request):
         """declared: the last `pebblectl apply`. private: what must not be in the public file (declared.py)."""
-        return web.json_response(self.document(request)[1])
+        async with self.one_of(self.reads):
+            response = web.json_response(self.document(request)[1])
+            await response.prepare(request)
+            await response.write_eof()  # here, or it would be sent after the slot is free
+        return response
 
     async def control_put_document(self, request):
-        body = await request.json()
+        async with self.one_of(self.writes):
+            body = await read_object(request, MAX_JSON)
+        if not isinstance(body.get("presets", {}), dict):
+            raise web.HTTPBadRequest(text="presets: {name: {...}} expected")
         path, old = self.document(request)
         if path.name == "private.json" and (unknown := set(body.get("presets", {})) - set(self.presets)):
             raise web.HTTPBadRequest(text=f"no preset {sorted(unknown)} on this host; it has {sorted(self.presets)}")
@@ -602,6 +726,10 @@ class Server:
         return web.json_response(await self.blobs.receive(request, "to-phone"))
 
     async def control_preset(self, request):
+        async with self.one_of(self.writes):
+            return await self.make_preset(request)
+
+    async def make_preset(self, request):
         """An app with its address and token, ready for the phone; the client only learns the hashes. ?hash: keep no file.
 
         Which app: the host's own. An uploaded one could send the token anywhere, so the body is not even read,
@@ -692,8 +820,9 @@ async def serve(args):
         ]
     )
     runners = []
-    for app, path in ((phone, args.phone_socket), (control, args.control_socket)):
-        runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+    # No control client compresses, and unpacking happens before anything here can count the bytes.
+    for app, path, unpack in ((phone, args.phone_socket, True), (control, args.control_socket, False)):
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=2, auto_decompress=unpack)
         runners.append(runner)
         await runner.setup()
         path.unlink(missing_ok=True)
@@ -721,7 +850,8 @@ def main():
     p.add_argument("--voice-socket", type=Path, help="the voice assistant's (../../voice-sophon/watch.py)")
     p.add_argument("--pointer-socket", type=Path, help="the TV pointer's (../../tv-remote/pointer/tv_pointer.py)")
     p.add_argument("--pointer-token", type=Path, help="file with the token it asks for")
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    handler = log_handler()
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     asyncio.run(serve(p.parse_args()))
 
 

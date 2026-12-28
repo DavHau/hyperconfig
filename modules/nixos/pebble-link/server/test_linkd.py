@@ -8,7 +8,9 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
 import socket
+import ssl
 import sys
 import tempfile
 import tracemalloc
@@ -17,6 +19,7 @@ import unittest.mock
 import urllib.parse
 import warnings
 import zipfile
+import zlib
 from pathlib import Path
 
 import aiohttp
@@ -141,6 +144,67 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((await ws.receive()).type, (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR))
         with self.assertRaises(aiohttp.WSServerHandshakeError):
             await self.phone()
+
+    async def test_an_odd_certificate_is_no_traceback(self):
+        der = ssl.PEM_cert_to_DER_cert(urllib.parse.unquote(self.cert))
+        version = bytes.fromhex("a003020102")  # v3
+        self.assertEqual(der.count(version), 1)
+        odd = urllib.parse.quote(ssl.DER_cert_to_PEM_cert(der.replace(version, bytes.fromhex("a003020106"))))
+        with self.assertNoLogs():
+            async with self.http.get("http://x/v1/blob/" + "0" * 32, headers=self.headers(odd)) as r:
+                self.assertEqual(r.status, 403)
+
+    async def test_strangers_leave_few_lines(self):
+        with self.assertLogs("pebble-link") as logs:
+            for _ in range(linkd.Few.LINES + 5):
+                async with self.http.get("http://x/v1/blob/" + "0" * 32, headers=self.headers(certificate())) as r:
+                    self.assertEqual(r.status, 403)
+            self.cert = certificate()
+            self.assertEqual((await self.ctl("approve", linkd.fingerprint(self.cert)))[0], 0)
+            await self.phone()
+            await self.logged(logs, "connected: ")
+        self.assertEqual(sum("unknown key" in x for x in logs.output), linkd.Few.LINES)
+
+    async def test_only_so_many_calls_at_once(self):
+        async with asyncio.timeout(HANGS):
+            await self.approve()
+            control = aiohttp.ClientSession(connector=aiohttp.UnixConnector(str(self.control)))
+            self.addAsyncCleanup(control.close)
+            ws = await self.phone()
+            body = {"cmd": "health.export", "timeout": 2 * HANGS}
+            running = []
+            for _ in range(linkd.MAX_CALLS):
+                running.append(await control.post("http://x/call", json=body))
+                await ws.send_json({"type": "ack", "id": (await ws.receive_json())["id"]})
+            async with control.post("http://x/call", json=body) as r:
+                self.assertEqual((r.status, "wait for one" in await r.text()), (503, True))
+            # a client that was killed makes room, once the daemon has noticed
+            running.pop().close()
+            async with asyncio.timeout(HANGS):
+                while (r := await control.post("http://x/call", json=body)).status == 503:
+                    await asyncio.sleep(0.01)
+            self.assertEqual(r.status, 200)
+            # and its slot is not free twice
+            async with control.post("http://x/call", json=body) as again:
+                self.assertEqual(again.status, 503)
+            for r in (*running, r):
+                r.close()
+
+    def test_other_loggers_leave_few_lines(self):
+        (few,) = linkd.log_handler().filters
+        record = lambda name: logging.LogRecord(name, 40, "f", 1, "x", (), None)
+        self.assertEqual(sum(few.filter(record("aiohttp.server")) for _ in range(500)), few.LINES)
+        self.assertTrue(few.filter(record("pebble-link")))
+        # aiohttp's, calls and strangers, and room for the daemon's own under the unit's limit
+        self.assertLessEqual(3 * (few.LINES + 1), 200 - 50)
+
+    def test_every_log_record_is_one_short_line(self):
+        try:
+            raise LookupError("x\n" * 9000)
+        except LookupError:
+            text = linkd.OneLine().format(logging.LogRecord("a", 40, "f", 1, "Error from %s", ("a\nb",), sys.exc_info()))
+        self.assertRegex(text, r"^Error from a\\nb \[LookupError at test_linkd.py:\d+\]$")
+        self.assertLessEqual(len(linkd.OneLine().format(logging.LogRecord("a", 40, "f", 1, "x" * 9000, (), None))), 500)
 
     async def test_workout_correct_sends_only_what_is_asked(self):
         await self.approve()
@@ -520,12 +584,83 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list((Path(self.tmp.name) / "blobs").iterdir())), linkd.MAX_PRESETS)
         with self.assertNoLogs("pebble-link"):
             for body in (*({"cmd": c} for c in ("status\nforged line", "x" * 41, "", None, 1)), [], "status", {},
-                         {"cmd": "status", "timeout": "x\ny"}, {"cmd": "status", "answer": "x"}, {"cmd": "status", "args": []}):
+                         {"cmd": "status", "timeout": "x\ny"}, {"cmd": "status", "answer": "x"}, {"cmd": "status", "args": []},
+                         {"cmd": "status", "wait": float("nan")}, {"cmd": "status", "timeout": float("inf")}):
                 async with control.post("http://x/call", json=body) as r:
                     self.assertEqual(r.status, 400, body)
             async with control.post("http://x/call", data=b" " * (linkd.MAX_JSON + 1)) as r:
                 self.assertEqual(r.status, 413)
+            status_call, too_long = json.dumps({"cmd": "status"}).encode(), json.dumps({"cmd": "status", "args": {"x": "x" * (1 << 16)}}).encode()
+            plain = "application/json"
+            for path in ("call", "approve", "revoke"):
+                for status, data, kind in ((400, status_call, plain + "; charset=" + "x" * 7000), (400, b"[" * 60_000, plain), (400, b"\xff", plain),
+                                           (400, b"{}", plain), (400, b'{"key": 1}', plain), (413, too_long, plain),
+                                           (400, b'{"cmd": "status", "timeout": 1' + b"0" * 400 + b"}", plain)):
+                    async with control.post("http://x/" + path, data=data, headers={"Content-Type": kind}) as r:
+                        self.assertEqual(r.status, status, (path, data[:40], kind[:40]))
+            for data in (b'{"presets": 5}', b'{"presets": [{}]}'):
+                async with control.put("http://x/private", data=data) as r:
+                    self.assertEqual(r.status, 400, data)
+            # it would unpack to far more than it is
+            async with control.post("http://x/call", data=zlib.compress(status_call), headers={"Content-Encoding": "deflate"}) as r:
+                self.assertEqual(r.status, 400)
+        # documents that never end
+        async def endless():
+            yield b"{"
+            await asyncio.sleep(3600)
+
+        held = [asyncio.create_task(control.put("http://x/private", data=endless())) for _ in range(linkd.MAX_WRITES)]
+        async with asyncio.timeout(HANGS):
+            while (r := await control.put("http://x/private", json={})).status == 200:
+                await asyncio.sleep(0.01)
+            self.assertEqual(r.status, 503)
+            async with control.post("http://x/preset/any", data=good.getvalue()) as r:
+                self.assertEqual(r.status, 503)
+            collect = unittest.mock.patch.object(linkd.gc, "collect")
+            collected = collect.start()
+            self.addCleanup(collect.stop)
+            for task in held:
+                task.cancel()
+            while (r := await control.put("http://x/private", json={})).status == 503:
+                await asyncio.sleep(0.01)
+            self.assertEqual(r.status, 200)
+            self.assertGreaterEqual(collected.call_count, len(held))
+        # nested deeply, a document stays as large as it is
+        nested = b'{"health": ' + b"[" * 900 + b"]" * 900 + b"}"
+        async with control.put("http://x/private", data=nested) as r:
+            self.assertEqual(r.status, 200)
+        self.assertLess((Path(self.tmp.name) / "private.json").stat().st_size, 2 * len(nested))
+        # answers that nobody reads
+        async with control.put("http://x/private", json={"health": "x" * 3_000_000}) as r:
+            self.assertEqual(r.status, 200)
+        unread = []
+        for _ in range(linkd.MAX_READS):
+            reader, writer = await asyncio.open_unix_connection(str(self.control), limit=1024)
+            self.addCleanup(writer.close)
+            writer.write(b"GET /private HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertIn(b"200", await reader.readline())
+            unread.append(writer)
+        async with control.get("http://x/private") as r:
+            self.assertEqual(r.status, 503)
+        for writer in unread:
+            writer.close()
+        async with asyncio.timeout(HANGS):
+            while (r := await control.get("http://x/private")).status == 503:
+                await asyncio.sleep(0.01)
+            self.assertEqual(len((await r.json())["health"]), 3_000_000)
+        async with control.put("http://x/private", json={}) as r:
+            self.assertEqual(r.status, 200)
         key = await self.approve()
+        async with asyncio.timeout(HANGS):
+            with self.assertNoLogs("aiohttp"):
+                async with control.post("http://x/call", json={"cmd": "notify", "wait": 0, "args": {"blob": {"id": []}}}) as r:
+                    self.assertIn("not connected", await r.text())
+        for i in range(1, linkd.MAX_DEVICES + 1):
+            async with control.post("http://x/approve", json={"key": f"{i:064x}", "name": "n" * linkd.MAX_NAME}) as r:
+                self.assertEqual(r.status, 200 if i < linkd.MAX_DEVICES else 400, i)
+        async with control.post("http://x/approve", json={"key": key, "name": "n" * (linkd.MAX_NAME + 1)}) as r:
+            self.assertEqual(r.status, 400)
+        # a full list still takes a new name for a key that is on it
         async with control.post("http://x/approve", json={"key": key, "name": "x\nforged"}) as r:
             self.assertEqual(r.status, 200)
         with self.assertLogs("pebble-link") as logs:
