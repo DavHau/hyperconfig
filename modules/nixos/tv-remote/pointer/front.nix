@@ -41,7 +41,8 @@ in
     requires = [ "tv-pointer-front.socket" ];
     after = [ "tv-pointer-front.socket" ];
     serviceConfig = {
-      ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min [${cm-pi}]:${toString (import ./port.nix)}";
+      # no brackets: the proxy splits at the last colon and can't resolve "[...]"
+      ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min ${cm-pi}:${toString (import ./port.nix)}";
       DynamicUser = true;
       IPAddressDeny = "any";
       IPAddressAllow = [ cm-pi ];
