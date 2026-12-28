@@ -16,6 +16,7 @@
 }:
 let
   cfg = config.services.hyperhermes;
+  hlib = import ../../lib/core.nix { inherit lib; };
 
   # Static top-level option keys only (see agents.nix). An agent gets the
   # forwards whose enabledFor admits it.
@@ -127,11 +128,12 @@ in
       }
     ];
     # Runs as the owner: the bridge derives the backend port from its own
-    # uid. stderr goes to the journal, or StandardInput=socket would leak
-    # a refusal to the dialer. One instance per connection; a refusal (no
-    # backend, or another uid's) exits non-zero, and CollectMode unloads
-    # that failed instance instead of keeping it in `systemctl --failed`.
-    # The refusal stays in the journal.
+    # uid. One instance per connection. No backend is a refusal and ends the
+    # instance cleanly: a client that keeps retrying must not make a failed
+    # unit per attempt. Another uid's backend exits non-zero, and
+    # CollectMode unloads that failed instance instead of keeping it in
+    # `systemctl --failed`. Both stay in the journal.
+    # A dial to a paused agent's port never gets here (./paused.nix).
     #
     # A backend started on demand (startUnitFor: the dashboard with
     # dashboardIdleExit) is upheld by every connection: systemd starts its
@@ -156,21 +158,21 @@ in
       user: name: fwd:
       let
         startUnit = fwd.startUnitFor user;
+        waitSecs = if startUnit != null then 120 else fwd.waitSecs;
       in
       {
         "hermes-${name}-fwd-${user}@" = {
           description = "${fwd.label} forward for ${user}";
           upholds = lib.optional (startUnit != null) startUnit;
           after = lib.optional (startUnit != null) startUnit;
-          environment = lib.optionalAttrs (startUnit != null) {
-            HERMES_BRIDGE_WAIT_SECS = "120";
+          environment = lib.optionalAttrs (waitSecs != 0) {
+            HERMES_BRIDGE_WAIT_SECS = toString waitSecs;
           };
           serviceConfig = {
             User = user;
             ExecStart = "${cfg.tcpOwnerBridge}/bin/hermes-tcp-owner-bridge ${toString fwd.backendBase}";
-            StandardInput = "socket";
-            StandardError = "journal";
           }
+          // hlib.bridgeStdio
           // bindRulesFor user;
           unitConfig.CollectMode = "inactive-or-failed";
         };

@@ -7,8 +7,10 @@
 #   - the switch that pauses bob exits 0, still reloads alice's user
 #     units, drops bob's linger and runtime dir, and his gateway and
 #     dashboard stop, as does the watch on his profiles; a start of
-#     them is skipped, not failed; a connection to his dashboard forward
-#     starts nothing;
+#     them is skipped, not failed; a client that keeps dialing his
+#     dashboard forward is refused without a unit or a journal line per try;
+#   - alice's always-on dashboard down: a dial is held, not refused at once,
+#     and one that is refused in the end leaves no failed unit;
 #   - the next switch (bob paused) exits 0 as well;
 #   - resuming exits 0 and brings bob's manager and gateway back; pausing
 #     him while his manager runs exits 0 too.
@@ -92,6 +94,41 @@ pkgs.testers.runNixOSTest {
           machine.fail("systemctl is-active hermes-dashboard-bob.service")
           machine.fail("systemctl is-failed hermes-agent-bob.service hermes-dashboard-bob.service hermes-vault-migrate-bob.service")
           machine.fail("systemctl is-active user@1002.service")
+
+      with subtest("a client that keeps retrying a paused agent costs no unit and no journal line"):
+          cursor = machine.succeed("journalctl -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+          assert cursor
+          machine.succeed("systemctl is-active hermes-dashboard-fwd-bob.socket")
+          for who in ("root", "bob", "alice"):
+              for _ in range(10):
+                  machine.fail(f"runuser -u {who} -- curl -sS --max-time 5 http://127.0.0.1:${toString (hlib.dashboardPortFor "bob")}/")
+          machine.succeed("journalctl --sync")
+          seen = machine.succeed(f"journalctl --after-cursor='{cursor}' -o cat --no-pager | grep -E 'Dashboard forward for bob|hermes-dashboard-fwd-bob@|is down' || true")
+          assert seen == "", seen
+          # still root's, so nobody else can take it
+          machine.succeed("systemctl is-active hermes-dashboard-fwd-bob.socket")
+
+      with subtest("an always-on dashboard that is down: the dial waits for it, a refusal is no failed unit"):
+          machine.wait_for_unit("hermes-dashboard-alice.service")
+          url = "http://127.0.0.1:${toString (hlib.dashboardPortFor "alice")}/"
+          machine.wait_until_succeeds(f"curl -sf -o /dev/null --max-time 5 {url}", timeout=120)
+          cursor = machine.succeed("journalctl -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+          assert cursor
+          machine.succeed("systemctl stop hermes-dashboard-alice.service")
+          # 28, curl's own timeout: the dial was held, not refused. A client
+          # that gives up takes its bridge along.
+          rc, _ = machine.execute(f"curl -sS -o /dev/null --max-time 3 {url}")
+          assert rc == 28, rc
+          machine.wait_until_fails("systemctl list-units --plain --no-legend 'hermes-dashboard-fwd-alice@*' | grep .", timeout=10)
+          rc, _ = machine.execute(f"curl -sS -o /dev/null --max-time 60 {url}")
+          assert rc != 0, rc
+          machine.succeed("journalctl --sync")
+          said = machine.succeed(f"journalctl --after-cursor='{cursor}' -o cat --no-pager")
+          assert "is down" in said, said
+          # The bridge's one line, and none of systemd's per connection.
+          assert "Dashboard forward for alice" not in said and "hermes-dashboard-fwd-alice@" not in said, said
+          machine.succeed("systemctl start --no-block hermes-dashboard-alice.service")
+          machine.wait_until_succeeds(f"curl -sf -o /dev/null --max-time 60 {url}", timeout=180)
 
       with subtest("the next switch with bob paused exits 0"):
           rc, out = switch(paused)

@@ -3,7 +3,8 @@
 # and its owner-bound backend answer the owner and root only; any other
 # uid (another agent included) gets a reset. Features append gates for
 # their own ports to the same chain (hyperhermes.lib.chain), with
-# lib.mkAfter on this unit's script.
+# lib.mkAfter on this unit's script, not later: a paused agent's ports
+# reset everyone, by a rule put in front of all others (./paused.nix).
 {
   config,
   lib,

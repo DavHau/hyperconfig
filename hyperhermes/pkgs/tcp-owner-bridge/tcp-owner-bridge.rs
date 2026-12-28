@@ -4,7 +4,11 @@
 // fd 0/1 (Accept=yes, StandardInput=socket). This process runs as the
 // owner. argv[1] is a port base, argv[2] an optional stride (default 1);
 // the backend port is base + stride * euid. HERMES_BRIDGE_WAIT_SECS (default
-// 0) is how long to wait for a backend that is not listening yet.
+// 0) is how long to wait for a backend that is not listening yet. One that
+// still does not listen is a refusal, not a fault of this unit: the client's
+// connection closes, the journal gets one line and the exit status is 0, or
+// every retry of a client would leave a failed unit. A backend that is not
+// the owner's, and every other error, exits 1.
 //
 // The threat: the backend port belongs to whoever binds it first. When the
 // owner's daemon is down, any other local user may bind it and receive the
@@ -23,8 +27,24 @@ use std::os::unix::net::UnixStream;
 use std::process::exit;
 use std::time::{Duration, Instant};
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+const POLLRDHUP: i16 = 0x2000; // Linux, poll(2)
+
 extern "C" {
     fn geteuid() -> u32;
+    fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: i32) -> i32;
+}
+
+/// Waits up to `ms`; true as soon as the client on fd 0 hung up.
+fn client_left(ms: i32) -> bool {
+    let mut p = PollFd { fd: 0, events: POLLRDHUP, revents: 0 };
+    // SAFETY: one valid pollfd; poll writes only its revents.
+    unsafe { poll(&mut p, 1, ms) > 0 && p.revents != 0 }
 }
 
 /// uid of the socket whose local end is `local` and whose remote end is
@@ -123,14 +143,18 @@ fn main() {
             // seconds later. Dial again every 100ms while
             // HERMES_BRIDGE_WAIT_SECS lasts; nothing is read from the
             // client meanwhile. Whoever binds the port is checked below as
-            // always.
+            // always. A client that hung up while waiting is dropped with
+            // its request: delivered late, a token refresh would rotate the
+            // token and hand the new one to nobody.
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && Instant::now() < wait_until => {
-                std::thread::sleep(Duration::from_millis(100));
+                if client_left(100) {
+                    exit(0);
+                }
                 continue;
             }
             Err(e) => {
                 eprintln!("backend {} is down: {}", backend, e);
-                exit(1);
+                exit(if e.kind() == io::ErrorKind::ConnectionRefused { 0 } else { 1 });
             }
         };
         let ours = match target.local_addr() {

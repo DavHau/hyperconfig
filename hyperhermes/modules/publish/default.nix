@@ -762,10 +762,8 @@ in
         );
       })
 
-      # The bridges behind the sockets above, as the port's owner. stderr
-      # goes to the journal, or StandardInput=socket would send a refusal
-      # to nginx. Refused connections leave no failed unit behind
-      # (CollectMode, as core's forwards).
+      # The bridges behind the sockets above, as the port's owner. Refused
+      # connections leave no failed unit behind (as core's forwards).
       {
         systemd.services = lib.listToAttrs (
           lib.concatMap (
@@ -779,9 +777,8 @@ in
                   ExecStart = "${tcpOwnerBridgeBin}/bin/hermes-tcp-owner-bridge ${
                     toString (port - agents.${name}.uid)
                   }";
-                  StandardInput = "socket";
-                  StandardError = "journal";
                 }
+                // hlib.bridgeStdio
                 // config.services.hyperhermes.backendBindRules name;
                 unitConfig.CollectMode = "inactive-or-failed";
               }

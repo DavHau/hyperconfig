@@ -142,4 +142,17 @@ rec {
     gzip_types application/json;
     gzip_vary on;
   '';
+
+  # serviceConfig of every unit that runs hermes-tcp-owner-bridge: the
+  # accepted connection is its stdin; stderr goes to the journal, or a
+  # refusal would go to the dialer. One line per refusal: systemd's own
+  # "Started" and "Deactivated" for each connection are info and dropped,
+  # the bridge's line is raised to notice so that it stays (journald's rate
+  # limit is per unit, and every connection is a new one).
+  bridgeStdio = {
+    StandardInput = "socket";
+    StandardError = "journal";
+    SyslogLevel = "notice";
+    LogLevelMax = "notice";
+  };
 }

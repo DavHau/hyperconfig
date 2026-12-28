@@ -389,6 +389,15 @@ in
                   the backend to listen. For a backend that runs on demand.
                 '';
               };
+              waitSecs = mkOption {
+                type = types.ints.between 0 600;
+                default = 0;
+                description = ''
+                  Seconds the bridge waits for a backend that is not
+                  listening, where startUnitFor names no unit: for one that
+                  runs all the time and is down only while it restarts.
+                '';
+              };
               enabledFor = mkOption {
                 type = types.functionTo types.bool;
                 default = _: true;
@@ -882,6 +891,12 @@ in
         label = "Dashboard";
         portFor = hlib.dashboardPortFor;
         backendBase = hlib.dashboardBackendBase;
+        # An always-on one is down while it restarts. Refused at once, the
+        # apps dial several times a second until it is back (som: some 200
+        # refusals a minute); held, a dial is served as soon as it listens.
+        # Below nginx's shortest proxy timeout in front of a dashboard (the
+        # default 60 s, vault-request's session check).
+        waitSecs = 25;
         # An on-demand dashboard (dashboardIdleExit) starts on a connection.
         startUnitFor =
           user: if cfg.agents.${user}.dashboardIdleExit != null then "hermes-dashboard-${user}.service" else null;

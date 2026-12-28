@@ -404,9 +404,8 @@ in
             serviceConfig = {
               User = user;
               ExecStart = "${cfg.tcpOwnerBridge}/bin/hermes-tcp-owner-bridge ${toString hlib.camofoxBackendBase}";
-              StandardInput = "socket";
-              StandardError = "journal";
             }
+            // hlib.bridgeStdio
             // cfg.backendBindRules user;
             unitConfig.CollectMode = "inactive-or-failed";
           };

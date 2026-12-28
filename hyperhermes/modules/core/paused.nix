@@ -7,10 +7,15 @@
 #     any of them is skipped (a failing ExecCondition; StartLimitIntervalSec=0
 #     so repeated skips never end in start-limit-hit, a failed unit),
 #   - a connection to one of its forwards (a desktop polling the
-#     dashboard, a browser client) upholds or wants no backend (the
-#     dashboard, its Camofox server): the bridge is refused at once
-#     instead of starting one per connection. Its sockets, vault broker
-#     and boot oneshots (venv, keys) stay: they run nothing of the agent's,
+#     dashboard, a browser client) starts nothing at all: the kernel resets
+#     it, whoever dials (the rule below), and nginx answers for the
+#     dashboard itself, 502 as for one that is down (../dashboards). An open
+#     app retries about once a second for as long as it runs, and each try
+#     was a failed bridge unit. The sockets stay, or another uid could bind
+#     the ports; should a connection get through (hermes-firewall
+#     restarting), its bridge upholds or wants no backend and is refused at
+#     once. The vault broker and boot oneshots (venv, keys) stay too: they
+#     run nothing of the agent's,
 #   - its account does not linger (users.users.<name>.linger = false, so
 #     NixOS' linger-users disables it), so logind keeps neither its user
 #     manager nor /run/user/<uid>. switch-to-configuration reloads the
@@ -32,6 +37,7 @@
 }:
 let
   cfg = config.services.hyperhermes;
+  hlib = import ../../lib/core.nix { inherit lib; };
   paused = lib.filterAttrs (_: a: a.paused) cfg.agents;
 
   skipped = {
@@ -88,6 +94,22 @@ in
           environment.HERMES_BRIDGE_WAIT_SECS = lib.mkForce "0";
         })
       ) paused
+      ++ [
+        {
+          # Ahead of every rule that lets somebody dial, the features'
+          # included (they insert theirs at the top with mkAfter, order 1500).
+          hermes-firewall.script = lib.mkOrder 3000 (
+            lib.concatStrings (
+              lib.concatMap (
+                user:
+                map (name: ''
+                  iptables -w -I ${hlib.chain} 1 -p tcp --dport ${toString (cfg.forwards.${name}.portFor user)} -j REJECT --reject-with tcp-reset
+                '') (forwardsOf user)
+              ) (lib.attrNames paused)
+            )
+          );
+        }
+      ]
     );
 
     # On a running system only: at boot (also as nixos-activation.service

@@ -30,6 +30,8 @@
 #   certificate and no DNS record in local mode,
 # - no sign-in callback's query (private port, dashboard) is in a log: not in
 #   the login's own, nor in nginx's error log with the backend down,
+# - eve is paused: nginx answers for her dashboard itself, no bridge starts
+#   and nothing is logged per request; nginx cannot dial her port either,
 # - dan opted out (publish.enable = false): no port sockets, no skill, not
 #   in the table.
 { pkgs, self }:
@@ -88,16 +90,24 @@ pkgs.testers.runNixOSTest (
             uid = 1003;
             publish.enable = false;
           };
+          eve = {
+            uid = 1004;
+            publish.enable = false;
+            paused = true;
+          };
         };
         exposure.enable = true;
+        # The dashboards never run here: refuse at once, not after 25 s.
+        forwards.dashboard.waitSecs = lib.mkForce 0;
         sso = {
           enable = true;
           accounts = {
             alice = "alice";
             bob = "bob";
             dan = "bob";
+            eve = "bob";
           };
-          clients = lib.genAttrs [ "hermes-alice" "hermes-bob" "hermes-dan" "hermes-serve" ] (id: {
+          clients = lib.genAttrs [ "hermes-alice" "hermes-bob" "hermes-dan" "hermes-eve" "hermes-serve" ] (id: {
             secretFile = "${secrets}/${id}";
           });
           dex.users = lib.genAttrs [ "alice" "bob" "carol" ] (account: {
@@ -122,7 +132,7 @@ pkgs.testers.runNixOSTest (
           "hermes-agent-${agent}"
           "hermes-dashboard-${agent}"
           "hermes-python-venv-${agent}"
-        ]) [ "alice" "bob" "dan" ]) (_: { enable = false; }))
+        ]) [ "alice" "bob" "dan" "eve" ]) (_: { enable = false; }))
 
         # alice's apps.
         (lib.listToAttrs (
@@ -159,7 +169,7 @@ pkgs.testers.runNixOSTest (
             };
             script = ''
               install -d -m 700 ${secrets}
-              for id in hermes-alice hermes-bob hermes-dan hermes-serve; do
+              for id in hermes-alice hermes-bob hermes-dan hermes-eve hermes-serve; do
                 echo -n "client-secret-$id" > ${secrets}/$id
               done
               echo -n 0123456789abcdef0123456789abcdef > ${secrets}/serve-cookie
@@ -413,6 +423,20 @@ pkgs.testers.runNixOSTest (
                     if any(p in l and ("marker-code" in l or "marker-state" in l) for l in errors.splitlines())]
           assert not leaks, f"callback queries logged: {leaks}"
           machine.succeed("systemctl start oauth2-proxy-serve.socket")
+
+      with subtest("a paused agent's dashboard: 502 from nginx itself, no bridge, no log line"):
+          cursor = machine.succeed("journalctl -n 0 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+          assert cursor
+          for path in ("/", "/auth/login", "/auth/callback?code=x", "/api/sessions"):
+              assert curl(f"http://eve.${domain}:${toString port}{path}")[0] == "502", path
+          for path in ("/auth/native/refresh", "/api/auth/ws-ticket"):
+              for _ in range(10):
+                  assert curl(f"http://eve.${domain}:${toString port}{path}", "-X POST")[0] == "502", path
+          machine.fail("runuser -u nginx -- curl -sS --max-time 5 http://127.0.0.1:${toString (self.lib.dashboardPortFor "eve")}/")
+          machine.succeed("journalctl --sync")
+          seen = machine.succeed(f"journalctl --after-cursor='{cursor}' -o cat --no-pager | grep -E 'forward for eve|fwd-eve@|is down|eve\\.${domain}' || true")
+          assert seen == "", seen
+          machine.succeed("systemctl is-active hermes-dashboard-fwd-eve.socket")
 
       with subtest("the skill shows the local URLs; nothing public"):
           skill = machine.succeed(" ".join(["cat"] + [f"$(ls {d}/serve-ports/SKILL.md 2>/dev/null)" for d in skill_dirs]))

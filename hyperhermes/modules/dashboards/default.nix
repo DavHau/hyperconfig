@@ -151,6 +151,10 @@
 # visitors get 429 until their requests end; the agent, its other hosts
 # and the other agents stay up.
 #
+# A paused agent (core's paused.nix): nginx answers 502 itself, what a
+# dashboard that is down gives, instead of dialing a port that refuses it.
+# Its apps keep retrying for as long as they are open.
+#
 # The front door (sso.frontDoor.host, behind sso's oauth2-proxy) only
 # redirects: an account with one agent goes to that agent's dashboard, one
 # with several gets a list of links, any other a 403. <front door>/app is
@@ -465,7 +469,12 @@ in
             map (
               agent:
               let
-                location = {
+                location = if agents.${agent}.paused then pausedLocation else proxied;
+                pausedLocation = {
+                  return = "502";
+                  extraConfig = "";
+                };
+                proxied = {
                   proxyPass = "http://127.0.0.1:${toString (portOf agent)}";
                   # /api/ws, /api/pty, /api/events and the kanban feed are
                   # long-lived websockets / SSE streams that sit idle far
