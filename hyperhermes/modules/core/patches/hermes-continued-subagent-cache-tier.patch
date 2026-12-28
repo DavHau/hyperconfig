@@ -1,0 +1,196 @@
+A subagent that is continued or resumed after a pause keeps its prompt cache for an hour from then on.
+
+Symptom (tool-health 2026-12-29): under `cache_ttl: auto` a subagent always
+asks for the 5 minute cache. Its keep-alives cover a running tool only, not the
+pause between two of its turns. One whose parent continues it, or that a restart
+resumes, therefore re-wrote its whole prompt: 148 turn starts in 1.4 days on one
+agent, about 300,000 tokens each, 16 % of its subagents' input cost.
+
+Fix: at the start of a turn that finds the 5 minute entry expired, a subagent
+now moves to the 1 hour tier, the way a person's chat already does
+(prompt_cache_lifecycle/tier.py), and stays there, also when it is rebuilt or the
+process restarts. Nothing warm is thrown away by the change, since the entry is
+gone. A subagent that runs in one go stays on 5 minutes (1 hour for all would
+cost such agents about 40 % more), as do cron, one-shot and side agents, and a
+configured 5m or 1h keeps its meaning.
+
+Replayed on the logged calls with the billed prices: -13 % input cost for that
+agent's subagents, no change where none are continued.
+
+diff --git a/agent/prompt_cache_lifecycle/tier.py b/agent/prompt_cache_lifecycle/tier.py
+index 989c4b90..d82cde4c 100644
+--- a/agent/prompt_cache_lifecycle/tier.py
++++ b/agent/prompt_cache_lifecycle/tier.py
+@@ -14,7 +14,9 @@ from the session's stored clock after a restart (its last request asked for 1h).
+ Idle keep-alives run on 5m like on any tier, so a pause their reads cover keeps the cheap 5m entry
+ (the backtest on the owner's calls: 4% cheaper than no idle keep-alives before the upgrade). A pause
+ they do not cover ends at the cache edge (compaction or offload), and the next message finds the entry
+-expired, or the prompt rewritten by a committed compaction, and upgrades. Explicit pins (``cache_ttl: 5m`` / ``1h``) and machine-paced sessions never take this path.
++expired, or the prompt rewritten by a committed compaction, and upgrades. Explicit pins (``cache_ttl: 5m`` / ``1h``) and
++machine-paced sessions never take this path, except a subagent that is continued or resumed after its 5m
++entry expired (:func:`_continued_child`).
+ """
+ 
+ from __future__ import annotations
+@@ -99,17 +101,29 @@ def _paused_past_start_window(agent: Any, now: float) -> bool:
+     return now - max(float(refreshed), in_flight or 0.0) >= UPGRADE_AFTER_SECONDS
+ 
+ 
++def _continued_child(agent: Any) -> bool:
++    """A delegated subagent under ``cache_ttl: auto``. It starts on 5m like every machine-paced session, but
++    its parent can continue it and a restart resumes it, each a new turn after a pause: from the first such
++    turn that finds the 5m entry gone it pauses like a person's chat, and asks for 1h."""
++    return (getattr(agent, "platform", None) == "subagent"
++            and int(getattr(agent, "_delegate_depth", 0) or 0) > 0)
++
++
+ def maybe_upgrade_cache_tier(agent: Any, *, now: Optional[float] = None) -> bool:
+-    """Turn start of a new user message: an adaptive chat still on 5m asks for 1h from now on when the
+-    session already upgraded (a rebuilt agent, a compaction child) or this message finds its 5m entry
+-    expired (no keep-alive touched it for five minutes). Returns whether the tier is 1h after the call."""
++    """Turn start of a new user message: an adaptive chat, or a continued subagent, still on 5m asks for 1h
++    from now on when the session already upgraded (a rebuilt agent, a compaction child) or this message finds
++    its 5m entry expired (no keep-alive touched it for five minutes). Returns whether the tier is 1h after
++    the call."""
+     from agent.prompt_cache_lifecycle.edge import human_paced
+ 
+-    if not getattr(agent, "_cache_ttl_adaptive", False) or not getattr(agent, "_cache_ttl_auto", False):
++    if not getattr(agent, "_cache_ttl_auto", False) or getattr(agent, "_cache_disabled", False):
++        return False
++    child = _continued_child(agent)
++    if not child and not getattr(agent, "_cache_ttl_adaptive", False):
+         return False
+     if getattr(agent, "_cache_ttl", None) == UPGRADED_TIER:
+         return True
+-    if not human_paced(agent):
++    if not child and not human_paced(agent):
+         return False
+     if not _session_upgraded(agent) and not _paused_past_start_window(agent, time.time() if now is None else now):
+         return False
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 783aae27..3bab6ad4 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -158,9 +158,11 @@ def _open_child_persistence(child_session_db) -> Any:
+ 
+ 
+ def _apply_child_cache_ttl(child) -> None:
+-    """A delegated child never uses the 1h cache tier. The tier is priced for a person who steps
++    """A delegated child never starts on the 1h cache tier. The tier is priced for a person who steps
+     away between turns (2x write vs 1.25x for 5m, #14971); a subagent calls every few seconds for
+     minutes and is gone, so it pays the 2x on every tool result and never collects the retention.
++    A child continued or resumed after its 5m entry expired moves to 1h at that turn, under ``auto``
++    only (``prompt_cache_lifecycle.tier.maybe_upgrade_cache_tier``).
+     Caching itself stays exactly as configured (disabled stays disabled)."""
+     if getattr(child, "_cache_ttl", None) == "1h":
+         child._cache_ttl = "5m"
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index d7626edf..af07d4ea 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -1624,7 +1624,8 @@ def build_turn_context(
+         messages.extend(m for m in (_in_place.get("tail") or []) if isinstance(m, dict))
+ 
+     agent._user_turn_count += 1
+-    # cache_ttl auto: a person's chat moves from 5m to 1h once this message finds its 5m entry expired.
++    # cache_ttl auto: a person's chat (or a continued subagent) moves from 5m to 1h once this message finds
++    # its 5m entry expired.
+     maybe_upgrade_cache_tier(agent)
+     # Turn-initiator state for per-request provider headers: the first API call of this
+     # user turn is user-initiated; tool-loop follow-ups are agent-initiated.
+diff --git a/tests/agent/prompt_cache_lifecycle/test_continued_subagent_tier.py b/tests/agent/prompt_cache_lifecycle/test_continued_subagent_tier.py
+new file mode 100644
+index 00000000..319c4592
+--- /dev/null
++++ b/tests/agent/prompt_cache_lifecycle/test_continued_subagent_tier.py
+@@ -0,0 +1,90 @@
++"""A subagent that is continued or resumed after its 5m cache entry expired asks for 1h from that turn on.
++
++Subagents start on 5m. One that a parent continues, or a restart resumes, begins a new turn after a pause and
++re-wrote its whole prompt each time (tool-health 2026-12-29: 145 such turns in 1.4 days, 300k tokens each).
++"""
++
++import time
++from collections import OrderedDict
++
++import pytest
++
++from agent.prompt_cache_lifecycle import tier
++from tests.agent.prompt_cache_lifecycle.test_backtest_rulings import _chat, _markers, _request, _respond, _setup  # noqa: F401
++
++
++def _child(**over):
++    return _chat(**{"platform": "subagent", "side_agent": True, "_delegate_depth": 1, "_cache_ttl": "5m",
++                    "_cache_ttl_auto": True, "session_id": "child", **over})
++
++
++def test_a_child_upgrades_at_the_first_turn_that_finds_its_entry_expired():
++    t0 = time.time()
++    child = _child()
++    assert not tier.maybe_upgrade_cache_tier(child, now=t0), "a fresh child has nothing cached"
++    _respond(child, _request("5m"), at=t0)
++    assert not tier.maybe_upgrade_cache_tier(child, now=t0 + 200), "the 5m entry is still warm"
++    assert _markers(child) == {"5m"}
++    assert tier.maybe_upgrade_cache_tier(child, now=t0 + 301)
++    assert _markers(child) == {"1h"}
++    rebuilt = _child()  # the next continue builds a new agent for the same session
++    assert tier.maybe_upgrade_cache_tier(rebuilt, now=t0 + 320) and _markers(rebuilt) == {"1h"}
++
++
++def test_after_a_process_restart_the_stored_clock_keeps_1h(monkeypatch):
++    t0 = time.time()
++    child = _child()
++    _respond(child, _request("5m"), at=t0 - 400)
++    assert tier.maybe_upgrade_cache_tier(child, now=t0)
++    _respond(child, _request("1h"), at=t0)
++    monkeypatch.setattr(tier, "_UPGRADED", OrderedDict())  # a new process remembers nothing
++    resumed = _child(_prompt_cache_clock=child._prompt_cache_clock, _prompt_cache_clock_restored=True)
++    assert tier.maybe_upgrade_cache_tier(resumed, now=t0 + 30) and resumed._cache_ttl == "1h"
++
++
++@pytest.mark.parametrize("over", [
++    {"_cache_ttl_auto": False},  # cache_ttl: 5m, or 1h that the spawn clamped: the operator's pin holds
++    {"_cache_ttl": None, "_cache_disabled": True},  # caching is off
++    {"platform": "cron", "_delegate_depth": 0},
++    {"platform": "cli", "_delegate_depth": 0},  # a /bg or /btw side agent runs one turn
++])
++def test_everything_else_stays_as_it_was(over):
++    t0 = time.time()
++    agent = _child(**over)
++    before = agent._cache_ttl
++    _respond(agent, _request("5m"), at=t0)
++    assert not tier.maybe_upgrade_cache_tier(agent, now=t0 + 900) and agent._cache_ttl == before
++
++
++def test_a_real_child_built_twice_for_one_session_upgrades(tmp_path, monkeypatch):
++    """Through ``_build_child_agent``, as a continue and a resume build it: the depth, the platform and the
++    auto flag the upgrade reads are really set, and the second agent of the session starts its turn on 1h."""
++    (tmp_path / "config.yaml").write_text("model:\n  default: anthropic/claude-sonnet-4.6\n", encoding="utf-8")
++    from agent.subagents import spawn
++    import agent.subagents.config as config
++    from run_agent import AIAgent
++
++    monkeypatch.setattr(config, "_load_config", dict)
++    parent = AIAgent(session_id="p", api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter",
++                     api_mode="chat_completions", model="anthropic/claude-sonnet-4.6", platform="cli", quiet_mode=True,
++                     skip_context_files=True, skip_memory=True, save_trajectories=False, enabled_toolsets=["file"])
++    built = []
++
++    def build():
++        built.append(spawn._build_child_agent(
++            task_index=0, goal="goal", context=None, toolsets=["file"], model=None, max_iterations=4, task_count=1,
++            parent_agent=parent, **({"session_id": built[0].session_id} if built else {})))
++        return built[-1]
++
++    try:
++        t0 = time.time()
++        first = build()
++        assert first._cache_ttl == "5m" and not tier.maybe_upgrade_cache_tier(first, now=t0)
++        _respond(first, _request("5m"), at=t0)
++        assert tier.maybe_upgrade_cache_tier(first, now=t0 + 301) and first._cache_ttl == "1h"
++        second = build()
++        assert second._cache_ttl == "5m"
++        assert tier.maybe_upgrade_cache_tier(second, now=t0 + 310) and second._cache_ttl == "1h"
++    finally:
++        for agent in (*built, parent):
++            agent.close()

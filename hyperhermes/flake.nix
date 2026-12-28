@@ -301,6 +301,9 @@
         # says what a read of every row would say.
         change-watcher-reads = import ./checks/change-watcher-reads { inherit pkgs hermesPackage hermes-agent; };
         prompt-cache-generation = import ./checks/prompt-cache-generation { inherit pkgs hermesPackage hermes-agent; };
+        # Offline: a subagent continued after its 5 minute cache expired asks
+        # for 1 hour; every other session keeps its tier.
+        continued-subagent-cache = import ./checks/continued-subagent-cache { inherit pkgs hermesPackage hermes-agent; };
         # Offline: a gateway stop during a system shutdown fits the unit's
         # budget; a deploy restart keeps the full drain.
         system-shutdown-stop = import ./checks/system-shutdown-stop { inherit pkgs hermesPackage hermes-agent; };

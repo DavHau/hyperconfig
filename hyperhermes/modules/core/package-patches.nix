@@ -206,5 +206,9 @@
     ./patches/hermes-resume-busy-credentials.patch
     # After restart-durability-v2: no hand-over for a confined shell.
     ./patches/hermes-foreground-handover-switch.patch
+    # A subagent continued or resumed after its 5 minute prompt cache expired
+    # asks for 1 hour from that turn on. Touches prompt_cache_lifecycle/tier.py
+    # and two comments (spawn.py, turn_context.py), so after their patches.
+    ./patches/hermes-continued-subagent-cache-tier.patch
   ];
 }
