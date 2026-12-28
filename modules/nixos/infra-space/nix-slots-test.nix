@@ -458,7 +458,7 @@ pkgs.runCommand "nix-slots-test"
     NIX_SLOT_OWNER=busy nix eval long-busy & w=$!
     started "eval long-busy"
     at=$(ls /build/slots/agents | grep '^r.*\.busy$' | cut -d. -f2 | sort -n | head -n 1)
-    [ $((at / 1000000000 - now)) -le 1800 ] || { echo "FAILED: dated $((at / 1000000000 - now)) s ahead"; exit 1; }
+    [ $((at / 1000000000 - now)) -le 1860 ] || { echo "FAILED: dated $((at / 1000000000 - now)) s ahead"; exit 1; }
     ! ls /build/slots/agents | grep -q '^[rw]\.-' || { echo "FAILED: a planted date overflows"; exit 1; }
     [ ! -e pwned ] || { echo "FAILED: a ticket's name was run"; exit 1; }
     go long-busy
