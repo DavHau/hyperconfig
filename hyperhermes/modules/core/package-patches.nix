@@ -204,5 +204,7 @@
     # credential store never ends a subagent's automatic resume, and handing
     # out a credential neither waits for the store's lock nor writes under it.
     ./patches/hermes-resume-busy-credentials.patch
+    # After restart-durability-v2: no hand-over for a confined shell.
+    ./patches/hermes-foreground-handover-switch.patch
   ];
 }

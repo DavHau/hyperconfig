@@ -1,0 +1,45 @@
+hyperhermes: HERMES_FOREGROUND_HANDOVER=0 leaves out the restart hand-over.
+
+hermes-restart-durability-v2 tees a foreground command's output into
+$HERMES_HOME/logs from the agent's own shell. With toolSandbox that shell may
+write nothing there: every command printed "Permission denied" errors and ran
+in a sandbox inside the sandbox. ../tool-sandbox.nix sets the switch; the
+command is then spawned as upstream does.
+
+diff --git a/terminal_backends/process_registry_restart.py b/terminal_backends/process_registry_restart.py
+--- a/terminal_backends/process_registry_restart.py
++++ b/terminal_backends/process_registry_restart.py
+@@ -302,6 +302,8 @@
+     owner = _foreground_owner.get()
+     if owner is None or login or stdin_data is not None:
+         return None
++    if os.environ.get("HERMES_FOREGROUND_HANDOVER") == "0":
++        return None  # the agent's shell is confined: it may write neither the log nor the exit file
+     try:
+         if not spawn_is_restart_safe(False):
+             return None
+diff --git a/tests/tools/test_foreground_handover_off.py b/tests/tools/test_foreground_handover_off.py
+--- /dev/null
++++ b/tests/tools/test_foreground_handover_off.py
+@@ -0,0 +1,21 @@
++"""HERMES_FOREGROUND_HANDOVER=0: a foreground command is spawned plainly, nothing is teed into the home."""
++
++import pytest
++
++from gateway import systemd_scope
++from terminal_backends import process_registry_restart as restart
++
++
++@pytest.mark.parametrize("value, prepared", [(None, True), ("1", True), ("0", False)])
++def test_switch(tmp_path, monkeypatch, value, prepared):
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    monkeypatch.delenv("HERMES_FOREGROUND_HANDOVER", raising=False)
++    if value is not None:
++        monkeypatch.setenv("HERMES_FOREGROUND_HANDOVER", value)
++    monkeypatch.setattr(restart, "spawn_is_restart_safe", lambda *_: True)
++    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env: {**env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/x"})
++    monkeypatch.setattr(systemd_scope, "_build_systemd_scope_argv", lambda argv, **_: ["scope", *argv])
++    with restart.foreground_owner(command="true"):
++        got = restart.prepare_foreground(["bash", "-c", "true"], {}, login=False, stdin_data=None)
++    assert (got is not None) is prepared
++    assert any(tmp_path.rglob("*.fg.json")) is prepared

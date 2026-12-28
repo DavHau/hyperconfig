@@ -84,6 +84,8 @@ in
             settings.terminal.temp_dir = "/home/${name}/.cache/hermes-terminal";
             settings.lsp.enabled = false;
             environment.HERMES_NATIVE_FILE_READ = "0";
+            # The restart hand-over writes $HERMES_HOME/logs from the shell.
+            environment.HERMES_FOREGROUND_HANDOVER = "0";
           };
         }
       )

@@ -31,6 +31,8 @@ import ../patch-tests.nix { inherit pkgs hermesPackage hermes-agent; } {
     "tests/gateway/test_stream_final_response.py"
     # hermes-process-state-no-fsync.patch
     "tests/gateway/test_process_state_without_fsync.py"
+    # hermes-foreground-handover-switch.patch
+    "tests/tools/test_foreground_handover_off.py"
     "tests/tools/test_restart_safe_dashboard_handover.py"
     "tests/tools/test_subagent_restart_durability.py"
     "tests/gateway/test_restart_auto_continue.py"
