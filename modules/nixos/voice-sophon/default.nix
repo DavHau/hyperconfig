@@ -124,7 +124,8 @@ let
     cp -r ${./testdata} testdata
     # The speech model's 4 threads spin while they wait for each other: on a busy host it hardly gets on.
     # It asks for 4 by itself, so OMP_NUM_THREADS does not reach it.
-    export OMP_THREAD_LIMIT=1
+    # With the limit alone numpy's OpenBLAS hangs in a matrix product.
+    export OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1
     VOICE_SOPHON_SPEAKER_MODEL=${speakerModel} python -m pytest -q -p no:cacheprovider test_aec.py test_bridge.py test_device.py test_gate.py test_speaker.py
     VOICE_SOPHON_SPEEX=${speex} python -m pytest -q -p no:cacheprovider test_watch.py
     cat > $out/bin/voice-sophon-bridge <<EOF
@@ -458,7 +459,11 @@ in
       environment = {
         PYTHONUNBUFFERED = "1";
         VOICE_SOPHON_SPEAKER_MODEL = "${speakerModel}"; # ./speaker.py
+        # The speech gate's model asks for 4 threads by itself and they spin while
+        # they wait for each other; OMP_NUM_THREADS does not reach it. Never the
+        # limit alone: numpy's OpenBLAS then hangs in a matrix product.
         OMP_NUM_THREADS = "1";
+        OMP_THREAD_LIMIT = "1";
       };
       serviceConfig = hardening // {
         ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon-device.json" (builtins.toJSON deviceSettings)}";
@@ -500,7 +505,8 @@ in
         PYTHONUNBUFFERED = "1";
         VOICE_SOPHON_SPEAKER_MODEL = "${speakerModel}";
         VOICE_SOPHON_SPEEX = speex;
-        OMP_NUM_THREADS = "1";
+        OMP_NUM_THREADS = "1"; # both, as voice-sophon-device
+        OMP_THREAD_LIMIT = "1";
       };
       serviceConfig = hardening // {
         ExecStart = "${bridge}/bin/voice-sophon-bridge ${pkgs.writeText "voice-sophon-watch.json" (builtins.toJSON watchSettings)}";
