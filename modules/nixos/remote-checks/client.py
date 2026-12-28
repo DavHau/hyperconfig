@@ -28,8 +28,11 @@ ends the older one's (who tests an older version on purpose sets another
 NIX_SLOT_OWNER). There, the oldest run always goes first.
   RETRY=1     run a finished one again; after a RETRY that was ended or got no
               answer, the first one within a day fetches that run
-  REPAIR=1    only for work on the nix line, the build or the deploy path:
-              waits for nobody, only up to 60 s for room on @host@'s disk
+  REPAIR="<why>"
+              only for an urgent security fix, or work on the nix line, the
+              build or the deploy path: goes past the line and waits for
+              nobody, only up to 60 s for room on @host@'s disk. The log and
+              `nix-slot --list` show why
   LOCAL=1     run it here
 """
 import contextlib
@@ -66,7 +69,7 @@ def main():
     for i in items:
         if not re.fullmatch(r"(eval:|hh:)?[A-Za-z0-9][A-Za-z0-9._-]*", i):
             sys.exit(f"remote-check: bad item: {i}")
-    repair, retry = E("REPAIR") == "1", E("RETRY") == "1"
+    repair, retry = E("REPAIR", "").strip() not in ("", "0", "no"), E("RETRY") == "1"
     with open(path, "w", buffering=1) as log:
         end = None
         if HOST and E("LOCAL") != "1":
@@ -383,6 +386,8 @@ class Remote:
         while True:
             self.start()
             self.log.write(f"on {HOST}, job {self.jid}\n")
+            if self.repair:
+                self.log.write(f"past the line: {E('REPAIR')}\n")
             state, out = self.follow()
             if state not in UNKEPT or state == "exit=replaced" and not self.reused:
                 break
@@ -416,7 +421,7 @@ def local(log, rev, items, repair):
     log.write("here, in this machine's nix line\n")
     env = dict(os.environ)
     if repair:
-        env["NIX_SLOT_REPAIR"] = "remote-check with REPAIR=1"
+        env["NIX_SLOT_REPAIR"] = f"remote-check, repair: {E('REPAIR')}"
     bad = 0
     for i in items:
         src = f"git+file://{REPO}?rev={rev}"

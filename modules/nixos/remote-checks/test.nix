@@ -30,6 +30,7 @@ pkgs.runCommand "remote-checks-test"
     # wait" was all this test had to say; its limits are for hangs only now.
     state=$(mktemp -d /dev/shm/remote-checks.XXXXXX); ln -s $state state
     export HOME=/build REMOTE_CHECKS_STATE=$state REMOTE_CHECKS_PROC=/build/proc REMOTE_CHECKS_DISK=/build/disk REMOTE_CHECKS_DAEMON=/build/daemon
+    export REMOTE_CHECKS_USAGE=/build/usage.json REMOTE_CHECKS_BUILDS=$state/builds; mkdir state/builds
     export SETTLE_SECONDS=0 ABANDONED_SECONDS=8 NO_ROOM_SECONDS=1000 REMOTE_POLL=0.2 REMOTE_CHECK_REPO=/build/src CALLS=/build/calls REMOTE_ANSWER=2
     mkdir -p bin proc/pressure proc/sys/kernel/random go; touch calls
     echo b0 > proc/sys/kernel/random/boot_id
@@ -49,6 +50,7 @@ pkgs.runCommand "remote-checks-test"
       *vmkill*) [ -z "$WHERE" ] || { echo "oom_kill $RANDOM$RANDOM" > /build/daemon; exit 1; } ;;
       *oom*) [ -z "$WHERE" ] || kill -9 $$ ;;
       *.drvme.*) echo -n /nix/store/00000000000000000000000000000000-me.drv; exit 0 ;;
+      *grow-*) echo "building '/nix/store/x.drv'..."; while [ ! -e /build/go/''${a##*grow-} ]; do sleep 0.1; done ;;
       *bad*) echo broken >&2; exit 3 ;;
     esac
     echo -n "out of ''${a#*#}"
@@ -453,6 +455,64 @@ pkgs.runCommand "remote-checks-test"
     kill -0 $pid || fail "a deleted job ends the service"
     touch go/dd; wait $dd || fail "dd here"
     echo "ok: no service"
+
+    # disk of running builds: 50 stay free, 6 are the evaluations', a build is 15
+    pid_of() { until_ "[ -n \"\$(pgrep -fx '.*bin/nix build .*[.]$1')\" ]" || fail "$1 does not run"; pgrep -fx ".*bin/nix build .*[.]$1"; }
+    has() { echo "{\"free\": ''${3:-999}, \"used\": {\"$1\": $2}}" > usage.new; mv usage.new usage.json; }
+    free_ 60 80; remote-check g1.log $rev grow-g1 & g1=$!
+    until_ 'grep -q "^there .*grow-g1" calls' || fail "g1"
+    # an evaluation whose turn it is does not wait for what g1 has reserved
+    free_ 60 60; timeout 60 remote-check ge.log $rev eval:quick || fail "an evaluation"
+    grep -q "^there .*[.]quick[.]" calls || fail "an evaluation waits for the disk of running builds"
+    # but does not start into what stays free
+    free_ 60 51; REMOTE_WAIT=2 remote-check gf.log $rev eval:full; ! grep -q "^there .*[.]full[.]" calls || fail "an evaluation starts into what stays free"
+    # the next builds have no room, and the order stays
+    free_ 60 80; remote-check g2.log $rev grow-g2 & g2=$!
+    until_ 'ssh x ping | grep -q "running=1 waiting=1"' || fail "g2 starts without its room"
+    remote-check g3.log $rev grow-g3 & g3=$!
+    until_ 'ssh x ping | grep -q "running=1 waiting=2"' || fail "a build passes the one before it"
+    # what g1 has written is not reserved once more: 10 of its 15 are on disk
+    free_ 60 77; sleep 2; ! grep -q "there .*grow-g2" calls || fail "g2 starts without its room"
+    # (nor what was freed since the last look)
+    has "$(pid_of grow-g1)" 10 70; sleep 2; ! grep -q "there .*grow-g2" calls || fail "g2 starts into what was freed after the look"
+    has "$(pid_of grow-g1)" 10
+    until_ 'grep -q "^there .*grow-g2" calls' || fail "what is written stays reserved"
+    # measured long ago: all counts again
+    touch -d "20 minutes ago" usage.json; sleep 2; ! grep -q "there .*grow-g3" calls || fail "g3 starts without its room"
+    free_ 60 200; touch go/g1 go/g2 go/g3; wait $g1 && wait $g2 && wait $g3 || fail "the growing ones"
+    # after three measured runs a small one reserves what it took, a large one too
+    for n in 1 2 3; do for s in small:0.4 large:30; do
+      rm -f go/''${s%:*}; RETRY=1 remote-check gr.log $rev "grow-''${s%:*}" & gr=$!; has "$(pid_of "grow-''${s%:*}")" "''${s#*:}"; sleep 2.5; touch "go/''${s%:*}"; wait $gr || fail "$s"
+    done; done
+    rm -f go/small go/large usage.json; free_ 60 58
+    REMOTE_WAIT=60 RETRY=1 remote-check gs.log $rev grow-small & gs=$!
+    until_ '[ "$(grep -c "^there .*grow-small" calls)" = 4 ]' || fail "a small build reserves as much as any"
+    touch go/small; wait $gs; free_ 60 80
+    RETRY=1 remote-check gl.log $rev grow-large & gl=$!
+    until_ 'ssh x ping | grep -q "running=0 waiting=1"' || fail "a large build reserves no more than any"
+    free_ 60 95; until_ '[ "$(grep -c "^there .*grow-large" calls)" = 4 ]' || fail "the large one"
+    touch go/large; wait $gl; free_ 60 200
+    # one that builds nothing teaches nothing
+    remote-check gn.log $rev wait-gn & gn=$!; has "$(pid_of wait-gn)" 5; sleep 2.5; touch go/gn; wait $gn || fail "gn"
+    jq -e '[."grow-small"[][1], ."grow-large"[][1], ."grow-g1"[][1]] == [3, 3, 1] and ."wait-gn" == null' state/peaks.json > /dev/null || fail "peaks: $(cat state/peaks.json)"
+    # the measuring itself
+    mkdir -p proc/4711 state/builds/nix-4711-1/x state/builds/nix-9-1; printf 'nix-daemon\0004242\000' > proc/4711/cmdline
+    head -c 20M /dev/urandom > state/builds/nix-4711-1/x/disk; ln state/builds/nix-4711-1/x/disk state/builds/nix-4711-1/x/again; head -c 1M /dev/urandom > state/builds/nix-9-1/disk
+    timeout 3 remote-checks usage || :; jq -e '.free == 200 and (.used | keys == ["4242"] and .["4242"] > 0.019 and .["4242"] < 0.021)' usage.json > /dev/null || fail "usage: $(cat usage.json)"
+    rm -r usage.json state/builds/*
+    # stopped for want of disk: it reserves more the next time, for a day
+    remote-check go.log $rev grow-over & go=$!; has "$(pid_of grow-over)" 45; sleep 2.5; free_ 60 20
+    until_ 'grep -q "^here .*grow-over" calls' || fail "over is not stopped"; free_ 60 90; touch go/over; wait $go || fail "over"
+    rm -f usage.json; REMOTE_WAIT=2 remote-check go2.log $rev grow-over || fail "over again"
+    grep -q "^not on there: .*48 needed" go2.log || fail "one that outgrew its reservation gets the same again"
+    # a damaged file is no reason to stand still
+    echo '{"good": 5, "grow-small": {"x": [3]}}' > state/peaks.json; RETRY=1 remote-check gd.log $rev good && grep -q "^on there" gd.log || fail "a damaged peaks.json"
+    echo '{"good": {"99999": [Infinity, 3]}}' > state/peaks.json; RETRY=1 remote-check gd2.log $rev good && grep -q "^on there" gd2.log && kill -0 $pid || fail "an endless number ends the service"
+    rm state/peaks.json
+    # an urgent one says why, and passes a full line
+    free_ 5 200; REPAIR="CVE-2026-1" timeout 60 remote-check gu.log $rev eval:urgent && grep -q "^there .*[.]urgent[.]" calls && grep -q "CVE-2026-1" gu.log || fail "an urgent one waits, or does not say why"
+    free_ 60 200
+    echo "ok: disk as measured"
 
     # the time limit counts from the start: a run that waited longer than it
     # gets all of it, one that runs longer is ended

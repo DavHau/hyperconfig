@@ -15,6 +15,7 @@ let
         nixosConfigurations.x.config.system.build.toplevel.drvPath = "evaluated-x";
         checks.x86_64-linux.good = run "good" "echo built > $out";
         checks.x86_64-linux.bad = run "bad" "exit 1";
+        checks.x86_64-linux.big = run "big" "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); echo 0123456789012345678901234567890123456789012345678901234567890123456789; done > f; i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done; echo built > $out";
         checks.x86_64-linux.slow = run "slow" "i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done; echo built > $out";
       };
     }
@@ -39,7 +40,9 @@ pkgs.testers.runNixOSTest {
       EVAL_DISK_GIB = "0";
       BUILD_MEM_GIB = "0";
       BUILD_DISK_GIB = "0";
+      EVALS_DISK_GIB = "0";
     };
+    systemd.services.remote-checks-usage.environment.USAGE_SECONDS = "0.5";
     nix.settings.experimental-features = [
       "nix-command"
       "flakes"
@@ -70,6 +73,13 @@ pkgs.testers.runNixOSTest {
         assert "on localhost, job" in text and "evaluated-x" in text and "good rc=0" in text and text.endswith("exit=0\n"), text
         machine.fail(run % ("b", "bad"))
         assert "bad rc=1" in machine.succeed("cat /root/b.log")
+
+    with subtest("what a build has on disk is measured, by a service that is not root"):
+        machine.succeed("systemd-run --unit=big -E HOME=/root -E PATH=/run/current-system/sw/bin sh -c '" + run % ("big", "big") + "'")
+        machine.wait_until_succeeds("grep -E '\"[0-9]+\": 0[.]0[12]' /run/remote-checks-usage/usage.json", timeout=120)
+        machine.succeed("systemctl show remote-checks-usage -p MainPID --value | xargs -I{} stat -c %u /proc/{} | grep -vx 0")
+        machine.wait_until_succeeds("tail -n1 /root/big.log | grep -x exit=0", timeout=240)
+        machine.succeed("grep big /var/lib/remote-checks/peaks.json")
 
     with subtest("the key opens nothing else"):
         for c in ["id", "cat /etc/shadow", "git-upload-pack 'repo.git'"]:

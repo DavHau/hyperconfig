@@ -1,6 +1,8 @@
 """remote-checks: evaluations and checks of pushed commits (./default.nix).
 
   serve   the service: starts queued jobs when the machine has room
+  usage   writes what each running build has on disk to USAGE, for `serve`; the
+          only part that may read build directories (./default.nix)
   alive   fails when the service has not worked for SILENT seconds (a timer's)
   ssh     the forced command of the callers' key ($SSH_ORIGINAL_COMMAND):
             git-receive-pack ...            push commits into our repo
@@ -25,7 +27,8 @@ what is reserved for those that run, enough memory and disk are free and
 the disk is not swamped; no fixed number. Repairs look at the disk space
 only. The oldest job goes first, always: none but a repair passes it, also when
 it needs more room than a younger one (its caller takes it back after a while,
-./client.py). A job keeps its age between its items and through restarts.
+./client.py). Builds leave EVALS_DISK to evaluations, so one whose turn it is
+does not wait for what running builds have reserved. A job keeps its age between its items and through restarts.
 The service touches the file `alive` after each round that went well, or while
 something runs. Is that
 older than SILENT seconds (and the machine up for as long), nothing runs or will:
@@ -34,8 +37,14 @@ A waiting job that nobody has asked for in ABANDONED seconds goes, and so does
 any job, running or not, once its OWNER (an agent) starts one for a newer
 version of the same commit (same jj change id).
 
-The disk a check takes is not known before: DISK_GIB names the large ones,
-all others reserve BUILD_DISK. Should the disk still fall below STOP_DISK, the
+The disk a check takes is learned: what its build directories held at most and
+what it fetched, in PEAKS. It reserves the most of its runs of LEARN_DAYS and a
+quarter more (3 GiB at most); before it has LEARN_RUNS of them no less than
+BUILD_DISK, and never less than DISK_GIB names. What a failed run took beyond that
+counts until midnight UTC. What it has on disk already is missing from the free space, so
+that no longer counts as reserved. Without
+a fresh USAGE all of it does. KEEP_DISK is the line for starting, not enforced
+against what evaluations leave behind; STOP_DISK is. Should the disk still fall below STOP_DISK, the
 build started last is stopped, without a result. A job whose item finds no room
 although nothing else runs is handed back after NO_ROOM seconds, and those
 behind it that find none either at once, so that they do not hold up the line. ITEM_SECONDS, the time limit, counts from an
@@ -45,6 +54,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -64,6 +74,10 @@ KEEP_DISK = int(E("KEEP_DISK_GIB", "50"))
 EVAL_MEM, EVAL_DISK = int(E("EVAL_MEM_GIB", "10")), int(E("EVAL_DISK_GIB", "2"))
 BUILD_MEM, BUILD_DISK = int(E("BUILD_MEM_GIB", "8")), int(E("BUILD_DISK_GIB", "15"))
 DISK = json.loads(E("DISK_GIB", "{}"))  # check -> GiB
+EVALS_DISK = int(E("EVALS_DISK_GIB", "6"))  # as many as MEM_MAX lets run at once
+USAGE = E("REMOTE_CHECKS_USAGE", "/run/remote-checks-usage/usage.json")
+BUILDS = E("REMOTE_CHECKS_BUILDS", "/nix/var/nix/builds")
+PEAKS, LEARN_RUNS, LEARN_DAYS = f"{STATE}/peaks.json", 3, 30
 STOP_DISK = int(E("STOP_DISK_GIB", "30"))
 NO_ROOM = int(E("NO_ROOM_SECONDS", "120"))
 MEM_MAX = int(E("MEMORY_MAX_GIB", "36"))  # of all evaluations, and of all builds
@@ -215,13 +229,102 @@ def jobs():
     return sorted((j for j in found if j), key=lambda j: j["created"])
 
 
-def need(item):
-    return (EVAL_MEM, EVAL_DISK) if item.startswith("eval:") else (BUILD_MEM, DISK.get(item, BUILD_DISK))
+def read_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, d):
+    with open(path + ".new", "w") as f:
+        json.dump(d, f)
+    os.replace(path + ".new", path)
+
+
+def build_disk(item):
+    known = DISK.get(item, BUILD_DISK)
+    try:
+        # day -> [the most GiB, runs that ended well]
+        days = [v for d, v in read_json(PEAKS).get(item, {}).items() if int(d) > time.time() / 86400 - LEARN_DAYS]
+        most, runs = max((v[0] for v in days), default=0), sum(v[1] for v in days)
+        if not most:
+            return known
+        learned = max(2, math.ceil(most + min(3, most / 4)))
+    except (ValueError, TypeError, AttributeError, LookupError, ArithmeticError):
+        return known  # damaged
+    return learned if runs >= LEARN_RUNS and item not in DISK else max(known, learned)
+
+
+def learn(item, gib, well):
+    peaks = read_json(PEAKS)
+    today = int(time.time() / 86400)
+    days = peaks.get(item)
+    days = {d: v for d, v in days.items() if int(d) > today - LEARN_DAYS} if isinstance(days, dict) else {}
+    # one that failed: on the oldest day, which is gone tomorrow
+    day = str(today if well else today - LEARN_DAYS + 1)
+    most, runs = days.get(day, [0, 0])
+    days[day] = [max(most, round(gib, 2)), runs + well]
+    write_json(PEAKS, {**peaks, item: days})
+
+
+def fetched(text):
+    """GiB that nix said it would unpack."""
+    unit = {"KiB": 2**-20, "MiB": 2**-10, "GiB": 1}
+    return sum(float(n) * unit[u] for n, u in re.findall(r"^th(?:is|ese) .*fetched \(.* ([0-9]{1,6}(?:[.][0-9]+)?) ([KMG]iB) unpacked\)", text, re.M))
+
+
+def at(job):
+    return job["items"][min(len(job["results"]), len(job["items"]) - 1)]
+
+
+def is_eval(job):
+    return at(job).startswith("eval:")
 
 
 def needs(job):
     """What the item it is at takes."""
-    return need(job["items"][min(len(job["results"]), len(job["items"]) - 1)])
+    return (EVAL_MEM, EVAL_DISK) if is_eval(job) else (BUILD_MEM, build_disk(at(job)))
+
+
+def measure():
+    """GiB in the build directories, per client of nix-daemon: its child for
+    one is `nix-daemon CLIENT`, whose directories are nix-CHILD-*."""
+    clients = {}
+    for p in filter(str.isdigit, os.listdir(PROC)):
+        with contextlib.suppress(OSError), open(f"{PROC}/{p}/cmdline", "rb") as f:
+            words = f.read().replace(b"\0", b" ").split()
+            if len(words) == 2 and words[0].endswith(b"nix-daemon") and words[1].isdigit():
+                clients[p] = words[1].decode()
+    used, linked = {}, set()
+    for d in os.scandir(BUILDS):
+        client = clients.get((d.name.split("-") + [""])[1])
+        if not client:
+            continue
+        # (fwalk: a directory swapped for a symlink meanwhile is not followed)
+        with contextlib.suppress(OSError):  # it may be gone by now
+            for _, _, files, fd in os.fwalk(d.path):
+                for f in files:
+                    with contextlib.suppress(OSError):
+                        s = os.stat(f, dir_fd=fd, follow_symlinks=False)
+                        if s.st_nlink > 1:
+                            if (s.st_dev, s.st_ino) in linked:
+                                continue
+                            linked.add((s.st_dev, s.st_ino))
+                        used[client] = used.get(client, 0) + s.st_blocks / 2**21
+    return used
+
+
+def usage():
+    while True:
+        t = time.time()
+        with contextlib.suppress(OSError):
+            disk = free()[1]
+            write_json(USAGE, {"free": disk, "used": measure()})
+        # a tenth of the time at most
+        time.sleep(max(float(E("USAGE_SECONDS", "15")), 9 * (time.time() - t)))
 
 
 def free():
@@ -246,12 +349,17 @@ def free():
     return mem, disk, io
 
 
-def why_not(job, running, last_start):
-    """None: start it. Else what it waits for."""
+def why_not(job, running, last_start, left, then):
+    """None: start it. Else what it waits for. LEFT: GiB the running builds
+    may still write, as of when THEN GiB were free."""
     mem, disk, io = free()
+    if not is_eval(job):
+        # what a build has deleted since was not reserved any more
+        disk = min(disk, then)
     m, d = needs(job)
-    # a build takes its disk late, so what runs keeps all it may need
-    held_disk = sum(needs(j)[1] for j in running)
+    evals = EVAL_DISK * sum(map(is_eval, running))
+    # builds leave room for evaluations, which so need not wait for theirs
+    held_disk = evals if is_eval(job) or not left else left + max(evals, EVALS_DISK)
     if disk < KEEP_DISK + d + held_disk:
         return f"disk: {disk:.0f} GiB free, {KEEP_DISK} stay free, {held_disk} reserved, {d} needed"
     if job["repair"]:
@@ -299,14 +407,50 @@ class Service:
         self.pruned = 0.0
         self.began = time.time()
         self.last_stop = 0.0
+        self.log_at = {}  # id -> where its item's log begins
+        self.peak = {}  # id -> the most GiB seen in its build directories
         self.no_room = {}  # GiB an item needs -> since when the disk lacks them, no build running
 
     def start_item(self, job):
         kills = daemon_kills()  # before the build can lose anything
         with open(f"{JOBS}/{job['id']}/log", "a") as log:
+            self.log_at[job["id"]], self.peak[job["id"]] = log.tell(), 0.0
             p = subprocess.Popen(command(job, job["items"][len(job["results"])]), stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=log, start_new_session=True, preexec_fn=expendable)
         self.children[job["id"]] = (p, time.time() + ITEM_SECONDS, kills)
+
+    def used(self):
+        """GiB in the build directories of each job, {} when not known; and
+        what was free then."""
+        try:
+            if time.time() - os.path.getmtime(USAGE) > 300:
+                return {}, math.inf
+            now = read_json(USAGE)
+            used = {jid: float(now["used"].get(str(p.pid), 0)) for jid, (p, *_) in self.children.items()}
+            then = float(now["free"]) if any(used.values()) else math.inf
+        except (OSError, ValueError, TypeError, AttributeError, LookupError):
+            return {}, math.inf
+        for jid, gib in used.items():
+            self.peak[jid] = max(self.peak.get(jid, 0.0), gib)
+        return used, then
+
+    def left(self, running):
+        """GiB the running builds may still write, and what was free then."""
+        used, then = self.used()
+        return math.ceil(sum(max(1, needs(j)[1] - used.get(j["id"], 0)) for j in running if not is_eval(j))), then
+
+    def note(self, job, item, rc):
+        """What a build took, for the next one of its name."""
+        with open(f"{JOBS}/{job['id']}/log", errors="replace") as f:
+            f.seek(self.log_at.get(job["id"], 0))
+            text = f.read()
+        peak = self.peak.get(job["id"], 0.0)
+        # nothing measured: all was built already, or USAGE is missing
+        if peak and re.search(r"^building '", text, re.M):
+            gib = peak + fetched(text)
+            # one that failed may have stopped early
+            if rc == 0 or gib > build_disk(item):
+                learn(item, gib, rc == 0)
 
     def end(self, job, how, text=""):
         job.update(state="done", exit=how, ended=time.time())
@@ -329,11 +473,15 @@ class Service:
             save(job)
 
     def reap(self):
+        self.used()  # keeps the peaks, also while nobody waits
         for jid, (p, deadline, kills) in list(self.children.items()):
             rc = p.poll()
             job = load(jid)
             if not job or job["state"] != "running":
                 # its directory was deleted; or replaced meanwhile, and perhaps queued again since
+                if job and job["state"] == "done":
+                    with contextlib.suppress(OSError, ValueError, TypeError):
+                        self.note(job, at(job), 1)
                 kill(p)
                 del self.children[jid]
                 continue
@@ -347,6 +495,9 @@ class Service:
             if rc < 0:
                 say(job, f"{item} was killed by signal {-rc}" + (", most likely out of memory" if rc == -9 else ""))
                 rc = 128 - rc
+            if not item.startswith("eval:"):
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    self.note(job, item, rc)
             job["results"].append([item, rc])
             # on a line of its own: eval --raw ends without a newline
             say(job, f"\n{item} rc={rc} {time.strftime('%T')}")
@@ -375,6 +526,10 @@ class Service:
         builds = [j for j in jobs() if j["id"] in self.children and j["state"] == "running" and not j["items"][len(j["results"])].startswith("eval:")]
         if not builds:
             return
+        for job in builds:
+            # whichever took more than it had reserved: more the next time
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                self.note(job, at(job), 1)
         job = max(builds, key=lambda j: j["started"])
         self.last_stop = time.time()
         # nix-daemon ends the build and removes its directory with the client
@@ -392,7 +547,7 @@ class Service:
         waiting = sorted((j for j in queue if j["state"] == "waiting"), key=lambda j: (not j["repair"], j["created"]))
         blocked = None
         room = free()[1] - KEEP_DISK
-        building = any(needs(j)[0] == BUILD_MEM for j in running)
+        building = not all(map(is_eval, running))
         # all who lack it wait together; lacking a smaller amount is lacking a larger one
         lacking = [] if building else [d for d in {needs(j)[1] for j in waiting} | set(self.no_room) if d > room]
         self.no_room = {d: min([t for n, t in self.no_room.items() if room < n <= d], default=time.time()) for d in lacking}
@@ -402,7 +557,7 @@ class Service:
             if now - self.began > ABANDONED and not asked(job["id"], now - ABANDONED):
                 self.end(job, "cancelled", "nobody asks for this any more\n")
                 continue
-            why = why_not(job, running, self.last_start) if job["repair"] or not blocked else f"{blocked} for the one before it"
+            why = why_not(job, running, self.last_start, *self.left(running)) if job["repair"] or not blocked else f"{blocked} for the one before it"
             if why:
                 # the first in line; the others wait for that one
                 first = not blocked
@@ -602,6 +757,8 @@ def front(line):
 if __name__ == "__main__":
     if sys.argv[1:] == ["serve"]:
         Service().run()
+    elif sys.argv[1:] == ["usage"]:
+        usage()
     elif sys.argv[1:] == ["alive"]:
         sys.exit(dead(None))
     elif sys.argv[1:] == ["ssh"]:

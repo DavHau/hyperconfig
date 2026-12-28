@@ -10,8 +10,8 @@
   commit's checks run, but as any user's builds do: in nix's sandbox.
 
   How many run at once follows from what is free (./server.py): memory,
-  disk (reserved per build, VM test disks are large) and how busy the disk
-  is. `keepMemoryGiB` and `keepDiskGiB` stay free for the machine's own
+  disk (reserved per build, as measured in its earlier runs) and how busy the
+  disk is. `keepMemoryGiB` and `keepDiskGiB` stay free for the machine's own
   work. Jobs are on disk and go on after a restart. Builds run in the
   nix-daemon, so that gets the same limits here (every build on this
   machine): the last to get CPU, the first to go when memory runs out.
@@ -41,6 +41,7 @@ let
         pkgs.coreutils
       ]
     } HOME=${dir} NIX_REMOTE=daemon
+    export BUILD_DISK_GIB=''${BUILD_DISK_GIB:-${toString cfg.buildDiskGiB}}
     export KEEP_MEM_GIB=${toString cfg.keepMemoryGiB} KEEP_DISK_GIB=${toString cfg.keepDiskGiB} STOP_DISK_GIB=${toString cfg.stopDiskGiB}
     export DISK_GIB=${lib.escapeShellArg (builtins.toJSON cfg.diskGiB)} MEMORY_MAX_GIB=${toString cfg.memoryMaxGiB}
     exec ${lib.getExe (import ./package.nix { inherit pkgs; }).server} "$1"
@@ -71,13 +72,18 @@ in
       default = 30;
       description = "With less disk space free than this, the build started last is stopped.";
     };
+    buildDiskGiB = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 15;
+      description = "Disk space to reserve for a check until three of its runs were measured.";
+    };
     diskGiB = lib.mkOption {
       type = lib.types.attrsOf lib.types.ints.positive;
       default = {
         # two members' disk images, 29 GB written on 2026-12-28
         infra-space = 32;
       };
-      description = "Disk space to reserve for checks that need more than the usual 15 GiB.";
+      description = "The least to reserve for checks known to need more than `buildDiskGiB`.";
     };
     memoryMaxGiB = lib.mkOption {
       type = lib.types.ints.positive;
@@ -123,6 +129,44 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
+      };
+    };
+
+    # What running builds have on disk: their directories are root's alone, so
+    # this may read all files, but sees little beside them. Without it all is
+    # reserved in full.
+    systemd.services.remote-checks-usage = {
+      description = "Disk space of running builds, for remote-checks.service";
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        ExecStart = "${run} usage";
+        DynamicUser = true;
+        AmbientCapabilities = [ "CAP_DAC_READ_SEARCH" ];
+        CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+        RuntimeDirectory = "remote-checks-usage";
+        ProtectHome = true;
+        TemporaryFileSystem = [
+          "/var"
+          "/run"
+        ];
+        BindPaths = [ "/run/remote-checks-usage" ];
+        InaccessiblePaths = [
+          "-/etc/shadow"
+          "-/etc/ssh"
+          "-/boot"
+        ];
+        PrivateNetwork = true;
+        RestrictAddressFamilies = "none";
+        RestrictNamespaces = true;
+        ProtectKernelTunables = true;
+        SystemCallFilter = [ "@system-service" ];
+        Restart = "always";
+        RestartSec = 30;
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        MemoryMax = "512M";
+        # one for each level of a tree
+        LimitNOFILE = 65536;
       };
     };
 
